@@ -7,6 +7,11 @@
  */
 import { afterEach, describe, expect, it, test, vi } from "vitest";
 
+// The harness default test timeout: vitest.config.ts TEST_TIMEOUT_MS, 5 s, or 15 s on the Windows runner (dbc284b9: a loaded windows-latest run made ordinary tests take
+// 6.5 to 8.6 s). The constant is not exported, so it is read from the config object; the line below then replaces the timeout for this file only. Every wait in this file
+// that stands for "an ordinary step ends" is this value or a sum or multiple of it, so the Windows runner gets the longer wait without a second hard-coded number here.
+// Waits that ARE the behaviour under test (codexIdleMs, the 10 s "gone by" rule, a bound that must be hit) stay as written.
+const HARNESS_WAIT_MS = harness.test.testTimeout;
 vi.setConfig({ testTimeout: 30000, hookTimeout: 30000 });
 import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
@@ -38,6 +43,7 @@ import {
 } from "../bridge/bridge.mjs";
 import * as BridgeAll from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import harness from "../vitest.config.ts";
 
 // Read by name so a build that does not export it fails the test, not the whole file.
 const endCodexTree = BridgeAll.endCodexTree;
@@ -733,7 +739,7 @@ const alive = (pid) => {
   try { process.kill(pid, 0); return true; } catch { return false; }
 };
 /** The turn, or a stand-in result when the stream is still open after `ms`. */
-async function turnWithin(extra, ms = 2500) {
+async function turnWithin(extra, ms = HARNESS_WAIT_MS) {
   return Promise.race([
     turn(secret, extra),
     delay(ms).then(() => ({ status: 0, events: [], error: { message: "still open" }, message: undefined })),
@@ -784,11 +790,11 @@ describe("round 3 Codex turn limits", () => {
   it("a silent turn ends at the idle limit and the child is stopped", async () => {
     // Spec: Chat.CodexConnect round 3 F2 — no line after turn/start ends the turn, and the child is gone.
     await startBridge({ opts: { codexIdleMs: 400, codexTurnMaxMs: 20000 } });
-    const r = await turnWithin({ engine: "codex", prompt: "SILENT" }, 3000);
+    const r = await turnWithin({ engine: "codex", prompt: "SILENT" }, HARNESS_WAIT_MS);
     expect(r.error).toEqual({ message: IDLE });
     const pid = rpcs("turn/start").at(-1)?.pid;
     expect(pid).toBeTruthy();
-    await until(() => !alive(pid), 2000);
+    await until(() => !alive(pid), HARNESS_WAIT_MS);
   });
 
   it("lines keep the idle clock back, and the overall limit still ends the turn", async () => {
@@ -806,7 +812,7 @@ describe("round 3 Codex turn limits", () => {
     expect(after).toBeGreaterThan(700);
     expect(after).toBeLessThan(2500);
     const pid = rpcs("turn/start").at(-1).pid;
-    await until(() => !alive(pid), 2000);
+    await until(() => !alive(pid), HARNESS_WAIT_MS);
   });
 
   it("a pending tool call does not hold the idle clock", async () => {
@@ -914,7 +920,7 @@ describe("round 3 Codex tool and item guards", () => {
     await startBridge();
     expect((await turnWithin({ engine: "codex", prompt: "COMPLETEDSHELL" })).error).toEqual({ message: GUARD });
     expect((await turnWithin({ engine: "codex", prompt: "UPDATEDSHELL" })).error).toEqual({ message: GUARD });
-    expect((await turnWithin({ engine: "codex", prompt: "EARLYSHELL" }, 3000)).error).toEqual({ message: GUARD });
+    expect((await turnWithin({ engine: "codex", prompt: "EARLYSHELL" }, HARNESS_WAIT_MS)).error).toEqual({ message: GUARD });
     expect((await turnWithin({ engine: "codex", prompt: "CASESHELL" })).error).toEqual({ message: GUARD });
   });
 
@@ -1508,7 +1514,7 @@ describe("HK1-04 ending a turn ends the whole process group", () => {
     if (process.platform === "win32") ctx.skip("skipped on Windows: Windows ends the tree with taskkill /T /F; Part 5.");
     // Spec: H-4 HK1-04 — a stopped turn (the idle limit) ends the group too: the stand-in ignores nothing, its helpers outlive it unless the group is signalled.
     await startBridge({ opts: { codexIdleMs: 500, codexTurnMaxMs: 20000, killGraceMs: 400 } });
-    const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS" }, 5000);
+    const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS" }, HARNESS_WAIT_MS);
     expect(r.error).toEqual({ message: IDLE });
     const g = grandkids();
     expect(g).toBeTruthy();
@@ -1527,12 +1533,12 @@ describe("HK1-04 ending a turn ends the whole process group", () => {
     if (process.platform === "win32") ctx.skip("skipped on Windows: Windows ends the tree with taskkill /T /F; Part 5.");
     // Spec: H-4 HK1-04 — the group is stopped also when the child exits first. The stand-in ends itself and leaves its plain and background helpers; only the close handler's stop() can end them.
     await startBridge({ opts: { killGraceMs: 400 } });
-    const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS-EXIT" }, 5000);
+    const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS-EXIT" }, HARNESS_WAIT_MS);
     expect(r.error?.message).toContain("Codex stopped without an answer");
     const g = grandkids();
     expect(g).toBeTruthy();
     try {
-      await until(() => !alive(g.plain) && !alive(g.background), 5000);
+      await until(() => !alive(g.plain) && !alive(g.background), HARNESS_WAIT_MS);
     } finally {
       endByPid(g.session);
       endByPid(g.plain);
@@ -1544,13 +1550,13 @@ describe("HK1-04 ending a turn ends the whole process group", () => {
     if (process.platform === "win32") ctx.skip("skipped on Windows: Windows ends the tree with taskkill /T /F; Part 5.");
     // Spec: H-4 HK1-04 — after the grace the group gets SIGKILL: the stand-in ignores SIGTERM and its helpers go with it.
     await startBridge({ env: { FAKE_CODEX_IGNORE_TERM: "1" }, opts: { codexIdleMs: 500, codexTurnMaxMs: 20000, killGraceMs: 400 } });
-    const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS" }, 5000);
+    const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS" }, HARNESS_WAIT_MS);
     expect(r.error).toEqual({ message: IDLE });
     const g = grandkids();
     const pid = rpcs("turn/start").at(-1)?.pid;
     try {
-      await until(() => !alive(pid), 5000);
-      await until(() => !alive(g.plain) && !alive(g.background), 5000);
+      await until(() => !alive(pid), HARNESS_WAIT_MS);
+      await until(() => !alive(g.plain) && !alive(g.background), HARNESS_WAIT_MS);
     } finally {
       endByPid(g.session);
       endByPid(g.plain);
@@ -1563,7 +1569,7 @@ describe("HK1-04 ending a turn ends the whole process group", () => {
     // Spec: H-4 HK1-04 case (c), measured again for HK2-01 A3. A grandchild that starts its own session leaves the process group, so the group signal cannot reach it.
     // Round 2 measured: it is still a descendant by parent pid until it is reparented, so the descendant walk ends it. No code was widened for it.
     await startBridge({ opts: { codexIdleMs: 500, codexTurnMaxMs: 20000, killGraceMs: 400 } });
-    const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS" }, 5000);
+    const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS" }, HARNESS_WAIT_MS);
     expect(r.error).toEqual({ message: IDLE });
     const g = grandkids();
     try {
@@ -1656,7 +1662,7 @@ describe("HK2-01 ending a turn ends every descendant, also one that left the pro
     // Spec: HK2-01 cause 4 — no line from the child for codexIdleMs.
     await setpgidIsGone(ctx, async () => {
       await startBridge({ opts: { codexIdleMs: 500, codexTurnMaxMs: 20000, killGraceMs: 400 } });
-      const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS SETPGID" }, 5000);
+      const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS SETPGID" }, HARNESS_WAIT_MS);
       expect(r.error).toEqual({ message: IDLE });
       return seenLeaving();
     });
@@ -1666,7 +1672,7 @@ describe("HK2-01 ending a turn ends every descendant, also one that left the pro
     // Spec: HK2-01 cause 5 — the stand-in keeps sending lines (BEAT), so only codexTurnMaxMs can end the turn.
     await setpgidIsGone(ctx, async () => {
       await startBridge({ opts: { codexTurnMaxMs: 1500, killGraceMs: 400 } });
-      const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS BEAT SETPGID" }, 6000);
+      const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS BEAT SETPGID" }, HARNESS_WAIT_MS + 1000);
       expect(r.error).toEqual({ message: IDLE });
       return seenLeaving();
     });
@@ -1676,7 +1682,7 @@ describe("HK2-01 ending a turn ends every descendant, also one that left the pro
     // Spec: HK2-01 cause 6 — the stand-in ends itself 1500 ms after it started its helpers (one look interval of 1000 ms plus slack), which then belong to init. Only what the turn saw before that can be ended.
     await setpgidIsGone(ctx, async () => {
       await startBridge({ opts: { killGraceMs: 400 } });
-      const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS-EXIT SETPGID" }, 5000);
+      const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS-EXIT SETPGID" }, HARNESS_WAIT_MS);
       expect(r.error?.message).toContain("Codex stopped without an answer");
       return seenLeaving();
     });
@@ -1714,7 +1720,7 @@ describe("HK2-01 ending a turn ends every descendant, also one that left the pro
     if (process.platform === "win32") ctx.skip("skipped on Windows: Windows ends the tree with taskkill /T /F; Part 5.");
     // Spec: HK2-01 A3 — the child exits first and the setsid helper goes to init. It is in the turn's earlier looks, so it is still ended. A helper that went to init before the first look would not be (named residual).
     await startBridge({ opts: { killGraceMs: 400 } });
-    const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS-EXIT SETPGID" }, 5000);
+    const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS-EXIT SETPGID" }, HARNESS_WAIT_MS);
     expect(r.error?.message).toContain("Codex stopped without an answer");
     await until(() => grandkids()?.session);
     const g = grandkids();
@@ -1809,7 +1815,7 @@ describe("HK2-01 ending a turn ends every descendant, also one that left the pro
     // Spec: L-3 cause 5 — the stand-in keeps sending lines (BEAT), so only codexTurnMaxMs can end the turn.
     await sessionIsGone(ctx, async () => {
       await startBridge({ opts: { codexTurnMaxMs: 1500, killGraceMs: 400 } });
-      const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS BEAT" }, 6000);
+      const r = await turnWithin({ engine: "codex", prompt: "GRANDKIDS BEAT" }, HARNESS_WAIT_MS + 1000);
       expect(r.error).toEqual({ message: IDLE });
       await until(() => grandkids()?.session);
       return grandkids();
@@ -1930,7 +1936,7 @@ describe("HK2-01 endCodexTree guards", () => {
     const rows = [r(4242, 1), r(0, 4242), r(600, 0), r(1, 4242), r(700, 1), r(process.pid, 4242), r(800, process.pid), r(4300, 4242)];
     const tree = BridgeAll.watchCodexTree({ pid: 4242, exitCode: null, signalCode: null }, { list: async () => rows, lookMs: 10, boundMs: 40 });
     try {
-      await until(() => tree.seen.has(4300), 5000);
+      await until(() => tree.seen.has(4300), HARNESS_WAIT_MS);
     } finally {
       clearInterval(tree.timer);
     }
@@ -1967,14 +1973,14 @@ describe("L-1 a process list that cannot be read never stops the Codex stop or t
   const PS_HEADER = "  PID  PPID STARTED\n";
   /** The four ways a list cannot be used. `list` is what the callback does; every one is a stand-in for what an unreadable /bin/ps does. */
   const CASES = {
-    "(a) throws synchronously": { list: () => { throw eperm(); }, bound: 5000 },
-    "(b) rejects": { list: () => Promise.reject(eperm()), bound: 5000 },
+    "(a) throws synchronously": { list: () => { throw eperm(); }, bound: HARNESS_WAIT_MS },
+    "(b) rejects": { list: () => Promise.reject(eperm()), bound: HARNESS_WAIT_MS },
     "(c) hangs past the bound": { list: () => new Promise(() => {}), bound: 120 },
-    "(d1) returns non-ps text through the real parser": { list: () => listProcsFromText("this is not ps output\nsegmentation fault\n"), bound: 5000 },
-    "(d2) returns empty output through the real parser": { list: () => listProcsFromText(""), bound: 5000 },
-    "(d3) returns truncated lines through the real parser": { list: () => listProcsFromText(PS_HEADER + "  501   500 Fri Nov 27 15:\n  502\n   503   501 Fri Nov"), bound: 5000 },
-    "(d4) returns something that is not a list": { list: () => Promise.resolve("garbage"), bound: 5000 },
-    "(d5) returns a list with junk entries": { list: () => Promise.resolve([null, 7, "x", { pid: "5", ppid: 1, start: "s" }, { pid: 501, ppid: GROUP }]), bound: 5000 },
+    "(d1) returns non-ps text through the real parser": { list: () => listProcsFromText("this is not ps output\nsegmentation fault\n"), bound: HARNESS_WAIT_MS },
+    "(d2) returns empty output through the real parser": { list: () => listProcsFromText(""), bound: HARNESS_WAIT_MS },
+    "(d3) returns truncated lines through the real parser": { list: () => listProcsFromText(PS_HEADER + "  501   500 Fri Nov 27 15:\n  502\n   503   501 Fri Nov"), bound: HARNESS_WAIT_MS },
+    "(d4) returns something that is not a list": { list: () => Promise.resolve("garbage"), bound: HARNESS_WAIT_MS },
+    "(d5) returns a list with junk entries": { list: () => Promise.resolve([null, 7, "x", { pid: "5", ppid: 1, start: "s" }, { pid: 501, ppid: GROUP }]), bound: HARNESS_WAIT_MS },
   };
   /** Runs the real list parser on text, the way an unreadable `ps` would hand it garbage. */
   const listProcsFromText = (text) => BridgeAll.listProcs("darwin", {}, async () => text);
@@ -2014,7 +2020,7 @@ describe("L-1 a process list that cannot be read never stops the Codex stop or t
           if (sig === "SIGTERM" || sig === "SIGKILL") live.delete(Math.abs(pid));
         };
         await noUnhandled(async () => {
-          await within(endCodexTree(GROUP, new Map(), 40, { kill, list: c.list, ownPid: OWN_PID, ownPgid: OWN_PGID, listBoundMs: c.bound }), 8000);
+          await within(endCodexTree(GROUP, new Map(), 40, { kill, list: c.list, ownPid: OWN_PID, ownPgid: OWN_PGID, listBoundMs: c.bound }), HARNESS_WAIT_MS + 3000);
         });
         expect(m.calls.some(([pid, sig]) => pid === -GROUP && sig === "SIGTERM")).toBe(true);
         // Only the group: no other pid is signalled when the list is unusable.
@@ -2035,7 +2041,7 @@ describe("L-1 a process list that cannot be read never stops the Codex stop or t
           if (sig === 0 && !live.has(Math.abs(pid))) throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
           if (sig === "SIGTERM" || sig === "SIGKILL") live.delete(Math.abs(pid));
         };
-        await within(endCodexTree(GROUP, new Map(), 40, { kill, list: () => new Promise(() => {}), ownPid: OWN_PID, ownPgid: OWN_PGID, listBoundMs: 777 }), 8000);
+        await within(endCodexTree(GROUP, new Map(), 40, { kill, list: () => new Promise(() => {}), ownPid: OWN_PID, ownPgid: OWN_PGID, listBoundMs: 777 }), HARNESS_WAIT_MS + 3000);
       } finally {
         globalThis.setTimeout = realSet;
         globalThis.clearTimeout = realClear;
@@ -2069,7 +2075,7 @@ describe("L-1 a process list that cannot be read never stops the Codex stop or t
             await until(() => grandkids0()?.setpgid);
             g = grandkids0();
             // The group signal alone ends the plain and the background helper: they stay in the stand-in's group.
-            await until(() => esrch(g.plain) && esrch(g.background), 10_000);
+            await until(() => esrch(g.plain) && esrch(g.background), 2 * HARNESS_WAIT_MS);
             const hello = await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } });
             expect(hello.status).toBe(200);
             expect((await hello.json()).bridge).toBe("gilb-claude-code-bridge");
@@ -2094,7 +2100,7 @@ describe("L-1 a process list that cannot be read never stops the Codex stop or t
           g = grandkids0();
           expect((await api(secret, "/v1/turn/cancel", { turnId: live.turnId })).json).toEqual({ cancelled: true });
           await until(() => live.events.some((e) => e[0] === "error"));
-          await until(() => esrch(g.plain) && esrch(g.background), 10_000);
+          await until(() => esrch(g.plain) && esrch(g.background), 2 * HARNESS_WAIT_MS);
         });
       } finally {
         if (g) for (const pid of [g.plain, g.background, g.session, g.setpgid]) if (pid) endByPid(pid);
@@ -2121,7 +2127,7 @@ describe("L-1 a process list that cannot be read never stops the Codex stop or t
       await noUnhandled(async () => {
         tree = BridgeAll.watchCodexTree(fakeChild, { list, lookMs: 10, boundMs: 40 });
         try {
-          await until(() => tree.seen.has(4300), 5000);
+          await until(() => tree.seen.has(4300), HARNESS_WAIT_MS);
         } finally {
           clearInterval(tree.timer);
         }
@@ -2152,7 +2158,7 @@ describe("L-1 a process list that cannot be read never stops the Codex stop or t
       child.stderr.on("data", (d) => { out += d; });
       child.on("exit", (code, sig) => { exited = { code, sig }; });
       try {
-        await until(() => /Pairing code: (\S+)/.test(out), 10_000);
+        await until(() => /Pairing code: (\S+)/.test(out), 2 * HARNESS_WAIT_MS);
         const code = /Pairing code: (\S+)/.exec(out)[1];
         const pair = await fetch(`http://127.0.0.1:${port}/v1/pair`, { method: "POST", headers: { "content-type": "application/json", origin: APP }, body: JSON.stringify({ code }) });
         const sec = (await pair.json()).secret;
@@ -2164,7 +2170,7 @@ describe("L-1 a process list that cannot be read never stops the Codex stop or t
         expect((await fetch(`http://127.0.0.1:${port}/v1/hello`)).status).toBe(200);
       } finally {
         if (exited === null) { try { process.kill(child.pid, "SIGTERM"); } catch { /* gone */ } }
-        await until(() => exited !== null, 8000).catch(() => { try { process.kill(child.pid, "SIGKILL"); } catch { /* gone */ } });
+        await until(() => exited !== null, HARNESS_WAIT_MS + 3000).catch(() => { try { process.kill(child.pid, "SIGKILL"); } catch { /* gone */ } });
         fs.rmSync(state, { recursive: true, force: true });
       }
     }, 40_000);
@@ -2245,4 +2251,3 @@ describe("K-2 a person's OpenTelemetry export is off in a chat turn", () => {
     }
   });
 });
-
