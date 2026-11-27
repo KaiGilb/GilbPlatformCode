@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, test, vi } from "vitest";
 // Waits that ARE the behaviour under test (codexIdleMs, the 10 s "gone by" rule, a bound that must be hit) stay as written.
 const HARNESS_WAIT_MS = harness.test.testTimeout;
 vi.setConfig({ testTimeout: 30000, hookTimeout: 30000 });
-import { spawn, spawnSync } from "node:child_process";
+import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -2250,4 +2250,86 @@ describe("K-2 a person's OpenTelemetry export is off in a chat turn", () => {
       expect(argv.join(" ")).toContain(`-c ${v}`);
     }
   });
+});
+
+describe("p1-r14 close() with both engines live", () => {
+  // Spec: Chat.CodexConnect — bridge.close() ends Claude Code and Codex children together; no double signal; no pid outside a snapshot
+  // One bridge, two live children of two engines, one close(). Both are real local child processes (the stand-ins fake-claude.mjs and fake-codex.mjs, MOCK for the
+  // programs, real for the processes and the signals). Each signal is recorded where it leaves the bridge: process.kill (the Codex stop, by pid and by group) and
+  // ChildProcess.kill (the Claude chat stop). Signal 0 (is it still there) is not a signal. The process list is a seam (setCodexTreeListForTests, the same one the
+  // L-1 tests use) that shows only the processes this test started plus a decoy, so a stop that signals more than it should hits only the decoy, never a stranger.
+  // The Claude child is a chat child whose page has gone (its own hang-up stop sent its first SIGTERM before the recording starts): that is the state in which only
+  // close() still owns it (liveChat). A chat child whose page is still open is in the turns table and in liveChat, and main's close() then sends it SIGTERM twice;
+  // that is main's Claude path, unchanged here, and is a finding in the p1-r14 report.
+  it("ends the Claude chat child and the Codex child with its descendants, each target signalled once, none outside the tree", async (ctx) => {
+    if (process.platform === "win32") ctx.skip("skipped on Windows: process groups and signals are POSIX; Windows ends the tree with taskkill /T /F; Part 5.");
+    await startBridge({ opts: { killGraceMs: 2000 } });
+    const gone = (pid) => !alive(pid);
+    const kids = () => rows().find((row) => row.event === "grandkids");
+    const decoy = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 90000);"], { stdio: "ignore" });
+    const sent = [];
+    const realKill = process.kill;
+    const realChildKill = ChildProcess.prototype.kill;
+    let pids = {};
+    try {
+      // The Codex turn stays open: the child is up, with a plain helper and one in its own session (setsid) below it.
+      const codexTurn = await openTurn(secret, { engine: "codex", prompt: "GRANDKIDS" });
+      expect(codexTurn.status).toBe(200);
+      await until(() => kids() && rpcs("turn/start").length > 0);
+      const codexPid = rpcs("turn/start").at(-1).pid;
+      // The Claude chat turn, its page then gone.
+      const claudeTurn = await openTurn(secret, { prompt: "SLOWEXIT800 WAITFOREVER" });
+      expect(claudeTurn.status).toBe(200);
+      await until(() => claudeRuns().length > 0);
+      const claudePid = claudeRuns()[0].pid;
+      claudeTurn.close();
+      await delay(300);
+      const g = kids();
+      pids = { codexPid, claudePid, decoy: decoy.pid, plain: g.plain, session: g.session, background: g.background };
+      for (const p of [codexPid, claudePid, g.plain, g.session]) expect(alive(p)).toBe(true); // all of them are up when close() starts
+      const mine = new Set(Object.values(pids));
+      const listed = [];
+      BridgeAll.setCodexTreeListForTests(async () => {
+        const all = await BridgeAll.listProcs(process.platform);
+        const rowsNow = all ? all.filter((r) => mine.has(r.pid)) : null;
+        listed.push(rowsNow);
+        return rowsNow;
+      });
+      vi.spyOn(process, "kill").mockImplementation((pid, sig) => {
+        if (sig !== 0) sent.push({ via: "process.kill", pid, signal: sig ?? "SIGTERM" });
+        return realKill.call(process, pid, sig);
+      });
+      vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (sig) {
+        sent.push({ via: "child.kill", pid: this.pid, signal: sig ?? "SIGTERM" });
+        return realChildKill.call(this, sig);
+      });
+      await bridge.close();
+      bridge = undefined;
+      // close() has resolved: every child is already gone (checked at once, not after a wait).
+      expect({ claude: gone(claudePid), codex: gone(codexPid), plain: gone(g.plain), session: gone(g.session) }).toEqual({ claude: true, codex: true, plain: true, session: true });
+      // Each target got each signal at most once. A group member (the plain helper) gets the group's signal and its own from the snapshot: two targets, one signal each.
+      const key = (x) => `${x.via} ${x.pid} ${x.signal}`;
+      const counts = new Map();
+      for (const x of sent) counts.set(key(x), (counts.get(key(x)) ?? 0) + 1);
+      expect([...counts].filter(([, n]) => n > 1)).toEqual([]);
+      // One owner per child: the Claude child is signalled only through its ChildProcess, the Codex tree only through process.kill (the group as a negative pid).
+      expect(sent.filter((x) => Math.abs(x.pid) === claudePid).every((x) => x.via === "child.kill")).toBe(true);
+      expect(sent.filter((x) => x.via === "child.kill").every((x) => x.pid === claudePid)).toBe(true);
+      // The Codex stop reached the group and the child below it that left the group, and nothing outside the tree: the snapshot is the child's descendants in the list it read.
+      const codexTargets = sent.filter((x) => x.via === "process.kill").map((x) => x.pid);
+      expect(codexTargets).toContain(-codexPid);
+      expect(codexTargets).toContain(g.session);
+      const inTree = new Set([codexPid, g.plain, g.session, g.background]);
+      expect(codexTargets.filter((p) => !inTree.has(Math.abs(p)))).toEqual([]);
+      // The first list read at close is the snapshot's source: it held the decoy and the Claude child, and neither is below the Codex child.
+      expect(listed[0]?.map((r) => r.pid)).toEqual(expect.arrayContaining([decoy.pid, claudePid]));
+      expect(BridgeAll.descendantsOf(listed[0] ?? [], codexPid).map((r) => r.pid)).not.toContain(decoy.pid);
+      expect(alive(decoy.pid)).toBe(true); // the decoy was never signalled
+    } finally {
+      vi.restoreAllMocks();
+      BridgeAll.setCodexTreeListForTests(undefined);
+      for (const p of Object.values(pids)) { if (alive(p)) { try { realKill.call(process, p, "SIGKILL"); } catch { /* already gone */ } } } // only a pid this test started and that is still up
+      try { decoy.kill("SIGKILL"); } catch { /* already gone */ }
+    }
+  }, 8 * HARNESS_WAIT_MS);
 });
