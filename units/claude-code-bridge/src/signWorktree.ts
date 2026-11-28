@@ -297,3 +297,205 @@ export async function preflight(cfg: SignWorktreeConfig, a: { dir: string; branc
   if (pj.code !== 0 || line !== SIGN_SCRIPT_LINE) return fail('package.json on the branch does not have the exact sign-bridge line "node scripts/sign-bridge.mjs"');
   return { ok: true };
 }
+
+// =====================================================================================================================
+// S2: the version, and the bytes the bridge itself works out
+// =====================================================================================================================
+//
+// The card's hash is the bridge's OWN value, never the agent's: the bridge asks the checked-out repo's own byte computation (scripts/bridge-selfupdate.mjs
+// `servedBridgeBytes`) in a CHILD process that has no key in reach (no key path, no HOME or USERPROFILE, no BRIDGE_UPDATE_* variable, no bridge token). That
+// child runs the pull request's code (the vendored plugin is inside it), which is why it gets nothing worth stealing and why it prints exactly one JSON line
+// that the parent parses strictly. The signer itself (a later step) is the bridge's own fixed code; it never imports anything from the checkout.
+
+/** A bridge build number: three dot-separated numbers, nothing else (no "v", no suffix, no spaces). */
+export const SEMVER = /^\d+\.\d+\.\d+$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+export const CHILD_TIMEOUT_MS = 120_000;
+/** The file in the app repository that holds the signature main serves today. */
+export const MAIN_SIG_FILE = "public/claude-code-bridge.sig.json";
+
+/** What the child reports about the bytes a build would serve. */
+export interface ServedBytes { sha256: string; size: number; version: string }
+
+/** @returns null when `v` is a version this file accepts, else the plain reason. */
+export function checkVersionArg(v: unknown): string | null {
+  return typeof v === "string" && SEMVER.test(v) ? null : "the version must be three numbers like 0.4.3";
+}
+/** @returns null when `s` is a lowercase 64-hex sha256, else the plain reason. */
+export function checkSha256(s: unknown): string | null {
+  return typeof s === "string" && HEX64.test(s) ? null : "the sha256 must be 64 lowercase hex characters";
+}
+/** Compares two versions number by number: -1, 0 or 1; null when either is not a SEMVER (so a caller can only refuse on it). */
+export function compareSemver(a: unknown, b: unknown): number | null {
+  if (typeof a !== "string" || typeof b !== "string" || !SEMVER.test(a) || !SEMVER.test(b)) return null;
+  const x = a.split(".").map(Number), y = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if (x[i]! !== y[i]!) return x[i]! < y[i]! ? -1 : 1;
+  return 0;
+}
+
+/**
+ * Reads the child's stdout. Exactly one JSON object with exactly the fields sha256 (64 lowercase hex), size (a positive whole number) and version (SEMVER);
+ * anything else, including extra fields and text around it, is refused. The child's own claim is not trusted beyond its shape.
+ */
+export function parseServed(stdout: string): Res<{ served: ServedBytes }> {
+  const bad = fail("the byte computation gave an answer in a shape the bridge does not accept");
+  if (typeof stdout !== "string" || stdout.length === 0 || stdout.length > 4096) return bad;
+  let o: unknown;
+  try { o = JSON.parse(stdout.trim()); } catch { return bad; }
+  if (o === null || typeof o !== "object" || Array.isArray(o)) return bad;
+  const keys = Object.keys(o).sort().join(",");
+  const { sha256, size, version } = o as Record<string, unknown>;
+  if (keys !== "sha256,size,version") return bad;
+  if (typeof sha256 !== "string" || !HEX64.test(sha256) || typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 || typeof version !== "string" || !SEMVER.test(version)) return bad;
+  return { ok: true, served: { sha256, size, version } };
+}
+
+/** The same bytes as when the card was made? (B13: recomputed just before use; any difference refuses.) @returns null when the same, else the reason. */
+export function sameBytes(card: ServedBytes, now: ServedBytes): string | null {
+  if (card.sha256 !== now.sha256 || card.size !== now.size || card.version !== now.version) return "the bridge file changed after the card was made; ask again";
+  return null;
+}
+
+/**
+ * Finds npm's own script next to node (never `npm` itself, which on Windows is a .cmd that needs a shell). Tries the Windows layout (`<node dir>/node_modules/npm`),
+ * the Unix layout (`<node dir>/../lib/node_modules/npm`) and the one with `lib` beside the binary. @returns the path, or null.
+ */
+export function findNpmCli(execPath: string, exists: (p: string) => boolean = fs.existsSync): string | null {
+  const dir = path.dirname(execPath);
+  const tail = path.join("node_modules", "npm", "bin", "npm-cli.js");
+  for (const c of [path.join(dir, tail), path.join(dir, "..", "lib", tail), path.join(dir, "lib", tail)]) if (exists(c)) return c;
+  return null;
+}
+
+export interface SignBytesConfig extends SignWorktreeConfig {
+  /** node's execFile; handed in because this file cannot import child_process. */
+  execFile?: typeof import("node:child_process").execFile | undefined;
+  /** Default process.execPath. */
+  execPath?: string | undefined;
+  /** npm's npm-cli.js. Undefined: look next to node. null: none (test of the plain message). */
+  npmCli?: string | null | undefined;
+  childTimeoutMs?: number | undefined;
+  /** The environment the child's is taken from (default process.env); test-only to prove what is NOT passed on. */
+  env?: NodeJS.ProcessEnv | undefined;
+  /** Host-written address of the live signed manifest (LIVE_SIG_URL). */
+  liveSigUrl?: string | undefined;
+  fetchImpl?: typeof fetch | undefined;
+}
+
+/** The ONLY variables a child gets: PATH and, for node and npm on Windows, SystemRoot, TEMP and TMP. No HOME or USERPROFILE (no reach to a person's key folder), nothing named BRIDGE_*, no tokens. */
+export function childEnv(from: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const k of ["PATH", "SystemRoot", "TEMP", "TMP"]) if (typeof from[k] === "string") out[k] = from[k];
+  return out;
+}
+
+/** The child's program (module code, run with `--input-type=module -e`): imports the checkout's own computation by file URL and prints the one JSON line. No file is written for it. */
+const CHILD_PROGRAM = [
+  "const m = await import(process.argv[1]);",
+  "const bytes = await m.servedBridgeBytes();",
+  "const { bridge } = await m.loadVendoredBridge();",
+  "process.stdout.write(JSON.stringify({ sha256: m.sha256Hex(bytes), size: bytes.length, version: bridge.BRIDGE_BUILD }));",
+].join("\n");
+
+type Ran = { code: number; stdout: string; timedOut: boolean };
+function runChild(cfg: SignBytesConfig, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<Ran> {
+  return new Promise((resolve) => {
+    if (!cfg.execFile) { resolve({ code: -1, stdout: "", timedOut: false }); return; }
+    try {
+      cfg.execFile(cfg.execPath ?? process.execPath, args, { cwd, env, shell: false, windowsHide: true, timeout: cfg.childTimeoutMs ?? CHILD_TIMEOUT_MS, maxBuffer: 1024 * 1024, encoding: "utf8" }, (err, stdout) => {
+        const e = err as (NodeJS.ErrnoException & { killed?: boolean; signal?: string | null }) | null;
+        resolve({ code: e ? (typeof e.code === "number" ? e.code : -1) : 0, stdout: String(stdout ?? ""), timedOut: !!e && (e.killed === true || e.signal === "SIGTERM") });
+      });
+    } catch { resolve({ code: -1, stdout: "", timedOut: false }); }
+  });
+}
+
+/**
+ * Works out the bytes the checkout would serve, in a child with the restricted environment (see childEnv), in the worktree as cwd. If the worktree has no
+ * node_modules, `npm ci --ignore-scripts` runs first the same way (npm's own script run by node, no shell; its cache is inside the sign root, not a person's home).
+ * @returns the child's report after the strict parse, or the plain reason (also on a timeout)
+ */
+export async function computeServed(cfg: SignBytesConfig, dir: string): Promise<Res<{ served: ServedBytes }>> {
+  const env = childEnv(cfg.env ?? process.env);
+  if (!fs.existsSync(path.join(dir, "node_modules"))) {
+    const npm = cfg.npmCli === undefined ? findNpmCli(cfg.execPath ?? process.execPath) : cfg.npmCli;
+    if (!npm) return fail("npm was not found next to node, so the signing folder's packages cannot be installed");
+    const i = await runChild(cfg, [npm, "ci", "--ignore-scripts"], dir, { ...env, npm_config_cache: path.join(cfg.signRoot, ".npm-cache"), npm_config_ignore_scripts: "true" });
+    if (i.timedOut) return fail("installing the signing folder's packages took too long");
+    if (i.code !== 0) return fail("installing the signing folder's packages failed");
+  }
+  const r = await runChild(cfg, ["--input-type=module", "-e", CHILD_PROGRAM, pathToFileUrl(path.join(dir, "scripts", "bridge-selfupdate.mjs"))], dir, env);
+  if (r.timedOut) return fail("working out the bridge file's hash took too long");
+  if (r.code !== 0) return fail("working out the bridge file's hash failed");
+  return parseServed(r.stdout);
+}
+
+/** A file URL without the `url` module (this file imports only fs and path): the `file://` form node's import() takes, on any platform. */
+function pathToFileUrl(p: string): string {
+  const abs = path.resolve(p).split(path.sep).map(encodeURIComponent).join("/");
+  return "file://" + (abs.startsWith("/") ? abs : "/" + abs);
+}
+
+/** The version in the signature main serves, from the fetched origin/main; null when it cannot be read (the caller refuses). */
+async function mainSignedVersion(cfg: SignWorktreeConfig): Promise<string | null> {
+  const r = await git(cfg, ["show", `refs/remotes/origin/main:${MAIN_SIG_FILE}`], cfg.repoDir);
+  if (r.code !== 0) return null;
+  try { const v = (JSON.parse(r.stdout) as { version?: unknown }).version; return typeof v === "string" && SEMVER.test(v) ? v : null; } catch { return null; }
+}
+/** The version the live site's signed manifest says; null when it cannot be read (fail closed: no read, no signing). */
+async function liveSignedVersion(cfg: SignBytesConfig): Promise<string | null> {
+  if (!cfg.liveSigUrl) return null;
+  try {
+    const f = cfg.fetchImpl ?? fetch;
+    const res = await f(cfg.liveSigUrl, { signal: AbortSignal.timeout(15_000), redirect: "error" });
+    if (!res.ok) return null;
+    const text = await res.text();
+    if (text.length > 65_536) return null;
+    const v = (JSON.parse(text) as { version?: unknown }).version;
+    return typeof v === "string" && SEMVER.test(v) ? v : null;
+  } catch { return null; }
+}
+
+/**
+ * The version rules: the arg is the version inside the bytes (B22), and it is strictly greater than the version main signs today and than the live one (B21).
+ * Needs the fetched origin/main (preflight fetched it).
+ */
+export async function checkVersions(cfg: SignBytesConfig, a: { version: string; served: ServedBytes }): Promise<Res> {
+  const bad = checkVersionArg(a.version);
+  if (bad) return fail(bad);
+  if (a.served.version !== a.version) return fail(`the bridge file says version ${a.served.version}, not ${a.version}`);
+  const main = await mainSignedVersion(cfg);
+  if (main === null) return fail("could not read the version main signs today");
+  if (compareSemver(a.version, main) !== 1) return fail(`version ${a.version} is not newer than ${main}, which main signs today`);
+  const live = await liveSignedVersion(cfg);
+  if (live === null) return fail("could not read the live signed version, so nothing is signed");
+  if (compareSemver(a.version, live) !== 1) return fail(`version ${a.version} is not newer than ${live}, which is live`);
+  return { ok: true };
+}
+
+/**
+ * Request creation for a signing: strict arguments first (before git is touched), then the worktree and its preflight, then the bytes and the versions.
+ * The sha256 on the card is the one computed here; if the agent passed one, it must equal it (D5). A refusal removes the worktree.
+ * @returns the worktree, and the bytes' sha256, size and version for the card
+ */
+export async function prepareSigning(cfg: SignBytesConfig, a: { requestId: string; branch: string; sha: string; version: string; sha256?: string | undefined }): Promise<Res<{ dir: string; served: ServedBytes }>> {
+  const bad = checkVersionArg(a.version) ?? (a.sha256 === undefined ? null : checkSha256(a.sha256));
+  if (bad) return fail(bad);
+  const w = await prepareWorktree(cfg, a);
+  if (!w.ok) return w;
+  const undo = async (reason: string) => { await removeWorktree(cfg, w.dir); return fail(reason); };
+  const c = await computeServed(cfg, w.dir);
+  if (!c.ok) return undo(c.reason);
+  const v = await checkVersions(cfg, { version: a.version, served: c.served });
+  if (!v.ok) return undo(v.reason);
+  if (a.sha256 !== undefined && a.sha256 !== c.served.sha256) return undo("the hash the agent named is not the hash the bridge worked out");
+  return { ok: true, dir: w.dir, served: c.served };
+}
+
+/** Just before use: the bytes again, and the same as on the card (B13). */
+export async function recomputeSame(cfg: SignBytesConfig, dir: string, card: ServedBytes): Promise<Res<{ served: ServedBytes }>> {
+  const c = await computeServed(cfg, dir);
+  if (!c.ok) return c;
+  const why = sameBytes(card, c.served);
+  return why ? fail(why) : c;
+}
