@@ -155,7 +155,9 @@ try {
   child.stderr.on("data", (d) => (log += d));
   const h2 = await helloWithin(30000);
   check(h2?.bridge === "gilb-claude-code-bridge", "start string: /v1/hello answers while the session runs");
-  check(/Pairing code: [A-Z0-9]{3}-[A-Z0-9]{3}/.test(log), "start string: the window shows a pairing code");
+  // This run pipes the output (not a terminal), so since bridge 0.4.2 the banner holds no code and says how to get it; a person in a terminal window still sees the code.
+  check(!/Pairing code: [A-Z0-9]{3}-[A-Z0-9]{3}/.test(log), "start string (piped output): the banner shows no pairing code");
+  check(/--code/.test(log), "start string (piped output): the banner says to run --code for the code");
   const code2 = await run(good.code);
   check(code2.status === 0 && /Pairing code: [A-Z0-9]{3}-[A-Z0-9]{3}/.test(code2.stdout), "start string: the code string prints the same running bridge's code");
   killTree(child.pid);
