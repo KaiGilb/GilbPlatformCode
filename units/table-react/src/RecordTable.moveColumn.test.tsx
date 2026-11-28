@@ -226,4 +226,29 @@ describe("RecordTable moveColumn (since 0.8.0)", () => {
     setup({ moveColumn: false });
     expect(screen.queryAllByTestId("column-menu")).toHaveLength(0);
   });
+
+  test("M11 opening another column's menu closes the first one and its error", async () => {
+    const s = setup();
+    openMenu("Phone");
+    fireEvent.click(item("Move left"));
+    await act(async () => s.waits[0]?.reject(new Error("The columns were changed elsewhere")));
+    await flush();
+    expect(screen.getByRole("alert")).toBeTruthy();
+    openMenu("City");
+    expect(screen.getAllByRole("menu")).toHaveLength(1);
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(item("Move left"));
+    await act(async () => s.waits[1]?.resolve());
+    await flush();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  test("M12 only one menu exists at any time", () => {
+    setup();
+    for (const label of ["Country", "Phone", "City", "Phone"]) {
+      openMenu(label);
+      expect(screen.getAllByRole("menu")).toHaveLength(1);
+    }
+  });
 });

@@ -108,6 +108,19 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
     return () => document.removeEventListener("mousedown", onDown);
   }, [open, close]);
 
+  // Escape closes the panel wherever the focus is (a click on the panel's edge can leave it on the page body), unless something
+  // else already handled the key.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      close();
+      buttonRef.current?.focus();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [open, close]);
+
   // The search runs for the words typed, after a pause in typing; only the answer to the latest words is kept.
   useEffect(() => {
     if (!open) return;
@@ -218,6 +231,13 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
               role="dialog"
               aria-label="Add a column"
               onKeyDown={onKeyDown}
+              onMouseDown={(e) => {
+                // A click on the panel's padding or edge must not take the focus out of the panel.
+                const t = e.target as HTMLElement;
+                if (t.closest("input, button, [role='option']")) return;
+                e.preventDefault();
+                inputRef.current?.focus();
+              }}
               className="rounded-[var(--r-md,6px)] border border-[var(--line)] bg-[var(--surface)] p-2 text-[13px] text-[var(--ink)] shadow-lg"
               style={{ position: "fixed", top: pos.top, left: pos.left, width: PANEL_WIDTH, maxWidth: "calc(100vw - 16px)", zIndex: 60 }}
             >

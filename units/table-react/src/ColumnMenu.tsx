@@ -10,6 +10,9 @@ export interface ColumnMenuProps {
   /** False on the last view column. */
   canMoveRight: boolean;
   moveColumn: (columnId: string, direction: "left" | "right") => Promise<void>;
+  /** The grid's one open column menu (a column id), or null. Only one menu is open at a time. */
+  openMenuColumnId: string | null;
+  setOpenMenuColumnId: (id: string | null) => void;
 }
 
 const MENU_WIDTH = 150;
@@ -21,7 +24,8 @@ const MENU_WIDTH = 150;
  */
 export function ColumnMenu(props: ColumnMenuProps) {
   const { columnId, label, canMoveLeft, canMoveRight } = props;
-  const [open, setOpen] = useState(false);
+  const { openMenuColumnId, setOpenMenuColumnId } = props;
+  const open = openMenuColumnId === columnId;
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pos, setPos] = useState({ top: 0, left: 0 });
@@ -46,9 +50,14 @@ export function ColumnMenu(props: ColumnMenuProps) {
   }, []);
 
   const close = useCallback(() => {
-    setOpen(false);
+    setOpenMenuColumnId(null);
     setError(null);
-  }, []);
+  }, [setOpenMenuColumnId]);
+
+  // Another column's menu opened: this one is closed by the grid, and its error goes with it.
+  useEffect(() => {
+    if (!open) setError(null);
+  }, [open]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -125,7 +134,7 @@ export function ColumnMenu(props: ColumnMenuProps) {
         onClick={() => {
           setError(null);
           if (open) close();
-          else setOpen(true);
+          else setOpenMenuColumnId(columnId);
         }}
         onKeyDown={(e) => e.stopPropagation()}
       >

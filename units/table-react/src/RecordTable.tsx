@@ -497,6 +497,7 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
   // --- The row the keys act on ---
   // `active` is the row the person last focused or moved to. It is always drawn, in view or not, so that focus is never on a row that
   // leaves the page while the table scrolls (the keys would then go nowhere). Until the person has one, the open record's row is kept.
+  const [openMenuColumnId, setOpenMenuColumnId] = useState<string | null>(null);
   const [active, setActive] = useState<string | null>(null);
   const [focusInRow, setFocusInRow] = useState(false);
   const activeIndex = active !== null ? (indexById.get(active) ?? -1) : -1;
@@ -1099,6 +1100,8 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
                       canMoveLeft={viewColumnIds.indexOf(header.column.id) > 0}
                       canMoveRight={viewColumnIds.indexOf(header.column.id) < viewColumnIds.length - 1}
                       moveColumn={moveColumn}
+                      openMenuColumnId={openMenuColumnId}
+                      setOpenMenuColumnId={setOpenMenuColumnId}
                     />
                   ) : null}
                 </div>

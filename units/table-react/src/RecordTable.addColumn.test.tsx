@@ -372,4 +372,24 @@ describe("table-react: Add a column (TableEditing.addColumn)", () => {
     expect(screen.queryByTestId("add-column-panel")).toBeNull();
     expect(s.adds).toEqual([]);
   });
+
+  test("A19 Escape closes the panel wherever the focus is, even on the page body", async () => {
+    const s = setup();
+    await found(s);
+    (document.activeElement as HTMLElement).blur();
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("add-column-panel")).toBeNull();
+    expect(s.adds).toEqual([]);
+  });
+
+  test("A20 a mousedown on the panel's own padding keeps the focus in the search box", async () => {
+    const s = setup();
+    await found(s);
+    (document.activeElement as HTMLElement).blur();
+    fireEvent.mouseDown(screen.getByTestId("add-column-panel"));
+    expect(document.activeElement).toBe(finder());
+    expect(screen.getByTestId("add-column-panel")).toBeTruthy();
+    expect(options()).toHaveLength(2);
+  });
 });
