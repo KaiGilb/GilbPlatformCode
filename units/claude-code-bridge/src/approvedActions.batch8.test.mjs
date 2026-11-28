@@ -133,18 +133,19 @@ describe("R4-3: many short lines, and the log file (MOCK shipper, REAL files on 
     return { book, result, file: () => fs.readFileSync(result.logPath, "utf8"), id: r.requestId };
   }
   // Spec: R4-3 — a million short lines are processed in seconds, not 19 s (appendFileSync per line), the file holds every line, and the result keeps its own 200-line tail.
-  it("1,000,000 short lines: under 3 s, all of them in the log file, the tail intact", async () => {
+  it("1,000,000 short lines: under 10 s, all of them in the log file, the tail intact", async () => {
     const t0 = performance.now();
     const { result, file } = await runWith((onLine) => { for (let i = 0; i < 1_000_000; i++) onLine("a"); onLine("last line"); });
     const ms = performance.now() - t0;
     console.log(`PERF 1M short lines (whole ship run): ${ms.toFixed(0)} ms`);
-    expect(ms).toBeLessThan(3000);
+    // 10 s: alone this takes about 1.2 s, under load 3.0-3.6 s (Windows CI, a full macOS run); the regression it guards (a write per line) took 18-27 s.
+    expect(ms).toBeLessThan(10_000);
     const text = file();
     expect(text.length).toBe(1_000_000 * 2 + "last line\n".length);
     expect(text.endsWith("a\nlast line\n")).toBe(true);
     expect(result.logTail).toHaveLength(200);
     expect(result.logTail.at(-1)).toBe("last line");
-  }, 60_000);
+  }, 30_000);
   // Spec: R4-3 — the log FILE stops at 5 MB with one marker; the result's tail still has the newest lines.
   it("a log of 8 MB stops at 5 MB with one '[log cut at 5 MB]' line; the tail keeps the newest lines", async () => {
     const line = "x".repeat(79);
