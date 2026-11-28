@@ -118,7 +118,7 @@ async function start(opts = {}, n = "") {
   const deps = {
     isMock: true, runs: [],
     async fetchVersion() { return LIVE; }, async onMain() { return true; },
-    async range() { return { relation: "ahead", prs: [{ number: 7, title: "t", mergedBy: "kai", merged: true, review: "approved" }] }; },
+    async range() { return { relation: "ahead", prs: [{ number: 7, title: "t", mergedBy: "kai", merged: true, review: "approved" }], aheadBy: 1, commits: ["1".repeat(40)], noPr: [] }; },
     async ci() { return "success"; }, async changelogDryRun() { return { available: true, uncovered: [] }; },
     async run(argv, env, onLine) { deps.runs.push({ argv }); onLine("shipped"); return 0; }, async gather() { return { pr: 1 }; },
   };

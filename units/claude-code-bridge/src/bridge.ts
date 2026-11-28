@@ -5357,7 +5357,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (route === "/v1/actions/decline") return actionBook.decline(body.requestId, me) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
     if (route === "/v1/actions/approve") {
       // The origin that counts is the REAL Origin header the pairing was made with (kept by the bridge): never the relay header, never a header of this request.
-      const r = actionBook.approve(body.requestId, body.hash, { pairingOrigin: pairings.get(me)?.authOrigin ?? null, owner: me });
+      const r = await actionBook.approve(body.requestId, body.hash, { pairingOrigin: pairings.get(me)?.authOrigin ?? null, owner: me });
       return r.ok ? json(res, 202, { status: r.status }) : json(res, r.status, { error: r.error });
     }
     return json(res, 404, { error: "No such route." });

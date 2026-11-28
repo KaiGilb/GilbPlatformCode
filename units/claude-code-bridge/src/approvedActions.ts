@@ -41,6 +41,10 @@ export const LOG_TAIL_LINES = 200;
 const MAX_CALLS_PER_TURN = 20;
 const MAX_KEPT = 50;
 const MAX_CARD_LOG_LINES = 200;
+/** Most commits one ship may carry. Above it the review is too big to be checked commit by commit, so the request is refused (M2). */
+export const MAX_RANGE_COMMITS = 1000;
+const GH_PAGE = 100;
+const GH_MAX_PAGES = 50;
 const SHA40 = /^[0-9a-f]{40}$/;
 const REQUEST_ID = /^[0-9a-f]{24}$/;
 
@@ -112,8 +116,13 @@ export interface ShipDeps {
   fetchVersion(): Promise<string | null>;
   /** Is `sha` an ancestor of (or equal to) origin/main? */
   onMain(sha: string): Promise<boolean>;
-  /** live..target: how the target stands against the live SHA, and the pull requests in that range. */
-  range(live: string, sha: string): Promise<{ relation: "ahead" | "identical" | "behind" | "diverged"; prs: PrInRange[] }>;
+  /**
+   * live..target: how the target stands against the live SHA, and what is in that range.
+   * `aheadBy` is the number of commits the range should have (the compare endpoint's own count, the same number as `git rev-list --count live..sha`; -1 when unreadable);
+   * `commits` are the SHAs actually listed after paging through every page; `noPr` are those listed commits that have no merged pull request into main.
+   * The check refuses unless `commits.length === aheadBy`, so a list cut short by paging is never taken as complete (M2); `noPr` must be empty (M1).
+   */
+  range(live: string, sha: string): Promise<{ relation: "ahead" | "identical" | "behind" | "diverged"; prs: PrInRange[]; aheadBy: number; commits: string[]; noPr: string[] }>;
   ci(sha: string): Promise<"success" | "failure" | "pending">;
   /** The change-log dry run: `available: false` when this repo has no change-log script (then the card says so and does not block). */
   changelogDryRun(sha: string): Promise<{ available: boolean; uncovered: number[] }>;
@@ -174,12 +183,12 @@ export interface Session { projectId: string; sessionId: string; /** sha256 hex 
 type Status = "checking" | "refused" | "ready" | "running" | "done" | "declined" | "expired";
 interface Action {
   requestId: string; kind: string; args: Record<string, string>; argv: string[]; projectId: string; sessionId: string; owner: string;
-  rangeHead: string; liveShaAtRequest: string; nonce: string; exp: number; hash: string;
+  rangeHead: string; liveShaAtRequest: string; commitsDigest: string; prsDigest: string; nonce: string; exp: number; hash: string;
   status: Status; reason?: string; createdAt: string; card?: Card | undefined; used: boolean; log: string[]; logPath: string; result?: ActionResult;
 }
 export interface Card {
   requestId: string; kind: string; project: string; session: string; argvLine: string; sha: string; liveSha: string; range: string;
-  prs: PrInRange[]; ci: string; changelog: { available: boolean; uncovered: number[] }; chained: string[]; purge: string; expiresAt: string; hash: string;
+  prs: PrInRange[]; commits: number; ci: string; changelog: { available: boolean; uncovered: number[] }; chained: string[]; purge: string; expiresAt: string; hash: string;
   buttons: string[]; log: string[];
 }
 export interface ActionResult {
@@ -245,32 +254,69 @@ export function createActionBook(o: ActionBookOptions) {
   }
   const newId = o.newId ?? (() => crypto.randomBytes(12).toString("hex"));
 
-  /** The prechecks, run by the bridge outside any sandbox. Returns a reason when the request must be refused (no card), else fills the card. */
+  const sha256 = (t: string) => crypto.createHash("sha256").update(t).digest("hex");
+
+  /**
+   * The checks of the ship, run THREE times on the same code: at the request, at the approval click, and just before the ship act (L1: a check
+   * made 10 minutes ago says nothing about CI, main or a review now). `bound` is what the card was made from; when given, anything that moved
+   * (the live SHA, the commits of the range, the pull requests and their reviews) is a refusal too, so the card the person saw is the thing that runs.
+   * Returns a reason to refuse, or the facts the card is made of. The order of the first checks is unchanged from 0.4.2.
+   */
+  async function verify(sha: string, bound?: { live: string; commitsDigest: string; prsDigest: string }): Promise<{ reason: string } | { reason: null; live: string; r: Awaited<ReturnType<ShipDeps["range"]>>; ci: string; commitsDigest: string; prsDigest: string }> {
+    const live = await o.deps.fetchVersion();
+    if (!live || !SHA40.test(live)) return { reason: "The live version could not be read from /version, so nothing can be compared." };
+    if (bound && live !== bound.live) return { reason: "The live version changed since the card was made. A new request is needed." };
+    if (!(await o.deps.onMain(sha))) return { reason: "That SHA is not on origin/main." };
+    const r = await o.deps.range(live, sha);
+    if (r.relation === "identical") return { reason: "That SHA is already live." };
+    if (r.relation === "behind") return { reason: "That SHA is older than the live one. A rollback is a person's act, not a request." };
+    if (r.relation !== "ahead") return { reason: "That SHA does not build on the live one (the histories have split)." };
+    // M2: the size is known before any commit is walked; a range too big to review commit by commit is refused, never half-checked.
+    if (!Number.isInteger(r.aheadBy) || r.aheadBy < 0) return { reason: "The number of commits in the range could not be read, so the range cannot be checked." };
+    if (r.aheadBy > MAX_RANGE_COMMITS) return { reason: `The range has ${r.aheadBy} commits, more than the ${MAX_RANGE_COMMITS} that can be checked one by one. Ship a smaller range.` };
+    // M2: GitHub's list must be exactly as long as git's count; a missing page shows up here as a difference, and fails closed.
+    if (!Array.isArray(r.commits) || r.commits.length !== r.aheadBy) return { reason: `GitHub listed ${Array.isArray(r.commits) ? r.commits.length : "no"} commits but the range has ${r.aheadBy}, so the range was not read in full.` };
+    const bad = r.prs.find((p) => !p.merged || p.review !== "approved");
+    if (bad) return { reason: `Pull request #${bad.number} in the range is ${!bad.merged ? "not merged" : "not approved by a review"}.` };
+    // M1: a commit with no merged pull request into main (a direct push) has had no review at all. An empty answer fails closed.
+    if (!Array.isArray(r.noPr) || r.noPr.length > 0) return { reason: `Commit ${(r.noPr ?? [])[0] ?? "(unknown)"} in the range has no merged pull request into main, so it was never reviewed.` };
+    const ci = await o.deps.ci(sha);
+    if (ci !== "success") return { reason: `CI for that SHA is ${ci}, not green.` };
+    const commitsDigest = sha256(r.commits.join("\n"));
+    const prsDigest = sha256(canonicalJson(r.prs));
+    if (bound && (commitsDigest !== bound.commitsDigest || prsDigest !== bound.prsDigest)) return { reason: "The range changed since the card was made (its commits, pull requests or reviews). A new request is needed." };
+    return { reason: null, live, r, ci, commitsDigest, prsDigest };
+  }
+
+  /** Check 1 of 3, at the request: the checks plus the change-log dry run; fills the card. Returns a reason when the request must be refused (no card). */
   async function precheck(a: Action): Promise<string | null> {
     const sha = a.args.sha!;
-    const live = await o.deps.fetchVersion();
-    if (!live || !SHA40.test(live)) return "The live version could not be read from /version, so nothing can be compared.";
+    const v = await verify(sha);
+    if (v.reason !== null) return v.reason;
+    const { live, r, ci } = v;
     a.liveShaAtRequest = live;
-    if (!(await o.deps.onMain(sha))) return "That SHA is not on origin/main.";
-    const r = await o.deps.range(live, sha);
-    if (r.relation === "identical") return "That SHA is already live.";
-    if (r.relation === "behind") return "That SHA is older than the live one. A rollback is a person's act, not a request.";
-    if (r.relation !== "ahead") return "That SHA does not build on the live one (the histories have split).";
-    const bad = r.prs.find((p) => !p.merged || p.review !== "approved");
-    if (bad) return `Pull request #${bad.number} in the range is ${!bad.merged ? "not merged" : "not approved by a review"}.`;
-    const ci = await o.deps.ci(sha);
-    if (ci !== "success") return `CI for that SHA is ${ci}, not green.`;
     const cl = await o.deps.changelogDryRun(sha);
     if (cl.uncovered.length > 0) return `The change-log dry run has UNCOVERED: ${cl.uncovered.map((n) => `#${n}`).join(", ")}.`;
     a.rangeHead = sha;
+    a.commitsDigest = v.commitsDigest;
+    a.prsDigest = v.prsDigest;
     a.exp = now().getTime() + ttl;
-    const preimage = { kind: a.kind, args: a.args, argv: a.argv, projectId: a.projectId, sessionId: a.sessionId, rangeHead: a.rangeHead, liveShaAtRequest: live, nonce: a.nonce, exp: a.exp };
-    a.hash = crypto.createHash("sha256").update(canonicalJson(preimage)).digest("hex");
+    // L1: the card is bound to the thing, the commit, the whole range base..head (and what is in it) and the hash of all of it.
+    const preimage = { kind: a.kind, args: a.args, argv: a.argv, projectId: a.projectId, sessionId: a.sessionId, rangeHead: a.rangeHead, range: `${live}..${sha}`, commitsDigest: a.commitsDigest, prsDigest: a.prsDigest, liveShaAtRequest: live, nonce: a.nonce, exp: a.exp };
+    a.hash = sha256(canonicalJson(preimage));
     a.card = {
-      requestId: a.requestId, kind: a.kind, project: a.projectId, session: a.sessionId, argvLine: a.argv.join(" "), sha, liveSha: live, range: `${live}..${sha}`, prs: r.prs,
+      requestId: a.requestId, kind: a.kind, project: a.projectId, session: a.sessionId, argvLine: a.argv.join(" "), sha, liveSha: live, range: `${live}..${sha}`, prs: r.prs, commits: r.commits.length,
       ci, changelog: cl, chained: cl.available ? ["after a real ship: change-log branch and pull request"] : ["change log: not available for this repo"],
       purge: "not needed (a backend ship changes no static asset)", expiresAt: new Date(a.exp).toISOString(), hash: a.hash, buttons: ["Yes, ship", "No"], log: [],
     };
+    return null;
+  }
+
+  /** Checks 2 and 3 of 3 (at the click, and just before the act): the same checks, bound to the card. A failure kills the request: a new card is needed. */
+  async function recheck(a: Action, where: string): Promise<string | null> {
+    let bad: string | null;
+    try { const v = await verify(a.args.sha!, { live: a.liveShaAtRequest, commitsDigest: a.commitsDigest, prsDigest: a.prsDigest }); bad = v.reason; } catch (e) { bad = `a check could not run: ${(e as Error).message}`; }
+    if (bad) { log(`ship refused (${where}): ${bad}`); a.status = "refused"; a.reason = `${bad} (checked again ${where}; nothing was shipped; a new request is needed)`; a.card = undefined; return a.reason; }
     return null;
   }
 
@@ -284,6 +330,8 @@ export function createActionBook(o: ActionBookOptions) {
       if (a.card) a.card.log = a.log.slice(-MAX_CARD_LOG_LINES);
       try { fs.appendFileSync(a.logPath, c + "\n", { mode: 0o600 }); } catch { /* memory still has it */ }
     };
+    // Check 3 of 3: just before the act. Nothing is spawned if it fails.
+    if (await recheck(a, "just before the ship act")) return;
     let exit = -1;
     try { exit = await o.deps.run(a.argv, envFor(), onLine); } catch (e) { onLine(`could not run: ${(e as Error).message}`); }
     let liveSha: string | null = null;
@@ -329,7 +377,7 @@ export function createActionBook(o: ActionBookOptions) {
       for (const x of actions.values()) if ((x.status === "ready" || x.status === "checking" || x.status === "running") && x.projectId === s.projectId && x.kind === kind) return { ok: false, reason: "another request of this kind is already waiting or running for this project." };
       const requestId = newId();
       const a: Action = {
-        requestId, kind: def.name, args: clean, argv: argvFor(clean.sha!), projectId: s.projectId, sessionId: s.sessionId, owner: s.owner, rangeHead: "", liveShaAtRequest: "",
+        requestId, kind: def.name, args: clean, argv: argvFor(clean.sha!), projectId: s.projectId, sessionId: s.sessionId, owner: s.owner, rangeHead: "", liveShaAtRequest: "", commitsDigest: "", prsDigest: "",
         nonce: crypto.randomBytes(32).toString("hex"), exp: now().getTime() + ttl, hash: "", status: "checking", createdAt: now().toISOString(), used: false, log: [],
         logPath: path.join(runsDir, `${requestId}.log`),
       };
@@ -356,11 +404,14 @@ export function createActionBook(o: ActionBookOptions) {
       return [...actions.values()].filter((a) => a.owner === owner && a.card && (a.status === "ready" || a.status === "running" || a.status === "done")).map((a) => ({ card: a.card!, status: a.status, ...(a.result ? { result: a.result } : {}) }));
     },
     /**
-     * The person's one click. The checks run in this order; the FIRST that fails refuses, ships nothing and leaves the request as it was:
-     * 1 the key, 2 the pairing's origin, 3 the pairing owns the session, 4 the request is pending/unexpired/unused and the hash is the one shown, then 5 the run.
-     * The nonce is used up (synchronously, before any await) before the run starts, so two approvals at once run one ship.
+     * The person's one click. The checks run in this order; the FIRST that fails refuses and ships nothing:
+     * 1 the key, 2 the pairing's origin, 3 the pairing owns the session, 4 the request is pending/unexpired/unused and the hash is the one shown,
+     * 5 the prechecks again, now (check 2 of 3: CI, main, the range, the reviews; L1), then 6 the run, which checks once more just before the act (check 3 of 3).
+     * A failure in 1-4 leaves the request as it was; a failure in 5 or 6 ends it as "refused" (the world moved, so a new card is needed).
+     * The nonce is used up (synchronously, before any await) before the checks start, so two approvals at once run one ship.
+     * @returns 202-style `running` once the run has started, else the refusal with its HTTP status.
      */
-    approve(requestId: unknown, hash: unknown, who: { pairingOrigin: string | null; owner: string }): ApproveOutcome {
+    async approve(requestId: unknown, hash: unknown, who: { pairingOrigin: string | null; owner: string }): Promise<ApproveOutcome> {
       const why = keyProblem();
       if (why) return { ok: false, status: 403, error: cannotShip(why, "approval") };
       if (!shipOrigin || who.pairingOrigin !== shipOrigin) { log("ship approval refused: the pairing's origin is not the ship origin."); return { ok: false, status: 403, error: "This page may not approve a ship." }; }
@@ -373,8 +424,10 @@ export function createActionBook(o: ActionBookOptions) {
       if (now().getTime() > a.exp) { a.status = "expired"; return { ok: false, status: 410, error: "The request expired. Ask again." }; }
       if (typeof hash !== "string" || !eq(a.hash, hash)) return { ok: false, status: 409, error: "The request is not the one that was shown." };
       for (const x of actions.values()) if (x.status === "running") return { ok: false, status: 409, error: "Another ship is running." };
-      a.used = true; // the nonce is used up here, before the run, in the same tick as the check
-      a.status = "running";
+      a.used = true; // the nonce is used up here, before any await, in the same tick as the check
+      a.status = "running"; // also blocks every other approval while the checks below are read
+      const bad = await recheck(a, "at the approval");
+      if (bad) return { ok: false, status: 409, error: bad };
       settles.set(a.requestId, execute(a).catch((e) => { a.status = "done"; log(`ship run failed: ${(e as Error).message}`); }));
       return { ok: true, status: "running" };
     },
@@ -398,6 +451,11 @@ export interface RealDepsOptions { repo: string; versionUrl: string; ghPath: str
 /**
  * The real defaults: `gh api` for every GitHub read (no bridge-owned clone: it needs no git credentials and no disk, and it works the same on Windows),
  * a plain https GET for /version, and execFile for the ship. They have NEVER been run against GitHub or the server from this code (UNPROVEN).
+ * Every list is read page by page (`per_page=100&page=N`, until a short page), never just the first page: the unit tests' gh is a stand-in that imitates the
+ * endpoint shapes by GUESS (not measured on real GitHub), so what paging really returns is UNPROVEN.
+ * There is no git clone here, so `git rev-list --count live..sha` is read as the compare endpoint's `ahead_by` (guess: GitHub computes the same number).
+ * @param r - the repo, URLs, programs and the child-process functions to use (the tests hand in fakes)
+ * @returns the effects the action book needs
  */
 export function realShipDeps(r: RealDepsOptions): ShipDeps {
   const gh = (apiPath: string): Promise<any> => new Promise((resolve, reject) => {
@@ -406,6 +464,24 @@ export function realShipDeps(r: RealDepsOptions): ShipDeps {
       try { resolve(JSON.parse(String(stdout))); } catch (e) { reject(e); }
     });
   });
+  /** One page of a list. The page number is the only thing added to the path. */
+  const pageOf = (apiPath: string, n: number) => gh(`${apiPath}${apiPath.includes("?") ? "&" : "?"}per_page=${GH_PAGE}&page=${n}`);
+  /**
+   * Reads a whole list: page after page until one comes back short (or `want` items are in hand), at most GH_MAX_PAGES pages.
+   * `pick` takes the items out of a page (the list itself, or an object's field). Returns the items and the first page (for fields such as total_count).
+   */
+  async function all(apiPath: string, pick: (page: any) => any[], want = Infinity): Promise<{ items: any[]; first: any }> {
+    const items: any[] = [];
+    let first: any;
+    for (let n = 1; n <= GH_MAX_PAGES; n++) {
+      const page = await pageOf(apiPath, n);
+      if (n === 1) first = page;
+      const got = pick(page) ?? [];
+      items.push(...got);
+      if (got.length < GH_PAGE || items.length >= want) break;
+    }
+    return { items, first };
+  }
   const repo = r.repo;
   return {
     async fetchVersion() {
@@ -419,26 +495,39 @@ export function realShipDeps(r: RealDepsOptions): ShipDeps {
     },
     async onMain(sha) { const c = await gh(`repos/${repo}/compare/${sha}...main`); return c.status === "behind" || c.status === "identical"; },
     async range(live, sha) {
-      const c = await gh(`repos/${repo}/compare/${live}...${sha}`);
-      const relation = c.status === "ahead" || c.status === "identical" || c.status === "behind" ? c.status : "diverged";
+      const cmp = `repos/${repo}/compare/${live}...${sha}`;
+      const probe = await pageOf(cmp, 1);
+      const relation = probe.status === "ahead" || probe.status === "identical" || probe.status === "behind" ? probe.status : "diverged";
+      const aheadBy: number = Number.isInteger(probe.ahead_by) ? probe.ahead_by : -1;
+      // Not worth walking: a refusal is certain (not ahead, unreadable, or too many commits), and a thousand lookups would only make it slow.
+      if (relation !== "ahead" || aheadBy < 0 || aheadBy > MAX_RANGE_COMMITS) return { relation, prs: [], aheadBy, commits: [], noPr: [] };
+      const listed = await all(cmp, (p) => p.commits, aheadBy);
+      const commits: string[] = listed.items.map((c) => String(c.sha));
       const prs = new Map<number, PrInRange>();
-      for (const cm of (c.commits ?? []).slice(0, 100)) {
-        for (const p of await gh(`repos/${repo}/commits/${cm.sha}/pulls`)) {
-          if (prs.has(p.number)) continue;
-          const full = await gh(`repos/${repo}/pulls/${p.number}`);
-          const reviews: any[] = await gh(`repos/${repo}/pulls/${p.number}/reviews`);
-          const last = new Map<string, string>();
-          for (const rv of reviews) if (rv.state === "APPROVED" || rv.state === "CHANGES_REQUESTED") last.set(rv.user?.login, rv.state);
-          const states = [...last.values()];
-          prs.set(p.number, { number: p.number, title: String(p.title), mergedBy: full.merged_by?.login ?? null, merged: !!full.merged, review: states.includes("CHANGES_REQUESTED") ? "changes-requested" : states.includes("APPROVED") ? "approved" : "none" });
+      const mergedIntoMain = new Set<number>();
+      const noPr: string[] = [];
+      for (const sha1 of commits) {
+        let covered = false; // a merge commit made by GitHub's "Merge pull request" counts through the PR GitHub links to it (guess; empty fails closed)
+        for (const p of (await all(`repos/${repo}/commits/${sha1}/pulls`, (x) => x)).items) {
+          if (!prs.has(p.number)) {
+            const full = await gh(`repos/${repo}/pulls/${p.number}`);
+            const reviews: any[] = (await all(`repos/${repo}/pulls/${p.number}/reviews`, (x) => x)).items;
+            const last = new Map<string, string>();
+            for (const rv of reviews) if (rv.state === "APPROVED" || rv.state === "CHANGES_REQUESTED") last.set(rv.user?.login, rv.state);
+            const states = [...last.values()];
+            prs.set(p.number, { number: p.number, title: String(p.title), mergedBy: full.merged_by?.login ?? null, merged: !!full.merged, review: states.includes("CHANGES_REQUESTED") ? "changes-requested" : states.includes("APPROVED") ? "approved" : "none" });
+            if (full.merged && full.base?.ref === "main") mergedIntoMain.add(p.number);
+          }
+          if (mergedIntoMain.has(p.number)) covered = true;
         }
+        if (!covered) noPr.push(sha1);
       }
-      return { relation, prs: [...prs.values()] };
+      return { relation, prs: [...prs.values()], aheadBy, commits, noPr };
     },
     async ci(sha) {
-      const j = await gh(`repos/${repo}/commits/${sha}/check-runs`);
-      const runs: any[] = j.check_runs ?? [];
-      if (runs.length === 0 || runs.some((x) => x.status !== "completed")) return "pending";
+      const { items: runs, first } = await all(`repos/${repo}/commits/${sha}/check-runs`, (j) => j.check_runs);
+      // A list shorter than GitHub's own total means a page was not read: not green.
+      if (runs.length === 0 || runs.length < (first?.total_count ?? 0) || runs.some((x) => x.status !== "completed")) return "pending";
       return runs.every((x) => ["success", "skipped", "neutral"].includes(x.conclusion)) ? "success" : "failure";
     },
     async changelogDryRun() { return { available: false, uncovered: [] }; },

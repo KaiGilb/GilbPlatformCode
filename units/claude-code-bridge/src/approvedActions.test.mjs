@@ -4,7 +4,7 @@
 // The gate's exit codes mirrored by the stand-in (0 ok, 1 step failed, 2 refused, 3 guard refused, 4 busy, 5 flip guard, 6 fault) are from
 // GilbServerOps draft #38 (`ship-backend`), as given in the batch 2 brief; that gate is not readable from this unit, so the mirror is UNPROVEN against it.
 // Nothing here touches the real key, the network, GitHub or a server (RuleQatestIsolation): a temp state folder with a fake key file only.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -26,6 +26,7 @@ const SESSION = { projectId: "p1", sessionId: "turn-1", owner: OWNER };
 const clientArgv = (state, sha, host = "100.64.103.65") => ["/usr/bin/ssh", "-T", "-i", path.join(state, "ship", "gilb_ship_kai-bridge"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
   "-o", "StrictHostKeyChecking=yes", "-o", `UserKnownHostsFile=${path.join(state, "ship", "known_hosts")}`, "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=8",
   "-o", "SendEnv=-LC_*", "-o", "SendEnv=-LANG", `gilbship@${host}`, `ship-backend ${sha}`];
+const C1 = "1".repeat(40);
 const PR_OK = { number: 7, title: "Fix a thing", mergedBy: "kai", merged: true, review: "approved" };
 
 let tmp;
@@ -52,7 +53,7 @@ function mockDeps(over = {}) {
     live: LIVE,
     async fetchVersion() { d.fetches++; return d.live; },
     async onMain() { return true; },
-    async range() { return { relation: "ahead", prs: [PR_OK] }; },
+    async range() { return { relation: "ahead", prs: [PR_OK], aheadBy: 1, commits: [C1], noPr: [] }; },
     async ci() { return "success"; },
     async changelogDryRun() { return { available: true, uncovered: [] }; },
     async run(argv, env, onLine) { d.runs.push({ argv, env }); onLine("step 1 ok"); return d.exit ?? 0; },
@@ -95,7 +96,7 @@ describe("approvedActions: the happy path (MOCK)", () => {
     expect(card.purge).toMatch(/not needed/);
     expect(new Date(card.expiresAt).getTime()).toBeGreaterThan(Date.now());
     expect(card.hash).toMatch(/^[0-9a-f]{64}$/);
-    const ap = book.approve(r.requestId, card.hash, who());
+    const ap = (await book.approve(r.requestId, card.hash, who()));
     expect(ap).toEqual({ ok: true, status: "running" });
     await book.settled(r.requestId);
     expect(deps.runs).toHaveLength(1);
@@ -111,9 +112,9 @@ describe("approvedActions: the happy path (MOCK)", () => {
   it("REAL only when /version read after the run is the SHA (a non-mock stand-in); otherwise UNPROVEN, and no change-log chain", async () => {
     for (const [after, verdict, gathered] of [[TARGET, "REAL", 1], [LIVE, "UNPROVEN", 0]]) {
       let n = 0;
-      const deps = mockDeps({ isMock: false, async fetchVersion() { return n++ === 0 ? LIVE : after; }, async gather() { deps.gathers = (deps.gathers ?? 0) + 1; return { pr: 5 }; } });
+      const deps = mockDeps({ isMock: false, async fetchVersion() { return n++ < 3 ? LIVE : after; /* reads 1-3: the three prechecks (request, approval, before the act); the 4th is after the run */ }, async gather() { deps.gathers = (deps.gathers ?? 0) + 1; return { pr: 5 }; } });
       const { book, id, card } = await ready(deps);
-      book.approve(id, card.hash, who());
+      (await book.approve(id, card.hash, who()));
       await book.settled(id);
       const res = book.status(id, OWNER).result;
       expect(res.verdict).toBe(verdict);
@@ -129,7 +130,7 @@ describe("approvedActions: the happy path (MOCK)", () => {
       const deps = mockDeps({ isMock: false, async fetchVersion() { return LIVE; } });
       deps.exit = code;
       const { book, id, card } = await ready(deps);
-      book.approve(id, card.hash, who());
+      (await book.approve(id, card.hash, who()));
       await book.settled(id);
       const res = book.status(id, OWNER).result;
       expect(res).toMatchObject({ exit: code, verdict: "UNPROVEN", gatherPr: null });
@@ -176,7 +177,7 @@ describe("approvedActions: the closed registry and the argument checks", () => {
     }
     expect(deps.runs).toEqual([]);
     const { book: b2, id, card, deps: d2 } = await ready();
-    b2.approve(id, card.hash, who());
+    (await b2.approve(id, card.hash, who()));
     await b2.settled(id);
     const argv = d2.runs[0].argv;
     expect(Array.isArray(argv)).toBe(true);
@@ -213,7 +214,7 @@ describe("approvedActions: the closed registry and the argument checks", () => {
   it("the ssh argv is exactly the gate's own client's options, in order, with the bridge's key and known_hosts, and the request is the one string the gate accepts", async () => {
     const { card, deps, book, id } = await ready();
     expect(card.argvLine.split(" ")).toEqual(clientArgv(stateOf(), TARGET).slice(0, -1).concat(["ship-backend", TARGET]));
-    book.approve(id, card.hash, who());
+    (await book.approve(id, card.hash, who()));
     await book.settled(id);
     expect(deps.runs[0].argv).toEqual(clientArgv(stateOf(), TARGET));
     // gate_parse_request: at most 64 characters, only [a-z0-9 -], and exactly `ship-backend <40 lowercase hex>`
@@ -228,7 +229,7 @@ describe("approvedActions: the closed registry and the argument checks", () => {
     const deps = mockDeps({ isMock: false, async fetchVersion() { return LIVE; } });
     deps.exit = 255;
     const { book, id, card } = await ready(deps);
-    book.approve(id, card.hash, who());
+    (await book.approve(id, card.hash, who()));
     await book.settled(id);
     const res = book.status(id, OWNER).result;
     expect(res).toMatchObject({ exit: 255, exitMeaning: "could not connect (is Tailscale on?)", couldNotConnect: true, verdict: "UNPROVEN", gatherPr: null });
@@ -240,7 +241,7 @@ describe("approvedActions: the closed registry and the argument checks", () => {
   // B14. Spec: Release.NoRootKey
   it("B14: no argv word and no env value names hetzner_deploy or .base-deploy/hetzner*; the environment has no agent socket", async () => {
     const { book, id, card, deps } = await ready();
-    book.approve(id, card.hash, who());
+    (await book.approve(id, card.hash, who()));
     await book.settled(id);
     const all = JSON.stringify([deps.runs[0].argv, deps.runs[0].env, card]);
     expect(all).not.toMatch(/hetzner_deploy/);
@@ -265,15 +266,15 @@ describe("approvedActions: the prechecks refuse with no card", () => {
     expect(card, why).toBeUndefined();
     expect(book.cards(OWNER)).toEqual([]);
     expect(status.status).toBe("refused");
-    expect(book.approve(id, "0".repeat(64), who()).ok).toBe(false);
+    expect((await book.approve(id, "0".repeat(64), who())).ok).toBe(false);
     await removeTestDir(tmp); tmp = undefined;
     return status.reason;
   };
   // B1. Spec: Release.Reviewed
   it("B1: a PR in the range that is not merged, or merged without an approving review, or with changes requested, refuses the card", async () => {
-    expect(await refused({ async range() { return { relation: "ahead", prs: [PR_OK, { ...PR_OK, number: 8, merged: false }] }; } }, "open PR")).toMatch(/#8.*not merged/);
-    expect(await refused({ async range() { return { relation: "ahead", prs: [{ ...PR_OK, review: "none" }] }; } }, "no review")).toMatch(/not approved/);
-    expect(await refused({ async range() { return { relation: "ahead", prs: [{ ...PR_OK, review: "changes-requested" }] }; } }, "changes")).toMatch(/not approved/);
+    expect(await refused({ async range() { return { relation: "ahead", prs: [PR_OK, { ...PR_OK, number: 8, merged: false }], aheadBy: 1, commits: [C1], noPr: [] }; } }, "open PR")).toMatch(/#8.*not merged/);
+    expect(await refused({ async range() { return { relation: "ahead", prs: [{ ...PR_OK, review: "none" }], aheadBy: 1, commits: [C1], noPr: [] }; } }, "no review")).toMatch(/not approved/);
+    expect(await refused({ async range() { return { relation: "ahead", prs: [{ ...PR_OK, review: "changes-requested" }], aheadBy: 1, commits: [C1], noPr: [] }; } }, "changes")).toMatch(/not approved/);
   });
   // B2. Spec: Release.Reviewed
   it("B2: a SHA that is not on origin/main is refused", async () => {
@@ -307,11 +308,11 @@ describe("approvedActions: the grant (hash, nonce, expiry)", () => {
   it("B4: a replay of a used grant runs nothing; two approves at once run ONE ship", async () => {
     const deps = mockDeps();
     const { book, id, card } = await ready(deps);
-    const [x, y] = [book.approve(id, card.hash, who()), book.approve(id, card.hash, who())];
+    const [x, y] = await Promise.all([book.approve(id, card.hash, who()), book.approve(id, card.hash, who())]);
     expect([x.ok, y.ok].sort()).toEqual([false, true]);
     await book.settled(id);
     expect(deps.runs).toHaveLength(1);
-    const again = book.approve(id, card.hash, who());
+    const again = (await book.approve(id, card.hash, who()));
     expect(again.ok).toBe(false);
     expect(deps.runs).toHaveLength(1);
   });
@@ -320,12 +321,12 @@ describe("approvedActions: the grant (hash, nonce, expiry)", () => {
     const deps = mockDeps();
     const { book, id, card } = await ready(deps);
     const swapped = (await import("node:crypto")).createHash("sha256").update(A.canonicalJson({ kind: "ship.backend", args: { sha: OTHER } })).digest("hex");
-    expect(book.approve(id, swapped, who())).toMatchObject({ ok: false, status: 409 });
-    expect(book.approve(id, undefined, who())).toMatchObject({ ok: false, status: 409 });
-    expect(book.approve(id, card.hash.toUpperCase(), who())).toMatchObject({ ok: false, status: 409 });
+    expect((await book.approve(id, swapped, who()))).toMatchObject({ ok: false, status: 409 });
+    expect((await book.approve(id, undefined, who()))).toMatchObject({ ok: false, status: 409 });
+    expect((await book.approve(id, card.hash.toUpperCase(), who()))).toMatchObject({ ok: false, status: 409 });
     expect(deps.runs).toEqual([]);
     expect(book.status(id, OWNER).status).toBe("ready");
-    expect(book.approve(id, card.hash, who()).ok).toBe(true);
+    expect((await book.approve(id, card.hash, who())).ok).toBe(true);
     await book.settled(id);
     expect(deps.runs[0].argv.at(-1)).toBe(`ship-backend ${TARGET}`);
   });
@@ -335,14 +336,14 @@ describe("approvedActions: the grant (hash, nonce, expiry)", () => {
     const o = { now: () => new Date(t) };
     const a = await ready(mockDeps(), o);
     t += 9 * 60 * 1000 + 59 * 1000;
-    expect(a.book.approve(a.id, a.card.hash, who()).ok).toBe(true);
+    expect((await a.book.approve(a.id, a.card.hash, who())).ok).toBe(true);
     await a.book.settled(a.id);
     expect(a.deps.runs).toHaveLength(1);
     await removeTestDir(tmp); tmp = undefined;
     t = Date.parse("2026-11-28T12:00:00Z");
     const b = await ready(mockDeps(), o);
     t += 11 * 60 * 1000;
-    expect(b.book.approve(b.id, b.card.hash, who())).toMatchObject({ ok: false, status: 410 });
+    expect((await b.book.approve(b.id, b.card.hash, who()))).toMatchObject({ ok: false, status: 410 });
     expect(b.deps.runs).toEqual([]);
     expect(b.book.status(b.id, OWNER).status).toBe("expired");
   });
@@ -359,14 +360,14 @@ describe("approvedActions: the grant (hash, nonce, expiry)", () => {
   it("a declined request cannot be approved afterwards; a second ship while one runs is refused as busy", async () => {
     const a = await ready(mockDeps());
     expect(a.book.decline(a.id, OWNER)).toBe(true);
-    expect(a.book.approve(a.id, a.card.hash, who()).ok).toBe(false);
+    expect((await a.book.approve(a.id, a.card.hash, who())).ok).toBe(false);
     expect(a.deps.runs).toEqual([]);
     await removeTestDir(tmp); tmp = undefined;
     let release;
     const gate = new Promise((r) => (release = r));
     const deps = mockDeps({ async run(argv, env, onLine) { deps.runs.push({ argv }); await gate; onLine("done"); return 0; } });
     const c = await ready(deps);
-    expect(c.book.approve(c.id, c.card.hash, who()).ok).toBe(true);
+    expect((await c.book.approve(c.id, c.card.hash, who())).ok).toBe(true);
     // a second request of the same kind in the same project is refused while one runs
     expect(c.book.request("ship.backend", { sha: OTHER }, { ...SESSION, sessionId: "turn-2" }, "turn-2").ok).toBe(false);
     release();
@@ -388,12 +389,13 @@ describe("approvedActions: one ship at a time", () => {
     await book.settled(r1.requestId); await book.settled(r2.requestId);
     const cards = book.cards(OWNER).map((c) => c.card);
     const c1 = cards.find((c) => c.requestId === r1.requestId), c2 = cards.find((c) => c.requestId === r2.requestId);
-    expect(book.approve(r1.requestId, c1.hash, who()).ok).toBe(true);
-    expect(book.approve(r2.requestId, c2.hash, who())).toMatchObject({ ok: false, status: 409, error: "Another ship is running." });
-    expect(deps.runs).toHaveLength(1);
+    expect((await book.approve(r1.requestId, c1.hash, who())).ok).toBe(true);
+    expect((await book.approve(r2.requestId, c2.hash, who()))).toMatchObject({ ok: false, status: 409, error: "Another ship is running." });
+    // The run starts after the check just before the act (batch 2, L1), a few ticks after the click: wait for it, then it is the only one.
+    await vi.waitFor(() => expect(deps.runs).toHaveLength(1));
     release();
     await book.settled(r1.requestId);
-    expect(book.approve(r2.requestId, c2.hash, who()).ok).toBe(true);
+    expect((await book.approve(r2.requestId, c2.hash, who())).ok).toBe(true);
     await book.settled(r2.requestId);
     expect(deps.runs).toHaveLength(2);
   });
@@ -410,7 +412,7 @@ describe("approvedActions: output redaction (B11)", () => {
     ];
     const deps = mockDeps({ async run(argv, env, onLine) { deps.runs.push({ argv }); for (const l of lines) onLine(l); return 0; } });
     const { book, id, card } = await ready(deps);
-    book.approve(id, card.hash, who());
+    (await book.approve(id, card.hash, who()));
     await book.settled(id);
     const res = book.status(id, OWNER).result;
     const shown = JSON.stringify([res, book.cards(OWNER)]);
@@ -426,7 +428,7 @@ describe("approvedActions: output redaction (B11)", () => {
   it("the result keeps only the last 200 lines", async () => {
     const deps = mockDeps({ async run(argv, env, onLine) { deps.runs.push({ argv }); for (let i = 0; i < 450; i++) onLine(`line ${i}`); return 0; } });
     const { book, id, card } = await ready(deps);
-    book.approve(id, card.hash, who());
+    (await book.approve(id, card.hash, who()));
     await book.settled(id);
     const res = book.status(id, OWNER).result;
     expect(res.logTail).toHaveLength(200);
@@ -441,17 +443,17 @@ describe("approvedActions: the approve checks run in order (book level)", () => 
     const deps = mockDeps();
     const { book, id, card } = await ready(deps);
     const bad = who({ pairingOrigin: "http://gilb.com", owner: "2".repeat(64) });
-    expect(book.approve(id, "wrong", bad)).toMatchObject({ ok: false, status: 403 }); // origin before owner
-    expect(book.approve(id, "wrong", who({ owner: "2".repeat(64) }))).toMatchObject({ ok: false, status: 404 }); // owner before hash
-    expect(book.approve(id, "wrong", who())).toMatchObject({ ok: false, status: 409 });
+    expect((await book.approve(id, "wrong", bad))).toMatchObject({ ok: false, status: 403 }); // origin before owner
+    expect(await book.approve(id, "wrong", who({ owner: "2".repeat(64) }))).toMatchObject({ ok: false, status: 404 }); // owner before hash
+    expect((await book.approve(id, "wrong", who()))).toMatchObject({ ok: false, status: 409 });
     fs.rmSync(path.join(stateOf(), "ship", A.SHIP_KEY_NAME));
-    expect(book.approve(id, card.hash, bad)).toMatchObject({ ok: false, status: 403, error: A.CANNOT_SHIP }); // key before origin
+    expect((await book.approve(id, card.hash, bad))).toMatchObject({ ok: false, status: 403, error: A.CANNOT_SHIP }); // key before origin
     expect(deps.runs).toEqual([]);
   });
   // Spec: Release.Authority
   it("an empty ship origin (the unit's default) lets nobody approve, even a pairing whose origin is the empty string or null", async () => {
     const { book, id, card } = await ready(mockDeps(), { shipOrigin: "" });
-    for (const pairingOrigin of ["", null, SHIP_ORIGIN]) expect(book.approve(id, card.hash, who({ pairingOrigin })).ok).toBe(false);
+    for (const pairingOrigin of ["", null, SHIP_ORIGIN]) expect((await book.approve(id, card.hash, who({ pairingOrigin }))).ok).toBe(false);
   });
 });
 
