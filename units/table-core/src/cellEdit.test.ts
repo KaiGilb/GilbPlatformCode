@@ -20,6 +20,8 @@ import {
   editabilityOf,
   formatNumber,
   keyAct,
+  listEditText,
+  listEntries,
   nextGridState,
   numberMarksOf,
   parseDateInput,
@@ -67,6 +69,10 @@ const declarations: FieldDeclarations = {
     term("Email", "a:email", "Email", "inline-literal:text", "multi"),
     term("MeasurementType", "a:measurementType", "Measurement Type", "inline-literal:text", null),
     term("NameOrLabel", "a:name|a:label", "two keys", "inline-literal:text", "single"),
+    // Step 4.2 (list cells): a multi link, a multi number and a multi text with a closed list.
+    term("LinkSet", "a:linkSet", "link set", "reference", "multi"),
+    term("CountSet", "a:countSet", "count set", "inline-literal:integer", "multi"),
+    term("TagSet", "a:tagSet", "tag set", "inline-literal:text", "multi", { "a:valueSet": ["x", "y"], "a:valueSetClosure": "closed" }),
   ],
   requiredTerms: [{ "@id": TYPE, "a:requiredSlot": [{ "a:slot": "a:altText", "a:card": "1" }] }],
   complete: true,
@@ -128,7 +134,7 @@ describe("cellEdit", () => {
       expect(reasonOf("name")).toBe(READ_ONLY_REASON.name);
       expect(reasonOf("a:approvedPostPicture", { approvedPostPicture: { "@id": `${VAULT}/base/e/pic01` } })).toBe("Links are changed on the card for now");
       expect(reasonOf("a:approvedPostPicture")).toBe("Links are changed on the card for now");
-      expect(reasonOf("a:account", { account: ["x"] })).toBe(READ_ONLY_REASON.multi);
+      expect(reasonOf("a:countSet", { countSet: [1] })).toBe(READ_ONLY_REASON.multi);
       expect(reasonOf("a:grantedAt", { grantedAt: "2026-11-25T08:00:00Z" })).toBe(READ_ONLY_REASON.dateTime);
       expect(reasonOf("a:postVisibility")).toBe(READ_ONLY_REASON.otherKind);
       expect(reasonOf("a:name")).toBe(READ_ONLY_REASON.noWriteKey);
@@ -154,12 +160,12 @@ describe("cellEdit", () => {
       expect(reasonOf("a:measurementType", { measurementType: ["count", "ratio"] })).toBe(READ_ONLY_REASON.severalHeld);
     });
 
-    // Spec: step 2 brief, "Not in scope: Multi-valued fields: read-only, with the reason." a:email and a:phone are multi on the live
-    // master since 2026-11-25T12:22:03Z, so their cells are read-only whatever they hold.
-    test("a:email, multi on the live master, is read-only with the reason, holding one value, several or none", () => {
-      expect(reasonOf("a:email", { email: "a@b.example" })).toBe(READ_ONLY_REASON.multi);
-      expect(reasonOf("a:email", { email: ["a@b.example", "c@d.example"] })).toBe(READ_ONLY_REASON.multi);
-      expect(reasonOf("a:email")).toBe(READ_ONLY_REASON.multi);
+    // Spec: step 2 brief, "Not in scope: Multi-valued fields: read-only, with the reason." Step 4.2 (2026-11-26) takes multi TEXT out of
+    // that: a:email and a:phone are multi text and are typed as a list. A multi field of another kind is still read-only.
+    test("a:email, multi text on the live master, is edited as a list, holding one value, several or none", () => {
+      expect(planOf("a:email", { email: "a@b.example" })).toMatchObject({ editor: "list" });
+      expect(planOf("a:email", { email: ["a@b.example", "c@d.example"] })).toMatchObject({ editor: "list" });
+      expect(planOf("a:email")).toMatchObject({ editor: "list" });
     });
 
     test("a link stored under a text field, a structured value and an unread value are read-only", () => {
@@ -560,5 +566,56 @@ describe("cellEdit", () => {
       expect(["Enter", "Tab"].map(press)).toEqual(["edit", "commit"]);
       expect(state).toEqual({ row: 1, col: 2, mode: "nav" });
     });
+  });
+});
+
+// Step 4.2 (table view, 2026-11-26): a text field with several values is typed as a list, by the card's list rule.
+describe("cellEdit: a multi text field is a list (step 4.2)", () => {
+  const listCell = (...values: string[]): Cell => ({ kind: "list", items: values.map((v) => ({ kind: "value", value: v, text: v })) });
+  test("L1 a multi text field with an empty cell is editable as a list", () => {
+    expect(planOf("a:account")).toMatchObject({ editable: true, editor: "list", writeKey: "a:account" });
+  });
+  test("L2 a multi text field holding one value is a list", () => {
+    expect(planOf("a:account", { account: "x" })).toMatchObject({ editor: "list" });
+  });
+  test("L3 a multi text field holding a list of values is a list", () => {
+    expect(planOf("a:email", { email: ["a@b.example", "c@d.example"] })).toMatchObject({ editor: "list" });
+  });
+  test("L4 a multi link field stays read-only with the link reason", () => {
+    expect(reasonOf("a:linkSet")).toBe(READ_ONLY_REASON.link);
+    expect(reasonOf("a:linkSet", { linkSet: [{ "@id": `${VAULT}/base/e/p1` }, { "@id": `${VAULT}/base/e/p2` }] })).toBe(READ_ONLY_REASON.link);
+    expect(reasonOf("a:account", { account: [{ "@id": `${VAULT}/base/e/p1` }] })).toBe(READ_ONLY_REASON.link);
+  });
+  test("L5 a multi number field stays read-only with the multi reason", () => {
+    expect(reasonOf("a:countSet", { countSet: [1, 2] })).toBe(READ_ONLY_REASON.multi);
+    expect(reasonOf("a:countSet")).toBe(READ_ONLY_REASON.multi);
+  });
+  test("L6 a multi text field with a closed list stays read-only with the multi reason", () => {
+    expect(reasonOf("a:tagSet", { tagSet: ["x"] })).toBe(READ_ONLY_REASON.multi);
+  });
+  test("L7 a single text field holding several values stays read-only (severalHeld)", () => {
+    expect(reasonOf("a:altText", { altText: ["a", "b"] })).toBe(READ_ONLY_REASON.severalHeld);
+  });
+  test("L8 listEditText: empty is empty, one value is that value, a list is the card's list text (a comma is quoted)", () => {
+    expect(listEditText({ kind: "empty" })).toBe("");
+    expect(listEditText({ kind: "value", value: "111", text: "111" })).toBe("111");
+    expect(listEditText({ kind: "value", value: "Smith, John", text: "Smith, John" })).toBe('"Smith, John"');
+    expect(listEditText(listCell("111", "222"))).toBe("111, 222");
+    expect(listEditText(listCell("Smith, John", "wool"))).toBe('"Smith, John", wool');
+  });
+  test("L9 parseEdit of a list returns the raw text; empty or spaces is no value", () => {
+    const plan = planOf("a:account");
+    expect(parseEdit(plan, '"Smith, John", wool', "en")).toEqual({ ok: true, value: '"Smith, John", wool' });
+    expect(parseEdit(plan, "  a ,b ", "en")).toEqual({ ok: true, value: "  a ,b " });
+    expect(parseEdit(plan, "", "en")).toEqual({ ok: true, value: null });
+    expect(parseEdit(plan, "   ", "en")).toEqual({ ok: true, value: null });
+  });
+  test("L10 listEntries drops empty entries", () => {
+    expect(listEntries("a, , b")).toEqual(["a", "b"]);
+    expect(listEntries("")).toEqual([]);
+  });
+  test("L11 listEntries never throws while a quote is still open (the hint reads it live)", () => {
+    expect(() => listEntries('"Smith, Jo')).not.toThrow();
+    expect(listEntries('"open')).toEqual(["open"]);
   });
 });

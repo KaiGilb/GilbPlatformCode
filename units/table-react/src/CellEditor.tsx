@@ -1,5 +1,6 @@
 /**
- * The box a cell is typed in: text (which grows for long text), a number, a date, or a choice from a closed list.
+ * The box a cell is typed in: text (which grows for long text), a number, a date, a choice from a closed list, or (since 0.6.0) a list of
+ * values on one line, with a hint of its entries under it.
  *
  * It holds what is being typed and nothing else. Enter, Tab and leaving the box hand the text to the table, which reads it as a value
  * and saves it, or answers why it cannot be stored: then the text stays and the reason is shown. Escape gives the edit up. A yes-or-no
@@ -7,7 +8,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { keyAct, type EditPlan } from "@kaigilb/gilbplatformcode-table-core";
+import { keyAct, listEntries, type EditPlan } from "@kaigilb/gilbplatformcode-table-core";
 
 /** Where the selection goes when an edit is finished. `stay`: the box was left by a click or a tap elsewhere. */
 export type AfterCommit = "down" | "up" | "right" | "left" | "stay";
@@ -53,6 +54,7 @@ export function CellEditor({ plan, initialText, selectAll, initialWhy = null, la
   const done = useRef(false);
   const isText = plan.editor === "text";
   const isChoice = plan.editor === "choice";
+  const isList = plan.editor === "list";
 
   // The box takes the focus as it appears; the starting text is selected, or the caret is put after the character that began the edit.
   useLayoutEffect(() => {
@@ -166,6 +168,8 @@ export function CellEditor({ plan, initialText, selectAll, initialWhy = null, la
     setWhy(null);
     setMarked(-1);
   };
+  /** The entries a list text holds, read live; shown as text only. */
+  const entries = useMemo(() => (isList ? listEntries(text) : []), [isList, text]);
   const long = isText && (initialText.length > LONG_TEXT || initialText.includes("\n"));
 
   return (
@@ -193,6 +197,11 @@ export function CellEditor({ plan, initialText, selectAll, initialWhy = null, la
       {why !== null ? (
         <span role="alert" className="block border-t border-[var(--bad,#9c4438)] bg-[var(--surface)] px-2.5 py-1 text-[12px] leading-[16px] text-[var(--bad,#9c4438)]" data-testid="record-table-editor-why">
           {why}
+        </span>
+      ) : null}
+      {isList ? (
+        <span className="block border-t border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-[12px] leading-[16px] text-[var(--ink-faint)]" data-testid="cell-list-hint">
+          {entries.length === 0 ? "No entries" : `${entries.length} ${entries.length === 1 ? "entry" : "entries"}: ${entries.join(" · ")}`}
         </span>
       ) : null}
       {isChoice ? (

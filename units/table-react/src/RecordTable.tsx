@@ -21,6 +21,7 @@ import {
   editabilityOf,
   keyAct,
   narrowFieldsOfRow,
+  listEditText,
   parseEdit,
   sameCellValue,
   storedValueOf,
@@ -608,12 +609,24 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
     if (hostsOwn) return { editable: false, reason: hostsOwn };
     return editabilityOf(column, cell, editing?.systemKeys ? { systemKeys: editing.systemKeys } : {});
   };
+  /**
+   * What the vault holds in a cell, as the value its edit is compared with and based on: the plain value; for a list cell, the card's
+   * list text of its values (`null` for none); `undefined` when the cell holds something that is not one plain value.
+   */
+  const storedAt = (at: NonNullable<ReturnType<typeof cellAt>>): CellValue | null | undefined => {
+    const e = editabilityAt(at.row, at.column, at.cell);
+    if (e.editable && e.editor === "list") {
+      const text = listEditText(at.cell);
+      return text === "" ? null : text;
+    }
+    return storedValueOf(at.cell);
+  };
   const ownSaves = useCellSaves({
     write: editing?.saves ? undefined : editing?.write,
     locale,
     storedOf: (rowId, colId) => {
       const at = cellAt(rowId, colId);
-      const value = at ? storedValueOf(at.cell) : undefined;
+      const value = at ? storedAt(at) : undefined;
       return { readable: value !== undefined, value: value ?? null };
     },
   });
@@ -677,7 +690,7 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
   const clear = (at: NonNullable<ReturnType<typeof cellAt>>, plan: EditPlan) => {
     const key = cellKey(at.row.id, at.column.id);
     if (plan.required) return say(at.row.id, at.column.id, `${plan.label} is required`);
-    const stored = storedValueOf(at.cell) ?? null;
+    const stored = storedAt(at) ?? null;
     dropDraft(key);
     if (stored === null && !saves.views.get(key)) return;
     saves.commit(at.row.id, at.column.id, plan, null, baseFor(key, stored));
@@ -690,7 +703,7 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
     if (e.editor === "checkbox") return toggle(at, e);
     const key = cellKey(rowId, colId);
     const draft = drafts.get(key);
-    const stored = storedValueOf(at.cell) ?? null;
+    const stored = storedAt(at) ?? null;
     setSaid(null);
     setEdit({
       rowId,
@@ -721,7 +734,7 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
       return null;
     }
     dropDraft(key);
-    const stored = storedValueOf(at.cell) ?? null;
+    const stored = storedAt(at) ?? null;
     // Nothing to write when the value is what the vault holds, unless a save of this cell is still open (then this settles it).
     const unsettledHere = saves.views.get(key)?.phase !== undefined && saves.views.get(key)?.phase !== "saved" && saves.views.get(key)?.phase !== "note";
     if (hostSaves) {

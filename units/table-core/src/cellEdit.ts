@@ -10,8 +10,11 @@
 import type { TypeField } from "@kaigilb/gilbplatformcode-type-fields";
 import { NAME_COLUMN_ID, type Cell, type TableColumn } from "./tableCore";
 
-/** What a cell is edited with. `text` is also long text: the same box, which grows. */
-export type EditorKind = "text" | "number" | "date" | "checkbox" | "choice";
+/**
+ * What a cell is edited with. `text` is also long text: the same box, which grows. `list` is a field with several plain values, typed
+ * as one line in the card's list form (see {@link listText}).
+ */
+export type EditorKind = "text" | "number" | "date" | "checkbox" | "choice" | "list";
 
 /** A plain value one cell stores. "No fact" is `null`, never an empty text. */
 export type CellValue = string | number | boolean;
@@ -75,9 +78,11 @@ export interface EditabilityOptions {
 /**
  * Whether one cell may be edited here, and with what editor; else why not.
  *
- * In scope: a single plain value of a text, number, date, yes-or-no or closed-list field. Read-only, each with its reason: the Name
- * column, a link, a field that holds several values, a date with a time, any other kind of value, a value no field describes, a field
- * with no single key to write, a field the vault sets itself, and a value that is not loaded.
+ * In scope: a single plain value of a text, number, date, yes-or-no or closed-list field; and (since 0.3.0) a field that holds several
+ * values of text, whose cell holds none, one or several plain values, which is typed as a list (`list`). Read-only, each with its
+ * reason: the Name column, a link (also a field of several links), a field of several values of any other kind or with a closed list,
+ * a single-value field whose cell holds several values, a date with a time, any other kind of value, a value no field describes, a
+ * field with no single key to write, a field the vault sets itself, and a value that is not loaded.
  * A field whose term states no cardinality is edited as one value while its cell holds one value or none (a card edits it so too);
  * when the cell holds several, it is read-only.
  *
@@ -91,11 +96,6 @@ export function editabilityOf(column: TableColumn, cell: Cell, options: Editabil
   if (!field) return no(READ_ONLY_REASON.stored);
   if (options.systemKeys && [field.anchor, ...field.readKeys].some((key) => options.systemKeys?.has(key))) return no(READ_ONLY_REASON.system);
   if (field.kind === "reference" || cell.kind === "ref") return no(READ_ONLY_REASON.link);
-  if (field.cardinality === "multi") return no(READ_ONLY_REASON.multi);
-  if (cell.kind === "unread") return no(READ_ONLY_REASON.unread);
-  if (cell.kind === "list") return cell.items.some((item) => item.kind === "ref") ? no(READ_ONLY_REASON.link) : no(READ_ONLY_REASON.severalHeld);
-  if (cell.kind === "object") return no(READ_ONLY_REASON.noPlainForm);
-  if (field.writeKey === null) return no(READ_ONLY_REASON.noWriteKey);
   const plan = (editor: EditorKind, extra: Partial<EditPlan> = {}): EditPlan => ({
     editable: true,
     editor,
@@ -108,6 +108,22 @@ export function editabilityOf(column: TableColumn, cell: Cell, options: Editabil
   });
   // A field with a list of values that is not declared open is a choice from that list, whatever its literal kind.
   const closed = field.valueSet !== null && field.valueSet.values.length > 0 && (field.valueSet.closure ?? "closed").toLowerCase() !== "open";
+  if (field.cardinality === "multi") {
+    // Several values are typed as a list only for open text; any other kind, and a closed list, is still changed on the card.
+    if ((field.kind !== "text" && field.kind !== "token") || closed) return no(READ_ONLY_REASON.multi);
+    if (cell.kind === "unread") return no(READ_ONLY_REASON.unread);
+    if (cell.kind === "object") return no(READ_ONLY_REASON.noPlainForm);
+    if (cell.kind === "list") {
+      if (cell.items.some((item) => item.kind === "ref")) return no(READ_ONLY_REASON.link);
+      if (cell.items.some((item) => item.kind !== "value")) return no(READ_ONLY_REASON.noPlainForm);
+    }
+    if (field.writeKey === null) return no(READ_ONLY_REASON.noWriteKey);
+    return plan("list");
+  }
+  if (cell.kind === "unread") return no(READ_ONLY_REASON.unread);
+  if (cell.kind === "list") return cell.items.some((item) => item.kind === "ref") ? no(READ_ONLY_REASON.link) : no(READ_ONLY_REASON.severalHeld);
+  if (cell.kind === "object") return no(READ_ONLY_REASON.noPlainForm);
+  if (field.writeKey === null) return no(READ_ONLY_REASON.noWriteKey);
   switch (field.kind) {
     case "text":
     case "token":
@@ -142,6 +158,90 @@ export function sameCellValue(a: CellValue | null | undefined, b: CellValue | nu
   if (a === null || a === undefined || b === null || b === undefined) return (a ?? null) === (b ?? null);
   if (typeof a === "number" && typeof b === "number") return a === b;
   return typeof a === typeof b && a === b;
+}
+
+// --- A list typed as one line (the card's list rule) ---
+
+/** The card's list text could not be read (a quote that is not closed, or text after a closing quote). */
+export class ListTextError extends Error {
+  constructor(words: string) {
+    super(words);
+    this.name = "ListTextError";
+  }
+}
+
+/** One list entry as the card's list box writes it: in double quotes when it holds a comma or a quote, or starts or ends with a space (a quote inside is doubled). */
+function listItemText(item: string): string {
+  return /[",]/.test(item) || item !== item.trim() ? `"${item.replace(/"/g, '""')}"` : item;
+}
+
+/** A list as the card's box shows it, entries joined by ", "; {@link parseListText} reads it back to the same list. */
+export function listText(items: readonly string[]): string {
+  return items.map(listItemText).join(", ");
+}
+
+/**
+ * A list box's text read as its entries. Entries are separated by commas. An entry that starts (after spaces) with a double quote
+ * runs to the closing quote, with "" for a quote inside, and is kept exactly; any other entry is trimmed. Empty entries are dropped.
+ * Refused ({@link ListTextError}): a quote that is not closed, or anything but spaces between a closing quote and the next comma.
+ */
+export function parseListText(text: string): string[] {
+  const out: string[] = [];
+  const n = text.length;
+  let i = 0;
+  while (i <= n) {
+    while (i < n && /\s/.test(text[i]!)) i++;
+    if (i < n && text[i] === '"') {
+      let item = "";
+      i++;
+      for (;;) {
+        if (i >= n) throw new ListTextError("a quoted entry must end with a quote");
+        if (text[i] === '"') {
+          if (text[i + 1] === '"') { item += '"'; i += 2; continue; }
+          i++;
+          break;
+        }
+        item += text[i++];
+      }
+      while (i < n && /\s/.test(text[i]!)) i++;
+      if (i < n && text[i] !== ",") throw new ListTextError("a quoted entry must be followed by a comma");
+      out.push(item);
+    } else {
+      const j = text.indexOf(",", i) < 0 ? n : text.indexOf(",", i);
+      out.push(text.slice(i, j).trim());
+      i = j;
+    }
+    i++;
+  }
+  return out.filter((x) => x !== "");
+}
+
+/**
+ * The text a list editor starts with: empty for no value; the value for one; the card's list text for several plain values.
+ *
+ * @param cell the cell of a field that {@link editabilityOf} gave the `list` editor
+ */
+export function listEditText(cell: Cell): string {
+  if (cell.kind === "value") return listText([String(cell.value)]);
+  if (cell.kind === "list") return listText(cell.items.flatMap((item) => (item.kind === "value" ? [String(item.value)] : [])));
+  return "";
+}
+
+/**
+ * The entries a list text holds, for a live hint while it is typed. Empty entries are left out. Text that is not yet readable (a quote
+ * still open) never throws here: the open quote is read as closed at the end, else the text is split at its commas.
+ */
+export function listEntries(text: string): string[] {
+  const read = (t: string) => parseListText(t).filter((entry) => entry.trim() !== "");
+  try {
+    return read(text);
+  } catch {
+    try {
+      return read(`${text}"`);
+    } catch {
+      return text.split(",").map((part) => part.trim()).filter((part) => part !== "");
+    }
+  }
 }
 
 // --- Typed text to a value ---
@@ -305,6 +405,8 @@ export function parseEdit(plan: EditPlan, text: string, locale: string): Parsed 
   else if (plan.editor === "date") parsed = parseDateInput(text);
   else if (plan.editor === "choice") parsed = checkChoice(text, plan.options ?? []);
   else if (plan.editor === "checkbox") parsed = text === "" ? { ok: true, value: null } : text === "true" || text === "false" ? { ok: true, value: text === "true" } : { ok: false, why: `"${text}" is not yes or no` };
+  // A list is handed on as typed: the host's store reads it by the same rule (`parseListText`), so the table never sends an array.
+  else if (plan.editor === "list") parsed = { ok: true, value: text.trim() === "" ? null : text };
   else parsed = { ok: true, value: text === "" ? null : text };
   if (parsed.ok && parsed.value === null && plan.required) return { ok: false, why: `${plan.label} is required` };
   return parsed;
