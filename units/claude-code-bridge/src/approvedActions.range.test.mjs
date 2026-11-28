@@ -6,8 +6,9 @@
 // endpoints and every shape below is a GUESS, not a measured call:
 //   GET repos/{o}/{r}/compare/{base}...{head}?per_page&page   -> { status, ahead_by, commits: [{ sha }] }  (guess: ahead_by equals `git rev-list --count base..head`; commits are paged)
 //   GET repos/{o}/{r}/commits/{sha}/pulls                       -> [{ number, title }]   (guess: also answers for a merge commit made by "Merge pull request", with that PR)
-//   GET repos/{o}/{r}/pulls/{n}                                 -> { merged, merged_by, base: { ref } }
-//   GET repos/{o}/{r}/pulls/{n}/reviews                         -> [{ state, user: { login } }]
+//   GET repos/{o}/{r}/pulls/{n}                                 -> { merged, merged_by, base: { ref }, user: { login }, head: { sha } }
+//   GET repos/{o}/{r}/pulls/{n}/reviews                         -> [{ state, user: { login }, commit_id }]   (guess: oldest first; states APPROVED, CHANGES_REQUESTED, DISMISSED, COMMENTED)
+//   GET repos/{o}/{r}/collaborators/{u}/permission              -> { permission, role_name }   (guess: role_name is one of admin, maintain, write, triage, read; 404 for a non-collaborator)
 //   GET repos/{o}/{r}/commits/{sha}/check-runs                  -> { total_count, check_runs: [{ status, conclusion }] }
 // The ssh to the gate, /version and the key file are stand-ins too. So every result here is MOCK; real GitHub paging is UNPROVEN.
 // No POSIX mode bit is asserted; the key file helper is the same as approvedActions.test.mjs (plainFileCheck does the platform part).
@@ -27,6 +28,7 @@ const SESSION = { projectId: "p1", sessionId: "turn-1", owner: OWNER };
 const who = () => ({ pairingOrigin: SHIP_ORIGIN, owner: OWNER });
 const PR_OK = { number: 7, title: "Fix a thing", mergedBy: "kai", merged: true, review: "approved" };
 /** The n-th commit SHA of a made-up range (40 hex, unique). */
+const HEAD = "e".repeat(40);
 const sha = (n) => n.toString(16).padStart(40, "0");
 
 let tmp;
@@ -62,14 +64,19 @@ function fakeGh(world) {
       const c = world.commits.find((x) => x.sha === m[1]);
       out = slice((c?.pulls ?? []).map((n) => ({ number: n, title: `PR ${n}` })), u.searchParams);
     } else if ((m = p.match(/^pulls\/(\d+)\/reviews$/))) out = slice(world.prs[m[1]]?.reviews ?? [], u.searchParams);
-    else if ((m = p.match(/^pulls\/(\d+)$/))) { const x = world.prs[m[1]]; out = { merged: !!x?.merged, merged_by: { login: "kai" }, base: { ref: x?.base ?? "main" } }; }
+    else if ((m = p.match(/^pulls\/(\d+)$/))) { const x = world.prs[m[1]]; out = { merged: !!x?.merged, merged_by: { login: "kai" }, base: { ref: x?.base ?? "main" }, user: { login: x?.author ?? "author" }, head: { sha: x?.head ?? HEAD } }; }
+    else if ((m = p.match(/^collaborators\/([^/]+)\/permission$/))) {
+      const role = world.perms?.[m[1]] ?? "write";
+      if (role === "404") return cb(new Error("HTTP 404: Not Found"));
+      out = { permission: role === "maintain" ? "write" : role, role_name: role };
+    }
     else if ((m = p.match(/^commits\/([0-9a-f]{40})\/check-runs$/))) out = { total_count: world.runs.length, check_runs: slice(world.runs, u.searchParams) };
     else return cb(new Error(`fake gh: no such endpoint ${p}`));
     cb(null, JSON.stringify(out));
   };
   return { sshExec, calls };
 }
-const APPROVED = [{ state: "APPROVED", user: { login: "rev" } }];
+const APPROVED = [{ state: "APPROVED", user: { login: "rev" }, commit_id: HEAD }];
 /** A world of `n` commits, each in merged+approved PR number (i+1) unless `over` says otherwise. */
 function world(n, over = {}) {
   const commits = Array.from({ length: n }, (_v, i) => ({ sha: sha(i + 1), pulls: [i + 1] }));
@@ -277,5 +284,62 @@ describe("L1: the checks run three times, and the card is bound to the range (MO
     expect([x.ok, y.ok].sort()).toEqual([false, true]);
     await book.settled(id);
     expect(d.runs).toHaveLength(1);
+  });
+});
+
+describe("L2: an approval counts only from the right person, on the final commit (MOCK, gh shapes GUESSED)", () => {
+  const refusedFor = async (reviews, perms) => {
+    const w = world(1, perms ? { perms } : {});
+    w.prs[1].reviews = reviews;
+    const r = await ask(depsOver(w).d);
+    await removeTestDir(tmp); tmp = undefined;
+    return r.status;
+  };
+  const ok = { state: "APPROVED", user: { login: "rev" }, commit_id: HEAD };
+  // Spec: L2 — all four conditions true: the approval counts.
+  it("an APPROVED, latest review by a non-author with write access on the final head counts", async () => {
+    expect((await refusedFor([ok])).status).toBe("ready");
+    for (const role of ["write", "maintain", "admin"]) expect((await refusedFor([ok], { rev: role })).status, role).toBe("ready");
+  });
+  // Spec: L2 condition 1 — state must be APPROVED.
+  it("a COMMENTED review is not an approval", async () => {
+    expect((await refusedFor([{ ...ok, state: "COMMENTED" }])).reason).toMatch(/#1.*not approved/);
+  });
+  // Spec: L2 condition 1 — it must be the reviewer's LATEST review: a later CHANGES_REQUESTED or DISMISSED cancels it; a later COMMENTED does not.
+  it("a later CHANGES_REQUESTED or DISMISSED by the same reviewer cancels the approval; a later COMMENTED does not", async () => {
+    expect((await refusedFor([ok, { ...ok, state: "CHANGES_REQUESTED" }])).reason).toMatch(/#1.*not approved/);
+    expect((await refusedFor([ok, { ...ok, state: "DISMISSED" }])).reason).toMatch(/#1.*not approved/);
+    expect((await refusedFor([ok, { ...ok, state: "COMMENTED" }])).status).toBe("ready");
+  });
+  // Spec: L2 condition 2 — the reviewer is not the PR author.
+  it("the PR author approving their own PR does not count", async () => {
+    expect((await refusedFor([{ ...ok, user: { login: "author" } }])).reason).toMatch(/#1.*not approved/);
+  });
+  // Spec: L2 condition 3 — write, maintain or admin; read, triage, none and an error from GitHub do not (fail closed).
+  it("a reviewer with read or triage access, or whose permission cannot be read, does not count", async () => {
+    for (const role of ["read", "triage", "none", "404"]) expect((await refusedFor([ok], { rev: role })).reason, role).toMatch(/#1.*not approved/);
+  });
+  // Spec: L2 condition 4 — the review is on the PR's final head SHA.
+  it("an approval of an earlier commit (code pushed after it) does not count", async () => {
+    expect((await refusedFor([{ ...ok, commit_id: "f".repeat(40) }])).reason).toMatch(/#1.*not approved/);
+  });
+  // Spec: L2 — a second, valid reviewer carries the PR even when the first approval fails a condition.
+  it("one failing approval and one good approval: counts", async () => {
+    expect((await refusedFor([{ ...ok, user: { login: "author" } }, { ...ok, user: { login: "rev2" } }])).status).toBe("ready");
+  });
+  // Spec: L2 — a CHANGES_REQUESTED from a reviewer without write access still blocks (the safe side).
+  it("changes requested by anyone blocks, even over a good approval", async () => {
+    expect((await refusedFor([ok, { state: "CHANGES_REQUESTED", user: { login: "other" }, commit_id: HEAD }], { other: "read" })).reason).toMatch(/#1.*not approved/);
+  });
+  // Spec: L2 — permission is asked once per reviewer in one range check, and again in the next check (never kept across checks).
+  it("the permission of a reviewer is asked once per range check, not kept across checks", async () => {
+    const w = world(2);
+    w.commits[1].pulls = [2];
+    const { d, calls } = depsOver(w);
+    const perm = () => calls.filter((c) => c.includes("/permission")).length;
+    await d.range(LIVE, TARGET);
+    expect(perm()).toBe(1);
+    await d.range(LIVE, TARGET);
+    expect(perm()).toBe(2);
   });
 });

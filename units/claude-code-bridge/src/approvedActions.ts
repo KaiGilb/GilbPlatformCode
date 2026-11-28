@@ -93,13 +93,28 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /gh[pousr]_[A-Za-z0-9]{20,}/g, /github_pat_[A-Za-z0-9_]{20,}/g, /sk-[A-Za-z0-9_-]{16,}/g, /AKIA[0-9A-Z]{16}/g,
   /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, /xox[abprs]-[A-Za-z0-9-]{10,}/g,
   /(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{12,}/gi, /((?:token|secret|password|passwd|api[_-]?key)\s*[=:]\s*)\S{6,}/gi,
+  // L3: the AWS secret key's own name (`secret` alone is not followed by `=` here), any case, quoted or not, `=` or `:` (also as JSON).
+  /(aws_secret_access_key["']?\s*[=:]\s*)["']?[^\s"',]+["']?/gi,
+  // L3: credentials in a URL, `scheme://user:pass@host`; only the userinfo goes, the host stays so the log is still readable.
+  /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s\/:@]+:[^\s\/@]+(?=@)/gi,
 ];
-/** Removes token patterns and private-key blocks from log text, line by line (the state of an open key block is kept between lines). */
+// L3: terminal colour and title codes (CSI and OSC sequences). A token with a colour code in the middle of it would not match any pattern above.
+const ANSI = /\u001b\[[0-9;?]*[ -\/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+const KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----/; // `( BLOCK)?`: a PGP key ends its title with BLOCK (L3)
+const KEY_END = /-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----/;
+/**
+ * Makes one redactor for one run's output. Feed it each line in order; it returns the text that may be shown, stored and logged: ANSI codes removed FIRST
+ * (so a code inside a token cannot hide it; the codes are dropped from what is kept as well, a deploy log loses its colours and no escape code reaches the
+ * card, the result or the log file), then token patterns, URL credentials and the AWS secret key replaced by `[redacted]`, and every line of a private-key
+ * block (OpenSSH, RSA, PGP, ...) replaced by one marker (the state of an open key block is kept between lines).
+ * @returns a function taking a line and returning its redacted form
+ */
 export function createRedactor() {
   let inKey = false;
-  return (line: string): string => {
-    if (inKey) { if (/-----END [A-Z ]*PRIVATE KEY-----/.test(line)) inKey = false; return "[redacted: private key]"; }
-    if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(line)) { inKey = !/-----END [A-Z ]*PRIVATE KEY-----/.test(line); return "[redacted: private key]"; }
+  return (raw: string): string => {
+    const line = raw.replace(ANSI, "");
+    if (inKey) { if (KEY_END.test(line)) inKey = false; return "[redacted: private key]"; }
+    if (KEY_BEGIN.test(line)) { inKey = !KEY_END.test(line); return "[redacted: private key]"; }
     let out = line;
     for (const re of SECRET_PATTERNS) out = out.replace(re, (_m, p1) => (typeof p1 === "string" && !/^(Bearer|Basic)$/i.test(p1) ? p1 : "") + "[redacted]");
     return out;
@@ -447,6 +462,36 @@ export function createActionBook(o: ActionBookOptions) {
 
 // --- the real effects ---------------------------------------------------------------------------------------------------
 
+/** The access levels whose approval counts (L2). `triage` and `read` do not. */
+const WRITE_ROLES: readonly string[] = ["write", "maintain", "admin"];
+
+/**
+ * Whether a pull request's reviews amount to an approval (L2). A reviewer's LATEST review of state APPROVED, CHANGES_REQUESTED or DISMISSED is the one that
+ * stands (a COMMENTED review neither counts nor cancels). An approval counts only if all hold: it is that latest review; the reviewer is not the PR author
+ * (nobody approves their own work); the review was made on the PR's final head commit (`commit_id` equals `headSha`, so code pushed after the approval is
+ * unreviewed); and `canWrite(reviewer)` is true (an outsider's approval is not a review). A latest CHANGES_REQUESTED from anyone blocks, whatever their access.
+ * Missing author or head SHA fails closed: nothing counts.
+ * @param reviews - the PR's reviews, oldest first, as GitHub lists them (guess: `state`, `user.login`, `commit_id`)
+ * @param author - login of the PR author
+ * @param headSha - the PR's final head SHA
+ * @param canWrite - does this login have write, maintain or admin access (false on any error)
+ * @returns "approved", "changes-requested" or "none"
+ */
+export async function reviewVerdict(reviews: any[], author: unknown, headSha: unknown, canWrite: (login: string) => Promise<boolean>): Promise<PrInRange["review"]> {
+  const last = new Map<string, any>();
+  for (const rv of reviews) if (typeof rv.user?.login === "string" && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(rv.state)) last.set(rv.user.login, rv);
+  if ([...last.values()].some((rv) => rv.state === "CHANGES_REQUESTED")) return "changes-requested";
+  if (typeof author !== "string" || typeof headSha !== "string") return "none";
+  for (const [login, rv] of last) {
+    if (rv.state !== "APPROVED") continue;
+    if (login === author) continue;
+    if (rv.commit_id !== headSha) continue;
+    if (!(await canWrite(login))) continue;
+    return "approved";
+  }
+  return "none";
+}
+
 export interface RealDepsOptions { repo: string; versionUrl: string; ghPath: string; sshExec: typeof import("node:child_process").execFile; spawnImpl: typeof import("node:child_process").spawn; fetchImpl?: typeof fetch }
 /**
  * The real defaults: `gh api` for every GitHub read (no bridge-owned clone: it needs no git credentials and no disk, and it works the same on Windows),
@@ -503,6 +548,12 @@ export function realShipDeps(r: RealDepsOptions): ShipDeps {
       if (relation !== "ahead" || aheadBy < 0 || aheadBy > MAX_RANGE_COMMITS) return { relation, prs: [], aheadBy, commits: [], noPr: [] };
       const listed = await all(cmp, (p) => p.commits, aheadBy);
       const commits: string[] = listed.items.map((c) => String(c.sha));
+      // Write access per reviewer, asked once per range check and never kept across checks (a permission can be taken away between two checks).
+      const perms = new Map<string, Promise<boolean>>();
+      const canWrite = (login: string): Promise<boolean> => {
+        if (!perms.has(login)) perms.set(login, gh(`repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`).then((j) => [j?.role_name, j?.permission].some((x) => WRITE_ROLES.includes(x)), () => false)); // an error or 404: no access proven
+        return perms.get(login)!;
+      };
       const prs = new Map<number, PrInRange>();
       const mergedIntoMain = new Set<number>();
       const noPr: string[] = [];
@@ -512,10 +563,8 @@ export function realShipDeps(r: RealDepsOptions): ShipDeps {
           if (!prs.has(p.number)) {
             const full = await gh(`repos/${repo}/pulls/${p.number}`);
             const reviews: any[] = (await all(`repos/${repo}/pulls/${p.number}/reviews`, (x) => x)).items;
-            const last = new Map<string, string>();
-            for (const rv of reviews) if (rv.state === "APPROVED" || rv.state === "CHANGES_REQUESTED") last.set(rv.user?.login, rv.state);
-            const states = [...last.values()];
-            prs.set(p.number, { number: p.number, title: String(p.title), mergedBy: full.merged_by?.login ?? null, merged: !!full.merged, review: states.includes("CHANGES_REQUESTED") ? "changes-requested" : states.includes("APPROVED") ? "approved" : "none" });
+            const review = await reviewVerdict(reviews, full.user?.login, full.head?.sha, canWrite);
+            prs.set(p.number, { number: p.number, title: String(p.title), mergedBy: full.merged_by?.login ?? null, merged: !!full.merged, review });
             if (full.merged && full.base?.ref === "main") mergedIntoMain.add(p.number);
           }
           if (mergedIntoMain.has(p.number)) covered = true;
