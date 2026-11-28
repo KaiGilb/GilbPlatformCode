@@ -399,23 +399,36 @@ describe("R2-3: the commit list is the right LIST, not only the right length (MO
 });
 
 describe("F4: a hard cap on the lookups one range check may make (MOCK, gh shapes GUESSED)", () => {
-  const lookupCalls = (calls) => calls.filter((c) => /^pulls\/\d+(\/reviews)?(\?|$)/.test(c) || c.includes("/permission")).length;
-  // Spec: F4 — more than MAX_LOOKUPS PR/review lookups: refused with a plain sentence, and the lookups stop at the cap instead of running on.
-  it("a range that needs more than 300 pull request and review lookups is refused and the lookups stop", async () => {
-    const { d, calls } = depsOver(world(160)); // 160 PRs x (detail + reviews) = 320
+  // Every GitHub call of the check except the three that are not "lookups per commit or PR": the on-main compare, and the check runs (read once, at the end).
+  const lookupCalls = (calls) => calls.filter((c) => !c.includes("...main") && !c.includes("/check-runs")).length;
+  // Spec: F4, R3-4 — more than MAX_LOOKUPS GitHub calls (each commit's PR list counts too): refused with a plain sentence, and the calls stop at the cap.
+  it("a range that needs more than 1200 GitHub lookups is refused and the lookups stop; a normal 100-commit range and one of 300 pass", async () => {
+    const { d, calls } = depsOver(world(450)); // 450 commits x (PR list + PR + reviews) = 1350
     const { status } = await ask(d);
     expect(status.status).toBe("refused");
-    expect(status.reason).toMatch(/too large to check.*300.*ship a smaller range/);
+    expect(status.reason).toMatch(/too large to check.*1200.*ship a smaller range/);
+    expect(A.MAX_LOOKUPS).toBe(1200);
     expect(lookupCalls(calls)).toBeLessThanOrEqual(A.MAX_LOOKUPS);
-    const ok = depsOver(world(120)); // 240 + 1 permission
-    await removeTestDir(tmp); tmp = undefined;
-    expect((await ask(ok.d)).status.status).toBe("ready");
+    for (const n of [100, 300]) {
+      await removeTestDir(tmp); tmp = undefined;
+      expect((await ask(depsOver(world(n)).d)).status.status, `${n} commits`).toBe("ready"); // about 3 per commit + the compare pages
+    }
+  });
+  // Spec: R3-4 — the per-commit pull request list is counted: many commits under ONE PR cost one call each and are refused past the cap (before: 1017 calls and a pass).
+  it("1000 commits, 200 of them in their own pull request, are refused: the per-commit lookups are counted", async () => {
+    const w = world(1000);
+    w.commits.forEach((c, i) => { c.pulls = [i < 200 ? i + 1 : 1]; }); // 1000 PR lists + 200 x (PR + reviews) = about 1400 calls; without the PR lists only about 400
+    const { d, calls } = depsOver(w);
+    const { status } = await ask(d);
+    expect(status.status).toBe("refused");
+    expect(status.reason).toMatch(/too large to check/);
+    expect(calls.filter((c) => /\/pulls\?/.test(c) && c.startsWith("commits/")).length).toBeLessThan(A.MAX_LOOKUPS);
   });
   // Spec: F4 — permission lookups count too (many reviewers on one PR, none with write access).
   it("many reviewer permission lookups count towards the cap", async () => {
     const w = world(1);
-    w.prs[1].reviews = Array.from({ length: 301 }, (_v, i) => ({ state: "APPROVED", user: { login: `r${i}` }, commit_id: HEAD }));
-    w.perms = Object.fromEntries(Array.from({ length: 301 }, (_v, i) => [`r${i}`, "read"]));
+    w.prs[1].reviews = Array.from({ length: 1300 }, (_v, i) => ({ state: "APPROVED", user: { login: `r${i}` }, commit_id: HEAD }));
+    w.perms = Object.fromEntries(Array.from({ length: 1300 }, (_v, i) => [`r${i}`, "read"]));
     const { d, calls } = depsOver(w);
     await expect(d.range(LIVE, TARGET)).rejects.toBeInstanceOf(A.RangeTooLarge);
     expect(calls.filter((c) => c.includes("/permission")).length).toBeLessThanOrEqual(A.MAX_LOOKUPS);
@@ -439,5 +452,112 @@ describe("tester F1b: the digest of the pull requests is compared at the click (
     expect(r).toMatchObject({ ok: false, status: 409 });
     expect(r.error).toMatch(/range changed/);
     expect(d.runs).toEqual([]);
+  });
+});
+
+describe("R3-5: a list that fills its last allowed page is refused, never read as complete (MOCK, gh shapes GUESSED)", () => {
+  const reviewsOf = (n, last) => [{ state: "APPROVED", user: { login: "rev" }, commit_id: HEAD }, ...Array.from({ length: n - 2 }, (_v, i) => ({ state: "COMMENTED", user: { login: `c${i}` }, commit_id: HEAD })), last];
+  // Spec: R3-5 — one APPROVED, 4998 comments and a CHANGES_REQUESTED at position 5000 is read to the end (the last page is short at 4999? no: exactly 5000 fills page 50): refused. 5001 entries too.
+  it("5000 reviews (a full 50th page) and 5001 are refused as too many to read; 4999 are read and pass", async () => {
+    for (const [n, want] of [[5000, "refused"], [5001, "refused"], [4999, "ready"]]) {
+      const w = world(1);
+      w.prs[1].reviews = reviewsOf(n, { state: "COMMENTED", user: { login: "late" }, commit_id: HEAD });
+      const { status } = await ask(depsOver(w).d);
+      expect(status.status, `${n} reviews`).toBe(want);
+      if (want === "refused") expect(status.reason).toMatch(/too large to check.*too many to read.*ship a smaller range/);
+      await removeTestDir(tmp); tmp = undefined;
+    }
+  });
+  // Spec: R3-5 — the hacker's TR1: a CHANGES_REQUESTED beyond the 50th page is never read, so the ship used to go through; now the range is refused.
+  it("a CHANGES_REQUESTED on page 51 can no longer be missed", async () => {
+    const w = world(1);
+    w.prs[1].reviews = [...reviewsOf(5000, { state: "COMMENTED", user: { login: "x" }, commit_id: HEAD }), { state: "CHANGES_REQUESTED", user: { login: "late" }, commit_id: HEAD }];
+    expect((await ask(depsOver(w).d)).status.status).toBe("refused");
+  });
+  // Spec: R3-5 — the same for the check runs: 5000 runs fill the last page, so CI is not called green.
+  it("5000 check runs are refused, 4999 pass", async () => {
+    for (const [n, want] of [[5000, "refused"], [4999, "ready"]]) {
+      const w = world(1, { runs: Array.from({ length: n }, () => ({ status: "completed", conclusion: "success" })) });
+      expect((await ask(depsOver(w).d)).status.status, `${n} runs`).toBe(want);
+      await removeTestDir(tmp); tmp = undefined;
+    }
+  });
+});
+
+describe("R3-4: GitHub is not asked again and again (MOCK)", () => {
+  const T0 = Date.parse("2026-11-29T10:00:00Z");
+  const clock = () => { const c = { t: T0, now: () => new Date(c.t) }; return c; };
+  const sha40 = (n) => n.toString(16).padStart(40, "0");
+  const askSha = async (book, n, session = SESSION) => { const r = book.request("ship.backend", { sha: sha40(n) }, session, `c${n}-${Math.random()}`); if (!r.ok) return r; await book.settled(r.requestId); return { ...r, status: book.status(r.requestId, OWNER) }; };
+  // Spec: R3-4 — the same kind and arguments within 60 s reuse the last request-time check (GitHub is read once); after 60 s it is read again.
+  it("the same request within 60 s does not ask GitHub again; after 60 s it does", async () => {
+    putKey();
+    const c = clock();
+    const d = counting();
+    const book = mkBook(d, { now: c.now });
+    const first = await askSha(book, 1);
+    expect(first.status.status).toBe("ready");
+    expect(book.decline(first.requestId, OWNER)).toBe(true);
+    c.t += 30_000;
+    const again = await askSha(book, 1);
+    expect(again.status.status).toBe("ready"); // a fresh card (new nonce, new hash) from the reused check
+    expect(d.n).toMatchObject({ onMain: 1, range: 1, ci: 1 });
+    expect(book.cards(OWNER)[0].card.hash).not.toBe(undefined);
+    expect(book.decline(again.requestId, OWNER)).toBe(true);
+    c.t += 31_000; // 61 s since the check
+    expect((await askSha(book, 1)).status.status).toBe("ready");
+    expect(d.n).toMatchObject({ onMain: 2, range: 2, ci: 2 });
+  });
+  // Spec: R3-4 — only the REQUEST is throttled: the click and the act re-read GitHub fresh even when the request reused a check (L1 stays whole).
+  it("a click after a reused request still re-checks fresh: the approval and the act read GitHub again", async () => {
+    putKey();
+    const c = clock();
+    const d = counting();
+    const book = mkBook(d, { now: c.now });
+    const first = await askSha(book, 1);
+    book.decline(first.requestId, OWNER);
+    c.t += 10_000;
+    const second = await askSha(book, 1);
+    const card = book.cards(OWNER).find((x) => x.card.requestId === second.requestId).card;
+    expect((await book.approve(second.requestId, card.hash, who())).ok).toBe(true);
+    await book.settled(second.requestId);
+    expect(d.n.onMain).toBe(3); // one request-time check (reused once), then the click and the act
+    expect(d.runs).toHaveLength(1);
+  });
+  // Spec: R3-4 — at most 3 request-time range checks per minute per bridge; the 4th is refused with a plain sentence, a reuse costs nothing, and a minute later it works.
+  it("a 4th different request within a minute is refused as checked too often; reuse is free; a minute later it passes", async () => {
+    putKey();
+    const c = clock();
+    const d = counting();
+    const book = mkBook(d, { now: c.now });
+    for (const n of [1, 2, 3]) { const r = await askSha(book, n); expect(r.status.status).toBe("ready"); book.decline(r.requestId, OWNER); c.t += 5_000; }
+    const fourth = await askSha(book, 4);
+    expect(fourth.status).toMatchObject({ status: "refused" });
+    expect(fourth.status.reason).toMatch(/checked too often; try again in a minute/);
+    expect(d.n.onMain).toBe(3);
+    const reuse = await askSha(book, 2); // checked 10 s ago: reused, so not counted
+    expect(reuse.status.status).toBe("ready");
+    expect(d.n.onMain).toBe(3);
+    book.decline(reuse.requestId, OWNER);
+    c.t += 50_000; // 60+ s since the first check
+    const later = await askSha(book, 4);
+    expect(later.status.status).toBe("ready");
+    expect(d.n.onMain).toBe(4);
+  });
+  // Spec: R3-4 — a refusal is reused too (a looping agent asking for a red SHA does not get one GitHub read per ask), and a thrown check is reused, not retried at once.
+  it("a refused check and a failed check are reused within the minute", async () => {
+    putKey();
+    const c = clock();
+    const d = counting({ async ci() { d.n.ci++; return "failure"; } });
+    const book = mkBook(d, { now: c.now });
+    expect((await askSha(book, 1)).status.reason).toMatch(/CI for that SHA is failure/);
+    expect((await askSha(book, 1)).status.reason).toMatch(/CI for that SHA is failure/);
+    expect(d.n.ci).toBe(1);
+    let boom = 0;
+    const d2 = counting({ async onMain() { boom++; throw new A.CouldNotConnect("down"); } });
+    const b2 = mkBook(d2, { now: c.now });
+    expect((await askSha(b2, 2)).status.couldNotConnect).toBe(true);
+    expect((await askSha(b2, 2)).status.couldNotConnect).toBe(true);
+    expect(boom).toBe(1);
   });
 });

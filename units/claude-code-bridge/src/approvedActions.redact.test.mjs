@@ -84,7 +84,7 @@ describe("createRedactor: round 2 (hacker R2-1, tester F3)", () => {
     expect(a).not.toContain(VAL);
     expect(b).not.toContain("dXNlcjpw");
     expect(c).not.toContain(VAL);
-    expect(a).toMatch(/^Authorization: token \[redacted\]$/);
+    expect(a).toBe("Authorization: [redacted]"); // since batch 7 everything after the header name goes
   });
   // Spec: R2-1 — private_key= and SSHPASS= (bare names).
   it("private_key= and SSHPASS= values are redacted", () => {
@@ -124,6 +124,62 @@ describe("createRedactor: round 2 (hacker R2-1, tester F3)", () => {
       "see https://example.com:8080/a@b?x=1 and mailto:user@example.com", "ssh://gilbship@100.64.103.65 ready", "Authorization header missing", "caf\u00e9 \u65e5\u672c\u8a9e ok\ttab",
       "sk-short and npm_short and AIza-short and skate_live_ok", "step 3/9 ok: built 0123456789abcdef in 12s",
     ];
+    expect(red(...clean)).toEqual(clean);
+  });
+});
+
+describe("createRedactor: round 3 (hacker R3-2)", () => {
+  const VAL = "v".repeat(10) + "Qz7"; // made up, built at run time
+  // Spec: R3-2 — more names: secret_key (also secretKey, SECRET_KEY), passphrase, pwd, credentials, signing_key.
+  it("secret_key, passphrase, pwd, credentials and signing_key values are redacted, in any case", () => {
+    for (const n of ["secret_key", "secretKey", "SECRET_KEY", "passphrase", "db_pwd", "PWD", "credentials", "aws_credentials", "signing_key", "SigningKey"]) {
+      for (const l of [`${n}=${VAL}`, `{"${n}": "${VAL}"}`, `${n}: ${VAL}`]) {
+        const [o] = red(l);
+        expect(o, l).not.toContain(VAL);
+        expect(o, l).toContain("[redacted]");
+      }
+    }
+  });
+  // Spec: R3-2 — separators `:=` and `=>` (a Go/Pascal assignment, a Ruby hash).
+  it(":= and => separators are covered", () => {
+    for (const l of [`password := ${VAL}`, `"password" => "${VAL}"`, `token=>${VAL}`, `:secret => '${VAL}'`]) expect(red(l)[0], l).not.toContain(VAL);
+  });
+  // Spec: R3-2 — a JSON value with escaped quotes is redacted whole, and the next field stays visible.
+  it("a JSON value with escaped quotes goes whole; the fields after it stay", () => {
+    const [a, b] = red(`{"password":"abc\\"def\\"ghijkl","user":"kai"}`, `{"token": "a\\\\b\\"cdefgh", "ok": true}`);
+    expect(a).not.toMatch(/abc|def|ghijkl/);
+    expect(a).toContain(`"user":"kai"`);
+    expect(b).not.toMatch(/cdefgh/);
+    expect(b).toContain(`"ok": true`);
+  });
+  // Spec: R3-2 — `Authorization:` with ANY value: an unknown scheme, no scheme, an AWS signature, a Digest header; everything after the name to the end of the line.
+  it("Authorization with any value is redacted to the end of the line", () => {
+    for (const v of [`ApiKey ${VAL}`, VAL, `AWS4-HMAC-SHA256 Credential=${VAL}/20260101/x, Signature=${VAL}`, `Digest username="kai", response="${VAL}"`]) {
+      const [o] = red(`Authorization: ${v}`);
+      expect(o, v).toBe("Authorization: [redacted]");
+    }
+    expect(red(`Authorization:${VAL}`)[0]).toBe("Authorization:[redacted]");
+  });
+  // Spec: R3-2 — a URL with an EMPTY user (`redis://:pw@host`).
+  it("scheme://:password@host (empty user) loses its password, keeps the host", () => {
+    expect(red(`redis://:${VAL}@cache.internal:6379/0`)[0]).toBe("redis://[redacted]@cache.internal:6379/0");
+  });
+  // Spec: R3-2 — command lines: curl -u user:pass, --password v, --password=v, and the other secret flags.
+  it("curl -u user:pass, --password and --password= values are redacted", () => {
+    const [a, b, c, d] = red(`curl -s -u admin:${VAL} https://example.test/x`, `tool --password ${VAL} --other`, `tool --password=${VAL}`, `tool --user=kai:${VAL}`);
+    for (const o of [a, b, c, d]) expect(o).not.toContain(VAL);
+    expect(a).toContain("https://example.test/x");
+    expect(b).toContain("--other");
+  });
+  // Spec: R3-2 — Cookie and Set-Cookie values go to the end of the line.
+  it("Cookie and Set-Cookie values are redacted", () => {
+    expect(red(`Cookie: session=${VAL}; theme=dark`)[0]).toBe("Cookie: [redacted]");
+    expect(red(`Set-Cookie: sid=${VAL}; Path=/; HttpOnly`)[0]).toBe("Set-Cookie: [redacted]");
+  });
+  // Spec: R3-2 — no false alarm: names that only CONTAIN a secret word, flags that only look alike, ordinary prose.
+  it("known clean text stays unchanged after the round 3 patterns", () => {
+    const clean = ["max_tokens=1000000 and tokenizer: whitespace", "secretary: Bob Smith", "sort -u names.txt and ls -u", "curl -u admin https://example.test", "tool --token-file /etc/x --password-policy strict",
+      "Cookie recipes: yum", "checking credentials: ok", "the signing process: done", "pass: all 12 tests", "https://example.test:8443/path?x=1", "git@github.com:org/repo.git", "Authorization header is missing"];
     expect(red(...clean)).toEqual(clean);
   });
 });

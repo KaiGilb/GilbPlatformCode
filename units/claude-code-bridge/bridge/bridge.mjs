@@ -1376,8 +1376,14 @@ const MAX_KEPT = 50;
 const MAX_CARD_LOG_LINES = 200;
 /** Most commits one ship may carry. Above it the review is too big to be checked commit by commit, so the request is refused (M2). */
 const MAX_RANGE_COMMITS = 1000;
-/** Most PR, review and permission lookups one range check may make (F4): beyond it the request is refused, so a big range cannot burn the person's GitHub rate limit. */
-const MAX_LOOKUPS = 300;
+/** Most GitHub lookups one range check may make (F4, R3-4): every commit's pull request list, every pull request, review page and reviewer permission. A normal 100-commit range needs about 300. Beyond the cap the request is refused, so a big range cannot use up the person's GitHub rate limit. */
+const MAX_LOOKUPS = 1200;
+/** Longest line the redactor looks at (R3-1): a longer one is cut here, BEFORE any pattern runs, and marked. */
+const MAX_LINE = 8192;
+/** A request for the same kind and arguments within this time reuses the last request-time check instead of asking GitHub again (R3-4). */
+const CHECK_REUSE_MS = 60_000;
+/** At most this many request-time range checks per minute per bridge (R3-4); the approval's and the act's re-checks are never throttled, they are the safety. */
+const CHECKS_PER_MINUTE = 3;
 const GH_PAGE = 100;
 const GH_MAX_PAGES = 50;
 const SHA40 = /^[0-9a-f]{40}$/;
@@ -1497,23 +1503,34 @@ function shipKeyProblem(stateDir, check, platform = process.platform) {
     return again.ok && (again.bytes ?? Buffer.alloc(0)).toString("utf8").trim() === k.fingerprint ? "" : "pin-unusable: the pin could not be written";
 }
 // --- redaction -------------------------------------------------------------------------------------------------------
-/** Names that END in a secret word: `clientSecret`, `SecretAccessKey`, `x-api-key`, `AWS_SECRET_ACCESS_KEY`, `SSHPASS` (matched case-insensitively). Not `tokenizer` or `max_tokens`: those are not secrets. */
-const SECRET_NAME = "[a-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|sshpass)";
+/**
+ * Names that END in a secret word: `clientSecret`, `SecretAccessKey`, `x-api-key`, `AWS_SECRET_ACCESS_KEY`, `SSHPASS`, `secret_key`, `db_pwd` (matched case-insensitively).
+ * Not `tokenizer`, `max_tokens` or `secretary`: those are not secrets. The part before the word is at most 64 characters: unbounded, every start inside a long run
+ * of name characters scanned to the end of the run (quadratic, R3-1).
+ */
+const SECRET_NAME = "[a-z0-9_.-]{0,64}(?:password|passwd|pwd|passphrase|secret[_-]?key|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|signing[_-]?key|credentials?|sshpass)";
+// Every quantifier below is bounded or sits next to a disjoint class, so each pattern is linear in the line (and a line is cut at MAX_LINE before they run).
 const SECRET_PATTERNS = [
     /gh[pousr]_[A-Za-z0-9]{20,}/g, /github_pat_[A-Za-z0-9_]{20,}/g, /sk-[A-Za-z0-9_-]{16,}/g, /AKIA[0-9A-Z]{16}/g,
-    /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, /xox[abprs]-[A-Za-z0-9-]{10,}/g,
+    /eyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}/g, /xox[abprs]-[A-Za-z0-9-]{10,}/g,
     // R2-1: Stripe (secret, restricted; live and test), Google API keys and npm tokens, each by its published shape.
     /\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}/g, /AIza[0-9A-Za-z_-]{35}/g, /npm_[A-Za-z0-9]{36}/g,
-    /(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{12,}/gi,
-    // R2-1: `Authorization: token abc`, `Authorization: Basic abc` (any length): the scheme word and a space, not `=` or `:`, come before the value.
-    /(Authorization["']?\s*[:=]\s*["']?(?:token|bearer|basic|digest|negotiate)\s+)[^\s"']+/gi,
-    // A secret's NAME, bare or quoted (a JSON key), then `=` or `:`, then its value: quoted (any length, spaces allowed) or bare (6+ characters).
-    new RegExp(`((?:["']?${SECRET_NAME}["']?)\\s*[=:]\\s*)(?:"[^"]*"|'[^']*'|\\S{6,})`, "gi"),
+    /(Bearer|Basic)\s{1,16}[A-Za-z0-9._~+\/=-]{12,}/gi,
+    // R3-2: `Authorization:` with ANY value (a scheme we do not know, no scheme, AWS4-HMAC-SHA256 ..., a Digest header with several fields): everything after the
+    // header name, to the end of the line. And `Cookie:` / `Set-Cookie:`, which carry session secrets.
+    /(Authorization["']?\s{0,16}[:=]\s{0,16}).*/gi,
+    /((?:Set-)?Cookie["']?\s{0,16}[:=]\s{0,16}).*/gi,
+    // A secret's NAME, bare or quoted (a JSON key), then `=`, `:`, `:=` or `=>`, then its value: quoted (any length, spaces and escaped quotes allowed: the whole
+    // quoted value goes) or bare (6+ characters).
+    new RegExp(`((?:["']?${SECRET_NAME}["']?)\\s{0,16}(?::=|=>|[=:])\\s{0,16})(?:"(?:[^"\\\\]|\\\\.){0,4096}"|'[^']{0,4096}'|\\S{6,})`, "gi"),
     // L3: the AWS secret key's own name, any case, quoted or not, `=` or `:` (also as JSON). Kept as it was in batch 4 (the name pattern above also covers it).
-    /(aws_secret_access_key["']?\s*[=:]\s*)["']?[^\s"',]+["']?/gi,
-    // L3 + R2-1: credentials in a URL, `scheme://user:pass@host`; only the userinfo goes, the host stays so the log is still readable. A password may hold `@`:
-    // it runs to the LAST `@` before the host (the greedy part backs up to it).
-    /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s\/:@]+:[^\s\/]*(?=@[^@\s\/]*)/gi,
+    /(aws_secret_access_key["']?\s{0,16}[=:]\s{0,16})["']?[^\s"',]+["']?/gi,
+    // R3-2: command lines. `curl -u user:pass` (`--user`), `--password v` / `--password=v` (also passwd, passphrase, token, secret).
+    /(\s(?:-u|--user)(?:\s+|=))[^\s:]{1,256}:\S+/g,
+    /(--(?:password|passwd|passphrase|token|secret)(?:\s+|=))\S+/gi,
+    // L3 + R2-1 + R3-2: credentials in a URL, `scheme://user:pass@host`, also with an EMPTY user (`redis://:pw@host`); only the userinfo goes, the host stays so the
+    // log is still readable. A password may hold `@`: it runs to the LAST `@` before the host (the greedy part backs up to it). The scheme part is at most 32 characters.
+    /(\b[a-z][a-z0-9+.-]{0,31}:\/\/)[^\s\/:@]{0,256}:[^\s\/]{0,2048}(?=@[^@\s\/]*)/gi,
 ];
 // L3: terminal colour and title codes (CSI and OSC sequences). A token with a colour code in the middle of it would not match any pattern above.
 const ANSI = /\u001b\[[0-9;?]*[ -\/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
@@ -1526,12 +1543,16 @@ const KEY_END = /-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----/;
  * (so a code inside a token cannot hide it; the codes are dropped from what is kept as well, a deploy log loses its colours and no escape code reaches the
  * card, the result or the log file), then token patterns, URL credentials and the AWS secret key replaced by `[redacted]`, and every line of a private-key
  * block (OpenSSH, RSA, PGP, ...) replaced by one marker (the state of an open key block is kept between lines).
+ * @param o - TEST-ONLY: `maxLine` replaces the 8 KB cut (a test raises it to measure the patterns alone, without the cut that also protects them)
  * @returns a function taking a line and returning its redacted form
  */
-function createRedactor() {
+function createRedactor(o = {}) {
+    const maxLine = o.maxLine ?? MAX_LINE;
     let inKey = false;
     return (raw) => {
-        const line = raw.replace(ANSI, "").replace(INVISIBLE, "");
+        // R3-1: a hostile line is cut BEFORE any pattern runs, so the work is bounded whatever the child prints; the cut is said in what is kept. (A secret that straddles the
+        // cut is left as a fragment of its first part only: the rest of the line is dropped, not shown.)
+        const line = (raw.length > maxLine ? raw.slice(0, maxLine) + " [line cut at 8 KB]" : raw).replace(ANSI, "").replace(INVISIBLE, "");
         if (inKey) {
             if (KEY_END.test(line))
                 inKey = false;
@@ -1559,12 +1580,30 @@ function runCommand(spawnImpl, argv, env, onLine) {
             return resolve(-1); // an absolute path only: never a name looked up on PATH
         let tail = "";
         let done = false;
-        const feed = (b) => { tail += String(b); let i; while ((i = tail.indexOf("\n")) >= 0) {
-            onLine(tail.slice(0, i).replace(/\r$/, ""));
-            tail = tail.slice(i + 1);
-        } };
+        // A line that grows past MAX_LINE with no newline is handed on cut (one char over, so the redactor marks it) and the rest of it is dropped up to the next
+        // newline: the buffer never holds more than a line's worth, whatever the child prints (R3-1).
+        let skipping = false;
+        const feed = (b) => {
+            tail += String(b);
+            let i;
+            while ((i = tail.indexOf("\n")) >= 0) {
+                const l = tail.slice(0, i);
+                tail = tail.slice(i + 1);
+                if (skipping)
+                    skipping = false;
+                else
+                    onLine(l.replace(/\r$/, ""));
+            }
+            if (skipping)
+                tail = "";
+            else if (tail.length > MAX_LINE) {
+                onLine(tail.slice(0, MAX_LINE + 1));
+                tail = "";
+                skipping = true;
+            }
+        };
         const finish = (code) => { if (done)
-            return; done = true; clearTimeout(timer); if (tail)
+            return; done = true; clearTimeout(timer); if (tail && !skipping)
             onLine(tail); resolve(code); };
         let child;
         try {
@@ -1585,7 +1624,12 @@ function runCommand(spawnImpl, argv, env, onLine) {
 }
 /** Thrown by an effect when the range needs more lookups than MAX_LOOKUPS: the request is refused with a plain sentence, nothing is checked half-way. */
 class RangeTooLarge extends Error {
-    constructor() { super(`more than ${MAX_LOOKUPS} lookups`); this.name = "RangeTooLarge"; }
+    why;
+    constructor(why = `it needs more than ${MAX_LOOKUPS} GitHub lookups`) {
+        super(why);
+        this.why = why;
+        this.name = "RangeTooLarge";
+    }
 }
 /** Thrown by an effect that could not reach GitHub or the gate at all (no network, gh missing, a timeout): the person is told to check the connection, nothing shipped. */
 class CouldNotConnect extends Error {
@@ -1663,6 +1707,8 @@ function createActionBook(o) {
         }
     }
     const newId = o.newId ?? (() => crypto.randomBytes(12).toString("hex"));
+    const reused = new Map();
+    const checkTimes = [];
     const sha256 = (t) => crypto.createHash("sha256").update(t).digest("hex");
     /**
      * The checks of the ship, run THREE times on the same code: at the request, at the approval click, and just before the ship act (L1: a check
@@ -1707,7 +1753,7 @@ function createActionBook(o) {
     /** The sentence for a check that threw. A failure to reach GitHub or the gate at all is said plainly and flagged `couldNotConnect` (M11); nothing shipped either way. */
     function failText(a, e) {
         if (e instanceof RangeTooLarge)
-            return `The range is too large to check (it needs more than ${MAX_LOOKUPS} pull request, review and permission lookups); ship a smaller range.`;
+            return `The range is too large to check (${e.why}); ship a smaller range.`;
         if (e instanceof CouldNotConnect) {
             a.couldNotConnect = true;
             return `Could not reach GitHub or the server (${e.message}). Check the network (and Tailscale), then ask again. Nothing was shipped.`;
@@ -1717,7 +1763,36 @@ function createActionBook(o) {
     /** Check 1 of 3, at the request: the checks plus the change-log dry run; fills the card. Returns a reason when the request must be refused (no card). */
     async function precheck(a) {
         const sha = a.args.sha;
-        const v = await verify(sha);
+        // R3-4: GitHub is not asked more than the person's rate limit allows. The same kind and arguments within CHECK_REUSE_MS reuse the last request-time check (card
+        // and click still re-check FRESH, below: only the request is throttled), and at most CHECKS_PER_MINUTE request-time checks actually run per minute per bridge.
+        const key = `${a.kind}|${canonicalJson(a.args)}`;
+        const t = now().getTime();
+        let hit = reused.get(key);
+        if (hit && t - hit.at >= CHECK_REUSE_MS) {
+            reused.delete(key);
+            hit = undefined;
+        }
+        if (!hit) {
+            while (checkTimes.length > 0 && t - checkTimes[0] >= 60_000)
+                checkTimes.shift();
+            if (checkTimes.length >= CHECKS_PER_MINUTE)
+                return "The range was checked too often; try again in a minute.";
+            checkTimes.push(t);
+            let out;
+            try {
+                out = { v: await verify(sha) };
+            }
+            catch (e) {
+                out = { err: e };
+            }
+            hit = { at: t, out };
+            reused.set(key, hit);
+            while (reused.size > 50)
+                reused.delete(reused.keys().next().value);
+        }
+        if ("err" in hit.out)
+            throw hit.out.err;
+        const v = hit.out.v;
         if (v.reason !== null)
             return v.reason;
         const { live, r, ci } = v;
@@ -2056,6 +2131,9 @@ function realShipDeps(r) {
             items.push(...got);
             if (got.length < GH_PAGE || items.length >= want)
                 break;
+            // R3-5: the last page we are allowed to read is still full, so there may be more that we never saw (a late CHANGES_REQUESTED, a dismissal): fail closed.
+            if (n === GH_MAX_PAGES)
+                throw new RangeTooLarge(`a list has ${GH_MAX_PAGES * GH_PAGE} or more entries, too many to read`);
         }
         return { items, first };
     }
@@ -2085,15 +2163,16 @@ function realShipDeps(r) {
             if (relation !== "ahead" || aheadBy < 0 || aheadBy > MAX_RANGE_COMMITS)
                 return { relation, prs: [], aheadBy, commits: [], noPr: [], mergeBase };
             // No `want`: read to the last page, so a list longer than `ahead_by` shows up as a difference instead of being cut off where it would agree.
-            const listed = await all(cmp, (p) => p.commits);
+            // F4, R3-4: every GitHub call of this check is counted (the compare pages, each commit's pull request list, each pull request, review page and permission lookup);
+            // past MAX_LOOKUPS the check stops and refuses.
+            let lookups = 1; // the compare probe above
+            const tick = () => { if (++lookups > MAX_LOOKUPS)
+                throw new RangeTooLarge(); };
+            const listed = await all(cmp, (p) => p.commits, Infinity, tick);
             const commits = listed.items.map((c) => String(c.sha));
             // A list that is already unsound is refused whatever the pull requests say: no lookups are spent on it.
             if (commitListProblem(live, sha, aheadBy, commits, mergeBase))
                 return { relation, prs: [], aheadBy, commits, noPr: [], mergeBase };
-            // F4: every pull request, review page and permission lookup is counted; past MAX_LOOKUPS the check stops and refuses (the commit listing is bounded by MAX_RANGE_COMMITS).
-            let lookups = 0;
-            const tick = () => { if (++lookups > MAX_LOOKUPS)
-                throw new RangeTooLarge(); };
             // Write access per reviewer, asked once per range check and never kept across checks (a permission can be taken away between two checks).
             const perms = new Map();
             const canWrite = (login) => {
@@ -2109,7 +2188,7 @@ function realShipDeps(r) {
             const noPr = [];
             for (const sha1 of commits) {
                 let covered = false; // a merge commit made by GitHub's "Merge pull request" counts through the PR GitHub links to it (guess; empty fails closed)
-                for (const p of (await all(`repos/${repo}/commits/${sha1}/pulls`, (x) => x)).items) {
+                for (const p of (await all(`repos/${repo}/commits/${sha1}/pulls`, (x) => x, Infinity, tick)).items) {
                     if (!prs.has(p.number)) {
                         tick();
                         const full = await gh(`repos/${repo}/pulls/${p.number}`);
