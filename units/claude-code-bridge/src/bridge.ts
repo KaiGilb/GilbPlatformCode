@@ -1749,22 +1749,22 @@ export function protectedPlaces(home: string, extra: readonly string[] = [], rea
 }
 
 /** Splits a path into its names. On Windows both `\` and `/` separate; elsewhere only `/` does (a backslash is a name character there). */
-const pathNames = (p: string): string[] => p.split(path.sep === "\\" ? /[\\/]+/ : /\/+/).filter((x) => x !== "");
+const pathNames = (p: string, P: typeof path = path): string[] => p.split(P.sep === "\\" ? /[\\/]+/ : /\/+/).filter((x) => x !== "");
 /** A path as the system would reach it: every link followed (a link whose target is missing resolves to where the target would be), `..` applied after the links. */
-export function resolveThroughLinks(p: string): string {
-  // An absolute path starts at its root ("/" or "C:\\"); the root is not a name to walk.
-  const root0 = path.isAbsolute(p) ? path.parse(p).root : "/";
-  const parts = pathNames(p.slice(path.isAbsolute(p) ? root0.length : 0));
+export function resolveThroughLinks(p: string, P: typeof path = path): string {
+  // An absolute path starts at its root ("/" or "C:\\"); the root is not a name to walk. `P` is the path module of the platform the text is from (tests run the Windows branch on any host).
+  const root0 = P.isAbsolute(p) ? P.parse(p).root : "/";
+  const parts = pathNames(p.slice(P.isAbsolute(p) ? root0.length : 0), P);
   let cur = root0;
   let hops = 0;
   while (parts.length > 0) {
     const seg = parts.shift()!;
     if (seg === ".") continue;
     if (seg === "..") {
-      cur = path.dirname(cur);
+      cur = P.dirname(cur);
       continue;
     }
-    const next = path.join(cur, seg);
+    const next = P.join(cur, seg);
     let target: string | null = null;
     try {
       if (fs.lstatSync(next).isSymbolicLink()) target = fs.readlinkSync(next);
@@ -1772,9 +1772,9 @@ export function resolveThroughLinks(p: string): string {
       /* does not exist: kept as written */
     }
     if (target !== null) {
-      if (++hops > 40) return path.join(cur, seg, ...parts); // a loop: stop following, keep the rest
-      if (path.isAbsolute(target)) cur = path.parse(target).root;
-      parts.unshift(...pathNames(path.isAbsolute(target) ? target.slice(path.parse(target).root.length) : target));
+      if (++hops > 40) return P.join(cur, seg, ...parts); // a loop: stop following, keep the rest
+      if (P.isAbsolute(target)) cur = P.parse(target).root;
+      parts.unshift(...pathNames(P.isAbsolute(target) ? target.slice(P.parse(target).root.length) : target, P));
     } else {
       cur = next;
     }
@@ -2441,8 +2441,9 @@ export function seedAccessFile(stateDir: string, wantComputer: boolean, platform
 /** `dev:ino` of a path (what it leads to, or the link itself when `follow` is false), or null when it does not exist or the disk gives no id. */
 function diskIdentity(p: string, follow: boolean): string | null {
   try {
-    const st = follow ? fs.statSync(p) : fs.lstatSync(p);
-    return st.ino ? `${st.dev}:${st.ino}` : null;
+    // bigint: a Windows file index is 64 bits and would lose digits as a number. An id is used only when BOTH parts are non-zero (a disk that gives no id says 0).
+    const st = follow ? fs.statSync(p, { bigint: true }) : fs.lstatSync(p, { bigint: true });
+    return st.ino !== 0n && st.dev !== 0n ? `${st.dev}:${st.ino}` : null;
   } catch {
     return null;
   }
@@ -2453,21 +2454,23 @@ export function stateDirProblem(stateDir: string, workspace: string | undefined,
   const P = platform === "win32" ? path.win32 : path;
   // Case on a case-insensitive disk, and Unicode spelling (composed or decomposed: macOS keeps both names for one folder).
   const fold = (r: string) => (ci ? r.toLowerCase() : r).normalize("NFC");
-  const norm = (p: string) => fold(resolveThroughLinks(P.resolve(p)));
+  const norm = (p: string) => fold(resolveThroughLinks(P.resolve(p), P));
   /** The path as written (made absolute, `..` folded, NO link followed): a link in it can be re-pointed later by whoever may write there. */
   const lit = (p: string) => fold(P.resolve(p));
   const inside = (child: string, parent: string) => child === parent || child.startsWith(parent.endsWith(P.sep) ? parent : parent + P.sep);
   // The literal path (and so every ancestor of it) AND the resolved path: either one inside a code place refuses.
-  const sds = [norm(stateDir), lit(stateDir)];
-  const within = (root: string) => { const rs = [norm(root), lit(root)]; return sds.some((s) => rs.some((r) => inside(s, r))); };
+  // `nat`: the spelling the disk itself holds (on Windows the long name for an 8.3 short one like RUNNER~1, the drive letter's case), where there is a disk to ask.
+  const real = identityOf !== diskIdentity || (platform === "win32") === (process.platform === "win32");
+  const nat = (p: string): string[] => { if (!real) return []; try { return [fold(fs.realpathSync.native(P.resolve(p)))]; } catch { return []; } };
+  const sds = [norm(stateDir), lit(stateDir), ...nat(stateDir)];
+  const within = (root: string) => { const rs = [norm(root), lit(root), ...nat(root)]; return sds.some((s) => rs.some((r) => inside(s, r))); };
   // By IDENTITY too (spelling-proof): the device:inode of the state folder and of every ancestor of it, along the path as written (each name looked at itself and
   // as it leads on) and along the resolved path; the code folder's or ~/Developer's own id among them means the state folder is inside it.
-  const real = !(platform === "win32" || process.platform === "win32");
   const ancestorIds = new Set<string>();
   if (real) {
     const chain = (p: string) => { const out: string[] = []; for (let c = P.resolve(p); ; ) { out.push(c); const up = P.dirname(c); if (up === c) break; c = up; } return out; };
     for (const c of chain(stateDir)) for (const follow of [false, true]) { const id = identityOf(c, follow); if (id) ancestorIds.add(id); }
-    for (const c of chain(resolveThroughLinks(P.resolve(stateDir)))) { const id = identityOf(c, true); if (id) ancestorIds.add(id); }
+    for (const c of chain(resolveThroughLinks(P.resolve(stateDir), P))) { const id = identityOf(c, true); if (id) ancestorIds.add(id); }
   }
   const sameFolder = (root: string) => { if (!real) return false; const id = identityOf(P.resolve(root), true); return id !== null && ancestorIds.has(id); };
   if (workspace && (within(workspace) || sameFolder(workspace))) return `The state folder ${stateDir} is inside the code folder, where a code turn can change it. Choose a --state-dir outside it.`;
@@ -3217,8 +3220,8 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** `dev:ino` of a path that is a plain directory (a link, a file or a missing path gives null; nothing is followed). */
   const folderIdNow = (p: string): string | null => {
     try {
-      const st = fs.lstatSync(p);
-      return st.isDirectory() && st.ino ? `${st.dev}:${st.ino}` : null;
+      const st = fs.lstatSync(p, { bigint: true });
+      return st.isDirectory() && st.ino !== 0n ? `${st.dev}:${st.ino}` : null;
     } catch {
       return null;
     }
@@ -3236,7 +3239,8 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** The checks themselves, asked afresh at every use (no remembered "ok"): a link can be re-pointed at any time. `ids` = also compare the folders' device:inode with start. */
   const grantsOffCore = (ids: boolean): string => {
     if (!opts.stateDir) return "";
-    const areas = opts.sandboxWritableAreas ?? writableAreas(home, workspace?.path ?? "", sandboxTmpDirs());
+    const winTemp = platform === "win32" ? [envGet(env, "TEMP") ?? "", envGet(env, "TMP") ?? ""].filter((x) => x && path.win32.isAbsolute(x)) : [];
+    const areas = opts.sandboxWritableAreas ?? writableAreas(home, workspace?.path ?? "", [...sandboxTmpDirs(), ...winTemp]);
     const why = stateDirProblem(path.resolve(opts.stateDir), workspace?.path || undefined, home, platform, undefined, [...areas, ...areas.map((a) => (a ? resolveThroughLinks(a) : a))]);
     if (why) return why;
     if (resolveThroughLinks(path.resolve(opts.stateDir)) !== stateRealAtStart) return `The state folder ${opts.stateDir} now leads to a different place than when the bridge started (a link was changed), so no stored grant can be trusted. Restart the bridge.`;

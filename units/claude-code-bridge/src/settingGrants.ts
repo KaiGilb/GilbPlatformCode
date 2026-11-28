@@ -290,6 +290,8 @@ export interface GrantBookOptions {
   now?: () => Date;
   realpath?: Realpath;
   log?: (s: string) => void;
+  /** TEST-ONLY: act as a system without O_NOFOLLOW (Windows has none): the link checks must then hold on lstat alone. */
+  noNoFollow?: boolean;
   /** TEST-ONLY: the temp file name of an atomic write (default: the file name plus 16 random bytes in hex). */
   tempName?: (file: string) => string;
 }
@@ -318,6 +320,8 @@ export function createGrantBook(o: GrantBookOptions) {
   // How many request_setting calls each running turn has made (refused ones too); a turn's count is dropped when the turn ends.
   const calls = new Map<string, number>();
   const secretFile = path.join(storeFolder(o.stateDir), SECRET_FILE);
+  /** O_NOFOLLOW where the system has it; Windows has not, so every open below is also preceded by an lstat that refuses a link or a non-regular file. */
+  const NOFOLLOW = o.noNoFollow ? 0 : (fs.constants.O_NOFOLLOW ?? 0);
   // The copy in memory: the secret (null until one exists) and each project's entries.
   let keyMem: Buffer | null = null;
   let grantsMem = new Map<string, unknown[]>();
@@ -341,14 +345,20 @@ export function createGrantBook(o: GrantBookOptions) {
   function readFileSafe(file: string, max: number): Buffer | null {
     let fd = -1;
     try {
+      // A link or anything that is not a regular file is refused before it is opened (this is the only link check where there is no O_NOFOLLOW, as on Windows).
+      const ls = fs.lstatSync(file, { bigint: true });
+      if (!ls.isFile()) return null;
       // O_NONBLOCK: opening a FIFO must not wait for a writer (that would stop the whole bridge); anything that is not a regular file is refused just below.
-      fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-      const st = fs.fstatSync(fd);
+      fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0));
+      const st = fs.fstatSync(fd, { bigint: true });
       if (!st.isFile()) return null;
-      if (process.platform !== "win32" && st.nlink > 1) { warnOnce(file, "has more than one name (a hard link)"); return null; }
-      if (st.size > max) { warnOnce(file, `is larger than ${max} bytes`); return null; }
-      const buf = Buffer.alloc(st.size);
-      const n = fs.readSync(fd, buf, 0, st.size, 0);
+      if (ls.ino !== 0n && st.dev !== 0n && (st.ino !== ls.ino || st.dev !== ls.dev)) return null; // not the file that was looked at: swapped in between
+      // The link count is real on NTFS too (Node reports NumberOfLinks), so a second name is refused on every platform.
+      if (st.nlink > 1n) { warnOnce(file, "has more than one name (a hard link)"); return null; }
+      if (st.size > BigInt(max)) { warnOnce(file, `is larger than ${max} bytes`); return null; }
+      const size = Number(st.size);
+      const buf = Buffer.alloc(size);
+      const n = fs.readSync(fd, buf, 0, size, 0);
       return buf.subarray(0, n);
     } catch {
       return null;
@@ -372,7 +382,7 @@ export function createGrantBook(o: GrantBookOptions) {
     fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
     destinationOk(f);
     const tmp = tempName(f);
-    const fd = fs.openSync(tmp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    const fd = fs.openSync(tmp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | NOFOLLOW, 0o600);
     try {
       fs.writeFileSync(fd, data);
       fs.fsyncSync(fd);
@@ -394,11 +404,14 @@ export function createGrantBook(o: GrantBookOptions) {
   function secretState(key: Buffer): "same" | "missing" | "bad" {
     let fd = -1;
     try {
-      fd = fs.openSync(secretFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-      const st = fs.fstatSync(fd);
-      if (!st.isFile() || (process.platform !== "win32" && st.nlink > 1) || st.size !== key.length) return "bad";
-      const buf = Buffer.alloc(st.size);
-      fs.readSync(fd, buf, 0, st.size, 0);
+      const ls = fs.lstatSync(secretFile, { bigint: true }); // ENOENT here is "missing"; a link or a non-regular file is "bad" (no O_NOFOLLOW on Windows)
+      if (!ls.isFile()) return "bad";
+      fd = fs.openSync(secretFile, fs.constants.O_RDONLY | NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0));
+      const st = fs.fstatSync(fd, { bigint: true });
+      if (!st.isFile() || st.nlink > 1n || Number(st.size) !== key.length) return "bad";
+      if (ls.ino !== 0n && st.dev !== 0n && (st.ino !== ls.ino || st.dev !== ls.dev)) return "bad";
+      const buf = Buffer.alloc(key.length);
+      fs.readSync(fd, buf, 0, key.length, 0);
       return crypto.timingSafeEqual(buf, key) ? "same" : "bad";
     } catch (e) {
       return (e as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "bad";

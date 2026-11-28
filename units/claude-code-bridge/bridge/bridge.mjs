@@ -856,6 +856,8 @@ function createGrantBook(o) {
     // How many request_setting calls each running turn has made (refused ones too); a turn's count is dropped when the turn ends.
     const calls = new Map();
     const secretFile = path.join(storeFolder(o.stateDir), SECRET_FILE);
+    /** O_NOFOLLOW where the system has it; Windows has not, so every open below is also preceded by an lstat that refuses a link or a non-regular file. */
+    const NOFOLLOW = o.noNoFollow ? 0 : (fs.constants.O_NOFOLLOW ?? 0);
     // The copy in memory: the secret (null until one exists) and each project's entries.
     let keyMem = null;
     let grantsMem = new Map();
@@ -879,21 +881,29 @@ function createGrantBook(o) {
     function readFileSafe(file, max) {
         let fd = -1;
         try {
+            // A link or anything that is not a regular file is refused before it is opened (this is the only link check where there is no O_NOFOLLOW, as on Windows).
+            const ls = fs.lstatSync(file, { bigint: true });
+            if (!ls.isFile())
+                return null;
             // O_NONBLOCK: opening a FIFO must not wait for a writer (that would stop the whole bridge); anything that is not a regular file is refused just below.
-            fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-            const st = fs.fstatSync(fd);
+            fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0));
+            const st = fs.fstatSync(fd, { bigint: true });
             if (!st.isFile())
                 return null;
-            if (process.platform !== "win32" && st.nlink > 1) {
+            if (ls.ino !== 0n && st.dev !== 0n && (st.ino !== ls.ino || st.dev !== ls.dev))
+                return null; // not the file that was looked at: swapped in between
+            // The link count is real on NTFS too (Node reports NumberOfLinks), so a second name is refused on every platform.
+            if (st.nlink > 1n) {
                 warnOnce(file, "has more than one name (a hard link)");
                 return null;
             }
-            if (st.size > max) {
+            if (st.size > BigInt(max)) {
                 warnOnce(file, `is larger than ${max} bytes`);
                 return null;
             }
-            const buf = Buffer.alloc(st.size);
-            const n = fs.readSync(fd, buf, 0, st.size, 0);
+            const size = Number(st.size);
+            const buf = Buffer.alloc(size);
+            const n = fs.readSync(fd, buf, 0, size, 0);
             return buf.subarray(0, n);
         }
         catch {
@@ -932,7 +942,7 @@ function createGrantBook(o) {
         fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
         destinationOk(f);
         const tmp = tempName(f);
-        const fd = fs.openSync(tmp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+        const fd = fs.openSync(tmp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | NOFOLLOW, 0o600);
         try {
             fs.writeFileSync(fd, data);
             fs.fsyncSync(fd);
@@ -965,12 +975,17 @@ function createGrantBook(o) {
     function secretState(key) {
         let fd = -1;
         try {
-            fd = fs.openSync(secretFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-            const st = fs.fstatSync(fd);
-            if (!st.isFile() || (process.platform !== "win32" && st.nlink > 1) || st.size !== key.length)
+            const ls = fs.lstatSync(secretFile, { bigint: true }); // ENOENT here is "missing"; a link or a non-regular file is "bad" (no O_NOFOLLOW on Windows)
+            if (!ls.isFile())
                 return "bad";
-            const buf = Buffer.alloc(st.size);
-            fs.readSync(fd, buf, 0, st.size, 0);
+            fd = fs.openSync(secretFile, fs.constants.O_RDONLY | NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0));
+            const st = fs.fstatSync(fd, { bigint: true });
+            if (!st.isFile() || st.nlink > 1n || Number(st.size) !== key.length)
+                return "bad";
+            if (ls.ino !== 0n && st.dev !== 0n && (st.ino !== ls.ino || st.dev !== ls.dev))
+                return "bad";
+            const buf = Buffer.alloc(key.length);
+            fs.readSync(fd, buf, 0, key.length, 0);
             return crypto.timingSafeEqual(buf, key) ? "same" : "bad";
         }
         catch (e) {
@@ -2798,12 +2813,12 @@ export function protectedPlaces(home, extra = [], readdir = (p) => fs.readdirSyn
     return [...new Set(list)];
 }
 /** Splits a path into its names. On Windows both `\` and `/` separate; elsewhere only `/` does (a backslash is a name character there). */
-const pathNames = (p) => p.split(path.sep === "\\" ? /[\\/]+/ : /\/+/).filter((x) => x !== "");
+const pathNames = (p, P = path) => p.split(P.sep === "\\" ? /[\\/]+/ : /\/+/).filter((x) => x !== "");
 /** A path as the system would reach it: every link followed (a link whose target is missing resolves to where the target would be), `..` applied after the links. */
-export function resolveThroughLinks(p) {
-    // An absolute path starts at its root ("/" or "C:\\"); the root is not a name to walk.
-    const root0 = path.isAbsolute(p) ? path.parse(p).root : "/";
-    const parts = pathNames(p.slice(path.isAbsolute(p) ? root0.length : 0));
+export function resolveThroughLinks(p, P = path) {
+    // An absolute path starts at its root ("/" or "C:\\"); the root is not a name to walk. `P` is the path module of the platform the text is from (tests run the Windows branch on any host).
+    const root0 = P.isAbsolute(p) ? P.parse(p).root : "/";
+    const parts = pathNames(p.slice(P.isAbsolute(p) ? root0.length : 0), P);
     let cur = root0;
     let hops = 0;
     while (parts.length > 0) {
@@ -2811,10 +2826,10 @@ export function resolveThroughLinks(p) {
         if (seg === ".")
             continue;
         if (seg === "..") {
-            cur = path.dirname(cur);
+            cur = P.dirname(cur);
             continue;
         }
-        const next = path.join(cur, seg);
+        const next = P.join(cur, seg);
         let target = null;
         try {
             if (fs.lstatSync(next).isSymbolicLink())
@@ -2825,10 +2840,10 @@ export function resolveThroughLinks(p) {
         }
         if (target !== null) {
             if (++hops > 40)
-                return path.join(cur, seg, ...parts); // a loop: stop following, keep the rest
-            if (path.isAbsolute(target))
-                cur = path.parse(target).root;
-            parts.unshift(...pathNames(path.isAbsolute(target) ? target.slice(path.parse(target).root.length) : target));
+                return P.join(cur, seg, ...parts); // a loop: stop following, keep the rest
+            if (P.isAbsolute(target))
+                cur = P.parse(target).root;
+            parts.unshift(...pathNames(P.isAbsolute(target) ? target.slice(P.parse(target).root.length) : target, P));
         }
         else {
             cur = next;
@@ -3595,8 +3610,9 @@ export function seedAccessFile(stateDir, wantComputer, platform = process.platfo
 /** `dev:ino` of a path (what it leads to, or the link itself when `follow` is false), or null when it does not exist or the disk gives no id. */
 function diskIdentity(p, follow) {
     try {
-        const st = follow ? fs.statSync(p) : fs.lstatSync(p);
-        return st.ino ? `${st.dev}:${st.ino}` : null;
+        // bigint: a Windows file index is 64 bits and would lose digits as a number. An id is used only when BOTH parts are non-zero (a disk that gives no id says 0).
+        const st = follow ? fs.statSync(p, { bigint: true }) : fs.lstatSync(p, { bigint: true });
+        return st.ino !== 0n && st.dev !== 0n ? `${st.dev}:${st.ino}` : null;
     }
     catch {
         return null;
@@ -3608,16 +3624,24 @@ export function stateDirProblem(stateDir, workspace, home, platform = process.pl
     const P = platform === "win32" ? path.win32 : path;
     // Case on a case-insensitive disk, and Unicode spelling (composed or decomposed: macOS keeps both names for one folder).
     const fold = (r) => (ci ? r.toLowerCase() : r).normalize("NFC");
-    const norm = (p) => fold(resolveThroughLinks(P.resolve(p)));
+    const norm = (p) => fold(resolveThroughLinks(P.resolve(p), P));
     /** The path as written (made absolute, `..` folded, NO link followed): a link in it can be re-pointed later by whoever may write there. */
     const lit = (p) => fold(P.resolve(p));
     const inside = (child, parent) => child === parent || child.startsWith(parent.endsWith(P.sep) ? parent : parent + P.sep);
     // The literal path (and so every ancestor of it) AND the resolved path: either one inside a code place refuses.
-    const sds = [norm(stateDir), lit(stateDir)];
-    const within = (root) => { const rs = [norm(root), lit(root)]; return sds.some((s) => rs.some((r) => inside(s, r))); };
+    // `nat`: the spelling the disk itself holds (on Windows the long name for an 8.3 short one like RUNNER~1, the drive letter's case), where there is a disk to ask.
+    const real = identityOf !== diskIdentity || (platform === "win32") === (process.platform === "win32");
+    const nat = (p) => { if (!real)
+        return []; try {
+        return [fold(fs.realpathSync.native(P.resolve(p)))];
+    }
+    catch {
+        return [];
+    } };
+    const sds = [norm(stateDir), lit(stateDir), ...nat(stateDir)];
+    const within = (root) => { const rs = [norm(root), lit(root), ...nat(root)]; return sds.some((s) => rs.some((r) => inside(s, r))); };
     // By IDENTITY too (spelling-proof): the device:inode of the state folder and of every ancestor of it, along the path as written (each name looked at itself and
     // as it leads on) and along the resolved path; the code folder's or ~/Developer's own id among them means the state folder is inside it.
-    const real = !(platform === "win32" || process.platform === "win32");
     const ancestorIds = new Set();
     if (real) {
         const chain = (p) => { const out = []; for (let c = P.resolve(p);;) {
@@ -3633,7 +3657,7 @@ export function stateDirProblem(stateDir, workspace, home, platform = process.pl
                 if (id)
                     ancestorIds.add(id);
             }
-        for (const c of chain(resolveThroughLinks(P.resolve(stateDir)))) {
+        for (const c of chain(resolveThroughLinks(P.resolve(stateDir), P))) {
             const id = identityOf(c, true);
             if (id)
                 ancestorIds.add(id);
@@ -4401,8 +4425,8 @@ export function createBridge(opts = {}) {
     /** `dev:ino` of a path that is a plain directory (a link, a file or a missing path gives null; nothing is followed). */
     const folderIdNow = (p) => {
         try {
-            const st = fs.lstatSync(p);
-            return st.isDirectory() && st.ino ? `${st.dev}:${st.ino}` : null;
+            const st = fs.lstatSync(p, { bigint: true });
+            return st.isDirectory() && st.ino !== 0n ? `${st.dev}:${st.ino}` : null;
         }
         catch {
             return null;
@@ -4422,7 +4446,8 @@ export function createBridge(opts = {}) {
     const grantsOffCore = (ids) => {
         if (!opts.stateDir)
             return "";
-        const areas = opts.sandboxWritableAreas ?? writableAreas(home, workspace?.path ?? "", sandboxTmpDirs());
+        const winTemp = platform === "win32" ? [envGet(env, "TEMP") ?? "", envGet(env, "TMP") ?? ""].filter((x) => x && path.win32.isAbsolute(x)) : [];
+        const areas = opts.sandboxWritableAreas ?? writableAreas(home, workspace?.path ?? "", [...sandboxTmpDirs(), ...winTemp]);
         const why = stateDirProblem(path.resolve(opts.stateDir), workspace?.path || undefined, home, platform, undefined, [...areas, ...areas.map((a) => (a ? resolveThroughLinks(a) : a))]);
         if (why)
             return why;
