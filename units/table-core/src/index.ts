@@ -31,6 +31,7 @@ export {
   ListTextError,
   listEditText,
   listEntries,
+  listProblem,
   listText,
   nextGridState,
   numberMarksOf,

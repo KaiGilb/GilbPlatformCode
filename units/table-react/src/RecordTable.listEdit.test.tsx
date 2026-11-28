@@ -211,7 +211,7 @@ describe("table-react: a list cell is typeable (step 4.2)", () => {
     render(<Host />);
     open();
     expect(() => type('"Smith, Jo')).not.toThrow();
-    expect(hint().textContent).toBe("1 entry: Smith, Jo");
+    expect(hint().textContent).toBe("Not a list yet: a quoted entry must end with a quote");
   });
 
   test("E5 clearing the input and Enter commits no value (null)", async () => {
@@ -248,5 +248,37 @@ describe("table-react: a list cell is typeable (step 4.2)", () => {
     key("r1", "Enter");
     expect(hasEditor()).toBe(false);
     expect(status()).toContain(READ_ONLY_REASON.link);
+  });
+
+  test("E9 an unclosed quote and Enter does not commit; the editor stays open with the text and says why", async () => {
+    render(<Host />);
+    open();
+    type('"abc');
+    fireEvent.keyDown(editor(), { key: "Enter" });
+    await settle();
+    expect(asked).toEqual([]);
+    expect(hasEditor()).toBe(true);
+    expect((editor() as HTMLInputElement).value).toBe('"abc');
+    expect(screen.getByTestId("record-table-editor-why").textContent).toBe("a quoted entry must end with a quote");
+  });
+
+  test("E10 the hint says the list is not readable yet instead of a count", () => {
+    render(<Host />);
+    open();
+    type('"abc');
+    expect(hint().textContent).toBe("Not a list yet: a quoted entry must end with a quote");
+  });
+
+  test("E11 closing the quote and Enter commits the text", async () => {
+    render(<Host />);
+    open();
+    type('"abc');
+    fireEvent.keyDown(editor(), { key: "Enter" });
+    await settle();
+    type('"abc"');
+    expect(hint().textContent).toBe("1 entry: abc");
+    fireEvent.keyDown(editor(), { key: "Enter" });
+    await settle();
+    expect(asked.map((a) => a.value)).toEqual(['"abc"']);
   });
 });

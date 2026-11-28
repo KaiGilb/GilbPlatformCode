@@ -228,6 +228,18 @@ export function listEditText(cell: Cell): string {
 }
 
 /**
+ * Why a list text cannot be read yet (a quote not closed, text after a closing quote), or `null` when it can. Never throws.
+ */
+export function listProblem(text: string): string | null {
+  try {
+    parseListText(text);
+    return null;
+  } catch (e) {
+    return e instanceof ListTextError ? e.message : "the list cannot be read";
+  }
+}
+
+/**
  * The entries a list text holds, for a live hint while it is typed. Empty entries are left out. Text that is not yet readable (a quote
  * still open) never throws here: the open quote is read as closed at the end, else the text is split at its commas.
  */
@@ -406,7 +418,11 @@ export function parseEdit(plan: EditPlan, text: string, locale: string): Parsed 
   else if (plan.editor === "choice") parsed = checkChoice(text, plan.options ?? []);
   else if (plan.editor === "checkbox") parsed = text === "" ? { ok: true, value: null } : text === "true" || text === "false" ? { ok: true, value: text === "true" } : { ok: false, why: `"${text}" is not yes or no` };
   // A list is handed on as typed: the host's store reads it by the same rule (`parseListText`), so the table never sends an array.
-  else if (plan.editor === "list") parsed = { ok: true, value: text.trim() === "" ? null : text };
+  // A text the card's list rule cannot read is refused here, so the editor stays open with it (as a number's does).
+  else if (plan.editor === "list") {
+    const problem = listProblem(text);
+    parsed = problem !== null ? { ok: false, why: problem } : { ok: true, value: text.trim() === "" ? null : text };
+  }
   else parsed = { ok: true, value: text === "" ? null : text };
   if (parsed.ok && parsed.value === null && plan.required) return { ok: false, why: `${plan.label} is required` };
   return parsed;

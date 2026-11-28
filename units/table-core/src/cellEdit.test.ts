@@ -22,6 +22,7 @@ import {
   keyAct,
   listEditText,
   listEntries,
+  listProblem,
   nextGridState,
   numberMarksOf,
   parseDateInput,
@@ -631,5 +632,20 @@ describe("cellEdit: a multi text field is a list (step 4.2)", () => {
   test("L11 listEntries never throws while a quote is still open (the hint reads it live)", () => {
     expect(() => listEntries('"Smith, Jo')).not.toThrow();
     expect(listEntries('"open')).toEqual(["open"]);
+  });
+  test("L12 parseEdit of a list with an unclosed quote is refused with the reason", () => {
+    const plan = planOf("a:account");
+    expect(parseEdit(plan, '"abc', "en")).toEqual({ ok: false, why: "a quoted entry must end with a quote" });
+    expect(parseEdit(plan, '"a" x', "en")).toEqual({ ok: false, why: "a quoted entry must be followed by a comma" });
+  });
+  test("L13 parseEdit of a readable list is still the raw text", () => {
+    const plan = planOf("a:account");
+    expect(parseEdit(plan, "a, b", "en")).toEqual({ ok: true, value: "a, b" });
+    expect(parseEdit(plan, '"Smith, John", x', "en")).toEqual({ ok: true, value: '"Smith, John", x' });
+  });
+  test("L14 listProblem is the reason a list text cannot be read, else null, and never throws", () => {
+    expect(listProblem('"abc')).toBe("a quoted entry must end with a quote");
+    expect(listProblem("a, b")).toBeNull();
+    expect(listProblem("")).toBeNull();
   });
 });

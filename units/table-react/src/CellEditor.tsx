@@ -8,7 +8,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { keyAct, listEntries, type EditPlan } from "@kaigilb/gilbplatformcode-table-core";
+import { keyAct, listEntries, listProblem, type EditPlan } from "@kaigilb/gilbplatformcode-table-core";
 
 /** Where the selection goes when an edit is finished. `stay`: the box was left by a click or a tap elsewhere. */
 export type AfterCommit = "down" | "up" | "right" | "left" | "stay";
@@ -170,6 +170,7 @@ export function CellEditor({ plan, initialText, selectAll, initialWhy = null, la
   };
   /** The entries a list text holds, read live; shown as text only. */
   const entries = useMemo(() => (isList ? listEntries(text) : []), [isList, text]);
+  const problem = useMemo(() => (isList ? listProblem(text) : null), [isList, text]);
   const long = isText && (initialText.length > LONG_TEXT || initialText.includes("\n"));
 
   return (
@@ -201,7 +202,7 @@ export function CellEditor({ plan, initialText, selectAll, initialWhy = null, la
       ) : null}
       {isList ? (
         <span className="block border-t border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-[12px] leading-[16px] text-[var(--ink-faint)]" data-testid="cell-list-hint">
-          {entries.length === 0 ? "No entries" : `${entries.length} ${entries.length === 1 ? "entry" : "entries"}: ${entries.join(" · ")}`}
+          {problem !== null ? `Not a list yet: ${problem}` : entries.length === 0 ? "No entries" : `${entries.length} ${entries.length === 1 ? "entry" : "entries"}: ${entries.join(" · ")}`}
         </span>
       ) : null}
       {isChoice ? (
