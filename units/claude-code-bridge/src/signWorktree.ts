@@ -1,0 +1,299 @@
+/**
+ * Sign worktree (0.4.3, batch 3 step S1): the bridge-owned checkout of the app's repository that a bridge signing request works in, and every check that
+ * must pass before anything in it is run.
+ *
+ * WHY THIS EXISTS: signing the bridge means running the app repo's own script with a private key in reach. A vendor pull request can change files in that
+ * repo, so the folder it runs in must be (1) made by the bridge, never the person's own working copy, (2) exactly the commit the person was shown on the
+ * card, (3) clean (nothing the pull request did not commit), and (4) carry the key-touching scripts byte for byte as they are on the main branch. Each
+ * refusal here says a plain reason; none of them runs anything from the checkout.
+ *
+ * Shape: one clone at `repoDir` (made from `remote`), and one DETACHED worktree per request at `<signRoot>/<requestId8>`, made when the request is created and
+ * removed when it ends. The repo path, the sign root and the remote URL are handed in by the host (this file names no host). Git is run through an injected
+ * runner (`GitRun`, no shell) so this file imports only fs and path, as the build requires (scripts/build-bridge.mjs, settingGrants.ts); `realGit` makes the real
+ * runner from `execFile`.
+ */
+import fs from "node:fs";
+import path from "node:path";
+
+/** What one git call gave back. `code` -1: git could not start. */
+export interface GitResult { code: number; stdout: string; stderr: string }
+/** Runs git with exactly these arguments (no shell) in `cwd` and never rejects. */
+export type GitRun = (args: string[], o: { cwd?: string | undefined }) => Promise<GitResult>;
+
+export interface SignWorktreeConfig {
+  /** The bridge's own clone (host-written SIGN_REPO_DIR). Never the person's working copy. */
+  repoDir: string;
+  /** The folder the per-request worktrees live in (host-written SIGN_ROOT; short on Windows). */
+  signRoot: string;
+  /** The URL the clone's origin must have (host-written GILBAPP_REMOTE), compared as a whole string. */
+  remote: string;
+  run: GitRun;
+  /** Test-only: the platform for case folding of paths. Default process.platform. */
+  platform?: string | undefined;
+  /** Files that must be identical to origin/main's. Default SCRIPT_FILES. */
+  scriptFiles?: readonly string[] | undefined;
+  /** Test-only: now, for the stale lock age. */
+  now?: (() => number) | undefined;
+}
+export type Res<T extends object = object> = ({ ok: true } & T) | { ok: false; reason: string };
+
+/** The scripts the byte computation and the key use (S0): the signer and the module it imports. Identical to origin/main's, or no signing. */
+export const SCRIPT_FILES: readonly string[] = ["scripts/sign-bridge.mjs", "scripts/bridge-selfupdate.mjs"];
+/** The only value package.json may have under scripts["sign-bridge"]. */
+export const SIGN_SCRIPT_LINE = "node scripts/sign-bridge.mjs";
+/** Paths git may report as ignored without a refusal. */
+export const IGNORED_ALLOWED: readonly string[] = ["node_modules/"];
+const SHA40 = /^[0-9a-f]{40}$/;
+const ID8 = /^[0-9a-f]{8}$/;
+const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/;
+const LOCK_STALE_MS = 15 * 60 * 1000;
+/** Options on every git call. Command-line `-c` beats the person's global git config, so a global core.autocrlf=true cannot change the bytes we sign (the signed file is hashed). */
+const GIT_BASE = ["-c", "core.longpaths=true", "-c", "core.autocrlf=false", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"];
+
+// --- Argument checks ------------------------------------------------------------------------------------------------
+
+/** @returns null when `b` is a branch name this file will pass to git, else the plain reason. Strict on purpose: it goes into a refspec. */
+export function checkBranch(b: unknown): string | null {
+  if (typeof b !== "string" || !BRANCH.test(b)) return "the branch name is not allowed (letters, digits, dot, dash, underscore and slash only, and it cannot start with a dash)";
+  if (b.includes("..") || b.includes("//") || b.endsWith("/") || b.endsWith(".") || b.endsWith(".lock") || /(^|\/)\./.test(b)) return "the branch name is not allowed (a dot or slash in a place git refuses)";
+  return null;
+}
+/** @returns null when `s` is a full lowercase 40-hex commit id, else the plain reason. */
+export function checkSha(s: unknown): string | null {
+  return typeof s === "string" && SHA40.test(s) ? null : "the commit id must be 40 lowercase hex characters";
+}
+/** The worktree folder of a request: its id's first 8 hex under the sign root. */
+export function worktreeDir(signRoot: string, requestId: string): string {
+  return path.join(signRoot, requestId.slice(0, 8));
+}
+
+// --- The real git runner ----------------------------------------------------------------------------------------------
+
+/**
+ * Makes the real runner. `execFileImpl` is node's execFile (handed in because this file cannot import child_process). Never a shell, never a prompt.
+ * @param o.env - the environment git runs in (default: ours)
+ */
+export function realGit(execFileImpl: typeof import("node:child_process").execFile, o: { gitPath?: string; env?: NodeJS.ProcessEnv } = {}): GitRun {
+  return (args, run) => new Promise((resolve) => {
+    try {
+      execFileImpl(o.gitPath ?? "git", args, { cwd: run.cwd, env: { ...(o.env ?? process.env), GIT_TERMINAL_PROMPT: "0" }, shell: false, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: "utf8", timeout: 120_000 }, (err, stdout, stderr) => {
+        const c = err ? (err as { code?: unknown }).code : 0;
+        resolve({ code: typeof c === "number" ? c : -1, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+      });
+    } catch (e) {
+      resolve({ code: -1, stdout: "", stderr: e instanceof Error ? e.message : String(e) });
+    }
+  });
+}
+
+const git = (cfg: SignWorktreeConfig, args: string[], cwd?: string) => cfg.run([...GIT_BASE, ...args], { cwd });
+const fold = (p: string, platform: string) => (platform === "win32" || platform === "darwin" ? p.toLowerCase() : p);
+const firstLine = (s: string) => s.trim().split("\n")[0]!.slice(0, 200);
+const fail = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
+const real = (p: string): string | null => { try { return fs.realpathSync.native(p); } catch { return null; } };
+/** True when `child` is strictly inside `root` (both already resolved). */
+function inside(root: string, child: string, platform: string): boolean {
+  const rel = path.relative(fold(root, platform), fold(child, platform));
+  return rel !== "" && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
+}
+
+// --- The lock around the shared clone -------------------------------------------------------------------------------------
+
+/** Runs `fn` holding `<repoDir>.lock` (created with the exclusive flag, so two bridges or two requests cannot fetch into the clone at once). A lock older than 15 minutes is a dead one and is replaced. */
+async function withLock<T extends object>(cfg: SignWorktreeConfig, fn: () => Promise<Res<T>>): Promise<Res<T>> {
+  const lock = `${cfg.repoDir}.lock`;
+  try { fs.mkdirSync(path.dirname(lock), { recursive: true }); } catch { /* the open below says it */ }
+  let fd: number | null = null;
+  for (let attempt = 0; attempt < 2 && fd === null; attempt++) {
+    try {
+      fd = fs.openSync(lock, "wx", 0o600);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return fail("could not take the lock on the signing clone");
+      let stale = false;
+      try { stale = (cfg.now?.() ?? Date.now()) - fs.statSync(lock).mtimeMs > LOCK_STALE_MS; } catch { /* gone: try again */ stale = true; }
+      if (!stale) return fail("another signing step is using the clone; try again in a minute");
+      try { fs.unlinkSync(lock); } catch { /* the next open decides */ }
+    }
+  }
+  if (fd === null) return fail("could not take the lock on the signing clone");
+  try {
+    return await fn();
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+    try { fs.unlinkSync(lock); } catch { /* ignore */ }
+  }
+}
+
+// --- The bridge's clone ---------------------------------------------------------------------------------------------------
+
+/** Makes the clone from the remote when it is missing, or checks the existing one is a git folder whose origin is the remote; then prunes worktrees whose folders are gone. */
+async function ensureClone(cfg: SignWorktreeConfig): Promise<Res> {
+  if (typeof cfg.remote !== "string" || cfg.remote === "" || cfg.remote.startsWith("-")) return fail("the app repository address is not set");
+  if (!fs.existsSync(cfg.repoDir)) {
+    fs.mkdirSync(path.dirname(cfg.repoDir), { recursive: true });
+    // --no-checkout: the clone's own working folder is never used; only worktrees are.
+    const c = await git(cfg, ["clone", "--no-checkout", "--", cfg.remote, cfg.repoDir]);
+    if (c.code !== 0) return fail(`could not clone the app repository (${firstLine(c.stderr) || "git failed"})`);
+  }
+  const top = await git(cfg, ["rev-parse", "--git-dir"], cfg.repoDir);
+  if (top.code !== 0) return fail("the signing clone is not a git folder");
+  const url = await git(cfg, ["config", "--get", "remote.origin.url"], cfg.repoDir);
+  if (url.code !== 0 || url.stdout.trim() !== cfg.remote) return fail("the signing clone's origin is not the app repository");
+  await git(cfg, ["config", "core.autocrlf", "false"], cfg.repoDir);
+  await git(cfg, ["config", "core.longpaths", "true"], cfg.repoDir);
+  await git(cfg, ["worktree", "prune"], cfg.repoDir);
+  return { ok: true };
+}
+
+/** Fetches the named branch and main into refs/remotes/origin/*. The branch was already checked. */
+async function fetchRefs(cfg: SignWorktreeConfig, branch: string): Promise<Res> {
+  const f = await git(cfg, ["fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`, "+refs/heads/main:refs/remotes/origin/main"], cfg.repoDir);
+  return f.code === 0 ? { ok: true } : fail(`could not fetch the branch (${firstLine(f.stderr) || "git failed"})`);
+}
+
+/** The commit the fetched branch points at now, or a refusal. */
+async function fetchedTip(cfg: SignWorktreeConfig, branch: string): Promise<Res<{ sha: string }>> {
+  const r = await git(cfg, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}^{commit}`], cfg.repoDir);
+  const sha = r.stdout.trim();
+  return r.code === 0 && SHA40.test(sha) ? { ok: true, sha } : fail("the branch is not on the app repository");
+}
+
+// --- Create and remove ----------------------------------------------------------------------------------------------------
+
+/**
+ * Makes the worktree for one request: clone if missing, fetch the branch, require that it still points at `sha` (the commit on the card), add a DETACHED
+ * worktree at that commit under the sign root, then run every preflight check once. A refusal removes what it made.
+ * @returns the worktree folder, or the plain reason
+ */
+export async function prepareWorktree(cfg: SignWorktreeConfig, a: { requestId: string; branch: string; sha: string }): Promise<Res<{ dir: string }>> {
+  const bad = checkBranch(a.branch) ?? checkSha(a.sha) ?? (ID8.test(String(a.requestId).slice(0, 8)) ? null : "the request id is not valid");
+  if (bad) return fail(bad);
+  const dir = worktreeDir(cfg.signRoot, a.requestId);
+  const made = await withLock(cfg, async () => {
+    const c = await ensureClone(cfg);
+    if (!c.ok) return c;
+    const f = await fetchRefs(cfg, a.branch);
+    if (!f.ok) return f;
+    const tip = await fetchedTip(cfg, a.branch);
+    if (!tip.ok) return tip;
+    if (tip.sha !== a.sha) return fail("the branch has a newer commit than the one on the card; ask again");
+    if (fs.existsSync(dir)) return fail("the signing folder for this request already exists");
+    fs.mkdirSync(cfg.signRoot, { recursive: true });
+    const w = await git(cfg, ["worktree", "add", "--detach", dir, a.sha], cfg.repoDir);
+    return w.code === 0 ? ({ ok: true } as Res) : fail(`could not make the signing folder (${firstLine(w.stderr) || "git failed"})`);
+  });
+  if (!made.ok) return made;
+  const pre = await preflight(cfg, { dir, branch: a.branch, sha: a.sha });
+  if (!pre.ok) {
+    await removeWorktree(cfg, dir);
+    return pre;
+  }
+  return { ok: true, dir };
+}
+
+/**
+ * Removes a request's worktree and prunes. Only a folder inside the sign root is touched; a link is unlinked, never followed.
+ * @returns ok, or why the folder could not be removed
+ */
+export async function removeWorktree(cfg: SignWorktreeConfig, dir: string): Promise<Res> {
+  const platform = cfg.platform ?? process.platform;
+  const rootReal = real(cfg.signRoot);
+  if (!rootReal || !inside(path.resolve(cfg.signRoot), path.resolve(dir), platform)) return fail("that folder is not inside the signing folder");
+  let st: fs.Stats | null = null;
+  try { st = fs.lstatSync(dir); } catch { /* already gone */ }
+  if (st?.isSymbolicLink()) {
+    try { fs.unlinkSync(dir); } catch { /* a junction on Windows needs rmdir */ try { fs.rmdirSync(dir); } catch { return fail("could not remove the link in the signing folder"); } }
+  } else if (st) {
+    const r = await git(cfg, ["worktree", "remove", "--force", dir], cfg.repoDir);
+    if (r.code !== 0) {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { return fail("could not remove the signing folder"); }
+    }
+  }
+  await git(cfg, ["worktree", "prune"], cfg.repoDir);
+  return fs.existsSync(dir) ? fail("the signing folder is still there") : { ok: true };
+}
+
+// --- Preflight --------------------------------------------------------------------------------------------------------------
+
+/**
+ * Every check that must pass just before the signer runs, in this order, each a plain refusal. Asks git afresh each time; remembers nothing.
+ *  1 arguments;  2 the folder is inside the sign root (by name);  3 it is not a link and its REAL path is inside the real sign root;
+ *  4 git's top level of it is that real path, and its git folder is the bridge clone's;  5 origin is the app repository;
+ *  6 FETCH the branch again: it must still point at exactly `sha`;  7 the folder's HEAD is `sha`, detached;
+ *  8 clean: no tracked or staged change, no untracked file, no ignored file outside IGNORED_ALLOWED, no hidden-change flag;
+ *  9 each script file has the same git object as origin/main's;  10 package.json's sign-bridge line is exactly SIGN_SCRIPT_LINE.
+ */
+export async function preflight(cfg: SignWorktreeConfig, a: { dir: string; branch: string; sha: string }): Promise<Res> {
+  const platform = cfg.platform ?? process.platform;
+  // --- 1 arguments ---
+  const bad = checkBranch(a.branch) ?? checkSha(a.sha);
+  if (bad) return fail(bad);
+  // --- 2 and 3 where the folder is ---
+  if (!inside(path.resolve(cfg.signRoot), path.resolve(a.dir), platform)) return fail("the signing folder is outside the signing area");
+  let st: fs.Stats;
+  try { st = fs.lstatSync(a.dir); } catch { return fail("the signing folder is missing"); }
+  if (st.isSymbolicLink()) return fail("the signing folder is a link, not a real folder");
+  if (!st.isDirectory()) return fail("the signing folder is not a folder");
+  // realpath, not path.resolve: a link anywhere on the way (not only at the end) must show as a different real path.
+  const rootReal = real(cfg.signRoot);
+  const dirReal = real(a.dir);
+  if (!rootReal || !dirReal || !inside(rootReal, dirReal, platform)) return fail("the signing folder's real location is outside the signing area");
+  // --- 4 git's view of it ---
+  const top = await git(cfg, ["rev-parse", "--show-toplevel"], a.dir);
+  const topReal = top.code === 0 ? real(top.stdout.trim()) : null;
+  if (!topReal || fold(topReal, platform) !== fold(dirReal, platform)) return fail("the signing folder is not the top of its own git checkout");
+  const common = await git(cfg, ["rev-parse", "--git-common-dir"], a.dir);
+  const commonReal = common.code === 0 ? real(path.resolve(a.dir, common.stdout.trim())) : null;
+  const cloneGit = real(path.join(cfg.repoDir, ".git"));
+  if (!commonReal || !cloneGit || fold(commonReal, platform) !== fold(cloneGit, platform)) return fail("the signing folder does not belong to the bridge's own clone");
+  // --- 5 origin ---
+  const url = await git(cfg, ["config", "--get", "remote.origin.url"], a.dir);
+  if (url.code !== 0 || url.stdout.trim() !== cfg.remote) return fail("the clone's origin is not the app repository");
+  // --- 6 fetch again: the card's commit must still be the branch's tip ---
+  const fetched = await withLock(cfg, async () => {
+    const f = await fetchRefs(cfg, a.branch);
+    return f.ok ? await fetchedTip(cfg, a.branch) : f;
+  });
+  if (!fetched.ok) return fetched;
+  // The FETCHED tip, not the folder's own HEAD: HEAD is what we made, it can never show that the branch moved on.
+  if (fetched.sha !== a.sha) return fail("the branch has a newer commit than the one on the card; ask again");
+  // --- 7 head ---
+  const head = await git(cfg, ["rev-parse", "HEAD"], a.dir);
+  if (head.code !== 0 || head.stdout.trim() !== a.sha) return fail("the signing folder is not at the commit on the card");
+  const sym = await git(cfg, ["symbolic-ref", "-q", "HEAD"], a.dir);
+  if (sym.code === 0) return fail("the signing folder is on a branch, not on the commit itself");
+  // --- 8 clean ---
+  const stat = await git(cfg, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"], a.dir);
+  if (stat.code !== 0) return fail("could not read the signing folder's state");
+  const parts = stat.stdout.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const e = parts[i]!;
+    if (e === "") continue;
+    const code = e.slice(0, 2);
+    const p = e.slice(3);
+    if (code[0] === "R" || code[0] === "C") i++; // a rename lists the old name next
+    if (code === "!!") {
+      if (!IGNORED_ALLOWED.some((ok) => p === ok || p.startsWith(ok))) return fail(`the signing folder has an ignored file that is not allowed: ${p.slice(0, 80)}`);
+      continue;
+    }
+    return fail(code === "??" ? `the signing folder has a file that is not in the commit: ${p.slice(0, 80)}` : `the signing folder has a change that is not in the commit: ${p.slice(0, 80)}`);
+  }
+  const flags = await git(cfg, ["ls-files", "-v"], a.dir);
+  if (flags.code !== 0) return fail("could not read the signing folder's index");
+  // A tracked file marked assume-unchanged (lowercase) or skip-worktree (S) would hide an edit from `status`.
+  const hidden = flags.stdout.split("\n").find((l) => /^[a-zS] /.test(l));
+  if (hidden) return fail(`a tracked file is marked as unchanged by hand: ${hidden.slice(2, 82)}`);
+  // --- 9 the scripts are main's ---
+  for (const f of cfg.scriptFiles ?? SCRIPT_FILES) {
+    const mine = await git(cfg, ["rev-parse", "--verify", "--quiet", `${a.sha}:${f}`], cfg.repoDir);
+    const main = await git(cfg, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/main:${f}`], cfg.repoDir);
+    if (mine.code !== 0 || main.code !== 0) return fail(`${f} is missing on the branch or on main`);
+    if (mine.stdout.trim() !== main.stdout.trim()) return fail(`${f} on the branch is not the same as on main`);
+  }
+  // --- 10 the one npm script ---
+  const pj = await git(cfg, ["show", `${a.sha}:package.json`], cfg.repoDir);
+  let line: unknown;
+  try { line = (JSON.parse(pj.stdout) as { scripts?: Record<string, unknown> }).scripts?.["sign-bridge"]; } catch { return fail("package.json on the branch cannot be read"); }
+  if (pj.code !== 0 || line !== SIGN_SCRIPT_LINE) return fail('package.json on the branch does not have the exact sign-bridge line "node scripts/sign-bridge.mjs"');
+  return { ok: true };
+}
