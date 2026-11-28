@@ -626,8 +626,10 @@ describe("pairing", () => {
       expect(res.status).toBe(401);
     }
     expect(bridge.pairingCode).not.toBe(code);
+    // the burned code is gone and, since 0.4.2, the door is shut for a while too: the old code gets 429, never a pairing
     const late = await fetch(`${base}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code }) });
-    expect(late.status).toBe(401);
+    expect(late.status).toBe(429);
+    expect((await late.json()).retryAfterSec).toBeGreaterThan(0);
   });
 
   it("unpair makes the secret useless", async () => {

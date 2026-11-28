@@ -3380,6 +3380,19 @@ export function codeTurnSettings(home, platform, extraDenyRead = [], approval = 
         },
     };
 }
+/**
+ * The bridge's own log files, which a sandboxed turn may neither read nor write: the service's output goes there, and a code turn that can read it learns what
+ * the bridge printed. macOS: the LaunchAgent's log (`~/Library/Logs/<name>.log`, the default or the label's) and every file that starts the same way (rotated or
+ * renamed copies). Windows: the whole folder of the supervisor's log (`bridge.log`, `.log.1`, each label's log, the launcher). Linux has no service, so no log file.
+ */
+export function bridgeLogPlaces(home, platform, label, env) {
+    if (platform === "win32")
+        return [path.win32.join(env.LOCALAPPDATA ?? path.win32.join(home, "AppData", "Local"), "gilb-claude-code-bridge")];
+    if (platform !== "darwin")
+        return [];
+    const logs = path.join(home, "Library", "Logs");
+    return [...new Set([path.join(logs, "gilb-claude-code-bridge.log"), path.join(logs, `${label}.log`), path.join(logs, "gilb-claude-code-bridge*"), path.join(logs, `${label}*`)])];
+}
 /** Where `~/.gilb-claude-code-bridge*` begins: the bridge's state folder, its file and any other install's folder. */
 const BRIDGE_STATE_PREFIX = ".gilb-claude-code-bridge";
 /** The connector's keys and script (`~/.gilb-connector*`): unreadable and unwritable in a sandboxed turn. */
@@ -4943,7 +4956,8 @@ export function createBridge(opts = {}) {
     /** zenity, found once at start in the two system folders (the test hook `which` stands in for the lookup). */
     const zenity = opts.zenityPath !== undefined ? opts.zenityPath : opts.which ? (opts.which("zenity") ? "/usr/bin/zenity" : null) : platform === "darwin" || platform === "win32" ? null : resolveZenity();
     /** The bridge's own state folder as it is on disk (a custom --state-dir too): barred to every code turn. */
-    const stateProtected = opts.stateDir ? [...new Set([path.resolve(opts.stateDir), resolveThroughLinks(path.resolve(opts.stateDir))])] : [];
+    // The state folder and the bridge's log files: unreadable and unwritable in a sandboxed turn, in both modes.
+    const stateProtected = [...(opts.stateDir ? [path.resolve(opts.stateDir), resolveThroughLinks(path.resolve(opts.stateDir))] : []), ...bridgeLogPlaces(home, codePlatform, opts.label ?? DEFAULT_LABEL, process.env)].filter((p, i, a) => a.indexOf(p) === i);
     const protectedExtra = [...(opts.extraProtected ?? []), ...stateProtected];
     const fileThere = (f) => { try {
         return fs.lstatSync(f, { throwIfNoEntry: false }) != null;
@@ -5557,6 +5571,15 @@ export function createBridge(opts = {}) {
     }
     let pairingCode = newPairingCode();
     let pairFailures = 0;
+    // The code lives 10 minutes (a code nobody typed is not left lying on a screen or in a scrollback for good), is single-use, and wrong guesses are
+    // rate-limited: after `maxPairFailures` wrong codes the code is replaced and EVERY pairing attempt waits 30 s, then 60 s, 120 s ... up to 10 minutes
+    // (a good pairing starts the count again). A local program can send guesses very fast, so the limit is by time, not by count alone.
+    const PAIR_LOCK_BASE_MS = 30_000;
+    const PAIR_LOCK_MAX_MS = 10 * 60_000;
+    const pairingCodeTtlMs = opts.pairingCodeTtlMs ?? 10 * 60_000;
+    let pairLockLevel = 0;
+    let pairLockedUntil = 0;
+    let pairingIssuedAt = (opts.now ?? Date.now)();
     const pairingTtlMs = opts.pairingTtlMs ?? PAIRING_TTL_MS;
     const maxPairings = opts.maxPairings ?? MAX_PAIRINGS;
     const now = opts.now ?? Date.now;
@@ -5588,6 +5611,7 @@ export function createBridge(opts = {}) {
             const lastUsed = Math.min(r.lastUsed, now()); // a time in the future cannot make a pairing immortal
             pairings.set(r.hash, {
                 origin: typeof r.origin === "string" ? r.origin : null,
+                authOrigin: typeof r.authOrigin === "string" ? r.authOrigin : null, // a pairing saved before 0.4.2 has none: it cannot approve a ship until made again
                 principalHash: typeof r.principalHash === "string" ? r.principalHash : null,
                 issued: r.issued,
                 lastUsed,
@@ -5614,7 +5638,7 @@ export function createBridge(opts = {}) {
             fs.chmodSync(dir, 0o700);
             const tmp = `${opts.pairingsFile}.${process.pid}.tmp`;
             fs.rmSync(tmp, { force: true });
-            const rows = [...pairings].map(([hash, p]) => ({ hash, origin: p.origin, principalHash: p.principalHash, issued: p.issued, lastUsed: p.lastUsed }));
+            const rows = [...pairings].map(([hash, p]) => ({ hash, origin: p.origin, authOrigin: p.authOrigin, principalHash: p.principalHash, issued: p.issued, lastUsed: p.lastUsed }));
             fs.writeFileSync(tmp, JSON.stringify({ version: 1, pairings: rows }), { mode: 0o600, flag: "wx" });
             fs.renameSync(tmp, opts.pairingsFile);
             for (const p of pairings.values())
@@ -5719,7 +5743,15 @@ export function createBridge(opts = {}) {
     function newPairing() {
         pairingCode = newPairingCode();
         pairFailures = 0;
-        log(`Pairing code: ${pairingCode}`);
+        pairingIssuedAt = now();
+        // The code is shown on the person's terminal screen only (the banner, or `--code`), never in a log: the service's output goes to a file.
+        log("pairing code issued (not logged)");
+    }
+    /** The live code: an expired one is replaced first. */
+    function liveCode() {
+        if (now() - pairingIssuedAt > pairingCodeTtlMs)
+            newPairing();
+        return pairingCode;
     }
     /** What `request_setting` answers the agent. Never holds the nonce or the hash; those go to the app only. */
     function requestSettingFor(turn, args) {
@@ -7405,8 +7437,8 @@ export function createBridge(opts = {}) {
         if (route === "/v1/actions/decline")
             return actionBook.decline(body.requestId, me) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
         if (route === "/v1/actions/approve") {
-            // The origin that counts is the one the pairing was ISSUED to (kept by the bridge), not a header of this request.
-            const r = actionBook.approve(body.requestId, body.hash, { pairingOrigin: pairings.get(me)?.origin ?? null, owner: me });
+            // The origin that counts is the REAL Origin header the pairing was made with (kept by the bridge): never the relay header, never a header of this request.
+            const r = actionBook.approve(body.requestId, body.hash, { pairingOrigin: pairings.get(me)?.authOrigin ?? null, owner: me });
             return r.ok ? json(res, 202, { status: r.status }) : json(res, r.status, { error: r.error });
         }
         return json(res, 404, { error: "No such route." });
@@ -8111,7 +8143,7 @@ export function createBridge(opts = {}) {
                 await lowerAccess(); // --unpair-all also puts the mode back to folder
                 return json(res, 200, { removed: n });
             }
-            return json(res, 200, { code: pairingCode });
+            return json(res, 200, { code: liveCode() });
         }
         if (req.method === "GET" && url.pathname === "/relay") {
             const { html, csp } = relayPage(allowedOrigins);
@@ -8140,6 +8172,9 @@ export function createBridge(opts = {}) {
             return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: filesOnlyFor(accessMode) ? { search: false, fetch: "off" } : { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] } }, ...(hasSecret(req, origin) ? { update: await updateHello(), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
         }
         if (req.method === "POST" && url.pathname === "/v1/pair") {
+            const waitMs = pairLockedUntil - now();
+            if (waitMs > 0)
+                return json(res, 429, { error: "Too many wrong codes. Wait, then ask for the code again.", retryAfterSec: Math.ceil(waitMs / 1000) });
             let body;
             try {
                 body = await readBody(req);
@@ -8149,21 +8184,25 @@ export function createBridge(opts = {}) {
             }
             if (typeof body.code !== "string")
                 return json(res, 400, { error: BAD_REQUEST });
-            if (normCode(body.code).length === 6 && normCode(body.code) === normCode(pairingCode)) {
+            if (normCode(body.code).length === 6 && normCode(body.code) === normCode(liveCode())) {
                 const secret = crypto.randomBytes(32).toString("hex");
                 const t = now();
                 const ph = typeof body.principalHash === "string" && /^[0-9a-f]{64}$/.test(body.principalHash) ? body.principalHash : null;
-                pairings.set(sha(secret).toString("hex"), { origin: origin ?? null, principalHash: ph, issued: t, lastUsed: t, saved: t });
+                pairings.set(sha(secret).toString("hex"), { origin: origin ?? null, authOrigin: typeof req.headers.origin === "string" ? req.headers.origin : null, principalHash: ph, issued: t, lastUsed: t, saved: t });
                 while (pairings.size > maxPairings)
                     dropOldest();
                 savePairings();
+                pairLockLevel = 0;
                 newPairing(); // single use: the next tab needs the next code
                 return json(res, 200, { secret });
             }
             pairFailures += 1;
-            if (pairFailures >= maxPairFailures)
-                newPairing(); // brute force burns the code
-            return json(res, 401, { error: "That code is not right. Look at the code in the terminal where the bridge runs." });
+            if (pairFailures >= maxPairFailures) {
+                newPairing(); // brute force burns the code, and the door shuts for a while, longer each time
+                pairLockLevel += 1;
+                pairLockedUntil = now() + Math.min(PAIR_LOCK_BASE_MS * 2 ** (pairLockLevel - 1), PAIR_LOCK_MAX_MS);
+            }
+            return json(res, 401, { error: "That code is not right, or it has expired (a code lives 10 minutes). Run the bridge with --code in a terminal to see the current one." });
         }
         if (url.pathname.startsWith("/v1/")) {
             if (!hasSecret(req, origin))
@@ -8451,7 +8490,7 @@ export function createBridge(opts = {}) {
             return pairings.size;
         },
         get pairingCode() {
-            return pairingCode;
+            return liveCode();
         },
         /** The code folder now in use (given, stored or chosen), or null. */
         get workspacePath() {
@@ -8735,7 +8774,7 @@ export async function serviceInstall(opts, deps) {
     if (opts.access === undefined)
         seedAccessFile(f.stateDir, opts.fullAccess, "darwin");
     if (!fs.existsSync(f.logFile))
-        fs.writeFileSync(f.logFile, "", { mode: 0o600 }); // the log shows the pairing code: this user only
+        fs.writeFileSync(f.logFile, "", { mode: 0o600 }); // the service output goes here; it never holds the pairing code (0.4.2), but keep it this user only
     fs.chmodSync(f.logFile, 0o600);
     fs.writeFileSync(f.plist, buildPlist({ label: opts.label, node: nodePath, file, args, pathEnv, logFile: f.logFile, workDir: f.stateDir }), { mode: 0o644 });
     const domain = `gui/${uid}`;
@@ -8797,6 +8836,18 @@ function hintStatus(opts, deps) {
     return installed ? "Try --status." : "Check that the bridge is still running in its PowerShell window.";
 }
 /** Asks the running bridge for its pairing code over 127.0.0.1 with the token only this user can read. */
+/** The pairing lines of the start banner: the code only when the output is a terminal screen; otherwise (a service writing to a file) how to see it. */
+export function pairingBanner(code, isTty, codeCommand) {
+    return isTty
+        ? `  Pairing code: ${code}\n  In the app that gave you this command, press Connect, choose Claude Code, and type this code.`
+        : `  Pairing code: not shown here (this output is not a terminal screen and may be a file).\n  In a terminal window run:  ${codeCommand}\n  then, in the app, press Connect, choose Claude Code, and type that code.`;
+}
+/** `--code` shows the code on a terminal screen only: with output going to a file or a pipe it refuses, so the code is never written anywhere. */
+export function runCodeCommand(out, isTty) {
+    if (!out.ok || isTty)
+        return out;
+    return { ok: false, message: "The pairing code is shown only on a terminal screen and is never written to a file. Run this command in a terminal window, without redirecting its output." };
+}
 export async function fetchCode(opts, deps) {
     const lbl = badLabel(opts);
     if (lbl)
@@ -9577,7 +9628,8 @@ async function main() {
     }
     if (cli.mode !== "run") {
         const fn = { install: serviceInstall, uninstall: serviceUninstall, status: serviceStatus, code: fetchCode, unpairAll, accessReset }[cli.mode];
-        const out = await fn(cli, deps);
+        const raw = await fn(cli, deps);
+        const out = cli.mode === "code" ? runCodeCommand(raw, process.stdout.isTTY === true) : raw;
         (out.ok ? console.log : console.error)(out.message);
         process.exit(out.ok ? 0 : 1);
     }
@@ -9689,8 +9741,7 @@ ${bridge.access === "computer" ? `  ${platform === "win32" ? FULL_ACCESS_NOTICE_
   Allowed apps: ${allowedOrigins.join(", ")}
                 (any other web page is refused; add one with --allow-origin)
 
-  Pairing code: ${bridge.pairingCode}
-  In the app that gave you this command, press Connect, choose Claude Code, and type this code.
+${pairingBanner(bridge.pairingCode, process.stdout.isTTY === true, `node ${commandPathForPerson(fileURLToPath(import.meta.url), home, platform)} --code`)}
   Press Ctrl+C to stop. (Later: \`node ${commandPathForPerson(fileURLToPath(import.meta.url), home, platform)} --code\` prints the current code.)
 `);
     const stop = () => bridge.close().then(() => process.exit(0));

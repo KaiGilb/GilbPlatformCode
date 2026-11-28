@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBridge, codeChildEnv, codeTurnSettings, CODE_ENV_ALLOW, childEnv } from "../bridge/bridge.mjs";
+import { bridgeLogPlaces, DEFAULT_LABEL, createBridge, codeChildEnv, codeTurnSettings, CODE_ENV_ALLOW, childEnv } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -159,7 +159,7 @@ describe("N8: CLAUDE_CONFIG_DIR is unreadable in a code turn", () => {
     const b2 = await start({ workspace: ws, codeEnvExtraPrefixes: ["FAKE_"], env: env2 });
     await turn(b2, { mode: "code" });
     expect(settingsOf(1).sandbox.filesystem.denyRead).not.toContain(cfg);
-    expect(settingsOf(1).sandbox.filesystem.denyRead).toEqual(codeTurnSettings(os.homedir(), "darwin").sandbox.filesystem.denyRead);
+    expect(settingsOf(1).sandbox.filesystem.denyRead).toEqual(codeTurnSettings(os.homedir(), "darwin", bridgeLogPlaces(home, "darwin", DEFAULT_LABEL, process.env)).sandbox.filesystem.denyRead);
   });
 });
 
