@@ -77,17 +77,19 @@ async function scenario(label, claudeArg, extraEnv = {}) {
   bridge.stdout.on("data", (d) => (out += d));
   bridge.stderr.on("data", (d) => (out += d));
   try {
-    await waitFor(() => /Pairing code: [A-Z0-9]{3}-[A-Z0-9]{3}/.test(out) || /did not start/.test(out), 30000, "the bridge banner");
+    // The banner shows the code only on a terminal; this output is a pipe, so it says to run --code (0.4.2) and the code comes from --code.
+    await waitFor(() => /Claude Code:  your own/.test(out) || /did not start/.test(out), 30000, "the bridge banner");
     if (/did not start/.test(out)) throw new Error(`the bridge did not start:\n${out}`);
     const port = Number(/http:\/\/127\.0\.0\.1:(\d+)/.exec(out)[1]);
-    const code = /Pairing code: ([A-Z0-9]{3}-[A-Z0-9]{3})/.exec(out)[1];
+    check(!/Pairing code: [A-Z0-9]{3}-[A-Z0-9]{3}/.test(out), "the banner printed to a pipe holds no pairing code");
     const base = `http://127.0.0.1:${port}`;
     check(/Claude Code:  your own/.test(out), "banner printed");
     if (WIN) check(/node "\$HOME\\\.gilb-claude-code-bridge\.mjs" --code|node '.*' --code|node "\$HOME\\.*" --code/.test(out), "banner shows a PowerShell command for --code");
 
     // --code over the control door (reads token + status files under the state dir)
     const codeOut = execFileSync(process.execPath, [BRIDGE, "--code", "--state-dir", state], { encoding: "utf8", env });
-    check(codeOut.includes(`Pairing code: ${code}`), `--code prints the same code (${code})`);
+    const code = /Pairing code: ([A-Z0-9]{3}-[A-Z0-9]{3})/.exec(codeOut)?.[1];
+    check(!!code, `--code prints a pairing code (${code})`);
 
     const hello = await (await fetch(`${base}/v1/hello`)).json();
     check(hello.bridge === "gilb-claude-code-bridge" && hello.build === BUILD, `hello answers, build ${BUILD}`);

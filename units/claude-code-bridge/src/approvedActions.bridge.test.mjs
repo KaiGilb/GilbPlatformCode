@@ -131,6 +131,14 @@ describe("B7c the ship key (REAL file checks on a temp state folder)", () => {
     expect(deps.runs).toEqual([]);
   });
   // Spec: Release.Authority
+  it.skipIf(process.platform === "win32")("the key rules follow this computer's file system, not the turn platform setting: with codePlatform win32 on a POSIX host a mode 0644 key is still refused", async () => {
+    world();
+    putKey(0o644);
+    const a = await start({ key: false, opts: { codePlatform: "win32" } });
+    const c = await pairAt(a, GOOD);
+    expect(await post(c, "/v1/actions/approve", { requestId: "0".repeat(24), hash: "0".repeat(64) })).toMatchObject({ status: 403, json: { error: CANNOT } });
+  });
+  // Spec: Release.Authority
   it("with a good key the ship kind is listed, and the tools are request_action and action_status (no approve tool is added)", async () => {
     const a = await start();
     const c = await pairAt(a, GOOD);

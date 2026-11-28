@@ -3390,8 +3390,8 @@ export function bridgeLogPlaces(home, platform, label, env) {
         return [path.win32.join(env.LOCALAPPDATA ?? path.win32.join(home, "AppData", "Local"), "gilb-claude-code-bridge")];
     if (platform !== "darwin")
         return [];
-    const logs = path.join(home, "Library", "Logs");
-    return [...new Set([path.join(logs, "gilb-claude-code-bridge.log"), path.join(logs, `${label}.log`), path.join(logs, "gilb-claude-code-bridge*"), path.join(logs, `${label}*`)])];
+    const logs = path.posix.join(home, "Library", "Logs"); // macOS paths are POSIX paths on any host
+    return [...new Set([path.posix.join(logs, "gilb-claude-code-bridge.log"), path.posix.join(logs, `${label}.log`), path.posix.join(logs, "gilb-claude-code-bridge*"), path.posix.join(logs, `${label}*`)])];
 }
 /** Where `~/.gilb-claude-code-bridge*` begins: the bridge's state folder, its file and any other install's folder. */
 const BRIDGE_STATE_PREFIX = ".gilb-claude-code-bridge";
@@ -5028,7 +5028,8 @@ export function createBridge(opts = {}) {
     grantStoreDeny.push(...shipDeny);
     const actionBook = opts.stateDir
         ? createActionBook({
-            stateDir: stateRealAtStart, fileCheck: plainFileCheck, log, shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, platform: codePlatform, ...(opts.shipProjects ? { shipProjects: opts.shipProjects } : {}),
+            stateDir: stateRealAtStart, fileCheck: plainFileCheck, log, shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, platform: process.platform, // the key file lives on THIS computer's file system, whatever the code turn's platform is set to
+            ...(opts.shipProjects ? { shipProjects: opts.shipProjects } : {}),
             sshPath: opts.shipSsh?.path ?? (codePlatform === "win32" ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH", "ssh.exe") : "/usr/bin/ssh"),
             ...(opts.shipSsh?.host ? { shipHost: opts.shipSsh.host } : {}),
             deps: opts.shipDeps ?? realShipDeps({ repo: "KaiGilb/GilbPlatform", versionUrl: opts.shipVersionUrl ?? SHIP_VERSION_URL, ghPath: codePlatform === "win32" ? "gh.exe" : "/opt/homebrew/bin/gh", sshExec: execFile, spawnImpl: spawn }),
@@ -8842,12 +8843,6 @@ export function pairingBanner(code, isTty, codeCommand) {
         ? `  Pairing code: ${code}\n  In the app that gave you this command, press Connect, choose Claude Code, and type this code.`
         : `  Pairing code: not shown here (this output is not a terminal screen and may be a file).\n  In a terminal window run:  ${codeCommand}\n  then, in the app, press Connect, choose Claude Code, and type that code.`;
 }
-/** `--code` shows the code on a terminal screen only: with output going to a file or a pipe it refuses, so the code is never written anywhere. */
-export function runCodeCommand(out, isTty) {
-    if (!out.ok || isTty)
-        return out;
-    return { ok: false, message: "The pairing code is shown only on a terminal screen and is never written to a file. Run this command in a terminal window, without redirecting its output." };
-}
 export async function fetchCode(opts, deps) {
     const lbl = badLabel(opts);
     if (lbl)
@@ -9628,8 +9623,9 @@ async function main() {
     }
     if (cli.mode !== "run") {
         const fn = { install: serviceInstall, uninstall: serviceUninstall, status: serviceStatus, code: fetchCode, unpairAll, accessReset }[cli.mode];
-        const raw = await fn(cli, deps);
-        const out = cli.mode === "code" ? runCodeCommand(raw, process.stdout.isTTY === true) : raw;
+        // `--code` prints the code whether or not stdout is a terminal: it is the person's own command and is already behind the 0600 control-token file, so
+        // refusing a pipe would protect nothing (whoever can read that file can call the control door) and would only break scripts.
+        const out = await fn(cli, deps);
         (out.ok ? console.log : console.error)(out.message);
         process.exit(out.ok ? 0 : 1);
     }

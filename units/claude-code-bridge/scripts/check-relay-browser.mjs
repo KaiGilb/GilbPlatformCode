@@ -11,7 +11,7 @@
  *   PLAYWRIGHT_BROWSERS_PATH=<browsers folder> node scripts/check-relay-browser.mjs
  * Exit 0 means checks 1 and 3 passed. No full turn is run here.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -51,12 +51,12 @@ const say = (ok, name, detail) => {
 let browser;
 try {
   const deadline = Date.now() + 15000;
-  while (!/Pairing code: \S+/.test(out)) {
+  while (!/Listening:/.test(out)) { // the banner shows no code on a pipe (0.4.2): the code comes from --code below
     if (bridgeProc.exitCode !== null) throw new Error("bridge exited early:\n" + out);
-    if (Date.now() > deadline) throw new Error("bridge did not print a pairing code:\n" + out);
+    if (Date.now() > deadline) throw new Error("bridge did not print its banner:\n" + out);
     await new Promise((r) => setTimeout(r, 100));
   }
-  const code = /Pairing code: (\S+)/.exec(out)[1];
+  const code = /Pairing code: (\S+)/.exec(execFileSync(process.execPath, [path.join(root, "bridge/bridge.mjs"), "--code", "--state-dir", stateDir], { encoding: "utf8" }))[1];
   const base = `http://127.0.0.1:${port}`;
 
   browser = await pw.webkit.launch();

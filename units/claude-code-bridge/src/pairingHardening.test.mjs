@@ -8,7 +8,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBridge, bridgeLogPlaces, DEFAULT_LABEL } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
@@ -25,7 +25,12 @@ let dir;
 const bridges = [];
 const kids = [];
 afterEach(async () => {
-  for (const k of kids.splice(0)) { try { k.kill("SIGKILL"); } catch { /* gone */ } }
+  for (const k of kids.splice(0)) {
+    // Windows will not remove a folder holding an open log file: wait until the child is really gone.
+    const gone = new Promise((r) => (k.exitCode !== null || k.signalCode !== null ? r() : k.once("exit", () => r())));
+    try { k.kill("SIGKILL"); } catch { /* gone */ }
+    await Promise.race([gone, sleep(10000)]);
+  }
   for (const b of bridges.splice(0)) await b.close().catch(() => {});
   if (dir) await removeTestDir(dir);
   dir = undefined;
@@ -64,6 +69,10 @@ describe("T1.1 the pairing code is in no file (REAL: the built bridge run as a p
     const codeOf = async () => (await (await fetch(`http://127.0.0.1:${port}/control/code`, { headers: { "x-bridge-control": token } })).json()).code;
     const code1 = await codeOf();
     expect(code1).toMatch(/^[A-Z0-9]{3}-[A-Z0-9]{3}$/);
+    // `--code` prints the code to a PIPE too (scripts and the CI end-to-end steps read it that way): it is behind the same control token as the control door
+    const viaCli = spawnSync(process.execPath, [BUILT, "--code"], { encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 20000 });
+    expect(viaCli.status).toBe(0);
+    expect(viaCli.stdout).toContain(`Pairing code: ${code1}`);
     const res = await fetch(`http://127.0.0.1:${port}/v1/pair`, { method: "POST", headers: { "content-type": "application/json", origin: APP }, body: JSON.stringify({ code: code1 }) });
     expect(res.status).toBe(200);
     const code2 = await codeOf();
@@ -78,20 +87,6 @@ describe("T1.1 the pairing code is in no file (REAL: the built bridge run as a p
     expect(text).toMatch(/--code/); // and it says how to pair
     expect(text).toMatch(/pairing code issued \(not logged\)/);
   }, 60000);
-});
-
-describe("T1.1b --code shows the code on a terminal only", () => {
-  // Spec: Pairing.NoFile
-  it("with stdout not a terminal, --code prints no code and says to run it in a terminal window; with a terminal (injected) it prints it", async () => {
-    const { runCodeCommand } = await import("../bridge/bridge.mjs");
-    const ok = { ok: true, message: "Pairing code: ABC-DEF\nIn the app, press Connect, choose Claude Code, and type it." };
-    const refused = runCodeCommand(ok, false);
-    expect(refused.ok).toBe(false);
-    expect(refused.message).not.toMatch(/ABC-DEF/);
-    expect(refused.message).toMatch(/terminal/);
-    expect(runCodeCommand(ok, true)).toEqual(ok);
-    expect(runCodeCommand({ ok: false, message: "No bridge" }, false)).toEqual({ ok: false, message: "No bridge" }); // an error message holds no code and passes unchanged
-  });
 });
 
 /** An in-process bridge on a temp state folder with a mock shipper and a fake key. */
