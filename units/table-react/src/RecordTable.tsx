@@ -107,6 +107,18 @@ export interface TableEditing<R extends BaseRecord = BaseRecord> {
   held?: ReadonlyArray<{ rowId: string; columnId: string; value: CellValue | null; base: CellValue | null }>;
   /** The person gave a cell's unsaved change up ("Change dropped", or "Use theirs"): the host forgets what it holds for that cell. */
   onDropped?: (rowId: string, columnId: string) => void;
+  /**
+   * Since 0.5.0. A blank row under the last row, whose Name cell the person types into to add a record. Absent: no blank row.
+   * The table only collects the name; the host creates the record and then adds its row to `table`.
+   */
+  newRow?: {
+    /** The person committed a name (trimmed, never empty). Resolve once the record exists; reject with an Error whose message the blank row shows. */
+    create: (name: string) => Promise<void>;
+    /** Why no record may be added here (for example the vault is read-only), or null. A string: no blank row is drawn. */
+    disabledReason?: string | null;
+    /** The blank Name cell's placeholder. Default "Add a record". */
+    placeholder?: string;
+  };
 }
 
 /** The table features this grid uses: column sizes. Rows come from the core row model. */
@@ -934,6 +946,7 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
   const focusLinesFirst = " group-focus-visible:shadow-[inset_2px_0_0_var(--accent),inset_0_2px_0_var(--accent),inset_0_-2px_0_var(--accent)]";
 
   if (narrow) {
+    // The narrow list has no blank row yet (table view 4.1, batch B).
     return (
       <div className="flex h-full min-h-0 flex-col bg-[var(--surface)]" data-testid="record-table" data-layout="list">
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto overscroll-y-contain" role="list" aria-label={label} aria-busy={skeleton || undefined}>
@@ -1011,6 +1024,8 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
     );
   }
 
+  // The blank row is drawn only when the host passes `newRow` and gives no reason against it.
+  const blankRow = !skeleton && editing?.newRow && !editing.newRow.disabledReason ? editing.newRow : null;
   const headerLabels = skeleton && columns.length === 0 ? null : grid.getHeaderGroups()[0]?.headers ?? [];
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--surface)]" data-testid="record-table" data-layout="grid">
@@ -1020,7 +1035,7 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
         role="grid"
         aria-label={label}
         aria-busy={skeleton || undefined}
-        aria-rowcount={skeleton ? undefined : rows.length + 1}
+        aria-rowcount={skeleton ? undefined : rows.length + 1 + (blankRow ? 1 : 0)}
         aria-colcount={headerLabels ? headerLabels.length : undefined}
       >
         <div role="row" aria-rowindex={1} className="sticky top-0 z-[2] grid border-b border-[var(--line)] bg-[var(--paper-2)]" style={{ gridTemplateColumns: template, width: totalWidth, height: HEADER_HEIGHT }}>
@@ -1062,6 +1077,7 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
             ))}
           </div>
         ) : (
+          <>
           <div className="relative" style={{ height: virtualizer.getTotalSize(), width: totalWidth }}>
             {virtualizer.getVirtualItems().map((item) => {
               const row = rows[item.index];
@@ -1155,10 +1171,123 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
               );
             })}
           </div>
+          {/* The blank row is outside the virtualised list, directly after it in the same scrolling box, so no scroll position removes it. */}
+          {blankRow ? <NewRowLine newRow={blankRow} template={template} width={totalWidth} height={rowHeight} rowIndex={rows.length + 2} columnCount={columns.length} frozenCell={frozenCell} cellBase={cellBase} /> : null}
+          </>
         )}
       </div>
       {bar}
       {saves.machines}
+    </div>
+  );
+}
+
+/**
+ * The blank row under the last row (`TableEditing.newRow`). One text input in the Name column's place: Enter or Tab with a name hands
+ * it to the host's `create`; while that is pending the input is read-only and nothing more is sent; a refusal keeps the text and shows
+ * its message; a success clears the input and keeps the focus there for the next record. The text is only ever an input value.
+ */
+function NewRowLine(props: {
+  newRow: NonNullable<TableEditing["newRow"]>;
+  template: string;
+  width: number;
+  height: number;
+  rowIndex: number;
+  columnCount: number;
+  frozenCell: string;
+  cellBase: string;
+}) {
+  const { newRow } = props;
+  const [text, setText] = useState("");
+  const [state, setState] = useState<"idle" | "saving" | "error">("idle");
+  const [error, setError] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const inFlight = useRef(false);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  const commit = (): boolean => {
+    const name = text.trim();
+    if (inFlight.current || name === "") return false;
+    inFlight.current = true;
+    setState("saving");
+    setError(null);
+    let made: Promise<void>;
+    try {
+      made = Promise.resolve(newRow.create(name));
+    } catch (e) {
+      made = Promise.reject(e);
+    }
+    made.then(
+      () => {
+        inFlight.current = false;
+        if (!alive.current) return;
+        setText("");
+        setState("idle");
+        inputRef.current?.focus();
+      },
+      (e: unknown) => {
+        inFlight.current = false;
+        if (!alive.current) return;
+        setState("error");
+        setError(e instanceof Error && e.message ? e.message : "The record could not be added");
+        inputRef.current?.focus();
+      },
+    );
+    return true;
+  };
+  return (
+    <div role="row" aria-rowindex={props.rowIndex} data-testid="table-new-row" data-state={state} className="grid border-b border-[var(--line-2)]" style={{ gridTemplateColumns: props.template, width: props.width, height: props.height }}>
+      <div role="gridcell" aria-colindex={1} className={props.cellBase + " flex-col items-stretch justify-center " + props.frozenCell}>
+        <input
+          ref={inputRef}
+          type="text"
+          data-testid="table-new-row-name"
+          aria-label="New record name"
+          placeholder={newRow.placeholder ?? "Add a record"}
+          value={text}
+          readOnly={state === "saving"}
+          aria-invalid={state === "error" || undefined}
+          className="h-[28px] w-full min-w-0 bg-transparent px-1 text-[13px] text-[var(--ink)] outline-none placeholder:text-[var(--ink-faint)]"
+          onChange={(e) => {
+            if (state === "saving") return;
+            setText(e.target.value);
+            if (state === "error") {
+              setState("idle");
+              setError(null);
+            }
+          }}
+          onKeyDown={(e) => {
+            // Keys typed here are never the grid's (no cell selection, no row opened by Space).
+            e.stopPropagation();
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commit();
+            } else if (e.key === "Tab" && !e.shiftKey) {
+              if (inFlight.current) {
+                if (text.trim() !== "") e.preventDefault();
+              } else if (commit()) e.preventDefault();
+            } else if (e.key === "Escape" && state !== "saving") {
+              setText("");
+              setState("idle");
+              setError(null);
+            }
+          }}
+        />
+        {error !== null ? (
+          <span role="alert" data-testid="table-new-row-error" className="truncate text-[11.5px] text-[var(--bad,#9c4438)]" title={error}>
+            {error}
+          </span>
+        ) : null}
+      </div>
+      {Array.from({ length: Math.max(0, props.columnCount - 1) }, (_, i) => (
+        <div key={i} role="gridcell" aria-colindex={i + 2} className="border-r border-[var(--line-2)]" />
+      ))}
     </div>
   );
 }
