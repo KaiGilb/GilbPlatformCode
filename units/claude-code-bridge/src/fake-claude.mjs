@@ -316,7 +316,12 @@ process.stdin.on("end", async () => {
       ? { input_tokens: "10", output_tokens: 5, cache_read_input_tokens: -1, cache_creation_input_tokens: 600 }
       : stepUsageOf(5);
     out({ type: "assistant", message: { model: "fake-model", content: [{ type: "text", text }], usage: last } });
-  } else if (!streamOnly) out({ type: "assistant", message: { content: [{ type: "text", text }] } });
+  } else if (!streamOnly) {
+    // The real CLI puts a usage object on every assistant line; 0.4.1 reads the context from it, never from modelUsage.
+    // NOSTEPUSAGE: the line carries none (a turn with no last step).
+    const usage = prompt.includes("NOSTEPUSAGE") ? undefined : { input_tokens: 1200, output_tokens: 340, cache_read_input_tokens: 50000, cache_creation_input_tokens: 2000 };
+    out({ type: "assistant", message: { content: [{ type: "text", text }], ...(usage ? { model: "fake-model", usage } : {}) } });
+  }
   if (prompt.includes("SUBAGENTSTEP")) {
     out({ type: "assistant", parent_tool_use_id: "ms0", message: { model: "fake-model", content: [{ type: "text", text: "sub" }], usage: { input_tokens: 777777, cache_read_input_tokens: 888888, cache_creation_input_tokens: 999999 } } });
   }
