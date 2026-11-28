@@ -583,5 +583,30 @@ describe("table-core", () => {
       expect(buildTable({ ...base, viewOwnsColumns: false })).toEqual(old);
       expect(ids(old)).toEqual([...OWN_TYPE, "a:phone", "a:nickname"]);
     });
+
+    describe("a held type field that only repeats the row's name (0.5.1)", () => {
+      const withName: TypeFields = fieldsOfType(
+        { ...declarations, fieldTerms: [...declarations.fieldTerms, term("PersonName", "a:name", "Name of person", "inline-literal:text", "single")] },
+        "GarmentStockLine",
+      );
+      const named = (id: string, name: string, held: string) => record(id, { name: held }, name);
+
+      test("O7 a type field whose every value equals the row's name is not a column", () => {
+        const table = buildTable({ fields: withName, records: [named("r1", "One", "One"), named("r2", "Two", "Two")], nameOf, viewOwnsColumns: true });
+        expect(ids(table)).toEqual([NAME_COLUMN_ID]);
+      });
+
+      test("O8 one row whose value differs brings the column back", () => {
+        const table = buildTable({ fields: withName, records: [named("r1", "One", "One"), named("r2", "Two", "Zwei")], nameOf, viewOwnsColumns: true });
+        expect(ids(table)).toEqual([NAME_COLUMN_ID, "a:name"]);
+      });
+
+      test("O9 a view field whose values all equal the name is still a column", () => {
+        const nameField = withName.fields.find((f) => f.anchor === "a:name");
+        if (!nameField) throw new Error("no name field");
+        const table = buildTable({ fields: withName, records: [named("r1", "One", "One")], nameOf, viewOwnsColumns: true, viewFields: [nameField] });
+        expect(ids(table)).toEqual([NAME_COLUMN_ID, "a:name"]);
+      });
+    });
   });
 });

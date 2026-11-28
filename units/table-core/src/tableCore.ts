@@ -105,7 +105,7 @@ export interface BuildTableInput<R extends BaseRecord> {
   /**
    * Since 0.5.0. The table has a saved view and the view owns the columns: Name, then `viewFields` in the view's order (each once, by
    * term, `source: "view"`, also when it is a field of the type and also when no record holds a value), then every field of the type
-   * that some loaded record holds a value for and that is not already a view column (`source: "type"`, in the type's order), then
+   * that some loaded record holds a value for and that is not already a view column (`source: "type"`, in the type's order; since 0.5.1 not one whose every held value is the row's own name, which the Name column shows), then
    * the fields outside the type that records hold, as today. A type field no loaded record holds a value for is NOT a column. No held
    * value is ever hidden. "Holds a value": the cell is not empty and not blank text for at least one record (a cell that could not be
    * read counts as held). Absent or false: the columns are exactly those of 0.4.0.
@@ -263,6 +263,19 @@ function heldKeys(record: BaseRecord): string[] {
 }
 
 /**
+ * True when a column puts something on screen that the Name column does not: at least one record holds, under it, a value that is not
+ * blank text and not that row's own name (a cell that could not be read counts as held). One row that differs is enough.
+ */
+function showsMoreThanName<R extends BaseRecord>(column: TableColumn, records: readonly R[], names: readonly string[]): boolean {
+  for (let i = 0; i < records.length; i++) {
+    const cell = cellOfColumn(records[i] as R, column);
+    if (cell.kind === "empty" || (cell.kind === "value" && cell.text.trim() === "")) continue;
+    if (cell.kind !== "value" || cell.text !== names[i]) return true;
+  }
+  return false;
+}
+
+/**
  * The columns that exist only because a loaded record holds a value: every fact a record holds outside the type's own fields.
  *
  * A key the host's field index knows becomes an `other` column, with its field's heading and reading rules (several keys of one field
@@ -296,15 +309,7 @@ function usedColumns<R extends BaseRecord>(input: BuildTableInput<R>, names: rea
   //    equal its name, there is no Email column either, and the value is still on screen, in Name. One row that differs brings the
   //    column back.
   //  - one whose every held value is blank text: there is nothing to read in it.
-  return found.filter((column) => {
-    for (let i = 0; i < input.records.length; i++) {
-      const cell = cellOfColumn(input.records[i] as R, column);
-      if (cell.kind === "empty" || (cell.kind === "value" && cell.text.trim() === "")) continue;
-      if (cell.kind !== "value" || cell.text !== names[i]) return true;
-    }
-    // Every value held is the row's name or blank (or, after reading, none is held at all): no column.
-    return false;
-  });
+  return found.filter((column) => showsMoreThanName(column, input.records, names));
 }
 
 /** The columns the view adds: one per view field, in the given order, leaving out a term a type field or an earlier view field has. */
@@ -320,7 +325,7 @@ function viewColumns(input: { fields: TypeFields; viewFields?: readonly TypeFiel
 }
 
 /** The columns a view-owned table has: Name, the view's fields (each term once, a type field too), then the type's fields a record holds a value for. */
-function ownedColumns<R extends BaseRecord>(input: BuildTableInput<R>): { columns: TableColumn[]; view: TableColumn[] } {
+function ownedColumns<R extends BaseRecord>(input: BuildTableInput<R>, names: readonly string[]): { columns: TableColumn[]; view: TableColumn[] } {
   const seen = new Set<string>();
   const view: TableColumn[] = [];
   for (const field of input.viewFields ?? []) {
@@ -330,7 +335,7 @@ function ownedColumns<R extends BaseRecord>(input: BuildTableInput<R>): { column
   }
   const held = columnsOf(input.fields, input.nameLabel)
     .slice(1)
-    .filter((column) => column.field !== null && !seen.has(column.field.term) && input.records.some((record) => cellHoldsValue(cellOfColumn(record, column))));
+    .filter((column) => column.field !== null && !seen.has(column.field.term) && showsMoreThanName(column, input.records, names));
   return { columns: [columnsOf(input.fields, input.nameLabel)[0] as TableColumn, ...view, ...held], view };
 }
 
@@ -349,7 +354,7 @@ export function buildTable<R extends BaseRecord>(input: BuildTableInput<R>): Tab
   let head: TableColumn[];
   let view: TableColumn[];
   if (input.viewOwnsColumns) {
-    const owned = ownedColumns(input);
+    const owned = ownedColumns(input, names);
     head = owned.columns;
     view = owned.view;
   } else {
