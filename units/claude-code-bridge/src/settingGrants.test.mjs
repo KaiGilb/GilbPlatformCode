@@ -36,6 +36,21 @@ afterEach(async () => {
   tmp = undefined;
 });
 const req = (setting, value, reason = "the dev server needs it") => ({ setting, value, reason });
+const WIN = process.platform === "win32";
+/**
+ * A file the bridge keeps is private to the person. POSIX: the mode has no group or other bits (and is exactly `want` when given). Windows has no POSIX mode
+ * bits (Node reports 0o666 for every file), so there the same fact is asserted the Windows way: a plain regular file with one name, inside the denied
+ * state folder; an ACL check is out of scope (the README says so).
+ */
+const expectPrivate = (file, want) => {
+  const st = fs.statSync(file);
+  expect(st.isFile()).toBe(true);
+  expect(st.nlink).toBe(1);
+  if (!WIN) {
+    expect(st.mode & 0o077).toBe(0);
+    if (want !== undefined) expect(st.mode & 0o777).toBe(want);
+  }
+};
 const LB = "sandbox.network.allowLocalBinding";
 const US = "sandbox.network.allowUnixSockets";
 const AD = "sandbox.network.allowedDomains";
@@ -505,7 +520,7 @@ describe("the app routes", () => {
     expect((await post(b, "/v1/settings/grant", { requestId: r.requestId, nonce: r.nonce, hash: r.hash })).status).toBe(404);
     expect((await post(b, "/v1/settings/grants", { project: "p1" })).json.grants).toHaveLength(1);
     expect((await post(b, "/v1/settings/requests", { project: "p1" })).json.requests).toEqual([]);
-    expect(fs.statSync(storeFile()).mode & 0o077).toBe(0); // private to the person
+    expectPrivate(storeFile()); // private to the person
   });
 
   // Spec: Unblock.Safe
@@ -750,7 +765,7 @@ describe.each(MODULES)("F3 stored grants carry a keyed MAC (%s)", (_name, M) => 
     // the key file is private
     const files = fs.readdirSync(path.join(tmp, "state", "projects"), { withFileTypes: true }).filter((e) => e.isFile());
     expect(files).toHaveLength(1);
-    expect(fs.statSync(path.join(tmp, "state", "projects", files[0].name)).mode & 0o777).toBe(0o600);
+    expectPrivate(path.join(tmp, "state", "projects", files[0].name), 0o600);
   });
 });
 
@@ -977,11 +992,12 @@ describe("P1 the state folder is compared by disk identity and Unicode spelling"
 
   // Spec: Unblock.Safe
   it("identity is consulted: a state folder whose ancestor has the code folder's device:inode is refused whatever its text says (and not otherwise)", () => {
-    const ids = new Map([["/code", "7:100"], ["/home/Developer", "7:200"], ["/spelled/different", "7:100"], ["/spelled/different/st", "7:300"], ["/other/st", "7:400"], ["/other", "7:500"]]);
-    const spy = (p, follow) => ids.get(p) ?? null;
+    const K = (x) => path.resolve(x); // the function writes paths with the host's path module (on Windows: C:\\... with backslashes)
+    const ids = new Map([["/code", "7:100"], ["/home/Developer", "7:200"], ["/spelled/different", "7:100"], ["/spelled/different/st", "7:300"], ["/other/st", "7:400"], ["/other", "7:500"]].map(([k, v]) => [K(k), v]));
+    const spy = (p, follow) => ids.get(K(p)) ?? null;
     expect(stateDirProblem("/spelled/different/st", "/code", "/home", "linux", spy)).toMatch(/inside the code folder/);
     expect(stateDirProblem("/other/st", "/code", "/home", "linux", spy)).toBe("");
-    ids.set("/other", "7:200");
+    ids.set(K("/other"), "7:200");
     expect(stateDirProblem("/other/st", "/code", "/home", "linux", spy)).toMatch(/inside ~\/Developer/);
   });
 });
@@ -1108,8 +1124,9 @@ describe("Q1 (a) a state folder under a place a sandboxed turn may write", () =>
     const { stateDirProblem } = BUILT;
     expect(stateDirProblem("/tmp/x/state", "/code", "/home", "linux", () => null, ["/tmp"])).toMatch(/can write/);
     expect(stateDirProblem("/elsewhere/state", "/code", "/home", "linux", () => null, ["/tmp"])).toBe("");
-    const ids = new Map([["/code", "1:1"], ["/spelled/other/state", "9:9"], ["/spelled/other", "9:8"], ["/areas/t", "9:8"]]);
-    expect(stateDirProblem("/spelled/other/state", "/code", "/home", "linux", (p) => ids.get(p) ?? null, ["/areas/t"])).toMatch(/can write/);
+    const K = (x) => path.resolve(x);
+    const ids = new Map([["/code", "1:1"], ["/spelled/other/state", "9:9"], ["/spelled/other", "9:8"], ["/areas/t", "9:8"]].map(([k, v]) => [K(k), v]));
+    expect(stateDirProblem("/spelled/other/state", "/code", "/home", "linux", (p) => ids.get(K(p)) ?? null, ["/areas/t"])).toMatch(/can write/);
   });
 });
 
@@ -1270,7 +1287,7 @@ describe("R1 / R2 the bridge is the only writer of the store", () => {
     const b = await start();
     const pf = path.join(stateDir, "projects");
     expect(fs.statSync(pf).isDirectory()).toBe(true);
-    if (process.platform !== "win32") expect(fs.statSync(pf).mode & 0o777).toBe(0o700);
+    if (!WIN) expect(fs.statSync(pf).mode & 0o777).toBe(0o700); // Windows has no mode bits; the folder is inside the denied state folder
     expect(fs.readdirSync(pf)).toEqual([]);
     fs.renameSync(pf, pf + ".old");
     fs.mkdirSync(pf);
@@ -1290,7 +1307,7 @@ describe("R1 / R2 the bridge is the only writer of the store", () => {
     await second.bridge.close();
     const third = await start();
     expect((await post(third, "/v1/settings/grants", { project: "p1" })).json.grants).toEqual([]);
-    expect(fs.statSync(path.join(stateDir, "projects", ".grant-secret")).mode & 0o777).toBe(0o600);
+    expectPrivate(path.join(stateDir, "projects", ".grant-secret"), 0o600);
   });
 });
 
@@ -1370,7 +1387,7 @@ describe.each(MODULES)("S2 the secret file is checked at each grant (%s)", (_nam
     fs.rmSync(secretPath());
     expect(grantOne(book, p, "pypi.org").ok).toBe(true);
     expect(fs.readFileSync(secretPath()).equals(key)).toBe(true);
-    expect(fs.statSync(secretPath()).mode & 0o777).toBe(0o600);
+    expectPrivate(secretPath(), 0o600);
     const fresh = bookOf(M);
     fresh.load();
     expect(fresh.listGrants(p)).toHaveLength(2);
@@ -1455,6 +1472,70 @@ describe.each(MODULES)("S4 a project folder that is a link is not followed at lo
     fs.renameSync(away, path.join(projects, p.id));
     book.load();
     expect(book.listGrants(p)).toHaveLength(1); // a real folder loads as before
+  });
+});
+
+// --- fix batch 1h (Windows CI): the same protections on win32, proven on any host by running the win32 branch with path.win32 inputs --------------------
+describe("W1 the win32 branch of stateDirProblem (path.win32 inputs, any host)", () => {
+  const { stateDirProblem, resolveThroughLinks } = BUILT;
+  const home = "C:\\Users\\kai";
+  // Spec: Unblock.Safe
+  it("is case-insensitive, takes both separators and a trailing separator, and drive letters in any case", () => {
+    const code = "C:\\Users\\Kai\\Code";
+    for (const sd of ["C:\\Users\\kai\\code\\p1\\state", "c:/users/KAI/CODE/p1/state", "C:\\Users\\kai\\Code\\p1\\..\\p2\\state\\", "C:\\Users\\Kai\\Code"]) {
+      expect(stateDirProblem(sd, code, home, "win32", () => null), sd).toMatch(/inside the code folder/);
+    }
+    expect(stateDirProblem("C:\\Users\\kai\\developer\\x\\state", code, home, "win32", () => null)).toMatch(/inside ~\/Developer/);
+    expect(stateDirProblem("C:\\ProgramData\\gilb\\state", code, home, "win32", () => null)).toBe("");
+    expect(stateDirProblem("D:\\Users\\kai\\code\\state", code, home, "win32", () => null)).toBe(""); // another drive is another folder
+    expect(stateDirProblem("C:\\Users\\kai\\CodeOther\\state", code, home, "win32", () => null)).toBe(""); // a longer name is not inside
+  });
+  // Spec: Unblock.Safe
+  it("the temp folders (TEMP/TMP/os.tmpdir) are writable places; an 8.3 short name is caught by identity", () => {
+    const code = "C:\\Users\\kai\\Code";
+    const temp = "C:\\Users\\runneradmin\\AppData\\Local\\Temp";
+    expect(stateDirProblem(temp + "\\bridge\\state", code, home, "win32", () => null, [temp])).toMatch(/can write/);
+    expect(stateDirProblem("c:/users/RUNNERADMIN/appdata/local/temp/bridge/state", code, home, "win32", () => null, [temp])).toMatch(/can write/);
+    // the area is named by its short form, the state folder by its long form: the text differs, the folder is the same
+    const ids = new Map([[temp, "5:50"], ["C:\\Users\\RUNNER~1\\AppData\\Local\\Temp", "5:50"]]);
+    const spy = (p) => ids.get(p) ?? null;
+    expect(stateDirProblem(temp + "\\bridge\\state", code, home, "win32", spy, ["C:\\Users\\RUNNER~1\\AppData\\Local\\Temp"])).toMatch(/can write/);
+    expect(stateDirProblem("C:\\Safe\\state", code, home, "win32", spy, [temp])).toBe("");
+  });
+  // Spec: Unblock.Safe
+  it("resolveThroughLinks takes the platform's path module: a win32 path keeps its drive and folds .. on a host of any kind", () => {
+    expect(resolveThroughLinks("C:\\a\\b\\..\\c", path.win32)).toBe("C:\\a\\c");
+    expect(resolveThroughLinks("C:/a/./b", path.win32)).toBe("C:\\a\\b");
+  });
+});
+
+describe.each(MODULES)("W2 the link checks hold on lstat alone, as on Windows (no O_NOFOLLOW) (%s)", (_name, M) => {
+  const grantOne = (book, p, value) => {
+    book.request(p, req(AD, value), `t-${value}`);
+    const r = book.listRequests(p.id)[0];
+    return book.grant(r.requestId, r.nonce, r.hash, "abc");
+  };
+  // Spec: Unblock.Safe
+  it("a secret replaced by a link to a file holding the SAME bytes is refused at the next grant; a store file that is a link is not loaded", () => {
+    const p = world();
+    const book = bookOf(M, { noNoFollow: true });
+    expect(grantOne(book, p, "github.com").ok).toBe(true);
+    const secret = path.join(tmp, "state", "projects", ".grant-secret");
+    const copy = path.join(tmp, "copy-of-secret");
+    fs.writeFileSync(copy, book.key());
+    fs.rmSync(secret);
+    fs.symlinkSync(copy, secret); // followed by an open without O_NOFOLLOW: the bytes would match
+    expect(grantOne(book, p, "pypi.org")).toMatchObject({ ok: false, status: 409, latch: true });
+    fs.rmSync(secret);
+    fs.writeFileSync(secret, book.key());
+    const store = path.join(tmp, "state", "projects", "p1", "granted-settings.json");
+    const text = fs.readFileSync(store, "utf8");
+    const away = path.join(tmp, "store-copy.json");
+    fs.writeFileSync(away, text);
+    fs.rmSync(store);
+    fs.symlinkSync(away, store);
+    book.load();
+    expect(book.listGrants(p)).toEqual([]);
   });
 });
 

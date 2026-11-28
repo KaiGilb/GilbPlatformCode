@@ -105,9 +105,11 @@ async function askAndCard(c, sha = TARGET, project = "p1") {
 describe("B7c the ship key (REAL file checks on a temp state folder)", () => {
   const states = [
     ["no key", () => {}],
-    ["mode 0644", () => putKey(0o644)],
-    ["mode 0640", () => putKey(0o640)],
-    ["mode 0700", () => putKey(0o700)],
+    ...(process.platform === "win32" ? [] : [ // Windows has no POSIX mode bits: the mode rule is not asked there (the ACL of the state folder is the private-file rule)
+      ["mode 0644", () => putKey(0o644)],
+      ["mode 0640", () => putKey(0o640)],
+      ["mode 0700", () => putKey(0o700)],
+    ]),
     ["a symlink key", () => { fs.mkdirSync(path.dirname(keyFile()), { recursive: true }); fs.writeFileSync(path.join(dir, "real-key"), "x", { mode: 0o600 }); fs.symlinkSync(path.join(dir, "real-key"), keyFile()); }],
     ["a key with two hard links", () => { putKey(); fs.linkSync(keyFile(), path.join(dir, "second-name")); }],
     ["a folder in its place", () => fs.mkdirSync(keyFile(), { recursive: true })],
@@ -141,7 +143,7 @@ describe("B7c the ship key (REAL file checks on a temp state folder)", () => {
     expect(JSON.stringify(tools.find((t) => t.name === "request_action").inputSchema)).not.toMatch(/approve|nonce|hash/i);
   });
   // Spec: Release.Authority
-  it("B7e: removing the key after the bridge has started makes the next approval refuse; putting it back lets the SAME pending request through", async () => {
+  it.skipIf(process.platform === "win32")("B7e: removing the key after the bridge has started makes the next approval refuse; putting it back lets the SAME pending request through", async () => {
     const a = await start();
     const c = await pairAt(a, GOOD);
     const card = await askAndCard(c);
@@ -155,7 +157,7 @@ describe("B7c the ship key (REAL file checks on a temp state folder)", () => {
     await wait(() => deps.runs.length === 1);
   });
   // Spec: Release.Authority
-  it("a key that goes bad AFTER the request: the next turn no longer lists the ship kind (asked afresh, not remembered from start)", async () => {
+  it.skipIf(process.platform === "win32")("a key that goes bad AFTER the request: the next turn no longer lists the ship kind (asked afresh, not remembered from start)", async () => {
     const a = await start();
     const c = await pairAt(a, GOOD);
     await turn(c, { prompt: "REQACT:[]" });

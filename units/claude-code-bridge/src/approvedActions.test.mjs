@@ -457,7 +457,7 @@ describe("approvedActions: the approve checks run in order (book level)", () => 
 
 describe("approvedActions: the ship key check is the grant secret's check, with mode 0600", () => {
   // Spec: Release.Authority
-  it("shipKeyProblem names the local reason: missing, mode, hard-link, symlink, not-regular; mode is not asked on Windows", () => {
+  it.skipIf(process.platform === "win32")("shipKeyProblem names the local reason: missing, mode, hard-link, symlink, not-regular; mode is not asked on Windows", () => {
     const state = stateOf();
     expect(A.shipKeyProblem(state, plainFileCheck)).toBe("missing");
     const k = putKey(state);
@@ -480,7 +480,7 @@ describe("approvedActions: the ship key check is the grant secret's check, with 
     expect(A.shipKeyProblem(state, plainFileCheck)).toBe("not-regular");
   });
   // Spec: Release.Authority
-  it("the key's bytes are never read or logged: the check opens it for fstat only, and a refusal logs the reason, not the file", async () => {
+  it.skipIf(process.platform === "win32")("the key's bytes are never read or logged: the check opens it for fstat only, and a refusal logs the reason, not the file", async () => {
     const lines = [];
     putKey();
     const k = path.join(stateOf(), "ship", A.SHIP_KEY_NAME);

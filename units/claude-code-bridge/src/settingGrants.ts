@@ -290,6 +290,8 @@ export interface GrantBookOptions {
   now?: () => Date;
   realpath?: Realpath;
   log?: (s: string) => void;
+  /** TEST-ONLY: act as a system without O_NOFOLLOW (Windows has none): the link checks must then hold on lstat alone. */
+  noNoFollow?: boolean;
   /** TEST-ONLY: the temp file name of an atomic write (default: the file name plus 16 random bytes in hex). */
   tempName?: (file: string) => string;
 }
@@ -311,23 +313,32 @@ export type PlainFileResult = { ok: true; bytes?: Buffer } | { ok: false; reason
  * could be changed through the other name), at most `maxBytes`, and with `mode600` exactly mode 0600 (skipped on Windows, which has no POSIX mode). Asked afresh
  * at every use by the callers that need it; it keeps no result. With `readBytes` the bytes come back; without it the file's contents are never read.
  */
-export function plainFileCheck(file: string, o: { maxBytes?: number; readBytes?: boolean; mode600?: boolean; platform?: string } = {}): PlainFileResult {
+export function plainFileCheck(file: string, o: { maxBytes?: number; readBytes?: boolean; mode600?: boolean; platform?: string; noNoFollow?: boolean } = {}): PlainFileResult {
   const platform = o.platform ?? process.platform;
+  const nofollow = o.noNoFollow ? 0 : (fs.constants.O_NOFOLLOW ?? 0);
   let fd = -1;
   try {
-    let l: fs.Stats;
-    try { l = fs.lstatSync(file); } catch (e) { return { ok: false, reason: (e as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" }; }
+    // A link (a symlink, or a junction, which Node reports as a link) or anything that is not a regular file is refused BEFORE it is opened: this is the only
+    // link check where there is no O_NOFOLLOW, as on Windows. bigint, so a Windows file id is not rounded.
+    let l: fs.BigIntStats;
+    try { l = fs.lstatSync(file, { bigint: true }); } catch (e) { return { ok: false, reason: (e as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" }; }
     if (l.isSymbolicLink()) return { ok: false, reason: "symlink" };
+    if (!l.isFile()) return { ok: false, reason: "not-regular" };
     // O_NONBLOCK: opening a FIFO must not wait for a writer (that would stop the whole bridge); anything that is not a regular file is refused just below.
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-    const st = fs.fstatSync(fd);
+    fd = fs.openSync(file, fs.constants.O_RDONLY | nofollow | (fs.constants.O_NONBLOCK ?? 0));
+    const st = fs.fstatSync(fd, { bigint: true });
     if (!st.isFile()) return { ok: false, reason: "not-regular" };
-    if (platform !== "win32" && st.nlink > 1) return { ok: false, reason: "hard-link" };
-    if (o.mode600 && platform !== "win32" && (st.mode & 0o777) !== 0o600) return { ok: false, reason: "mode" };
-    if (o.maxBytes !== undefined && st.size > o.maxBytes) return { ok: false, reason: "too-large" };
+    // Not the file that was looked at: swapped in between (skipped where the system gives no file id).
+    if (l.ino !== 0n && st.dev !== 0n && (st.ino !== l.ino || st.dev !== l.dev)) return { ok: false, reason: "not-regular" };
+    // The link count is real on NTFS too (Node reports NumberOfLinks), so a second name is refused on every platform.
+    if (st.nlink > 1n) return { ok: false, reason: "hard-link" };
+    // Windows has no POSIX mode bits: there the private-file rule is the folder's ACL, not asked here.
+    if (o.mode600 && platform !== "win32" && (Number(st.mode) & 0o777) !== 0o600) return { ok: false, reason: "mode" };
+    if (o.maxBytes !== undefined && st.size > BigInt(o.maxBytes)) return { ok: false, reason: "too-large" };
     if (!o.readBytes) return { ok: true };
-    const buf = Buffer.alloc(st.size);
-    const n = fs.readSync(fd, buf, 0, st.size, 0);
+    const size = Number(st.size);
+    const buf = Buffer.alloc(size);
+    const n = fs.readSync(fd, buf, 0, size, 0);
     return { ok: true, bytes: buf.subarray(0, n) };
   } catch (e) {
     return { ok: false, reason: (e as NodeJS.ErrnoException).code === "ELOOP" ? "symlink" : "unreadable" };
@@ -360,12 +371,14 @@ export function createGrantBook(o: GrantBookOptions) {
   // How many request_setting calls each running turn has made (refused ones too); a turn's count is dropped when the turn ends.
   const calls = new Map<string, number>();
   const secretFile = path.join(storeFolder(o.stateDir), SECRET_FILE);
+  /** O_NOFOLLOW where the system has it; Windows has not, so every open below is also preceded by an lstat that refuses a link or a non-regular file. */
+  const NOFOLLOW = o.noNoFollow ? 0 : (fs.constants.O_NOFOLLOW ?? 0);
   // The copy in memory: the secret (null until one exists) and each project's entries.
   let keyMem: Buffer | null = null;
   let grantsMem = new Map<string, unknown[]>();
   // The store folder and each project's folder as the bridge saw them (device and inode), set at load() or when this book made the folder.
   // A write is refused when the folder is no longer that plain directory (Agent.Hacker round 7, T1: a link swapped in after start).
-  const dirIds = new Map<string, { dev: number; ino: number }>();
+  const dirIds = new Map<string, { dev: bigint; ino: bigint }>();
 
   /** The install's secret from disk, or null if there is none yet or the file is not 32 bytes (then no entry can verify). Used by load() only. */
   function readKey(): Buffer | null {
@@ -383,7 +396,7 @@ export function createGrantBook(o: GrantBookOptions) {
    * The bytes of one file the bridge keeps, or null. The checks are plainFileCheck's (not a link, a plain file, one name, not too large); a missing file is quietly null.
    */
   function readFileSafe(file: string, max: number): Buffer | null {
-    const r = plainFileCheck(file, { maxBytes: max, readBytes: true });
+    const r = plainFileCheck(file, { maxBytes: max, readBytes: true, ...(o.noNoFollow ? { noNoFollow: true } : {}) });
     if (r.ok) return r.bytes ?? null;
     if (r.reason === "hard-link") warnOnce(file, "has more than one name (a hard link)");
     else if (r.reason === "too-large") warnOnce(file, `is larger than ${max} bytes`);
@@ -399,11 +412,11 @@ export function createGrantBook(o: GrantBookOptions) {
     // A project folder is reached THROUGH the store folder, so a link in place of the store folder must fail first (lstat of the child would follow it).
     const root = storeFolder(o.stateDir);
     if (dir !== root) guardDir(root);
-    let st: fs.Stats | null = null;
-    try { st = fs.lstatSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+    let st: fs.BigIntStats | null = null;
+    try { st = fs.lstatSync(dir, { bigint: true }); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
     if (!st) {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      st = fs.lstatSync(dir); // a link that appeared between the two calls fails the check below
+      st = fs.lstatSync(dir, { bigint: true }); // a link that appeared between the two calls fails the check below
     }
     if (!st.isDirectory()) throw new FolderSwapped(`${dir} is not a plain folder`);
     const known = dirIds.get(dir);
@@ -425,7 +438,7 @@ export function createGrantBook(o: GrantBookOptions) {
     guardDir(path.dirname(f));
     destinationOk(f);
     const tmp = tempName(f);
-    const fd = fs.openSync(tmp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    const fd = fs.openSync(tmp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | NOFOLLOW, 0o600);
     try {
       fs.writeFileSync(fd, data);
       fs.fsyncSync(fd);
@@ -447,11 +460,14 @@ export function createGrantBook(o: GrantBookOptions) {
   function secretState(key: Buffer): "same" | "missing" | "bad" {
     let fd = -1;
     try {
-      fd = fs.openSync(secretFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-      const st = fs.fstatSync(fd);
-      if (!st.isFile() || (process.platform !== "win32" && st.nlink > 1) || st.size !== key.length) return "bad";
-      const buf = Buffer.alloc(st.size);
-      fs.readSync(fd, buf, 0, st.size, 0);
+      const ls = fs.lstatSync(secretFile, { bigint: true }); // ENOENT here is "missing"; a link or a non-regular file is "bad" (no O_NOFOLLOW on Windows)
+      if (!ls.isFile()) return "bad";
+      fd = fs.openSync(secretFile, fs.constants.O_RDONLY | NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0));
+      const st = fs.fstatSync(fd, { bigint: true });
+      if (!st.isFile() || st.nlink > 1n || Number(st.size) !== key.length) return "bad";
+      if (ls.ino !== 0n && st.dev !== 0n && (st.ino !== ls.ino || st.dev !== ls.dev)) return "bad";
+      const buf = Buffer.alloc(key.length);
+      fs.readSync(fd, buf, 0, key.length, 0);
       return crypto.timingSafeEqual(buf, key) ? "same" : "bad";
     } catch (e) {
       return (e as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "bad";
@@ -515,8 +531,8 @@ export function createGrantBook(o: GrantBookOptions) {
       dirIds.clear();
       // The store folder must itself be a plain directory (a link is not followed, as with each project folder); its device and inode are kept for every later write.
       const root = storeFolder(o.stateDir);
-      let rootStat: fs.Stats | null = null;
-      try { rootStat = fs.lstatSync(root); } catch { /* no store yet */ }
+      let rootStat: fs.BigIntStats | null = null;
+      try { rootStat = fs.lstatSync(root, { bigint: true }); } catch { /* no store yet */ }
       if (rootStat && !rootStat.isDirectory()) { warnOnce(root, "is not a plain folder"); keyMem = null; return; }
       if (rootStat) dirIds.set(root, { dev: rootStat.dev, ino: rootStat.ino });
       sweepTemps(root, TEMP_LEFTOVER_RES[0]!);
@@ -530,7 +546,7 @@ export function createGrantBook(o: GrantBookOptions) {
         let plain = false;
         try { plain = fs.lstatSync(dp).isDirectory(); } catch { /* gone */ }
         if (!plain) { warnOnce(dp, "is not a plain folder"); continue; }
-        const ds = fs.lstatSync(dp);
+        const ds = fs.lstatSync(dp, { bigint: true });
         dirIds.set(dp, { dev: ds.dev, ino: ds.ino });
         sweepTemps(dp, TEMP_LEFTOVER_RES[1]!);
         grantsMem.set(d, readDisk(d));
