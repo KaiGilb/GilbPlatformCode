@@ -8,6 +8,7 @@ import type { BaseRecord } from "@kaigilb/gilbplatformcode-base-record";
 import { buildTable } from "@kaigilb/gilbplatformcode-table-core";
 import { fieldsOfType, type FieldDeclarations } from "@kaigilb/gilbplatformcode-type-fields";
 import { RecordTable, type TableEditing } from "./RecordTable";
+import { blankRowName } from "./blankName";
 
 const MASTER = "https://ontology.platform.example.test";
 const VAULT = "https://vault.example.test";
@@ -248,5 +249,40 @@ describe("table-react: the blank row (TableEditing.newRow)", () => {
     fireEvent.keyDown(input(), { key: "Enter" });
     fireEvent.keyDown(input(), { key: "Enter" });
     expect(a.create).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("table-react: the blank row, invisible characters (tester A-1)", () => {
+  test("Z1 a name of one zero-width space is empty: create not called, row stays idle", () => {
+    const a = setup();
+    typeIn("​");
+    fireEvent.keyDown(input(), { key: "Enter" });
+    expect(a.create).not.toHaveBeenCalled();
+    expect(row().getAttribute("data-state")).toBe("idle");
+  });
+
+  test("Z2 a mix of invisible characters and spaces is empty", () => {
+    const a = setup();
+    typeIn("​ ﻿⁠‌‍");
+    fireEvent.keyDown(input(), { key: "Enter" });
+    expect(a.create).not.toHaveBeenCalled();
+    expect(row().getAttribute("data-state")).toBe("idle");
+  });
+
+  test("Z3 a real name is passed as typed, normal trim only", () => {
+    const a = setup();
+    typeIn(" Jason​ ");
+    fireEvent.keyDown(input(), { key: "Enter" });
+    expect(a.calls).toEqual(["Jason​"]);
+  });
+
+  test("Z4 blankRowName", () => {
+    expect(blankRowName("​")).toBe("");
+    expect(blankRowName("​ ﻿⁠")).toBe("");
+    expect(blankRowName(" ‌‍ ")).toBe("");
+    expect(blankRowName(" Jason​ ")).toBe("Jason​");
+    expect(blankRowName("Jason")).toBe("Jason");
+    expect(blankRowName("")).toBe("");
+    expect(blankRowName("   ")).toBe("");
   });
 });

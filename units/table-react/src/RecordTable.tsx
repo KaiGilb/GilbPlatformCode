@@ -38,6 +38,7 @@ import { AddColumnHeader, type AddColumnHost } from "./AddColumn";
 import { CellEditor, type AfterCommit } from "./CellEditor";
 import { cellKey, hostCellSaves, useCellSaves, type CellSaveView, type CellWrite, type HostCellSaves } from "./cellSaves";
 import { CONFLICT_WORDS, ConflictActs } from "./ConflictChoice";
+import { blankRowName } from "./blankName";
 
 /** A link cell's reference, as the host is asked to draw it. */
 export interface TableRef {
@@ -114,7 +115,7 @@ export interface TableEditing<R extends BaseRecord = BaseRecord> {
    * The table only collects the name; the host creates the record and then adds its row to `table`.
    */
   newRow?: {
-    /** The person committed a name (trimmed, never empty). Resolve once the record exists; reject with an Error whose message the blank row shows. */
+    /** The person committed a name (trimmed, never empty; a name of only spaces or invisible characters such as U+200B is not committed). Resolve once the record exists; reject with an Error whose message the blank row shows. */
     create: (name: string) => Promise<void>;
     /** Why no record may be added here (for example the vault is read-only), or null. A string: no blank row is drawn. */
     disabledReason?: string | null;
@@ -1235,7 +1236,7 @@ function NewRowLine(props: {
     };
   }, []);
   const commit = (): boolean => {
-    const name = text.trim();
+    const name = blankRowName(text);
     if (inFlight.current || name === "") return false;
     inFlight.current = true;
     setState("saving");
@@ -1294,7 +1295,7 @@ function NewRowLine(props: {
               commit();
             } else if (e.key === "Tab" && !e.shiftKey) {
               if (inFlight.current) {
-                if (text.trim() !== "") e.preventDefault();
+                if (blankRowName(text) !== "") e.preventDefault();
               } else if (commit()) e.preventDefault();
             } else if (e.key === "Escape" && state !== "saving") {
               setText("");

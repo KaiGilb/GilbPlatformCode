@@ -6,3 +6,4 @@ export { RecordTable, type RecordTableProps, type TableEditing, type TableRef } 
 export { type ColumnCandidate } from "./AddColumn";
 export { CellWriteError, cellKey, type CellCommit, type CellSaveView, type CellWrite, type CellWriteRequest, type HostCellSaves } from "./cellSaves";
 export { CONFLICT_WORDS, ConflictActs } from "./ConflictChoice";
+export { blankRowName } from "./blankName";
