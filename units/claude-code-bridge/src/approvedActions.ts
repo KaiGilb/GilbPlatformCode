@@ -53,6 +53,12 @@ export const MAX_LINE = 8192;
 export const CHECK_REUSE_MS = 60_000;
 /** At most this many request-time range checks per minute per bridge (R3-4); the approval's and the act's re-checks are never throttled, they are the safety. */
 export const CHECKS_PER_MINUTE = 3;
+/** GitHub calls one bridge may make per hour across all checks (R4-7); beyond it a check is refused until the hour is over. Counted on the same ticks as MAX_LOOKUPS. */
+export const MAX_CALLS_PER_HOUR = 3000;
+/** The run log file of one action stops here (R4-3): `[log cut at 5 MB]` is written once and the rest is dropped from the FILE (memory keeps its own caps). */
+export const MAX_RUN_LOG_BYTES = 5 * 1024 * 1024;
+/** Most lines an open private-key block hides when no END ever comes (R4-1). */
+const MAX_KEY_BLOCK_LINES = 1000;
 const GH_PAGE = 100;
 const GH_MAX_PAGES = 50;
 const SHA40 = /^[0-9a-f]{40}$/;
@@ -212,12 +218,30 @@ const KEY_END = /-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----/;
 export function createRedactor(o: { maxLine?: number } = {}) {
   const maxLine = o.maxLine ?? MAX_LINE;
   let inKey = false;
-  return (raw: string): string => {
-    // R3-1: a hostile line is cut BEFORE any pattern runs, so the work is bounded whatever the child prints; the cut is said in what is kept. (A secret that straddles the
-    // cut is left as a fragment of its first part only: the rest of the line is dropped, not shown.)
-    const line = (raw.length > maxLine ? raw.slice(0, maxLine) + " [line cut at 8 KB]" : raw).replace(ANSI, "").replace(INVISIBLE, "");
-    if (inKey) { if (KEY_END.test(line)) inKey = false; return "[redacted: private key]"; }
-    if (KEY_BEGIN.test(line)) { inKey = !KEY_END.test(line); return "[redacted: private key]"; }
+  let keyLines = 0;
+  return (raw: string, hint?: LineHint): string => {
+    // R4-1: a private-key header anywhere in the WHOLE line (indexOf, linear), or in the part the runner dropped (its hint), makes this a BEGIN line, even when the header lies
+    // beyond or across the cut: the key body on the lines that follow is then hidden as for any BEGIN line, until its END (or MAX_KEY_BLOCK_LINES lines).
+    const headerSeen = hint?.keyHeader === true || (raw.length > maxLine && raw.includes("-----BEGIN") && raw.includes("PRIVATE KEY"));
+    if (!inKey && headerSeen) {
+      const ended = hint?.keyHeader === true ? hint.keyEnded === true : raw.includes("-----END");
+      inKey = !ended; keyLines = 0;
+      return "[redacted: private key] [line cut at 8 KB; held a key header]";
+    }
+    // R3-1: a hostile line is cut BEFORE any pattern runs, so the work is bounded whatever the child prints; the cut is said in what is kept. R4-2: the cut also drops the
+    // last partial token (back to the previous whitespace, at most 256 characters back), so a secret that straddles the cut shows none of its first part.
+    let line = raw;
+    if (raw.length > maxLine) {
+      let end = maxLine;
+      const from = Math.max(0, maxLine - 256);
+      let ws = -1;
+      for (let i = maxLine - 1; i >= from; i--) { const c = raw.charCodeAt(i); if (c === 32 || c === 9) { ws = i; break; } }
+      end = ws >= 0 ? ws : from;
+      line = raw.slice(0, end) + " [line cut at 8 KB]";
+    }
+    line = line.replace(ANSI, "").replace(INVISIBLE, "");
+    if (inKey) { if (KEY_END.test(line) || ++keyLines >= MAX_KEY_BLOCK_LINES) inKey = false; return "[redacted: private key]"; }
+    if (KEY_BEGIN.test(line)) { inKey = !KEY_END.test(line); keyLines = 0; return "[redacted: private key]"; }
     let out = line;
     for (const re of SECRET_PATTERNS) out = out.replace(re, (_m, p1) => (typeof p1 === "string" && !/^(Bearer|Basic)$/i.test(p1) ? p1 : "") + "[redacted]");
     return out;
@@ -226,6 +250,8 @@ export function createRedactor(o: { maxLine?: number } = {}) {
 
 // --- effects, all injectable (the defaults are the real commands) ----------------------------------------------------
 
+/** What the runner knows about a line it had to cut: the part it dropped held a private-key header (R4-1), and whether an END marker came after it. */
+export interface LineHint { keyHeader?: boolean; keyEnded?: boolean }
 export interface PrInRange { number: number; title: string; mergedBy: string | null; merged: boolean; review: "approved" | "changes-requested" | "none" }
 export interface ShipDeps {
   /** True for fakes: a result then says MOCK and never REAL. */
@@ -246,7 +272,7 @@ export interface ShipDeps {
   /** The change-log dry run: `available: false` when this repo has no change-log script (then the card says so and does not block). */
   changelogDryRun(sha: string): Promise<{ available: boolean; uncovered: number[] }>;
   /** Runs argv with execFile and no shell; each output line goes to onLine; resolves with the exit code (-1: could not start). */
-  run(argv: string[], env: Record<string, string>, onLine: (l: string) => void): Promise<number>;
+  run(argv: string[], env: Record<string, string>, onLine: (l: string, hint?: LineHint) => void): Promise<number>;
   /** After exit 0 and REAL: branch from main, compile the change log for the SHA, open the PR. pr null + note when the repo has no such script. */
   gather(sha: string): Promise<{ pr: number | null; note?: string }>;
 }
@@ -256,23 +282,42 @@ export interface ShipDeps {
  * stderr piped and cut into lines. spawn, not execFile, because execFile cannot set stdio. `spawnImpl` is injectable so a test can see the exact call.
  * Resolves with the exit code; -1 when it could not start or was ended by a signal. A run that lasts over 30 minutes is stopped.
  */
-export function runCommand(spawnImpl: typeof import("node:child_process").spawn, argv: string[], env: Record<string, string>, onLine: (l: string) => void): Promise<number> {
+export function runCommand(spawnImpl: typeof import("node:child_process").spawn, argv: string[], env: Record<string, string>, onLine: (l: string, hint?: LineHint) => void): Promise<number> {
   return new Promise((resolve) => {
     const [file, ...args] = argv;
     if (!file || !path.isAbsolute(file)) return resolve(-1); // an absolute path only: never a name looked up on PATH
     let tail = "";
     let done = false;
-    // A line that grows past MAX_LINE with no newline is handed on cut (one char over, so the redactor marks it) and the rest of it is dropped up to the next
-    // newline: the buffer never holds more than a line's worth, whatever the child prints (R3-1).
+    // A line that grows past MAX_LINE with no newline is kept cut (one char over, so the redactor marks it) and the rest of it is dropped up to the next newline: the buffer
+    // never holds more than a line's worth, whatever the child prints (R3-1). While dropping, the runner still LOOKS at what it drops (indexOf, linear) for a private-key
+    // header and an END marker, with a 64-character overlap between chunks, and hands the finding on with the cut line (R4-1): a key printed after 8 KB on one line must
+    // not leave its body unhidden on the lines that follow. The cut line is handed on when its newline (or the end of the output) arrives.
     let skipping = false;
+    let held = "";
+    let sawKey = false;
+    let sawEnd = false;
+    let carry = "";
+    const look = (text: string) => {
+      const hay = carry + text;
+      if (hay.includes("-----BEGIN") && hay.includes("PRIVATE KEY")) sawKey = true;
+      if (sawKey && hay.includes("-----END")) sawEnd = true;
+      carry = hay.slice(-64);
+    };
+    const flushCut = () => { const hint: LineHint = sawKey ? { keyHeader: true, keyEnded: sawEnd } : {}; const l = held; held = ""; skipping = false; sawKey = false; sawEnd = false; carry = ""; onLine(l, hint); };
     const feed = (b: Buffer | string) => {
       tail += String(b);
       let i;
-      while ((i = tail.indexOf("\n")) >= 0) { const l = tail.slice(0, i); tail = tail.slice(i + 1); if (skipping) skipping = false; else onLine(l.replace(/\r$/, "")); }
-      if (skipping) tail = "";
-      else if (tail.length > MAX_LINE) { onLine(tail.slice(0, MAX_LINE + 1)); tail = ""; skipping = true; }
+      while ((i = tail.indexOf("\n")) >= 0) {
+        const l = tail.slice(0, i);
+        tail = tail.slice(i + 1);
+        if (skipping) { look(l); flushCut(); }
+        else if (l.length > MAX_LINE) { held = l.slice(0, MAX_LINE + 1); look(l); flushCut(); }
+        else onLine(l.replace(/\r$/, ""));
+      }
+      if (skipping) { look(tail); tail = ""; }
+      else if (tail.length > MAX_LINE) { held = tail.slice(0, MAX_LINE + 1); look(tail); tail = ""; skipping = true; }
     };
-    const finish = (code: number) => { if (done) return; done = true; clearTimeout(timer); if (tail && !skipping) onLine(tail); resolve(code); };
+    const finish = (code: number) => { if (done) return; done = true; clearTimeout(timer); if (skipping) flushCut(); else if (tail) onLine(tail); resolve(code); };
     let child: ReturnType<typeof spawnImpl>;
     try {
       child = spawnImpl(file, args, { shell: false, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
@@ -305,6 +350,12 @@ export interface ActionBookOptions {
   shipProjects?: readonly string[];
   /** TEST-ONLY: the ids made for a request (default random). */
   newId?: () => string;
+  /**
+   * A monotonic clock in milliseconds (default `performance.now()`), used for the 60 s reuse and the per-minute window (R4-8): the wall clock can be stepped back or forward
+   * (a person, NTP, a sleeping laptop), and a window kept on it stays shut or open for the wrong time. The wall clock (`now`) stays for what people see and for expiry
+   * stamps: `createdAt`, `expiresAt`, the card's life (`exp`).
+   */
+  monotonic?: () => number;
   /** TEST-ONLY: the nonces made for a request (default 32 random bytes in hex). */
   newNonce?: () => string;
   /**
@@ -323,6 +374,8 @@ export interface Session {
 }
 /** Thrown by an effect when the range needs more lookups than MAX_LOOKUPS: the request is refused with a plain sentence, nothing is checked half-way. */
 export class RangeTooLarge extends Error { constructor(readonly why: string = `it needs more than ${MAX_LOOKUPS} GitHub lookups`) { super(why); this.name = "RangeTooLarge"; } }
+/** Thrown by an effect when this bridge has used its GitHub call budget for the hour (MAX_CALLS_PER_HOUR). */
+export class BudgetUsed extends Error { constructor() { super("GitHub budget for this hour is used"); this.name = "BudgetUsed"; } }
 /** Thrown by an effect that could not reach GitHub or the gate at all (no network, gh missing, a timeout): the person is told to check the connection, nothing shipped. */
 export class CouldNotConnect extends Error { constructor(m: string) { super(m); this.name = "CouldNotConnect"; } }
 
@@ -357,8 +410,20 @@ const eq = (a: string, b: string) => {
   return crypto.timingSafeEqual(h(a), h(b));
 };
 
+/** Run logs still being written: flushed synchronously if the process exits mid-run (R4-3). One listener for all of them. */
+const activeFlushers = new Set<() => void>();
+let exitHooked = false;
+/** Writes out every run log that is still waiting in memory (called when the process exits; a test calls it mid-run). */
+export function flushRunLogsNow(): void { for (const f of activeFlushers) { try { f(); } catch { /* the process is ending anyway */ } } }
+function hookExitFlush(): void {
+  if (exitHooked) return;
+  exitHooked = true;
+  process.on("exit", flushRunLogsNow);
+}
+
 export function createActionBook(o: ActionBookOptions) {
   const now = o.now ?? (() => new Date());
+  const mono = o.monotonic ?? (() => performance.now());
   const log = o.log ?? (() => {});
   const platform = o.platform ?? process.platform;
   const shipOrigin = o.shipOrigin;
@@ -409,7 +474,7 @@ export function createActionBook(o: ActionBookOptions) {
   }
   const newId = o.newId ?? (() => crypto.randomBytes(12).toString("hex"));
 
-  const reused = new Map<string, { at: number; out: { v: Awaited<ReturnType<typeof verify>> } | { err: unknown } }>();
+  const reused = new Map<string, { at: number; v: Extract<Awaited<ReturnType<typeof verify>>, { reason: null }> }>();
   const checkTimes: number[] = [];
   const sha256 = (t: string) => crypto.createHash("sha256").update(t).digest("hex");
 
@@ -445,6 +510,7 @@ export function createActionBook(o: ActionBookOptions) {
 
   /** The sentence for a check that threw. A failure to reach GitHub or the gate at all is said plainly and flagged `couldNotConnect` (M11); nothing shipped either way. */
   function failText(a: Action, e: unknown): string {
+    if (e instanceof BudgetUsed) return "GitHub budget for this hour is used; try later. Nothing was shipped.";
     if (e instanceof RangeTooLarge) return `The range is too large to check (${e.why}); ship a smaller range.`;
     if (e instanceof CouldNotConnect) { a.couldNotConnect = true; return `Could not reach GitHub or the server (${e.message}). Check the network (and Tailscale), then ask again. Nothing was shipped.`; }
     return `a check could not run: ${(e as Error).message}`;
@@ -456,22 +522,19 @@ export function createActionBook(o: ActionBookOptions) {
     // R3-4: GitHub is not asked more than the person's rate limit allows. The same kind and arguments within CHECK_REUSE_MS reuse the last request-time check (card
     // and click still re-check FRESH, below: only the request is throttled), and at most CHECKS_PER_MINUTE request-time checks actually run per minute per bridge.
     const key = `${a.kind}|${canonicalJson(a.args)}`;
-    const t = now().getTime();
+    const t = mono();
     let hit = reused.get(key);
     if (hit && t - hit.at >= CHECK_REUSE_MS) { reused.delete(key); hit = undefined; }
     if (!hit) {
       while (checkTimes.length > 0 && t - checkTimes[0]! >= 60_000) checkTimes.shift();
       if (checkTimes.length >= CHECKS_PER_MINUTE) return "The range was checked too often; try again in a minute.";
       checkTimes.push(t);
-      let out: { v: Awaited<ReturnType<typeof verify>> } | { err: unknown };
-      try { out = { v: await verify(sha) }; } catch (e) { out = { err: e }; }
-      hit = { at: t, out };
-      reused.set(key, hit);
-      while (reused.size > 50) reused.delete(reused.keys().next().value as string);
+      const v0 = await verify(sha);
+      // R4-5: only a READY result is reused. A refusal ("CI pending", an unreadable /version) or an error would be replayed for a minute after it was fixed.
+      if (v0.reason === null) { hit = { at: t, v: v0 }; reused.set(key, hit); while (reused.size > 50) reused.delete(reused.keys().next().value as string); }
+      else return v0.reason;
     }
-    if ("err" in hit.out) throw hit.out.err;
-    const v = hit.out.v;
-    if (v.reason !== null) return v.reason;
+    const v = hit.v;
     const { live, r, ci } = v;
     a.liveShaAtRequest = live;
     const cl = await o.deps.changelogDryRun(sha);
@@ -502,17 +565,41 @@ export function createActionBook(o: ActionBookOptions) {
   async function execute(a: Action): Promise<void> {
     const redact = createRedactor();
     try { fs.mkdirSync(runsDir, { recursive: true, mode: 0o700 }); } catch { /* the log then lives in memory only */ }
-    const onLine = (l: string) => {
-      const c = redact(l);
-      a.log.push(c);
-      if (a.log.length > 5000) a.log.splice(0, a.log.length - 5000);
+    // R4-3: the run log is written in blocks, not one syscall per line (a script that prints a million short lines froze the bridge for 19 s on appendFileSync alone).
+    // Lines wait in `pending` until 64 KB are there, or 250 ms have passed, or the run ends (and, as a last resort, when the process exits). The FILE stops at
+    // MAX_RUN_LOG_BYTES with one `[log cut at 5 MB]` line; the in-memory log and the card keep their own caps. The card's log is refreshed on the same timer, not per line.
+    let pending: string[] = [];
+    let pendingBytes = 0;
+    let fileBytes = 0;
+    let fileCut = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const flush = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
       if (a.card) a.card.log = a.log.slice(-MAX_CARD_LOG_LINES);
-      try { fs.appendFileSync(a.logPath, c + "\n", { mode: 0o600 }); } catch { /* memory still has it */ }
+      if (pending.length === 0) return;
+      let text = pending.join("");
+      pending = []; pendingBytes = 0;
+      if (fileCut) return;
+      const room = MAX_RUN_LOG_BYTES - fileBytes;
+      if (Buffer.byteLength(text) > room) { text = Buffer.from(text).subarray(0, Math.max(0, room)).toString("utf8") + "\n[log cut at 5 MB]\n"; fileCut = true; }
+      try { fs.appendFileSync(a.logPath, text, { mode: 0o600 }); fileBytes += Buffer.byteLength(text); } catch { /* memory still has it */ }
+    };
+    activeFlushers.add(flush);
+    hookExitFlush();
+    const onLine = (l: string, hint?: LineHint) => {
+      const c = redact(l, hint);
+      a.log.push(c);
+      if (a.log.length > 6000) a.log.splice(0, a.log.length - 5000); // trimmed in batches: a splice per line past the cap is quadratic
+      if (!fileCut) { pending.push(c + "\n"); pendingBytes += c.length + 1; }
+      if (pendingBytes >= 64 * 1024) flush();
+      else if (!timer) { timer = setTimeout(flush, 250); timer.unref?.(); }
     };
     // Check 3 of 3: just before the act. Nothing is spawned if it fails.
-    if (await recheck(a, "just before the ship act")) return;
+    if (await recheck(a, "just before the ship act")) { activeFlushers.delete(flush); return; }
     let exit = -1;
     try { exit = await o.deps.run(a.argv, envFor(), onLine); } catch (e) { onLine(`could not run: ${(e as Error).message}`); }
+    flush();
+    activeFlushers.delete(flush);
     let liveSha: string | null = null;
     try { liveSha = await o.deps.fetchVersion(); } catch { liveSha = null; }
     // REAL only when /version, read off the box after the run, is the SHA (a MOCK dependency set can never say REAL).
@@ -677,7 +764,7 @@ export async function reviewVerdict(reviews: any[], author: unknown, headSha: un
   return "none";
 }
 
-export interface RealDepsOptions { repo: string; versionUrl: string; ghPath: string; sshExec: typeof import("node:child_process").execFile; spawnImpl: typeof import("node:child_process").spawn; fetchImpl?: typeof fetch }
+export interface RealDepsOptions { repo: string; versionUrl: string; ghPath: string; sshExec: typeof import("node:child_process").execFile; spawnImpl: typeof import("node:child_process").spawn; fetchImpl?: typeof fetch; /** A monotonic clock in ms for the hourly call budget (default performance.now()); TEST-ONLY to inject. */ clock?: () => number }
 /**
  * The real defaults: `gh api` for every GitHub read (no bridge-owned clone: it needs no git credentials and no disk, and it works the same on Windows),
  * a plain https GET for /version, and execFile for the ship. They have NEVER been run against GitHub or the server from this code (UNPROVEN).
@@ -720,6 +807,17 @@ export function realShipDeps(r: RealDepsOptions): ShipDeps {
     }
     return { items, first };
   }
+  // R4-7: an hourly budget of GitHub calls for this bridge, across all checks, counted on the same ticks as the per-check cap. A fixed window on the monotonic clock
+  // (R4-8: the wall clock can be stepped). When it is used up a check is refused until the hour is over; the person's click and the act count too (they are checks),
+  // so with no budget they are refused and nothing ships: the fail-closed side.
+  const clock = r.clock ?? (() => performance.now());
+  let hourStart = clock();
+  let hourCalls = 0;
+  const spend = () => {
+    const t = clock();
+    if (t - hourStart >= 60 * 60_000) { hourStart = t; hourCalls = 0; }
+    if (++hourCalls > MAX_CALLS_PER_HOUR) throw new BudgetUsed();
+  };
   const repo = r.repo;
   return {
     async fetchVersion() {
@@ -734,6 +832,7 @@ export function realShipDeps(r: RealDepsOptions): ShipDeps {
     async onMain(sha) { const c = await gh(`repos/${repo}/compare/${sha}...main`); return c.status === "behind" || c.status === "identical"; },
     async range(live, sha) {
       const cmp = `repos/${repo}/compare/${live}...${sha}`;
+      spend();
       const probe = await pageOf(cmp, 1);
       const relation = probe.status === "ahead" || probe.status === "identical" || probe.status === "behind" ? probe.status : "diverged";
       const aheadBy: number = Number.isInteger(probe.ahead_by) ? probe.ahead_by : -1;
@@ -744,7 +843,7 @@ export function realShipDeps(r: RealDepsOptions): ShipDeps {
       // F4, R3-4: every GitHub call of this check is counted (the compare pages, each commit's pull request list, each pull request, review page and permission lookup);
       // past MAX_LOOKUPS the check stops and refuses.
       let lookups = 1; // the compare probe above
-      const tick = () => { if (++lookups > MAX_LOOKUPS) throw new RangeTooLarge(); };
+      const tick = () => { spend(); if (++lookups > MAX_LOOKUPS) throw new RangeTooLarge(); };
       const listed = await all(cmp, (p) => p.commits, Infinity, tick);
       const commits: string[] = listed.items.map((c) => String(c.sha));
       // A list that is already unsound is refused whatever the pull requests say: no lookups are spent on it.

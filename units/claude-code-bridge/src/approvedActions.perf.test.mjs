@@ -41,9 +41,11 @@ describe("createRedactor: speed on hostile lines (R3-1)", () => {
     expect(out.length).toBeLessThan(8192 + 40);
   }, 120_000);
   // Spec: R3-1 — a line of exactly the cap is kept whole and unmarked; one char more is cut.
-  it("the 8 KB cap is exact: 8192 characters stay whole, 8193 are cut", () => {
+  it("the 8 KB cap is exact: 8192 characters stay whole, 8193 are cut, back to the last whitespace (at most 256 back)", () => {
     expect(timed("x".repeat(8192)).out).toBe("x".repeat(8192));
-    expect(timed("x".repeat(8193)).out).toBe("x".repeat(8192) + " [line cut at 8 KB]");
+    const spaced = "x ".repeat(4096) + "y"; // 8193 characters; the last space is at index 8191
+    expect(timed(spaced).out).toBe(spaced.slice(0, 8191) + " [line cut at 8 KB]");
+    expect(timed("x".repeat(8193)).out).toBe("x".repeat(8192 - 256) + " [line cut at 8 KB]"); // no whitespace in the last 256: 256 characters go
   });
   // Spec: R3-1 / R3-2 — every pattern family stays linear on a line built to make it back up: repeated scheme parts, JWT starts, quote openers, header names, flag names.
   it.each([

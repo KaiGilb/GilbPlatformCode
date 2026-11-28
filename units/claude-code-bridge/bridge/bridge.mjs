@@ -1384,6 +1384,12 @@ const MAX_LINE = 8192;
 const CHECK_REUSE_MS = 60_000;
 /** At most this many request-time range checks per minute per bridge (R3-4); the approval's and the act's re-checks are never throttled, they are the safety. */
 const CHECKS_PER_MINUTE = 3;
+/** GitHub calls one bridge may make per hour across all checks (R4-7); beyond it a check is refused until the hour is over. Counted on the same ticks as MAX_LOOKUPS. */
+const MAX_CALLS_PER_HOUR = 3000;
+/** The run log file of one action stops here (R4-3): `[log cut at 5 MB]` is written once and the rest is dropped from the FILE (memory keeps its own caps). */
+const MAX_RUN_LOG_BYTES = 5 * 1024 * 1024;
+/** Most lines an open private-key block hides when no END ever comes (R4-1). */
+const MAX_KEY_BLOCK_LINES = 1000;
 const GH_PAGE = 100;
 const GH_MAX_PAGES = 50;
 const SHA40 = /^[0-9a-f]{40}$/;
@@ -1549,17 +1555,43 @@ const KEY_END = /-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----/;
 function createRedactor(o = {}) {
     const maxLine = o.maxLine ?? MAX_LINE;
     let inKey = false;
-    return (raw) => {
-        // R3-1: a hostile line is cut BEFORE any pattern runs, so the work is bounded whatever the child prints; the cut is said in what is kept. (A secret that straddles the
-        // cut is left as a fragment of its first part only: the rest of the line is dropped, not shown.)
-        const line = (raw.length > maxLine ? raw.slice(0, maxLine) + " [line cut at 8 KB]" : raw).replace(ANSI, "").replace(INVISIBLE, "");
+    let keyLines = 0;
+    return (raw, hint) => {
+        // R4-1: a private-key header anywhere in the WHOLE line (indexOf, linear), or in the part the runner dropped (its hint), makes this a BEGIN line, even when the header lies
+        // beyond or across the cut: the key body on the lines that follow is then hidden as for any BEGIN line, until its END (or MAX_KEY_BLOCK_LINES lines).
+        const headerSeen = hint?.keyHeader === true || (raw.length > maxLine && raw.includes("-----BEGIN") && raw.includes("PRIVATE KEY"));
+        if (!inKey && headerSeen) {
+            const ended = hint?.keyHeader === true ? hint.keyEnded === true : raw.includes("-----END");
+            inKey = !ended;
+            keyLines = 0;
+            return "[redacted: private key] [line cut at 8 KB; held a key header]";
+        }
+        // R3-1: a hostile line is cut BEFORE any pattern runs, so the work is bounded whatever the child prints; the cut is said in what is kept. R4-2: the cut also drops the
+        // last partial token (back to the previous whitespace, at most 256 characters back), so a secret that straddles the cut shows none of its first part.
+        let line = raw;
+        if (raw.length > maxLine) {
+            let end = maxLine;
+            const from = Math.max(0, maxLine - 256);
+            let ws = -1;
+            for (let i = maxLine - 1; i >= from; i--) {
+                const c = raw.charCodeAt(i);
+                if (c === 32 || c === 9) {
+                    ws = i;
+                    break;
+                }
+            }
+            end = ws >= 0 ? ws : from;
+            line = raw.slice(0, end) + " [line cut at 8 KB]";
+        }
+        line = line.replace(ANSI, "").replace(INVISIBLE, "");
         if (inKey) {
-            if (KEY_END.test(line))
+            if (KEY_END.test(line) || ++keyLines >= MAX_KEY_BLOCK_LINES)
                 inKey = false;
             return "[redacted: private key]";
         }
         if (KEY_BEGIN.test(line)) {
             inKey = !KEY_END.test(line);
+            keyLines = 0;
             return "[redacted: private key]";
         }
         let out = line;
@@ -1580,30 +1612,57 @@ function runCommand(spawnImpl, argv, env, onLine) {
             return resolve(-1); // an absolute path only: never a name looked up on PATH
         let tail = "";
         let done = false;
-        // A line that grows past MAX_LINE with no newline is handed on cut (one char over, so the redactor marks it) and the rest of it is dropped up to the next
-        // newline: the buffer never holds more than a line's worth, whatever the child prints (R3-1).
+        // A line that grows past MAX_LINE with no newline is kept cut (one char over, so the redactor marks it) and the rest of it is dropped up to the next newline: the buffer
+        // never holds more than a line's worth, whatever the child prints (R3-1). While dropping, the runner still LOOKS at what it drops (indexOf, linear) for a private-key
+        // header and an END marker, with a 64-character overlap between chunks, and hands the finding on with the cut line (R4-1): a key printed after 8 KB on one line must
+        // not leave its body unhidden on the lines that follow. The cut line is handed on when its newline (or the end of the output) arrives.
         let skipping = false;
+        let held = "";
+        let sawKey = false;
+        let sawEnd = false;
+        let carry = "";
+        const look = (text) => {
+            const hay = carry + text;
+            if (hay.includes("-----BEGIN") && hay.includes("PRIVATE KEY"))
+                sawKey = true;
+            if (sawKey && hay.includes("-----END"))
+                sawEnd = true;
+            carry = hay.slice(-64);
+        };
+        const flushCut = () => { const hint = sawKey ? { keyHeader: true, keyEnded: sawEnd } : {}; const l = held; held = ""; skipping = false; sawKey = false; sawEnd = false; carry = ""; onLine(l, hint); };
         const feed = (b) => {
             tail += String(b);
             let i;
             while ((i = tail.indexOf("\n")) >= 0) {
                 const l = tail.slice(0, i);
                 tail = tail.slice(i + 1);
-                if (skipping)
-                    skipping = false;
+                if (skipping) {
+                    look(l);
+                    flushCut();
+                }
+                else if (l.length > MAX_LINE) {
+                    held = l.slice(0, MAX_LINE + 1);
+                    look(l);
+                    flushCut();
+                }
                 else
                     onLine(l.replace(/\r$/, ""));
             }
-            if (skipping)
+            if (skipping) {
+                look(tail);
                 tail = "";
+            }
             else if (tail.length > MAX_LINE) {
-                onLine(tail.slice(0, MAX_LINE + 1));
+                held = tail.slice(0, MAX_LINE + 1);
+                look(tail);
                 tail = "";
                 skipping = true;
             }
         };
         const finish = (code) => { if (done)
-            return; done = true; clearTimeout(timer); if (tail && !skipping)
+            return; done = true; clearTimeout(timer); if (skipping)
+            flushCut();
+        else if (tail)
             onLine(tail); resolve(code); };
         let child;
         try {
@@ -1631,6 +1690,10 @@ class RangeTooLarge extends Error {
         this.name = "RangeTooLarge";
     }
 }
+/** Thrown by an effect when this bridge has used its GitHub call budget for the hour (MAX_CALLS_PER_HOUR). */
+class BudgetUsed extends Error {
+    constructor() { super("GitHub budget for this hour is used"); this.name = "BudgetUsed"; }
+}
 /** Thrown by an effect that could not reach GitHub or the gate at all (no network, gh missing, a timeout): the person is told to check the connection, nothing shipped. */
 class CouldNotConnect extends Error {
     constructor(m) { super(m); this.name = "CouldNotConnect"; }
@@ -1647,8 +1710,25 @@ const eq = (a, b) => {
     const h = (s) => crypto.createHash("sha256").update(s).digest();
     return crypto.timingSafeEqual(h(a), h(b));
 };
+/** Run logs still being written: flushed synchronously if the process exits mid-run (R4-3). One listener for all of them. */
+const activeFlushers = new Set();
+let exitHooked = false;
+/** Writes out every run log that is still waiting in memory (called when the process exits; a test calls it mid-run). */
+function flushRunLogsNow() { for (const f of activeFlushers) {
+    try {
+        f();
+    }
+    catch { /* the process is ending anyway */ }
+} }
+function hookExitFlush() {
+    if (exitHooked)
+        return;
+    exitHooked = true;
+    process.on("exit", flushRunLogsNow);
+}
 function createActionBook(o) {
     const now = o.now ?? (() => new Date());
+    const mono = o.monotonic ?? (() => performance.now());
     const log = o.log ?? (() => { });
     const platform = o.platform ?? process.platform;
     const shipOrigin = o.shipOrigin;
@@ -1752,6 +1832,8 @@ function createActionBook(o) {
     }
     /** The sentence for a check that threw. A failure to reach GitHub or the gate at all is said plainly and flagged `couldNotConnect` (M11); nothing shipped either way. */
     function failText(a, e) {
+        if (e instanceof BudgetUsed)
+            return "GitHub budget for this hour is used; try later. Nothing was shipped.";
         if (e instanceof RangeTooLarge)
             return `The range is too large to check (${e.why}); ship a smaller range.`;
         if (e instanceof CouldNotConnect) {
@@ -1766,7 +1848,7 @@ function createActionBook(o) {
         // R3-4: GitHub is not asked more than the person's rate limit allows. The same kind and arguments within CHECK_REUSE_MS reuse the last request-time check (card
         // and click still re-check FRESH, below: only the request is throttled), and at most CHECKS_PER_MINUTE request-time checks actually run per minute per bridge.
         const key = `${a.kind}|${canonicalJson(a.args)}`;
-        const t = now().getTime();
+        const t = mono();
         let hit = reused.get(key);
         if (hit && t - hit.at >= CHECK_REUSE_MS) {
             reused.delete(key);
@@ -1778,23 +1860,18 @@ function createActionBook(o) {
             if (checkTimes.length >= CHECKS_PER_MINUTE)
                 return "The range was checked too often; try again in a minute.";
             checkTimes.push(t);
-            let out;
-            try {
-                out = { v: await verify(sha) };
+            const v0 = await verify(sha);
+            // R4-5: only a READY result is reused. A refusal ("CI pending", an unreadable /version) or an error would be replayed for a minute after it was fixed.
+            if (v0.reason === null) {
+                hit = { at: t, v: v0 };
+                reused.set(key, hit);
+                while (reused.size > 50)
+                    reused.delete(reused.keys().next().value);
             }
-            catch (e) {
-                out = { err: e };
-            }
-            hit = { at: t, out };
-            reused.set(key, hit);
-            while (reused.size > 50)
-                reused.delete(reused.keys().next().value);
+            else
+                return v0.reason;
         }
-        if ("err" in hit.out)
-            throw hit.out.err;
-        const v = hit.out.v;
-        if (v.reason !== null)
-            return v.reason;
+        const v = hit.v;
         const { live, r, ci } = v;
         a.liveShaAtRequest = live;
         const cl = await o.deps.changelogDryRun(sha);
@@ -1839,21 +1916,62 @@ function createActionBook(o) {
             fs.mkdirSync(runsDir, { recursive: true, mode: 0o700 });
         }
         catch { /* the log then lives in memory only */ }
-        const onLine = (l) => {
-            const c = redact(l);
-            a.log.push(c);
-            if (a.log.length > 5000)
-                a.log.splice(0, a.log.length - 5000);
+        // R4-3: the run log is written in blocks, not one syscall per line (a script that prints a million short lines froze the bridge for 19 s on appendFileSync alone).
+        // Lines wait in `pending` until 64 KB are there, or 250 ms have passed, or the run ends (and, as a last resort, when the process exits). The FILE stops at
+        // MAX_RUN_LOG_BYTES with one `[log cut at 5 MB]` line; the in-memory log and the card keep their own caps. The card's log is refreshed on the same timer, not per line.
+        let pending = [];
+        let pendingBytes = 0;
+        let fileBytes = 0;
+        let fileCut = false;
+        let timer = null;
+        const flush = () => {
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
             if (a.card)
                 a.card.log = a.log.slice(-MAX_CARD_LOG_LINES);
+            if (pending.length === 0)
+                return;
+            let text = pending.join("");
+            pending = [];
+            pendingBytes = 0;
+            if (fileCut)
+                return;
+            const room = MAX_RUN_LOG_BYTES - fileBytes;
+            if (Buffer.byteLength(text) > room) {
+                text = Buffer.from(text).subarray(0, Math.max(0, room)).toString("utf8") + "\n[log cut at 5 MB]\n";
+                fileCut = true;
+            }
             try {
-                fs.appendFileSync(a.logPath, c + "\n", { mode: 0o600 });
+                fs.appendFileSync(a.logPath, text, { mode: 0o600 });
+                fileBytes += Buffer.byteLength(text);
             }
             catch { /* memory still has it */ }
         };
+        activeFlushers.add(flush);
+        hookExitFlush();
+        const onLine = (l, hint) => {
+            const c = redact(l, hint);
+            a.log.push(c);
+            if (a.log.length > 6000)
+                a.log.splice(0, a.log.length - 5000); // trimmed in batches: a splice per line past the cap is quadratic
+            if (!fileCut) {
+                pending.push(c + "\n");
+                pendingBytes += c.length + 1;
+            }
+            if (pendingBytes >= 64 * 1024)
+                flush();
+            else if (!timer) {
+                timer = setTimeout(flush, 250);
+                timer.unref?.();
+            }
+        };
         // Check 3 of 3: just before the act. Nothing is spawned if it fails.
-        if (await recheck(a, "just before the ship act"))
+        if (await recheck(a, "just before the ship act")) {
+            activeFlushers.delete(flush);
             return;
+        }
         let exit = -1;
         try {
             exit = await o.deps.run(a.argv, envFor(), onLine);
@@ -1861,6 +1979,8 @@ function createActionBook(o) {
         catch (e) {
             onLine(`could not run: ${e.message}`);
         }
+        flush();
+        activeFlushers.delete(flush);
         let liveSha = null;
         try {
             liveSha = await o.deps.fetchVersion();
@@ -2137,6 +2257,21 @@ function realShipDeps(r) {
         }
         return { items, first };
     }
+    // R4-7: an hourly budget of GitHub calls for this bridge, across all checks, counted on the same ticks as the per-check cap. A fixed window on the monotonic clock
+    // (R4-8: the wall clock can be stepped). When it is used up a check is refused until the hour is over; the person's click and the act count too (they are checks),
+    // so with no budget they are refused and nothing ships: the fail-closed side.
+    const clock = r.clock ?? (() => performance.now());
+    let hourStart = clock();
+    let hourCalls = 0;
+    const spend = () => {
+        const t = clock();
+        if (t - hourStart >= 60 * 60_000) {
+            hourStart = t;
+            hourCalls = 0;
+        }
+        if (++hourCalls > MAX_CALLS_PER_HOUR)
+            throw new BudgetUsed();
+    };
     const repo = r.repo;
     return {
         async fetchVersion() {
@@ -2155,6 +2290,7 @@ function realShipDeps(r) {
         async onMain(sha) { const c = await gh(`repos/${repo}/compare/${sha}...main`); return c.status === "behind" || c.status === "identical"; },
         async range(live, sha) {
             const cmp = `repos/${repo}/compare/${live}...${sha}`;
+            spend();
             const probe = await pageOf(cmp, 1);
             const relation = probe.status === "ahead" || probe.status === "identical" || probe.status === "behind" ? probe.status : "diverged";
             const aheadBy = Number.isInteger(probe.ahead_by) ? probe.ahead_by : -1;
@@ -2166,7 +2302,7 @@ function realShipDeps(r) {
             // F4, R3-4: every GitHub call of this check is counted (the compare pages, each commit's pull request list, each pull request, review page and permission lookup);
             // past MAX_LOOKUPS the check stops and refuses.
             let lookups = 1; // the compare probe above
-            const tick = () => { if (++lookups > MAX_LOOKUPS)
+            const tick = () => { spend(); if (++lookups > MAX_LOOKUPS)
                 throw new RangeTooLarge(); };
             const listed = await all(cmp, (p) => p.commits, Infinity, tick);
             const commits = listed.items.map((c) => String(c.sha));

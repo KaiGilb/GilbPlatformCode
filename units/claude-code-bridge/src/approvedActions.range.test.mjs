@@ -86,9 +86,9 @@ function world(n, over = {}) {
   return { commits, prs, runs: [{ status: "completed", conclusion: "success" }], ...over };
 }
 /** The REAL realShipDeps code over the fake gh; /version, the change-log step and the ship itself are stand-ins. */
-function depsOver(w, o = {}) {
+function depsOver(w, o = {}, realOpts = {}) {
   const g = fakeGh(w);
-  const real = A.realShipDeps({ repo: "o/r", versionUrl: "x", ghPath: "gh", sshExec: g.sshExec, spawnImpl: () => { throw new Error("no spawn in this test"); } });
+  const real = A.realShipDeps({ repo: "o/r", versionUrl: "x", ghPath: "gh", sshExec: g.sshExec, spawnImpl: () => { throw new Error("no spawn in this test"); }, ...realOpts });
   const d = { ...real, isMock: true, runs: [], async fetchVersion() { return LIVE; }, async changelogDryRun() { return { available: true, uncovered: [] }; }, async run(argv, env, onLine) { d.runs.push(argv); onLine("ok"); return 0; }, async gather() { return { pr: 1 }; }, ...o };
   return { d, calls: g.calls };
 }
@@ -486,7 +486,8 @@ describe("R3-5: a list that fills its last allowed page is refused, never read a
 
 describe("R3-4: GitHub is not asked again and again (MOCK)", () => {
   const T0 = Date.parse("2026-11-29T10:00:00Z");
-  const clock = () => { const c = { t: T0, now: () => new Date(c.t) }; return c; };
+  // `now` is the wall clock (it can be stepped, see R4-8), `mono` the monotonic one the book uses for the reuse and the per-minute window; `t` moves both.
+  const clock = () => { const c = { t: T0, now: () => new Date(c.t), mono: () => c.t - T0 }; return c; };
   const sha40 = (n) => n.toString(16).padStart(40, "0");
   const askSha = async (book, n, session = SESSION) => { const r = book.request("ship.backend", { sha: sha40(n) }, session, `c${n}-${Math.random()}`); if (!r.ok) return r; await book.settled(r.requestId); return { ...r, status: book.status(r.requestId, OWNER) }; };
   // Spec: R3-4 — the same kind and arguments within 60 s reuse the last request-time check (GitHub is read once); after 60 s it is read again.
@@ -494,7 +495,7 @@ describe("R3-4: GitHub is not asked again and again (MOCK)", () => {
     putKey();
     const c = clock();
     const d = counting();
-    const book = mkBook(d, { now: c.now });
+    const book = mkBook(d, { now: c.now, monotonic: c.mono });
     const first = await askSha(book, 1);
     expect(first.status.status).toBe("ready");
     expect(book.decline(first.requestId, OWNER)).toBe(true);
@@ -513,7 +514,7 @@ describe("R3-4: GitHub is not asked again and again (MOCK)", () => {
     putKey();
     const c = clock();
     const d = counting();
-    const book = mkBook(d, { now: c.now });
+    const book = mkBook(d, { now: c.now, monotonic: c.mono });
     const first = await askSha(book, 1);
     book.decline(first.requestId, OWNER);
     c.t += 10_000;
@@ -529,7 +530,7 @@ describe("R3-4: GitHub is not asked again and again (MOCK)", () => {
     putKey();
     const c = clock();
     const d = counting();
-    const book = mkBook(d, { now: c.now });
+    const book = mkBook(d, { now: c.now, monotonic: c.mono });
     for (const n of [1, 2, 3]) { const r = await askSha(book, n); expect(r.status.status).toBe("ready"); book.decline(r.requestId, OWNER); c.t += 5_000; }
     const fourth = await askSha(book, 4);
     expect(fourth.status).toMatchObject({ status: "refused" });
@@ -544,20 +545,79 @@ describe("R3-4: GitHub is not asked again and again (MOCK)", () => {
     expect(later.status.status).toBe("ready");
     expect(d.n.onMain).toBe(4);
   });
-  // Spec: R3-4 — a refusal is reused too (a looping agent asking for a red SHA does not get one GitHub read per ask), and a thrown check is reused, not retried at once.
-  it("a refused check and a failed check are reused within the minute", async () => {
+  // Spec: R4-5 — only a READY result is reused: a refusal (CI pending, then green 10 s later) and an error (GitHub blip) are checked again at once, so a fixed problem is not replayed for a minute.
+  it("a refusal and an error are NOT reused: when the cause is fixed 10 s later the next request gets its card", async () => {
     putKey();
     const c = clock();
-    const d = counting({ async ci() { d.n.ci++; return "failure"; } });
-    const book = mkBook(d, { now: c.now });
-    expect((await askSha(book, 1)).status.reason).toMatch(/CI for that SHA is failure/);
-    expect((await askSha(book, 1)).status.reason).toMatch(/CI for that SHA is failure/);
-    expect(d.n.ci).toBe(1);
-    let boom = 0;
-    const d2 = counting({ async onMain() { boom++; throw new A.CouldNotConnect("down"); } });
-    const b2 = mkBook(d2, { now: c.now });
+    let ciNow = "pending";
+    const d = counting({ async ci() { d.n.ci++; return ciNow; } });
+    const book = mkBook(d, { now: c.now, monotonic: c.mono });
+    expect((await askSha(book, 1)).status.reason).toMatch(/CI for that SHA is pending/);
+    ciNow = "success"; c.t += 10_000;
+    expect((await askSha(book, 1)).status.status).toBe("ready");
+    expect(d.n.ci).toBe(2);
+    let down = true;
+    const d2 = counting({ async onMain() { if (down) throw new A.CouldNotConnect("down"); return true; } });
+    const b2 = mkBook(d2, { now: c.now, monotonic: c.mono });
     expect((await askSha(b2, 2)).status.couldNotConnect).toBe(true);
-    expect((await askSha(b2, 2)).status.couldNotConnect).toBe(true);
-    expect(boom).toBe(1);
+    down = false; c.t += 5_000;
+    expect((await askSha(b2, 2)).status.status).toBe("ready");
+  });
+});
+
+describe("R4-7: an hourly budget of GitHub calls per bridge (MOCK, gh shapes GUESSED)", () => {
+  // Spec: R4-7 — about 3000 calls an hour across all checks; the check that would cross it is refused with a plain sentence, and a new hour starts the count again.
+  it("after 3000 calls in an hour a check is refused ('GitHub budget for this hour is used; try later') and the next hour works", async () => {
+    const clk = { t: 0 };
+    const { d, calls } = depsOver(world(100), {}, { clock: () => clk.t }); // one range check of this world: about 306 calls
+    let n = 0;
+    let first;
+    for (; n < 12; n++) { try { await d.range(LIVE, TARGET); } catch (e) { first = e; break; } }
+    expect(first).toBeInstanceOf(A.BudgetUsed);
+    expect(A.MAX_CALLS_PER_HOUR).toBe(3000);
+    expect(calls.length).toBeLessThanOrEqual(A.MAX_CALLS_PER_HOUR + 5); // the calls stop at the budget (the on-main compare and CI are not counted)
+    expect(n).toBeGreaterThanOrEqual(9);
+    // the book says it plainly, and it is not a connection problem
+    const { status } = await ask(d);
+    expect(status.status).toBe("refused");
+    expect(status.reason).toMatch(/GitHub budget for this hour is used; try later/);
+    expect(status.couldNotConnect).toBeUndefined();
+    clk.t += 59 * 60_000;
+    await expect(d.range(LIVE, TARGET)).rejects.toBeInstanceOf(A.BudgetUsed); // not yet an hour
+    clk.t += 61_000;
+    await expect(d.range(LIVE, TARGET)).resolves.toMatchObject({ relation: "ahead" }); // a new hour
+  });
+});
+
+describe("R4-8: the reuse, the minute window and the hour budget run on a monotonic clock (MOCK)", () => {
+  const T0 = Date.parse("2026-11-29T10:00:00Z");
+  const sha40 = (n) => n.toString(16).padStart(40, "0");
+  const askSha = async (book, n) => { const r = book.request("ship.backend", { sha: sha40(n) }, SESSION, `c${n}-${Math.random()}`); if (!r.ok) return r; await book.settled(r.requestId); return { ...r, status: book.status(r.requestId, OWNER) }; };
+  // Spec: R4-8 — the wall clock is stepped back 3 days after three checks: the minute window still ends after 61 s of REAL (monotonic) time, and the reuse still expires; before, the window stayed shut until the wall clock caught up.
+  it("stepping the wall clock back neither keeps the window shut nor keeps a cached result fresh", async () => {
+    putKey();
+    const c = { wall: T0, mono: 0 };
+    const d = counting();
+    const book = mkBook(d, { now: () => new Date(c.wall), monotonic: () => c.mono });
+    for (const n of [1, 2, 3]) { const r = await askSha(book, n); expect(r.status.status).toBe("ready"); book.decline(r.requestId, OWNER); c.wall += 5_000; c.mono += 5_000; }
+    c.wall -= 3 * 24 * 3600_000; // a person sets the clock back three days
+    expect((await askSha(book, 4)).status.reason).toMatch(/checked too often/); // still inside the real minute
+    c.mono += 61_000; c.wall += 61_000;
+    const r4 = await askSha(book, 4);
+    expect(r4.status.status).toBe("ready"); // the real minute is over, whatever the wall clock says
+    book.decline(r4.requestId, OWNER);
+    const before = d.n.onMain;
+    c.mono += 61_000; // the cached check for sha 4 is now 61 s old in real time...
+    c.wall -= 7 * 24 * 3600_000; // ...though the wall clock says it is a week in the past
+    const again = await askSha(book, 4);
+    expect(again.status.status).toBe("ready");
+    expect(d.n.onMain).toBe(before + 1); // so it was checked again, not reused
+  });
+  // Spec: R4-8 — the hourly budget uses its own monotonic clock too (a stepped wall clock cannot reopen or close it); the default clock is performance.now.
+  it("realShipDeps' budget ignores the wall clock: with its default clock, a wall clock set ten hours ahead does not reopen the hour", async () => {
+    const { d } = depsOver(world(100)); // the default clock: performance.now
+    for (let i = 0; i < 9; i++) await d.range(LIVE, TARGET);
+    const realNow = Date.now;
+    try { Date.now = () => realNow() + 10 * 3600_000; await expect(d.range(LIVE, TARGET)).rejects.toBeInstanceOf(A.BudgetUsed); } finally { Date.now = realNow; }
   });
 });
