@@ -102,6 +102,15 @@ export interface BuildTableInput<R extends BaseRecord> {
    * read key of a view field is "own", so the same fact is not drawn a second time as an `other` or `stored` column.
    */
   viewFields?: readonly TypeField[];
+  /**
+   * Since 0.5.0. The table has a saved view and the view owns the columns: Name, then `viewFields` in the view's order (each once, by
+   * term, `source: "view"`, also when it is a field of the type and also when no record holds a value), then every field of the type
+   * that some loaded record holds a value for and that is not already a view column (`source: "type"`, in the type's order), then
+   * the fields outside the type that records hold, as today. A type field no loaded record holds a value for is NOT a column. No held
+   * value is ever hidden. "Holds a value": the cell is not empty and not blank text for at least one record (a cell that could not be
+   * read counts as held). Absent or false: the columns are exactly those of 0.4.0.
+   */
+  viewOwnsColumns?: boolean;
 }
 
 const EMPTY: Cell = { kind: "empty" };
@@ -310,10 +319,25 @@ function viewColumns(input: { fields: TypeFields; viewFields?: readonly TypeFiel
   return out;
 }
 
+/** The columns a view-owned table has: Name, the view's fields (each term once, a type field too), then the type's fields a record holds a value for. */
+function ownedColumns<R extends BaseRecord>(input: BuildTableInput<R>): { columns: TableColumn[]; view: TableColumn[] } {
+  const seen = new Set<string>();
+  const view: TableColumn[] = [];
+  for (const field of input.viewFields ?? []) {
+    if (seen.has(field.term)) continue;
+    seen.add(field.term);
+    view.push({ id: field.anchor, label: field.label, source: "view", field, storedKey: null, frozen: false });
+  }
+  const held = columnsOf(input.fields, input.nameLabel)
+    .slice(1)
+    .filter((column) => column.field !== null && !seen.has(column.field.term) && input.records.some((record) => cellHoldsValue(cellOfColumn(record, column))));
+  return { columns: [columnsOf(input.fields, input.nameLabel)[0] as TableColumn, ...view, ...held], view };
+}
+
 /**
  * The table of one type.
  *
- * Columns: Name, then every field of the type (also when no record holds a value), then the view's own fields (`viewFields`), then one column for each fact a loaded record holds
+ * Columns (with `viewOwnsColumns`, see there: Name, the view's fields, the type's fields a record holds a value for, then the facts outside the type). Otherwise: Name, then every field of the type (also when no record holds a value), then the view's own fields (`viewFields`), then one column for each fact a loaded record holds
  * outside those fields, so that every value a record holds is on screen. Rows: one per record given, in the order given. Records are
  * not sorted, filtered, merged or dropped; a type with no record gives the type's columns and no rows.
  *
@@ -322,8 +346,17 @@ function viewColumns(input: { fields: TypeFields; viewFields?: readonly TypeFiel
  */
 export function buildTable<R extends BaseRecord>(input: BuildTableInput<R>): TableModel<R> {
   const names = input.records.map((record) => input.nameOf(record));
-  const view = viewColumns(input);
-  const columns = [...columnsOf(input.fields, input.nameLabel), ...view, ...usedColumns(input, names, view)];
+  let head: TableColumn[];
+  let view: TableColumn[];
+  if (input.viewOwnsColumns) {
+    const owned = ownedColumns(input);
+    head = owned.columns;
+    view = owned.view;
+  } else {
+    view = viewColumns(input);
+    head = [...columnsOf(input.fields, input.nameLabel), ...view];
+  }
+  const columns = [...head, ...usedColumns(input, names, view)];
   const cellColumns = columns.slice(1);
   const rows = input.records.map((record, i): TableRow<R> => ({
     id: record.id,

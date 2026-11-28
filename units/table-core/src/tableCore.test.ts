@@ -58,6 +58,7 @@ const record = (id: string, served: Record<string, unknown>, name?: string): Bas
   etag: `"sha256:${id}"`,
   served: { facts: { ...(name ? { label: name } : {}), ...served }, context: null, etag: `"sha256:${id}"` },
 });
+const OWN_TYPE = [NAME_COLUMN_ID, "a:acceptedCheck", "a:approvedPostPicture", "a:clothingSize", "a:email", "a:madeForKids", "a:account", "a:tableViewColumnOrder"];
 const nameOf = (r: BaseRecord) => r.facts["label"] ?? "";
 
 describe("table-core", () => {
@@ -515,6 +516,72 @@ describe("table-core", () => {
     test("V5 two view fields with the same term give one column", () => {
       const table = buildTable({ fields, records: [], nameOf, viewFields: [viewField("a:phone"), viewField("a:phone")] });
       expect(table.columns.map((c) => c.id)).toEqual([...OWN, "a:phone"]);
+    });
+  });
+
+  describe("viewOwnsColumns (since 0.5.0): a table with a saved view shows the columns the person chose plus every value held", () => {
+    const PERSON = `${MASTER}/base/t/Person`;
+    const elsewhere = (name: string, binding: string, label: string) => ({
+      "@id": `${MASTER}/base/t/${name}`,
+      "a:predicateAttribute": binding,
+      "a:label": label,
+      "a:encoding": "inline-literal:text",
+      "a:cardinality": "single",
+      "a:fieldOf": { "@id": PERSON },
+    });
+    const index = fieldIndex({
+      origin: MASTER,
+      fieldTerms: [elsewhere("Phone", "a:phone", "Phone"), elsewhere("Country", "a:country", "Country"), elsewhere("Nickname", "a:nickname", "Nickname")],
+      requiredTerms: [],
+      complete: true,
+      incompleteAt: [],
+    });
+    const viewField = (key: string) => {
+      const f = index.get(key);
+      if (!f) throw new Error(`no field ${key}`);
+      return f;
+    };
+    const ids = (t: { columns: { id: string }[] }) => t.columns.map((c) => c.id);
+
+    test("O1 with no records and no view fields, only the Name column", () => {
+      expect(ids(buildTable({ fields, records: [], nameOf, viewOwnsColumns: true }))).toEqual([NAME_COLUMN_ID]);
+    });
+
+    test("O2 view fields with no values: Name, then the view's columns in order, and no other type field", () => {
+      const table = buildTable({ fields, records: [record("r1", {}, "One")], nameOf, viewOwnsColumns: true, viewFields: [viewField("a:country"), viewField("a:phone")] });
+      expect(ids(table)).toEqual([NAME_COLUMN_ID, "a:country", "a:phone"]);
+      expect(table.columns.slice(1).map((c) => c.source)).toEqual(["view", "view"]);
+      expect(table.rows[0]?.cells).toHaveLength(2);
+    });
+
+    test("O3 a type field a record holds a value for comes after the view's columns", () => {
+      const table = buildTable({ fields, records: [record("r1", { email: "a@example.test" }, "One"), record("r2", {}, "Two")], nameOf, viewOwnsColumns: true, viewFields: [viewField("a:country")] });
+      expect(ids(table)).toEqual([NAME_COLUMN_ID, "a:country", "a:email"]);
+      expect(table.columns[2]?.source).toBe("type");
+    });
+
+    test("O3b a type field holding only blank text is not shown", () => {
+      const table = buildTable({ fields, records: [record("r1", { email: "   " }, "One")], nameOf, viewOwnsColumns: true, viewFields: [] });
+      expect(ids(table)).toEqual([NAME_COLUMN_ID]);
+    });
+
+    test("O4 a fact held under a field outside the type is a column as today", () => {
+      const table = buildTable({ fields, records: [record("r1", { nickname: "Pip", mystery: "x" }, "One")], nameOf, viewOwnsColumns: true, viewFields: [viewField("a:country")], otherFields: index });
+      expect(ids(table)).toEqual([NAME_COLUMN_ID, "a:country", "a:nickname", "stored:mystery"]);
+      expect(table.columns[2]?.source).toBe("other");
+    });
+
+    test("O5 a view field that is also a type field is one column, in the view's position", () => {
+      const table = buildTable({ fields, records: [record("r1", { email: "a@example.test" }, "One")], nameOf, viewOwnsColumns: true, viewFields: [viewField("a:country"), field("a:email"), viewField("a:phone")] });
+      expect(ids(table)).toEqual([NAME_COLUMN_ID, "a:country", "a:email", "a:phone"]);
+    });
+
+    test("O6 absent or false: the same columns as 0.4.0 gave", () => {
+      const records = [record("r1", { email: "a@example.test", nickname: "Pip" }, "One")];
+      const base = { fields, records, nameOf, viewFields: [viewField("a:phone")], otherFields: index };
+      const old = buildTable(base);
+      expect(buildTable({ ...base, viewOwnsColumns: false })).toEqual(old);
+      expect(ids(old)).toEqual([...OWN_TYPE, "a:phone", "a:nickname"]);
     });
   });
 });

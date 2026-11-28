@@ -35,6 +35,7 @@ import {
   type TableRow,
 } from "@kaigilb/gilbplatformcode-table-core";
 import { AddColumnHeader, type AddColumnHost } from "./AddColumn";
+import { ColumnMenu } from "./ColumnMenu";
 import { CellEditor, type AfterCommit } from "./CellEditor";
 import { cellKey, hostCellSaves, useCellSaves, type CellSaveView, type CellWrite, type HostCellSaves } from "./cellSaves";
 import { CONFLICT_WORDS, ConflictActs } from "./ConflictChoice";
@@ -127,6 +128,14 @@ export interface TableEditing<R extends BaseRecord = BaseRecord> {
    * (the table then gets it in `viewFields`). Absent: no button. Drawn on the grid only; the narrow list has none.
    */
   addColumn?: AddColumnHost;
+  /**
+   * Since 0.8.0. Moves a view column one place left or right among the view's columns: the person chose "Move left" or "Move right" in
+   * the menu on its header. Offered only on columns with `source: "view"` (never Name, a type column or a column a record's facts bring),
+   * and only where there is a view column to swap with. The host rewrites its saved order and then gives the table its new `viewFields`;
+   * resolve once that is done, or reject with an Error whose message the menu shows. Absent: no menu. Drawn on the grid only; the narrow
+   * list has none.
+   */
+  moveColumn?: (columnId: string, direction: "left" | "right") => Promise<void>;
 }
 
 /** The table features this grid uses: column sizes. Rows come from the core row model. */
@@ -1051,6 +1060,9 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
   const headerLabels = skeleton && columns.length === 0 ? null : grid.getHeaderGroups()[0]?.headers ?? [];
   // The "Add a column" cell is one more header cell after the last column; the rows under it do not reach it.
   const addColumn = !skeleton && headerLabels && editing?.addColumn ? editing.addColumn : null;
+  // The "Move left / Move right" menu is on view columns only; a move swaps among them, so the first and the last have one way each.
+  const moveColumn = !skeleton && headerLabels && editing?.moveColumn ? editing.moveColumn : null;
+  const viewColumnIds = columns.filter((c) => c.source === "view").map((c) => c.id);
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--surface)]" data-testid="record-table" data-layout="grid">
       <div
@@ -1080,6 +1092,15 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
                   title={headingTitle(columnById.get(header.column.id))}
                 >
                   <span className="truncate">{flexRender(header.column.columnDef.header, header.getContext())}</span>
+                  {moveColumn && viewColumnIds.includes(header.column.id) ? (
+                    <ColumnMenu
+                      columnId={header.column.id}
+                      label={columnById.get(header.column.id)?.label ?? header.column.id}
+                      canMoveLeft={viewColumnIds.indexOf(header.column.id) > 0}
+                      canMoveRight={viewColumnIds.indexOf(header.column.id) < viewColumnIds.length - 1}
+                      moveColumn={moveColumn}
+                    />
+                  ) : null}
                 </div>
               ))
             : Array.from({ length: SKELETON_FIELD_COLUMNS + 1 }, (_, i) => (
