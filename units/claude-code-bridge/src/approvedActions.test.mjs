@@ -22,6 +22,10 @@ const OTHER = "c".repeat(40);
 const OWNER = "1".repeat(64);
 const SHIP_ORIGIN = "https://gilb.com";
 const SESSION = { projectId: "p1", sessionId: "turn-1", owner: OWNER };
+/** The gate's own client (GilbServerOps ship/ship-backend-as.sh:88-100), option for option; only the key and known_hosts paths are the bridge's. */
+const clientArgv = (state, sha, host = "100.64.103.65") => ["/usr/bin/ssh", "-T", "-i", path.join(state, "ship", "gilb_ship_kai-bridge"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
+  "-o", "StrictHostKeyChecking=yes", "-o", `UserKnownHostsFile=${path.join(state, "ship", "known_hosts")}`, "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=8",
+  "-o", "SendEnv=-LC_*", "-o", "SendEnv=-LANG", `gilbship@${host}`, `ship-backend ${sha}`];
 const PR_OK = { number: 7, title: "Fix a thing", mergedBy: "kai", merged: true, review: "approved" };
 
 let tmp;
@@ -86,7 +90,7 @@ describe("approvedActions: the happy path (MOCK)", () => {
     const card = book.cards(OWNER)[0].card;
     expect(card).toMatchObject({ kind: "ship.backend", project: "p1", session: "turn-1", sha: TARGET, liveSha: LIVE, range: `${LIVE}..${TARGET}`, ci: "success", buttons: ["Yes, ship", "No"] });
     expect(card.prs).toEqual([PR_OK]);
-    expect(card.argvLine).toBe(`/usr/bin/ssh -i ${path.join(stateOf(), "ship", A.SHIP_KEY_NAME)} -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${path.join(stateOf(), "ship", "known_hosts")} -o ConnectTimeout=20 gilbship@100.64.103.65 ship-backend ${TARGET}`);
+    expect(card.argvLine).toBe(clientArgv(stateOf(), TARGET).join(" "));
     expect(card.chained.length).toBeGreaterThan(0);
     expect(card.purge).toMatch(/not needed/);
     expect(new Date(card.expiresAt).getTime()).toBeGreaterThan(Date.now());
@@ -180,20 +184,57 @@ describe("approvedActions: the closed registry and the argument checks", () => {
   });
 
   // B9. Spec: Release.Closed
-  it("B9: the real runner calls execFile with shell false and an absolute program, and refuses a bare name", async () => {
+  it("B9: the real runner uses spawn with shell false, stdin ignored (no input), stdout and stderr piped, and an absolute program; a bare name is refused", async () => {
     const seen = [];
-    const fakeExec = (file, args, opts, cb) => {
+    const mkSpawn = (code) => (file, args, opts) => {
       seen.push({ file, args, opts });
-      setImmediate(() => cb(null, "", ""));
-      return { stdout: { on() {} }, stderr: { on() {} }, stdin: { end() {} } };
+      const h = {};
+      const child = { stdout: { on: (e, f) => (h["o" + e] = f) }, stderr: { on() {} }, on: (e, f) => (h[e] = f), kill() {} };
+      setImmediate(() => { h.odata?.(Buffer.from("hello\nworld")); h.close?.(code, null); });
+      return child;
     };
     const lines = [];
-    expect(await A.runCommand(fakeExec, ["/usr/bin/ssh", "-i", "k", "host", `ship-backend ${TARGET}`], { PATH: "/usr/bin" }, (l) => lines.push(l))).toBe(0);
+    expect(await A.runCommand(mkSpawn(0), ["/usr/bin/ssh", "-i", "k", "host", `ship-backend ${TARGET}`], { PATH: "/usr/bin" }, (l) => lines.push(l))).toBe(0);
+    expect(lines).toEqual(["hello", "world"]);
     expect(seen[0].file).toBe("/usr/bin/ssh");
-    expect(seen[0].opts.shell).toBe(false);
     expect(seen[0].args).toEqual(["-i", "k", "host", `ship-backend ${TARGET}`]);
-    expect(await A.runCommand(fakeExec, ["ssh", "x"], {}, () => {})).toBe(-1);
-    expect(seen).toHaveLength(1);
+    expect(seen[0].opts.shell).toBe(false);
+    expect(seen[0].opts.stdio).toEqual(["ignore", "pipe", "pipe"]);
+    expect(await A.runCommand(mkSpawn(255), ["/usr/bin/ssh"], {}, () => {})).toBe(255);
+    expect(await A.runCommand(mkSpawn(0), ["ssh", "x"], {}, () => {})).toBe(-1);
+    expect(seen).toHaveLength(2);
+    // a program that cannot start ('error', e.g. ENOENT) and one ended by a signal (close with a null code) are -1, never a hang and never 0
+    const failing = (ev, ...a) => () => { const h = {}; setImmediate(() => h[ev]?.(...a)); return { stdout: { on() {} }, stderr: { on() {} }, on: (e, f) => (h[e] = f), kill() {} }; };
+    expect(await A.runCommand(failing("error", new Error("ENOENT")), ["/nope/ssh"], {}, () => {})).toBe(-1);
+    expect(await A.runCommand(failing("close", null, "SIGTERM"), ["/usr/bin/ssh"], {}, () => {})).toBe(-1);
+  });
+
+  // Spec: Release.Closed
+  it("the ssh argv is exactly the gate's own client's options, in order, with the bridge's key and known_hosts, and the request is the one string the gate accepts", async () => {
+    const { card, deps, book, id } = await ready();
+    expect(card.argvLine.split(" ")).toEqual(clientArgv(stateOf(), TARGET).slice(0, -1).concat(["ship-backend", TARGET]));
+    book.approve(id, card.hash, who());
+    await book.settled(id);
+    expect(deps.runs[0].argv).toEqual(clientArgv(stateOf(), TARGET));
+    // gate_parse_request: at most 64 characters, only [a-z0-9 -], and exactly `ship-backend <40 lowercase hex>`
+    const req = deps.runs[0].argv.at(-1);
+    expect(req).toMatch(/^ship-backend [0-9a-f]{40}$/);
+    expect(req.length).toBeLessThanOrEqual(64);
+    expect(/[^a-z0-9 -]/.test(req)).toBe(false);
+  });
+
+  // Spec: Release.Closed
+  it("exit 255 (ssh could not connect) is a plain connect result, not a ship failure: no change-log chain, a Tailscale hint, and the other codes keep their meaning", async () => {
+    const deps = mockDeps({ isMock: false, async fetchVersion() { return LIVE; } });
+    deps.exit = 255;
+    const { book, id, card } = await ready(deps);
+    book.approve(id, card.hash, who());
+    await book.settled(id);
+    const res = book.status(id, OWNER).result;
+    expect(res).toMatchObject({ exit: 255, exitMeaning: "could not connect (is Tailscale on?)", couldNotConnect: true, verdict: "UNPROVEN", gatherPr: null });
+    expect(A.SHIP_EXIT_MEANING[1]).toBe("a step failed");
+    expect(A.SHIP_EXIT_MEANING[5]).toMatch(/migration/);
+    for (const c of [1, 2, 3, 4, 5, 6]) expect(A.CONNECT_FAILED_EXIT).not.toBe(c);
   });
 
   // B14. Spec: Release.NoRootKey

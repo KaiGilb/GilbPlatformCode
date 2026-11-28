@@ -3245,7 +3245,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         stateDir: stateRealAtStart, fileCheck: plainFileCheck, log, shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, platform: codePlatform, ...(opts.shipProjects ? { shipProjects: opts.shipProjects } : {}),
         sshPath: opts.shipSsh?.path ?? (codePlatform === "win32" ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH", "ssh.exe") : "/usr/bin/ssh"),
         ...(opts.shipSsh?.host ? { shipHost: opts.shipSsh.host } : {}),
-        deps: opts.shipDeps ?? realShipDeps({ repo: "KaiGilb/GilbPlatform", versionUrl: opts.shipVersionUrl ?? SHIP_VERSION_URL, ghPath: codePlatform === "win32" ? "gh.exe" : "/opt/homebrew/bin/gh", sshExec: execFile }),
+        deps: opts.shipDeps ?? realShipDeps({ repo: "KaiGilb/GilbPlatform", versionUrl: opts.shipVersionUrl ?? SHIP_VERSION_URL, ghPath: codePlatform === "win32" ? "gh.exe" : "/opt/homebrew/bin/gh", sshExec: execFile, spawnImpl: spawn }),
       })
     : null;
   /** A code turn inside a project may use the action tools; the kinds listed (and the ship kind) are decided afresh at each call. */

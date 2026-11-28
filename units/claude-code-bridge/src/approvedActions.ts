@@ -44,9 +44,15 @@ const MAX_CARD_LOG_LINES = 200;
 const SHA40 = /^[0-9a-f]{40}$/;
 const REQUEST_ID = /^[0-9a-f]{24}$/;
 
-/** What the gate (GilbServerOps draft #38, `ship-backend`) answers. The fake in the tests mirrors these. Source: the brief for batch 2; the gate itself is not readable from this unit. */
+/**
+ * What the gate answers (GilbServerOps gate/gilb-ship-gate header; the wording follows ship/ship-backend-as.sh describe_rc). The stand-in in the tests mirrors these.
+ * 255 is not the gate's: it is ssh's own "could not connect", so no ship ran (the client also has 10, 11 and 12, which are its own usage and file checks and never reach here).
+ */
+export const CONNECT_FAILED_EXIT = 255;
 export const SHIP_EXIT_MEANING: Record<number, string> = {
-  0: "shipped", 1: "a step failed", 2: "refused", 3: "a guard refused", 4: "busy: another ship is running", 5: "flip guard", 6: "fault",
+  0: "shipped", 1: "a step failed", 2: "the gate refused the request", 3: "the gate refused the SHA (not on main, already live, older than live, diverged, or live unreadable)",
+  4: "busy: another ship is running", 5: "a database migration is pending for that commit: ask Kai", 6: "the gate had a fault or lost its lock",
+  [CONNECT_FAILED_EXIT]: "could not connect (is Tailscale on?)",
 };
 
 // --- the closed registry -----------------------------------------------------------------------------------------------
@@ -117,21 +123,28 @@ export interface ShipDeps {
   gather(sha: string): Promise<{ pr: number | null; note?: string }>;
 }
 
-/** The real runner: execFile, shell false, no stdin, line-buffered output. `execFileImpl` is injectable so a test can see the exact call. */
-export function runCommand(execFileImpl: typeof import("node:child_process").execFile, argv: string[], env: Record<string, string>, onLine: (l: string) => void): Promise<number> {
+/**
+ * The real runner: an absolute program and an argument array, no shell, stdin "ignore" (the child gets no input, like the gate client's `</dev/null`), stdout and
+ * stderr piped and cut into lines. spawn, not execFile, because execFile cannot set stdio. `spawnImpl` is injectable so a test can see the exact call.
+ * Resolves with the exit code; -1 when it could not start or was ended by a signal. A run that lasts over 30 minutes is stopped.
+ */
+export function runCommand(spawnImpl: typeof import("node:child_process").spawn, argv: string[], env: Record<string, string>, onLine: (l: string) => void): Promise<number> {
   return new Promise((resolve) => {
     const [file, ...args] = argv;
     if (!file || !path.isAbsolute(file)) return resolve(-1); // an absolute path only: never a name looked up on PATH
     let tail = "";
+    let done = false;
     const feed = (b: Buffer | string) => { tail += String(b); let i; while ((i = tail.indexOf("\n")) >= 0) { onLine(tail.slice(0, i).replace(/\r$/, "")); tail = tail.slice(i + 1); } };
-    const child = execFileImpl(file, args, { shell: false, env, windowsHide: true, timeout: 30 * 60 * 1000, maxBuffer: 16 * 1024 * 1024 }, (err) => {
-      if (tail) onLine(tail);
-      const code = (err as (NodeJS.ErrnoException & { code?: number | string }) | null)?.code;
-      resolve(!err ? 0 : typeof code === "number" ? code : -1);
-    });
+    const finish = (code: number) => { if (done) return; done = true; clearTimeout(timer); if (tail) onLine(tail); resolve(code); };
+    let child: ReturnType<typeof spawnImpl>;
+    try {
+      child = spawnImpl(file, args, { shell: false, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    } catch { return resolve(-1); }
+    const timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } }, 30 * 60 * 1000);
     child.stdout?.on("data", feed);
     child.stderr?.on("data", feed);
-    child.stdin?.end();
+    child.on("error", () => finish(-1));
+    child.on("close", (code: number | null) => finish(typeof code === "number" ? code : -1));
   });
 }
 
@@ -172,6 +185,8 @@ export interface Card {
 export interface ActionResult {
   requestId: string; kind: string; args: Record<string, string>; exit: number; exitMeaning: string; verdict: "REAL" | "MOCK" | "UNPROVEN";
   liveSha: string | null; logTail: string[]; logPath: string; gatherPr: number | null; gatherNote?: string;
+  /** True for exit 255: ssh could not reach the gate, so no ship ran. Not a ship failure. */
+  couldNotConnect?: true;
 }
 export type RequestOutcome = { ok: true; requestId: string; status: "pending" } | { ok: false; reason: string };
 export type ApproveOutcome = { ok: true; status: "running" } | { ok: false; status: number; error: string };
@@ -205,8 +220,13 @@ export function createActionBook(o: ActionBookOptions) {
 
   /** Exactly what is run: an absolute program and fixed arguments; the only free part is the SHA, which is 40 hex or the request never gets here. */
   function argvFor(sha: string): string[] {
-    return [o.sshPath, "-i", shipKeyPath(o.stateDir), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
-      "-o", `UserKnownHostsFile=${path.join(o.stateDir, "ship", "known_hosts")}`, "-o", "ConnectTimeout=20", `gilbship@${host}`, `ship-backend ${sha}`];
+    // Option for option the gate's own client (GilbServerOps ship/ship-backend-as.sh:88-100): -T (no terminal), only the named key, no password, a
+    // known host only, bounded connect and keep-alive, and the two SendEnv removals (no locale variables sent: the gate refuses a long list of names).
+    // The request is the one string gate_parse_request accepts: `ship-backend <40 lowercase hex>`, at most 64 characters, only [a-z0-9 -].
+    return [o.sshPath, "-T", "-i", shipKeyPath(o.stateDir), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
+      "-o", "StrictHostKeyChecking=yes", "-o", `UserKnownHostsFile=${path.join(o.stateDir, "ship", "known_hosts")}`,
+      "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=8", "-o", "SendEnv=-LC_*", "-o", "SendEnv=-LANG",
+      `gilbship@${host}`, `ship-backend ${sha}`];
   }
   /** A minimal environment: no agent socket (only the key named in argv can be used), nothing else from the bridge's own. */
   function envFor(): Record<string, string> {
@@ -277,7 +297,7 @@ export function createActionBook(o: ActionBookOptions) {
     }
     a.result = {
       requestId: a.requestId, kind: a.kind, args: a.args, exit, exitMeaning: SHIP_EXIT_MEANING[exit] ?? "could not run", verdict, liveSha,
-      logTail: a.log.slice(-LOG_TAIL_LINES), logPath: a.logPath, gatherPr, ...(gatherNote ? { gatherNote } : {}),
+      logTail: a.log.slice(-LOG_TAIL_LINES), logPath: a.logPath, gatherPr, ...(gatherNote ? { gatherNote } : {}), ...(exit === CONNECT_FAILED_EXIT ? { couldNotConnect: true as const } : {}),
     };
     a.status = "done";
   }
@@ -374,7 +394,7 @@ export function createActionBook(o: ActionBookOptions) {
 
 // --- the real effects ---------------------------------------------------------------------------------------------------
 
-export interface RealDepsOptions { repo: string; versionUrl: string; ghPath: string; sshExec: typeof import("node:child_process").execFile; fetchImpl?: typeof fetch }
+export interface RealDepsOptions { repo: string; versionUrl: string; ghPath: string; sshExec: typeof import("node:child_process").execFile; spawnImpl: typeof import("node:child_process").spawn; fetchImpl?: typeof fetch }
 /**
  * The real defaults: `gh api` for every GitHub read (no bridge-owned clone: it needs no git credentials and no disk, and it works the same on Windows),
  * a plain https GET for /version, and execFile for the ship. They have NEVER been run against GitHub or the server from this code (UNPROVEN).
@@ -422,7 +442,7 @@ export function realShipDeps(r: RealDepsOptions): ShipDeps {
       return runs.every((x) => ["success", "skipped", "neutral"].includes(x.conclusion)) ? "success" : "failure";
     },
     async changelogDryRun() { return { available: false, uncovered: [] }; },
-    run: (argv, env, onLine) => runCommand(r.sshExec, argv, env, onLine),
+    run: (argv, env, onLine) => runCommand(r.spawnImpl, argv, env, onLine),
     async gather() { return { pr: null, note: "not available for this repo (no change-log script is known for the backend)" }; },
   };
 }
