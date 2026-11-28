@@ -7,7 +7,7 @@
  * cell has no box: it is changed in place.
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { keyAct, listEntries, listProblem, type EditPlan } from "@kaigilb/gilbplatformcode-table-core";
 
 /** Where the selection goes when an edit is finished. `stay`: the box was left by a click or a tap elsewhere. */
@@ -32,6 +32,14 @@ export interface CellEditorProps {
   onCancel: () => void;
 }
 
+/** A reason as a sentence: first letter capital, ending with a full stop. */
+function sentence(reason: string): string {
+  const t = reason.trim();
+  if (t === "") return t;
+  const cap = t.charAt(0).toUpperCase() + t.slice(1);
+  return /[.!?]$/.test(cap) ? cap : `${cap}.`;
+}
+
 const BOX = "block w-full min-w-0 resize-none border-0 bg-[var(--surface)] px-2.5 text-[13px] leading-[20px] text-[var(--ink)] outline-none";
 /** Text longer than this, or with a line break, opens as a tall box. */
 const LONG_TEXT = 60;
@@ -49,6 +57,7 @@ export function CellEditor({ plan, initialText, selectAll, initialWhy = null, la
   const [text, setText] = useState(initialText);
   const [why, setWhy] = useState<string | null>(initialWhy);
   const [marked, setMarked] = useState(-1);
+  const hintId = useId();
   const box = useRef<HTMLTextAreaElement | HTMLInputElement | null>(null);
   /** Set once the edit was finished or given up, so that the box losing focus as it is removed does not finish it a second time. */
   const done = useRef(false);
@@ -156,6 +165,7 @@ export function CellEditor({ plan, initialText, selectAll, initialWhy = null, la
   const common = {
     "aria-label": label,
     "aria-invalid": why !== null || undefined,
+    "aria-describedby": isList && why !== null ? hintId : undefined,
     "data-testid": "record-table-editor",
     onKeyDown,
     onBlur: () => finish(latest.current.text, "stay"),
@@ -171,6 +181,8 @@ export function CellEditor({ plan, initialText, selectAll, initialWhy = null, la
   /** The entries a list text holds, read live; shown as text only. */
   const entries = useMemo(() => (isList ? listEntries(text) : []), [isList, text]);
   const problem = useMemo(() => (isList ? listProblem(text) : null), [isList, text]);
+  // A list's refusal is the hint's "Not a list yet: ..." line, said once; any other reason (not the list's own) still gets its own line.
+  const whyShown = why !== null && !(isList && problem !== null && sentence(why) === sentence(problem)) ? why : null;
   const long = isText && (initialText.length > LONG_TEXT || initialText.includes("\n"));
 
   return (
@@ -195,14 +207,14 @@ export function CellEditor({ plan, initialText, selectAll, initialWhy = null, la
           {...common}
         />
       )}
-      {why !== null ? (
+      {whyShown !== null ? (
         <span role="alert" className="block border-t border-[var(--bad,#9c4438)] bg-[var(--surface)] px-2.5 py-1 text-[12px] leading-[16px] text-[var(--bad,#9c4438)]" data-testid="record-table-editor-why">
-          {why}
+          {whyShown}
         </span>
       ) : null}
       {isList ? (
-        <span className="block border-t border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-[12px] leading-[16px] text-[var(--ink-faint)]" data-testid="cell-list-hint">
-          {problem !== null ? `Not a list yet: ${problem}` : entries.length === 0 ? "No entries" : `${entries.length} ${entries.length === 1 ? "entry" : "entries"}: ${entries.join(" · ")}`}
+        <span className="block border-t border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-[12px] leading-[16px] text-[var(--ink-faint)]" id={hintId} data-testid="cell-list-hint" role={why !== null ? "alert" : undefined}>
+          {problem !== null ? `Not a list yet: ${sentence(problem)}` : entries.length === 0 ? "No entries" : `${entries.length} ${entries.length === 1 ? "entry" : "entries"}: ${entries.join(" · ")}`}
         </span>
       ) : null}
       {isChoice ? (

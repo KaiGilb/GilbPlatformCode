@@ -166,6 +166,8 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
         if (!alive.current) return;
         setAdding(null);
         setAddError(messageOf(e, "The column could not be added"));
+        // A mouse pick took the focus off the search box; it goes back there, its text and results kept, so typing and Escape work.
+        inputRef.current?.focus();
       },
     );
   };

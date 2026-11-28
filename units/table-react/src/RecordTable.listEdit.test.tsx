@@ -211,7 +211,7 @@ describe("table-react: a list cell is typeable (step 4.2)", () => {
     render(<Host />);
     open();
     expect(() => type('"Smith, Jo')).not.toThrow();
-    expect(hint().textContent).toBe("Not a list yet: a quoted entry must end with a quote");
+    expect(hint().textContent).toBe("Not a list yet: A quoted entry must end with a quote.");
   });
 
   test("E5 clearing the input and Enter commits no value (null)", async () => {
@@ -259,14 +259,18 @@ describe("table-react: a list cell is typeable (step 4.2)", () => {
     expect(asked).toEqual([]);
     expect(hasEditor()).toBe(true);
     expect((editor() as HTMLInputElement).value).toBe('"abc');
-    expect(screen.getByTestId("record-table-editor-why").textContent).toBe("a quoted entry must end with a quote");
+    expect(screen.queryByTestId("record-table-editor-why")).toBeNull();
+    expect(hint().textContent).toBe("Not a list yet: A quoted entry must end with a quote.");
+    expect(editor().getAttribute("aria-invalid")).toBe("true");
+    expect(editor().getAttribute("aria-describedby")).toBe(hint().id);
+    expect(hint().id).not.toBe("");
   });
 
   test("E10 the hint says the list is not readable yet instead of a count", () => {
     render(<Host />);
     open();
     type('"abc');
-    expect(hint().textContent).toBe("Not a list yet: a quoted entry must end with a quote");
+    expect(hint().textContent).toBe("Not a list yet: A quoted entry must end with a quote.");
   });
 
   test("E11 closing the quote and Enter commits the text", async () => {

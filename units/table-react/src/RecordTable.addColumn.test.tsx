@@ -340,4 +340,36 @@ describe("table-react: Add a column (TableEditing.addColumn)", () => {
     expect(document.querySelectorAll('[aria-selected="true"][data-column-id]')).toHaveLength(1);
     expect(s.adds).toEqual([]);
   });
+
+  test("A17 a refused click-pick puts the focus back in the search box, with its text and results; Escape then closes the panel", async () => {
+    const s = setup();
+    await found(s);
+    fireEvent.click(options()[1] as HTMLElement);
+    expect(s.adds).toHaveLength(1);
+    // The mouse press moved the focus off the box, as a browser does.
+    (options()[1] as HTMLElement).tabIndex = -1;
+    (options()[1] as HTMLElement).focus();
+    expect(document.activeElement).not.toBe(finder());
+    await act(async () => s.addWaits[0]?.reject(new Error("That column is already in the view")));
+    await flush();
+    expect(screen.getByTestId("add-column-error").textContent).toContain("already in the view");
+    expect(document.activeElement).toBe(finder());
+    expect(finder().value).toBe("country");
+    expect(options()).toHaveLength(2);
+    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+    expect(screen.queryByTestId("add-column-panel")).toBeNull();
+    expect(s.adds).toHaveLength(1);
+  });
+
+  test("A18 Escape with the focus on an option closes the panel", async () => {
+    const s = setup();
+    await found(s);
+    const opt = options()[0] as HTMLElement;
+    opt.tabIndex = -1;
+    opt.focus();
+    expect(document.activeElement).toBe(opt);
+    fireEvent.keyDown(opt, { key: "Escape" });
+    expect(screen.queryByTestId("add-column-panel")).toBeNull();
+    expect(s.adds).toEqual([]);
+  });
 });

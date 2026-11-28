@@ -89,6 +89,7 @@ export function ColumnMenu(props: ColumnMenuProps) {
         inFlight.current = false;
         if (!alive.current) return;
         setPending(false);
+        setError(null);
         close();
       },
       (e: unknown) => {
@@ -121,7 +122,11 @@ export function ColumnMenu(props: ColumnMenuProps) {
         aria-haspopup="menu"
         aria-expanded={open}
         className="ml-1 h-[22px] min-w-[22px] shrink-0 rounded-[var(--r-sm)] px-1 text-[13px] leading-none text-[var(--ink-soft)] hover:bg-[var(--paper-3,rgba(0,0,0,0.06))]"
-        onClick={() => (open ? close() : setOpen(true))}
+        onClick={() => {
+          setError(null);
+          if (open) close();
+          else setOpen(true);
+        }}
         onKeyDown={(e) => e.stopPropagation()}
       >
         ⋯

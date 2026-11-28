@@ -168,6 +168,35 @@ describe("RecordTable moveColumn (since 0.8.0)", () => {
     expect(alert.textContent).toContain("The view could not be saved");
   });
 
+  test("M9 after a rejection a later successful move clears the error and closes the menu", async () => {
+    const s = setup();
+    openMenu("Phone");
+    fireEvent.click(item("Move left"));
+    await act(async () => s.waits[0]?.reject(new Error("The columns were changed elsewhere")));
+    await flush();
+    expect(screen.getByTestId("column-move-error")).toBeTruthy();
+    fireEvent.click(item("Move right"));
+    await act(async () => s.waits[1]?.resolve());
+    await flush();
+    expect(screen.queryByTestId("column-move-error")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  test("M10 a rejection, then closing and reopening the menu, shows no error", async () => {
+    const s = setup();
+    openMenu("Phone");
+    fireEvent.click(item("Move left"));
+    await act(async () => s.waits[0]?.reject(new Error("The columns were changed elsewhere")));
+    await flush();
+    expect(screen.getByTestId("column-move-error")).toBeTruthy();
+    fireEvent.click(screen.getAllByRole("button", { name: "Column options for Phone" })[0] as HTMLElement);
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: "Column options for Phone" })[0] as HTMLElement);
+    expect(screen.getByRole("menu")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   test("M6 Escape closes the menu without a call", () => {
     const s = setup();
     openMenu("Phone");
