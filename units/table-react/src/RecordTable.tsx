@@ -34,6 +34,7 @@ import {
   type TableModel,
   type TableRow,
 } from "@kaigilb/gilbplatformcode-table-core";
+import { AddColumnHeader, type AddColumnHost } from "./AddColumn";
 import { CellEditor, type AfterCommit } from "./CellEditor";
 import { cellKey, hostCellSaves, useCellSaves, type CellSaveView, type CellWrite, type HostCellSaves } from "./cellSaves";
 import { CONFLICT_WORDS, ConflictActs } from "./ConflictChoice";
@@ -120,6 +121,11 @@ export interface TableEditing<R extends BaseRecord = BaseRecord> {
     /** The blank Name cell's placeholder. Default "Add a record". */
     placeholder?: string;
   };
+  /**
+   * Since 0.7.0. An "Add a column" button at the end of the header. The host searches the live fields and adds the picked one to its view
+   * (the table then gets it in `viewFields`). Absent: no button. Drawn on the grid only; the narrow list has none.
+   */
+  addColumn?: AddColumnHost;
 }
 
 /** The table features this grid uses: column sizes. Rows come from the core row model. */
@@ -129,6 +135,8 @@ type Features = typeof features;
 const NAME_WIDTH = 280;
 const FIELD_WIDTH = 190;
 const HEADER_HEIGHT = 34;
+/** The width of the header cell that holds the "Add a column" button. */
+const ADD_COLUMN_WIDTH = 44;
 const SKELETON_ROWS = 12;
 const SKELETON_FIELD_COLUMNS = 5;
 const NARROW_FIELDS = 3;
@@ -1040,6 +1048,8 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
   // The blank row is drawn only when the host passes `newRow` and gives no reason against it.
   const blankRow = !skeleton && editing?.newRow && !editing.newRow.disabledReason ? editing.newRow : null;
   const headerLabels = skeleton && columns.length === 0 ? null : grid.getHeaderGroups()[0]?.headers ?? [];
+  // The "Add a column" cell is one more header cell after the last column; the rows under it do not reach it.
+  const addColumn = !skeleton && headerLabels && editing?.addColumn ? editing.addColumn : null;
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--surface)]" data-testid="record-table" data-layout="grid">
       <div
@@ -1049,9 +1059,9 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
         aria-label={label}
         aria-busy={skeleton || undefined}
         aria-rowcount={skeleton ? undefined : rows.length + 1 + (blankRow ? 1 : 0)}
-        aria-colcount={headerLabels ? headerLabels.length : undefined}
+        aria-colcount={headerLabels ? headerLabels.length + (addColumn ? 1 : 0) : undefined}
       >
-        <div role="row" aria-rowindex={1} className="sticky top-0 z-[2] grid border-b border-[var(--line)] bg-[var(--paper-2)]" style={{ gridTemplateColumns: template, width: totalWidth, height: HEADER_HEIGHT }}>
+        <div role="row" aria-rowindex={1} className="sticky top-0 z-[2] grid border-b border-[var(--line)] bg-[var(--paper-2)]" style={{ gridTemplateColumns: addColumn ? `${template} ${ADD_COLUMN_WIDTH}px` : template, width: totalWidth + (addColumn ? ADD_COLUMN_WIDTH : 0), height: HEADER_HEIGHT }}>
           {headerLabels
             ? headerLabels.map((header, i) => (
                 <div
@@ -1076,6 +1086,7 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
                   <span className={SKELETON_BAR} style={{ width: i === 0 ? 70 : 90 - (i % 3) * 14 }} />
                 </div>
               ))}
+          {addColumn && headerLabels ? <AddColumnHeader addColumn={addColumn} colIndex={headerLabels.length + 1} /> : null}
         </div>
         {skeleton ? (
           <div data-testid="record-table-skeleton" style={{ width: totalWidth }}>

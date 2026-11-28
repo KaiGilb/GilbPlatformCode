@@ -454,4 +454,67 @@ describe("table-core", () => {
       expect(table.rows.map((r) => r.cells.length)).toEqual([table.columns.length - 1, table.columns.length - 1]);
     });
   });
+  describe("viewFields (since 0.4.0): the columns a view adds", () => {
+    const PERSON = `${MASTER}/base/t/Person`;
+    const elsewhere = (name: string, binding: string, label: string, encoding: string, cardinality: string | null) => ({
+      "@id": `${MASTER}/base/t/${name}`,
+      "a:predicateAttribute": binding,
+      "a:label": label,
+      "a:encoding": encoding,
+      ...(cardinality === null ? {} : { "a:cardinality": cardinality }),
+      "a:fieldOf": { "@id": PERSON },
+    });
+    const index = fieldIndex({
+      origin: MASTER,
+      fieldTerms: [
+        elsewhere("Phone", "a:phone", "Phone", "inline-literal:text", "single"),
+        elsewhere("Country", "a:country", "Country", "inline-literal:text", "single"),
+      ],
+      requiredTerms: [],
+      complete: true,
+      incompleteAt: [],
+    });
+    const viewField = (key: string) => {
+      const f = index.get(key);
+      if (!f) throw new Error(`no field ${key}`);
+      return f;
+    };
+    const OWN = [NAME_COLUMN_ID, "a:acceptedCheck", "a:approvedPostPicture", "a:clothingSize", "a:email", "a:madeForKids", "a:account", "a:tableViewColumnOrder"];
+
+    test("V1 a view field no record holds is a column after the type's fields, with empty cells", () => {
+      const table = buildTable({ fields, records: [record("r1", {}, "One")], nameOf, viewFields: [viewField("a:phone")] });
+      expect(table.columns.map((c) => c.id)).toEqual([...OWN, "a:phone"]);
+      const col = table.columns[table.columns.length - 1];
+      expect(col?.source).toBe("view");
+      expect(col?.field?.label).toBe("Phone");
+      expect(table.rows[0]?.cells[table.columns.length - 2]).toEqual({ kind: "empty" });
+      expect(buildTable({ fields, records: [], nameOf, viewFields: [viewField("a:phone")] }).columns.map((c) => c.id)).toEqual([...OWN, "a:phone"]);
+    });
+
+    test("V2 view columns keep the given order", () => {
+      const a = buildTable({ fields, records: [], nameOf, viewFields: [viewField("a:phone"), viewField("a:country")] });
+      expect(a.columns.slice(OWN.length).map((c) => c.id)).toEqual(["a:phone", "a:country"]);
+      const b = buildTable({ fields, records: [], nameOf, viewFields: [viewField("a:country"), viewField("a:phone")] });
+      expect(b.columns.slice(OWN.length).map((c) => c.id)).toEqual(["a:country", "a:phone"]);
+    });
+
+    test("V3 a view field equal to a type field is not a second column", () => {
+      const table = buildTable({ fields, records: [], nameOf, viewFields: [field("a:clothingSize"), viewField("a:phone")] });
+      expect(table.columns.map((c) => c.id)).toEqual([...OWN, "a:phone"]);
+      expect(table.columns.filter((c) => c.id === "a:clothingSize").map((c) => c.source)).toEqual(["type"]);
+    });
+
+    test("V4 a fact held under a view field's key adds no other or stored column, and shows in the view column", () => {
+      const held = [record("r1", { phone: "111", shelf: "B4" }, "One")];
+      const table = buildTable({ fields, records: held, nameOf, viewFields: [viewField("a:phone")], otherFields: index });
+      expect(table.columns.map((c) => c.id)).toEqual([...OWN, "a:phone", "stored:shelf"]);
+      expect(table.columns.map((c) => c.source)).not.toContain("other");
+      expect(table.rows[0]?.cells[OWN.length - 1]).toMatchObject({ kind: "value", text: "111" });
+    });
+
+    test("V5 two view fields with the same term give one column", () => {
+      const table = buildTable({ fields, records: [], nameOf, viewFields: [viewField("a:phone"), viewField("a:phone")] });
+      expect(table.columns.map((c) => c.id)).toEqual([...OWN, "a:phone"]);
+    });
+  });
 });

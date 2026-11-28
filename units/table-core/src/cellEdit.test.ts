@@ -111,6 +111,20 @@ describe("cellEdit", () => {
   // Spec: step 2 brief, Scope ("Edit the value of an existing cell for these kinds: text, long text, number, date (date only),
   // checkbox, choice from a closed list") and 10 ("Read-only cells ... each with its reason").
   describe("editabilityOf", () => {
+    test("V6 a view column is editable as text, and a link in a view column is read-only with the link reason", () => {
+      const field = (anchor: string) => {
+        const f = fields.fields.find((x) => x.anchor === anchor);
+        if (!f) throw new Error(anchor);
+        return f;
+      };
+      const table = buildTable({ fields: { ...fields, fields: [] }, records: [record({ altText: "a", approvedPostPicture: { "@id": `${VAULT}/base/e/x` } })], nameOf: (r) => r.facts["label"] ?? "", viewFields: [field("a:altText"), field("a:approvedPostPicture")] });
+      expect(table.columns.map((c) => c.source)).toEqual(["name", "view", "view"]);
+      const text = editabilityOf(table.columns[1] as TableColumn, table.rows[0]?.cells[0] as Cell);
+      expect(text).toMatchObject({ editable: true, editor: "text", writeKey: "a:altText" });
+      const link = editabilityOf(table.columns[2] as TableColumn, table.rows[0]?.cells[1] as Cell);
+      expect(link).toEqual({ editable: false, reason: READ_ONLY_REASON.link });
+    });
+
     test("each kind in scope gets its editor, with the key to write and the field's label", () => {
       expect(planOf("a:altText")).toEqual({ editable: true, editor: "text", integer: false, options: null, required: true, writeKey: "a:altText", label: "stock note" });
       expect(planOf("a:berthCount")).toMatchObject({ editor: "number", integer: true, required: false });

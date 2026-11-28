@@ -37,11 +37,12 @@ export type Cell =
  * Where a column comes from.
  * - `name`: the Name column.
  * - `type`: a field of the table's own type. Always a column, also when no record holds a value.
+ * - `view`: a field the view adds (the host's saved view columns, `viewFields`). Always a column, also when no record holds a value.
  * - `other`: a fact some loaded record holds under a field the type's own fields do not cover, whose term the host handed in (a field
  *   declared on another type, for example one above this type). A column only while a loaded record holds a value.
  * - `stored`: a fact some loaded record holds that no field term in hand describes. A column only while a loaded record holds a value.
  */
-export type ColumnSource = "name" | "type" | "other" | "stored";
+export type ColumnSource = "name" | "type" | "view" | "other" | "stored";
 
 /** One column of a table. */
 export interface TableColumn {
@@ -94,6 +95,13 @@ export interface BuildTableInput<R extends BaseRecord> {
    * this, or for a key that is not in it, the fact is a `stored` column headed by its key.
    */
   otherFields?: ReadonlyMap<string, TypeField>;
+  /**
+   * Since 0.4.0. The fields the view adds as columns (the host's saved view columns), in the view's order. Each becomes a column with
+   * `source: "view"`, placed right after the type's own fields and before the columns a record's facts bring, also when no record holds a
+   * value. A field whose term is a type field's is skipped (no duplicate column); of two with the same term only the first counts; every
+   * read key of a view field is "own", so the same fact is not drawn a second time as an `other` or `stored` column.
+   */
+  viewFields?: readonly TypeField[];
 }
 
 const EMPTY: Cell = { kind: "empty" };
@@ -252,9 +260,10 @@ function heldKeys(record: BaseRecord): string[] {
  * are one column). Any other key becomes a `stored` column, headed by the key. A column whose every value is the row's own name is
  * left out: that value is already on screen in the Name column. Order: `other` columns by heading, then `stored` columns by key.
  */
-function usedColumns<R extends BaseRecord>(input: BuildTableInput<R>, names: readonly string[]): TableColumn[] {
+function usedColumns<R extends BaseRecord>(input: BuildTableInput<R>, names: readonly string[], view: readonly TableColumn[]): TableColumn[] {
   const own = new Set<string>();
   for (const field of input.fields.fields) for (const key of field.readKeys) own.add(key);
+  for (const column of view) for (const key of column.field?.readKeys ?? []) own.add(key);
   const otherByTerm = new Map<string, TableColumn>();
   const storedByKey = new Map<string, TableColumn>();
   for (const record of input.records) {
@@ -289,10 +298,22 @@ function usedColumns<R extends BaseRecord>(input: BuildTableInput<R>, names: rea
   });
 }
 
+/** The columns the view adds: one per view field, in the given order, leaving out a term a type field or an earlier view field has. */
+function viewColumns(input: { fields: TypeFields; viewFields?: readonly TypeField[] }): TableColumn[] {
+  const seen = new Set<string>(input.fields.fields.map((f) => f.term));
+  const out: TableColumn[] = [];
+  for (const field of input.viewFields ?? []) {
+    if (seen.has(field.term)) continue;
+    seen.add(field.term);
+    out.push({ id: field.anchor, label: field.label, source: "view", field, storedKey: null, frozen: false });
+  }
+  return out;
+}
+
 /**
  * The table of one type.
  *
- * Columns: Name, then every field of the type (also when no record holds a value), then one column for each fact a loaded record holds
+ * Columns: Name, then every field of the type (also when no record holds a value), then the view's own fields (`viewFields`), then one column for each fact a loaded record holds
  * outside those fields, so that every value a record holds is on screen. Rows: one per record given, in the order given. Records are
  * not sorted, filtered, merged or dropped; a type with no record gives the type's columns and no rows.
  *
@@ -301,7 +322,8 @@ function usedColumns<R extends BaseRecord>(input: BuildTableInput<R>, names: rea
  */
 export function buildTable<R extends BaseRecord>(input: BuildTableInput<R>): TableModel<R> {
   const names = input.records.map((record) => input.nameOf(record));
-  const columns = [...columnsOf(input.fields, input.nameLabel), ...usedColumns(input, names)];
+  const view = viewColumns(input);
+  const columns = [...columnsOf(input.fields, input.nameLabel), ...view, ...usedColumns(input, names, view)];
   const cellColumns = columns.slice(1);
   const rows = input.records.map((record, i): TableRow<R> => ({
     id: record.id,
