@@ -3264,6 +3264,9 @@ export function createBridge(opts: BridgeOptions = {}) {
   grantStoreDeny.push(...shipDeny);
   const actionBook = opts.stateDir
     ? createActionBook({
+        // stateProblem: the same check that turns setting grants off (state folder inside the code folder, ~/Developer or a place a code turn can write, or moved
+        // since start), now part of the ship book too. It is read at call time, after grantsOffCore is defined further down.
+        stateProblem: () => grantsOffCore(false),
         stateDir: stateRealAtStart, fileCheck: plainFileCheck, log, shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, platform: process.platform, // the key file lives on THIS computer's file system, whatever the code turn's platform is set to
         ...(opts.shipProjects ? { shipProjects: opts.shipProjects } : {}),
         sshPath: opts.shipSsh?.path ?? (codePlatform === "win32" ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH", "ssh.exe") : "/usr/bin/ssh"),
@@ -3921,7 +3924,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       return requestSettingFor(turn, a.args);
     }
     if (!actionBook || !turn.proj) return { text: "This turn cannot ask for an action.", isError: true };
-    const r = actionBook.request(a.kind, a.args, { projectId: turn.proj.name, sessionId: turn.id, owner: turn.owner }, turn.id);
+    const r = actionBook.request(a.kind, a.args, { projectId: turn.proj.name, sessionId: turn.id, owner: turn.owner, pairingOrigin: pairings.get(turn.owner)?.authOrigin ?? null }, turn.id);
     // The one sentence for a computer without a usable ship key, exactly, so nothing else is said about why (the local reason is in the log only).
     if (!r.ok) return { text: r.reason === CANNOT_SHIP ? CANNOT_SHIP : `Refused: ${r.reason}`, isError: true };
     return { text: JSON.stringify({ requestId: r.requestId, status: r.status }), isError: false };

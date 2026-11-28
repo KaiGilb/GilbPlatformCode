@@ -8,8 +8,10 @@
  * (the file check of settingGrants.ts, plainFileCheck, is handed in as an option, so there is no import between the two).
  *
  * WHAT THIS PROTECTS AND WHAT IT DOES NOT (Kai, 2026-11-28; the computer is the release authority):
- *  - The ship key `<state>/ship/gilb_ship_kai-bridge` must exist on this computer, as a plain file with one name and mode 0600, and is checked on EVERY
- *    request and EVERY approval (never remembered from start). A computer without it cannot ship: nothing is listed, everything is refused with CANNOT_SHIP.
+ *  - The ship key `<state>/ship/gilb_ship_kai-bridge` must exist on this computer, as a plain file with one name and mode 0600, inside a real (not linked)
+ *    `<state>/ship` folder, be an unencrypted OpenSSH private key, and be THE key first seen (its public-key fingerprint is pinned in `<state>/ship/pinned-fingerprint`).
+ *    All of it is checked on EVERY request and EVERY approval (never remembered from start). A computer without it cannot ship: nothing is listed, everything is
+ *    refused with CANNOT_SHIP. Only the public part of the key is ever derived from its bytes; the bytes are never kept, logged or sent.
  *  - The Origin check (the approving pairing must have been issued to exactly the one origin the host names, whole-string) stops OTHER WEB PAGES only. A local program can send any
  *    Origin header, so it is not proof of anything against a local attacker.
  *  - The real proof is the pairing code (shown on Kai's own computer) plus the key on disk: the same trust as pairing today. Anyone who can run code as Kai
@@ -23,7 +25,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 
 /** The file check of settingGrants.ts (plainFileCheck), the same one that guards the grant secret. Handed in so this file imports nothing of the bridge's. */
-export type FileCheck = (file: string, o?: { mode600?: boolean; platform?: string }) => { ok: true } | { ok: false; reason: string };
+export type FileCheck = (file: string, o?: { mode600?: boolean; platform?: string; readBytes?: boolean; maxBytes?: number }) => { ok: true; bytes?: Buffer } | { ok: false; reason: string };
 
 /** The one sentence every ship refusal says when this computer has no usable key. */
 export const CANNOT_SHIP = "this computer cannot ship; ask Kai";
@@ -78,13 +80,80 @@ export const ACTION_KINDS: Readonly<Record<string, ActionKind>> = Object.freeze(
 /** The key file of this install's ships. */
 export const shipKeyPath = (stateDir: string) => path.join(stateDir, "ship", SHIP_KEY_NAME);
 
+export const PIN_NAME = "pinned-fingerprint";
+/** The pin file of this install: the fingerprint of the first valid ship key seen (5d). Delete it, and only then, to accept a different key. */
+export const pinPath = (stateDir: string) => path.join(stateDir, "ship", PIN_NAME);
+const MAX_KEY_BYTES = 16 * 1024;
+
 /**
- * "" when the ship key passes THE check of the grant secret (plainFileCheck) with mode 0600; else the local reason ("missing", "mode", "hard-link",
- * "symlink", ...). Asked afresh each time. The key is never opened for reading here, so its bytes are never in memory, a log or a message.
+ * Reads the public part out of an OpenSSH private key file (the `openssh-key-v1` structure) without running ssh-keygen (it may be missing, on Windows for one).
+ * Structural only: the armor lines, the base64 body, the magic `openssh-key-v1\0`, cipher and KDF names, ONE key, and its public blob. A key with a passphrase
+ * (cipher other than "none") is refused: the ship runs with BatchMode, so it could never be used. Every length is bounds-checked; nothing here throws.
+ * The fingerprint is what `ssh-keygen -l` prints: `SHA256:` + base64 (no padding) of the SHA-256 of the public key blob.
+ * @param bytes - the key file's bytes
+ * @returns the fingerprint, or the reason the file is not a usable OpenSSH private key
+ */
+export function parseOpenSshKey(bytes: Buffer): { ok: true; fingerprint: string } | { ok: false; reason: string } {
+  if (bytes.length === 0) return { ok: false, reason: "empty" };
+  const text = bytes.toString("utf8").replace(/\r\n/g, "\n").trim();
+  const m = text.match(/^-----BEGIN OPENSSH PRIVATE KEY-----\n([A-Za-z0-9+/=\n]+)\n-----END OPENSSH PRIVATE KEY-----$/);
+  if (!m) return { ok: false, reason: "not-openssh-key" };
+  const body = Buffer.from(m[1]!.replace(/\n/g, ""), "base64");
+  const magic = Buffer.from("openssh-key-v1\0", "latin1");
+  if (body.length < magic.length + 16 || !body.subarray(0, magic.length).equals(magic)) return { ok: false, reason: "not-openssh-key" };
+  let at = magic.length;
+  const u32 = (): number | null => { if (at + 4 > body.length) return null; const v = body.readUInt32BE(at); at += 4; return v; };
+  const str = (): Buffer | null => { const n = u32(); if (n === null || n > body.length - at) return null; const b = body.subarray(at, at + n); at += n; return b; };
+  const cipher = str(), kdf = str(), kdfOptions = str(), count = u32();
+  if (!cipher || !kdf || !kdfOptions || count === null) return { ok: false, reason: "not-openssh-key" };
+  if (cipher.toString("latin1") !== "none") return { ok: false, reason: "encrypted" };
+  if (count !== 1) return { ok: false, reason: "not-one-key" };
+  const pub = str();
+  if (!pub || pub.length < 8) return { ok: false, reason: "not-openssh-key" };
+  return { ok: true, fingerprint: "SHA256:" + crypto.createHash("sha256").update(pub).digest("base64").replace(/=+$/, "") };
+}
+
+const foldPath = (p: string, platform: string) => (platform === "win32" || platform === "darwin" ? p.toLowerCase() : p);
+
+/**
+ * "" when the ship key is usable here; else the local reason (never the key). Asked afresh each time, in this order:
+ *  1 `<state>/ship` is a real folder: not a symlink, junction or other link (lstat) and its real path is exactly `<real state>/ship` (a reparse point anywhere
+ *    on the way shows as a different real path);
+ *  2 the key passes THE check of the grant secret (plainFileCheck) with mode 0600: one name, plain, not a link (the mode is not asked on Windows);
+ *  3 it is a non-empty, unencrypted OpenSSH private key (parseOpenSshKey);
+ *  4 its fingerprint is the pinned one. The FIRST valid key seen is pinned (the pin file is written atomically, mode 0600, never overwritten); a different key
+ *    is refused with how to re-pin on purpose: delete the pin file. A pin that cannot be read or written refuses (fail closed).
+ * Only the public fingerprint is derived from the key's bytes: the bytes are never kept or logged.
+ * @returns "" or a reason such as "missing", "mode", "symlink", "ship-folder-link", "empty", "not-openssh-key", "encrypted", "different key ..."
  */
 export function shipKeyProblem(stateDir: string, check: FileCheck, platform: string = process.platform): string {
-  const r = check(shipKeyPath(stateDir), { mode600: true, platform });
-  return r.ok ? "" : r.reason;
+  const dir = path.join(stateDir, "ship");
+  let st: fs.Stats;
+  try { st = fs.lstatSync(dir); } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable"; }
+  if (st.isSymbolicLink()) return "ship-folder-link";
+  if (!st.isDirectory()) return "ship-folder-not-a-folder";
+  try {
+    if (foldPath(fs.realpathSync.native(dir), platform) !== foldPath(path.join(fs.realpathSync.native(stateDir), "ship"), platform)) return "ship-folder-link";
+  } catch { return "unreadable"; }
+  const r = check(shipKeyPath(stateDir), { mode600: true, platform, readBytes: true, maxBytes: MAX_KEY_BYTES });
+  if (!r.ok) return r.reason;
+  const k = parseOpenSshKey(r.bytes ?? Buffer.alloc(0));
+  if (!k.ok) return k.reason;
+  const pin = pinPath(stateDir);
+  const seen = check(pin, { platform, readBytes: true, maxBytes: 200 });
+  if (seen.ok) {
+    const pinned = (seen.bytes ?? Buffer.alloc(0)).toString("utf8").trim();
+    return pinned === k.fingerprint ? "" : `different key: this is not the ship key pinned at setup. If Kai changed the key on purpose, delete ${pin} and ask again (it is never replaced automatically)`;
+  }
+  if (seen.reason !== "missing") return `pin-unusable (${seen.reason}): delete ${pin} to pin the current key`;
+  // First valid key seen: pin it. The temp file is made with wx and renamed into place, so a half-written pin is never read.
+  const tmp = `${pin}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmp, k.fingerprint + "\n", { flag: "wx", mode: 0o600 });
+    fs.renameSync(tmp, pin); // every check here is synchronous, so none can pin between the read above and this rename
+  } catch { fs.rmSync(tmp, { force: true }); /* the re-read below decides */ }
+  const again = check(pin, { platform, readBytes: true, maxBytes: 200 });
+  return again.ok && (again.bytes ?? Buffer.alloc(0)).toString("utf8").trim() === k.fingerprint ? "" : "pin-unusable: the pin could not be written";
 }
 
 // --- redaction -------------------------------------------------------------------------------------------------------
@@ -192,14 +261,30 @@ export interface ActionBookOptions {
   shipProjects?: readonly string[];
   /** TEST-ONLY: the ids made for a request (default random). */
   newId?: () => string;
+  /** TEST-ONLY: the nonces made for a request (default 32 random bytes in hex). */
+  newNonce?: () => string;
+  /**
+   * Why this computer's state folder may not be used for a ship ("" when it may): the bridge hands in its own check that the folder is not inside the code
+   * folder or any place a code turn can write. Part of the book, so every caller of the ship function (the bridge and any library caller) is held to it.
+   * Asked afresh at every request and approval. Absent: no extra place is barred (the book alone knows nothing of the code folder).
+   */
+  stateProblem?: () => string;
 }
-export interface Session { projectId: string; sessionId: string; /** sha256 hex of the pairing secret that started the session (Turn.owner). */ owner: string }
+export interface Session {
+  projectId: string; sessionId: string;
+  /** sha256 hex of the pairing secret that started the session (Turn.owner). */
+  owner: string;
+  /** The REAL Origin the owning pairing was made with (authOrigin); only a pairing that may approve may ask (5e). */
+  pairingOrigin: string | null;
+}
+/** Thrown by an effect that could not reach GitHub or the gate at all (no network, gh missing, a timeout): the person is told to check the connection, nothing shipped. */
+export class CouldNotConnect extends Error { constructor(m: string) { super(m); this.name = "CouldNotConnect"; } }
 
 type Status = "checking" | "refused" | "ready" | "running" | "done" | "declined" | "expired";
 interface Action {
   requestId: string; kind: string; args: Record<string, string>; argv: string[]; projectId: string; sessionId: string; owner: string;
   rangeHead: string; liveShaAtRequest: string; commitsDigest: string; prsDigest: string; nonce: string; exp: number; hash: string;
-  status: Status; reason?: string; createdAt: string; card?: Card | undefined; used: boolean; log: string[]; logPath: string; result?: ActionResult;
+  status: Status; reason?: string; couldNotConnect?: true; createdAt: string; card?: Card | undefined; used: boolean; log: string[]; logPath: string; result?: ActionResult;
 }
 export interface Card {
   requestId: string; kind: string; project: string; session: string; argvLine: string; sha: string; liveSha: string; range: string;
@@ -238,7 +323,16 @@ export function createActionBook(o: ActionBookOptions) {
   const settles = new Map<string, Promise<void>>();
   const runsDir = path.join(o.stateDir, "ship", "runs");
 
-  const keyProblem = () => shipKeyProblem(o.stateDir, o.fileCheck, platform);
+  /**
+   * Why this computer cannot ship right now, or "": the build has no ship origin (fail closed: nobody could approve), the state folder is in a place a code turn
+   * can write, or the ship key is not usable (see shipKeyProblem). Asked afresh each time.
+   */
+  const keyProblem = () => {
+    if (!shipOrigin) return "no ship origin is set in this build (SHIP_ORIGIN is empty), so nothing can be approved";
+    const sp = o.stateProblem?.() ?? "";
+    if (sp) return `state-folder: ${sp}`;
+    return shipKeyProblem(o.stateDir, o.fileCheck, platform);
+  };
   /** Logs the LOCAL reason (never the key) and gives back the one sentence the caller may say. */
   const cannotShip = (why: string, where: string): string => { log(`ship refused (${where}): the ship key is not usable here: ${why}`); return CANNOT_SHIP; };
 
@@ -303,6 +397,12 @@ export function createActionBook(o: ActionBookOptions) {
     return { reason: null, live, r, ci, commitsDigest, prsDigest };
   }
 
+  /** The sentence for a check that threw. A failure to reach GitHub or the gate at all is said plainly and flagged `couldNotConnect` (M11); nothing shipped either way. */
+  function failText(a: Action, e: unknown): string {
+    if (e instanceof CouldNotConnect) { a.couldNotConnect = true; return `Could not reach GitHub or the server (${e.message}). Check the network (and Tailscale), then ask again. Nothing was shipped.`; }
+    return `a check could not run: ${(e as Error).message}`;
+  }
+
   /** Check 1 of 3, at the request: the checks plus the change-log dry run; fills the card. Returns a reason when the request must be refused (no card). */
   async function precheck(a: Action): Promise<string | null> {
     const sha = a.args.sha!;
@@ -330,7 +430,7 @@ export function createActionBook(o: ActionBookOptions) {
   /** Checks 2 and 3 of 3 (at the click, and just before the act): the same checks, bound to the card. A failure kills the request: a new card is needed. */
   async function recheck(a: Action, where: string): Promise<string | null> {
     let bad: string | null;
-    try { const v = await verify(a.args.sha!, { live: a.liveShaAtRequest, commitsDigest: a.commitsDigest, prsDigest: a.prsDigest }); bad = v.reason; } catch (e) { bad = `a check could not run: ${(e as Error).message}`; }
+    try { const v = await verify(a.args.sha!, { live: a.liveShaAtRequest, commitsDigest: a.commitsDigest, prsDigest: a.prsDigest }); bad = v.reason; } catch (e) { bad = failText(a, e); }
     if (bad) { log(`ship refused (${where}): ${bad}`); a.status = "refused"; a.reason = `${bad} (checked again ${where}; nothing was shipped; a new request is needed)`; a.card = undefined; return a.reason; }
     return null;
   }
@@ -376,6 +476,9 @@ export function createActionBook(o: ActionBookOptions) {
       if (!def || def.name === GRANT_KIND) return { ok: false, reason: `unknown kind ${JSON.stringify(typeof kind === "string" ? kind.slice(0, 40) : kind)}${typeof kind === "string" && NEVER_KINDS.includes(kind) ? ", and it never will exist" : ""}. Kinds: ${Object.keys(ACTION_KINDS).join(", ")}.` };
       const why = keyProblem();
       if (why) return { ok: false, reason: cannotShip(why, "request") };
+      // 5e: only a pairing that may approve may ask. A pairing that cannot approve would only hold the one live slot of the project (and the card the person
+      // is about to click) without ever being able to use it. The owner is the session's own pairing, so the approver rule (origin) is the one asked here.
+      if (s.pairingOrigin !== shipOrigin) { log(`ship request refused: the pairing's origin is not the ship origin, so it may not ask for a ship.`); return { ok: false, reason: "this pairing may not approve a ship, so it may not ask for one." }; }
       const allowed = def.name === SHIP_BACKEND && o.shipProjects ? o.shipProjects : def.projects;
       if (allowed && !allowed.includes(s.projectId)) return { ok: false, reason: `a chat in project ${JSON.stringify(s.projectId)} may not request ${def.name}.` };
       const a0 = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
@@ -393,13 +496,14 @@ export function createActionBook(o: ActionBookOptions) {
       const requestId = newId();
       const a: Action = {
         requestId, kind: def.name, args: clean, argv: argvFor(clean.sha!), projectId: s.projectId, sessionId: s.sessionId, owner: s.owner, rangeHead: "", liveShaAtRequest: "", commitsDigest: "", prsDigest: "",
-        nonce: crypto.randomBytes(32).toString("hex"), exp: now().getTime() + ttl, hash: "", status: "checking", createdAt: now().toISOString(), used: false, log: [],
+        nonce: (o.newNonce ?? (() => crypto.randomBytes(32).toString("hex")))(), exp: now().getTime() + ttl, hash: "", status: "checking", createdAt: now().toISOString(), used: false, log: [],
         logPath: path.join(runsDir, `${requestId}.log`),
       };
       actions.set(requestId, a);
       settles.set(requestId, (async () => {
         let bad: string | null;
-        try { bad = await precheck(a); } catch (e) { bad = `a check could not run: ${(e as Error).message}`; }
+        try { bad = await precheck(a); } catch (e) { bad = failText(a, e); }
+        if (a.status !== "checking") return; // the owner cancelled it (or it expired) while the checks ran: that stands
         if (bad) { a.status = "refused"; a.reason = bad; a.card = undefined; } else a.status = "ready";
       })());
       return { ok: true, requestId, status: "pending" };
@@ -407,11 +511,11 @@ export function createActionBook(o: ActionBookOptions) {
     /** TEST/INTERNAL: resolves when the prechecks (or the run) of a request have finished. */
     async settled(requestId: string): Promise<void> { await settles.get(requestId); },
     /** What the chat's `action_status` shows: the state and, at the end, the result. Never the nonce or the hash. Only the session's own owner sees it. */
-    status(requestId: unknown, owner: string): { status: Status | "unknown"; reason?: string; result?: ActionResult } {
+    status(requestId: unknown, owner: string): { status: Status | "unknown"; reason?: string; couldNotConnect?: true; result?: ActionResult } {
       sweep();
       const a = typeof requestId === "string" ? actions.get(requestId) : undefined;
       if (!a || a.owner !== owner) return { status: "unknown" };
-      return { status: a.status, ...(a.reason ? { reason: a.reason } : {}), ...(a.result ? { result: a.result } : {}) };
+      return { status: a.status, ...(a.reason ? { reason: a.reason } : {}), ...(a.couldNotConnect ? { couldNotConnect: true as const } : {}), ...(a.result ? { result: a.result } : {}) };
     },
     /** The cards of this owner's requests that are ready, running or finished: what GilbApp shows. */
     cards(owner: string): { card: Card; status: Status; result?: ActionResult }[] {
@@ -446,10 +550,10 @@ export function createActionBook(o: ActionBookOptions) {
       settles.set(a.requestId, execute(a).catch((e) => { a.status = "done"; log(`ship run failed: ${(e as Error).message}`); }));
       return { ok: true, status: "running" };
     },
-    /** The person's "no". Only the session's owner; the nonce is spent with it. */
+    /** The person's "no", or a cancel of a request still being checked (5e: a live request can be cancelled by its owner and by nobody else). The nonce is spent with it. */
     decline(requestId: unknown, owner: string): boolean {
       const a = typeof requestId === "string" ? actions.get(requestId) : undefined;
-      if (!a || a.owner !== owner || a.status !== "ready") return false;
+      if (!a || a.owner !== owner || (a.status !== "ready" && a.status !== "checking")) return false;
       a.status = "declined"; a.used = true;
       return true;
     },
@@ -504,8 +608,13 @@ export interface RealDepsOptions { repo: string; versionUrl: string; ghPath: str
  */
 export function realShipDeps(r: RealDepsOptions): ShipDeps {
   const gh = (apiPath: string): Promise<any> => new Promise((resolve, reject) => {
-    r.sshExec(r.ghPath, ["api", apiPath], { shell: false, timeout: 30_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true }, (err, stdout) => {
-      if (err) return reject(err);
+    r.sshExec(r.ghPath, ["api", apiPath], { shell: false, timeout: 30_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+      // M11: gh missing, a timeout, or a network error is "could not connect", said plainly. The words gh prints for a network error are a GUESS (not measured here).
+      if (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        const unreachable = code === "ENOENT" || code === "ETIMEDOUT" || code === "ECONNREFUSED" || (err as { killed?: boolean }).killed === true || /error connecting|could not resolve|no such host|network is unreachable|i\/o timeout|dial tcp/i.test(String(stderr ?? ""));
+        return reject(unreachable ? new CouldNotConnect(code === "ENOENT" ? "gh is not installed here" : "gh could not reach GitHub") : err);
+      }
       try { resolve(JSON.parse(String(stdout))); } catch (e) { reject(e); }
     });
   });

@@ -42,6 +42,7 @@ export function injectDefaultAllowedOrigins(source: string, origins: readonly st
 }
 
 const UPDATE_ORIGIN_LINE = /^export const UPDATE_ORIGIN = "";$/gm;
+const SHIP_ORIGIN_LINE = /^export const SHIP_ORIGIN = "";$/gm;
 const UPDATE_KEYS_LINE = /^export const UPDATE_KEYS = \[\];$/gm;
 const KEY_ID = /^[a-z0-9-]{1,32}$/;
 const KEY_B64 = /^[A-Za-z0-9+/]{43}=$/;
@@ -53,6 +54,11 @@ export interface InjectOptions {
   updateOrigin?: string | undefined;
   /** Pinned ed25519 public keys: an id (`[a-z0-9-]{1,32}`, unique) and 32 raw bytes as base64. Absent or empty: the bridge cannot update itself. */
   updateKeys?: readonly { id: string; key: string }[] | undefined;
+  /**
+   * The one origin whose pairing may approve an approved action such as a ship (an https origin with no path). Written into the `SHIP_ORIGIN` line. Absent: the line
+   * stays empty and the bridge refuses every ship (it fails closed), so a host that wants ships must set it.
+   */
+  shipOrigin?: string | undefined;
 }
 
 /** Throws a clear error for a bad update origin or key list. Returns the plain values to write. */
@@ -94,6 +100,12 @@ const replaceOnce = (source: string, re: RegExp, shown: string, line: string): s
 export function injectBridge(source: string, o: InjectOptions = {}): string {
   const { origin, keys } = checkUpdateOptions(o);
   let out = injectDefaultAllowedOrigins(source, o.allowedOrigins ?? []);
+  if (o.shipOrigin !== undefined && o.shipOrigin !== "") {
+    let u: URL | null = null;
+    try { u = new URL(o.shipOrigin); } catch { /* refused below */ }
+    if (!u || u.protocol !== "https:" || u.origin !== o.shipOrigin) throw new Error(`shipOrigin "${o.shipOrigin}" must be an https origin with no path, for example https://app.example.test.`);
+    out = replaceOnce(out, SHIP_ORIGIN_LINE, 'export const SHIP_ORIGIN = "";', `export const SHIP_ORIGIN = ${JSON.stringify(o.shipOrigin)};`);
+  }
   out = replaceOnce(out, UPDATE_ORIGIN_LINE, 'export const UPDATE_ORIGIN = "";', `export const UPDATE_ORIGIN = ${JSON.stringify(origin)};`);
   out = replaceOnce(out, UPDATE_KEYS_LINE, "export const UPDATE_KEYS = [];", `export const UPDATE_KEYS = ${JSON.stringify(keys)};`);
   return out;
@@ -101,9 +113,9 @@ export function injectBridge(source: string, o: InjectOptions = {}): string {
 
 /** @returns {import("vite").Plugin} */
 export function claudeCodeBridgeFile(opts: InjectOptions & { defaultAllowedOrigins?: readonly string[] | undefined } = {}): Plugin {
-  const inject = { allowedOrigins: opts.defaultAllowedOrigins ?? opts.allowedOrigins ?? [], updateOrigin: opts.updateOrigin, updateKeys: opts.updateKeys };
+  const inject = { allowedOrigins: opts.defaultAllowedOrigins ?? opts.allowedOrigins ?? [], updateOrigin: opts.updateOrigin, updateKeys: opts.updateKeys, shipOrigin: opts.shipOrigin };
   // Refuse a bad origin or key at start-up, before any file is read.
-  injectBridge('export const DEFAULT_ALLOWED_ORIGINS = [];\nexport const UPDATE_ORIGIN = "";\nexport const UPDATE_KEYS = [];', inject);
+  injectBridge('export const DEFAULT_ALLOWED_ORIGINS = [];\nexport const UPDATE_ORIGIN = "";\nexport const SHIP_ORIGIN = "";\nexport const UPDATE_KEYS = [];', inject);
   const file = () => Buffer.from(injectBridge(readFileSync(BRIDGE_SOURCE, "utf8"), inject), "utf8");
   let base = "/";
   return {

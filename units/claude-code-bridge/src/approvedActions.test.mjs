@@ -13,6 +13,7 @@ import * as A from "./approvedActions.ts";
 import { plainFileCheck } from "./settingGrants.ts";
 import { createBridge } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { makeOpenSshKey } from "./shipKeyFixture.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -21,7 +22,7 @@ const TARGET = "b".repeat(40);
 const OTHER = "c".repeat(40);
 const OWNER = "1".repeat(64);
 const SHIP_ORIGIN = "https://gilb.com";
-const SESSION = { projectId: "p1", sessionId: "turn-1", owner: OWNER };
+const SESSION = { projectId: "p1", sessionId: "turn-1", owner: OWNER, pairingOrigin: "https://gilb.com" };
 /** The gate's own client (GilbServerOps ship/ship-backend-as.sh:88-100), option for option; only the key and known_hosts paths are the bridge's. */
 const clientArgv = (state, sha, host = "100.64.103.65") => ["/usr/bin/ssh", "-T", "-i", path.join(state, "ship", "gilb_ship_kai-bridge"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
   "-o", "StrictHostKeyChecking=yes", "-o", `UserKnownHostsFile=${path.join(state, "ship", "known_hosts")}`, "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=8",
@@ -40,7 +41,8 @@ const stateOf = () => path.join(root(), "state");
 function putKey(state = stateOf(), mode = 0o600) {
   fs.mkdirSync(path.join(state, "ship"), { recursive: true });
   const k = path.join(state, "ship", A.SHIP_KEY_NAME);
-  fs.writeFileSync(k, "not a real key: test only", { mode });
+  // A made-up OpenSSH key file (random bytes, never a real key). Written once: a second putKey keeps the same key, because a DIFFERENT key is refused by the pin.
+  if (!fs.existsSync(k)) fs.writeFileSync(k, makeOpenSshKey().text, { mode });
   fs.chmodSync(k, mode);
   return k;
 }
@@ -469,8 +471,9 @@ describe("approvedActions: the approve checks run in order (book level)", () => 
   });
   // Spec: Release.Authority
   it("an empty ship origin (the unit's default) lets nobody approve, even a pairing whose origin is the empty string or null", async () => {
-    const { book, id, card } = await ready(mockDeps(), { shipOrigin: "" });
-    for (const pairingOrigin of ["", null, SHIP_ORIGIN]) expect((await book.approve(id, card.hash, who({ pairingOrigin }))).ok).toBe(false);
+    const { book, r } = await ready(mockDeps(), { shipOrigin: "" });
+    expect(r).toEqual({ ok: false, reason: A.CANNOT_SHIP }); // no request at all (batch 5: an empty SHIP_ORIGIN fails closed at the request too)
+    for (const pairingOrigin of ["", null, SHIP_ORIGIN]) expect((await book.approve("0".repeat(24), "0".repeat(64), who({ pairingOrigin }))).ok).toBe(false);
   });
 });
 

@@ -10,6 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createBridge } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { makeOpenSshKey } from "./shipKeyFixture.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -37,7 +38,7 @@ function world() {
 const keyFile = () => path.join(stateDir, "ship", KEY);
 function putKey(mode = 0o600) {
   fs.mkdirSync(path.dirname(keyFile()), { recursive: true });
-  fs.writeFileSync(keyFile(), "not a real key: test only", { mode });
+  if (!fs.existsSync(keyFile())) fs.writeFileSync(keyFile(), makeOpenSshKey().text, { mode }); // once: a different key is refused by the pin
   fs.chmodSync(keyFile(), mode);
 }
 function mockDeps(over = {}) {
@@ -102,6 +103,15 @@ async function askAndCard(c, sha = TARGET, project = "p1") {
   return card.card;
 }
 
+/** A pairing that may not approve asks for a ship in a turn: refused at the request (batch 5, 5e), so no card exists. Returns the reply text. */
+async function askRefused(c, project = "p1") {
+  const n = rows("reqact").length;
+  await turn(c, { project, ...REQ(ASK()) });
+  const reply = replyOf(rows("reqact")[n]);
+  expect((await post(c, "/v1/actions/requests")).json.requests).toEqual([]);
+  return reply;
+}
+
 describe("B7c the ship key (REAL file checks on a temp state folder)", () => {
   const states = [
     ["no key", () => {}],
@@ -155,12 +165,14 @@ describe("B7c the ship key (REAL file checks on a temp state folder)", () => {
     const a = await start();
     const c = await pairAt(a, GOOD);
     const card = await askAndCard(c);
+    const kept = fs.readFileSync(keyFile()); // the same key goes back (a different one is refused by the pin)
     fs.rmSync(keyFile());
     expect(await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash })).toMatchObject({ status: 403, json: { error: CANNOT } });
     expect(deps.runs).toEqual([]);
-    putKey(0o644); // wrong mode: still refused
+    fs.writeFileSync(keyFile(), kept, { mode: 0o644 });
+    fs.chmodSync(keyFile(), 0o644); // wrong mode: still refused
     expect(await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash })).toMatchObject({ status: 403, json: { error: CANNOT } });
-    putKey(0o600);
+    fs.chmodSync(keyFile(), 0o600);
     expect((await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash })).status).toBe(202);
     await wait(() => deps.runs.length === 1);
   });
@@ -182,18 +194,17 @@ describe("B7a the approving pairing's origin must be exactly the ship origin", (
     const a = await start();
     const c = await pairAt(a, origin);
     expect(c.secret).toBeTruthy();
-    const card = await askAndCard(c);
-    const r = await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash });
-    expect(r.status).toBe(403);
+    expect(await askRefused(c)).toMatch(/may not approve a ship, so it may not ask/); // 5e: it cannot even create the request
+    const r = await post(c, "/v1/actions/approve", { requestId: "0".repeat(24), hash: "0".repeat(64) });
+    expect(r.status).toBe(403); // and an approval from it is refused on the origin, as before
     expect(deps.runs).toEqual([]);
-    expect((await post(c, "/v1/actions/status", { requestId: card.requestId })).json.status).toBe("ready"); // still pending
   });
   // Spec: Release.Authority
   it("a pairing with no origin (a non-browser program) is refused too", async () => {
     const a = await start();
     const c = await pairAt(a, undefined);
-    const card = await askAndCard(c);
-    expect((await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash })).status).toBe(403);
+    expect(await askRefused(c)).toMatch(/may not ask/);
+    expect((await post(c, "/v1/actions/approve", { requestId: "0".repeat(24), hash: "0".repeat(64) })).status).toBe(403);
     expect(deps.runs).toEqual([]);
   });
   // Spec: Release.Authority
@@ -209,8 +220,8 @@ describe("B7a the approving pairing's origin must be exactly the ship origin", (
   it("with no ship origin written in (the unit's default is empty) nobody can approve, even from https://gilb.com", async () => {
     const a = await start({ opts: { shipOrigin: "" } });
     const c = await pairAt(a, GOOD);
-    const card = await askAndCard(c);
-    expect((await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash })).status).toBe(403);
+    expect(await askRefused(c)).toBe(CANNOT); // an empty SHIP_ORIGIN fails closed at the request (batch 5, 5f)
+    expect((await post(c, "/v1/actions/approve", { requestId: "0".repeat(24), hash: "0".repeat(64) })).status).toBe(403);
     expect(deps.runs).toEqual([]);
   });
 });
@@ -342,5 +353,21 @@ describe("the ship folder is denied to a code turn", () => {
     const ship = path.join(stateDir, "ship");
     expect(s.sandbox.filesystem.denyWrite).toContain(ship);
     expect(s.sandbox.filesystem.denyRead).toContain(ship);
+  });
+});
+
+describe("5f the state folder inside the code folder, through the LIBRARY (createBridge, not the CLI)", () => {
+  // Spec: 5f — the rule lives in the ship function itself: a caller that builds the bridge with a state folder inside the code folder gets no ship (before, only the CLI's start-up check stopped it).
+  it("a state folder inside the code folder: the ship kind is not listed, a request and an approval are refused with the one sentence, nothing runs (REAL bridge, MOCK shipper)", async () => {
+    world();
+    stateDir = path.join(ws, ".bridge-state"); // inside the code folder, where a code turn can write
+    fs.mkdirSync(stateDir, { recursive: true });
+    const a = await start();
+    const c = await pairAt(a, GOOD);
+    await turn(c, REQ(ASK()));
+    expect(rows("reqact").map(replyOf)).toEqual([CANNOT]);
+    expect(JSON.stringify(rows("reqactTools").at(-1).tools.find((t) => t.name === "request_action")?.inputSchema ?? {})).not.toContain("ship.backend");
+    expect(await post(c, "/v1/actions/approve", { requestId: "0".repeat(24), hash: "0".repeat(64) })).toMatchObject({ status: 403, json: { error: CANNOT } });
+    expect(deps.runs).toEqual([]);
   });
 });

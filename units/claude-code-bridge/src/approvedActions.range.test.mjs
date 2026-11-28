@@ -19,12 +19,13 @@ import path from "node:path";
 import * as A from "./approvedActions.ts";
 import { plainFileCheck } from "./settingGrants.ts";
 import { removeTestDir } from "./testTeardown.mjs";
+import { makeOpenSshKey } from "./shipKeyFixture.mjs";
 
 const LIVE = "a".repeat(40);
 const TARGET = "b".repeat(40);
 const OWNER = "1".repeat(64);
 const SHIP_ORIGIN = "https://gilb.com";
-const SESSION = { projectId: "p1", sessionId: "turn-1", owner: OWNER };
+const SESSION = { projectId: "p1", sessionId: "turn-1", owner: OWNER, pairingOrigin: "https://gilb.com" };
 const who = () => ({ pairingOrigin: SHIP_ORIGIN, owner: OWNER });
 const PR_OK = { number: 7, title: "Fix a thing", mergedBy: "kai", merged: true, review: "approved" };
 /** The n-th commit SHA of a made-up range (40 hex, unique). */
@@ -38,7 +39,7 @@ const stateOf = () => path.join(root(), "state");
 function putKey() {
   fs.mkdirSync(path.join(stateOf(), "ship"), { recursive: true });
   const k = path.join(stateOf(), "ship", A.SHIP_KEY_NAME);
-  fs.writeFileSync(k, "not a real key: test only", { mode: 0o600 });
+  if (!fs.existsSync(k)) fs.writeFileSync(k, makeOpenSshKey().text, { mode: 0o600 }); // once: a different key is refused by the pin
   fs.chmodSync(k, 0o600);
 }
 

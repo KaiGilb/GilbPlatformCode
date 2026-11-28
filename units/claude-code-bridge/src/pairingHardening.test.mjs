@@ -11,6 +11,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBridge, bridgeLogPlaces, DEFAULT_LABEL } from "../bridge/bridge.mjs";
+import { makeOpenSshKey } from "./shipKeyFixture.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BUILT = path.join(HERE, "..", "bridge", "bridge.mjs");
@@ -111,7 +112,7 @@ async function start(opts = {}, n = "") {
   fs.mkdirSync(path.join(ws, "p1"), { recursive: true });
   fs.mkdirSync(path.join(stateDir, "ship"), { recursive: true });
   const key = path.join(stateDir, "ship", "gilb_ship_kai-bridge");
-  fs.writeFileSync(key, "not a real key: test only", { mode: 0o600 });
+  fs.writeFileSync(key, makeOpenSshKey().text, { mode: 0o600 });
   fs.chmodSync(key, 0o600);
   const logFile = path.join(dir, `claude${n}.log`);
   const lines = [];
@@ -155,10 +156,14 @@ describe("T1.2 / T1.3 the recorded origin is the real Origin header only", () =>
     const own = `http://127.0.0.1:${a.b.port}`;
     const c = await pairWith(a, { origin: own, "x-gilb-relay-origin": GOOD });
     expect(c.status).toBe(200); // it can still pair and do what it could before
-    const card = await askCard(a, c);
-    expect((await call(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash })).status).toBe(403);
+    // Batch 5 (5e): a pairing that may not approve cannot even create the ship request, so there is no card to approve. An approval from it is still 403.
+    const n = rowsOf(a, "reqact").length;
+    const res = await fetch(`${a.base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": c.secret, ...c.headers }, body: JSON.stringify({ system: "s", prompt: `REQACT:${JSON.stringify([{ tool: "request_action", arguments: { kind: "ship.backend", args: { sha: "b".repeat(40) } } }])}`, mode: "code", project: "p1" }) });
+    await res.text();
+    expect(rowsOf(a, "reqact")[n].reply.content[0].text).toMatch(/may not approve a ship, so it may not ask/);
+    expect((await call(c, "/v1/actions/requests")).json.requests).toEqual([]);
+    expect((await call(c, "/v1/actions/approve", { requestId: "0".repeat(24), hash: "0".repeat(64) })).status).toBe(403);
     expect(a.deps.runs).toEqual([]);
-    expect((await call(c, "/v1/actions/status", { requestId: card.requestId })).json.status).toBe("ready");
     const row = JSON.parse(fs.readFileSync(path.join(a.stateDir, "pairings.json"), "utf8")).pairings[0];
     expect(row.authOrigin).toBe(own); // 127.0.0.1, not https://gilb.com
     expect(row.authOrigin).not.toBe(GOOD);
