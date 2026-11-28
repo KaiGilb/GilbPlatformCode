@@ -11,7 +11,6 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBridge, bridgeLogPlaces, DEFAULT_LABEL } from "../bridge/bridge.mjs";
-import { removeTestDir } from "./testTeardown.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BUILT = path.join(HERE, "..", "bridge", "bridge.mjs");
@@ -24,16 +23,29 @@ const TARGET = "b".repeat(40);
 let dir;
 const bridges = [];
 const kids = [];
+const fds = [];
+/**
+ * Cleanup that can never fail a test: every step is guarded, the folder is removed with retries (Windows keeps a log file locked for a moment after its
+ * writer exits), and `dir` is ALWAYS reset, so the next test makes its own folder and bridge. A leftover temp folder is logged, not an error.
+ */
 afterEach(async () => {
-  for (const k of kids.splice(0)) {
-    // Windows will not remove a folder holding an open log file: wait until the child is really gone.
-    const gone = new Promise((r) => (k.exitCode !== null || k.signalCode !== null ? r() : k.once("exit", () => r())));
-    try { k.kill("SIGKILL"); } catch { /* gone */ }
-    await Promise.race([gone, sleep(10000)]);
+  try {
+    for (const k of kids.splice(0)) {
+      // Windows will not remove a folder holding an open log file: wait until the child is really gone.
+      const gone = new Promise((r) => (k.exitCode !== null || k.signalCode !== null ? r() : k.once("exit", () => r())));
+      try { k.kill("SIGKILL"); } catch { /* gone */ }
+      await Promise.race([gone, sleep(10000)]);
+    }
+    for (const fd of fds.splice(0)) { try { fs.closeSync(fd); } catch { /* closed anyway */ } }
+    for (const b of bridges.splice(0)) await b.close().catch(() => {});
+  } catch (e) {
+    console.warn(`pairingHardening: stopping a bridge failed: ${e?.message ?? e}`);
   }
-  for (const b of bridges.splice(0)) await b.close().catch(() => {});
-  if (dir) await removeTestDir(dir);
-  dir = undefined;
+  const d = dir;
+  dir = undefined; // before anything can throw: the next test never shares this folder
+  if (d) {
+    try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch (e) { console.warn(`pairingHardening: could not remove ${d} (left behind): ${e?.message ?? e}`); }
+  }
 });
 const freePort = () => new Promise((resolve) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); }); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -60,6 +72,7 @@ describe("T1.1 the pairing code is in no file (REAL: the built bridge run as a p
     fs.mkdirSync(logs, { recursive: true }); fs.mkdirSync(tmpd, { recursive: true });
     const logFile = path.join(logs, "gilb-claude-code-bridge.log");
     const out = fs.openSync(logFile, "w", 0o600);
+    fds.push(out);
     const port = await freePort();
     const state = path.join(home, ".gilb-claude-code-bridge");
     const kid = spawn(process.execPath, [BUILT, "--claude", FAKE, "--port", String(port), "--allow-origin", APP], { stdio: ["ignore", out, out], env: { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: tmpd, TEMP: tmpd, TMP: tmpd, FAKE_CLAUDE_LOG: path.join(dir, "claude.log") } });
