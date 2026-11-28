@@ -311,6 +311,10 @@ process.stdin.on("end", async () => {
   } else if (prompt.includes("USAGEONE")) modelUsage = { "other-model": { ...goodCounts } };
   else if (prompt.includes("USAGETWO")) modelUsage = { "other-model": { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 3, cacheCreationInputTokens: 4, contextWindow: 5 }, [modelReported]: { ...goodCounts, costUSD: 0.01 } };
   else modelUsage = { [modelReported]: { ...goodCounts, costUSD: 0.01 } };
+  // FAKEMODELUSAGE:<json> (one line of the prompt): the final result's modelUsage, whole. 0.4.1, for the fresh-start tests,
+  // which replay measured turns where modelUsage is the whole session's sum and carries a helper model's key.
+  const modelUsageLine = /FAKEMODELUSAGE:(.*)/.exec(prompt);
+  if (modelUsageLine) modelUsage = JSON.parse(modelUsageLine[1]);
   const result = { type: "result", subtype: "success", is_error: false, num_turns: 1, session_id: sessionId, result: text, usage: { input_tokens: 999, output_tokens: 1 }, total_cost_usd: 0.42, duration_ms: 17 };
   if (modelUsage) result.modelUsage = modelUsage;
   out(result);
