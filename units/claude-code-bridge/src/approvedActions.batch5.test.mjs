@@ -42,7 +42,7 @@ function mockDeps(over = {}) {
     isMock: true, runs: [],
     async fetchVersion() { return LIVE; },
     async onMain() { return true; },
-    async range() { return { relation: "ahead", prs: [PR_OK], aheadBy: 1, commits: ["1".repeat(40)], noPr: [] }; },
+    async range(live, head) { return { relation: "ahead", prs: [PR_OK], aheadBy: 1, commits: [head], noPr: [], mergeBase: live }; },
     async ci() { return "success"; },
     async changelogDryRun() { return { available: true, uncovered: [] }; },
     async run(argv, _env, onLine) { d.runs.push(argv); onLine("ok"); return d.exit ?? 0; },

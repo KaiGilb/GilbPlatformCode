@@ -55,7 +55,7 @@ function mockDeps(over = {}) {
     live: LIVE,
     async fetchVersion() { d.fetches++; return d.live; },
     async onMain() { return true; },
-    async range() { return { relation: "ahead", prs: [PR_OK], aheadBy: 1, commits: [C1], noPr: [] }; },
+    async range(live, head) { return { relation: "ahead", prs: [PR_OK], aheadBy: 1, commits: [head], noPr: [], mergeBase: live }; },
     async ci() { return "success"; },
     async changelogDryRun() { return { available: true, uncovered: [] }; },
     async run(argv, env, onLine) { d.runs.push({ argv, env }); onLine("step 1 ok"); return d.exit ?? 0; },
@@ -274,9 +274,9 @@ describe("approvedActions: the prechecks refuse with no card", () => {
   };
   // B1. Spec: Release.Reviewed
   it("B1: a PR in the range that is not merged, or merged without an approving review, or with changes requested, refuses the card", async () => {
-    expect(await refused({ async range() { return { relation: "ahead", prs: [PR_OK, { ...PR_OK, number: 8, merged: false }], aheadBy: 1, commits: [C1], noPr: [] }; } }, "open PR")).toMatch(/#8.*not merged/);
-    expect(await refused({ async range() { return { relation: "ahead", prs: [{ ...PR_OK, review: "none" }], aheadBy: 1, commits: [C1], noPr: [] }; } }, "no review")).toMatch(/not approved/);
-    expect(await refused({ async range() { return { relation: "ahead", prs: [{ ...PR_OK, review: "changes-requested" }], aheadBy: 1, commits: [C1], noPr: [] }; } }, "changes")).toMatch(/not approved/);
+    expect(await refused({ async range(live, head) { return { relation: "ahead", prs: [PR_OK, { ...PR_OK, number: 8, merged: false }], aheadBy: 1, commits: [head], noPr: [], mergeBase: live }; } }, "open PR")).toMatch(/#8.*not merged/);
+    expect(await refused({ async range(live, head) { return { relation: "ahead", prs: [{ ...PR_OK, review: "none" }], aheadBy: 1, commits: [head], noPr: [], mergeBase: live }; } }, "no review")).toMatch(/not approved/);
+    expect(await refused({ async range(live, head) { return { relation: "ahead", prs: [{ ...PR_OK, review: "changes-requested" }], aheadBy: 1, commits: [head], noPr: [], mergeBase: live }; } }, "changes")).toMatch(/not approved/);
   });
   // B2. Spec: Release.Reviewed
   it("B2: a SHA that is not on origin/main is refused", async () => {
@@ -284,9 +284,9 @@ describe("approvedActions: the prechecks refuse with no card", () => {
   });
   // B12. Spec: Release.NoRollback
   it("B12: a target older than live, equal to live, or on a split history is refused", async () => {
-    expect(await refused({ async range() { return { relation: "behind", prs: [] }; } }, "older")).toMatch(/older.*rollback/i);
-    expect(await refused({ async range() { return { relation: "identical", prs: [] }; } }, "same")).toMatch(/already live/);
-    expect(await refused({ async range() { return { relation: "diverged", prs: [] }; } }, "split")).toMatch(/split/);
+    expect(await refused({ async range(live, head) { return { relation: "behind", prs: [] }; } }, "older")).toMatch(/older.*rollback/i);
+    expect(await refused({ async range(live, head) { return { relation: "identical", prs: [] }; } }, "same")).toMatch(/already live/);
+    expect(await refused({ async range(live, head) { return { relation: "diverged", prs: [] }; } }, "split")).toMatch(/split/);
   });
   // Spec: Release.Reviewed
   it("red or pending CI, an UNCOVERED change-log line, an unreadable /version, and a throwing check each refuse the card", async () => {
@@ -295,7 +295,7 @@ describe("approvedActions: the prechecks refuse with no card", () => {
     expect(await refused({ async changelogDryRun() { return { available: true, uncovered: [12, 13] }; } }, "uncovered")).toMatch(/UNCOVERED: #12, #13/);
     expect(await refused({ async fetchVersion() { return null; } }, "no version")).toMatch(/\/version/);
     expect(await refused({ async fetchVersion() { return "not-a-sha"; } }, "bad version")).toMatch(/\/version/);
-    expect(await refused({ async range() { throw new Error("gh exploded"); } }, "throws")).toMatch(/could not run/);
+    expect(await refused({ async range(live, head) { throw new Error("gh exploded"); } }, "throws")).toMatch(/could not run/);
   });
   // Spec: Release.Reviewed
   it("a repo without a change-log script: the card says so and is not blocked", async () => {

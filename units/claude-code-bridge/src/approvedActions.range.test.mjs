@@ -4,7 +4,7 @@
 //
 // LABELS (the brief's rule): every `gh` here is a FAKE (MOCK). Nothing was measured on real GitHub: no gh, no network, no GitHub write was made. The fake imitates these
 // endpoints and every shape below is a GUESS, not a measured call:
-//   GET repos/{o}/{r}/compare/{base}...{head}?per_page&page   -> { status, ahead_by, commits: [{ sha }] }  (guess: ahead_by equals `git rev-list --count base..head`; commits are paged)
+//   GET repos/{o}/{r}/compare/{base}...{head}?per_page&page   -> { status, ahead_by, merge_base_commit: { sha }, commits: [{ sha }] }  (guess: ahead_by equals `git rev-list --count base..head`; commits are paged)
 //   GET repos/{o}/{r}/commits/{sha}/pulls                       -> [{ number, title }]   (guess: also answers for a merge commit made by "Merge pull request", with that PR)
 //   GET repos/{o}/{r}/pulls/{n}                                 -> { merged, merged_by, base: { ref }, user: { login }, head: { sha } }
 //   GET repos/{o}/{r}/pulls/{n}/reviews                         -> [{ state, user: { login }, commit_id }]   (guess: oldest first; states APPROVED, CHANGES_REQUESTED, DISMISSED, COMMENTED)
@@ -59,7 +59,7 @@ function fakeGh(world) {
     let m;
     if ((m = p.match(/^compare\/(.+)\.\.\.(.+)$/))) {
       if (m[2] === "main") out = { status: world.mainStatus ?? "behind" };
-      else out = { status: world.status ?? "ahead", ahead_by: world.aheadBy ?? world.commits.length, commits: slice(world.commits.map((c) => ({ sha: c.sha })), u.searchParams).slice(0, world.pageCap ?? Infinity) };
+      else out = { status: world.status ?? "ahead", ahead_by: world.aheadBy ?? world.commits.length, merge_base_commit: { sha: world.mergeBase ?? m[1] }, commits: slice((world.listed ?? world.commits).map((c) => ({ sha: c.sha })), u.searchParams).slice(0, world.pageCap ?? Infinity) };
       if (world.pageCap && Number(u.searchParams.get("page") ?? 1) > 1) out.commits = [];
     } else if ((m = p.match(/^commits\/([0-9a-f]{40})\/pulls$/))) {
       const c = world.commits.find((x) => x.sha === m[1]);
@@ -80,7 +80,8 @@ function fakeGh(world) {
 const APPROVED = [{ state: "APPROVED", user: { login: "rev" }, commit_id: HEAD }];
 /** A world of `n` commits, each in merged+approved PR number (i+1) unless `over` says otherwise. */
 function world(n, over = {}) {
-  const commits = Array.from({ length: n }, (_v, i) => ({ sha: sha(i + 1), pulls: [i + 1] }));
+  // The last commit is the target (the range ends at the SHA that is asked for).
+  const commits = Array.from({ length: n }, (_v, i) => ({ sha: i === n - 1 ? TARGET : sha(i + 1), pulls: [i + 1] }));
   const prs = Object.fromEntries(commits.map((c, i) => [i + 1, { merged: true, base: "main", reviews: APPROVED }]));
   return { commits, prs, runs: [{ status: "completed", conclusion: "success" }], ...over };
 }
@@ -105,7 +106,7 @@ function counting(over = {}) {
     isMock: true, runs: [], n: { version: 0, onMain: 0, range: 0, ci: 0 },
     async fetchVersion() { d.n.version++; return LIVE; },
     async onMain() { d.n.onMain++; return true; },
-    async range() { d.n.range++; return { relation: "ahead", prs: [PR_OK], aheadBy: 1, commits: [sha(1)], noPr: [] }; },
+    async range(live, head) { d.n.range++; return { relation: "ahead", prs: [PR_OK], aheadBy: 1, commits: [head], noPr: [], mergeBase: live }; },
     async ci() { d.n.ci++; return "success"; },
     async changelogDryRun() { return { available: true, uncovered: [] }; },
     async run(argv, _env, onLine) { d.runs.push(argv); onLine("ok"); return 0; },
@@ -151,10 +152,10 @@ describe("M2: the whole range is read (MOCK, gh shapes GUESSED)", () => {
   });
   // Spec: M2 — exactly 1000 is allowed (the edge), an unreadable count is refused (fails closed).
   it("1000 commits is the limit, not over it; a missing ahead_by is refused", async () => {
-    const book = (await ask(counting({ async range() { return { relation: "ahead", prs: [PR_OK], aheadBy: 1000, commits: Array.from({ length: 1000 }, (_v, i) => sha(i + 1)), noPr: [] }; } }))).status;
+    const book = (await ask(counting({ async range(live, head) { return { relation: "ahead", prs: [PR_OK], aheadBy: 1000, commits: [...Array.from({ length: 999 }, (_v, i) => sha(i + 1)), head], noPr: [], mergeBase: live }; } }))).status;
     expect(book.status).toBe("ready");
     await removeTestDir(tmp); tmp = undefined;
-    const r = await ask(counting({ async range() { return { relation: "ahead", prs: [PR_OK], aheadBy: -1, commits: [], noPr: [] }; } }));
+    const r = await ask(counting({ async range() { return { relation: "ahead", prs: [PR_OK], aheadBy: -1, commits: [], noPr: [], mergeBase: LIVE }; } }));
     expect(r.status.reason).toMatch(/could not be read/);
   });
   // Spec: M2 — the review and check-run lists are paged too (the hacker's four lists): a CHANGES_REQUESTED review past page 1, a failed run past page 1.
@@ -185,21 +186,21 @@ describe("M1: every commit has a merged pull request into main (MOCK, gh shapes 
     const w = world(2);
     w.prs[2].base = "release";
     const { status } = await ask(depsOver(w).d);
-    expect(status.reason).toContain(sha(2));
+    expect(status.reason).toContain(TARGET);
   });
   // Spec: M1 — a merge commit made by GitHub ("Merge pull request #N") counts through its PR (guess) and an EMPTY answer for it refuses (fails closed).
   it("a merge commit counts through its PR when GitHub gives it; an empty answer for it is refused", async () => {
     const w = world(2);
-    w.commits.push({ sha: sha(3), pulls: [2] }); // the merge commit of PR 2 (GUESS: GitHub links it to the PR)
+    w.commits.splice(1, 0, { sha: sha(3), pulls: [1] }); // a merge commit of PR 1 (GUESS: GitHub links it to the PR)
     expect((await ask(depsOver(w).d)).status.status).toBe("ready");
     await removeTestDir(tmp); tmp = undefined;
-    w.commits[2].pulls = [];
+    w.commits[1].pulls = [];
     expect((await ask(depsOver(w).d)).status.reason).toContain(sha(3));
   });
   // Spec: M1 — at the book: a noPr list from any deps refuses (the check is not only in the real gh code).
   it("the book refuses when the deps name a commit with no PR", async () => {
-    const { status } = await ask(counting({ async range() { return { relation: "ahead", prs: [PR_OK], aheadBy: 1, commits: [sha(1)], noPr: [sha(1)] }; } }));
-    expect(status.reason).toContain(sha(1));
+    const { status } = await ask(counting({ async range(live, head) { return { relation: "ahead", prs: [PR_OK], aheadBy: 1, commits: [head], noPr: [head], mergeBase: live }; } }));
+    expect(status.reason).toContain(TARGET);
   });
 });
 
@@ -254,7 +255,7 @@ describe("L1: the checks run three times, and the card is bound to the range (MO
   // Spec: L1 — "range unchanged": a new commit in the range, or a review that flipped, between the card and the click is a refusal.
   it("the commits of the range change after the card: refused at approval", async () => {
     let n = 0;
-    const d = counting({ async range() { return { relation: "ahead", prs: [PR_OK], aheadBy: 2, commits: ++n === 1 ? [sha(1), sha(2)] : [sha(1), sha(3)], noPr: [] }; } });
+    const d = counting({ async range(live, head) { return { relation: "ahead", prs: [PR_OK], aheadBy: 2, commits: ++n === 1 ? [sha(1), head] : [sha(3), head], noPr: [], mergeBase: live }; } });
     const { book, id, card } = await ask(d);
     const r = await book.approve(id, card.hash, who());
     expect(r.error).toMatch(/range changed/);
@@ -265,7 +266,7 @@ describe("L1: the checks run three times, and the card is bound to the range (MO
     const a = await ask(counting());
     const hashA = a.card.hash;
     await removeTestDir(tmp); tmp = undefined;
-    const b = await ask(counting({ async range() { return { relation: "ahead", prs: [{ ...PR_OK, number: 8 }], aheadBy: 1, commits: [sha(9)], noPr: [] }; } }), { newId: () => "2".repeat(24) });
+    const b = await ask(counting({ async range(live, head) { return { relation: "ahead", prs: [{ ...PR_OK, number: 8 }], aheadBy: 2, commits: [sha(9), head], noPr: [], mergeBase: live }; } }), { newId: () => "2".repeat(24) });
     expect(b.card.hash).not.toBe(hashA);
     expect(b.card.range).toBe(`${LIVE}..${TARGET}`);
   });
@@ -342,5 +343,101 @@ describe("L2: an approval counts only from the right person, on the final commit
     expect(perm()).toBe(1);
     await d.range(LIVE, TARGET);
     expect(perm()).toBe(2);
+  });
+});
+
+describe("R2-3: the commit list is the right LIST, not only the right length (MOCK, gh shapes GUESSED)", () => {
+  const refusedFor = async (w) => { const { d } = depsOver(w); const r = await ask(d); await removeTestDir(tmp); tmp = undefined; return r.status; };
+  // Spec: R2-3 — page 2 repeats commits 1..50, so 150 are listed for ahead_by 150 and commit 120 (which has the bad PR) is never listed: refused as a repeat.
+  it("overlapping pages (a repeated page) are refused", async () => {
+    const w = world(150);
+    w.commits[119].pulls = [999];
+    w.prs[999] = { merged: false, base: "main", reviews: APPROVED };
+    w.listed = [...w.commits.slice(0, 100), ...w.commits.slice(0, 50)]; // 150 entries: commits 1..100, then commits 1..50 again
+    const st = await refusedFor(w);
+    expect(st.status).toBe("refused");
+    expect(st.reason).toMatch(/same commit more than once/);
+  });
+  // Spec: R2-3 — one commit three times for ahead_by 3 (commits 2 and 3 never checked).
+  it("a list that repeats one commit for the whole range is refused", async () => {
+    const w = world(3);
+    w.listed = [w.commits[0], w.commits[0], w.commits[0]];
+    expect((await refusedFor(w)).reason).toMatch(/same commit more than once/);
+  });
+  // Spec: R2-3 — ahead_by lower than the real list: the whole list is read, the lengths differ, refused (and the card never counts a cut-off 100).
+  it("ahead_by lower than the commits GitHub lists is refused", async () => {
+    const st = await refusedFor(world(150, { aheadBy: 100 }));
+    expect(st.status).toBe("refused");
+    expect(st.reason).toMatch(/listed 150 commits but the range has 100/);
+  });
+  // Spec: R2-3 — a list that does not contain the target SHA (it must be the last one) is refused, even when its length and SHAs are all fine.
+  it("a list that does not end with the target SHA is refused", async () => {
+    const w = world(3);
+    w.commits[2] = { sha: sha(99), pulls: [3] };
+    expect((await refusedFor(w)).reason).toMatch(/do not end with the target SHA/);
+    const w2 = world(3);
+    w2.listed = [w2.commits[2], w2.commits[0], w2.commits[1]]; // the target is listed, but first
+    expect((await refusedFor(w2)).reason).toMatch(/do not end with the target SHA/);
+  });
+  // Spec: R2-3 — the range must start at the live SHA: the compare's base commit is not it -> refused.
+  it("a comparison whose base commit is not the live SHA is refused", async () => {
+    expect((await refusedFor(world(2, { mergeBase: "d".repeat(40) }))).reason).toMatch(/does not start at the live SHA/);
+  });
+  // Spec: R2-3 — `ahead` with ahead_by 0 and an empty list (nothing to ship) is refused, not shipped.
+  it("an 'ahead' range with no commits is refused", async () => {
+    expect((await refusedFor(world(0))).reason).toMatch(/no commits/);
+  });
+  // Spec: R2-3 — the same checks at the book, for any deps (not only the real gh code): repeat, wrong end, wrong base.
+  it("the book refuses a repeated commit, a wrong last commit and a wrong base from any deps", async () => {
+    const mk = (over) => counting({ async range(live, head) { return { relation: "ahead", prs: [PR_OK], aheadBy: 2, commits: [sha(1), head], noPr: [], mergeBase: live, ...over(head) }; } });
+    expect((await ask(mk((h) => ({ commits: [h, h] })))).status.reason).toMatch(/same commit more than once/);
+    expect((await ask(mk(() => ({ commits: [sha(1), sha(2)] })))).status.reason).toMatch(/do not end with the target/);
+    expect((await ask(mk(() => ({ mergeBase: "e".repeat(40) })))).status.reason).toMatch(/does not start at the live/);
+    expect((await ask(mk(() => ({ aheadBy: 0, commits: [] })))).status.reason).toMatch(/no commits/);
+    expect((await ask(mk(() => ({ aheadBy: 3 })))).status.reason).toMatch(/listed 2 commits but the range has 3/);
+  });
+});
+
+describe("F4: a hard cap on the lookups one range check may make (MOCK, gh shapes GUESSED)", () => {
+  const lookupCalls = (calls) => calls.filter((c) => /^pulls\/\d+(\/reviews)?(\?|$)/.test(c) || c.includes("/permission")).length;
+  // Spec: F4 — more than MAX_LOOKUPS PR/review lookups: refused with a plain sentence, and the lookups stop at the cap instead of running on.
+  it("a range that needs more than 300 pull request and review lookups is refused and the lookups stop", async () => {
+    const { d, calls } = depsOver(world(160)); // 160 PRs x (detail + reviews) = 320
+    const { status } = await ask(d);
+    expect(status.status).toBe("refused");
+    expect(status.reason).toMatch(/too large to check.*300.*ship a smaller range/);
+    expect(lookupCalls(calls)).toBeLessThanOrEqual(A.MAX_LOOKUPS);
+    const ok = depsOver(world(120)); // 240 + 1 permission
+    await removeTestDir(tmp); tmp = undefined;
+    expect((await ask(ok.d)).status.status).toBe("ready");
+  });
+  // Spec: F4 — permission lookups count too (many reviewers on one PR, none with write access).
+  it("many reviewer permission lookups count towards the cap", async () => {
+    const w = world(1);
+    w.prs[1].reviews = Array.from({ length: 301 }, (_v, i) => ({ state: "APPROVED", user: { login: `r${i}` }, commit_id: HEAD }));
+    w.perms = Object.fromEntries(Array.from({ length: 301 }, (_v, i) => [`r${i}`, "read"]));
+    const { d, calls } = depsOver(w);
+    await expect(d.range(LIVE, TARGET)).rejects.toBeInstanceOf(A.RangeTooLarge);
+    expect(calls.filter((c) => c.includes("/permission")).length).toBeLessThanOrEqual(A.MAX_LOOKUPS);
+  });
+  // Spec: F4 — the real runner's error is the book's plain refusal, and it is not flagged as a connection problem.
+  it("the refusal is plain and is not couldNotConnect", async () => {
+    const { status } = await ask(counting({ async range() { throw new A.RangeTooLarge(); } }));
+    expect(status.status).toBe("refused");
+    expect(status.reason).toMatch(/ship a smaller range/);
+    expect(status.couldNotConnect).toBeUndefined();
+  });
+});
+
+describe("tester F1b: the digest of the pull requests is compared at the click (MOCK)", () => {
+  // Spec: L1 — a reviewed, approved PR that joins the range between the card and the click (the commits are the same) refuses the click.
+  it("a reviewed PR that joins the range after the card refuses the click, and nothing runs", async () => {
+    let n = 0;
+    const d = counting({ async range(live, head) { n++; return { relation: "ahead", prs: n === 1 ? [PR_OK] : [PR_OK, { ...PR_OK, number: 8, title: "joined later" }], aheadBy: 1, commits: [head], noPr: [], mergeBase: live }; } });
+    const { book, id, card } = await ask(d);
+    const r = await book.approve(id, card.hash, who());
+    expect(r).toMatchObject({ ok: false, status: 409 });
+    expect(r.error).toMatch(/range changed/);
+    expect(d.runs).toEqual([]);
   });
 });

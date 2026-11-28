@@ -46,7 +46,7 @@ function mockDeps(over = {}) {
     isMock: true, runs: [],
     async fetchVersion() { return LIVE; },
     async onMain() { return true; },
-    async range() { return { relation: "ahead", prs: [{ number: 7, title: "t", mergedBy: "kai", merged: true, review: "approved" }], aheadBy: 1, commits: ["1".repeat(40)], noPr: [] }; },
+    async range(live, head) { return { relation: "ahead", prs: [{ number: 7, title: "t", mergedBy: "kai", merged: true, review: "approved" }], aheadBy: 1, commits: [head], noPr: [], mergeBase: live }; },
     async ci() { return "success"; },
     async changelogDryRun() { return { available: true, uncovered: [] }; },
     async run(argv, env, onLine) { d.runs.push({ argv, env }); onLine("shipped"); return 0; },

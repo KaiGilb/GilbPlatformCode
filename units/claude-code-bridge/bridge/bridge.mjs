@@ -1376,6 +1376,8 @@ const MAX_KEPT = 50;
 const MAX_CARD_LOG_LINES = 200;
 /** Most commits one ship may carry. Above it the review is too big to be checked commit by commit, so the request is refused (M2). */
 const MAX_RANGE_COMMITS = 1000;
+/** Most PR, review and permission lookups one range check may make (F4): beyond it the request is refused, so a big range cannot burn the person's GitHub rate limit. */
+const MAX_LOOKUPS = 300;
 const GH_PAGE = 100;
 const GH_MAX_PAGES = 50;
 const SHA40 = /^[0-9a-f]{40}$/;
@@ -1495,21 +1497,32 @@ function shipKeyProblem(stateDir, check, platform = process.platform) {
     return again.ok && (again.bytes ?? Buffer.alloc(0)).toString("utf8").trim() === k.fingerprint ? "" : "pin-unusable: the pin could not be written";
 }
 // --- redaction -------------------------------------------------------------------------------------------------------
+/** Names that END in a secret word: `clientSecret`, `SecretAccessKey`, `x-api-key`, `AWS_SECRET_ACCESS_KEY`, `SSHPASS` (matched case-insensitively). Not `tokenizer` or `max_tokens`: those are not secrets. */
+const SECRET_NAME = "[a-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|sshpass)";
 const SECRET_PATTERNS = [
     /gh[pousr]_[A-Za-z0-9]{20,}/g, /github_pat_[A-Za-z0-9_]{20,}/g, /sk-[A-Za-z0-9_-]{16,}/g, /AKIA[0-9A-Z]{16}/g,
     /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, /xox[abprs]-[A-Za-z0-9-]{10,}/g,
-    /(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{12,}/gi, /((?:token|secret|password|passwd|api[_-]?key)\s*[=:]\s*)\S{6,}/gi,
-    // L3: the AWS secret key's own name (`secret` alone is not followed by `=` here), any case, quoted or not, `=` or `:` (also as JSON).
+    // R2-1: Stripe (secret, restricted; live and test), Google API keys and npm tokens, each by its published shape.
+    /\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}/g, /AIza[0-9A-Za-z_-]{35}/g, /npm_[A-Za-z0-9]{36}/g,
+    /(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{12,}/gi,
+    // R2-1: `Authorization: token abc`, `Authorization: Basic abc` (any length): the scheme word and a space, not `=` or `:`, come before the value.
+    /(Authorization["']?\s*[:=]\s*["']?(?:token|bearer|basic|digest|negotiate)\s+)[^\s"']+/gi,
+    // A secret's NAME, bare or quoted (a JSON key), then `=` or `:`, then its value: quoted (any length, spaces allowed) or bare (6+ characters).
+    new RegExp(`((?:["']?${SECRET_NAME}["']?)\\s*[=:]\\s*)(?:"[^"]*"|'[^']*'|\\S{6,})`, "gi"),
+    // L3: the AWS secret key's own name, any case, quoted or not, `=` or `:` (also as JSON). Kept as it was in batch 4 (the name pattern above also covers it).
     /(aws_secret_access_key["']?\s*[=:]\s*)["']?[^\s"',]+["']?/gi,
-    // L3: credentials in a URL, `scheme://user:pass@host`; only the userinfo goes, the host stays so the log is still readable.
-    /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s\/:@]+:[^\s\/@]+(?=@)/gi,
+    // L3 + R2-1: credentials in a URL, `scheme://user:pass@host`; only the userinfo goes, the host stays so the log is still readable. A password may hold `@`:
+    // it runs to the LAST `@` before the host (the greedy part backs up to it).
+    /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s\/:@]+:[^\s\/]*(?=@[^@\s\/]*)/gi,
 ];
 // L3: terminal colour and title codes (CSI and OSC sequences). A token with a colour code in the middle of it would not match any pattern above.
 const ANSI = /\u001b\[[0-9;?]*[ -\/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+// R2-1: any other control byte (C0 except tab, DEL, C1) and every zero-width or format character (\p{Cf}: ZWSP, ZWJ, BOM, bidi marks, soft hyphen): invisible, but they split a token.
+const INVISIBLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\p{Cf}]/gu;
 const KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----/; // `( BLOCK)?`: a PGP key ends its title with BLOCK (L3)
 const KEY_END = /-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----/;
 /**
- * Makes one redactor for one run's output. Feed it each line in order; it returns the text that may be shown, stored and logged: ANSI codes removed FIRST
+ * Makes one redactor for one run's output. Feed it each line in order; it returns the text that may be shown, stored and logged: ANSI codes and invisible control, zero-width and format characters removed FIRST
  * (so a code inside a token cannot hide it; the codes are dropped from what is kept as well, a deploy log loses its colours and no escape code reaches the
  * card, the result or the log file), then token patterns, URL credentials and the AWS secret key replaced by `[redacted]`, and every line of a private-key
  * block (OpenSSH, RSA, PGP, ...) replaced by one marker (the state of an open key block is kept between lines).
@@ -1518,7 +1531,7 @@ const KEY_END = /-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----/;
 function createRedactor() {
     let inKey = false;
     return (raw) => {
-        const line = raw.replace(ANSI, "");
+        const line = raw.replace(ANSI, "").replace(INVISIBLE, "");
         if (inKey) {
             if (KEY_END.test(line))
                 inKey = false;
@@ -1569,6 +1582,10 @@ function runCommand(spawnImpl, argv, env, onLine) {
         child.on("error", () => finish(-1));
         child.on("close", (code) => finish(typeof code === "number" ? code : -1));
     });
+}
+/** Thrown by an effect when the range needs more lookups than MAX_LOOKUPS: the request is refused with a plain sentence, nothing is checked half-way. */
+class RangeTooLarge extends Error {
+    constructor() { super(`more than ${MAX_LOOKUPS} lookups`); this.name = "RangeTooLarge"; }
 }
 /** Thrown by an effect that could not reach GitHub or the gate at all (no network, gh missing, a timeout): the person is told to check the connection, nothing shipped. */
 class CouldNotConnect extends Error {
@@ -1668,14 +1685,10 @@ function createActionBook(o) {
             return { reason: "That SHA is older than the live one. A rollback is a person's act, not a request." };
         if (r.relation !== "ahead")
             return { reason: "That SHA does not build on the live one (the histories have split)." };
-        // M2: the size is known before any commit is walked; a range too big to review commit by commit is refused, never half-checked.
-        if (!Number.isInteger(r.aheadBy) || r.aheadBy < 0)
-            return { reason: "The number of commits in the range could not be read, so the range cannot be checked." };
-        if (r.aheadBy > MAX_RANGE_COMMITS)
-            return { reason: `The range has ${r.aheadBy} commits, more than the ${MAX_RANGE_COMMITS} that can be checked one by one. Ship a smaller range.` };
-        // M2: GitHub's list must be exactly as long as git's count; a missing page shows up here as a difference, and fails closed.
-        if (!Array.isArray(r.commits) || r.commits.length !== r.aheadBy)
-            return { reason: `GitHub listed ${Array.isArray(r.commits) ? r.commits.length : "no"} commits but the range has ${r.aheadBy}, so the range was not read in full.` };
+        // M2 and R2-3: the size, the length, the uniqueness, the end and the start of the commit list, in one place (see commitListProblem).
+        const listBad = commitListProblem(live, sha, r.aheadBy, r.commits, r.mergeBase);
+        if (listBad)
+            return { reason: listBad };
         const bad = r.prs.find((p) => !p.merged || p.review !== "approved");
         if (bad)
             return { reason: `Pull request #${bad.number} in the range is ${!bad.merged ? "not merged" : "not approved by a review"}.` };
@@ -1693,6 +1706,8 @@ function createActionBook(o) {
     }
     /** The sentence for a check that threw. A failure to reach GitHub or the gate at all is said plainly and flagged `couldNotConnect` (M11); nothing shipped either way. */
     function failText(a, e) {
+        if (e instanceof RangeTooLarge)
+            return `The range is too large to check (it needs more than ${MAX_LOOKUPS} pull request, review and permission lookups); ship a smaller range.`;
         if (e instanceof CouldNotConnect) {
             a.couldNotConnect = true;
             return `Could not reach GitHub or the server (${e.message}). Check the network (and Tailscale), then ask again. Nothing was shipped.`;
@@ -1938,6 +1953,29 @@ function createActionBook(o) {
     };
 }
 // --- the real effects ---------------------------------------------------------------------------------------------------
+/**
+ * Whether the commit list of a range can be trusted as THE range (R2-3), or the plain reason it cannot: at least one commit, exactly `aheadBy` of them, no SHA twice
+ * (a repeated page would hide the commits it displaced), the last one is the target, and the compare's base is the live SHA. Used by `verify` and by the real
+ * `range`, which skips the per-commit lookups when this already says no.
+ * @returns "" when the list is sound, else the reason
+ */
+function commitListProblem(live, sha, aheadBy, commits, mergeBase) {
+    if (!Number.isInteger(aheadBy) || aheadBy < 0)
+        return "The number of commits in the range could not be read, so the range cannot be checked.";
+    if (aheadBy > MAX_RANGE_COMMITS)
+        return `The range has ${aheadBy} commits, more than the ${MAX_RANGE_COMMITS} that can be checked one by one. Ship a smaller range.`;
+    if (aheadBy < 1)
+        return "The range has no commits, so there is nothing to ship.";
+    if (!Array.isArray(commits) || commits.length !== aheadBy)
+        return `GitHub listed ${Array.isArray(commits) ? commits.length : "no"} commits but the range has ${aheadBy}, so the range was not read in full.`;
+    if (new Set(commits).size !== commits.length)
+        return "GitHub listed the same commit more than once, so the range was not read in full.";
+    if (commits[commits.length - 1] !== sha)
+        return "The commits GitHub listed do not end with the target SHA, so the range was not read in full.";
+    if (mergeBase !== live)
+        return "The range does not start at the live SHA (GitHub's comparison base is not the live commit), so it cannot be trusted.";
+    return "";
+}
 /** The access levels whose approval counts (L2). `triage` and `read` do not. */
 const WRITE_ROLES = ["write", "maintain", "admin"];
 /**
@@ -2006,10 +2044,11 @@ function realShipDeps(r) {
      * Reads a whole list: page after page until one comes back short (or `want` items are in hand), at most GH_MAX_PAGES pages.
      * `pick` takes the items out of a page (the list itself, or an object's field). Returns the items and the first page (for fields such as total_count).
      */
-    async function all(apiPath, pick, want = Infinity) {
+    async function all(apiPath, pick, want = Infinity, tick = () => { }) {
         const items = [];
         let first;
         for (let n = 1; n <= GH_MAX_PAGES; n++) {
+            tick();
             const page = await pageOf(apiPath, n);
             if (n === 1)
                 first = page;
@@ -2042,15 +2081,27 @@ function realShipDeps(r) {
             const relation = probe.status === "ahead" || probe.status === "identical" || probe.status === "behind" ? probe.status : "diverged";
             const aheadBy = Number.isInteger(probe.ahead_by) ? probe.ahead_by : -1;
             // Not worth walking: a refusal is certain (not ahead, unreadable, or too many commits), and a thousand lookups would only make it slow.
+            const mergeBase = typeof probe.merge_base_commit?.sha === "string" ? probe.merge_base_commit.sha : null; // guess: the compare answer names its base commit here
             if (relation !== "ahead" || aheadBy < 0 || aheadBy > MAX_RANGE_COMMITS)
-                return { relation, prs: [], aheadBy, commits: [], noPr: [] };
-            const listed = await all(cmp, (p) => p.commits, aheadBy);
+                return { relation, prs: [], aheadBy, commits: [], noPr: [], mergeBase };
+            // No `want`: read to the last page, so a list longer than `ahead_by` shows up as a difference instead of being cut off where it would agree.
+            const listed = await all(cmp, (p) => p.commits);
             const commits = listed.items.map((c) => String(c.sha));
+            // A list that is already unsound is refused whatever the pull requests say: no lookups are spent on it.
+            if (commitListProblem(live, sha, aheadBy, commits, mergeBase))
+                return { relation, prs: [], aheadBy, commits, noPr: [], mergeBase };
+            // F4: every pull request, review page and permission lookup is counted; past MAX_LOOKUPS the check stops and refuses (the commit listing is bounded by MAX_RANGE_COMMITS).
+            let lookups = 0;
+            const tick = () => { if (++lookups > MAX_LOOKUPS)
+                throw new RangeTooLarge(); };
             // Write access per reviewer, asked once per range check and never kept across checks (a permission can be taken away between two checks).
             const perms = new Map();
             const canWrite = (login) => {
-                if (!perms.has(login))
-                    perms.set(login, gh(`repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`).then((j) => [j?.role_name, j?.permission].some((x) => WRITE_ROLES.includes(x)), () => false)); // an error or 404: no access proven
+                if (!perms.has(login)) {
+                    tick();
+                    // An error or a 404 means no access proven: the review does not count.
+                    perms.set(login, gh(`repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`).then((j) => [j?.role_name, j?.permission].some((x) => WRITE_ROLES.includes(x)), () => false));
+                }
                 return perms.get(login);
             };
             const prs = new Map();
@@ -2060,8 +2111,9 @@ function realShipDeps(r) {
                 let covered = false; // a merge commit made by GitHub's "Merge pull request" counts through the PR GitHub links to it (guess; empty fails closed)
                 for (const p of (await all(`repos/${repo}/commits/${sha1}/pulls`, (x) => x)).items) {
                     if (!prs.has(p.number)) {
+                        tick();
                         const full = await gh(`repos/${repo}/pulls/${p.number}`);
-                        const reviews = (await all(`repos/${repo}/pulls/${p.number}/reviews`, (x) => x)).items;
+                        const reviews = (await all(`repos/${repo}/pulls/${p.number}/reviews`, (x) => x, Infinity, tick)).items;
                         const review = await reviewVerdict(reviews, full.user?.login, full.head?.sha, canWrite);
                         prs.set(p.number, { number: p.number, title: String(p.title), mergedBy: full.merged_by?.login ?? null, merged: !!full.merged, review });
                         if (full.merged && full.base?.ref === "main")
@@ -2073,7 +2125,7 @@ function realShipDeps(r) {
                 if (!covered)
                     noPr.push(sha1);
             }
-            return { relation, prs: [...prs.values()], aheadBy, commits, noPr };
+            return { relation, prs: [...prs.values()], aheadBy, commits, noPr, mergeBase };
         },
         async ci(sha) {
             const { items: runs, first } = await all(`repos/${repo}/commits/${sha}/check-runs`, (j) => j.check_runs);
@@ -5872,6 +5924,10 @@ export function createBridge(opts = {}) {
     const pairingCodeTtlMs = opts.pairingCodeTtlMs ?? 10 * 60_000;
     let pairLockLevel = 0;
     let pairLockedUntil = 0;
+    // The lock level falls back to the first step after an hour without a wrong guess (R2-2): a program that can reach the port must keep guessing to keep the door
+    // shut, and cannot hold it at the cap for good by five guesses per ten minutes forever.
+    const PAIR_LOCK_DECAY_MS = 60 * 60_000;
+    let pairLastFailureAt = 0;
     let pairingIssuedAt = (opts.now ?? Date.now)();
     const pairingTtlMs = opts.pairingTtlMs ?? PAIRING_TTL_MS;
     const maxPairings = opts.maxPairings ?? MAX_PAIRINGS;
@@ -8436,7 +8492,12 @@ export function createBridge(opts = {}) {
                 await lowerAccess(); // --unpair-all also puts the mode back to folder
                 return json(res, 200, { removed: n });
             }
-            return json(res, 200, { code: liveCode() });
+            // R2-2: the person's own way in. `--code` (this door: the control token file, no Origin) clears the wrong-guess lock and its level and hands out a FRESH code,
+            // so wrong guesses from anything else can never keep the person from pairing. The 5-guess burn and the 10-minute life of a code are unchanged.
+            pairLockedUntil = 0;
+            pairLockLevel = 0;
+            newPairing();
+            return json(res, 200, { code: pairingCode });
         }
         if (req.method === "GET" && url.pathname === "/relay") {
             const { html, csp } = relayPage(allowedOrigins);
@@ -8465,6 +8526,8 @@ export function createBridge(opts = {}) {
             return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: filesOnlyFor(accessMode) ? { search: false, fetch: "off" } : { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] } }, ...(hasSecret(req, origin) ? { update: await updateHello(), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
         }
         if (req.method === "POST" && url.pathname === "/v1/pair") {
+            if (pairLockLevel > 0 && now() - pairLastFailureAt >= PAIR_LOCK_DECAY_MS)
+                pairLockLevel = 0;
             const waitMs = pairLockedUntil - now();
             if (waitMs > 0)
                 return json(res, 429, { error: "Too many wrong codes. Wait, then ask for the code again.", retryAfterSec: Math.ceil(waitMs / 1000) });
@@ -8490,6 +8553,7 @@ export function createBridge(opts = {}) {
                 return json(res, 200, { secret });
             }
             pairFailures += 1;
+            pairLastFailureAt = now();
             if (pairFailures >= maxPairFailures) {
                 newPairing(); // brute force burns the code, and the door shuts for a while, longer each time
                 pairLockLevel += 1;

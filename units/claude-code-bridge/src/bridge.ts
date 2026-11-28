@@ -3740,6 +3740,10 @@ export function createBridge(opts: BridgeOptions = {}) {
   const pairingCodeTtlMs = opts.pairingCodeTtlMs ?? 10 * 60_000;
   let pairLockLevel = 0;
   let pairLockedUntil = 0;
+  // The lock level falls back to the first step after an hour without a wrong guess (R2-2): a program that can reach the port must keep guessing to keep the door
+  // shut, and cannot hold it at the cap for good by five guesses per ten minutes forever.
+  const PAIR_LOCK_DECAY_MS = 60 * 60_000;
+  let pairLastFailureAt = 0;
   let pairingIssuedAt = (opts.now ?? Date.now)();
   const pairingTtlMs = opts.pairingTtlMs ?? PAIRING_TTL_MS;
   const maxPairings = opts.maxPairings ?? MAX_PAIRINGS;
@@ -5940,7 +5944,12 @@ export function createBridge(opts: BridgeOptions = {}) {
         await lowerAccess(); // --unpair-all also puts the mode back to folder
         return json(res, 200, { removed: n });
       }
-      return json(res, 200, { code: liveCode() });
+      // R2-2: the person's own way in. `--code` (this door: the control token file, no Origin) clears the wrong-guess lock and its level and hands out a FRESH code,
+      // so wrong guesses from anything else can never keep the person from pairing. The 5-guess burn and the 10-minute life of a code are unchanged.
+      pairLockedUntil = 0;
+      pairLockLevel = 0;
+      newPairing();
+      return json(res, 200, { code: pairingCode });
     }
 
     if (req.method === "GET" && url.pathname === "/relay") {
@@ -5969,6 +5978,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: filesOnlyFor(accessMode) ? { search: false, fetch: "off" } : { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] } }, ...(hasSecret(req, origin) ? { update: await updateHello(), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
     }
     if (req.method === "POST" && url.pathname === "/v1/pair") {
+      if (pairLockLevel > 0 && now() - pairLastFailureAt >= PAIR_LOCK_DECAY_MS) pairLockLevel = 0;
       const waitMs = pairLockedUntil - now();
       if (waitMs > 0) return json(res, 429, { error: "Too many wrong codes. Wait, then ask for the code again.", retryAfterSec: Math.ceil(waitMs / 1000) });
       let body;
@@ -5990,6 +6000,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         return json(res, 200, { secret });
       }
       pairFailures += 1;
+      pairLastFailureAt = now();
       if (pairFailures >= maxPairFailures) {
         newPairing(); // brute force burns the code, and the door shuts for a while, longer each time
         pairLockLevel += 1;

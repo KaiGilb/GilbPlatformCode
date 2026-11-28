@@ -86,16 +86,19 @@ describe("T1.1 the pairing code is in no file (REAL: the built bridge run as a p
     // `--code` prints the code to a PIPE too (scripts and the CI end-to-end steps read it that way): it is behind the same control token as the control door
     const viaCli = spawnSync(process.execPath, [BUILT, "--code"], { encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 20000 });
     expect(viaCli.status).toBe(0);
-    expect(viaCli.stdout).toContain(`Pairing code: ${code1}`);
-    const res = await fetch(`http://127.0.0.1:${port}/v1/pair`, { method: "POST", headers: { "content-type": "application/json", origin: APP }, body: JSON.stringify({ code: code1 }) });
+    // Batch 6 (R2-2): every use of the control door issues a FRESH code (and clears the wrong-guess lock), so the CLI's code is not code1.
+    const codeCli = /Pairing code: ([A-Z0-9]{3}-[A-Z0-9]{3})/.exec(viaCli.stdout)?.[1];
+    expect(codeCli).toBeTruthy();
+    expect(codeCli).not.toBe(code1);
+    const res = await fetch(`http://127.0.0.1:${port}/v1/pair`, { method: "POST", headers: { "content-type": "application/json", origin: APP }, body: JSON.stringify({ code: codeCli }) });
     expect(res.status).toBe(200);
     const code2 = await codeOf();
-    expect(code2).not.toBe(code1); // single use: a new code after a pairing
+    expect(code2).not.toBe(codeCli); // single use: a new code after a pairing
     await sleep(300);
     const files = filesUnder(home);
     expect(files).toContain(logFile);
     expect(files.some((f) => f.startsWith(state))).toBe(true);
-    for (const c of [code1, code2, code1.replace("-", ""), code2.replace("-", "")]) expect(grep(files, c), `${c} in a file`).toEqual([]);
+    for (const c of [code1, codeCli, code2, code1.replace("-", ""), codeCli.replace("-", ""), code2.replace("-", "")]) expect(grep(files, c), `${c} in a file`).toEqual([]);
     const text = fs.readFileSync(logFile, "utf8");
     expect(text).toMatch(/Listening/); // the log is not empty: the start banner is there
     expect(text).toMatch(/--code/); // and it says how to pair
@@ -119,7 +122,7 @@ async function start(opts = {}, n = "") {
   const deps = {
     isMock: true, runs: [],
     async fetchVersion() { return LIVE; }, async onMain() { return true; },
-    async range() { return { relation: "ahead", prs: [{ number: 7, title: "t", mergedBy: "kai", merged: true, review: "approved" }], aheadBy: 1, commits: ["1".repeat(40)], noPr: [] }; },
+    async range(live, head) { return { relation: "ahead", prs: [{ number: 7, title: "t", mergedBy: "kai", merged: true, review: "approved" }], aheadBy: 1, commits: [head], noPr: [], mergeBase: live }; },
     async ci() { return "success"; }, async changelogDryRun() { return { available: true, uncovered: [] }; },
     async run(argv, env, onLine) { deps.runs.push({ argv }); onLine("shipped"); return 0; }, async gather() { return { pr: 1 }; },
   };
@@ -207,6 +210,28 @@ describe("T1.2 / T1.3 the recorded origin is the real Origin header only", () =>
     const b2 = await start();
     expect((await call({ ...c, base: b2.base }, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash })).status).toBe(403);
   });
+  // Spec: Pairing.RelayNoShip — (tester F1a) the load path must never give a saved pairing without `authOrigin` the origin it had as its page origin: such a pairing
+  // (made through the relay window as gilb.com before 0.4.2) must not regain ship authority. It can neither ASK for nor approve a ship after a restart.
+  it("a pairing saved without authOrigin (origin gilb.com) can neither ask for nor approve a ship after a restart, but still works for everything else", async () => {
+    const a = await start();
+    const c = await pairWith(a, { origin: GOOD });
+    await a.b.close();
+    const f = path.join(a.stateDir, "pairings.json");
+    const j = JSON.parse(fs.readFileSync(f, "utf8"));
+    expect(j.pairings[0].origin).toBe(GOOD);
+    for (const r of j.pairings) delete r.authOrigin;
+    fs.writeFileSync(f, JSON.stringify(j));
+    const b2 = await start();
+    const old = { ...c, base: b2.base };
+    expect((await call(old, "/v1/check")).status).toBe(200); // the pairing itself still works
+    const n = rowsOf(b2, "reqact").length;
+    const res = await fetch(`${b2.base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": old.secret, ...old.headers }, body: JSON.stringify({ system: "s", prompt: `REQACT:${JSON.stringify([{ tool: "request_action", arguments: { kind: "ship.backend", args: { sha: TARGET } } }])}`, mode: "code", project: "p1" }) });
+    await res.text();
+    expect(rowsOf(b2, "reqact")[n].reply.content[0].text).toMatch(/may not approve a ship, so it may not ask/);
+    expect((await call(old, "/v1/actions/requests")).json.requests).toEqual([]);
+    expect((await call(old, "/v1/actions/approve", { requestId: "0".repeat(24), hash: "0".repeat(64) })).status).toBe(403);
+    expect(b2.deps.runs).toEqual([]);
+  });
 });
 
 describe("1d the code is single-use, short-lived, and guesses are rate-limited", () => {
@@ -263,6 +288,69 @@ describe("1d the code is single-use, short-lived, and guesses are rate-limited",
     const second = await get();
     expect(second).not.toBe(first);
     expect(second).toBe(a.b.pairingCode);
+  });
+  const TOKEN = "c".repeat(64);
+  const fresh = async (a, token = TOKEN) => fetch(`${a.base}/control/code`, { headers: { "x-bridge-control": token } });
+  // Spec: Pairing.RateLimit — (hacker R2-2, tester F2) the person's `--code` (control door, token file) always has a way in: it clears the wrong-guess lock and the lock level, and
+  // hands out a FRESH code. Anyone without the token cannot.
+  it("--code clears the wrong-guess lock and issues a fresh code; a wrong token clears nothing; the next lock starts at the first step", async () => {
+    let t = 1_000_000;
+    const a = await start({ now: () => t, maxPairFailures: 1, controlToken: TOKEN });
+    const burn = async () => { await guess(a, "ZZZ-ZZZ"); const r = await guess(a, "ZZZ-ZZZ"); expect(r.status).toBe(429); const w = (await r.json()).retryAfterSec; return w; };
+    const w1 = await burn();
+    t += w1 * 1000 + 1;
+    const w2 = await burn(); // level 2: longer
+    expect(w2).toBeGreaterThan(w1);
+    const burned = a.b.pairingCode;
+    expect((await fresh(a, "d".repeat(64))).status).toBe(401); // no token: nothing cleared
+    expect((await guess(a, burned)).status).toBe(429);
+    const r = await fresh(a);
+    expect(r.status).toBe(200);
+    const code = (await r.json()).code;
+    expect(code).not.toBe(burned); // a fresh code, not the burned one
+    expect((await guess(a, code)).status).toBe(200); // pairs at once, inside the lock's old wait
+  });
+  // Spec: Pairing.RateLimit — the lock LEVEL is cleared by --code too (not only by a good pairing): after two burns and a --code, the next burn waits the first step again.
+  it("--code resets the lock level without any pairing", async () => {
+    let t = 1_000_000;
+    const a = await start({ now: () => t, maxPairFailures: 1, controlToken: TOKEN });
+    const burn = async () => { await guess(a, "ZZZ-ZZZ"); const r = await guess(a, "ZZZ-ZZZ"); expect(r.status).toBe(429); const w = (await r.json()).retryAfterSec; t += w * 1000 + 1; return w; };
+    const w1 = await burn();
+    const w2 = await burn();
+    expect(w2).toBeGreaterThan(w1);
+    expect((await fresh(a)).status).toBe(200);
+    expect(await burn()).toBe(w1);
+  });
+  // Spec: Pairing.RateLimit — the 5-guess burn and the 10-minute life are NOT weakened by clearing: after --code, 4 wrong guesses do not lock, the 5th does, and the new code still expires.
+  it("after --code the allowed number of wrong guesses is still 5, and the fresh code still lives 10 minutes", async () => {
+    let t = 1_000_000;
+    const a = await start({ now: () => t, controlToken: TOKEN });
+    for (let i = 0; i < 5; i++) await guess(a, "ZZZ-ZZZ");
+    expect((await guess(a, a.b.pairingCode)).status).toBe(429);
+    const code = (await (await fresh(a)).json()).code;
+    for (let i = 0; i < 4; i++) expect((await guess(a, "ZZZ-ZZZ")).status).toBe(401);
+    expect((await guess(a, code)).status).toBe(200); // 4 wrong did not lock
+    const code2 = (await (await fresh(a)).json()).code;
+    for (let i = 0; i < 5; i++) await guess(a, "ZZZ-ZZZ");
+    expect((await guess(a, a.b.pairingCode)).status).toBe(429); // the 5th did
+    const code3 = (await (await fresh(a)).json()).code;
+    t += 10 * 60_000 + 1_000;
+    expect((await guess(a, code3)).status).toBe(401); // expired after 10 minutes
+    expect(code2).toBeTruthy();
+  });
+  // Spec: Pairing.RateLimit — the lock level decays back to the first step after one hour without a wrong guess, so a prodder cannot keep it at the cap for good.
+  it("the lock level falls back to the first step after 1 hour without failures, and not before", async () => {
+    let t = 1_000_000;
+    const a = await start({ now: () => t, maxPairFailures: 1 });
+    const burn = async () => { await guess(a, "ZZZ-ZZZ"); const r = await guess(a, "ZZZ-ZZZ"); expect(r.status).toBe(429); const w = (await r.json()).retryAfterSec; t += w * 1000 + 1; return w; };
+    const w1 = await burn();
+    const w2 = await burn();
+    t += 58 * 60_000; // about 59 minutes quiet since the last wrong guess: not yet an hour
+    const w3 = await burn();
+    expect(w3).toBeGreaterThan(w2);
+    expect(w2).toBeGreaterThan(w1);
+    t += 61 * 60_000; // more than an hour quiet
+    expect(await burn()).toBe(w1);
   });
   // Spec: Pairing.RateLimit
   it("a code is single-use: a second pairing with the same code fails", async () => {

@@ -60,3 +60,70 @@ describe("createRedactor: the new patterns (L3)", () => {
     expect(red(begin("OPENSSH PRIVATE KEY"), "b3Blbn", end("OPENSSH PRIVATE KEY"), "x").join("|")).toBe("[redacted: private key]|[redacted: private key]|[redacted: private key]|x");
   });
 });
+
+describe("createRedactor: round 2 (hacker R2-1, tester F3)", () => {
+  const VAL = "v".repeat(12) + "Zq9"; // made up; built at run time
+  // Spec: R2-1 — a quoted JSON key, any of the listed names, any letter case: the value goes, the name stays.
+  it("quoted JSON keys: the value is redacted for each secret name, in any case, with or without a space", () => {
+    const names = ["password", "passwd", "secret", "token", "api_key", "apiKey", "access_token", "client_secret", "clientSecret", "private_key", "SecretAccessKey", "AWS_SECRET_ACCESS_KEY"];
+    for (const n of names) {
+      for (const key of [n, n.toUpperCase(), n.toLowerCase()]) {
+        for (const l of [`{"${key}":"${VAL}"}`, `{"${key}": "${VAL}"}`, `${key}: '${VAL}'`, `${key} = "${VAL} with space"`]) {
+          const [o] = red(l);
+          expect(o, l).not.toContain(VAL);
+          expect(o, l).not.toContain("with space");
+          expect(o.toLowerCase(), l).toContain(key.toLowerCase());
+          expect(o, l).toContain("[redacted]");
+        }
+      }
+    }
+  });
+  // Spec: R2-1 — `Authorization: token <x>` and `Authorization: Basic <x>` (a short value too: the scheme word and a space come first).
+  it("Authorization headers with token and Basic schemes are redacted, whatever the length", () => {
+    const [a, b, c] = red(`Authorization: token ${VAL}`, "Authorization: Basic " + "dXNlcjpw", `authorization: bearer ${VAL}`);
+    expect(a).not.toContain(VAL);
+    expect(b).not.toContain("dXNlcjpw");
+    expect(c).not.toContain(VAL);
+    expect(a).toMatch(/^Authorization: token \[redacted\]$/);
+  });
+  // Spec: R2-1 — private_key= and SSHPASS= (bare names).
+  it("private_key= and SSHPASS= values are redacted", () => {
+    const [a, b, c] = red(`private_key=${VAL}`, `SSHPASS=${VAL}`, `export SSHPASS='${VAL}'`);
+    for (const o of [a, b, c]) expect(o).not.toContain(VAL);
+    expect(a).toMatch(/^private_key=/);
+  });
+  // Spec: R2-1 — Stripe, Google and npm tokens by their shapes, and Slack xox[abprs]-; each built from pieces at run time.
+  it("Stripe sk_live_/sk_test_/rk_live_, Google AIza, npm_ and Slack xox tokens are redacted", () => {
+    const body = "Ab1".repeat(8);
+    const tokens = [["sk", "_live_", body], ["sk", "_test_", body], ["rk", "_live_", body], ["AI", "za", "x".repeat(35)], ["npm", "_", "q".repeat(36)], ["xo", "xb-", "1234567890abcd"], ["xo", "xp-", "1234567890abcd"], ["xo", "xa-", "1234567890abcd"], ["xo", "xr-", "1234567890abcd"], ["xo", "xs-", "1234567890abcd"]].map((p) => p.join(""));
+    for (const t of tokens) {
+      const [o] = red(`value ${t} end`);
+      expect(o, t).toBe("value [redacted] end");
+    }
+  });
+  // Spec: R2-1 / F3 — a URL password holding `@` is redacted up to the LAST `@` before the host (part of it stayed before).
+  it("a URL password that contains @ is redacted up to the last @ before the host", () => {
+    const [a, b] = red("https://dev:p@ss:w0rd@host.example/x", "postgres://u:a@b@c@db.internal:5432/app");
+    expect(a).toBe("https://[redacted]@host.example/x");
+    expect(b).toBe("postgres://[redacted]@db.internal:5432/app");
+  });
+  // Spec: R2-1 — control bytes (C0, DEL, C1) and zero-width / format characters inside a token no longer hide it, and none of them is kept in what is shown.
+  it("a token split by a zero-width space, a control byte, a C1 byte or a BOM is redacted, and the output holds none of them", () => {
+    const t = "gh" + "p_" + "Q1".repeat(18);
+    for (const cut of ["\u200b", "\u0001", "\u0085", "\ufeff", "\u200d", "\u00ad", "\u202e", "\u007f"]) {
+      const [o] = red(`pushed ${t.slice(0, 10)}${cut}${t.slice(10)} done`);
+      expect(o, JSON.stringify(cut)).toBe("pushed [redacted] done");
+    }
+    const [shown] = red("a\u200bb\u0001c\u0085d\te");
+    expect(shown).toBe("abcd\te"); // invisible characters are dropped from what is kept; a tab stays
+  });
+  // Spec: R2-1 — a clean text stays EXACTLY as it was (no false alarm from the wider name pattern), incl. non-ASCII text.
+  it("known clean text stays unchanged after the round 2 patterns", () => {
+    const clean = [
+      "tokenizer: whitespace and max_tokens=1000000 are fine", "the password policy and the secret garden", "token count: 5", "\"name\": \"build\", \"count\": 12",
+      "see https://example.com:8080/a@b?x=1 and mailto:user@example.com", "ssh://gilbship@100.64.103.65 ready", "Authorization header missing", "caf\u00e9 \u65e5\u672c\u8a9e ok\ttab",
+      "sk-short and npm_short and AIza-short and skate_live_ok", "step 3/9 ok: built 0123456789abcdef in 12s",
+    ];
+    expect(red(...clean)).toEqual(clean);
+  });
+});
