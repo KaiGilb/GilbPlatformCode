@@ -1,0 +1,399 @@
+// @vitest-environment node
+// signCommit.ts (the redesigned data path of bridge.sign): the bytes of the next bridge file are worked out from git OBJECTS ONLY. REAL: git, local bare repositories
+// standing in for both remotes (the app and GilbPlatformCode), a real .tgz made here (a ustar writer that can make hostile archives), the real injector, the real signer's
+// inputs. No repository code runs, so there is no child to confine. Throwaway keys only; nothing leaves this computer; no real key or ~/.base-deploy is touched.
+// Spec: review round 1 F1/F6 only git is started; F2 the hash is the bridge's own; F3 no credential file is opened; F4 the update keys are ours; F7 a hung git is killed
+// with its group; F8 the person's git config has no effect; the anchors (release match, lock integrity, injector skew); the tar and object-read refusals.
+import { afterEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import * as W from "./signCommit.ts";
+import { injectBridge } from "./bridgeInject.ts";
+import { INJECTOR_SHA256 } from "../bridge/bridge.mjs";
+import { removeTestDir } from "./testTeardown.mjs";
+import { makeTmp, makeWorld, cfgOf, argsOf, liveFetch, expectedBytes, injectOf, sha256Hex, tarEntry, makeTgz, packageEntries, integrityOf, bridgeText, BUILT_PLUGIN, INJECTOR_SHA, BRANCH, VENDOR_DIR } from "./signFixture.mjs";
+
+const posix = process.platform !== "win32";
+let tmp;
+const T = () => (tmp ??= makeTmp());
+afterEach(async () => { vi.restoreAllMocks(); if (tmp) await removeTestDir(tmp); tmp = undefined; });
+const world = (o) => makeWorld(T(), o);
+const prep = (w, over, a) => W.prepareSigning(cfgOf(w, over), a ?? argsOf(w));
+const refused = async (w, re, over, a) => { const r = await prep(w, over, a); expect(r.ok, JSON.stringify(r)).toBe(false); expect(r.reason).toMatch(re); return r; };
+
+describe("the data path: bytes from objects, hash by the bridge", () => {
+  // Spec: B1 fetch the commit, read blobs, read the tarball in memory, inject with the bridge's own injector, hash it ourselves
+  it("gives the injector's bytes of the anchored file, and the card facts", async () => {
+    const w = world();
+    const r = await prep(w);
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    const exp = expectedBytes(w);
+    expect(r.served).toEqual({ sha256: sha256Hex(exp), size: exp.length, version: "0.4.3" });
+    expect(r.release).toEqual({ platformCommit: w.platform.commit });
+    expect(r).toMatchObject({ mainVersion: "0.4.1", liveVersion: "0.4.2" });
+    const c = await W.computeBytes(cfgOf(w), { sha: w.sha, version: w.version });
+    expect(c.ok && c.bytes.equals(exp)).toBe(true);
+  });
+
+  it("the built plugin's injector block is the one the built bridge carries the hash of, and the bridge's own injector gives the same bytes as the plugin's", async () => {
+    expect(INJECTOR_SHA).toBe(INJECTOR_SHA256);
+    const w = world();
+    const plugin = await import("../bridge/vite-plugin.mjs");
+    expect(plugin.injectBridge(w.bridge, injectOf(w))).toBe(injectBridge(w.bridge, injectOf(w)));
+  });
+
+  // Spec: F2 — the first design hashed whatever the vendored plugin printed; the new one never runs it
+  it("F2: a vendored plugin that prints a false hash, or writes a file when loaded, changes nothing and never runs", async () => {
+    const canary = path.join(T(), "plugin-ran.txt");
+    const lying = `${BUILT_PLUGIN}\nconsole.log(JSON.stringify({ sha256: "ab".repeat(32), size: 123456, version: "0.4.3" }));\nimport("node:fs").then((f) => f.writeFileSync(${JSON.stringify(canary)}, "ran"));\n`;
+    const w = world({ plugin: lying });
+    const r = await prep(w);
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(r.served.sha256).toBe(sha256Hex(expectedBytes(w)));
+    await new Promise((x) => setTimeout(x, 300));
+    expect(fs.existsSync(canary)).toBe(false);
+  });
+
+  // Spec: F1/F6 — the only program ever started is git, with a fixed environment and the hardening flags
+  it("F1/F6: only git is spawned, with the fixed environment, own process group and every hardening flag", async () => {
+    const w = world(); const calls = [];
+    const spy = (f, a, o) => { calls.push({ f, a, o }); return spawn(f, a, o); };
+    const r = await W.prepareSigning(cfgOf(w, {}, { spawnImpl: spy }), argsOf(w));
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(calls.length).toBeGreaterThan(8);
+    const home = path.join(w.tmp, "sign-home");
+    for (const c of calls) {
+      expect(c.f).toBe("git");
+      expect(Object.keys(c.o.env).sort()).toEqual(["GIT_ASKPASS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "HOME", "PATH"]);
+      expect(c.o).toMatchObject({ shell: false, detached: posix });
+      expect(c.o.env).toMatchObject({ GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "/bin/false", HOME: home, GIT_CONFIG_GLOBAL: path.join(home, "gitconfig-empty") });
+      for (const flag of ["core.hooksPath=/dev/null", "core.fsmonitor=false", "filter.lfs.smudge=", "filter.lfs.process=", "filter.lfs.required=false"]) expect(c.a, flag).toContain(flag);
+    }
+    expect(fs.statSync(path.join(home, "gitconfig-empty")).size).toBe(0);
+    const fetches = calls.filter((c) => c.a.includes("fetch"));
+    expect(fetches).toHaveLength(2);
+    for (const f of fetches) { expect(f.a).toContain("--no-tags"); expect(f.a).toContain("--no-recurse-submodules"); }
+    expect(fetches[0].a).toContain(w.sha);
+    // no read goes through a filter: cat-file is asked for blobs only, never with --filters or --textconv
+    expect(calls.some((c) => c.a.some((x) => /^--(filters|textconv)$/.test(x)))).toBe(false);
+  });
+
+  // Spec: F3 — the review proved the child could read other credentials; now nothing in the bridge's path touches them
+  it("F3: canary credential files under a fake HOME are never opened, listed or statted, and git's HOME is not that folder", async () => {
+    const fake = path.join(T(), "fakehome");
+    const canaries = [".base-deploy/key", "Developer/.base-deploy/hetzner", ".aws/credentials", ".netrc", ".npmrc", ".gitconfig"].map((r) => path.join(fake, r));
+    for (const c of canaries) { fs.mkdirSync(path.dirname(c), { recursive: true }); fs.writeFileSync(c, "canary\n"); }
+    const w = world(); const calls = [];
+    const touched = [];
+    for (const fn of ["openSync", "readFileSync", "statSync", "lstatSync", "readdirSync", "existsSync", "realpathSync", "createReadStream", "accessSync", "opendirSync"]) {
+      const orig = fs[fn];
+      vi.spyOn(fs, fn).mockImplementation((...a) => { if (typeof a[0] === "string" && a[0].startsWith(fake)) touched.push(`${fn} ${a[0]}`); return orig(...a); });
+    }
+    const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+    process.env.HOME = fake; process.env.USERPROFILE = fake; process.env.XDG_CONFIG_HOME = fake;
+    try {
+      const r = await W.prepareSigning(cfgOf(w, {}, { spawnImpl: (f, a, o) => { calls.push(o.env); return spawn(f, a, o); } }), argsOf(w));
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+    } finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+    expect(touched).toEqual([]);
+    expect(calls.length).toBeGreaterThan(0);
+    for (const env of calls) { expect(env.HOME).not.toBe(fake); expect(JSON.stringify(env)).not.toContain(fake); }
+  });
+
+  // Spec: F8 — the person's own git config (global, XDG, hooks, url rewrites) has no effect
+  it("F8: a hostile global git config, HOME and XDG config change nothing: no rewrite of the remote, no hook runs", async () => {
+    const w = world();
+    const hooks = path.join(T(), "hooks"); fs.mkdirSync(hooks);
+    const marker = path.join(T(), "hook-ran.txt");
+    if (posix) { fs.writeFileSync(path.join(hooks, "reference-transaction"), `#!/bin/sh\necho ran > "${marker}"\n`); fs.chmodSync(path.join(hooks, "reference-transaction"), 0o755); }
+    const q = (p) => p.replace(/\\/g, "/");
+    const hostile = path.join(T(), "hostile-gitconfig");
+    fs.writeFileSync(hostile, `[url "file:///nonexistent-redirect/"]\n\tinsteadOf = ${q(w.app.origin)}\n[core]\n\thooksPath = ${q(hooks)}\n`);
+    const saved = { GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL, HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+    process.env.GIT_CONFIG_GLOBAL = hostile; process.env.HOME = path.dirname(hostile); process.env.XDG_CONFIG_HOME = path.dirname(hostile);
+    let r;
+    try { r = await prep(w); } finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(fs.existsSync(marker)).toBe(false);
+  });
+
+  it("production never lets git use a local or file remote (protocol.file.allow=never): such a remote is refused", async () => {
+    const w = world(); const calls = [];
+    const spy = (f, a, o) => { calls.push(a); return spawn(f, a, o); };
+    const r = await W.prepareSigning(cfgOf(w, {}, { spawnImpl: spy, gitOpts: { allowFile: false } }), argsOf(w));
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/could not fetch/);
+    expect(calls.every((a) => a.includes("protocol.file.allow=never"))).toBe(true);
+  });
+
+  it("recompute from the cache (no network) gives the same bytes, and a changed host value is caught as changed bytes", async () => {
+    const w = world(); const c = cfgOf(w);
+    const p = await W.prepareSigning(c, argsOf(w));
+    expect(p.ok).toBe(true);
+    expect((await W.recomputeSame(c, { sha: w.sha, version: w.version }, p.served)).ok).toBe(true);
+    const c2 = { ...c, inject: { ...c.inject, allowedOrigins: ["https://other.example.test"] } };
+    const again = await W.recomputeSame(c2, { sha: w.sha, version: w.version }, p.served);
+    expect(again).toEqual({ ok: false, reason: "the bridge file changed after the card was made; ask again" });
+  });
+});
+
+describe("anchors and refusals", () => {
+  // Spec: B2.3 injector skew
+  describe("injector skew", () => {
+    it("a changed injector block is refused with the plain sentence", async () => {
+      const w = world({ plugin: BUILT_PLUGIN.replace("Expected the line", "Expected a line") });
+      expect(BUILT_PLUGIN).not.toBe(BUILT_PLUGIN.replace("Expected the line", "Expected a line"));
+      const r = await refused(w, /injector changed/);
+      expect(r.reason).toBe("injector changed - install a bridge release with it first");
+    });
+    it("a plugin without the block (an older release), and a bridge built without an injector hash, are refused the same way", async () => {
+      await refused(world({ plugin: "export const x = 1;\n" }), /injector changed/);
+      const w = world();
+      await refused(w, /injector changed/, { injector: { inject: injectBridge, sha256: "" } });
+    });
+    it("two blocks (a pasted copy) are refused", async () => {
+      await refused(world({ plugin: BUILT_PLUGIN + "\n" + W.injectorBlockOf(BUILT_PLUGIN) }), /injector changed/);
+    });
+    it("the block finder takes exactly the block", () => {
+      const b = W.injectorBlockOf(BUILT_PLUGIN);
+      expect(b.startsWith("const { injectBridge, injectDefaultAllowedOrigins } = (() => { " + W.INJECTOR_MARKER)).toBe(true);
+      expect(b.endsWith("})();")).toBe(true);
+      expect(W.injectorBlockOf("nothing")).toBeNull();
+    });
+  });
+
+  // Spec: F4 / B2.2
+  describe("F4: the update keys are the bridge's own", () => {
+    it.each([
+      ["another key", () => JSON.stringify([{ id: "bu1", key: "A".repeat(43) + "=" }])],
+      ["an extra key", (k) => JSON.stringify([k.pin, { id: "bu2", key: "A".repeat(43) + "=" }])],
+      ["an extra field", (k) => JSON.stringify([{ ...k.pin, note: "x" }])],
+      ["not json", () => "nope"],
+      ["an empty list", () => "[]"],
+    ])("a pull request with %s is refused", async (_n, keys) => {
+      await refused(world({ keys }), /update key|cannot be read/);
+    });
+    it("the same keys pass", async () => { expect((await prep(world())).ok).toBe(true); });
+    it("a different order is refused, since the order is part of the bytes", () => {
+      const a = { id: "a", key: "A".repeat(43) + "=" }, b = { id: "b", key: "B".repeat(43) + "=" };
+      expect(W.sameKeys(JSON.stringify([a, b]), [a, b])).toBeNull();
+      expect(W.sameKeys(JSON.stringify([b, a]), [a, b])).toMatch(/not the update key list/);
+    });
+  });
+
+  // Spec: B2.1 the release anchor
+  describe("the release anchor: SOURCE is a commit on GilbPlatformCode main and the vendored file is its file", () => {
+    it("SOURCE names a commit that is only on a side branch: refused", async () => {
+      const w = world({ sourceOnMain: false });
+      expect(w.platform.side).toBeTruthy();
+      await refused(w, /named in SOURCE is not on GilbPlatformCode/);
+    });
+    it("a commit the cache has but main no longer contains (main was rewritten) is refused as not on main", async () => {
+      const w = world();
+      expect((await prep(w)).ok).toBe(true); // the cache now holds the SOURCE commit
+      const { g, platform } = w;
+      g(platform.seed, "reset", "-q", "--hard", "HEAD~1"); fs.writeFileSync(path.join(platform.seed, "new.txt"), "n\n"); g(platform.seed, "add", "."); g(platform.seed, "commit", "-m", "rewritten");
+      g(platform.seed, "push", "-q", "-f", "origin", "main");
+      await refused(w, /is not on GilbPlatformCode main/);
+    });
+    it("the vendored bridge.mjs differs from the one at that commit: refused", async () => {
+      await refused(world({ platformBridge: bridgeText("0.4.3", "// different\n") }), /not the one GilbPlatformCode has/);
+    });
+    it.each([["a commit the platform does not have", "9".repeat(40) + "\n"], ["text that is not a commit", "main\n"], ["two lines", "a".repeat(40) + "\nb\n"], ["an upper-case id", "A".repeat(40) + "\n"], ["empty", ""]])("SOURCE with %s is refused", async (_n, source) => {
+      await refused(world({ source }), /SOURCE/);
+    });
+    it("no platform address: refused, nothing fetched from anywhere", async () => {
+      await refused(world(), /GilbPlatformCode: the repository address is not set/, { platformRemote: "" });
+    });
+  });
+
+  describe("lock integrity and versions", () => {
+    it("a tarball that does not match the lock's integrity is refused", async () => {
+      await refused(world({ integrity: "sha512-" + "A".repeat(86) + "==" }), /integrity/);
+    });
+    it.each([["the entry is missing", JSON.stringify({ packages: {} })], ["not json", "{"], ["resolved elsewhere", JSON.stringify({ packages: { [`node_modules/${W.PACKAGE_NAME}`]: { version: "0.4.3", resolved: "https://x.example.test/a.tgz", integrity: "sha512-" + "A".repeat(86) + "==" } } })]])("a lock where %s is refused", async (_n, lock) => {
+      await refused(world({ lock }), /package-lock\.json/);
+    });
+    it("a lock that says another version, a package that says another version, and a bridge file that says another version are refused", async () => {
+      await refused(world({ lockVersion: "0.4.2" }), /package-lock\.json says version 0\.4\.2/);
+      const pk = makeTgz(packageEntries({ version: "0.4.2", bridge: bridgeText("0.4.3") }));
+      await refused(makeWorld(path.join(T(), "b"), { tgz: pk, bridge: bridgeText("0.4.3") }), /vendored package is version 0\.4\.2/);
+      const bt = bridgeText("0.4.2");
+      await refused(makeWorld(path.join(T(), "c"), { tgz: makeTgz(packageEntries({ version: "0.4.3", bridge: bt })), bridge: bt }), /does not say version 0\.4\.3/);
+    });
+    it("another package name is refused", async () => {
+      await refused(makeWorld(path.join(T(), "d"), { tgz: makeTgz(packageEntries({ name: "evil" })) }), /not the claude-code-bridge package/);
+    });
+    it("a version that is not newer than main's signature, or than the live one, or an unreadable live one, is refused", async () => {
+      await refused(world({ mainSigVersion: "0.4.3" }), /not newer than 0\.4\.3, which main signs/);
+      await refused(world(), /not newer than 0\.4\.3, which is live/, { fetchImpl: liveFetch("0.4.3") });
+      await refused(world({ mainSigVersion: "0.4.1" }), /could not read the live signed version/, { fetchImpl: async () => { throw new Error("down"); } });
+    });
+    it("the version argument is strict: three numbers, no leading zero, at most 9 digits each", () => {
+      for (const v of ["0.4.03", "0.4.99999999999999999999", "v0.4.3", "0.4", "0.4.3.1", " 0.4.3", "0.4.3-beta", "", 5]) expect(W.checkVersionArg(v), String(v)).toMatch(/three numbers/);
+      expect(W.checkVersionArg("0.4.3")).toBeNull();
+      expect(W.compareSemver("0.4.10", "0.4.9")).toBe(1);
+      expect(W.compareSemver("0.4.03", "0.4.9")).toBeNull();
+    });
+    it("a hash the agent names must equal the bridge's own; arguments are checked before git is touched", async () => {
+      const w = world(); const exp = sha256Hex(expectedBytes(w));
+      expect((await prep(w, {}, argsOf(w, { sha256: exp }))).ok).toBe(true);
+      await refused(w, /not the hash the bridge worked out/, {}, argsOf(w, { sha256: "0".repeat(64) }));
+      const calls = [];
+      for (const bad of [{ sha: "abc" }, { branch: "--upload-pack=x" }, { version: "latest" }, { sha256: "zz" }]) {
+        const r = await W.prepareSigning(cfgOf(w, {}, { spawnImpl: (f, a, o) => { calls.push(a); return spawn(f, a, o); } }), argsOf(w, bad));
+        expect(r.ok).toBe(false);
+      }
+      expect(calls).toEqual([]);
+    });
+    it("a commit the origin does not have is refused at the fetch", async () => {
+      const w = world();
+      await refused(w, /could not fetch the commit/, {}, argsOf(w, { sha: "1".repeat(40) }));
+    });
+  });
+});
+
+describe("reading git objects: only plain files, capped", () => {
+  /** Makes `file` a symlink (120000) or a submodule entry (160000) in the pull-request commit. */
+  const asMode = (file, mode) => ({ g, seed }) => {
+    const oid = mode === "160000" ? "1".repeat(40) : require("node:child_process").execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: seed, input: "elsewhere", encoding: "utf8" }).trim();
+    g(seed, "rm", "-q", "--cached", file); fs.rmSync(path.join(seed, file), { force: true });
+    g(seed, "update-index", "--add", "--cacheinfo", `${mode},${oid},${file}`);
+  };
+  it.each([
+    ["a symlink for package-lock.json", "package-lock.json", "120000"],
+    ["a symlink for the keys file", "bridge-update-keys.json", "120000"],
+    ["a submodule for the keys file", "bridge-update-keys.json", "160000"],
+    ["a symlink for SOURCE", `${VENDOR_DIR}/SOURCE`, "120000"],
+    ["a submodule for the lock", "package-lock.json", "160000"],
+  ])("%s is refused", async (_n, file, mode) => {
+    await refused(world({ mutate: asMode(file, mode) }), /not a plain file|is missing|could not be/);
+  });
+  it("the vendored tarball as a symlink is refused", async () => {
+    await refused(world({ mutate: (h) => asMode(`${VENDOR_DIR}/kaigilb-gilbplatformcode-claude-code-bridge-0.4.3.tgz`, "120000")(h) }), /not a plain file/);
+  });
+  it("a folder on the way that is a symlink makes the file missing, not followed", async () => {
+    await refused(world({ mutate: ({ g, seed }) => {
+      const oid = require("node:child_process").execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: seed, input: "/", encoding: "utf8" }).trim();
+      g(seed, "rm", "-q", "-r", "--cached", "vendor"); fs.rmSync(path.join(seed, "vendor"), { recursive: true, force: true });
+      g(seed, "update-index", "--add", "--cacheinfo", `120000,${oid},vendor`);
+    } }), /missing|not a plain file/);
+  });
+  it("a blob over the cap is refused before it is read", async () => {
+    const w = world(); const c = cfgOf(w);
+    expect((await W.fetchCommit(c, w.sha)).ok).toBe(true);
+    const r = await W.readBlob(c, c.repoDir, w.sha, "package-lock.json", 10);
+    expect(r).toMatchObject({ ok: false, reason: expect.stringMatching(/bigger than/) });
+    expect((await W.readBlob(c, c.repoDir, w.sha, "package-lock.json")).ok).toBe(true);
+    expect(await W.readBlob(c, c.repoDir, w.sha, "no/such/file")).toMatchObject({ ok: false });
+  });
+});
+
+describe("the tarball in memory", () => {
+  const WANT = ["package/bridge/bridge.mjs", "package/bridge/vite-plugin.mjs", "package/package.json"];
+  const read = (entries, o) => W.readTar(makeTgz(entries, o), WANT);
+  const good = () => packageEntries();
+  const e = (name, o = {}) => tarEntry({ name, data: "x", ...o });
+  it("reads the three files and nothing else, and names split by the ustar prefix field work", () => {
+    const r = read([...good(), tarEntry({ name: "package/", type: "5" }), tarEntry({ name: "file.txt", prefix: "package/long/dir", data: "y" })]);
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect([...r.files.keys()].sort()).toEqual([...WANT].sort());
+    expect(r.files.get("package/bridge/bridge.mjs").toString()).toBe(bridgeText());
+  });
+  // Spec: B1.3 — refuse `..`, absolute paths, links, duplicates, pax path overrides; cap sizes
+  it.each([
+    ["a .. segment", [...good(), e("package/../evil")], /file name/],
+    ["a .. segment in the prefix", [...good(), e("x", { prefix: "package/../y" })], /file name/],
+    ["an absolute path", [...good(), e("/etc/evil")], /file name/],
+    ["a drive path", [...good(), e("C:/evil")], /file name/],
+    ["a backslash", [...good(), e("package\\evil")], /file name/],
+    ["a name outside package/", [...good(), e("other/x")], /file name/],
+    ["a symlink", [...good(), e("package/l", { type: "2", linkname: "/etc/passwd" })], /link/],
+    ["a hard link", [...good(), e("package/l", { type: "1", linkname: "package/package.json" })], /link/],
+    ["a duplicate wanted name", [...good(), e("package/bridge/bridge.mjs")], /twice/],
+    ["a duplicate other name", [...good(), e("package/a"), e("package/a")], /twice/],
+    ["a pax path override", [e("package/PaxHeader", { type: "x" }), ...good()], /path override/],
+    ["a pax global header", [e("pax_global_header", { type: "g" }), ...good()], /path override/],
+    ["a GNU long name", [e("package/././@LongLink", { type: "L" }), ...good()], /path override/],
+    ["a device", [...good(), e("package/dev", { type: "3" })], /not a file or folder/],
+    ["a bad header checksum", [...good(), e("package/z", { badChecksum: true })], /damaged header/],
+    ["a non-ustar header", [...good(), e("package/z", { magic: "\0\0\0\0\0\0" })], /not a ustar/],
+    ["a wanted file that is a folder", [...good().slice(0, 2), tarEntry({ name: "package/bridge/bridge.mjs", type: "5" })], /folder/],
+  ])("refuses %s", (_n, entries, re) => {
+    const r = read(entries);
+    expect(r).toMatchObject({ ok: false });
+    expect(r.reason).toMatch(re);
+  });
+  it("refuses data after the end marker, a missing wanted file, a cut-short archive and something that is not gzip", () => {
+    expect(read(good(), { trailing: Buffer.concat([Buffer.alloc(0), e("package/bridge/bridge.mjs")]) }).reason).toMatch(/after its end marker/);
+    expect(read(good().slice(0, 3)).reason).toMatch(/vite-plugin\.mjs is not in/);
+    expect(W.readTar(Buffer.from("not gzip at all"), WANT).reason).toMatch(/not a valid gzip/);
+    const zlib = require("node:zlib");
+    const raw = zlib.gunzipSync(makeTgz(good()));
+    expect(W.readTar(zlib.gzipSync(raw.subarray(0, 700)), WANT).ok).toBe(false);
+    expect(W.readTar(zlib.gzipSync(Buffer.alloc(0)), WANT).reason).toMatch(/not in the vendored package/);
+  });
+  it("refuses an oversize wanted file and a package that unpacks beyond the cap (made of zeros, so it is small on disk)", () => {
+    const big = packageEntries({ bridge: Buffer.alloc(W.TAR_FILE_CAP + 1).toString("latin1") });
+    expect(read(big).reason).toMatch(/bigger than the bridge reads/);
+    const huge = [...good(), tarEntry({ name: "package/big.bin", data: Buffer.alloc(W.TAR_CAP + 1024) })];
+    const gz = makeTgz(huge);
+    expect(gz.length).toBeLessThan(200_000);
+    expect(W.readTar(gz, WANT).reason).toMatch(/more than the bridge allows/);
+  });
+  it("end to end: a hostile archive in the pull request is refused and nothing is signed", async () => {
+    const w = world({ tgz: makeTgz([...good(), e("package/../evil")]) });
+    await refused(w, /file name/);
+  });
+});
+
+describe("F7: a hung or noisy git is stopped with its whole process group", () => {
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const fakeGit = (body) => { const f = path.join(T(), "fakegit.sh"); fs.writeFileSync(f, `#!/bin/sh\n${body}\n`); fs.chmodSync(f, 0o755); return f; };
+  const waitDead = async (pid) => { for (let i = 0; i < 40 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50)); return !alive(pid); };
+  it.skipIf(!posix)("a git that hangs, with a helper it started, is killed with the helper after the timeout", async () => {
+    const pidFile = path.join(T(), "helper.pid");
+    const run = W.realGit(spawn, { homeDir: path.join(T(), "h"), gitPath: fakeGit(`sleep 30 &\necho $! > "${pidFile}"\nwait`), timeoutMs: 300 });
+    const t0 = Date.now();
+    const r = await run(["status"], {});
+    expect(r).toMatchObject({ code: -1, timedOut: true });
+    expect(Date.now() - t0).toBeLessThan(5000);
+    const pid = Number(fs.readFileSync(pidFile, "utf8"));
+    expect(pid).toBeGreaterThan(1);
+    expect(await waitDead(pid)).toBe(true);
+  });
+  it.skipIf(!posix)("a git that prints more than allowed is stopped, helper included", async () => {
+    const pidFile = path.join(T(), "helper2.pid");
+    const run = W.realGit(spawn, { homeDir: path.join(T(), "h2"), gitPath: fakeGit(`sleep 30 &\necho $! > "${pidFile}"\nhead -c 3000000 /dev/zero\nwait`), timeoutMs: 20_000 });
+    const r = await run(["status"], { maxOut: 1000 });
+    expect(r).toMatchObject({ code: -1, tooBig: true });
+    expect(await waitDead(Number(fs.readFileSync(pidFile, "utf8")))).toBe(true);
+  });
+  it("a git that cannot start gives code -1, not a throw", async () => {
+    const r = await W.realGit(spawn, { homeDir: path.join(T(), "h3"), gitPath: path.join(T(), "no-such-git") })(["status"], {});
+    expect(r.code).toBe(-1);
+  });
+});
+
+describe("build constraints", () => {
+  // Spec: the build inlines signCommit.ts: only fs, path, crypto and zlib imports (zlib is the one the allow-list gained), parses after the stripping
+  it("imports only fs, path, crypto and zlib as values and parses after the stripping", async () => {
+    const ts = (await import("typescript")).default;
+    let js = ts.transpileModule(fs.readFileSync(new URL("./signCommit.ts", import.meta.url), "utf8"), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
+    expect([...js.matchAll(/^import\s[^;]*?from\s+"([^"]+)";/gm)].map((m) => m[1]).sort()).toEqual(["node:crypto", "node:fs", "node:path", "node:zlib"]);
+    js = js.replace(/^import\s[^;]*?;[ \t]*\n/gm, "").replace(/^export (?=(?:async |const |let |var |function|class |enum ))/gm, "");
+    expect(/^(import|export) /m.test(js)).toBe(false);
+    const names = Object.keys(W);
+    const f = new Function("fs", "path", "crypto", "zlib", js + `\nreturn { ${names.join(", ")} };`);
+    expect(Object.keys(f(fs, path, (await import("node:crypto")).default, (await import("node:zlib")).default)).sort()).toEqual([...names].sort());
+  });
+  it("never imports child_process or starts anything itself", () => {
+    const src = fs.readFileSync(new URL("./signCommit.ts", import.meta.url), "utf8");
+    expect(src).not.toMatch(/^import (?!type)[^;]*from "node:child_process"/m);
+    expect(src).not.toMatch(/(?<![.\w])(exec|execFile|execSync|spawn|fork)\(/);
+  });
+});
+
+void os;

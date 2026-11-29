@@ -1,0 +1,528 @@
+/**
+ * Sign commit (0.4.3, redesigned): works out the exact bytes of the next bridge file from ONE pull request commit, without running any repository code and
+ * without a checkout. This file replaces the old worktree-and-child design (the child ran the pull request's code under sandbox-exec and could be walked out of
+ * it, could print a false hash, and read other credentials; review round 1, F1 to F8).
+ *
+ * THE RULE: the bridge runs no repository code and makes no worktree. It only
+ *  1. fetches the commit's objects into a bridge-owned BARE cache (`git fetch --no-tags --no-recurse-submodules origin <sha>`),
+ *  2. reads files with `git cat-file blob <sha>:<path>` (never with filters; a symlink or submodule entry is refused; every read is capped),
+ *  3. unpacks the vendored tarball IN MEMORY (gunzip with an output cap, then a strict ustar reader), and
+ *  4. computes the bytes with the RUNNING bridge's own injector (`injectBridge`, bridgeInject.ts) on the tarball's `bridge.mjs`, and hashes them itself.
+ * The only program ever started is git. Every git call has a fixed minimal environment and the hardening flags in `realGit`.
+ *
+ * WHAT IS CHECKED BEFORE THE BYTES ARE TRUSTED (anchors and refusals):
+ *  - the fetched commit is the commit on the card;
+ *  - the tarball's sha512 equals the `integrity` in the app's package-lock.json at the same commit (consistency only: the lock is the pull request's own file);
+ *  - the vendored `SOURCE` file names a GilbPlatformCode commit that is an ancestor of that repository's `main` (a second bridge-owned bare cache), and the tarball's
+ *    `bridge/bridge.mjs` is byte for byte the one at that commit: this is the real anchor, because main is not the pull request's to write;
+ *  - the tarball's package.json version and the bridge file's own BRIDGE_BUILD both equal the version asked for;
+ *  - the repository's `bridge-update-keys.json` equals the bridge's OWN update keys (a pull request cannot swap the keys; key rotation is held, not built here);
+ *  - INJECTOR SKEW RULE: the tarball's injector (the marked block in its vite-plugin.mjs) must be byte for byte the running bridge's own injector. If it is not,
+ *    the bridge refuses: "injector changed - install a bridge release with it first". The app's build-time signature check still refuses any mismatch.
+ *
+ * Imports only fs, path, crypto and zlib (scripts/build-bridge.mjs inlines this file); child_process is injected (`spawn`), never imported.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import zlib from "node:zlib";
+import type { ChildProcess, SpawnOptions } from "node:child_process";
+import type { InjectOptions } from "./bridgeInject.js";
+
+/** What one git call gave back. `code` -1: git could not start, was stopped for time, or printed more than allowed. */
+export interface GitResult { code: number; out: Buffer; stderr: string; timedOut?: boolean | undefined; tooBig?: boolean | undefined }
+/** Runs git with exactly these arguments (no shell) and never rejects. The hardening is the runner's, not the caller's. */
+export type GitRun = (args: string[], o: { cwd?: string | undefined; maxOut?: number | undefined; timeoutMs?: number | undefined }) => Promise<GitResult>;
+export type SpawnImpl = (file: string, args: string[], o: SpawnOptions) => ChildProcess;
+export type Res<T extends object = object> = ({ ok: true } & T) | { ok: false; reason: string };
+
+/** The injector the bridge computes with: its own function, the sha256 of its source block, and how to find that block in a vite-plugin.mjs text. */
+export interface InjectorConfig {
+  inject: (source: string, o: InjectOptions) => string;
+  /** sha256 of the injector block as built into this bridge (INJECTOR_SHA256). Empty: signing is not offered. */
+  sha256: string;
+  /** Test-only: another way to find the injector text in the tarball's vite-plugin.mjs. Default `injectorBlockOf`. */
+  extract?: ((pluginText: string) => string | null) | undefined;
+}
+
+export interface SignCommitConfig {
+  /** The bridge's bare cache of the app repository (host-chosen path inside the sign area). */
+  repoDir: string;
+  /** The bridge's bare cache of GilbPlatformCode (a second one: the two histories never mix). */
+  platformDir: string;
+  /** A folder only the bridge uses: git's HOME and the place of its empty global config. */
+  homeDir: string;
+  /** The app repository address (host-written GILBAPP_REMOTE), compared as a whole string with the cache's origin. */
+  remote: string;
+  /** The GilbPlatformCode address (host-written PLATFORM_REMOTE). */
+  platformRemote: string;
+  run: GitRun;
+  injector: InjectorConfig;
+  /** The host-written values the injector writes: allowedOrigins, updateOrigin, updateKeys (the bridge's own) and the other host lines. */
+  inject: InjectOptions;
+  /** Host-written address of the live signed manifest (LIVE_SIG_URL). */
+  liveSigUrl?: string | undefined;
+  fetchImpl?: typeof fetch | undefined;
+  /** Test-only: now, for the stale lock age. */
+  now?: (() => number) | undefined;
+}
+
+/** The pinned name of the vendored package in the app's lock file. */
+export const PACKAGE_NAME = "@kaigilb/gilbplatformcode-claude-code-bridge";
+const LOCK_KEY = `node_modules/${PACKAGE_NAME}`;
+/** Where the platform repository keeps the built bridge file. */
+export const PLATFORM_BRIDGE_PATH = "units/claude-code-bridge/bridge/bridge.mjs";
+/** The file in the app repository that holds the signature main serves today. */
+export const MAIN_SIG_FILE = "public/claude-code-bridge.sig.json";
+export const KEYS_FILE = "bridge-update-keys.json";
+export const BLOB_CAP = 20 * 1024 * 1024;
+export const JSON_CAP = 4 * 1024 * 1024;
+/** What the gunzipped tarball may be, and the biggest single file the reader copies out of it. */
+export const TAR_CAP = 64 * 1024 * 1024;
+export const TAR_FILE_CAP = 8 * 1024 * 1024;
+/** The marker line of the injector block (scripts/build-bridge.mjs INJECTOR_MARKER) and the line that closes it. */
+export const INJECTOR_MARKER = "/* inlined from src/bridgeInject.ts by build-bridge.mjs; do not edit */";
+const INJECTOR_OPEN = "const { injectBridge, injectDefaultAllowedOrigins } = (() => { ";
+const INJECTOR_CLOSE = "\nreturn { injectBridge, injectDefaultAllowedOrigins };\n})();";
+export const SKEW_MESSAGE = "injector changed - install a bridge release with it first";
+
+const SHA40 = /^[0-9a-f]{40}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/;
+const LOCK_STALE_MS = 15 * 60 * 1000;
+const fail = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
+const firstLine = (s: string) => s.trim().split("\n")[0]!.slice(0, 200);
+const sha256Of = (b: Buffer | string) => crypto.createHash("sha256").update(b).digest("hex");
+
+// --- Argument checks ------------------------------------------------------------------------------------------------
+
+/** @returns null when `b` is a branch name this file accepts (it is only a label on the card now), else the plain reason. */
+export function checkBranch(b: unknown): string | null {
+  if (typeof b !== "string" || !BRANCH.test(b)) return "the branch name is not allowed (letters, digits, dot, dash, underscore and slash only, and it cannot start with a dash)";
+  if (b.includes("..") || b.includes("//") || b.endsWith("/") || b.endsWith(".") || b.endsWith(".lock") || /(^|\/)\./.test(b)) return "the branch name is not allowed (a dot or slash in a place git refuses)";
+  return null;
+}
+/** @returns null when `s` is a full lowercase 40-hex commit id, else the plain reason. */
+export function checkSha(s: unknown): string | null {
+  return typeof s === "string" && SHA40.test(s) ? null : "the commit id must be 40 lowercase hex characters";
+}
+/** A bridge build number: three dot-separated numbers of at most 9 digits, no leading zero, nothing else (no "v", no suffix, no spaces). */
+export const SEMVER = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
+/** @returns null when `v` is a version this file accepts, else the plain reason. */
+export function checkVersionArg(v: unknown): string | null {
+  return typeof v === "string" && SEMVER.test(v) ? null : "the version must be three numbers like 0.4.3";
+}
+/** @returns null when `s` is a lowercase 64-hex sha256, else the plain reason. */
+export function checkSha256(s: unknown): string | null {
+  return typeof s === "string" && HEX64.test(s) ? null : "the sha256 must be 64 lowercase hex characters";
+}
+/** Compares two versions number by number: -1, 0 or 1; null when either is not a SEMVER (so a caller can only refuse on it). */
+export function compareSemver(a: unknown, b: unknown): number | null {
+  if (typeof a !== "string" || typeof b !== "string" || !SEMVER.test(a) || !SEMVER.test(b)) return null;
+  const x = a.split(".").map(Number), y = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if (x[i]! !== y[i]!) return x[i]! < y[i]! ? -1 : 1;
+  return 0;
+}
+
+// --- The real git runner ----------------------------------------------------------------------------------------------
+
+/**
+ * Options on EVERY git call. `-c` beats any config file. No repository hook can run (hooksPath), no filter or lfs program can run on a read, no external or
+ * file transport is used unless a test asks, no file-system monitor starts.
+ */
+export function gitFlags(allowFile: boolean): string[] {
+  return [
+    "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", `protocol.file.allow=${allowFile ? "always" : "never"}`, "-c", "protocol.ext.allow=never",
+    "-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "-c", "core.autocrlf=false",
+  ];
+}
+
+/**
+ * The environment of every git call: only these variables, never ours. HOME is the bridge's own folder and the global config is an EMPTY file there, so the
+ * person's own git config (aliases, url rewrites, lfs, hooks, credential helpers) has no effect; no system config; no prompt; no askpass program.
+ */
+export function gitEnv(homeDir: string, from: NodeJS.ProcessEnv = process.env, platform: string = process.platform): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    GIT_CONFIG_GLOBAL: path.join(homeDir, "gitconfig-empty"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "/bin/false", HOME: homeDir,
+  };
+  if (typeof from.PATH === "string") env.PATH = from.PATH;
+  if (platform === "win32") for (const k of ["SystemRoot", "TEMP", "TMP"]) if (typeof from[k] === "string") env[k] = from[k];
+  return env;
+}
+
+/**
+ * Makes the real runner. `spawnImpl` is node's spawn (handed in because this file cannot import child_process). Never a shell. The child leads its own process group
+ * (off Windows) and on a timeout or too much output the WHOLE group is killed, so a helper git started cannot outlive the call (review F7).
+ * @param o.homeDir - the bridge's own folder (git's HOME; holds the empty global config)
+ * @param o.allowFile - TEST-ONLY: let git use a local path or file:// remote (the real remotes are https)
+ */
+export function realGit(spawnImpl: SpawnImpl, o: { homeDir: string; gitPath?: string | undefined; allowFile?: boolean | undefined; timeoutMs?: number | undefined; env?: NodeJS.ProcessEnv | undefined; platform?: string | undefined }): GitRun {
+  const platform = o.platform ?? process.platform;
+  return (args, run) => new Promise((resolve) => {
+    const maxOut = run.maxOut ?? 1024 * 1024;
+    const timeoutMs = run.timeoutMs ?? o.timeoutMs ?? 120_000;
+    let child: ChildProcess;
+    try {
+      fs.mkdirSync(o.homeDir, { recursive: true });
+      fs.writeFileSync(path.join(o.homeDir, "gitconfig-empty"), "", { mode: 0o600 });
+      child = spawnImpl(o.gitPath ?? "git", [...gitFlags(o.allowFile === true), ...args], {
+        cwd: run.cwd ?? o.homeDir, env: gitEnv(o.homeDir, o.env ?? process.env, platform), shell: false, windowsHide: true, detached: platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (e) {
+      resolve({ code: -1, out: Buffer.alloc(0), stderr: e instanceof Error ? e.message : String(e) });
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0, errText = "", done = false, timedOut = false, tooBig = false;
+    const killGroup = () => {
+      try {
+        if (platform !== "win32" && typeof child.pid === "number") process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch { try { child.kill("SIGKILL"); } catch { /* already gone */ } }
+    };
+    const finish = (code: number) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({ code, out: Buffer.concat(chunks), stderr: errText, ...(timedOut ? { timedOut } : {}), ...(tooBig ? { tooBig } : {}) });
+    };
+    const timer = setTimeout(() => { timedOut = true; killGroup(); finish(-1); }, timeoutMs);
+    child.stdout?.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size > maxOut) { tooBig = true; killGroup(); finish(-1); return; }
+      chunks.push(c);
+    });
+    child.stderr?.on("data", (c: Buffer) => { if (errText.length < 8192) errText += c.toString("utf8"); });
+    child.on("error", (e) => { errText += e.message; finish(-1); });
+    child.on("close", (code) => finish(typeof code === "number" ? code : -1));
+  });
+}
+
+/** Runs git against one bare cache (`--git-dir`), so no working folder or config of any other repository is ever consulted. */
+const git = (cfg: SignCommitConfig, dir: string, args: string[], o: { maxOut?: number; timeoutMs?: number } = {}): Promise<GitResult> =>
+  cfg.run([`--git-dir=${dir}`, ...args], { cwd: cfg.homeDir, ...o });
+const text = (r: GitResult) => r.out.toString("utf8");
+
+// --- The lock around a cache ----------------------------------------------------------------------------------------------
+
+/** Runs `fn` holding `<dir>.lock` (created with the exclusive flag, so two requests cannot fetch into one cache at once). A lock older than 15 minutes is a dead one. */
+async function withLock<T extends object>(cfg: SignCommitConfig, dir: string, fn: () => Promise<Res<T>>): Promise<Res<T>> {
+  const lock = `${dir}.lock`;
+  try { fs.mkdirSync(path.dirname(lock), { recursive: true }); } catch { /* the open below says it */ }
+  let fd: number | null = null;
+  for (let attempt = 0; attempt < 2 && fd === null; attempt++) {
+    try {
+      fd = fs.openSync(lock, "wx", 0o600);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return fail("could not take the lock on the signing cache");
+      let stale = false;
+      try { stale = (cfg.now?.() ?? Date.now()) - fs.statSync(lock).mtimeMs > LOCK_STALE_MS; } catch { stale = true; }
+      if (!stale) return fail("another signing step is using the cache; try again in a minute");
+      try { fs.unlinkSync(lock); } catch { /* the next open decides */ }
+    }
+  }
+  if (fd === null) return fail("could not take the lock on the signing cache");
+  try {
+    return await fn();
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+    try { fs.unlinkSync(lock); } catch { /* ignore */ }
+  }
+}
+
+// --- The caches and the fetch ---------------------------------------------------------------------------------------------
+
+/** Makes the bare cache when it is missing (no templates, so no hooks), or checks the existing one is bare and its origin is `remote`. */
+async function ensureCache(cfg: SignCommitConfig, dir: string, remote: string): Promise<Res> {
+  if (typeof remote !== "string" || remote === "" || remote.startsWith("-")) return fail("the repository address is not set");
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
+    const i = await cfg.run(["init", "--bare", "--template=", "--", dir], { cwd: cfg.homeDir });
+    if (i.code !== 0) return fail(`could not make the signing cache (${firstLine(i.stderr) || "git failed"})`);
+    const a = await git(cfg, dir, ["remote", "add", "origin", "--", remote]);
+    if (a.code !== 0) return fail("could not set the signing cache's origin");
+  }
+  const bare = await git(cfg, dir, ["rev-parse", "--is-bare-repository"]);
+  if (bare.code !== 0 || text(bare).trim() !== "true") return fail("the signing cache is not a bare git folder");
+  const url = await git(cfg, dir, ["config", "--get", "remote.origin.url"]);
+  if (url.code !== 0 || text(url).trim() !== remote) return fail("the signing cache's origin is not the expected repository");
+  return { ok: true };
+}
+
+/**
+ * Fetches what a signing needs, and nothing else: the app repository's commit named on the card (plus main, for the version rule), and GilbPlatformCode's main
+ * (for the ancestor check). Submodules are never fetched. The fetched commit must be exactly `sha` and a commit.
+ */
+export async function fetchCommit(cfg: SignCommitConfig, sha: string): Promise<Res> {
+  const bad = checkSha(sha);
+  if (bad) return fail(bad);
+  const app = await withLock(cfg, cfg.repoDir, async () => {
+    const c = await ensureCache(cfg, cfg.repoDir, cfg.remote);
+    if (!c.ok) return c;
+    const f = await git(cfg, cfg.repoDir, ["fetch", "--no-tags", "--no-recurse-submodules", "origin", sha, "+refs/heads/main:refs/remotes/origin/main"], { timeoutMs: 180_000 });
+    if (f.code !== 0) return fail(`could not fetch the commit (${f.timedOut ? "it took too long" : firstLine(f.stderr) || "git failed"})`);
+    const t = await git(cfg, cfg.repoDir, ["cat-file", "-t", sha]);
+    if (t.code !== 0 || text(t).trim() !== "commit") return fail("the fetched object is not a commit");
+    const v = await git(cfg, cfg.repoDir, ["rev-parse", "--verify", "--quiet", `${sha}^{commit}`]);
+    return v.code === 0 && text(v).trim() === sha ? ({ ok: true } as Res) : fail("the fetched commit is not the commit on the card");
+  });
+  if (!app.ok) return app;
+  return withLock(cfg, cfg.platformDir, async () => {
+    const c = await ensureCache(cfg, cfg.platformDir, cfg.platformRemote);
+    if (!c.ok) return fail(`GilbPlatformCode: ${c.reason}`);
+    const f = await git(cfg, cfg.platformDir, ["fetch", "--no-tags", "--no-recurse-submodules", "origin", "+refs/heads/main:refs/remotes/origin/main"], { timeoutMs: 600_000 });
+    return f.code === 0 ? ({ ok: true } as Res) : fail(`could not fetch GilbPlatformCode main (${f.timedOut ? "it took too long" : firstLine(f.stderr) || "git failed"})`);
+  });
+}
+
+// --- Reading files from objects --------------------------------------------------------------------------------------------
+
+/**
+ * Reads one file of a commit with `git cat-file blob <treeish>:<path>` and nothing else (no filters, no checkout). The tree entry must be a plain file: `git ls-tree`
+ * is asked first, and a symlink (120000), a submodule (160000), a folder or a missing path is refused. The size is asked before the read and capped.
+ */
+export async function readBlob(cfg: SignCommitConfig, dir: string, treeish: string, file: string, cap: number = BLOB_CAP): Promise<Res<{ data: Buffer }>> {
+  const ls = await git(cfg, dir, ["ls-tree", "-z", "--full-tree", treeish, "--", file], { maxOut: 8192 });
+  if (ls.code !== 0) return fail(`${file} could not be looked up`);
+  const entries = text(ls).split("\0").filter((x) => x !== "");
+  const m = entries.length === 1 ? /^(\d{6}) (\w+) ([0-9a-f]{40,64})\t(.*)$/s.exec(entries[0]!) : null;
+  if (!m || m[4] !== file) return fail(`${file} is missing at that commit`);
+  if (m[2] !== "blob" || (m[1] !== "100644" && m[1] !== "100755")) return fail(`${file} is not a plain file at that commit (a link, a submodule or a folder is refused)`);
+  const sz = await git(cfg, dir, ["cat-file", "-s", `${treeish}:${file}`], { maxOut: 64 });
+  const size = sz.code === 0 ? Number(text(sz).trim()) : NaN;
+  if (!Number.isSafeInteger(size) || size < 0) return fail(`${file} could not be measured`);
+  if (size > cap) return fail(`${file} is bigger than the ${Math.round(cap / 1024 / 1024)} MB the bridge reads`);
+  const b = await git(cfg, dir, ["cat-file", "blob", `${treeish}:${file}`], { maxOut: cap + 1, timeoutMs: 120_000 });
+  if (b.code !== 0 || b.tooBig || b.out.length !== size) return fail(`${file} could not be read`);
+  return { ok: true, data: b.out };
+}
+
+// --- The tarball, in memory ------------------------------------------------------------------------------------------------
+
+/** Reads an octal number field of a tar header; null when it is not plain octal (a base-256 size is refused). */
+function octal(b: Buffer): number | null {
+  if (b.length > 0 && (b[0]! & 0x80) !== 0) return null;
+  const s = b.toString("latin1").replace(/[\0 ]+$/g, "").replace(/^ +/, "");
+  if (s === "") return 0;
+  return /^[0-7]+$/.test(s) ? parseInt(s, 8) : null;
+}
+const cstr = (b: Buffer) => { const z = b.indexOf(0); return b.subarray(0, z === -1 ? b.length : z).toString("latin1"); };
+
+/**
+ * Unpacks a .tgz in memory and returns only the named regular files. Gunzip has an output cap. The reader is strict: ustar only; every entry's header checksum must
+ * hold; names must be plain printable paths under `package/` with no `..`, no leading slash, no backslash; a name may not appear twice (anywhere in the archive);
+ * links, devices, pax headers (`x`, `g`) and GNU long names are refused (a path override would let one reader see another file than this one); nothing but zeros may
+ * follow the end marker. Nothing is written to disk.
+ * @param wanted - the names to copy out; each must be present as a regular file no bigger than TAR_FILE_CAP
+ */
+export function readTar(gz: Buffer, wanted: readonly string[]): Res<{ files: Map<string, Buffer> }> {
+  let tar: Buffer;
+  try { tar = zlib.gunzipSync(gz, { maxOutputLength: TAR_CAP }); } catch (e) {
+    return fail((e as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE" ? "the vendored package unpacks to more than the bridge allows" : "the vendored package is not a valid gzip file");
+  }
+  const seen = new Set<string>();
+  const files = new Map<string, Buffer>();
+  let off = 0;
+  while (off + 512 <= tar.length) {
+    const h = tar.subarray(off, off + 512);
+    if (h.every((x) => x === 0)) {
+      if (tar.subarray(off).some((x) => x !== 0)) return fail("the vendored package has data after its end marker");
+      off = tar.length;
+      break;
+    }
+    const stored = octal(h.subarray(148, 156));
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += i >= 148 && i < 156 ? 0x20 : h[i]!;
+    if (stored === null || stored !== sum) return fail("the vendored package has a damaged header");
+    if (h.subarray(257, 262).toString("latin1") !== "ustar") return fail("the vendored package is not a ustar archive");
+    const type = String.fromCharCode(h[156]!);
+    if (type === "x" || type === "g" || type === "L" || type === "K") return fail("the vendored package has a path override (pax or long-name header)");
+    if (type === "1" || type === "2") return fail("the vendored package has a link");
+    if (type !== "0" && type !== "\0" && type !== "5") return fail("the vendored package has an entry that is not a file or folder");
+    const size = octal(h.subarray(124, 136));
+    if (size === null) return fail("the vendored package has an entry size the bridge does not accept");
+    const prefix = cstr(h.subarray(345, 500));
+    let name = prefix ? `${prefix}/${cstr(h.subarray(0, 100))}` : cstr(h.subarray(0, 100));
+    if (type === "5") name = name.replace(/\/+$/, "");
+    if (name === "" || /[\\\0-\x1f\x7f-\xff]/.test(name) || name.startsWith("/") || /^[A-Za-z]:/.test(name) || name.split("/").some((s) => s === ".." || s === "." || s === "") || !(name.startsWith("package/") || (type === "5" && name === "package"))) return fail("the vendored package has a file name the bridge does not accept");
+    if (seen.has(name)) return fail("the vendored package lists a file name twice");
+    seen.add(name);
+    const data = off + 512;
+    const span = type === "5" ? 0 : Math.ceil(size / 512) * 512;
+    if (type === "5" && size !== 0) return fail("the vendored package has a folder entry with data");
+    if (data + span > tar.length || data + size > tar.length) return fail("the vendored package is cut short");
+    if (wanted.includes(name)) {
+      if (type === "5") return fail(`${name} is a folder in the vendored package`);
+      if (size > TAR_FILE_CAP) return fail(`${name} is bigger than the bridge reads from a package`);
+      files.set(name, Buffer.from(tar.subarray(data, data + size)));
+    }
+    off = data + span;
+  }
+  if (off < tar.length) return fail("the vendored package is cut short");
+  for (const w of wanted) if (!files.has(w)) return fail(`${w} is not in the vendored package`);
+  return { ok: true, files };
+}
+
+// --- The injector and the keys ---------------------------------------------------------------------------------------------
+
+/**
+ * The injector block of a built vite-plugin.mjs: from its open line through its close line, exactly once, or null. This is the text whose sha256 the bridge was
+ * built with (INJECTOR_SHA256).
+ */
+export function injectorBlockOf(pluginText: string): string | null {
+  const open = `${INJECTOR_OPEN}${INJECTOR_MARKER}\n`;
+  const a = pluginText.indexOf(open);
+  if (a === -1 || pluginText.indexOf(open, a + 1) !== -1) return null;
+  const z = pluginText.indexOf(INJECTOR_CLOSE, a);
+  return z === -1 ? null : pluginText.slice(a, z + INJECTOR_CLOSE.length);
+}
+
+/** Does this keys file hold exactly the bridge's own keys, in the same order, with no other field? (The order is part of the injected bytes.) @returns null when it does, else the reason. */
+export function sameKeys(fileText: string, own: readonly { id: string; key: string }[]): string | null {
+  let list: unknown;
+  try { list = JSON.parse(fileText); } catch { return `${KEYS_FILE} cannot be read`; }
+  const same = Array.isArray(list) && list.length === own.length && own.length > 0 && list.every((k, i) => {
+    if (!k || typeof k !== "object" || Array.isArray(k)) return false;
+    const e = k as Record<string, unknown>;
+    return Object.keys(e).sort().join(",") === "id,key" && e.id === own[i]!.id && e.key === own[i]!.key;
+  });
+  return same ? null : `${KEYS_FILE} on that commit is not the update key list this bridge holds; a pull request cannot change the update keys`;
+}
+
+// --- S2: the bytes, worked out from objects only ---------------------------------------------------------------------------
+
+/** What the bytes are: their sha256 and size (computed here, never reported by anything else) and the version inside them. */
+export interface ServedBytes { sha256: string; size: number; version: string }
+/** The result of the release anchor: the GilbPlatformCode commit the vendored file was proven to be built from. */
+export interface Release { platformCommit: string }
+
+/** The same bytes as when the card was made? (recomputed just before use; any difference refuses.) @returns null when the same, else the reason. */
+export function sameBytes(card: ServedBytes, now: ServedBytes): string | null {
+  if (card.sha256 !== now.sha256 || card.size !== now.size || card.version !== now.version) return "the bridge file changed after the card was made; ask again";
+  return null;
+}
+
+/** What `computeBytes` needs to have been fetched already (`fetchCommit`); it asks the caches only and uses no network. */
+export async function computeBytes(cfg: SignCommitConfig, a: { sha: string; version: string }): Promise<Res<{ served: ServedBytes; release: Release; bytes: Buffer }>> {
+  const bad = checkSha(a.sha) ?? checkVersionArg(a.version);
+  if (bad) return fail(bad);
+  // --- the commit is the card's ---
+  const t = await git(cfg, cfg.repoDir, ["cat-file", "-t", a.sha]);
+  if (t.code !== 0 || text(t).trim() !== "commit") return fail("that commit is not in the signing cache");
+  // --- the lock file names the tarball and its integrity ---
+  const lockBlob = await readBlob(cfg, cfg.repoDir, a.sha, "package-lock.json", JSON_CAP);
+  if (!lockBlob.ok) return lockBlob;
+  let entry: Record<string, unknown> | undefined;
+  try { entry = (JSON.parse(lockBlob.data.toString("utf8")) as { packages?: Record<string, Record<string, unknown>> }).packages?.[LOCK_KEY]; } catch { return fail("package-lock.json cannot be read"); }
+  const resolved = typeof entry?.resolved === "string" ? /^file:(vendor\/gilbplatformcode-claude-code-bridge\/[A-Za-z0-9._-]+\.tgz)$/.exec(entry.resolved) : null;
+  const integrity = typeof entry?.integrity === "string" ? /^sha512-([A-Za-z0-9+/]{86}==)$/.exec(entry.integrity) : null;
+  if (!resolved || !integrity) return fail("package-lock.json does not name the vendored bridge package the way the bridge expects");
+  if (entry!.version !== a.version) return fail(`package-lock.json says version ${String(entry!.version).slice(0, 20)}, not ${a.version}`);
+  const tarPath = resolved[1]!;
+  // --- the tarball and its integrity ---
+  const tgz = await readBlob(cfg, cfg.repoDir, a.sha, tarPath);
+  if (!tgz.ok) return tgz;
+  if (crypto.createHash("sha512").update(tgz.data).digest("base64") !== integrity[1]) return fail("the vendored package does not match the integrity in package-lock.json");
+  const tar = readTar(tgz.data, ["package/bridge/bridge.mjs", "package/bridge/vite-plugin.mjs", "package/package.json"]);
+  if (!tar.ok) return tar;
+  const bridgeBytes = tar.files.get("package/bridge/bridge.mjs")!;
+  const pluginText = tar.files.get("package/bridge/vite-plugin.mjs")!.toString("utf8");
+  let pkg: { name?: unknown; version?: unknown };
+  try { pkg = JSON.parse(tar.files.get("package/package.json")!.toString("utf8")) as { name?: unknown; version?: unknown }; } catch { return fail("the vendored package's package.json cannot be read"); }
+  if (pkg.name !== PACKAGE_NAME) return fail("the vendored package is not the claude-code-bridge package");
+  if (pkg.version !== a.version) return fail(`the vendored package is version ${String(pkg.version).slice(0, 20)}, not ${a.version}`);
+  const builds = [...bridgeBytes.toString("utf8").matchAll(/^export const BRIDGE_BUILD = "([^"]*)";$/gm)];
+  if (builds.length !== 1 || builds[0]![1] !== a.version) return fail(`the bridge file inside the package does not say version ${a.version}`);
+  // --- the release anchor: SOURCE names a platform commit on main, and the bridge file is that commit's ---
+  const dirOf = tarPath.slice(0, tarPath.lastIndexOf("/"));
+  const src = await readBlob(cfg, cfg.repoDir, a.sha, `${dirOf}/SOURCE`, 1024);
+  if (!src.ok) return src;
+  const m = /^([0-9a-f]{40})\n?$/.exec(src.data.toString("utf8"));
+  if (!m) return fail("the vendored package's SOURCE file is not one 40-character commit id");
+  const platformCommit = m[1]!;
+  const pt = await git(cfg, cfg.platformDir, ["cat-file", "-t", platformCommit]);
+  if (pt.code !== 0 || text(pt).trim() !== "commit") return fail(`the commit ${platformCommit.slice(0, 12)} named in SOURCE is not on GilbPlatformCode`);
+  const anc = await git(cfg, cfg.platformDir, ["merge-base", "--is-ancestor", platformCommit, "refs/remotes/origin/main"]);
+  if (anc.code === 1) return fail(`the commit ${platformCommit.slice(0, 12)} named in SOURCE is not on GilbPlatformCode main`);
+  if (anc.code !== 0) return fail("could not check the commit named in SOURCE against GilbPlatformCode main");
+  const rel = await readBlob(cfg, cfg.platformDir, platformCommit, PLATFORM_BRIDGE_PATH);
+  if (!rel.ok) return fail(`GilbPlatformCode ${platformCommit.slice(0, 12)}: ${rel.reason}`);
+  if (!rel.data.equals(bridgeBytes)) return fail(`the bridge file in the vendored package is not the one GilbPlatformCode has at ${platformCommit.slice(0, 12)}`);
+  // --- the update keys are ours ---
+  const keys = await readBlob(cfg, cfg.repoDir, a.sha, KEYS_FILE, JSON_CAP);
+  if (!keys.ok) return keys;
+  const kbad = sameKeys(keys.data.toString("utf8"), cfg.inject.updateKeys ?? []);
+  if (kbad) return fail(kbad);
+  // --- injector skew ---
+  const block = (cfg.injector.extract ?? injectorBlockOf)(pluginText);
+  if (block === null || cfg.injector.sha256 === "" || sha256Of(block) !== cfg.injector.sha256) return fail(SKEW_MESSAGE);
+  // --- the bytes: our injector on the anchored file; the hash is ours ---
+  let out: string;
+  try { out = cfg.injector.inject(bridgeBytes.toString("utf8"), cfg.inject); } catch (e) { return fail(`the bridge file could not be prepared (${e instanceof Error ? e.message.slice(0, 160) : "error"})`); }
+  const bytes = Buffer.from(out, "utf8");
+  return { ok: true, served: { sha256: sha256Of(bytes), size: bytes.length, version: a.version }, release: { platformCommit }, bytes };
+}
+
+/** The version in the signature main serves, from the fetched origin/main; null when it cannot be read (the caller refuses). */
+async function mainSignedVersion(cfg: SignCommitConfig): Promise<string | null> {
+  const r = await readBlob(cfg, cfg.repoDir, "refs/remotes/origin/main", MAIN_SIG_FILE, 65_536);
+  if (!r.ok) return null;
+  try { const v = (JSON.parse(r.data.toString("utf8")) as { version?: unknown }).version; return typeof v === "string" && SEMVER.test(v) ? v : null; } catch { return null; }
+}
+/** The version the live site's signed manifest says; null when it cannot be read (fail closed: no read, no signing). */
+async function liveSignedVersion(cfg: SignCommitConfig): Promise<string | null> {
+  if (!cfg.liveSigUrl) return null;
+  try {
+    const f = cfg.fetchImpl ?? fetch;
+    const res = await f(cfg.liveSigUrl, { signal: AbortSignal.timeout(15_000), redirect: "error" });
+    if (!res.ok) return null;
+    const body = await res.text();
+    if (body.length > 65_536) return null;
+    const v = (JSON.parse(body) as { version?: unknown }).version;
+    return typeof v === "string" && SEMVER.test(v) ? v : null;
+  } catch { return null; }
+}
+
+/** The version rules: the version is strictly greater than the one main signs today and than the live one. Needs the fetched origin/main. */
+export async function checkVersions(cfg: SignCommitConfig, a: { version: string }): Promise<Res<{ main: string; live: string }>> {
+  const bad = checkVersionArg(a.version);
+  if (bad) return fail(bad);
+  const main = await mainSignedVersion(cfg);
+  if (main === null) return fail("could not read the version main signs today");
+  if (compareSemver(a.version, main) !== 1) return fail(`version ${a.version} is not newer than ${main}, which main signs today`);
+  const live = await liveSignedVersion(cfg);
+  if (live === null) return fail("could not read the live signed version, so nothing is signed");
+  if (compareSemver(a.version, live) !== 1) return fail(`version ${a.version} is not newer than ${live}, which is live`);
+  return { ok: true, main, live };
+}
+
+/** What a signing needs from the machine, said plainly. Only macOS in this version (the key file's checks and the person's key folder are the macOS ones). */
+export function signKindOffered(platform: string): { offered: true } | { offered: false; reason: string } {
+  return platform === "darwin" ? { offered: true } : { offered: false, reason: "signing needs macOS on this version" };
+}
+
+/**
+ * Request creation for a signing: strict arguments first (before git is touched), then the fetch, then the bytes and the versions. The sha256 on the card is the one
+ * computed here; if the agent passed one, it must equal it.
+ * @returns the bytes' sha256, size and version for the card, the release anchor, and the versions of main's signature and of the live one
+ */
+export async function prepareSigning(cfg: SignCommitConfig, a: { branch: string; sha: string; version: string; sha256?: string | undefined }): Promise<Res<{ served: ServedBytes; release: Release; mainVersion: string; liveVersion: string }>> {
+  const bad = checkBranch(a.branch) ?? checkSha(a.sha) ?? checkVersionArg(a.version) ?? (a.sha256 === undefined ? null : checkSha256(a.sha256));
+  if (bad) return fail(bad);
+  const f = await fetchCommit(cfg, a.sha);
+  if (!f.ok) return f;
+  const c = await computeBytes(cfg, a);
+  if (!c.ok) return c;
+  const v = await checkVersions(cfg, { version: a.version });
+  if (!v.ok) return v;
+  if (a.sha256 !== undefined && a.sha256 !== c.served.sha256) return fail("the hash the agent named is not the hash the bridge worked out");
+  return { ok: true, served: c.served, release: c.release, mainVersion: v.main, liveVersion: v.live };
+}
+
+/** Just before use: the bytes again from the caches (no network), and the same as on the card. */
+export async function recomputeSame(cfg: SignCommitConfig, a: { sha: string; version: string }, card: ServedBytes): Promise<Res<{ served: ServedBytes }>> {
+  const c = await computeBytes(cfg, a);
+  if (!c.ok) return c;
+  const why = sameBytes(card, c.served);
+  return why ? fail(why) : { ok: true, served: c.served };
+}

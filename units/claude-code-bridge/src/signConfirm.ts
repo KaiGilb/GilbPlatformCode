@@ -2,7 +2,7 @@
  * Sign confirm (0.4.3, batch 3 step S3): the second step between the person's click and a signing, as a pure state machine with a clock handed in.
  *
  * WHY: one click on a card must not sign. The click only OPENS a challenge: a random nonce that the PAGE shows to the person together with the first 8 hex of the
- * bridge's own sha256, and the person types those 8 characters back (the same act as `npm run sign-bridge`'s typed confirmation). A chat tool can never answer it:
+ * bridge's own sha256; the person's second act is a confirm button on the page, and the page sends those 8 characters back with the nonce, so a confirmation of another hash fails. A chat tool can never answer it:
  * the confirm is accepted only from the `page` channel, from the same pairing and session that clicked, not before 1 s (a click that is also the confirm) and not
  * after 60 s. The nonce works ONCE: it is used up by the first confirm call, pass or fail, and any failure or timeout ENDS the request; there is no second challenge,
  * so a new card is needed. Only a hash of the nonce is kept here. This file imports only crypto (the build inlines it, see scripts/build-bridge.mjs).

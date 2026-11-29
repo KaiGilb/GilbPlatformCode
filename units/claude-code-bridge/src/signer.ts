@@ -2,13 +2,13 @@
  * The bridge's own signer (0.4.3, batch 3 step S4): reads the person's update-signing key and signs ONE bridge file's canonical update text.
  *
  * WHY IT IS HERE AND NOT GilbApp's `npm run sign-bridge`: that script is the pull request's code, and it loads the vendored plugin (also the pull request's) after
- * the key is in memory. This file is the bridge's own and fixed. It never imports anything from a checkout; the bytes' hash, size and version come from the
- * confined child (signWorktree.ts computeServed) and are re-computed just before the key is read (B13/B17).
+ * the key is in memory. This file is the bridge's own and fixed. It never imports anything from a repository; the bytes' hash, size and version come from git objects
+ * alone (signCommit.ts computeBytes: no repository code runs, no child, no checkout) and are re-computed just before the key is read (B13/B17).
  *
  * The key is read only after the checks on the FILE (lstat first: a regular file, not a link, ours, mode 0600 or tighter, a plausible size, one name), and its
  * public half must be one of the bridge's OWN pinned update keys (`updateKeys`, written into the bridge at build time, never the checkout's
  * bridge-update-keys.json). The key id comes from that match. The private key object lives only inside signBridge; it is never logged, kept or returned.
- * Not offered on Windows in this version (no mode bits to check, and the child cannot be confined there).
+ * Not offered on Windows in this version (no mode bits to check on the key file).
  *
  * The signed text and the .sig.json fields are exactly GilbApp's scripts/sign-bridge.mjs and src/bridge.ts `updateSignedText`: seven lines joined by "\n" with no
  * trailing newline (label, origin=, version=, sha256=, size=, signedAt=, minBridge=), and `{ version, sha256, size, signedAt, [minBridge], keyId, signature }`.
@@ -82,7 +82,7 @@ function checkPinned(keys: unknown): keys is PinnedUpdateKey[] {
  * which gives the key id; build the canonical text; sign; verify with the public half; return the .sig.json object. Nothing here returns or logs key material.
  * @param a.updateKeys - the bridge's own pinned keys (id, 32 raw bytes as base64), never the checkout's file
  * @param a.origin - the bridge's own UPDATE_ORIGIN
- * @param a.served - sha256, size and version the confined child computed and the bridge re-checked
+ * @param a.served - sha256, size and version the bridge computed from git objects and re-checked
  */
 export function signBridge(a: { keyPath: string; updateKeys: readonly PinnedUpdateKey[]; origin: string; served: { sha256: string; size: number; version: string }; now?: Date | undefined; minBridge?: string | undefined; platform?: string | undefined; uid?: number | undefined }): SignRes<{ record: SignedRecord }> {
   const { served } = a;
@@ -144,34 +144,40 @@ export function acquireSignLock(file: string, o: { now?: (() => number) | undefi
 // --- The signing act -------------------------------------------------------------------------------------------------------
 
 /**
- * The act after the person's confirmed card. Takes the sign lock, then within SIGN_TIMEOUT_MS: re-computes the bytes in the confined child (`recompute`) and
- * aborts BEFORE the key is read unless they equal the card's (B13/B17); then signs. The recompute must report `confined: true` (the child ran under the sandbox):
- * signing never accepts an unconfined child's answer.
- * @param a.recompute - runs the bytes computation again (signWorktree.ts recomputeSame or computeServed); an unconfined or failed run is a refusal
+ * The act after the person's confirmed card. Takes the sign lock, then within SIGN_TIMEOUT_MS: re-computes the bytes from git objects (`recompute`) and
+ * aborts BEFORE the key is read unless they equal the card's (B13/B17); then signs.
+ * @param a.recompute - runs the bytes computation again (signCommit.ts computeBytes); a failed run is a refusal
  */
 export async function signNow(a: {
   lockFile: string; keyPath: string; updateKeys: readonly PinnedUpdateKey[]; origin: string;
   card: { sha256: string; size: number; version: string };
-  recompute: () => Promise<SignRes<{ served: { sha256: string; size: number; version: string }; confined?: boolean | undefined }>>;
+  recompute: () => Promise<SignRes<{ served: { sha256: string; size: number; version: string } }>>;
   timeoutMs?: number | undefined; now?: Date | undefined; minBridge?: string | undefined; platform?: string | undefined; uid?: number | undefined; clock?: (() => number) | undefined; isAlive?: ((pid: number) => boolean) | undefined;
 }): Promise<SignRes<{ record: SignedRecord }>> {
   if ((a.platform ?? process.platform) === "win32") return fail("signing needs macOS on this version");
   const lock = acquireSignLock(a.lockFile, { now: a.clock, isAlive: a.isAlive });
   if (!lock.ok) return lock;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // The limit is a real stop, not only an answer: once it has run out, `cancelled` is set and the work checks it right before the key is opened, so nothing proceeds
+  // after the limit (the first design answered "took too long" while the orphaned work went on to read the key). The lock is released only when the work has stopped.
+  let cancelled = false;
+  const LATE = "signing took too long and was stopped; nothing was signed";
+  const work = (async (): Promise<SignRes<{ record: SignedRecord }>> => {
+    const again = await a.recompute();
+    if (cancelled) return fail(LATE);
+    if (!again.ok) return again;
+    const s = again.served;
+    if (s.sha256 !== a.card.sha256 || s.size !== a.card.size || s.version !== a.card.version) return fail("the bridge file changed after the card was made; ask again");
+    if (cancelled) return fail(LATE);
+    // From here to the end is synchronous: the key is opened, used and dropped inside signBridge, with no step that can be cut off in the middle.
+    return signBridge({ keyPath: a.keyPath, updateKeys: a.updateKeys, origin: a.origin, served: s, now: a.now, minBridge: a.minBridge, platform: a.platform, uid: a.uid });
+  })();
+  const limit = new Promise<SignRes<{ record: SignedRecord }>>((resolve) => { timer = setTimeout(() => { cancelled = true; resolve(fail(LATE)); }, a.timeoutMs ?? SIGN_TIMEOUT_MS); });
   try {
-    const work = (async (): Promise<SignRes<{ record: SignedRecord }>> => {
-      const again = await a.recompute();
-      if (!again.ok) return again;
-      if (again.confined !== true) return fail("signing runs only with the byte computation confined; it was not");
-      const s = again.served;
-      if (s.sha256 !== a.card.sha256 || s.size !== a.card.size || s.version !== a.card.version) return fail("the bridge file changed after the card was made; ask again");
-      return signBridge({ keyPath: a.keyPath, updateKeys: a.updateKeys, origin: a.origin, served: s, now: a.now, minBridge: a.minBridge, platform: a.platform, uid: a.uid });
-    })();
-    const limit = new Promise<SignRes<{ record: SignedRecord }>>((resolve) => { timer = setTimeout(() => resolve(fail("signing took too long and was stopped; nothing was signed")), a.timeoutMs ?? SIGN_TIMEOUT_MS); });
     return await Promise.race([work, limit]);
   } finally {
     if (timer) clearTimeout(timer);
-    lock.release();
+    if (cancelled) void work.then(() => lock.release(), () => lock.release());
+    else lock.release();
   }
 }

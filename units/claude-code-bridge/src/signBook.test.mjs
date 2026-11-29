@@ -1,11 +1,11 @@
 // @vitest-environment node
-// The bridge.sign book (0.4.3, batch 3, S5) on FAKES: every effect (the worktree and bytes, the signing itself) is a stand-in labelled MOCK, the confirm state machine is the
-// REAL one on a fake clock. Platform-neutral on purpose (Windows and Linux CI run it): where the real signing is needed it is in signSandbox.test.mjs / signBook.bridge.test.mjs.
-// Spec: B23 only an approving pairing may ask; B20 the click opens a challenge, only the page can answer; the worktree goes when the request ends; no output in the result.
+// The bridge.sign book (0.4.3, batch 3, S5) on FAKES: every effect (the fetch and bytes, the signing itself) is a stand-in labelled MOCK, the confirm state machine is the
+// REAL one on a fake clock. Platform-neutral on purpose (Windows and Linux CI run it): where the real pipeline is needed it is in signCommit.test.mjs / signBook.bridge.test.mjs.
+// Spec: B23 only an approving pairing may ask; B20 the click opens a challenge, only the page can answer; nothing is left per request; no output in the result.
 import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import * as B from "./signBook.ts";
-import * as W from "./signWorktree.ts";
+import * as W from "./signCommit.ts";
 import { createConfirmBook } from "./signConfirm.ts";
 import { injectBridge } from "./vitePlugin.ts";
 
@@ -13,6 +13,7 @@ const ORIGIN = "https://app.example.test";
 const OWNER = "a".repeat(64);
 const OTHER = "b".repeat(64);
 const SHA = "c".repeat(40);
+const PLATFORM = "d".repeat(40);
 const SHA256 = "abcdef0123456789".repeat(4);
 const SHA8 = "abcdef01";
 const SERVED = { sha256: SHA256, size: 123, version: "0.4.3" };
@@ -21,20 +22,21 @@ const ARGS = { branch: "vendor/bridge-0-4-3", sha: SHA, version: "0.4.3" };
 const S = (over = {}) => ({ projectId: "GilbApp", sessionId: "turn-1", owner: OWNER, pairingOrigin: ORIGIN, ...over });
 const WHO = (over = {}) => ({ pairingOrigin: ORIGIN, owner: OWNER, ...over });
 
+const CFG = { repoDir: "/fake/app.git", platformDir: "/fake/platform.git", homeDir: "/fake/home", remote: "https://repo.example.test/app.git", platformRemote: "https://platform.example.test/code.git", liveSigUrl: "https://live.example.test/sig.json", injector: { inject: injectBridge, sha256: "e".repeat(64) }, inject: {}, run: async () => ({ code: 0, out: Buffer.alloc(0), stderr: "" }) };
+
 /** One book on fakes. `t` is the fake clock the confirm machine and the book share. */
 function make(over = {}, opsOver = {}) {
   const t = { ms: 1_000_000 };
-  const rec = { prepared: [], removed: [], signs: [], logs: [], computed: 0 };
+  const rec = { prepared: [], signs: [], logs: [], computed: 0 };
   let n = 0;
   const gate = { prepare: null };
   const ops = {
     async prepareSigning(_cfg, a) {
       rec.prepared.push(a);
       if (gate.prepare) await gate.prepare;
-      return { ok: true, dir: `/fake/sw/${a.requestId.slice(0, 8)}`, served: { ...SERVED, version: a.version }, mainVersion: "0.4.1", liveVersion: "0.4.2" };
+      return { ok: true, served: { ...SERVED, version: a.version }, release: { platformCommit: PLATFORM }, mainVersion: "0.4.1", liveVersion: "0.4.2" };
     },
-    async computeServed() { rec.computed++; return { ok: true, confined: true, served: SERVED }; },
-    async removeWorktree(_cfg, dir) { rec.removed.push(dir); return { ok: true }; },
+    async computeBytes(_cfg, a) { rec.computed++; rec.recomputed = a; return { ok: true, served: SERVED }; },
     async signNow(a) {
       rec.signs.push(a);
       const again = await a.recompute();
@@ -48,7 +50,7 @@ function make(over = {}, opsOver = {}) {
     ...opsOver,
   };
   const book = B.createSignBook({
-    ops, cfg: { repoDir: "/fake/repo", signRoot: "/fake/sw", remote: "https://repo.example.test/app.git", liveSigUrl: "https://live.example.test/sig.json", run: async () => ({ code: 0, stdout: "", stderr: "" }) },
+    ops, cfg: CFG,
     shipOrigin: ORIGIN, keyPath: "/fake/key.pem", updateKeys: [{ id: "bu1", key: "A".repeat(43) + "=" }], updateOrigin: ORIGIN, lockFile: "/fake/sign.lock",
     log: (s) => rec.logs.push(s), now: () => new Date(t.ms), platform: "darwin", newId: () => IDS[n++] ?? IDS[0], ...over,
   });
@@ -77,9 +79,11 @@ describe("signBook: offering and asking", () => {
     ["no ship origin", { shipOrigin: "" }, {}],
     ["no pinned update keys", { updateKeys: [] }, {}],
     ["no update origin", { updateOrigin: "" }, {}],
-    ["no app repository address", { cfg: { repoDir: "/r", signRoot: "/s", remote: "", liveSigUrl: "https://l.example.test/x", run: async () => ({}) } }, {}],
-    ["no live signature address", { cfg: { repoDir: "/r", signRoot: "/s", remote: "https://r.example.test/a.git", liveSigUrl: "", run: async () => ({}) } }, {}],
-    ["a platform without a sandbox", {}, { signKindOffered: () => ({ offered: false, reason: "signing needs macOS on this version" }) }],
+    ["no app repository address", { cfg: { ...CFG, remote: "" } }, {}],
+    ["no GilbPlatformCode address", { cfg: { ...CFG, platformRemote: "" } }, {}],
+    ["no injector hash in this build", { cfg: { ...CFG, injector: { inject: injectBridge, sha256: "" } } }, {}],
+    ["no live signature address", { cfg: { ...CFG, liveSigUrl: "" } }, {}],
+    ["a platform that is not macOS", {}, { signKindOffered: () => ({ offered: false, reason: "signing needs macOS on this version" }) }],
     ["a key file that fails its checks", {}, { keyFileCheck: () => ({ ok: false, reason: "the signing key file is missing" }) }],
     ["a state folder a turn can write", { stateProblem: () => "inside the code folder" }, {}],
   ])("is not offered with %s: the request gets the one sentence, nothing is prepared, and the reason is only in the log", async (_n, over, opsOver) => {
@@ -111,7 +115,7 @@ describe("signBook: offering and asking", () => {
   });
 
   describe("strict arguments", () => {
-    // Spec: B28 — exact keys, a plain branch, 40-hex sha, three-number version, optional 64-hex sha256; nothing reaches the worktree code otherwise
+    // Spec: B28 — exact keys, a plain branch, 40-hex sha, three-number version, optional 64-hex sha256; nothing reaches git otherwise
     it.each([
       ["no args", undefined], ["an array", []], ["a missing key", { branch: ARGS.branch, sha: SHA }], ["an extra key", { ...ARGS, cwd: "/" }],
       ["an option-like branch", { ...ARGS, branch: "--upload-pack=x" }], ["a short sha", { ...ARGS, sha: "a".repeat(39) }], ["an upper-case sha", { ...ARGS, sha: "A".repeat(40) }],
@@ -132,7 +136,7 @@ describe("signBook: offering and asking", () => {
       const r = m.book.request({ ...ARGS, sha256: SHA256 }, S(), "c");
       expect(r.ok).toBe(true);
       await m.book.settled(r.requestId);
-      expect(m.rec.prepared[0]).toMatchObject({ ...ARGS, sha256: SHA256, requestId: IDS[0] });
+      expect(m.rec.prepared[0]).toEqual({ ...ARGS, sha256: SHA256 });
       expect(m.book.request(ARGS, S(), "c2")).toMatchObject({ ok: false, reason: expect.stringMatching(/already waiting/) });
     });
   });
@@ -149,7 +153,7 @@ describe("signBook: the card", () => {
     expect(m.book.status(m.id, OTHER)).toEqual({ status: "unknown" });
     expect(m.book.cards(OTHER)).toEqual([]);
   });
-  it("a refusal of the bytes or versions is the request's end, with no card and the worktree not left (prepareSigning removes its own)", async () => {
+  it("a refusal of the bytes or versions is the request's end, with no card", async () => {
     const m = make({}, { prepareSigning: async () => ({ ok: false, reason: "version 0.4.3 is not newer than 0.4.3, which is live" }) });
     const r = m.book.request(ARGS, S(), "c"); await m.book.settled(r.requestId);
     expect(m.book.status(r.requestId, OWNER)).toEqual({ status: "refused", reason: "version 0.4.3 is not newer than 0.4.3, which is live" });
@@ -169,7 +173,6 @@ describe("signBook: the click opens a challenge, it does not sign", () => {
     expect(m.book.status(m.id, OWNER)).toEqual({ status: "confirm" });
     expect(await m.book.approve(m.id, m.card.hash, WHO())).toMatchObject({ ok: false });
     expect(JSON.stringify(m.book.status(m.id, OWNER))).not.toContain(ap.nonce);
-    expect(m.rec.removed).toEqual([]); // still waiting: the worktree is kept until the end
   });
   it.each([["a wrong hash", (m) => [m.id, "0".repeat(64), WHO()], 409], ["another pairing", (m) => [m.id, m.card.hash, WHO({ owner: OTHER })], 404], ["an unknown request", () => ["9".repeat(24), "x", WHO()], 404]])("refuses %s", async (_n, mk, status) => {
     const m = await ready();
@@ -184,12 +187,11 @@ describe("signBook: the click opens a challenge, it does not sign", () => {
     n.t.ms += 11 * 60 * 1000;
     expect(await n.book.approve(n.id, n.card.hash, WHO())).toMatchObject({ ok: false, status: 410 });
     await n.book.settled();
-    expect(n.rec.removed).toEqual([`/fake/sw/${n.id.slice(0, 8)}`]); // an expired request's worktree goes too
   });
 });
 
 describe("signBook: the typed confirmation", () => {
-  it("a good confirmation signs: the bytes are recomputed, the result has the facts and the signature file, nothing of the child's output, and the worktree is removed", async () => {
+  it("a good confirmation signs: the bytes are recomputed, the result has the facts and the signature file, and nothing but those", async () => {
     const m = await challenged(); m.t.ms += 2000;
     const r = await m.book.confirm(...ctx(m), SHA8, WHO(), "page");
     expect(r).toEqual({ ok: true, status: "running" });
@@ -204,19 +206,24 @@ describe("signBook: the typed confirmation", () => {
     expect(st.result.sigJson.endsWith("}\n")).toBe(true);
     expect(st.result.sigJsonSha256).toBe(require("node:crypto").createHash("sha256").update(st.result.sigJson).digest("hex"));
     expect(JSON.stringify(st)).not.toMatch(/stdout|stderr|PRIVATE|BEGIN/);
-    expect(m.rec.removed).toEqual([`/fake/sw/${m.id.slice(0, 8)}`]);
     const audit = m.rec.logs.find((l) => l.startsWith("bridge.sign: signed bridge"));
     expect(audit).toMatch(/0\.4\.3 sha256 abcdef012345 from cccccccccccc with key bu1 for pairing [0-9a-f]{8}/);
     expect(audit).not.toMatch(/ssssssssss/); // not even the signature
     expect(m.book.cards(OWNER)[0]).toMatchObject({ status: "done" });
   });
-  it("the signing is handed the book's own pinned keys, origin, card and a recompute in the same worktree", async () => {
+  it("the signing is handed the book's own pinned keys, origin, card and a recompute of the same commit and version", async () => {
     const m = await challenged(); m.t.ms += 2000;
     await m.book.confirm(...ctx(m), SHA8, WHO(), "page"); await m.book.settled(m.id);
     expect(m.rec.signs[0]).toMatchObject({ keyPath: "/fake/key.pem", origin: ORIGIN, updateKeys: [{ id: "bu1" }], card: SERVED, lockFile: "/fake/sign.lock" });
+    expect(m.rec.recomputed).toEqual({ sha: SHA, version: "0.4.3" });
+  });
+  it("the card names the release match, the commit and the version", async () => {
+    const m = await ready();
+    expect(m.card).toMatchObject({ headSha: SHA.slice(0, 12), version: "0.4.3", sha8: SHA8, release: `matches GilbPlatformCode main at ${PLATFORM.slice(0, 12)}` });
+    expect(m.card.sha256).toBe(SHA256);
   });
 
-  describe("B20: what is refused, and that every failure ends the request and removes the worktree", () => {
+  describe("B20: what is refused, and that every failure ends the request", () => {
     // Spec: B20f — the tool channel never confirms; B20b/c/d/e through the whole book
     async function refusedEnd(mk, re, status = 403) {
       const m = await challenged(); m.t.ms += 2000;
@@ -226,7 +233,6 @@ describe("signBook: the typed confirmation", () => {
       expect(m.rec.signs).toEqual([]);
       await m.book.settled();
       expect(m.book.status(m.id, OWNER).status).toBe("refused");
-      expect(m.rec.removed).toEqual([`/fake/sw/${m.id.slice(0, 8)}`]);
       expect(await m.book.approve(m.id, m.card.hash, WHO())).toMatchObject({ ok: false }); // no second challenge
       return m;
     }
@@ -264,46 +270,41 @@ describe("signBook: the typed confirmation", () => {
     });
   });
 
-  it("a challenge nobody answers ends the request at 60 s and its worktree is removed", async () => {
+  it("a challenge nobody answers ends the request at 60 s", async () => {
     const m = await challenged();
     m.t.ms += 60_000;
     expect(m.book.status(m.id, OWNER).status).toBe("refused");
     await m.book.settled();
-    expect(m.rec.removed).toEqual([`/fake/sw/${m.id.slice(0, 8)}`]);
     expect(m.rec.signs).toEqual([]);
   });
-  it("a refusal by the signing (changed bytes, key, timeout) is the request's end: no result, the reason, the worktree removed", async () => {
+  it("a refusal by the signing (changed bytes, key, timeout) is the request's end: no result, the reason", async () => {
     const m = make({}, { signNow: async () => ({ ok: false, reason: "the bridge file changed after the card was made; ask again" }) });
     const r = await ready(m); const ap = await r.book.approve(r.id, r.card.hash, WHO()); r.t.ms += 2000;
     await r.book.confirm(r.id, ap.challengeId, ap.nonce, SHA8, WHO(), "page"); await r.book.settled(r.id);
     expect(r.book.status(r.id, OWNER)).toEqual({ status: "refused", reason: "the bridge file changed after the card was made; ask again (nothing was signed)" });
-    expect(r.rec.removed).toHaveLength(1);
     const t = make({}, { signNow: async () => { throw new Error("boom"); } });
     const q = await ready(t); const a2 = await q.book.approve(q.id, q.card.hash, WHO()); q.t.ms += 2000;
     await q.book.confirm(q.id, a2.challengeId, a2.nonce, SHA8, WHO(), "page"); await q.book.settled(q.id);
     expect(q.book.status(q.id, OWNER).status).toBe("refused");
-    expect(q.rec.removed).toHaveLength(1);
   });
 });
 
 describe("signBook: declining and cancelling", () => {
-  // Spec: S5 — the worktree is removed when the request ends, whichever way
-  it.each([["ready", async (m) => m], ["confirm", async (m) => { await m.book.approve(m.id, m.card.hash, WHO()); return m; }]])("declining a %s request removes its worktree", async (_n, up) => {
+  // Spec: S5 — a declined or cancelled request ends at once
+  it.each([["ready", async (m) => m], ["confirm", async (m) => { await m.book.approve(m.id, m.card.hash, WHO()); return m; }]])("declining a %s request ends it", async (_n, up) => {
     const m = await up(await ready());
     expect(m.book.decline(m.id, OTHER)).toBe(false);
     expect(m.book.decline(m.id, OWNER)).toBe(true);
     await m.book.settled();
     expect(m.book.status(m.id, OWNER).status).toBe("declined");
-    expect(m.rec.removed).toEqual([`/fake/sw/${m.id.slice(0, 8)}`]);
     expect(m.book.decline(m.id, OWNER)).toBe(false);
   });
-  it("cancelling while the checks run removes the worktree they make", async () => {
+  it("cancelling while the checks run stands: no card appears when they finish", async () => {
     const m = make(); let release; m.gate.prepare = new Promise((r) => { release = r; });
     const r = m.book.request(ARGS, S(), "c");
     expect(m.book.decline(r.requestId, OWNER)).toBe(true);
     release(); await m.book.settled(r.requestId);
     expect(m.book.status(r.requestId, OWNER).status).toBe("declined");
-    expect(m.rec.removed).toEqual([`/fake/sw/${r.requestId.slice(0, 8)}`]);
     expect(m.book.cards(OWNER)).toEqual([]);
   });
 });
@@ -323,16 +324,19 @@ describe("signBook: build constraints", () => {
 
 describe("the host-written values (injectBridge)", () => {
   // Spec: S5 — GILBAPP_REMOTE and LIVE_SIG_URL are written by the host's build; each is an https address with no credentials; absent leaves the line empty (kind not offered)
-  const SRC = 'export const DEFAULT_ALLOWED_ORIGINS = [];\nexport const UPDATE_ORIGIN = "";\nexport const SHIP_ORIGIN = "";\nexport const GILBAPP_REMOTE = "";\nexport const LIVE_SIG_URL = "";\nexport const UPDATE_KEYS = [];';
+  const SRC = 'export const DEFAULT_ALLOWED_ORIGINS = [];\nexport const UPDATE_ORIGIN = "";\nexport const SHIP_ORIGIN = "";\nexport const GILBAPP_REMOTE = "";\nexport const LIVE_SIG_URL = "";\nexport const PLATFORM_REMOTE = "";\nexport const UPDATE_KEYS = [];';
   it("writes both lines, and leaves them empty when absent", () => {
     const out = injectBridge(SRC, { signRemote: "https://repo.example.test/app.git", liveSigUrl: "https://live.example.test/sig.json" });
     expect(out).toContain('export const GILBAPP_REMOTE = "https://repo.example.test/app.git";');
     expect(out).toContain('export const LIVE_SIG_URL = "https://live.example.test/sig.json";');
+    expect(injectBridge(SRC, { platformRemote: "https://platform.example.test/code.git" })).toContain('export const PLATFORM_REMOTE = "https://platform.example.test/code.git";');
+    expect(injectBridge(SRC, {})).toContain('export const PLATFORM_REMOTE = "";');
     expect(injectBridge(SRC, {})).toBe(injectBridge(SRC, { signRemote: "", liveSigUrl: "" }));
     expect(injectBridge(SRC, {})).toContain('export const GILBAPP_REMOTE = "";');
   });
   it.each(["http://repo.example.test/a.git", "git@repo.example.test:a.git", "https://user:pw@repo.example.test/a.git", "--upload-pack=x", "https://repo.example.test/a b.git", "/local/path"])("refuses the address %j", (v) => {
     expect(() => injectBridge(SRC, { signRemote: v })).toThrow(/signRemote/);
     expect(() => injectBridge(SRC, { liveSigUrl: v })).toThrow(/liveSigUrl/);
+    expect(() => injectBridge(SRC, { platformRemote: v })).toThrow(/platformRemote/);
   });
 });

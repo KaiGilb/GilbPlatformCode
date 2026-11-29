@@ -61,7 +61,7 @@ describe("injecting the default origins", () => {
 
   it("throws when the line is not found", () => {
     expect(() => injectDefaultAllowedOrigins("const x = 1;\n", ["https://a.example.test"])).toThrow(/found 0/);
-    expect(() => injectDefaultAllowedOrigins(SOURCE.replace(LINE, "export const DEFAULT_ALLOWED_ORIGINS = ['x'];"), [])).toThrow(/found 0/);
+    expect(() => injectDefaultAllowedOrigins(SOURCE.replace(/^export const DEFAULT_ALLOWED_ORIGINS = \[\];$/m, "export const DEFAULT_ALLOWED_ORIGINS = ['x'];"), []) /* the line's text also sits inside the injector's error message, so a plain string replace would hit that first */).toThrow(/found 0/);
   });
 
   it("throws when the line is found more than once", () => {

@@ -51,12 +51,13 @@ import type { ProjectRef } from "./settingGrants.js";
 import { ACTION_KINDS, ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, BRIDGE_SIGN, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps, shipKeyPath } from "./approvedActions.js";
 import type { ShipDeps } from "./approvedActions.js";
 // bridge.sign (0.4.3): the modules are inlined in this order by scripts/build-bridge.mjs; signBook is handed the others' functions (see its header).
-import { checkBranch, checkSha, checkSha256, checkVersionArg, computeServed, prepareSigning, realGit, removeWorktree, signKindOffered } from "./signWorktree.js";
+import { checkBranch, checkSha, checkSha256, checkVersionArg, computeBytes, prepareSigning, realGit, signKindOffered } from "./signCommit.js";
 import { createConfirmBook } from "./signConfirm.js";
 import { keyFileCheck, signNow } from "./signer.js";
 import { createSignBook } from "./signBook.js";
 import type { SignOps } from "./signBook.js";
-import type { SignBytesConfig } from "./signWorktree.js";
+import type { SignCommitConfig } from "./signCommit.js";
+import { injectBridge } from "./bridgeInject.js";
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
 
@@ -420,6 +421,11 @@ export const SHIP_VERSION_URL = "";
 // (LIVE_SIG_URL). Empty: the signing kind is not offered. The host's build writes them with injectBridge({ signRemote, liveSigUrl }).
 export const GILBAPP_REMOTE = "";
 export const LIVE_SIG_URL = "";
+// bridge.sign (redesign): the GilbPlatformCode address the bridge fetches `main` from, to prove a vendored bridge was built from a commit on it. Empty: not offered.
+export const PLATFORM_REMOTE = "";
+// The sha256 of the injector block (src/bridgeInject.ts) built into this file. scripts/build-bridge.mjs writes it; the source keeps it empty, which means "not offered".
+// A pull request's vendored vite-plugin.mjs must hold a block with this same hash, or the bridge refuses to sign it (the injector skew rule, signCommit.ts).
+export const INJECTOR_SHA256 = "";
 export const UPDATE_KEYS: { id: string; key: string }[] = [];
 
 /** The manifest of one signed bridge file (`format` and `signature` are checked, then dropped). */
@@ -1701,7 +1707,7 @@ function configDirDeny(dir: string): string[] {
 /**
  * Where the bridge reads the update-signing key from, unless the host names another place: `<real home>/.base-deploy/bridge-update-ed25519.pem`, the file that already
  * exists on the release computer. The home is the account database's (os.userInfo().homedir), never $HOME. That folder is in credentialReadDeny, so no code turn (folder
- * or full-access mode, sandbox or file tools) and not the confined bytes child can read it; only signNow opens it, after the double ask.
+ * or full-access mode, sandbox or file tools) can read it; only signNow opens it, after the double ask.
  */
 export function defaultSignKeyPath(homedir: string): string {
   return path.join(homedir, ".base-deploy", "bridge-update-ed25519.pem");
@@ -2854,19 +2860,23 @@ export interface BridgeOptions {
   /** The project ids whose chats may request a ship (default: the ship.backend kind's own list). TEST-ONLY. */
   shipProjects?: readonly string[] | undefined;
   /**
-   * bridge.sign (0.4.3). Config, not build constants: where the bridge keeps its own clone of the app repository (default `<sign area>/gilbapp`), the folder of the
-   * per-request worktrees (default `<sign area>/sw`; keep it short on Windows), the update-signing key file (default `defaultSignKeyPath`: `~/.base-deploy/bridge-update-ed25519.pem`), and
-   * the repository address and live manifest address (default GILBAPP_REMOTE, LIVE_SIG_URL; empty means the kind is not offered). The sign area is
-   * `.gilb-claude-code-bridge-sign` next to the state folder: outside it, because the confined child may not touch the state folder at all.
+   * bridge.sign (0.4.3). Config, not build constants: where the bridge keeps its bare cache of the app repository (default `<sign area>/gilbapp.git`) and of
+   * GilbPlatformCode (default `<sign area>/platform.git`), git's own HOME folder (default `<sign area>/home`), the update-signing key file (default
+   * `defaultSignKeyPath`: `~/.base-deploy/bridge-update-ed25519.pem`), and the repository addresses and live manifest address (default GILBAPP_REMOTE, PLATFORM_REMOTE,
+   * LIVE_SIG_URL; empty means the kind is not offered). The sign area is `.gilb-claude-code-bridge-sign` next to the state folder (read and write denied to code turns).
    */
   signRepoDir?: string | undefined;
-  signRoot?: string | undefined;
+  signPlatformDir?: string | undefined;
+  signHomeDir?: string | undefined;
   signKeyPath?: string | undefined;
   signRemote?: string | undefined;
+  signPlatformRemote?: string | undefined;
   signLiveUrl?: string | undefined;
-  /** TEST-ONLY: replaces the signing modules' functions (fakes), and parts of the byte-computation config (execFile, execPath, npmCli, env, fetchImpl, sandbox, run). */
+  /** TEST-ONLY: let git use local-path remotes (the real ones are https; `protocol.file.allow` is `never` otherwise). */
+  signAllowFileRemotes?: boolean | undefined;
+  /** TEST-ONLY: replaces the signing modules' functions (fakes), and parts of the signing config (spawn, fetchImpl, injector, inject, run). */
   signOps?: Partial<SignOps> | undefined;
-  signCfg?: Partial<SignBytesConfig> | undefined;
+  signCfg?: Partial<SignCommitConfig> | undefined;
   /** TEST-ONLY: the projects whose chats may ask for a signing (default: GilbApp). */
   signProjects?: readonly string[] | undefined;
   /** TEST-ONLY: the platform the signing kind is judged for (default this process's). */
@@ -3299,7 +3309,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   const grantStoreDeny: string[] = opts.stateDir ? [...new Set([storeFolder(path.resolve(opts.stateDir)), storeFolder(resolveThroughLinks(path.resolve(opts.stateDir)))])] : [];
   // The ship key and the run logs live in <state>/ship: a command in a code turn may neither read nor write them (the key is a deploy credential).
   const shipDeny: string[] = opts.stateDir ? [...new Set([path.join(path.resolve(opts.stateDir), "ship"), path.join(resolveThroughLinks(path.resolve(opts.stateDir)), "ship")])] : [];
-  // The sign area (the bridge's clone, worktrees) and the signing key folder are the bridge's own too: no code turn may read or write them.
+  // The sign area (the bridge's bare caches and git's HOME) and the signing key folder are the bridge's own too: no code turn may read or write them.
   const signAreaRoot = opts.stateDir ? path.join(path.dirname(path.resolve(opts.stateDir)), ".gilb-claude-code-bridge-sign") : "";
   const signAreaReal = opts.stateDir ? path.join(path.dirname(stateRealAtStart), ".gilb-claude-code-bridge-sign") : "";
   if (opts.stateDir) shipDeny.push(...new Set([path.join(path.resolve(opts.stateDir), "sign"), path.join(stateRealAtStart, "sign"), signAreaRoot, signAreaReal]));
@@ -3316,22 +3326,29 @@ export function createBridge(opts: BridgeOptions = {}) {
         deps: opts.shipDeps ?? realShipDeps({ repo: "KaiGilb/GilbPlatform", versionUrl: opts.shipVersionUrl ?? SHIP_VERSION_URL, ghPath: codePlatform === "win32" ? "gh.exe" : "/opt/homebrew/bin/gh", sshExec: execFile, spawnImpl: spawn }),
       })
     : null;
-  // bridge.sign (0.4.3): the sign book. Offered only where signing is confined (macOS), when this build has an update origin, pinned update keys, the app repository and
-  // the live manifest address, and the key file passes its checks (signer.ts keyFileCheck). The child that works out the bytes runs under sandbox-exec; the real home
-  // comes from the account database, never from $HOME.
+  // bridge.sign (0.4.3): the sign book. Offered only on macOS, when this build has an update origin, pinned update keys, the app and platform repositories, the injector
+  // hash and the live manifest address, and the key file passes its checks (signer.ts keyFileCheck). The bytes are worked out from git objects alone: the bridge runs no
+  // repository code and starts no program but git. The real home comes from the account database, never from $HOME.
   const signKeyPath = opts.signKeyPath ?? defaultSignKeyPath(os.userInfo().homedir);
-  const signOpsReal: SignOps = { prepareSigning, computeServed, removeWorktree, signNow, keyFileCheck, signKindOffered, checkBranch, checkSha, checkVersionArg, checkSha256, confirmBook: createConfirmBook({ now: () => Date.now() }) };
+  const signOpsReal: SignOps = { prepareSigning, computeBytes, signNow, keyFileCheck, signKindOffered, checkBranch, checkSha, checkVersionArg, checkSha256, confirmBook: createConfirmBook({ now: () => Date.now() }) };
   const signBook = opts.stateDir
     ? createSignBook({
         ops: { ...signOpsReal, ...(opts.signOps ?? {}) } as SignOps,
         cfg: {
-          repoDir: opts.signRepoDir ?? path.join(signAreaReal, "gilbapp"),
-          signRoot: opts.signRoot ?? path.join(signAreaReal, "sw"),
+          repoDir: opts.signRepoDir ?? path.join(signAreaReal, "gilbapp.git"),
+          platformDir: opts.signPlatformDir ?? path.join(signAreaReal, "platform.git"),
+          homeDir: opts.signHomeDir ?? path.join(signAreaReal, "home"),
           remote: opts.signRemote ?? GILBAPP_REMOTE,
-          run: realGit(execFile),
-          execFile,
+          platformRemote: opts.signPlatformRemote ?? PLATFORM_REMOTE,
+          run: realGit(spawn, { homeDir: opts.signHomeDir ?? path.join(signAreaReal, "home"), allowFile: opts.signAllowFileRemotes === true }),
+          injector: { inject: injectBridge, sha256: INJECTOR_SHA256 },
+          // The host-written values the next bridge file carries. They are this bridge's own lines (what the app's build wrote into it), so the file it signs has the same
+          // lines the app's build will write; the update keys are this bridge's own, never the repository's.
+          inject: {
+            allowedOrigins: DEFAULT_ALLOWED_ORIGINS, updateOrigin: opts.updateDeps?.origin ?? UPDATE_ORIGIN, updateKeys: opts.updateDeps?.keys ?? UPDATE_KEYS,
+            shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, signRemote: opts.signRemote ?? GILBAPP_REMOTE, liveSigUrl: opts.signLiveUrl ?? LIVE_SIG_URL, platformRemote: opts.signPlatformRemote ?? PLATFORM_REMOTE,
+          },
           liveSigUrl: opts.signLiveUrl ?? LIVE_SIG_URL,
-          sandbox: { home: os.userInfo().homedir, tmpdir: os.tmpdir(), stateDir: stateRealAtStart },
           ...(opts.signCfg ?? {}),
         },
         shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, keyPath: signKeyPath, updateKeys: opts.updateDeps?.keys ?? UPDATE_KEYS, updateOrigin: opts.updateDeps?.origin ?? UPDATE_ORIGIN,
@@ -4001,7 +4018,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (!s.ok) return { text: s.reason === "this computer cannot sign; ask Kai" ? s.reason : `Refused: ${s.reason}`, isError: true };
       return { text: JSON.stringify({ requestId: s.requestId, status: s.status }), isError: false };
     }
-    const r = actionBook.request(a.kind, a.args, { projectId: turn.proj.name, sessionId: turn.id, owner: turn.owner, pairingOrigin: pairings.get(turn.owner)?.authOrigin ?? null }, turn.id);
+    const r = actionBook.request(a.kind, a.args, { projectId: turn.proj.name, sessionId: turn.id, owner: turn.owner, pairingOrigin: pairings.get(turn.owner)?.authOrigin ?? null }, turn.id, actionKindsNow(turn));
     // The one sentence for a computer without a usable ship key, exactly, so nothing else is said about why (the local reason is in the log only).
     if (!r.ok) return { text: r.reason === CANNOT_SHIP ? CANNOT_SHIP : `Refused: ${r.reason}`, isError: true };
     return { text: JSON.stringify({ requestId: r.requestId, status: r.status }), isError: false };

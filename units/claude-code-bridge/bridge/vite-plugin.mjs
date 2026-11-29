@@ -16,16 +16,24 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { normalizeOrigin } from "./bridge.mjs";
-/** The name the file is served under. `bridgeCommands()` builds its URL from the same name. */
-export const BRIDGE_FILE_NAME = "claude-code-bridge.mjs";
-/** The bridge inside this package. */
-export const BRIDGE_SOURCE = fileURLToPath(new URL("./bridge.mjs", import.meta.url));
+const { injectBridge, injectDefaultAllowedOrigins } = (() => { /* inlined from src/bridgeInject.ts by build-bridge.mjs; do not edit */
+/**
+ * The injector: the one pure function that decides the exact bytes a host serves as its bridge file (the bridge source with its host-written lines set).
+ *
+ * WHY IT IS ITS OWN FILE: two programs must run the SAME injector. The Vite plugin (vitePlugin.ts) serves and emits the file with it, and the running bridge
+ * (bridge.sign, signCommit.ts) works out the hash of the next file with it. scripts/build-bridge.mjs inlines this file as one marked block into both
+ * bridge.mjs and vite-plugin.mjs, and writes the block's sha256 into bridge.mjs (INJECTOR_SHA256). Injector skew rule: a bridge signs a pull request's vendored
+ * package only if the package's vite-plugin.mjs holds a block with that same sha256; if not, it refuses with "injector changed - install a bridge release with it
+ * first". The names this file exports are listed in the import lines of bridge.ts and vitePlugin.ts, which must be identical.
+ *
+ * Imports: only `normalizeOrigin` (from bridge.ts), which both built files already have in scope.
+ */
 const DEFAULT_LINE = /^export const DEFAULT_ALLOWED_ORIGINS = \[\];$/gm;
 /**
  * The bridge source with `DEFAULT_ALLOWED_ORIGINS` set to the given origins. Each origin is checked with the bridge's own
  * `normalizeOrigin` (and must already be written the way it returns it). Throws if the one line is not found exactly once.
  */
-export function injectDefaultAllowedOrigins(source, origins = []) {
+function injectDefaultAllowedOrigins(source, origins = []) {
     for (const o of origins) {
         if (normalizeOrigin(o) !== o)
             throw new Error(`"${o}" is not written the plain way.`);
@@ -41,6 +49,7 @@ const SHIP_ORIGIN_LINE = /^export const SHIP_ORIGIN = "";$/gm;
 const UPDATE_KEYS_LINE = /^export const UPDATE_KEYS = \[\];$/gm;
 const GILBAPP_REMOTE_LINE = /^export const GILBAPP_REMOTE = "";$/gm;
 const LIVE_SIG_URL_LINE = /^export const LIVE_SIG_URL = "";$/gm;
+const PLATFORM_REMOTE_LINE = /^export const PLATFORM_REMOTE = "";$/gm;
 const KEY_ID = /^[a-z0-9-]{1,32}$/;
 const KEY_B64 = /^[A-Za-z0-9+/]{43}=$/;
 /** An https address with no credentials, no spaces and no leading dash, or a thrown error naming `what`. */
@@ -94,7 +103,7 @@ const replaceOnce = (source, re, shown, line) => {
  * `UPDATE_ORIGIN` and `UPDATE_KEYS` from `updateOrigin` and `updateKeys` (absent: left empty). Values are written with JSON.stringify.
  * Every line must be found exactly once, and every input is checked, or this throws. Pure: a signing script calls it to get the same bytes.
  */
-export function injectBridge(source, o = {}) {
+function injectBridge(source, o = {}) {
     const { origin, keys } = checkUpdateOptions(o);
     let out = injectDefaultAllowedOrigins(source, o.allowedOrigins ?? []);
     if (o.shipOrigin !== undefined && o.shipOrigin !== "") {
@@ -111,15 +120,25 @@ export function injectBridge(source, o = {}) {
         out = replaceOnce(out, GILBAPP_REMOTE_LINE, 'export const GILBAPP_REMOTE = "";', `export const GILBAPP_REMOTE = ${JSON.stringify(checkHttpsAddress(o.signRemote, "signRemote"))};`);
     if (o.liveSigUrl !== undefined && o.liveSigUrl !== "")
         out = replaceOnce(out, LIVE_SIG_URL_LINE, 'export const LIVE_SIG_URL = "";', `export const LIVE_SIG_URL = ${JSON.stringify(checkHttpsAddress(o.liveSigUrl, "liveSigUrl"))};`);
+    if (o.platformRemote !== undefined && o.platformRemote !== "")
+        out = replaceOnce(out, PLATFORM_REMOTE_LINE, 'export const PLATFORM_REMOTE = "";', `export const PLATFORM_REMOTE = ${JSON.stringify(checkHttpsAddress(o.platformRemote, "platformRemote"))};`);
     out = replaceOnce(out, UPDATE_ORIGIN_LINE, 'export const UPDATE_ORIGIN = "";', `export const UPDATE_ORIGIN = ${JSON.stringify(origin)};`);
     out = replaceOnce(out, UPDATE_KEYS_LINE, "export const UPDATE_KEYS = [];", `export const UPDATE_KEYS = ${JSON.stringify(keys)};`);
     return out;
 }
+
+return { injectBridge, injectDefaultAllowedOrigins };
+})();
+/** The name the file is served under. `bridgeCommands()` builds its URL from the same name. */
+export const BRIDGE_FILE_NAME = "claude-code-bridge.mjs";
+/** The bridge inside this package. */
+export const BRIDGE_SOURCE = fileURLToPath(new URL("./bridge.mjs", import.meta.url));
+export { injectBridge, injectDefaultAllowedOrigins };
 /** @returns {import("vite").Plugin} */
 export function claudeCodeBridgeFile(opts = {}) {
-    const inject = { allowedOrigins: opts.defaultAllowedOrigins ?? opts.allowedOrigins ?? [], updateOrigin: opts.updateOrigin, updateKeys: opts.updateKeys, shipOrigin: opts.shipOrigin, signRemote: opts.signRemote, liveSigUrl: opts.liveSigUrl };
+    const inject = { allowedOrigins: opts.defaultAllowedOrigins ?? opts.allowedOrigins ?? [], updateOrigin: opts.updateOrigin, updateKeys: opts.updateKeys, shipOrigin: opts.shipOrigin, signRemote: opts.signRemote, liveSigUrl: opts.liveSigUrl, platformRemote: opts.platformRemote };
     // Refuse a bad origin or key at start-up, before any file is read.
-    injectBridge('export const DEFAULT_ALLOWED_ORIGINS = [];\nexport const UPDATE_ORIGIN = "";\nexport const SHIP_ORIGIN = "";\nexport const GILBAPP_REMOTE = "";\nexport const LIVE_SIG_URL = "";\nexport const UPDATE_KEYS = [];', inject);
+    injectBridge('export const DEFAULT_ALLOWED_ORIGINS = [];\nexport const UPDATE_ORIGIN = "";\nexport const SHIP_ORIGIN = "";\nexport const GILBAPP_REMOTE = "";\nexport const LIVE_SIG_URL = "";\nexport const PLATFORM_REMOTE = "";\nexport const UPDATE_KEYS = [];', inject);
     const file = () => Buffer.from(injectBridge(readFileSync(BRIDGE_SOURCE, "utf8"), inject), "utf8");
     let base = "/";
     return {

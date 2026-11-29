@@ -3,15 +3,15 @@
  * person's click and typed confirmation to the signing. It is the sibling of the ship book in approvedActions.ts and follows its rules: the agent can only ASK; only a
  * pairing made directly from the ship origin may ask or approve; the click does NOT sign, it opens a challenge (signConfirm.ts) that only the page can answer.
  *
- * Shape of one request: `checking` (the bridge's own GilbApp worktree is made and the bytes and versions are worked out in the confined child: signWorktree.ts
- * prepareSigning) -> `ready` (a card) -> approve -> `confirm` (a challenge; nothing runs) -> confirm from the page -> `running` (signNow: the bytes again, then the key)
- * -> `done` with the result, or `refused`/`declined`/`expired`. The worktree is removed whenever a request ends, whichever way.
+ * Shape of one request: `checking` (the commit is fetched into the bridge's own bare cache and the bytes, the release anchor and the versions are worked out from git
+ * objects alone: signCommit.ts prepareSigning; no repository code runs and no worktree is made) -> `ready` (a card) -> approve -> `confirm` (a challenge; nothing runs)
+ * -> confirm from the page -> `running` (signNow: the bytes again from the cache, then the key) -> `done` with the result, or `refused`/`declined`/`expired`.
  *
  * This file imports only TYPES: the functions it uses are handed in (`ops`), so the build inlines it after the modules it works with without any link between them, and a
- * test can run it on fakes. It never holds the key, a nonce, or the child's output: the result has the version, the hashes, the key id and the signature file's text.
+ * test can run it on fakes. It never holds the key or a nonce: the result has the version, the hashes, the key id and the signature file's text.
  */
 import crypto from "node:crypto";
-import type { SignBytesConfig, ServedBytes, Res } from "./signWorktree.js";
+import type { SignCommitConfig, ServedBytes, Release, Res } from "./signCommit.js";
 import type { SignRes, PinnedUpdateKey, SignedRecord } from "./signer.js";
 import type { createConfirmBook } from "./signConfirm.js";
 
@@ -28,9 +28,9 @@ const REQUEST_ID = /^[0-9a-f]{24}$/;
 
 /** What the book needs from the signing modules; the bridge hands in the real ones, a test hands in fakes. */
 export interface SignOps {
-  prepareSigning(cfg: SignBytesConfig, a: { requestId: string; branch: string; sha: string; version: string; sha256?: string | undefined }): Promise<Res<{ dir: string; served: ServedBytes; mainVersion: string; liveVersion: string }>>;
-  computeServed(cfg: SignBytesConfig, dir: string): Promise<Res<{ served: ServedBytes; confined: boolean }>>;
-  removeWorktree(cfg: SignBytesConfig, dir: string): Promise<Res>;
+  prepareSigning(cfg: SignCommitConfig, a: { branch: string; sha: string; version: string; sha256?: string | undefined }): Promise<Res<{ served: ServedBytes; release: Release; mainVersion: string; liveVersion: string }>>;
+  /** The bytes again from the objects already fetched (no network): used just before the key is read. */
+  computeBytes(cfg: SignCommitConfig, a: { sha: string; version: string }): Promise<Res<{ served: ServedBytes }>>;
   signNow: (a: Parameters<typeof import("./signer.js").signNow>[0]) => Promise<SignRes<{ record: SignedRecord }>>;
   keyFileCheck(file: string, o?: { platform?: string | undefined; uid?: number | undefined }): SignRes<{ size: number }>;
   signKindOffered(platform: string): { offered: true } | { offered: false; reason: string };
@@ -43,8 +43,8 @@ export interface SignOps {
 
 export interface SignBookOptions {
   ops: SignOps;
-  /** Where the work happens and how (repo, sign root, remote, git runner, child runner, live address, sandbox). Empty remote or live address: not offered. */
-  cfg: SignBytesConfig;
+  /** Where the work happens and how (the two bare caches, remotes, git runner, injector, live address). An empty remote, platform remote, injector hash or live address: not offered. */
+  cfg: SignCommitConfig;
   /** The one origin an approving pairing was made from (empty: nobody may ask or approve). */
   shipOrigin: string;
   keyPath: string;
@@ -71,13 +71,15 @@ type Status = "checking" | "refused" | "ready" | "confirm" | "running" | "done" 
 export interface SignCard {
   requestId: string; kind: string; project: string; session: string;
   branch: string; headSha: string; version: string; sha256: string; sha8: string; size: number; liveVersion: string; mainVersion: string;
+  /** The release-match result: the GilbPlatformCode main commit the vendored bridge file was proven to equal. */
+  release: string;
   expiresAt: string; hash: string; buttons: string[];
 }
 export interface SignResult { requestId: string; kind: string; version: string; sha256: string; headSha: string; keyId: string; sigJson: string; sigJsonSha256: string; verified: true }
 interface Action {
   requestId: string; args: { branch: string; sha: string; version: string; sha256?: string };
   projectId: string; sessionId: string; owner: string; status: Status; reason?: string; createdAt: string; exp: number; hash: string; nonce: string; used: boolean;
-  dir?: string; served?: ServedBytes; mainVersion?: string; liveVersion?: string; card?: SignCard | undefined; result?: SignResult; cleaned: boolean;
+  served?: ServedBytes; release?: Release; mainVersion?: string; liveVersion?: string; card?: SignCard | undefined; result?: SignResult;
 }
 export type SignRequestOutcome = { ok: true; requestId: string; status: "pending" } | { ok: false; reason: string };
 export type SignApproveOutcome = { ok: true; status: "confirm"; challengeId: string; nonce: string; notBefore: number; expiresAt: number; sha8: string } | { ok: false; status: number; error: string };
@@ -101,13 +103,14 @@ export function createSignBook(o: SignBookOptions) {
   const actions = new Map<string, Action>();
   const calls = new Map<string, number>();
   const work = new Map<string, Promise<unknown>>();
-  const cleanups = new Set<Promise<unknown>>();
 
-  /** Why this computer cannot sign right now, or "": the build gave no origin, keys, repository or live address; no sandbox on this platform; the state folder is writable by a turn; or the key file fails the file checks. Asked afresh each time; the answer to a caller is always CANNOT_SIGN. */
+  /** Why this computer cannot sign right now, or "": the build gave no origin, keys, repository, platform repository, injector hash or live address; not macOS; the state folder is writable by a turn; or the key file fails the file checks. Asked afresh each time; the answer to a caller is always CANNOT_SIGN. */
   function problem(): string {
     if (!o.shipOrigin) return "no ship origin is set in this build";
     if (!o.updateOrigin || o.updateKeys.length === 0) return "this build has no update origin or pinned update keys";
     if (!cfg.remote) return "no app repository address is set";
+    if (!cfg.platformRemote) return "no GilbPlatformCode address is set";
+    if (!cfg.injector.sha256) return "this build has no injector hash";
     if (!cfg.liveSigUrl) return "no live signature address is set";
     const k = ops.signKindOffered(platform);
     if (!k.offered) return k.reason;
@@ -118,21 +121,11 @@ export function createSignBook(o: SignBookOptions) {
   }
   const cannot = (why: string, where: string): string => { log(`bridge.sign refused (${where}): ${why}`); return CANNOT_SIGN; };
 
-  /** Removes a request's worktree once (idempotent). Tracked so a test can wait for it. */
-  function cleanup(a: Action): void {
-    if (a.cleaned || !a.dir) return;
-    a.cleaned = true;
-    const dir = a.dir;
-    const p = ops.removeWorktree(cfg, dir).then((r) => { if (!r.ok) log(`bridge.sign: could not remove ${a.requestId.slice(0, 8)}'s worktree: ${r.reason}`); }, () => { log("bridge.sign: removing a worktree failed"); });
-    cleanups.add(p);
-    void p.finally(() => cleanups.delete(p));
-  }
-  /** Ends a request: sets the state and removes its worktree. */
+  /** Ends a request: sets the state. Nothing is left on disk per request (the caches are shared). */
   function end(a: Action, status: Status, reason?: string): void {
     a.status = status;
     if (reason) a.reason = reason;
     a.card = status === "done" ? a.card : undefined;
-    cleanup(a);
   }
   function sweep(): void {
     const t = now().getTime();
@@ -144,11 +137,11 @@ export function createSignBook(o: SignBookOptions) {
     while (actions.size > MAX_KEPT) {
       const old = [...actions.values()].find((a) => a.status !== "running" && a.status !== "ready" && a.status !== "checking" && a.status !== "confirm");
       if (!old) break;
-      cleanup(old); actions.delete(old.requestId); ops.confirmBook.close(old.requestId);
+      actions.delete(old.requestId); ops.confirmBook.close(old.requestId);
     }
   }
 
-  /** Runs the signing of a confirmed request in the background: the bytes again in the confined child, then the key; the result (or the refusal) lands on the request, and its worktree is removed. */
+  /** Runs the signing of a confirmed request in the background: the bytes again from the cache, then the key; the result (or the refusal) lands on the request. */
   function startSigning(a: Action): void {
     a.status = "running";
     const served = a.served!;
@@ -156,7 +149,7 @@ export function createSignBook(o: SignBookOptions) {
         try {
           const s = await ops.signNow({
             lockFile: o.lockFile, keyPath: o.keyPath, updateKeys: o.updateKeys, origin: o.updateOrigin, card: served, timeoutMs: o.signTimeoutMs, minBridge: o.minBridge,
-            recompute: () => ops.computeServed(cfg, a.dir ?? ""), platform, ...(o.now ? { now: o.now() } : {}),
+            recompute: () => ops.computeBytes(cfg, { sha: a.args.sha, version: a.args.version }), platform, ...(o.now ? { now: o.now() } : {}),
           });
           if (!s.ok) { end(a, "refused", `${s.reason} (nothing was signed)`); log(`bridge.sign: not signed: ${s.reason}`); return; }
           const text = `${JSON.stringify(s.record, null, 2)}\n`;
@@ -177,7 +170,7 @@ export function createSignBook(o: SignBookOptions) {
     /** Does this book know that request id (so the shared routes can send it here)? */
     has(requestId: unknown): boolean { return typeof requestId === "string" && actions.has(requestId); },
 
-    /** The request tool: only asks. Strict arguments, the same approver rule as a ship (the pairing's real origin is the ship origin), then the worktree and the bytes are made after this answers. */
+    /** The request tool: only asks. Strict arguments, the same approver rule as a ship (the pairing's real origin is the ship origin), then the fetch and the bytes are made after this answers. */
     request(args: unknown, s: SignSession, callId: string): SignRequestOutcome {
       const made = (calls.get(callId) ?? 0) + 1;
       if (calls.size >= 1000 && !calls.has(callId)) calls.delete(calls.keys().next().value as string);
@@ -200,23 +193,23 @@ export function createSignBook(o: SignBookOptions) {
       const a: Action = {
         requestId, args: { branch: a0.branch as string, sha: a0.sha as string, version: a0.version as string, ...(a0.sha256 !== undefined ? { sha256: a0.sha256 as string } : {}) },
         projectId: s.projectId, sessionId: s.sessionId, owner: s.owner, status: "checking", createdAt: now().toISOString(), exp: now().getTime() + ttl, hash: "",
-        nonce: (o.newNonce ?? (() => crypto.randomBytes(32).toString("hex")))(), used: false, cleaned: false,
+        nonce: (o.newNonce ?? (() => crypto.randomBytes(32).toString("hex")))(), used: false,
       };
       actions.set(requestId, a);
       work.set(requestId, (async () => {
         let r: Awaited<ReturnType<SignOps["prepareSigning"]>>;
-        try { r = await ops.prepareSigning(cfg, { requestId, branch: a.args.branch, sha: a.args.sha, version: a.args.version, sha256: a.args.sha256 }); }
+        try { r = await ops.prepareSigning(cfg, { branch: a.args.branch, sha: a.args.sha, version: a.args.version, sha256: a.args.sha256 }); }
         catch (e) { r = { ok: false, reason: `the check could not run: ${(e as Error).message}` }; }
-        if (r.ok) { a.dir = r.dir; }
-        if (a.status !== "checking") { cleanup(a); return; } // cancelled or expired while the checks ran: that stands, and the worktree goes
+        if (a.status !== "checking") return; // cancelled or expired while the checks ran: that stands
         if (!r.ok) { a.status = "refused"; a.reason = r.reason; return; }
-        a.served = r.served; a.mainVersion = r.mainVersion; a.liveVersion = r.liveVersion;
+        a.served = r.served; a.release = r.release; a.mainVersion = r.mainVersion; a.liveVersion = r.liveVersion;
         a.exp = now().getTime() + ttl;
         // The hash binds the card to this request, this session, the commit, the version and the bridge's own hash of the bytes, with a one-use nonce.
-        a.hash = sha256Hex(canon({ kind: SIGN_KIND, args: a.args, project: a.projectId, session: a.sessionId, head: a.args.sha, version: a.args.version, sha256: r.served.sha256, size: r.served.size, main: r.mainVersion, live: r.liveVersion, nonce: a.nonce, exp: a.exp }));
+        a.hash = sha256Hex(canon({ kind: SIGN_KIND, args: a.args, project: a.projectId, session: a.sessionId, head: a.args.sha, version: a.args.version, sha256: r.served.sha256, size: r.served.size, main: r.mainVersion, live: r.liveVersion, release: r.release.platformCommit, nonce: a.nonce, exp: a.exp }));
         a.card = {
           requestId, kind: SIGN_KIND, project: a.projectId, session: a.sessionId, branch: a.args.branch, headSha: a.args.sha.slice(0, 12), version: a.args.version,
           sha256: r.served.sha256, sha8: r.served.sha256.slice(0, 8), size: r.served.size, liveVersion: r.liveVersion, mainVersion: r.mainVersion,
+          release: `matches GilbPlatformCode main at ${r.release.platformCommit.slice(0, 12)}`,
           expiresAt: new Date(a.exp).toISOString(), hash: a.hash, buttons: ["Yes, sign", "No"],
         };
         a.status = "ready";
@@ -224,10 +217,9 @@ export function createSignBook(o: SignBookOptions) {
       return { ok: true, requestId, status: "pending" };
     },
 
-    /** TEST/INTERNAL: resolves when a request's checks (or run) and every worktree removal have finished. */
+    /** TEST/INTERNAL: resolves when a request's checks (or run) have finished. */
     async settled(requestId?: string): Promise<void> {
       if (requestId) await work.get(requestId);
-      while (cleanups.size > 0) await Promise.all([...cleanups]);
     },
 
     /** What `action_status` shows: the state and, at the end, the result. Never a nonce or the hash. Only the session's own owner sees it. */
@@ -269,7 +261,7 @@ export function createSignBook(o: SignBookOptions) {
 
     /**
      * The typed confirmation. `channel` is set by the route that calls this ("page"); no chat tool reaches it, and the confirm book refuses anything else. Any failure
-     * ENDS the request (no second challenge) and removes its worktree. A pass runs the signing (the bytes again, then the key) and the result is read with status.
+     * ENDS the request (no second challenge). A pass runs the signing (the bytes again, then the key) and the result is read with status.
      */
     async confirm(requestId: unknown, challengeId: unknown, nonce: unknown, sha8: unknown, who: { pairingOrigin: string | null; owner: string }, channel: string): Promise<SignConfirmOutcome> {
       if (!o.shipOrigin || who.pairingOrigin !== o.shipOrigin) { log("bridge.sign confirmation refused: the pairing's origin is not the ship origin."); return { ok: false, status: 403, error: "This page may not confirm a signing." }; }
@@ -283,7 +275,7 @@ export function createSignBook(o: SignBookOptions) {
       return { ok: true, status: "running" };
     },
 
-    /** The person's "no", or a cancel of a request still being checked (its owner only). The worktree is removed. */
+    /** The person's "no", or a cancel of a request still being checked (its owner only). */
     decline(requestId: unknown, owner: string): boolean {
       const a = typeof requestId === "string" ? actions.get(requestId) : undefined;
       if (!a || a.owner !== owner || (a.status !== "ready" && a.status !== "checking" && a.status !== "confirm")) return false;

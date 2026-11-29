@@ -35,7 +35,7 @@ describe("the default signing key path", () => {
     const b = createBridge({
       port: 0, claudeBin: FAKE, allowedOrigins: [GOOD], workDir: path.join(dir, "work"), home, workspace: fs.realpathSync.native(ws), stateDir, codePlatform: "darwin",
       codeEnvExtraPrefixes: ["FAKE_"], env: { ...process.env, FAKE_CLAUDE_LOG: path.join(dir, "claude.log") }, sandboxWritableAreas: [], shipOrigin: GOOD, signProjects: ["p1"],
-      updateDeps: { keys: [{ id: "bu1", key: "A".repeat(43) + "=" }], origin: GOOD }, signRemote: "https://repo.example.test/a.git", signLiveUrl: "https://live.example.test/s.json",
+      updateDeps: { keys: [{ id: "bu1", key: "A".repeat(43) + "=" }], origin: GOOD }, signRemote: "https://repo.example.test/a.git", signPlatformRemote: "https://platform.example.test/c.git", signLiveUrl: "https://live.example.test/s.json",
       signOps: { signKindOffered: () => ({ offered: true }), keyFileCheck: (f) => { asked.push(f); return { ok: false, reason: "missing" }; } }, ...extra,
     });
     bridges.push(b); await b.start();
@@ -77,6 +77,8 @@ describe("~/.base-deploy is closed to every code turn", () => {
     for (const rule of [`Read(/${dir})`, `Read(/${dir}/**)`, `Edit(/${dir})`, `Edit(/${dir}/**)`]) expect(s.permissions.deny, rule).toContain(rule);
   });
   it("the rule helper writes both the folder and what is in it, for Read and for Edit", () => {
-    expect(fileToolDenyRules([path.join(HOME, ".base-deploy")]).slice(0, 4)).toEqual([`Read(/${HOME}/.base-deploy)`, `Read(/${HOME}/.base-deploy/**)`, `Edit(/${HOME}/.base-deploy)`, `Edit(/${HOME}/.base-deploy/**)`]);
+    // The bridge writes `/` + the host's own path (path.join), as every other Read rule does (lockKeys.test.mjs); a literal "/" in the expectation broke on Windows.
+    const dir0 = path.join(HOME, ".base-deploy");
+    expect(fileToolDenyRules([path.join(HOME, ".base-deploy")]).slice(0, 4)).toEqual([`Read(/${dir0})`, `Read(/${dir0}/**)`, `Edit(/${dir0})`, `Edit(/${dir0}/**)`]);
   });
 });

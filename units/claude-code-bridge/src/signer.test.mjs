@@ -1,21 +1,23 @@
 // @vitest-environment node
 // The bridge's own signer (0.4.3, batch 3, S4 items 1-3): key file checks before any read, pinned-key match, canonical text, lock, timeout, B13 recompute order.
 // Throwaway ed25519 keys made at test time; temp folders only; the real ~/.base-deploy and ~/.ssh are never touched. The byte computation is a fake `recompute` here
-// (the real confined child is tested in signSandbox.test.mjs, macOS).
-// Spec: B17 recompute before key, B18 key file checks, B19 output scan (signWorktree), B25 one signing at a time, B26 timeout, contract = GilbApp's verifier and format (S0).
+// (the real pipeline from git objects is tested in signCommit.test.mjs).
+// Spec: B17 recompute before key, B18 key file checks, B25 one signing at a time, B26 timeout, contract = GilbApp's verifier and format (S0).
 import { afterEach, describe, expect, it, vi } from "vitest";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import * as S from "./signer.ts";
-import * as W from "./signWorktree.ts";
+import * as W from "./signCommit.ts";
 import { verifyUpdateManifest, updateSignedText, fileMatchesManifest } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
-import { makeTmp, throwawayKey, TEXT, SHA256, setupRepo, cfgOf, args, write } from "./signFixture.mjs";
+import { makeTmp, throwawayKey, write } from "./signFixture.mjs";
 
 const posix = process.platform !== "win32";
 const ORIGIN = "https://app.example.test";
+const TEXT = 'export const BRIDGE_BUILD = "0.4.3";\n';
+const SHA256 = crypto.createHash("sha256").update(TEXT).digest("hex");
 const SERVED = { sha256: SHA256, size: Buffer.byteLength(TEXT), version: "0.4.3" };
 const NOW = new Date("2026-11-29T12:34:56.789Z");
 
@@ -38,7 +40,7 @@ function spyOpens() {
   return seen;
 }
 const base = (k, f, over = {}) => ({ keyPath: f, updateKeys: [k.pin], origin: ORIGIN, served: SERVED, now: NOW, ...over });
-const okRecompute = (served = SERVED) => async () => ({ ok: true, confined: true, served });
+const okRecompute = (served = SERVED) => async () => ({ ok: true, served });
 const signArgs = (k, f, over = {}) => ({ lockFile: path.join(T(), "sign.lock"), keyPath: f, updateKeys: [k.pin], origin: ORIGIN, card: SERVED, recompute: okRecompute(), now: NOW, timeoutMs: 5000, ...over });
 
 describe.skipIf(!posix)("signer: the key and the signature", () => {
@@ -156,11 +158,9 @@ describe.skipIf(!posix)("signNow: the act", () => {
       expect(r.reason).toMatch(/changed after the card was made/);
       expect(seen.filter((p) => p === f)).toEqual([]);
     });
-    it("aborts when the computation itself failed, and when it was not confined, and never opens the key", async () => {
+    it("aborts when the computation itself failed, and never opens the key", async () => {
       const k = throwawayKey(); const f = keyFile(k.pem); const seen = spyOpens();
       expect((await S.signNow(signArgs(k, f, { recompute: async () => ({ ok: false, reason: "the child failed" }) }))).reason).toBe("the child failed");
-      expect((await S.signNow(signArgs(k, f, { recompute: async () => ({ ok: true, confined: false, served: SERVED }) }))).reason).toMatch(/only with the byte computation confined/);
-      expect((await S.signNow(signArgs(k, f, { recompute: async () => ({ ok: true, served: SERVED }) }))).reason).toMatch(/confined/);
       expect(seen.filter((p) => p === f)).toEqual([]);
     });
     it("signs when the bytes are the card's", async () => {
@@ -206,7 +206,7 @@ describe.skipIf(!posix)("signNow: the act", () => {
     });
     it("two signings started together: one runs, the other is refused", async () => {
       const k = throwawayKey(); const f = keyFile(k.pem);
-      const slow = async () => { await new Promise((r) => setTimeout(r, 200)); return { ok: true, confined: true, served: SERVED }; };
+      const slow = async () => { await new Promise((r) => setTimeout(r, 200)); return { ok: true, served: SERVED }; };
       const a = signArgs(k, f, { recompute: slow });
       const [x, y] = await Promise.all([S.signNow(a), S.signNow(a)]);
       expect([x.ok, y.ok].sort()).toEqual([false, true]);
@@ -215,41 +215,46 @@ describe.skipIf(!posix)("signNow: the act", () => {
 
   describe("B26: the overall time limit", () => {
     // Spec: B26 — a computation that never ends is cut off, nothing is signed, the lock is freed and the key was never read
-    it("stops a recompute that never ends", async () => {
-      const k = throwawayKey(); const f = keyFile(k.pem); const a = signArgs(k, f, { timeoutMs: 300, recompute: () => new Promise(() => {}) });
+    const LATE = { ok: false, reason: "signing took too long and was stopped; nothing was signed" };
+    it("answers at the limit while a step is still running, and the lock stays until that step has stopped", async () => {
+      const k = throwawayKey(); const f = keyFile(k.pem); let finish;
+      const a = signArgs(k, f, { timeoutMs: 200, recompute: () => new Promise((r) => { finish = () => r({ ok: true, served: SERVED }); }) });
       const seen = spyOpens(); const t0 = Date.now();
-      const r = await S.signNow(a);
-      expect(r).toEqual({ ok: false, reason: "signing took too long and was stopped; nothing was signed" });
+      expect(await S.signNow(a)).toEqual(LATE);
       expect(Date.now() - t0).toBeLessThan(3000);
-      expect(fs.existsSync(a.lockFile)).toBe(false);
+      expect(fs.existsSync(a.lockFile)).toBe(true); // the work has not stopped, so a second signing cannot overlap it
+      expect(await S.signNow(a)).toMatchObject({ ok: false, reason: expect.stringMatching(/another signing is running/) });
+      finish();
+      await vi.waitFor(() => expect(fs.existsSync(a.lockFile)).toBe(false));
+      expect(seen.filter((p) => p === f)).toEqual([]); // F5: the key was never opened after the limit
+    });
+    it("a slow step that ends AFTER the limit does not go on to open the key or sign", async () => {
+      const k = throwawayKey(); const f = keyFile(k.pem);
+      const a = signArgs(k, f, { timeoutMs: 100, recompute: async () => { await new Promise((r) => setTimeout(r, 400)); return { ok: true, served: SERVED }; } });
+      const seen = spyOpens();
+      expect(await S.signNow(a)).toEqual(LATE);
+      await vi.waitFor(() => expect(fs.existsSync(a.lockFile)).toBe(false), { timeout: 3000 });
       expect(seen.filter((p) => p === f)).toEqual([]);
+    });
+    it("a step that finishes inside the limit still signs", async () => {
+      const k = throwawayKey(); const f = keyFile(k.pem);
+      const a = signArgs(k, f, { timeoutMs: 2000, recompute: async () => { await new Promise((r) => setTimeout(r, 50)); return { ok: true, served: SERVED }; } });
+      expect((await S.signNow(a)).ok).toBe(true);
+      expect(fs.existsSync(a.lockFile)).toBe(false);
     });
   });
 
-  describe("the kind is offered only where signing is confined", () => {
-    // Spec: S4 item 0 — Windows and Linux without sandbox-exec: bridge.sign is not offered, plainly
-    it.each([["win32", () => true], ["linux", () => true], ["darwin", () => false]])("%s: not offered with the plain reason", (platform, exists) => {
-      expect(W.signKindOffered(platform, exists)).toEqual({ offered: false, reason: "signing needs macOS on this version" });
+  describe("the kind is offered only on macOS", () => {
+    // Spec: the key file's checks and the person's key folder are the macOS ones; Windows and Linux: bridge.sign is not offered, plainly
+    it.each(["win32", "linux"])("%s: not offered with the plain reason", (platform) => {
+      expect(W.signKindOffered(platform)).toEqual({ offered: false, reason: "signing needs macOS on this version" });
     });
-    it("darwin with sandbox-exec present is offered", () => {
-      expect(W.signKindOffered("darwin", () => true)).toEqual({ offered: true });
+    it("darwin is offered", () => {
+      expect(W.signKindOffered("darwin")).toEqual({ offered: true });
     });
     it("the signing act itself refuses on Windows", async () => {
       const k = throwawayKey(); expect(await S.signNow(signArgs(k, keyFile(k.pem), { platform: "win32" }))).toEqual({ ok: false, reason: "signing needs macOS on this version" });
     });
-  });
-});
-
-describe("B19: output that looks like a key is thrown away (the byte computation)", () => {
-  // Spec: B19 — "PRIVATE KEY" or "BEGIN" in the child's stdout or stderr aborts, and the text is not in the answer
-  it.each([["stdout", "leakout"], ["stderr", "leakerr"]])("refuses a child that prints it on %s", async (_n, mode) => {
-    const s = setupRepo(T(), { mode });
-    const c = cfgOf(T(), s);
-    const r = await W.prepareSigning(c, args(s));
-    expect(r.ok).toBe(false);
-    expect(r.reason).toMatch(/shaped like a key/);
-    expect(JSON.stringify(r)).not.toMatch(/PRIVATE KEY|BEGIN/);
-    expect(fs.existsSync(W.worktreeDir(c.signRoot, args(s).requestId))).toBe(false);
   });
 });
 

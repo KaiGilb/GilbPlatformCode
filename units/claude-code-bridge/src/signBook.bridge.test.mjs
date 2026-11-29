@@ -1,20 +1,18 @@
 // @vitest-environment node
 // bridge.sign through the running bridge (0.4.3, batch 3, S5). REAL: the bridge, its HTTP routes, its MCP tools, the key file checks. In the first group the signing
 // modules' effects are stand-ins (MOCK, platform-neutral; the key file checks are real so those run off Windows). In the last group, on macOS, EVERYTHING is real
-// but the app repository (a local bare origin with a stand-in scripts/bridge-selfupdate.mjs, a GUESS) and a throwaway key pinned as an update key: request, card,
-// approve, challenge, confirm, signature that the bridge's own verifier accepts. Nothing leaves this computer; no real key is touched.
+// but the two remotes (local bare repositories standing in for the app and for GilbPlatformCode, with a vendored package made in the test) and a throwaway key pinned as
+// an update key: request, card, approve, challenge, confirm, signature that the bridge's own verifier accepts. Nothing leaves this computer; no real key is touched.
 // Spec: B23 relay pairing refused; B20 the click opens a challenge, the page confirms; a chat tool can never approve or confirm; ship.backend stays one click.
 import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBridge, verifyUpdateManifest } from "../bridge/bridge.mjs";
-import * as W from "./signWorktree.ts";
 import { removeTestDir } from "./testTeardown.mjs";
 import { makeOpenSshKey } from "./shipKeyFixture.mjs";
-import { setupRepo, throwawayKey, liveFetch, SHA256, TEXT, ID } from "./signFixture.mjs";
+import { makeWorld, injectOf, expectedBytes, liveFetch, sha256Hex } from "./signFixture.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -24,7 +22,8 @@ const CANNOT = "this computer cannot sign; ask Kai";
 const BRANCH = "vendor/bridge-0-4-3";
 const SHA = "c".repeat(40);
 const posix = process.platform !== "win32";
-const mac = process.platform === "darwin" && fs.existsSync(W.SANDBOX_EXEC);
+const mac = process.platform === "darwin";
+const SHA256 = "abcdef0123456789".repeat(4);
 
 let dir, home, stateDir, ws, logFile;
 const bridges = [];
@@ -48,13 +47,12 @@ function putSignKey(pem, mode = 0o600) {
 }
 const FAKE_SERVED = { sha256: SHA256, size: 100, version: "0.4.3" };
 /** MOCK effects of the signing modules: platform neutral, no git, no child, no key reads; signNow keeps the real order (recompute, then the "key"). */
-function mockOps(rec = { removed: [], signs: 0 }) {
+function mockOps(rec = { signs: 0 }) {
   return {
     rec,
     signKindOffered: () => ({ offered: true }),
-    async prepareSigning(_cfg, a) { return { ok: true, dir: `/fake/${a.requestId.slice(0, 8)}`, served: FAKE_SERVED, mainVersion: "0.4.1", liveVersion: "0.4.2" }; },
-    async computeServed() { return { ok: true, confined: true, served: FAKE_SERVED }; },
-    async removeWorktree(_c, d) { rec.removed.push(d); return { ok: true }; },
+    async prepareSigning() { return { ok: true, served: FAKE_SERVED, release: { platformCommit: "d".repeat(40) }, mainVersion: "0.4.1", liveVersion: "0.4.2" }; },
+    async computeBytes() { return { ok: true, served: FAKE_SERVED }; },
     async signNow(a) { rec.signs++; const again = await a.recompute(); if (!again.ok) return again; return { ok: true, record: { version: "0.4.3", sha256: SHA256, size: 100, signedAt: "2026-11-29T00:00:00Z", keyId: "bu1", signature: "s".repeat(88) } }; },
   };
 }
@@ -64,7 +62,7 @@ async function start({ opts = {} } = {}) {
   const b = createBridge({
     port: 0, claudeBin: FAKE, allowedOrigins: [GOOD, RELAY], workDir: path.join(dir, "work"), home, workspace: ws, stateDir, codePlatform: "darwin",
     codeEnvExtraPrefixes: ["FAKE_"], env: { ...process.env, FAKE_CLAUDE_LOG: logFile }, sandboxWritableAreas: [], shipOrigin: GOOD, shipProjects: ["p1"], signProjects: ["p1"],
-    signKeyPath: signKey(), updateDeps: { keys: [PIN], origin: GOOD }, signRemote: "https://repo.example.test/app.git", signLiveUrl: "https://live.example.test/sig.json", ...opts,
+    signKeyPath: signKey(), updateDeps: { keys: [PIN], origin: GOOD }, signRemote: "https://repo.example.test/app.git", signPlatformRemote: "https://platform.example.test/code.git", signLiveUrl: "https://live.example.test/sig.json", ...opts,
   });
   bridges.push(b);
   await b.start();
@@ -103,7 +101,7 @@ describe.skipIf(!posix)("bridge.sign through the bridge, effects MOCK", () => {
       ["mode 0644", () => putSignKey("x".repeat(100), 0o644)],
       ["an empty file", () => putSignKey("", 0o600)],
       ["a symlink", () => { fs.mkdirSync(path.dirname(signKey()), { recursive: true }); fs.writeFileSync(path.join(dir, "real"), "x".repeat(100), { mode: 0o600 }); fs.symlinkSync(path.join(dir, "real"), signKey()); }],
-    ])("%s: not listed, refused with the one sentence, no worktree made", async (_n, setup) => {
+    ])("%s: not listed, refused with the one sentence, nothing prepared", async (_n, setup) => {
       world(); setup();
       const m = mockOps();
       const a = await start({ opts: { signOps: m } });
@@ -122,15 +120,33 @@ describe.skipIf(!posix)("bridge.sign through the bridge, effects MOCK", () => {
       expect(kindsOfLastTurn()).toContain("bridge.sign");
       expect(kindsOfLastTurn()).toContain("branch, sha, version");
     });
-    it("without the host's build values (no remote, no live address, no pinned keys) it is not offered", async () => {
+    it("without the host's build values (no remote, no platform remote, no live address, no pinned keys) it is not offered", async () => {
       world(); putSignKey("x".repeat(100));
-      for (const over of [{ signRemote: "" }, { signLiveUrl: "" }, { updateDeps: { keys: [], origin: GOOD } }]) {
+      for (const over of [{ signRemote: "" }, { signPlatformRemote: "" }, { signLiveUrl: "" }, { updateDeps: { keys: [], origin: GOOD } }]) {
         const a = await start({ opts: { signOps: mockOps(), ...over } });
         const c = await pairAt(a, GOOD);
         await turn(c, REQ({ tool: "action_status", arguments: { requestId: "0".repeat(24) } }));
         expect(kindsOfLastTurn(), JSON.stringify(over)).not.toContain("bridge.sign");
         await a.bridge.close(); bridges.pop();
       }
+    });
+  });
+
+  describe("an unknown kind names only the kinds this bridge offers", () => {
+    // Spec: the refusal for a kind that does not exist lists what is offered here, so a computer that cannot sign never advertises bridge.sign
+    const KINDS = (n) => JSON.stringify(rows("reqact")[n].reply);
+    it("with signing not offered, bridge.sign is not in the list; with it offered, it is", async () => {
+      world();
+      const a = await start({ opts: { signOps: mockOps() } }); // no key file: not offered
+      const c = await pairAt(a, GOOD);
+      let n = rows("reqact").length;
+      await turn(c, REQ({ tool: "request_action", arguments: { kind: "no.such.kind", args: {} } }));
+      expect(KINDS(n)).toMatch(/unknown kind/);
+      expect(KINDS(n)).not.toContain("bridge.sign");
+      putSignKey("x".repeat(100));
+      n = rows("reqact").length;
+      await turn(c, REQ({ tool: "request_action", arguments: { kind: "no.such.kind", args: {} } }));
+      expect(KINDS(n)).toMatch(/Kinds: [^"]*bridge\.sign/);
     });
   });
 
@@ -170,7 +186,6 @@ describe.skipIf(!posix)("bridge.sign through the bridge, effects MOCK", () => {
       const st = await wait(async () => { const s = (await post(c, "/v1/actions/status", { requestId: card.requestId })).json; return s.status === "done" ? s : null; });
       expect(st.result).toMatchObject({ version: "0.4.3", sha256: SHA256, headSha: SHA, keyId: "bu1", verified: true });
       expect(m.rec.signs).toBe(1);
-      await wait(() => m.rec.removed.length === 1);
     });
     it("a body that names another channel changes nothing: the route fixes the channel to the page", async () => {
       const { c, card } = await upTo();
@@ -179,13 +194,12 @@ describe.skipIf(!posix)("bridge.sign through the bridge, effects MOCK", () => {
       const cf = await post(c, "/v1/actions/confirm", { requestId: card.requestId, challengeId: ap.json.challengeId, nonce: ap.json.nonce, sha8: SHA256.slice(0, 8), channel: "tool" });
       expect(cf.status).toBe(202); // the field is not read; there is no way to ask for the tool channel
     });
-    it("a wrong typed sha8 ends the request: 403, status refused, the worktree removed, no second challenge", async () => {
+    it("a wrong typed sha8 ends the request: 403, status refused, no second challenge", async () => {
       const { m, c, card } = await upTo();
       const ap = await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash });
       await new Promise((r) => setTimeout(r, 1100));
       expect((await post(c, "/v1/actions/confirm", { requestId: card.requestId, challengeId: ap.json.challengeId, nonce: ap.json.nonce, sha8: "00000000" })).status).toBe(403);
       expect((await post(c, "/v1/actions/status", { requestId: card.requestId })).json.status).toBe("refused");
-      await wait(() => m.rec.removed.length === 1);
       expect(m.rec.signs).toBe(0);
       expect((await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash })).status).not.toBe(202);
     });
@@ -204,10 +218,9 @@ describe.skipIf(!posix)("bridge.sign through the bridge, effects MOCK", () => {
       expect((await post(other, "/v1/actions/requests")).json.requests).toEqual([]);
       expect((await post(c, "/v1/actions/requests")).json.requests).toHaveLength(1);
     });
-    it("decline removes the worktree", async () => {
+    it("decline ends the request", async () => {
       const { m, c, card } = await upTo();
       expect((await post(c, "/v1/actions/decline", { requestId: card.requestId })).status).toBe(200);
-      await wait(() => m.rec.removed.length === 1);
     });
     it("an unpaired caller reaches no sign route", async () => {
       const { a, card } = await upTo();
@@ -267,33 +280,32 @@ describe.skipIf(!posix)("bridge.sign through the bridge, effects MOCK", () => {
   });
 });
 
-describe.skipIf(!mac)("bridge.sign end to end on macOS: real worktree, real confined child, real signer (throwaway key)", () => {
-  // Spec: S5 — request -> card -> approve -> challenge -> confirm -> a signature the bridge's own verifier accepts; the worktree is gone afterwards
-  it("signs the fixture repo's bridge file, the record verifies, and nothing of the work is left", async () => {
+describe.skipIf(!mac)("bridge.sign end to end on macOS: real fetch from git objects, real signer (throwaway key)", () => {
+  // Spec: S5 — request -> card -> approve -> challenge -> confirm -> a signature the bridge's own verifier accepts; no worktree, no child, nothing of the work left per request
+  it("signs the fixture package's bridge file, the record verifies, and only the two bare caches and git's home are left", async () => {
     world();
-    const s = setupRepo(dir, { version: "0.4.3" });
-    const k = throwawayKey("bu1");
-    putSignKey(k.pem);
-    fs.writeFileSync(path.join(dir, "fake-npm-cli.js"), `require("node:fs").mkdirSync(require("node:path").join(process.cwd(), "node_modules"), { recursive: true });\n`);
+    const w = makeWorld(path.join(dir, "fx"));
+    putSignKey(w.key.pem);
+    const inject = injectOf(w, { allowedOrigins: [], updateOrigin: GOOD });
+    const exp = sha256Hex(expectedBytes(w, inject));
     const a = await start({ opts: {
-      signRemote: s.origin, signLiveUrl: "https://live.example.test/claude-code-bridge.json", updateDeps: { keys: [k.pin], origin: GOOD },
-      signCfg: { run: W.realGit(execFile, { env: s.env }), npmCli: path.join(dir, "fake-npm-cli.js"), fetchImpl: liveFetch("0.4.2") },
+      signRemote: w.app.origin, signPlatformRemote: w.platform.origin, signAllowFileRemotes: true, signLiveUrl: "https://live.example.test/claude-code-bridge.json", updateDeps: { keys: [w.key.pin], origin: GOOD },
+      signCfg: { inject, fetchImpl: liveFetch("0.4.2") },
     } });
     const c = await pairAt(a, GOOD);
-    const card = await askAndCard(c, { branch: BRANCH, sha: s.sha, version: "0.4.3", sha256: SHA256 });
-    expect(card).toMatchObject({ headSha: s.sha.slice(0, 12), sha256: SHA256, sha8: SHA256.slice(0, 8), liveVersion: "0.4.2", mainVersion: "0.4.1" });
-    const signRoot = path.join(home, ".gilb-claude-code-bridge-sign", "sw");
-    expect(fs.readdirSync(signRoot).filter((x) => !x.startsWith("."))).toHaveLength(1); // the worktree exists while the card waits
+    let card;
+    try { card = await askAndCard(c, { branch: BRANCH, sha: w.sha, version: "0.4.3", sha256: exp }); } catch (e) { const rid = JSON.parse(replyOf(rows("reqact").at(-1))).requestId; throw new Error(`no card: ${JSON.stringify((await post(c, "/v1/actions/status", { requestId: rid })).json)}`); }
+    expect(card).toMatchObject({ headSha: w.sha.slice(0, 12), sha256: exp, sha8: exp.slice(0, 8), liveVersion: "0.4.2", mainVersion: "0.4.1", release: `matches GilbPlatformCode main at ${w.platform.commit.slice(0, 12)}` });
     const ap = await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash });
     expect(ap.status).toBe(202);
     await new Promise((r) => setTimeout(r, 1100));
     expect((await post(c, "/v1/actions/confirm", { requestId: card.requestId, challengeId: ap.json.challengeId, nonce: ap.json.nonce, sha8: card.sha8 })).status).toBe(202);
     const st = await wait(async () => { const x = (await post(c, "/v1/actions/status", { requestId: card.requestId })).json; return x.status === "done" || x.status === "refused" ? x : null; }, 30_000);
-    expect(st, JSON.stringify(st)).toMatchObject({ status: "done", result: { version: "0.4.3", sha256: SHA256, headSha: s.sha, keyId: "bu1", verified: true } });
+    expect(st, JSON.stringify(st)).toMatchObject({ status: "done", result: { version: "0.4.3", sha256: exp, headSha: w.sha, keyId: "bu1", verified: true } });
     const rec = JSON.parse(st.result.sigJson);
     expect(Object.keys(rec)).toEqual(["version", "sha256", "size", "signedAt", "keyId", "signature"]);
-    expect(verifyUpdateManifest({ format: 1, ...rec }, { running: "0", keys: [k.pin], now: new Date(), origin: GOOD })).toMatchObject({ ok: true });
-    await wait(() => fs.readdirSync(signRoot).filter((x) => !x.startsWith(".")).length === 0, 10_000); // the worktree is removed when the request ends
+    expect(verifyUpdateManifest({ format: 1, ...rec }, { running: "0", keys: [w.key.pin], now: new Date(), origin: GOOD })).toMatchObject({ ok: true });
+    expect(fs.readdirSync(path.join(home, ".gilb-claude-code-bridge-sign")).filter((x) => !x.endsWith(".lock")).sort()).toEqual(["gilbapp.git", "home", "platform.git"]);
     expect(st.result.sigJson).not.toMatch(/PRIVATE|BEGIN/);
   }, 90_000);
 });
