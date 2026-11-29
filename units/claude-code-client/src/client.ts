@@ -774,11 +774,16 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     } catch {
       return null;
     }
-  };  /** The storage key of a kept session. Each component is encoded, so project "alpha" with thread "notes" can never be the key of no project with thread "alpha/notes". */
-  const sessionKey = (thread: string, mode?: string, project?: string | null): string => {
+  };
+  /**
+   * The storage key of a kept session, with the turn's mode and its cleaned project (the one place both are worked out).
+   * Each component is encoded, so project "alpha" with thread "notes" can never be the key of no project with thread "alpha/notes".
+   */
+  const sessionKey = (thread: string, mode?: string, project?: string | null): { key: string; codeMode: boolean; project: string } => {
     const codeMode = mode === "code";
     const proj = codeMode && typeof project === "string" && project ? project : "";
-    return codeMode ? `${sessionPrefix}mode-code/${proj ? `${encodeURIComponent(proj)}/` : ""}${encodeURIComponent(thread)}` : `${sessionPrefix}${thread}`;
+    const key = codeMode ? `${sessionPrefix}mode-code/${proj ? `${encodeURIComponent(proj)}/` : ""}${encodeURIComponent(thread)}` : `${sessionPrefix}${thread}`;
+    return { key, codeMode, project: proj };
   };
   /** The kept session that covers the thread before this message (`messageCount` messages), or undefined. Throws on bad JSON. */
   const keptSessionFor = (skey: string, messageCount: number): string | undefined => {
@@ -1437,9 +1442,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
 
     // 2. The turn, on the person's computer. A session is reused only when it already covers the thread before this message.
     // A code session lives in the bridge's code folder, a chat session in its empty one: they are never resumed into each other.
-    const codeMode = opts.mode === "code";
-    const project = codeMode && typeof opts.project === "string" && opts.project ? opts.project : "";
-    const skey = sessionKey(opts.thread, opts.mode, opts.project);
+    const { key: skey, codeMode, project } = sessionKey(opts.thread, opts.mode, opts.project);
     let sessionId: string | undefined;
     try {
       sessionId = keptSessionFor(skey, messages.length);
@@ -1876,7 +1879,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
 
     sessionWillResume(thread, messageCount, opts) {
       try {
-        return keptSessionFor(sessionKey(thread, opts?.mode, opts?.project), messageCount) !== undefined;
+        return keptSessionFor(sessionKey(thread, opts?.mode, opts?.project).key, messageCount) !== undefined;
       } catch {
         return false;
       }
