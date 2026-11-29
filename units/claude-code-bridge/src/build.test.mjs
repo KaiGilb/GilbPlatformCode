@@ -23,8 +23,10 @@ describe("built == committed", () => {
     expect(fs.readFileSync(path.join(unit, "bridge/bridge.mjs"), "utf8")).toMatch(/^import zlib from "node:zlib";$/m);
   });
 
-  it("the built plugin imports the built bridge", () => {
-    expect(fs.readFileSync(path.join(unit, "bridge/vite-plugin.mjs"), "utf8")).toContain('from "./bridge.mjs"');
+  it("the built plugin imports nothing from the bridge file (the injector and normalizeOrigin are inlined into it)", () => {
+    const plugin = fs.readFileSync(path.join(unit, "bridge/vite-plugin.mjs"), "utf8");
+    expect(plugin).not.toMatch(/from "\.\/bridge\.m?js"/);
+    expect(plugin).toMatch(/^export \{ injectBridge, injectDefaultAllowedOrigins, normalizeOrigin \};$/m);
   });
 
   it("BRIDGE_BUILD is the package version", () => {
@@ -98,8 +100,8 @@ describe("the inlined signing modules", () => {
 describe("the inlined injector", () => {
   const built = buildAll();
   const bridge = built["bridge/bridge.mjs"], plugin = built["bridge/vite-plugin.mjs"];
-  const block = (t) => { const a = t.indexOf(INJECTOR_OPEN_LINE + INJECTOR_MARKER); return t.slice(a, t.indexOf("return { injectBridge, injectDefaultAllowedOrigins };\n})();", a) + "return { injectBridge, injectDefaultAllowedOrigins };\n})();".length); };
-  const INJECTOR_OPEN_LINE = "const { injectBridge, injectDefaultAllowedOrigins } = (() => { ";
+  const block = (t) => { const a = t.indexOf(INJECTOR_OPEN_LINE + INJECTOR_MARKER); return t.slice(a, t.indexOf("return { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin };\n})();", a) + "return { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin };\n})();".length); };
+  const INJECTOR_OPEN_LINE = "const { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin } = (() => { ";
   it("is the same text in the built bridge and the built plugin, once in each, and the bridge's INJECTOR_SHA256 is that text's sha256", () => {
     // (signCommit.ts holds the open line and the marker as two separate strings, so only the block itself has them together)
     for (const t of [bridge, plugin]) expect(t.split(INJECTOR_OPEN_LINE + INJECTOR_MARKER).length - 1).toBe(1);

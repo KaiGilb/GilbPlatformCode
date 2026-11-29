@@ -35,7 +35,7 @@ describe("the default signing key path", () => {
     const b = createBridge({
       port: 0, claudeBin: FAKE, allowedOrigins: [GOOD], workDir: path.join(dir, "work"), home, workspace: fs.realpathSync.native(ws), stateDir, codePlatform: "darwin",
       codeEnvExtraPrefixes: ["FAKE_"], env: { ...process.env, FAKE_CLAUDE_LOG: path.join(dir, "claude.log") }, sandboxWritableAreas: [], shipOrigin: GOOD, signProjects: ["p1"],
-      updateDeps: { keys: [{ id: "bu1", key: "A".repeat(43) + "=" }], origin: GOOD }, signRemote: "https://repo.example.test/a.git", signPlatformRemote: "https://platform.example.test/c.git", signLiveUrl: "https://live.example.test/s.json",
+      updateDeps: { keys: [{ id: "bu1", key: "A".repeat(43) + "=" }], origin: GOOD }, signRemote: "https://repo.example.test/a.git", signPlatformRemote: "https://platform.example.test/c.git", signGitPath: "/usr/bin/git", signLiveUrl: "https://live.example.test/s.json",
       signOps: { signKindOffered: () => ({ offered: true }), keyFileCheck: (f) => { asked.push(f); return { ok: false, reason: "missing" }; } }, ...extra,
     });
     bridges.push(b); await b.start();

@@ -130,7 +130,7 @@ describe("signConfirm", () => {
     });
   });
 
-  describe("B20e: the typed characters", () => {
+  describe("B20e: the 8 characters the page sends", () => {
     // Spec: B20e — exactly the first 8 lowercase hex of the bridge's sha256
     it.each(["ABCDEF01", "abcdef0", "abcdef012", "abcdef02", "", "abcdef0 ", " abcdef01"])("refuses %j and ends the request", (typed) => {
       const { book, ch, clock } = clicked(); clock.at(2000);
@@ -151,7 +151,7 @@ describe("signConfirm", () => {
       const { book, ch, clock } = clicked(); clock.at(2000);
       const r = book.confirm("r1", ch.challengeId, ch.nonce, SHA8, { ...WHO, channel });
       expect(r.ok).toBe(false);
-      expect(r.reason).toMatch(/types it on the page/);
+      expect(r.reason).toMatch(/comes from the page/);
       expect(book.status("r1").state).toBe("ended");
     });
   });

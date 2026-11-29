@@ -99,12 +99,12 @@ export const SIGN_MODULES = ["signCommit", "signConfirm", "signer", "signBook"];
  * bridge.mjs as INJECTOR_SHA256: that is what signCommit.ts compares a pull request's vendored vite-plugin.mjs against (the injector skew rule).
  */
 export const INJECTOR_MARKER = "/* inlined from src/bridgeInject.ts by build-bridge.mjs; do not edit */";
-export const INJECTOR_NAMES = ["injectBridge", "injectDefaultAllowedOrigins"];
+export const INJECTOR_NAMES = ["injectBridge", "injectDefaultAllowedOrigins", "normalizeOrigin"];
 const INJECTOR_IMPORT = /^import \{([^}]*)\} from "\.\/bridgeInject\.js";[ \t]*\n/m;
 const INJECTOR_SHA_LINE = 'export const INJECTOR_SHA256 = "";';
 /** The injector block exactly as it appears in both built files. */
 export function injectorBlock() {
-  return settingGrantsBlock(INJECTOR_NAMES, "bridgeInject", INJECTOR_MARKER, ["normalizeOrigin"], "./bridge.js");
+  return settingGrantsBlock(INJECTOR_NAMES, "bridgeInject", INJECTOR_MARKER, []);
 }
 export const signMarker = (name) => `/* inlined from src/${name}.ts by build-bridge.mjs; do not edit */`;
 
@@ -136,8 +136,8 @@ function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_G
 
 const TARGETS = [
   { from: "src/bridge.ts", to: "bridge/bridge.mjs" },
-  // The plugin imports the bridge by its source name; in the built folder that file is bridge.mjs.
-  { from: "src/vitePlugin.ts", to: "bridge/vite-plugin.mjs", swap: ['from "./bridge.js"', 'from "./bridge.mjs"'] },
+  // The plugin imports nothing from the bridge any more: the injector (with normalizeOrigin) is inlined into it.
+  { from: "src/vitePlugin.ts", to: "bridge/vite-plugin.mjs" },
 ];
 
 export function buildAll() {
@@ -189,8 +189,7 @@ export function buildAll() {
       if (!im || js.split('from "./bridgeInject.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./bridgeInject.js"`);
       const iNames = im[1].split(",").map((x) => x.trim()).filter(Boolean);
       if (iNames.join(",") !== INJECTOR_NAMES.join(",")) throw new Error(`${t.from}: the injector import must name exactly ${INJECTOR_NAMES.join(", ")}`);
-      // The block needs normalizeOrigin: the plugin takes it from the bridge file next to it (the swap below makes the name .mjs).
-      js = js.replace(INJECTOR_IMPORT, () => `import { normalizeOrigin } from "./bridge.js";\n${injectorBlock()}\n`);
+            js = js.replace(INJECTOR_IMPORT, () => `${injectorBlock()}\n`);
     }
     if (t.from === "src/bridge.ts") {
       // The inlined signCommit block uses `zlib`. bridge.ts itself never does, and the transpile drops an unused import, so the build adds the import line.

@@ -51,7 +51,7 @@ function mockOps(rec = { signs: 0 }) {
   return {
     rec,
     signKindOffered: () => ({ offered: true }),
-    async prepareSigning() { return { ok: true, served: FAKE_SERVED, release: { platformCommit: "d".repeat(40) }, mainVersion: "0.4.1", liveVersion: "0.4.2" }; },
+    async prepareSigning() { return { ok: true, served: FAKE_SERVED, release: { platformCommit: "d".repeat(40), files: 54 }, mainVersion: "0.4.1", liveVersion: "0.4.2" }; },
     async recomputeFresh() { return { ok: true, served: FAKE_SERVED, mainVersion: "0.4.1", liveVersion: "0.4.2" }; },
     async signNow(a) { rec.signs++; const again = await a.recompute(); if (!again.ok) return again; return { ok: true, record: { version: "0.4.3", sha256: SHA256, size: 100, signedAt: "2026-11-29T00:00:00Z", keyId: "bu1", signature: "s".repeat(88) } }; },
   };
@@ -62,7 +62,7 @@ async function start({ opts = {} } = {}) {
   const b = createBridge({
     port: 0, claudeBin: FAKE, allowedOrigins: [GOOD, RELAY], workDir: path.join(dir, "work"), home, workspace: ws, stateDir, codePlatform: "darwin",
     codeEnvExtraPrefixes: ["FAKE_"], env: { ...process.env, FAKE_CLAUDE_LOG: logFile }, sandboxWritableAreas: [], shipOrigin: GOOD, shipProjects: ["p1"], signProjects: ["p1"],
-    signKeyPath: signKey(), updateDeps: { keys: [PIN], origin: GOOD }, signRemote: "https://repo.example.test/app.git", signPlatformRemote: "https://platform.example.test/code.git", signLiveUrl: "https://live.example.test/sig.json", ...opts,
+    signKeyPath: signKey(), updateDeps: { keys: [PIN], origin: GOOD }, signRemote: "https://repo.example.test/app.git", signPlatformRemote: "https://platform.example.test/code.git", signGitPath: "/usr/bin/git", signLiveUrl: "https://live.example.test/sig.json", ...opts,
   });
   bridges.push(b);
   await b.start();
@@ -120,9 +120,9 @@ describe.skipIf(!posix)("bridge.sign through the bridge, effects MOCK", () => {
       expect(kindsOfLastTurn()).toContain("bridge.sign");
       expect(kindsOfLastTurn()).toContain("branch, sha, version");
     });
-    it("without the host's build values (no remote, no platform remote, no live address, no pinned keys) it is not offered", async () => {
+    it("without the host's build values (no remote, no platform remote, no git, no live address, no pinned keys) it is not offered", async () => {
       world(); putSignKey("x".repeat(100));
-      for (const over of [{ signRemote: "" }, { signPlatformRemote: "" }, { signLiveUrl: "" }, { updateDeps: { keys: [], origin: GOOD } }]) {
+      for (const over of [{ signRemote: "" }, { signPlatformRemote: "" }, { signGitPath: null }, { signLiveUrl: "" }, { updateDeps: { keys: [], origin: GOOD } }]) {
         const a = await start({ opts: { signOps: mockOps(), ...over } });
         const c = await pairAt(a, GOOD);
         await turn(c, REQ({ tool: "action_status", arguments: { requestId: "0".repeat(24) } }));
@@ -295,7 +295,7 @@ describe.skipIf(!mac)("bridge.sign end to end on macOS: real fetch from git obje
     const c = await pairAt(a, GOOD);
     let card;
     try { card = await askAndCard(c, { branch: BRANCH, sha: w.sha, version: "0.4.3", sha256: exp }); } catch (e) { const rid = JSON.parse(replyOf(rows("reqact").at(-1))).requestId; throw new Error(`no card: ${JSON.stringify((await post(c, "/v1/actions/status", { requestId: rid })).json)}`); }
-    expect(card).toMatchObject({ headSha: w.sha.slice(0, 12), sha256: exp, sha8: exp.slice(0, 8), liveVersion: "0.4.2", mainVersion: "0.4.1", release: `matches GilbPlatformCode main at ${w.platform.commit.slice(0, 12)}` });
+    expect(card).toMatchObject({ headSha: w.sha.slice(0, 12), sha256: exp, sha8: exp.slice(0, 8), liveVersion: "0.4.2", mainVersion: "0.4.1", release: `matches GilbPlatformCode main at ${w.platform.commit.slice(0, 12)}: the newest build of 0.4.3, and all 4 files of the vendored package are that commit's` });
     const ap = await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash });
     expect(ap.status).toBe(202);
     await new Promise((r) => setTimeout(r, 1700));

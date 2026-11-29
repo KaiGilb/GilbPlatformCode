@@ -85,6 +85,9 @@ function gitIn(tmp) {
  *  keys                         the text of bridge-update-keys.json, or a function of the throwaway key giving it (default: the bridge's own keys)
  *  mutate({ g, seed, write })   a hook run in the pull-request commit just before it is made (symlinks, submodules)
  *  mainSigVersion               the version in main's signature file (default 0.4.1)
+ *  history, sourceIndex         the platform main commits that change the bridge file (texts, oldest first) and which one SOURCE names (default: the package's own text, once)
+ *  unitExtra                    more files in the platform unit (a map of relative path to text), for extra package files
+ *  afterHistory({ g, seed, write, putUnit })  a hook on the platform seed after the history commits, before the push; it may return { source } to name another SOURCE commit
  */
 export function makeWorld(parent, o = {}) {
   fs.mkdirSync(parent, { recursive: true });
@@ -93,25 +96,32 @@ export function makeWorld(parent, o = {}) {
   const key = throwawayKey();
   const version = o.version ?? VERSION;
   const bridge = o.bridge ?? bridgeText(version);
-  // --- GilbPlatformCode ---
+  // --- GilbPlatformCode: the unit's files as the package holds them (every file of the package must be the commit's file) ---
+  const plugin = o.plugin ?? BUILT_PLUGIN;
+  const unitFiles = (bridgeTxt) => ({ "package.json": JSON.stringify({ name: W.PACKAGE_NAME, version }), "README.md": "readme\n", "bridge/bridge.mjs": bridgeTxt, "bridge/vite-plugin.mjs": o.platformPlugin ?? plugin, ...(o.unitExtra ?? {}) });
+  const putUnit = (seed, bridgeTxt) => { for (const [rel, txt] of Object.entries(unitFiles(bridgeTxt))) write(seed, `units/claude-code-bridge/${rel}`, txt); };
   const pOrigin = path.join(tmp, "platform-origin.git"), pSeed = path.join(tmp, "platform-seed");
   fs.mkdirSync(pOrigin); g(pOrigin, "init", "--bare", "-b", "main");
   fs.mkdirSync(pSeed); g(pSeed, "init", "-b", "main");
   write(pSeed, "README.md", "platform\n"); g(pSeed, "add", "."); g(pSeed, "commit", "-m", "first");
   g(pSeed, "remote", "add", "origin", pOrigin);
   let sideCommit = null;
+  const shas = [];
+  let afterResult = null;
   if (o.sourceOnMain === false) {
-    g(pSeed, "checkout", "-b", "side"); write(pSeed, "units/claude-code-bridge/bridge/bridge.mjs", o.platformBridge ?? bridge); g(pSeed, "add", "."); g(pSeed, "commit", "-m", "side");
+    g(pSeed, "checkout", "-b", "side"); putUnit(pSeed, o.platformBridge ?? bridge); g(pSeed, "add", "."); g(pSeed, "commit", "-m", "side");
     sideCommit = g(pSeed, "rev-parse", "HEAD"); g(pSeed, "push", "origin", "side"); g(pSeed, "checkout", "main");
     write(pSeed, "other.txt", "x\n"); g(pSeed, "add", "."); g(pSeed, "commit", "-m", "main moves on");
   } else {
-    write(pSeed, "units/claude-code-bridge/bridge/bridge.mjs", o.platformBridge ?? bridge); g(pSeed, "add", "."); g(pSeed, "commit", "-m", "bridge");
+    // `history`: the texts of the bridge file, oldest first, one commit each (default: just the package's own); SOURCE is `sourceIndex` of them (default the newest)
+    for (const [i, txt] of (o.history ?? [o.platformBridge ?? bridge]).entries()) { putUnit(pSeed, txt); g(pSeed, "add", "."); g(pSeed, "commit", "-m", `bridge ${i}`); shas.push(g(pSeed, "rev-parse", "HEAD")); }
+    if (o.afterHistory) afterResult = o.afterHistory({ g, seed: pSeed, write: (r, t) => write(pSeed, r, t), putUnit: (txt) => putUnit(pSeed, txt) }) ?? null;
   }
   g(pSeed, "push", "origin", "main");
-  const platformCommit = sideCommit ?? g(pSeed, "rev-parse", "HEAD");
+  const platformCommit = sideCommit ?? afterResult?.source ?? shas[o.sourceIndex ?? shas.length - 1];
   const mainCommit = g(pSeed, "rev-parse", "main");
   // --- the app repository ---
-  const tgz = o.tgz ?? makeTgz(packageEntries({ bridge, plugin: o.plugin, version }));
+  const tgz = o.tgz ?? makeTgz(packageEntries({ bridge, plugin, version }));
   const aOrigin = path.join(tmp, "app-origin.git"), aSeed = path.join(tmp, "app-seed");
   fs.mkdirSync(aOrigin); g(aOrigin, "init", "--bare", "-b", "main");
   fs.mkdirSync(aSeed); g(aSeed, "init", "-b", "main");

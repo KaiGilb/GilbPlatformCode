@@ -73,7 +73,7 @@ export function createConfirmBook(o: { now: () => number; randomBytes?: (n: numb
     },
 
     /**
-     * The typed confirmation. The nonce is used up by the FIRST call (pass or fail). Succeeds only when, all at once: the request is in confirm state, the challenge id
+     * The second ask (a confirm button that names the version and the sha8). The nonce is used up by the FIRST call (pass or fail). Succeeds only when, all at once: the request is in confirm state, the challenge id
      * is the one issued, the pairing is the clicker's, the channel is "page", now is in [notBefore, expiresAt), the nonce is the issued one and
      * `sha8` is exactly the first 8 lowercase hex characters of the bridge's sha256. Any failure ENDS the request.
      */
@@ -86,12 +86,12 @@ export function createConfirmBook(o: { now: () => number; randomBytes?: (n: numb
       if (e.state !== "confirm") return { ok: false, reason: e.state === "ended" ? `this request has ended (${e.endedFor})` : "no confirmation was asked for" };
       if (typeof challengeId !== "string" || challengeId !== e.challengeId) return end(e, "that is not the challenge that was issued");
       if (!e.who || from.pairingId !== e.who.pairingId) return end(e, "the confirmation came from another pairing");
-      if (from.channel !== "page") return end(e, "a confirmation counts only when the person types it on the page");
+      if (from.channel !== "page") return end(e, "a confirmation counts only when it comes from the page");
       const t = o.now();
       if (t >= e.expiresAt!) return end(e, "the confirmation took too long; ask again");
       if (t < e.notBefore!) return end(e, "the confirmation came too early");
       if (typeof nonce !== "string" || !e.nonceHash || !crypto.timingSafeEqual(sha256Of(nonce), e.nonceHash)) return end(e, "the nonce is wrong");
-      if (typeof sha8 !== "string" || !HEX8.test(sha8) || sha8 !== e.sha256.slice(0, 8)) return end(e, "the typed characters are not the start of the hash");
+      if (typeof sha8 !== "string" || !HEX8.test(sha8) || sha8 !== e.sha256.slice(0, 8)) return end(e, "the hash named in the confirmation is not the start of the hash");
       e.state = "confirmed";
       return { ok: true, state: "confirmed" };
     },

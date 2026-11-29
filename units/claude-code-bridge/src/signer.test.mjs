@@ -110,7 +110,7 @@ describe.skipIf(!posix)("signer: the key and the signature", () => {
     it("a file that is not a key is refused after the read, without its text in the answer", () => {
       const k = throwawayKey(); const f = keyFile(Buffer.from("this is not a key but it is long enough to pass the size check, 0123456789"));
       const r = S.signBridge(base(k, f));
-      expect(r).toEqual({ ok: false, reason: "the signing key file is not a private key this bridge can use" });
+      expect(r).toEqual({ ok: false, reason: "the signing key file is not a private key this bridge can use", secret: true });
     });
     it("Windows is not offered, whatever the file", () => {
       const k = throwawayKey(); const f = keyFile(k.pem);
@@ -123,7 +123,7 @@ describe.skipIf(!posix)("signer: the key and the signature", () => {
     it("refuses a key whose public half is not pinned, and takes the id of the one that is", () => {
       const k = throwawayKey("bu1"), other = throwawayKey("bu2");
       const f = keyFile(k.pem);
-      expect(S.signBridge(base(k, f, { updateKeys: [other.pin] }))).toEqual({ ok: false, reason: "that key is not one of this bridge's pinned update keys" });
+      expect(S.signBridge(base(k, f, { updateKeys: [other.pin] }))).toEqual({ ok: false, reason: "that key is not one of this bridge's pinned update keys", secret: true });
       expect(S.signBridge(base(k, f, { updateKeys: [other.pin, k.pin] })).record.keyId).toBe("bu1");
     });
     it("refuses when the bridge has no usable pinned keys, an empty origin, or a badly described file", () => {
@@ -142,7 +142,7 @@ describe.skipIf(!posix)("signer: the key and the signature", () => {
       write(T(), "wt/bridge-update-keys.json", JSON.stringify([k.pin])); // the pull request's file names OUR throwaway key; the bridge's own pins do not
       const seen = spyOpens();
       const r = await S.signNow(signArgs(k, f, { updateKeys: [real.pin] }));
-      expect(r).toEqual({ ok: false, reason: "that key is not one of this bridge's pinned update keys" });
+      expect(r).toEqual({ ok: false, reason: "that key is not one of this bridge's pinned update keys", secret: true });
       expect(seen.filter((p) => p.endsWith("bridge-update-keys.json"))).toEqual([]);
     });
   });
@@ -271,16 +271,16 @@ describe("batch 4: the folders above the key, descriptor identity, strict versio
     });
     it.each([[0o775, "group"], [0o757, "others"], [0o777, "everyone"]])("refuses a key folder with mode %o (writable by %s)", (mode) => {
       const f = put(dirIn("open", mode));
-      expect(S.keyFileCheck(f)).toEqual({ ok: false, reason: "a folder above the file can be written by other users" });
+      expect(S.keyFileCheck(f)).toEqual({ ok: false, reason: "a folder above the file can be written by other users", secret: true });
     });
     it("refuses a key folder that is a link, and one owned by someone else", () => {
       const real = dirIn("real", 0o700); const f = put(real);
       const link = path.join(T(), "link"); fs.symlinkSync(real, link);
-      expect(S.keyFileCheck(path.join(link, "k.pem"))).toEqual({ ok: false, reason: "a folder above the file is a link; it must be the folder itself" });
-      expect(S.parentsCheck(f, { uid: process.getuid() + 1 })).toEqual({ ok: false, reason: "a folder above the file is not owned by this user" });
+      expect(S.keyFileCheck(path.join(link, "k.pem"))).toEqual({ ok: false, reason: "a folder above the file is a link; it must be the folder itself", secret: true });
+      expect(S.parentsCheck(f, { uid: process.getuid() + 1 })).toEqual({ ok: false, reason: "a folder above the file is not owned by this user", secret: true });
     });
     it("with a home, every folder between the key and the home is checked, the home itself is not", () => {
-      const home = dirIn("home", 0o777); // the home itself may be anything: it is not checked
+      const home = dirIn("home", 0o755); // the home itself is checked too (below)
       const outer = path.join(home, "a"); fs.mkdirSync(outer, { mode: 0o700 });
       const inner = path.join(outer, "b"); fs.mkdirSync(inner, { mode: 0o700 });
       const f = put(inner);
@@ -289,6 +289,13 @@ describe("batch 4: the folders above the key, descriptor identity, strict versio
       expect(S.keyFileCheck(f, { home }).reason).toMatch(/written by other users/);
       expect(S.keyFileCheck(f).ok).toBe(true); // without a home only the file's own folder counts
       fs.chmodSync(outer, 0o700);
+      // Spec: F3 (tester round 2) — the home folder itself is judged: owned by this user, closed to group and others
+      fs.chmodSync(home, 0o777);
+      expect(S.keyFileCheck(f, { home })).toEqual({ ok: false, reason: "a folder above the file can be written by other users", secret: true });
+      fs.chmodSync(home, 0o775); expect(S.keyFileCheck(f, { home }).ok).toBe(false);
+      fs.chmodSync(home, 0o755);
+      expect(S.parentsCheck(f, { stopAt: home, uid: process.getuid() + 1 }).reason).toMatch(/not owned/);
+      expect(S.keyFileCheck(f, { home })).toMatchObject({ ok: true });
       const swapped = path.join(home, "swapped"); fs.renameSync(outer, swapped); fs.symlinkSync(swapped, outer);
       expect(S.keyFileCheck(f, { home }).reason).toMatch(/is a link/);
     });
@@ -297,6 +304,10 @@ describe("batch 4: the folders above the key, descriptor identity, strict versio
       const seen = spyOpens();
       expect(S.signBridge(base(k, f)).reason).toMatch(/written by other users/);
       expect(seen.filter((p) => p === f)).toEqual([]);
+    });
+    it("Windows: the home is only checked for being a link", () => {
+      const home = dirIn("hw", 0o777); const f = put(path.join(home, "k") && (() => { const d = path.join(home, "k"); fs.mkdirSync(d); return d; })());
+      expect(S.parentsCheck(f, { platform: "win32", stopAt: home })).toEqual({ ok: true });
     });
     it("a home given to signBridge is used", () => {
       const k = throwawayKey(); const home = dirIn("h2", 0o755); const mid = path.join(home, "m"); fs.mkdirSync(mid, { mode: 0o777 }); fs.chmodSync(mid, 0o777);
@@ -322,7 +333,7 @@ describe("batch 4: the folders above the key, descriptor identity, strict versio
       vi.spyOn(fs, "fstatSync").mockImplementation((fd, ...r) => { const st = real(fd, ...r); fired++; return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { ino: st.ino + 1 }); });
       const r = S.signBridge(base(k, f));
       expect(fired).toBeGreaterThan(0);
-      expect(r).toEqual({ ok: false, reason: "the signing key file changed while it was read, or could not be read" });
+      expect(r).toEqual({ ok: false, reason: "the signing key file changed while it was read, or could not be read", secret: true });
     });
     it("the lock: a swapped name is refused", () => {
       const lock = path.join(dirIn("lk", 0o700), "sign.lock");
@@ -346,6 +357,45 @@ describe("batch 4: the folders above the key, descriptor identity, strict versio
       for (const version of ["0.4.03", "0.4.3-rc1", "0.4.2147483648"]) expect(S.signBridge(base(k, f, { served: { ...SERVED, version } })).reason).toBe("the bytes to sign are not described correctly");
       expect(seen.filter((p) => p === f)).toEqual([]);
     });
+  });
+});
+
+describe.skipIf(!posix)("R2-6: the stale lock is taken over atomically", () => {
+  const lockIn = () => { const d = path.join(T(), "lk"); fs.mkdirSync(d, { recursive: true }); fs.chmodSync(d, 0o700); return path.join(d, "sign.lock"); };
+  it("a dead process's lock is taken: moved aside, removed, and the new lock is ours", () => {
+    const lock = lockIn(); fs.writeFileSync(lock, "99999999");
+    const r = S.acquireSignLock(lock, { isAlive: () => false });
+    expect(r.ok).toBe(true);
+    expect(fs.readFileSync(lock, "utf8")).toBe(String(process.pid));
+    expect(fs.readdirSync(path.dirname(lock)).filter((n) => n.includes(".stale-"))).toEqual([]);
+    r.release();
+  });
+  it("if another process replaced the lock after we judged it stale, we moved ITS fresh lock: it is put back and we refuse", () => {
+    const lock = lockIn(); fs.writeFileSync(lock, "99999999");
+    const real = fs.renameSync; let done = false;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (!done && from === lock) { done = true; fs.writeFileSync(lock, "4242"); } // the other process won the race just before our rename
+      return real(from, to);
+    });
+    const r = S.acquireSignLock(lock, { isAlive: (pid) => pid === 4242 });
+    expect(r).toEqual({ ok: false, reason: "another signing is running; try again when it has finished" });
+    expect(fs.readFileSync(lock, "utf8")).toBe("4242");
+    expect(fs.readdirSync(path.dirname(lock)).filter((n) => n.includes(".stale-"))).toEqual([]);
+  });
+  it("a rename that loses the race (the lock is already gone) does not delete anything of another's", () => {
+    const lock = lockIn(); fs.writeFileSync(lock, "99999999");
+    const real = fs.renameSync; let n = 0;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => { if (n++ === 0) { fs.unlinkSync(lock); fs.writeFileSync(lock, String(process.pid)); throw Object.assign(new Error("gone"), { code: "ENOENT" }); } return real(from, to); });
+    const r = S.acquireSignLock(lock, { isAlive: (pid) => pid === process.pid });
+    expect(r.ok).toBe(false);
+    expect(fs.readFileSync(lock, "utf8")).toBe(String(process.pid));
+  });
+  it("the failure reasons about the key and the folders are marked secret, the ordinary ones are not", () => {
+    const k = throwawayKey(); const f = keyFile(k.pem);
+    expect(S.signBridge(base(k, f, { updateKeys: [throwawayKey().pin] }))).toMatchObject({ ok: false, secret: true });
+    expect(S.signBridge(base(k, f, { platform: "win32" })).secret).toBeUndefined();
+    const lock = path.join(T(), "open"); fs.mkdirSync(lock, { mode: 0o777 }); fs.chmodSync(lock, 0o777);
+    expect(S.acquireSignLock(path.join(lock, "l"))).toMatchObject({ ok: false, secret: true });
   });
 });
 

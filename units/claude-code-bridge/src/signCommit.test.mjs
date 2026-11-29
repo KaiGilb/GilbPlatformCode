@@ -33,7 +33,7 @@ describe("the data path: bytes from objects, hash by the bridge", () => {
     expect(r.ok, JSON.stringify(r)).toBe(true);
     const exp = expectedBytes(w);
     expect(r.served).toEqual({ sha256: sha256Hex(exp), size: exp.length, version: "0.4.3" });
-    expect(r.release).toEqual({ platformCommit: w.platform.commit });
+    expect(r.release).toEqual({ platformCommit: w.platform.commit, files: 4 });
     expect(r).toMatchObject({ mainVersion: "0.4.1", liveVersion: "0.4.2" });
     const c = await W.computeBytes(cfgOf(w), { sha: w.sha, version: w.version });
     expect(c.ok && c.bytes.equals(exp)).toBe(true);
@@ -160,7 +160,8 @@ describe("anchors and refusals", () => {
     });
     it("the block finder takes exactly the block", () => {
       const b = W.injectorBlockOf(BUILT_PLUGIN);
-      expect(b.startsWith("const { injectBridge, injectDefaultAllowedOrigins } = (() => { " + W.INJECTOR_MARKER)).toBe(true);
+      expect(b.startsWith("const { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin } = (() => { " + W.INJECTOR_MARKER)).toBe(true);
+      expect(b).toContain("function normalizeOrigin("); // the helper the injector calls is inside the hashed block
       expect(b.endsWith("})();")).toBe(true);
       expect(W.injectorBlockOf("nothing")).toBeNull();
     });
@@ -208,6 +209,84 @@ describe("anchors and refusals", () => {
     });
     it("no platform address: refused, nothing fetched from anywhere", async () => {
       await refused(world(), /GilbPlatformCode: the repository address is not set/, { platformRemote: "" });
+    });
+  });
+
+  // Spec: R2-1 — SOURCE must be the NEWEST build of the version on main's first-parent history; BRIDGE_BUILD does not change with every edit of the file
+  describe("R2-1: the newest build of the version, on main's first-parent history", () => {
+    const OLD = bridgeText("0.4.3", "// the old build, with a hole\n"), NEW = bridgeText("0.4.3", "// the fixed build\n");
+    it("the review's scenario: two commits with the same version; the older one is refused", async () => {
+      const w = world({ bridge: OLD, history: [OLD, NEW], sourceIndex: 0 });
+      expect(w.platform.commit).not.toBe(w.platform.main);
+      const r = await refused(w, /named in SOURCE has an older build of 0\.4\.3; vendor the newest one/);
+      expect(r.reason).toContain(w.platform.commit.slice(0, 12));
+    });
+    it("and the newest one is accepted", async () => {
+      const w = world({ bridge: NEW, history: [OLD, NEW], sourceIndex: 1 });
+      const r = await prep(w);
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      expect(r.release.platformCommit).toBe(w.platform.commit);
+    });
+    it("main moving on with unrelated commits does not strand the release", async () => {
+      const w = world({ bridge: NEW, history: [OLD, NEW], afterHistory: ({ g, seed, write }) => { write("elsewhere.txt", "x\n"); g(seed, "add", "."); g(seed, "commit", "-qm", "unrelated"); } });
+      expect((await prep(w)).ok).toBe(true);
+    });
+    it("an older build is refused even when a newer version has since landed (the version asked is what is looked up)", async () => {
+      const V2 = bridgeText("0.4.4");
+      const w = world({ bridge: NEW, history: [OLD, NEW, V2], sourceIndex: 1 });
+      const r = await prep(w);
+      expect(r.ok, JSON.stringify(r)).toBe(true); // 0.4.3's newest build is NEW, which SOURCE names
+      const w2 = world({ bridge: OLD, history: [OLD, NEW, V2], sourceIndex: 0 });
+      await refused(w2, /older build of 0\.4\.3/);
+    });
+    it("a commit that is an ancestor of main but not on its first-parent history (a side commit merged in) is refused", async () => {
+      const SIDE = bridgeText("0.4.3", "// side branch build\n");
+      const w = world({ bridge: SIDE, history: [NEW], afterHistory: ({ g, seed, putUnit }) => {
+        g(seed, "checkout", "-q", "-b", "feat"); putUnit(SIDE); g(seed, "add", "."); g(seed, "commit", "-qm", "side build");
+        const source = g(seed, "rev-parse", "HEAD");
+        g(seed, "checkout", "-q", "main"); g(seed, "merge", "--no-ff", "-s", "ours", "-m", "merge feat", "feat");
+        return { source };
+      } });
+      await refused(w, /is not on GilbPlatformCode main \(first-parent history/);
+    });
+    it("the walks are bounded: a SOURCE beyond the first-parent bound, and a version beyond the release bound, are refused", async () => {
+      const V = (n) => bridgeText(`0.4.${n}`);
+      const w = world({ bridge: V(3), history: [V(3), V(4), V(5), V(6)], sourceIndex: 0 });
+      await refused(w, /first-parent history, last 2 commits/, { limits: { firstParent: 2 } });
+      const w2 = world({ bridge: V(3), history: [V(3), V(4), V(5), V(6)], sourceIndex: 0 });
+      await refused(w2, /no build of 0\.4\.3 was found on GilbPlatformCode main \(the last 2 changes of the bridge file\)/, { limits: { release: 2 } });
+      expect((await prep(world({ bridge: V(3), history: [V(3), V(4), V(5), V(6)], sourceIndex: 0 }))).ok).toBe(true); // within the real bounds it is the newest (and only) 0.4.3
+    });
+  });
+
+  // Spec: R2-2 — the whole package is the commit's: every file by git blob id
+  describe("R2-2: every file of the vendored package is the SOURCE commit's file", () => {
+    const withExtra = (extra, over = {}) => world({ tgz: makeTgz(packageEntries({ extra })), ...over });
+    it("a plugin that is not the commit's (even with the right injector block) is refused", async () => {
+      const w = world({ plugin: BUILT_PLUGIN + "\n// ATTACKER: skips the signature check\n", platformPlugin: BUILT_PLUGIN });
+      await refused(w, /bridge\/vite-plugin\.mjs in the vendored package is not the file GilbPlatformCode has at /);
+    });
+    it("package.json that is not the commit's is refused (the name and version are not enough)", async () => {
+      const pk = JSON.stringify({ name: W.PACKAGE_NAME, version: "0.4.3", scripts: { postinstall: "node evil.js" } });
+      const entries = packageEntries().map((b) => b).filter((_, i) => i !== 0);
+      await refused(world({ tgz: makeTgz([tarEntry({ name: "package/package.json", data: pk }), ...entries]) }), /package\.json in the vendored package is not the file GilbPlatformCode has at /);
+    });
+    it("a file the commit does not have is refused; so is a changed README", async () => {
+      await refused(withExtra([tarEntry({ name: "package/evil.js", data: "x" })]), /evil\.js in the vendored package is not a file GilbPlatformCode has at /);
+      const entries = packageEntries().map((b) => b).filter((_, i) => i !== 1);
+      await refused(world({ tgz: makeTgz([...entries, tarEntry({ name: "package/README.md", data: "changed\n" })]) }), /README\.md in the vendored package is not the file/);
+    });
+    it("extra files the commit also has are fine, and the count is on the card", async () => {
+      const r = await prep(withExtra([tarEntry({ name: "package/src/a.mjs", data: "export {};\n" })], { unitExtra: { "src/a.mjs": "export {};\n" } }));
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      expect(r.release.files).toBe(5);
+    });
+    it("the typings: when the commit has bridge/vite-plugin.d.mts the package must have it, equal", async () => {
+      const dts = "export const x: string;\n";
+      await refused(world({ unitExtra: { "bridge/vite-plugin.d.mts": dts } }), /vite-plugin\.d\.mts is missing from the vendored package/);
+      const ok = await prep(withExtra([tarEntry({ name: "package/bridge/vite-plugin.d.mts", data: dts })], { unitExtra: { "bridge/vite-plugin.d.mts": dts } }));
+      expect(ok.ok, JSON.stringify(ok)).toBe(true);
+      await refused(withExtra([tarEntry({ name: "package/bridge/vite-plugin.d.mts", data: "export const evil: 1;\n" })], { unitExtra: { "bridge/vite-plugin.d.mts": dts } }), /vite-plugin\.d\.mts in the vendored package is not the file/);
     });
   });
 
@@ -319,16 +398,28 @@ describe("the tarball in memory", () => {
   const read = (entries, o) => W.readTar(makeTgz(entries, o), WANT);
   const good = () => packageEntries();
   const e = (name, o = {}) => tarEntry({ name, data: "x", ...o });
-  it("reads the three files and nothing else, and names split by the ustar prefix field work", () => {
-    const r = read([...good(), tarEntry({ name: "package/", type: "5" }), tarEntry({ name: "file.txt", prefix: "package/long/dir", data: "y" })]);
+  it("reads the three files, lists every regular file in `all`, and a folder entry is fine", () => {
+    const r = read([...good(), tarEntry({ name: "package/", type: "5" }), tarEntry({ name: "package/src/a.txt", data: "y" })]);
     expect(r.ok, JSON.stringify(r)).toBe(true);
     expect([...r.files.keys()].sort()).toEqual([...WANT].sort());
+    expect([...r.all.keys()].sort()).toEqual(["package/README.md", "package/bridge/bridge.mjs", "package/bridge/vite-plugin.mjs", "package/package.json", "package/src/a.txt"]);
     expect(r.files.get("package/bridge/bridge.mjs").toString()).toBe(bridgeText());
   });
   // Spec: B1.3 — refuse `..`, absolute paths, links, duplicates, pax path overrides; cap sizes
   it.each([
     ["a .. segment", [...good(), e("package/../evil")], /file name/],
-    ["a .. segment in the prefix", [...good(), e("x", { prefix: "package/../y" })], /file name/],
+    // Spec: R2-3 — exact POSIX ustar only; no prefix field; names judged as a case-insensitive, normalising file system would
+    ["any name in the prefix field", [...good(), e("x", { prefix: "package/y" })], /prefix field/],
+    ["a .. segment in the prefix", [...good(), e("x", { prefix: "package/../y" })], /prefix field/],
+    ["GNU ustar magic", [...good(), e("package/z", { magic: "ustar " })], /POSIX ustar/],
+    ["a wrong ustar version", [...good(), tarEntry({ name: "package/z", data: "x", magic: "ustar\0" })].map((b, i, a) => { if (i === a.length - 1) { b[263] = 0x30; b[264] = 0x31; let sum = 0; b.fill(0x20, 148, 156); for (let k = 0; k < 512; k++) sum += b[k]; b.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, 8, "latin1"); } return b; }), /POSIX ustar/],
+    ["a case-variant duplicate of a wanted file", [...good(), e("package/Bridge/Bridge.mjs")], /twice/],
+    ["an upper-case duplicate", [...good(), e("package/BRIDGE/BRIDGE.MJS")], /twice/],
+    ["a trailing dot", [...good(), e("package/bridge/bridge.mjs.")], /file name/],
+    ["a trailing space", [...good(), e("package/bridge/bridge.mjs ")], /file name/],
+    ["a trailing dot on a folder in the path", [...good(), e("package/bridge./x")], /file name/],
+    ["a colon (an NTFS stream)", [...good(), e("package/bridge/bridge.mjs:evil")], /file name/],
+    ["a control character", [...good(), e("package/a\u0001b")], /file name/],
     ["an absolute path", [...good(), e("/etc/evil")], /file name/],
     ["a drive path", [...good(), e("C:/evil")], /file name/],
     ["a backslash", [...good(), e("package\\evil")], /file name/],
@@ -342,7 +433,7 @@ describe("the tarball in memory", () => {
     ["a GNU long name", [e("package/././@LongLink", { type: "L" }), ...good()], /path override/],
     ["a device", [...good(), e("package/dev", { type: "3" })], /not a file or folder/],
     ["a bad header checksum", [...good(), e("package/z", { badChecksum: true })], /damaged header/],
-    ["a non-ustar header", [...good(), e("package/z", { magic: "\0\0\0\0\0\0" })], /not a ustar/],
+    ["a non-ustar header", [...good(), e("package/z", { magic: "\0\0\0\0\0\0" })], /POSIX ustar/],
     ["a wanted file that is a folder", [...good().slice(0, 2), tarEntry({ name: "package/bridge/bridge.mjs", type: "5" })], /folder/],
   ])("refuses %s", (_n, entries, re) => {
     const r = read(entries);
@@ -397,6 +488,92 @@ describe("F7: a hung or noisy git is stopped with its whole process group", () =
   it("a git that cannot start gives code -1, not a throw", async () => {
     const r = await W.realGit(spawn, { homeDir: path.join(T(), "h3"), gitPath: path.join(T(), "no-such-git") })(["status"], {});
     expect(r.code).toBe(-1);
+  });
+});
+
+describe("R2-4: git by absolute path, more flags, a size cap", () => {
+  it("resolveGit takes the first fixed place that exists, never looks on a PATH, and gives null when none does", () => {
+    expect(W.GIT_PATHS).toEqual(["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"]);
+    expect(W.resolveGit((p) => p === "/opt/homebrew/bin/git")).toBe("/opt/homebrew/bin/git");
+    expect(W.resolveGit(() => true)).toBe("/usr/bin/git");
+    expect(W.resolveGit(() => false)).toBeNull();
+    expect(W.resolveGit(() => true, ["git", "./git", "~/bin/git"])).toBeNull(); // only absolute paths
+    expect(W.GIT_PATH_ENV).toBe("/usr/bin:/bin");
+  });
+  it("the runner runs the path it is given, with exactly the PATH it is given, and the extra flags", async () => {
+    const w = world(); const calls = [];
+    const spy = (f, a, o) => { calls.push({ f, a, o }); return spawn(f, a, o); };
+    const gitPath = fs.existsSync("/usr/bin/git") ? "/usr/bin/git" : null;
+    const homeDir = path.join(w.tmp, "h");
+    const run = W.realGit(spy, { homeDir, gitPath: gitPath ?? "git", pathEnv: "/usr/bin:/bin", allowFile: true });
+    await run(["--version"], {});
+    expect(calls[0].f).toBe(gitPath ?? "git");
+    expect(calls[0].o.env.PATH).toBe("/usr/bin:/bin");
+    for (const flag of ["gc.auto=0", "maintenance.auto=false", "fetch.fsckObjects=true", "transfer.fsckObjects=true"]) expect(calls[0].a, flag).toContain(flag);
+    const inherit = W.realGit(spy, { homeDir, allowFile: true });
+    await inherit(["--version"], {});
+    expect(calls[1].o.env.PATH).toBe(process.env.PATH);
+  });
+  it("the fetches are watched against the size caps (app 200 MB, platform 400 MB); a fetch that is too big is refused and its cache removed", async () => {
+    const w = world(); const seen = [];
+    const real = cfgOf(w).run;
+    const run = async (args, o) => { if (args.includes("fetch")) { seen.push(o.watch); return { code: -1, out: Buffer.alloc(0), stderr: "", tooBig: true }; } return real(args, o); };
+    const cfg = cfgOf(w, { run });
+    const r = await W.prepareSigning(cfg, argsOf(w));
+    expect(r).toMatchObject({ ok: false, reason: expect.stringMatching(/could not fetch the commit \(it is bigger than the bridge fetches\)/) });
+    expect(seen).toEqual([{ dir: cfg.repoDir, maxBytes: 200 * 1024 * 1024 }]);
+    expect(fs.existsSync(cfg.repoDir)).toBe(false);
+    const run2 = async (args, o) => { if (args.includes("fetch") && o.watch?.dir === cfg.platformDir) { seen.push(o.watch); return { code: -1, out: Buffer.alloc(0), stderr: "", tooBig: true }; } return real(args, o); };
+    const cfg2 = cfgOf(w, { run: run2 });
+    const r2 = await W.prepareSigning(cfg2, argsOf(w));
+    expect(r2.reason).toMatch(/could not fetch GilbPlatformCode main \(it is bigger than the bridge fetches\)/);
+    expect(seen.at(-1)).toEqual({ dir: cfg.platformDir, maxBytes: 400 * 1024 * 1024 });
+    expect(fs.existsSync(cfg.platformDir)).toBe(false);
+  });
+  // Spec: F5 (tester round 2) — a hung fetch does not hold the request for minutes
+  it("the app fetch and a later platform fetch time out at 60 s with a plain sentence; only the platform's first fetch may take longer", async () => {
+    expect(W.FETCH_TIMEOUT_MS).toBe(60_000);
+    const w = world(); const real = cfgOf(w).run; const timeouts = [];
+    const hang = async (args, o) => { if (args.includes("fetch")) { timeouts.push(o.timeoutMs); return { code: -1, out: Buffer.alloc(0), stderr: "", timedOut: true }; } return real(args, o); };
+    const r = await W.prepareSigning(cfgOf(w, { run: hang }), argsOf(w));
+    expect(r).toEqual({ ok: false, reason: "could not fetch the commit (the repository did not answer in time)" });
+    expect(timeouts).toEqual([60_000]);
+    // the app fetch works; the platform's FIRST fetch hangs (longer allowance), a LATER one hangs (60 s)
+    const w2 = world(); timeouts.length = 0;
+    const real2 = cfgOf(w2).run; // the runner of this world (its own git home folder)
+    const hangPlatform = async (args, o) => { if (args.includes("fetch") && o.watch?.dir.endsWith("platform.git")) { timeouts.push(o.timeoutMs); return { code: -1, out: Buffer.alloc(0), stderr: "", timedOut: true }; } return real2(args, o); };
+    const r2 = await W.prepareSigning(cfgOf(w2, { run: hangPlatform }), argsOf(w2));
+    expect(r2.reason).toBe("could not fetch GilbPlatformCode main (the repository did not answer in time)");
+    expect(timeouts).toEqual([300_000]);
+    const ok = await W.prepareSigning(cfgOf(w2), argsOf(w2)); // a good fetch gives main to the cache
+    expect(ok.ok).toBe(true);
+    timeouts.length = 0;
+    const r3 = await W.prepareSigning(cfgOf(w2, { run: hangPlatform }), argsOf(w2));
+    expect(r3.reason).toBe("could not fetch GilbPlatformCode main (the repository did not answer in time)");
+    expect(timeouts).toEqual([60_000]);
+  });
+  it.skipIf(!posix)("the watchdog kills a git whose cache folder grows past the cap (git has no size limit of its own for a fetch)", async () => {
+    const watch = path.join(T(), "cache"); fs.mkdirSync(watch);
+    const script = path.join(T(), "grow.sh"); fs.writeFileSync(script, `#!/bin/sh\nhead -c 3000000 /dev/zero > "${watch}/pack"\nsleep 30\n`); fs.chmodSync(script, 0o755);
+    const run = W.realGit(spawn, { homeDir: path.join(T(), "hh"), gitPath: script, timeoutMs: 30_000 });
+    const t0 = Date.now();
+    const r = await run(["fetch"], { watch: { dir: watch, maxBytes: 1_000_000 } });
+    expect(r).toMatchObject({ code: -1, tooBig: true });
+    expect(Date.now() - t0).toBeLessThan(10_000);
+    expect(W.dirBytes(watch, 1e12)).toBe(3_000_000);
+    expect(W.dirBytes(watch, 1000)).toBeGreaterThan(1000); // stops counting once past the cap
+  });
+});
+
+describe("R2-5: the second ask is a confirm button, in every text", () => {
+  it("no code comment, tool text or message says the person types it", () => {
+    for (const f of ["signBook.ts", "signConfirm.ts", "signCommit.ts", "signer.ts", "bridge.ts"]) {
+      const src = fs.readFileSync(new URL(`./${f}`, import.meta.url), "utf8");
+      const hits = src.split("\n").filter((l) => /(person|user) types|types (its|those|them|it) (first|back|on the page|8)|typed confirmation|typed (characters|text|8)|type the first 8|the typed /i.test(l));
+      expect(hits, f).toEqual([]);
+    }
+    const bridgeSrc = fs.readFileSync(new URL("./bridge.ts", import.meta.url), "utf8");
+    expect(bridgeSrc).toContain("the person confirms with a second click on a button that names the version and the first 8 characters of the hash");
   });
 });
 

@@ -7,9 +7,36 @@
  * package only if the package's vite-plugin.mjs holds a block with that same sha256; if not, it refuses with "injector changed - install a bridge release with it
  * first". The names this file exports are listed in the import lines of bridge.ts and vitePlugin.ts, which must be identical.
  *
- * Imports: only `normalizeOrigin` (from bridge.ts), which both built files already have in scope.
+ * Imports: none. `normalizeOrigin`, which the injector calls, lives here too, so the hash covers everything the injector runs (bridge.ts and the plugin export it from here).
  */
-import { normalizeOrigin } from "./bridge.js";
+
+/**
+ * One browser origin the person is allowing, checked strictly: `https://host[:port]`, or `http://` for this computer only
+ * (localhost, 127.0.0.1, [::1]). No path, no query, no wildcard, no credentials. Returns the canonical origin string.
+ * Throws an Error whose message is a sentence for the person. ⛔ There is no way to say "any origin".
+ */
+export function normalizeOrigin(input: unknown) {
+  const raw = String(input ?? "").trim();
+  if (raw.includes('"')) throw new Error(`${JSON.stringify(raw)} is not an origin: an origin never contains a quote mark.`);
+  if (!raw || raw.includes("*")) throw new Error(`"${raw}" is not an origin. Use the exact address of the app, for example https://app.example.com (no wildcard).`);
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(`"${raw}" is not an origin. Use the exact address of the app, for example https://app.example.com.`);
+  }
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) {
+    throw new Error(`"${raw}" must be https:// (http:// is accepted only for localhost, 127.0.0.1 and [::1]).`);
+  }
+  if (u.username || u.password || u.search || u.hash || (u.pathname !== "/" && u.pathname !== "")) {
+    throw new Error(`"${raw}" is not an origin: give only scheme, host and port, for example ${u.origin}.`);
+  }
+  if (raw.replace(/\/+$/, "") !== u.origin) {
+    throw new Error(`"${raw}" is not written the plain way (lower case, no default port). Write it as ${u.origin}.`);
+  }
+  return u.origin;
+}
 
 const DEFAULT_LINE = /^export const DEFAULT_ALLOWED_ORIGINS = \[\];$/gm;
 

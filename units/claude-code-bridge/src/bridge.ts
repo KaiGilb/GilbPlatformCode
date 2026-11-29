@@ -51,13 +51,13 @@ import type { ProjectRef } from "./settingGrants.js";
 import { ACTION_KINDS, ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, BRIDGE_SIGN, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps, shipKeyPath } from "./approvedActions.js";
 import type { ShipDeps } from "./approvedActions.js";
 // bridge.sign (0.4.3): the modules are inlined in this order by scripts/build-bridge.mjs; signBook is handed the others' functions (see its header).
-import { checkBranch, checkSha, checkSha256, checkVersionArg, recomputeFresh, prepareSigning, realGit, signKindOffered } from "./signCommit.js";
+import { checkBranch, checkSha, checkSha256, checkVersionArg, recomputeFresh, prepareSigning, realGit, resolveGit, signKindOffered, GIT_PATH_ENV } from "./signCommit.js";
 import { createConfirmBook } from "./signConfirm.js";
 import { keyFileCheck, signNow } from "./signer.js";
 import { createSignBook } from "./signBook.js";
 import type { SignOps } from "./signBook.js";
 import type { SignCommitConfig } from "./signCommit.js";
-import { injectBridge } from "./bridgeInject.js";
+import { injectBridge, normalizeOrigin } from "./bridgeInject.js";
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
 
@@ -969,33 +969,8 @@ export function relayPage(allowedOrigins: readonly string[]) {
   return { html, csp };
 }
 
-/**
- * One browser origin the person is allowing, checked strictly: `https://host[:port]`, or `http://` for this computer only
- * (localhost, 127.0.0.1, [::1]). No path, no query, no wildcard, no credentials. Returns the canonical origin string.
- * Throws an Error whose message is a sentence for the person. ⛔ There is no way to say "any origin".
- */
-export function normalizeOrigin(input: unknown) {
-  const raw = String(input ?? "").trim();
-  if (raw.includes('"')) throw new Error(`${JSON.stringify(raw)} is not an origin: an origin never contains a quote mark.`);
-  if (!raw || raw.includes("*")) throw new Error(`"${raw}" is not an origin. Use the exact address of the app, for example https://app.example.com (no wildcard).`);
-  let u;
-  try {
-    u = new URL(raw);
-  } catch {
-    throw new Error(`"${raw}" is not an origin. Use the exact address of the app, for example https://app.example.com.`);
-  }
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
-  if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) {
-    throw new Error(`"${raw}" must be https:// (http:// is accepted only for localhost, 127.0.0.1 and [::1]).`);
-  }
-  if (u.username || u.password || u.search || u.hash || (u.pathname !== "/" && u.pathname !== "")) {
-    throw new Error(`"${raw}" is not an origin: give only scheme, host and port, for example ${u.origin}.`);
-  }
-  if (raw.replace(/\/+$/, "") !== u.origin) {
-    throw new Error(`"${raw}" is not written the plain way (lower case, no default port). Write it as ${u.origin}.`);
-  }
-  return u.origin;
-}
+// normalizeOrigin lives in bridgeInject.ts (the injector uses it, so it is inside the block INJECTOR_SHA256 covers) and is exported from here as before.
+export { normalizeOrigin };
 
 export function loadAllowedOrigins(extra: unknown[] = []) {
   let file: { origins: readonly string[] } = { origins: DEFAULT_ALLOWED_ORIGINS };
@@ -1413,7 +1388,7 @@ export const requestActionSchema = (kinds: readonly string[]) => ({
   properties: {
     kind: { type: "string", enum: [...kinds], description: "The one action to ask for." },
     // Only the kinds offered are described: a computer that cannot ship says nothing about shipping.
-    args: { type: "object", description: [...(kinds.includes(GRANT_KIND) ? [`For ${GRANT_KIND}: { setting, value, reason } as request_setting.`] : []), ...(kinds.includes(SHIP_BACKEND) ? [`For ${SHIP_BACKEND}: { sha } with the full 40-character lower-case hex SHA of a commit on origin/main (no branch, tag or short SHA).`] : []), ...(kinds.includes(BRIDGE_SIGN) ? [`For ${BRIDGE_SIGN}: { branch, sha, version } (and optionally sha256) of a vendor pull request's branch, its head commit (full 40-hex) and the new bridge version; the bridge works out the hash itself and the person types its first 8 characters to confirm.`] : [])].join(" ") },
+    args: { type: "object", description: [...(kinds.includes(GRANT_KIND) ? [`For ${GRANT_KIND}: { setting, value, reason } as request_setting.`] : []), ...(kinds.includes(SHIP_BACKEND) ? [`For ${SHIP_BACKEND}: { sha } with the full 40-character lower-case hex SHA of a commit on origin/main (no branch, tag or short SHA).`] : []), ...(kinds.includes(BRIDGE_SIGN) ? [`For ${BRIDGE_SIGN}: { branch, sha, version } (and optionally sha256) of a vendor pull request's branch, its head commit (full 40-hex) and the new bridge version; the bridge works out the hash itself; the person confirms with a second click on a button that names the version and the first 8 characters of the hash.`] : [])].join(" ") },
   },
 });
 export const actionStatusSchema = { type: "object", additionalProperties: false, required: ["requestId"], properties: { requestId: { type: "string", description: "The requestId request_action gave." } } };
@@ -2874,6 +2849,8 @@ export interface BridgeOptions {
   signLiveUrl?: string | undefined;
   /** TEST-ONLY: let git use local-path remotes (the real ones are https; `protocol.file.allow` is `never` otherwise). */
   signAllowFileRemotes?: boolean | undefined;
+  /** TEST-ONLY: the git program (absolute path, or null for "not found"). Default: the first of /usr/bin/git, /opt/homebrew/bin/git, /usr/local/bin/git that exists. */
+  signGitPath?: string | null | undefined;
   /** TEST-ONLY: replaces the signing modules' functions (fakes), and parts of the signing config (spawn, fetchImpl, injector, inject, run). */
   signOps?: Partial<SignOps> | undefined;
   signCfg?: Partial<SignCommitConfig> | undefined;
@@ -3330,6 +3307,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   // hash and the live manifest address, and the key file passes its checks (signer.ts keyFileCheck). The bytes are worked out from git objects alone: the bridge runs no
   // repository code and starts no program but git. The real home comes from the account database, never from $HOME.
   const signKeyPath = opts.signKeyPath ?? defaultSignKeyPath(os.userInfo().homedir);
+  const signGitPath = opts.signGitPath !== undefined ? opts.signGitPath : resolveGit();
   const signOpsReal: SignOps = { prepareSigning, recomputeFresh, signNow, keyFileCheck, signKindOffered, checkBranch, checkSha, checkVersionArg, checkSha256, confirmBook: createConfirmBook({ now: () => Date.now() }) };
   const signBook = opts.stateDir
     ? createSignBook({
@@ -3340,7 +3318,9 @@ export function createBridge(opts: BridgeOptions = {}) {
           homeDir: opts.signHomeDir ?? path.join(signAreaReal, "home"),
           remote: opts.signRemote ?? GILBAPP_REMOTE,
           platformRemote: opts.signPlatformRemote ?? PLATFORM_REMOTE,
-          run: realGit(spawn, { homeDir: opts.signHomeDir ?? path.join(signAreaReal, "home"), allowFile: opts.signAllowFileRemotes === true }),
+          // git is run by an absolute path found once, in fixed places, with a PATH of system folders only (never the person's own PATH).
+          gitPath: signGitPath ?? "",
+          run: realGit(spawn, { homeDir: opts.signHomeDir ?? path.join(signAreaReal, "home"), gitPath: signGitPath ?? "", pathEnv: GIT_PATH_ENV, allowFile: opts.signAllowFileRemotes === true }),
           injector: { inject: injectBridge, sha256: INJECTOR_SHA256 },
           // The host-written values the next bridge file carries. They are this bridge's own lines (what the app's build wrote into it), so the file it signs has the same
           // lines the app's build will write; the update keys are this bridge's own, never the repository's.
@@ -5455,7 +5435,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (route === "/v1/actions/requests") return json(res, 200, { requests: [...actionBook.cards(me), ...(signBook ? signBook.cards(me) : [])] });
     if (route === "/v1/actions/status") return json(res, 200, signed ? signBook!.status(body.requestId, me) : actionBook.status(body.requestId, me));
     if (route === "/v1/actions/decline") return (signed ? signBook!.decline(body.requestId, me) : actionBook.decline(body.requestId, me)) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
-    // The typed confirmation of a signing: the page's own route. The channel is fixed HERE, in code, to "page"; no tool and no body field can name another, and no chat tool
+    // The second ask of a signing (a confirm button on the page): the page's own route. The channel is fixed HERE, in code, to "page"; no tool and no body field can name another, and no chat tool
     // reaches this route (a code turn has no bridge secret).
     if (route === "/v1/actions/confirm") {
       if (!signBook) return json(res, 404, { error: "No such pending request." });

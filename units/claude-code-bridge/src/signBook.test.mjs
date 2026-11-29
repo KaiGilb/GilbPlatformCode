@@ -22,7 +22,7 @@ const ARGS = { branch: "vendor/bridge-0-4-3", sha: SHA, version: "0.4.3" };
 const S = (over = {}) => ({ projectId: "GilbApp", sessionId: "turn-1", owner: OWNER, pairingOrigin: ORIGIN, ...over });
 const WHO = (over = {}) => ({ pairingOrigin: ORIGIN, owner: OWNER, ...over });
 
-const CFG = { repoDir: "/fake/app.git", platformDir: "/fake/platform.git", homeDir: "/fake/home", remote: "https://repo.example.test/app.git", platformRemote: "https://platform.example.test/code.git", liveSigUrl: "https://live.example.test/sig.json", injector: { inject: injectBridge, sha256: "e".repeat(64) }, inject: {}, run: async () => ({ code: 0, out: Buffer.alloc(0), stderr: "" }) };
+const CFG = { repoDir: "/fake/app.git", platformDir: "/fake/platform.git", homeDir: "/fake/home", remote: "https://repo.example.test/app.git", platformRemote: "https://platform.example.test/code.git", gitPath: "/usr/bin/git", liveSigUrl: "https://live.example.test/sig.json", injector: { inject: injectBridge, sha256: "e".repeat(64) }, inject: {}, run: async () => ({ code: 0, out: Buffer.alloc(0), stderr: "" }) };
 
 /** One book on fakes. `t` is the fake clock the confirm machine and the book share. */
 function make(over = {}, opsOver = {}) {
@@ -34,7 +34,7 @@ function make(over = {}, opsOver = {}) {
     async prepareSigning(_cfg, a) {
       rec.prepared.push(a);
       if (gate.prepare) await gate.prepare;
-      return { ok: true, served: { ...SERVED, version: a.version }, release: { platformCommit: PLATFORM }, mainVersion: "0.4.1", liveVersion: "0.4.2" };
+      return { ok: true, served: { ...SERVED, version: a.version }, release: { platformCommit: PLATFORM, files: 54 }, mainVersion: "0.4.1", liveVersion: "0.4.2" };
     },
     async recomputeFresh(_cfg, a) { rec.computed++; rec.recomputed = a; return { ok: true, served: SERVED, mainVersion: rec.fresh?.main ?? "0.4.1", liveVersion: rec.fresh?.live ?? "0.4.2" }; },
     async signNow(a) {
@@ -83,6 +83,7 @@ describe("signBook: offering and asking", () => {
     ["no GilbPlatformCode address", { cfg: { ...CFG, platformRemote: "" } }, {}],
     ["no injector hash in this build", { cfg: { ...CFG, injector: { inject: injectBridge, sha256: "" } } }, {}],
     ["no live signature address", { cfg: { ...CFG, liveSigUrl: "" } }, {}],
+    ["no git in a fixed place", { cfg: { ...CFG, gitPath: "" } }, {}],
     ["a platform that is not macOS", {}, { signKindOffered: () => ({ offered: false, reason: "signing needs macOS on this version" }) }],
     ["a key file that fails its checks", {}, { keyFileCheck: () => ({ ok: false, reason: "the signing key file is missing" }) }],
     ["a state folder a turn can write", { stateProblem: () => "inside the code folder" }, {}],
@@ -190,7 +191,7 @@ describe("signBook: the click opens a challenge, it does not sign", () => {
   });
 });
 
-describe("signBook: the typed confirmation", () => {
+describe("signBook: the confirm click", () => {
   it("a good confirmation signs: the bytes are recomputed, the result has the facts and the signature file, and nothing but those", async () => {
     const m = await challenged(); m.t.ms += 2000;
     const r = await m.book.confirm(...ctx(m), SHA8, WHO(), "page");
@@ -219,7 +220,7 @@ describe("signBook: the typed confirmation", () => {
   });
   it("the card names the release match, the commit and the version", async () => {
     const m = await ready();
-    expect(m.card).toMatchObject({ headSha: SHA.slice(0, 12), version: "0.4.3", sha8: SHA8, release: `matches GilbPlatformCode main at ${PLATFORM.slice(0, 12)}` });
+    expect(m.card).toMatchObject({ headSha: SHA.slice(0, 12), version: "0.4.3", sha8: SHA8, release: `matches GilbPlatformCode main at ${PLATFORM.slice(0, 12)}: the newest build of 0.4.3, and all 54 files of the vendored package are that commit's` });
     expect(m.card.sha256).toBe(SHA256);
   });
 
@@ -236,7 +237,7 @@ describe("signBook: the typed confirmation", () => {
       expect(await m.book.approve(m.id, m.card.hash, WHO())).toMatchObject({ ok: false }); // no second challenge
       return m;
     }
-    it("B20f: the tool channel", () => refusedEnd((m) => m.book.confirm(...ctx(m), SHA8, WHO(), "tool"), /types it on the page/));
+    it("B20f: the tool channel", () => refusedEnd((m) => m.book.confirm(...ctx(m), SHA8, WHO(), "tool"), /comes from the page/));
     it("B20e: a wrong or upper-case or short 8 characters", async () => {
       for (const typed of ["00000000", SHA8.toUpperCase(), SHA8.slice(0, 7), ""]) await refusedEnd((m) => m.book.confirm(...ctx(m), typed, WHO(), "page"), /not the start of the hash/);
     });
@@ -318,6 +319,19 @@ describe("signBook: at confirm everything is read again", () => {
     const m = await challenged(); m.t.ms += 2000;
     expect(await m.book.confirm(...ctx(m), SHA8, WHO({ owner: OTHER }), "page")).toMatchObject({ ok: false, status: 404 });
     expect(m.book.status(m.id, OWNER).status).toBe("confirm");
+  });
+});
+
+describe("signBook: what reaches the chat", () => {
+  // Spec: R2-6 — a refusal about the key or the state files goes to the bridge log only; the chat gets a generic sentence
+  it("a key or state reason is generic in the status and whole in the log; an ordinary reason is shown", async () => {
+    const secret = "that key is not one of this bridge's pinned update keys";
+    const m = make({}, { signNow: async () => ({ ok: false, reason: secret, secret: true }) });
+    const r = await ready(m); const ap = await r.book.approve(r.id, r.card.hash, WHO()); r.t.ms += 2000;
+    await r.book.confirm(r.id, ap.challengeId, ap.nonce, SHA8, WHO(), "page"); await r.book.settled(r.id);
+    expect(r.book.status(r.id, OWNER)).toEqual({ status: "refused", reason: "the signing could not be completed (nothing was signed)" });
+    expect(JSON.stringify(r.book.cards(OWNER))).not.toContain("pinned");
+    expect(r.rec.logs.join("\n")).toContain(secret);
   });
 });
 

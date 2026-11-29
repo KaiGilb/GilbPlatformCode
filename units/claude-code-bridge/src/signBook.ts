@@ -1,6 +1,6 @@
 /**
  * The `bridge.sign` action (0.4.3, batch 3 step S5): the book that takes a code turn's request to sign a bridge release, makes the card, and carries it through the
- * person's click and typed confirmation to the signing. It is the sibling of the ship book in approvedActions.ts and follows its rules: the agent can only ASK; only a
+ * person's click and second click (a confirm button) to the signing. It is the sibling of the ship book in approvedActions.ts and follows its rules: the agent can only ASK; only a
  * pairing made directly from the ship origin may ask or approve; the click does NOT sign, it opens a challenge (signConfirm.ts) that only the page can answer.
  *
  * Shape of one request: `checking` (the commit is fetched into the bridge's own bare cache and the bytes, the release anchor and the versions are worked out from git
@@ -114,6 +114,7 @@ export function createSignBook(o: SignBookOptions) {
     if (!cfg.remote) return "no app repository address is set";
     if (!cfg.platformRemote) return "no GilbPlatformCode address is set";
     if (!cfg.injector.sha256) return "this build has no injector hash";
+    if (!cfg.gitPath) return "git was not found in a fixed place (/usr/bin, /opt/homebrew/bin, /usr/local/bin)";
     if (!cfg.liveSigUrl) return "no live signature address is set";
     const k = ops.signKindOffered(platform);
     if (!k.offered) return k.reason;
@@ -160,7 +161,8 @@ export function createSignBook(o: SignBookOptions) {
               return { ok: true as const, served: r.served };
             }, platform, home: o.keyHome, ...(o.now ? { now: o.now() } : {}),
           });
-          if (!s.ok) { end(a, "refused", `${s.reason} (nothing was signed)`); log(`bridge.sign: not signed: ${s.reason}`); return; }
+          // A reason that speaks of the key or the state files goes to the log only; the chat is told it was refused, nothing more.
+          if (!s.ok) { end(a, "refused", `${s.secret ? "the signing could not be completed" : s.reason} (nothing was signed)`); log(`bridge.sign: not signed: ${s.reason}`); return; }
           const text = `${JSON.stringify(s.record, null, 2)}\n`;
           a.result = { requestId: a.requestId, kind: SIGN_KIND, version: s.record.version, sha256: s.record.sha256, headSha: a.args.sha, keyId: s.record.keyId, sigJson: text, sigJsonSha256: sha256Hex(text), verified: true };
           // The audit line: what was signed and by which key id; never key material.
@@ -218,7 +220,7 @@ export function createSignBook(o: SignBookOptions) {
         a.card = {
           requestId, kind: SIGN_KIND, project: a.projectId, session: a.sessionId, branch: a.args.branch, headSha: a.args.sha.slice(0, 12), version: a.args.version,
           sha256: r.served.sha256, sha8: r.served.sha256.slice(0, 8), size: r.served.size, liveVersion: r.liveVersion, mainVersion: r.mainVersion,
-          release: `matches GilbPlatformCode main at ${r.release.platformCommit.slice(0, 12)}`,
+          release: `matches GilbPlatformCode main at ${r.release.platformCommit.slice(0, 12)}: the newest build of ${a.args.version}, and all ${r.release.files} files of the vendored package are that commit's`,
           expiresAt: new Date(a.exp).toISOString(), hash: a.hash, buttons: ["Yes, sign", "No"],
         };
         a.status = "ready";
@@ -247,7 +249,7 @@ export function createSignBook(o: SignBookOptions) {
     /**
      * The person's click. Checks in order: this computer can sign, the pairing's origin is the ship origin, the pairing owns the request, it is ready and unexpired and
      * unused, the hash is the one shown, and no other signing is under way. It does NOT sign: it opens the challenge (the page shows the nonce's request and the first 8 hex
-     * of the hash, and the person types those 8 back). The hash is spent here.
+     * of the hash, and the page sends those 8 back with the nonce when the person clicks its confirm button). The hash is spent here.
      */
     async approve(requestId: unknown, hash: unknown, who: { pairingOrigin: string | null; owner: string }): Promise<SignApproveOutcome> {
       const why = problem();
@@ -269,7 +271,7 @@ export function createSignBook(o: SignBookOptions) {
     },
 
     /**
-     * The typed confirmation. `channel` is set by the route that calls this ("page"); no chat tool reaches it, and the confirm book refuses anything else. Any failure
+     * The second click (the confirm button). `channel` is set by the route that calls this ("page"); no chat tool reaches it, and the confirm book refuses anything else. Any failure
      * ENDS the request (no second challenge). A pass runs the signing (the bytes again, then the key) and the result is read with status.
      */
     async confirm(requestId: unknown, challengeId: unknown, nonce: unknown, sha8: unknown, who: { pairingOrigin: string | null; owner: string }, channel: string): Promise<SignConfirmOutcome> {

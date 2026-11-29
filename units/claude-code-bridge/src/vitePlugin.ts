@@ -17,7 +17,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { Plugin } from "vite";
-import { injectBridge, injectDefaultAllowedOrigins } from "./bridgeInject.js";
+import { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin } from "./bridgeInject.js";
 import type { InjectOptions } from "./bridgeInject.js";
 export type { InjectOptions };
 
@@ -27,7 +27,7 @@ export const BRIDGE_FILE_NAME = "claude-code-bridge.mjs";
 /** The bridge inside this package. */
 export const BRIDGE_SOURCE = fileURLToPath(new URL("./bridge.mjs", import.meta.url));
 
-export { injectBridge, injectDefaultAllowedOrigins };
+export { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin };
 
 /** @returns {import("vite").Plugin} */
 export function claudeCodeBridgeFile(opts: InjectOptions & { defaultAllowedOrigins?: readonly string[] | undefined } = {}): Plugin {
