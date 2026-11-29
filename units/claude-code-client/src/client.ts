@@ -581,6 +581,12 @@ export interface ClaudeCodeClient {
   /** Sends the thread to the person's Claude Code and returns the assistant turn. */
   sendTurn(messages: ClaudeCodeTurn[], opts: SendClaudeCodeOpts): Promise<ClaudeCodeReply>;
   /**
+   * True when `sendTurn` with these options and `messageCount` messages will RESUME a kept Claude Code session (0.4.1). Then
+   * the bridge passes only the newest message on, so a host that puts context in front of the first message knows it would
+   * not reach the agent. The one owner of the resume rule (a kept session that covers the thread before this message).
+   */
+  sessionWillResume(thread: string, messageCount: number, opts?: { mode?: "chat" | "code"; project?: string | null }): boolean;
+  /**
    * The turns running on the bridge for this pairing (`POST /v1/turns`, bridge 0.3.2), so a page that lost track of one (a reload)
    * can learn it. An older bridge without the route -> []. Needs the pairing; goes through the relay when open.
    */
@@ -790,7 +796,18 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     } catch {
       return null;
     }
+  };  /** The storage key of a kept session. Each component is encoded, so project "alpha" with thread "notes" can never be the key of no project with thread "alpha/notes". */
+  const sessionKey = (thread: string, mode?: string, project?: string | null): string => {
+    const codeMode = mode === "code";
+    const proj = codeMode && typeof project === "string" && project ? project : "";
+    return codeMode ? `${sessionPrefix}mode-code/${proj ? `${encodeURIComponent(proj)}/` : ""}${encodeURIComponent(thread)}` : `${sessionPrefix}${thread}`;
   };
+  /** The kept session that covers the thread before this message (`messageCount` messages), or undefined. Throws on bad JSON. */
+  const keptSessionFor = (skey: string, messageCount: number): string | undefined => {
+    const kept = JSON.parse(store()?.getItem(skey) ?? "null") as { sessionId?: string; covers?: number } | null;
+    return kept && typeof kept.sessionId === "string" && kept.covers === messageCount - 1 ? kept.sessionId : undefined;
+  };
+
   const storageKey = `${ns}.claude-code-bridge.${principal}`;
   const sessionPrefix = `${ns}.claude-code-session.${principal}.`;
 
@@ -1444,12 +1461,10 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     // A code session lives in the bridge's code folder, a chat session in its empty one: they are never resumed into each other.
     const codeMode = opts.mode === "code";
     const project = codeMode && typeof opts.project === "string" && opts.project ? opts.project : "";
-    // Each component is encoded, so project "alpha" with thread "notes" can never be the key of no project with thread "alpha/notes".
-    const skey = codeMode ? `${sessionPrefix}mode-code/${project ? `${encodeURIComponent(project)}/` : ""}${encodeURIComponent(opts.thread)}` : `${sessionPrefix}${opts.thread}`;
+    const skey = sessionKey(opts.thread, opts.mode, opts.project);
     let sessionId: string | undefined;
     try {
-      const kept = JSON.parse(store()?.getItem(skey) ?? "null") as { sessionId?: string; covers?: number } | null;
-      if (kept && typeof kept.sessionId === "string" && kept.covers === messages.length - 1) sessionId = kept.sessionId;
+      sessionId = keptSessionFor(skey, messages.length);
     } catch {
       sessionId = undefined;
     }
@@ -1878,6 +1893,14 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         return e instanceof TypeError;
       } finally {
         clearTimeout(t);
+      }
+    },
+
+    sessionWillResume(thread, messageCount, opts) {
+      try {
+        return keptSessionFor(sessionKey(thread, opts?.mode, opts?.project), messageCount) !== undefined;
+      } catch {
+        return false;
       }
     },
 
