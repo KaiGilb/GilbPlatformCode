@@ -642,7 +642,9 @@ function turnUsage(modelUsage, reportedModel, lastStep, log) {
         contextWindow = measured;
         log?.(`usage: the result gave no context window for ${reportedModel}; using the measured ${measured}`);
     }
-    const usage = { model: key ?? reportedModel, contextWindow };
+    // Labelled with the reported (init) id, the id the page's message carries: a page keeps a reading only when the two agree,
+    // and `claude-fable-5-2[1m]` against a `claude-fable-5-2` key would otherwise drop the meter (Agent.Tester F12, 2026-11-29).
+    const usage = { model: reportedModel, contextWindow };
     // A kept last step is used whole: a count it lacks is 0, never filled from the summed modelUsage.
     if (lastStep) {
         usage.inputTokens = lastStep.inputTokens ?? 0;

@@ -80,6 +80,9 @@ describe("qabridge: wrong context number", () => {
     const s = await start({ FAKE_INITMODEL: "fake-model[1m]" });
     const m = msg(await turn(s, { prompt: P([asst(STEP1)]) }));
     expect(m.usage.cacheCreationInputTokens).toBe(600);
+    // 0.4.1 (Agent.Tester F12): the usage carries the init id the message carries, so the page keeps the reading.
+    expect(m.model).toBe("fake-model[1m]");
+    expect(m.usage.model).toBe("fake-model[1m]");
   });
   it("a top-level step by another model (haiku helper) after the main step is ignored", async () => {
     const s = await start();
