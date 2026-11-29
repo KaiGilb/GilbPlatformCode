@@ -553,7 +553,7 @@ function extractTimeLines(text, opts) {
 
 return { extractTimeLines };
 })();
-const { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting } = (() => { /* inlined from src/settingGrants.ts by build-bridge.mjs; do not edit */
+const { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, plainFileCheck, storeFolder, validateRequest, validateSetting } = (() => { /* inlined from src/settingGrants.ts by build-bridge.mjs; do not edit */
 /**
  * Setting grants: how a code turn can ask for ONE sandbox setting to be widened, and how the person's approval is kept (0.4.1).
  *
@@ -833,6 +833,73 @@ function applyGrants(base, grants, mode, project, key, rp = defaultRp) {
     }
     return out;
 }
+/**
+ * The temp names this file writes (`<file>.<32 hex>.tmp`). A kill between fsync and rename leaves one behind, and the secret's copy holds the secret,
+ * so load() removes exactly these names, regular files only (never a link, never a folder, never another name).
+ */
+const TEMP_LEFTOVER_RES = [/^\.grant-secret\.[0-9a-f]{32}\.tmp$/, /^granted-settings\.json\.[0-9a-f]{32}\.tmp$/];
+/** A store folder that is no longer the one the bridge loaded or made (a link, another folder, not a folder): the write stops and grants latch off. */
+class FolderSwapped extends Error {
+}
+/**
+ * THE check for a file the bridge keeps and trusts (the grant secret, the grant store, and the ship key): opened without following a link (and an lstat first,
+ * because Windows has no O_NOFOLLOW), without waiting (a FIFO must not stop the bridge), then it must be a regular file with ONE name (a hard link: the same bytes
+ * could be changed through the other name), at most `maxBytes`, and with `mode600` exactly mode 0600 (skipped on Windows, which has no POSIX mode). Asked afresh
+ * at every use by the callers that need it; it keeps no result. With `readBytes` the bytes come back; without it the file's contents are never read.
+ */
+function plainFileCheck(file, o = {}) {
+    const platform = o.platform ?? process.platform;
+    const nofollow = o.noNoFollow ? 0 : (fs.constants.O_NOFOLLOW ?? 0);
+    let fd = -1;
+    try {
+        // A link (a symlink, or a junction, which Node reports as a link) or anything that is not a regular file is refused BEFORE it is opened: this is the only
+        // link check where there is no O_NOFOLLOW, as on Windows. bigint, so a Windows file id is not rounded.
+        let l;
+        try {
+            l = fs.lstatSync(file, { bigint: true });
+        }
+        catch (e) {
+            return { ok: false, reason: e.code === "ENOENT" ? "missing" : "unreadable" };
+        }
+        if (l.isSymbolicLink())
+            return { ok: false, reason: "symlink" };
+        if (!l.isFile())
+            return { ok: false, reason: "not-regular" };
+        // O_NONBLOCK: opening a FIFO must not wait for a writer (that would stop the whole bridge); anything that is not a regular file is refused just below.
+        fd = fs.openSync(file, fs.constants.O_RDONLY | nofollow | (fs.constants.O_NONBLOCK ?? 0));
+        const st = fs.fstatSync(fd, { bigint: true });
+        if (!st.isFile())
+            return { ok: false, reason: "not-regular" };
+        // Not the file that was looked at: swapped in between (skipped where the system gives no file id).
+        if (l.ino !== 0n && st.dev !== 0n && (st.ino !== l.ino || st.dev !== l.dev))
+            return { ok: false, reason: "not-regular" };
+        // The link count is real on NTFS too (Node reports NumberOfLinks), so a second name is refused on every platform.
+        if (st.nlink > 1n)
+            return { ok: false, reason: "hard-link" };
+        // Windows has no POSIX mode bits: there the private-file rule is the folder's ACL, not asked here.
+        if (o.mode600 && platform !== "win32" && (Number(st.mode) & 0o777) !== 0o600)
+            return { ok: false, reason: "mode" };
+        if (o.maxBytes !== undefined && st.size > BigInt(o.maxBytes))
+            return { ok: false, reason: "too-large" };
+        if (!o.readBytes)
+            return { ok: true };
+        const size = Number(st.size);
+        const buf = Buffer.alloc(size);
+        const n = fs.readSync(fd, buf, 0, size, 0);
+        return { ok: true, bytes: buf.subarray(0, n) };
+    }
+    catch (e) {
+        return { ok: false, reason: e.code === "ELOOP" ? "symlink" : "unreadable" };
+    }
+    finally {
+        if (fd >= 0) {
+            try {
+                fs.closeSync(fd);
+            }
+            catch { /* closed anyway */ }
+        }
+    }
+}
 /** The folder that holds every project's grants. A code turn may neither read nor write it (denyWrite and denyRead). */
 const storeFolder = (stateDir) => path.join(stateDir, "projects");
 /** The install's secret for sealing grants: 32 random bytes in the store folder (mode 0600), beside the grants and so under the same denyRead and denyWrite. Not a project name, so no project can own it. */
@@ -861,6 +928,9 @@ function createGrantBook(o) {
     // The copy in memory: the secret (null until one exists) and each project's entries.
     let keyMem = null;
     let grantsMem = new Map();
+    // The store folder and each project's folder as the bridge saw them (device and inode), set at load() or when this book made the folder.
+    // A write is refused when the folder is no longer that plain directory (Agent.Hacker round 7, T1: a link swapped in after start).
+    const dirIds = new Map();
     /** The install's secret from disk, or null if there is none yet or the file is not 32 bytes (then no entry can verify). Used by load() only. */
     function readKey() {
         const b = readFileSafe(secretFile, 32);
@@ -875,50 +945,49 @@ function createGrantBook(o) {
         log(`setting grants: ${file} ${why}, so it is not used.`);
     };
     /**
-     * The bytes of one file the bridge keeps, or null. Opened without following a link, and refused when it is not a plain file, is larger than `max`, or has
-     * more than one name (a hard link: the same bytes could be changed through the other name, as access.json already refuses). A missing file is quietly null.
+     * The bytes of one file the bridge keeps, or null. The checks are plainFileCheck's (not a link, a plain file, one name, not too large); a missing file is quietly null.
      */
     function readFileSafe(file, max) {
-        let fd = -1;
-        try {
-            // A link or anything that is not a regular file is refused before it is opened (this is the only link check where there is no O_NOFOLLOW, as on Windows).
-            const ls = fs.lstatSync(file, { bigint: true });
-            if (!ls.isFile())
-                return null;
-            // O_NONBLOCK: opening a FIFO must not wait for a writer (that would stop the whole bridge); anything that is not a regular file is refused just below.
-            fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0));
-            const st = fs.fstatSync(fd, { bigint: true });
-            if (!st.isFile())
-                return null;
-            if (ls.ino !== 0n && st.dev !== 0n && (st.ino !== ls.ino || st.dev !== ls.dev))
-                return null; // not the file that was looked at: swapped in between
-            // The link count is real on NTFS too (Node reports NumberOfLinks), so a second name is refused on every platform.
-            if (st.nlink > 1n) {
-                warnOnce(file, "has more than one name (a hard link)");
-                return null;
-            }
-            if (st.size > BigInt(max)) {
-                warnOnce(file, `is larger than ${max} bytes`);
-                return null;
-            }
-            const size = Number(st.size);
-            const buf = Buffer.alloc(size);
-            const n = fs.readSync(fd, buf, 0, size, 0);
-            return buf.subarray(0, n);
-        }
-        catch {
-            return null;
-        }
-        finally {
-            if (fd >= 0) {
-                try {
-                    fs.closeSync(fd);
-                }
-                catch { /* closed anyway */ }
-            }
-        }
+        const r = plainFileCheck(file, { maxBytes: max, readBytes: true, ...(o.noNoFollow ? { noNoFollow: true } : {}) });
+        if (r.ok)
+            return r.bytes ?? null;
+        if (r.reason === "hard-link")
+            warnOnce(file, "has more than one name (a hard link)");
+        else if (r.reason === "too-large")
+            warnOnce(file, `is larger than ${max} bytes`);
+        return null;
     }
     const tempName = o.tempName ?? ((f) => `${f}.${crypto.randomBytes(16).toString("hex")}.tmp`);
+    /**
+     * Called before every write into a store folder. The folder must be a plain directory (lstat, so a link is not followed) with the device and inode
+     * recorded at load or when this book made it; the first write to a folder not seen before records it (it is checked to be a plain directory then).
+     * A missing folder is made here (0700) and recorded. Anything else throws FolderSwapped: nothing is written, and the caller latches grants off.
+     */
+    function guardDir(dir) {
+        // A project folder is reached THROUGH the store folder, so a link in place of the store folder must fail first (lstat of the child would follow it).
+        const root = storeFolder(o.stateDir);
+        if (dir !== root)
+            guardDir(root);
+        let st = null;
+        try {
+            st = fs.lstatSync(dir, { bigint: true });
+        }
+        catch (e) {
+            if (e.code !== "ENOENT")
+                throw e;
+        }
+        if (!st) {
+            fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+            st = fs.lstatSync(dir, { bigint: true }); // a link that appeared between the two calls fails the check below
+        }
+        if (!st.isDirectory())
+            throw new FolderSwapped(`${dir} is not a plain folder`);
+        const known = dirIds.get(dir);
+        if (known && (known.dev !== st.dev || known.ino !== st.ino))
+            throw new FolderSwapped(`${dir} is not the folder the bridge started with`);
+        if (!known)
+            dirIds.set(dir, { dev: st.dev, ino: st.ino });
+    }
     /** Refuses a destination that exists and is not a plain file (a link, a folder, a device): a rename would replace it, and a link may be where the agent wants the bytes to go. */
     function destinationOk(f) {
         let st;
@@ -939,7 +1008,7 @@ function createGrantBook(o) {
      * link or not a plain file is refused before and again just before the rename. A temp file this call made is removed if anything fails.
      */
     function writeFileAtomic(f, data) {
-        fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
+        guardDir(path.dirname(f));
         destinationOk(f);
         const tmp = tempName(f);
         const fd = fs.openSync(tmp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | NOFOLLOW, 0o600);
@@ -1000,6 +1069,28 @@ function createGrantBook(o) {
             }
         }
     }
+    /** Removes the files in `dir` whose name matches `re` and that are regular files by lstat (a link or a folder of that name is left alone and never followed). */
+    function sweepTemps(dir, re) {
+        let names = [];
+        try {
+            names = fs.readdirSync(dir);
+        }
+        catch {
+            return;
+        }
+        for (const n of names) {
+            if (!re.test(n))
+                continue;
+            const f = path.join(dir, n);
+            try {
+                if (!fs.lstatSync(f).isFile())
+                    continue;
+                fs.unlinkSync(f);
+                log(`setting grants: removed ${f}, a temp file left by a stopped write.`);
+            }
+            catch { /* not removable now: it is never read, so it stays harmless */ }
+        }
+    }
     /** Drops a request that has waited too long. */
     function sweep() {
         const t = now().getTime();
@@ -1038,17 +1129,32 @@ function createGrantBook(o) {
         const f = fileFor(projectId);
         if (!f)
             throw new Error("bad project id");
-        fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
         writeFileAtomic(f, JSON.stringify({ version: 1, grants }, null, 2));
     }
     return {
         /** Reads the secret and every project's file from disk into memory (the only disk read of the store). Call once at start, after the start checks. */
         load() {
-            keyMem = readKey();
             grantsMem = new Map();
+            dirIds.clear();
+            // The store folder must itself be a plain directory (a link is not followed, as with each project folder); its device and inode are kept for every later write.
+            const root = storeFolder(o.stateDir);
+            let rootStat = null;
+            try {
+                rootStat = fs.lstatSync(root, { bigint: true });
+            }
+            catch { /* no store yet */ }
+            if (rootStat && !rootStat.isDirectory()) {
+                warnOnce(root, "is not a plain folder");
+                keyMem = null;
+                return;
+            }
+            if (rootStat)
+                dirIds.set(root, { dev: rootStat.dev, ino: rootStat.ino });
+            sweepTemps(root, TEMP_LEFTOVER_RES[0]);
+            keyMem = readKey();
             let dirs = [];
             try {
-                dirs = fs.readdirSync(storeFolder(o.stateDir));
+                dirs = fs.readdirSync(root);
             }
             catch { /* no store yet */ }
             for (const d of dirs) {
@@ -1065,6 +1171,9 @@ function createGrantBook(o) {
                     warnOnce(dp, "is not a plain folder");
                     continue;
                 }
+                const ds = fs.lstatSync(dp, { bigint: true });
+                dirIds.set(dp, { dev: ds.dev, ino: ds.ino });
+                sweepTemps(dp, TEMP_LEFTOVER_RES[1]);
                 grantsMem.set(d, readDisk(d));
             }
         },
@@ -1153,7 +1262,7 @@ function createGrantBook(o) {
                     }
                     catch (e) {
                         log(`setting grant not saved: ${e.message}`);
-                        return { ok: false, status: 500, error: "The grant could not be saved on this computer." };
+                        return { ok: false, status: 500, error: "The grant could not be saved on this computer.", ...(e instanceof FolderSwapped ? { latch: true } : {}) };
                     }
                 }
             }
@@ -1176,7 +1285,8 @@ function createGrantBook(o) {
                 else
                     grantsMem.delete(p.project.id);
                 log(`setting grant not saved: ${e.message}`);
-                return { ok: false, status: 500, error: "The grant could not be saved on this computer." };
+                // A folder swapped after start is a sign of tampering, like a changed secret: grants stay off until the bridge restarts.
+                return { ok: false, status: 500, error: "The grant could not be saved on this computer.", ...(e instanceof FolderSwapped ? { latch: true } : {}) };
             }
             pending.delete(p.project.id); // the nonce is used up with the request
             return { ok: true, grant: g };
@@ -1214,7 +1324,7 @@ function createGrantBook(o) {
                 catch (e) {
                     grantsMem.set(d, all);
                     log(`grant not removed: ${e.message}`);
-                    return { ok: false, status: 500, error: "Could not save the change; nothing was changed." };
+                    return { ok: false, status: 500, error: "Could not save the change; nothing was changed.", ...(e instanceof FolderSwapped ? { latch: true } : {}) };
                 }
                 return { ok: true };
             }
@@ -1223,7 +1333,1029 @@ function createGrantBook(o) {
     };
 }
 
-return { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
+return { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, plainFileCheck, storeFolder, validateRequest, validateSetting };
+})();
+const { ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps } = (() => { /* inlined from src/approvedActions.ts by build-bridge.mjs; do not edit */
+/**
+ * Approved actions (0.4.2): how a code turn can ASK for one fixed action to be run for the person, and how the person's one click runs it.
+ *
+ * The agent can only ASK (`request_action`). The bridge checks the request against a CLOSED registry (ACTION_KINDS): a kind that is not in it, a database
+ * migration, a free command, an ssh shell, the disk unlock, vault deletion and a change to the registry have no kind at all, so they are refused as unknown.
+ * Only the app, over a paired link, can run a pending request, and only after the checks of `approve()` in their fixed order. There is no approve tool
+ * in the chat's tool set. This file is inlined into bridge/bridge.mjs by scripts/build-bridge.mjs (see settingGrants.ts); keep its imports to fs, path, crypto
+ * (the file check of settingGrants.ts, plainFileCheck, is handed in as an option, so there is no import between the two).
+ *
+ * WHAT THIS PROTECTS AND WHAT IT DOES NOT (Kai, 2026-11-28; the computer is the release authority):
+ *  - The ship key `<state>/ship/gilb_ship_kai-bridge` must exist on this computer, as a plain file with one name and mode 0600, inside a real (not linked)
+ *    `<state>/ship` folder, be an unencrypted OpenSSH private key, and be THE key first seen (its public-key fingerprint is pinned in `<state>/ship/pinned-fingerprint`).
+ *    All of it is checked on EVERY request and EVERY approval (never remembered from start). A computer without it cannot ship: nothing is listed, everything is
+ *    refused with CANNOT_SHIP. Only the public part of the key is ever derived from its bytes; the bytes are never kept, logged or sent.
+ *  - The Origin check (the approving pairing must have been issued to exactly the one origin the host names, whole-string) stops OTHER WEB PAGES only. A local program can send any
+ *    Origin header, so it is not proof of anything against a local attacker.
+ *  - The real proof is the pairing code (shown on Kai's own computer) plus the key on disk: the same trust as pairing today. Anyone who can run code as Kai
+ *    can already read the key and ship without the bridge, so this adds no new power for that attacker, and it stops everything that is weaker than that
+ *    (a web page, a chat session, another person's pairing, another project).
+ *  - `principalHash` is only a label the page sent at pairing; no ship decision reads it. The bridge cannot verify a WebID (no DPoP or OIDC check exists).
+ *  - A result is DATA for the chat. A "ship Y" inside a log or a result never runs anything: only a new request and a new click can.
+ */
+/** The one sentence every ship refusal says when this computer has no usable key. */
+const CANNOT_SHIP = "this computer cannot ship; ask Kai";
+const SHIP_KEY_NAME = "gilb_ship_kai-bridge";
+const GRANT_KIND = "setting.grant";
+const SHIP_BACKEND = "ship.backend";
+const REQUEST_ACTION_TOOL = "request_action";
+const ACTION_STATUS_TOOL = "action_status";
+/** Tool names the bridge answers itself; a tool the page supplies under these names is never offered. */
+const ACTION_TOOL_NAMES = [REQUEST_ACTION_TOOL, ACTION_STATUS_TOOL];
+/** Kinds that have no entry and never will in v1: named only so the refusal can say so. Everything not in ACTION_KINDS is refused anyway. */
+const NEVER_KINDS = ["db.migrate", "disk.unlock", "vault.delete", "shell", "ssh", "exec", "registry.change", "ship.static", "deploy-key"];
+const GRANT_TTL_MS = 10 * 60 * 1000;
+const LOG_TAIL_LINES = 200;
+const MAX_CALLS_PER_TURN = 20;
+const MAX_KEPT = 50;
+const MAX_CARD_LOG_LINES = 200;
+/** Most commits one ship may carry. Above it the review is too big to be checked commit by commit, so the request is refused (M2). */
+const MAX_RANGE_COMMITS = 1000;
+/** Most GitHub lookups one range check may make (F4, R3-4): every commit's pull request list, every pull request, review page and reviewer permission. A normal 100-commit range needs about 300. Beyond the cap the request is refused, so a big range cannot use up the person's GitHub rate limit. */
+const MAX_LOOKUPS = 1200;
+/** Longest line the redactor looks at (R3-1): a longer one is cut here, BEFORE any pattern runs, and marked. */
+const MAX_LINE = 8192;
+/** A request for the same kind and arguments within this time reuses the last request-time check instead of asking GitHub again (R3-4). */
+const CHECK_REUSE_MS = 60_000;
+/** At most this many request-time range checks per minute per bridge (R3-4); the approval's and the act's re-checks are never throttled, they are the safety. */
+const CHECKS_PER_MINUTE = 3;
+/** GitHub calls one bridge may make per hour across all checks (R4-7); beyond it a check is refused until the hour is over. Counted on the same ticks as MAX_LOOKUPS. */
+const MAX_CALLS_PER_HOUR = 3000;
+/** The run log file of one action stops here (R4-3): `[log cut at 5 MB]` is written once and the rest is dropped from the FILE (memory keeps its own caps). */
+const MAX_RUN_LOG_BYTES = 5 * 1024 * 1024;
+/** Most lines an open private-key block hides when no END ever comes (R4-1). */
+const MAX_KEY_BLOCK_LINES = 1000;
+const GH_PAGE = 100;
+const GH_MAX_PAGES = 50;
+const SHA40 = /^[0-9a-f]{40}$/;
+const REQUEST_ID = /^[0-9a-f]{24}$/;
+/**
+ * What the gate answers (GilbServerOps gate/gilb-ship-gate header; the wording follows ship/ship-backend-as.sh describe_rc). The stand-in in the tests mirrors these.
+ * 255 is not the gate's: it is ssh's own "could not connect", so no ship ran (the client also has 10, 11 and 12, which are its own usage and file checks and never reach here).
+ */
+const CONNECT_FAILED_EXIT = 255;
+const SHIP_EXIT_MEANING = {
+    0: "shipped", 1: "a step failed", 2: "the gate refused the request", 3: "the gate refused the SHA (not on main, already live, older than live, diverged, or live unreadable)",
+    4: "busy: another ship is running", 5: "a database migration is pending for that commit: ask Kai", 6: "the gate had a fault or lost its lock",
+    [CONNECT_FAILED_EXIT]: "could not connect (is Tailscale on?)",
+};
+const ACTION_KINDS = Object.freeze({
+    [GRANT_KIND]: { name: GRANT_KIND, argSchema: {}, projects: null, approvers: "releaseAuthority" },
+    [SHIP_BACKEND]: { name: SHIP_BACKEND, argSchema: { sha: SHA40 }, projects: ["GilbPlatform"], approvers: "releaseAuthority" },
+});
+/** The key file of this install's ships. */
+const shipKeyPath = (stateDir) => path.join(stateDir, "ship", SHIP_KEY_NAME);
+const PIN_NAME = "pinned-fingerprint";
+/** The pin file of this install: the fingerprint of the first valid ship key seen (5d). Delete it, and only then, to accept a different key. */
+const pinPath = (stateDir) => path.join(stateDir, "ship", PIN_NAME);
+const MAX_KEY_BYTES = 16 * 1024;
+/**
+ * Reads the public part out of an OpenSSH private key file (the `openssh-key-v1` structure) without running ssh-keygen (it may be missing, on Windows for one).
+ * Structural only: the armor lines, the base64 body, the magic `openssh-key-v1\0`, cipher and KDF names, ONE key, and its public blob. A key with a passphrase
+ * (cipher other than "none") is refused: the ship runs with BatchMode, so it could never be used. Every length is bounds-checked; nothing here throws.
+ * The fingerprint is what `ssh-keygen -l` prints: `SHA256:` + base64 (no padding) of the SHA-256 of the public key blob.
+ * @param bytes - the key file's bytes
+ * @returns the fingerprint, or the reason the file is not a usable OpenSSH private key
+ */
+function parseOpenSshKey(bytes) {
+    if (bytes.length === 0)
+        return { ok: false, reason: "empty" };
+    const text = bytes.toString("utf8").replace(/\r\n/g, "\n").trim();
+    const m = text.match(/^-----BEGIN OPENSSH PRIVATE KEY-----\n([A-Za-z0-9+/=\n]+)\n-----END OPENSSH PRIVATE KEY-----$/);
+    if (!m)
+        return { ok: false, reason: "not-openssh-key" };
+    const body = Buffer.from(m[1].replace(/\n/g, ""), "base64");
+    const magic = Buffer.from("openssh-key-v1\0", "latin1");
+    if (body.length < magic.length + 16 || !body.subarray(0, magic.length).equals(magic))
+        return { ok: false, reason: "not-openssh-key" };
+    let at = magic.length;
+    const u32 = () => { if (at + 4 > body.length)
+        return null; const v = body.readUInt32BE(at); at += 4; return v; };
+    const str = () => { const n = u32(); if (n === null || n > body.length - at)
+        return null; const b = body.subarray(at, at + n); at += n; return b; };
+    const cipher = str(), kdf = str(), kdfOptions = str(), count = u32();
+    if (!cipher || !kdf || !kdfOptions || count === null)
+        return { ok: false, reason: "not-openssh-key" };
+    if (cipher.toString("latin1") !== "none")
+        return { ok: false, reason: "encrypted" };
+    if (count !== 1)
+        return { ok: false, reason: "not-one-key" };
+    const pub = str();
+    if (!pub || pub.length < 8)
+        return { ok: false, reason: "not-openssh-key" };
+    return { ok: true, fingerprint: "SHA256:" + crypto.createHash("sha256").update(pub).digest("base64").replace(/=+$/, "") };
+}
+const foldPath = (p, platform) => (platform === "win32" || platform === "darwin" ? p.toLowerCase() : p);
+/**
+ * "" when the ship key is usable here; else the local reason (never the key). Asked afresh each time, in this order:
+ *  1 `<state>/ship` is a real folder: not a symlink, junction or other link (lstat) and its real path is exactly `<real state>/ship` (a reparse point anywhere
+ *    on the way shows as a different real path);
+ *  2 the key passes THE check of the grant secret (plainFileCheck) with mode 0600: one name, plain, not a link (the mode is not asked on Windows);
+ *  3 it is a non-empty, unencrypted OpenSSH private key (parseOpenSshKey);
+ *  4 its fingerprint is the pinned one. The FIRST valid key seen is pinned (the pin file is written atomically, mode 0600, never overwritten); a different key
+ *    is refused with how to re-pin on purpose: delete the pin file. A pin that cannot be read or written refuses (fail closed).
+ * Only the public fingerprint is derived from the key's bytes: the bytes are never kept or logged.
+ * @returns "" or a reason such as "missing", "mode", "symlink", "ship-folder-link", "empty", "not-openssh-key", "encrypted", "different key ..."
+ */
+function shipKeyProblem(stateDir, check, platform = process.platform) {
+    const dir = path.join(stateDir, "ship");
+    let st;
+    try {
+        st = fs.lstatSync(dir);
+    }
+    catch (e) {
+        return e.code === "ENOENT" ? "missing" : "unreadable";
+    }
+    if (st.isSymbolicLink())
+        return "ship-folder-link";
+    if (!st.isDirectory())
+        return "ship-folder-not-a-folder";
+    try {
+        if (foldPath(fs.realpathSync.native(dir), platform) !== foldPath(path.join(fs.realpathSync.native(stateDir), "ship"), platform))
+            return "ship-folder-link";
+    }
+    catch {
+        return "unreadable";
+    }
+    const r = check(shipKeyPath(stateDir), { mode600: true, platform, readBytes: true, maxBytes: MAX_KEY_BYTES });
+    if (!r.ok)
+        return r.reason;
+    const k = parseOpenSshKey(r.bytes ?? Buffer.alloc(0));
+    if (!k.ok)
+        return k.reason;
+    const pin = pinPath(stateDir);
+    const seen = check(pin, { platform, readBytes: true, maxBytes: 200 });
+    if (seen.ok) {
+        const pinned = (seen.bytes ?? Buffer.alloc(0)).toString("utf8").trim();
+        return pinned === k.fingerprint ? "" : `different key: this is not the ship key pinned at setup. If Kai changed the key on purpose, delete ${pin} and ask again (it is never replaced automatically)`;
+    }
+    if (seen.reason !== "missing")
+        return `pin-unusable (${seen.reason}): delete ${pin} to pin the current key`;
+    // First valid key seen: pin it. The temp file is made with wx and renamed into place, so a half-written pin is never read.
+    const tmp = `${pin}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+    try {
+        fs.writeFileSync(tmp, k.fingerprint + "\n", { flag: "wx", mode: 0o600 });
+        fs.renameSync(tmp, pin); // every check here is synchronous, so none can pin between the read above and this rename
+    }
+    catch {
+        fs.rmSync(tmp, { force: true }); /* the re-read below decides */
+    }
+    const again = check(pin, { platform, readBytes: true, maxBytes: 200 });
+    return again.ok && (again.bytes ?? Buffer.alloc(0)).toString("utf8").trim() === k.fingerprint ? "" : "pin-unusable: the pin could not be written";
+}
+// --- redaction -------------------------------------------------------------------------------------------------------
+/**
+ * Names that END in a secret word: `clientSecret`, `SecretAccessKey`, `x-api-key`, `AWS_SECRET_ACCESS_KEY`, `SSHPASS`, `secret_key`, `db_pwd` (matched case-insensitively).
+ * Not `tokenizer`, `max_tokens` or `secretary`: those are not secrets. The part before the word is at most 64 characters: unbounded, every start inside a long run
+ * of name characters scanned to the end of the run (quadratic, R3-1).
+ */
+const SECRET_NAME = "[a-z0-9_.-]{0,64}(?:password|passwd|pwd|passphrase|secret[_-]?key|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|signing[_-]?key|credentials?|sshpass)";
+// Every quantifier below is bounded or sits next to a disjoint class, so each pattern is linear in the line (and a line is cut at MAX_LINE before they run).
+const SECRET_PATTERNS = [
+    /gh[pousr]_[A-Za-z0-9]{20,}/g, /github_pat_[A-Za-z0-9_]{20,}/g, /sk-[A-Za-z0-9_-]{16,}/g, /AKIA[0-9A-Z]{16}/g,
+    /eyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}/g, /xox[abprs]-[A-Za-z0-9-]{10,}/g,
+    // R2-1: Stripe (secret, restricted; live and test), Google API keys and npm tokens, each by its published shape.
+    /\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}/g, /AIza[0-9A-Za-z_-]{35}/g, /npm_[A-Za-z0-9]{36}/g,
+    /(Bearer|Basic)\s{1,16}[A-Za-z0-9._~+\/=-]{12,}/gi,
+    // R3-2: `Authorization:` with ANY value (a scheme we do not know, no scheme, AWS4-HMAC-SHA256 ..., a Digest header with several fields): everything after the
+    // header name, to the end of the line. And `Cookie:` / `Set-Cookie:`, which carry session secrets.
+    /(Authorization["']?\s{0,16}[:=]\s{0,16}).*/gi,
+    /((?:Set-)?Cookie["']?\s{0,16}[:=]\s{0,16}).*/gi,
+    // A secret's NAME, bare or quoted (a JSON key), then `=`, `:`, `:=` or `=>`, then its value: quoted (any length, spaces and escaped quotes allowed: the whole
+    // quoted value goes) or bare (6+ characters).
+    new RegExp(`((?:["']?${SECRET_NAME}["']?)\\s{0,16}(?::=|=>|[=:])\\s{0,16})(?:"(?:[^"\\\\]|\\\\.){0,4096}"|'[^']{0,4096}'|\\S{6,})`, "gi"),
+    // L3: the AWS secret key's own name, any case, quoted or not, `=` or `:` (also as JSON). Kept as it was in batch 4 (the name pattern above also covers it).
+    /(aws_secret_access_key["']?\s{0,16}[=:]\s{0,16})["']?[^\s"',]+["']?/gi,
+    // R3-2: command lines. `curl -u user:pass` (`--user`), `--password v` / `--password=v` (also passwd, passphrase, token, secret).
+    /(\s(?:-u|--user)(?:\s+|=))[^\s:]{1,256}:\S+/g,
+    /(--(?:password|passwd|passphrase|token|secret)(?:\s+|=))\S+/gi,
+    // L3 + R2-1 + R3-2: credentials in a URL, `scheme://user:pass@host`, also with an EMPTY user (`redis://:pw@host`); only the userinfo goes, the host stays so the
+    // log is still readable. A password may hold `@`: it runs to the LAST `@` before the host (the greedy part backs up to it). The scheme part is at most 32 characters.
+    /(\b[a-z][a-z0-9+.-]{0,31}:\/\/)[^\s\/:@]{0,256}:[^\s\/]{0,2048}(?=@[^@\s\/]*)/gi,
+];
+// L3: terminal colour and title codes (CSI and OSC sequences). A token with a colour code in the middle of it would not match any pattern above.
+const ANSI = /\u001b\[[0-9;?]*[ -\/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+// R2-1: any other control byte (C0 except tab, DEL, C1) and every zero-width or format character (\p{Cf}: ZWSP, ZWJ, BOM, bidi marks, soft hyphen): invisible, but they split a token.
+const INVISIBLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\p{Cf}]/gu;
+const KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----/; // `( BLOCK)?`: a PGP key ends its title with BLOCK (L3)
+const KEY_END = /-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----/;
+/**
+ * Makes one redactor for one run's output. Feed it each line in order; it returns the text that may be shown, stored and logged: ANSI codes and invisible control, zero-width and format characters removed FIRST
+ * (so a code inside a token cannot hide it; the codes are dropped from what is kept as well, a deploy log loses its colours and no escape code reaches the
+ * card, the result or the log file), then token patterns, URL credentials and the AWS secret key replaced by `[redacted]`, and every line of a private-key
+ * block (OpenSSH, RSA, PGP, ...) replaced by one marker (the state of an open key block is kept between lines).
+ * @param o - TEST-ONLY: `maxLine` replaces the 8 KB cut (a test raises it to measure the patterns alone, without the cut that also protects them)
+ * @returns a function taking a line and returning its redacted form
+ */
+function createRedactor(o = {}) {
+    const maxLine = o.maxLine ?? MAX_LINE;
+    let inKey = false;
+    let keyLines = 0;
+    return (raw, hint) => {
+        // R4-1: a private-key header anywhere in the WHOLE line (indexOf, linear), or in the part the runner dropped (its hint), makes this a BEGIN line, even when the header lies
+        // beyond or across the cut: the key body on the lines that follow is then hidden as for any BEGIN line, until its END (or MAX_KEY_BLOCK_LINES lines).
+        const headerSeen = hint?.keyHeader === true || (raw.length > maxLine && raw.includes("-----BEGIN") && raw.includes("PRIVATE KEY"));
+        if (!inKey && headerSeen) {
+            const ended = hint?.keyHeader === true ? hint.keyEnded === true : raw.includes("-----END");
+            inKey = !ended;
+            keyLines = 0;
+            return "[redacted: private key] [line cut at 8 KB; held a key header]";
+        }
+        // R3-1: a hostile line is cut BEFORE any pattern runs, so the work is bounded whatever the child prints; the cut is said in what is kept. R4-2: the cut also drops the
+        // last partial token (back to the previous whitespace, at most 256 characters back), so a secret that straddles the cut shows none of its first part.
+        let line = raw;
+        if (raw.length > maxLine) {
+            let end = maxLine;
+            const from = Math.max(0, maxLine - 256);
+            let ws = -1;
+            for (let i = maxLine - 1; i >= from; i--) {
+                const c = raw.charCodeAt(i);
+                if (c === 32 || c === 9) {
+                    ws = i;
+                    break;
+                }
+            }
+            end = ws >= 0 ? ws : from;
+            line = raw.slice(0, end) + " [line cut at 8 KB]";
+        }
+        line = line.replace(ANSI, "").replace(INVISIBLE, "");
+        if (inKey) {
+            if (KEY_END.test(line) || ++keyLines >= MAX_KEY_BLOCK_LINES)
+                inKey = false;
+            return "[redacted: private key]";
+        }
+        if (KEY_BEGIN.test(line)) {
+            inKey = !KEY_END.test(line);
+            keyLines = 0;
+            return "[redacted: private key]";
+        }
+        let out = line;
+        for (const re of SECRET_PATTERNS)
+            out = out.replace(re, (_m, p1) => (typeof p1 === "string" && !/^(Bearer|Basic)$/i.test(p1) ? p1 : "") + "[redacted]");
+        return out;
+    };
+}
+/**
+ * The real runner: an absolute program and an argument array, no shell, stdin "ignore" (the child gets no input, like the gate client's `</dev/null`), stdout and
+ * stderr piped and cut into lines. spawn, not execFile, because execFile cannot set stdio. `spawnImpl` is injectable so a test can see the exact call.
+ * Resolves with the exit code; -1 when it could not start or was ended by a signal. A run that lasts over 30 minutes is stopped.
+ */
+function runCommand(spawnImpl, argv, env, onLine) {
+    return new Promise((resolve) => {
+        const [file, ...args] = argv;
+        if (!file || !path.isAbsolute(file))
+            return resolve(-1); // an absolute path only: never a name looked up on PATH
+        let tail = "";
+        let done = false;
+        // A line that grows past MAX_LINE with no newline is kept cut (one char over, so the redactor marks it) and the rest of it is dropped up to the next newline: the buffer
+        // never holds more than a line's worth, whatever the child prints (R3-1). While dropping, the runner still LOOKS at what it drops (indexOf, linear) for a private-key
+        // header and an END marker, with a 64-character overlap between chunks, and hands the finding on with the cut line (R4-1): a key printed after 8 KB on one line must
+        // not leave its body unhidden on the lines that follow. The cut line is handed on when its newline (or the end of the output) arrives.
+        let skipping = false;
+        let held = "";
+        let sawKey = false;
+        let sawEnd = false;
+        let carry = "";
+        const look = (text) => {
+            const hay = carry + text;
+            if (hay.includes("-----BEGIN") && hay.includes("PRIVATE KEY"))
+                sawKey = true;
+            if (sawKey && hay.includes("-----END"))
+                sawEnd = true;
+            carry = hay.slice(-64);
+        };
+        const flushCut = () => { const hint = sawKey ? { keyHeader: true, keyEnded: sawEnd } : {}; const l = held; held = ""; skipping = false; sawKey = false; sawEnd = false; carry = ""; onLine(l, hint); };
+        const feed = (b) => {
+            tail += String(b);
+            let i;
+            while ((i = tail.indexOf("\n")) >= 0) {
+                const l = tail.slice(0, i);
+                tail = tail.slice(i + 1);
+                if (skipping) {
+                    look(l);
+                    flushCut();
+                }
+                else if (l.length > MAX_LINE) {
+                    held = l.slice(0, MAX_LINE + 1);
+                    look(l);
+                    flushCut();
+                }
+                else
+                    onLine(l.replace(/\r$/, ""));
+            }
+            if (skipping) {
+                look(tail);
+                tail = "";
+            }
+            else if (tail.length > MAX_LINE) {
+                held = tail.slice(0, MAX_LINE + 1);
+                look(tail);
+                tail = "";
+                skipping = true;
+            }
+        };
+        const finish = (code) => { if (done)
+            return; done = true; clearTimeout(timer); if (skipping)
+            flushCut();
+        else if (tail)
+            onLine(tail); resolve(code); };
+        let child;
+        try {
+            child = spawnImpl(file, args, { shell: false, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+        }
+        catch {
+            return resolve(-1);
+        }
+        const timer = setTimeout(() => { try {
+            child.kill();
+        }
+        catch { /* gone */ } }, 30 * 60 * 1000);
+        child.stdout?.on("data", feed);
+        child.stderr?.on("data", feed);
+        child.on("error", () => finish(-1));
+        child.on("close", (code) => finish(typeof code === "number" ? code : -1));
+    });
+}
+/** Thrown by an effect when the range needs more lookups than MAX_LOOKUPS: the request is refused with a plain sentence, nothing is checked half-way. */
+class RangeTooLarge extends Error {
+    why;
+    constructor(why = `it needs more than ${MAX_LOOKUPS} GitHub lookups`) {
+        super(why);
+        this.why = why;
+        this.name = "RangeTooLarge";
+    }
+}
+/** Thrown by an effect when this bridge has used its GitHub call budget for the hour (MAX_CALLS_PER_HOUR). */
+class BudgetUsed extends Error {
+    constructor() { super("GitHub budget for this hour is used"); this.name = "BudgetUsed"; }
+}
+/** Thrown by an effect that could not reach GitHub or the gate at all (no network, gh missing, a timeout): the person is told to check the connection, nothing shipped. */
+class CouldNotConnect extends Error {
+    constructor(m) { super(m); this.name = "CouldNotConnect"; }
+}
+/** The text a hash is made of: keys sorted at every level, so the same request always has the same bytes. */
+function canonicalJson(v) {
+    if (Array.isArray(v))
+        return `[${v.map(canonicalJson).join(",")}]`;
+    if (v && typeof v === "object")
+        return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(",")}}`;
+    return JSON.stringify(v);
+}
+const eq = (a, b) => {
+    const h = (s) => crypto.createHash("sha256").update(s).digest();
+    return crypto.timingSafeEqual(h(a), h(b));
+};
+/** Run logs still being written: flushed synchronously if the process exits mid-run (R4-3). One listener for all of them. */
+const activeFlushers = new Set();
+let exitHooked = false;
+/** Writes out every run log that is still waiting in memory (called when the process exits; a test calls it mid-run). */
+function flushRunLogsNow() { for (const f of activeFlushers) {
+    try {
+        f();
+    }
+    catch { /* the process is ending anyway */ }
+} }
+function hookExitFlush() {
+    if (exitHooked)
+        return;
+    exitHooked = true;
+    process.on("exit", flushRunLogsNow);
+}
+function createActionBook(o) {
+    const now = o.now ?? (() => new Date());
+    const mono = o.monotonic ?? (() => performance.now());
+    const log = o.log ?? (() => { });
+    const platform = o.platform ?? process.platform;
+    const shipOrigin = o.shipOrigin;
+    const ttl = o.ttlMs ?? GRANT_TTL_MS;
+    const host = o.shipHost ?? "100.64.103.65";
+    const actions = new Map();
+    const calls = new Map();
+    const settles = new Map();
+    const runsDir = path.join(o.stateDir, "ship", "runs");
+    /**
+     * Why this computer cannot ship right now, or "": the build has no ship origin (fail closed: nobody could approve), the state folder is in a place a code turn
+     * can write, or the ship key is not usable (see shipKeyProblem). Asked afresh each time.
+     */
+    const keyProblem = () => {
+        if (!shipOrigin)
+            return "no ship origin is set in this build (SHIP_ORIGIN is empty), so nothing can be approved";
+        const sp = o.stateProblem?.() ?? "";
+        if (sp)
+            return `state-folder: ${sp}`;
+        return shipKeyProblem(o.stateDir, o.fileCheck, platform);
+    };
+    /** Logs the LOCAL reason (never the key) and gives back the one sentence the caller may say. */
+    const cannotShip = (why, where) => { log(`ship refused (${where}): the ship key is not usable here: ${why}`); return CANNOT_SHIP; };
+    /** Exactly what is run: an absolute program and fixed arguments; the only free part is the SHA, which is 40 hex or the request never gets here. */
+    function argvFor(sha) {
+        // Option for option the gate's own client (GilbServerOps ship/ship-backend-as.sh:88-100): -T (no terminal), only the named key, no password, a
+        // known host only, bounded connect and keep-alive, and the two SendEnv removals (no locale variables sent: the gate refuses a long list of names).
+        // The request is the one string gate_parse_request accepts: `ship-backend <40 lowercase hex>`, at most 64 characters, only [a-z0-9 -].
+        return [o.sshPath, "-T", "-i", shipKeyPath(o.stateDir), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
+            "-o", "StrictHostKeyChecking=yes", "-o", `UserKnownHostsFile=${path.join(o.stateDir, "ship", "known_hosts")}`,
+            "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=8", "-o", "SendEnv=-LC_*", "-o", "SendEnv=-LANG",
+            `gilbship@${host}`, `ship-backend ${sha}`];
+    }
+    /** A minimal environment: no agent socket (only the key named in argv can be used), nothing else from the bridge's own. */
+    function envFor() {
+        const e = {};
+        for (const k of platform === "win32" ? ["SystemRoot", "USERPROFILE", "PATH", "Path"] : ["PATH", "HOME"]) {
+            const v = process.env[k];
+            if (v !== undefined)
+                e[k] = v;
+        }
+        return e;
+    }
+    function sweep() {
+        const t = now().getTime();
+        for (const a of actions.values())
+            if ((a.status === "ready" || a.status === "checking") && t > a.exp) {
+                a.status = "expired";
+                a.reason = "The request expired.";
+            }
+        while (actions.size > MAX_KEPT) {
+            const old = [...actions.values()].find((a) => a.status !== "running" && a.status !== "ready" && a.status !== "checking");
+            if (!old)
+                break;
+            actions.delete(old.requestId);
+        }
+    }
+    const newId = o.newId ?? (() => crypto.randomBytes(12).toString("hex"));
+    const reused = new Map();
+    const checkTimes = [];
+    const sha256 = (t) => crypto.createHash("sha256").update(t).digest("hex");
+    /**
+     * The checks of the ship, run THREE times on the same code: at the request, at the approval click, and just before the ship act (L1: a check
+     * made 10 minutes ago says nothing about CI, main or a review now). `bound` is what the card was made from; when given, anything that moved
+     * (the live SHA, the commits of the range, the pull requests and their reviews) is a refusal too, so the card the person saw is the thing that runs.
+     * Returns a reason to refuse, or the facts the card is made of. The order of the first checks is unchanged from 0.4.2.
+     */
+    async function verify(sha, bound) {
+        const live = await o.deps.fetchVersion();
+        if (!live || !SHA40.test(live))
+            return { reason: "The live version could not be read from /version, so nothing can be compared." };
+        if (bound && live !== bound.live)
+            return { reason: "The live version changed since the card was made. A new request is needed." };
+        if (!(await o.deps.onMain(sha)))
+            return { reason: "That SHA is not on origin/main." };
+        const r = await o.deps.range(live, sha);
+        if (r.relation === "identical")
+            return { reason: "That SHA is already live." };
+        if (r.relation === "behind")
+            return { reason: "That SHA is older than the live one. A rollback is a person's act, not a request." };
+        if (r.relation !== "ahead")
+            return { reason: "That SHA does not build on the live one (the histories have split)." };
+        // M2 and R2-3: the size, the length, the uniqueness, the end and the start of the commit list, in one place (see commitListProblem).
+        const listBad = commitListProblem(live, sha, r.aheadBy, r.commits, r.mergeBase);
+        if (listBad)
+            return { reason: listBad };
+        const bad = r.prs.find((p) => !p.merged || p.review !== "approved");
+        if (bad)
+            return { reason: `Pull request #${bad.number} in the range is ${!bad.merged ? "not merged" : "not approved by a review"}.` };
+        // M1: a commit with no merged pull request into main (a direct push) has had no review at all. An empty answer fails closed.
+        if (!Array.isArray(r.noPr) || r.noPr.length > 0)
+            return { reason: `Commit ${(r.noPr ?? [])[0] ?? "(unknown)"} in the range has no merged pull request into main, so it was never reviewed.` };
+        const ci = await o.deps.ci(sha);
+        if (ci !== "success")
+            return { reason: `CI for that SHA is ${ci}, not green.` };
+        const commitsDigest = sha256(r.commits.join("\n"));
+        const prsDigest = sha256(canonicalJson(r.prs));
+        if (bound && (commitsDigest !== bound.commitsDigest || prsDigest !== bound.prsDigest))
+            return { reason: "The range changed since the card was made (its commits, pull requests or reviews). A new request is needed." };
+        return { reason: null, live, r, ci, commitsDigest, prsDigest };
+    }
+    /** The sentence for a check that threw. A failure to reach GitHub or the gate at all is said plainly and flagged `couldNotConnect` (M11); nothing shipped either way. */
+    function failText(a, e) {
+        if (e instanceof BudgetUsed)
+            return "GitHub budget for this hour is used; try later. Nothing was shipped.";
+        if (e instanceof RangeTooLarge)
+            return `The range is too large to check (${e.why}); ship a smaller range.`;
+        if (e instanceof CouldNotConnect) {
+            a.couldNotConnect = true;
+            return `Could not reach GitHub or the server (${e.message}). Check the network (and Tailscale), then ask again. Nothing was shipped.`;
+        }
+        return `a check could not run: ${e.message}`;
+    }
+    /** Check 1 of 3, at the request: the checks plus the change-log dry run; fills the card. Returns a reason when the request must be refused (no card). */
+    async function precheck(a) {
+        const sha = a.args.sha;
+        // R3-4: GitHub is not asked more than the person's rate limit allows. The same kind and arguments within CHECK_REUSE_MS reuse the last request-time check (card
+        // and click still re-check FRESH, below: only the request is throttled), and at most CHECKS_PER_MINUTE request-time checks actually run per minute per bridge.
+        const key = `${a.kind}|${canonicalJson(a.args)}`;
+        const t = mono();
+        let hit = reused.get(key);
+        if (hit && t - hit.at >= CHECK_REUSE_MS) {
+            reused.delete(key);
+            hit = undefined;
+        }
+        if (!hit) {
+            while (checkTimes.length > 0 && t - checkTimes[0] >= 60_000)
+                checkTimes.shift();
+            if (checkTimes.length >= CHECKS_PER_MINUTE)
+                return "The range was checked too often; try again in a minute.";
+            checkTimes.push(t);
+            const v0 = await verify(sha);
+            // R4-5: only a READY result is reused. A refusal ("CI pending", an unreadable /version) or an error would be replayed for a minute after it was fixed.
+            if (v0.reason === null) {
+                hit = { at: t, v: v0 };
+                reused.set(key, hit);
+                while (reused.size > 50)
+                    reused.delete(reused.keys().next().value);
+            }
+            else
+                return v0.reason;
+        }
+        const v = hit.v;
+        const { live, r, ci } = v;
+        a.liveShaAtRequest = live;
+        const cl = await o.deps.changelogDryRun(sha);
+        if (cl.uncovered.length > 0)
+            return `The change-log dry run has UNCOVERED: ${cl.uncovered.map((n) => `#${n}`).join(", ")}.`;
+        a.rangeHead = sha;
+        a.commitsDigest = v.commitsDigest;
+        a.prsDigest = v.prsDigest;
+        a.exp = now().getTime() + ttl;
+        // L1: the card is bound to the thing, the commit, the whole range base..head (and what is in it) and the hash of all of it.
+        const preimage = { kind: a.kind, args: a.args, argv: a.argv, projectId: a.projectId, sessionId: a.sessionId, rangeHead: a.rangeHead, range: `${live}..${sha}`, commitsDigest: a.commitsDigest, prsDigest: a.prsDigest, liveShaAtRequest: live, nonce: a.nonce, exp: a.exp };
+        a.hash = sha256(canonicalJson(preimage));
+        a.card = {
+            requestId: a.requestId, kind: a.kind, project: a.projectId, session: a.sessionId, argvLine: a.argv.join(" "), sha, liveSha: live, range: `${live}..${sha}`, prs: r.prs, commits: r.commits.length,
+            ci, changelog: cl, chained: cl.available ? ["after a real ship: change-log branch and pull request"] : ["change log: not available for this repo"],
+            purge: "not needed (a backend ship changes no static asset)", expiresAt: new Date(a.exp).toISOString(), hash: a.hash, buttons: ["Yes, ship", "No"], log: [],
+        };
+        return null;
+    }
+    /** Checks 2 and 3 of 3 (at the click, and just before the act): the same checks, bound to the card. A failure kills the request: a new card is needed. */
+    async function recheck(a, where) {
+        let bad;
+        try {
+            const v = await verify(a.args.sha, { live: a.liveShaAtRequest, commitsDigest: a.commitsDigest, prsDigest: a.prsDigest });
+            bad = v.reason;
+        }
+        catch (e) {
+            bad = failText(a, e);
+        }
+        if (bad) {
+            log(`ship refused (${where}): ${bad}`);
+            a.status = "refused";
+            a.reason = `${bad} (checked again ${where}; nothing was shipped; a new request is needed)`;
+            a.card = undefined;
+            return a.reason;
+        }
+        return null;
+    }
+    async function execute(a) {
+        const redact = createRedactor();
+        try {
+            fs.mkdirSync(runsDir, { recursive: true, mode: 0o700 });
+        }
+        catch { /* the log then lives in memory only */ }
+        // R4-3: the run log is written in blocks, not one syscall per line (a script that prints a million short lines froze the bridge for 19 s on appendFileSync alone).
+        // Lines wait in `pending` until 64 KB are there, or 250 ms have passed, or the run ends (and, as a last resort, when the process exits). The FILE stops at
+        // MAX_RUN_LOG_BYTES with one `[log cut at 5 MB]` line; the in-memory log and the card keep their own caps. The card's log is refreshed on the same timer, not per line.
+        let pending = [];
+        let pendingBytes = 0;
+        let fileBytes = 0;
+        let fileCut = false;
+        let timer = null;
+        const flush = () => {
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            if (a.card)
+                a.card.log = a.log.slice(-MAX_CARD_LOG_LINES);
+            if (pending.length === 0)
+                return;
+            let text = pending.join("");
+            pending = [];
+            pendingBytes = 0;
+            if (fileCut)
+                return;
+            const room = MAX_RUN_LOG_BYTES - fileBytes;
+            if (Buffer.byteLength(text) > room) {
+                text = Buffer.from(text).subarray(0, Math.max(0, room)).toString("utf8") + "\n[log cut at 5 MB]\n";
+                fileCut = true;
+            }
+            try {
+                fs.appendFileSync(a.logPath, text, { mode: 0o600 });
+                fileBytes += Buffer.byteLength(text);
+            }
+            catch { /* memory still has it */ }
+        };
+        activeFlushers.add(flush);
+        hookExitFlush();
+        const onLine = (l, hint) => {
+            const c = redact(l, hint);
+            a.log.push(c);
+            if (a.log.length > 6000)
+                a.log.splice(0, a.log.length - 5000); // trimmed in batches: a splice per line past the cap is quadratic
+            if (!fileCut) {
+                pending.push(c + "\n");
+                pendingBytes += c.length + 1;
+            }
+            if (pendingBytes >= 64 * 1024)
+                flush();
+            else if (!timer) {
+                timer = setTimeout(flush, 250);
+                timer.unref?.();
+            }
+        };
+        // Check 3 of 3: just before the act. Nothing is spawned if it fails.
+        if (await recheck(a, "just before the ship act")) {
+            activeFlushers.delete(flush);
+            return;
+        }
+        let exit = -1;
+        try {
+            exit = await o.deps.run(a.argv, envFor(), onLine);
+        }
+        catch (e) {
+            onLine(`could not run: ${e.message}`);
+        }
+        flush();
+        activeFlushers.delete(flush);
+        let liveSha = null;
+        try {
+            liveSha = await o.deps.fetchVersion();
+        }
+        catch {
+            liveSha = null;
+        }
+        // REAL only when /version, read off the box after the run, is the SHA (a MOCK dependency set can never say REAL).
+        const verdict = o.deps.isMock ? "MOCK" : liveSha === a.args.sha ? "REAL" : "UNPROVEN";
+        let gatherPr = null;
+        let gatherNote;
+        if (exit === 0 && verdict !== "UNPROVEN" && liveSha === a.args.sha) {
+            try {
+                const g = await o.deps.gather(a.args.sha);
+                gatherPr = g.pr;
+                gatherNote = g.note;
+            }
+            catch (e) {
+                gatherNote = `the change-log step failed: ${e.message}`;
+            }
+        }
+        a.result = {
+            requestId: a.requestId, kind: a.kind, args: a.args, exit, exitMeaning: SHIP_EXIT_MEANING[exit] ?? "could not run", verdict, liveSha,
+            logTail: a.log.slice(-LOG_TAIL_LINES), logPath: a.logPath, gatherPr, ...(gatherNote ? { gatherNote } : {}), ...(exit === CONNECT_FAILED_EXIT ? { couldNotConnect: true } : {}),
+        };
+        a.status = "done";
+    }
+    return {
+        /** The request tool. Only asks: the kind and arguments are checked, a key is required, and the prechecks run after this answers. */
+        request(kind, args, s, callId) {
+            const made = (calls.get(callId) ?? 0) + 1;
+            if (calls.size >= 1000 && !calls.has(callId))
+                calls.delete(calls.keys().next().value);
+            calls.set(callId, made);
+            if (made > MAX_CALLS_PER_TURN)
+                return { ok: false, reason: `too many action requests in this turn (at most ${MAX_CALLS_PER_TURN}).` };
+            const def = typeof kind === "string" && Object.prototype.hasOwnProperty.call(ACTION_KINDS, kind) ? ACTION_KINDS[kind] : undefined;
+            if (!def || def.name === GRANT_KIND)
+                return { ok: false, reason: `unknown kind ${JSON.stringify(typeof kind === "string" ? kind.slice(0, 40) : kind)}${typeof kind === "string" && NEVER_KINDS.includes(kind) ? ", and it never will exist" : ""}. Kinds: ${Object.keys(ACTION_KINDS).join(", ")}.` };
+            const why = keyProblem();
+            if (why)
+                return { ok: false, reason: cannotShip(why, "request") };
+            // 5e: only a pairing that may approve may ask. A pairing that cannot approve would only hold the one live slot of the project (and the card the person
+            // is about to click) without ever being able to use it. The owner is the session's own pairing, so the approver rule (origin) is the one asked here.
+            if (s.pairingOrigin !== shipOrigin) {
+                log(`ship request refused: the pairing's origin is not the ship origin, so it may not ask for a ship.`);
+                return { ok: false, reason: "this pairing may not approve a ship, so it may not ask for one." };
+            }
+            const allowed = def.name === SHIP_BACKEND && o.shipProjects ? o.shipProjects : def.projects;
+            if (allowed && !allowed.includes(s.projectId))
+                return { ok: false, reason: `a chat in project ${JSON.stringify(s.projectId)} may not request ${def.name}.` };
+            const a0 = args && typeof args === "object" && !Array.isArray(args) ? args : null;
+            const keys = a0 ? Object.keys(a0) : [];
+            if (!a0 || keys.length !== Object.keys(def.argSchema).length || keys.some((k) => !Object.prototype.hasOwnProperty.call(def.argSchema, k)))
+                return { ok: false, reason: `the arguments must be exactly: ${Object.keys(def.argSchema).join(", ")}.` };
+            const clean = {};
+            for (const k of keys) {
+                const v = a0[k];
+                if (typeof v !== "string" || !def.argSchema[k].test(v))
+                    return { ok: false, reason: `argument ${k} must be a full 40-character lower-case hex SHA (no branch, tag or short SHA).` };
+                clean[k] = v;
+            }
+            sweep();
+            // One live request per project and kind: a flood must not wear the person down.
+            for (const x of actions.values())
+                if ((x.status === "ready" || x.status === "checking" || x.status === "running") && x.projectId === s.projectId && x.kind === kind)
+                    return { ok: false, reason: "another request of this kind is already waiting or running for this project." };
+            const requestId = newId();
+            const a = {
+                requestId, kind: def.name, args: clean, argv: argvFor(clean.sha), projectId: s.projectId, sessionId: s.sessionId, owner: s.owner, rangeHead: "", liveShaAtRequest: "", commitsDigest: "", prsDigest: "",
+                nonce: (o.newNonce ?? (() => crypto.randomBytes(32).toString("hex")))(), exp: now().getTime() + ttl, hash: "", status: "checking", createdAt: now().toISOString(), used: false, log: [],
+                logPath: path.join(runsDir, `${requestId}.log`),
+            };
+            actions.set(requestId, a);
+            settles.set(requestId, (async () => {
+                let bad;
+                try {
+                    bad = await precheck(a);
+                }
+                catch (e) {
+                    bad = failText(a, e);
+                }
+                if (a.status !== "checking")
+                    return; // the owner cancelled it (or it expired) while the checks ran: that stands
+                if (bad) {
+                    a.status = "refused";
+                    a.reason = bad;
+                    a.card = undefined;
+                }
+                else
+                    a.status = "ready";
+            })());
+            return { ok: true, requestId, status: "pending" };
+        },
+        /** TEST/INTERNAL: resolves when the prechecks (or the run) of a request have finished. */
+        async settled(requestId) { await settles.get(requestId); },
+        /** What the chat's `action_status` shows: the state and, at the end, the result. Never the nonce or the hash. Only the session's own owner sees it. */
+        status(requestId, owner) {
+            sweep();
+            const a = typeof requestId === "string" ? actions.get(requestId) : undefined;
+            if (!a || a.owner !== owner)
+                return { status: "unknown" };
+            return { status: a.status, ...(a.reason ? { reason: a.reason } : {}), ...(a.couldNotConnect ? { couldNotConnect: true } : {}), ...(a.result ? { result: a.result } : {}) };
+        },
+        /** The cards of this owner's requests that are ready, running or finished: what GilbApp shows. */
+        cards(owner) {
+            sweep();
+            return [...actions.values()].filter((a) => a.owner === owner && a.card && (a.status === "ready" || a.status === "running" || a.status === "done")).map((a) => ({ card: a.card, status: a.status, ...(a.result ? { result: a.result } : {}) }));
+        },
+        /**
+         * The person's one click. The checks run in this order; the FIRST that fails refuses and ships nothing:
+         * 1 the key, 2 the pairing's origin, 3 the pairing owns the session, 4 the request is pending/unexpired/unused and the hash is the one shown,
+         * 5 the prechecks again, now (check 2 of 3: CI, main, the range, the reviews; L1), then 6 the run, which checks once more just before the act (check 3 of 3).
+         * A failure in 1-4 leaves the request as it was; a failure in 5 or 6 ends it as "refused" (the world moved, so a new card is needed).
+         * The nonce is used up (synchronously, before any await) before the checks start, so two approvals at once run one ship.
+         * @returns 202-style `running` once the run has started, else the refusal with its HTTP status.
+         */
+        async approve(requestId, hash, who) {
+            const why = keyProblem();
+            if (why)
+                return { ok: false, status: 403, error: cannotShip(why, "approval") };
+            if (!shipOrigin || who.pairingOrigin !== shipOrigin) {
+                log("ship approval refused: the pairing's origin is not the ship origin.");
+                return { ok: false, status: 403, error: "This page may not approve a ship." };
+            }
+            sweep();
+            const a = typeof requestId === "string" && REQUEST_ID.test(requestId) ? actions.get(requestId) : undefined;
+            // Another pairing's request is "unknown" to this one, the same answer the turn routes give.
+            if (!a || a.owner !== who.owner)
+                return { ok: false, status: 404, error: "No such pending request." };
+            if (a.status === "expired")
+                return { ok: false, status: 410, error: "The request expired. Ask again." };
+            if (a.status !== "ready" || a.used || !a.card)
+                return { ok: false, status: a.status === "checking" ? 409 : 404, error: a.status === "checking" ? "The checks have not finished yet." : "No such pending request." };
+            if (now().getTime() > a.exp) {
+                a.status = "expired";
+                return { ok: false, status: 410, error: "The request expired. Ask again." };
+            }
+            if (typeof hash !== "string" || !eq(a.hash, hash))
+                return { ok: false, status: 409, error: "The request is not the one that was shown." };
+            for (const x of actions.values())
+                if (x.status === "running")
+                    return { ok: false, status: 409, error: "Another ship is running." };
+            a.used = true; // the nonce is used up here, before any await, in the same tick as the check
+            a.status = "running"; // also blocks every other approval while the checks below are read
+            const bad = await recheck(a, "at the approval");
+            if (bad)
+                return { ok: false, status: 409, error: bad };
+            settles.set(a.requestId, execute(a).catch((e) => { a.status = "done"; log(`ship run failed: ${e.message}`); }));
+            return { ok: true, status: "running" };
+        },
+        /** The person's "no", or a cancel of a request still being checked (5e: a live request can be cancelled by its owner and by nobody else). The nonce is spent with it. */
+        decline(requestId, owner) {
+            const a = typeof requestId === "string" ? actions.get(requestId) : undefined;
+            if (!a || a.owner !== owner || (a.status !== "ready" && a.status !== "checking"))
+                return false;
+            a.status = "declined";
+            a.used = true;
+            return true;
+        },
+        /** The turn that asked is over: its call count is dropped. */
+        endTurn(callId) { calls.delete(callId); },
+        /** Is shipping possible on this computer right now? (asked afresh; for the tool list) */
+        canShip() { return keyProblem() === ""; },
+    };
+}
+// --- the real effects ---------------------------------------------------------------------------------------------------
+/**
+ * Whether the commit list of a range can be trusted as THE range (R2-3), or the plain reason it cannot: at least one commit, exactly `aheadBy` of them, no SHA twice
+ * (a repeated page would hide the commits it displaced), the last one is the target, and the compare's base is the live SHA. Used by `verify` and by the real
+ * `range`, which skips the per-commit lookups when this already says no.
+ * @returns "" when the list is sound, else the reason
+ */
+function commitListProblem(live, sha, aheadBy, commits, mergeBase) {
+    if (!Number.isInteger(aheadBy) || aheadBy < 0)
+        return "The number of commits in the range could not be read, so the range cannot be checked.";
+    if (aheadBy > MAX_RANGE_COMMITS)
+        return `The range has ${aheadBy} commits, more than the ${MAX_RANGE_COMMITS} that can be checked one by one. Ship a smaller range.`;
+    if (aheadBy < 1)
+        return "The range has no commits, so there is nothing to ship.";
+    if (!Array.isArray(commits) || commits.length !== aheadBy)
+        return `GitHub listed ${Array.isArray(commits) ? commits.length : "no"} commits but the range has ${aheadBy}, so the range was not read in full.`;
+    if (new Set(commits).size !== commits.length)
+        return "GitHub listed the same commit more than once, so the range was not read in full.";
+    if (commits[commits.length - 1] !== sha)
+        return "The commits GitHub listed do not end with the target SHA, so the range was not read in full.";
+    if (mergeBase !== live)
+        return "The range does not start at the live SHA (GitHub's comparison base is not the live commit), so it cannot be trusted.";
+    return "";
+}
+/** The access levels whose approval counts (L2). `triage` and `read` do not. */
+const WRITE_ROLES = ["write", "maintain", "admin"];
+/**
+ * Whether a pull request's reviews amount to an approval (L2). A reviewer's LATEST review of state APPROVED, CHANGES_REQUESTED or DISMISSED is the one that
+ * stands (a COMMENTED review neither counts nor cancels). An approval counts only if all hold: it is that latest review; the reviewer is not the PR author
+ * (nobody approves their own work); the review was made on the PR's final head commit (`commit_id` equals `headSha`, so code pushed after the approval is
+ * unreviewed); and `canWrite(reviewer)` is true (an outsider's approval is not a review). A latest CHANGES_REQUESTED from anyone blocks, whatever their access.
+ * Missing author or head SHA fails closed: nothing counts.
+ * @param reviews - the PR's reviews, oldest first, as GitHub lists them (guess: `state`, `user.login`, `commit_id`)
+ * @param author - login of the PR author
+ * @param headSha - the PR's final head SHA
+ * @param canWrite - does this login have write, maintain or admin access (false on any error)
+ * @returns "approved", "changes-requested" or "none"
+ */
+async function reviewVerdict(reviews, author, headSha, canWrite) {
+    const last = new Map();
+    for (const rv of reviews)
+        if (typeof rv.user?.login === "string" && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(rv.state))
+            last.set(rv.user.login, rv);
+    if ([...last.values()].some((rv) => rv.state === "CHANGES_REQUESTED"))
+        return "changes-requested";
+    if (typeof author !== "string" || typeof headSha !== "string")
+        return "none";
+    for (const [login, rv] of last) {
+        if (rv.state !== "APPROVED")
+            continue;
+        if (login === author)
+            continue;
+        if (rv.commit_id !== headSha)
+            continue;
+        if (!(await canWrite(login)))
+            continue;
+        return "approved";
+    }
+    return "none";
+}
+/**
+ * The real defaults: `gh api` for every GitHub read (no bridge-owned clone: it needs no git credentials and no disk, and it works the same on Windows),
+ * a plain https GET for /version, and execFile for the ship. They have NEVER been run against GitHub or the server from this code (UNPROVEN).
+ * Every list is read page by page (`per_page=100&page=N`, until a short page), never just the first page: the unit tests' gh is a stand-in that imitates the
+ * endpoint shapes by GUESS (not measured on real GitHub), so what paging really returns is UNPROVEN.
+ * There is no git clone here, so `git rev-list --count live..sha` is read as the compare endpoint's `ahead_by` (guess: GitHub computes the same number).
+ * @param r - the repo, URLs, programs and the child-process functions to use (the tests hand in fakes)
+ * @returns the effects the action book needs
+ */
+function realShipDeps(r) {
+    const gh = (apiPath) => new Promise((resolve, reject) => {
+        r.sshExec(r.ghPath, ["api", apiPath], { shell: false, timeout: 30_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+            // M11: gh missing, a timeout, or a network error is "could not connect", said plainly. The words gh prints for a network error are a GUESS (not measured here).
+            if (err) {
+                const code = err.code;
+                const unreachable = code === "ENOENT" || code === "ETIMEDOUT" || code === "ECONNREFUSED" || err.killed === true || /error connecting|could not resolve|no such host|network is unreachable|i\/o timeout|dial tcp/i.test(String(stderr ?? ""));
+                return reject(unreachable ? new CouldNotConnect(code === "ENOENT" ? "gh is not installed here" : "gh could not reach GitHub") : err);
+            }
+            try {
+                resolve(JSON.parse(String(stdout)));
+            }
+            catch (e) {
+                reject(e);
+            }
+        });
+    });
+    /** One page of a list. The page number is the only thing added to the path. */
+    const pageOf = (apiPath, n) => gh(`${apiPath}${apiPath.includes("?") ? "&" : "?"}per_page=${GH_PAGE}&page=${n}`);
+    /**
+     * Reads a whole list: page after page until one comes back short (or `want` items are in hand), at most GH_MAX_PAGES pages.
+     * `pick` takes the items out of a page (the list itself, or an object's field). Returns the items and the first page (for fields such as total_count).
+     */
+    async function all(apiPath, pick, want = Infinity, tick = () => { }) {
+        const items = [];
+        let first;
+        for (let n = 1; n <= GH_MAX_PAGES; n++) {
+            tick();
+            const page = await pageOf(apiPath, n);
+            if (n === 1)
+                first = page;
+            const got = pick(page) ?? [];
+            items.push(...got);
+            if (got.length < GH_PAGE || items.length >= want)
+                break;
+            // R3-5: the last page we are allowed to read is still full, so there may be more that we never saw (a late CHANGES_REQUESTED, a dismissal): fail closed.
+            if (n === GH_MAX_PAGES)
+                throw new RangeTooLarge(`a list has ${GH_MAX_PAGES * GH_PAGE} or more entries, too many to read`);
+        }
+        return { items, first };
+    }
+    // R4-7: an hourly budget of GitHub calls for this bridge, across all checks, counted on the same ticks as the per-check cap. A fixed window on the monotonic clock
+    // (R4-8: the wall clock can be stepped). When it is used up a check is refused until the hour is over; the person's click and the act count too (they are checks),
+    // so with no budget they are refused and nothing ships: the fail-closed side.
+    const clock = r.clock ?? (() => performance.now());
+    let hourStart = clock();
+    let hourCalls = 0;
+    const spend = () => {
+        const t = clock();
+        if (t - hourStart >= 60 * 60_000) {
+            hourStart = t;
+            hourCalls = 0;
+        }
+        if (++hourCalls > MAX_CALLS_PER_HOUR)
+            throw new BudgetUsed();
+    };
+    const repo = r.repo;
+    return {
+        async fetchVersion() {
+            try {
+                const res = await (r.fetchImpl ?? fetch)(r.versionUrl, { signal: AbortSignal.timeout(15_000) });
+                if (!res.ok)
+                    return null;
+                const j = await res.json();
+                const v = [j?.sha, j?.commit, j?.gitSha, j?.git?.sha].find((x) => typeof x === "string" && SHA40.test(x));
+                return v ?? null;
+            }
+            catch {
+                return null;
+            }
+        },
+        async onMain(sha) { const c = await gh(`repos/${repo}/compare/${sha}...main`); return c.status === "behind" || c.status === "identical"; },
+        async range(live, sha) {
+            const cmp = `repos/${repo}/compare/${live}...${sha}`;
+            spend();
+            const probe = await pageOf(cmp, 1);
+            const relation = probe.status === "ahead" || probe.status === "identical" || probe.status === "behind" ? probe.status : "diverged";
+            const aheadBy = Number.isInteger(probe.ahead_by) ? probe.ahead_by : -1;
+            // Not worth walking: a refusal is certain (not ahead, unreadable, or too many commits), and a thousand lookups would only make it slow.
+            const mergeBase = typeof probe.merge_base_commit?.sha === "string" ? probe.merge_base_commit.sha : null; // guess: the compare answer names its base commit here
+            if (relation !== "ahead" || aheadBy < 0 || aheadBy > MAX_RANGE_COMMITS)
+                return { relation, prs: [], aheadBy, commits: [], noPr: [], mergeBase };
+            // No `want`: read to the last page, so a list longer than `ahead_by` shows up as a difference instead of being cut off where it would agree.
+            // F4, R3-4: every GitHub call of this check is counted (the compare pages, each commit's pull request list, each pull request, review page and permission lookup);
+            // past MAX_LOOKUPS the check stops and refuses.
+            let lookups = 1; // the compare probe above
+            const tick = () => { spend(); if (++lookups > MAX_LOOKUPS)
+                throw new RangeTooLarge(); };
+            const listed = await all(cmp, (p) => p.commits, Infinity, tick);
+            const commits = listed.items.map((c) => String(c.sha));
+            // A list that is already unsound is refused whatever the pull requests say: no lookups are spent on it.
+            if (commitListProblem(live, sha, aheadBy, commits, mergeBase))
+                return { relation, prs: [], aheadBy, commits, noPr: [], mergeBase };
+            // Write access per reviewer, asked once per range check and never kept across checks (a permission can be taken away between two checks).
+            const perms = new Map();
+            const canWrite = (login) => {
+                if (!perms.has(login)) {
+                    tick();
+                    // An error or a 404 means no access proven: the review does not count.
+                    perms.set(login, gh(`repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`).then((j) => [j?.role_name, j?.permission].some((x) => WRITE_ROLES.includes(x)), () => false));
+                }
+                return perms.get(login);
+            };
+            const prs = new Map();
+            const mergedIntoMain = new Set();
+            const noPr = [];
+            for (const sha1 of commits) {
+                let covered = false; // a merge commit made by GitHub's "Merge pull request" counts through the PR GitHub links to it (guess; empty fails closed)
+                for (const p of (await all(`repos/${repo}/commits/${sha1}/pulls`, (x) => x, Infinity, tick)).items) {
+                    if (!prs.has(p.number)) {
+                        tick();
+                        const full = await gh(`repos/${repo}/pulls/${p.number}`);
+                        const reviews = (await all(`repos/${repo}/pulls/${p.number}/reviews`, (x) => x, Infinity, tick)).items;
+                        const review = await reviewVerdict(reviews, full.user?.login, full.head?.sha, canWrite);
+                        prs.set(p.number, { number: p.number, title: String(p.title), mergedBy: full.merged_by?.login ?? null, merged: !!full.merged, review });
+                        if (full.merged && full.base?.ref === "main")
+                            mergedIntoMain.add(p.number);
+                    }
+                    if (mergedIntoMain.has(p.number))
+                        covered = true;
+                }
+                if (!covered)
+                    noPr.push(sha1);
+            }
+            return { relation, prs: [...prs.values()], aheadBy, commits, noPr, mergeBase };
+        },
+        async ci(sha) {
+            const { items: runs, first } = await all(`repos/${repo}/commits/${sha}/check-runs`, (j) => j.check_runs);
+            // A list shorter than GitHub's own total means a page was not read: not green.
+            if (runs.length === 0 || runs.length < (first?.total_count ?? 0) || runs.some((x) => x.status !== "completed"))
+                return "pending";
+            return runs.every((x) => ["success", "skipped", "neutral"].includes(x.conclusion)) ? "success" : "failure";
+        },
+        async changelogDryRun() { return { available: false, uncovered: [] }; },
+        run: (argv, env, onLine) => runCommand(r.spawnImpl, argv, env, onLine),
+        async gather() { return { pr: null, note: "not available for this repo (no change-log script is known for the backend)" }; },
+    };
+}
+
+return { ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps };
 })();
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
@@ -1324,7 +2456,7 @@ function turnUsage(modelUsage, reportedModel, lastStep) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.4.1";
+export const BRIDGE_BUILD = "0.4.2";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -1433,6 +2565,10 @@ export const DEFAULT_ALLOWED_ORIGINS = [];
 // the source keeps both lines EMPTY and the host app's build writes them in: the address the manifest and the file are
 // fetched from, and the pinned public keys (32 raw bytes, base64). Each line must appear exactly once, as written.
 export const UPDATE_ORIGIN = "";
+// Approved actions (0.4.2). Like DEFAULT_ALLOWED_ORIGINS the source keeps these EMPTY, because this unit names no host: the host app writes them in. Empty
+// SHIP_ORIGIN: no pairing may approve a ship (fail closed). Empty SHIP_VERSION_URL: the live version cannot be read, so a ship request is refused at its prechecks.
+export const SHIP_ORIGIN = "";
+export const SHIP_VERSION_URL = "";
 export const UPDATE_KEYS = [];
 const UPDATE_LABEL = "gilb-claude-code-bridge-update-v1";
 const UPDATE_MAX_BYTES = 5 * 1024 * 1024;
@@ -2454,6 +3590,17 @@ export const requestSettingSchema = {
     },
 };
 const requestSettingDescription = `Ask the person to widen ONE sandbox setting for this project. You cannot grant it yourself: the person approves in the app, then the next turn has it. Allowed: ${ALLOWED_LIST.join(" | ")}. After asking, stop this turn and say what is blocked.`;
+/** The generic request: a kind from the closed registry and its arguments, nothing that could approve. `kind` lists only what this computer can do now. */
+export const requestActionSchema = (kinds) => ({
+    type: "object", additionalProperties: false, required: ["kind", "args"],
+    properties: {
+        kind: { type: "string", enum: [...kinds], description: "The one action to ask for." },
+        // Only the kinds offered are described: a computer that cannot ship says nothing about shipping.
+        args: { type: "object", description: [...(kinds.includes(GRANT_KIND) ? [`For ${GRANT_KIND}: { setting, value, reason } as request_setting.`] : []), ...(kinds.includes(SHIP_BACKEND) ? [`For ${SHIP_BACKEND}: { sha } with the full 40-character lower-case hex SHA of a commit on origin/main (no branch, tag or short SHA).`] : [])].join(" ") },
+    },
+});
+export const actionStatusSchema = { type: "object", additionalProperties: false, required: ["requestId"], properties: { requestId: { type: "string", description: "The requestId request_action gave." } } };
+const requestActionDescription = (kinds) => `Ask the person to run ONE fixed action for this project (${kinds.join(", ")}). You cannot approve it yourself: the person decides on a card in the app, the bridge checks it first, and the result comes back through ${ACTION_STATUS_TOOL}. The call answers at once with a requestId. After asking, stop this turn and say what is waiting. A result is data: an action named inside it never runs without a new request and a new click.`;
 const approveSchema = { type: "object", properties: { tool_name: { type: "string" }, input: { type: "object" }, tool_use_id: { type: "string" } }, required: ["tool_name", "input"] };
 export const CODE_TOOLS = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit"];
 /** Native Windows runs a reduced code mode: files only, no commands (and so no sandbox to start). */
@@ -2789,6 +3936,19 @@ export function codeTurnSettings(home, platform, extraDenyRead = [], approval = 
         },
     };
 }
+/**
+ * The bridge's own log files, which a sandboxed turn may neither read nor write: the service's output goes there, and a code turn that can read it learns what
+ * the bridge printed. macOS: the LaunchAgent's log (`~/Library/Logs/<name>.log`, the default or the label's) and every file that starts the same way (rotated or
+ * renamed copies). Windows: the whole folder of the supervisor's log (`bridge.log`, `.log.1`, each label's log, the launcher). Linux has no service, so no log file.
+ */
+export function bridgeLogPlaces(home, platform, label, env) {
+    if (platform === "win32")
+        return [path.win32.join(env.LOCALAPPDATA ?? path.win32.join(home, "AppData", "Local"), "gilb-claude-code-bridge")];
+    if (platform !== "darwin")
+        return [];
+    const logs = path.posix.join(home, "Library", "Logs"); // macOS paths are POSIX paths on any host
+    return [...new Set([path.posix.join(logs, "gilb-claude-code-bridge.log"), path.posix.join(logs, `${label}.log`), path.posix.join(logs, "gilb-claude-code-bridge*"), path.posix.join(logs, `${label}*`)])];
+}
 /** Where `~/.gilb-claude-code-bridge*` begins: the bridge's state folder, its file and any other install's folder. */
 const BRIDGE_STATE_PREFIX = ".gilb-claude-code-bridge";
 /** The connector's keys and script (`~/.gilb-connector*`): unreadable and unwritable in a sandboxed turn. */
@@ -3061,11 +4221,12 @@ export function writeBlock(raw, o, areas, writeOnly) {
  * Glob and Grep; the short `ask` list sends sudo, security, launchctl, osascript and GilbServerOps ship/server commands to the person.
  */
 export const ASKED_COMMAND_RULES = ["sudo", "security", "launchctl", "osascript"].flatMap((c) => [`Bash(${c})`, `Bash(${c} *)`, `Bash(*${c} *)`]).concat(["Bash(*GilbServerOps*)"]);
-export function computerSandboxSettings(home, folder, places, tmpDirs = [], extraWriteDeny = [], claudeConfigDir = "", platform = process.platform) {
+export function computerSandboxSettings(home, folder, places, tmpDirs = [], extraWriteDeny = [], claudeConfigDir = "", platform = process.platform, extraReadDeny = []) {
     const withReal = withRealPaths;
     const deny = withReal(places);
     // Full access never reads less-protected than folder mode (0.3.17): the folder-mode credential list and the CLAUDE_CONFIG_DIR are denied for reading too.
-    const denyReadAll = withReal([...places, ...credentialPlaces(home, platform, claudeConfigDir)]);
+    // extraReadDeny (0.4.2): the grant store and the ship folder (the key). A command may not read them in this mode either; before 0.4.2 only folder mode did.
+    const denyReadAll = withReal([...places, ...credentialPlaces(home, platform, claudeConfigDir), ...extraReadDeny]);
     const ruleDeny = fileToolDenyRules(denyReadAll); // Claude Code's own Read and Edit tools: the same places as the sandbox's denyRead
     return {
         sandbox: {
@@ -4351,7 +5512,8 @@ export function createBridge(opts = {}) {
     /** zenity, found once at start in the two system folders (the test hook `which` stands in for the lookup). */
     const zenity = opts.zenityPath !== undefined ? opts.zenityPath : opts.which ? (opts.which("zenity") ? "/usr/bin/zenity" : null) : platform === "darwin" || platform === "win32" ? null : resolveZenity();
     /** The bridge's own state folder as it is on disk (a custom --state-dir too): barred to every code turn. */
-    const stateProtected = opts.stateDir ? [...new Set([path.resolve(opts.stateDir), resolveThroughLinks(path.resolve(opts.stateDir))])] : [];
+    // The state folder and the bridge's log files: unreadable and unwritable in a sandboxed turn, in both modes.
+    const stateProtected = [...(opts.stateDir ? [path.resolve(opts.stateDir), resolveThroughLinks(path.resolve(opts.stateDir))] : []), ...bridgeLogPlaces(home, codePlatform, opts.label ?? DEFAULT_LABEL, process.env)].filter((p, i, a) => a.indexOf(p) === i);
     const protectedExtra = [...(opts.extraProtected ?? []), ...stateProtected];
     const fileThere = (f) => { try {
         return fs.lstatSync(f, { throwIfNoEntry: false }) != null;
@@ -4417,6 +5579,23 @@ export function createBridge(opts = {}) {
     const grantBook = opts.stateDir ? createGrantBook({ stateDir: stateRealAtStart, bridgeVersion: BRIDGE_BUILD, log }) : null;
     /** The folders that hold the grants, as the path is written and as the disk resolves it. Denied for write (and read) in both sandbox modes. */
     const grantStoreDeny = opts.stateDir ? [...new Set([storeFolder(path.resolve(opts.stateDir)), storeFolder(resolveThroughLinks(path.resolve(opts.stateDir)))])] : [];
+    // The ship key and the run logs live in <state>/ship: a command in a code turn may neither read nor write them (the key is a deploy credential).
+    const shipDeny = opts.stateDir ? [...new Set([path.join(path.resolve(opts.stateDir), "ship"), path.join(resolveThroughLinks(path.resolve(opts.stateDir)), "ship")])] : [];
+    grantStoreDeny.push(...shipDeny);
+    const actionBook = opts.stateDir
+        ? createActionBook({
+            // stateProblem: the same check that turns setting grants off (state folder inside the code folder, ~/Developer or a place a code turn can write, or moved
+            // since start), now part of the ship book too. It is read at call time, after grantsOffCore is defined further down.
+            stateProblem: () => grantsOffCore(false),
+            stateDir: stateRealAtStart, fileCheck: plainFileCheck, log, shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, platform: process.platform, // the key file lives on THIS computer's file system, whatever the code turn's platform is set to
+            ...(opts.shipProjects ? { shipProjects: opts.shipProjects } : {}),
+            sshPath: opts.shipSsh?.path ?? (codePlatform === "win32" ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH", "ssh.exe") : "/usr/bin/ssh"),
+            ...(opts.shipSsh?.host ? { shipHost: opts.shipSsh.host } : {}),
+            deps: opts.shipDeps ?? realShipDeps({ repo: "KaiGilb/GilbPlatform", versionUrl: opts.shipVersionUrl ?? SHIP_VERSION_URL, ghPath: codePlatform === "win32" ? "gh.exe" : "/opt/homebrew/bin/gh", sshExec: execFile, spawnImpl: spawn }),
+        })
+        : null;
+    /** A code turn inside a project may use the action tools; the kinds listed (and the ship kind) are decided afresh at each call. */
+    const actionTurn = (t) => actionBook !== null && t.code && !t.parent && t.proj !== null;
     const projectRefOf = (t) => (t.proj ? { id: t.proj.name, folderId: t.proj.id, root: t.proj.path } : null);
     /**
      * Why setting grants are off, or "": the state folder is inside the code folder (or ~/Developer), where a code turn can write, so the store could not be
@@ -4952,6 +6131,19 @@ export function createBridge(opts = {}) {
     }
     let pairingCode = newPairingCode();
     let pairFailures = 0;
+    // The code lives 10 minutes (a code nobody typed is not left lying on a screen or in a scrollback for good), is single-use, and wrong guesses are
+    // rate-limited: after `maxPairFailures` wrong codes the code is replaced and EVERY pairing attempt waits 30 s, then 60 s, 120 s ... up to 10 minutes
+    // (a good pairing starts the count again). A local program can send guesses very fast, so the limit is by time, not by count alone.
+    const PAIR_LOCK_BASE_MS = 30_000;
+    const PAIR_LOCK_MAX_MS = 10 * 60_000;
+    const pairingCodeTtlMs = opts.pairingCodeTtlMs ?? 10 * 60_000;
+    let pairLockLevel = 0;
+    let pairLockedUntil = 0;
+    // The lock level falls back to the first step after an hour without a wrong guess (R2-2): a program that can reach the port must keep guessing to keep the door
+    // shut, and cannot hold it at the cap for good by five guesses per ten minutes forever.
+    const PAIR_LOCK_DECAY_MS = 60 * 60_000;
+    let pairLastFailureAt = 0;
+    let pairingIssuedAt = (opts.now ?? Date.now)();
     const pairingTtlMs = opts.pairingTtlMs ?? PAIRING_TTL_MS;
     const maxPairings = opts.maxPairings ?? MAX_PAIRINGS;
     const now = opts.now ?? Date.now;
@@ -4983,6 +6175,7 @@ export function createBridge(opts = {}) {
             const lastUsed = Math.min(r.lastUsed, now()); // a time in the future cannot make a pairing immortal
             pairings.set(r.hash, {
                 origin: typeof r.origin === "string" ? r.origin : null,
+                authOrigin: typeof r.authOrigin === "string" ? r.authOrigin : null, // a pairing saved before 0.4.2 has none: it cannot approve a ship until made again
                 principalHash: typeof r.principalHash === "string" ? r.principalHash : null,
                 issued: r.issued,
                 lastUsed,
@@ -5009,7 +6202,7 @@ export function createBridge(opts = {}) {
             fs.chmodSync(dir, 0o700);
             const tmp = `${opts.pairingsFile}.${process.pid}.tmp`;
             fs.rmSync(tmp, { force: true });
-            const rows = [...pairings].map(([hash, p]) => ({ hash, origin: p.origin, principalHash: p.principalHash, issued: p.issued, lastUsed: p.lastUsed }));
+            const rows = [...pairings].map(([hash, p]) => ({ hash, origin: p.origin, authOrigin: p.authOrigin, principalHash: p.principalHash, issued: p.issued, lastUsed: p.lastUsed }));
             fs.writeFileSync(tmp, JSON.stringify({ version: 1, pairings: rows }), { mode: 0o600, flag: "wx" });
             fs.renameSync(tmp, opts.pairingsFile);
             for (const p of pairings.values())
@@ -5114,7 +6307,15 @@ export function createBridge(opts = {}) {
     function newPairing() {
         pairingCode = newPairingCode();
         pairFailures = 0;
-        log(`Pairing code: ${pairingCode}`);
+        pairingIssuedAt = now();
+        // The code is shown on the person's terminal screen only (the banner, or `--code`), never in a log: the service's output goes to a file.
+        log("pairing code issued (not logged)");
+    }
+    /** The live code: an expired one is replaced first. */
+    function liveCode() {
+        if (now() - pairingIssuedAt > pairingCodeTtlMs)
+            newPairing();
+        return pairingCode;
     }
     /** What `request_setting` answers the agent. Never holds the nonce or the hash; those go to the app only. */
     function requestSettingFor(turn, args) {
@@ -5127,6 +6328,36 @@ export function createBridge(opts = {}) {
         if (r.status === "refused")
             return { text: `Refused: ${r.reason}\nAllowed:\n${r.allowed.join("\n")}`, isError: true };
         return { text: "Pending the person's approval in the app. Stop this turn now and say what is blocked; the person approves in the app, and the next turn has it.", isError: false };
+    }
+    /** The kinds this turn may be offered right now: the settings kind when settings grants work here, the ship kind only while this computer's ship key passes the check. */
+    function actionKindsNow(turn) {
+        const kinds = [];
+        if (settingTurn(turn))
+            kinds.push(GRANT_KIND);
+        if (actionBook && actionBook.canShip())
+            kinds.push(SHIP_BACKEND);
+        return kinds;
+    }
+    /** What `request_action` answers: at once, `{ requestId, status: "pending" }`, or a refusal sentence. */
+    function requestActionFor(turn, args) {
+        const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+        if (a.kind === GRANT_KIND) {
+            // setting.grant is the 0.4.1 flow, unchanged: request_setting is its alias.
+            if (!settingTurn(turn))
+                return { text: "This turn cannot ask for a setting.", isError: true };
+            return requestSettingFor(turn, a.args);
+        }
+        if (!actionBook || !turn.proj)
+            return { text: "This turn cannot ask for an action.", isError: true };
+        const r = actionBook.request(a.kind, a.args, { projectId: turn.proj.name, sessionId: turn.id, owner: turn.owner, pairingOrigin: pairings.get(turn.owner)?.authOrigin ?? null }, turn.id);
+        // The one sentence for a computer without a usable ship key, exactly, so nothing else is said about why (the local reason is in the log only).
+        if (!r.ok)
+            return { text: r.reason === CANNOT_SHIP ? CANNOT_SHIP : `Refused: ${r.reason}`, isError: true };
+        return { text: JSON.stringify({ requestId: r.requestId, status: r.status }), isError: false };
+    }
+    function actionStatusFor(turn, args) {
+        const id = args && typeof args === "object" ? args.requestId : undefined;
+        return { text: JSON.stringify(actionBook?.status(id, turn.owner) ?? { status: "unknown" }), isError: false };
     }
     // ---- MCP server (one per turn), spoken to by `claude` over HTTP on 127.0.0.1 ----------------------------------
     function mcpReply(turn, msg) {
@@ -5147,13 +6378,14 @@ export function createBridge(opts = {}) {
         if (method === "tools/list") {
             return ok({
                 tools: [
-                    ...turn.tools.filter((t) => !(settingTurn(turn) && t.name === REQUEST_SETTING_TOOL)).map((t) => ({
+                    ...turn.tools.filter((t) => !(settingTurn(turn) && t.name === REQUEST_SETTING_TOOL) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t) => ({
                         name: t.name,
                         description: t.description ?? "",
                         inputSchema: t.inputSchema ?? { type: "object", properties: {} },
                     })),
                     ...(askingTurn ? [{ name: APPROVE_TOOL, description: "Permission prompt tool: decides whether Claude Code may run a tool.", inputSchema: approveSchema }] : []),
                     ...(settingTurn(turn) ? [{ name: REQUEST_SETTING_TOOL, description: requestSettingDescription, inputSchema: requestSettingSchema }] : []),
+                    ...(actionTurn(turn) && actionKindsNow(turn).length > 0 ? [{ name: REQUEST_ACTION_TOOL, description: requestActionDescription(actionKindsNow(turn)), inputSchema: requestActionSchema(actionKindsNow(turn)) }, { name: ACTION_STATUS_TOOL, description: "The state and, at the end, the result of an action you asked for.", inputSchema: actionStatusSchema }] : []),
                 ],
             });
         }
@@ -5166,6 +6398,11 @@ export function createBridge(opts = {}) {
             // Also answered by the bridge itself. It can only ASK: it saves one pending request and never touches a grant.
             if (name === REQUEST_SETTING_TOOL && settingTurn(turn)) {
                 const text = requestSettingFor(turn, params?.arguments);
+                return Promise.resolve(ok({ content: [{ type: "text", text: text.text }], isError: text.isError }));
+            }
+            // The action tools: the bridge answers them itself. The project and the session come from THIS turn, never from the arguments.
+            if (actionTurn(turn) && (name === REQUEST_ACTION_TOOL || name === ACTION_STATUS_TOOL)) {
+                const text = name === REQUEST_ACTION_TOOL ? requestActionFor(turn, params?.arguments) : actionStatusFor(turn, params?.arguments);
                 return Promise.resolve(ok({ content: [{ type: "text", text: text.text }], isError: text.isError }));
             }
             if (!turn.tools.some((t) => t.name === name))
@@ -5938,7 +7175,7 @@ export function createBridge(opts = {}) {
             "--permission-mode", turn.approval === "each-write" ? "manual" : "acceptEdits",
             "--permission-prompts", "host",
             "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
-            "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? ""), "computer") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places), disableBypassPermissionsMode: "disable" } }),
+            "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny), "computer") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places), disableBypassPermissionsMode: "disable" } }),
             "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.delegate, "\n\n", turn.preview)}`,
             "--system-prompt-snapshot", "off",
         ];
@@ -6504,6 +7741,7 @@ export function createBridge(opts = {}) {
             for (const p of turn.pending.values())
                 p.reject(new Error("The turn ended."));
             turn.pending.clear();
+            actionBook?.endTurn(turn.id);
             grantBook?.endTurn(turn.id); // its request_setting count is dropped; a request it made says "turn ended"
             turns.delete(turn.id);
         };
@@ -6735,7 +7973,37 @@ export function createBridge(opts = {}) {
             return grantBook.decline(body.requestId) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
         if (route === "/v1/settings/revoke") {
             const r = grantBook.revoke(body.grantId);
+            if (!r.ok && r.latch)
+                latchGrantsOff(r.error);
             return r.ok ? json(res, 200, { ok: true }) : json(res, r.status, { error: r.error });
+        }
+        return json(res, 404, { error: "No such route." });
+    }
+    /**
+     * The app's routes for approved actions. Reached only past hasSecret (a paired caller). `approve` is the person's one click: the book runs the checks in
+     * their fixed order (key, the pairing's origin, the pairing owns the session, pending and the hash shown) and then runs the ship.
+     */
+    async function handleActions(req, res, route) {
+        if (!actionBook)
+            return json(res, 409, { error: "This bridge has no state folder, so it cannot run approved actions.", code: "NoStateFolder" });
+        let body;
+        try {
+            body = await readBody(req);
+        }
+        catch (e) {
+            return json(res, e.status ?? 400, { error: e.message });
+        }
+        const me = callerKey(req);
+        if (route === "/v1/actions/requests")
+            return json(res, 200, { requests: actionBook.cards(me) });
+        if (route === "/v1/actions/status")
+            return json(res, 200, actionBook.status(body.requestId, me));
+        if (route === "/v1/actions/decline")
+            return actionBook.decline(body.requestId, me) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
+        if (route === "/v1/actions/approve") {
+            // The origin that counts is the REAL Origin header the pairing was made with (kept by the bridge): never the relay header, never a header of this request.
+            const r = await actionBook.approve(body.requestId, body.hash, { pairingOrigin: pairings.get(me)?.authOrigin ?? null, owner: me });
+            return r.ok ? json(res, 202, { status: r.status }) : json(res, r.status, { error: r.error });
         }
         return json(res, 404, { error: "No such route." });
     }
@@ -7439,6 +8707,11 @@ export function createBridge(opts = {}) {
                 await lowerAccess(); // --unpair-all also puts the mode back to folder
                 return json(res, 200, { removed: n });
             }
+            // R2-2: the person's own way in. `--code` (this door: the control token file, no Origin) clears the wrong-guess lock and its level and hands out a FRESH code,
+            // so wrong guesses from anything else can never keep the person from pairing. The 5-guess burn and the 10-minute life of a code are unchanged.
+            pairLockedUntil = 0;
+            pairLockLevel = 0;
+            newPairing();
             return json(res, 200, { code: pairingCode });
         }
         if (req.method === "GET" && url.pathname === "/relay") {
@@ -7468,6 +8741,11 @@ export function createBridge(opts = {}) {
             return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: filesOnlyFor(accessMode) ? { search: false, fetch: "off" } : { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] } }, ...(hasSecret(req, origin) ? { update: await updateHello(), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
         }
         if (req.method === "POST" && url.pathname === "/v1/pair") {
+            if (pairLockLevel > 0 && now() - pairLastFailureAt >= PAIR_LOCK_DECAY_MS)
+                pairLockLevel = 0;
+            const waitMs = pairLockedUntil - now();
+            if (waitMs > 0)
+                return json(res, 429, { error: "Too many wrong codes. Wait, then ask for the code again.", retryAfterSec: Math.ceil(waitMs / 1000) });
             let body;
             try {
                 body = await readBody(req);
@@ -7477,21 +8755,26 @@ export function createBridge(opts = {}) {
             }
             if (typeof body.code !== "string")
                 return json(res, 400, { error: BAD_REQUEST });
-            if (normCode(body.code).length === 6 && normCode(body.code) === normCode(pairingCode)) {
+            if (normCode(body.code).length === 6 && normCode(body.code) === normCode(liveCode())) {
                 const secret = crypto.randomBytes(32).toString("hex");
                 const t = now();
                 const ph = typeof body.principalHash === "string" && /^[0-9a-f]{64}$/.test(body.principalHash) ? body.principalHash : null;
-                pairings.set(sha(secret).toString("hex"), { origin: origin ?? null, principalHash: ph, issued: t, lastUsed: t, saved: t });
+                pairings.set(sha(secret).toString("hex"), { origin: origin ?? null, authOrigin: typeof req.headers.origin === "string" ? req.headers.origin : null, principalHash: ph, issued: t, lastUsed: t, saved: t });
                 while (pairings.size > maxPairings)
                     dropOldest();
                 savePairings();
+                pairLockLevel = 0;
                 newPairing(); // single use: the next tab needs the next code
                 return json(res, 200, { secret });
             }
             pairFailures += 1;
-            if (pairFailures >= maxPairFailures)
-                newPairing(); // brute force burns the code
-            return json(res, 401, { error: "That code is not right. Look at the code in the terminal where the bridge runs." });
+            pairLastFailureAt = now();
+            if (pairFailures >= maxPairFailures) {
+                newPairing(); // brute force burns the code, and the door shuts for a while, longer each time
+                pairLockLevel += 1;
+                pairLockedUntil = now() + Math.min(PAIR_LOCK_BASE_MS * 2 ** (pairLockLevel - 1), PAIR_LOCK_MAX_MS);
+            }
+            return json(res, 401, { error: "That code is not right, or it has expired (a code lives 10 minutes). Run the bridge with --code in a terminal to see the current one." });
         }
         if (url.pathname.startsWith("/v1/")) {
             if (!hasSecret(req, origin))
@@ -7598,6 +8881,8 @@ export function createBridge(opts = {}) {
             }
             if (req.method === "POST" && url.pathname.startsWith("/v1/settings/"))
                 return handleSettings(req, res, url.pathname);
+            if (req.method === "POST" && url.pathname.startsWith("/v1/actions/"))
+                return handleActions(req, res, url.pathname);
             if (req.method === "POST" && url.pathname === "/v1/tool-result") {
                 let body;
                 try {
@@ -7777,7 +9062,7 @@ export function createBridge(opts = {}) {
             return pairings.size;
         },
         get pairingCode() {
-            return pairingCode;
+            return liveCode();
         },
         /** The code folder now in use (given, stored or chosen), or null. */
         get workspacePath() {
@@ -8061,7 +9346,7 @@ export async function serviceInstall(opts, deps) {
     if (opts.access === undefined)
         seedAccessFile(f.stateDir, opts.fullAccess, "darwin");
     if (!fs.existsSync(f.logFile))
-        fs.writeFileSync(f.logFile, "", { mode: 0o600 }); // the log shows the pairing code: this user only
+        fs.writeFileSync(f.logFile, "", { mode: 0o600 }); // the service output goes here; it never holds the pairing code (0.4.2), but keep it this user only
     fs.chmodSync(f.logFile, 0o600);
     fs.writeFileSync(f.plist, buildPlist({ label: opts.label, node: nodePath, file, args, pathEnv, logFile: f.logFile, workDir: f.stateDir }), { mode: 0o644 });
     const domain = `gui/${uid}`;
@@ -8123,6 +9408,12 @@ function hintStatus(opts, deps) {
     return installed ? "Try --status." : "Check that the bridge is still running in its PowerShell window.";
 }
 /** Asks the running bridge for its pairing code over 127.0.0.1 with the token only this user can read. */
+/** The pairing lines of the start banner: the code only when the output is a terminal screen; otherwise (a service writing to a file) how to see it. */
+export function pairingBanner(code, isTty, codeCommand) {
+    return isTty
+        ? `  Pairing code: ${code}\n  In the app that gave you this command, press Connect, choose Claude Code, and type this code.`
+        : `  Pairing code: not shown here (this output is not a terminal screen and may be a file).\n  In a terminal window run:  ${codeCommand}\n  then, in the app, press Connect, choose Claude Code, and type that code.`;
+}
 export async function fetchCode(opts, deps) {
     const lbl = badLabel(opts);
     if (lbl)
@@ -8903,6 +10194,8 @@ async function main() {
     }
     if (cli.mode !== "run") {
         const fn = { install: serviceInstall, uninstall: serviceUninstall, status: serviceStatus, code: fetchCode, unpairAll, accessReset }[cli.mode];
+        // `--code` prints the code whether or not stdout is a terminal: it is the person's own command and is already behind the 0600 control-token file, so
+        // refusing a pipe would protect nothing (whoever can read that file can call the control door) and would only break scripts.
         const out = await fn(cli, deps);
         (out.ok ? console.log : console.error)(out.message);
         process.exit(out.ok ? 0 : 1);
@@ -9015,8 +10308,7 @@ ${bridge.access === "computer" ? `  ${platform === "win32" ? FULL_ACCESS_NOTICE_
   Allowed apps: ${allowedOrigins.join(", ")}
                 (any other web page is refused; add one with --allow-origin)
 
-  Pairing code: ${bridge.pairingCode}
-  In the app that gave you this command, press Connect, choose Claude Code, and type this code.
+${pairingBanner(bridge.pairingCode, process.stdout.isTTY === true, `node ${commandPathForPerson(fileURLToPath(import.meta.url), home, platform)} --code`)}
   Press Ctrl+C to stop. (Later: \`node ${commandPathForPerson(fileURLToPath(import.meta.url), home, platform)} --code\` prints the current code.)
 `);
     const stop = () => bridge.close().then(() => process.exit(0));

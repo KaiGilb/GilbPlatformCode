@@ -37,6 +37,7 @@ export function injectDefaultAllowedOrigins(source, origins = []) {
     return source.replace(DEFAULT_LINE, () => line);
 }
 const UPDATE_ORIGIN_LINE = /^export const UPDATE_ORIGIN = "";$/gm;
+const SHIP_ORIGIN_LINE = /^export const SHIP_ORIGIN = "";$/gm;
 const UPDATE_KEYS_LINE = /^export const UPDATE_KEYS = \[\];$/gm;
 const KEY_ID = /^[a-z0-9-]{1,32}$/;
 const KEY_B64 = /^[A-Za-z0-9+/]{43}=$/;
@@ -83,15 +84,25 @@ const replaceOnce = (source, re, shown, line) => {
 export function injectBridge(source, o = {}) {
     const { origin, keys } = checkUpdateOptions(o);
     let out = injectDefaultAllowedOrigins(source, o.allowedOrigins ?? []);
+    if (o.shipOrigin !== undefined && o.shipOrigin !== "") {
+        let u = null;
+        try {
+            u = new URL(o.shipOrigin);
+        }
+        catch { /* refused below */ }
+        if (!u || u.protocol !== "https:" || u.origin !== o.shipOrigin)
+            throw new Error(`shipOrigin "${o.shipOrigin}" must be an https origin with no path, for example https://app.example.test.`);
+        out = replaceOnce(out, SHIP_ORIGIN_LINE, 'export const SHIP_ORIGIN = "";', `export const SHIP_ORIGIN = ${JSON.stringify(o.shipOrigin)};`);
+    }
     out = replaceOnce(out, UPDATE_ORIGIN_LINE, 'export const UPDATE_ORIGIN = "";', `export const UPDATE_ORIGIN = ${JSON.stringify(origin)};`);
     out = replaceOnce(out, UPDATE_KEYS_LINE, "export const UPDATE_KEYS = [];", `export const UPDATE_KEYS = ${JSON.stringify(keys)};`);
     return out;
 }
 /** @returns {import("vite").Plugin} */
 export function claudeCodeBridgeFile(opts = {}) {
-    const inject = { allowedOrigins: opts.defaultAllowedOrigins ?? opts.allowedOrigins ?? [], updateOrigin: opts.updateOrigin, updateKeys: opts.updateKeys };
+    const inject = { allowedOrigins: opts.defaultAllowedOrigins ?? opts.allowedOrigins ?? [], updateOrigin: opts.updateOrigin, updateKeys: opts.updateKeys, shipOrigin: opts.shipOrigin };
     // Refuse a bad origin or key at start-up, before any file is read.
-    injectBridge('export const DEFAULT_ALLOWED_ORIGINS = [];\nexport const UPDATE_ORIGIN = "";\nexport const UPDATE_KEYS = [];', inject);
+    injectBridge('export const DEFAULT_ALLOWED_ORIGINS = [];\nexport const UPDATE_ORIGIN = "";\nexport const SHIP_ORIGIN = "";\nexport const UPDATE_KEYS = [];', inject);
     const file = () => Buffer.from(injectBridge(readFileSync(BRIDGE_SOURCE, "utf8"), inject), "utf8");
     let base = "/";
     return {

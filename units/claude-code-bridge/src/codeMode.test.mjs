@@ -10,7 +10,7 @@ import http from "node:http";
 import net from "node:net";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { codeTurnSettings, computerSandboxSettings, createBridge, parseCli, resolveThroughLinks, validateWorkspace, CODE_TOOLS, WEB_TOOLS } from "../bridge/bridge.mjs";
+import { bridgeLogPlaces, DEFAULT_LABEL, codeTurnSettings, computerSandboxSettings, createBridge, parseCli, resolveThroughLinks, validateWorkspace, CODE_TOOLS, WEB_TOOLS } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -147,7 +147,7 @@ describe("claude arguments", () => {
     expect(val("--system-prompt")).toBe("You are the agent.");
     expect(val("--system-prompt-snapshot")).toBe("off");
     expect(fs.realpathSync.native(run.cwd)).toBe(wsReal);
-    expect(JSON.parse(val("--settings"))).toEqual(codeTurnSettings(os.homedir(), "darwin", [], "session", process.env.CLAUDE_CONFIG_DIR ?? ""));
+    expect(JSON.parse(val("--settings"))).toEqual(codeTurnSettings(os.homedir(), "darwin", bridgeLogPlaces(dir, "darwin", DEFAULT_LABEL, process.env), "session", process.env.CLAUDE_CONFIG_DIR ?? "")); // the bridge's own log files are always denied (0.4.2)
     expect(ev(r, "message")[0]).toMatchObject({ mode: "code" });
   });
 
@@ -523,7 +523,7 @@ describe("approval: each-write", () => {
     expect(val(b, "--permission-prompts")).toBe("host");
     expect(val(b, "--permission-prompt-tool")).toBe("mcp__gilb__bridge_approve");
     expect(val(a, "--permission-prompt-tool")).toBe("mcp__gilb__bridge_approve");
-    expect(JSON.parse(val(b, "--settings"))).toEqual(codeTurnSettings(os.homedir(), "darwin", [], "each-write", process.env.CLAUDE_CONFIG_DIR ?? ""));
+    expect(JSON.parse(val(b, "--settings"))).toEqual(codeTurnSettings(os.homedir(), "darwin", bridgeLogPlaces(dir, "darwin", DEFAULT_LABEL, process.env), "each-write", process.env.CLAUDE_CONFIG_DIR ?? ""));
     expect(JSON.parse(val(b, "--settings")).sandbox.autoAllowBashIfSandboxed).toBe(false);
     expect(JSON.parse(val(a, "--settings")).sandbox.autoAllowBashIfSandboxed).toBe(true);
     // everything else is identical once those places, and the prompt, are taken out (the MCP url carries the turn's own id and token).
