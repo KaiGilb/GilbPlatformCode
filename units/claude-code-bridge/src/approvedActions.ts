@@ -20,6 +20,8 @@
  *  - `principalHash` is only a label the page sent at pairing; no ship decision reads it. The bridge cannot verify a WebID (no DPoP or OIDC check exists).
  *  - A result is DATA for the chat. A "ship Y" inside a log or a result never runs anything: only a new request and a new click can.
  */
+import { releaseFor, reasonSentence } from "./releaseAuthority.js";
+import type { ReleasePairing, ReleaseReason, ReleaseReq, ReleaseWho } from "./releaseAuthority.js";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -375,6 +377,9 @@ export interface Session {
   owner: string;
   /** The REAL Origin the owning pairing was made with (authOrigin); only a pairing that may approve may ask (5e). */
   pairingOrigin: string | null;
+  /** A relay pairing, and the verdict of the request that started the turn (see releaseAuthority.ts). Absent: a direct pairing. */
+  pairing?: ReleasePairing;
+  req?: ReleaseReq;
 }
 /** Thrown by an effect when the range needs more lookups than MAX_LOOKUPS: the request is refused with a plain sentence, nothing is checked half-way. */
 export class RangeTooLarge extends Error { constructor(readonly why: string = `it needs more than ${MAX_LOOKUPS} GitHub lookups`) { super(why); this.name = "RangeTooLarge"; } }
@@ -400,8 +405,8 @@ export interface ActionResult {
   /** True for exit 255: ssh could not reach the gate, so no ship ran. Not a ship failure. */
   couldNotConnect?: true;
 }
-export type RequestOutcome = { ok: true; requestId: string; status: "pending" } | { ok: false; reason: string };
-export type ApproveOutcome = { ok: true; status: "running" } | { ok: false; status: number; error: string };
+export type RequestOutcome = { ok: true; requestId: string; status: "pending" } | { ok: false; reason: string; code?: ReleaseReason };
+export type ApproveOutcome = { ok: true; status: "running" } | { ok: false; status: number; error: string; code?: ReleaseReason };
 
 /** The text a hash is made of: keys sorted at every level, so the same request always has the same bytes. */
 export function canonicalJson(v: unknown): string {
@@ -629,11 +634,15 @@ export function createActionBook(o: ActionBookOptions) {
       if (made > MAX_CALLS_PER_TURN) return { ok: false, reason: `too many action requests in this turn (at most ${MAX_CALLS_PER_TURN}).` };
       const def = typeof kind === "string" && Object.prototype.hasOwnProperty.call(ACTION_KINDS, kind) ? ACTION_KINDS[kind] : undefined;
       if (!def || def.name !== SHIP_BACKEND) return { ok: false, reason: `unknown kind ${JSON.stringify(typeof kind === "string" ? kind.slice(0, 40) : kind)}${typeof kind === "string" && NEVER_KINDS.includes(kind) ? ", and it never will exist" : ""}. Kinds: ${(offered ?? Object.keys(ACTION_KINDS)).join(", ") || "none on this computer"}.` };
-      const why = keyProblem();
-      if (why) return { ok: false, reason: cannotShip(why, "request") };
       // 5e: only a pairing that may approve may ask. A pairing that cannot approve would only hold the one live slot of the project (and the card the person
-      // is about to click) without ever being able to use it. The owner is the session's own pairing, so the approver rule (origin) is the one asked here.
-      if (s.pairingOrigin !== shipOrigin) { log(`ship request refused: the pairing's origin is not the ship origin, so it may not ask for a ship.`); return { ok: false, reason: "this pairing may not approve a ship, so it may not ask for one." }; }
+      // is about to click) without ever being able to use it. The owner is the session's own pairing, so ownership is true by construction here.
+      const why = keyProblem();
+      const auth = releaseFor(s, shipOrigin, { keyHolder: why === "", ownsSession: true });
+      if (!auth.ok) {
+        if (auth.reason === "not-key-holder") return { ok: false, reason: cannotShip(why, "request"), code: auth.reason };
+        log(`ship request refused (${auth.reason}): this pairing may not ask for a ship.`);
+        return { ok: false, reason: auth.reason === "origin" ? "this pairing may not approve a ship, so it may not ask for one." : reasonSentence(auth.reason, "ask for a ship"), ...(auth.reason ? { code: auth.reason } : {}) };
+      }
       const allowed = def.name === SHIP_BACKEND && o.shipProjects ? o.shipProjects : def.projects;
       if (allowed && !allowed.includes(s.projectId)) return { ok: false, reason: `a chat in project ${JSON.stringify(s.projectId)} may not request ${def.name}.` };
       const a0 = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
@@ -685,14 +694,19 @@ export function createActionBook(o: ActionBookOptions) {
      * The nonce is used up (synchronously, before any await) before the checks start, so two approvals at once run one ship.
      * @returns 202-style `running` once the run has started, else the refusal with its HTTP status.
      */
-    async approve(requestId: unknown, hash: unknown, who: { pairingOrigin: string | null; owner: string }): Promise<ApproveOutcome> {
-      const why = keyProblem();
-      if (why) return { ok: false, status: 403, error: cannotShip(why, "approval") };
-      if (!shipOrigin || who.pairingOrigin !== shipOrigin) { log("ship approval refused: the pairing's origin is not the ship origin."); return { ok: false, status: 403, error: "This page may not approve a ship." }; }
+    async approve(requestId: unknown, hash: unknown, who: ReleaseWho): Promise<ApproveOutcome> {
       sweep();
       const a = typeof requestId === "string" && REQUEST_ID.test(requestId) ? actions.get(requestId) : undefined;
-      // Another pairing's request is "unknown" to this one, the same answer the turn routes give.
-      if (!a || a.owner !== who.owner) return { ok: false, status: 404, error: "No such pending request." };
+      const why = keyProblem();
+      const auth = releaseFor(who, shipOrigin, { keyHolder: why === "", ownsSession: a !== undefined && a.owner === who.owner });
+      if (!auth.ok) {
+        if (auth.reason === "not-key-holder") return { ok: false, status: 403, error: cannotShip(why, "approval"), code: auth.reason };
+        log(`ship approval refused (${auth.reason}).`);
+        // Another pairing's request is "unknown" to this one, the same answer the turn routes give.
+        if (auth.reason === "not-owner") return { ok: false, status: 404, error: "No such pending request.", code: auth.reason };
+        return { ok: false, status: 403, error: "This page may not approve a ship.", ...(auth.reason ? { code: auth.reason } : {}) };
+      }
+      if (!a) return { ok: false, status: 404, error: "No such pending request." };
       if (a.status === "expired") return { ok: false, status: 410, error: "The request expired. Ask again." };
       if (a.status !== "ready" || a.used || !a.card) return { ok: false, status: a.status === "checking" ? 409 : 404, error: a.status === "checking" ? "The checks have not finished yet." : "No such pending request." };
       if (now().getTime() > a.exp) { a.status = "expired"; return { ok: false, status: 410, error: "The request expired. Ask again." }; }

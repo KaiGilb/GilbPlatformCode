@@ -292,6 +292,6 @@ describe("QA hello shapes, Windows files-only turn, README", () => {
     expect(line).toContain("{ web,");
     expect(line).toContain("images");
     const notes = readme.split("\n").filter((l) => /^- 0\.\d+\.\d+/.test(l));
-    expect(notes[notes.length - 1].startsWith("- 0.4.3:")).toBe(true);
+    expect(notes[notes.length - 1].startsWith("- 0.5.0:")).toBe(true);
   });
 });

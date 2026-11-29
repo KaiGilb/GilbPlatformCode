@@ -611,6 +611,39 @@ export const BRIDGE_POST_PATHS = [
   "/v1/actions/confirm",
 ] as const;
 
+/**
+ * Why the bridge (0.5.0) refuses to let a pairing ask for, approve or confirm a ship or a signing. `relay-repair-needed`: the pairing was made before the bridge
+ * could prove a relay window, so the person pairs again (the Connect flow). `relay-unproven`: this request did not carry a valid relay proof. `origin`: the pairing was
+ * not made from the ship origin. `not-key-holder`, `not-owner`: this computer has no key, or the request belongs to another pairing.
+ */
+export const RELEASE_REASONS = ["relay-unproven", "relay-repair-needed", "not-key-holder", "not-owner", "origin"] as const;
+export type ReleaseReason = (typeof RELEASE_REASONS)[number];
+/** The bridge's verdict on one request of this pairing, as `/v1/actions/requests` answers it (`release`). */
+export interface ReleaseState {
+  ok: boolean;
+  reason?: ReleaseReason;
+  /** `relay-repair-needed` only: this pairing's chat asked for a ship or a signing in the last 10 minutes and was refused for it, so the person is told to pair again (not before). */
+  asked?: boolean;
+}
+
+/** The `code` of a refused approval answer (`{ error, code }`), or null when there is none or it is not one the bridge sends. Never throws. */
+export function releaseReasonOf(json: unknown): ReleaseReason | null {
+  const c = (json as { code?: unknown } | null | undefined)?.code;
+  return typeof c === "string" && (RELEASE_REASONS as readonly string[]).includes(c) ? (c as ReleaseReason) : null;
+}
+
+/**
+ * The `release` verdict of a `/v1/actions/requests` answer, or null when the bridge sends none (a bridge before 0.5.0) or it is malformed.
+ * `{ ok: true }` means this pairing, on this request, may approve a ship or a signing; a malformed `ok: false` without a known reason is `relay-unproven`.
+ */
+export function releaseStateOf(json: unknown): ReleaseState | null {
+  const r = (json as { release?: unknown } | null | undefined)?.release as { ok?: unknown; reason?: unknown; asked?: unknown } | null | undefined;
+  if (!r || typeof r !== "object" || typeof r.ok !== "boolean") return null;
+  if (r.ok) return { ok: true };
+  const reason = typeof r.reason === "string" && (RELEASE_REASONS as readonly string[]).includes(r.reason) ? (r.reason as ReleaseReason) : "relay-unproven";
+  return r.asked === true && reason === "relay-repair-needed" ? { ok: false, reason, asked: true } : { ok: false, reason };
+}
+
 /** Most tool requests of one turn handled at once; the rest wait their turn. A running hand-off counts as one. */
 const MAX_CONCURRENT_TOOLS = 6;
 const DISCONNECTED = "Claude Code was disconnected, so the turn was stopped.";
