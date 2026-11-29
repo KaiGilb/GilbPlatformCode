@@ -16,7 +16,7 @@ const EVIL = "https://evil.example";
 const SELF = "http://127.0.0.1:47821";
 
 /** Runs the page script. Returns helpers to post a message "from" a source/origin and to read what the page did. */
-function boot({ pending = false, ship = "", storage = {}, fetchBody = "{}" } = {}) {
+function boot({ pending = false, ship = "", storage = {}, fetchBody = "{}", fetchStatus = 200 } = {}) {
   const { script } = relayPage([GILB, OTHER], ship);
   const m = [null, script];
   const sent = []; // what the page posted to its opener: { msg, target }
@@ -45,7 +45,7 @@ function boot({ pending = false, ship = "", storage = {}, fetchBody = "{}" } = {
         return new Promise((_, reject) => init.signal.addEventListener("abort", () => { aborted.push(url); reject(new Error("aborted")); }));
       }
       return Promise.resolve({
-        status: 200,
+        status: typeof fetchStatus === "function" ? fetchStatus(url, init) : fetchStatus,
         headers: { get: (k) => (k === "content-type" ? "application/json" : null) },
         text: () => Promise.resolve(typeof fetchBody === "function" ? fetchBody(url, init) : fetchBody),
       });
@@ -58,7 +58,7 @@ function boot({ pending = false, ship = "", storage = {}, fetchBody = "{}" } = {
     addEventListener: win.addEventListener,
     setInterval: win.setInterval,
     fetch: win.fetch,
-    sessionStorage: { getItem: (k) => storage[k] ?? null, setItem: (k, v) => { storage[k] = String(v); } },
+    localStorage: { getItem: (k) => storage[k] ?? null, setItem: (k, v) => { storage[k] = String(v); } },
     crypto: { getRandomValues: (a) => { counter += 1; for (let i = 0; i < a.length; i++) a[i] = (i * 37 + counter) & 255; return a; } },
     TextEncoder,
     URL,
@@ -334,7 +334,7 @@ describe("the relay key and the proof headers (0.5.0)", () => {
     expect(h["x-gilb-relay-origin"]).toBe(GILB);
   });
 
-  it("the key is mirrored in sessionStorage only as a hash of the secret to the key, and a reloaded window proves with it", async () => {
+  it("the key is kept in localStorage only as a hash of the secret to the key, and a window opened afresh proves with it", async () => {
     const storage = {};
     const p = boot({ ship: GILB, fetchBody: answer, storage });
     p.post(req("/v1/pair", { method: "POST", body: "{}" }));
@@ -343,11 +343,70 @@ describe("the relay key and the proof headers (0.5.0)", () => {
     const kept = JSON.parse(storage["gilb-relay-keys"]);
     expect(Object.keys(kept)).toEqual([crypto.createHash("sha256").update(SECRET).digest("hex")]);
     expect(JSON.stringify(kept)).not.toContain(SECRET);
-    const again = boot({ ship: GILB, storage });
-    again.post(req("/v1/hello", { id: "q", headers: { "x-bridge-secret": SECRET } }));
+    const again = boot({ ship: GILB, storage }); // a new window of the same origin: new script, same storage
+    again.post(req("/v1/actions/approve", { id: "q", method: "POST", body: "{}", headers: { "x-bridge-secret": SECRET } }));
     await again.settle();
-    expect(again.fetches[0].init.headers["x-gilb-relay-mac"]).toMatch(/^[0-9a-f]{64}$/);
+    const { p: pr, want } = expectMac(again.fetches[0].init, "POST", "/v1/actions/approve", "{}");
+    expect(pr.mac).toBe(want);
     expect(leaks(again.sent)).toEqual([]);
+    expect(leaks(p.sent)).toEqual([]);
+  });
+
+  it("unpair through the window forgets the key, whatever the answer, and a new window cannot prove with it", async () => {
+    const storage = {};
+    const p = boot({ ship: GILB, fetchBody: answer, storage });
+    p.post(req("/v1/pair", { method: "POST", body: "{}" }));
+    await p.settle();
+    p.post(req("/v1/unpair", { id: "u", method: "POST", body: "{}", headers: { "x-bridge-secret": SECRET } }));
+    await p.settle();
+    expect(JSON.parse(storage["gilb-relay-keys"])).toEqual({});
+    const again = boot({ ship: GILB, storage });
+    again.post(req("/v1/actions/approve", { id: "q", method: "POST", body: "{}", headers: { "x-bridge-secret": SECRET } }));
+    await again.settle();
+    expect(again.fetches[0].init.headers["x-gilb-relay-mac"]).toBeUndefined();
+  });
+
+  it("a 401 for a secret (revoked, expired, or unpaired by --unpair-all) forgets its key; another secret's key stays", async () => {
+    const storage = {};
+    const OTHER_SECRET = "o".repeat(64);
+    const other = JSON.stringify({ secret: OTHER_SECRET, relayKey: crypto.randomBytes(32).toString("hex") });
+    const p = boot({ ship: GILB, storage, fetchBody: (url) => (String(url).startsWith("/v1/pair") ? (p.n++ === 0 ? PAIR_ANSWER : other) : "{}"), fetchStatus: (url, init) => (init.headers["x-bridge-secret"] === SECRET && String(url).startsWith("/v1/hello") ? 401 : 200) });
+    p.n = 0;
+    p.post(req("/v1/pair", { method: "POST", body: "{}" }));
+    await p.settle();
+    p.post(req("/v1/pair", { id: "2", method: "POST", body: "{}" }));
+    await p.settle();
+    expect(Object.keys(JSON.parse(storage["gilb-relay-keys"]))).toHaveLength(2);
+    p.post(req("/v1/hello", { id: "3", headers: { "x-bridge-secret": SECRET } }));
+    await p.settle();
+    const left = Object.keys(JSON.parse(storage["gilb-relay-keys"]));
+    expect(left).toEqual([crypto.createHash("sha256").update(OTHER_SECRET).digest("hex")]);
+  });
+
+  it("re-pairing replaces the key: the new secret proves with the new key, the old key does not prove the new secret", async () => {
+    const storage = {};
+    const KEY2 = crypto.randomBytes(32);
+    const SECRET2 = "n".repeat(64);
+    let n = 0;
+    const p = boot({ ship: GILB, storage, fetchBody: (url) => (String(url).startsWith("/v1/pair") ? (n++ === 0 ? PAIR_ANSWER : JSON.stringify({ secret: SECRET2, relayKey: KEY2.toString("hex") })) : "{}") });
+    p.post(req("/v1/pair", { method: "POST", body: "{}" })); await p.settle();
+    p.post(req("/v1/pair", { id: "2", method: "POST", body: "{}" })); await p.settle();
+    p.post(req("/v1/hello", { id: "3", headers: { "x-bridge-secret": SECRET2 } })); await p.settle();
+    const init = p.fetches.at(-1).init;
+    const pr = proofOf(init);
+    expect(pr.mac).toBe(RA.relayMac(KEY2.toString("hex"), RA.relayMacInput("GET", "/v1/hello", "", GILB, pr.nonce, pr.ts)));
+    expect(pr.mac).not.toBe(RA.relayMac(KEY_HEX, RA.relayMacInput("GET", "/v1/hello", "", GILB, pr.nonce, pr.ts)));
+  });
+
+  it("the stored map is capped, the oldest pairing going first", async () => {
+    const storage = {};
+    let n = 0;
+    const p = boot({ ship: GILB, storage, fetchBody: (url) => (String(url).startsWith("/v1/pair") ? JSON.stringify({ secret: `s${n++}`.padEnd(64, "x"), relayKey: crypto.randomBytes(32).toString("hex") }) : "{}") });
+    for (let i = 0; i < 20; i++) { p.post(req("/v1/pair", { id: String(i + 1), method: "POST", body: "{}" })); await p.settle(); }
+    const kept = Object.keys(JSON.parse(storage["gilb-relay-keys"]));
+    expect(kept).toHaveLength(16);
+    expect(kept).not.toContain(crypto.createHash("sha256").update("s0".padEnd(64, "x")).digest("hex"));
+    expect(kept).toContain(crypto.createHash("sha256").update("s19".padEnd(64, "x")).digest("hex"));
   });
 
   it("a full pairing and approve flow: nothing posted to the opener holds the key in any spelling", async () => {

@@ -164,6 +164,34 @@ async function oneEngine(name) {
     ok(evilReply.type === "timeout", "an opener at https://evil.example gets no answer from the window", evilReply.type);
     ok((await ep.evaluate(() => window.msgs.length)) === 0, "and received no message at all (not even 'ready')");
     void evilPop;
+    // 6b a window opened afresh keeps the key (localStorage of the bridge origin): the page approves again with the SAME pairing, no new code
+    const keyIn = (pg) => pg.evaluate(() => Object.values(JSON.parse(localStorage.getItem("gilb-relay-keys") || "{}")));
+    ok((await keyIn(popup)).includes(key), "the key is in the window origin's localStorage");
+    const readyBefore = await page.evaluate(() => window.msgs.filter((m) => m.data && m.data.type === "gilb-bridge-ready").length);
+    await popup.close();
+    const p2P = page.waitForEvent("popup"); await page.click("#open"); const popup2 = await p2P;
+    popup2.on("request", (rq) => { if (rq.url().includes("/v1/")) sent.push({ url: rq.url(), method: rq.method(), headers: rq.headers(), body: rq.postData() }); });
+    await page.waitForFunction((n) => window.msgs.filter((m) => m.data && m.data.type === "gilb-bridge-ready").length > n, readyBefore, { timeout: 10000 });
+    const before2 = runs.length;
+    await page.evaluate((a) => window.relay({ path: "/v1/turn", method: "POST", headers: a.h, body: JSON.stringify({ system: "s", prompt: `REQACT:${a.ask}`, mode: "code", project: "p1" }) }, 20000), { h: H, ask: askShip });
+    let card2 = null;
+    for (let i = 0; i < 40 && !card2; i++) {
+      const list = await page.evaluate((h) => window.relay({ path: "/v1/actions/requests", method: "POST", headers: h, body: "{}" }), H);
+      card2 = (JSON.parse(list.body || "{}").requests ?? []).map((x) => x.card).find((c) => c.status !== "done" && c.requestId !== card.requestId) ?? null;
+      if (!card2) await sleep(150);
+    }
+    const ap2 = card2 ? await page.evaluate((a) => window.relay({ path: "/v1/actions/approve", method: "POST", headers: a.h, body: JSON.stringify({ requestId: a.id, hash: a.hash }) }), { h: H, id: card2.requestId, hash: card2.hash }) : { status: 0 };
+    ok(ap2.status === 202, "a new window (no new pairing) approves a second ship with the stored key", `status ${ap2.status}`);
+    for (let i = 0; i < 40 && runs.length === before2; i++) await sleep(100);
+    ok(runs.length === before2 + 1, "and the mock ship ran");
+    const all2 = JSON.stringify(await page.evaluate(() => window.msgs));
+    ok(spellings(key).every((x) => !all2.includes(x)), "still no message to the opener holds the key");
+    // unpair through the window: the key goes from localStorage and the bridge forgets the pairing
+    const un = await page.evaluate((h) => window.relay({ path: "/v1/unpair", method: "POST", headers: h, body: "{}" }), H);
+    ok((await keyIn(popup2)).length === 0 || !(await keyIn(popup2)).includes(key), "after unpair the key is gone from the window's storage", `unpair status ${un.status}`);
+    const after = await page.evaluate((h) => window.relay({ path: "/v1/actions/requests", method: "POST", headers: h, body: "{}" }), H);
+    ok(after.status === 401, "and the old secret is refused by the bridge", `status ${after.status}`);
+
     // 7 the opener navigates away while the window is open (a page of its own, paired through the window first, so the window holds a bound origin)
     const np = await context.newPage();
     await np.goto(`${OPENER}/proof`);

@@ -374,3 +374,47 @@ describe.skipIf(!posix)("setting grants are unchanged for a relay pairing", () =
     expect((await post(c, "/v1/settings/grants", { project: "p1" }, false)).json.grants).toHaveLength(1);
   });
 });
+
+describe.skipIf(!posix)("the requests answer says what this pairing may do (the app's cards read it)", () => {
+  // Spec: Chat.ApprovedActions.SafariApprove — the answer of /v1/actions/requests carries `release`, the verdict on THIS request
+  it("direct from the ship origin: ok; direct from another allowed origin: 'origin'", async () => {
+    const a = await start();
+    const d = await pairDirect(a);
+    expect((await post(d, "/v1/actions/requests")).json.release).toEqual({ ok: true });
+    const other = await pairDirect(a, DEV);
+    expect((await post(other, "/v1/actions/requests")).json.release).toEqual({ ok: false, reason: "origin" });
+  });
+  // Spec: Chat.ApprovedActions.SafariApprove — a relay pairing: ok when proven, 'relay-unproven' without the proof, 'relay-repair-needed' with no key
+  it("relay: ok with the proof, relay-unproven without it, relay-repair-needed when the pairing has no key", async () => {
+    const a = await start();
+    const c = await pairRelay(a);
+    expect((await post(c, "/v1/actions/requests")).json.release).toEqual({ ok: true });
+    expect((await post(c, "/v1/actions/requests", {}, false)).json.release).toEqual({ ok: false, reason: "relay-unproven" });
+    expect((await post(c, "/v1/actions/requests", {}, { mac: "0".repeat(64) })).json.release).toEqual({ ok: false, reason: "relay-unproven" });
+    const noKey = await pairRelay(a, DEV);
+    expect((await post(noKey, "/v1/actions/requests", {}, false)).json.release).toEqual({ ok: false, reason: "relay-repair-needed" });
+  });
+  // Spec: Chat.ApprovedActions.SafariApprove — a replayed poll is not proven (a proof works once), so the answer never lends a proof out
+  it("a replayed poll answers relay-unproven", async () => {
+    const a = await start();
+    const c = await pairRelay(a);
+    const first = await post(c, "/v1/actions/requests");
+    expect(first.json.release).toEqual({ ok: true });
+    const replay = await fetch(`${a.base}/v1/actions/requests`, { method: "POST", headers: first.headers, body: first.text });
+    expect((await replay.json()).release).toEqual({ ok: false, reason: "relay-unproven" });
+  });
+  // Spec: Chat.ApprovedActions.SafariApprove — a pairing saved by 0.4.x answers relay-repair-needed
+  it("an old relay pairing (saved by 0.4.x, no key) answers relay-repair-needed", async () => {
+    world();
+    const pairingsFile = path.join(stateDir, "pairings.json");
+    const a1 = await start({ opts: { pairingsFile } });
+    const c1 = await pairRelay(a1);
+    await a1.bridge.close(); bridges.pop();
+    const j = JSON.parse(fs.readFileSync(pairingsFile, "utf8"));
+    for (const r of j.pairings) { delete r.kind; delete r.relayKey; delete r.attestedOrigin; }
+    fs.writeFileSync(pairingsFile, JSON.stringify(j), { mode: 0o600 });
+    const a2 = await start({ opts: { pairingsFile } });
+    const r = await post({ ...c1, base: a2.base, own: a2.own }, "/v1/actions/requests", {}, false);
+    expect(r.json.release).toEqual({ ok: false, reason: "relay-repair-needed" });
+  });
+});

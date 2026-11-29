@@ -4960,11 +4960,13 @@ const RELAY_SCRIPT = `
 var ALLOW = __ALLOW__;
 var BUILD = __BUILD__;
 var SHIP = __SHIP__;
-// 0.5.0: the relay key lives ONLY in this window (a closure, mirrored in this origin's sessionStorage so a reload keeps it). It is never posted to the opener:
+// 0.5.0: the relay key lives ONLY in this window's origin (a closure, mirrored in this origin's localStorage, so a window opened afresh keeps it and the person does not have to
+// type a new pairing code to approve). It is forgotten when the pairing is ended (unpair) or the bridge answers 401 for it. It is never posted to the opener:
 // the pairing answer is stripped of it before it is forwarded. The proof headers (x-gilb-relay-ts/-nonce/-mac) are made here, for the ship origin's page only.
 var keys = {};
 var STORE = "gilb-relay-keys";
-try { var saved = JSON.parse(sessionStorage.getItem(STORE) || "{}"); if (saved && typeof saved === "object") keys = saved; } catch (e) {}
+try { var saved = JSON.parse(localStorage.getItem(STORE) || "{}"); if (saved && typeof saved === "object") keys = saved; } catch (e) {}
+function persist() { try { localStorage.setItem(STORE, JSON.stringify(keys)); } catch (e) {} }
 function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
 var K = [], H0 = [];
 (function () {
@@ -5014,9 +5016,14 @@ function fromHex(s) { var b = new Uint8Array(s.length / 2); for (var i = 0; i < 
 var enc = new TextEncoder();
 function sha256Hex(text) { return toHex(sha256(enc.encode(text))); }
 function remember(secret, key) {
-  keys[sha256Hex(secret)] = key;
-  try { sessionStorage.setItem(STORE, JSON.stringify(keys)); } catch (e) {}
+  var h = sha256Hex(secret);
+  delete keys[h];
+  keys[h] = key;
+  var names = Object.keys(keys);
+  while (names.length > 16) { delete keys[names.shift()]; } // a few pairings at most; the oldest go first
+  persist();
 }
+function forget(secret) { var h = sha256Hex(secret); if (h in keys) { delete keys[h]; persist(); } }
 // The proof for one relayed request (the bridge checks the same text): method, path with query, sha256 of the body, the page's origin, nonce, time.
 function proofHeaders(secret, method, path, body, relayOrigin) {
   var key = keys[sha256Hex(secret)];
@@ -5081,6 +5088,8 @@ addEventListener("message", function (ev) {
     if (ph) for (var pk in ph) headers[pk] = ph[pk];
   }
   fetch(u.pathname + u.search, init).then(function (r) {
+    // The pairing is over (the person unpaired, it ran out, or the bridge was told to forget it): its key goes too.
+    if (typeof headers["x-bridge-secret"] === "string" && (r.status === 401 || (u.pathname === "/v1/unpair" && method === "POST"))) forget(headers["x-bridge-secret"]);
     var ct = r.headers.get("content-type") || "";
     // The head first, for every answer, so a streaming page learns the status before the first chunk.
     reply({ type: "gilb-bridge-head", status: r.status, contentType: ct });
@@ -10059,8 +10068,12 @@ export function createBridge(opts = {}) {
         }
         const me = callerKey(req);
         const signed = signBook !== null && signBook.has(body.requestId);
-        if (route === "/v1/actions/requests")
-            return json(res, 200, { requests: [...actionBook.cards(me), ...(signBook ? signBook.cards(me) : [])] });
+        if (route === "/v1/actions/requests") {
+            // 0.5.0: the answer says whether THIS request, from this pairing, would pass the release authority (the key and the ownership are the cards' own business, so they are taken as
+            // true here). The page shows its cards live, or says why not, from it; the bridge still decides again at every click. The relay proof is checked once per request (a nonce works once).
+            const release = releaseFor(whoFor(req, me), opts.shipOrigin ?? SHIP_ORIGIN, { keyHolder: true, ownsSession: true });
+            return json(res, 200, { requests: [...actionBook.cards(me), ...(signBook ? signBook.cards(me) : [])], release: { ok: release.ok, ...(release.reason ? { reason: release.reason } : {}) } });
+        }
         if (route === "/v1/actions/status")
             return json(res, 200, signed ? signBook.status(body.requestId, me) : actionBook.status(body.requestId, me));
         if (route === "/v1/actions/decline")
