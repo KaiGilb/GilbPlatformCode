@@ -8292,6 +8292,8 @@ export function createBridge(opts = {}) {
         res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
         res.end(JSON.stringify(body));
     };
+    /** Pairings (by owner key) whose chat asked for a ship or a signing and was refused `relay-repair-needed`, and when: the app tells the person to pair again only after that (10 minutes), not as a nag. */
+    const repairAsked = new Map();
     /** The raw text of each request body that readBody has read, for the relay MAC. Weak: it goes with the request. */
     const rawBodies = new WeakMap();
     /** Nonces of relay proofs seen in the last 120 s (a proof works once). */
@@ -8414,11 +8416,15 @@ export function createBridge(opts = {}) {
         if (a.kind === BRIDGE_SIGN) {
             // The signing kind has its own book; a computer that cannot sign says the one sentence, exactly, and nothing else.
             const s = signBook ? signBook.request(a.args, who, turn.id) : { ok: false, reason: "this computer cannot sign; ask Kai" };
+            if (!s.ok && "code" in s && s.code === "relay-repair-needed")
+                repairAsked.set(turn.owner, now());
             if (!s.ok)
                 return { text: s.reason === "this computer cannot sign; ask Kai" ? s.reason : `Refused: ${s.reason}${s.code ? ` (${s.code})` : ""}`, isError: true };
             return { text: JSON.stringify({ requestId: s.requestId, status: s.status }), isError: false };
         }
         const r = actionBook.request(a.kind, a.args, who, turn.id, actionKindsNow(turn));
+        if (!r.ok && r.code === "relay-repair-needed")
+            repairAsked.set(turn.owner, now());
         // The one sentence for a computer without a usable ship key, exactly, so nothing else is said about why (the local reason is in the log only).
         if (!r.ok)
             return { text: r.reason === CANNOT_SHIP ? CANNOT_SHIP : `Refused: ${r.reason}${r.code ? ` (${r.code})` : ""}`, isError: true };
@@ -10072,7 +10078,8 @@ export function createBridge(opts = {}) {
             // 0.5.0: the answer says whether THIS request, from this pairing, would pass the release authority (the key and the ownership are the cards' own business, so they are taken as
             // true here). The page shows its cards live, or says why not, from it; the bridge still decides again at every click. The relay proof is checked once per request (a nonce works once).
             const release = releaseFor(whoFor(req, me), opts.shipOrigin ?? SHIP_ORIGIN, { keyHolder: true, ownsSession: true });
-            return json(res, 200, { requests: [...actionBook.cards(me), ...(signBook ? signBook.cards(me) : [])], release: { ok: release.ok, ...(release.reason ? { reason: release.reason } : {}) } });
+            const asked = release.reason === "relay-repair-needed" && now() - (repairAsked.get(me) ?? -Infinity) < 10 * 60_000;
+            return json(res, 200, { requests: [...actionBook.cards(me), ...(signBook ? signBook.cards(me) : [])], release: { ok: release.ok, ...(release.reason ? { reason: release.reason } : {}), ...(asked ? { asked: true } : {}) } });
         }
         if (route === "/v1/actions/status")
             return json(res, 200, signed ? signBook.status(body.requestId, me) : actionBook.status(body.requestId, me));

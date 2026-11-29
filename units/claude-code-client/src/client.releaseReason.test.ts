@@ -29,6 +29,11 @@ describe("releaseStateOf", () => {
     expect(releaseStateOf({ release: { ok: false, reason: "whatever" } })).toEqual({ ok: false, reason: "relay-unproven" });
     expect(releaseStateOf({ release: { ok: false, reason: 4 } })).toEqual({ ok: false, reason: "relay-unproven" });
   });
+  it("reads `asked` only on relay-repair-needed", () => {
+    expect(releaseStateOf({ release: { ok: false, reason: "relay-repair-needed", asked: true } })).toEqual({ ok: false, reason: "relay-repair-needed", asked: true });
+    expect(releaseStateOf({ release: { ok: false, reason: "relay-repair-needed", asked: "yes" } })).toEqual({ ok: false, reason: "relay-repair-needed" });
+    expect(releaseStateOf({ release: { ok: false, reason: "origin", asked: true } })).toEqual({ ok: false, reason: "origin" });
+  });
   it("ok:true ignores any reason that comes with it", () => {
     expect(releaseStateOf({ release: { ok: true, reason: "origin" } })).toEqual({ ok: true });
   });

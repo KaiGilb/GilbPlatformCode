@@ -394,6 +394,21 @@ describe.skipIf(!posix)("the requests answer says what this pairing may do (the 
     const noKey = await pairRelay(a, DEV);
     expect((await post(noKey, "/v1/actions/requests", {}, false)).json.release).toEqual({ ok: false, reason: "relay-repair-needed" });
   });
+  // Spec: Chat.ApprovedActions.SafariApprove — `asked` is set only after this pairing's chat was refused for want of a key: the app says "pair again" then, not as a nag
+  it("release.asked appears only after a ship or a signing was asked for and refused relay-repair-needed", async () => {
+    const a = await start();
+    const c = await pairRelay(a, DEV); // no key
+    expect((await post(c, "/v1/actions/requests", {}, false)).json.release).toEqual({ ok: false, reason: "relay-repair-needed" });
+    await askCard(c, ASK_SHIP, false);
+    expect((await post(c, "/v1/actions/requests", {}, false)).json.release).toEqual({ ok: false, reason: "relay-repair-needed", asked: true });
+    await askCard(c, ASK_SIGN, false);
+    expect((await post(c, "/v1/actions/requests", {}, false)).json.release.asked).toBe(true);
+    const other = await pairRelay(a, DEV);
+    expect((await post(other, "/v1/actions/requests", {}, false)).json.release.asked).toBeUndefined(); // another pairing is not told
+    const good = await pairRelay(a);
+    await askCard(good, ASK_SHIP, false); // refused 'relay-unproven', not repair
+    expect((await post(good, "/v1/actions/requests")).json.release).toEqual({ ok: true });
+  });
   // Spec: Chat.ApprovedActions.SafariApprove — a replayed poll is not proven (a proof works once), so the answer never lends a proof out
   it("a replayed poll answers relay-unproven", async () => {
     const a = await start();

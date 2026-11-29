@@ -622,6 +622,8 @@ export type ReleaseReason = (typeof RELEASE_REASONS)[number];
 export interface ReleaseState {
   ok: boolean;
   reason?: ReleaseReason;
+  /** `relay-repair-needed` only: this pairing's chat asked for a ship or a signing in the last 10 minutes and was refused for it, so the person is told to pair again (not before). */
+  asked?: boolean;
 }
 
 /** The `code` of a refused approval answer (`{ error, code }`), or null when there is none or it is not one the bridge sends. Never throws. */
@@ -635,11 +637,11 @@ export function releaseReasonOf(json: unknown): ReleaseReason | null {
  * `{ ok: true }` means this pairing, on this request, may approve a ship or a signing; a malformed `ok: false` without a known reason is `relay-unproven`.
  */
 export function releaseStateOf(json: unknown): ReleaseState | null {
-  const r = (json as { release?: unknown } | null | undefined)?.release as { ok?: unknown; reason?: unknown } | null | undefined;
+  const r = (json as { release?: unknown } | null | undefined)?.release as { ok?: unknown; reason?: unknown; asked?: unknown } | null | undefined;
   if (!r || typeof r !== "object" || typeof r.ok !== "boolean") return null;
   if (r.ok) return { ok: true };
   const reason = typeof r.reason === "string" && (RELEASE_REASONS as readonly string[]).includes(r.reason) ? (r.reason as ReleaseReason) : "relay-unproven";
-  return { ok: false, reason };
+  return r.asked === true && reason === "relay-repair-needed" ? { ok: false, reason, asked: true } : { ok: false, reason };
 }
 
 /** Most tool requests of one turn handled at once; the rest wait their turn. A running hand-off counts as one. */
