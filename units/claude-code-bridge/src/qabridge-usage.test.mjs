@@ -60,7 +60,7 @@ describe("qabridge: wrong context number", () => {
     const m = msg(await turn(s, { prompt: P([asst({ input_tokens: 5, output_tokens: 1 })]) }));
     expect(m.usage).toMatchObject({ inputTokens: 5, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 });
   });
-  // 0.4.1: modelUsage here holds only "fake-model", which is not the reported x: no window may be taken from another model.
+  // 0.4.4: modelUsage here holds only "fake-model", which is not the reported x: no window may be taken from another model.
   it("init x[1m] with steps saying x, but modelUsage only for another model: no usage", async () => {
     const s = await start({ FAKE_INITMODEL: "x[1m]" });
     const m = msg(await turn(s, { prompt: P([{ type: "assistant", message: { model: "X", content: [{ type: "text", text: "x" }], usage: { ...STEP1, cache_creation_input_tokens: 700 } } }]) }));
@@ -80,7 +80,7 @@ describe("qabridge: wrong context number", () => {
     const s = await start({ FAKE_INITMODEL: "fake-model[1m]" });
     const m = msg(await turn(s, { prompt: P([asst(STEP1)]) }));
     expect(m.usage.cacheCreationInputTokens).toBe(600);
-    // 0.4.1 (Agent.Tester F12): the usage carries the init id the message carries, so the page keeps the reading.
+    // 0.4.4 (Agent.Tester F12): the usage carries the init id the message carries, so the page keeps the reading.
     expect(m.model).toBe("fake-model[1m]");
     expect(m.usage.model).toBe("fake-model[1m]");
   });
@@ -105,7 +105,7 @@ describe("qabridge: wrong context number", () => {
     const m = msg(await turn(s, { prompt: P([asst({ input_tokens: 1.5, cache_read_input_tokens: -3, cache_creation_input_tokens: 2e12 })]) }));
     for (const v of Object.values(m.usage)) if (typeof v === "number") { expect(Number.isInteger(v)).toBe(true); expect(v).toBeGreaterThanOrEqual(0); }
   });
-  it("stale step does not leak: turn 1 has steps, turn 2 has none -> no context counts (0.4.1); same bridge", async () => {
+  it("stale step does not leak: turn 1 has steps, turn 2 has none -> no context counts (0.4.4); same bridge", async () => {
     const s = await start();
     msg(await turn(s, { prompt: P([asst(STEP1)]) }));
     expect(msg(await turn(s, { prompt: "plain" })).usage).toEqual({ model: "fake-model", contextWindow: 1000000, outputTokens: 340 });
@@ -120,7 +120,7 @@ describe("qabridge: wrong context number", () => {
 });
 
 describe("qabridge: interleaving", () => {
-  // 0.4.1: reversed on purpose. A finished background task makes the real CLI send a result and then more steps (measured 2026-11-29):
+  // 0.4.4: reversed on purpose. A finished background task makes the real CLI send a result and then more steps (measured 2026-11-29):
   // the step after the result is the context at the end of the turn.
   it("result first, then a later assistant line: the later line is the last step", async () => {
     const s = await start();

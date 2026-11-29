@@ -581,7 +581,7 @@ export interface ClaudeCodeClient {
   /** Sends the thread to the person's Claude Code and returns the assistant turn. */
   sendTurn(messages: ClaudeCodeTurn[], opts: SendClaudeCodeOpts): Promise<ClaudeCodeReply>;
   /**
-   * True when `sendTurn` with these options and `messageCount` messages will RESUME a kept Claude Code session (0.4.1). Then
+   * True when `sendTurn` with these options and `messageCount` messages will RESUME a kept Claude Code session (0.4.2). Then
    * the bridge passes only the newest message on, so a host that puts context in front of the first message knows it would
    * not reach the agent. The one owner of the resume rule (a kept session that covers the thread before this message).
    */

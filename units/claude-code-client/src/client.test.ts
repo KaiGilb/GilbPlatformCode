@@ -409,7 +409,7 @@ describe("sendClaudeCodeTurn", () => {
     expect(String(bodies[2]!.history)).toContain("Person: a");
   });
 
-  // 0.4.1: the host asks the client, the one owner of the resume rule, whether a send will resume (GilbApp's fresh-start
+  // 0.4.2: the host asks the client, the one owner of the resume rule, whether a send will resume (GilbApp's fresh-start
   // context goes only into a send that opens a session).
   it("sessionWillResume says beforehand exactly what sendTurn will do", async () => {
     client.save("s3cret");

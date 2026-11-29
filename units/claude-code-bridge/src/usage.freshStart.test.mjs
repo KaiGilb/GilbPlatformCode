@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * @file Bridge 0.4.1: the context reading that GilbApp's meter and automatic fresh start rest on.
+ * @file Bridge 0.4.4: the context reading that GilbApp's meter and automatic fresh start rest on.
  *
  * Why: GilbApp chats started fresh after about 4 turns (Chat.TurnsBeforeFreshStart, Kai 2026-11-29). Measured on the real
  * CLI (claude -p --model fable, 2026-11-29): a resumed process whose session had a finished background task sends a result
@@ -116,7 +116,7 @@ const DB_STREAM = [
 ];
 const DB_FINAL = { "fake-model": counts(88, 33905, 2403542, 546555), "helper-model": counts(64036, 11340, 26931, 33931) };
 
-describe("bridge context reading (0.4.1)", () => {
+describe("bridge context reading (0.4.4)", () => {
   // Spec: Chat.TurnsBeforeFreshStart — the meter reads the main model's LAST step: 106,167 of 1,000,000 is 10.6%, not a fresh start.
   it("a resumed turn that starts with a finished task's result reports the last step, not the session's sum", async () => {
     const secret = await start();
