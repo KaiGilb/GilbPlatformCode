@@ -587,7 +587,29 @@ export interface ClaudeCodeClient {
   listTurns(): Promise<RunningTurn[]>;
   /** Asks the bridge to stop one of this pairing's turns (`POST /v1/turn/cancel`). false when it is not running, is not this pairing's, or the bridge is older and has no such route. */
   cancelTurn(turnId: string): Promise<boolean>;
+  /**
+   * POSTs JSON to one of the bridge's approval routes (`/v1/settings/*`, `/v1/actions/*`; see {@link BRIDGE_POST_PATHS}) with
+   * the pairing's own authentication, so the page never holds the secret. Direct or through the relay, whichever is open.
+   * Resolves `{ status, json }` for ANY HTTP status (a 4xx is the bridge's own sentence for the card; `json` is null when the
+   * body is not JSON). Throws ClaudeCodeBridgeError for a path outside the list (before any network call), when not paired
+   * (401), and when the bridge cannot be reached (status 0). Adds no rule of its own: the bridge decides what a relay may do.
+   */
+  bridgePost(path: string, body: unknown): Promise<{ status: number; json: unknown }>;
 }
+
+/** The only paths {@link ClaudeCodeClient.bridgePost} will call. Closed: an exact match, never a prefix. */
+export const BRIDGE_POST_PATHS = [
+  "/v1/settings/requests",
+  "/v1/settings/grant",
+  "/v1/settings/decline",
+  "/v1/settings/grants",
+  "/v1/settings/revoke",
+  "/v1/actions/requests",
+  "/v1/actions/approve",
+  "/v1/actions/decline",
+  "/v1/actions/status",
+  "/v1/actions/confirm",
+] as const;
 
 /** Most tool requests of one turn handled at once; the rest wait their turn. A running hand-off counts as one. */
 const MAX_CONCURRENT_TOOLS = 6;
@@ -1913,6 +1935,27 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       const body = (await res.json().catch(() => null)) as { cancelled?: unknown; error?: unknown } | null;
       if (!res.ok) throw new ClaudeCodeBridgeError(res.status, typeof body?.error === "string" && body.error ? body.error : "The bridge could not cancel the turn.");
       return body?.cancelled === true;
+    },
+
+    async bridgePost(path, body) {
+      // --- Check the path ---
+      // An exact-match list, not a prefix: "/v1/settings/../hello", a query, an absolute URL or "/v1/turn" must never leave this page.
+      if (typeof path !== "string" || !(BRIDGE_POST_PATHS as readonly string[]).includes(path)) {
+        throw new ClaudeCodeBridgeError(400, "That bridge path is not allowed.");
+      }
+      const conn = client.load();
+      if (!conn) throw new ClaudeCodeBridgeError(401, "Connect to Claude Code first.");
+      // --- Send ---
+      // The same transport and header as every other bridge call. The relay's wait is longer than its 15 s default because an approval may sign or write before it answers.
+      const res = await bridgeFetch(
+        path,
+        { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify(body ?? {}) },
+        60_000,
+      );
+      // --- Answer ---
+      // No throw for an HTTP status: the card shows the bridge's own refusal sentence.
+      const parsed: unknown = await res.json().catch(() => null);
+      return { status: res.status, json: parsed };
     },
   };
   return client;
