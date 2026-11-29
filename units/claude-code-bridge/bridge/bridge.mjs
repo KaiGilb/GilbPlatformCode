@@ -5398,7 +5398,14 @@ export const FULL_ACCESS_NOTICE_WINDOWS = "Full computer access is ON: chat code
 /** Printed when --full-access is given but the saved mode on this computer says folder: the saved mode wins. */
 export const FULL_ACCESS_SAVED_FOLDER_NOTICE = "The mode saved on this computer is folder mode, and it wins over --full-access. To turn full access on, use the access switch in GilbApp (a window on this computer asks you to allow it).";
 /**
- * Computer mode loads the person's own MCP servers too (no --strict-mcp-config), and a person often has several Gilb connectors
+ * THE switch for the MCP servers of a computer-mode turn (Kai, 2026-11-29, Question 1 option 1, an assumption he can reverse):
+ * true = only this bridge's `gilb` server (`--strict-mcp-config`); false = the person's own MCP servers load too, as up to 0.4.0.
+ * Measured 2026-11-29 (claude -p --model fable, one person's setup with 4 MCP servers and 50 MCP tools): the first call's
+ * context was 41,532 tokens with them and 38,297 without.
+ */
+export const COMPUTER_TURNS_LOAD_ONLY_GILB_MCP = true;
+/**
+ * Computer mode could load the person's own MCP servers too (COMPUTER_TURNS_LOAD_ONLY_GILB_MCP false), and a person often has several Gilb connectors
  * (GilbPlatform, gilb-kai, gilb-kaidev, ...). Agents picked the wrong one: the wrong principal, a vault never selected.
  * This chat's connector is the bridge's `gilb` server, so the prompt names it and says the others are not this chat's.
  */
@@ -8968,7 +8975,10 @@ export function createBridge(opts = {}) {
             "-p",
             "--output-format", "stream-json",
             "--verbose",
-            "--mcp-config", JSON.stringify(mcp), // no --strict-mcp-config: the person's own MCP servers load too
+            // Kai, 2026-11-29 (Question 1, option 1; reversible): only this bridge's own `gilb` server, as in the other modes.
+            // To load the person's own MCP servers again, set COMPUTER_TURNS_LOAD_ONLY_GILB_MCP to false.
+            ...(COMPUTER_TURNS_LOAD_ONLY_GILB_MCP ? ["--strict-mcp-config"] : []),
+            "--mcp-config", JSON.stringify(mcp),
             "--allowedTools", "mcp__gilb",
             // session: edits are accepted. each-write: `manual` (the CLI's name for the asking mode; it reports "default") asks, and the bridge's own tool answers.
             "--permission-mode", turn.approval === "each-write" ? "manual" : "acceptEdits",
