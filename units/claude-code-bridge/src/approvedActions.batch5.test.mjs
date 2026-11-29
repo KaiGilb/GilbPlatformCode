@@ -170,7 +170,7 @@ describe("5d: the key is a real OpenSSH private key, and it stays the same key",
       putKeyText(text);
       const deps = mockDeps();
       const { book, lines, r } = await ask(deps);
-      expect(r, why).toEqual({ ok: false, reason: A.CANNOT_SHIP });
+      expect(r, why).toMatchObject({ ok: false, reason: A.CANNOT_SHIP });
       expect(lines.join("\n")).toContain(why);
       expect(lines.join("\n")).not.toContain("NOT-A-KEY-BYTES");
       expect(book.canShip()).toBe(false);
@@ -192,7 +192,7 @@ describe("5d: the key is a real OpenSSH private key, and it stays the same key",
     expect(A.shipKeyProblem(stateOf(), plainFileCheck)).toMatch(/different key.*delete .*pinned-fingerprint/);
     const deps = mockDeps();
     const asked = mkBook(deps).book.request("ship.backend", { sha: TARGET }, SESSION, "c");
-    expect(asked).toEqual({ ok: false, reason: A.CANNOT_SHIP });
+    expect(asked).toMatchObject({ ok: false, reason: A.CANNOT_SHIP });
     expect(fs.readFileSync(pin, "utf8").trim()).toBe(first.fingerprint); // still the first: it did not re-pin
     expect(deps.runs).toEqual([]);
     putKeyText(first.text); // the first key back: fine again
@@ -223,7 +223,7 @@ describe("5e: only a pairing that may approve may ask; the owner may cancel (MOC
     const { book, lines } = mkBook(deps);
     for (const pairingOrigin of ["http://127.0.0.1:5173", "https://gilb.com.evil.test", null, ""]) {
       const r = book.request("ship.backend", { sha: TARGET }, { ...SESSION, owner: OTHER_OWNER, pairingOrigin }, "bad");
-      expect(r, String(pairingOrigin)).toEqual({ ok: false, reason: "this pairing may not approve a ship, so it may not ask for one." });
+      expect(r, String(pairingOrigin)).toMatchObject({ ok: false, reason: "this pairing may not approve a ship, so it may not ask for one." });
     }
     expect(lines.join("\n")).toMatch(/may not ask for a ship/);
     expect(book.cards(OTHER_OWNER)).toEqual([]);
@@ -266,7 +266,7 @@ describe("5f: the ship folder, the state folder and SHIP_ORIGIN", () => {
     if (!link(real, path.join(stateOf(), "ship"))) return; // links cannot be made here (a locked-down Windows user): nothing to test
     const deps = mockDeps();
     const { book, lines, r } = await ask(deps);
-    expect(r).toEqual({ ok: false, reason: A.CANNOT_SHIP });
+    expect(r).toMatchObject({ ok: false, reason: A.CANNOT_SHIP });
     expect(lines.join("\n")).toContain("ship-folder-link");
     expect(book.canShip()).toBe(false);
     expect(A.shipKeyProblem(stateOf(), plainFileCheck)).toBe("ship-folder-link");
@@ -293,7 +293,7 @@ describe("5f: the ship folder, the state folder and SHIP_ORIGIN", () => {
     expect(book.canShip()).toBe(false);
     expect(await book.approve(id, card.hash, who())).toMatchObject({ ok: false, status: 403, error: A.CANNOT_SHIP });
     const { book: b2, lines: l2 } = mkBook(deps, { stateProblem: () => why });
-    expect(b2.request("ship.backend", { sha: TARGET }, SESSION, "x")).toEqual({ ok: false, reason: A.CANNOT_SHIP });
+    expect(b2.request("ship.backend", { sha: TARGET }, SESSION, "x")).toMatchObject({ ok: false, reason: A.CANNOT_SHIP });
     expect(l2.join("\n")).toContain("inside the code folder");
     expect(deps.runs).toEqual([]);
   });
@@ -302,7 +302,7 @@ describe("5f: the ship folder, the state folder and SHIP_ORIGIN", () => {
     putKey();
     const deps = mockDeps();
     const { book, lines, r } = await ask(deps, { shipOrigin: "" });
-    expect(r).toEqual({ ok: false, reason: A.CANNOT_SHIP });
+    expect(r).toMatchObject({ ok: false, reason: A.CANNOT_SHIP });
     expect(book.canShip()).toBe(false);
     expect(lines.join("\n")).toMatch(/SHIP_ORIGIN is empty/);
     expect(await book.approve("0".repeat(24), "0".repeat(64), { pairingOrigin: "", owner: OWNER })).toMatchObject({ ok: false, status: 403 });

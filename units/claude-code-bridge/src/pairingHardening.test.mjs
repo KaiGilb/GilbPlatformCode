@@ -163,7 +163,8 @@ describe("T1.2 / T1.3 the recorded origin is the real Origin header only", () =>
     const n = rowsOf(a, "reqact").length;
     const res = await fetch(`${a.base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": c.secret, ...c.headers }, body: JSON.stringify({ system: "s", prompt: `REQACT:${JSON.stringify([{ tool: "request_action", arguments: { kind: "ship.backend", args: { sha: "b".repeat(40) } } }])}`, mode: "code", project: "p1" }) });
     await res.text();
-    expect(rowsOf(a, "reqact")[n].reply.content[0].text).toMatch(/may not approve a ship, so it may not ask/);
+    // 0.5.0: a relay pairing is refused for want of the relay proof (this request carries none), and the answer says so
+    expect(rowsOf(a, "reqact")[n].reply.content[0].text).toMatch(/could not prove it is the app.*\(relay-unproven\)/);
     expect((await call(c, "/v1/actions/requests")).json.requests).toEqual([]);
     expect((await call(c, "/v1/actions/approve", { requestId: "0".repeat(24), hash: "0".repeat(64) })).status).toBe(403);
     expect(a.deps.runs).toEqual([]);

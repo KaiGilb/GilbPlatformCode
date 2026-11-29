@@ -106,6 +106,13 @@ const INJECTOR_SHA_LINE = 'export const INJECTOR_SHA256 = "";';
 export function injectorBlock() {
   return settingGrantsBlock(INJECTOR_NAMES, "bridgeInject", INJECTOR_MARKER, []);
 }
+/**
+ * src/releaseAuthority.ts (0.5.0, the one place that decides who may approve a ship or a signing) is inlined BEFORE the books that use it. The block is always built with
+ * ALL its runtime names, so approvedActions.ts and signBook.ts may `import { ... } from "./releaseAuthority.js"`: that line is dropped there, the names being in scope.
+ */
+export const RELEASE_AUTHORITY_MARKER = "/* inlined from src/releaseAuthority.ts by build-bridge.mjs; do not edit */";
+export const RELEASE_AUTHORITY_NAMES = ["isReleaseAuthority", "relayProof", "relayWindowCheck", "relayMac", "relayMacInput", "createNonceCache", "releaseFor", "reasonSentence", "RELAY_TS_WINDOW_MS", "NONCE_TTL_MS"];
+const RELEASE_AUTHORITY_IMPORT = /^import \{([^}]*)\} from "\.\/releaseAuthority\.js";[ \t]*\n/m;
 export const signMarker = (name) => `/* inlined from src/${name}.ts by build-bridge.mjs; do not edit */`;
 
 function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_GRANTS_MARKER, scopeNames = [], scopeFrom = "./settingGrants.js") {
@@ -113,6 +120,11 @@ function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_G
   if (!existsSync(file)) throw new Error(`setting grants inline: ${file} is missing`);
   let js = ts.transpileModule(readFileSync(file, "utf8"), { fileName: `src/${srcName}.ts`, compilerOptions: COMPILER_OPTIONS }).outputText;
   js = js.replace(/^import\s*(?:\{([^}]*)\}\s*)?[^;]*?from\s+"([^"]+)";[ \t]*\n/gm, (all, imported, from) => {
+    if (from === "./releaseAuthority.js" && srcName !== "releaseAuthority") {
+      const missing = (imported ?? "").split(",").map((x) => x.trim()).filter(Boolean).filter((n) => !RELEASE_AUTHORITY_NAMES.includes(n));
+      if (missing.length > 0) throw new Error(`inline: ${srcName}.ts uses ${missing.join(", ")} from ./releaseAuthority.js, which is not in scope in the built file`);
+      return "";
+    }
     if (from === scopeFrom && srcName !== "settingGrants") {
       const missing = (imported ?? "").split(",").map((x) => x.trim()).filter(Boolean).filter((n) => !scopeNames.includes(n));
       if (missing.length > 0) throw new Error(`inline: ${srcName}.ts uses ${missing.join(", ")} from ${scopeFrom}, which is not in scope in the built file`);
@@ -154,6 +166,9 @@ export function buildAll() {
       js = js.replace(TIME_LINE_IMPORT, () => block);
     }
     if (t.from === "src/bridge.ts") {
+      const rm = RELEASE_AUTHORITY_IMPORT.exec(js);
+      if (!rm || js.split('from "./releaseAuthority.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./releaseAuthority.js"`);
+      js = js.replace(RELEASE_AUTHORITY_IMPORT, () => settingGrantsBlock(RELEASE_AUTHORITY_NAMES, "releaseAuthority", RELEASE_AUTHORITY_MARKER, []) + "\n");
       const m = SETTING_GRANTS_IMPORT.exec(js);
       if (!m || js.split('from "./settingGrants.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./settingGrants.js"`);
       const names = m[1].split(",").map((x) => x.trim()).filter(Boolean);

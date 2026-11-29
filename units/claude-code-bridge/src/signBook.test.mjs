@@ -91,7 +91,7 @@ describe("signBook: offering and asking", () => {
     const m = make(over, opsOver);
     expect(m.book.offered()).toBe(false);
     const r = m.book.request(ARGS, S(), "c");
-    expect(r).toEqual({ ok: false, reason: B.CANNOT_SIGN });
+    expect(r).toMatchObject({ ok: false, reason: B.CANNOT_SIGN });
     expect(m.rec.prepared).toEqual([]);
     expect(m.rec.logs.join("\n")).toContain("bridge.sign refused (request)");
     expect(await m.book.approve(IDS[0], "x", WHO())).toMatchObject({ ok: false, status: 403, error: B.CANNOT_SIGN });
@@ -103,7 +103,7 @@ describe("signBook: offering and asking", () => {
     it.each([["null (an older pairing)", null], ["the relay's own address", "http://127.0.0.1:5000"], ["another origin", "https://other.example.test"], ["the ship origin with a path", ORIGIN + "/"], ["a different case", "https://APP.example.test"]])("refuses a pairing whose real origin is %s", (_n, origin) => {
       const m = make();
       const r = m.book.request(ARGS, S({ pairingOrigin: origin }), "c");
-      expect(r).toEqual({ ok: false, reason: "this pairing may not approve a signing, so it may not ask for one." });
+      expect(r).toMatchObject({ ok: false, reason: "this pairing may not approve a signing, so it may not ask for one." });
       expect(m.rec.prepared).toEqual([]);
       expect(m.book.cards(OWNER)).toEqual([]);
     });
@@ -357,10 +357,10 @@ describe("signBook: declining and cancelling", () => {
 
 describe("signBook: build constraints", () => {
   // Spec: the build inlines signBook.ts after the modules it is handed: type-only imports besides crypto, strippable exports
-  it("has only crypto as a value import, and parses after the build's stripping", async () => {
+  it("has only crypto and the release authority as value imports, and parses after the build's stripping", async () => {
     const ts = (await import("typescript")).default;
     let js = ts.transpileModule(fs.readFileSync(new URL("./signBook.ts", import.meta.url), "utf8"), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
-    expect([...js.matchAll(/^import\s[^;]*?from\s+"([^"]+)";/gm)].map((m) => m[1])).toEqual(["node:crypto"]);
+    expect([...js.matchAll(/^import\s[^;]*?from\s+"([^"]+)";/gm)].map((m) => m[1])).toEqual(["./releaseAuthority.js", "node:crypto"]);
     js = js.replace(/^import\s[^;]*?;[ \t]*\n/gm, "").replace(/^export (?=(?:async |const |let |var |function|class |enum ))/gm, "");
     expect(/^(import|export) /m.test(js)).toBe(false);
     const names = Object.keys(B);
