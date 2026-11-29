@@ -110,11 +110,10 @@ describe("turn usage", () => {
 
   it("drops invalid counts, and leaves usage out when the window is bad, no model matches, or modelUsage is absent", async () => {
     const secret = await start();
+    // 0.5.1: the context counts come from the last step only; modelUsage's bad counts are never used, and its bad output count is left out.
     const dropped = msg(await turn(secret, { prompt: "BADUSAGEFIELDS" }));
-    expect(dropped.usage).toEqual({ model: "fake-model", contextWindow: 1000000, cacheCreationInputTokens: 2000 });
-    expect(dropped.usage).not.toHaveProperty("inputTokens");
+    expect(dropped.usage).toEqual({ model: "fake-model", contextWindow: 1000000, inputTokens: 1200, cacheReadInputTokens: 50000, cacheCreationInputTokens: 2000 });
     expect(dropped.usage).not.toHaveProperty("outputTokens");
-    expect(dropped.usage).not.toHaveProperty("cacheReadInputTokens");
     expect(JSON.stringify(dropped)).not.toMatch(LEAK);
 
     for (const prompt of ["BADUSAGENOW", "BADUSAGE", "NOUSAGE"]) {
@@ -125,11 +124,12 @@ describe("turn usage", () => {
     }
   });
 
-  it("uses the only modelUsage entry when the reported model is absent, and the reported model when several are present", async () => {
+  // 0.5.1: another model's entry is never taken for the main model, even when it is the only one (it may be the helper model).
+  it("leaves usage out when the only modelUsage entry is another model, and uses the reported model when several are present", async () => {
     const secret = await start();
     const one = msg(await turn(secret, { prompt: "USAGEONE" }));
     expect(one.model).toBe("fake-model");
-    expect(one.usage).toEqual({ ...GOOD, model: "other-model" });
+    expect(one).not.toHaveProperty("usage");
 
     const two = msg(await turn(secret, { prompt: "USAGETWO" }));
     expect(two.usage).toEqual(GOOD);
@@ -187,9 +187,10 @@ describe("turn usage", () => {
     expect(msg(parent).usage).toMatchObject({ inputTokens: 15, cacheReadInputTokens: 50000, cacheCreationInputTokens: 600, outputTokens: 340 });
   });
 
-  it("a turn with no assistant usage falls back to the result's modelUsage", async () => {
+  // 0.5.1: no last step means the context is unknown. modelUsage is never the fallback (on --resume it is the whole session's sum).
+  it("a turn with no assistant usage sends the window and model but no context counts", async () => {
     const secret = await start();
-    expect(msg(await turn(secret, { prompt: "plain" })).usage).toEqual(GOOD);
+    expect(msg(await turn(secret, { prompt: "plain NOSTEPUSAGE" })).usage).toEqual({ model: "fake-model", contextWindow: 1000000, outputTokens: 340 });
   });
 
   it("bad counts on the last step count as 0 (not replaced by the sum); the window and output stay", async () => {
@@ -201,6 +202,6 @@ describe("turn usage", () => {
   it("hello reports build 0.3.17", async () => {
     await start();
     const hello = await (await fetch(`${base}/v1/hello`)).json();
-    expect(hello.build).toBe("0.5.0");
+    expect(hello.build).toBe("0.5.1");
   });
 });

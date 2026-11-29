@@ -316,7 +316,12 @@ process.stdin.on("end", async () => {
       ? { input_tokens: "10", output_tokens: 5, cache_read_input_tokens: -1, cache_creation_input_tokens: 600 }
       : stepUsageOf(5);
     out({ type: "assistant", message: { model: "fake-model", content: [{ type: "text", text }], usage: last } });
-  } else if (!streamOnly) out({ type: "assistant", message: { content: [{ type: "text", text }] } });
+  } else if (!streamOnly) {
+    // The real CLI puts a usage object on every assistant line; 0.5.1 reads the context from it, never from modelUsage.
+    // NOSTEPUSAGE: the line carries none (a turn with no last step).
+    const usage = prompt.includes("NOSTEPUSAGE") ? undefined : { input_tokens: 1200, output_tokens: 340, cache_read_input_tokens: 50000, cache_creation_input_tokens: 2000 };
+    out({ type: "assistant", message: { content: [{ type: "text", text }], ...(usage ? { model: "fake-model", usage } : {}) } });
+  }
   if (prompt.includes("SUBAGENTSTEP")) {
     out({ type: "assistant", parent_tool_use_id: "ms0", message: { model: "fake-model", content: [{ type: "text", text: "sub" }], usage: { input_tokens: 777777, cache_read_input_tokens: 888888, cache_creation_input_tokens: 999999 } } });
   }
@@ -341,6 +346,10 @@ process.stdin.on("end", async () => {
   } else if (prompt.includes("USAGEONE")) modelUsage = { "other-model": { ...goodCounts } };
   else if (prompt.includes("USAGETWO")) modelUsage = { "other-model": { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 3, cacheCreationInputTokens: 4, contextWindow: 5 }, [modelReported]: { ...goodCounts, costUSD: 0.01 } };
   else modelUsage = { [modelReported]: { ...goodCounts, costUSD: 0.01 } };
+  // FAKEMODELUSAGE:<json> (one line of the prompt): the final result's modelUsage, whole. 0.5.1, for the fresh-start tests,
+  // which replay measured turns where modelUsage is the whole session's sum and carries a helper model's key.
+  const modelUsageLine = /FAKEMODELUSAGE:(.*)/.exec(prompt);
+  if (modelUsageLine) modelUsage = JSON.parse(modelUsageLine[1]);
   const result = { type: "result", subtype: "success", is_error: false, num_turns: 1, session_id: sessionId, result: text, usage: { input_tokens: 999, output_tokens: 1 }, total_cost_usd: 0.42, duration_ms: 17 };
   if (modelUsage) result.modelUsage = modelUsage;
   out(result);
