@@ -317,7 +317,7 @@ process.stdin.on("end", async () => {
       : stepUsageOf(5);
     out({ type: "assistant", message: { model: "fake-model", content: [{ type: "text", text }], usage: last } });
   } else if (!streamOnly) {
-    // The real CLI puts a usage object on every assistant line; 0.4.4 reads the context from it, never from modelUsage.
+    // The real CLI puts a usage object on every assistant line; 0.5.1 reads the context from it, never from modelUsage.
     // NOSTEPUSAGE: the line carries none (a turn with no last step).
     const usage = prompt.includes("NOSTEPUSAGE") ? undefined : { input_tokens: 1200, output_tokens: 340, cache_read_input_tokens: 50000, cache_creation_input_tokens: 2000 };
     out({ type: "assistant", message: { content: [{ type: "text", text }], ...(usage ? { model: "fake-model", usage } : {}) } });
@@ -346,7 +346,7 @@ process.stdin.on("end", async () => {
   } else if (prompt.includes("USAGEONE")) modelUsage = { "other-model": { ...goodCounts } };
   else if (prompt.includes("USAGETWO")) modelUsage = { "other-model": { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 3, cacheCreationInputTokens: 4, contextWindow: 5 }, [modelReported]: { ...goodCounts, costUSD: 0.01 } };
   else modelUsage = { [modelReported]: { ...goodCounts, costUSD: 0.01 } };
-  // FAKEMODELUSAGE:<json> (one line of the prompt): the final result's modelUsage, whole. 0.4.4, for the fresh-start tests,
+  // FAKEMODELUSAGE:<json> (one line of the prompt): the final result's modelUsage, whole. 0.5.1, for the fresh-start tests,
   // which replay measured turns where modelUsage is the whole session's sum and carries a helper model's key.
   const modelUsageLine = /FAKEMODELUSAGE:(.*)/.exec(prompt);
   if (modelUsageLine) modelUsage = JSON.parse(modelUsageLine[1]);

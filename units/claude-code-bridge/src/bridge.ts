@@ -247,7 +247,7 @@ function mainModelKey(modelUsage: Record<string, ModelUsageCounts>, reportedMode
 /**
  * The token summary of one turn: the main model, its context window, and the context of the turn's LAST model call.
  *
- * Why only the last step (0.4.4): result.modelUsage cannot measure the context. It adds up every call of the turn (each tool
+ * Why only the last step (0.5.1): result.modelUsage cannot measure the context. It adds up every call of the turn (each tool
  * step re-sends the whole context), and on `--resume` it is the whole SESSION's sum, because the CLI restores its saved cost
  * state. GilbApp's meter read 1,267,310 of 1,000,000 that way and started a fresh chat while the real context was 106,167.
  * So with no last step the three context counts are left out (the page shows the meter as unknown and does not start fresh
@@ -329,7 +329,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.5.0";
+export const BRIDGE_BUILD = "0.5.1";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 

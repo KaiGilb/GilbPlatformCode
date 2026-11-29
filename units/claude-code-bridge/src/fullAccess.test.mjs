@@ -108,7 +108,7 @@ describe("computer mode arguments", () => {
     expect(JSON.parse(mcp).mcpServers.gilb.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp\/[0-9a-f]+\/[0-9a-f]+$/);
     expect(run.argv).toEqual([
       "-p", "--output-format", "stream-json", "--verbose",
-      "--strict-mcp-config", // 0.4.4: only the bridge's own server (Kai, 2026-11-29; COMPUTER_TURNS_LOAD_ONLY_GILB_MCP)
+      "--strict-mcp-config", // 0.5.1: only the bridge's own server (Kai, 2026-11-29; COMPUTER_TURNS_LOAD_ONLY_GILB_MCP)
       "--mcp-config", mcp,
       "--allowedTools", "mcp__gilb",
       "--permission-mode", "acceptEdits",
@@ -859,7 +859,7 @@ describe("R16 Lows (computer)", () => {
 });
 
 // Spec (GilbAppBuild friction wave 1, Change A): the prompt says which Gilb connector is this chat's, and the connector is told
-// which Claude session it is in. 0.4.4 (Kai, 2026-11-29, Question 1 option 1): Computer mode loads only the bridge's own server
+// which Claude session it is in. 0.5.1 (Kai, 2026-11-29, Question 1 option 1): Computer mode loads only the bridge's own server
 // (--strict-mcp-config), so the person's other connectors no longer load; the line stays, it costs nothing and helps if the switch is turned back.
 describe("this chat's Gilb connector", () => {
   const LINE = "For GilbPlatform, use only the mcp__gilb__* tools; other Gilb connectors are not this chat's.";
