@@ -5167,6 +5167,14 @@ function configDirDeny(dir) {
     return [d.startsWith("~") ? d : path.resolve(d)];
 }
 /**
+ * Where the bridge reads the update-signing key from, unless the host names another place: `<real home>/.base-deploy/bridge-update-ed25519.pem`, the file that already
+ * exists on the release computer. The home is the account database's (os.userInfo().homedir), never $HOME. That folder is in credentialReadDeny, so no code turn (folder
+ * or full-access mode, sandbox or file tools) and not the confined bytes child can read it; only signNow opens it, after the double ask.
+ */
+export function defaultSignKeyPath(homedir) {
+    return path.join(homedir, ".base-deploy", "bridge-update-ed25519.pem");
+}
+/**
  * Folders and single files that hold credentials, `~/`-relative (0.3.17). ONE list for both modes: folder mode (codeTurnSettings) and full
  * access (computerSandboxSettings) both deny reading all of it, so full access can never read more than folder mode. `~/.config` also covers
  * `~/.config/gcloud`; `~/.base-deploy` and `~/Developer/.base-deploy` hold the signing and deploy keys.
@@ -6887,9 +6895,9 @@ export function createBridge(opts = {}) {
     // bridge.sign (0.4.3): the sign book. Offered only where signing is confined (macOS), when this build has an update origin, pinned update keys, the app repository and
     // the live manifest address, and the key file passes its checks (signer.ts keyFileCheck). The child that works out the bytes runs under sandbox-exec; the real home
     // comes from the account database, never from $HOME.
-    const signKeyPath = opts.signKeyPath ?? (opts.stateDir ? path.join(stateRealAtStart, "sign", "bridge-update-ed25519.pem") : "");
+    const signKeyPath = opts.signKeyPath ?? defaultSignKeyPath(os.userInfo().homedir);
     const signOpsReal = { prepareSigning, computeServed, removeWorktree, signNow, keyFileCheck, signKindOffered, checkBranch, checkSha, checkVersionArg, checkSha256, confirmBook: createConfirmBook({ now: () => Date.now() }) };
-    const signBook = opts.stateDir && signKeyPath
+    const signBook = opts.stateDir
         ? createSignBook({
             ops: { ...signOpsReal, ...(opts.signOps ?? {}) },
             cfg: {

@@ -39,6 +39,7 @@ function world() {
   ws = fs.realpathSync.native(ws);
   logFile = path.join(dir, "claude.log");
 }
+// The tests name their own key path: none of them may look at the real home's key (the bridge's default, see signKeyPath.test.mjs).
 const signKey = () => path.join(stateDir, "sign", "bridge-update-ed25519.pem");
 function putSignKey(pem, mode = 0o600) {
   fs.mkdirSync(path.dirname(signKey()), { recursive: true, mode: 0o700 });
@@ -63,7 +64,7 @@ async function start({ opts = {} } = {}) {
   const b = createBridge({
     port: 0, claudeBin: FAKE, allowedOrigins: [GOOD, RELAY], workDir: path.join(dir, "work"), home, workspace: ws, stateDir, codePlatform: "darwin",
     codeEnvExtraPrefixes: ["FAKE_"], env: { ...process.env, FAKE_CLAUDE_LOG: logFile }, sandboxWritableAreas: [], shipOrigin: GOOD, shipProjects: ["p1"], signProjects: ["p1"],
-    updateDeps: { keys: [PIN], origin: GOOD }, signRemote: "https://repo.example.test/app.git", signLiveUrl: "https://live.example.test/sig.json", ...opts,
+    signKeyPath: signKey(), updateDeps: { keys: [PIN], origin: GOOD }, signRemote: "https://repo.example.test/app.git", signLiveUrl: "https://live.example.test/sig.json", ...opts,
   });
   bridges.push(b);
   await b.start();

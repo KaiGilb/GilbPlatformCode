@@ -1699,6 +1699,15 @@ function configDirDeny(dir: string): string[] {
 }
 
 /**
+ * Where the bridge reads the update-signing key from, unless the host names another place: `<real home>/.base-deploy/bridge-update-ed25519.pem`, the file that already
+ * exists on the release computer. The home is the account database's (os.userInfo().homedir), never $HOME. That folder is in credentialReadDeny, so no code turn (folder
+ * or full-access mode, sandbox or file tools) and not the confined bytes child can read it; only signNow opens it, after the double ask.
+ */
+export function defaultSignKeyPath(homedir: string): string {
+  return path.join(homedir, ".base-deploy", "bridge-update-ed25519.pem");
+}
+
+/**
  * Folders and single files that hold credentials, `~/`-relative (0.3.17). ONE list for both modes: folder mode (codeTurnSettings) and full
  * access (computerSandboxSettings) both deny reading all of it, so full access can never read more than folder mode. `~/.config` also covers
  * `~/.config/gcloud`; `~/.base-deploy` and `~/Developer/.base-deploy` hold the signing and deploy keys.
@@ -2846,7 +2855,7 @@ export interface BridgeOptions {
   shipProjects?: readonly string[] | undefined;
   /**
    * bridge.sign (0.4.3). Config, not build constants: where the bridge keeps its own clone of the app repository (default `<sign area>/gilbapp`), the folder of the
-   * per-request worktrees (default `<sign area>/sw`; keep it short on Windows), the update-signing key file (default `<state>/sign/bridge-update-ed25519.pem`), and
+   * per-request worktrees (default `<sign area>/sw`; keep it short on Windows), the update-signing key file (default `defaultSignKeyPath`: `~/.base-deploy/bridge-update-ed25519.pem`), and
    * the repository address and live manifest address (default GILBAPP_REMOTE, LIVE_SIG_URL; empty means the kind is not offered). The sign area is
    * `.gilb-claude-code-bridge-sign` next to the state folder: outside it, because the confined child may not touch the state folder at all.
    */
@@ -3310,9 +3319,9 @@ export function createBridge(opts: BridgeOptions = {}) {
   // bridge.sign (0.4.3): the sign book. Offered only where signing is confined (macOS), when this build has an update origin, pinned update keys, the app repository and
   // the live manifest address, and the key file passes its checks (signer.ts keyFileCheck). The child that works out the bytes runs under sandbox-exec; the real home
   // comes from the account database, never from $HOME.
-  const signKeyPath = opts.signKeyPath ?? (opts.stateDir ? path.join(stateRealAtStart, "sign", "bridge-update-ed25519.pem") : "");
+  const signKeyPath = opts.signKeyPath ?? defaultSignKeyPath(os.userInfo().homedir);
   const signOpsReal: SignOps = { prepareSigning, computeServed, removeWorktree, signNow, keyFileCheck, signKindOffered, checkBranch, checkSha, checkVersionArg, checkSha256, confirmBook: createConfirmBook({ now: () => Date.now() }) };
-  const signBook = opts.stateDir && signKeyPath
+  const signBook = opts.stateDir
     ? createSignBook({
         ops: { ...signOpsReal, ...(opts.signOps ?? {}) } as SignOps,
         cfg: {
