@@ -139,14 +139,17 @@ describe("relayProof and the relay branch", () => {
     const r = goodReq(); delete r.headers[h];
     expect(R.isReleaseAuthority(relayPairing(), r, SESSION)).toEqual({ ok: false, reason: "relay-unproven" });
   });
-  // Spec: Chat.ApprovedActions.SafariApprove — f: the time window is 60 s
-  it("f: 61 s old is refused, 60 s old and 60 s ahead are ok, 61 s ahead is refused", () => {
-    const at = (age) => goodReq({ ts: String(NOW - age) });
-    expect(R.isReleaseAuthority(relayPairing(), at(61_000), SESSION)).toEqual({ ok: false, reason: "relay-unproven" });
-    expect(R.isReleaseAuthority(relayPairing(), at(60_000), SESSION)).toEqual({ ok: true });
-    expect(R.isReleaseAuthority(relayPairing(), goodReq({ ts: String(NOW + 60_000), nonce: "n-f" }), SESSION)).toEqual({ ok: true });
-    expect(R.isReleaseAuthority(relayPairing(), goodReq({ ts: String(NOW + 61_000), nonce: "n-g" }), SESSION)).toEqual({ ok: false, reason: "relay-unproven" });
+  // Spec: Chat.ApprovedActions.SafariApprove — f: the past window is 60 s, the future allowance 5 s
+  it("f: 61 s old is refused and 60 s old is ok; 4 s ahead is ok, 5 s ahead is ok, 6 s ahead is refused; 60 s ahead is refused", () => {
+    const at = (age, n) => goodReq({ ts: String(NOW - age), nonce: n });
+    expect(R.isReleaseAuthority(relayPairing(), at(61_000, "a1"), SESSION)).toEqual({ ok: false, reason: "relay-unproven" });
+    expect(R.isReleaseAuthority(relayPairing(), at(60_000, "a2"), SESSION)).toEqual({ ok: true });
+    expect(R.isReleaseAuthority(relayPairing(), at(-4_000, "a3"), SESSION)).toEqual({ ok: true });
+    expect(R.isReleaseAuthority(relayPairing(), at(-5_000, "a4"), SESSION)).toEqual({ ok: true });
+    expect(R.isReleaseAuthority(relayPairing(), at(-6_000, "a5"), SESSION)).toEqual({ ok: false, reason: "relay-unproven" });
+    expect(R.isReleaseAuthority(relayPairing(), at(-60_000, "a6"), SESSION)).toEqual({ ok: false, reason: "relay-unproven" });
     expect(R.RELAY_TS_WINDOW_MS).toBe(60_000);
+    expect(R.RELAY_TS_FUTURE_MS).toBe(5_000);
   });
   // Spec: Chat.ApprovedActions.SafariApprove — f: a nonce works once
   it("f: a replayed nonce is refused, and a refused request burns none", () => {
@@ -161,19 +164,45 @@ describe("relayProof and the relay branch", () => {
   // Spec: Chat.ApprovedActions.SafariApprove — f: the nonce is kept 120 s
   it("f: the nonce cache keeps a nonce for 120 s and then forgets it; a missing cache refuses", () => {
     const c = R.createNonceCache();
-    c.add("a", NOW);
-    expect(c.seen("a", NOW + 119_999)).toBe(true);
-    expect(c.seen("a", NOW + 120_001)).toBe(false);
+    c.add("p", "a", NOW);
+    expect(c.seen("p", "a", NOW + 119_999)).toBe(true);
+    expect(c.seen("p", "a", NOW + 120_001)).toBe(false);
     expect(R.NONCE_TTL_MS).toBe(120_000);
     const r = goodReq(); delete r.nonces;
     expect(R.isReleaseAuthority(relayPairing(), r, SESSION)).toEqual({ ok: false, reason: "relay-unproven" });
   });
-  // Spec: Chat.ApprovedActions.SafariApprove — f: the cache is bounded
-  it("f: the nonce cache is capped, the oldest nonce goes first", () => {
-    const c = R.createNonceCache(10_000_000);
-    for (let i = 0; i < 10_050; i++) c.add(`n${i}`, NOW + i);
-    expect(c.seen("n0", NOW + 10_050)).toBe(false);
-    expect(c.seen("n10049", NOW + 10_050)).toBe(true);
+  // Spec: Chat.ApprovedActions.SafariApprove — f: a full cache REFUSES; it never evicts an unexpired nonce (so no proof can be replayed inside its window)
+  it("f: 10,050 fresh proofs, then the first replayed inside 60 s, is refused; the cache refuses new proofs once full instead of evicting", () => {
+    const nonces = R.createNonceCache();
+    const proof = (n, key = KEY, over = {}) => goodReq({ nonce: `n${n}`, key, reqOver: { nonces, ...over } });
+    const pairing = relayPairing();
+    let ok = 0;
+    const first = proof(0);
+    for (let i = 0; i < 10_050; i++) if (R.isReleaseAuthority(pairing, proof(i), SESSION).ok) ok++;
+    expect(ok).toBe(10_000);
+    // the first proof's nonce is still remembered: replaying it (same headers) is refused
+    expect(R.isReleaseAuthority(pairing, first, SESSION)).toEqual({ ok: false, reason: "relay-unproven" });
+    expect(R.isReleaseAuthority(pairing, proof(10_050), SESSION)).toEqual({ ok: false, reason: "relay-unproven" }); // a new, valid proof is refused while the cache is full
+    expect(R.isReleaseAuthority(pairing, proof(5_000), SESSION)).toEqual({ ok: false, reason: "relay-unproven" }); // a nonce in the middle is not forgotten either
+  });
+  // Spec: Chat.ApprovedActions.SafariApprove — f: one pairing filling its cache does not shut another pairing out
+  it("f: the cache is per pairing: a full cache of one pairing leaves another pairing's proofs working", () => {
+    const nonces = R.createNonceCache(120_000, 50);
+    const A = relayPairing();
+    const B = relayPairing({ relayKey: "cd".repeat(32) });
+    for (let i = 0; i < 60; i++) R.isReleaseAuthority(A, goodReq({ nonce: `a${i}`, reqOver: { nonces } }), SESSION);
+    expect(R.isReleaseAuthority(A, goodReq({ nonce: "a-new", reqOver: { nonces } }), SESSION).ok).toBe(false);
+    expect(R.isReleaseAuthority(B, goodReq({ nonce: "b1", key: "cd".repeat(32), reqOver: { nonces } }), SESSION)).toEqual({ ok: true });
+  });
+  // Spec: Chat.ApprovedActions.SafariApprove — f: expired nonces free room again
+  it("f: when the oldest nonces have expired, room is made and new proofs work again", () => {
+    const c = R.createNonceCache(1_000, 3);
+    expect(c.add("p", "a", 0) && c.add("p", "b", 10) && c.add("p", "c", 20)).toBe(true);
+    expect(c.add("p", "d", 500)).toBe(false);
+    expect(c.add("p", "d", 1_005)).toBe(true); // a and b expired, c not
+    expect(c.seen("p", "c", 1_005)).toBe(true);
+    expect(c.add("p", "c", 1_005)).toBe(false); // already there
+    expect(c.seen("other", "c", 1_005)).toBe(false);
   });
   // Spec: Chat.ApprovedActions.SafariApprove — g: the pairing was attested from the ship origin
   it("g: an attestedOrigin that is not the ship origin is refused 'origin', whatever the proof", () => {

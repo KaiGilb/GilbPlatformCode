@@ -4120,7 +4120,7 @@ function injectBridge(source, o = {}) {
 
 return { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin };
 })();
-const { isReleaseAuthority, relayProof, relayWindowCheck, relayMac, relayMacInput, createNonceCache, releaseFor, reasonSentence, RELAY_TS_WINDOW_MS, NONCE_TTL_MS } = (() => { /* inlined from src/releaseAuthority.ts by build-bridge.mjs; do not edit */
+const { isReleaseAuthority, relayProof, relayWindowCheck, relayMac, relayMacInput, createNonceCache, releaseFor, reasonSentence, RELAY_TS_WINDOW_MS, RELAY_TS_FUTURE_MS, NONCE_TTL_MS } = (() => { /* inlined from src/releaseAuthority.ts by build-bridge.mjs; do not edit */
 /**
  * Release authority (0.5.0): the ONE place that decides whether a pairing may ask for, approve or confirm `ship.backend` and `bridge.sign`.
  *
@@ -4135,22 +4135,35 @@ const { isReleaseAuthority, relayProof, relayWindowCheck, relayMac, relayMacInpu
  * Trust boundary, stated plainly: a program on this computer that can READ the relay key (or the pairing secret of a direct pairing) is as trusted as the person.
  */
 const RELAY_TS_WINDOW_MS = 60_000;
+/** A proof dated in the future is accepted only this far ahead (the window and the bridge share one clock; more is a made-up time). */
+const RELAY_TS_FUTURE_MS = 5_000;
 const NONCE_TTL_MS = 120_000;
 const NONCE_CAP = 10_000;
 const HEX64 = /^[0-9a-f]{64}$/;
-/** A nonce cache that forgets after `ttlMs`; capped, so a flood of fresh nonces cannot grow it without end (the oldest go first). */
-function createNonceCache(ttlMs = NONCE_TTL_MS) {
-    const m = new Map();
-    const sweep = (nowMs) => { for (const [k, t] of m) {
+/** A nonce cache per pairing, each holding at most `cap` unexpired nonces for `ttlMs`; see {@link NonceCache}. */
+function createNonceCache(ttlMs = NONCE_TTL_MS, cap = NONCE_CAP) {
+    const scopes = new Map();
+    const sweep = (m, nowMs) => { for (const [k, t] of m) {
         if (nowMs - t > ttlMs)
             m.delete(k);
         else
             break;
     } };
     return {
-        seen(nonce, nowMs) { sweep(nowMs); const t = m.get(nonce); return t !== undefined && nowMs - t <= ttlMs; },
-        add(nonce, nowMs) { sweep(nowMs); m.delete(nonce); m.set(nonce, nowMs); while (m.size > NONCE_CAP)
-            m.delete(m.keys().next().value); },
+        seen(scope, nonce, nowMs) { const m = scopes.get(scope); if (!m)
+            return false; sweep(m, nowMs); const t = m.get(nonce); return t !== undefined && nowMs - t <= ttlMs; },
+        add(scope, nonce, nowMs) {
+            let m = scopes.get(scope);
+            if (!m) {
+                m = new Map();
+                scopes.set(scope, m);
+            }
+            sweep(m, nowMs);
+            if (m.has(nonce) || m.size >= cap)
+                return false;
+            m.set(nonce, nowMs);
+            return true;
+        },
     };
 }
 const sha256hex = (s) => crypto.createHash("sha256").update(s, "utf8").digest("hex");
@@ -4203,14 +4216,18 @@ function relayProof(pairing, req) {
     if (!nonce || !tsText || !mac || nonce.length > 128 || !/^\d{1,16}$/.test(tsText) || !/^[0-9a-f]{64}$/.test(mac))
         return { ok: false, reason: "relay-unproven" };
     const nowMs = req.nowMs ?? Date.now();
-    if (Math.abs(nowMs - Number(tsText)) > RELAY_TS_WINDOW_MS)
+    const age = nowMs - Number(tsText);
+    if (age > RELAY_TS_WINDOW_MS || -age > RELAY_TS_FUTURE_MS)
         return { ok: false, reason: "relay-unproven" };
     const want = Buffer.from(relayMac(pairing.relayKey, relayMacInput(req.method ?? "", req.path ?? "", req.body ?? "", relayOrigin, nonce, tsText)), "hex");
     if (!crypto.timingSafeEqual(want, Buffer.from(mac, "hex")))
         return { ok: false, reason: "relay-unproven" };
-    if (!req.nonces || req.nonces.seen(nonce, nowMs))
+    // One pairing's nonces are kept apart from every other's (scope = a hash of its key). A full cache refuses; it never evicts an unexpired nonce.
+    const scope = sha256hex(pairing.relayKey);
+    if (!req.nonces || req.nonces.seen(scope, nonce, nowMs))
         return { ok: false, reason: "relay-unproven" };
-    req.nonces.add(nonce, nowMs);
+    if (!req.nonces.add(scope, nonce, nowMs))
+        return { ok: false, reason: "relay-unproven" };
     return { ok: true };
 }
 /**
@@ -4253,7 +4270,7 @@ function reasonSentence(r, what) {
     }
 }
 
-return { isReleaseAuthority, relayProof, relayWindowCheck, relayMac, relayMacInput, createNonceCache, releaseFor, reasonSentence, RELAY_TS_WINDOW_MS, NONCE_TTL_MS };
+return { isReleaseAuthority, relayProof, relayWindowCheck, relayMac, relayMacInput, createNonceCache, releaseFor, reasonSentence, RELAY_TS_WINDOW_MS, RELAY_TS_FUTURE_MS, NONCE_TTL_MS };
 })();
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };

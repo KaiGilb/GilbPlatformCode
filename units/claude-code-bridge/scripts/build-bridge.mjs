@@ -111,7 +111,7 @@ export function injectorBlock() {
  * ALL its runtime names, so approvedActions.ts and signBook.ts may `import { ... } from "./releaseAuthority.js"`: that line is dropped there, the names being in scope.
  */
 export const RELEASE_AUTHORITY_MARKER = "/* inlined from src/releaseAuthority.ts by build-bridge.mjs; do not edit */";
-export const RELEASE_AUTHORITY_NAMES = ["isReleaseAuthority", "relayProof", "relayWindowCheck", "relayMac", "relayMacInput", "createNonceCache", "releaseFor", "reasonSentence", "RELAY_TS_WINDOW_MS", "NONCE_TTL_MS"];
+export const RELEASE_AUTHORITY_NAMES = ["isReleaseAuthority", "relayProof", "relayWindowCheck", "relayMac", "relayMacInput", "createNonceCache", "releaseFor", "reasonSentence", "RELAY_TS_WINDOW_MS", "RELAY_TS_FUTURE_MS", "NONCE_TTL_MS"];
 const RELEASE_AUTHORITY_IMPORT = /^import \{([^}]*)\} from "\.\/releaseAuthority\.js";[ \t]*\n/m;
 export const signMarker = (name) => `/* inlined from src/${name}.ts by build-bridge.mjs; do not edit */`;
 
