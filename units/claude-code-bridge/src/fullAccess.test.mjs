@@ -108,6 +108,7 @@ describe("computer mode arguments", () => {
     expect(JSON.parse(mcp).mcpServers.gilb.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp\/[0-9a-f]+\/[0-9a-f]+$/);
     expect(run.argv).toEqual([
       "-p", "--output-format", "stream-json", "--verbose",
+      "--strict-mcp-config", // 0.4.1: only the bridge's own server (Kai, 2026-11-29; COMPUTER_TURNS_LOAD_ONLY_GILB_MCP)
       "--mcp-config", mcp,
       "--allowedTools", "mcp__gilb",
       "--permission-mode", "acceptEdits",
@@ -118,7 +119,7 @@ describe("computer mode arguments", () => {
       "--system-prompt-snapshot", "off",
       "--session-id", expect.stringMatching(/^[0-9a-f-]{36}$/),
     ]);
-    for (const f of ["--restricted", "--tools", "--disable-slash-commands", "--strict-mcp-config", "--system-prompt"]) expect(run.argv).not.toContain(f);
+    for (const f of ["--restricted", "--tools", "--disable-slash-commands", "--system-prompt"]) expect(run.argv).not.toContain(f);
     expect(JSON.parse(run.argv[run.argv.indexOf("--settings") + 1]).sandbox.enabled).toBe(true);
     expect(fs.realpathSync.native(run.cwd)).toBe(wsReal);
   });
@@ -854,16 +855,18 @@ describe("R16 Lows (computer)", () => {
   });
 });
 
-// Spec (GilbAppBuild friction wave 1, Change A): the person's other Gilb connectors load in Computer mode (no --strict-mcp-config,
-// not asked for), so the prompt says which one is this chat's, and the connector is told which Claude session it is in.
+// Spec (GilbAppBuild friction wave 1, Change A): the prompt says which Gilb connector is this chat's, and the connector is told
+// which Claude session it is in. 0.4.1 (Kai, 2026-11-29, Question 1 option 1): Computer mode loads only the bridge's own server
+// (--strict-mcp-config), so the person's other connectors no longer load; the line stays, it costs nothing and helps if the switch is turned back.
 describe("this chat's Gilb connector", () => {
   const LINE = "For GilbPlatform, use only the mcp__gilb__* tools; other Gilb connectors are not this chat's.";
-  it("accept 1: the computer prompt (non-project form) has the mcp__gilb__* line, and --strict-mcp-config is still absent", async () => {
+  it("accept 1: the computer prompt (non-project form) has the mcp__gilb__* line, and only the bridge's own MCP server loads", async () => {
     const secret = await start();
     await post(secret, T());
     const a = runs()[0].argv;
     expect(a[a.indexOf("--append-system-prompt") + 1]).toContain(LINE);
-    expect(a).not.toContain("--strict-mcp-config");
+    expect(a).toContain("--strict-mcp-config");
+    expect(Object.keys(JSON.parse(a[a.indexOf("--mcp-config") + 1]).mcpServers)).toEqual(["gilb"]);
   });
 
   it("the child claude gets the session id it was started with, on the first turn and on a resumed turn", async () => {
