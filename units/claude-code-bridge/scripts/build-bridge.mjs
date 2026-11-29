@@ -15,11 +15,13 @@
  *   node scripts/build-bridge.mjs           writes the two files
  *   import { buildAll } from "./build-bridge.mjs"   returns { "bridge.mjs": text, "vite-plugin.mjs": text } without writing
  */
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
+const sha256Text = (t) => createHash("sha256").update(t, "utf8").digest("hex");
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 const COMPILER_OPTIONS = { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022, removeComments: false };
@@ -74,7 +76,8 @@ function timeLineBlock() {
  */
 export const SETTING_GRANTS_MARKER = "/* inlined from src/settingGrants.ts by build-bridge.mjs; do not edit */";
 const SETTING_GRANTS_IMPORT = /^import \{([^}]*)\} from "\.\/settingGrants\.js";[ \t]*\n/m;
-const SETTING_GRANTS_KEEP = new Set(["node:fs", "node:path", "node:crypto"]);
+// zlib joined the list for signCommit.ts (it unpacks the vendored tarball in memory with gunzipSync); bridge.ts imports it, so it is in scope in the built file.
+const SETTING_GRANTS_KEEP = new Set(["node:fs", "node:path", "node:crypto", "node:zlib"]);
 
 /**
  * src/approvedActions.ts is inlined the same way, right after settingGrants (it uses plainFileCheck, which is then already in the built file's scope, so its
@@ -83,17 +86,39 @@ const SETTING_GRANTS_KEEP = new Set(["node:fs", "node:path", "node:crypto"]);
 export const APPROVED_ACTIONS_MARKER = "/* inlined from src/approvedActions.ts by build-bridge.mjs; do not edit */";
 const APPROVED_ACTIONS_IMPORT = /^import \{([^}]*)\} from "\.\/approvedActions\.js";[ \t]*\n/m;
 
-function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_GRANTS_MARKER, scopeNames = []) {
+/**
+ * The signing modules (bridge.sign, 0.4.3) are inlined the same way, in this order, each by ONE `import { a, b } from "./<name>.js";` line of bridge.ts. They import
+ * nothing from each other or from the bridge at run time (signBook.ts is handed the others' functions; its imports of them are `import type`, which the transpile drops),
+ * and their own imports may only be fs, path, crypto and zlib (child_process is injected, so it stays off the list).
+ */
+export const SIGN_MODULES = ["signCommit", "signConfirm", "signer", "signBook"];
+
+/**
+ * The injector (src/bridgeInject.ts) is inlined into BOTH built files, as the same block, so the running bridge and the Vite plugin run the same injector code.
+ * Its one import, `normalizeOrigin` from bridge.ts, is in scope in bridge.mjs, and vite-plugin.mjs imports it from bridge.mjs. The block's sha256 is written into
+ * bridge.mjs as INJECTOR_SHA256: that is what signCommit.ts compares a pull request's vendored vite-plugin.mjs against (the injector skew rule).
+ */
+export const INJECTOR_MARKER = "/* inlined from src/bridgeInject.ts by build-bridge.mjs; do not edit */";
+export const INJECTOR_NAMES = ["injectBridge", "injectDefaultAllowedOrigins", "normalizeOrigin"];
+const INJECTOR_IMPORT = /^import \{([^}]*)\} from "\.\/bridgeInject\.js";[ \t]*\n/m;
+const INJECTOR_SHA_LINE = 'export const INJECTOR_SHA256 = "";';
+/** The injector block exactly as it appears in both built files. */
+export function injectorBlock() {
+  return settingGrantsBlock(INJECTOR_NAMES, "bridgeInject", INJECTOR_MARKER, []);
+}
+export const signMarker = (name) => `/* inlined from src/${name}.ts by build-bridge.mjs; do not edit */`;
+
+function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_GRANTS_MARKER, scopeNames = [], scopeFrom = "./settingGrants.js") {
   const file = join(root, "src", `${srcName}.ts`);
   if (!existsSync(file)) throw new Error(`setting grants inline: ${file} is missing`);
   let js = ts.transpileModule(readFileSync(file, "utf8"), { fileName: `src/${srcName}.ts`, compilerOptions: COMPILER_OPTIONS }).outputText;
   js = js.replace(/^import\s*(?:\{([^}]*)\}\s*)?[^;]*?from\s+"([^"]+)";[ \t]*\n/gm, (all, imported, from) => {
-    if (from === "./settingGrants.js" && srcName !== "settingGrants") {
+    if (from === scopeFrom && srcName !== "settingGrants") {
       const missing = (imported ?? "").split(",").map((x) => x.trim()).filter(Boolean).filter((n) => !scopeNames.includes(n));
-      if (missing.length > 0) throw new Error(`approved actions inline: ${srcName}.ts uses ${missing.join(", ")} from settingGrants, which bridge.ts does not import`);
+      if (missing.length > 0) throw new Error(`inline: ${srcName}.ts uses ${missing.join(", ")} from ${scopeFrom}, which is not in scope in the built file`);
       return "";
     }
-    if (!SETTING_GRANTS_KEEP.has(from)) throw new Error(`setting grants inline: ${srcName}.ts imports "${from}", which the build cannot inline (only fs, path, crypto)`);
+    if (!SETTING_GRANTS_KEEP.has(from)) throw new Error(`setting grants inline: ${srcName}.ts imports "${from}", which the build cannot inline (only fs, path, crypto, zlib)`);
     return "";
   });
   js = js.replace(/^export (?=(?:async |const |let |var |function|class |enum ))/gm, "");
@@ -111,8 +136,8 @@ function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_G
 
 const TARGETS = [
   { from: "src/bridge.ts", to: "bridge/bridge.mjs" },
-  // The plugin imports the bridge by its source name; in the built folder that file is bridge.mjs.
-  { from: "src/vitePlugin.ts", to: "bridge/vite-plugin.mjs", swap: ['from "./bridge.js"', 'from "./bridge.mjs"'] },
+  // The plugin imports nothing from the bridge any more: the injector (with normalizeOrigin) is inlined into it.
+  { from: "src/vitePlugin.ts", to: "bridge/vite-plugin.mjs" },
 ];
 
 export function buildAll() {
@@ -138,6 +163,39 @@ export function buildAll() {
       if (!am || js.split('from "./approvedActions.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./approvedActions.js"`);
       const aNames = am[1].split(",").map((x) => x.trim()).filter(Boolean);
       js = js.replace(APPROVED_ACTIONS_IMPORT, () => settingGrantsBlock(aNames, "approvedActions", APPROVED_ACTIONS_MARKER, names) + "\n");
+    }
+    if (t.from === "src/bridge.ts") {
+      for (const name of SIGN_MODULES) {
+        const re = new RegExp(`^import \\{([^}]*)\\} from "\\./${name}\\.js";[ \\t]*\\n`, "m");
+        const sm = re.exec(js);
+        if (!sm || js.split(`from "./${name}.js"`).length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./${name}.js"`);
+        const sNames = sm[1].split(",").map((x) => x.trim()).filter(Boolean);
+        js = js.replace(re, () => settingGrantsBlock(sNames, name, signMarker(name), []) + "\n");
+      }
+    }
+    if (t.from === "src/bridge.ts") {
+      const im = INJECTOR_IMPORT.exec(js);
+      if (!im || js.split('from "./bridgeInject.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./bridgeInject.js"`);
+      const iNames = im[1].split(",").map((x) => x.trim()).filter(Boolean);
+      // bridge.ts needs only injectBridge, but the block is always built with ALL the names so it is the same text in both built files.
+      if (iNames.length === 0 || iNames.some((n) => !INJECTOR_NAMES.includes(n))) throw new Error(`${t.from}: the injector import may name only ${INJECTOR_NAMES.join(", ")}`);
+      const block = injectorBlock();
+      js = js.replace(INJECTOR_IMPORT, () => block + "\n");
+      if (js.split(INJECTOR_SHA_LINE).length !== 2) throw new Error(`${t.from}: expected the line ${INJECTOR_SHA_LINE} exactly once`);
+      js = js.replace(INJECTOR_SHA_LINE, () => `export const INJECTOR_SHA256 = ${JSON.stringify(sha256Text(block))};`);
+    }
+    if (t.from === "src/vitePlugin.ts") {
+      const im = INJECTOR_IMPORT.exec(js);
+      if (!im || js.split('from "./bridgeInject.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./bridgeInject.js"`);
+      const iNames = im[1].split(",").map((x) => x.trim()).filter(Boolean);
+      if (iNames.join(",") !== INJECTOR_NAMES.join(",")) throw new Error(`${t.from}: the injector import must name exactly ${INJECTOR_NAMES.join(", ")}`);
+            js = js.replace(INJECTOR_IMPORT, () => `${injectorBlock()}\n`);
+    }
+    if (t.from === "src/bridge.ts") {
+      // The inlined signCommit block uses `zlib`. bridge.ts itself never does, and the transpile drops an unused import, so the build adds the import line.
+      if (/^import zlib from "node:zlib";/m.test(js)) throw new Error(`${t.from}: it already imports zlib; the build adds that line itself`);
+      if (js.split('import crypto from "node:crypto";\n').length !== 2) throw new Error(`${t.from}: expected the line import crypto from "node:crypto"; exactly once`);
+      js = js.replace('import crypto from "node:crypto";\n', () => 'import crypto from "node:crypto";\nimport zlib from "node:zlib";\n');
     }
     if (t.swap) {
       if (js.split(t.swap[0]).length !== 2) throw new Error(`${t.from}: expected ${t.swap[0]} exactly once`);

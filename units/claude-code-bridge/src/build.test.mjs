@@ -4,7 +4,8 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildAll, TIME_LINE_MARKER, TIME_LINE_OPEN, TIME_LINE_CLOSE } from "../scripts/build-bridge.mjs";
+import { createHash } from "node:crypto";
+import { buildAll, INJECTOR_MARKER, SIGN_MODULES, signMarker, TIME_LINE_MARKER, TIME_LINE_OPEN, TIME_LINE_CLOSE } from "../scripts/build-bridge.mjs";
 import { BRIDGE_BUILD } from "../bridge/bridge.mjs";
 
 const unit = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -18,8 +19,14 @@ describe("built == committed", () => {
     }
   });
 
-  it("the built plugin imports the built bridge", () => {
-    expect(fs.readFileSync(path.join(unit, "bridge/vite-plugin.mjs"), "utf8")).toContain('from "./bridge.mjs"');
+  it("the built bridge.mjs imports zlib itself (the inlined signCommit block needs it, bridge.ts does not)", () => {
+    expect(fs.readFileSync(path.join(unit, "bridge/bridge.mjs"), "utf8")).toMatch(/^import zlib from "node:zlib";$/m);
+  });
+
+  it("the built plugin imports nothing from the bridge file (the injector and normalizeOrigin are inlined into it)", () => {
+    const plugin = fs.readFileSync(path.join(unit, "bridge/vite-plugin.mjs"), "utf8");
+    expect(plugin).not.toMatch(/from "\.\/bridge\.m?js"/);
+    expect(plugin).toMatch(/^export \{ injectBridge, injectDefaultAllowedOrigins, normalizeOrigin \};$/m);
   });
 
   it("BRIDGE_BUILD is the package version", () => {
@@ -65,5 +72,49 @@ describe("the inlined Time line reader", () => {
     const block = built.slice(built.indexOf(TIME_LINE_OPEN), built.indexOf(TIME_LINE_CLOSE));
     expect(block).not.toMatch(/^(import|export) /m);
     expect(fs.readFileSync(path.join(unit, "src/bridge.ts"), "utf8").split('import { extractTimeLines } from "@kaigilb/gilbplatformcode-time-line";\n').length).toBe(2);
+  });
+});
+
+// 0.4.3: the signing modules (bridge.sign) are inlined too, in a fixed order, each once, and none of them leaves an import or an `export` in the one built file.
+describe("the inlined signing modules", () => {
+  const built = buildAll()["bridge/bridge.mjs"];
+  it("each of signCommit, signConfirm, signer and signBook is in the built file exactly once, in that order", () => {
+    expect(SIGN_MODULES).toEqual(["signCommit", "signConfirm", "signer", "signBook"]);
+    const at = SIGN_MODULES.map((n) => { expect(built.split(signMarker(n)).length - 1, n).toBe(1); return built.indexOf(signMarker(n)); });
+    expect([...at].sort((a, b) => a - b)).toEqual(at);
+    expect(built).not.toMatch(/from "\.\/sign[A-Za-z]*\.js"/);
+  });
+  it("the built file imports no module the build did not already allow (child_process is injected into the modules, not imported by them)", () => {
+    for (const n of SIGN_MODULES) {
+      const src = fs.readFileSync(path.join(unit, "src", `${n}.ts`), "utf8");
+      const froms = [...src.matchAll(/^import (?!type)[^;]*?from\s+"([^"]+)";/gm)].map((m) => m[1]);
+      for (const f of froms) expect(["node:fs", "node:path", "node:crypto", "node:zlib"], `${n} imports ${f}`).toContain(f);
+    }
+  });
+  it("the build refuses a signing module that imports something it cannot inline", () => {
+    expect(fs.readFileSync(path.join(unit, "scripts/build-bridge.mjs"), "utf8")).toContain("which the build cannot inline (only fs, path, crypto, zlib)");
+  });
+});
+
+// The injector (src/bridgeInject.ts) is built into BOTH files as the same block, and the bridge carries the block's hash: the injector skew rule of bridge.sign.
+describe("the inlined injector", () => {
+  const built = buildAll();
+  const bridge = built["bridge/bridge.mjs"], plugin = built["bridge/vite-plugin.mjs"];
+  const block = (t) => { const a = t.indexOf(INJECTOR_OPEN_LINE + INJECTOR_MARKER); return t.slice(a, t.indexOf("return { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin };\n})();", a) + "return { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin };\n})();".length); };
+  const INJECTOR_OPEN_LINE = "const { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin } = (() => { ";
+  it("is the same text in the built bridge and the built plugin, once in each, and the bridge's INJECTOR_SHA256 is that text's sha256", () => {
+    // (signCommit.ts holds the open line and the marker as two separate strings, so only the block itself has them together)
+    for (const t of [bridge, plugin]) expect(t.split(INJECTOR_OPEN_LINE + INJECTOR_MARKER).length - 1).toBe(1);
+    expect(block(bridge)).toBe(block(plugin));
+    expect(block(bridge)).toContain(INJECTOR_MARKER);
+    expect(bridge).toContain(`export const INJECTOR_SHA256 = "${createHash("sha256").update(block(plugin), "utf8").digest("hex")}";`);
+    expect(plugin).not.toContain("export const INJECTOR_SHA256");
+    expect(bridge).not.toMatch(/from "\.\/bridgeInject\.js"/);
+    expect(plugin).not.toMatch(/from "\.\/bridgeInject\.js"/);
+  });
+  it("the source keeps INJECTOR_SHA256 and PLATFORM_REMOTE empty (the build and the host write them)", () => {
+    const src = fs.readFileSync(path.join(unit, "src/bridge.ts"), "utf8");
+    expect(src).toContain('export const INJECTOR_SHA256 = "";');
+    expect(src).toContain('export const PLATFORM_REMOTE = "";');
   });
 });
