@@ -58,6 +58,8 @@ import { createSignBook } from "./signBook.js";
 import type { SignOps } from "./signBook.js";
 import type { SignCommitConfig } from "./signCommit.js";
 import { injectBridge, normalizeOrigin } from "./bridgeInject.js";
+import { createNonceCache, relayWindowCheck, relayProof, releaseFor } from "./releaseAuthority.js";
+import type { ReleasePairing, ReleaseReq, ReleaseResult, ReleaseWho } from "./releaseAuthority.js";
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
 
@@ -73,9 +75,17 @@ interface PendingCall { resolve: (r: ToolResult) => void; reject: (e: unknown) =
  * `origin` is the origin every later request must carry (for a relayed pairing, the page behind the relay window). `authOrigin` is the REAL Origin header the
  * pairing was made with, and the only origin a ship approval looks at: a relay header can name any allowed page, so it never counts for authority (0.4.2).
  */
-interface Pairing { origin: string | null; authOrigin: string | null; principalHash: string | null; issued: number; lastUsed: number; saved: number }
+interface Pairing {
+  origin: string | null; authOrigin: string | null; principalHash: string | null; issued: number; lastUsed: number; saved: number;
+  /** 0.5.0: "relay" when the pairing was made through the bridge window (its real Origin is the bridge's own), else "direct". */
+  kind: "direct" | "relay";
+  /** 0.5.0: 32 random bytes (hex), made at pairing time for a relay pairing that passed the window checks; kept in the pairings file (0600), never logged, never sent again. */
+  relayKey: string | null;
+  /** 0.5.0: the origin the bridge window said it saw (X-Relay-Origin) when a relay pairing was made. */
+  attestedOrigin: string | null;
+}
 /** A row of the pairings file, before it is checked. */
-type PairingRow = { hash?: unknown; origin?: unknown; authOrigin?: unknown; principalHash?: unknown; issued?: unknown; lastUsed?: unknown } | null;
+type PairingRow = { hash?: unknown; origin?: unknown; authOrigin?: unknown; principalHash?: unknown; issued?: unknown; lastUsed?: unknown; kind?: unknown; relayKey?: unknown; attestedOrigin?: unknown } | null;
 /** One chat turn (a hand-off is a nested turn). */
 interface Turn {
   id: string;
@@ -117,6 +127,8 @@ interface Turn {
   /** Questions put to the person in this turn (each-write), kept after the answer so a second answer is told "already answered". */
   /** SHA-256 hex of the pairing secret that started this turn: only that pairing may answer its questions. */
   owner: string;
+  /** 0.5.0: the relay proof of the request that started this turn (a relay pairing only); the tool call that asks for a ship or a signing is judged by it. */
+  relayProof?: ReleaseResult;
   /** When the turn began (ms), the time of its last sign of life (ms), what that was (the activity wording), and how many tool calls it made. */
   startedAt: number;
   lastActivityAt: number;
@@ -317,7 +329,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.4.4";
+export const BRIDGE_BUILD = "0.5.0";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -897,6 +909,80 @@ export function realSelfTest(p: string): Promise<{ code: number; stdout: string 
 const RELAY_SCRIPT = `
 var ALLOW = __ALLOW__;
 var BUILD = __BUILD__;
+var SHIP = __SHIP__;
+// 0.5.0: the relay key lives ONLY in this window's origin (a closure, mirrored in this origin's localStorage, so a window opened afresh keeps it and the person does not have to
+// type a new pairing code to approve). It is forgotten when the pairing is ended (unpair) or the bridge answers 401 for it. It is never posted to the opener:
+// the pairing answer is stripped of it before it is forwarded. The proof headers (x-gilb-relay-ts/-nonce/-mac) are made here, for the ship origin's page only.
+var keys = {};
+var STORE = "gilb-relay-keys";
+try { var saved = JSON.parse(localStorage.getItem(STORE) || "{}"); if (saved && typeof saved === "object") keys = saved; } catch (e) {}
+function persist() { try { localStorage.setItem(STORE, JSON.stringify(keys)); } catch (e) {} }
+function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+var K = [], H0 = [];
+(function () {
+  var found = 0, c = 2;
+  while (found < 64) {
+    var prime = true;
+    for (var d = 2; d * d <= c; d++) if (c % d === 0) { prime = false; break; }
+    if (prime) { if (found < 8) H0.push((Math.pow(c, 0.5) * 4294967296) | 0); K.push((Math.pow(c, 1 / 3) * 4294967296) | 0); found++; }
+    c++;
+  }
+})();
+// SHA-256 and HMAC written out: crypto.subtle is not there on every page that is not https, and the proof must work in Safari.
+function sha256(msg) {
+  var l = msg.length, padLen = ((l + 9 + 63) >> 6) << 6;
+  var buf = new Uint8Array(padLen); buf.set(msg); buf[l] = 128;
+  var dv = new DataView(buf.buffer);
+  dv.setUint32(padLen - 8, Math.floor(l / 536870912)); dv.setUint32(padLen - 4, (l << 3) >>> 0);
+  var H = H0.slice(), w = new Array(64), i, off;
+  for (off = 0; off < padLen; off += 64) {
+    for (i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+    for (i = 16; i < 64; i++) {
+      var s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3), s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    var a = H[0], b = H[1], c2 = H[2], d2 = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+    for (i = 0; i < 64; i++) {
+      var t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) | 0;
+      var t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c2) ^ (b & c2))) | 0;
+      h = g; g = f; f = e; e = (d2 + t1) | 0; d2 = c2; c2 = b; b = a; a = (t1 + t2) | 0;
+    }
+    var v = [a, b, c2, d2, e, f, g, h];
+    for (i = 0; i < 8; i++) H[i] = (H[i] + v[i]) | 0;
+  }
+  var out = new Uint8Array(32), od = new DataView(out.buffer);
+  for (i = 0; i < 8; i++) od.setUint32(i * 4, H[i] >>> 0);
+  return out;
+}
+function hmac(key, msg) {
+  var k = new Uint8Array(64); k.set(key.length > 64 ? sha256(key) : key);
+  var ip = new Uint8Array(64 + msg.length), op = new Uint8Array(96), i;
+  for (i = 0; i < 64; i++) { ip[i] = k[i] ^ 54; op[i] = k[i] ^ 92; }
+  ip.set(msg, 64); op.set(sha256(ip), 64);
+  return sha256(op);
+}
+function toHex(b) { var s = ""; for (var i = 0; i < b.length; i++) s += (b[i] < 16 ? "0" : "") + b[i].toString(16); return s; }
+function fromHex(s) { var b = new Uint8Array(s.length / 2); for (var i = 0; i < b.length; i++) b[i] = parseInt(s.substr(i * 2, 2), 16); return b; }
+var enc = new TextEncoder();
+function sha256Hex(text) { return toHex(sha256(enc.encode(text))); }
+function remember(secret, key) {
+  var h = sha256Hex(secret);
+  delete keys[h];
+  keys[h] = key;
+  var names = Object.keys(keys);
+  while (names.length > 16) { delete keys[names.shift()]; } // a few pairings at most; the oldest go first
+  persist();
+}
+function forget(secret) { var h = sha256Hex(secret); if (h in keys) { delete keys[h]; persist(); } }
+// The proof for one relayed request (the bridge checks the same text): method, path with query, sha256 of the body, the page's origin, nonce, time.
+function proofHeaders(secret, method, path, body, relayOrigin) {
+  var key = keys[sha256Hex(secret)];
+  if (typeof key !== "string" || !/^[0-9a-f]{64}$/.test(key)) return null;
+  var nb = new Uint8Array(16); crypto.getRandomValues(nb);
+  var nonce = toHex(nb), ts = String(Date.now()), nl = String.fromCharCode(10);
+  var text = [method, path, sha256Hex(body), relayOrigin, nonce, ts].join(nl);
+  return { "x-gilb-relay-ts": ts, "x-gilb-relay-nonce": nonce, "x-gilb-relay-mac": toHex(hmac(fromHex(key), enc.encode(text))) };
+}
 var peer = null;
 var aborts = {};
 var statusEl = document.getElementById("status");
@@ -946,7 +1032,14 @@ addEventListener("message", function (ev) {
   aborts[id] = ctl;
   var init = { method: method, headers: headers, signal: ctl.signal, cache: "no-store" };
   if (method === "POST" && typeof m.body === "string") init.body = m.body;
+  var isPair = u.pathname === "/v1/pair" && method === "POST";
+  if (SHIP !== "" && peer === SHIP && typeof headers["x-bridge-secret"] === "string") {
+    var ph = proofHeaders(headers["x-bridge-secret"], method, u.pathname + u.search, typeof init.body === "string" ? init.body : "", peer);
+    if (ph) for (var pk in ph) headers[pk] = ph[pk];
+  }
   fetch(u.pathname + u.search, init).then(function (r) {
+    // The pairing is over (the person unpaired, it ran out, or the bridge was told to forget it): its key goes too.
+    if (typeof headers["x-bridge-secret"] === "string" && (r.status === 401 || (u.pathname === "/v1/unpair" && method === "POST"))) forget(headers["x-bridge-secret"]);
     var ct = r.headers.get("content-type") || "";
     // The head first, for every answer, so a streaming page learns the status before the first chunk.
     reply({ type: "gilb-bridge-head", status: r.status, contentType: ct });
@@ -962,25 +1055,41 @@ addEventListener("message", function (ev) {
       };
       return pump();
     }
-    return r.text().then(function (t) { reply({ type: "gilb-bridge-res", status: r.status, headers: { "content-type": ct }, body: t }); });
+    return r.text().then(function (t) {
+      // The pairing answer carries the relay key once. It stays in this window: what the page gets is the answer without it. The window needs the secret the page
+      // will use from now on, and the answer is the only place it is given, so the pair of them is learned here.
+      if (isPair && r.status === 200) {
+        try {
+          var j = JSON.parse(t);
+          if (j && typeof j === "object" && "relayKey" in j) {
+            if (typeof j.secret === "string" && typeof j.relayKey === "string") remember(j.secret, j.relayKey);
+            delete j.relayKey;
+            t = JSON.stringify(j);
+          }
+        } catch (e) { t = "{}"; }
+      }
+      reply({ type: "gilb-bridge-res", status: r.status, headers: { "content-type": ct }, body: t });
+    });
   }).catch(function (e) {
     reply({ type: "gilb-bridge-err", message: ctl.signal.aborted ? "aborted" : String(e && e.message ? e.message : e) });
   }).then(function () { delete aborts[id]; });
 });
 `;
 
-/** Builds the relay page and its CSP header value for this allow-list. */
-export function relayPage(allowedOrigins: readonly string[]) {
+/**
+ * Builds the relay page, its script and the CSP header value for this allow-list and ship origin (0.5.0). The script is its own file (`/relay.js`, same origin), not inline,
+ * so the policy needs no hash and no 'unsafe-inline': `default-src 'self'` and nothing else may run on this page. `shipOrigin` is the one page whose requests get the proof headers.
+ */
+export function relayPage(allowedOrigins: readonly string[], shipOrigin: string = "") {
   const escJson = (v: unknown) =>
     JSON.stringify(v).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
-  const script = RELAY_SCRIPT.replace("__ALLOW__", () => escJson(allowedOrigins)).replace("__BUILD__", () => escJson(BRIDGE_BUILD));
-  const hash = crypto.createHash("sha256").update(script, "utf8").digest("base64");
+  const script = RELAY_SCRIPT.replace("__ALLOW__", () => escJson(allowedOrigins)).replace("__BUILD__", () => escJson(BRIDGE_BUILD)).replace("__SHIP__", () => escJson(shipOrigin));
   const html =
     '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Claude Code bridge window</title></head>' +
-    '<body style="font:16px system-ui;padding:16px"><p>Claude Code bridge window \u2014 keep this open while you chat. You can minimise it.</p>' +
-    '<p id="status">Waiting for the page that opened this window.</p><script>' + script + "</script></body></html>";
-  const csp = `default-src 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`;
-  return { html, csp };
+    '<body><p>Claude Code bridge window \u2014 keep this open while you chat. You can minimise it.</p>' +
+    '<p id="status">Waiting for the page that opened this window.</p><script src="/relay.js"></script></body></html>';
+  const csp = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+  return { html, script, csp };
 }
 
 // normalizeOrigin lives in bridgeInject.ts (the injector uses it, so it is inside the block INJECTOR_SHA256 covers) and is exported from here as before.
@@ -3860,6 +3969,10 @@ export function createBridge(opts: BridgeOptions = {}) {
         issued: r.issued,
         lastUsed,
         saved: lastUsed,
+        // A row saved before 0.5.0 has no kind: a pairing whose real Origin was this bridge's own address was a relay one. It has no key, so it must pair again.
+        kind: r.kind === "relay" || r.kind === "direct" ? r.kind : typeof r.authOrigin === "string" && /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(r.authOrigin) ? "relay" : "direct",
+        relayKey: typeof r.relayKey === "string" && /^[0-9a-f]{64}$/.test(r.relayKey) ? r.relayKey : null,
+        attestedOrigin: typeof r.attestedOrigin === "string" ? r.attestedOrigin : null,
       });
     }
     while (pairings.size > maxPairings) dropOldest();
@@ -3877,7 +3990,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       fs.chmodSync(dir, 0o700);
       const tmp = `${opts.pairingsFile}.${process.pid}.tmp`;
       fs.rmSync(tmp, { force: true });
-      const rows = [...pairings].map(([hash, p]) => ({ hash, origin: p.origin, authOrigin: p.authOrigin, principalHash: p.principalHash, issued: p.issued, lastUsed: p.lastUsed }));
+      const rows = [...pairings].map(([hash, p]) => ({ hash, origin: p.origin, authOrigin: p.authOrigin, principalHash: p.principalHash, issued: p.issued, lastUsed: p.lastUsed, kind: p.kind, relayKey: p.relayKey, attestedOrigin: p.attestedOrigin }));
       fs.writeFileSync(tmp, JSON.stringify({ version: 1, pairings: rows }), { mode: 0o600, flag: "wx" });
       fs.renameSync(tmp, opts.pairingsFile);
       for (const p of pairings.values()) p.saved = p.lastUsed;
@@ -3931,6 +4044,32 @@ export function createBridge(opts: BridgeOptions = {}) {
     res.end(JSON.stringify(body));
   };
 
+  /** Pairings (by owner key) whose chat asked for a ship or a signing and was refused `relay-repair-needed`, and when: the app tells the person to pair again only after that (10 minutes), not as a nag. */
+  const repairAsked = new Map<string, number>();
+  /** The raw text of each request body that readBody has read, for the relay MAC. Weak: it goes with the request. */
+  const rawBodies = new WeakMap<IncomingMessage, string>();
+  /** Nonces of relay proofs seen in the last 120 s (a proof works once). */
+  const relayNonces = createNonceCache();
+  /** The request as releaseAuthority.ts wants it. `p` is the pairing it is made with (null while a pairing is being made). */
+  function releaseReqFor(req: IncomingMessage, p: Pairing | null): ReleaseReq {
+    return {
+      authOrigin: p?.authOrigin ?? null, shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, method: req.method ?? "", path: req.url ?? "", body: rawBodies.get(req) ?? "",
+      headers: req.headers, origin: typeof req.headers.origin === "string" ? req.headers.origin : undefined, host: req.headers.host, remoteAddress: req.socket.remoteAddress,
+      port, nowMs: now(), nonces: relayNonces,
+    };
+  }
+  const releasePairingOf = (p: Pairing | undefined): ReleasePairing | undefined => (p ? { kind: p.kind, relayKey: p.relayKey, attestedOrigin: p.attestedOrigin } : undefined);
+  /** Who is asking this request: the pairing's kind, key and real Origin, and this request's own proof headers. A caller with no pairing is a direct one with no origin. */
+  function whoFor(req: IncomingMessage, me: string): ReleaseWho {
+    const p = pairings.get(me);
+    return { owner: me, pairingOrigin: p?.authOrigin ?? null, ...(p ? { pairing: releasePairingOf(p)!, req: releaseReqFor(req, p) } : {}) };
+  }
+  /** The chat model's tool call has no request of its own: the verdict of the request that STARTED the turn stands for it. */
+  function whoForTurn(turn: Turn): ReleaseWho {
+    const p = pairings.get(turn.owner);
+    return { owner: turn.owner, pairingOrigin: p?.authOrigin ?? null, ...(p ? { pairing: releasePairingOf(p)!, req: { authOrigin: p.authOrigin, shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, ...(turn.relayProof ? { proven: turn.relayProof } : {}) } } : {}) };
+  }
+
   function readBody(req: IncomingMessage, maxBody = MAX_BODY): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
       let size = 0;
@@ -3947,6 +4086,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       req.on("end", () => {
         try {
           const text = Buffer.concat(chunks).toString("utf8");
+          rawBodies.set(req, text); // the relay MAC covers the sha256 of exactly these bytes
           resolve(text ? JSON.parse(text) : {});
         } catch {
           reject(Object.assign(new Error("not json"), { status: 400 }));
@@ -4015,16 +4155,18 @@ export function createBridge(opts: BridgeOptions = {}) {
       return requestSettingFor(turn, a.args);
     }
     if (!actionBook || !turn.proj) return { text: "This turn cannot ask for an action.", isError: true };
-    const who = { projectId: turn.proj.name, sessionId: turn.id, owner: turn.owner, pairingOrigin: pairings.get(turn.owner)?.authOrigin ?? null };
+    const who = { projectId: turn.proj.name, sessionId: turn.id, ...whoForTurn(turn) };
     if (a.kind === BRIDGE_SIGN) {
       // The signing kind has its own book; a computer that cannot sign says the one sentence, exactly, and nothing else.
       const s = signBook ? signBook.request(a.args, who, turn.id) : { ok: false as const, reason: "this computer cannot sign; ask Kai" };
-      if (!s.ok) return { text: s.reason === "this computer cannot sign; ask Kai" ? s.reason : `Refused: ${s.reason}`, isError: true };
+      if (!s.ok && "code" in s && s.code === "relay-repair-needed") repairAsked.set(turn.owner, now());
+      if (!s.ok) return { text: s.reason === "this computer cannot sign; ask Kai" ? s.reason : `Refused: ${s.reason}${s.code ? ` (${s.code})` : ""}`, isError: true };
       return { text: JSON.stringify({ requestId: s.requestId, status: s.status }), isError: false };
     }
-    const r = actionBook.request(a.kind, a.args, { projectId: turn.proj.name, sessionId: turn.id, owner: turn.owner, pairingOrigin: pairings.get(turn.owner)?.authOrigin ?? null }, turn.id, actionKindsNow(turn));
+    const r = actionBook.request(a.kind, a.args, who, turn.id, actionKindsNow(turn));
+    if (!r.ok && r.code === "relay-repair-needed") repairAsked.set(turn.owner, now());
     // The one sentence for a computer without a usable ship key, exactly, so nothing else is said about why (the local reason is in the log only).
-    if (!r.ok) return { text: r.reason === CANNOT_SHIP ? CANNOT_SHIP : `Refused: ${r.reason}`, isError: true };
+    if (!r.ok) return { text: r.reason === CANNOT_SHIP ? CANNOT_SHIP : `Refused: ${r.reason}${r.code ? ` (${r.code})` : ""}`, isError: true };
     return { text: JSON.stringify({ requestId: r.requestId, status: r.status }), isError: false };
   }
   function actionStatusFor(turn: Turn, args: unknown): { text: string; isError: boolean } {
@@ -5183,6 +5325,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       approvals: new Map(),
       webTurnGrant: false,
       owner: me,
+      ...(isCode && pairings.get(me)?.kind === "relay" ? { relayProof: relayProof(releasePairingOf(pairings.get(me))!, releaseReqFor(req, pairings.get(me)!)) } : {}),
       startedAt: now(),
       lastActivityAt: now(),
       lastActivity: "",
@@ -5462,24 +5605,30 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     const me = callerKey(req);
     const signed = signBook !== null && signBook.has(body.requestId);
-    if (route === "/v1/actions/requests") return json(res, 200, { requests: [...actionBook.cards(me), ...(signBook ? signBook.cards(me) : [])] });
+    if (route === "/v1/actions/requests") {
+      // 0.5.0: the answer says whether THIS request, from this pairing, would pass the release authority (the key and the ownership are the cards' own business, so they are taken as
+      // true here). The page shows its cards live, or says why not, from it; the bridge still decides again at every click. The relay proof is checked once per request (a nonce works once).
+      const release = releaseFor(whoFor(req, me), opts.shipOrigin ?? SHIP_ORIGIN, { keyHolder: true, ownsSession: true });
+      const asked = release.reason === "relay-repair-needed" && now() - (repairAsked.get(me) ?? -Infinity) < 10 * 60_000;
+      return json(res, 200, { requests: [...actionBook.cards(me), ...(signBook ? signBook.cards(me) : [])], release: { ok: release.ok, ...(release.reason ? { reason: release.reason } : {}), ...(asked ? { asked: true } : {}) } });
+    }
     if (route === "/v1/actions/status") return json(res, 200, signed ? signBook!.status(body.requestId, me) : actionBook.status(body.requestId, me));
     if (route === "/v1/actions/decline") return (signed ? signBook!.decline(body.requestId, me) : actionBook.decline(body.requestId, me)) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
     // The second ask of a signing (a confirm button on the page): the page's own route. The channel is fixed HERE, in code, to "page"; no tool and no body field can name another, and no chat tool
     // reaches this route (a code turn has no bridge secret).
     if (route === "/v1/actions/confirm") {
       if (!signBook) return json(res, 404, { error: "No such pending request." });
-      const r = await signBook.confirm(body.requestId, body.challengeId, body.nonce, body.sha8, { pairingOrigin: pairings.get(me)?.authOrigin ?? null, owner: me }, "page");
-      return r.ok ? json(res, 202, { status: r.status }) : json(res, r.status, { error: r.error });
+      const r = await signBook.confirm(body.requestId, body.challengeId, body.nonce, body.sha8, whoFor(req, me), "page");
+      return r.ok ? json(res, 202, { status: r.status }) : json(res, r.status, { error: r.error, ...(r.code ? { code: r.code } : {}) });
     }
     if (route === "/v1/actions/approve" && signed) {
-      const r = await signBook!.approve(body.requestId, body.hash, { pairingOrigin: pairings.get(me)?.authOrigin ?? null, owner: me });
-      return r.ok ? json(res, 202, { status: r.status, challengeId: r.challengeId, nonce: r.nonce, notBefore: r.notBefore, expiresAt: r.expiresAt, sha8: r.sha8 }) : json(res, r.status, { error: r.error });
+      const r = await signBook!.approve(body.requestId, body.hash, whoFor(req, me));
+      return r.ok ? json(res, 202, { status: r.status, challengeId: r.challengeId, nonce: r.nonce, notBefore: r.notBefore, expiresAt: r.expiresAt, sha8: r.sha8 }) : json(res, r.status, { error: r.error, ...(r.code ? { code: r.code } : {}) });
     }
     if (route === "/v1/actions/approve") {
       // The origin that counts is the REAL Origin header the pairing was made with (kept by the bridge): never the relay header, never a header of this request.
-      const r = await actionBook.approve(body.requestId, body.hash, { pairingOrigin: pairings.get(me)?.authOrigin ?? null, owner: me });
-      return r.ok ? json(res, 202, { status: r.status }) : json(res, r.status, { error: r.error });
+      const r = await actionBook.approve(body.requestId, body.hash, whoFor(req, me));
+      return r.ok ? json(res, 202, { status: r.status }) : json(res, r.status, { error: r.error, ...(r.code ? { code: r.code } : {}) });
     }
     return json(res, 404, { error: "No such route." });
   }
@@ -6067,7 +6216,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
 
     if (req.method === "GET" && url.pathname === "/relay") {
-      const { html, csp } = relayPage(allowedOrigins);
+      const { html, csp } = relayPage(allowedOrigins, opts.shipOrigin ?? SHIP_ORIGIN);
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
         "cache-control": "no-store",
@@ -6076,6 +6225,11 @@ export function createBridge(opts: BridgeOptions = {}) {
         "content-security-policy": csp,
       });
       return res.end(html);
+    }
+    if (req.method === "GET" && url.pathname === "/relay.js") {
+      const { script, csp } = relayPage(allowedOrigins, opts.shipOrigin ?? SHIP_ORIGIN);
+      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "x-frame-options": "DENY", "content-security-policy": csp, "x-content-type-options": "nosniff" });
+      return res.end(script);
     }
 
     const who = effectiveOrigin(req);
@@ -6106,12 +6260,19 @@ export function createBridge(opts: BridgeOptions = {}) {
         const secret = crypto.randomBytes(32).toString("hex");
         const t = now();
         const ph = typeof body.principalHash === "string" && /^[0-9a-f]{64}$/.test(body.principalHash) ? body.principalHash : null;
-        pairings.set(sha(secret).toString("hex"), { origin: origin ?? null, authOrigin: typeof req.headers.origin === "string" ? req.headers.origin : null, principalHash: ph, issued: t, lastUsed: t, saved: t });
+        // A relay pairing gets a key only when this very request passes the window checks (Host, real Origin, loopback socket, the ship origin behind the window).
+        // The key is sent once, in this answer, to the bridge window, which keeps it and never hands it to the page.
+        const relayed = who.relayed;
+        const relayKey = relayed && relayWindowCheck(releaseReqFor(req, null)).ok ? crypto.randomBytes(32).toString("hex") : null;
+        pairings.set(sha(secret).toString("hex"), {
+          origin: origin ?? null, authOrigin: typeof req.headers.origin === "string" ? req.headers.origin : null, principalHash: ph, issued: t, lastUsed: t, saved: t,
+          kind: relayed ? "relay" : "direct", relayKey, attestedOrigin: relayed ? origin ?? null : null,
+        });
         while (pairings.size > maxPairings) dropOldest();
         savePairings();
         pairLockLevel = 0;
         newPairing(); // single use: the next tab needs the next code
-        return json(res, 200, { secret });
+        return json(res, 200, relayKey ? { secret, relayKey } : { secret });
       }
       pairFailures += 1;
       pairLastFailureAt = now();

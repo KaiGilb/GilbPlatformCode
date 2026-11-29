@@ -10,6 +10,8 @@
  * This file imports only TYPES: the functions it uses are handed in (`ops`), so the build inlines it after the modules it works with without any link between them, and a
  * test can run it on fakes. It never holds the key or a nonce: the result has the version, the hashes, the key id and the signature file's text.
  */
+import { releaseFor, reasonSentence } from "./releaseAuthority.js";
+import type { ReleasePairing, ReleaseReason, ReleaseReq, ReleaseWho } from "./releaseAuthority.js";
 import crypto from "node:crypto";
 import type { SignCommitConfig, ServedBytes, Release, Res } from "./signCommit.js";
 import type { SignRes, PinnedUpdateKey, SignedRecord } from "./signer.js";
@@ -69,7 +71,7 @@ export interface SignBookOptions {
   signTimeoutMs?: number | undefined;
 }
 /** `sessionId` is the chat turn that ASKED; it is on the card, but approval and confirmation are bound to the pairing (`owner`), the only identity the page has. */
-export interface SignSession { projectId: string; sessionId: string; owner: string; pairingOrigin: string | null }
+export interface SignSession { projectId: string; sessionId: string; owner: string; pairingOrigin: string | null; pairing?: ReleasePairing; req?: ReleaseReq }
 type Status = "checking" | "refused" | "ready" | "confirm" | "running" | "done" | "declined" | "expired";
 export interface SignCard {
   requestId: string; kind: string; project: string; session: string;
@@ -84,9 +86,9 @@ interface Action {
   projectId: string; sessionId: string; owner: string; status: Status; reason?: string; createdAt: string; exp: number; hash: string; nonce: string; used: boolean;
   served?: ServedBytes; release?: Release; mainVersion?: string; liveVersion?: string; card?: SignCard | undefined; result?: SignResult;
 }
-export type SignRequestOutcome = { ok: true; requestId: string; status: "pending" } | { ok: false; reason: string };
-export type SignApproveOutcome = { ok: true; status: "confirm"; challengeId: string; nonce: string; notBefore: number; expiresAt: number; sha8: string } | { ok: false; status: number; error: string };
-export type SignConfirmOutcome = { ok: true; status: "running" } | { ok: false; status: number; error: string };
+export type SignRequestOutcome = { ok: true; requestId: string; status: "pending" } | { ok: false; reason: string; code?: ReleaseReason };
+export type SignApproveOutcome = { ok: true; status: "confirm"; challengeId: string; nonce: string; notBefore: number; expiresAt: number; sha8: string } | { ok: false; status: number; error: string; code?: ReleaseReason };
+export type SignConfirmOutcome = { ok: true; status: "running" } | { ok: false; status: number; error: string; code?: ReleaseReason };
 
 const sha256Hex = (s: string) => crypto.createHash("sha256").update(s, "utf8").digest("hex");
 const eq = (a: string, b: string) => crypto.timingSafeEqual(crypto.createHash("sha256").update(a).digest(), crypto.createHash("sha256").update(b).digest());
@@ -187,10 +189,14 @@ export function createSignBook(o: SignBookOptions) {
       if (calls.size >= 1000 && !calls.has(callId)) calls.delete(calls.keys().next().value as string);
       calls.set(callId, made);
       if (made > MAX_CALLS_PER_TURN) return { ok: false, reason: `too many action requests in this turn (at most ${MAX_CALLS_PER_TURN}).` };
+      // B23: only a pairing that may approve may ask (a relay pairing needs its proof; one saved by an older bridge cannot give it). Ownership is true by construction here.
       const why = problem();
-      if (why) return { ok: false, reason: cannot(why, "request") };
-      // B23: only a pairing that may approve may ask (a relay-window pairing, or one saved by an older bridge, cannot).
-      if (s.pairingOrigin !== o.shipOrigin) { log("bridge.sign request refused: the pairing's origin is not the ship origin, so it may not ask."); return { ok: false, reason: "this pairing may not approve a signing, so it may not ask for one." }; }
+      const auth = releaseFor(s, o.shipOrigin ?? "", { keyHolder: why === "", ownsSession: true });
+      if (!auth.ok) {
+        if (auth.reason === "not-key-holder") return { ok: false, reason: cannot(why, "request"), code: auth.reason };
+        log(`bridge.sign request refused (${auth.reason}): this pairing may not ask.`);
+        return { ok: false, reason: auth.reason === "origin" ? "this pairing may not approve a signing, so it may not ask for one." : reasonSentence(auth.reason, "ask for a signing"), ...(auth.reason ? { code: auth.reason } : {}) };
+      }
       if (!(o.projects ?? SIGN_PROJECTS).includes(s.projectId)) return { ok: false, reason: `a chat in project ${JSON.stringify(s.projectId)} may not request ${SIGN_KIND}.` };
       const a0 = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
       const keys = a0 ? Object.keys(a0) : [];
@@ -251,13 +257,18 @@ export function createSignBook(o: SignBookOptions) {
      * unused, the hash is the one shown, and no other signing is under way. It does NOT sign: it opens the challenge (the page shows the nonce's request and the first 8 hex
      * of the hash, and the page sends those 8 back with the nonce when the person clicks its confirm button). The hash is spent here.
      */
-    async approve(requestId: unknown, hash: unknown, who: { pairingOrigin: string | null; owner: string }): Promise<SignApproveOutcome> {
-      const why = problem();
-      if (why) return { ok: false, status: 403, error: cannot(why, "approval") };
-      if (!o.shipOrigin || who.pairingOrigin !== o.shipOrigin) { log("bridge.sign approval refused: the pairing's origin is not the ship origin."); return { ok: false, status: 403, error: "This page may not approve a signing." }; }
+    async approve(requestId: unknown, hash: unknown, who: ReleaseWho): Promise<SignApproveOutcome> {
       sweep();
       const a = typeof requestId === "string" && REQUEST_ID.test(requestId) ? actions.get(requestId) : undefined;
-      if (!a || a.owner !== who.owner) return { ok: false, status: 404, error: "No such pending request." };
+      const why = problem();
+      const auth = releaseFor(who, o.shipOrigin ?? "", { keyHolder: why === "", ownsSession: a !== undefined && a.owner === who.owner });
+      if (!auth.ok) {
+        if (auth.reason === "not-key-holder") return { ok: false, status: 403, error: cannot(why, "approval"), code: auth.reason };
+        log(`bridge.sign approval refused (${auth.reason}).`);
+        if (auth.reason === "not-owner") return { ok: false, status: 404, error: "No such pending request.", code: auth.reason };
+        return { ok: false, status: 403, error: "This page may not approve a signing.", ...(auth.reason ? { code: auth.reason } : {}) };
+      }
+      if (!a) return { ok: false, status: 404, error: "No such pending request." };
       if (a.status === "expired") return { ok: false, status: 410, error: "The request expired. Ask again." };
       if (a.status !== "ready" || a.used || !a.card || !a.served) return { ok: false, status: a.status === "checking" ? 409 : 404, error: a.status === "checking" ? "The checks have not finished yet." : "No such pending request." };
       if (typeof hash !== "string" || !eq(a.hash, hash)) return { ok: false, status: 409, error: "The request is not the one that was shown." };
@@ -274,11 +285,17 @@ export function createSignBook(o: SignBookOptions) {
      * The second click (the confirm button). `channel` is set by the route that calls this ("page"); no chat tool reaches it, and the confirm book refuses anything else. Any failure
      * ENDS the request (no second challenge). A pass runs the signing (the bytes again, then the key) and the result is read with status.
      */
-    async confirm(requestId: unknown, challengeId: unknown, nonce: unknown, sha8: unknown, who: { pairingOrigin: string | null; owner: string }, channel: string): Promise<SignConfirmOutcome> {
-      if (!o.shipOrigin || who.pairingOrigin !== o.shipOrigin) { log("bridge.sign confirmation refused: the pairing's origin is not the ship origin."); return { ok: false, status: 403, error: "This page may not confirm a signing." }; }
+    async confirm(requestId: unknown, challengeId: unknown, nonce: unknown, sha8: unknown, who: ReleaseWho, channel: string): Promise<SignConfirmOutcome> {
       sweep();
       const a = typeof requestId === "string" && REQUEST_ID.test(requestId) ? actions.get(requestId) : undefined;
-      if (!a || a.owner !== who.owner) return { ok: false, status: 404, error: "No such pending request." };
+      // The second step is proven on its own request, and by the same pairing that made the first (ownership is the pairing's key).
+      const auth = releaseFor(who, o.shipOrigin ?? "", { keyHolder: problem() === "", ownsSession: a !== undefined && a.owner === who.owner });
+      if (!auth.ok) {
+        log(`bridge.sign confirmation refused (${auth.reason}).`);
+        if (auth.reason === "not-owner") return { ok: false, status: 404, error: "No such pending request.", code: auth.reason };
+        return { ok: false, status: 403, error: "This page may not confirm a signing.", ...(auth.reason ? { code: auth.reason } : {}) };
+      }
+      if (!a) return { ok: false, status: 404, error: "No such pending request." };
       if (a.status !== "confirm" || !a.served) return { ok: false, status: 409, error: "No confirmation is waiting for this request." };
       const r = ops.confirmBook.confirm(a.requestId, String(challengeId), String(nonce), String(sha8), { pairingId: who.owner, channel });
       if (!r.ok) { end(a, "refused", `${r.reason} (the request ended; a new request is needed)`); log(`bridge.sign confirmation refused: ${r.reason}`); return { ok: false, status: 403, error: r.reason }; }

@@ -88,7 +88,7 @@ describe("the inlined signing modules", () => {
     for (const n of SIGN_MODULES) {
       const src = fs.readFileSync(path.join(unit, "src", `${n}.ts`), "utf8");
       const froms = [...src.matchAll(/^import (?!type)[^;]*?from\s+"([^"]+)";/gm)].map((m) => m[1]);
-      for (const f of froms) expect(["node:fs", "node:path", "node:crypto", "node:zlib"], `${n} imports ${f}`).toContain(f);
+      for (const f of froms) expect(["node:fs", "node:path", "node:crypto", "node:zlib", "./releaseAuthority.js"], `${n} imports ${f}`).toContain(f);
     }
   });
   it("the build refuses a signing module that imports something it cannot inline", () => {

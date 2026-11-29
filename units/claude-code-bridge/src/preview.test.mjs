@@ -341,26 +341,29 @@ describe("snapshot: the symlink swap race", () => {
     const stop = path.join(dir, "stop-swap");
     const kids = [swapper(path.join(p, "dist"), "sub", stop), swapper(p, "dist", stop)];
     const seen = { open: {}, hits: 0, requests: 0 };
-    // During Open: every answer is a refusal or a clean snapshot; no snapshot ever holds marker bytes.
-    for (let i = 0; i < 150; i++) {
-      const r = await open("app");
-      seen.open[r.status] = (seen.open[r.status] ?? 0) + 1;
-      expect([200, 404, 409]).toContain(r.status);
-      if (r.status === 409 && r.json.error === "build-changed") expect(r.json.message).toBe("The build changed while it was being opened. Press Open again.");
-      expect(snapHasMarker()).toBe(false);
-    }
-    // During serving, with Open pressed now and then.
-    const worker = async () => {
-      for (let i = 0; i < 300; i++) {
-        for (const u of ["/sub/id", "/id", "/"]) {
-          const r = await get(port, u);
-          seen.requests += 1;
-          if (r.body.includes(MARKER)) seen.hits += 1;
-        }
+    try {
+      // During Open: every answer is a refusal or a clean snapshot; no snapshot ever holds marker bytes.
+      for (let i = 0; i < 150; i++) {
+        const r = await open("app");
+        seen.open[r.status] = (seen.open[r.status] ?? 0) + 1;
+        expect([200, 404, 409]).toContain(r.status);
+        if (r.status === 409 && r.json.error === "build-changed") expect(r.json.message).toBe("The build changed while it was being opened. Press Open again.");
+        expect(snapHasMarker()).toBe(false);
       }
-    };
-    await Promise.all([worker(), worker(), worker(), worker(), (async () => { for (let i = 0; i < 20; i++) { await open("app"); await sleep(20); } })()]);
-    await stopSwap(stop, kids);
+      // During serving, with Open pressed now and then.
+      const worker = async () => {
+        for (let i = 0; i < 300; i++) {
+          for (const u of ["/sub/id", "/id", "/"]) {
+            const r = await get(port, u);
+            seen.requests += 1;
+            if (r.body.includes(MARKER)) seen.hits += 1;
+          }
+        }
+      };
+      await Promise.all([worker(), worker(), worker(), worker(), (async () => { for (let i = 0; i < 20; i++) { await open("app"); await sleep(20); } })()]);
+    } finally {
+      await stopSwap(stop, kids); // also when an expect above throws: a swapper left running keeps renaming inside the folder the teardown removes and breaks the tests after this one
+    }
     expect(seen.requests).toBeGreaterThanOrEqual(2000);
     expect(seen.hits).toBe(0);
     expect(snapHasMarker()).toBe(false);

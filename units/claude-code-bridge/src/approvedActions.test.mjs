@@ -472,7 +472,7 @@ describe("approvedActions: the approve checks run in order (book level)", () => 
   // Spec: Release.Authority
   it("an empty ship origin (the unit's default) lets nobody approve, even a pairing whose origin is the empty string or null", async () => {
     const { book, r } = await ready(mockDeps(), { shipOrigin: "" });
-    expect(r).toEqual({ ok: false, reason: A.CANNOT_SHIP }); // no request at all (batch 5: an empty SHIP_ORIGIN fails closed at the request too)
+    expect(r).toMatchObject({ ok: false, reason: A.CANNOT_SHIP }); // no request at all (batch 5: an empty SHIP_ORIGIN fails closed at the request too)
     for (const pairingOrigin of ["", null, SHIP_ORIGIN]) expect((await book.approve("0".repeat(24), "0".repeat(64), who({ pairingOrigin }))).ok).toBe(false);
   });
 });
@@ -510,7 +510,7 @@ describe("approvedActions: the ship key check is the grant secret's check, with 
     fs.chmodSync(k, 0o644);
     const book = mkBook(mockDeps(), { log: (l) => lines.push(l) });
     const r = book.request("ship.backend", { sha: TARGET }, SESSION, "t");
-    expect(r).toEqual({ ok: false, reason: A.CANNOT_SHIP });
+    expect(r).toMatchObject({ ok: false, reason: A.CANNOT_SHIP });
     expect(lines.join("\n")).toMatch(/mode/);
     expect(lines.join("\n")).not.toContain("SECRET-KEY-BYTES");
   });
