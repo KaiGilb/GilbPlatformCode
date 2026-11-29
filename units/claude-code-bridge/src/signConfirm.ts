@@ -3,18 +3,20 @@
  *
  * WHY: one click on a card must not sign. The click only OPENS a challenge: a random nonce that the PAGE shows to the person together with the first 8 hex of the
  * bridge's own sha256; the person's second act is a confirm button on the page, and the page sends those 8 characters back with the nonce, so a confirmation of another hash fails. A chat tool can never answer it:
- * the confirm is accepted only from the `page` channel, from the same pairing and session that clicked, not before 1 s (a click that is also the confirm) and not
+ * the confirm is accepted only from the `page` channel, from the same pairing that clicked, not before 1.5 s (a click that is also the confirm) and not
  * after 60 s. The nonce works ONCE: it is used up by the first confirm call, pass or fail, and any failure or timeout ENDS the request; there is no second challenge,
  * so a new card is needed. Only a hash of the nonce is kept here. This file imports only crypto (the build inlines it, see scripts/build-bridge.mjs).
  */
 import crypto from "node:crypto";
 
-export const CONFIRM_NOT_BEFORE_MS = 1_000;
+/** The settled window is 1.5 s to 60 s after the click (the redesign brief said 120 s for the life; the shorter, settled one stays). */
+export const CONFIRM_NOT_BEFORE_MS = 1_500;
 export const CONFIRM_LIFE_MS = 60_000;
 const HEX8 = /^[0-9a-f]{8}$/;
 
 export type ConfirmState = "pending" | "confirm" | "confirmed" | "ended";
-export type Who = { pairingId: string; sessionId: string };
+/** Who acts: the pairing (the hash of the page's bridge secret). The page has no session of its own beyond the pairing, so the confirm is bound to this pairing, the request id and the challenge. */
+export type Who = { pairingId: string };
 export type ConfirmRefusal = { ok: false; reason: string };
 export type Challenge = { ok: true; state: "confirm"; challengeId: string; nonce: string; notBefore: number; expiresAt: number };
 
@@ -51,7 +53,7 @@ export function createConfirmBook(o: { now: () => number; randomBytes?: (n: numb
     },
 
     /**
-     * The person's click. Does NOT sign: it opens the challenge for this pairing and session and returns the nonce for the page to show. Only the nonce's hash is stored.
+     * The person's click. Does NOT sign: it opens the challenge for this pairing and returns the nonce for the page to show. Only the nonce's hash is stored.
      * A request that is not waiting for a click (unknown, already in confirm, ended) is refused, and no second challenge is ever made.
      */
     approve(requestId: string, who: Who): Challenge | ConfirmRefusal {
@@ -62,7 +64,7 @@ export function createConfirmBook(o: { now: () => number; randomBytes?: (n: numb
       const nonce = rnd(32).toString("base64url");
       const t = o.now();
       e.state = "confirm";
-      e.who = { pairingId: who.pairingId, sessionId: who.sessionId };
+      e.who = { pairingId: who.pairingId };
       e.challengeId = rnd(16).toString("base64url");
       e.nonceHash = sha256Of(nonce);
       e.notBefore = t + CONFIRM_NOT_BEFORE_MS;
@@ -72,7 +74,7 @@ export function createConfirmBook(o: { now: () => number; randomBytes?: (n: numb
 
     /**
      * The typed confirmation. The nonce is used up by the FIRST call (pass or fail). Succeeds only when, all at once: the request is in confirm state, the challenge id
-     * is the one issued, the pairing and session are the clicker's, the channel is "page", now is in [notBefore, expiresAt), the nonce is the issued one and
+     * is the one issued, the pairing is the clicker's, the channel is "page", now is in [notBefore, expiresAt), the nonce is the issued one and
      * `sha8` is exactly the first 8 lowercase hex characters of the bridge's sha256. Any failure ENDS the request.
      */
     confirm(requestId: string, challengeId: string, nonce: string, sha8: string, from: Who & { channel: string }): { ok: true; state: "confirmed" } | ConfirmRefusal {
@@ -83,7 +85,7 @@ export function createConfirmBook(o: { now: () => number; randomBytes?: (n: numb
       if (e.state === "confirm") e.used = true;
       if (e.state !== "confirm") return { ok: false, reason: e.state === "ended" ? `this request has ended (${e.endedFor})` : "no confirmation was asked for" };
       if (typeof challengeId !== "string" || challengeId !== e.challengeId) return end(e, "that is not the challenge that was issued");
-      if (!e.who || from.pairingId !== e.who.pairingId || from.sessionId !== e.who.sessionId) return end(e, "the confirmation came from another pairing or session");
+      if (!e.who || from.pairingId !== e.who.pairingId) return end(e, "the confirmation came from another pairing");
       if (from.channel !== "page") return end(e, "a confirmation counts only when the person types it on the page");
       const t = o.now();
       if (t >= e.expiresAt!) return end(e, "the confirmation took too long; ask again");

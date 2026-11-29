@@ -36,7 +36,7 @@ function make(over = {}, opsOver = {}) {
       if (gate.prepare) await gate.prepare;
       return { ok: true, served: { ...SERVED, version: a.version }, release: { platformCommit: PLATFORM }, mainVersion: "0.4.1", liveVersion: "0.4.2" };
     },
-    async computeBytes(_cfg, a) { rec.computed++; rec.recomputed = a; return { ok: true, served: SERVED }; },
+    async recomputeFresh(_cfg, a) { rec.computed++; rec.recomputed = a; return { ok: true, served: SERVED, mainVersion: rec.fresh?.main ?? "0.4.1", liveVersion: rec.fresh?.live ?? "0.4.2" }; },
     async signNow(a) {
       rec.signs.push(a);
       const again = await a.recompute();
@@ -166,7 +166,7 @@ describe("signBook: the click opens a challenge, it does not sign", () => {
   it("approve returns the challenge and the 8 characters, runs nothing, and the hash is spent", async () => {
     const m = await ready();
     const ap = await m.book.approve(m.id, m.card.hash, WHO());
-    expect(ap).toMatchObject({ ok: true, status: "confirm", sha8: SHA8, notBefore: 1_001_000, expiresAt: 1_060_000 });
+    expect(ap).toMatchObject({ ok: true, status: "confirm", sha8: SHA8, notBefore: 1_001_500, expiresAt: 1_060_000 });
     expect(ap.nonce).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(m.rec.signs).toEqual([]);
     expect(m.rec.computed).toBe(0);
@@ -243,7 +243,7 @@ describe("signBook: the typed confirmation", () => {
     // the book's own sweep ends a challenge that ran out before the confirmation is looked at, so the late call finds no confirmation waiting (409)
     it("B20c: too late", () => refusedEnd(async (m) => { m.t.ms += 60_000; return m.book.confirm(...ctx(m), SHA8, WHO(), "page"); }, /No confirmation is waiting/, 409));
     it("B20c: too early", async () => {
-      const m = await challenged(); m.t.ms += 999;
+      const m = await challenged(); m.t.ms += 1499;
       expect(await m.book.confirm(...ctx(m), SHA8, WHO(), "page")).toMatchObject({ ok: false, status: 403 });
       expect(m.book.status(m.id, OWNER).status).toBe("refused");
     });
@@ -286,6 +286,38 @@ describe("signBook: the typed confirmation", () => {
     const q = await ready(t); const a2 = await q.book.approve(q.id, q.card.hash, WHO()); q.t.ms += 2000;
     await q.book.confirm(q.id, a2.challengeId, a2.nonce, SHA8, WHO(), "page"); await q.book.settled(q.id);
     expect(q.book.status(q.id, OWNER).status).toBe("refused");
+  });
+});
+
+describe("signBook: at confirm everything is read again", () => {
+  // Spec: batch 4 item 3 — hash, size, version and both versions must equal the approved ones, or nothing is signed
+  async function confirmWith(fresh, signNow) {
+    const m = make({}, signNow ? { signNow } : {}); m.rec.fresh = fresh;
+    const r = await ready(m); const ap = await r.book.approve(r.id, r.card.hash, WHO()); r.t.ms += 2000;
+    await r.book.confirm(r.id, ap.challengeId, ap.nonce, SHA8, WHO(), "page"); await r.book.settled(r.id);
+    return r;
+  }
+  it("the same versions: signs, and the recompute was the fresh one", async () => {
+    const r = await confirmWith(undefined);
+    expect(r.book.status(r.id, OWNER).status).toBe("done");
+    expect(r.rec.computed).toBe(1);
+    expect(r.rec.recomputed).toEqual({ sha: SHA, version: "0.4.3" });
+  });
+  it.each([[{ live: "0.4.9" }, "live"], [{ main: "0.4.2" }, "main"]])("a changed %s version after the card refuses, and nothing is signed", async (fresh) => {
+    const r = await confirmWith(fresh);
+    expect(r.book.status(r.id, OWNER)).toEqual({ status: "refused", reason: "the versions changed after the card was made; ask again (nothing was signed)" });
+    expect(r.book.status(r.id, OWNER).result).toBeUndefined();
+  });
+  it("a fresh recompute that fails refuses with its reason", async () => {
+    const m = make({}, { recomputeFresh: async () => ({ ok: false, reason: "could not fetch the commit (down)" }) });
+    const r = await ready(m); const ap = await r.book.approve(r.id, r.card.hash, WHO()); r.t.ms += 2000;
+    await r.book.confirm(r.id, ap.challengeId, ap.nonce, SHA8, WHO(), "page"); await r.book.settled(r.id);
+    expect(r.book.status(r.id, OWNER)).toEqual({ status: "refused", reason: "could not fetch the commit (down) (nothing was signed)" });
+  });
+  it("confirm is bound to the pairing that approved: another pairing is refused and the request is not ended", async () => {
+    const m = await challenged(); m.t.ms += 2000;
+    expect(await m.book.confirm(...ctx(m), SHA8, WHO({ owner: OTHER }), "page")).toMatchObject({ ok: false, status: 404 });
+    expect(m.book.status(m.id, OWNER).status).toBe("confirm");
   });
 });
 

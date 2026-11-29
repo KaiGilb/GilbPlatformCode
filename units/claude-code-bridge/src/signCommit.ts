@@ -106,11 +106,17 @@ export function checkBranch(b: unknown): string | null {
 export function checkSha(s: unknown): string | null {
   return typeof s === "string" && SHA40.test(s) ? null : "the commit id must be 40 lowercase hex characters";
 }
-/** A bridge build number: three dot-separated numbers of at most 9 digits, no leading zero, nothing else (no "v", no suffix, no spaces). */
-export const SEMVER = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
+/** A bridge build number: three dot-separated numbers, no leading zero, nothing else (no "v", no pre-release or build suffix, no spaces). Use `semverOk` (it also bounds each number and the length). */
+export const SEMVER = /^(0|[1-9]\d{0,9})\.(0|[1-9]\d{0,9})\.(0|[1-9]\d{0,9})$/;
+/** Each number at most 2^31-1, the whole string at most 64 characters. */
+export function semverOk(v: unknown): v is string {
+  if (typeof v !== "string" || v.length > 64) return false;
+  const m = SEMVER.exec(v);
+  return m !== null && [m[1], m[2], m[3]].every((x) => Number(x) <= 2147483647);
+}
 /** @returns null when `v` is a version this file accepts, else the plain reason. */
 export function checkVersionArg(v: unknown): string | null {
-  return typeof v === "string" && SEMVER.test(v) ? null : "the version must be three numbers like 0.4.3";
+  return semverOk(v) ? null : "the version must be three numbers like 0.4.3";
 }
 /** @returns null when `s` is a lowercase 64-hex sha256, else the plain reason. */
 export function checkSha256(s: unknown): string | null {
@@ -118,7 +124,7 @@ export function checkSha256(s: unknown): string | null {
 }
 /** Compares two versions number by number: -1, 0 or 1; null when either is not a SEMVER (so a caller can only refuse on it). */
 export function compareSemver(a: unknown, b: unknown): number | null {
-  if (typeof a !== "string" || typeof b !== "string" || !SEMVER.test(a) || !SEMVER.test(b)) return null;
+  if (!semverOk(a) || !semverOk(b)) return null;
   const x = a.split(".").map(Number), y = b.split(".").map(Number);
   for (let i = 0; i < 3; i++) if (x[i]! !== y[i]!) return x[i]! < y[i]! ? -1 : 1;
   return 0;
@@ -467,7 +473,7 @@ export async function computeBytes(cfg: SignCommitConfig, a: { sha: string; vers
 async function mainSignedVersion(cfg: SignCommitConfig): Promise<string | null> {
   const r = await readBlob(cfg, cfg.repoDir, "refs/remotes/origin/main", MAIN_SIG_FILE, 65_536);
   if (!r.ok) return null;
-  try { const v = (JSON.parse(r.data.toString("utf8")) as { version?: unknown }).version; return typeof v === "string" && SEMVER.test(v) ? v : null; } catch { return null; }
+  try { const v = (JSON.parse(r.data.toString("utf8")) as { version?: unknown }).version; return semverOk(v) ? v : null; } catch { return null; }
 }
 /** The version the live site's signed manifest says; null when it cannot be read (fail closed: no read, no signing). */
 async function liveSignedVersion(cfg: SignCommitConfig): Promise<string | null> {
@@ -479,7 +485,7 @@ async function liveSignedVersion(cfg: SignCommitConfig): Promise<string | null> 
     const body = await res.text();
     if (body.length > 65_536) return null;
     const v = (JSON.parse(body) as { version?: unknown }).version;
-    return typeof v === "string" && SEMVER.test(v) ? v : null;
+    return semverOk(v) ? v : null;
   } catch { return null; }
 }
 
@@ -517,6 +523,20 @@ export async function prepareSigning(cfg: SignCommitConfig, a: { branch: string;
   if (!v.ok) return v;
   if (a.sha256 !== undefined && a.sha256 !== c.served.sha256) return fail("the hash the agent named is not the hash the bridge worked out");
   return { ok: true, served: c.served, release: c.release, mainVersion: v.main, liveVersion: v.live };
+}
+
+/**
+ * At confirm time, everything again from the sources: the commit and both mains are fetched afresh, the blobs are read again, the bytes are rebuilt, and the version rules are
+ * checked again. The caller compares the hash, size and both versions with the ones the person approved.
+ */
+export async function recomputeFresh(cfg: SignCommitConfig, a: { sha: string; version: string }): Promise<Res<{ served: ServedBytes; mainVersion: string; liveVersion: string }>> {
+  const f = await fetchCommit(cfg, a.sha);
+  if (!f.ok) return f;
+  const c = await computeBytes(cfg, a);
+  if (!c.ok) return c;
+  const v = await checkVersions(cfg, { version: a.version });
+  if (!v.ok) return v;
+  return { ok: true, served: c.served, mainVersion: v.main, liveVersion: v.live };
 }
 
 /** Just before use: the bytes again from the caches (no network), and the same as on the card. */

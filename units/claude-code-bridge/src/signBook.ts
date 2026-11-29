@@ -29,10 +29,10 @@ const REQUEST_ID = /^[0-9a-f]{24}$/;
 /** What the book needs from the signing modules; the bridge hands in the real ones, a test hands in fakes. */
 export interface SignOps {
   prepareSigning(cfg: SignCommitConfig, a: { branch: string; sha: string; version: string; sha256?: string | undefined }): Promise<Res<{ served: ServedBytes; release: Release; mainVersion: string; liveVersion: string }>>;
-  /** The bytes again from the objects already fetched (no network): used just before the key is read. */
-  computeBytes(cfg: SignCommitConfig, a: { sha: string; version: string }): Promise<Res<{ served: ServedBytes }>>;
+  /** At confirm: the commit fetched again, the blobs read again, the bytes rebuilt and the version rules checked again (signCommit.ts recomputeFresh). */
+  recomputeFresh(cfg: SignCommitConfig, a: { sha: string; version: string }): Promise<Res<{ served: ServedBytes; mainVersion: string; liveVersion: string }>>;
   signNow: (a: Parameters<typeof import("./signer.js").signNow>[0]) => Promise<SignRes<{ record: SignedRecord }>>;
-  keyFileCheck(file: string, o?: { platform?: string | undefined; uid?: number | undefined }): SignRes<{ size: number }>;
+  keyFileCheck(file: string, o?: { platform?: string | undefined; uid?: number | undefined; home?: string | undefined }): SignRes<{ size: number }>;
   signKindOffered(platform: string): { offered: true } | { offered: false; reason: string };
   checkBranch(b: unknown): string | null;
   checkSha(s: unknown): string | null;
@@ -48,6 +48,8 @@ export interface SignBookOptions {
   /** The one origin an approving pairing was made from (empty: nobody may ask or approve). */
   shipOrigin: string;
   keyPath: string;
+  /** The person's real home: the folders from the key file up to (not including) it must not be links, and must be ours and closed to others. */
+  keyHome?: string | undefined;
   /** The bridge's OWN pinned update keys and update origin (written in at build). Empty: not offered. */
   updateKeys: readonly PinnedUpdateKey[];
   updateOrigin: string;
@@ -66,6 +68,7 @@ export interface SignBookOptions {
   /** TEST-ONLY: the overall signing limit (default signer's 300 s). */
   signTimeoutMs?: number | undefined;
 }
+/** `sessionId` is the chat turn that ASKED; it is on the card, but approval and confirmation are bound to the pairing (`owner`), the only identity the page has. */
 export interface SignSession { projectId: string; sessionId: string; owner: string; pairingOrigin: string | null }
 type Status = "checking" | "refused" | "ready" | "confirm" | "running" | "done" | "declined" | "expired";
 export interface SignCard {
@@ -116,7 +119,7 @@ export function createSignBook(o: SignBookOptions) {
     if (!k.offered) return k.reason;
     const sp = o.stateProblem?.() ?? "";
     if (sp) return `state-folder: ${sp}`;
-    const f = ops.keyFileCheck(o.keyPath, { platform });
+    const f = ops.keyFileCheck(o.keyPath, { platform, home: o.keyHome });
     return f.ok ? "" : `signing key: ${f.reason}`;
   }
   const cannot = (why: string, where: string): string => { log(`bridge.sign refused (${where}): ${why}`); return CANNOT_SIGN; };
@@ -149,7 +152,13 @@ export function createSignBook(o: SignBookOptions) {
         try {
           const s = await ops.signNow({
             lockFile: o.lockFile, keyPath: o.keyPath, updateKeys: o.updateKeys, origin: o.updateOrigin, card: served, timeoutMs: o.signTimeoutMs, minBridge: o.minBridge,
-            recompute: () => ops.computeBytes(cfg, { sha: a.args.sha, version: a.args.version }), platform, ...(o.now ? { now: o.now() } : {}),
+            recompute: async () => {
+              // Everything again from the sources: the hash, size and version AND the two versions must be the ones the person approved, or nothing is signed.
+              const r = await ops.recomputeFresh(cfg, { sha: a.args.sha, version: a.args.version });
+              if (!r.ok) return r;
+              if (r.mainVersion !== a.mainVersion || r.liveVersion !== a.liveVersion) return { ok: false as const, reason: "the versions changed after the card was made; ask again" };
+              return { ok: true as const, served: r.served };
+            }, platform, home: o.keyHome, ...(o.now ? { now: o.now() } : {}),
           });
           if (!s.ok) { end(a, "refused", `${s.reason} (nothing was signed)`); log(`bridge.sign: not signed: ${s.reason}`); return; }
           const text = `${JSON.stringify(s.record, null, 2)}\n`;
@@ -253,7 +262,7 @@ export function createSignBook(o: SignBookOptions) {
       for (const x of actions.values()) if (x.status === "confirm" || x.status === "running") return { ok: false, status: 409, error: "Another signing is under way." };
       a.used = true;
       ops.confirmBook.open(a.requestId, a.served.sha256);
-      const ch = ops.confirmBook.approve(a.requestId, { pairingId: who.owner, sessionId: a.sessionId });
+      const ch = ops.confirmBook.approve(a.requestId, { pairingId: who.owner });
       if (!ch.ok) { end(a, "refused", ch.reason); return { ok: false, status: 409, error: ch.reason }; }
       a.status = "confirm";
       return { ok: true, status: "confirm", challengeId: ch.challengeId, nonce: ch.nonce, notBefore: ch.notBefore, expiresAt: ch.expiresAt, sha8: a.served.sha256.slice(0, 8) };
@@ -269,7 +278,7 @@ export function createSignBook(o: SignBookOptions) {
       const a = typeof requestId === "string" && REQUEST_ID.test(requestId) ? actions.get(requestId) : undefined;
       if (!a || a.owner !== who.owner) return { ok: false, status: 404, error: "No such pending request." };
       if (a.status !== "confirm" || !a.served) return { ok: false, status: 409, error: "No confirmation is waiting for this request." };
-      const r = ops.confirmBook.confirm(a.requestId, String(challengeId), String(nonce), String(sha8), { pairingId: who.owner, sessionId: a.sessionId, channel });
+      const r = ops.confirmBook.confirm(a.requestId, String(challengeId), String(nonce), String(sha8), { pairingId: who.owner, channel });
       if (!r.ok) { end(a, "refused", `${r.reason} (the request ended; a new request is needed)`); log(`bridge.sign confirmation refused: ${r.reason}`); return { ok: false, status: 403, error: r.reason }; }
       startSigning(a);
       return { ok: true, status: "running" };

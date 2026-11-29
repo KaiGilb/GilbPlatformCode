@@ -52,7 +52,7 @@ function mockOps(rec = { signs: 0 }) {
     rec,
     signKindOffered: () => ({ offered: true }),
     async prepareSigning() { return { ok: true, served: FAKE_SERVED, release: { platformCommit: "d".repeat(40) }, mainVersion: "0.4.1", liveVersion: "0.4.2" }; },
-    async computeBytes() { return { ok: true, served: FAKE_SERVED }; },
+    async recomputeFresh() { return { ok: true, served: FAKE_SERVED, mainVersion: "0.4.1", liveVersion: "0.4.2" }; },
     async signNow(a) { rec.signs++; const again = await a.recompute(); if (!again.ok) return again; return { ok: true, record: { version: "0.4.3", sha256: SHA256, size: 100, signedAt: "2026-11-29T00:00:00Z", keyId: "bu1", signature: "s".repeat(88) } }; },
   };
 }
@@ -180,7 +180,7 @@ describe.skipIf(!posix)("bridge.sign through the bridge, effects MOCK", () => {
       expect(ap.json).toMatchObject({ status: "confirm", sha8: SHA256.slice(0, 8) });
       expect(m.rec.signs).toBe(0);
       expect((await post(c, "/v1/actions/status", { requestId: card.requestId })).json.status).toBe("confirm");
-      await new Promise((r) => setTimeout(r, 1100)); // the challenge opens after 1 s
+      await new Promise((r) => setTimeout(r, 1700)); // the challenge opens after 1.5 s
       const cf = await post(c, "/v1/actions/confirm", { requestId: card.requestId, challengeId: ap.json.challengeId, nonce: ap.json.nonce, sha8: SHA256.slice(0, 8) });
       expect(cf).toMatchObject({ status: 202, json: { status: "running" } });
       const st = await wait(async () => { const s = (await post(c, "/v1/actions/status", { requestId: card.requestId })).json; return s.status === "done" ? s : null; });
@@ -190,14 +190,14 @@ describe.skipIf(!posix)("bridge.sign through the bridge, effects MOCK", () => {
     it("a body that names another channel changes nothing: the route fixes the channel to the page", async () => {
       const { c, card } = await upTo();
       const ap = await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash });
-      await new Promise((r) => setTimeout(r, 1100));
+      await new Promise((r) => setTimeout(r, 1700));
       const cf = await post(c, "/v1/actions/confirm", { requestId: card.requestId, challengeId: ap.json.challengeId, nonce: ap.json.nonce, sha8: SHA256.slice(0, 8), channel: "tool" });
       expect(cf.status).toBe(202); // the field is not read; there is no way to ask for the tool channel
     });
     it("a wrong typed sha8 ends the request: 403, status refused, no second challenge", async () => {
       const { m, c, card } = await upTo();
       const ap = await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash });
-      await new Promise((r) => setTimeout(r, 1100));
+      await new Promise((r) => setTimeout(r, 1700));
       expect((await post(c, "/v1/actions/confirm", { requestId: card.requestId, challengeId: ap.json.challengeId, nonce: ap.json.nonce, sha8: "00000000" })).status).toBe(403);
       expect((await post(c, "/v1/actions/status", { requestId: card.requestId })).json.status).toBe("refused");
       expect(m.rec.signs).toBe(0);
@@ -237,7 +237,7 @@ describe.skipIf(!posix)("bridge.sign through the bridge, effects MOCK", () => {
       const c = await pairAt(a, GOOD);
       const card = await askAndCard(c);
       const ap = await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash });
-      await new Promise((r) => setTimeout(r, 1100));
+      await new Promise((r) => setTimeout(r, 1700));
       const n = rows("reqact").length;
       await turn(c, REQ(
         { tool: "approve_action", arguments: { requestId: card.requestId, hash: card.hash } },
@@ -298,7 +298,7 @@ describe.skipIf(!mac)("bridge.sign end to end on macOS: real fetch from git obje
     expect(card).toMatchObject({ headSha: w.sha.slice(0, 12), sha256: exp, sha8: exp.slice(0, 8), liveVersion: "0.4.2", mainVersion: "0.4.1", release: `matches GilbPlatformCode main at ${w.platform.commit.slice(0, 12)}` });
     const ap = await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash });
     expect(ap.status).toBe(202);
-    await new Promise((r) => setTimeout(r, 1100));
+    await new Promise((r) => setTimeout(r, 1700));
     expect((await post(c, "/v1/actions/confirm", { requestId: card.requestId, challengeId: ap.json.challengeId, nonce: ap.json.nonce, sha8: card.sha8 })).status).toBe(202);
     const st = await wait(async () => { const x = (await post(c, "/v1/actions/status", { requestId: card.requestId })).json; return x.status === "done" || x.status === "refused" ? x : null; }, 30_000);
     expect(st, JSON.stringify(st)).toMatchObject({ status: "done", result: { version: "0.4.3", sha256: exp, headSha: w.sha, keyId: "bu1", verified: true } });

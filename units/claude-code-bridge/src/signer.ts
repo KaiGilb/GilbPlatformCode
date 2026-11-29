@@ -39,14 +39,48 @@ export function canonicalText(m: { origin: string; version: string; sha256: stri
 }
 
 /**
+ * The checks on the FOLDERS above a key or state file, before anything opens the file. Each folder must be a real directory (lstat: a link is refused, not followed),
+ * and on POSIX owned by this user and not writable by group or others (so no one else can swap the file or a folder above it). Windows: only the not-a-link rule (there are no
+ * mode bits to read). With `stopAt` (the person's home) every folder from the file's own up to, NOT including, `stopAt` is checked when the file is inside it; otherwise only the
+ * file's own folder is (a temp folder's own links, such as macOS /var, are not ours to judge).
+ */
+export function parentsCheck(file: string, o: { platform?: string | undefined; uid?: number | undefined; stopAt?: string | undefined } = {}): SignRes {
+  const platform = o.platform ?? process.platform;
+  const uid = o.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
+  const stop = o.stopAt ? path.resolve(o.stopAt) : null;
+  const dirs: string[] = [];
+  let dir = path.dirname(path.resolve(file));
+  if (stop && path.resolve(file).startsWith(stop + path.sep)) { while (dir !== stop && dir !== path.dirname(dir)) { dirs.push(dir); dir = path.dirname(dir); } } else dirs.push(dir);
+  for (const d of dirs) {
+    let st: fs.Stats;
+    try { st = fs.lstatSync(d); } catch { return fail("a folder above the file is missing"); }
+    if (st.isSymbolicLink()) return fail("a folder above the file is a link; it must be the folder itself");
+    if (!st.isDirectory()) return fail("a folder above the file is not a folder");
+    if (platform === "win32") continue;
+    if (uid === undefined || st.uid !== uid) return fail("a folder above the file is not owned by this user");
+    if ((st.mode & 0o022) !== 0) return fail("a folder above the file can be written by other users");
+  }
+  return { ok: true };
+}
+
+/** A bridge build number as signed: three numbers, no leading zero, each at most 2^31-1, the whole at most 64 characters, no pre-release or build suffix. */
+export function strictVersion(v: unknown): v is string {
+  if (typeof v !== "string" || v.length > 64) return false;
+  const m = /^(0|[1-9]\d{0,9})\.(0|[1-9]\d{0,9})\.(0|[1-9]\d{0,9})$/.exec(v);
+  return m !== null && [m[1], m[2], m[3]].every((x) => Number(x) <= 2147483647);
+}
+
+/**
  * The checks on the key FILE, before anything opens it. lstat, never stat: a link (the end of the path, or the file itself) is refused, not followed.
  * POSIX: a regular file, one name, owned by this user, no group or other bits, 64 to 4096 bytes. Windows is not offered.
  * @returns the file's size, or the plain reason (never a path's contents)
  */
-export function keyFileCheck(file: string, o: { platform?: string | undefined; uid?: number | undefined } = {}): SignRes<{ size: number }> {
+export function keyFileCheck(file: string, o: { platform?: string | undefined; uid?: number | undefined; home?: string | undefined } = {}): SignRes<{ size: number; dev: number; ino: number }> {
   const platform = o.platform ?? process.platform;
   if (platform === "win32") return fail("signing needs macOS on this version");
   if (typeof file !== "string" || !path.isAbsolute(file)) return fail("the signing key's location is not set");
+  const up = parentsCheck(file, { platform, uid: o.uid, stopAt: o.home });
+  if (!up.ok) return up;
   let st: fs.Stats;
   try { st = fs.lstatSync(file); } catch { return fail("the signing key file is missing"); }
   if (st.isSymbolicLink()) return fail("the signing key file is a link; it must be the file itself");
@@ -56,16 +90,17 @@ export function keyFileCheck(file: string, o: { platform?: string | undefined; u
   if ((st.mode & 0o077) !== 0) return fail("the signing key file can be read by other users; its mode must be 0600");
   if (st.nlink !== 1) return fail("the signing key file has more than one name");
   if (st.size < KEY_MIN_BYTES || st.size > KEY_MAX_BYTES) return fail("the signing key file has an implausible size");
-  return { ok: true, size: st.size };
+  return { ok: true, size: st.size, dev: st.dev, ino: st.ino };
 }
 
 /** Reads the key file's bytes through ONE descriptor: opened without following a link, and the descriptor (not the name) re-checked, so a swap after the lstat shows. */
-function readKeyBytes(file: string, size: number, uid: number | undefined): Buffer | null {
+function readKeyBytes(file: string, size: number, uid: number | undefined, id: { dev: number; ino: number }): Buffer | null {
   let fd: number | null = null;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size !== size || (st.mode & 0o077) !== 0 || st.nlink !== 1 || (uid !== undefined && st.uid !== uid)) return null;
+    // The descriptor must be the very file the lstat checked: same device and inode, or the name was swapped between the two.
+    if (!st.isFile() || st.dev !== id.dev || st.ino !== id.ino || st.size !== size || (st.mode & 0o077) !== 0 || st.nlink !== 1 || (uid !== undefined && st.uid !== uid)) return null;
     const buf = Buffer.alloc(size);
     let got = 0;
     while (got < size) { const n = fs.readSync(fd, buf, got, size - got, got); if (n === 0) break; got += n; }
@@ -84,17 +119,17 @@ function checkPinned(keys: unknown): keys is PinnedUpdateKey[] {
  * @param a.origin - the bridge's own UPDATE_ORIGIN
  * @param a.served - sha256, size and version the bridge computed from git objects and re-checked
  */
-export function signBridge(a: { keyPath: string; updateKeys: readonly PinnedUpdateKey[]; origin: string; served: { sha256: string; size: number; version: string }; now?: Date | undefined; minBridge?: string | undefined; platform?: string | undefined; uid?: number | undefined }): SignRes<{ record: SignedRecord }> {
+export function signBridge(a: { keyPath: string; updateKeys: readonly PinnedUpdateKey[]; origin: string; served: { sha256: string; size: number; version: string }; now?: Date | undefined; minBridge?: string | undefined; platform?: string | undefined; uid?: number | undefined; home?: string | undefined }): SignRes<{ record: SignedRecord }> {
   const { served } = a;
   if (typeof a.origin !== "string" || a.origin === "") return fail("the update origin is not set");
   if (!checkPinned(a.updateKeys)) return fail("this bridge has no usable pinned update keys");
-  if (!served || !HEX64.test(served.sha256) || !Number.isSafeInteger(served.size) || served.size <= 0 || typeof served.version !== "string" || !DOTTED.test(served.version)) return fail("the bytes to sign are not described correctly");
+  if (!served || !HEX64.test(served.sha256) || !Number.isSafeInteger(served.size) || served.size <= 0 || !strictVersion(served.version)) return fail("the bytes to sign are not described correctly");
   if (a.minBridge !== undefined && (typeof a.minBridge !== "string" || !DOTTED.test(a.minBridge))) return fail("minBridge must be dotted numbers");
   // --- the key file, before it is opened ---
-  const chk = keyFileCheck(a.keyPath, { platform: a.platform, uid: a.uid });
+  const chk = keyFileCheck(a.keyPath, { platform: a.platform, uid: a.uid, home: a.home });
   if (!chk.ok) return chk;
   const uid = a.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
-  const bytes = readKeyBytes(a.keyPath, chk.size, uid);
+  const bytes = readKeyBytes(a.keyPath, chk.size, uid, chk);
   if (!bytes) return fail("the signing key file changed while it was read, or could not be read");
   // --- the key object lives only in this block ---
   let privateKey: crypto.KeyObject;
@@ -118,13 +153,21 @@ export function signBridge(a: { keyPath: string; updateKeys: readonly PinnedUpda
 // --- One signing at a time ---------------------------------------------------------------------------------------------
 
 /** Takes the sign lock (created with the exclusive flag, holding our pid). A lock whose process is gone, or older than 15 minutes, is freed. @returns a release function, or the reason */
-export function acquireSignLock(file: string, o: { now?: (() => number) | undefined; isAlive?: ((pid: number) => boolean) | undefined } = {}): SignRes<{ release: () => void }> {
+export function acquireSignLock(file: string, o: { now?: (() => number) | undefined; isAlive?: ((pid: number) => boolean) | undefined; platform?: string | undefined; uid?: number | undefined } = {}): SignRes<{ release: () => void }> {
   const alive = o.isAlive ?? ((pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; } });
   try { fs.mkdirSync(path.dirname(file), { recursive: true }); } catch { /* the open says it */ }
+  // A state file: its folder must be ours alone (not a link, not writable by others), like the key's.
+  const up = parentsCheck(file, { platform: o.platform, uid: o.uid });
+  if (!up.ok) return fail(`the signing lock's folder is not safe: ${up.reason}`);
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = fs.openSync(file, "wx", 0o600);
-      try { fs.writeSync(fd, String(process.pid)); } finally { fs.closeSync(fd); }
+      try {
+        // The descriptor must be the file the name shows now (same device and inode), or the name was swapped under us.
+        const a = fs.fstatSync(fd), b = fs.lstatSync(file);
+        if (b.isSymbolicLink() || a.dev !== b.dev || a.ino !== b.ino) return fail("the signing lock file is not the file that was made");
+        fs.writeSync(fd, String(process.pid));
+      } finally { fs.closeSync(fd); }
       return { ok: true, release: () => { try { fs.unlinkSync(file); } catch { /* ignore */ } } };
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") return fail("could not take the signing lock");
@@ -152,10 +195,10 @@ export async function signNow(a: {
   lockFile: string; keyPath: string; updateKeys: readonly PinnedUpdateKey[]; origin: string;
   card: { sha256: string; size: number; version: string };
   recompute: () => Promise<SignRes<{ served: { sha256: string; size: number; version: string } }>>;
-  timeoutMs?: number | undefined; now?: Date | undefined; minBridge?: string | undefined; platform?: string | undefined; uid?: number | undefined; clock?: (() => number) | undefined; isAlive?: ((pid: number) => boolean) | undefined;
+  timeoutMs?: number | undefined; now?: Date | undefined; minBridge?: string | undefined; platform?: string | undefined; uid?: number | undefined; home?: string | undefined; clock?: (() => number) | undefined; isAlive?: ((pid: number) => boolean) | undefined;
 }): Promise<SignRes<{ record: SignedRecord }>> {
   if ((a.platform ?? process.platform) === "win32") return fail("signing needs macOS on this version");
-  const lock = acquireSignLock(a.lockFile, { now: a.clock, isAlive: a.isAlive });
+  const lock = acquireSignLock(a.lockFile, { now: a.clock, isAlive: a.isAlive, platform: a.platform, uid: a.uid });
   if (!lock.ok) return lock;
   let timer: ReturnType<typeof setTimeout> | undefined;
   // The limit is a real stop, not only an answer: once it has run out, `cancelled` is set and the work checks it right before the key is opened, so nothing proceeds
@@ -170,7 +213,7 @@ export async function signNow(a: {
     if (s.sha256 !== a.card.sha256 || s.size !== a.card.size || s.version !== a.card.version) return fail("the bridge file changed after the card was made; ask again");
     if (cancelled) return fail(LATE);
     // From here to the end is synchronous: the key is opened, used and dropped inside signBridge, with no step that can be cut off in the middle.
-    return signBridge({ keyPath: a.keyPath, updateKeys: a.updateKeys, origin: a.origin, served: s, now: a.now, minBridge: a.minBridge, platform: a.platform, uid: a.uid });
+    return signBridge({ keyPath: a.keyPath, updateKeys: a.updateKeys, origin: a.origin, served: s, now: a.now, minBridge: a.minBridge, platform: a.platform, uid: a.uid, home: a.home });
   })();
   const limit = new Promise<SignRes<{ record: SignedRecord }>>((resolve) => { timer = setTimeout(() => { cancelled = true; resolve(fail(LATE)); }, a.timeoutMs ?? SIGN_TIMEOUT_MS); });
   try {

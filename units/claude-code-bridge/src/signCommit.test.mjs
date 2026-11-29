@@ -15,7 +15,9 @@ import { INJECTOR_SHA256 } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 import { makeTmp, makeWorld, cfgOf, argsOf, liveFetch, expectedBytes, injectOf, sha256Hex, tarEntry, makeTgz, packageEntries, integrityOf, bridgeText, BUILT_PLUGIN, INJECTOR_SHA, BRANCH, VENDOR_DIR } from "./signFixture.mjs";
 
+vi.setConfig({ testTimeout: 60_000 }); // real git, two repositories and several fetches per test: slow on a loaded or Windows runner
 const posix = process.platform !== "win32";
+const ENV_NAMES = ["GIT_ASKPASS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "HOME", "PATH"];
 let tmp;
 const T = () => (tmp ??= makeTmp());
 afterEach(async () => { vi.restoreAllMocks(); if (tmp) await removeTestDir(tmp); tmp = undefined; });
@@ -66,7 +68,7 @@ describe("the data path: bytes from objects, hash by the bridge", () => {
     const home = path.join(w.tmp, "sign-home");
     for (const c of calls) {
       expect(c.f).toBe("git");
-      expect(Object.keys(c.o.env).sort()).toEqual(["GIT_ASKPASS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "HOME", "PATH"]);
+      expect(Object.keys(c.o.env).sort()).toEqual(posix ? ENV_NAMES : [...ENV_NAMES, "SystemRoot", "TEMP", "TMP"].sort()); // Windows: git also needs SystemRoot, TEMP and TMP (gitEnv adds exactly these three, no home path)
       expect(c.o).toMatchObject({ shell: false, detached: posix });
       expect(c.o.env).toMatchObject({ GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "/bin/false", HOME: home, GIT_CONFIG_GLOBAL: path.join(home, "gitconfig-empty") });
       for (const flag of ["core.hooksPath=/dev/null", "core.fsmonitor=false", "filter.lfs.smudge=", "filter.lfs.process=", "filter.lfs.required=false"]) expect(c.a, flag).toContain(flag);
@@ -232,10 +234,31 @@ describe("anchors and refusals", () => {
       await refused(world({ mainSigVersion: "0.4.1" }), /could not read the live signed version/, { fetchImpl: async () => { throw new Error("down"); } });
     });
     it("the version argument is strict: three numbers, no leading zero, at most 9 digits each", () => {
-      for (const v of ["0.4.03", "0.4.99999999999999999999", "v0.4.3", "0.4", "0.4.3.1", " 0.4.3", "0.4.3-beta", "", 5]) expect(W.checkVersionArg(v), String(v)).toMatch(/three numbers/);
+      for (const v of ["0.4.03", "0.4.99999999999999999999", "0.4.2147483648", "v0.4.3", "0.4", "0.4.3.1", " 0.4.3", "0.4.3-beta", "", 5]) expect(W.checkVersionArg(v), String(v)).toMatch(/three numbers/);
       expect(W.checkVersionArg("0.4.3")).toBeNull();
       expect(W.compareSemver("0.4.10", "0.4.9")).toBe(1);
       expect(W.compareSemver("0.4.03", "0.4.9")).toBeNull();
+    });
+    // Spec: batch 4 item 3 — at confirm the commit, both mains and the live version are read afresh
+    it("recomputeFresh reads everything again: same inputs give the same bytes and versions; a moved main or live version, or rewritten platform main, is caught", async () => {
+      const w = world(); const c = cfgOf(w);
+      const p = await W.prepareSigning(c, argsOf(w));
+      expect(p.ok).toBe(true);
+      const same = await W.recomputeFresh(c, { sha: w.sha, version: w.version });
+      expect(same).toEqual({ ok: true, served: p.served, mainVersion: "0.4.1", liveVersion: "0.4.2" });
+      // the live version moved: the fresh check refuses (the version is no longer newer)
+      expect(await W.recomputeFresh({ ...c, fetchImpl: liveFetch("0.4.3") }, { sha: w.sha, version: w.version })).toMatchObject({ ok: false, reason: expect.stringMatching(/not newer than 0\.4\.3, which is live/) });
+      // the live version moved but is still older: the versions differ from the card's, which the book refuses
+      const moved = await W.recomputeFresh({ ...c, fetchImpl: liveFetch("0.4.2") }, { sha: w.sha, version: w.version });
+      expect(moved.ok && moved.liveVersion).toBe("0.4.2");
+      // main's signed version moved on the origin
+      const { g, app } = w;
+      g(app.seed, "checkout", "-q", "main"); fs.writeFileSync(path.join(app.seed, "public/claude-code-bridge.sig.json"), JSON.stringify({ version: "0.4.2" })); g(app.seed, "commit", "-qam", "signed 0.4.2"); g(app.seed, "push", "-q", "origin", "main");
+      const fresh = await W.recomputeFresh(c, { sha: w.sha, version: w.version });
+      expect(fresh.ok && fresh.mainVersion).toBe("0.4.2"); // read afresh, not from the card
+      // the platform main is rewritten so SOURCE is no longer on it
+      g(w.platform.seed, "reset", "-q", "--hard", "HEAD~1"); fs.writeFileSync(path.join(w.platform.seed, "n.txt"), "n\n"); g(w.platform.seed, "add", "."); g(w.platform.seed, "commit", "-qm", "rw"); g(w.platform.seed, "push", "-qf", "origin", "main");
+      expect(await W.recomputeFresh(c, { sha: w.sha, version: w.version })).toMatchObject({ ok: false, reason: expect.stringMatching(/not on GilbPlatformCode main/) });
     });
     it("a hash the agent names must equal the bridge's own; arguments are checked before git is touched", async () => {
       const w = world(); const exp = sha256Hex(expectedBytes(w));

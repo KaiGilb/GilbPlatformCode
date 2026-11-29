@@ -258,6 +258,97 @@ describe.skipIf(!posix)("signNow: the act", () => {
   });
 });
 
+describe("batch 4: the folders above the key, descriptor identity, strict versions", () => {
+  const dirIn = (name, mode = 0o755) => { const d = path.join(T(), name); fs.mkdirSync(d, { recursive: true }); fs.chmodSync(d, mode); return d; };
+  const put = (dir, name = "k.pem") => { const f = path.join(dir, name); fs.writeFileSync(f, "x".repeat(100), { mode: 0o600 }); return f; };
+
+  // Spec: item 5 — every folder above the key (up to, not including, the home) is a real folder, ours, closed to group and others
+  describe.skipIf(!posix)("parentsCheck and keyFileCheck", () => {
+    it("accepts a folder that is ours and closed", () => {
+      const f = put(dirIn("good", 0o700));
+      expect(S.parentsCheck(f)).toEqual({ ok: true });
+      expect(S.keyFileCheck(f)).toMatchObject({ ok: true });
+    });
+    it.each([[0o775, "group"], [0o757, "others"], [0o777, "everyone"]])("refuses a key folder with mode %o (writable by %s)", (mode) => {
+      const f = put(dirIn("open", mode));
+      expect(S.keyFileCheck(f)).toEqual({ ok: false, reason: "a folder above the file can be written by other users" });
+    });
+    it("refuses a key folder that is a link, and one owned by someone else", () => {
+      const real = dirIn("real", 0o700); const f = put(real);
+      const link = path.join(T(), "link"); fs.symlinkSync(real, link);
+      expect(S.keyFileCheck(path.join(link, "k.pem"))).toEqual({ ok: false, reason: "a folder above the file is a link; it must be the folder itself" });
+      expect(S.parentsCheck(f, { uid: process.getuid() + 1 })).toEqual({ ok: false, reason: "a folder above the file is not owned by this user" });
+    });
+    it("with a home, every folder between the key and the home is checked, the home itself is not", () => {
+      const home = dirIn("home", 0o777); // the home itself may be anything: it is not checked
+      const outer = path.join(home, "a"); fs.mkdirSync(outer, { mode: 0o700 });
+      const inner = path.join(outer, "b"); fs.mkdirSync(inner, { mode: 0o700 });
+      const f = put(inner);
+      expect(S.keyFileCheck(f, { home })).toMatchObject({ ok: true });
+      fs.chmodSync(outer, 0o770); // a folder in the middle that others can write
+      expect(S.keyFileCheck(f, { home }).reason).toMatch(/written by other users/);
+      expect(S.keyFileCheck(f).ok).toBe(true); // without a home only the file's own folder counts
+      fs.chmodSync(outer, 0o700);
+      const swapped = path.join(home, "swapped"); fs.renameSync(outer, swapped); fs.symlinkSync(swapped, outer);
+      expect(S.keyFileCheck(f, { home }).reason).toMatch(/is a link/);
+    });
+    it("signBridge refuses through the same checks and never opens the key", () => {
+      const k = throwawayKey(); const dir = dirIn("loose", 0o777); const f = path.join(dir, "k.pem"); fs.writeFileSync(f, k.pem, { mode: 0o600 });
+      const seen = spyOpens();
+      expect(S.signBridge(base(k, f)).reason).toMatch(/written by other users/);
+      expect(seen.filter((p) => p === f)).toEqual([]);
+    });
+    it("a home given to signBridge is used", () => {
+      const k = throwawayKey(); const home = dirIn("h2", 0o755); const mid = path.join(home, "m"); fs.mkdirSync(mid, { mode: 0o777 }); fs.chmodSync(mid, 0o777);
+      const dir = path.join(mid, "d"); fs.mkdirSync(dir, { mode: 0o700 }); const f = path.join(dir, "k.pem"); fs.writeFileSync(f, k.pem, { mode: 0o600 });
+      expect(S.signBridge(base(k, f)).ok).toBe(true);
+      expect(S.signBridge(base(k, f, { home })).reason).toMatch(/written by other users/);
+    });
+  });
+  it("Windows keeps the not-a-link rule and skips owner and mode", () => {
+    const f = put(dirIn("win", 0o777));
+    expect(S.parentsCheck(f, { platform: "win32" })).toEqual({ ok: true });
+    if (posix) {
+      const link = path.join(T(), "wl"); fs.symlinkSync(path.dirname(f), link);
+      expect(S.parentsCheck(path.join(link, "k.pem"), { platform: "win32" }).reason).toMatch(/is a link/);
+    }
+  });
+
+  // Spec: item 5 — the opened descriptor is the file lstat checked (device and inode)
+  describe.skipIf(!posix)("descriptor identity", () => {
+    it("the key: a descriptor whose inode is not the lstat'd file's is refused, and nothing is signed", () => {
+      const k = throwawayKey(); const f = keyFile(k.pem);
+      const real = fs.fstatSync; let fired = 0;
+      vi.spyOn(fs, "fstatSync").mockImplementation((fd, ...r) => { const st = real(fd, ...r); fired++; return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { ino: st.ino + 1 }); });
+      const r = S.signBridge(base(k, f));
+      expect(fired).toBeGreaterThan(0);
+      expect(r).toEqual({ ok: false, reason: "the signing key file changed while it was read, or could not be read" });
+    });
+    it("the lock: a swapped name is refused", () => {
+      const lock = path.join(dirIn("lk", 0o700), "sign.lock");
+      const real = fs.fstatSync;
+      vi.spyOn(fs, "fstatSync").mockImplementation((fd, ...r) => { const st = real(fd, ...r); return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { dev: st.dev + 1 }); });
+      expect(S.acquireSignLock(lock)).toEqual({ ok: false, reason: "the signing lock file is not the file that was made" });
+    });
+    it("the lock's folder must be ours and closed", () => {
+      const lock = path.join(dirIn("lk2", 0o777), "sign.lock");
+      expect(S.acquireSignLock(lock).reason).toMatch(/lock's folder is not safe: .*written by other users/);
+      expect(fs.existsSync(lock)).toBe(false);
+    });
+  });
+
+  // Spec: item 4 — each number has no leading zero and is at most 2^31-1; at most 64 characters; no pre-release
+  describe("strict versions", () => {
+    it.each(["0.4.3", "1.2.3", "0.0.0", "2147483647.2147483647.2147483647"])("accepts %s", (v) => { expect(S.strictVersion(v)).toBe(true); expect(W.semverOk(v)).toBe(true); expect(W.checkVersionArg(v)).toBeNull(); });
+    it.each(["0.4.03", "00.4.3", "0.4.2147483648", "2147483648.0.0", "0.4.99999999999", "1.2.3-rc.1", "1.2.3+b", "1.2", "1.2.3.4", "v1.2.3", " 1.2.3", "1.2.3\n", "", "1." + "9".repeat(70) + ".3", 7, null])("refuses %j", (v) => { expect(S.strictVersion(v)).toBe(false); expect(W.semverOk(v)).toBe(false); expect(W.checkVersionArg(v)).toMatch(/three numbers/); });
+    it.skipIf(!posix)("the signer refuses to sign such a version, before the key is opened", () => {
+      const k = throwawayKey(); const f = keyFile(k.pem); const seen = spyOpens();
+      for (const version of ["0.4.03", "0.4.3-rc1", "0.4.2147483648"]) expect(S.signBridge(base(k, f, { served: { ...SERVED, version } })).reason).toBe("the bytes to sign are not described correctly");
+      expect(seen.filter((p) => p === f)).toEqual([]);
+    });
+  });
+});
+
 describe("build constraints", () => {
   // Spec: the build inlines signer.ts: only fs, path and crypto imports, and it parses after the build's stripping
   it("imports only fs, path and crypto and parses after the stripping", async () => {

@@ -51,7 +51,7 @@ import type { ProjectRef } from "./settingGrants.js";
 import { ACTION_KINDS, ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, BRIDGE_SIGN, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps, shipKeyPath } from "./approvedActions.js";
 import type { ShipDeps } from "./approvedActions.js";
 // bridge.sign (0.4.3): the modules are inlined in this order by scripts/build-bridge.mjs; signBook is handed the others' functions (see its header).
-import { checkBranch, checkSha, checkSha256, checkVersionArg, computeBytes, prepareSigning, realGit, signKindOffered } from "./signCommit.js";
+import { checkBranch, checkSha, checkSha256, checkVersionArg, recomputeFresh, prepareSigning, realGit, signKindOffered } from "./signCommit.js";
 import { createConfirmBook } from "./signConfirm.js";
 import { keyFileCheck, signNow } from "./signer.js";
 import { createSignBook } from "./signBook.js";
@@ -3330,7 +3330,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   // hash and the live manifest address, and the key file passes its checks (signer.ts keyFileCheck). The bytes are worked out from git objects alone: the bridge runs no
   // repository code and starts no program but git. The real home comes from the account database, never from $HOME.
   const signKeyPath = opts.signKeyPath ?? defaultSignKeyPath(os.userInfo().homedir);
-  const signOpsReal: SignOps = { prepareSigning, computeBytes, signNow, keyFileCheck, signKindOffered, checkBranch, checkSha, checkVersionArg, checkSha256, confirmBook: createConfirmBook({ now: () => Date.now() }) };
+  const signOpsReal: SignOps = { prepareSigning, recomputeFresh, signNow, keyFileCheck, signKindOffered, checkBranch, checkSha, checkVersionArg, checkSha256, confirmBook: createConfirmBook({ now: () => Date.now() }) };
   const signBook = opts.stateDir
     ? createSignBook({
         ops: { ...signOpsReal, ...(opts.signOps ?? {}) } as SignOps,
@@ -3351,7 +3351,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           liveSigUrl: opts.signLiveUrl ?? LIVE_SIG_URL,
           ...(opts.signCfg ?? {}),
         },
-        shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, keyPath: signKeyPath, updateKeys: opts.updateDeps?.keys ?? UPDATE_KEYS, updateOrigin: opts.updateDeps?.origin ?? UPDATE_ORIGIN,
+        shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, keyPath: signKeyPath, keyHome: os.userInfo().homedir, updateKeys: opts.updateDeps?.keys ?? UPDATE_KEYS, updateOrigin: opts.updateDeps?.origin ?? UPDATE_ORIGIN,
         lockFile: path.join(signAreaReal, "sign.lock"), log, platform: opts.signPlatform ?? process.platform, stateProblem: () => grantsOffCore(false),
         ...(opts.signProjects ? { projects: opts.signProjects } : {}),
       })
