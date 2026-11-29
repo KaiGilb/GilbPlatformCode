@@ -2086,12 +2086,23 @@ export interface GitSaveOptions {
   now?: (() => number) | undefined;
   /** TEST-ONLY: told the arguments and the time limit of each git call. */
   onGitRun?: ((args: readonly string[], timeoutMs: number) => void) | undefined;
+  /** TEST-ONLY (D4c-fix R2): called once, after the branch check and before the branch's lock and write, so a test can move the branch there. Only a test passes it: the bridge's own calls never do, and nothing in a request or the environment reaches it. */
+  beforeRefWrite?: (() => void | Promise<void>) | undefined;
 }
 export type GitSaveResult =
-  | { ok: true; commit: string | null; files: string[]; skipped: { path: string; reason: string }[]; recovered?: string[] }
+  | { ok: true; commit: string | null; files: string[]; skipped: { path: string; reason: string }[]; recovered?: string[]; healed?: string[] }
   | { ok: false; reason: string };
 
 class GitRefused extends Error {}
+/** A damaged object was replaced by a verified good copy (the bad file set aside): the save is run again once, not refused. `notes` say what was healed. */
+class GitHealed extends Error {
+  constructor(
+    message: string,
+    readonly notes: string[],
+  ) {
+    super(message);
+  }
+}
 
 /**
  * What git reads as an empty config or attributes file. POSIX: /dev/null. Windows: Git for Windows cannot open `\\.\nul`
@@ -2350,10 +2361,36 @@ function readRefTip(gitDir: string, refRel: string): string | null {
   return null;
 }
 
-/** Does this git object (type and content) hash back to `id`? SHA-1 for a 40-hex id, SHA-256 for a 64-hex one. */
-function objectHashOk(id: string, type: string, content: Buffer): boolean {
-  const algo = id.length === 64 ? "sha256" : "sha1";
-  return crypto.createHash(algo).update(`${type} ${content.length}\0`).update(content).digest("hex") === id;
+/** The hash a repo names its objects with: `extensions.objectFormat` of its config (sha1 when it says nothing). Read here, not by git, so the sweep needs no git start. */
+export function objectFormatOf(gitDir: string): "sha1" | "sha256" {
+  let text = "";
+  try {
+    text = fs.readFileSync(path.join(gitDir, "config"), "utf8");
+  } catch {
+    return "sha1";
+  }
+  let section = "";
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const h = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"[^"]*")?\s*\]/.exec(line);
+    if (h) {
+      section = h[1]!.toLowerCase();
+      continue;
+    }
+    if (section === "extensions") {
+      const m = /^objectformat\s*=\s*(\S+)/i.exec(line);
+      if (m) return m[1]!.toLowerCase() === "sha256" ? "sha256" : "sha1";
+    }
+  }
+  return "sha1";
+}
+
+/** Why an inflated object ("<type> <size>\0<body>") is not the object named `id` (header damaged, or the hash is another one); null when it is that object. */
+function inflatedObjectProblem(raw: Buffer, id: string, algo: "sha1" | "sha256"): string | null {
+  const nul = raw.indexOf(0);
+  const m = nul > 0 ? /^(blob|tree|commit|tag) (\d+)$/.exec(raw.subarray(0, nul).toString("latin1")) : null;
+  if (!m || Number(m[2]) !== raw.length - nul - 1) return "has a damaged header";
+  return crypto.createHash(algo).update(raw).digest("hex") === id ? null : "does not hash back to its id";
 }
 /** A loose object file: inflated, its header read, its whole content hashed back to `id`. Null when it is fine, else why not. */
 function looseObjectProblem(file: string, id: string): string | null {
@@ -2361,40 +2398,297 @@ function looseObjectProblem(file: string, id: string): string | null {
   if (st.isSymbolicLink() || !st.isFile()) return "is not a plain file";
   let raw: Buffer;
   try {
-    raw = zlib.inflateSync(fs.readFileSync(file));
+    raw = zlib.inflateSync(fs.readFileSync(file), { maxOutputLength: LOOSE_INFLATE_MAX });
   } catch {
     return "cannot be read as a git object";
   }
-  const nul = raw.indexOf(0);
-  const m = nul > 0 ? /^(blob|tree|commit|tag) (\d+)$/.exec(raw.subarray(0, nul).toString("latin1")) : null;
-  if (!m || Number(m[2]) !== raw.length - nul - 1) return "has a damaged header";
-  const algo = id.length === 64 ? "sha256" : "sha1";
-  return crypto.createHash(algo).update(raw).digest("hex") === id ? null : "does not hash back to its id";
+  return inflatedObjectProblem(raw, id, id.length === 64 ? "sha256" : "sha1");
+}
+/** Most bytes one loose object may inflate to when the bridge hashes it (a zip bomb planted as an object is refused, not inflated). */
+const LOOSE_INFLATE_MAX = 1 << 30;
+
+/**
+ * Shortens a message to about `max` characters and cuts only at the end of a sentence. The first sentences are kept while they fit, and the
+ * LAST sentence is always kept whole (it is the one that says what to do next); sentences in between are the ones dropped. A sentence is
+ * never cut in half: a text whose last sentence alone is longer than `max` comes back with that sentence whole.
+ */
+export function clipToSentences(text: string, max: number): string {
+  if (text.length <= max) return text;
+  // A sentence ends at . ! or ? followed by white space (so "a.txt" and ".git/objects" are not split).
+  const parts = text.split(/(?<=[.!?])\s+/);
+  const last = parts.pop()!;
+  const kept: string[] = [];
+  let used = last.length;
+  for (const p of parts) {
+    if (used + p.length + 1 > max) break;
+    kept.push(p);
+    used += p.length + 1;
+  }
+  return [...kept, last].join(" ");
 }
 
-/** Names in objects/xx that are not plain files (a symlink; on Windows a junction): never a loose object git wrote. One directory read per objects/xx folder. */
-function plantedObjectNames(gitDir: string): { id: string; file: string }[] {
-  const out: { id: string; file: string }[] = [];
-  const objects = path.join(gitDir, "objects");
-  let dirs: string[] = [];
+/**
+ * The loose-object file bytes (zlib of "blob <n>\0<body>") for `body`, only when that blob hashes to `id`; otherwise null. This is how a
+ * good copy is made from a file of the work tree: the bytes are hashed here, so a file that changed since the save is never taken for the old blob.
+ */
+function looseBlobFileFor(id: string, body: Buffer, algo: "sha1" | "sha256"): Buffer | null {
+  const raw = Buffer.concat([Buffer.from(`blob ${body.length}\0`), body]);
+  return crypto.createHash(algo).update(raw).digest("hex") === id ? zlib.deflateSync(raw) : null;
+}
+
+/** One thing the sweep found wrong under objects/: where, which object it should be (loose ones), why, and whether the bridge may remove that name. */
+export interface ObjectFileProblem {
+  file: string;
+  id: string | null;
+  why: string;
+  /** True for a loose-object name (a link, a pipe, bytes that are not that object): removing only the name loses nothing git wrote. False for a pack file, which is never touched. */
+  removable: boolean;
+}
+
+/**
+ * Takes a loose object whose file has a link count above 1 (a hard link: it may be the very file of a foreign repo or of a file outside
+ * the repo) out of that sharing, WITHOUT writing to it. Why this is safe: the bytes are opened with O_NOFOLLOW and inflated here, and
+ * only when they hash to the object's own name are they written again to a NEW file in the same folder (O_EXCL, never through a link,
+ * mode 0444), flushed, and renamed over the name. A rename replaces the name, not the file the name pointed at, so the outside file
+ * keeps its bytes and its mtime (only its link count, and so its ctime, change). Nothing git does later (it freshens an existing
+ * object with utime) can then reach the outside file. Returns null when done, else why this object is refused.
+ */
+function reownLooseObject(file: string, id: string, algo: "sha1" | "sha256", lst: fs.Stats): string | null {
+  let compressed: Buffer;
+  let fd: number;
   try {
-    dirs = fs.readdirSync(objects).filter((n) => /^[0-9a-f]{2}$/.test(n));
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   } catch {
-    return out;
+    return "is a link or cannot be opened safely";
   }
-  for (const xx of dirs) {
-    let ents: fs.Dirent[] = [];
+  try {
+    const st = fs.fstatSync(fd);
+    // The same file lstat saw: a swap between the look and the open is refused.
+    if (!st.isFile() || st.ino !== lst.ino || st.dev !== lst.dev) return "is not a plain file";
+    compressed = fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  let raw: Buffer;
+  try {
+    raw = zlib.inflateSync(compressed, { maxOutputLength: LOOSE_INFLATE_MAX });
+  } catch {
+    return "is hard-linked and cannot be read as a git object";
+  }
+  const bad = inflatedObjectProblem(raw, id, algo);
+  if (bad) return `is hard-linked to another file (link count ${lst.nlink}) and ${bad}`;
+  const tmp = path.join(path.dirname(file), `tmp_obj_gilb${crypto.randomBytes(6).toString("hex")}`);
+  try {
+    const wfd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o444);
     try {
-      ents = fs.readdirSync(path.join(objects, xx), { withFileTypes: true });
+      fs.writeSync(wfd, compressed);
+      fs.fsyncSync(wfd);
+    } finally {
+      fs.closeSync(wfd);
+    }
+    try {
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      // Windows will not rename over a read-only file: its bytes were just proved good and are held in the new file, so the name goes first.
+      if (!["EPERM", "EACCES", "EEXIST"].includes(String((e as ErrLike).code))) throw e;
+      fs.rmSync(file, { force: true });
+      fs.renameSync(tmp, file);
+    }
+  } catch {
+    fs.rmSync(tmp, { force: true });
+    return "is hard-linked to another file and could not be re-written as its own";
+  }
+  const after = fs.lstatSync(file, { throwIfNoEntry: false });
+  return after && after.isFile() && after.nlink === 1 ? null : "is still hard-linked after it was re-written";
+}
+
+/**
+ * D4c sweep: BEFORE any git call that can write or freshen an object (git writes the mtime of an object it finds already there, and
+ * through a hard link that is a write outside the repo), lstat every file under objects/xx/ and objects/pack/.
+ *  - not a plain file (a link, junction, pipe, device, folder): a problem; the name of a loose one may be removed, a pack file's never;
+ *  - a loose object with a link count above 1: re-owned when its bytes hash to its name (see reownLooseObject), else a problem;
+ *  - a .pack, .idx or .rev with a link count above 1: a problem, never copied (a pack can be gigabytes, and it is not the bridge's to rewrite).
+ * It only looks (lstat) and re-owns; it runs no git. The hash is the repo's own (`algo`). Returns what it found; the caller decides.
+ */
+export function sweepObjectFiles(gitDir: string, algo: "sha1" | "sha256", max = GIT_DIR_SCAN_MAX): { problems: ObjectFileProblem[]; reowned: number } {
+  const problems: ObjectFileProblem[] = [];
+  let reowned = 0;
+  let seen = 0;
+  const objects = path.join(gitDir, "objects");
+  const restLen = algo === "sha256" ? 62 : 38;
+  let top: string[];
+  try {
+    top = fs.readdirSync(objects);
+  } catch {
+    return { problems, reowned };
+  }
+  for (const xx of top) {
+    if (!/^[0-9a-f]{2}$/.test(xx)) continue;
+    const dir = path.join(objects, xx);
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      continue; // not a folder (scanGitDir has already refused a link here)
+    }
+    for (const name of names) {
+      if (++seen > max) throw new GitRefused("The repo's .git/objects has too many files to check, so nothing was saved.");
+      const file = path.join(dir, name);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(file);
+      } catch {
+        continue;
+      }
+      const isObjectName = name.length === restLen && /^[0-9a-f]+$/.test(name);
+      if (!st.isFile()) {
+        problems.push({ file, id: isObjectName ? xx + name : null, why: "is not a plain file (a link, pipe or folder)", removable: !st.isDirectory() });
+        continue;
+      }
+      if (!isObjectName || st.nlink <= 1) continue; // git's temp files (tmp_obj_…) are not objects; a file of link count 1 is its own
+      const why = reownLooseObject(file, xx + name, algo, st);
+      if (why === null) reowned++;
+      else problems.push({ file, id: xx + name, why, removable: true });
+    }
+  }
+  const packDir = path.join(objects, "pack");
+  let packs: string[] = [];
+  try {
+    packs = fs.readdirSync(packDir);
+  } catch {
+    /* no packs */
+  }
+  for (const name of packs) {
+    if (++seen > max) throw new GitRefused("The repo's .git/objects has too many files to check, so nothing was saved.");
+    const file = path.join(packDir, name);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(file);
     } catch {
       continue;
     }
-    for (const e of ents) if (!e.isFile() && !/^tmp_obj_/.test(e.name)) out.push({ id: xx + e.name, file: path.join(objects, xx, e.name) });
+    if (!st.isFile()) problems.push({ file, id: null, why: "is not a plain file (a link, pipe or folder)", removable: false });
+    else if (st.nlink > 1 && /\.(?:pack|idx|rev)$/.test(name)) problems.push({ file, id: null, why: `is hard-linked to another file (link count ${st.nlink})`, removable: false });
   }
-  return out;
+  return { problems, reowned };
 }
-/** When the last save of a repo moved its branch (ms), kept in the bridge's own folder. */
-const lastSaveFile = (privateDir: string, gitDir: string) => path.join(privateDir, "saved", `${crypto.createHash("sha256").update(gitDir).digest("hex").slice(0, 32)}.json`);
+
+/**
+ * Reads what `git cat-file --batch` prints for a list of object ids, as it arrives, and hashes every object in THIS process
+ * ("<type> <size>\0<body>"), then compares that hash with the id git printed (the id asked for). Why not trust git's answer: git
+ * reads a loose file or a pack entry without checking that it is the object its name says, so a planted file or a crafted .idx
+ * would hand foreign bytes to the commit. cat-file reads loose and packed objects alike, so one pass covers both. Memory is one
+ * object's hash state, not the repo: the body is hashed as it streams.
+ */
+export function objectBatchVerifier(ids: readonly string[], algoOf: (id: string) => "sha1" | "sha256") {
+  const bad: { id: string; why: string }[] = [];
+  let hdr: Buffer = Buffer.alloc(0);
+  let state: 0 | 1 | 2 = 0; // 0 header line, 1 body, 2 the newline that ends a body
+  let remaining = 0;
+  let count = 0;
+  let cur: { id: string; hash: crypto.Hash } | null = null;
+  let broken: string | null = null;
+  return {
+    /** Feed the next piece of git's output. */
+    push(chunk: Buffer): void {
+      let i = 0;
+      while (i < chunk.length && !broken) {
+        if (state === 0) {
+          const nl = chunk.indexOf(10, i);
+          if (nl < 0) {
+            hdr = Buffer.concat([hdr, chunk.subarray(i)]);
+            if (hdr.length > 4096) broken = "git printed an object header the bridge cannot read";
+            return;
+          }
+          const line = Buffer.concat([hdr, chunk.subarray(i, nl)]).toString("latin1");
+          hdr = Buffer.alloc(0);
+          i = nl + 1;
+          const parts = line.split(" ");
+          const want = ids[count++];
+          if (want === undefined || parts[0] !== want) {
+            broken = "git answered for an object that was not asked for";
+            return;
+          }
+          if (parts[1] === "missing" || parts.length !== 3 || !/^(?:blob|tree|commit|tag)$/.test(parts[1]!) || !/^\d+$/.test(parts[2]!)) {
+            bad.push({ id: want, why: parts[1] === "missing" ? "is missing" : "cannot be read" });
+            continue;
+          }
+          remaining = Number(parts[2]);
+          cur = { id: want, hash: crypto.createHash(algoOf(want)) };
+          cur.hash.update(`${parts[1]} ${remaining}\0`);
+          state = remaining > 0 ? 1 : 2;
+        } else if (state === 1) {
+          const take = Math.min(remaining, chunk.length - i);
+          cur!.hash.update(chunk.subarray(i, i + take));
+          i += take;
+          remaining -= take;
+          if (remaining === 0) state = 2;
+        } else {
+          i++; // the newline after the body
+          if (cur!.hash.digest("hex") !== cur!.id) bad.push({ id: cur!.id, why: "does not hash back to its id" });
+          cur = null;
+          state = 0;
+        }
+      }
+    },
+    /** After git ended: what did not hash back, or an error text when git's output was not whole. */
+    finish(): { bad: { id: string; why: string }[]; error: string | null } {
+      if (!broken && (count !== ids.length || state !== 0 || hdr.length > 0)) broken = "an object of this save could not be read back";
+      return { bad, error: broken };
+    },
+  };
+}
+
+/** Most bytes of a pack index the bridge reads to list a pack. A bigger one is left alone. */
+const PACK_IDX_MAX = 256 * 1024 * 1024;
+
+/**
+ * Moves the objects of a verified quarantine into the real objects folder, never overwriting: each is hard-linked (or, where the
+ * file system cannot, copied with COPYFILE_EXCL) to its name, and one that already exists is skipped. Why no overwrite: whatever
+ * is at a name was verified (or is the repo's own); a rename here could replace an object some other git is reading. Only ids in
+ * `keep` move: the objects the commit reaches. A flagged secret's blob or a stale tree that `git add` wrote stays behind and is
+ * deleted with the quarantine. The target folder objects/xx must be a plain directory (made if missing), never a link.
+ */
+export function adoptQuarantineObjects(quarantine: string, objectsDir: string, keep: ReadonlySet<string>): number {
+  let moved = 0;
+  const place = (src: string, dst: string) => {
+    try {
+      fs.linkSync(src, dst);
+    } catch (e) {
+      const code = (e as ErrLike).code;
+      if (code === "EEXIST") return;
+      try {
+        fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+      } catch (e2) {
+        if ((e2 as ErrLike).code === "EEXIST") return;
+        throw e2;
+      }
+    }
+    moved++;
+  };
+  const dirOk = (dir: string) => {
+    const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!st) fs.mkdirSync(dir);
+    else if (st.isSymbolicLink() || !st.isDirectory()) throw new GitRefused(`.git/objects/${path.basename(dir)} is not a plain folder, so nothing was saved.`);
+  };
+  for (const xx of fs.readdirSync(quarantine)) {
+    if (!/^[0-9a-f]{2}$/.test(xx)) continue;
+    const names = fs.readdirSync(path.join(quarantine, xx)).filter((n) => keep.has(xx + n));
+    if (names.length === 0) continue;
+    dirOk(path.join(objectsDir, xx));
+    for (const n of names) place(path.join(quarantine, xx, n), path.join(objectsDir, xx, n));
+  }
+  // A file too big for git's loose limit is written by `git add` as a pack: the .pack first, so an .idx is never seen without its pack.
+  const qp = path.join(quarantine, "pack");
+  if (fs.existsSync(qp)) {
+    const packs = fs.readdirSync(qp).filter((n) => !n.startsWith("tmp_")).sort((a, b) => Number(b.endsWith(".pack")) - Number(a.endsWith(".pack")));
+    if (packs.length > 0) dirOk(path.join(objectsDir, "pack"));
+    for (const n of packs) place(path.join(qp, n), path.join(objectsDir, "pack", n));
+  }
+  return moved;
+}
+/** The bridge's own quarantine folder and temp index at the top of .git (named with the pid of the save that made them, so a killed save's are known and removed). */
+const OWN_QUARANTINE = /^gilb-bridge-(?:q|index)-\d+-[0-9a-f]{8}(?:\.lock)?$/;
 
 /** The git calls that take the index lock. */
 const INDEX_LOCKING = new Set(["add", "reset", "rm", "update-index", "read-tree", "write-tree"]);
@@ -2407,8 +2701,21 @@ function gitVersionOf(text: string): [number, number] | null {
 /** Most bytes read back from git in one `cat-file --batch` call of the secret scan. */
 const GIT_SCAN_BATCH_BYTES = 64 * 1024 * 1024;
 
-/** Saves the turn's folder as one commit. Never throws; a failure is { ok: false, reason }. */
+/**
+ * Saves the turn's folder as one commit. Never throws; a failure is { ok: false, reason }.
+ * When the save finds a damaged object and heals it (a verified good copy put in place, the bad file set aside in
+ * .git/gilb-quarantine/<id>), the save goes on: it is run once more, from the start, over the healed repo (no refusal, `healed` lists what was done).
+ */
 export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
+  const first = await saveOnce(o, false);
+  if (!(first as { healedRetry?: string[] }).healedRetry) return first;
+  const notes = (first as unknown as { healedRetry: string[] }).healedRetry;
+  const again = await saveOnce(o, true);
+  if (again.ok) return { ...again, healed: [...notes, ...(again.healed ?? [])] };
+  return again;
+}
+
+async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveResult> {
   const platform = o.platform ?? process.platform;
   const gitBin = o.gitBin ?? "git";
   let timeout = o.timeoutMs ?? GIT_TIMEOUT_MS;
@@ -2416,6 +2723,9 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
   const identity = o.identity ?? { ...GIT_DEFAULT_IDENTITY };
   let excludes = "";
   let callFile = "";
+  // The quarantine of this save (D4c): a folder for new objects and a copy of the index, both inside .git; removed in `finally`.
+  let qDir = "";
+  let qIndex = "";
   try {
     fs.mkdirSync(o.privateDir, { recursive: true, mode: 0o700 });
     const nul = gitEmptyFile(o.privateDir, platform);
@@ -2449,9 +2759,9 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
     if (gitDir) {
       try {
         for (const n of fs.readdirSync(gitDir)) {
-          if (!OWN_REF_TMP.test(n)) continue;
+          if (!OWN_REF_TMP.test(n) && !OWN_QUARANTINE.test(n)) continue;
           const pid = Number(n.split("-")[3]);
-          if (pid !== process.pid && pidGone(pid)) fs.rmSync(path.join(gitDir, n), { force: true });
+          if (pid !== process.pid && pidGone(pid)) fs.rmSync(path.join(gitDir, n), { force: true, recursive: true });
         }
       } catch {
         /* the walk below reports what it must */
@@ -2460,7 +2770,10 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
     let attrSource: string | null = null;
     const t0 = now();
     let total = GIT_SAVE_TOTAL_MS;
-    const run = (args: string[], input?: string | Buffer): Promise<Buffer> =>
+    // Set once the quarantine exists: git then writes its new objects and its index there and only READS the repo's own (see below).
+    let qEnv: NodeJS.ProcessEnv = {};
+    /** One git call. `real`: against the repo's own index and objects (before the quarantine, and for the repair), not the quarantine. */
+    const run = (args: string[], input?: string | Buffer, real: boolean | NodeJS.ProcessEnv = false): Promise<Buffer> =>
       new Promise((resolve, reject) => {
         const left = total - (now() - t0);
         if (left <= 0) return reject(new GitRefused(`The save took longer than ${Math.round(total / 1000)} s in all and was stopped, so nothing was saved.`));
@@ -2468,7 +2781,7 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
         const base = gitDir ? ["--git-dir", gitDir, "--work-tree", folder] : [];
         const attr = attrSource ? [`--attr-source=${attrSource}`] : [];
         o.onGitRun?.(args, timeout);
-        const child = execFile(gitBin, [...hard, ...base, ...attr, ...args], { cwd: o.privateDir, env, timeout: limit, killSignal: "SIGTERM", maxBuffer: 256 * 1024 * 1024, encoding: "buffer", windowsHide: true }, (err, stdout, stderr) => {
+        const child = execFile(gitBin, [...hard, ...base, ...attr, ...args], { cwd: o.privateDir, env: real === true ? env : typeof real === "object" ? { ...env, ...real } : { ...env, ...qEnv }, timeout: limit, killSignal: "SIGTERM", maxBuffer: 256 * 1024 * 1024, encoding: "buffer", windowsHide: true }, (err, stdout, stderr) => {
           if (watchLock) clearInterval(watchLock);
           if (callFile) fs.rmSync(callFile, { force: true });
           if (err) {
@@ -2477,7 +2790,7 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
             // Another git holds a lock (two saves at once, or the person's own git): say "busy", never "remove the file manually".
             if (/\.lock'?:? File exists|Unable to create .*\.lock|remove the file manually|Another git process seems to be running/i.test(String(stderr ?? ""))) return reject(new GitRefused("Another git is busy in this project, so nothing was saved this time."));
             if (e.killed) return reject(new GitRefused(limit < timeout ? `The save took longer than ${Math.round(total / 1000)} s in all and was stopped, so nothing was saved.` : `git took longer than ${Math.round(timeout / 1000)} s and was stopped, so nothing was saved.`));
-            return reject(new GitRefused(`git failed: ${String(stderr ?? "").trim().split("\n").slice(-1)[0] || e.message}`.slice(0, 300)));
+            return reject(new GitRefused(`git failed: ${String(stderr ?? "").trim().split("\n").slice(-1)[0] || e.message}`));
           }
           resolve(stdout);
         });
@@ -2485,13 +2798,15 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
         if (gitDir && child.pid !== undefined) {
           // Written down before the call can touch the repo, so a kill of the bridge AND git leaves proof of whose lock it is.
           callFile = gitCallFile(o.privateDir, gitDir);
-          const record: GitCallRecord = { pid: child.pid, start: now(), limit, gitDir, ...(INDEX_LOCKING.has(args[0] ?? "") ? { takesIndexLock: true } : {}) };
+          // A call against the quarantine's index locks that copy (named after this save and removed with it), not .git/index.lock.
+          const locksRealIndex = INDEX_LOCKING.has(args[0] ?? "") && typeof real !== "object" && (real || !qIndex);
+          const record: GitCallRecord = { pid: child.pid, start: now(), limit, gitDir, ...(locksRealIndex ? { takesIndexLock: true } : {}) };
           try {
             writeCallRecord(callFile, record);
           } catch {
             callFile = "";
           }
-          if (callFile && INDEX_LOCKING.has(args[0] ?? "")) {
+          if (callFile && locksRealIndex) {
             // This call takes git's index lock: note that exact file as soon as it appears.
             const gd = gitDir;
             const cf = callFile;
@@ -2548,6 +2863,377 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
     // Before any git that reads or writes the repo: no link, pipe or hard link anywhere in it, and no pointer elsewhere.
     const before = scanGitDir(gitDir);
     checkGitDirLayout(gitDir);
+    // GOOD COPIES AND SETTING ASIDE (D4c). One rule for every fix below: no object file is ever deleted. A good copy is made first and
+    // hashed back to its id; only then is the bad file moved (its bytes copied, for a plain file) into .git/gilb-quarantine/<id>, and the
+    // good copy renamed onto the name (a rename replaces the name in one step and never writes through a link there).
+    // Sources of a good copy, in this order: a work-tree file whose bytes hash to the blob (no filters), then the index (a tree is rebuilt by
+    // `git write-tree --missing-ok` over a COPY of the index into an empty object folder, and is taken only if the id is the same), then a
+    // loose file of an alternate object folder. Why not `git hash-object -w`: git finds the bad file, believes the object is there, and
+    // writes nothing.
+    const objectAlgo = objectFormatOf(gitDir);
+    const objPathOf = (id: string) => path.join(gitDir!, "objects", id.slice(0, 2), id.slice(2));
+    const objShown = (id: string) => `.git/objects/${id.slice(0, 2)}/${id.slice(2)}`;
+    const holdRoot = path.join(gitDir, "gilb-quarantine");
+    /** Moves a bad name's bytes to .git/gilb-quarantine/<label>. A plain file is copied (O_EXCL; its name then goes, or is replaced by the caller), anything else (a link, a pipe) is renamed there, never opened. Returns the shown path, or null when there was nothing at the name. */
+    const setAside = (file: string, label: string, replacing: boolean): string | null => {
+      const st = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!st) return null;
+      const hst = fs.lstatSync(holdRoot, { throwIfNoEntry: false });
+      if (hst && (hst.isSymbolicLink() || !hst.isDirectory())) throw new GitRefused("The repo's .git/gilb-quarantine is not a plain folder, so nothing was saved; the branch was not moved.");
+      if (!hst) fs.mkdirSync(holdRoot, { mode: 0o700 });
+      let dest = path.join(holdRoot, label);
+      for (let n = 2; fs.lstatSync(dest, { throwIfNoEntry: false }); n++) dest = path.join(holdRoot, `${label}.${n}`);
+      if (st.isFile()) {
+        fs.copyFileSync(file, dest, fs.constants.COPYFILE_EXCL);
+        if (fs.statSync(dest).size !== st.size) throw new GitRefused("The bridge could not set a damaged file aside in .git/gilb-quarantine, so nothing was saved and nothing was changed; the branch was not moved.");
+        if (!replacing) fs.rmSync(file, { force: true }); // its bytes are in the quarantine now
+      } else {
+        // A link or a pipe is not an object's bytes: a plain file that says what it was is held, and the name goes (a link is never followed, a pipe never opened).
+        const what = st.isSymbolicLink() ? `a symbolic link to ${JSON.stringify(fs.readlinkSync(file))}` : st.isDirectory() ? "a folder" : "a pipe or another special file";
+        fs.writeFileSync(dest, `The bridge set aside ${what} that was at .git/objects/${path.basename(path.dirname(file))}/${path.basename(file)}.\n`, { flag: "wx", mode: 0o600 });
+        fs.rmSync(file, { force: true });
+      }
+      return `.git/gilb-quarantine/${path.basename(dest)}`;
+    };
+    /** Loose files of the alternate object folders (objects/info/alternates), as a source of good copies. */
+    const alternateFolders = (): string[] => {
+      try {
+        return fs
+          .readFileSync(path.join(gitDir!, "objects", "info", "alternates"), "utf8")
+          .split(/\r?\n/)
+          .filter((l) => l !== "" && !l.startsWith("#"))
+          .map((l) => path.resolve(path.join(gitDir!, "objects"), l.replace(/^"|"$/g, "")));
+      } catch {
+        return [];
+      }
+    };
+    const treeCopies = async (want: Set<string>, found: Map<string, Buffer>): Promise<void> => {
+      const tag = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+      const tdir = path.join(gitDir!, `gilb-bridge-q-${tag}`);
+      const tidx = path.join(gitDir!, `gilb-bridge-index-${tag}`);
+      try {
+        const ist = fs.lstatSync(path.join(gitDir!, "index"), { throwIfNoEntry: false });
+        if (!ist || !ist.isFile()) return;
+        fs.mkdirSync(tdir, { mode: 0o700 });
+        // A plain copy of the index would keep its cache-tree, and git trusts that and writes no tree (measured): so the copy is made from the
+        // index's own entries (`ls-files --stage` into `update-index --index-info`), which has no cache-tree. Same entries, same ids.
+        const entries = await run(["ls-files", "--stage", "-z"], undefined, true);
+        await run(["update-index", "-z", "--index-info"], entries, { GIT_OBJECT_DIRECTORY: tdir, GIT_INDEX_FILE: tidx });
+        await run(["write-tree", "--missing-ok"], undefined, { GIT_OBJECT_DIRECTORY: tdir, GIT_INDEX_FILE: tidx });
+        for (const id of want) {
+          const f = path.join(tdir, id.slice(0, 2), id.slice(2));
+          if (fs.lstatSync(f, { throwIfNoEntry: false })?.isFile() && looseObjectProblem(f, id) === null) found.set(id, fs.readFileSync(f));
+        }
+      } catch {
+        /* no usable index: no copy from it */
+      } finally {
+        fs.rmSync(tdir, { recursive: true, force: true });
+        fs.rmSync(tidx, { force: true });
+        fs.rmSync(`${tidx}.lock`, { force: true });
+      }
+    };
+    /** The loose-file bytes of a good copy per id that has one (see the sources above). */
+    const goodCopies = async (ids: Set<string>): Promise<Map<string, Buffer>> => {
+      const found = new Map<string, Buffer>();
+      if (ids.size === 0) return found;
+      try {
+        // The repo's own index, and (once the quarantine exists) the index of this save: a blob this save just added is only in the second.
+        const rows = (await run(["ls-files", "--stage", "-z"], undefined, true)).toString("utf8").split("\0");
+        if (qIndex) rows.push(...(await run(["ls-files", "--stage", "-z"])).toString("utf8").split("\0"));
+        for (const row of rows) {
+          const m = /^\d+ ([0-9a-f]+) \d\t([\s\S]*)$/.exec(row);
+          if (!m || !ids.has(m[1]!) || found.has(m[1]!)) continue;
+          try {
+            const file = path.join(folder, m[2]!);
+            const st = fs.lstatSync(file);
+            if (!st.isFile() || st.size > LOOSE_INFLATE_MAX) continue;
+            const bytes = looseBlobFileFor(m[1]!, fs.readFileSync(file), objectAlgo);
+            if (bytes) found.set(m[1]!, bytes);
+          } catch {
+            /* a file that cannot be read is no good copy */
+          }
+        }
+      } catch {
+        /* no index, no copy: the damage is reported by its name */
+      }
+      const rest = new Set([...ids].filter((x) => !found.has(x)));
+      if (rest.size > 0) await treeCopies(rest, found);
+      for (const id of [...rest].filter((x) => !found.has(x))) {
+        for (const alt of alternateFolders()) {
+          const f = path.join(alt, id.slice(0, 2), id.slice(2));
+          try {
+            if (fs.lstatSync(f).isFile() && looseObjectProblem(f, id) === null) {
+              found.set(id, fs.readFileSync(f));
+              break;
+            }
+          } catch {
+            /* not there */
+          }
+        }
+      }
+      return found;
+    };
+    /** Puts a good copy on its name: written to a temp file in the same folder, hashed back from disk, the bad file set aside, then renamed on. Returns where the bad file went (null: nothing was there). */
+    const installGood = (id: string, bytes: Buffer): string | null => {
+      const dir = path.join(gitDir!, "objects", id.slice(0, 2));
+      const dst = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (!dst) fs.mkdirSync(dir);
+      else if (dst.isSymbolicLink() || !dst.isDirectory()) throw new GitRefused(`The repo's .git/objects/${id.slice(0, 2)} is not a plain folder, so nothing was saved; the branch was not moved.`);
+      const loose = path.join(dir, id.slice(2));
+      const tmp = path.join(dir, `tmp_obj_gilb_${process.pid}_${crypto.randomBytes(4).toString("hex")}`);
+      fs.writeFileSync(tmp, bytes, { flag: "wx", mode: 0o444 });
+      if (looseObjectProblem(tmp, id) !== null) {
+        fs.rmSync(tmp, { force: true });
+        throw new GitRefused(`The good copy of object ${id} did not hash back to its id, so nothing was saved and nothing was changed; the branch was not moved.`);
+      }
+      const held = setAside(loose, id, true);
+      try {
+        fs.renameSync(tmp, loose);
+      } catch {
+        // Some file systems refuse to rename onto a read-only file: the good copy is written and checked, and the bad file is already held.
+        fs.rmSync(loose, { force: true });
+        fs.renameSync(tmp, loose);
+      }
+      return held;
+    };
+    /** What a person calls the object: their file, their folder, the last save's record, or the saved history. */
+    const whatIs = async (id: string): Promise<string> => {
+      const q = (x: string) => JSON.stringify(x.slice(0, 100));
+      try {
+        for (const row of (await run(["ls-files", "--stage", "-z"], undefined, true)).toString("utf8").split("\0")) {
+          const m = /^\d+ ([0-9a-f]+) \d\t([\s\S]*)$/.exec(row);
+          if (m && m[1] === id) return `The saved copy of your file ${q(m[2]!)}`;
+        }
+      } catch {
+        /* named by its file below */
+      }
+      let tip: string | null = null;
+      try {
+        const h = fs.readFileSync(path.join(gitDir!, "HEAD"), "latin1").trim();
+        tip = readRefTip(gitDir!, h.startsWith("ref:") ? h.slice(4).trim() : "HEAD");
+      } catch {
+        /* the sentence names the saved history */
+      }
+      if (tip && id === tip) return "The record of your last save";
+      if (tip) {
+        try {
+          for (const row of (await run(["ls-tree", "-r", "-t", "-z", tip], undefined, true)).toString("utf8").split("\0")) {
+            const m = /^\d+ tree ([0-9a-f]+)\t([\s\S]*)$/.exec(row);
+            if (m && m[1] === id) return `The saved copy of your folder ${q(m[2]!)}`;
+          }
+        } catch {
+          /* a damaged tree cannot be listed */
+        }
+      }
+      return "A part of the saved history of this project";
+    };
+    /**
+     * Every damaged object found: a good copy is put on each name that has one (the bad file set aside); the ones with none are, by the
+     * requester's decision, moved into .git/gilb-quarantine/<id> and the save is refused with one whole sentence naming the object. All
+     * healed: the save goes on (GitHealed). A bad file that git reads only from a pack is not moved (the pack is dealt with by setAsideBadPack).
+     */
+    const settleBad = async (bad: { id: string; why: string }[]): Promise<never> => {
+      const looseGoodNow = (id: string) => {
+        const f = objPathOf(id);
+        return fs.lstatSync(f, { throwIfNoEntry: false })?.isFile() === true && looseObjectProblem(f, id) === null;
+      };
+      const copies = await goodCopies(new Set(bad.filter((b) => !looseGoodNow(b.id)).map((b) => b.id)));
+      const held = new Map<string, string | null>();
+      for (const [id, bytes] of copies) held.set(id, installGood(id, bytes));
+      const lacking = bad.filter((b) => !copies.has(b.id));
+      const wasLink = new Set<string>();
+      for (const b of lacking) {
+        const f = objPathOf(b.id);
+        const st = fs.lstatSync(f, { throwIfNoEntry: false });
+        if (st && !(st.isFile() && looseObjectProblem(f, b.id) === null)) {
+          if (!st.isFile()) wasLink.add(b.id);
+          held.set(b.id, setAside(f, b.id, false));
+        }
+      }
+      const first = lacking[0] ?? bad[0]!;
+      const what = await whatIs(first.id);
+      const more = bad.length > 1 ? ` (and ${bad.length - 1} more)` : "";
+      const where = `object ${first.id} (${objShown(first.id)}) ${first.why}`;
+      const at = held.get(first.id) ?? null;
+      if (lacking.length === 0) {
+        const notes = bad.map((b) => `${b.id} ${objShown(b.id)} ${b.why}: healed${held.get(b.id) ? `, damaged file set aside in ${held.get(b.id)}` : ""}`);
+        throw new GitHealed(
+          `${what} was damaged${more}: ${where}, so the bridge healed it from a good copy${at ? ` and set the damaged file aside in ${at}` : ""}; nothing was saved; the branch was not moved.`,
+          notes,
+        );
+      }
+      // D4c-fix R4: a link at the name of an object that the saved history does not need (a link planted where the NEXT tree or blob would
+      // go) is told in plain words and not as damage. It is told so only after the history is read again without it: if the saved history
+      // reaches that name, the object is lost and the longer sentence below applies.
+      if (lacking.length === 1 && at && wasLink.has(first.id)) {
+        let needed = true;
+        try {
+          const h = fs.readFileSync(path.join(gitDir!, "HEAD"), "latin1").trim();
+          const tipNow = readRefTip(gitDir!, h.startsWith("ref:") ? h.slice(4).trim() : "HEAD");
+          needed = tipNow ? (await parentProblems(tipNow)).some((pr) => pr.id === first.id) : false;
+        } catch {
+          needed = true; // not sure: the longer sentence
+        }
+        if (!needed) throw new GitRefused(`${what} is a link in place of a git object: ${objShown(first.id)}. The bridge did not follow the link: it took the link out of the way and kept a note of it in ${at}. Nothing was saved this time, and nothing else was changed.`);
+      }
+      const earlier = !at && fs.lstatSync(path.join(holdRoot, first.id), { throwIfNoEntry: false }) ? `.git/gilb-quarantine/${first.id}` : null;
+      const did = at ? `the bridge set the damaged file aside in ${at}` : earlier ? `the damaged file was set aside earlier in ${earlier}` : "the bridge changed nothing in the repo (the object is in a pack, which is not the bridge's to rewrite)";
+      throw new GitRefused(
+        `${what} is damaged${more}: ${where}, and the bridge found no good copy of it on this computer, so ${did}; nothing was saved; the branch was not moved; to fix this, restore the project from a backup or from a fresh clone, or ask for help and quote this message.`,
+      );
+    };
+    /** Objects git reads only from a pack (no loose file): a good loose copy is written first, so the bad pack can be set aside (setAsideBadPack). */
+    const materializeCopies = async (bad: { id: string; why: string }[]): Promise<void> => {
+      const noLoose = bad.filter((b) => !fs.lstatSync(objPathOf(b.id), { throwIfNoEntry: false }));
+      if (noLoose.length === 0) return;
+      const copies = await goodCopies(new Set(noLoose.map((b) => b.id)));
+      for (const [id, bytes] of copies) installGood(id, bytes);
+    };
+    /** Reads objects for the check of the parent: a loose file here (inflated, hashed, never handed to git first), the rest through `git cat-file --batch`. */
+    type Loaded = { type: string; body: Buffer } | { why: string };
+    const loadObjects = async (ids: string[]): Promise<Map<string, Loaded>> => {
+      const out = new Map<string, Loaded>();
+      const viaGit: string[] = [];
+      for (const id of ids) {
+        const f = objPathOf(id);
+        const st = fs.lstatSync(f, { throwIfNoEntry: false });
+        if (!st) {
+          viaGit.push(id);
+          continue;
+        }
+        if (!st.isFile()) {
+          out.set(id, { why: "is not a plain file" });
+          continue;
+        }
+        let raw: Buffer;
+        try {
+          raw = zlib.inflateSync(fs.readFileSync(f), { maxOutputLength: LOOSE_INFLATE_MAX });
+        } catch {
+          out.set(id, { why: "cannot be read as a git object" });
+          continue;
+        }
+        const why = inflatedObjectProblem(raw, id, objectAlgo);
+        if (why) {
+          out.set(id, { why });
+          continue;
+        }
+        const nul = raw.indexOf(0);
+        out.set(id, { type: raw.subarray(0, raw.indexOf(32)).toString("latin1"), body: raw.subarray(nul + 1) });
+      }
+      const parse = (buf: Buffer) => {
+        let at = 0;
+        while (at < buf.length) {
+          const nl = buf.indexOf(10, at);
+          if (nl < 0) break;
+          const [id, type, size] = buf.subarray(at, nl).toString("latin1").split(" ");
+          if (type === "missing" || size === undefined) {
+            out.set(id!, { why: "is missing" });
+            at = nl + 1;
+            continue;
+          }
+          const n = Number(size);
+          const body = buf.subarray(nl + 1, nl + 1 + n);
+          const ok = crypto.createHash(objectAlgo).update(Buffer.concat([Buffer.from(`${type} ${n}\0`), body])).digest("hex") === id;
+          out.set(id!, ok ? { type: type!, body } : { why: "does not hash back to its id" });
+          at = nl + 1 + n + 1;
+        }
+      };
+      if (viaGit.length > 0) {
+        try {
+          parse(await run(["cat-file", "--batch"], viaGit.join("\n") + "\n", true));
+        } catch {
+          // git stopped at an object it cannot read: each one alone, so the unreadable one is named.
+          for (const id of viaGit) {
+            try {
+              parse(await run(["cat-file", "--batch"], id + "\n", true));
+            } catch {
+              out.set(id, { why: "cannot be read" });
+            }
+          }
+        }
+        for (const id of viaGit) if (!out.has(id)) out.set(id, { why: "cannot be read" });
+      }
+      return out;
+    };
+    /** BEFORE any git command parses the parent's commit or trees: each exists, has the right type, and hashes to its id (a forged one makes git die with "too-short tree object"). */
+    const parentProblems = async (tip: string): Promise<{ id: string; why: string }[]> => {
+      const problems: { id: string; why: string }[] = [];
+      const seen = new Set<string>([tip]);
+      const idLen = objectAlgo === "sha256" ? 32 : 20;
+      const blobs = new Set<string>();
+      let level: { id: string; want: string }[] = [{ id: tip, want: "commit" }];
+      while (level.length > 0) {
+        const got = await loadObjects(level.map((x) => x.id));
+        const next: { id: string; want: string }[] = [];
+        const add = (id: string) => {
+          if (!seen.has(id)) {
+            seen.add(id);
+            next.push({ id, want: "tree" });
+          }
+        };
+        for (const { id, want } of level) {
+          const g = got.get(id)!;
+          if ("why" in g) {
+            problems.push({ id, why: g.why });
+            continue;
+          }
+          if (g.type !== want) {
+            problems.push({ id, why: `is a ${g.type}, not a ${want}` });
+            continue;
+          }
+          if (want === "commit") {
+            const m = /^tree ([0-9a-f]{40,64})\n/.exec(g.body.subarray(0, 100).toString("latin1"));
+            if (m) add(m[1]!);
+            else problems.push({ id, why: "has a damaged header" });
+            continue;
+          }
+          let pos = 0;
+          while (pos < g.body.length) {
+            const sp = g.body.indexOf(32, pos);
+            const nul = sp < 0 ? -1 : g.body.indexOf(0, sp);
+            if (sp < 0 || nul < 0 || nul + 1 + idLen > g.body.length) {
+              problems.push({ id, why: "has a damaged list of entries" });
+              break;
+            }
+            const mode = g.body.subarray(pos, sp).toString("latin1");
+            const eid = g.body.subarray(nul + 1, nul + 1 + idLen).toString("hex");
+            if (mode === "40000") add(eid);
+            else if (mode !== "160000") blobs.add(eid);
+            pos = nul + 1 + idLen;
+          }
+        }
+        level = next;
+      }
+      // The blobs: only that each one exists (its bytes are hashed later, with every object the new commit reaches). A loose file is seen by its name; the rest ask git (names only).
+      const unseen = [...blobs].filter((id) => !fs.lstatSync(objPathOf(id), { throwIfNoEntry: false }));
+      if (unseen.length > 0) {
+        try {
+          for (const line of (await run(["cat-file", "--batch-check"], unseen.join("\n") + "\n", true)).toString("utf8").split("\n")) {
+            const m = /^([0-9a-f]{40,64}) missing$/.exec(line);
+            if (m) problems.push({ id: m[1]!, why: "is missing" });
+          }
+        } catch {
+          /* git could not answer: the check of every reached object (verifyIds) speaks for them */
+        }
+      }
+      return problems;
+    };
+    // THE SWEEP (D4c), before any git call that can write or freshen an object: `git add` and `write-tree` set the mtime of an object
+    // they find already there, which through a hard link is a write to a file outside the repo. Only lstat, open and rename are used here.
+    const sweep = sweepObjectFiles(gitDir, objectAlgo);
+    if (sweep.problems.length > 0) {
+      // A pack file, or a folder where an object should be, is not the bridge's to move: nothing at all is changed.
+      if (sweep.problems.some((pr) => !pr.removable)) {
+        const stuck = sweep.problems.find((pr) => !pr.removable)!;
+        return { ok: false, reason: `The repo's ${path.relative(gitDir, stuck.file).split(path.sep).join("/").replace(/^/, ".git/")} ${stuck.why}, so nothing was saved and nothing was changed; the branch was not moved.` };
+      }
+      const withId = sweep.problems.filter((pr) => pr.id !== null);
+      // A name that is no object's at all (an odd link or pipe in objects/xx) holds nothing to lose: set aside, not deleted.
+      const odd: string[] = [];
+      for (const pr of sweep.problems) if (pr.id === null) odd.push(setAside(pr.file, `unknown-${path.basename(path.dirname(pr.file))}-${path.basename(pr.file)}`, false) ?? "");
+      if (withId.length > 0) await settleBad(withId.map((pr) => ({ id: pr.id!, why: pr.why })));
+      throw new GitHealed(`An object name in the repo that is no object's (${odd.join(", ")}) was set aside; nothing was saved; the branch was not moved.`, odd);
+    }
     // The repo's own config: read by git itself (not parsed here), names only, no includes followed.
     const cfgNames = async () =>
       fs.existsSync(path.join(gitDir!, "config"))
@@ -2586,27 +3272,6 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
     }
     if (o.timeoutMs === undefined) timeout = history ? GIT_TIMEOUT_MS : GIT_FIRST_SAVE_TIMEOUT_MS;
     total = history ? GIT_SAVE_TOTAL_MS : GIT_FIRST_SAVE_TOTAL_MS;
-    // Objects whose file git wrote are plain files. A name in objects/xx that is a link (or junction) was planted: it is removed (only
-    // the name; never through it), the blobs of unchanged files are written back from the work tree, and nothing is saved (D4b).
-    const restoreBlobs = async (ids: Set<string>) => {
-      if (ids.size === 0) return;
-      try {
-        const paths: string[] = [];
-        for (const row of (await run(["ls-files", "--stage", "-z"])).toString("utf8").split("\0")) {
-          const m = /^\d+ ([0-9a-f]+) \d\t([^\n]*)$/.exec(row);
-          if (m && ids.has(m[1]!)) paths.push(path.join(folder, m[2]!)); // absolute: git runs in the bridge's own folder
-        }
-        if (paths.length > 0) await run(["hash-object", "-w", "--no-filters", "--stdin-paths"], paths.join("\n") + "\n");
-      } catch {
-        /* what cannot be written back is reported by the next save */
-      }
-    };
-    const planted = plantedObjectNames(gitDir);
-    if (planted.length > 0) {
-      for (const p of planted) fs.rmSync(p.file, { force: true });
-      await restoreBlobs(new Set(planted.map((p) => p.id)));
-      return { ok: false, reason: `The repo had ${planted.length === 1 ? "a link" : `${planted.length} links`} in place of a git object (.git/objects/${planted[0]!.id.slice(0, 2)}/${planted[0]!.id.slice(2, 12)}…); ${planted.length === 1 ? "it was" : "they were"} removed and nothing was saved.` };
-    }
     // Locks: one the bridge's own killed git provably left is removed (and said); any other is reported and left alone.
     const recovered: string[] = [];
     const recFile = gitCallFile(o.privateDir, gitDir);
@@ -2653,6 +3318,44 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
       return now() - st.mtimeMs > GIT_LOCK_STALE_MS
         ? { ok: false, reason: `A stale .git/${l} (from ${new Date(st.mtimeMs).toISOString()}) stops git; nothing was saved. Remove it once no git is running.` }
         : { ok: false, reason: `Another git is busy in this project (.git/${l}), so nothing was saved this time.` };
+    }
+    // THE PARENT, CHECKED FIRST (D4c, C4-4c/4d): before any git command parses the parent's commit or trees, each of them exists, has the
+    // right type and hashes to its id. A forged tree or commit makes git die ("too-short tree object") before any later check could speak.
+    const tip = readRefTip(gitDir, refRel);
+    if (tip) {
+      const badParent = await parentProblems(tip);
+      if (badParent.length > 0) await settleBad(badParent);
+    }
+    // THE QUARANTINE (D4c). From here git writes its new objects into a folder of its own inside .git and its index into a copy, and only
+    // READS the repo's real objects (as an alternate). Why: nothing of this save is in the repo until it has been checked, so a refusal
+    // leaves .git byte for byte as it was (no ORIG_HEAD, no half-written index, no loose objects left behind).
+    {
+      const tag = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+      const realObjects = path.join(gitDir, "objects");
+      if (realObjects.includes(path.delimiter) || realObjects.startsWith('"')) return { ok: false, reason: "The repo's path has a character git cannot take in an object folder list, so nothing was saved." };
+      qDir = path.join(gitDir, `gilb-bridge-q-${tag}`);
+      fs.mkdirSync(qDir, { mode: 0o700 });
+      qIndex = path.join(gitDir, `gilb-bridge-index-${tag}`);
+      const realIndex = path.join(gitDir, "index");
+      const ist = fs.lstatSync(realIndex, { throwIfNoEntry: false });
+      if (ist && !ist.isFile()) throw new GitRefused("The repo's .git/index is not a plain file, so nothing was saved.");
+      if (ist) {
+        fs.copyFileSync(realIndex, qIndex, fs.constants.COPYFILE_EXCL);
+        // RACY ENTRIES (D4c-fix R1). git trusts an entry's saved size and times only when the file's time is BEFORE the time of the index
+        // file it read ("racy git"). A plain copy has the time of the copy, so an entry written in the same second as the earlier save,
+        // when the copy is made a second later, looked safe, and a same-size edit made in that same second was never hashed again (a lost
+        // edit). Why this choice and not hashing the racy paths by hand: the copy takes the real index's own time, which is exactly the
+        // time git itself would have compared with, so git's own racy check and its smudge (size 0) on write keep working with no list of
+        // paths kept here. The time is cut down to the whole second: an earlier index time can only make more entries count as racy
+        // (a little extra hashing), never fewer, so no rounding can hide a changed file.
+        const sec = Math.floor(ist.mtimeMs / 1000);
+        try {
+          fs.utimesSync(qIndex, sec, sec);
+        } catch {
+          throw new GitRefused("The bridge could not copy the time of .git/index for its check of changed files, so nothing was saved (nothing was changed).");
+        }
+      }
+      qEnv = { GIT_OBJECT_DIRECTORY: qDir, GIT_ALTERNATE_OBJECT_DIRECTORIES: realObjects, GIT_INDEX_FILE: qIndex };
     }
     // Attributes come from an empty tree (git 2.42 and later), so no .gitattributes in the folder can select a filter or a diff
     // driver. An older git: a .gitattributes that names a filter refuses the save.
@@ -2817,76 +3520,228 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
     skipped.push(...newSkipped);
     if (files.length === 0) return { ok: true, commit: null, files: [], skipped: skipped.slice(0, GIT_LIST_CAP), ...(recovered.length ? { recovered } : {}) };
 
+    const verifyIds = (reachedIds: string[]) => new Promise<{ bad: { id: string; why: string }[]; error: string | null }>((resolve, reject) => {
+      const left = total - (now() - t0);
+      if (left <= 0) return reject(new GitRefused(`The save took longer than ${Math.round(total / 1000)} s in all and was stopped, so nothing was saved.`));
+      const args = ["cat-file", "--batch"];
+      o.onGitRun?.(args, timeout);
+      // This one call may use the rest of the save's time (it reads the whole tree), not just the per-call limit.
+      const child = spawn(gitBin, [...hard, "--git-dir", gitDir!, "--work-tree", folder, ...args], { cwd: o.privateDir, env: { ...env, ...qEnv }, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+      const ver = objectBatchVerifier(reachedIds, (id) => (id.length === 64 ? "sha256" : "sha1"));
+      let errText = "";
+      let done = false;
+      const timer = setTimeout(() => {
+        if (!done) child.kill("SIGTERM");
+      }, left);
+      child.stdout!.on("data", (c: Buffer) => ver.push(c));
+      child.stderr!.on("data", (c: Buffer) => {
+        if (errText.length < 2000) errText += c.toString("utf8");
+      });
+      child.on("error", (e) => {
+        clearTimeout(timer);
+        done = true;
+        reject(new GitRefused((e as ErrLike).code === "ENOENT" ? "git is not installed on this computer (or not on the bridge's PATH), so nothing was saved." : `git failed: ${e.message}`));
+      });
+      child.on("close", (code, signal) => {
+        clearTimeout(timer);
+        done = true;
+        if (signal) return reject(new GitRefused(`Reading the objects took longer than the save's ${Math.round(total / 1000)} s and was stopped, so nothing was saved.`));
+        if (code !== 0) return reject(new GitRefused(`git failed: ${errText.trim().split("\n").slice(-1)[0] || `exit ${code}`}`));
+        resolve(ver.finish());
+      });
+      child.stdin!.on("error", () => undefined);
+      child.stdin!.end(reachedIds.join("\n") + "\n");
+    });
+    // When git itself fails while it builds the commit, a damaged object it had to read is the usual cause (a forged tree or commit gives
+    // "too-short tree object" or a usage message). Every object the repo holds is then hashed, so the refusal names the real cause.
+    const explainFailure = async (e: unknown): Promise<never> => {
+      if (e instanceof GitRefused && /^git failed/.test(e.message)) {
+        try {
+          const all = (await run(["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"])).toString("utf8").split("\n").filter((x) => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(x));
+          const r = await verifyIds(all);
+          if (r.bad.length > 0) await settleBad(r.bad);
+        } catch (e2) {
+          if (e2 instanceof GitHealed || (e2 instanceof GitRefused && !/^git failed/.test(e2.message))) throw e2;
+        }
+        // Git's own words about a damaged object are never passed on raw: the person gets a whole sentence.
+        if (/too-short|corrupt|bad object|does not hash|unable to read|invalid object|hash mismatch|missing (?:blob|tree|commit)|not a valid object/i.test(e.message)) {
+          throw new GitRefused("Git could not read an object of this project, and the bridge's check of every object could not name a single damaged one, so nothing was saved and nothing was changed; the branch was not moved; ask for help and quote this message.");
+        }
+      }
+      throw e;
+    };
     // The commit by plumbing: write-tree, commit-tree, update-ref. Nothing writes COMMIT_EDITMSG, and no hook could run.
     const message = o.outside ? gitCommitMessage(GIT_OUTSIDE_SUBJECT, files, null) : gitCommitMessage(o.summary, files, o.turnId);
-    const tree = (await run(["write-tree"])).toString("utf8").trim();
-    const commit = (await run(["commit-tree", tree, ...(parent ? ["-p", parent] : []), "-F", "-"], message)).toString("utf8").trim();
-    // Every object this commit adds against its parent (the commit, its new trees and blobs) is checked before the ref moves: a loose
-    // one must be a plain file (not a link) whose content hashes back to its id. git trusts an object file that is already at the
-    // right path and skips writing it, so a link or hard link planted there would otherwise put foreign bytes into the commit (D4).
-    // A few objects per turn, hashed in this process (no extra git start for loose ones).
-    const added = (await run(["rev-list", "--objects", commit, ...(parent ? ["--not", parent] : [])])).toString("utf8").split("\n").map((l) => l.slice(0, 64).split(" ")[0]!).filter((x) => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(x));
-    // And every object the new tree reaches, also the ones the parent already holds (D4b: an unchanged file's blob replaced by a
-    // link or hard link). Cheap for most: a loose one must be a plain file (one lstat); it is hashed in full only when it is new, has
-    // a link count above 1 (a hard link), or changed since the last save. Packed ones are not looked at here (a link at a pack file
-    // is refused by the walk).
-    const addedSet = new Set(added);
-    const reached = new Set<string>([commit, tree, ...added]);
-    for (const row of (await run(["ls-tree", "-r", "-t", "-z", "--full-tree", tree])).toString("utf8").split("\0")) {
-      const m = /^\d+ (?:blob|tree|commit) ([0-9a-f]{40}(?:[0-9a-f]{24})?)\t/.exec(row);
-      if (m && !row.startsWith("160000 ")) reached.add(m[1]!); // a submodule's commit (gitlink) is not an object of this repo
-    }
-    let lastSave = 0;
+    let tree = "";
+    let commit = "";
+    let reachedLines: string[] = [];
+    const reached = new Set<string>();
     try {
-      lastSave = Number((JSON.parse(fs.readFileSync(lastSaveFile(o.privateDir, gitDir), "utf8")) as { at?: unknown }).at) || 0;
-    } catch {
-      lastSave = 0;
+    tree = (await run(["write-tree"])).toString("utf8").trim();
+    commit = (await run(["commit-tree", tree, ...(parent ? ["-p", parent] : []), "-F", "-"], message)).toString("utf8").trim();
+    // VERIFY THE REACHED SET (D4c), every save, with or without saved state (no mtime, size or "changed since" shortcut: a swap can keep
+    // all three). The set: the new commit, the parent commit, and every tree and blob either tree reaches (`rev-list --objects` over the
+    // two TREES, so history is not walked). Each is read through `cat-file --batch` (loose and packed alike) and hashed here against
+    // its name. git trusts a file or a pack entry that is at the right place, so a link, a hard link, a copy with the same mtime or a
+    // crafted .idx would otherwise put foreign bytes into the commit.
+    reachedLines = (await run(["rev-list", "--objects", "--no-walk=unsorted", tree, ...(parent ? [`${parent}^{tree}`] : [])])).toString("utf8").split("\n");
+    for (const x of [commit, ...(parent ? [parent] : []), tree]) reached.add(x);
+    for (const l of reachedLines) {
+      const id = l.slice(0, 64).split(" ")[0]!;
+      if (/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(id)) reached.add(id);
     }
-    const notLoose: string[] = [];
-    for (const id of reached) {
-      const file = path.join(gitDir, "objects", id.slice(0, 2), id.slice(2));
-      const st = fs.lstatSync(file, { throwIfNoEntry: false });
-      if (!st) {
-        if (addedSet.has(id)) notLoose.push(id);
-        continue;
+    } catch (e) {
+      await explainFailure(e);
+    }
+    const reachedIds = [...reached];
+    // SET A BAD PACK ASIDE (D4c-2). git reads a pack before a loose file, so a pack entry that is not the object its id says (a crafted
+    // .idx, or an entry swapped inside a pack) hides a good copy of that object, and git never looks at the copy. When EVERY object the
+    // pack lists has a correct copy outside that pack, nothing is lost by moving the pack away: its files (.pack .idx .rev .bitmap .keep)
+    // are renamed into .git/gilb-quarantine/<UTC time>/ (a plain rename: no gc, no repack, no unpack, nothing written outside the repo).
+    // Then every object of the pack and of this save is hashed again here, and `git fsck` must be clean. Clean: this save is refused (its
+    // objects were checked against a repo that has now changed) and the text says the repo is fixed. Not clean: the files go back as they
+    // were and the save is refused. If any object has no other copy, nothing is moved. The sweep ran at the start of this save, before any
+    // git call; it runs again just before a pack is touched. Returns when this does not apply (the caller then refuses by the damaged object).
+    const setAsideBadPack = async (bad: { id: string; why: string }[]): Promise<void> => {
+      const objects = path.join(gitDir!, "objects");
+      const packDir = path.join(objects, "pack");
+      let names: string[];
+      try {
+        names = fs.readdirSync(packDir);
+      } catch {
+        return;
       }
-      const full = addedSet.has(id) || st.nlink > 1 || (lastSave > 0 && st.mtimeMs > lastSave);
-      const why = st.isSymbolicLink() || !st.isFile() ? "is not a plain file" : full ? looseObjectProblem(file, id) : null;
-      if (why) {
-        // Not a valid object (it does not hash to its own id, or it is a link), so removing that name loses nothing (never through a
-        // link); the index goes back to the parent so the next save writes the real object instead of trusting the stale entry, and
-        // a blob of an unchanged file is written back from the work tree. The branch is not moved.
-        fs.rmSync(file, { force: true });
+      if (names.some((n) => n.startsWith("multi-pack-index"))) return; // a multi-pack index names its packs: not taken apart here
+      // --- List the index of every pack (git show-index: it reads the index bytes it is given, never the repo's objects) ---
+      const packs: { base: string; ids: string[]; files: string[] }[] = [];
+      for (const n of names) {
+        if (!n.endsWith(".idx")) continue;
+        const base = n.slice(0, -4);
+        const ist = fs.lstatSync(path.join(packDir, n), { throwIfNoEntry: false });
+        if (!ist || !ist.isFile() || ist.size > PACK_IDX_MAX) return;
+        let ids: string[];
         try {
-          if (parent) await run(["reset", "--quiet", parent]);
-          else await run(["rm", "--cached", "-r", "--quiet", "--ignore-unmatch", "--", "."]);
+          const out = (await run(["show-index", ...(objectAlgo === "sha256" ? ["--object-format=sha256"] : [])], fs.readFileSync(path.join(packDir, n)), true)).toString("utf8");
+          ids = out.split("\n").map((l) => l.split(" ")[1] ?? "").filter((x) => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(x));
         } catch {
-          /* the next save's add will still see the change */
+          return;
         }
-        await restoreBlobs(new Set([id]));
-        throw new GitRefused(`The repo's object .git/objects/${id.slice(0, 2)}/${id.slice(2, 12)}… ${why}; it was removed and nothing was saved (the branch was not moved).`);
+        packs.push({ base, ids, files: names.filter((x) => x.startsWith(`${base}.`)) });
       }
-    }
-    if (notLoose.length > 0) {
-      // Already in a pack: read through git once and hashed here.
-      const buf = await run(["cat-file", "--batch"], notLoose.join("\n") + "\n");
-      let at = 0;
-      const seen = new Set<string>();
-      while (at < buf.length) {
-        const nl = buf.indexOf(10, at);
-        if (nl < 0) break;
-        const [id, type, size] = buf.subarray(at, nl).toString("latin1").split(" ");
-        const n = Number(size);
-        if (!id || !type || !Number.isFinite(n) || !objectHashOk(id, type, buf.subarray(nl + 1, nl + 1 + n))) throw new GitRefused(`The repo's object ${String(id).slice(0, 12)}… does not hash back to its id, so nothing was saved (the branch was not moved).`);
-        seen.add(id);
-        at = nl + 1 + n + 1;
+      const badIds = new Set(bad.map((b) => b.id));
+      const mine = packs.filter((p) => p.ids.some((i) => badIds.has(i)));
+      if (mine.length === 0) return;
+      // Every damaged object must be explained by a pack: one that is bad as a loose file is for the refusal to name.
+      const inMine = new Set(mine.flatMap((p) => p.ids));
+      if (bad.some((b) => !inMine.has(b.id))) return;
+      for (const p of mine) {
+        // A promisor pack (a partial clone) is not the bridge's to take apart.
+        if (!p.files.includes(`${p.base}.pack`) || p.files.some((x) => x.endsWith(".promisor"))) return;
+        for (const f of p.files) {
+          const st = fs.lstatSync(path.join(packDir, f), { throwIfNoEntry: false });
+          if (!st || !st.isFile() || st.nlink > 1) return;
+        }
       }
-      if (notLoose.some((id) => !seen.has(id))) throw new GitRefused("An object of this save could not be read back, so nothing was saved (the branch was not moved).");
+      const looseGood = (id: string) => {
+        const f = path.join(objects, id.slice(0, 2), id.slice(2));
+        const st = fs.lstatSync(f, { throwIfNoEntry: false });
+        return !!st && st.isFile() && looseObjectProblem(f, id) === null;
+      };
+      const first = bad[0]!;
+      const objName = `object ${first.id} (${objShown(first.id)})`;
+      const next = "to fix this, restore the project from a backup or from a fresh clone, or ask for help and quote this message.";
+      const rank = (f: string) => (f.endsWith(".idx") ? 0 : f.endsWith(".pack") ? 2 : 1);
+      // The index alone does not say WHICH of two packs that list the same id holds the bad entry, so each is tried by itself: it is moved,
+      // and everything is hashed again; if the bad object still reads wrong, it goes back and the next is tried.
+      let blocked = -1;
+      for (const p of mine) {
+        // --- Does every object of this pack have a correct copy outside it? A loose file that hashes right, or an entry of another pack. ---
+        const elsewhere = new Set(packs.filter((q) => q !== p).flatMap((q) => q.ids));
+        const alone = p.ids.filter((id) => !looseGood(id) && !elsewhere.has(id));
+        if (alone.length > 0) {
+          if (blocked < 0) blocked = alone.length;
+          continue;
+        }
+        if (sweepObjectFiles(gitDir!, objectAlgo).problems.length > 0) return;
+        const hold = path.join(gitDir!, "gilb-quarantine");
+        const hst = fs.lstatSync(hold, { throwIfNoEntry: false });
+        if (hst && (hst.isSymbolicLink() || !hst.isDirectory())) return;
+        // The folder is named by the UTC time, with no colons (a file name on every system).
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const holdDir = path.join(hold, stamp);
+        const moved: [string, string][] = [];
+        const putBack = () => {
+          for (const [from, to] of moved.reverse()) {
+            try {
+              fs.renameSync(to, from);
+            } catch {
+              /* the held copy stays where it is, and is reported by its name */
+            }
+          }
+          moved.length = 0;
+          for (const d of [holdDir, hold]) {
+            try {
+              fs.rmdirSync(d); // only when empty
+            } catch {
+              /* not empty, or not made by this save: left */
+            }
+          }
+        };
+        let clean = true;
+        try {
+          if (!hst) fs.mkdirSync(hold, { mode: 0o700 });
+          fs.mkdirSync(holdDir, { mode: 0o700 });
+          // The .idx goes first (git finds a pack by its index), the .pack last; they come back in the opposite order.
+          for (const f of [...p.files].sort((a, b2) => rank(a) - rank(b2))) {
+            fs.renameSync(path.join(packDir, f), path.join(holdDir, f));
+            moved.push([path.join(packDir, f), path.join(holdDir, f)]);
+          }
+          for (const ids of [p.ids, reachedIds]) {
+            const r = await verifyIds(ids);
+            if (r.error || r.bad.length > 0) clean = false;
+          }
+        } catch {
+          putBack();
+          return;
+        }
+        if (!clean) {
+          putBack(); // this was not the pack that holds the bad entry
+          continue;
+        }
+        try {
+          await run(["fsck", "--no-dangling", "--no-progress"], undefined, true);
+        } catch {
+          putBack();
+          throw new GitRefused(
+            `A pack in the saved history of this project holds a damaged object (${objName} ${first.why}); the bridge tried to set the pack aside, but the check of the whole repo afterwards was not clean, so the pack was put back as it was; nothing was saved; the branch was not moved; ${next}`,
+          );
+        }
+        throw new GitHealed(
+          `A damaged pack in the saved history of this project holds ${objName}, which ${first.why}; every object in the pack has a good copy elsewhere in the repo, so the bridge set the pack aside in .git/gilb-quarantine/${stamp} and the check of the whole repo is clean; nothing was saved; the branch was not moved.`,
+          [`${first.id} ${objShown(first.id)} ${first.why}: pack set aside in .git/gilb-quarantine/${stamp}`],
+        );
+      }
+      if (blocked > 0) {
+        throw new GitRefused(
+          `A pack in the saved history of this project holds a damaged object (${objName} ${first.why}); the same pack holds ${blocked} object${blocked === 1 ? "" : "s"} that ${blocked === 1 ? "has" : "have"} no other copy on this computer, so the bridge did not move the pack and changed nothing; nothing was saved; the branch was not moved; ${next}`,
+        );
+      }
+    };
+    const checked = await verifyIds(reachedIds).catch((e: unknown) => explainFailure(e));
+    if (!checked.error && checked.bad.length > 0) {
+      await materializeCopies(checked.bad);
+      await setAsideBadPack(checked.bad);
     }
+    if (checked.error) throw new GitRefused(`${checked.error[0]!.toUpperCase()}${checked.error.slice(1)}, so nothing was saved (the branch was not moved).`);
+    if (checked.bad.length > 0) await settleBad(checked.bad);
+    // Checked: only now do the new objects enter the repo (no overwrite, never through a link).
+    adoptQuarantineObjects(qDir, path.join(gitDir, "objects"), reached);
+    fs.rmSync(qDir, { recursive: true, force: true });
     // The ref is written by the bridge itself, not `git update-ref`: no reflog line is ever written (an existing log file would be
     // appended to even with core.logAllRefUpdates=false), and the lock is made with O_EXCL (a planted link or file there refuses).
     // The branch was named by HEAD above (refRel); it is checked against the parent again once the lock is held (FN1).
     if (readRefTip(gitDir, refRel) !== parent) throw new GitRefused("The branch moved while the bridge saved (another git?), so nothing was saved this time.");
+    await o.beforeRefWrite?.();
     const parts = refRel.split("/");
     let dir = gitDir;
     for (const seg of parts.slice(0, -1)) {
@@ -2907,7 +3762,7 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
     const tmpName = `gilb-bridge-ref-${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`;
     const tmpPath = path.join(gitDir, tmpName);
     fs.writeFileSync(tmpPath, `${commit}\n`, { flag: "wx", mode: 0o644 });
-    writeCallRecord(ownRecord, { pid: process.pid, start: ownStart, limit: timeout, gitDir, lockRel, expect: commit, tmp: tmpName });
+    writeCallRecord(ownRecord, { pid: process.pid, start: ownStart, limit: timeout, gitDir, lockRel, expect: commit, tmp: tmpName, takesIndexLock: true });
     try {
       try {
         fs.linkSync(tmpPath, lockPath);
@@ -2932,6 +3787,24 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
         if (readRefTip(gitDir, refRel) !== parent) throw new GitRefused("Another git moved the branch while the bridge saved, so nothing was saved this time.");
         const tst = fs.lstatSync(target, { throwIfNoEntry: false });
         if (tst && !tst.isFile() && !tst.isSymbolicLink()) throw new GitRefused(`.git/${refRel} is not a plain file, so nothing was saved.`);
+        // The checked index replaces the repo's own while the branch's lock is held, the way git does it: a lock file taken with O_EXCL
+        // (a record names it, so a kill in between is proved by the same 1 s window as any other index lock of the bridge), the
+        // quarantine's copy renamed onto it, then onto .git/index. A rename replaces the name, never writes through a link there.
+        const indexLock = path.join(gitDir, "index.lock");
+        let lockFd: number;
+        try {
+          lockFd = fs.openSync(indexLock, "wx", 0o644);
+        } catch {
+          throw new GitRefused("Another git is busy in this project (.git/index.lock), so nothing was saved this time.");
+        }
+        fs.closeSync(lockFd);
+        try {
+          fs.renameSync(qIndex, indexLock);
+          fs.renameSync(indexLock, path.join(gitDir, "index"));
+        } catch (e) {
+          fs.rmSync(indexLock, { force: true });
+          throw e;
+        }
         fs.renameSync(lockPath, target); // replaces a link at the target itself; never writes through it
       } catch (e) {
         fs.rmSync(lockPath, { force: true });
@@ -2940,12 +3813,6 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
     } finally {
       fs.rmSync(tmpPath, { force: true });
       fs.rmSync(ownRecord, { force: true });
-    }
-    try {
-      fs.mkdirSync(path.join(o.privateDir, "saved"), { recursive: true, mode: 0o700 });
-      fs.writeFileSync(lastSaveFile(o.privateDir, gitDir), JSON.stringify({ at: now() }), { mode: 0o600 });
-    } catch {
-      /* the next save hashes no object by its time */
     }
     // After: the same checks again. A change here means something still wrote in the repo while git ran.
     try {
@@ -2962,10 +3829,18 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
     }
     return { ok: true, commit, files: files.map((f) => f.path).slice(0, GIT_LIST_CAP), skipped: skipped.slice(0, GIT_LIST_CAP), ...(recovered.length ? { recovered } : {}) };
   } catch (e) {
+    // Healed: run again once (the retry's own heal is reported as a refusal that says what was done, never a loop).
+    if (e instanceof GitHealed) return retried ? { ok: false, reason: e.message } : ({ ok: false, reason: e.message, healedRetry: e.notes } as GitSaveResult);
     if (e instanceof GitRefused) return { ok: false, reason: e.message };
-    return { ok: false, reason: `The save failed: ${(e as ErrLike)?.message ?? e}`.slice(0, 300) };
+    return { ok: false, reason: `The save failed: ${(e as ErrLike)?.message ?? e}` };
   } finally {
     if (excludes) fs.rmSync(excludes, { force: true });
+    // The quarantine goes on every path: a refusal leaves nothing of it in the repo.
+    if (qDir) fs.rmSync(qDir, { recursive: true, force: true });
+    if (qIndex) {
+      fs.rmSync(qIndex, { force: true });
+      fs.rmSync(`${qIndex}.lock`, { force: true });
+    }
   }
 }
 
@@ -5358,7 +6233,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         log(`git save (outside changes) in ${folder}: ${r.reason}`);
         send("git_error", { reason: r.reason, outside: true });
       } else if (r.commit || r.skipped.length > 0) {
-        send("git_saved", { commit: r.commit, files: r.files, skipped: r.skipped, pushed: "no-link", outside: true, ...(r.recovered ? { recovered: r.recovered } : {}) });
+        send("git_saved", { commit: r.commit, files: r.files, skipped: r.skipped, pushed: "no-link", outside: true, ...(r.recovered ? { recovered: r.recovered } : {}), ...(r.healed ? { healed: r.healed } : {}) });
       }
       before = snapshotFolder(folder); // the save may have written the default .gitignore: the turn starts from here
     };
@@ -5395,7 +6270,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         log(`git save in ${folder}: ${r.reason}`);
         send("git_error", { reason: r.reason });
       } else if (r.commit || r.skipped.length > 0) {
-        send("git_saved", { commit: r.commit, files: r.files, skipped: r.skipped, pushed: "no-link", ...(r.recovered ? { recovered: r.recovered } : {}) });
+        send("git_saved", { commit: r.commit, files: r.files, skipped: r.skipped, pushed: "no-link", ...(r.recovered ? { recovered: r.recovered } : {}), ...(r.healed ? { healed: r.healed } : {}) });
       }
     };
     try {

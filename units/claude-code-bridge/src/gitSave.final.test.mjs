@@ -3,7 +3,7 @@
 // (identity + 250 ms fallback), and the pre-turn "Changes made outside the chat" commit.
 // Harmless only: markers and "victim" files live in each case's own throwaway folder; no network.
 // Adopted into the unit (Agent.Coder, after the fixes): FN1 asserts the safe outcome; the RACE injection now fires at the bridge's
-// second clock read after its last git call, ls-tree (the start of its ref write), which is between its branch check and its ref lock (the bridge no longer runs rev-parse there).
+// test-only beforeRefWrite hook (D4c-fix R2), which is between its branch check and its ref lock.
 import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
@@ -155,21 +155,15 @@ describe.skipIf(!posix)("F1 the bridge's own ref writer", () => {
   it("RACE: the person's own git commits between the bridge's branch check and its ref write: the person's commit must not be dropped", async () => {
     const s = await primed();
     s.w("b.txt", "b");
-    let armed = false;
-    let after = 0;
     let userCommit = null;
-    const onGitRun = (args) => {
-      if (args[0] === "ls-tree") armed = true; // the last git call before the ref write (the object check)
+    // Spec: Step.LocalCommit, D4c-fix R2: the test-only hook beforeRefWrite fires between the branch check and the branch's lock.
+    // (It replaces counting the bridge's clock reads after an `ls-tree`, a call the D4c save no longer makes at that point.)
+    const beforeRefWrite = () => {
+      // The moment between the bridge's check (`current === parent`) and its exclusive lock: the person's own git commits.
+      plainGit(s.folder, ["-c", "user.name=p", "-c", "user.email=p@example.test", "commit", "--allow-empty", "-qm", "the person's own commit"]);
+      userCommit = head(s);
     };
-    const nowFn = () => {
-      if (armed && userCommit === null && ++after === 2) {
-        // The moment between the bridge's check (`current === parent`) and its exclusive lock: the person's own git commits.
-        plainGit(s.folder, ["-c", "user.name=p", "-c", "user.email=p@example.test", "commit", "--allow-empty", "-qm", "the person's own commit"]);
-        userCommit = head(s);
-      }
-      return Date.now();
-    };
-    const r = await s.save({ onGitRun, now: nowFn });
+    const r = await s.save({ beforeRefWrite });
     const tip = head(s);
     let kept = false;
     if (userCommit) {

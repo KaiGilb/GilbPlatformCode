@@ -1,0 +1,913 @@
+// @vitest-environment node
+// GitHubSync Step 1, D4c (Agent.Tester round 7, defects D-R7-1 to D-R7-7): the local git save never commits over foreign object
+// bytes, never writes outside the repo, never follows a link, and a refusal leaves the repo as it was.
+// What this file covers: the sweep before any git write (hard links, links, pack files), the quarantine build (a refusal leaves
+// .git byte for byte as it was), and the check of every object the commit reaches (a same-size swap with the old mtime, a swap with
+// no saved state, a crafted pack), the refusal texts (whole sentences, the next step last), and a bad pack set aside when every object
+// in it has a good copy elsewhere. No test binds a port: the save is called directly.
+import { afterEach, describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import zlib from "node:zlib";
+import { execFileSync, spawnSync } from "node:child_process";
+import { saveTurnToGit, objectBatchVerifier, adoptQuarantineObjects, sweepObjectFiles, objectFormatOf, clipToSentences } from "../bridge/bridge.mjs";
+import { fsckOk, plainGit } from "./gitTestKit.mjs";
+
+const posix = process.platform !== "win32";
+const temps = [];
+afterEach(() => {
+  for (const t of temps.splice(0)) fs.rmSync(t, { recursive: true, force: true });
+});
+const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
+const gitIn = (cwd, args, input) =>
+  execFileSync("git", ["-c", "gc.auto=0", "-c", "maintenance.auto=false", ...args], { cwd, input, encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t.invalid" } }).trim();
+const save = (t, summary = "save") => saveTurnToGit({ folder: t.proj, summary, turnId: `t${Math.random()}`, env: process.env, privateDir: t.priv });
+const objPath = (repo, id) => path.join(repo, ".git", "objects", id.slice(0, 2), id.slice(2));
+
+/** A saved repo (a.txt, b.txt, sub/c.txt; a.txt's blob is unchanged from now on), a foreign repo X with a foreign object, and a place outside. */
+async function primed({ sha256 = false, plainFirst = false } = {}) {
+  const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-git-d4c-")));
+  temps.push(d);
+  const t = { d, proj: path.join(d, "proj"), priv: path.join(d, "priv"), out: path.join(d, "outside"), X: path.join(d, "x") };
+  for (const p of [t.proj, t.out, t.X]) fs.mkdirSync(p);
+  gitIn(t.proj, ["init", "-q", "-b", "main", ...(sha256 ? ["--object-format=sha256"] : [])]);
+  gitIn(t.X, ["init", "-q", "--template=", ...(sha256 ? ["--object-format=sha256"] : [])]);
+  fs.writeFileSync(path.join(t.proj, "a.txt"), "alpha\n");
+  fs.writeFileSync(path.join(t.proj, "b.txt"), "beta\n");
+  fs.mkdirSync(path.join(t.proj, "sub"));
+  fs.writeFileSync(path.join(t.proj, "sub", "c.txt"), "gamma\n");
+  if (plainFirst) {
+    gitIn(t.proj, ["config", "user.name", "t"]);
+    gitIn(t.proj, ["config", "user.email", "t@t.invalid"]);
+    gitIn(t.proj, ["add", "-A"]);
+    gitIn(t.proj, ["commit", "-q", "-m", "plain first commit"]); // no state of the bridge at all
+  } else {
+    const r = await save(t, "first");
+    expect(r.ok && r.commit).toBeTruthy();
+  }
+  t.A = gitIn(t.proj, ["rev-parse", "HEAD:a.txt"]);
+  t.P = gitIn(t.proj, ["rev-parse", "HEAD"]);
+  t.Ap = objPath(t.proj, t.A);
+  fs.writeFileSync(path.join(t.proj, "b.txt"), "beta-2\n"); // the turn's change: a.txt stays unchanged
+  return t;
+}
+/** A foreign loose object's file (bytes that hash to another id), as a file outside the repo. */
+function foreignFile(t, text = "FOREIGN SECRET\n") {
+  const id = gitIn(t.X, ["hash-object", "-w", "--stdin"], text);
+  const f = path.join(t.X, ".git", "objects", id.slice(0, 2), id.slice(2));
+  return f;
+}
+/** The state a refusal must not change: every file under .git (name, bytes) and every link text. */
+function gitBytes(proj) {
+  const out = {};
+  const walk = (d, rel) => {
+    for (const n of fs.readdirSync(d).sort()) {
+      const p = path.join(d, n);
+      const r = rel ? `${rel}/${n}` : n;
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink()) out[r] = `link:${fs.readlinkSync(p)}`;
+      else if (st.isDirectory()) walk(p, r);
+      else out[r] = sha(fs.readFileSync(p));
+    }
+  };
+  walk(path.join(proj, ".git"), "");
+  return out;
+}
+const diffKeys = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => a[k] !== b[k]).sort();
+const stat = (p) => {
+  const s = fs.statSync(p, { bigint: true });
+  return { mtimeNs: s.mtimeNs, ino: s.ino, nlink: s.nlink, ctimeNs: s.ctimeNs, bytes: sha(fs.readFileSync(p)) };
+};
+/** Sets an old mtime so a later write by anything shows. */
+const backdate = (p) => fs.utimesSync(p, new Date(1577829600000), new Date(1577829600000));
+const noQuarantineLeft = (proj) => expect(fs.readdirSync(path.join(proj, ".git")).filter((n) => /^gilb-bridge-(q|index)-|^gilb-quarantine$/.test(n))).toEqual([]);
+/** The bridge's own temp folders and index copies are gone (the held bad files in .git/gilb-quarantine stay, by design). */
+const noTempLeft = (proj) => expect(fs.readdirSync(path.join(proj, ".git")).filter((n) => /^gilb-bridge-(q|index)-/.test(n))).toEqual([]);
+/** A heal: the save went on (no refusal) and says what it healed. */
+const healedOk = (r) => {
+  expect(r.ok, r.reason).toBe(true);
+  expect(r.healed?.length ?? 0).toBeGreaterThan(0);
+};
+/** Names of the loose object files (xx/rest). After a save every one of them must still be there: no object file is ever deleted. */
+const looseNames = (proj) => {
+  const root = path.join(proj, ".git", "objects");
+  return fs.readdirSync(root).filter((d) => /^[0-9a-f]{2}$/.test(d)).flatMap((d) => fs.readdirSync(path.join(root, d)).filter((n) => !n.startsWith("tmp_")).map((n) => `${d}${n}`)).sort();
+};
+const noObjectDeleted = (proj, before) => {
+  const now = new Set(looseNames(proj));
+  expect(before.filter((x) => !now.has(x))).toEqual([]);
+};
+/** Every file the quarantine holds, by name. */
+const held = (proj) => {
+  try {
+    return fs.readdirSync(path.join(proj, ".git", "gilb-quarantine")).sort();
+  } catch {
+    return [];
+  }
+};
+/** After a refusal: one more save, and the repo must be whole and carry the turn's change. */
+async function nextSaveClean(t) {
+  const r = await save(t, "next");
+  expect(r.ok, r.reason).toBe(true);
+  expect(fsckOk(t.proj)).toBe(true);
+  expect(plainGit(t.proj, ["show", "HEAD:a.txt"])).toBe("alpha\n");
+  expect(plainGit(t.proj, ["show", "HEAD:b.txt"])).toBe("beta-2\n");
+}
+
+/** git fsck's findings, sorted, so "nothing new is broken" is a comparison of two lists. */
+const fsckFindings = (proj) => {
+  const r = spawnSync("git", ["fsck", "--strict", "--no-progress"], { cwd: proj, encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", LC_ALL: "C" } });
+  return r.status === 0 ? [] : `${r.stdout}${r.stderr}`.split("\n").filter(Boolean).sort();
+};
+/** A refusal text that is ONE whole sentence: it names the object (full id and path), says what was done, and ends with the next step. */
+function expectWholeSentences(reason, id) {
+  expect(reason.trim()).toMatch(/\.$/);
+  expect(reason.trim().split(/(?<=[.!?])\s+/)).toHaveLength(1);
+  expect(reason).toContain("nothing was saved; the branch was not moved");
+  expect(reason).toMatch(/restore the project from a backup or from a fresh clone, or ask for help and quote this message\.$/);
+  if (id) {
+    expect(reason).toContain(`object ${id} (.git/objects/${id.slice(0, 2)}/${id.slice(2)})`);
+    expect(reason).toMatch(/\.git\/gilb-quarantine\//);
+  }
+}
+
+describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
+  // Spec: P.Rel.NoCorruption (H5, D-R7-1): an object hard-linked to an outside file whose bytes ARE the object is re-owned, so a later write to the outside file cannot change history; the outside file keeps its bytes and mtime.
+  it.skipIf(!posix)("an object hard-linked to an outside copy of its own bytes: saved, re-owned (link count 1), the outside file's bytes and mtime are unchanged", async () => {
+    const t = await primed();
+    const O = path.join(t.out, "copy-of-a");
+    fs.copyFileSync(t.Ap, O);
+    fs.chmodSync(O, 0o644);
+    fs.rmSync(t.Ap);
+    fs.linkSync(O, t.Ap);
+    backdate(O);
+    const before = stat(O);
+    expect(before.nlink).toBe(2n);
+    const r = await save(t);
+    expect(r.ok, r.reason).toBe(true);
+    const after = stat(O);
+    expect(after.bytes).toBe(before.bytes);
+    expect(after.mtimeNs).toBe(before.mtimeNs); // the write that git's freshen would have made through the link
+    expect(after.ino).toBe(before.ino);
+    expect(after.nlink).toBe(1n); // the repo let go of it (its ctime moves: that is the link count changing, not a write)
+    expect(fs.lstatSync(t.Ap).nlink).toBe(1);
+    expect(fs.lstatSync(t.Ap).ino).not.toBe(Number(before.ino));
+    expect(fsckOk(t.proj)).toBe(true);
+    // Writing the outside file now no longer changes the repo.
+    fs.writeFileSync(O, "OVERWRITTEN\n");
+    expect(plainGit(t.proj, ["show", "HEAD:a.txt"])).toBe("alpha\n");
+  });
+
+  // Spec: P.Rel.NoCorruption (P3/P4, D-R7-5): a hard link to FOREIGN bytes is refused, the foreign file is not written (not even its mtime), the repo heals on the next save.
+  it.skipIf(!posix)("an object hard-linked to a foreign object: refused before git runs, the foreign file keeps its mtime, the next save is clean", async () => {
+    const t = await primed();
+    const F = foreignFile(t);
+    backdate(F);
+    fs.rmSync(t.Ap);
+    fs.linkSync(F, t.Ap);
+    const before = stat(F);
+    const r = await save(t);
+    healedOk(r);
+    const after = stat(F);
+    expect(after.bytes).toBe(before.bytes);
+    expect(after.mtimeNs).toBe(before.mtimeNs);
+    expect(after.ino).toBe(before.ino);
+    expect(held(t.proj)).toEqual([t.A]); // the foreign bytes are held, not deleted
+    noTempLeft(t.proj);
+    await nextSaveClean(t);
+  });
+
+  // Spec: P.Rel.NoCorruption (P4, D-R7-5): a hard link to a plain outside file is refused without touching that file.
+  it.skipIf(!posix)("an object hard-linked to a plain outside file: refused, that file keeps its bytes and mtime, the next save is clean", async () => {
+    const t = await primed();
+    const O = path.join(t.out, "victim");
+    fs.writeFileSync(O, "VICTIM\n");
+    backdate(O);
+    fs.rmSync(t.Ap);
+    fs.linkSync(O, t.Ap);
+    const before = stat(O);
+    const r = await save(t);
+    healedOk(r);
+    const after = stat(O);
+    expect(after.bytes).toBe(before.bytes);
+    expect(after.mtimeNs).toBe(before.mtimeNs);
+    expect(held(t.proj)).toEqual([t.A]);
+    await nextSaveClean(t);
+  });
+
+  // Spec: P.Rel.NoCorruption (H7b, D-R7-2): the parent commit hard-linked to a foreign commit is never saved over; the branch does not move.
+  it.skipIf(!posix)("the parent commit hard-linked to a foreign commit: refused, HEAD is where it was, the foreign file is untouched", async () => {
+    const t = await primed();
+    const tree = gitIn(t.X, ["mktree"], `100644 blob ${gitIn(t.X, ["hash-object", "-w", "--stdin"], "x\n")}\tx\n`);
+    const fc = gitIn(t.X, ["commit-tree", tree, "-m", "foreign commit"]);
+    const F = objPath(t.X, fc);
+    backdate(F);
+    fs.rmSync(objPath(t.proj, t.P));
+    fs.linkSync(F, objPath(t.proj, t.P));
+    const before = stat(F);
+    const r = await save(t);
+    expect(r.ok).toBe(false);
+    expectWholeSentences(r.reason, t.P);
+    expect(stat(F).mtimeNs).toBe(before.mtimeNs);
+    expect(stat(F).bytes).toBe(before.bytes);
+    expect(gitIn(t.proj, ["rev-parse", "HEAD"])).toBe(t.P);
+    expect(held(t.proj)).toEqual([t.P]); // the bad commit file is held, not deleted
+  });
+
+  // Spec: P.Rel.NoCorruption (D-R7-1): a pack file with link count above 1 is refused, never copied, and nothing at all is changed.
+  it.skipIf(!posix)("a pack hard-linked to an outside file: refused with nothing changed (not copied), the outside file keeps its mtime", async () => {
+    const t = await primed();
+    gitIn(t.proj, ["repack", "-a", "-d", "-q"]);
+    const pd = path.join(t.proj, ".git", "objects", "pack");
+    const pk = fs.readdirSync(pd).find((n) => n.endsWith(".pack"));
+    const O = path.join(t.out, "pack-link");
+    fs.linkSync(path.join(pd, pk), O);
+    backdate(O);
+    const gb = gitBytes(t.proj);
+    const before = stat(O);
+    const r = await save(t);
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/hard-linked/);
+    expect(diffKeys(gb, gitBytes(t.proj))).toEqual([]);
+    expect(stat(O).mtimeNs).toBe(before.mtimeNs);
+    noQuarantineLeft(t.proj);
+  });
+
+  // Spec: P.Rel.NoCorruption (D-R7-1): a link inside objects/pack is refused and not removed.
+  it.skipIf(!posix)("a symlink in objects/pack: refused, nothing changed", async () => {
+    const t = await primed();
+    const pd = path.join(t.proj, ".git", "objects", "pack");
+    fs.mkdirSync(pd, { recursive: true });
+    fs.symlinkSync(path.join(t.out, "nowhere"), path.join(pd, "pack-evil.pack"));
+    const gb = gitBytes(t.proj);
+    const r = await save(t);
+    expect(r.ok).toBe(false);
+    expect(diffKeys(gb, gitBytes(t.proj))).toEqual([]);
+  });
+
+  // Spec: P.Rel.NoCorruption (never follows a link): a clone made with hard links (git clone --local) still saves; the origin's objects are not changed.
+  it.skipIf(!posix)("a git clone (objects hard-linked to the origin) saves; the origin's object files keep their bytes", async () => {
+    const t = await primed();
+    const r0 = await save(t, "second");
+    expect(r0.ok).toBe(true);
+    const clone = path.join(t.d, "clone");
+    gitIn(t.d, ["clone", "-q", "--local", t.proj, clone]);
+    const originBefore = gitBytes(t.proj);
+    fs.writeFileSync(path.join(clone, "b.txt"), "changed in the clone\n");
+    const t2 = { ...t, proj: clone, priv: path.join(t.d, "priv-clone") };
+    const r = await save(t2, "clone save");
+    expect(r.ok, r.reason).toBe(true);
+    expect(diffKeys(originBefore, gitBytes(t.proj))).toEqual([]);
+    expect(fsckOk(clone)).toBe(true);
+    expect(fsckOk(t.proj)).toBe(true);
+  });
+});
+
+describe("D4c links and planted names under objects/ (the repo heals, nothing outside is touched)", () => {
+  // Spec: P.Rel.NoCorruption (P1/P2, never follows a link): a symlink where an unchanged blob was is removed (only the name), the blob is written back, the next save is clean.
+  it.skipIf(!posix)("a symlink at an unchanged blob: refused, the name is removed, the foreign target is untouched, the next save is clean", async () => {
+    const t = await primed();
+    const F = foreignFile(t);
+    backdate(F);
+    const before = stat(F);
+    fs.rmSync(t.Ap);
+    fs.symlinkSync(F, t.Ap);
+    const r = await save(t);
+    healedOk(r);
+    expect(stat(F)).toEqual(before);
+    expect(held(t.proj)).toEqual([t.A]); // a plain file that says what the link was (the link itself is not kept or followed)
+    expect(fs.lstatSync(t.Ap).isFile()).toBe(true); // written back from the work tree
+    await nextSaveClean(t);
+  });
+
+  // Spec: P.Rel.NoCorruption (H3): a pipe at an object name is never opened (that would hang); refused and healed.
+  it.skipIf(!posix)("a named pipe at an object: refused (not opened), healed", async () => {
+    const t = await primed();
+    fs.rmSync(t.Ap);
+    expect(spawnSync("mkfifo", [t.Ap]).status).toBe(0);
+    const r = await save(t);
+    healedOk(r);
+    expect(held(t.proj)).toEqual([t.A]);
+    await nextSaveClean(t);
+  });
+});
+
+describe("D4c every reached object is hashed, every save (D-R7-3, D-R7-4)", () => {
+  /** Overwrites a loose object in place with a same-size forged one and puts its old mtime back. */
+  function swapInPlace(file) {
+    const size = fs.statSync(file).size;
+    const old = fs.statSync(file);
+    for (let pad = 0; pad < 300; pad++) {
+      for (let level = 1; level <= 9; level++) {
+        const body = Buffer.from("FOREIGN-" + "x".repeat(pad));
+        const z = zlib.deflateSync(Buffer.concat([Buffer.from(`blob ${body.length}\0`), body]), { level });
+        if (z.length === size) {
+          fs.chmodSync(file, 0o644);
+          fs.writeFileSync(file, z);
+          fs.chmodSync(file, 0o444);
+          fs.utimesSync(file, old.atime, old.mtime);
+          return;
+        }
+      }
+    }
+    // No same-size forgery found: a different size still must not be committed over.
+    fs.chmodSync(file, 0o644);
+    fs.writeFileSync(file, zlib.deflateSync(Buffer.from("blob 8\0FOREIGN-")));
+    fs.chmodSync(file, 0o444);
+    fs.utimesSync(file, old.atime, old.mtime);
+  }
+  // Spec: P.Rel.NoCorruption (C4-4a, D-R7-3): an unchanged blob overwritten in place with its old mtime is never committed over; the repo heals.
+  it("a blob overwritten in place with the old mtime and size: refused; no foreign bytes in any commit; the next save is clean", async () => {
+    const t = await primed();
+    swapInPlace(t.Ap);
+    const forged = fs.readFileSync(t.Ap);
+    const r = await save(t);
+    healedOk(r);
+    expect(gitIn(t.proj, ["rev-parse", "HEAD^"])).toBe(t.P); // the save went on over the healed repo
+    expect(held(t.proj)).toEqual([t.A]);
+    expect(fs.readFileSync(path.join(t.proj, ".git", "gilb-quarantine", t.A)).equals(forged)).toBe(true); // the bad bytes are held, not deleted
+    noTempLeft(t.proj);
+    await nextSaveClean(t);
+    expect(plainGit(t.proj, ["cat-file", "-p", t.A])).toBe("alpha\n");
+  });
+
+  // Spec: P.Rel.NoCorruption (C4-4b, D-R7-3): the same swap done by rename of a sibling file.
+  it("a blob replaced by rename of a forged sibling with the old mtime: refused, healed", async () => {
+    const t = await primed();
+    const sib = `${t.Ap}.sib`;
+    fs.copyFileSync(t.Ap, sib);
+    swapInPlace(sib);
+    fs.utimesSync(sib, fs.statSync(t.Ap).atime, fs.statSync(t.Ap).mtime);
+    fs.renameSync(sib, t.Ap);
+    const r = await save(t);
+    healedOk(r);
+    expect(held(t.proj)).toEqual([t.A]);
+    await nextSaveClean(t);
+  });
+
+  // Spec: P.Rel.NoCorruption (C4-4e, D-R7-4): the repo's history was made by plain git, so the bridge has no saved state; the swap is caught all the same.
+  it("with no saved state (first commit by plain git): the swap is refused", async () => {
+    const t = await primed({ plainFirst: true });
+    expect(fs.existsSync(path.join(t.priv, "saved"))).toBe(false);
+    swapInPlace(t.Ap);
+    const r = await save(t);
+    healedOk(r);
+    expect(held(t.proj)).toEqual([t.A]);
+    await nextSaveClean(t);
+  });
+
+  // Spec: P.Rel.NoCorruption (D-R7-3): a forged tree of the parent is caught too (every tree the set reaches is hashed).
+  it("the parent's tree object overwritten with forged bytes: healed from the index, the save goes on", async () => {
+    const t = await primed();
+    const tree = gitIn(t.proj, ["rev-parse", "HEAD:sub"]);
+    fs.chmodSync(objPath(t.proj, tree), 0o644);
+    fs.writeFileSync(objPath(t.proj, tree), zlib.deflateSync(Buffer.from("tree 0\0")));
+    const r = await save(t);
+    healedOk(r); // rebuilt from the index (write-tree over its entries), accepted because the id is the same
+    expect(held(t.proj)).toEqual([tree]);
+    expect(fsckOk(t.proj)).toBe(true);
+  });
+});
+
+describe("D4c crafted pack (D-R7-7) and the refusal leaves .git byte-identical (D-R7-6)", () => {
+  /** A pack of one foreign object whose .idx claims `target` as that object's id (SHA-1 only), copied into the repo. */
+  function craftedPack(t, target) {
+    const g0 = gitIn(t.X, ["hash-object", "-w", "--stdin"], "FOREIGN-PACKED\n");
+    const pk = path.join(t.d, "pk");
+    fs.mkdirSync(pk);
+    const r = spawnSync("git", ["pack-objects", path.join(pk, "pk")], { cwd: t.X, input: g0 + "\n", encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
+    const h = r.stdout.trim();
+    const idxFile = path.join(pk, `pk-${h}.idx`);
+    fs.chmodSync(idxFile, 0o644);
+    const b = fs.readFileSync(idxFile);
+    const oid = Buffer.from(target, "hex");
+    for (let i = 0; i < 256; i++) b.writeUInt32BE(i >= oid[0] ? 1 : 0, 8 + i * 4);
+    oid.copy(b, 8 + 1024);
+    crypto.createHash("sha1").update(b.subarray(0, b.length - 20)).digest().copy(b, b.length - 20);
+    fs.writeFileSync(idxFile, b);
+    const pd = path.join(t.proj, ".git", "objects", "pack");
+    fs.mkdirSync(pd, { recursive: true });
+    fs.copyFileSync(path.join(pk, `pk-${h}.pack`), path.join(pd, `pk-${h}.pack`));
+    fs.copyFileSync(idxFile, path.join(pd, `pk-${h}.idx`));
+    expect(plainGit(t.proj, ["cat-file", "blob", target])).toBe("FOREIGN-PACKED\n"); // known answer: the plant works
+  }
+  // Spec: Step 1 (automatic local commit), scene C7 D4c-1 (and P.Rel.NoCorruption D-R7-7, D-R7-6): an unchanged blob that git reads only from a crafted pack (no good copy anywhere) is not
+  // committed over; the pack is not changed (no byte of .git), no unpack ran, and the refusal text is plain.
+  it("D4c-1: blob only in the crafted pack, a good copy in the work tree: healed, the pack set aside, the save goes on, nothing unpacked", async () => {
+    const t = await primed();
+    fs.rmSync(t.Ap);
+    const looseBefore = looseNames(t.proj);
+    craftedPack(t, t.A);
+    const gb = gitBytes(t.proj);
+    const calls = [];
+    const r = await saveTurnToGit({ folder: t.proj, summary: "s", turnId: "t1", env: process.env, privateDir: t.priv, onGitRun: (args) => calls.push(args[0]) });
+    healedOk(r); // the work tree has a.txt: a good loose copy is written, the crafted pack is set aside, the save goes on
+    for (const c of ["unpack-objects", "gc", "repack", "prune", "pack-objects"]) expect(calls).not.toContain(c);
+    expect(diffKeys(gb, gitBytes(t.proj)).some((k) => k.includes("objects/pack/"))).toBe(true); // the pack moved (a rename) into the quarantine...
+    expect(held(t.proj).length).toBe(1); // ...a folder named by the time, holding .pack and .idx: nothing deleted
+    expect(fsckOk(t.proj)).toBe(true);
+    expect(plainGit(t.proj, ["cat-file", "blob", t.A])).toBe("alpha\n");
+    expect(gitIn(t.proj, ["rev-parse", "HEAD^"])).toBe(t.P); // the branch moved once, over the healed repo
+    noObjectDeleted(t.proj, looseBefore);
+    noTempLeft(t.proj);
+    await nextSaveClean(t);
+  });
+  // Spec: P.Rel.NoCorruption (D-R7-7): the NEW blob (b.txt's) sits in a crafted pack, so git add skips writing it; its hash is still checked.
+  it("the new blob already 'exists' in a crafted pack: healed from the work tree, the save goes on with the right bytes", async () => {
+    const t = await primed();
+    craftedPack(t, gitIn(t.proj, ["hash-object", "--stdin"], "beta-2\n"));
+    const gb = gitBytes(t.proj);
+    const r = await save(t);
+    healedOk(r); // b.txt's blob is rebuilt from the work tree; the crafted pack is set aside
+    expect(fsckOk(t.proj)).toBe(true);
+    expect(plainGit(t.proj, ["show", "HEAD:b.txt"])).toBe("beta-2\n");
+    expect(diffKeys(gb, gitBytes(t.proj)).length).toBeGreaterThan(0);
+  });
+  // Spec: P.Rel.NoCorruption (D-R7-6): a refusal for a secret-free reason leaves index, ORIG_HEAD, refs and the object list as they were.
+  it("a refusal because of a lock another git holds changes nothing in .git", async () => {
+    const t = await primed();
+    fs.writeFileSync(path.join(t.proj, ".git", "index.lock"), "");
+    const gb = gitBytes(t.proj);
+    const r = await save(t);
+    expect(r.ok).toBe(false);
+    expect(diffKeys(gb, gitBytes(t.proj))).toEqual([]);
+    expect(fs.existsSync(path.join(t.proj, ".git", "ORIG_HEAD"))).toBe(false);
+  });
+});
+
+/** A SHA-1 pack and its v2 index built by hand: `entries` are { id, raw } (raw = the entry's bytes as stored in the pack). The index may name ids the entries do not hash to. */
+function buildPack(entries) {
+  const crc32 = (buf) => {
+    let crc = 0xffffffff;
+    for (const x of buf) {
+      crc ^= x;
+      for (let k = 0; k < 8; k++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  };
+  const u32 = (n) => Buffer.from([(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]);
+  const head = Buffer.concat([Buffer.from("PACK"), u32(2), u32(entries.length)]);
+  let off = head.length;
+  const placed = entries.map((e) => {
+    const at = off;
+    off += e.raw.length;
+    return { ...e, at, crc: crc32(e.raw) };
+  });
+  const body = Buffer.concat([head, ...entries.map((e) => e.raw)]);
+  const packSha = crypto.createHash("sha1").update(body).digest();
+  const pack = Buffer.concat([body, packSha]);
+  const sorted = [...placed].sort((a, b) => (a.id < b.id ? -1 : 1));
+  const fan = Buffer.concat(Array.from({ length: 256 }, (_, i) => u32(sorted.filter((e) => parseInt(e.id.slice(0, 2), 16) <= i).length)));
+  const idxBody = Buffer.concat([Buffer.from([0xff, 0x74, 0x4f, 0x63]), u32(2), fan, ...sorted.map((e) => Buffer.from(e.id, "hex")), ...sorted.map((e) => u32(e.crc)), ...sorted.map((e) => u32(e.at)), packSha]);
+  const idx = Buffer.concat([idxBody, crypto.createHash("sha1").update(idxBody).digest()]);
+  return { pack, idx, name: `pk-${packSha.toString("hex")}` };
+}
+const entryHead = (type, size) => {
+  const out = [];
+  let b = (type << 4) | (size & 15);
+  size >>>= 4;
+  while (size > 0) {
+    out.push(b | 0x80);
+    b = size & 0x7f;
+    size >>>= 7;
+  }
+  out.push(b);
+  return Buffer.from(out);
+};
+const plantPack = (t, built) => {
+  const pd = path.join(t.proj, ".git", "objects", "pack");
+  fs.mkdirSync(pd, { recursive: true });
+  fs.writeFileSync(path.join(pd, `${built.name}.pack`), built.pack);
+  fs.writeFileSync(path.join(pd, `${built.name}.idx`), built.idx);
+  return pd;
+};
+/** The git commands (first word) a save ran. */
+const savedWithCalls = async (t, summary = "save") => {
+  const calls = [];
+  const r = await saveTurnToGit({ folder: t.proj, summary, turnId: `t${Math.random()}`, env: process.env, privateDir: t.priv, onGitRun: (args) => calls.push(args[0]) });
+  return { r, calls };
+};
+const packFilesOf = (proj) => fs.readdirSync(path.join(proj, ".git", "objects", "pack")).filter((n) => /\.(pack|idx)$/.test(n));
+
+describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a plain rename", () => {
+  /** A pack of one foreign blob whose index says it is `target` (the same plant as above). */
+  function liePack(t, target) {
+    const body = Buffer.from("FOREIGN-PACKED\n");
+    const raw = Buffer.concat([entryHead(3, body.length), zlib.deflateSync(body)]);
+    const built = buildPack([{ id: target, raw }]);
+    plantPack(t, built);
+    return { ...built, foreignId: gitIn(t.X, ["hash-object", "--stdin"], "FOREIGN-PACKED\n") };
+  }
+  const quarantineRoot = (proj) => path.join(proj, ".git", "gilb-quarantine");
+  const heldFiles = (proj) => (fs.existsSync(quarantineRoot(proj)) ? fs.readdirSync(quarantineRoot(proj)).flatMap((d) => fs.readdirSync(path.join(quarantineRoot(proj), d)).map((f) => `${d}/${f}`)) : []);
+  // Spec: Step 1 (automatic local commit), scene C7 D4c-2 (and P.Rel.NoCorruption): a good loose copy exists under a crafted pack's lie. The pack set is renamed into .git/gilb-quarantine/<UTC time>/,
+  // fsck is clean, the save goes on (no refusal), and the next save works and commits the work tree's bytes.
+  it("a pack with a bad object whose good copy is loose: the pack set is renamed away, fsck is clean, the save goes on, the next save works", async () => {
+    const t = await primed();
+    const looseBefore = looseNames(t.proj);
+    const planted = liePack(t, t.A);
+    expect(plainGit(t.proj, ["cat-file", "blob", t.A])).toBe("FOREIGN-PACKED\n"); // known answer: git reads the pack first
+    expect(fsckOk(t.proj)).toBe(false); // the plant is real: git itself finds the bad entry
+    const outside = fs.readdirSync(t.d).sort();
+    const xBefore = sha(fs.readFileSync(path.join(t.X, ".git", "HEAD")));
+    const packBytes = sha(fs.readFileSync(path.join(t.proj, ".git", "objects", "pack", `${planted.name}.pack`)));
+    const { r, calls } = await savedWithCalls(t);
+    healedOk(r); // no refusal: the pack is set aside and the save goes on
+    for (const c of ["unpack-objects", "gc", "repack", "prune", "pack-objects"]) expect(calls).not.toContain(c);
+    expect(r.healed.join(" ")).toMatch(/gilb-quarantine\/\d{4}-\d\d-\d\dT[\d-]+Z/);
+    expect(packFilesOf(t.proj)).toEqual([]);
+    const heldNow = heldFiles(t.proj);
+    expect(heldNow.map((f) => f.split("/")[1]).sort()).toEqual([`${planted.name}.idx`, `${planted.name}.pack`]);
+    expect(sha(fs.readFileSync(path.join(quarantineRoot(t.proj), heldNow.find((f) => f.endsWith(".pack")))))).toBe(packBytes); // a rename: the same bytes
+    expect(fsckOk(t.proj)).toBe(true);
+    expect(gitIn(t.proj, ["rev-parse", "HEAD^"])).toBe(t.P); // the save went on over the healed repo
+    noObjectDeleted(t.proj, looseBefore);
+    expect(plainGit(t.proj, ["cat-file", "blob", t.A])).toBe("alpha\n");
+    expect(() => plainGit(t.proj, ["cat-file", "-e", planted.foreignId])).toThrow(); // the foreign bytes did not enter the repo
+    expect(fs.existsSync(path.join(t.proj, ".git", "ORIG_HEAD"))).toBe(false);
+    expect(fs.readdirSync(t.d).sort()).toEqual(outside);
+    expect(sha(fs.readFileSync(path.join(t.X, ".git", "HEAD")))).toBe(xBefore);
+    expect(fs.readFileSync(path.join(t.proj, "a.txt"), "utf8")).toBe("alpha\n");
+    // The next save works; the pack set is still held; the commit carries the right bytes.
+    const r2 = await save(t, "next");
+    expect(r2.ok, r2.reason).toBe(true);
+    expect(fsckOk(t.proj)).toBe(true);
+    expect(heldFiles(t.proj)).toEqual(heldNow);
+    expect(plainGit(t.proj, ["show", "HEAD:a.txt"])).toBe("alpha\n");
+    expect(plainGit(t.proj, ["show", "HEAD:b.txt"])).toBe("beta-2\n");
+    expect(fs.readFileSync(path.join(t.proj, "a.txt"), "utf8")).toBe("alpha\n");
+  });
+
+  // Spec: P.Rel.NoCorruption (D4c-2): the good copy of the bad object may be in ANOTHER pack, not only loose.
+  it("the good copy is in another pack: the bad pack is set aside, the repo is whole", async () => {
+    const t = await primed();
+    fs.rmSync(objPath(t.proj, t.A)); // no loose copy; the good one goes into a second, honest pack
+    const good = Buffer.concat([entryHead(3, 6), zlib.deflateSync(Buffer.from("alpha\n"))]);
+    const honest = buildPack([{ id: t.A, raw: good }]);
+    const lying = liePack(t, t.A);
+    plantPack(t, honest);
+    const { r } = await savedWithCalls(t);
+    healedOk(r);
+    expect(packFilesOf(t.proj).sort()).toEqual([`${honest.name}.idx`, `${honest.name}.pack`].sort());
+    expect(heldFiles(t.proj).map((f) => f.split("/")[1]).sort()).toEqual([`${lying.name}.idx`, `${lying.name}.pack`]);
+    expect(fsckOk(t.proj)).toBe(true);
+    expect(plainGit(t.proj, ["cat-file", "blob", t.A])).toBe("alpha\n");
+    await nextSaveClean(t);
+  });
+
+  // Spec: P.Rel.NoCorruption (D4c-2, D-R7-1): the sweep ran before anything else. A loose object hard-linked to a file outside is taken out of the
+  // sharing first, so no later step reaches the outside file.
+  it.skipIf(!posix)("the sweep comes first: a hard-linked loose object's outside file keeps its mtime and bytes", async () => {
+    const t = await primed();
+    const C = gitIn(t.proj, ["rev-parse", "HEAD:sub/c.txt"]);
+    const Cp = objPath(t.proj, C);
+    const O = path.join(t.out, "copy");
+    fs.copyFileSync(Cp, O);
+    fs.chmodSync(O, 0o644);
+    fs.rmSync(Cp);
+    fs.linkSync(O, Cp);
+    backdate(O);
+    liePack(t, t.A);
+    const before = stat(O);
+    const { r } = await savedWithCalls(t);
+    healedOk(r);
+    expect(stat(O).mtimeNs).toBe(before.mtimeNs);
+    expect(stat(O).bytes).toBe(before.bytes);
+    expect(fs.lstatSync(Cp).nlink).toBe(1);
+    await nextSaveClean(t);
+  });
+
+  // Spec: P.Rel.NoCorruption (D4c-2): one object of the pack (D) has no other copy. Nothing moves (no byte of .git changes), the text is whole
+  // sentences ending in the next step, and the save is refused.
+  it("a pack holding an object with no other copy: nothing is moved, the refusal ends in the next step", async () => {
+    const t = await primed();
+    const D = gitIn(t.proj, ["rev-parse", "HEAD:sub/c.txt"]);
+    fs.rmSync(objPath(t.proj, D)); // D has no good copy (its work-tree file is edited below); A has one
+    fs.writeFileSync(path.join(t.proj, "sub", "c.txt"), "gamma, edited\n");
+    const forgedBase = Buffer.from("FORGED"); // 6 bytes, like "alpha\n"
+    const baseRaw = Buffer.concat([entryHead(3, 6), zlib.deflateSync(forgedBase)]);
+    const delta = Buffer.concat([Buffer.from([6, 11, 0x90, 6, 5]), Buffer.from("EXTRA")]); // copy all 6 base bytes, then insert EXTRA
+    const deltaRaw = Buffer.concat([entryHead(7, delta.length), Buffer.from(t.A, "hex"), zlib.deflateSync(delta)]);
+    plantPack(t, buildPack([{ id: t.A, raw: baseRaw }, { id: D, raw: deltaRaw }]));
+    expect(plainGit(t.proj, ["cat-file", "blob", t.A])).toBe("FORGED"); // known answers: the plant works
+    expect(plainGit(t.proj, ["cat-file", "blob", D])).toBe("FORGEDEXTRA");
+    expect(fsckOk(t.proj)).toBe(false);
+    const gb = gitBytes(t.proj);
+    const { r, calls } = await savedWithCalls(t);
+    expect(r.ok).toBe(false);
+    expect(calls).not.toContain("unpack-objects");
+    // A has a good loose copy already, so nothing is written; the pack and everything else are where they were.
+    expect(diffKeys(gb, gitBytes(t.proj))).toEqual([]);
+    expect(heldFiles(t.proj)).toEqual([]);
+    expect(gitIn(t.proj, ["rev-parse", "HEAD"])).toBe(t.P);
+    expect(plainGit(t.proj, ["cat-file", "blob", D])).toBe("FORGEDEXTRA"); // the pack is where it was
+    expectWholeSentences(r.reason);
+    expect(r.reason).toMatch(/the same pack holds 1 object that has no other copy on this computer, so the bridge did not move the pack and changed nothing/);
+    expect(fs.existsSync(path.join(t.proj, ".git", "ORIG_HEAD"))).toBe(false);
+  });
+
+  // Spec: P.Rel.NoCorruption (D4c-2): fsck must be clean after the move. Another fault in the repo (a branch that points at nothing) keeps it
+  // unclean, so the pack set goes back byte for byte and the save is refused with the next step.
+  it("fsck not clean after the move: the pack set is put back as it was, refused, nothing held", async () => {
+    const t = await primed();
+    liePack(t, t.A);
+    fs.writeFileSync(path.join(t.proj, ".git", "refs", "heads", "broken"), `${"ab".repeat(20)}\n`);
+    const gb = gitBytes(t.proj);
+    const { r } = await savedWithCalls(t);
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/the pack was put back as it was/);
+    expectWholeSentences(r.reason);
+    expect(diffKeys(gb, gitBytes(t.proj))).toEqual([]);
+    expect(heldFiles(t.proj)).toEqual([]);
+    expect(fs.existsSync(quarantineRoot(t.proj))).toBe(false);
+  });
+
+  // Spec: P.Rel.NoCorruption (D4c-2): a pack someone asked to keep is part of the pack set and moves with it.
+  it("a .keep file is part of the pack set", async () => {
+    const t = await primed();
+    const planted = liePack(t, t.A);
+    fs.writeFileSync(path.join(t.proj, ".git", "objects", "pack", `${planted.name}.keep`), "");
+    const { r } = await savedWithCalls(t);
+    healedOk(r);
+    expect(fs.readdirSync(path.join(t.proj, ".git", "objects", "pack"))).toEqual([]);
+    expect(heldFiles(t.proj).map((f) => f.split("/")[1]).sort()).toEqual([`${planted.name}.idx`, `${planted.name}.keep`, `${planted.name}.pack`]);
+    expect(fsckOk(t.proj)).toBe(true);
+  });
+});
+
+describe("C4 4a/4c/4d: a damaged object is healed from a verified copy, or set aside in .git/gilb-quarantine/<id> with one whole refusal sentence", () => {
+  const rnd = (n) => {
+    let a = 12345,
+      o = "";
+    for (let i = 0; i < n; i++) {
+      a = (Math.imul(a, 1103515245) + 12345) >>> 0;
+      o += String.fromCharCode(97 + ((a >>> 16) % 26));
+    }
+    return o;
+  };
+  /** Overwrites a loose object of `type` in place with a forged one of the same compressed size, and puts the old mtime back. */
+  function forgeSameSize(file, type) {
+    const size = fs.statSync(file).size;
+    const old = fs.statSync(file);
+    for (const pre of ["FOREIGN-", "FOREIGN", "F"])
+      for (let pad = 0; pad < 400; pad++)
+        for (let level = 1; level <= 9; level++) {
+          const body = Buffer.from(pre + rnd(pad));
+          const z = zlib.deflateSync(Buffer.concat([Buffer.from(`${type} ${body.length}\0`), body]), { level });
+          if (z.length === size) {
+            fs.chmodSync(file, 0o644);
+            fs.writeFileSync(file, z);
+            fs.chmodSync(file, 0o444);
+            fs.utimesSync(file, old.atime, old.mtime);
+            return;
+          }
+        }
+    throw new Error("no same-size forgery found"); // not a code defect: the plant could not be made
+  }
+  /** The refusal path of Question 1 (no good copy): the bad file is in the quarantine (its bytes kept), the text names the object, the repo is no worse, the next save says the same. */
+  async function expectSetAsideAndRefused(t, id, forgedBytes, { what, why = /does not hash back to its id/ }) {
+    const headBefore = fs.readFileSync(path.join(t.proj, ".git", "refs", "heads", "main"), "utf8").trim();
+    const fsckBefore = fsckFindings(t.proj);
+    const r = await save(t);
+    expect(r.ok).toBe(false);
+    expectWholeSentences(r.reason, id);
+    expect(r.reason).toMatch(what);
+    expect(r.reason).toMatch(why);
+    expect(r.reason).toMatch(/found no good copy of it on this computer, so the bridge set the damaged file aside in \.git\/gilb-quarantine\//);
+    expect(held(t.proj)).toEqual([id]); // the quarantine holds it ...
+    expect(fs.readFileSync(path.join(t.proj, ".git", "gilb-quarantine", id)).equals(forgedBytes)).toBe(true); // ... byte for byte: nothing was deleted
+    expect(fs.readFileSync(path.join(t.proj, ".git", "refs", "heads", "main"), "utf8").trim()).toBe(headBefore); // the branch did not move
+    expect(fs.existsSync(path.join(t.proj, ".git", "ORIG_HEAD"))).toBe(false);
+    noTempLeft(t.proj);
+    // fsck: only the one object we set aside is in it (no other finding).
+    const after = fsckFindings(t.proj);
+    expect(after.length).toBeGreaterThan(0);
+    for (const line of after) expect(line.includes(id) || /No default references|^broken link from|^dangling /.test(line), line).toBe(true); // ("broken link from <parent>" is the first line of the finding that names the object)
+    expect(after.length).toBeLessThanOrEqual(fsckBefore.length + 1);
+    // The second save refuses clearly too (never "git failed"), and changes nothing more.
+    const r2 = await save(t, "again");
+    expect(r2.ok).toBe(false);
+    expectWholeSentences(r2.reason, id);
+    expect(r2.reason).not.toMatch(/git failed|too-short|not a valid object/);
+    expect(r2.reason).toMatch(/set aside earlier in \.git\/gilb-quarantine\//);
+    expect(held(t.proj)).toEqual([id]);
+    expect(fsckFindings(t.proj)).toEqual(after);
+    expect(fs.readFileSync(path.join(t.proj, "b.txt"), "utf8")).toBe("beta-2\n");
+    return r;
+  }
+  // Spec: Step 1 (automatic local commit), scene C4 4d: the last save's own record is overwritten (same size, old mtime) and nothing else has a copy of a commit.
+  // Question 1, option 1: the bad file is moved into .git/gilb-quarantine/<id>, the save is refused with one whole sentence that names the object, the
+  // branch is not moved, and the next save gives the same clear refusal. Before: the text was cut mid-sentence and the file was removed with nothing put back.
+  it("4d: a damaged last-save record with no copy: set aside in the quarantine, one whole refusal sentence, the branch stays, the next save says the same", async () => {
+    const t = await primed();
+    forgeSameSize(objPath(t.proj, t.P), "commit");
+    const forged = fs.readFileSync(objPath(t.proj, t.P));
+    expect(fsckFindings(t.proj).length).toBeGreaterThan(0); // the plant is real
+    await expectSetAsideAndRefused(t, t.P, forged, { what: /^The record of your last save is damaged: object /});
+  });
+  // Spec: Step 1 (automatic local commit), scene C4 4c: the parent's tree `sub` is overwritten with same-size foreign bytes. Before: git read it first and said
+  // "too-short tree object" (raw git text). Now the tree is checked before git parses it, rebuilt from the index, accepted only with the same id, the bad file
+  // is set aside in .git/gilb-quarantine/<id>, and the save goes on: no refusal, fsck clean, a second save works.
+  it("4c: a forged parent tree is healed from the index and the save goes on (no raw git text), fsck is clean, a second save works", async () => {
+    const t = await primed();
+    const tree = gitIn(t.proj, ["rev-parse", "HEAD:sub"]);
+    forgeSameSize(objPath(t.proj, tree), "tree");
+    const forged = fs.readFileSync(objPath(t.proj, tree));
+    expect(fsckFindings(t.proj).length).toBeGreaterThan(0);
+    const head = gitIn(t.proj, ["rev-parse", "HEAD"]);
+    const r = await save(t);
+    expect(r.ok, r.reason).toBe(true); // the save went through
+    expect(r.healed.join(" ")).toContain(tree);
+    expect(gitIn(t.proj, ["rev-parse", "HEAD^"])).toBe(head);
+    expect(fsckOk(t.proj)).toBe(true); // git fsck --full exits 0
+    expect(held(t.proj)).toEqual([tree]);
+    expect(fs.readFileSync(path.join(t.proj, ".git", "gilb-quarantine", tree)).equals(forged)).toBe(true);
+    expect(plainGit(t.proj, ["cat-file", "-p", "HEAD:sub"])).toMatch(/c\.txt/);
+    noTempLeft(t.proj);
+    fs.writeFileSync(path.join(t.proj, "b.txt"), "beta-3\n");
+    const r2 = await save(t, "second");
+    expect(r2.ok && r2.commit, r2.reason).toBeTruthy();
+    expect(fsckOk(t.proj)).toBe(true);
+  });
+  // Spec: Step 1 (automatic local commit), scene C4 4c: the same forged tree, but the index cannot rebuild it (sub/c.txt was edited and staged): no copy exists,
+  // so Question 1 applies: the tree is set aside, one whole refusal sentence names it, the branch stays, and the next save refuses the same way.
+  it("4c: a forged parent tree the index cannot rebuild: set aside, one whole refusal sentence, never the raw git text, the next save says the same", async () => {
+    const t = await primed();
+    const tree = gitIn(t.proj, ["rev-parse", "HEAD:sub"]);
+    forgeSameSize(objPath(t.proj, tree), "tree");
+    const forged = fs.readFileSync(objPath(t.proj, tree));
+    fs.writeFileSync(path.join(t.proj, "sub", "c.txt"), "gamma, edited\n");
+    gitIn(t.proj, ["add", "sub/c.txt"]); // the index now holds a different sub tree: its entries cannot make the old id
+    await expectSetAsideAndRefused(t, tree, forged, { what: /^A part of the saved history of this project is damaged: object /});
+  });
+  // Spec: Step 1 (automatic local commit), scene C4 4a: a damaged blob is named by its file's path; the damaged copy is replaced from the work-tree file, the bad file is
+  // set aside, and the save goes on.
+  it("4a: a damaged blob is healed from the file, the bad copy is in the quarantine, and the save goes on", async () => {
+    const t = await primed();
+    forgeSameSize(t.Ap, "blob");
+    const forged = fs.readFileSync(t.Ap);
+    const r = await save(t);
+    healedOk(r);
+    expect(fs.readFileSync(path.join(t.proj, ".git", "gilb-quarantine", t.A)).equals(forged)).toBe(true);
+    expect(plainGit(t.proj, ["cat-file", "blob", t.A])).toBe("alpha\n");
+    await nextSaveClean(t);
+  });
+  // Spec: Step 1 (automatic local commit), scene C4 4d (blob): the work-tree file no longer matches the saved blob (edited), so there is no good copy. Question 1:
+  // the bad file is set aside, the refusal names the object, the branch stays.
+  it("4d: a damaged blob whose file was edited since: no copy, set aside, one whole refusal sentence, the next save says the same", async () => {
+    const t = await primed();
+    forgeSameSize(t.Ap, "blob");
+    const forged = fs.readFileSync(t.Ap);
+    fs.writeFileSync(path.join(t.proj, "a.txt"), "alpha-edited\n");
+    await expectSetAsideAndRefused(t, t.A, forged, { what: /^The saved copy of your file "a\.txt" is damaged: object /});
+    expect(fs.readFileSync(path.join(t.proj, "a.txt"), "utf8")).toBe("alpha-edited\n");
+  });
+  // Spec: Step 1 (automatic local commit), scene C4 4d (link): a symlink where the last-save record was has no good copy; the link is set aside (a plain file says
+  // what it was), nothing outside is touched, the branch stays.
+  it.skipIf(!posix)("4d: a link where the last-save record was: no copy, set aside, the foreign file is untouched, the next save says the same", async () => {
+    const t = await primed();
+    const F = foreignFile(t);
+    backdate(F);
+    const before = stat(F);
+    fs.rmSync(objPath(t.proj, t.P));
+    fs.symlinkSync(F, objPath(t.proj, t.P));
+    const r = await save(t);
+    expect(r.ok).toBe(false);
+    expectWholeSentences(r.reason, t.P);
+    expect(held(t.proj)).toEqual([t.P]);
+    expect(fs.readFileSync(path.join(t.proj, ".git", "gilb-quarantine", t.P), "utf8")).toMatch(/symbolic link/);
+    expect(stat(F)).toEqual(before);
+    expect(fs.readFileSync(path.join(t.proj, ".git", "refs", "heads", "main"), "utf8").trim()).toBe(t.P);
+    const r2 = await save(t, "again");
+    expect(r2.ok).toBe(false);
+    expectWholeSentences(r2.reason, t.P);
+    expect(stat(F)).toEqual(before);
+  });
+});
+
+describe("D4c a good save", () => {
+  // Spec: P.Rel.NoCorruption: a normal save leaves a whole repo, no quarantine behind, no ORIG_HEAD, the index equal to the new commit, the branch moved once.
+  it("saves, fscks clean, leaves no quarantine and no ORIG_HEAD, and the index matches the commit", async () => {
+    const t = await primed();
+    const r = await save(t);
+    expect(r.ok && r.commit).toBeTruthy();
+    expect(fsckOk(t.proj)).toBe(true);
+    noQuarantineLeft(t.proj);
+    expect(fs.existsSync(path.join(t.proj, ".git", "ORIG_HEAD"))).toBe(false);
+    expect(plainGit(t.proj, ["status", "--porcelain"]).trim()).toBe("");
+    expect(plainGit(t.proj, ["rev-parse", "HEAD"]).trim()).toBe(r.commit);
+    expect(plainGit(t.proj, ["rev-parse", "HEAD^"]).trim()).toBe(t.P);
+  });
+  // Spec: P.Rel.NoCorruption: a flagged secret never enters the repo (it stays in the quarantine, which is deleted).
+  it("a secret kept out is not left as an object in .git", async () => {
+    const t = await primed();
+    const secret = "-----BEGIN RSA PRIVATE KEY-----\nSECRETSECRETSECRET\n";
+    fs.writeFileSync(path.join(t.proj, "notes.txt"), secret);
+    const id = gitIn(t.proj, ["hash-object", "--stdin"], secret);
+    const r = await save(t);
+    expect(r.ok, r.reason).toBe(true);
+    expect(fs.existsSync(objPath(t.proj, id))).toBe(false);
+  });
+  // Spec: P.Rel.NoCorruption: the repo's own hash is read from extensions.objectFormat; a SHA-256 repo saves and its hard-linked object is re-owned with the right hash.
+  it.skipIf(!posix)("a SHA-256 repo: saves; a hard-linked object of the right bytes is re-owned", async () => {
+    let t;
+    try {
+      t = await primed({ sha256: true });
+    } catch {
+      return; // this git cannot make a SHA-256 repo
+    }
+    expect(objectFormatOf(path.join(t.proj, ".git"))).toBe("sha256");
+    const O = path.join(t.out, "copy");
+    fs.copyFileSync(t.Ap, O);
+    fs.chmodSync(O, 0o644);
+    fs.rmSync(t.Ap);
+    fs.linkSync(O, t.Ap);
+    backdate(O);
+    const before = stat(O);
+    const r = await save(t);
+    expect(r.ok, r.reason).toBe(true);
+    expect(stat(O).mtimeNs).toBe(before.mtimeNs);
+    expect(fs.lstatSync(t.Ap).nlink).toBe(1);
+    expect(fsckOk(t.proj)).toBe(true);
+  });
+});
+
+describe("D4c units", () => {
+  // Spec: P.Rel.NoCorruption: the verifier hashes objects as git prints them, whatever the chunking of the output.
+  it("objectBatchVerifier: right objects pass, a wrong body or a missing object is named, odd chunk sizes do not matter", () => {
+    const mk = (type, body) => {
+      const b = Buffer.from(body);
+      return { id: crypto.createHash("sha1").update(Buffer.concat([Buffer.from(`${type} ${b.length}\0`), b])).digest("hex"), type, b };
+    };
+    const a = mk("blob", "hello\n");
+    const e = mk("blob", "");
+    const c = mk("blob", "x".repeat(100000));
+    const wrongId = crypto.createHash("sha1").update("nope").digest("hex");
+    const ids = [a.id, e.id, c.id, wrongId, "0".repeat(40)];
+    const out = Buffer.concat([
+      Buffer.from(`${a.id} blob ${a.b.length}\n`), a.b, Buffer.from("\n"),
+      Buffer.from(`${e.id} blob 0\n\n`),
+      Buffer.from(`${c.id} blob ${c.b.length}\n`), c.b, Buffer.from("\n"),
+      Buffer.from(`${wrongId} blob 5\n`), Buffer.from("other"), Buffer.from("\n"),
+      Buffer.from(`${"0".repeat(40)} missing\n`),
+    ]);
+    for (const step of [1, 7, 4096, out.length]) {
+      const v = objectBatchVerifier(ids, () => "sha1");
+      for (let i = 0; i < out.length; i += step) v.push(out.subarray(i, i + step));
+      const r = v.finish();
+      expect(r.error).toBeNull();
+      expect(r.bad.map((x) => `${x.id.slice(0, 6)}:${x.why}`)).toEqual([`${wrongId.slice(0, 6)}:does not hash back to its id`, "000000:is missing"]);
+    }
+    const short = objectBatchVerifier(ids, () => "sha1");
+    short.push(out.subarray(0, 30));
+    expect(short.finish().error).toMatch(/could not be read back/);
+  });
+  // Spec: P.Rel.NoCorruption (C4-4d): a shortened message is cut only at a sentence end, and the last (next-step) sentence stays.
+  it("clipToSentences: a short text is unchanged; a long one loses whole middle sentences and keeps the first and the last", () => {
+    expect(clipToSentences("One. Two.", 100)).toBe("One. Two.");
+    const text = "First sentence here. The second is long enough to be dropped from the middle. Third. Last: do this next.";
+    const out = clipToSentences(text, 60);
+    expect(out).toBe("First sentence here. Last: do this next.");
+    for (const x of out.split(/(?<=[.!?])\s+/)) expect(x).toMatch(/[.!?]$/);
+    expect(out.endsWith("Last: do this next.")).toBe(true);
+    // Dots inside names are not sentence ends.
+    expect(clipToSentences("Bad .git/objects/4a/58.txt is damaged. Middle middle middle middle. Do this.", 50)).toBe("Bad .git/objects/4a/58.txt is damaged. Do this.");
+    // A last sentence longer than the limit is kept whole, never cut.
+    const longLast = `Short. ${"word ".repeat(30).trim()}.`;
+    expect(clipToSentences(longLast, 20)).toBe(longLast.replace("Short. ", "") );
+    expect(clipToSentences("", 5)).toBe("");
+  });
+  // Spec: P.Rel.NoCorruption (never overwrite): moving the quarantine into the repo skips an object that exists, moves only the ids kept, and refuses a link as the target folder.
+  it.skipIf(!posix)("adoptQuarantineObjects: no overwrite, only kept ids, a linked target folder is refused", () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-adopt-"));
+    temps.push(d);
+    const q = path.join(d, "q");
+    const real = path.join(d, "objects");
+    fs.mkdirSync(path.join(q, "ab"), { recursive: true });
+    fs.mkdirSync(path.join(real, "ab"), { recursive: true });
+    fs.writeFileSync(path.join(q, "ab", "new1"), "NEW");
+    fs.writeFileSync(path.join(q, "ab", "old1"), "FROM-QUARANTINE");
+    fs.writeFileSync(path.join(q, "ab", "drop1"), "NOT KEPT");
+    fs.writeFileSync(path.join(real, "ab", "old1"), "ALREADY-THERE");
+    expect(adoptQuarantineObjects(q, real, new Set(["abnew1", "abold1"]))).toBe(1);
+    expect(fs.readFileSync(path.join(real, "ab", "old1"), "utf8")).toBe("ALREADY-THERE");
+    expect(fs.readFileSync(path.join(real, "ab", "new1"), "utf8")).toBe("NEW");
+    expect(fs.existsSync(path.join(real, "ab", "drop1"))).toBe(false);
+    fs.mkdirSync(path.join(q, "cd"));
+    fs.writeFileSync(path.join(q, "cd", "x1"), "X");
+    fs.symlinkSync(d, path.join(real, "cd"));
+    expect(() => adoptQuarantineObjects(q, real, new Set(["cdx1"]))).toThrow(/not a plain folder/);
+  });
+  // Spec: P.Rel.NoCorruption: the sweep reports a hash-mismatching hard link, and leaves a repo with none alone.
+  it.skipIf(!posix)("sweepObjectFiles: a clean repo has no problems; a hard-linked foreign object is a removable problem", async () => {
+    const t = await primed();
+    expect(sweepObjectFiles(path.join(t.proj, ".git"), "sha1")).toEqual({ problems: [], reowned: 0 });
+    const F = foreignFile(t);
+    fs.rmSync(t.Ap);
+    fs.linkSync(F, t.Ap);
+    const s = sweepObjectFiles(path.join(t.proj, ".git"), "sha1");
+    expect(s.problems.map((p) => [p.id, p.removable])).toEqual([[t.A, true]]);
+  });
+});
