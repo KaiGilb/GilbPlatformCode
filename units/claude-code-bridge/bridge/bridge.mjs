@@ -4959,6 +4959,73 @@ export function realSelfTest(p) {
 const RELAY_SCRIPT = `
 var ALLOW = __ALLOW__;
 var BUILD = __BUILD__;
+var SHIP = __SHIP__;
+// 0.5.0: the relay key lives ONLY in this window (a closure, mirrored in this origin's sessionStorage so a reload keeps it). It is never posted to the opener:
+// the pairing answer is stripped of it before it is forwarded. The proof headers (x-gilb-relay-ts/-nonce/-mac) are made here, for the ship origin's page only.
+var keys = {};
+var STORE = "gilb-relay-keys";
+try { var saved = JSON.parse(sessionStorage.getItem(STORE) || "{}"); if (saved && typeof saved === "object") keys = saved; } catch (e) {}
+function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+var K = [], H0 = [];
+(function () {
+  var found = 0, c = 2;
+  while (found < 64) {
+    var prime = true;
+    for (var d = 2; d * d <= c; d++) if (c % d === 0) { prime = false; break; }
+    if (prime) { if (found < 8) H0.push((Math.pow(c, 0.5) * 4294967296) | 0); K.push((Math.pow(c, 1 / 3) * 4294967296) | 0); found++; }
+    c++;
+  }
+})();
+// SHA-256 and HMAC written out: crypto.subtle is not there on every page that is not https, and the proof must work in Safari.
+function sha256(msg) {
+  var l = msg.length, padLen = ((l + 9 + 63) >> 6) << 6;
+  var buf = new Uint8Array(padLen); buf.set(msg); buf[l] = 128;
+  var dv = new DataView(buf.buffer);
+  dv.setUint32(padLen - 8, Math.floor(l / 536870912)); dv.setUint32(padLen - 4, (l << 3) >>> 0);
+  var H = H0.slice(), w = new Array(64), i, off;
+  for (off = 0; off < padLen; off += 64) {
+    for (i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+    for (i = 16; i < 64; i++) {
+      var s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3), s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    var a = H[0], b = H[1], c2 = H[2], d2 = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+    for (i = 0; i < 64; i++) {
+      var t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) | 0;
+      var t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c2) ^ (b & c2))) | 0;
+      h = g; g = f; f = e; e = (d2 + t1) | 0; d2 = c2; c2 = b; b = a; a = (t1 + t2) | 0;
+    }
+    var v = [a, b, c2, d2, e, f, g, h];
+    for (i = 0; i < 8; i++) H[i] = (H[i] + v[i]) | 0;
+  }
+  var out = new Uint8Array(32), od = new DataView(out.buffer);
+  for (i = 0; i < 8; i++) od.setUint32(i * 4, H[i] >>> 0);
+  return out;
+}
+function hmac(key, msg) {
+  var k = new Uint8Array(64); k.set(key.length > 64 ? sha256(key) : key);
+  var ip = new Uint8Array(64 + msg.length), op = new Uint8Array(96), i;
+  for (i = 0; i < 64; i++) { ip[i] = k[i] ^ 54; op[i] = k[i] ^ 92; }
+  ip.set(msg, 64); op.set(sha256(ip), 64);
+  return sha256(op);
+}
+function toHex(b) { var s = ""; for (var i = 0; i < b.length; i++) s += (b[i] < 16 ? "0" : "") + b[i].toString(16); return s; }
+function fromHex(s) { var b = new Uint8Array(s.length / 2); for (var i = 0; i < b.length; i++) b[i] = parseInt(s.substr(i * 2, 2), 16); return b; }
+var enc = new TextEncoder();
+function sha256Hex(text) { return toHex(sha256(enc.encode(text))); }
+function remember(secret, key) {
+  keys[sha256Hex(secret)] = key;
+  try { sessionStorage.setItem(STORE, JSON.stringify(keys)); } catch (e) {}
+}
+// The proof for one relayed request (the bridge checks the same text): method, path with query, sha256 of the body, the page's origin, nonce, time.
+function proofHeaders(secret, method, path, body, relayOrigin) {
+  var key = keys[sha256Hex(secret)];
+  if (typeof key !== "string" || !/^[0-9a-f]{64}$/.test(key)) return null;
+  var nb = new Uint8Array(16); crypto.getRandomValues(nb);
+  var nonce = toHex(nb), ts = String(Date.now()), nl = String.fromCharCode(10);
+  var text = [method, path, sha256Hex(body), relayOrigin, nonce, ts].join(nl);
+  return { "x-gilb-relay-ts": ts, "x-gilb-relay-nonce": nonce, "x-gilb-relay-mac": toHex(hmac(fromHex(key), enc.encode(text))) };
+}
 var peer = null;
 var aborts = {};
 var statusEl = document.getElementById("status");
@@ -5008,6 +5075,11 @@ addEventListener("message", function (ev) {
   aborts[id] = ctl;
   var init = { method: method, headers: headers, signal: ctl.signal, cache: "no-store" };
   if (method === "POST" && typeof m.body === "string") init.body = m.body;
+  var isPair = u.pathname === "/v1/pair" && method === "POST";
+  if (SHIP !== "" && peer === SHIP && typeof headers["x-bridge-secret"] === "string") {
+    var ph = proofHeaders(headers["x-bridge-secret"], method, u.pathname + u.search, typeof init.body === "string" ? init.body : "", peer);
+    if (ph) for (var pk in ph) headers[pk] = ph[pk];
+  }
   fetch(u.pathname + u.search, init).then(function (r) {
     var ct = r.headers.get("content-type") || "";
     // The head first, for every answer, so a streaming page learns the status before the first chunk.
@@ -5024,22 +5096,38 @@ addEventListener("message", function (ev) {
       };
       return pump();
     }
-    return r.text().then(function (t) { reply({ type: "gilb-bridge-res", status: r.status, headers: { "content-type": ct }, body: t }); });
+    return r.text().then(function (t) {
+      // The pairing answer carries the relay key once. It stays in this window: what the page gets is the answer without it. The window needs the secret the page
+      // will use from now on, and the answer is the only place it is given, so the pair of them is learned here.
+      if (isPair && r.status === 200) {
+        try {
+          var j = JSON.parse(t);
+          if (j && typeof j === "object" && "relayKey" in j) {
+            if (typeof j.secret === "string" && typeof j.relayKey === "string") remember(j.secret, j.relayKey);
+            delete j.relayKey;
+            t = JSON.stringify(j);
+          }
+        } catch (e) { t = "{}"; }
+      }
+      reply({ type: "gilb-bridge-res", status: r.status, headers: { "content-type": ct }, body: t });
+    });
   }).catch(function (e) {
     reply({ type: "gilb-bridge-err", message: ctl.signal.aborted ? "aborted" : String(e && e.message ? e.message : e) });
   }).then(function () { delete aborts[id]; });
 });
 `;
-/** Builds the relay page and its CSP header value for this allow-list. */
-export function relayPage(allowedOrigins) {
+/**
+ * Builds the relay page, its script and the CSP header value for this allow-list and ship origin (0.5.0). The script is its own file (`/relay.js`, same origin), not inline,
+ * so the policy needs no hash and no 'unsafe-inline': `default-src 'self'` and nothing else may run on this page. `shipOrigin` is the one page whose requests get the proof headers.
+ */
+export function relayPage(allowedOrigins, shipOrigin = "") {
     const escJson = (v) => JSON.stringify(v).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
-    const script = RELAY_SCRIPT.replace("__ALLOW__", () => escJson(allowedOrigins)).replace("__BUILD__", () => escJson(BRIDGE_BUILD));
-    const hash = crypto.createHash("sha256").update(script, "utf8").digest("base64");
+    const script = RELAY_SCRIPT.replace("__ALLOW__", () => escJson(allowedOrigins)).replace("__BUILD__", () => escJson(BRIDGE_BUILD)).replace("__SHIP__", () => escJson(shipOrigin));
     const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Claude Code bridge window</title></head>' +
-        '<body style="font:16px system-ui;padding:16px"><p>Claude Code bridge window \u2014 keep this open while you chat. You can minimise it.</p>' +
-        '<p id="status">Waiting for the page that opened this window.</p><script>' + script + "</script></body></html>";
-    const csp = `default-src 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`;
-    return { html, csp };
+        '<body><p>Claude Code bridge window \u2014 keep this open while you chat. You can minimise it.</p>' +
+        '<p id="status">Waiting for the page that opened this window.</p><script src="/relay.js"></script></body></html>';
+    const csp = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+    return { html, script, csp };
 }
 // normalizeOrigin lives in bridgeInject.ts (the injector uses it, so it is inside the block INJECTOR_SHA256 covers) and is exported from here as before.
 export { normalizeOrigin };
@@ -10704,7 +10792,7 @@ export function createBridge(opts = {}) {
             return json(res, 200, { code: pairingCode });
         }
         if (req.method === "GET" && url.pathname === "/relay") {
-            const { html, csp } = relayPage(allowedOrigins);
+            const { html, csp } = relayPage(allowedOrigins, opts.shipOrigin ?? SHIP_ORIGIN);
             res.writeHead(200, {
                 "content-type": "text/html; charset=utf-8",
                 "cache-control": "no-store",
@@ -10713,6 +10801,11 @@ export function createBridge(opts = {}) {
                 "content-security-policy": csp,
             });
             return res.end(html);
+        }
+        if (req.method === "GET" && url.pathname === "/relay.js") {
+            const { script, csp } = relayPage(allowedOrigins, opts.shipOrigin ?? SHIP_ORIGIN);
+            res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "x-frame-options": "DENY", "content-security-policy": csp, "x-content-type-options": "nosniff" });
+            return res.end(script);
         }
         const who = effectiveOrigin(req);
         if (!who || (!who.relayed && !cors(who.origin, res)))

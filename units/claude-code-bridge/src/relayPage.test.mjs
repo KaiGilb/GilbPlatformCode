@@ -6,6 +6,8 @@
  */
 import { describe, expect, it } from "vitest";
 import vm from "node:vm";
+import crypto from "node:crypto";
+import * as RA from "./releaseAuthority.ts";
 import { relayPage } from "../bridge/bridge.mjs";
 
 const GILB = "https://gilb.com";
@@ -14,10 +16,9 @@ const EVIL = "https://evil.example";
 const SELF = "http://127.0.0.1:47821";
 
 /** Runs the page script. Returns helpers to post a message "from" a source/origin and to read what the page did. */
-function boot({ pending = false } = {}) {
-  const { html } = relayPage([GILB, OTHER]);
-  const m = /<script>([\s\S]*)<\/script>/.exec(html);
-  expect(m).not.toBeNull();
+function boot({ pending = false, ship = "", storage = {}, fetchBody = "{}" } = {}) {
+  const { script } = relayPage([GILB, OTHER], ship);
+  const m = [null, script];
   const sent = []; // what the page posted to its opener: { msg, target }
   const fetches = []; // what the page fetched: { url, init }
   const opener = { closed: false, postMessage: (msg, target) => sent.push({ msg, target }) };
@@ -25,6 +26,7 @@ function boot({ pending = false } = {}) {
   const intervals = []; // the page's setInterval callbacks
   const aborted = []; // the paths of requests whose fetch was aborted (only when `pending`)
   let handler = null;
+  let counter = 0;
   const win = {
     opener,
     document: { getElementById: () => status },
@@ -45,7 +47,7 @@ function boot({ pending = false } = {}) {
       return Promise.resolve({
         status: 200,
         headers: { get: (k) => (k === "content-type" ? "application/json" : null) },
-        text: () => Promise.resolve("{}"),
+        text: () => Promise.resolve(typeof fetchBody === "function" ? fetchBody(url, init) : fetchBody),
       });
     },
   };
@@ -56,6 +58,9 @@ function boot({ pending = false } = {}) {
     addEventListener: win.addEventListener,
     setInterval: win.setInterval,
     fetch: win.fetch,
+    sessionStorage: { getItem: (k) => storage[k] ?? null, setItem: (k, v) => { storage[k] = String(v); } },
+    crypto: { getRandomValues: (a) => { counter += 1; for (let i = 0; i < a.length; i++) a[i] = (i * 37 + counter) & 255; return a; } },
+    TextEncoder,
     URL,
     AbortController,
     TextDecoder,
@@ -65,7 +70,7 @@ function boot({ pending = false } = {}) {
   const post = (data, { source = opener, origin = GILB } = {}) => handler({ data, source, origin });
   const settle = () => new Promise((r) => setTimeout(r, 0));
   const replies = () => sent.filter((s) => s.msg.type !== "gilb-bridge-ready");
-  return { post, settle, sent, fetches, opener, status, replies, intervals, aborted };
+  return { post, settle, sent, fetches, opener, status, replies, intervals, aborted, storage };
 }
 
 const req = (path, extra = {}) => ({ type: "gilb-bridge-req", id: "1", path, ...extra });
@@ -213,5 +218,149 @@ describe("relay page: the opener goes away (0.3.2)", () => {
     p.post({ type: "gilb-bridge-bye" }, { origin: OTHER }); // allowed, but the window is bound to the first origin
     await p.settle();
     expect(p.aborted).toEqual([]);
+  });
+});
+
+// --- 0.5.0: the relay key stays in this window; the proof headers are made here ---------------------------------------------------
+// Spec: Chat.ApprovedActions.SafariApprove — the bridge window keeps the relay key and computes the proof per relayed request; it never posts the key to the opener
+const KEY = crypto.randomBytes(32);
+const KEY_HEX = KEY.toString("hex");
+const SECRET = "s".repeat(64);
+const PAIR_ANSWER = JSON.stringify({ secret: SECRET, relayKey: KEY_HEX });
+const answer = (url) => (String(url).startsWith("/v1/pair") ? PAIR_ANSWER : "{}");
+/** Every spelling of the key that could be found in a message: hex, base64 and base64url of the bytes, the raw bytes as latin1, and the hex upper-cased. */
+const spellings = () => [KEY_HEX, KEY_HEX.toUpperCase(), KEY.toString("base64"), KEY.toString("base64url"), KEY.toString("latin1"), KEY.toString("base64").replace(/=+$/, "")];
+const leaks = (sent) => { const all = JSON.stringify(sent); return spellings().filter((x) => all.includes(JSON.stringify(x).slice(1, -1)) || all.includes(x)); };
+const proofOf = (init) => ({ ts: init.headers["x-gilb-relay-ts"], nonce: init.headers["x-gilb-relay-nonce"], mac: init.headers["x-gilb-relay-mac"] });
+const expectMac = (init, method, path, body, origin = GILB) => {
+  const p = proofOf(init);
+  const want = RA.relayMac(KEY_HEX, RA.relayMacInput(method, path, body, origin, p.nonce, p.ts));
+  return { p, want };
+};
+
+describe("the relay key and the proof headers (0.5.0)", () => {
+  it("strips relayKey from the pairing answer before it is posted, and the page still gets its secret", async () => {
+    const p = boot({ ship: GILB, fetchBody: answer });
+    p.post(req("/v1/pair", { method: "POST", body: JSON.stringify({ code: "123456" }) }));
+    await p.settle();
+    const res = p.replies().find((r) => r.msg.type === "gilb-bridge-res");
+    expect(JSON.parse(res.msg.body)).toEqual({ secret: SECRET });
+    expect(res.target).toBe(GILB);
+    expect(leaks(p.sent)).toEqual([]);
+  });
+
+  it("a pairing answer without a key is passed on unchanged", async () => {
+    const p = boot({ ship: GILB, fetchBody: JSON.stringify({ secret: SECRET }) });
+    p.post(req("/v1/pair", { method: "POST", body: "{}" }));
+    await p.settle();
+    expect(p.replies().find((r) => r.msg.type === "gilb-bridge-res").msg.body).toBe(JSON.stringify({ secret: SECRET }));
+  });
+
+  it("a pairing answer that is not JSON is never passed on as it was (a key could hide in it)", async () => {
+    const p = boot({ ship: GILB, fetchBody: () => "relayKey=" + KEY_HEX });
+    p.post(req("/v1/pair", { method: "POST", body: "{}" }));
+    await p.settle();
+    expect(leaks(p.sent)).toEqual([]);
+  });
+
+  it("after pairing, a request with that secret carries ts, nonce and a MAC the bridge's own check accepts; the key is in no message", async () => {
+    const p = boot({ ship: GILB, fetchBody: answer });
+    p.post(req("/v1/pair", { method: "POST", body: "{}" }));
+    await p.settle();
+    const body = JSON.stringify({ requestId: "r1", hash: "h1" });
+    p.post(req("/v1/actions/approve?x=1", { id: "2", method: "POST", body, headers: { "x-bridge-secret": SECRET, "content-type": "application/json" } }));
+    await p.settle();
+    const init = p.fetches.at(-1).init;
+    const { p: pr, want } = expectMac(init, "POST", "/v1/actions/approve?x=1", body);
+    expect(pr.mac).toBe(want);
+    expect(Math.abs(Date.now() - Number(pr.ts))).toBeLessThan(5000);
+    // the bridge's own verdict on exactly these headers
+    const req2 = { authOrigin: SELF, shipOrigin: GILB, method: "POST", path: "/v1/actions/approve?x=1", body, origin: SELF, host: "127.0.0.1:47821", remoteAddress: "127.0.0.1", port: 47821, nowMs: Date.now(), nonces: RA.createNonceCache(), headers: init.headers };
+    expect(RA.relayProof({ kind: "relay", relayKey: KEY_HEX, attestedOrigin: GILB }, req2)).toEqual({ ok: true });
+    expect(leaks(p.sent)).toEqual([]);
+  });
+
+  it("the MAC is right for bodies of every padding length, an empty body, a GET and a body with non-ASCII text", async () => {
+    const p = boot({ ship: GILB, fetchBody: answer });
+    p.post(req("/v1/pair", { method: "POST", body: "{}" }));
+    await p.settle();
+    const bodies = ["", "a", "é€😀", ...[54, 55, 56, 57, 63, 64, 65, 119, 120, 128, 1000].map((n) => "x".repeat(n))];
+    let i = 10;
+    for (const body of bodies) {
+      p.post(req("/v1/actions/status", { id: String(i++), method: "POST", body, headers: { "x-bridge-secret": SECRET } }));
+      await p.settle();
+      const { p: pr, want } = expectMac(p.fetches.at(-1).init, "POST", "/v1/actions/status", body);
+      expect(pr.mac, `body length ${body.length}`).toBe(want);
+    }
+    p.post(req("/v1/actions/requests", { id: "99", method: "GET", headers: { "x-bridge-secret": SECRET } }));
+    await p.settle();
+    const { p: gp, want } = expectMac(p.fetches.at(-1).init, "GET", "/v1/actions/requests", "");
+    expect(gp.mac).toBe(want);
+  });
+
+  it("every request has its own nonce", async () => {
+    const p = boot({ ship: GILB, fetchBody: answer });
+    p.post(req("/v1/pair", { method: "POST", body: "{}" }));
+    await p.settle();
+    for (const id of ["a", "b", "c"]) p.post(req("/v1/hello", { id, headers: { "x-bridge-secret": SECRET } }));
+    await p.settle();
+    const nonces = p.fetches.slice(1).map((f) => f.init.headers["x-gilb-relay-nonce"]);
+    expect(new Set(nonces).size).toBe(3);
+    expect(nonces.every((n) => /^[0-9a-f]{32}$/.test(n))).toBe(true);
+  });
+
+  it("no proof headers for another secret, for no secret, for a page that is not the ship origin, or when the window has no ship origin", async () => {
+    const asks = async (opts, secret, origin = GILB) => {
+      const p = boot({ fetchBody: answer, ...opts });
+      p.post(req("/v1/pair", { method: "POST", body: "{}" }), { origin });
+      await p.settle();
+      p.post(req("/v1/hello", { id: "z", headers: secret ? { "x-bridge-secret": secret } : {} }), { origin });
+      await p.settle();
+      return p.fetches.at(-1).init.headers;
+    };
+    for (const h of [await asks({ ship: GILB }, "t".repeat(64)), await asks({ ship: GILB }, null), await asks({ ship: GILB }, SECRET, OTHER), await asks({ ship: "" }, SECRET)]) {
+      expect(Object.keys(h).filter((k) => /^x-gilb-relay-(mac|nonce|ts)$/.test(k))).toEqual([]);
+    }
+  });
+
+  it("a proof header written by the page is dropped, not forwarded", async () => {
+    const p = boot({ ship: GILB });
+    p.post(req("/v1/hello", { headers: { "x-gilb-relay-mac": "0".repeat(64), "x-gilb-relay-ts": "1", "x-gilb-relay-nonce": "n", "x-gilb-relay-origin": EVIL } }));
+    await p.settle();
+    const h = p.fetches[0].init.headers;
+    expect(h["x-gilb-relay-mac"]).toBeUndefined();
+    expect(h["x-gilb-relay-ts"]).toBeUndefined();
+    expect(h["x-gilb-relay-nonce"]).toBeUndefined();
+    expect(h["x-gilb-relay-origin"]).toBe(GILB);
+  });
+
+  it("the key is mirrored in sessionStorage only as a hash of the secret to the key, and a reloaded window proves with it", async () => {
+    const storage = {};
+    const p = boot({ ship: GILB, fetchBody: answer, storage });
+    p.post(req("/v1/pair", { method: "POST", body: "{}" }));
+    await p.settle();
+    expect(Object.keys(storage)).toEqual(["gilb-relay-keys"]);
+    const kept = JSON.parse(storage["gilb-relay-keys"]);
+    expect(Object.keys(kept)).toEqual([crypto.createHash("sha256").update(SECRET).digest("hex")]);
+    expect(JSON.stringify(kept)).not.toContain(SECRET);
+    const again = boot({ ship: GILB, storage });
+    again.post(req("/v1/hello", { id: "q", headers: { "x-bridge-secret": SECRET } }));
+    await again.settle();
+    expect(again.fetches[0].init.headers["x-gilb-relay-mac"]).toMatch(/^[0-9a-f]{64}$/);
+    expect(leaks(again.sent)).toEqual([]);
+  });
+
+  it("a full pairing and approve flow: nothing posted to the opener holds the key in any spelling", async () => {
+    const p = boot({ ship: GILB, fetchBody: (url) => (String(url).startsWith("/v1/pair") ? PAIR_ANSWER : JSON.stringify({ status: "running" })) });
+    p.post(req("/v1/pair", { method: "POST", body: JSON.stringify({ code: "1" }) }));
+    await p.settle();
+    p.post(req("/v1/actions/approve", { id: "5", method: "POST", body: "{}", headers: { "x-bridge-secret": SECRET } }));
+    p.post(req("/v1/actions/confirm", { id: "6", method: "POST", body: "{}", headers: { "x-bridge-secret": SECRET } }));
+    p.post({ type: "gilb-bridge-req", id: "7", path: "/v1/../x" });
+    await p.settle();
+    expect(p.sent.length).toBeGreaterThan(5);
+    expect(leaks(p.sent)).toEqual([]);
+    expect(p.sent.every((s) => s.target === GILB || s.target === OTHER)).toBe(true);
+    expect(p.sent.some((s) => s.target === "*")).toBe(false);
   });
 });

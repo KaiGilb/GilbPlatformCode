@@ -1456,20 +1456,26 @@ describe("relay window (for Safari)", () => {
     expect(res.headers.get("x-frame-options")).toBe("DENY");
     expect(res.headers.get("access-control-allow-origin")).toBeNull();
     const csp = res.headers.get("content-security-policy");
-    expect(csp).toMatch(/^default-src 'none'; script-src 'sha256-[A-Za-z0-9+/=]+'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'$/);
+    expect(csp).toBe("default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     const html = await res.text();
     expect(html).toContain("Claude Code bridge window");
     expect(html).toContain("keep this open while you chat. You can minimise it.");
-    expect(html).toContain("The page that opened this window has closed. You can close it.");
-    expect(html).toContain("Connected to ");
-    // the CSP hash is the hash of the one inline script
-    const script = /<script>([\s\S]*)<\/script>/.exec(html)[1];
-    const hash = (await import("node:crypto")).createHash("sha256").update(script, "utf8").digest("base64");
-    expect(csp).toContain(`'sha256-${hash}'`);
+    const script = await (await fetch(`${base}/relay.js`)).text();
+    expect(script).toContain("The page that opened this window has closed. You can close it.");
+    expect(script).toContain("Connected to ");
+    // 0.5.0: no inline script and no inline style; the script is its own same-origin file with the same headers
+    expect(html).toContain('<script src="/relay.js"></script>');
+    expect(html).not.toMatch(/<script>|style=|<style/);
+    const js = await fetch(`${base}/relay.js`);
+    expect(js.status).toBe(200);
+    expect(js.headers.get("content-type")).toBe("text/javascript; charset=utf-8");
+    expect(js.headers.get("content-security-policy")).toBe(csp);
+    expect(js.headers.get("x-frame-options")).toBe("DENY");
+    expect(js.headers.get("access-control-allow-origin")).toBeNull();
   });
 
   it("the relay script sends the head before any answer, then the body (res) or chunks + end (stream); abort replies err 'aborted'", async () => {
-    const html = await (await fetch(`${base}/relay`)).text();
+    const html = await (await fetch(`${base}/relay.js`)).text();
     const head = html.indexOf('type: "gilb-bridge-head", status: r.status, contentType: ct');
     expect(head).toBeGreaterThan(0);
     expect(head).toBeLessThan(html.indexOf('type: "gilb-bridge-chunk"'));
@@ -1478,8 +1484,8 @@ describe("relay window (for Safari)", () => {
     expect(html).toContain('ctl.signal.aborted ? "aborted"');
   });
 
-  it("GET /relay embeds exactly the allow-list", async () => {
-    const html = await (await fetch(`${base}/relay`)).text();
+  it("GET /relay.js embeds exactly the allow-list", async () => {
+    const html = await (await fetch(`${base}/relay.js`)).text();
     expect(html).toContain(`var ALLOW = ${JSON.stringify([APP, "https://app.example.test"])};`);
   });
 
@@ -1495,13 +1501,14 @@ describe("relay window (for Safari)", () => {
     expect(res).toBe(403);
   });
 
-  it("an allow-listed origin cannot break out of the inline script", async () => {
+  it("an allow-listed origin cannot break out of the relay script (now a file; the page has no inline script to break)", async () => {
     const evil = 'https://a.test"</script><script>alert(1)</script>\u2028';
     const hostile = createBridge({ port: 0, claudeBin: FAKE, allowedOrigins: [evil], workDir: path.join(dir, "work2") });
     await hostile.start();
     try {
-      const html = await (await fetch(`http://127.0.0.1:${hostile.port}/relay`)).text();
-      expect(html.split("</script>").length).toBe(2); // only our own closing tag
+      const page = await (await fetch(`http://127.0.0.1:${hostile.port}/relay`)).text();
+      expect(page.split("</script>").length).toBe(2); // only our own closing tag, and it closes an empty script tag
+      const html = await (await fetch(`http://127.0.0.1:${hostile.port}/relay.js`)).text();
       expect(html).not.toContain("<script>alert");
       expect(html).not.toContain("\u2028");
       expect(html).toContain("\\u003c/script\\u003e");
