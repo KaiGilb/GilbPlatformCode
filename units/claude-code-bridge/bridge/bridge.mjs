@@ -4154,60 +4154,68 @@ function baseModelId(id) {
     return id.replace(/\[[^\]]*\]$/, "").trim().toLowerCase();
 }
 /**
- * The token summary of one result. Picks `modelUsage[reportedModel]`, or the only entry when there is exactly one.
- * A missing or invalid context window means no summary. No other field of the result is copied.
- * Since 0.3.11 the three context counts come from `lastStep` (the turn's last top-level model call) when there was one:
- * the result's modelUsage adds up every call of the turn, and each tool step re-sends the whole context, so its sum is
- * several times the real context. Without a last step the result's counts are used. outputTokens stays the turn's sum.
+ * Context windows measured on the real CLI, used ONLY when the result's modelUsage gives no window for the main model.
+ * Each use is logged. Source: `claude -p --model fable --output-format json` on 2026-11-29 reported contextWindow 1000000.
+ * Add a model here only from such a measurement.
  */
-function turnUsage(modelUsage, reportedModel, lastStep) {
-    if (!modelUsage || typeof modelUsage !== "object" || Array.isArray(modelUsage))
+const CONTEXT_WINDOW_FALLBACK = { "claude-fable-5-2": 1_000_000 };
+/**
+ * The modelUsage key of the turn's main model: the key equal to `reportedModel` (the model of the first init), else the one
+ * key with the same base id (`claude-fable-5-2[1m]` and `claude-fable-5-2` are one model). Never another model: the result
+ * also carries helper models (claude-haiku-5-5 runs the CLI's small tasks), whose window and counts say nothing about this
+ * conversation's context.
+ */
+function mainModelKey(modelUsage, reportedModel) {
+    if (Object.prototype.hasOwnProperty.call(modelUsage, reportedModel))
+        return reportedModel;
+    const want = baseModelId(reportedModel);
+    const same = Object.keys(modelUsage).filter((key) => baseModelId(key) === want);
+    return same.length === 1 ? same[0] : undefined;
+}
+/**
+ * The token summary of one turn: the main model, its context window, and the context of the turn's LAST model call.
+ *
+ * Why only the last step (0.4.4): result.modelUsage cannot measure the context. It adds up every call of the turn (each tool
+ * step re-sends the whole context), and on `--resume` it is the whole SESSION's sum, because the CLI restores its saved cost
+ * state. GilbApp's meter read 1,267,310 of 1,000,000 that way and started a fresh chat while the real context was 106,167.
+ * So with no last step the three context counts are left out (the page shows the meter as unknown and does not start fresh
+ * on its own); they are never filled from modelUsage. outputTokens stays the result's figure (it is not used for the meter).
+ *
+ * The window is the main model's own `contextWindow`. Only when modelUsage gives none, the measured table is used (logged);
+ * with no table entry there is no summary. No other field of the result is copied.
+ */
+function turnUsage(modelUsage, reportedModel, lastStep, log) {
+    if (!reportedModel)
         return undefined;
-    let key;
-    let raw;
-    if (Object.prototype.hasOwnProperty.call(modelUsage, reportedModel)) {
-        key = reportedModel;
-        raw = modelUsage[reportedModel];
-    }
-    else {
-        const entries = Object.entries(modelUsage);
-        if (entries.length !== 1)
+    const all = modelUsage && typeof modelUsage === "object" && !Array.isArray(modelUsage) ? modelUsage : {};
+    const key = mainModelKey(all, reportedModel);
+    const found = key !== undefined ? all[key] : undefined;
+    const raw = found && typeof found === "object" && !Array.isArray(found) ? found : undefined;
+    let contextWindow = raw ? usageCount(raw.contextWindow) : undefined;
+    if (contextWindow === undefined) {
+        const measured = CONTEXT_WINDOW_FALLBACK[baseModelId(reportedModel)];
+        if (measured === undefined)
             return undefined;
-        const only = entries[0];
-        if (!only)
-            return undefined;
-        key = only[0];
-        raw = only[1];
+        contextWindow = measured;
+        log?.(`usage: the result gave no context window for ${reportedModel}; using the measured ${measured}`);
     }
-    if (key === undefined || !raw || typeof raw !== "object" || Array.isArray(raw))
-        return undefined;
-    const contextWindow = usageCount(raw.contextWindow);
-    if (contextWindow === undefined)
-        return undefined;
-    const usage = { model: key, contextWindow };
+    // Labelled with the reported (init) id, the id the page's message carries: a page keeps a reading only when the two agree,
+    // and `claude-fable-5-2[1m]` against a `claude-fable-5-2` key would otherwise drop the meter (Agent.Tester F12, 2026-11-29).
+    const usage = { model: reportedModel, contextWindow };
     // A kept last step is used whole: a count it lacks is 0, never filled from the summed modelUsage.
-    const src = lastStep
-        ? { inputTokens: lastStep.inputTokens ?? 0, cacheReadInputTokens: lastStep.cacheReadInputTokens ?? 0, cacheCreationInputTokens: lastStep.cacheCreationInputTokens ?? 0 }
-        : {
-            inputTokens: usageCount(raw.inputTokens),
-            cacheReadInputTokens: usageCount(raw.cacheReadInputTokens),
-            cacheCreationInputTokens: usageCount(raw.cacheCreationInputTokens),
-        };
-    const { inputTokens, cacheReadInputTokens, cacheCreationInputTokens } = src;
-    const outputTokens = usageCount(raw.outputTokens);
-    if (inputTokens !== undefined)
-        usage.inputTokens = inputTokens;
+    if (lastStep) {
+        usage.inputTokens = lastStep.inputTokens ?? 0;
+        usage.cacheReadInputTokens = lastStep.cacheReadInputTokens ?? 0;
+        usage.cacheCreationInputTokens = lastStep.cacheCreationInputTokens ?? 0;
+    }
+    const outputTokens = raw ? usageCount(raw.outputTokens) : undefined;
     if (outputTokens !== undefined)
         usage.outputTokens = outputTokens;
-    if (cacheReadInputTokens !== undefined)
-        usage.cacheReadInputTokens = cacheReadInputTokens;
-    if (cacheCreationInputTokens !== undefined)
-        usage.cacheCreationInputTokens = cacheCreationInputTokens;
     return usage;
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.4.3";
+export const BRIDGE_BUILD = "0.4.4";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -9222,7 +9230,10 @@ export function createBridge(opts = {}) {
                         continue;
                     }
                     const ev = parsed;
-                    if (ev.type === "assistant" && result === null) {
+                    // Every top-level step of the main model counts, also after a result: a finished background task makes the CLI send a
+                    // result (num_turns 0) before the turn's first step, or a second result followed by more steps. The last one is the
+                    // context at the end of the turn (measured on the real CLI, 2026-11-29).
+                    if (ev.type === "assistant") {
                         const step = stepUsage(ev, model);
                         if (step)
                             lastStep = step;
@@ -9590,7 +9601,7 @@ export function createBridge(opts = {}) {
             }
             else {
                 // Usage is only for the person's turn. A hand-off already sends its own message; that message stays as it was.
-                const usage = parent ? undefined : turnUsage(out.result.modelUsage, out.model, out.lastStep);
+                const usage = parent ? undefined : turnUsage(out.result.modelUsage, out.model, out.lastStep, log);
                 send("message", {
                     role: "assistant",
                     content: String(out.result.result ?? ""),
