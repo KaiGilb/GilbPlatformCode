@@ -14,9 +14,10 @@
  *  - the fetched commit is the commit on the card;
  *  - the tarball's sha512 equals the `integrity` in the app's package-lock.json at the same commit (consistency only: the lock is the pull request's own file);
  *  - THE RELEASE ANCHOR (main is not the pull request's to write). The vendored `SOURCE` file names a GilbPlatformCode commit that is on the FIRST-PARENT history of
- *    that repository's `main` (a second bridge-owned bare cache; the walk is bounded). The build of `bridge/bridge.mjs` that SOURCE carries must be the NEWEST one on that
- *    history with `BRIDGE_BUILD` equal to the version asked: BRIDGE_BUILD does not change with every edit of the file, so an older commit of the same version (for
- *    example the round-1 signer with its sandbox hole) is refused ("an older build of <version>; vendor the newest one"). And EVERY file of the vendored package must be
+ *    that repository's `main` (a second bridge-owned bare cache; the walk is bounded). The bridge file SOURCE carries must be THE bridge file of main's newest first-parent
+ *    commit that touches it, and that file must parse and say the version asked: BRIDGE_BUILD does not change with every edit of the file, and a version main has moved past
+ *    must not be signable, so nothing is skipped (a commit that cannot be read, a line that does not parse or a deleted file refuses: "main has a newer bridge build (<v>); vendor
+ *    that", "the newest bridge build on main cannot be read"). And EVERY file of the vendored package must be
  *    byte for byte the file of that commit under units/claude-code-bridge (compared by git blob id, no extra reads), so no part of the package is the pull request's;
  *  - the tarball's package.json version and the bridge file's own BRIDGE_BUILD both equal the version asked for;
  *  - the repository's `bridge-update-keys.json` equals the bridge's OWN update keys (a pull request cannot swap the keys; key rotation is held, not built here);
@@ -68,8 +69,8 @@ export interface SignCommitConfig {
   /** Host-written address of the live signed manifest (LIVE_SIG_URL). */
   liveSigUrl?: string | undefined;
   fetchImpl?: typeof fetch | undefined;
-  /** Test-only: shorter walks than RELEASE_WALK and FIRST_PARENT_WALK, to prove the bound. */
-  limits?: { release?: number | undefined; firstParent?: number | undefined } | undefined;
+  /** Test-only: a shorter first-parent walk than FIRST_PARENT_WALK, to prove the bound. */
+  limits?: { firstParent?: number | undefined } | undefined;
   /** Test-only: now, for the stale lock age. */
   now?: (() => number) | undefined;
 }
@@ -82,6 +83,8 @@ export const PLATFORM_UNIT_DIR = "units/claude-code-bridge";
 export const PLATFORM_BRIDGE_PATH = `${PLATFORM_UNIT_DIR}/bridge/bridge.mjs`;
 /** The file in the app repository that holds the signature main serves today. */
 export const MAIN_SIG_FILE = "public/claude-code-bridge.sig.json";
+/** The only folder entries a package may list. */
+export const TAR_FOLDERS: readonly string[] = ["package", "package/bridge", "package/src"];
 export const KEYS_FILE = "bridge-update-keys.json";
 /** Fetch size caps (a watchdog on the cache folder, see realGit): the app cache holds one pull request's objects; the platform cache holds main's whole history (about 80 MB today). */
 /** A fetch that does not answer in this time is refused (a hung server must not hold a request for minutes). The platform cache's FIRST fetch is its whole history (about 80 MB), so that one alone may take longer. */
@@ -90,8 +93,7 @@ export const FIRST_PLATFORM_FETCH_TIMEOUT_MS = 300_000;
 export const NO_ANSWER = "the repository did not answer in time";
 export const APP_CACHE_CAP = 200 * 1024 * 1024;
 export const PLATFORM_CACHE_CAP = 400 * 1024 * 1024;
-/** How far the release walk looks: commits that changed the bridge file, and commits on main's first-parent history. */
-export const RELEASE_WALK = 300;
+/** How far the walk looks for SOURCE: commits on main's first-parent history. (The newest change to the bridge file is simply the first one found.) */
 export const FIRST_PARENT_WALK = 5000;
 export const BLOB_CAP = 20 * 1024 * 1024;
 export const JSON_CAP = 4 * 1024 * 1024;
@@ -150,14 +152,38 @@ export function compareSemver(a: unknown, b: unknown): number | null {
 
 // --- The real git runner ----------------------------------------------------------------------------------------------
 
-/** Where git may be run from on macOS, tried in this order. The bridge never looks git up on a PATH (a user-writable folder earlier on it could stand in for git). */
-export const GIT_PATHS: readonly string[] = ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"];
+/** The one place git is run from: macOS's own /usr/bin/git (SIP-protected). No Homebrew or /usr/local fallback: those folders can be written by the person's own programs. */
+export const GIT_PATHS: readonly string[] = ["/usr/bin/git"];
 /** The PATH git gets: system folders only. */
 export const GIT_PATH_ENV = "/usr/bin:/bin";
-/** @returns the first of GIT_PATHS that exists (an absolute path), or null: signing is then not offered. */
-export function resolveGit(exists: (p: string) => boolean = fs.existsSync, candidates: readonly string[] = GIT_PATHS): string | null {
-  for (const p of candidates) { try { if (path.isAbsolute(p) && exists(p)) return p; } catch { /* next */ } }
+/** Why a path is not a git the bridge will run, or null when it is: the binary (after links) and every folder above it must be owned by root and not writable by group or others. */
+export function gitUntrusted(p: string, o: { stat?: (p: string) => { uid: number; mode: number }; realpath?: (p: string) => string } = {}): string | null {
+  const stat = o.stat ?? ((x: string) => fs.statSync(x)), real = o.realpath ?? ((x: string) => fs.realpathSync(x));
+  let r: string;
+  try { r = real(p); } catch { return `${p} cannot be resolved`; }
+  for (let d = r; ; d = path.dirname(d)) {
+    let st: { uid: number; mode: number };
+    try { st = stat(d); } catch { return `${d} cannot be looked at`; }
+    if (st.uid !== 0) return `${d} is not owned by root`;
+    if ((st.mode & 0o022) !== 0) return `${d} can be written by group or others`;
+    if (d === path.dirname(d)) break;
+  }
   return null;
+}
+/** @returns the first of the candidates that exists, is absolute and passes `gitUntrusted`; else `path: null` and the reason (logged; signing is then not offered). */
+export function resolveGit(o: { exists?: (p: string) => boolean; candidates?: readonly string[]; untrusted?: (p: string) => string | null } = {}): { path: string | null; reason: string } {
+  const exists = o.exists ?? fs.existsSync, untrusted = o.untrusted ?? ((p: string) => gitUntrusted(p));
+  const reasons: string[] = [];
+  for (const p of o.candidates ?? GIT_PATHS) {
+    if (!path.isAbsolute(p)) { reasons.push(`${p} is not an absolute path`); continue; }
+    let there = false;
+    try { there = exists(p); } catch { /* not there */ }
+    if (!there) { reasons.push(`${p} does not exist`); continue; }
+    const bad = untrusted(p);
+    if (bad) { reasons.push(`${p}: ${bad}`); continue; }
+    return { path: p, reason: "" };
+  }
+  return { path: null, reason: `no usable git (${reasons.join("; ")})` };
 }
 
 /**
@@ -274,10 +300,20 @@ async function withLock<T extends object>(cfg: SignCommitConfig, dir: string, fn
       fd = fs.openSync(lock, "wx", 0o600);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") return fail("could not take the lock on the signing cache");
-      let stale = false;
-      try { stale = (cfg.now?.() ?? Date.now()) - fs.statSync(lock).mtimeMs > LOCK_STALE_MS; } catch { stale = true; }
+      let stale = false, seenAt = 0;
+      try { seenAt = fs.statSync(lock).mtimeMs; stale = (cfg.now?.() ?? Date.now()) - seenAt > LOCK_STALE_MS; } catch { stale = true; }
       if (!stale) return fail("another signing step is using the cache; try again in a minute");
-      try { fs.unlinkSync(lock); } catch { /* the next open decides */ }
+      // Atomic takeover (as in signer.ts): the stale lock is MOVED to a name of our own (only one of two racing requests can move it) and looked at once more. If what we moved
+      // is not the lock we judged stale (the other request had already replaced it, so we moved ITS fresh one), it is put back and we refuse.
+      const mine = `${lock}.stale-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+      try { fs.renameSync(lock, mine); } catch { continue; }
+      let movedAt = -1;
+      try { movedAt = fs.statSync(mine).mtimeMs; } catch { /* gone */ }
+      if (movedAt !== seenAt) {
+        try { fs.renameSync(mine, lock); } catch { try { fs.unlinkSync(mine); } catch { /* ignore */ } }
+        return fail("another signing step is using the cache; try again in a minute");
+      }
+      try { fs.unlinkSync(mine); } catch { /* ignore */ }
     }
   }
   if (fd === null) return fail("could not take the lock on the signing cache");
@@ -290,6 +326,22 @@ async function withLock<T extends object>(cfg: SignCommitConfig, dir: string, fn
 }
 
 // --- The caches and the fetch ---------------------------------------------------------------------------------------------
+
+/** The only keys a cache made by the bridge has in its own config (`git init --bare` and `git remote add origin`), with the values the bridge expects where they matter. */
+const CACHE_CONFIG_KEYS = new Set(["core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.ignorecase", "core.precomposeunicode", "core.symlinks", "remote.origin.url", "remote.origin.fetch"]);
+/** @returns null when the `git config --local --list -z` output holds only those keys (with the right bare flag, origin url and fetch refspec), else the first thing wrong. */
+export function unexpectedConfig(listZ: string, remote: string): string | null {
+  for (const entry of listZ.split("\0").filter((x) => x !== "")) {
+    const nl = entry.indexOf("\n");
+    const key = nl === -1 ? entry : entry.slice(0, nl), value = nl === -1 ? "" : entry.slice(nl + 1);
+    if (!CACHE_CONFIG_KEYS.has(key)) return `unexpected setting ${key.slice(0, 60)}`;
+    if (key === "core.bare" && value !== "true") return "core.bare is not true";
+    if (key === "core.repositoryformatversion" && value !== "0") return "an unexpected repository format";
+    if (key === "remote.origin.url" && value !== remote) return "the origin is not the expected repository";
+    if (key === "remote.origin.fetch" && value !== "+refs/heads/*:refs/remotes/origin/*") return "an unexpected fetch refspec";
+  }
+  return null;
+}
 
 /** Makes the bare cache when it is missing (no templates, so no hooks), or checks the existing one is bare and its origin is `remote`. */
 async function ensureCache(cfg: SignCommitConfig, dir: string, remote: string): Promise<Res> {
@@ -305,6 +357,11 @@ async function ensureCache(cfg: SignCommitConfig, dir: string, remote: string): 
   if (bare.code !== 0 || text(bare).trim() !== "true") return fail("the signing cache is not a bare git folder");
   const url = await git(cfg, dir, ["config", "--get", "remote.origin.url"]);
   if (url.code !== 0 || text(url).trim() !== remote) return fail("the signing cache's origin is not the expected repository");
+  // The cache's own config may hold only what the bridge wrote when it made the cache. Any other key (an include, a url rewrite, http or credential settings, a hook path,
+  // a program to run) means someone changed it: the cache is refused and removed, and the next request makes a clean one.
+  const cf = await git(cfg, dir, ["config", "--local", "--list", "-z"], { maxOut: 64 * 1024 });
+  const bad = cf.code !== 0 ? "it could not be read" : unexpectedConfig(text(cf), remote);
+  if (bad) { tooBigCache(dir); return fail(`the signing cache's own configuration was changed (${bad}); it was removed`); }
   return { ok: true };
 }
 
@@ -420,6 +477,8 @@ export function readTar(gz: Buffer, wanted: readonly string[]): Res<{ files: Map
     const data = off + 512;
     const span = type === "5" ? 0 : Math.ceil(size / 512) * 512;
     if (type === "5" && size !== 0) return fail("the vendored package has a folder entry with data");
+    // Folder entries are not compared with anything, so only the folders a package of this unit has are accepted (an empty `node_modules/` or `.git/` is not).
+    if (type === "5" && !TAR_FOLDERS.includes(name)) return fail("the vendored package has a folder the bridge does not accept");
     if (data + span > tar.length || data + size > tar.length) return fail("the vendored package is cut short");
     if (type !== "5") all.set(name, tar.subarray(data, data + size));
     if (wanted.includes(name)) {
@@ -513,7 +572,7 @@ export async function computeBytes(cfg: SignCommitConfig, a: { sha: string; vers
   const platformCommit = m[1]!;
   const pt = await git(cfg, cfg.platformDir, ["cat-file", "-t", platformCommit]);
   if (pt.code !== 0 || text(pt).trim() !== "commit") return fail(`the commit ${platformCommit.slice(0, 12)} named in SOURCE is not on GilbPlatformCode`);
-  const fpWalk = cfg.limits?.firstParent ?? FIRST_PARENT_WALK, relWalk = cfg.limits?.release ?? RELEASE_WALK;
+  const fpWalk = cfg.limits?.firstParent ?? FIRST_PARENT_WALK;
   // On main's FIRST-PARENT history (bounded): a side-branch commit, or one main no longer has, is refused. Being an ancestor is not enough.
   const fp = await git(cfg, cfg.platformDir, ["rev-list", "--first-parent", `--max-count=${fpWalk}`, "refs/remotes/origin/main"], { maxOut: fpWalk * 42 });
   if (fp.code !== 0) return fail("could not walk GilbPlatformCode main");
@@ -521,18 +580,19 @@ export async function computeBytes(cfg: SignCommitConfig, a: { sha: string; vers
   const rel = await readBlob(cfg, cfg.platformDir, platformCommit, PLATFORM_BRIDGE_PATH);
   if (!rel.ok) return fail(`GilbPlatformCode ${platformCommit.slice(0, 12)}: ${rel.reason}`);
   if (!rel.data.equals(bridgeBytes)) return fail(`the bridge file in the vendored package is not the one GilbPlatformCode has at ${platformCommit.slice(0, 12)}`);
-  // --- the NEWEST build of this version: BRIDGE_BUILD does not change with every edit of the file, so SOURCE's file must be the newest one that says this version ---
-  const touched = await git(cfg, cfg.platformDir, ["rev-list", "--first-parent", `--max-count=${relWalk}`, "refs/remotes/origin/main", "--", PLATFORM_BRIDGE_PATH], { maxOut: relWalk * 42 });
-  if (touched.code !== 0) return fail("could not walk the history of the bridge file on GilbPlatformCode main");
-  let newest: Buffer | null = null;
-  for (const cm of text(touched).split("\n").filter((x) => SHA40.test(x))) {
-    const b = await readBlob(cfg, cfg.platformDir, cm, PLATFORM_BRIDGE_PATH);
-    if (!b.ok) continue;
-    const builds = [...b.data.toString("utf8").matchAll(/^export const BRIDGE_BUILD = "([^"]*)";$/gm)];
-    if (builds.length === 1 && builds[0]![1] === a.version) { newest = b.data; break; }
-  }
-  if (newest === null) return fail(`no build of ${a.version} was found on GilbPlatformCode main (the last ${relWalk} changes of the bridge file)`);
-  if (!rel.data.equals(newest)) return fail(`the commit ${platformCommit.slice(0, 12)} named in SOURCE has an older build of ${a.version}; vendor the newest one`);
+  // --- the NEWEST bridge file on main, and nothing else: BRIDGE_BUILD does not change with every edit of the file, and a version main has moved past must not be signable.
+  // The newest first-parent commit that touches the file must have it, parse its BRIDGE_BUILD, say the version asked, and be SOURCE's file. Nothing is skipped: a commit that
+  // cannot be read, a line that does not parse or a deleted file REFUSES (skipping would let an older build stand in for the newest).
+  const touched = await git(cfg, cfg.platformDir, ["rev-list", "--first-parent", "--max-count=1", "refs/remotes/origin/main", "--", PLATFORM_BRIDGE_PATH], { maxOut: 4096 });
+  const newestCommit = touched.code === 0 ? text(touched).trim() : "";
+  if (!SHA40.test(newestCommit)) return fail("the newest bridge build on main cannot be read");
+  const nb = await readBlob(cfg, cfg.platformDir, newestCommit, PLATFORM_BRIDGE_PATH);
+  if (!nb.ok) return fail("the newest bridge build on main cannot be read");
+  const nbuilds = [...nb.data.toString("utf8").matchAll(/^export const BRIDGE_BUILD = "([^"]*)";$/gm)];
+  const newestBuild = nbuilds.length === 1 ? nbuilds[0]![1]! : "";
+  if (!semverOk(newestBuild)) return fail("the newest bridge build on main cannot be read");
+  if (newestBuild !== a.version) return fail(compareSemver(newestBuild, a.version) === 1 ? `main has a newer bridge build (${newestBuild}); vendor that` : `the newest bridge build on main is ${newestBuild}, not ${a.version}`);
+  if (!rel.data.equals(nb.data)) return fail(`the commit ${platformCommit.slice(0, 12)} named in SOURCE has an older build of ${a.version}; vendor the newest one`);
   // --- the WHOLE package is that commit's: every file by git blob id, against the commit's tree under units/claude-code-bridge ---
   const ls = await git(cfg, cfg.platformDir, ["ls-tree", "-r", "-z", "--full-tree", platformCommit, "--", PLATFORM_UNIT_DIR], { maxOut: 4 * 1024 * 1024 });
   if (ls.code !== 0) return fail("could not list the files of the commit named in SOURCE");

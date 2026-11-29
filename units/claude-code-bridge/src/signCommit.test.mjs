@@ -231,13 +231,36 @@ describe("anchors and refusals", () => {
       const w = world({ bridge: NEW, history: [OLD, NEW], afterHistory: ({ g, seed, write }) => { write("elsewhere.txt", "x\n"); g(seed, "add", "."); g(seed, "commit", "-qm", "unrelated"); } });
       expect((await prep(w)).ok).toBe(true);
     });
-    it("an older build is refused even when a newer version has since landed (the version asked is what is looked up)", async () => {
-      const V2 = bridgeText("0.4.4");
-      const w = world({ bridge: NEW, history: [OLD, NEW, V2], sourceIndex: 1 });
-      const r = await prep(w);
-      expect(r.ok, JSON.stringify(r)).toBe(true); // 0.4.3's newest build is NEW, which SOURCE names
-      const w2 = world({ bridge: OLD, history: [OLD, NEW, V2], sourceIndex: 0 });
-      await refused(w2, /older build of 0\.4\.3/);
+    // Spec: R3-1 (round 3, E1-E3) — the version asked must be the version of main's NEWEST bridge file; nothing is skipped
+    describe("R3-1: SOURCE is main's newest bridge file; a commit that cannot be read refuses, it is never skipped", () => {
+      const V = (n, extra = "") => bridgeText(`0.4.${n}`, extra);
+      const NOPARSE = V(3, "// x\n").replace('"0.4.3"', "'0.4.3'");
+      it("E1: a vulnerable 0.4.3 is not signable once main has moved to 0.4.4", async () => {
+        const w = world({ bridge: V(3), history: [V(3), V(4)], sourceIndex: 0 });
+        const r = await refused(w, /main has a newer bridge build \(0\.4\.4\); vendor that/);
+        expect(r.reason).not.toMatch(/older build/);
+        // the control: the newest (0.4.4) is signable when it is the version asked
+        const ok = await prep(world({ version: "0.4.4", bridge: V(4), history: [V(3), V(4)] }), {}, undefined);
+        expect(ok.ok, JSON.stringify(ok)).toBe(true);
+      });
+      it("E2: a newest commit whose BRIDGE_BUILD line does not parse refuses; an older build does not stand in for it", async () => {
+        await refused(world({ bridge: V(3), history: [V(3), NOPARSE], sourceIndex: 0 }), /the newest bridge build on main cannot be read/);
+        const twice = V(3, 'export const BRIDGE_BUILD = "0.4.3";\n'); // two lines: also unreadable
+        await refused(world({ bridge: V(3), history: [V(3), twice], sourceIndex: 0 }), /the newest bridge build on main cannot be read/);
+      });
+      it("E3: a newest commit that deletes the file refuses", async () => {
+        const w = world({ bridge: V(3), history: [V(3)], afterHistory: ({ g, seed }) => { g(seed, "rm", "-q", "units/claude-code-bridge/bridge/bridge.mjs"); g(seed, "commit", "-qm", "move the bridge file away"); } });
+        await refused(w, /the newest bridge build on main cannot be read/);
+      });
+      it("a version ahead of main's newest file refuses plainly", async () => {
+        const w = world({ version: "0.4.4", bridge: V(4), history: [V(4)], afterHistory: ({ g, seed, putUnit }) => { putUnit(V(3)); g(seed, "add", "."); g(seed, "commit", "-qm", "main goes back"); } });
+        await refused(w, /the newest bridge build on main is 0\.4\.3, not 0\.4\.4/);
+      });
+      it("the happy path: SOURCE carries main's newest file at the version asked, and unrelated later commits do not matter", async () => {
+        const w = world({ bridge: V(3), history: [V(2), V(3)], afterHistory: ({ g, seed, write }) => { write("x.txt", "x\n"); g(seed, "add", "."); g(seed, "commit", "-qm", "unrelated"); } });
+        const r = await prep(w);
+        expect(r.ok, JSON.stringify(r)).toBe(true);
+      });
     });
     it("a commit that is an ancestor of main but not on its first-parent history (a side commit merged in) is refused", async () => {
       const SIDE = bridgeText("0.4.3", "// side branch build\n");
@@ -249,13 +272,12 @@ describe("anchors and refusals", () => {
       } });
       await refused(w, /is not on GilbPlatformCode main \(first-parent history/);
     });
-    it("the walks are bounded: a SOURCE beyond the first-parent bound, and a version beyond the release bound, are refused", async () => {
+    it("the first-parent walk is bounded: a SOURCE beyond the bound is refused", async () => {
       const V = (n) => bridgeText(`0.4.${n}`);
       const w = world({ bridge: V(3), history: [V(3), V(4), V(5), V(6)], sourceIndex: 0 });
       await refused(w, /first-parent history, last 2 commits/, { limits: { firstParent: 2 } });
-      const w2 = world({ bridge: V(3), history: [V(3), V(4), V(5), V(6)], sourceIndex: 0 });
-      await refused(w2, /no build of 0\.4\.3 was found on GilbPlatformCode main \(the last 2 changes of the bridge file\)/, { limits: { release: 2 } });
-      expect((await prep(world({ bridge: V(3), history: [V(3), V(4), V(5), V(6)], sourceIndex: 0 }))).ok).toBe(true); // within the real bounds it is the newest (and only) 0.4.3
+      // within the real bound the commit is on the history (and is then refused for being older than main's newest file, which is R3-1)
+      await refused(world({ bridge: V(3), history: [V(3), V(4), V(5), V(6)], sourceIndex: 0 }), /main has a newer bridge build \(0\.4\.6\)/);
     });
   });
 
@@ -492,13 +514,33 @@ describe("F7: a hung or noisy git is stopped with its whole process group", () =
 });
 
 describe("R2-4: git by absolute path, more flags, a size cap", () => {
-  it("resolveGit takes the first fixed place that exists, never looks on a PATH, and gives null when none does", () => {
-    expect(W.GIT_PATHS).toEqual(["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"]);
-    expect(W.resolveGit((p) => p === "/opt/homebrew/bin/git")).toBe("/opt/homebrew/bin/git");
-    expect(W.resolveGit(() => true)).toBe("/usr/bin/git");
-    expect(W.resolveGit(() => false)).toBeNull();
-    expect(W.resolveGit(() => true, ["git", "./git", "~/bin/git"])).toBeNull(); // only absolute paths
+  // Spec: R3-3 — /usr/bin/git only; the binary and every folder above it must be root's and closed to group and others
+  it("resolveGit: the one fixed path, only when it and every folder above it are root's and not group or world writable", () => {
+    expect(W.GIT_PATHS).toEqual(["/usr/bin/git"]);
     expect(W.GIT_PATH_ENV).toBe("/usr/bin:/bin");
+    const root = (mode = 0o755) => ({ uid: 0, mode });
+    const ok = (p) => W.gitUntrusted(p, { realpath: (x) => x, stat: () => root() });
+    expect(ok("/usr/bin/git")).toBeNull();
+    expect(W.resolveGit({ exists: () => true, untrusted: () => null })).toEqual({ path: "/usr/bin/git", reason: "" });
+    const r = W.resolveGit({ exists: () => false });
+    expect(r.path).toBeNull(); expect(r.reason).toMatch(/\/usr\/bin\/git does not exist/);
+    expect(W.resolveGit({ exists: () => true, candidates: ["git", "./git", "~/bin/git"] }).path).toBeNull(); // only absolute paths
+    // no Homebrew or /usr/local fallback, even when they exist
+    expect(W.resolveGit({ exists: (p) => p !== "/usr/bin/git", untrusted: () => null }).path).toBeNull();
+    // ownership and writability of the binary and each folder above it
+    const by = (bad, how) => W.gitUntrusted("/usr/bin/git", { realpath: (x) => x, stat: (d) => (d === bad ? how : root()) });
+    expect(by("/usr/bin/git", { uid: 501, mode: 0o755 })).toBe("/usr/bin/git is not owned by root");
+    expect(by("/usr/bin", { uid: 0, mode: 0o775 })).toBe("/usr/bin can be written by group or others");
+    expect(by("/usr", { uid: 0, mode: 0o757 })).toBe("/usr can be written by group or others");
+    expect(by("/", { uid: 501, mode: 0o755 })).toBe("/ is not owned by root");
+    expect(W.resolveGit({ exists: () => true, untrusted: (p) => W.gitUntrusted(p, { realpath: (x) => x, stat: (d) => (d === "/usr/bin" ? { uid: 501, mode: 0o755 } : root()) }) })).toMatchObject({ path: null, reason: expect.stringContaining("/usr/bin is not owned by root") });
+    // the link is followed first: a git that is a link into a user-writable folder is judged by where it really is
+    expect(W.gitUntrusted("/usr/bin/git", { realpath: () => "/opt/homebrew/bin/git", stat: (d) => (d.startsWith("/opt/homebrew") ? { uid: 501, mode: 0o775 } : root()) })).toMatch(/\/opt\/homebrew\/bin\/git is not owned by root/);
+    expect(W.gitUntrusted("/x/git", { realpath: () => { throw new Error("no"); } })).toMatch(/cannot be resolved/);
+  });
+  it.skipIf(process.platform !== "darwin")("on this Mac /usr/bin/git passes the real check", () => {
+    expect(W.gitUntrusted("/usr/bin/git")).toBeNull();
+    expect(W.resolveGit().path).toBe("/usr/bin/git");
   });
   it("the runner runs the path it is given, with exactly the PATH it is given, and the extra flags", async () => {
     const w = world(); const calls = [];
@@ -574,6 +616,80 @@ describe("R2-5: the second ask is a confirm button, in every text", () => {
     }
     const bridgeSrc = fs.readFileSync(new URL("./bridge.ts", import.meta.url), "utf8");
     expect(bridgeSrc).toContain("the person confirms with a second click on a button that names the version and the first 8 characters of the hash");
+  });
+});
+
+describe("R3-5: the cache lock is taken over atomically", () => {
+  const stale = (cfg) => ({ ...cfg, now: () => Date.now() + 16 * 60 * 1000 });
+  it("a stale cache lock is moved aside and replaced; nothing is left behind", async () => {
+    const w = world(); const cfg = stale(cfgOf(w));
+    fs.mkdirSync(path.dirname(cfg.repoDir), { recursive: true });
+    fs.writeFileSync(`${cfg.repoDir}.lock`, "");
+    const r = await W.fetchCommit(cfg, w.sha);
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(fs.readdirSync(path.dirname(cfg.repoDir)).filter((n) => n.includes(".stale-") || n.endsWith(".lock"))).toEqual([]);
+  });
+  it("two takeovers race: the one that lost has moved the winner's FRESH lock, puts it back and refuses; the winner's lock stays", async () => {
+    const w = world(); const cfg = stale(cfgOf(w)); const lock = `${cfg.repoDir}.lock`;
+    fs.mkdirSync(path.dirname(lock), { recursive: true }); fs.writeFileSync(lock, "");
+    const old = new Date(Date.now() - 3_600_000); fs.utimesSync(lock, old, old);
+    const real = fs.renameSync; let raced = false;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (!raced && from === lock) { raced = true; fs.unlinkSync(lock); fs.writeFileSync(lock, "winner"); const t = new Date(Date.now() + 5000); fs.utimesSync(lock, t, t); }
+      return real(from, to);
+    });
+    const r = await W.fetchCommit(cfg, w.sha);
+    expect(r).toEqual({ ok: false, reason: "another signing step is using the cache; try again in a minute" });
+    expect(fs.readFileSync(lock, "utf8")).toBe("winner");
+    expect(fs.readdirSync(path.dirname(lock)).filter((n) => n.includes(".stale-"))).toEqual([]);
+  });
+});
+
+describe("R3-6: the cache's own git config holds only what the bridge wrote", () => {
+  const BAD = [
+    ["a url rewrite", '[url "file:///elsewhere/"]\n\tinsteadOf = https://x.example.test/\n'], ["an include", "[include]\n\tpath = /somewhere/config\n"], ["http settings", "[http]\n\tsslVerify = false\n"],
+    ["a credential helper", "[credential]\n\thelper = /bin/x\n"], ["a hooks path", "[core]\n\thooksPath = /somewhere\n"], ["an ssh command", "[core]\n\tsshCommand = /bin/x\n"],
+    ["a proxy on the origin", '[remote "origin"]\n\tproxy = http://127.0.0.1:1\n'], ["an alias", "[alias]\n\tfetch = !/bin/x\n"], ["an extension", "[extensions]\n\tworktreeConfig = true\n"],
+    ["a second remote", '[remote "other"]\n\turl = /x\n'], ["a changed fetch refspec", '[remote "origin"]\n\tfetch = +refs/*:refs/*\n'],
+  ];
+  it("a clean cache passes again and again", async () => {
+    const w = world(); const c = cfgOf(w);
+    expect((await prep(w)).ok).toBe(true);
+    expect((await W.prepareSigning(c, argsOf(w))).ok).toBe(true);
+  });
+  it.each(BAD)("%s in the app cache's config: refused, and the cache is removed", async (_n, snippet) => {
+    const w = world(); const c = cfgOf(w);
+    expect((await W.prepareSigning(c, argsOf(w))).ok).toBe(true);
+    fs.appendFileSync(path.join(c.repoDir, "config"), snippet);
+    const r = await W.prepareSigning(c, argsOf(w));
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/signing cache's own configuration was changed .* it was removed/);
+    expect(fs.existsSync(c.repoDir)).toBe(false);
+    expect((await W.prepareSigning(c, argsOf(w))).ok).toBe(true); // the next request builds a clean one
+  });
+  it("the same for the platform cache", async () => {
+    const w = world(); const c = cfgOf(w);
+    expect((await W.prepareSigning(c, argsOf(w))).ok).toBe(true);
+    fs.appendFileSync(path.join(c.platformDir, "config"), "[http]\n\tsslVerify = false\n");
+    const r = await W.prepareSigning(c, argsOf(w));
+    expect(r.reason).toMatch(/GilbPlatformCode: the signing cache's own configuration was changed/);
+    expect(fs.existsSync(c.platformDir)).toBe(false);
+  });
+  it("unexpectedConfig reads the -z list format and checks the values that matter", () => {
+    const ok = "core.repositoryformatversion\n0\0core.filemode\ntrue\0core.bare\ntrue\0core.ignorecase\ntrue\0remote.origin.url\nU\0remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0";
+    expect(W.unexpectedConfig(ok, "U")).toBeNull();
+    expect(W.unexpectedConfig(ok.replace("core.bare\ntrue", "core.bare\nfalse"), "U")).toMatch(/core\.bare/);
+    expect(W.unexpectedConfig(ok, "OTHER")).toMatch(/origin/);
+    expect(W.unexpectedConfig(ok + "http.proxy\nx\0", "U")).toMatch(/unexpected setting http\.proxy/);
+  });
+});
+
+describe("T8: folder entries", () => {
+  const WANT = ["package/bridge/bridge.mjs", "package/bridge/vite-plugin.mjs", "package/package.json"];
+  const read = (extra) => W.readTar(makeTgz([...packageEntries(), ...extra]), WANT);
+  it.each(["package", "package/bridge", "package/src"])("accepts the folder %s", (d) => { expect(read([tarEntry({ name: `${d}/`, type: "5" })]).ok).toBe(true); });
+  it.each(["package/node_modules", "package/.git", "package/bridge/x", "package/other"])("refuses the folder %s", (d) => {
+    expect(read([tarEntry({ name: `${d}/`, type: "5" })])).toEqual({ ok: false, reason: "the vendored package has a folder the bridge does not accept" });
   });
 });
 

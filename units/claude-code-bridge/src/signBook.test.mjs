@@ -220,7 +220,7 @@ describe("signBook: the confirm click", () => {
   });
   it("the card names the release match, the commit and the version", async () => {
     const m = await ready();
-    expect(m.card).toMatchObject({ headSha: SHA.slice(0, 12), version: "0.4.3", sha8: SHA8, release: `matches GilbPlatformCode main at ${PLATFORM.slice(0, 12)}: the newest build of 0.4.3, and all 54 files of the vendored package are that commit's` });
+    expect(m.card).toMatchObject({ headSha: SHA.slice(0, 12), version: "0.4.3", sha8: SHA8, release: `SOURCE ${PLATFORM.slice(0, 12)} is the newest bridge build on GilbPlatformCode main (0.4.3); all 54 files of the vendored package equal that commit's` });
     expect(m.card.sha256).toBe(SHA256);
   });
 

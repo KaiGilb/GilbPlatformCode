@@ -74,7 +74,7 @@ type Status = "checking" | "refused" | "ready" | "confirm" | "running" | "done" 
 export interface SignCard {
   requestId: string; kind: string; project: string; session: string;
   branch: string; headSha: string; version: string; sha256: string; sha8: string; size: number; liveVersion: string; mainVersion: string;
-  /** The release-match result: the GilbPlatformCode main commit the vendored bridge file was proven to equal. */
+  /** The release-match result: SOURCE is the newest bridge build on GilbPlatformCode main, and every file of the package equals that commit's. */
   release: string;
   expiresAt: string; hash: string; buttons: string[];
 }
@@ -114,7 +114,7 @@ export function createSignBook(o: SignBookOptions) {
     if (!cfg.remote) return "no app repository address is set";
     if (!cfg.platformRemote) return "no GilbPlatformCode address is set";
     if (!cfg.injector.sha256) return "this build has no injector hash";
-    if (!cfg.gitPath) return "git was not found in a fixed place (/usr/bin, /opt/homebrew/bin, /usr/local/bin)";
+    if (!cfg.gitPath) return "no trusted git (/usr/bin/git, owned by root and not writable by others) was found";
     if (!cfg.liveSigUrl) return "no live signature address is set";
     const k = ops.signKindOffered(platform);
     if (!k.offered) return k.reason;
@@ -220,7 +220,7 @@ export function createSignBook(o: SignBookOptions) {
         a.card = {
           requestId, kind: SIGN_KIND, project: a.projectId, session: a.sessionId, branch: a.args.branch, headSha: a.args.sha.slice(0, 12), version: a.args.version,
           sha256: r.served.sha256, sha8: r.served.sha256.slice(0, 8), size: r.served.size, liveVersion: r.liveVersion, mainVersion: r.mainVersion,
-          release: `matches GilbPlatformCode main at ${r.release.platformCommit.slice(0, 12)}: the newest build of ${a.args.version}, and all ${r.release.files} files of the vendored package are that commit's`,
+          release: `SOURCE ${r.release.platformCommit.slice(0, 12)} is the newest bridge build on GilbPlatformCode main (${a.args.version}); all ${r.release.files} files of the vendored package equal that commit's`,
           expiresAt: new Date(a.exp).toISOString(), hash: a.hash, buttons: ["Yes, sign", "No"],
         };
         a.status = "ready";

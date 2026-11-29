@@ -3307,7 +3307,10 @@ export function createBridge(opts: BridgeOptions = {}) {
   // hash and the live manifest address, and the key file passes its checks (signer.ts keyFileCheck). The bytes are worked out from git objects alone: the bridge runs no
   // repository code and starts no program but git. The real home comes from the account database, never from $HOME.
   const signKeyPath = opts.signKeyPath ?? defaultSignKeyPath(os.userInfo().homedir);
-  const signGitPath = opts.signGitPath !== undefined ? opts.signGitPath : resolveGit();
+  // git: the fixed /usr/bin/git, only if it and every folder above it belong to root and are closed to others; otherwise signing is not offered and the log says why.
+  let signGitPath: string | null;
+  if (opts.signGitPath !== undefined) signGitPath = opts.signGitPath;
+  else { const gr = resolveGit(); signGitPath = gr.path; if (!gr.path) log(`bridge.sign: not offered: ${gr.reason}`); }
   const signOpsReal: SignOps = { prepareSigning, recomputeFresh, signNow, keyFileCheck, signKindOffered, checkBranch, checkSha, checkVersionArg, checkSha256, confirmBook: createConfirmBook({ now: () => Date.now() }) };
   const signBook = opts.stateDir
     ? createSignBook({

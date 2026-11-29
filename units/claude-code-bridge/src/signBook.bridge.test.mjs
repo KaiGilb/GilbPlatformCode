@@ -295,7 +295,7 @@ describe.skipIf(!mac)("bridge.sign end to end on macOS: real fetch from git obje
     const c = await pairAt(a, GOOD);
     let card;
     try { card = await askAndCard(c, { branch: BRANCH, sha: w.sha, version: "0.4.3", sha256: exp }); } catch (e) { const rid = JSON.parse(replyOf(rows("reqact").at(-1))).requestId; throw new Error(`no card: ${JSON.stringify((await post(c, "/v1/actions/status", { requestId: rid })).json)}`); }
-    expect(card).toMatchObject({ headSha: w.sha.slice(0, 12), sha256: exp, sha8: exp.slice(0, 8), liveVersion: "0.4.2", mainVersion: "0.4.1", release: `matches GilbPlatformCode main at ${w.platform.commit.slice(0, 12)}: the newest build of 0.4.3, and all 4 files of the vendored package are that commit's` });
+    expect(card).toMatchObject({ headSha: w.sha.slice(0, 12), sha256: exp, sha8: exp.slice(0, 8), liveVersion: "0.4.2", mainVersion: "0.4.1", release: `SOURCE ${w.platform.commit.slice(0, 12)} is the newest bridge build on GilbPlatformCode main (0.4.3); all 4 files of the vendored package equal that commit's` });
     const ap = await post(c, "/v1/actions/approve", { requestId: card.requestId, hash: card.hash });
     expect(ap.status).toBe(202);
     await new Promise((r) => setTimeout(r, 1700));
