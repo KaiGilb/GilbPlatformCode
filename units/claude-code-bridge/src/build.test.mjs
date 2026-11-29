@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildAll, TIME_LINE_MARKER, TIME_LINE_OPEN, TIME_LINE_CLOSE } from "../scripts/build-bridge.mjs";
+import { buildAll, SIGN_MODULES, signMarker, TIME_LINE_MARKER, TIME_LINE_OPEN, TIME_LINE_CLOSE } from "../scripts/build-bridge.mjs";
 import { BRIDGE_BUILD } from "../bridge/bridge.mjs";
 
 const unit = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -65,5 +65,26 @@ describe("the inlined Time line reader", () => {
     const block = built.slice(built.indexOf(TIME_LINE_OPEN), built.indexOf(TIME_LINE_CLOSE));
     expect(block).not.toMatch(/^(import|export) /m);
     expect(fs.readFileSync(path.join(unit, "src/bridge.ts"), "utf8").split('import { extractTimeLines } from "@kaigilb/gilbplatformcode-time-line";\n').length).toBe(2);
+  });
+});
+
+// 0.4.3: the signing modules (bridge.sign) are inlined too, in a fixed order, each once, and none of them leaves an import or an `export` in the one built file.
+describe("the inlined signing modules", () => {
+  const built = buildAll()["bridge/bridge.mjs"];
+  it("each of signWorktree, signConfirm, signer and signBook is in the built file exactly once, in that order", () => {
+    expect(SIGN_MODULES).toEqual(["signWorktree", "signConfirm", "signer", "signBook"]);
+    const at = SIGN_MODULES.map((n) => { expect(built.split(signMarker(n)).length - 1, n).toBe(1); return built.indexOf(signMarker(n)); });
+    expect([...at].sort((a, b) => a - b)).toEqual(at);
+    expect(built).not.toMatch(/from "\.\/sign[A-Za-z]*\.js"/);
+  });
+  it("the built file imports no module the build did not already allow (child_process is injected into the modules, not imported by them)", () => {
+    for (const n of SIGN_MODULES) {
+      const src = fs.readFileSync(path.join(unit, "src", `${n}.ts`), "utf8");
+      const froms = [...src.matchAll(/^import (?!type)[^;]*?from\s+"([^"]+)";/gm)].map((m) => m[1]);
+      for (const f of froms) expect(["node:fs", "node:path", "node:crypto"], `${n} imports ${f}`).toContain(f);
+    }
+  });
+  it("the build refuses a signing module that imports something it cannot inline", () => {
+    expect(fs.readFileSync(path.join(unit, "scripts/build-bridge.mjs"), "utf8")).toContain("which the build cannot inline (only fs, path, crypto)");
   });
 });

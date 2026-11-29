@@ -83,6 +83,14 @@ const SETTING_GRANTS_KEEP = new Set(["node:fs", "node:path", "node:crypto"]);
 export const APPROVED_ACTIONS_MARKER = "/* inlined from src/approvedActions.ts by build-bridge.mjs; do not edit */";
 const APPROVED_ACTIONS_IMPORT = /^import \{([^}]*)\} from "\.\/approvedActions\.js";[ \t]*\n/m;
 
+/**
+ * The signing modules (bridge.sign, 0.4.3) are inlined the same way, in this order, each by ONE `import { a, b } from "./<name>.js";` line of bridge.ts. They import
+ * nothing from each other or from the bridge at run time (signBook.ts is handed the others' functions; its imports of them are `import type`, which the transpile drops),
+ * and their own imports may only be fs, path and crypto (child_process is injected, so the allow-list is NOT extended).
+ */
+export const SIGN_MODULES = ["signWorktree", "signConfirm", "signer", "signBook"];
+export const signMarker = (name) => `/* inlined from src/${name}.ts by build-bridge.mjs; do not edit */`;
+
 function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_GRANTS_MARKER, scopeNames = []) {
   const file = join(root, "src", `${srcName}.ts`);
   if (!existsSync(file)) throw new Error(`setting grants inline: ${file} is missing`);
@@ -138,6 +146,15 @@ export function buildAll() {
       if (!am || js.split('from "./approvedActions.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./approvedActions.js"`);
       const aNames = am[1].split(",").map((x) => x.trim()).filter(Boolean);
       js = js.replace(APPROVED_ACTIONS_IMPORT, () => settingGrantsBlock(aNames, "approvedActions", APPROVED_ACTIONS_MARKER, names) + "\n");
+    }
+    if (t.from === "src/bridge.ts") {
+      for (const name of SIGN_MODULES) {
+        const re = new RegExp(`^import \\{([^}]*)\\} from "\\./${name}\\.js";[ \\t]*\\n`, "m");
+        const sm = re.exec(js);
+        if (!sm || js.split(`from "./${name}.js"`).length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./${name}.js"`);
+        const sNames = sm[1].split(",").map((x) => x.trim()).filter(Boolean);
+        js = js.replace(re, () => settingGrantsBlock(sNames, name, signMarker(name), []) + "\n");
+      }
     }
     if (t.swap) {
       if (js.split(t.swap[0]).length !== 2) throw new Error(`${t.from}: expected ${t.swap[0]} exactly once`);

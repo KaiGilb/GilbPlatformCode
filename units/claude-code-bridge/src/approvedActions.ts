@@ -32,6 +32,8 @@ export const CANNOT_SHIP = "this computer cannot ship; ask Kai";
 export const SHIP_KEY_NAME = "gilb_ship_kai-bridge";
 export const GRANT_KIND = "setting.grant";
 export const SHIP_BACKEND = "ship.backend";
+/** Signing a bridge release (0.4.3): run by the sign book (signBook.ts), not by the ship book below, which refuses every kind but SHIP_BACKEND. */
+export const BRIDGE_SIGN = "bridge.sign";
 export const REQUEST_ACTION_TOOL = "request_action";
 export const ACTION_STATUS_TOOL = "action_status";
 /** Tool names the bridge answers itself; a tool the page supplies under these names is never offered. */
@@ -89,6 +91,8 @@ export interface ActionKind {
 export const ACTION_KINDS: Readonly<Record<string, ActionKind>> = Object.freeze({
   [GRANT_KIND]: { name: GRANT_KIND, argSchema: {}, projects: null, approvers: "releaseAuthority" },
   [SHIP_BACKEND]: { name: SHIP_BACKEND, argSchema: { sha: SHA40 }, projects: ["GilbPlatform"], approvers: "releaseAuthority" },
+  // argSchema lists the three required keys (sha256 is optional); the sign book checks them with the checks of signWorktree.ts, which are stricter than a pattern here.
+  [BRIDGE_SIGN]: { name: BRIDGE_SIGN, argSchema: { branch: /^.*$/, sha: SHA40, version: /^\d+\.\d+\.\d+$/ }, projects: ["GilbApp"], approvers: "releaseAuthority" },
 });
 
 /** The key file of this install's ships. */
@@ -624,7 +628,7 @@ export function createActionBook(o: ActionBookOptions) {
       calls.set(callId, made);
       if (made > MAX_CALLS_PER_TURN) return { ok: false, reason: `too many action requests in this turn (at most ${MAX_CALLS_PER_TURN}).` };
       const def = typeof kind === "string" && Object.prototype.hasOwnProperty.call(ACTION_KINDS, kind) ? ACTION_KINDS[kind] : undefined;
-      if (!def || def.name === GRANT_KIND) return { ok: false, reason: `unknown kind ${JSON.stringify(typeof kind === "string" ? kind.slice(0, 40) : kind)}${typeof kind === "string" && NEVER_KINDS.includes(kind) ? ", and it never will exist" : ""}. Kinds: ${Object.keys(ACTION_KINDS).join(", ")}.` };
+      if (!def || def.name !== SHIP_BACKEND) return { ok: false, reason: `unknown kind ${JSON.stringify(typeof kind === "string" ? kind.slice(0, 40) : kind)}${typeof kind === "string" && NEVER_KINDS.includes(kind) ? ", and it never will exist" : ""}. Kinds: ${Object.keys(ACTION_KINDS).join(", ")}.` };
       const why = keyProblem();
       if (why) return { ok: false, reason: cannotShip(why, "request") };
       // 5e: only a pairing that may approve may ask. A pairing that cannot approve would only hold the one live slot of the project (and the card the person

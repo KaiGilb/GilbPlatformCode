@@ -1335,7 +1335,7 @@ function createGrantBook(o) {
 
 return { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, plainFileCheck, storeFolder, validateRequest, validateSetting };
 })();
-const { ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps } = (() => { /* inlined from src/approvedActions.ts by build-bridge.mjs; do not edit */
+const { ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, BRIDGE_SIGN, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps } = (() => { /* inlined from src/approvedActions.ts by build-bridge.mjs; do not edit */
 /**
  * Approved actions (0.4.2): how a code turn can ASK for one fixed action to be run for the person, and how the person's one click runs it.
  *
@@ -1363,6 +1363,8 @@ const CANNOT_SHIP = "this computer cannot ship; ask Kai";
 const SHIP_KEY_NAME = "gilb_ship_kai-bridge";
 const GRANT_KIND = "setting.grant";
 const SHIP_BACKEND = "ship.backend";
+/** Signing a bridge release (0.4.3): run by the sign book (signBook.ts), not by the ship book below, which refuses every kind but SHIP_BACKEND. */
+const BRIDGE_SIGN = "bridge.sign";
 const REQUEST_ACTION_TOOL = "request_action";
 const ACTION_STATUS_TOOL = "action_status";
 /** Tool names the bridge answers itself; a tool the page supplies under these names is never offered. */
@@ -1407,6 +1409,8 @@ const SHIP_EXIT_MEANING = {
 const ACTION_KINDS = Object.freeze({
     [GRANT_KIND]: { name: GRANT_KIND, argSchema: {}, projects: null, approvers: "releaseAuthority" },
     [SHIP_BACKEND]: { name: SHIP_BACKEND, argSchema: { sha: SHA40 }, projects: ["GilbPlatform"], approvers: "releaseAuthority" },
+    // argSchema lists the three required keys (sha256 is optional); the sign book checks them with the checks of signWorktree.ts, which are stricter than a pattern here.
+    [BRIDGE_SIGN]: { name: BRIDGE_SIGN, argSchema: { branch: /^.*$/, sha: SHA40, version: /^\d+\.\d+\.\d+$/ }, projects: ["GilbApp"], approvers: "releaseAuthority" },
 });
 /** The key file of this install's ships. */
 const shipKeyPath = (stateDir) => path.join(stateDir, "ship", SHIP_KEY_NAME);
@@ -2018,7 +2022,7 @@ function createActionBook(o) {
             if (made > MAX_CALLS_PER_TURN)
                 return { ok: false, reason: `too many action requests in this turn (at most ${MAX_CALLS_PER_TURN}).` };
             const def = typeof kind === "string" && Object.prototype.hasOwnProperty.call(ACTION_KINDS, kind) ? ACTION_KINDS[kind] : undefined;
-            if (!def || def.name === GRANT_KIND)
+            if (!def || def.name !== SHIP_BACKEND)
                 return { ok: false, reason: `unknown kind ${JSON.stringify(typeof kind === "string" ? kind.slice(0, 40) : kind)}${typeof kind === "string" && NEVER_KINDS.includes(kind) ? ", and it never will exist" : ""}. Kinds: ${Object.keys(ACTION_KINDS).join(", ")}.` };
             const why = keyProblem();
             if (why)
@@ -2355,7 +2359,1284 @@ function realShipDeps(r) {
     };
 }
 
-return { ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps };
+return { ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, BRIDGE_SIGN, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps };
+})();
+// bridge.sign (0.4.3): the modules are inlined in this order by scripts/build-bridge.mjs; signBook is handed the others' functions (see its header).
+const { checkBranch, checkSha, checkSha256, checkVersionArg, computeServed, prepareSigning, realGit, removeWorktree, signKindOffered } = (() => { /* inlined from src/signWorktree.ts by build-bridge.mjs; do not edit */
+/**
+ * Sign worktree (0.4.3, batch 3 step S1): the bridge-owned checkout of the app's repository that a bridge signing request works in, and every check that
+ * must pass before anything in it is run.
+ *
+ * WHY THIS EXISTS: signing the bridge means running the app repo's own script with a private key in reach. A vendor pull request can change files in that
+ * repo, so the folder it runs in must be (1) made by the bridge, never the person's own working copy, (2) exactly the commit the person was shown on the
+ * card, (3) clean (nothing the pull request did not commit), and (4) carry the key-touching scripts byte for byte as they are on the main branch. Each
+ * refusal here says a plain reason; none of them runs anything from the checkout.
+ *
+ * Shape: one clone at `repoDir` (made from `remote`), and one DETACHED worktree per request at `<signRoot>/<requestId8>`, made when the request is created and
+ * removed when it ends. The repo path, the sign root and the remote URL are handed in by the host (this file names no host). Git is run through an injected
+ * runner (`GitRun`, no shell) so this file imports only fs and path, as the build requires (scripts/build-bridge.mjs, settingGrants.ts); `realGit` makes the real
+ * runner from `execFile`.
+ */
+/** The scripts the byte computation and the key use (S0): the signer and the module it imports. Identical to origin/main's, or no signing. */
+const SCRIPT_FILES = ["scripts/sign-bridge.mjs", "scripts/bridge-selfupdate.mjs"];
+/** The only value package.json may have under scripts["sign-bridge"]. */
+const SIGN_SCRIPT_LINE = "node scripts/sign-bridge.mjs";
+/** Paths git may report as ignored without a refusal. */
+const IGNORED_ALLOWED = ["node_modules/"];
+const SHA40 = /^[0-9a-f]{40}$/;
+const ID8 = /^[0-9a-f]{8}$/;
+const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/;
+const LOCK_STALE_MS = 15 * 60 * 1000;
+/** Options on every git call. Command-line `-c` beats the person's global git config, so a global core.autocrlf=true cannot change the bytes we sign (the signed file is hashed). */
+const GIT_BASE = ["-c", "core.longpaths=true", "-c", "core.autocrlf=false", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"];
+// --- Argument checks ------------------------------------------------------------------------------------------------
+/** @returns null when `b` is a branch name this file will pass to git, else the plain reason. Strict on purpose: it goes into a refspec. */
+function checkBranch(b) {
+    if (typeof b !== "string" || !BRANCH.test(b))
+        return "the branch name is not allowed (letters, digits, dot, dash, underscore and slash only, and it cannot start with a dash)";
+    if (b.includes("..") || b.includes("//") || b.endsWith("/") || b.endsWith(".") || b.endsWith(".lock") || /(^|\/)\./.test(b))
+        return "the branch name is not allowed (a dot or slash in a place git refuses)";
+    return null;
+}
+/** @returns null when `s` is a full lowercase 40-hex commit id, else the plain reason. */
+function checkSha(s) {
+    return typeof s === "string" && SHA40.test(s) ? null : "the commit id must be 40 lowercase hex characters";
+}
+/** The worktree folder of a request: its id's first 8 hex under the sign root. */
+function worktreeDir(signRoot, requestId) {
+    return path.join(signRoot, requestId.slice(0, 8));
+}
+// --- The real git runner ----------------------------------------------------------------------------------------------
+/**
+ * Makes the real runner. `execFileImpl` is node's execFile (handed in because this file cannot import child_process). Never a shell, never a prompt.
+ * @param o.env - the environment git runs in (default: ours)
+ */
+function realGit(execFileImpl, o = {}) {
+    return (args, run) => new Promise((resolve) => {
+        try {
+            execFileImpl(o.gitPath ?? "git", args, { cwd: run.cwd, env: { ...(o.env ?? process.env), GIT_TERMINAL_PROMPT: "0" }, shell: false, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: "utf8", timeout: 120_000 }, (err, stdout, stderr) => {
+                const c = err ? err.code : 0;
+                resolve({ code: typeof c === "number" ? c : -1, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+            });
+        }
+        catch (e) {
+            resolve({ code: -1, stdout: "", stderr: e instanceof Error ? e.message : String(e) });
+        }
+    });
+}
+const git = (cfg, args, cwd) => cfg.run([...GIT_BASE, ...args], { cwd });
+const fold = (p, platform) => (platform === "win32" || platform === "darwin" ? p.toLowerCase() : p);
+const firstLine = (s) => s.trim().split("\n")[0].slice(0, 200);
+const fail = (reason) => ({ ok: false, reason });
+const real = (p) => { try {
+    return fs.realpathSync.native(p);
+}
+catch {
+    return null;
+} };
+/** True when `child` is strictly inside `root` (both already resolved). */
+function inside(root, child, platform) {
+    const rel = path.relative(fold(root, platform), fold(child, platform));
+    return rel !== "" && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
+}
+// --- The lock around the shared clone -------------------------------------------------------------------------------------
+/** Runs `fn` holding `<repoDir>.lock` (created with the exclusive flag, so two bridges or two requests cannot fetch into the clone at once). A lock older than 15 minutes is a dead one and is replaced. */
+async function withLock(cfg, fn) {
+    const lock = `${cfg.repoDir}.lock`;
+    try {
+        fs.mkdirSync(path.dirname(lock), { recursive: true });
+    }
+    catch { /* the open below says it */ }
+    let fd = null;
+    for (let attempt = 0; attempt < 2 && fd === null; attempt++) {
+        try {
+            fd = fs.openSync(lock, "wx", 0o600);
+        }
+        catch (e) {
+            if (e.code !== "EEXIST")
+                return fail("could not take the lock on the signing clone");
+            let stale = false;
+            try {
+                stale = (cfg.now?.() ?? Date.now()) - fs.statSync(lock).mtimeMs > LOCK_STALE_MS;
+            }
+            catch { /* gone: try again */
+                stale = true;
+            }
+            if (!stale)
+                return fail("another signing step is using the clone; try again in a minute");
+            try {
+                fs.unlinkSync(lock);
+            }
+            catch { /* the next open decides */ }
+        }
+    }
+    if (fd === null)
+        return fail("could not take the lock on the signing clone");
+    try {
+        return await fn();
+    }
+    finally {
+        try {
+            fs.closeSync(fd);
+        }
+        catch { /* ignore */ }
+        try {
+            fs.unlinkSync(lock);
+        }
+        catch { /* ignore */ }
+    }
+}
+// --- The bridge's clone ---------------------------------------------------------------------------------------------------
+/** Makes the clone from the remote when it is missing, or checks the existing one is a git folder whose origin is the remote; then prunes worktrees whose folders are gone. */
+async function ensureClone(cfg) {
+    if (typeof cfg.remote !== "string" || cfg.remote === "" || cfg.remote.startsWith("-"))
+        return fail("the app repository address is not set");
+    if (!fs.existsSync(cfg.repoDir)) {
+        fs.mkdirSync(path.dirname(cfg.repoDir), { recursive: true });
+        // --no-checkout: the clone's own working folder is never used; only worktrees are.
+        const c = await git(cfg, ["clone", "--no-checkout", "--", cfg.remote, cfg.repoDir]);
+        if (c.code !== 0)
+            return fail(`could not clone the app repository (${firstLine(c.stderr) || "git failed"})`);
+    }
+    const top = await git(cfg, ["rev-parse", "--git-dir"], cfg.repoDir);
+    if (top.code !== 0)
+        return fail("the signing clone is not a git folder");
+    const url = await git(cfg, ["config", "--get", "remote.origin.url"], cfg.repoDir);
+    if (url.code !== 0 || url.stdout.trim() !== cfg.remote)
+        return fail("the signing clone's origin is not the app repository");
+    await git(cfg, ["config", "core.autocrlf", "false"], cfg.repoDir);
+    await git(cfg, ["config", "core.longpaths", "true"], cfg.repoDir);
+    await git(cfg, ["worktree", "prune"], cfg.repoDir);
+    return { ok: true };
+}
+/** Fetches the named branch and main into refs/remotes/origin/*. The branch was already checked. */
+async function fetchRefs(cfg, branch) {
+    const f = await git(cfg, ["fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`, "+refs/heads/main:refs/remotes/origin/main"], cfg.repoDir);
+    return f.code === 0 ? { ok: true } : fail(`could not fetch the branch (${firstLine(f.stderr) || "git failed"})`);
+}
+/** The commit the fetched branch points at now, or a refusal. */
+async function fetchedTip(cfg, branch) {
+    const r = await git(cfg, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}^{commit}`], cfg.repoDir);
+    const sha = r.stdout.trim();
+    return r.code === 0 && SHA40.test(sha) ? { ok: true, sha } : fail("the branch is not on the app repository");
+}
+// --- Create and remove ----------------------------------------------------------------------------------------------------
+/**
+ * Makes the worktree for one request: clone if missing, fetch the branch, require that it still points at `sha` (the commit on the card), add a DETACHED
+ * worktree at that commit under the sign root, then run every preflight check once. A refusal removes what it made.
+ * @returns the worktree folder, or the plain reason
+ */
+async function prepareWorktree(cfg, a) {
+    const bad = checkBranch(a.branch) ?? checkSha(a.sha) ?? (ID8.test(String(a.requestId).slice(0, 8)) ? null : "the request id is not valid");
+    if (bad)
+        return fail(bad);
+    const dir = worktreeDir(cfg.signRoot, a.requestId);
+    const made = await withLock(cfg, async () => {
+        const c = await ensureClone(cfg);
+        if (!c.ok)
+            return c;
+        const f = await fetchRefs(cfg, a.branch);
+        if (!f.ok)
+            return f;
+        const tip = await fetchedTip(cfg, a.branch);
+        if (!tip.ok)
+            return tip;
+        if (tip.sha !== a.sha)
+            return fail("the branch has a newer commit than the one on the card; ask again");
+        if (fs.existsSync(dir))
+            return fail("the signing folder for this request already exists");
+        fs.mkdirSync(cfg.signRoot, { recursive: true });
+        const w = await git(cfg, ["worktree", "add", "--detach", dir, a.sha], cfg.repoDir);
+        return w.code === 0 ? { ok: true } : fail(`could not make the signing folder (${firstLine(w.stderr) || "git failed"})`);
+    });
+    if (!made.ok)
+        return made;
+    const pre = await preflight(cfg, { dir, branch: a.branch, sha: a.sha });
+    if (!pre.ok) {
+        await removeWorktree(cfg, dir);
+        return pre;
+    }
+    return { ok: true, dir };
+}
+/**
+ * Removes a request's worktree and prunes. Only a folder inside the sign root is touched; a link is unlinked, never followed.
+ * @returns ok, or why the folder could not be removed
+ */
+async function removeWorktree(cfg, dir) {
+    const platform = cfg.platform ?? process.platform;
+    const rootReal = real(cfg.signRoot);
+    if (!rootReal || !inside(path.resolve(cfg.signRoot), path.resolve(dir), platform))
+        return fail("that folder is not inside the signing folder");
+    let st = null;
+    try {
+        st = fs.lstatSync(dir);
+    }
+    catch { /* already gone */ }
+    if (st?.isSymbolicLink()) {
+        try {
+            fs.unlinkSync(dir);
+        }
+        catch { /* a junction on Windows needs rmdir */
+            try {
+                fs.rmdirSync(dir);
+            }
+            catch {
+                return fail("could not remove the link in the signing folder");
+            }
+        }
+    }
+    else if (st) {
+        const r = await git(cfg, ["worktree", "remove", "--force", dir], cfg.repoDir);
+        if (r.code !== 0) {
+            try {
+                fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+            }
+            catch {
+                return fail("could not remove the signing folder");
+            }
+        }
+    }
+    await git(cfg, ["worktree", "prune"], cfg.repoDir);
+    return fs.existsSync(dir) ? fail("the signing folder is still there") : { ok: true };
+}
+// --- Preflight --------------------------------------------------------------------------------------------------------------
+/**
+ * Every check that must pass just before the signer runs, in this order, each a plain refusal. Asks git afresh each time; remembers nothing.
+ *  1 arguments;  2 the folder is inside the sign root (by name);  3 it is not a link and its REAL path is inside the real sign root;
+ *  4 git's top level of it is that real path, and its git folder is the bridge clone's;  5 origin is the app repository;
+ *  6 FETCH the branch again: it must still point at exactly `sha`;  7 the folder's HEAD is `sha`, detached;
+ *  8 clean: no tracked or staged change, no untracked file, no ignored file outside IGNORED_ALLOWED, no hidden-change flag;
+ *  9 each script file has the same git object as origin/main's;  10 package.json's sign-bridge line is exactly SIGN_SCRIPT_LINE.
+ */
+async function preflight(cfg, a) {
+    const platform = cfg.platform ?? process.platform;
+    // --- 1 arguments ---
+    const bad = checkBranch(a.branch) ?? checkSha(a.sha);
+    if (bad)
+        return fail(bad);
+    // --- 2 and 3 where the folder is ---
+    if (!inside(path.resolve(cfg.signRoot), path.resolve(a.dir), platform))
+        return fail("the signing folder is outside the signing area");
+    let st;
+    try {
+        st = fs.lstatSync(a.dir);
+    }
+    catch {
+        return fail("the signing folder is missing");
+    }
+    if (st.isSymbolicLink())
+        return fail("the signing folder is a link, not a real folder");
+    if (!st.isDirectory())
+        return fail("the signing folder is not a folder");
+    // realpath, not path.resolve: a link anywhere on the way (not only at the end) must show as a different real path.
+    const rootReal = real(cfg.signRoot);
+    const dirReal = real(a.dir);
+    if (!rootReal || !dirReal || !inside(rootReal, dirReal, platform))
+        return fail("the signing folder's real location is outside the signing area");
+    // --- 4 git's view of it ---
+    const top = await git(cfg, ["rev-parse", "--show-toplevel"], a.dir);
+    const topReal = top.code === 0 ? real(top.stdout.trim()) : null;
+    if (!topReal || fold(topReal, platform) !== fold(dirReal, platform))
+        return fail("the signing folder is not the top of its own git checkout");
+    const common = await git(cfg, ["rev-parse", "--git-common-dir"], a.dir);
+    const commonReal = common.code === 0 ? real(path.resolve(a.dir, common.stdout.trim())) : null;
+    const cloneGit = real(path.join(cfg.repoDir, ".git"));
+    if (!commonReal || !cloneGit || fold(commonReal, platform) !== fold(cloneGit, platform))
+        return fail("the signing folder does not belong to the bridge's own clone");
+    // --- 5 origin ---
+    const url = await git(cfg, ["config", "--get", "remote.origin.url"], a.dir);
+    if (url.code !== 0 || url.stdout.trim() !== cfg.remote)
+        return fail("the clone's origin is not the app repository");
+    // --- 6 fetch again: the card's commit must still be the branch's tip ---
+    const fetched = await withLock(cfg, async () => {
+        const f = await fetchRefs(cfg, a.branch);
+        return f.ok ? await fetchedTip(cfg, a.branch) : f;
+    });
+    if (!fetched.ok)
+        return fetched;
+    // The FETCHED tip, not the folder's own HEAD: HEAD is what we made, it can never show that the branch moved on.
+    if (fetched.sha !== a.sha)
+        return fail("the branch has a newer commit than the one on the card; ask again");
+    // --- 7 head ---
+    const head = await git(cfg, ["rev-parse", "HEAD"], a.dir);
+    if (head.code !== 0 || head.stdout.trim() !== a.sha)
+        return fail("the signing folder is not at the commit on the card");
+    const sym = await git(cfg, ["symbolic-ref", "-q", "HEAD"], a.dir);
+    if (sym.code === 0)
+        return fail("the signing folder is on a branch, not on the commit itself");
+    // --- 8 clean ---
+    const stat = await git(cfg, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"], a.dir);
+    if (stat.code !== 0)
+        return fail("could not read the signing folder's state");
+    const parts = stat.stdout.split("\0");
+    for (let i = 0; i < parts.length; i++) {
+        const e = parts[i];
+        if (e === "")
+            continue;
+        const code = e.slice(0, 2);
+        const p = e.slice(3);
+        if (code[0] === "R" || code[0] === "C")
+            i++; // a rename lists the old name next
+        if (code === "!!") {
+            if (!IGNORED_ALLOWED.some((ok) => p === ok || p.startsWith(ok)))
+                return fail(`the signing folder has an ignored file that is not allowed: ${p.slice(0, 80)}`);
+            continue;
+        }
+        return fail(code === "??" ? `the signing folder has a file that is not in the commit: ${p.slice(0, 80)}` : `the signing folder has a change that is not in the commit: ${p.slice(0, 80)}`);
+    }
+    const flags = await git(cfg, ["ls-files", "-v"], a.dir);
+    if (flags.code !== 0)
+        return fail("could not read the signing folder's index");
+    // A tracked file marked assume-unchanged (lowercase) or skip-worktree (S) would hide an edit from `status`.
+    const hidden = flags.stdout.split("\n").find((l) => /^[a-zS] /.test(l));
+    if (hidden)
+        return fail(`a tracked file is marked as unchanged by hand: ${hidden.slice(2, 82)}`);
+    // --- 9 the scripts are main's ---
+    for (const f of cfg.scriptFiles ?? SCRIPT_FILES) {
+        const mine = await git(cfg, ["rev-parse", "--verify", "--quiet", `${a.sha}:${f}`], cfg.repoDir);
+        const main = await git(cfg, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/main:${f}`], cfg.repoDir);
+        if (mine.code !== 0 || main.code !== 0)
+            return fail(`${f} is missing on the branch or on main`);
+        if (mine.stdout.trim() !== main.stdout.trim())
+            return fail(`${f} on the branch is not the same as on main`);
+    }
+    // --- 10 the one npm script ---
+    const pj = await git(cfg, ["show", `${a.sha}:package.json`], cfg.repoDir);
+    let line;
+    try {
+        line = JSON.parse(pj.stdout).scripts?.["sign-bridge"];
+    }
+    catch {
+        return fail("package.json on the branch cannot be read");
+    }
+    if (pj.code !== 0 || line !== SIGN_SCRIPT_LINE)
+        return fail('package.json on the branch does not have the exact sign-bridge line "node scripts/sign-bridge.mjs"');
+    return { ok: true };
+}
+// =====================================================================================================================
+// S2: the version, and the bytes the bridge itself works out
+// =====================================================================================================================
+//
+// The card's hash is the bridge's OWN value, never the agent's: the bridge asks the checked-out repo's own byte computation (scripts/bridge-selfupdate.mjs
+// `servedBridgeBytes`) in a CHILD process. The child runs as the same user, so an environment without HOME is NOT enough to keep a key out of its reach (PR code
+// can open the key by its absolute path, or find the home itself): on macOS it is run under `sandbox-exec` with a profile that denies reading and writing
+// ~/.base-deploy, ~/.ssh and the bridge's own state, and denies writing outside its worktree (see sandboxProfile). Where that is not available, signing is not
+// offered (signKindOffered). It prints one JSON line that the parent parses strictly. The signer itself (signer.ts) is the bridge's own fixed code; it never
+// imports anything from the checkout.
+/** A bridge build number: three dot-separated numbers, nothing else (no "v", no suffix, no spaces). */
+const SEMVER = /^\d+\.\d+\.\d+$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const CHILD_TIMEOUT_MS = 120_000;
+/** The file in the app repository that holds the signature main serves today. */
+const MAIN_SIG_FILE = "public/claude-code-bridge.sig.json";
+/** @returns null when `v` is a version this file accepts, else the plain reason. */
+function checkVersionArg(v) {
+    return typeof v === "string" && SEMVER.test(v) ? null : "the version must be three numbers like 0.4.3";
+}
+/** @returns null when `s` is a lowercase 64-hex sha256, else the plain reason. */
+function checkSha256(s) {
+    return typeof s === "string" && HEX64.test(s) ? null : "the sha256 must be 64 lowercase hex characters";
+}
+/** Compares two versions number by number: -1, 0 or 1; null when either is not a SEMVER (so a caller can only refuse on it). */
+function compareSemver(a, b) {
+    if (typeof a !== "string" || typeof b !== "string" || !SEMVER.test(a) || !SEMVER.test(b))
+        return null;
+    const x = a.split(".").map(Number), y = b.split(".").map(Number);
+    for (let i = 0; i < 3; i++)
+        if (x[i] !== y[i])
+            return x[i] < y[i] ? -1 : 1;
+    return 0;
+}
+/**
+ * Reads the child's stdout. Exactly one JSON object with exactly the fields sha256 (64 lowercase hex), size (a positive whole number) and version (SEMVER);
+ * anything else, including extra fields and text around it, is refused. The child's own claim is not trusted beyond its shape.
+ */
+function parseServed(stdout) {
+    const bad = fail("the byte computation gave an answer in a shape the bridge does not accept");
+    if (typeof stdout !== "string" || stdout.length === 0 || stdout.length > 4096)
+        return bad;
+    let o;
+    try {
+        o = JSON.parse(stdout.trim());
+    }
+    catch {
+        return bad;
+    }
+    if (o === null || typeof o !== "object" || Array.isArray(o))
+        return bad;
+    const keys = Object.keys(o).sort().join(",");
+    const { sha256, size, version } = o;
+    if (keys !== "sha256,size,version")
+        return bad;
+    if (typeof sha256 !== "string" || !HEX64.test(sha256) || typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 || typeof version !== "string" || !SEMVER.test(version))
+        return bad;
+    return { ok: true, served: { sha256, size, version } };
+}
+/** The same bytes as when the card was made? (B13: recomputed just before use; any difference refuses.) @returns null when the same, else the reason. */
+function sameBytes(card, now) {
+    if (card.sha256 !== now.sha256 || card.size !== now.size || card.version !== now.version)
+        return "the bridge file changed after the card was made; ask again";
+    return null;
+}
+/**
+ * Finds npm's own script next to node (never `npm` itself, which on Windows is a .cmd that needs a shell). Tries the Windows layout (`<node dir>/node_modules/npm`),
+ * the Unix layout (`<node dir>/../lib/node_modules/npm`) and the one with `lib` beside the binary. @returns the path, or null.
+ */
+function findNpmCli(execPath, exists = fs.existsSync) {
+    const dir = path.dirname(execPath);
+    const tail = path.join("node_modules", "npm", "bin", "npm-cli.js");
+    for (const c of [path.join(dir, tail), path.join(dir, "..", "lib", tail), path.join(dir, "lib", tail)])
+        if (exists(c))
+            return c;
+    return null;
+}
+const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+/** The ONLY variables a child gets: PATH and, for node and npm on Windows, SystemRoot, TEMP and TMP. No HOME or USERPROFILE (no reach to a person's key folder), nothing named BRIDGE_*, no tokens. */
+function childEnv(from) {
+    const out = {};
+    for (const k of ["PATH", "SystemRoot", "TEMP", "TMP"])
+        if (typeof from[k] === "string")
+            out[k] = from[k];
+    return out;
+}
+/** The child's program (module code, run with `--input-type=module -e`): imports the checkout's own computation by file URL and prints the one JSON line. No file is written for it. */
+const CHILD_PROGRAM = [
+    "const m = await import(process.argv[1]);",
+    "const bytes = await m.servedBridgeBytes();",
+    "const { bridge } = await m.loadVendoredBridge();",
+    "process.stdout.write(JSON.stringify({ sha256: m.sha256Hex(bytes), size: bytes.length, version: bridge.BRIDGE_BUILD }));",
+].join("\n");
+/** A path as a quoted SBPL string. A newline or NUL would end the string early, so such a path is not accepted at all (throws). */
+function sbplString(p) {
+    if (/[\0\r\n]/.test(p))
+        throw new Error("a path in the sandbox profile has a control character");
+    return `"${p.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+/** The folder as its real path when it exists (macOS /var is /private/var; the profile matches REAL paths), else as given. */
+const realOr = (p) => real(p) ?? path.posix.resolve(p);
+/**
+ * The sandbox profile (Apple's SBPL, run by `sandbox-exec -p`). Allows everything by default, then DENIES: any read or write under the real home's `.base-deploy`
+ * and `.ssh` (and `stateDir`), and any write outside `writable`. Each protected folder is listed as given AND as its real path, so a link cannot reach round it.
+ */
+// POSIX path functions on purpose: the profile is only ever built on macOS, and its text must not depend on the machine that runs a test of it.
+function sandboxProfile(o) {
+    const protectedDirs = new Set();
+    for (const d of [path.posix.join(o.home, ".base-deploy"), path.posix.join(o.home, ".ssh"), ...(o.stateDir ? [o.stateDir] : [])]) {
+        protectedDirs.add(path.posix.resolve(d));
+        protectedDirs.add(realOr(d));
+    }
+    const writable = new Set(["/dev"]);
+    for (const w of o.writable) {
+        writable.add(path.posix.resolve(w));
+        writable.add(realOr(w));
+    }
+    return [
+        "(version 1)",
+        "(allow default)",
+        `(deny file-read* file-write* ${[...protectedDirs].map((d) => `(subpath ${sbplString(d)})`).join(" ")})`,
+        `(deny file-write* (require-not (require-any ${[...writable].map((d) => `(subpath ${sbplString(d)})`).join(" ")})))`,
+    ].join("\n");
+}
+/** What a signing needs from the machine, said plainly. Only macOS has a usable confinement in this version. */
+function signKindOffered(platform, exists = fs.existsSync, sandboxExec = SANDBOX_EXEC) {
+    if (platform !== "darwin" || !exists(sandboxExec))
+        return { offered: false, reason: "signing needs macOS on this version" };
+    return { offered: true };
+}
+/** What the output scan looks for (B19): a child that prints a key, or anything shaped like one, has its whole output discarded and the run refused. */
+const KEY_SHAPED = /PRIVATE KEY|BEGIN/;
+function runChild(cfg, args, cwd, env, writable) {
+    return new Promise((resolve) => {
+        if (!cfg.execFile) {
+            resolve({ code: -1, stdout: "", timedOut: false, leaked: false });
+            return;
+        }
+        let file = cfg.execPath ?? process.execPath;
+        let argv = args;
+        try {
+            if (cfg.sandbox) {
+                const profile = sandboxProfile({ home: cfg.sandbox.home, stateDir: cfg.sandbox.stateDir, writable });
+                argv = ["-p", profile, file, ...args];
+                file = cfg.sandbox.sandboxExec ?? SANDBOX_EXEC;
+            }
+            cfg.execFile(file, argv, { cwd, env, shell: false, windowsHide: true, timeout: cfg.childTimeoutMs ?? CHILD_TIMEOUT_MS, maxBuffer: 1024 * 1024, encoding: "utf8" }, (err, stdout, stderr) => {
+                const e = err;
+                const out = String(stdout ?? "");
+                const leaked = KEY_SHAPED.test(out) || KEY_SHAPED.test(String(stderr ?? ""));
+                resolve({ code: e ? (typeof e.code === "number" ? e.code : -1) : 0, stdout: leaked ? "" : out, timedOut: !!e && (e.killed === true || e.signal === "SIGTERM"), leaked });
+            });
+        }
+        catch {
+            resolve({ code: -1, stdout: "", timedOut: false, leaked: false });
+        }
+    });
+}
+const LEAK_MESSAGE = "the byte computation printed something shaped like a key; its output was thrown away and nothing was signed";
+/** Where a confined child may write: its worktree, the npm cache under the sign root, and the temp folder. */
+const writableFor = (cfg, dir) => [dir, path.join(cfg.signRoot, ".npm-cache"), cfg.sandbox?.tmpdir ?? ""].filter((x) => x !== "");
+/**
+ * Works out the bytes the checkout would serve, in a child with the restricted environment (see childEnv), in the worktree as cwd, confined by the sandbox when `cfg.sandbox` is set. If the worktree has no
+ * node_modules, `npm ci --ignore-scripts` runs first the same way (npm's own script run by node, no shell; its cache is inside the sign root, not a person's home).
+ * @returns the child's report after the strict parse, or the plain reason (also on a timeout)
+ */
+async function computeServed(cfg, dir) {
+    const env = childEnv(cfg.env ?? process.env);
+    if (!fs.existsSync(path.join(dir, "node_modules"))) {
+        const npm = cfg.npmCli === undefined ? findNpmCli(cfg.execPath ?? process.execPath) : cfg.npmCli;
+        if (!npm)
+            return fail("npm was not found next to node, so the signing folder's packages cannot be installed");
+        const cache = path.join(cfg.signRoot, ".npm-cache");
+        const i = await runChild(cfg, [npm, "ci", "--ignore-scripts"], dir, { ...env, npm_config_cache: cache, npm_config_ignore_scripts: "true" }, writableFor(cfg, dir));
+        if (i.leaked)
+            return fail(LEAK_MESSAGE);
+        if (i.timedOut)
+            return fail("installing the signing folder's packages took too long");
+        if (i.code !== 0)
+            return fail("installing the signing folder's packages failed");
+    }
+    const r = await runChild(cfg, ["--input-type=module", "-e", CHILD_PROGRAM, pathToFileUrl(path.join(dir, "scripts", "bridge-selfupdate.mjs"))], dir, env, writableFor(cfg, dir));
+    if (r.leaked)
+        return fail(LEAK_MESSAGE);
+    if (r.timedOut)
+        return fail("working out the bridge file's hash took too long");
+    if (r.code !== 0)
+        return fail("working out the bridge file's hash failed");
+    const p = parseServed(r.stdout);
+    // `confined` says the child really ran under the sandbox; the signing act refuses a run that was not.
+    return p.ok ? { ok: true, served: p.served, confined: !!cfg.sandbox } : p;
+}
+/** A file URL without the `url` module (this file imports only fs and path): the `file://` form node's import() takes, on any platform. */
+function pathToFileUrl(p) {
+    const abs = path.resolve(p).split(path.sep).map(encodeURIComponent).join("/");
+    return "file://" + (abs.startsWith("/") ? abs : "/" + abs);
+}
+/** The version in the signature main serves, from the fetched origin/main; null when it cannot be read (the caller refuses). */
+async function mainSignedVersion(cfg) {
+    const r = await git(cfg, ["show", `refs/remotes/origin/main:${MAIN_SIG_FILE}`], cfg.repoDir);
+    if (r.code !== 0)
+        return null;
+    try {
+        const v = JSON.parse(r.stdout).version;
+        return typeof v === "string" && SEMVER.test(v) ? v : null;
+    }
+    catch {
+        return null;
+    }
+}
+/** The version the live site's signed manifest says; null when it cannot be read (fail closed: no read, no signing). */
+async function liveSignedVersion(cfg) {
+    if (!cfg.liveSigUrl)
+        return null;
+    try {
+        const f = cfg.fetchImpl ?? fetch;
+        const res = await f(cfg.liveSigUrl, { signal: AbortSignal.timeout(15_000), redirect: "error" });
+        if (!res.ok)
+            return null;
+        const text = await res.text();
+        if (text.length > 65_536)
+            return null;
+        const v = JSON.parse(text).version;
+        return typeof v === "string" && SEMVER.test(v) ? v : null;
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * The version rules: the arg is the version inside the bytes (B22), and it is strictly greater than the version main signs today and than the live one (B21).
+ * Needs the fetched origin/main (preflight fetched it).
+ */
+async function checkVersions(cfg, a) {
+    const bad = checkVersionArg(a.version);
+    if (bad)
+        return fail(bad);
+    if (a.served.version !== a.version)
+        return fail(`the bridge file says version ${a.served.version}, not ${a.version}`);
+    const main = await mainSignedVersion(cfg);
+    if (main === null)
+        return fail("could not read the version main signs today");
+    if (compareSemver(a.version, main) !== 1)
+        return fail(`version ${a.version} is not newer than ${main}, which main signs today`);
+    const live = await liveSignedVersion(cfg);
+    if (live === null)
+        return fail("could not read the live signed version, so nothing is signed");
+    if (compareSemver(a.version, live) !== 1)
+        return fail(`version ${a.version} is not newer than ${live}, which is live`);
+    return { ok: true, main, live };
+}
+/**
+ * Request creation for a signing: strict arguments first (before git is touched), then the worktree and its preflight, then the bytes and the versions.
+ * The sha256 on the card is the one computed here; if the agent passed one, it must equal it (D5). A refusal removes the worktree.
+ * @returns the worktree, the bytes' sha256, size and version for the card, and the versions of main's signature and of the live one
+ */
+async function prepareSigning(cfg, a) {
+    const bad = checkVersionArg(a.version) ?? (a.sha256 === undefined ? null : checkSha256(a.sha256));
+    if (bad)
+        return fail(bad);
+    const w = await prepareWorktree(cfg, a);
+    if (!w.ok)
+        return w;
+    const undo = async (reason) => { await removeWorktree(cfg, w.dir); return fail(reason); };
+    const c = await computeServed(cfg, w.dir);
+    if (!c.ok)
+        return undo(c.reason);
+    const v = await checkVersions(cfg, { version: a.version, served: c.served });
+    if (!v.ok)
+        return undo(v.reason);
+    if (a.sha256 !== undefined && a.sha256 !== c.served.sha256)
+        return undo("the hash the agent named is not the hash the bridge worked out");
+    return { ok: true, dir: w.dir, served: c.served, mainVersion: v.main, liveVersion: v.live };
+}
+/** Just before use: the bytes again, and the same as on the card (B13). */
+async function recomputeSame(cfg, dir, card) {
+    const c = await computeServed(cfg, dir);
+    if (!c.ok)
+        return c;
+    const why = sameBytes(card, c.served);
+    return why ? fail(why) : c;
+}
+
+return { checkBranch, checkSha, checkSha256, checkVersionArg, computeServed, prepareSigning, realGit, removeWorktree, signKindOffered };
+})();
+const { createConfirmBook } = (() => { /* inlined from src/signConfirm.ts by build-bridge.mjs; do not edit */
+/**
+ * Sign confirm (0.4.3, batch 3 step S3): the second step between the person's click and a signing, as a pure state machine with a clock handed in.
+ *
+ * WHY: one click on a card must not sign. The click only OPENS a challenge: a random nonce that the PAGE shows to the person together with the first 8 hex of the
+ * bridge's own sha256, and the person types those 8 characters back (the same act as `npm run sign-bridge`'s typed confirmation). A chat tool can never answer it:
+ * the confirm is accepted only from the `page` channel, from the same pairing and session that clicked, not before 1 s (a click that is also the confirm) and not
+ * after 60 s. The nonce works ONCE: it is used up by the first confirm call, pass or fail, and any failure or timeout ENDS the request; there is no second challenge,
+ * so a new card is needed. Only a hash of the nonce is kept here. This file imports only crypto (the build inlines it, see scripts/build-bridge.mjs).
+ */
+const CONFIRM_NOT_BEFORE_MS = 1_000;
+const CONFIRM_LIFE_MS = 60_000;
+const HEX8 = /^[0-9a-f]{8}$/;
+const sha256Of = (s) => crypto.createHash("sha256").update(s, "utf8").digest();
+/**
+ * @param o.now - the clock in ms (injected; tests use a fake)
+ * @param o.randomBytes - test-only: the source of random bytes
+ */
+function createConfirmBook(o) {
+    const rnd = o.randomBytes ?? ((n) => crypto.randomBytes(n));
+    const entries = new Map();
+    const end = (e, why) => { e.state = "ended"; e.endedFor = why; return { ok: false, reason: why }; };
+    /** A confirm that is waiting past its life has ended, whoever asks. */
+    const age = (e) => { if (e.state === "confirm" && e.expiresAt !== undefined && o.now() >= e.expiresAt)
+        end(e, "the confirmation took too long; ask again"); };
+    return {
+        /** Registers a request that is waiting for the person's click. `sha256` is the bridge's own 64-hex hash of the bytes it would sign. */
+        open(requestId, sha256) {
+            entries.set(requestId, { state: "pending", sha256, used: false });
+        },
+        /**
+         * The person's click. Does NOT sign: it opens the challenge for this pairing and session and returns the nonce for the page to show. Only the nonce's hash is stored.
+         * A request that is not waiting for a click (unknown, already in confirm, ended) is refused, and no second challenge is ever made.
+         */
+        approve(requestId, who) {
+            const e = entries.get(requestId);
+            if (!e)
+                return { ok: false, reason: "unknown request" };
+            age(e);
+            if (e.state !== "pending")
+                return { ok: false, reason: "this request is not waiting for a click" };
+            const nonce = rnd(32).toString("base64url");
+            const t = o.now();
+            e.state = "confirm";
+            e.who = { pairingId: who.pairingId, sessionId: who.sessionId };
+            e.challengeId = rnd(16).toString("base64url");
+            e.nonceHash = sha256Of(nonce);
+            e.notBefore = t + CONFIRM_NOT_BEFORE_MS;
+            e.expiresAt = t + CONFIRM_LIFE_MS;
+            return { ok: true, state: "confirm", challengeId: e.challengeId, nonce, notBefore: e.notBefore, expiresAt: e.expiresAt };
+        },
+        /**
+         * The typed confirmation. The nonce is used up by the FIRST call (pass or fail). Succeeds only when, all at once: the request is in confirm state, the challenge id
+         * is the one issued, the pairing and session are the clicker's, the channel is "page", now is in [notBefore, expiresAt), the nonce is the issued one and
+         * `sha8` is exactly the first 8 lowercase hex characters of the bridge's sha256. Any failure ENDS the request.
+         */
+        confirm(requestId, challengeId, nonce, sha8, from) {
+            const e = entries.get(requestId);
+            if (!e)
+                return { ok: false, reason: "unknown request" };
+            // Used up first: a replay is told so, whatever else is wrong with it.
+            if (e.used)
+                return { ok: false, reason: "this confirmation was already used" };
+            if (e.state === "confirm")
+                e.used = true;
+            if (e.state !== "confirm")
+                return { ok: false, reason: e.state === "ended" ? `this request has ended (${e.endedFor})` : "no confirmation was asked for" };
+            if (typeof challengeId !== "string" || challengeId !== e.challengeId)
+                return end(e, "that is not the challenge that was issued");
+            if (!e.who || from.pairingId !== e.who.pairingId || from.sessionId !== e.who.sessionId)
+                return end(e, "the confirmation came from another pairing or session");
+            if (from.channel !== "page")
+                return end(e, "a confirmation counts only when the person types it on the page");
+            const t = o.now();
+            if (t >= e.expiresAt)
+                return end(e, "the confirmation took too long; ask again");
+            if (t < e.notBefore)
+                return end(e, "the confirmation came too early");
+            if (typeof nonce !== "string" || !e.nonceHash || !crypto.timingSafeEqual(sha256Of(nonce), e.nonceHash))
+                return end(e, "the nonce is wrong");
+            if (typeof sha8 !== "string" || !HEX8.test(sha8) || sha8 !== e.sha256.slice(0, 8))
+                return end(e, "the typed characters are not the start of the hash");
+            e.state = "confirmed";
+            return { ok: true, state: "confirmed" };
+        },
+        /** The request's state now (a confirm that ran out of time reads as ended). */
+        status(requestId) {
+            const e = entries.get(requestId);
+            if (!e)
+                return { state: "unknown" };
+            age(e);
+            return e.endedFor ? { state: e.state, reason: e.endedFor } : { state: e.state };
+        },
+        /** Drops a request (it ended for another reason, or its card was declined). */
+        close(requestId) { entries.delete(requestId); },
+    };
+}
+
+return { createConfirmBook };
+})();
+const { keyFileCheck, signNow } = (() => { /* inlined from src/signer.ts by build-bridge.mjs; do not edit */
+/**
+ * The bridge's own signer (0.4.3, batch 3 step S4): reads the person's update-signing key and signs ONE bridge file's canonical update text.
+ *
+ * WHY IT IS HERE AND NOT GilbApp's `npm run sign-bridge`: that script is the pull request's code, and it loads the vendored plugin (also the pull request's) after
+ * the key is in memory. This file is the bridge's own and fixed. It never imports anything from a checkout; the bytes' hash, size and version come from the
+ * confined child (signWorktree.ts computeServed) and are re-computed just before the key is read (B13/B17).
+ *
+ * The key is read only after the checks on the FILE (lstat first: a regular file, not a link, ours, mode 0600 or tighter, a plausible size, one name), and its
+ * public half must be one of the bridge's OWN pinned update keys (`updateKeys`, written into the bridge at build time, never the checkout's
+ * bridge-update-keys.json). The key id comes from that match. The private key object lives only inside signBridge; it is never logged, kept or returned.
+ * Not offered on Windows in this version (no mode bits to check, and the child cannot be confined there).
+ *
+ * The signed text and the .sig.json fields are exactly GilbApp's scripts/sign-bridge.mjs and src/bridge.ts `updateSignedText`: seven lines joined by "\n" with no
+ * trailing newline (label, origin=, version=, sha256=, size=, signedAt=, minBridge=), and `{ version, sha256, size, signedAt, [minBridge], keyId, signature }`.
+ * This file imports only fs, path and crypto (the build inlines it; see scripts/build-bridge.mjs).
+ */
+const fail = (reason) => ({ ok: false, reason });
+/** The fixed first line of the signed text: it binds a signature to this purpose (src/bridge.ts UPDATE_LABEL). */
+const SIGN_LABEL = "gilb-claude-code-bridge-update-v1";
+const KEY_MIN_BYTES = 64;
+const KEY_MAX_BYTES = 4096;
+const ED25519_SPKI_PREFIX_LENGTH = 12;
+const HEX64 = /^[0-9a-f]{64}$/;
+const DOTTED = /^\d+(\.\d+)*$/;
+const SIGN_LOCK_STALE_MS = 15 * 60 * 1000;
+const SIGN_TIMEOUT_MS = 300_000;
+/** The exact text a signature covers (UTF-8, LF, no trailing newline). The last line is always present, with nothing after `=` when there is no minBridge. */
+function canonicalText(m) {
+    return [SIGN_LABEL, `origin=${m.origin}`, `version=${m.version}`, `sha256=${m.sha256}`, `size=${m.size}`, `signedAt=${m.signedAt}`, `minBridge=${m.minBridge ?? ""}`].join("\n");
+}
+/**
+ * The checks on the key FILE, before anything opens it. lstat, never stat: a link (the end of the path, or the file itself) is refused, not followed.
+ * POSIX: a regular file, one name, owned by this user, no group or other bits, 64 to 4096 bytes. Windows is not offered.
+ * @returns the file's size, or the plain reason (never a path's contents)
+ */
+function keyFileCheck(file, o = {}) {
+    const platform = o.platform ?? process.platform;
+    if (platform === "win32")
+        return fail("signing needs macOS on this version");
+    if (typeof file !== "string" || !path.isAbsolute(file))
+        return fail("the signing key's location is not set");
+    let st;
+    try {
+        st = fs.lstatSync(file);
+    }
+    catch {
+        return fail("the signing key file is missing");
+    }
+    if (st.isSymbolicLink())
+        return fail("the signing key file is a link; it must be the file itself");
+    if (!st.isFile())
+        return fail("the signing key is not a plain file");
+    const uid = o.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
+    if (uid === undefined || st.uid !== uid)
+        return fail("the signing key file is not owned by this user");
+    if ((st.mode & 0o077) !== 0)
+        return fail("the signing key file can be read by other users; its mode must be 0600");
+    if (st.nlink !== 1)
+        return fail("the signing key file has more than one name");
+    if (st.size < KEY_MIN_BYTES || st.size > KEY_MAX_BYTES)
+        return fail("the signing key file has an implausible size");
+    return { ok: true, size: st.size };
+}
+/** Reads the key file's bytes through ONE descriptor: opened without following a link, and the descriptor (not the name) re-checked, so a swap after the lstat shows. */
+function readKeyBytes(file, size, uid) {
+    let fd = null;
+    try {
+        fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || st.size !== size || (st.mode & 0o077) !== 0 || st.nlink !== 1 || (uid !== undefined && st.uid !== uid))
+            return null;
+        const buf = Buffer.alloc(size);
+        let got = 0;
+        while (got < size) {
+            const n = fs.readSync(fd, buf, got, size - got, got);
+            if (n === 0)
+                break;
+            got += n;
+        }
+        return got === size ? buf : null;
+    }
+    catch {
+        return null;
+    }
+    finally {
+        if (fd !== null) {
+            try {
+                fs.closeSync(fd);
+            }
+            catch { /* ignore */ }
+        }
+    }
+}
+function checkPinned(keys) {
+    return Array.isArray(keys) && keys.length > 0 && keys.every((k) => k && typeof k.id === "string" && k.id !== "" && typeof k.key === "string" && Buffer.from(k.key, "base64").length === 32);
+}
+/**
+ * Signs one bridge file's update text. Order: arguments, the key FILE's checks, then (only then) the read; the key's public half must equal a pinned update key,
+ * which gives the key id; build the canonical text; sign; verify with the public half; return the .sig.json object. Nothing here returns or logs key material.
+ * @param a.updateKeys - the bridge's own pinned keys (id, 32 raw bytes as base64), never the checkout's file
+ * @param a.origin - the bridge's own UPDATE_ORIGIN
+ * @param a.served - sha256, size and version the confined child computed and the bridge re-checked
+ */
+function signBridge(a) {
+    const { served } = a;
+    if (typeof a.origin !== "string" || a.origin === "")
+        return fail("the update origin is not set");
+    if (!checkPinned(a.updateKeys))
+        return fail("this bridge has no usable pinned update keys");
+    if (!served || !HEX64.test(served.sha256) || !Number.isSafeInteger(served.size) || served.size <= 0 || typeof served.version !== "string" || !DOTTED.test(served.version))
+        return fail("the bytes to sign are not described correctly");
+    if (a.minBridge !== undefined && (typeof a.minBridge !== "string" || !DOTTED.test(a.minBridge)))
+        return fail("minBridge must be dotted numbers");
+    // --- the key file, before it is opened ---
+    const chk = keyFileCheck(a.keyPath, { platform: a.platform, uid: a.uid });
+    if (!chk.ok)
+        return chk;
+    const uid = a.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
+    const bytes = readKeyBytes(a.keyPath, chk.size, uid);
+    if (!bytes)
+        return fail("the signing key file changed while it was read, or could not be read");
+    // --- the key object lives only in this block ---
+    let privateKey;
+    try {
+        privateKey = crypto.createPrivateKey(bytes);
+    }
+    catch {
+        return fail("the signing key file is not a private key this bridge can use");
+    }
+    finally {
+        bytes.fill(0);
+    }
+    if (privateKey.asymmetricKeyType !== "ed25519")
+        return fail("the signing key is not an ed25519 key");
+    const publicKey = crypto.createPublicKey(privateKey);
+    const raw = publicKey.export({ format: "der", type: "spki" }).subarray(ED25519_SPKI_PREFIX_LENGTH).toString("base64");
+    const pinned = a.updateKeys.find((k) => k.key === raw);
+    if (!pinned)
+        return fail("that key is not one of this bridge's pinned update keys");
+    const unsigned = {
+        version: served.version, sha256: served.sha256, size: served.size,
+        signedAt: (a.now ?? new Date()).toISOString().replace(/\.\d{3}Z$/, "Z"),
+        ...(a.minBridge ? { minBridge: a.minBridge } : {}),
+    };
+    const text = canonicalText({ origin: a.origin, ...unsigned });
+    const signature = crypto.sign(null, Buffer.from(text, "utf8"), privateKey).toString("base64");
+    if (!crypto.verify(null, Buffer.from(text, "utf8"), publicKey, Buffer.from(signature, "base64")))
+        return fail("the new signature did not verify");
+    return { ok: true, record: { ...unsigned, keyId: pinned.id, signature } };
+}
+// --- One signing at a time ---------------------------------------------------------------------------------------------
+/** Takes the sign lock (created with the exclusive flag, holding our pid). A lock whose process is gone, or older than 15 minutes, is freed. @returns a release function, or the reason */
+function acquireSignLock(file, o = {}) {
+    const alive = o.isAlive ?? ((pid) => { try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (e) {
+        return e.code === "EPERM";
+    } });
+    try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+    }
+    catch { /* the open says it */ }
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            const fd = fs.openSync(file, "wx", 0o600);
+            try {
+                fs.writeSync(fd, String(process.pid));
+            }
+            finally {
+                fs.closeSync(fd);
+            }
+            return { ok: true, release: () => { try {
+                    fs.unlinkSync(file);
+                }
+                catch { /* ignore */ } } };
+        }
+        catch (e) {
+            if (e.code !== "EEXIST")
+                return fail("could not take the signing lock");
+            let stale = false;
+            try {
+                const pid = Number(fs.readFileSync(file, "utf8").trim());
+                const age = (o.now?.() ?? Date.now()) - fs.statSync(file).mtimeMs;
+                stale = !Number.isInteger(pid) || pid <= 0 || !alive(pid) || age > SIGN_LOCK_STALE_MS;
+            }
+            catch {
+                stale = true;
+            }
+            if (!stale)
+                return fail("another signing is running; try again when it has finished");
+            try {
+                fs.unlinkSync(file);
+            }
+            catch { /* the next open decides */ }
+        }
+    }
+    return fail("could not take the signing lock");
+}
+// --- The signing act -------------------------------------------------------------------------------------------------------
+/**
+ * The act after the person's confirmed card. Takes the sign lock, then within SIGN_TIMEOUT_MS: re-computes the bytes in the confined child (`recompute`) and
+ * aborts BEFORE the key is read unless they equal the card's (B13/B17); then signs. The recompute must report `confined: true` (the child ran under the sandbox):
+ * signing never accepts an unconfined child's answer.
+ * @param a.recompute - runs the bytes computation again (signWorktree.ts recomputeSame or computeServed); an unconfined or failed run is a refusal
+ */
+async function signNow(a) {
+    if ((a.platform ?? process.platform) === "win32")
+        return fail("signing needs macOS on this version");
+    const lock = acquireSignLock(a.lockFile, { now: a.clock, isAlive: a.isAlive });
+    if (!lock.ok)
+        return lock;
+    let timer;
+    try {
+        const work = (async () => {
+            const again = await a.recompute();
+            if (!again.ok)
+                return again;
+            if (again.confined !== true)
+                return fail("signing runs only with the byte computation confined; it was not");
+            const s = again.served;
+            if (s.sha256 !== a.card.sha256 || s.size !== a.card.size || s.version !== a.card.version)
+                return fail("the bridge file changed after the card was made; ask again");
+            return signBridge({ keyPath: a.keyPath, updateKeys: a.updateKeys, origin: a.origin, served: s, now: a.now, minBridge: a.minBridge, platform: a.platform, uid: a.uid });
+        })();
+        const limit = new Promise((resolve) => { timer = setTimeout(() => resolve(fail("signing took too long and was stopped; nothing was signed")), a.timeoutMs ?? SIGN_TIMEOUT_MS); });
+        return await Promise.race([work, limit]);
+    }
+    finally {
+        if (timer)
+            clearTimeout(timer);
+        lock.release();
+    }
+}
+
+return { keyFileCheck, signNow };
+})();
+const { createSignBook } = (() => { /* inlined from src/signBook.ts by build-bridge.mjs; do not edit */
+/**
+ * The `bridge.sign` action (0.4.3, batch 3 step S5): the book that takes a code turn's request to sign a bridge release, makes the card, and carries it through the
+ * person's click and typed confirmation to the signing. It is the sibling of the ship book in approvedActions.ts and follows its rules: the agent can only ASK; only a
+ * pairing made directly from the ship origin may ask or approve; the click does NOT sign, it opens a challenge (signConfirm.ts) that only the page can answer.
+ *
+ * Shape of one request: `checking` (the bridge's own GilbApp worktree is made and the bytes and versions are worked out in the confined child: signWorktree.ts
+ * prepareSigning) -> `ready` (a card) -> approve -> `confirm` (a challenge; nothing runs) -> confirm from the page -> `running` (signNow: the bytes again, then the key)
+ * -> `done` with the result, or `refused`/`declined`/`expired`. The worktree is removed whenever a request ends, whichever way.
+ *
+ * This file imports only TYPES: the functions it uses are handed in (`ops`), so the build inlines it after the modules it works with without any link between them, and a
+ * test can run it on fakes. It never holds the key, a nonce, or the child's output: the result has the version, the hashes, the key id and the signature file's text.
+ */
+/** The kind name; approvedActions.ts has the exported SIGN_KIND for the registry (a name cannot be exported from both inlined files). */
+const SIGN_KIND = "bridge.sign";
+/** The one sentence for a computer that cannot sign right now (the local reason goes to the log only). */
+const CANNOT_SIGN = "this computer cannot sign; ask Kai";
+/** The projects whose chats may ask for it (the app's own project). */
+const SIGN_PROJECTS = ["GilbApp"];
+const MAX_CALLS_PER_TURN = 20;
+const MAX_KEPT = 50;
+const SHA40 = /^[0-9a-f]{40}$/;
+const REQUEST_ID = /^[0-9a-f]{24}$/;
+const sha256Hex = (s) => crypto.createHash("sha256").update(s, "utf8").digest("hex");
+const eq = (a, b) => crypto.timingSafeEqual(crypto.createHash("sha256").update(a).digest(), crypto.createHash("sha256").update(b).digest());
+function canon(v) {
+    if (Array.isArray(v))
+        return `[${v.map(canon).join(",")}]`;
+    if (v && typeof v === "object")
+        return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(",")}}`;
+    return JSON.stringify(v);
+}
+function createSignBook(o) {
+    const { ops, cfg } = o;
+    const now = o.now ?? (() => new Date());
+    const log = o.log ?? (() => { });
+    const platform = o.platform ?? process.platform;
+    const ttl = o.ttlMs ?? 10 * 60 * 1000;
+    const newId = o.newId ?? (() => crypto.randomBytes(12).toString("hex"));
+    const actions = new Map();
+    const calls = new Map();
+    const work = new Map();
+    const cleanups = new Set();
+    /** Why this computer cannot sign right now, or "": the build gave no origin, keys, repository or live address; no sandbox on this platform; the state folder is writable by a turn; or the key file fails the file checks. Asked afresh each time; the answer to a caller is always CANNOT_SIGN. */
+    function problem() {
+        if (!o.shipOrigin)
+            return "no ship origin is set in this build";
+        if (!o.updateOrigin || o.updateKeys.length === 0)
+            return "this build has no update origin or pinned update keys";
+        if (!cfg.remote)
+            return "no app repository address is set";
+        if (!cfg.liveSigUrl)
+            return "no live signature address is set";
+        const k = ops.signKindOffered(platform);
+        if (!k.offered)
+            return k.reason;
+        const sp = o.stateProblem?.() ?? "";
+        if (sp)
+            return `state-folder: ${sp}`;
+        const f = ops.keyFileCheck(o.keyPath, { platform });
+        return f.ok ? "" : `signing key: ${f.reason}`;
+    }
+    const cannot = (why, where) => { log(`bridge.sign refused (${where}): ${why}`); return CANNOT_SIGN; };
+    /** Removes a request's worktree once (idempotent). Tracked so a test can wait for it. */
+    function cleanup(a) {
+        if (a.cleaned || !a.dir)
+            return;
+        a.cleaned = true;
+        const dir = a.dir;
+        const p = ops.removeWorktree(cfg, dir).then((r) => { if (!r.ok)
+            log(`bridge.sign: could not remove ${a.requestId.slice(0, 8)}'s worktree: ${r.reason}`); }, () => { log("bridge.sign: removing a worktree failed"); });
+        cleanups.add(p);
+        void p.finally(() => cleanups.delete(p));
+    }
+    /** Ends a request: sets the state and removes its worktree. */
+    function end(a, status, reason) {
+        a.status = status;
+        if (reason)
+            a.reason = reason;
+        a.card = status === "done" ? a.card : undefined;
+        cleanup(a);
+    }
+    function sweep() {
+        const t = now().getTime();
+        for (const a of actions.values()) {
+            if ((a.status === "ready" || a.status === "checking") && t > a.exp)
+                end(a, "expired", "The request expired.");
+            // A challenge nobody answered in time has ended in the confirm book; the request ends with it (no second challenge).
+            if (a.status === "confirm" && ops.confirmBook.status(a.requestId).state === "ended")
+                end(a, "refused", ops.confirmBook.status(a.requestId).reason ?? "The confirmation did not happen in time; ask again.");
+        }
+        while (actions.size > MAX_KEPT) {
+            const old = [...actions.values()].find((a) => a.status !== "running" && a.status !== "ready" && a.status !== "checking" && a.status !== "confirm");
+            if (!old)
+                break;
+            cleanup(old);
+            actions.delete(old.requestId);
+            ops.confirmBook.close(old.requestId);
+        }
+    }
+    /** Runs the signing of a confirmed request in the background: the bytes again in the confined child, then the key; the result (or the refusal) lands on the request, and its worktree is removed. */
+    function startSigning(a) {
+        a.status = "running";
+        const served = a.served;
+        work.set(a.requestId, (async () => {
+            try {
+                const s = await ops.signNow({
+                    lockFile: o.lockFile, keyPath: o.keyPath, updateKeys: o.updateKeys, origin: o.updateOrigin, card: served, timeoutMs: o.signTimeoutMs, minBridge: o.minBridge,
+                    recompute: () => ops.computeServed(cfg, a.dir ?? ""), platform, ...(o.now ? { now: o.now() } : {}),
+                });
+                if (!s.ok) {
+                    end(a, "refused", `${s.reason} (nothing was signed)`);
+                    log(`bridge.sign: not signed: ${s.reason}`);
+                    return;
+                }
+                const text = `${JSON.stringify(s.record, null, 2)}\n`;
+                a.result = { requestId: a.requestId, kind: SIGN_KIND, version: s.record.version, sha256: s.record.sha256, headSha: a.args.sha, keyId: s.record.keyId, sigJson: text, sigJsonSha256: sha256Hex(text), verified: true };
+                // The audit line: what was signed and by which key id; never key material.
+                log(`bridge.sign: signed bridge ${s.record.version} sha256 ${s.record.sha256.slice(0, 12)} from ${a.args.sha.slice(0, 12)} with key ${s.record.keyId} for pairing ${sha256Hex(a.owner).slice(0, 8)}`);
+                end(a, "done");
+            }
+            catch (e) {
+                end(a, "refused", "signing failed (nothing was signed)");
+                log(`bridge.sign: signing failed: ${e.message}`);
+            }
+        })());
+    }
+    return {
+        /** Is signing possible on this computer right now? (for the tool list) */
+        offered() { return problem() === ""; },
+        /** Does this book know that request id (so the shared routes can send it here)? */
+        has(requestId) { return typeof requestId === "string" && actions.has(requestId); },
+        /** The request tool: only asks. Strict arguments, the same approver rule as a ship (the pairing's real origin is the ship origin), then the worktree and the bytes are made after this answers. */
+        request(args, s, callId) {
+            const made = (calls.get(callId) ?? 0) + 1;
+            if (calls.size >= 1000 && !calls.has(callId))
+                calls.delete(calls.keys().next().value);
+            calls.set(callId, made);
+            if (made > MAX_CALLS_PER_TURN)
+                return { ok: false, reason: `too many action requests in this turn (at most ${MAX_CALLS_PER_TURN}).` };
+            const why = problem();
+            if (why)
+                return { ok: false, reason: cannot(why, "request") };
+            // B23: only a pairing that may approve may ask (a relay-window pairing, or one saved by an older bridge, cannot).
+            if (s.pairingOrigin !== o.shipOrigin) {
+                log("bridge.sign request refused: the pairing's origin is not the ship origin, so it may not ask.");
+                return { ok: false, reason: "this pairing may not approve a signing, so it may not ask for one." };
+            }
+            if (!(o.projects ?? SIGN_PROJECTS).includes(s.projectId))
+                return { ok: false, reason: `a chat in project ${JSON.stringify(s.projectId)} may not request ${SIGN_KIND}.` };
+            const a0 = args && typeof args === "object" && !Array.isArray(args) ? args : null;
+            const keys = a0 ? Object.keys(a0) : [];
+            const need = ["branch", "sha", "version"];
+            if (!a0 || need.some((k) => !keys.includes(k)) || keys.some((k) => ![...need, "sha256"].includes(k)))
+                return { ok: false, reason: "the arguments must be exactly: branch, sha, version (and optionally sha256)." };
+            const bad = ops.checkBranch(a0.branch) ?? ops.checkSha(a0.sha) ?? ops.checkVersionArg(a0.version) ?? (a0.sha256 === undefined ? null : ops.checkSha256(a0.sha256));
+            if (bad)
+                return { ok: false, reason: bad };
+            sweep();
+            for (const x of actions.values())
+                if (["ready", "checking", "confirm", "running"].includes(x.status) && x.projectId === s.projectId)
+                    return { ok: false, reason: "another signing request is already waiting or running for this project." };
+            const requestId = newId();
+            const a = {
+                requestId, args: { branch: a0.branch, sha: a0.sha, version: a0.version, ...(a0.sha256 !== undefined ? { sha256: a0.sha256 } : {}) },
+                projectId: s.projectId, sessionId: s.sessionId, owner: s.owner, status: "checking", createdAt: now().toISOString(), exp: now().getTime() + ttl, hash: "",
+                nonce: (o.newNonce ?? (() => crypto.randomBytes(32).toString("hex")))(), used: false, cleaned: false,
+            };
+            actions.set(requestId, a);
+            work.set(requestId, (async () => {
+                let r;
+                try {
+                    r = await ops.prepareSigning(cfg, { requestId, branch: a.args.branch, sha: a.args.sha, version: a.args.version, sha256: a.args.sha256 });
+                }
+                catch (e) {
+                    r = { ok: false, reason: `the check could not run: ${e.message}` };
+                }
+                if (r.ok) {
+                    a.dir = r.dir;
+                }
+                if (a.status !== "checking") {
+                    cleanup(a);
+                    return;
+                } // cancelled or expired while the checks ran: that stands, and the worktree goes
+                if (!r.ok) {
+                    a.status = "refused";
+                    a.reason = r.reason;
+                    return;
+                }
+                a.served = r.served;
+                a.mainVersion = r.mainVersion;
+                a.liveVersion = r.liveVersion;
+                a.exp = now().getTime() + ttl;
+                // The hash binds the card to this request, this session, the commit, the version and the bridge's own hash of the bytes, with a one-use nonce.
+                a.hash = sha256Hex(canon({ kind: SIGN_KIND, args: a.args, project: a.projectId, session: a.sessionId, head: a.args.sha, version: a.args.version, sha256: r.served.sha256, size: r.served.size, main: r.mainVersion, live: r.liveVersion, nonce: a.nonce, exp: a.exp }));
+                a.card = {
+                    requestId, kind: SIGN_KIND, project: a.projectId, session: a.sessionId, branch: a.args.branch, headSha: a.args.sha.slice(0, 12), version: a.args.version,
+                    sha256: r.served.sha256, sha8: r.served.sha256.slice(0, 8), size: r.served.size, liveVersion: r.liveVersion, mainVersion: r.mainVersion,
+                    expiresAt: new Date(a.exp).toISOString(), hash: a.hash, buttons: ["Yes, sign", "No"],
+                };
+                a.status = "ready";
+            })());
+            return { ok: true, requestId, status: "pending" };
+        },
+        /** TEST/INTERNAL: resolves when a request's checks (or run) and every worktree removal have finished. */
+        async settled(requestId) {
+            if (requestId)
+                await work.get(requestId);
+            while (cleanups.size > 0)
+                await Promise.all([...cleanups]);
+        },
+        /** What `action_status` shows: the state and, at the end, the result. Never a nonce or the hash. Only the session's own owner sees it. */
+        status(requestId, owner) {
+            sweep();
+            const a = typeof requestId === "string" ? actions.get(requestId) : undefined;
+            if (!a || a.owner !== owner)
+                return { status: "unknown" };
+            return { status: a.status, ...(a.reason ? { reason: a.reason } : {}), ...(a.result ? { result: a.result } : {}) };
+        },
+        /** The cards of this owner's requests that are ready, confirming, running or done: what the app shows. */
+        cards(owner) {
+            sweep();
+            return [...actions.values()].filter((a) => a.owner === owner && a.card && ["ready", "confirm", "running", "done"].includes(a.status)).map((a) => ({ card: a.card, status: a.status, ...(a.result ? { result: a.result } : {}) }));
+        },
+        /**
+         * The person's click. Checks in order: this computer can sign, the pairing's origin is the ship origin, the pairing owns the request, it is ready and unexpired and
+         * unused, the hash is the one shown, and no other signing is under way. It does NOT sign: it opens the challenge (the page shows the nonce's request and the first 8 hex
+         * of the hash, and the person types those 8 back). The hash is spent here.
+         */
+        async approve(requestId, hash, who) {
+            const why = problem();
+            if (why)
+                return { ok: false, status: 403, error: cannot(why, "approval") };
+            if (!o.shipOrigin || who.pairingOrigin !== o.shipOrigin) {
+                log("bridge.sign approval refused: the pairing's origin is not the ship origin.");
+                return { ok: false, status: 403, error: "This page may not approve a signing." };
+            }
+            sweep();
+            const a = typeof requestId === "string" && REQUEST_ID.test(requestId) ? actions.get(requestId) : undefined;
+            if (!a || a.owner !== who.owner)
+                return { ok: false, status: 404, error: "No such pending request." };
+            if (a.status === "expired")
+                return { ok: false, status: 410, error: "The request expired. Ask again." };
+            if (a.status !== "ready" || a.used || !a.card || !a.served)
+                return { ok: false, status: a.status === "checking" ? 409 : 404, error: a.status === "checking" ? "The checks have not finished yet." : "No such pending request." };
+            if (typeof hash !== "string" || !eq(a.hash, hash))
+                return { ok: false, status: 409, error: "The request is not the one that was shown." };
+            for (const x of actions.values())
+                if (x.status === "confirm" || x.status === "running")
+                    return { ok: false, status: 409, error: "Another signing is under way." };
+            a.used = true;
+            ops.confirmBook.open(a.requestId, a.served.sha256);
+            const ch = ops.confirmBook.approve(a.requestId, { pairingId: who.owner, sessionId: a.sessionId });
+            if (!ch.ok) {
+                end(a, "refused", ch.reason);
+                return { ok: false, status: 409, error: ch.reason };
+            }
+            a.status = "confirm";
+            return { ok: true, status: "confirm", challengeId: ch.challengeId, nonce: ch.nonce, notBefore: ch.notBefore, expiresAt: ch.expiresAt, sha8: a.served.sha256.slice(0, 8) };
+        },
+        /**
+         * The typed confirmation. `channel` is set by the route that calls this ("page"); no chat tool reaches it, and the confirm book refuses anything else. Any failure
+         * ENDS the request (no second challenge) and removes its worktree. A pass runs the signing (the bytes again, then the key) and the result is read with status.
+         */
+        async confirm(requestId, challengeId, nonce, sha8, who, channel) {
+            if (!o.shipOrigin || who.pairingOrigin !== o.shipOrigin) {
+                log("bridge.sign confirmation refused: the pairing's origin is not the ship origin.");
+                return { ok: false, status: 403, error: "This page may not confirm a signing." };
+            }
+            sweep();
+            const a = typeof requestId === "string" && REQUEST_ID.test(requestId) ? actions.get(requestId) : undefined;
+            if (!a || a.owner !== who.owner)
+                return { ok: false, status: 404, error: "No such pending request." };
+            if (a.status !== "confirm" || !a.served)
+                return { ok: false, status: 409, error: "No confirmation is waiting for this request." };
+            const r = ops.confirmBook.confirm(a.requestId, String(challengeId), String(nonce), String(sha8), { pairingId: who.owner, sessionId: a.sessionId, channel });
+            if (!r.ok) {
+                end(a, "refused", `${r.reason} (the request ended; a new request is needed)`);
+                log(`bridge.sign confirmation refused: ${r.reason}`);
+                return { ok: false, status: 403, error: r.reason };
+            }
+            startSigning(a);
+            return { ok: true, status: "running" };
+        },
+        /** The person's "no", or a cancel of a request still being checked (its owner only). The worktree is removed. */
+        decline(requestId, owner) {
+            const a = typeof requestId === "string" ? actions.get(requestId) : undefined;
+            if (!a || a.owner !== owner || (a.status !== "ready" && a.status !== "checking" && a.status !== "confirm"))
+                return false;
+            a.used = true;
+            ops.confirmBook.close(a.requestId);
+            end(a, "declined");
+            return true;
+        },
+        /** The turn that asked is over: its call count is dropped. */
+        endTurn(callId) { calls.delete(callId); },
+    };
+}
+
+return { createSignBook };
 })();
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
@@ -2456,7 +3737,7 @@ function turnUsage(modelUsage, reportedModel, lastStep) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.4.2";
+export const BRIDGE_BUILD = "0.4.3";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -2569,6 +3850,10 @@ export const UPDATE_ORIGIN = "";
 // SHIP_ORIGIN: no pairing may approve a ship (fail closed). Empty SHIP_VERSION_URL: the live version cannot be read, so a ship request is refused at its prechecks.
 export const SHIP_ORIGIN = "";
 export const SHIP_VERSION_URL = "";
+// bridge.sign (0.4.3): the address of the app repository the bridge clones (GILBAPP_REMOTE) and of the live signed manifest it reads the live version from
+// (LIVE_SIG_URL). Empty: the signing kind is not offered. The host's build writes them with injectBridge({ signRemote, liveSigUrl }).
+export const GILBAPP_REMOTE = "";
+export const LIVE_SIG_URL = "";
 export const UPDATE_KEYS = [];
 const UPDATE_LABEL = "gilb-claude-code-bridge-update-v1";
 const UPDATE_MAX_BYTES = 5 * 1024 * 1024;
@@ -3596,7 +4881,7 @@ export const requestActionSchema = (kinds) => ({
     properties: {
         kind: { type: "string", enum: [...kinds], description: "The one action to ask for." },
         // Only the kinds offered are described: a computer that cannot ship says nothing about shipping.
-        args: { type: "object", description: [...(kinds.includes(GRANT_KIND) ? [`For ${GRANT_KIND}: { setting, value, reason } as request_setting.`] : []), ...(kinds.includes(SHIP_BACKEND) ? [`For ${SHIP_BACKEND}: { sha } with the full 40-character lower-case hex SHA of a commit on origin/main (no branch, tag or short SHA).`] : [])].join(" ") },
+        args: { type: "object", description: [...(kinds.includes(GRANT_KIND) ? [`For ${GRANT_KIND}: { setting, value, reason } as request_setting.`] : []), ...(kinds.includes(SHIP_BACKEND) ? [`For ${SHIP_BACKEND}: { sha } with the full 40-character lower-case hex SHA of a commit on origin/main (no branch, tag or short SHA).`] : []), ...(kinds.includes(BRIDGE_SIGN) ? [`For ${BRIDGE_SIGN}: { branch, sha, version } (and optionally sha256) of a vendor pull request's branch, its head commit (full 40-hex) and the new bridge version; the bridge works out the hash itself and the person types its first 8 characters to confirm.`] : [])].join(" ") },
     },
 });
 export const actionStatusSchema = { type: "object", additionalProperties: false, required: ["requestId"], properties: { requestId: { type: "string", description: "The requestId request_action gave." } } };
@@ -5581,6 +6866,11 @@ export function createBridge(opts = {}) {
     const grantStoreDeny = opts.stateDir ? [...new Set([storeFolder(path.resolve(opts.stateDir)), storeFolder(resolveThroughLinks(path.resolve(opts.stateDir)))])] : [];
     // The ship key and the run logs live in <state>/ship: a command in a code turn may neither read nor write them (the key is a deploy credential).
     const shipDeny = opts.stateDir ? [...new Set([path.join(path.resolve(opts.stateDir), "ship"), path.join(resolveThroughLinks(path.resolve(opts.stateDir)), "ship")])] : [];
+    // The sign area (the bridge's clone, worktrees) and the signing key folder are the bridge's own too: no code turn may read or write them.
+    const signAreaRoot = opts.stateDir ? path.join(path.dirname(path.resolve(opts.stateDir)), ".gilb-claude-code-bridge-sign") : "";
+    const signAreaReal = opts.stateDir ? path.join(path.dirname(stateRealAtStart), ".gilb-claude-code-bridge-sign") : "";
+    if (opts.stateDir)
+        shipDeny.push(...new Set([path.join(path.resolve(opts.stateDir), "sign"), path.join(stateRealAtStart, "sign"), signAreaRoot, signAreaReal]));
     grantStoreDeny.push(...shipDeny);
     const actionBook = opts.stateDir
         ? createActionBook({
@@ -5592,6 +6882,29 @@ export function createBridge(opts = {}) {
             sshPath: opts.shipSsh?.path ?? (codePlatform === "win32" ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH", "ssh.exe") : "/usr/bin/ssh"),
             ...(opts.shipSsh?.host ? { shipHost: opts.shipSsh.host } : {}),
             deps: opts.shipDeps ?? realShipDeps({ repo: "KaiGilb/GilbPlatform", versionUrl: opts.shipVersionUrl ?? SHIP_VERSION_URL, ghPath: codePlatform === "win32" ? "gh.exe" : "/opt/homebrew/bin/gh", sshExec: execFile, spawnImpl: spawn }),
+        })
+        : null;
+    // bridge.sign (0.4.3): the sign book. Offered only where signing is confined (macOS), when this build has an update origin, pinned update keys, the app repository and
+    // the live manifest address, and the key file passes its checks (signer.ts keyFileCheck). The child that works out the bytes runs under sandbox-exec; the real home
+    // comes from the account database, never from $HOME.
+    const signKeyPath = opts.signKeyPath ?? (opts.stateDir ? path.join(stateRealAtStart, "sign", "bridge-update-ed25519.pem") : "");
+    const signOpsReal = { prepareSigning, computeServed, removeWorktree, signNow, keyFileCheck, signKindOffered, checkBranch, checkSha, checkVersionArg, checkSha256, confirmBook: createConfirmBook({ now: () => Date.now() }) };
+    const signBook = opts.stateDir && signKeyPath
+        ? createSignBook({
+            ops: { ...signOpsReal, ...(opts.signOps ?? {}) },
+            cfg: {
+                repoDir: opts.signRepoDir ?? path.join(signAreaReal, "gilbapp"),
+                signRoot: opts.signRoot ?? path.join(signAreaReal, "sw"),
+                remote: opts.signRemote ?? GILBAPP_REMOTE,
+                run: realGit(execFile),
+                execFile,
+                liveSigUrl: opts.signLiveUrl ?? LIVE_SIG_URL,
+                sandbox: { home: os.userInfo().homedir, tmpdir: os.tmpdir(), stateDir: stateRealAtStart },
+                ...(opts.signCfg ?? {}),
+            },
+            shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, keyPath: signKeyPath, updateKeys: opts.updateDeps?.keys ?? UPDATE_KEYS, updateOrigin: opts.updateDeps?.origin ?? UPDATE_ORIGIN,
+            lockFile: path.join(signAreaReal, "sign.lock"), log, platform: opts.signPlatform ?? process.platform, stateProblem: () => grantsOffCore(false),
+            ...(opts.signProjects ? { projects: opts.signProjects } : {}),
         })
         : null;
     /** A code turn inside a project may use the action tools; the kinds listed (and the ship kind) are decided afresh at each call. */
@@ -6336,6 +7649,8 @@ export function createBridge(opts = {}) {
             kinds.push(GRANT_KIND);
         if (actionBook && actionBook.canShip())
             kinds.push(SHIP_BACKEND);
+        if (signBook && signBook.offered())
+            kinds.push(BRIDGE_SIGN);
         return kinds;
     }
     /** What `request_action` answers: at once, `{ requestId, status: "pending" }`, or a refusal sentence. */
@@ -6349,6 +7664,14 @@ export function createBridge(opts = {}) {
         }
         if (!actionBook || !turn.proj)
             return { text: "This turn cannot ask for an action.", isError: true };
+        const who = { projectId: turn.proj.name, sessionId: turn.id, owner: turn.owner, pairingOrigin: pairings.get(turn.owner)?.authOrigin ?? null };
+        if (a.kind === BRIDGE_SIGN) {
+            // The signing kind has its own book; a computer that cannot sign says the one sentence, exactly, and nothing else.
+            const s = signBook ? signBook.request(a.args, who, turn.id) : { ok: false, reason: "this computer cannot sign; ask Kai" };
+            if (!s.ok)
+                return { text: s.reason === "this computer cannot sign; ask Kai" ? s.reason : `Refused: ${s.reason}`, isError: true };
+            return { text: JSON.stringify({ requestId: s.requestId, status: s.status }), isError: false };
+        }
         const r = actionBook.request(a.kind, a.args, { projectId: turn.proj.name, sessionId: turn.id, owner: turn.owner, pairingOrigin: pairings.get(turn.owner)?.authOrigin ?? null }, turn.id);
         // The one sentence for a computer without a usable ship key, exactly, so nothing else is said about why (the local reason is in the log only).
         if (!r.ok)
@@ -6357,6 +7680,8 @@ export function createBridge(opts = {}) {
     }
     function actionStatusFor(turn, args) {
         const id = args && typeof args === "object" ? args.requestId : undefined;
+        if (signBook && signBook.has(id))
+            return { text: JSON.stringify(signBook.status(id, turn.owner)), isError: false };
         return { text: JSON.stringify(actionBook?.status(id, turn.owner) ?? { status: "unknown" }), isError: false };
     }
     // ---- MCP server (one per turn), spoken to by `claude` over HTTP on 127.0.0.1 ----------------------------------
@@ -7742,6 +9067,7 @@ export function createBridge(opts = {}) {
                 p.reject(new Error("The turn ended."));
             turn.pending.clear();
             actionBook?.endTurn(turn.id);
+            signBook?.endTurn(turn.id);
             grantBook?.endTurn(turn.id); // its request_setting count is dropped; a request it made says "turn ended"
             turns.delete(turn.id);
         };
@@ -7994,12 +9320,25 @@ export function createBridge(opts = {}) {
             return json(res, e.status ?? 400, { error: e.message });
         }
         const me = callerKey(req);
+        const signed = signBook !== null && signBook.has(body.requestId);
         if (route === "/v1/actions/requests")
-            return json(res, 200, { requests: actionBook.cards(me) });
+            return json(res, 200, { requests: [...actionBook.cards(me), ...(signBook ? signBook.cards(me) : [])] });
         if (route === "/v1/actions/status")
-            return json(res, 200, actionBook.status(body.requestId, me));
+            return json(res, 200, signed ? signBook.status(body.requestId, me) : actionBook.status(body.requestId, me));
         if (route === "/v1/actions/decline")
-            return actionBook.decline(body.requestId, me) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
+            return (signed ? signBook.decline(body.requestId, me) : actionBook.decline(body.requestId, me)) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
+        // The typed confirmation of a signing: the page's own route. The channel is fixed HERE, in code, to "page"; no tool and no body field can name another, and no chat tool
+        // reaches this route (a code turn has no bridge secret).
+        if (route === "/v1/actions/confirm") {
+            if (!signBook)
+                return json(res, 404, { error: "No such pending request." });
+            const r = await signBook.confirm(body.requestId, body.challengeId, body.nonce, body.sha8, { pairingOrigin: pairings.get(me)?.authOrigin ?? null, owner: me }, "page");
+            return r.ok ? json(res, 202, { status: r.status }) : json(res, r.status, { error: r.error });
+        }
+        if (route === "/v1/actions/approve" && signed) {
+            const r = await signBook.approve(body.requestId, body.hash, { pairingOrigin: pairings.get(me)?.authOrigin ?? null, owner: me });
+            return r.ok ? json(res, 202, { status: r.status, challengeId: r.challengeId, nonce: r.nonce, notBefore: r.notBefore, expiresAt: r.expiresAt, sha8: r.sha8 }) : json(res, r.status, { error: r.error });
+        }
         if (route === "/v1/actions/approve") {
             // The origin that counts is the REAL Origin header the pairing was made with (kept by the bridge): never the relay header, never a header of this request.
             const r = await actionBook.approve(body.requestId, body.hash, { pairingOrigin: pairings.get(me)?.authOrigin ?? null, owner: me });

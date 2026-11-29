@@ -414,17 +414,18 @@ function sbplString(p: string): string {
   return `"${p.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 /** The folder as its real path when it exists (macOS /var is /private/var; the profile matches REAL paths), else as given. */
-const realOr = (p: string) => real(p) ?? path.resolve(p);
+const realOr = (p: string) => real(p) ?? path.posix.resolve(p);
 
 /**
  * The sandbox profile (Apple's SBPL, run by `sandbox-exec -p`). Allows everything by default, then DENIES: any read or write under the real home's `.base-deploy`
  * and `.ssh` (and `stateDir`), and any write outside `writable`. Each protected folder is listed as given AND as its real path, so a link cannot reach round it.
  */
+// POSIX path functions on purpose: the profile is only ever built on macOS, and its text must not depend on the machine that runs a test of it.
 export function sandboxProfile(o: { home: string; stateDir?: string | undefined; writable: readonly string[] }): string {
   const protectedDirs = new Set<string>();
-  for (const d of [path.join(o.home, ".base-deploy"), path.join(o.home, ".ssh"), ...(o.stateDir ? [o.stateDir] : [])]) { protectedDirs.add(path.resolve(d)); protectedDirs.add(realOr(d)); }
+  for (const d of [path.posix.join(o.home, ".base-deploy"), path.posix.join(o.home, ".ssh"), ...(o.stateDir ? [o.stateDir] : [])]) { protectedDirs.add(path.posix.resolve(d)); protectedDirs.add(realOr(d)); }
   const writable = new Set<string>(["/dev"]);
-  for (const w of o.writable) { writable.add(path.resolve(w)); writable.add(realOr(w)); }
+  for (const w of o.writable) { writable.add(path.posix.resolve(w)); writable.add(realOr(w)); }
   return [
     "(version 1)",
     "(allow default)",
@@ -522,7 +523,7 @@ async function liveSignedVersion(cfg: SignBytesConfig): Promise<string | null> {
  * The version rules: the arg is the version inside the bytes (B22), and it is strictly greater than the version main signs today and than the live one (B21).
  * Needs the fetched origin/main (preflight fetched it).
  */
-export async function checkVersions(cfg: SignBytesConfig, a: { version: string; served: ServedBytes }): Promise<Res> {
+export async function checkVersions(cfg: SignBytesConfig, a: { version: string; served: ServedBytes }): Promise<Res<{ main: string; live: string }>> {
   const bad = checkVersionArg(a.version);
   if (bad) return fail(bad);
   if (a.served.version !== a.version) return fail(`the bridge file says version ${a.served.version}, not ${a.version}`);
@@ -532,15 +533,15 @@ export async function checkVersions(cfg: SignBytesConfig, a: { version: string; 
   const live = await liveSignedVersion(cfg);
   if (live === null) return fail("could not read the live signed version, so nothing is signed");
   if (compareSemver(a.version, live) !== 1) return fail(`version ${a.version} is not newer than ${live}, which is live`);
-  return { ok: true };
+  return { ok: true, main, live };
 }
 
 /**
  * Request creation for a signing: strict arguments first (before git is touched), then the worktree and its preflight, then the bytes and the versions.
  * The sha256 on the card is the one computed here; if the agent passed one, it must equal it (D5). A refusal removes the worktree.
- * @returns the worktree, and the bytes' sha256, size and version for the card
+ * @returns the worktree, the bytes' sha256, size and version for the card, and the versions of main's signature and of the live one
  */
-export async function prepareSigning(cfg: SignBytesConfig, a: { requestId: string; branch: string; sha: string; version: string; sha256?: string | undefined }): Promise<Res<{ dir: string; served: ServedBytes }>> {
+export async function prepareSigning(cfg: SignBytesConfig, a: { requestId: string; branch: string; sha: string; version: string; sha256?: string | undefined }): Promise<Res<{ dir: string; served: ServedBytes; mainVersion: string; liveVersion: string }>> {
   const bad = checkVersionArg(a.version) ?? (a.sha256 === undefined ? null : checkSha256(a.sha256));
   if (bad) return fail(bad);
   const w = await prepareWorktree(cfg, a);
@@ -551,7 +552,7 @@ export async function prepareSigning(cfg: SignBytesConfig, a: { requestId: strin
   const v = await checkVersions(cfg, { version: a.version, served: c.served });
   if (!v.ok) return undo(v.reason);
   if (a.sha256 !== undefined && a.sha256 !== c.served.sha256) return undo("the hash the agent named is not the hash the bridge worked out");
-  return { ok: true, dir: w.dir, served: c.served };
+  return { ok: true, dir: w.dir, served: c.served, mainVersion: v.main, liveVersion: v.live };
 }
 
 /** Just before use: the bytes again, and the same as on the card (B13). */

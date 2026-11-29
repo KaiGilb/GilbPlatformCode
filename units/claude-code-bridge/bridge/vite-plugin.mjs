@@ -39,8 +39,21 @@ export function injectDefaultAllowedOrigins(source, origins = []) {
 const UPDATE_ORIGIN_LINE = /^export const UPDATE_ORIGIN = "";$/gm;
 const SHIP_ORIGIN_LINE = /^export const SHIP_ORIGIN = "";$/gm;
 const UPDATE_KEYS_LINE = /^export const UPDATE_KEYS = \[\];$/gm;
+const GILBAPP_REMOTE_LINE = /^export const GILBAPP_REMOTE = "";$/gm;
+const LIVE_SIG_URL_LINE = /^export const LIVE_SIG_URL = "";$/gm;
 const KEY_ID = /^[a-z0-9-]{1,32}$/;
 const KEY_B64 = /^[A-Za-z0-9+/]{43}=$/;
+/** An https address with no credentials, no spaces and no leading dash, or a thrown error naming `what`. */
+function checkHttpsAddress(v, what) {
+    let u = null;
+    try {
+        u = new URL(v);
+    }
+    catch { /* refused below */ }
+    if (!u || u.protocol !== "https:" || u.username !== "" || u.password !== "" || /\s/.test(v) || v.startsWith("-"))
+        throw new Error(`${what} "${v}" must be an https address with no credentials, for example https://app.example.test/repo.git.`);
+    return v;
+}
 /** Throws a clear error for a bad update origin or key list. Returns the plain values to write. */
 function checkUpdateOptions(o) {
     let origin = "";
@@ -94,15 +107,19 @@ export function injectBridge(source, o = {}) {
             throw new Error(`shipOrigin "${o.shipOrigin}" must be an https origin with no path, for example https://app.example.test.`);
         out = replaceOnce(out, SHIP_ORIGIN_LINE, 'export const SHIP_ORIGIN = "";', `export const SHIP_ORIGIN = ${JSON.stringify(o.shipOrigin)};`);
     }
+    if (o.signRemote !== undefined && o.signRemote !== "")
+        out = replaceOnce(out, GILBAPP_REMOTE_LINE, 'export const GILBAPP_REMOTE = "";', `export const GILBAPP_REMOTE = ${JSON.stringify(checkHttpsAddress(o.signRemote, "signRemote"))};`);
+    if (o.liveSigUrl !== undefined && o.liveSigUrl !== "")
+        out = replaceOnce(out, LIVE_SIG_URL_LINE, 'export const LIVE_SIG_URL = "";', `export const LIVE_SIG_URL = ${JSON.stringify(checkHttpsAddress(o.liveSigUrl, "liveSigUrl"))};`);
     out = replaceOnce(out, UPDATE_ORIGIN_LINE, 'export const UPDATE_ORIGIN = "";', `export const UPDATE_ORIGIN = ${JSON.stringify(origin)};`);
     out = replaceOnce(out, UPDATE_KEYS_LINE, "export const UPDATE_KEYS = [];", `export const UPDATE_KEYS = ${JSON.stringify(keys)};`);
     return out;
 }
 /** @returns {import("vite").Plugin} */
 export function claudeCodeBridgeFile(opts = {}) {
-    const inject = { allowedOrigins: opts.defaultAllowedOrigins ?? opts.allowedOrigins ?? [], updateOrigin: opts.updateOrigin, updateKeys: opts.updateKeys, shipOrigin: opts.shipOrigin };
+    const inject = { allowedOrigins: opts.defaultAllowedOrigins ?? opts.allowedOrigins ?? [], updateOrigin: opts.updateOrigin, updateKeys: opts.updateKeys, shipOrigin: opts.shipOrigin, signRemote: opts.signRemote, liveSigUrl: opts.liveSigUrl };
     // Refuse a bad origin or key at start-up, before any file is read.
-    injectBridge('export const DEFAULT_ALLOWED_ORIGINS = [];\nexport const UPDATE_ORIGIN = "";\nexport const SHIP_ORIGIN = "";\nexport const UPDATE_KEYS = [];', inject);
+    injectBridge('export const DEFAULT_ALLOWED_ORIGINS = [];\nexport const UPDATE_ORIGIN = "";\nexport const SHIP_ORIGIN = "";\nexport const GILBAPP_REMOTE = "";\nexport const LIVE_SIG_URL = "";\nexport const UPDATE_KEYS = [];', inject);
     const file = () => Buffer.from(injectBridge(readFileSync(BRIDGE_SOURCE, "utf8"), inject), "utf8");
     let base = "/";
     return {

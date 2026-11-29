@@ -76,19 +76,21 @@ const dirOf = (c) => W.worktreeDir(c.signRoot, ID);
 const dumped = (f) => JSON.parse(fs.readFileSync(path.join(tmp, "sw", f), "utf8"));
 
 /**
- * Names the OS itself adds to a child's environment, whatever the parent passed. macOS: __CF_USER_TEXT_ENCODING (a locale number). Windows: HOMEDRIVE, seen on CI
- * (run 46204117594, windows 20 and 22); that log stops at the FIRST unexpected name, so this list holds only what was evidenced, and a failure here now names ALL
- * the unexpected ones at once. Everything else must be one of the four we pass (plus npm_* for the npm run). The test still asserts that no HOME, USERPROFILE,
- * BRIDGE_* or token name is there: if Windows turns out to inject USERPROFILE itself, that is a home-path leak into the child on Windows (signing is not
- * offered on Windows, so it does not matter for the key, but it must be written down here, not allowed silently).
+ * Names the OS itself adds to a child's environment, whatever the parent passed. macOS: __CF_USER_TEXT_ENCODING (a locale number). Windows (seen on CI, run
+ * 46205055840, windows 20 and 22): HOMEDRIVE, HOMEPATH, LOGONSERVER, SYSTEMDRIVE, SYSTEMROOT, USERDOMAIN, USERNAME, USERPROFILE, WINDIR. Windows therefore hands every child
+ * a HOME PATH (USERPROFILE, HOMEPATH): a child there can find the person's home whatever we pass. That is one more reason signing is not offered on Windows (it has
+ * no sandbox either); the test writes it down instead of hiding it. Everything else must be one of the four we pass (plus npm_* for the npm run); no HOME, BRIDGE_*,
+ * token or secret name is ever allowed, on any platform; USERPROFILE is refused everywhere except where the OS itself injects it (Windows).
  */
-const OS_ADDED = process.platform === "win32" ? ["HOMEDRIVE"] : process.platform === "darwin" ? ["__CF_USER_TEXT_ENCODING"] : [];
+const WIN_INJECTED = ["HOMEDRIVE", "HOMEPATH", "LOGONSERVER", "SYSTEMDRIVE", "SYSTEMROOT", "USERDOMAIN", "USERNAME", "USERPROFILE", "WINDIR"];
+const OS_ADDED = process.platform === "win32" ? WIN_INJECTED : process.platform === "darwin" ? ["__CF_USER_TEXT_ENCODING"] : [];
 function expectOnlyOurs(keys, extraOk = []) {
   const ours = ["PATH", "SystemRoot", "TEMP", "TMP", ...extraOk, ...OS_ADDED];
   const unexpected = keys.filter((k) => !ours.includes(k));
   expect(unexpected, `unexpected names in the child's environment: ${unexpected.join(", ")}`).toEqual([]);
   for (const k of keys) expect(/^BRIDGE_|TOKEN|SECRET/i.test(k), k).toBe(false);
-  for (const k of ["HOME", "USERPROFILE"]) expect(keys, `${k} reached the child`).not.toContain(k);
+  expect(keys, "HOME reached the child").not.toContain("HOME");
+  if (process.platform !== "win32") expect(keys, "USERPROFILE reached the child").not.toContain("USERPROFILE");
 }
 
 afterEach(async () => { if (tmp) await removeTestDir(tmp); tmp = undefined; });
@@ -99,7 +101,7 @@ describe("signBytes", () => {
     it("works out sha256, size and version of the bytes, equal to an independent hash, and keeps the worktree", async () => {
       const s = setup(); const c = cfgOf(s);
       const r = await W.prepareSigning(c, args(s, { sha256: SHA256 }));
-      expect(r).toEqual({ ok: true, dir: dirOf(c), served: { sha256: SHA256, size: Buffer.byteLength(TEXT), version: "0.4.3" } });
+      expect(r).toEqual({ ok: true, dir: dirOf(c), served: { sha256: SHA256, size: Buffer.byteLength(TEXT), version: "0.4.3" }, mainVersion: "0.4.1", liveVersion: "0.4.2" });
       expect(fs.existsSync(dirOf(c))).toBe(true);
     });
     it("accepts a request with no sha256 from the agent (the card uses the bridge's own)", async () => {

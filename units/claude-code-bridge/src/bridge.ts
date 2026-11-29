@@ -48,8 +48,15 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { extractTimeLines } from "@kaigilb/gilbplatformcode-time-line";
 import { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, plainFileCheck, storeFolder, validateRequest, validateSetting } from "./settingGrants.js";
 import type { ProjectRef } from "./settingGrants.js";
-import { ACTION_KINDS, ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps, shipKeyPath } from "./approvedActions.js";
+import { ACTION_KINDS, ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, BRIDGE_SIGN, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps, shipKeyPath } from "./approvedActions.js";
 import type { ShipDeps } from "./approvedActions.js";
+// bridge.sign (0.4.3): the modules are inlined in this order by scripts/build-bridge.mjs; signBook is handed the others' functions (see its header).
+import { checkBranch, checkSha, checkSha256, checkVersionArg, computeServed, prepareSigning, realGit, removeWorktree, signKindOffered } from "./signWorktree.js";
+import { createConfirmBook } from "./signConfirm.js";
+import { keyFileCheck, signNow } from "./signer.js";
+import { createSignBook } from "./signBook.js";
+import type { SignOps } from "./signBook.js";
+import type { SignBytesConfig } from "./signWorktree.js";
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
 
@@ -295,7 +302,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.4.2";
+export const BRIDGE_BUILD = "0.4.3";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -409,6 +416,10 @@ export const UPDATE_ORIGIN = "";
 // SHIP_ORIGIN: no pairing may approve a ship (fail closed). Empty SHIP_VERSION_URL: the live version cannot be read, so a ship request is refused at its prechecks.
 export const SHIP_ORIGIN = "";
 export const SHIP_VERSION_URL = "";
+// bridge.sign (0.4.3): the address of the app repository the bridge clones (GILBAPP_REMOTE) and of the live signed manifest it reads the live version from
+// (LIVE_SIG_URL). Empty: the signing kind is not offered. The host's build writes them with injectBridge({ signRemote, liveSigUrl }).
+export const GILBAPP_REMOTE = "";
+export const LIVE_SIG_URL = "";
 export const UPDATE_KEYS: { id: string; key: string }[] = [];
 
 /** The manifest of one signed bridge file (`format` and `signature` are checked, then dropped). */
@@ -1396,7 +1407,7 @@ export const requestActionSchema = (kinds: readonly string[]) => ({
   properties: {
     kind: { type: "string", enum: [...kinds], description: "The one action to ask for." },
     // Only the kinds offered are described: a computer that cannot ship says nothing about shipping.
-    args: { type: "object", description: [...(kinds.includes(GRANT_KIND) ? [`For ${GRANT_KIND}: { setting, value, reason } as request_setting.`] : []), ...(kinds.includes(SHIP_BACKEND) ? [`For ${SHIP_BACKEND}: { sha } with the full 40-character lower-case hex SHA of a commit on origin/main (no branch, tag or short SHA).`] : [])].join(" ") },
+    args: { type: "object", description: [...(kinds.includes(GRANT_KIND) ? [`For ${GRANT_KIND}: { setting, value, reason } as request_setting.`] : []), ...(kinds.includes(SHIP_BACKEND) ? [`For ${SHIP_BACKEND}: { sha } with the full 40-character lower-case hex SHA of a commit on origin/main (no branch, tag or short SHA).`] : []), ...(kinds.includes(BRIDGE_SIGN) ? [`For ${BRIDGE_SIGN}: { branch, sha, version } (and optionally sha256) of a vendor pull request's branch, its head commit (full 40-hex) and the new bridge version; the bridge works out the hash itself and the person types its first 8 characters to confirm.`] : [])].join(" ") },
   },
 });
 export const actionStatusSchema = { type: "object", additionalProperties: false, required: ["requestId"], properties: { requestId: { type: "string", description: "The requestId request_action gave." } } };
@@ -2833,6 +2844,24 @@ export interface BridgeOptions {
   shipVersionUrl?: string | undefined;
   /** The project ids whose chats may request a ship (default: the ship.backend kind's own list). TEST-ONLY. */
   shipProjects?: readonly string[] | undefined;
+  /**
+   * bridge.sign (0.4.3). Config, not build constants: where the bridge keeps its own clone of the app repository (default `<sign area>/gilbapp`), the folder of the
+   * per-request worktrees (default `<sign area>/sw`; keep it short on Windows), the update-signing key file (default `<state>/sign/bridge-update-ed25519.pem`), and
+   * the repository address and live manifest address (default GILBAPP_REMOTE, LIVE_SIG_URL; empty means the kind is not offered). The sign area is
+   * `.gilb-claude-code-bridge-sign` next to the state folder: outside it, because the confined child may not touch the state folder at all.
+   */
+  signRepoDir?: string | undefined;
+  signRoot?: string | undefined;
+  signKeyPath?: string | undefined;
+  signRemote?: string | undefined;
+  signLiveUrl?: string | undefined;
+  /** TEST-ONLY: replaces the signing modules' functions (fakes), and parts of the byte-computation config (execFile, execPath, npmCli, env, fetchImpl, sandbox, run). */
+  signOps?: Partial<SignOps> | undefined;
+  signCfg?: Partial<SignBytesConfig> | undefined;
+  /** TEST-ONLY: the projects whose chats may ask for a signing (default: GilbApp). */
+  signProjects?: readonly string[] | undefined;
+  /** TEST-ONLY: the platform the signing kind is judged for (default this process's). */
+  signPlatform?: string | undefined;
   /** TEST-ONLY: the ssh program (absolute path) and the gate's address. Defaults: the system OpenSSH and 100.64.103.65. */
   shipSsh?: { path?: string; host?: string } | undefined;
   /** TEST-ONLY: replaces parts of the real update dependencies (origin, keys, running, file, fetch, fs, selfTest, now, random). */
@@ -3261,6 +3290,10 @@ export function createBridge(opts: BridgeOptions = {}) {
   const grantStoreDeny: string[] = opts.stateDir ? [...new Set([storeFolder(path.resolve(opts.stateDir)), storeFolder(resolveThroughLinks(path.resolve(opts.stateDir)))])] : [];
   // The ship key and the run logs live in <state>/ship: a command in a code turn may neither read nor write them (the key is a deploy credential).
   const shipDeny: string[] = opts.stateDir ? [...new Set([path.join(path.resolve(opts.stateDir), "ship"), path.join(resolveThroughLinks(path.resolve(opts.stateDir)), "ship")])] : [];
+  // The sign area (the bridge's clone, worktrees) and the signing key folder are the bridge's own too: no code turn may read or write them.
+  const signAreaRoot = opts.stateDir ? path.join(path.dirname(path.resolve(opts.stateDir)), ".gilb-claude-code-bridge-sign") : "";
+  const signAreaReal = opts.stateDir ? path.join(path.dirname(stateRealAtStart), ".gilb-claude-code-bridge-sign") : "";
+  if (opts.stateDir) shipDeny.push(...new Set([path.join(path.resolve(opts.stateDir), "sign"), path.join(stateRealAtStart, "sign"), signAreaRoot, signAreaReal]));
   grantStoreDeny.push(...shipDeny);
   const actionBook = opts.stateDir
     ? createActionBook({
@@ -3272,6 +3305,29 @@ export function createBridge(opts: BridgeOptions = {}) {
         sshPath: opts.shipSsh?.path ?? (codePlatform === "win32" ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH", "ssh.exe") : "/usr/bin/ssh"),
         ...(opts.shipSsh?.host ? { shipHost: opts.shipSsh.host } : {}),
         deps: opts.shipDeps ?? realShipDeps({ repo: "KaiGilb/GilbPlatform", versionUrl: opts.shipVersionUrl ?? SHIP_VERSION_URL, ghPath: codePlatform === "win32" ? "gh.exe" : "/opt/homebrew/bin/gh", sshExec: execFile, spawnImpl: spawn }),
+      })
+    : null;
+  // bridge.sign (0.4.3): the sign book. Offered only where signing is confined (macOS), when this build has an update origin, pinned update keys, the app repository and
+  // the live manifest address, and the key file passes its checks (signer.ts keyFileCheck). The child that works out the bytes runs under sandbox-exec; the real home
+  // comes from the account database, never from $HOME.
+  const signKeyPath = opts.signKeyPath ?? (opts.stateDir ? path.join(stateRealAtStart, "sign", "bridge-update-ed25519.pem") : "");
+  const signOpsReal: SignOps = { prepareSigning, computeServed, removeWorktree, signNow, keyFileCheck, signKindOffered, checkBranch, checkSha, checkVersionArg, checkSha256, confirmBook: createConfirmBook({ now: () => Date.now() }) };
+  const signBook = opts.stateDir && signKeyPath
+    ? createSignBook({
+        ops: { ...signOpsReal, ...(opts.signOps ?? {}) } as SignOps,
+        cfg: {
+          repoDir: opts.signRepoDir ?? path.join(signAreaReal, "gilbapp"),
+          signRoot: opts.signRoot ?? path.join(signAreaReal, "sw"),
+          remote: opts.signRemote ?? GILBAPP_REMOTE,
+          run: realGit(execFile),
+          execFile,
+          liveSigUrl: opts.signLiveUrl ?? LIVE_SIG_URL,
+          sandbox: { home: os.userInfo().homedir, tmpdir: os.tmpdir(), stateDir: stateRealAtStart },
+          ...(opts.signCfg ?? {}),
+        },
+        shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, keyPath: signKeyPath, updateKeys: opts.updateDeps?.keys ?? UPDATE_KEYS, updateOrigin: opts.updateDeps?.origin ?? UPDATE_ORIGIN,
+        lockFile: path.join(signAreaReal, "sign.lock"), log, platform: opts.signPlatform ?? process.platform, stateProblem: () => grantsOffCore(false),
+        ...(opts.signProjects ? { projects: opts.signProjects } : {}),
       })
     : null;
   /** A code turn inside a project may use the action tools; the kinds listed (and the ship kind) are decided afresh at each call. */
@@ -3917,6 +3973,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     const kinds: string[] = [];
     if (settingTurn(turn)) kinds.push(GRANT_KIND);
     if (actionBook && actionBook.canShip()) kinds.push(SHIP_BACKEND);
+    if (signBook && signBook.offered()) kinds.push(BRIDGE_SIGN);
     return kinds;
   }
   /** What `request_action` answers: at once, `{ requestId, status: "pending" }`, or a refusal sentence. */
@@ -3928,6 +3985,13 @@ export function createBridge(opts: BridgeOptions = {}) {
       return requestSettingFor(turn, a.args);
     }
     if (!actionBook || !turn.proj) return { text: "This turn cannot ask for an action.", isError: true };
+    const who = { projectId: turn.proj.name, sessionId: turn.id, owner: turn.owner, pairingOrigin: pairings.get(turn.owner)?.authOrigin ?? null };
+    if (a.kind === BRIDGE_SIGN) {
+      // The signing kind has its own book; a computer that cannot sign says the one sentence, exactly, and nothing else.
+      const s = signBook ? signBook.request(a.args, who, turn.id) : { ok: false as const, reason: "this computer cannot sign; ask Kai" };
+      if (!s.ok) return { text: s.reason === "this computer cannot sign; ask Kai" ? s.reason : `Refused: ${s.reason}`, isError: true };
+      return { text: JSON.stringify({ requestId: s.requestId, status: s.status }), isError: false };
+    }
     const r = actionBook.request(a.kind, a.args, { projectId: turn.proj.name, sessionId: turn.id, owner: turn.owner, pairingOrigin: pairings.get(turn.owner)?.authOrigin ?? null }, turn.id);
     // The one sentence for a computer without a usable ship key, exactly, so nothing else is said about why (the local reason is in the log only).
     if (!r.ok) return { text: r.reason === CANNOT_SHIP ? CANNOT_SHIP : `Refused: ${r.reason}`, isError: true };
@@ -3935,6 +3999,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   }
   function actionStatusFor(turn: Turn, args: unknown): { text: string; isError: boolean } {
     const id = args && typeof args === "object" ? (args as Record<string, unknown>).requestId : undefined;
+    if (signBook && signBook.has(id)) return { text: JSON.stringify(signBook.status(id, turn.owner)), isError: false };
     return { text: JSON.stringify(actionBook?.status(id, turn.owner) ?? { status: "unknown" }), isError: false };
   }
 
@@ -5136,6 +5201,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       for (const p of turn.pending.values()) p.reject(new Error("The turn ended."));
       turn.pending.clear();
       actionBook?.endTurn(turn.id);
+      signBook?.endTurn(turn.id);
       grantBook?.endTurn(turn.id); // its request_setting count is dropped; a request it made says "turn ended"
       turns.delete(turn.id);
     };
@@ -5359,9 +5425,21 @@ export function createBridge(opts: BridgeOptions = {}) {
       return json(res, (e as ErrLike).status ?? 400, { error: (e as ErrLike).message });
     }
     const me = callerKey(req);
-    if (route === "/v1/actions/requests") return json(res, 200, { requests: actionBook.cards(me) });
-    if (route === "/v1/actions/status") return json(res, 200, actionBook.status(body.requestId, me));
-    if (route === "/v1/actions/decline") return actionBook.decline(body.requestId, me) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
+    const signed = signBook !== null && signBook.has(body.requestId);
+    if (route === "/v1/actions/requests") return json(res, 200, { requests: [...actionBook.cards(me), ...(signBook ? signBook.cards(me) : [])] });
+    if (route === "/v1/actions/status") return json(res, 200, signed ? signBook!.status(body.requestId, me) : actionBook.status(body.requestId, me));
+    if (route === "/v1/actions/decline") return (signed ? signBook!.decline(body.requestId, me) : actionBook.decline(body.requestId, me)) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
+    // The typed confirmation of a signing: the page's own route. The channel is fixed HERE, in code, to "page"; no tool and no body field can name another, and no chat tool
+    // reaches this route (a code turn has no bridge secret).
+    if (route === "/v1/actions/confirm") {
+      if (!signBook) return json(res, 404, { error: "No such pending request." });
+      const r = await signBook.confirm(body.requestId, body.challengeId, body.nonce, body.sha8, { pairingOrigin: pairings.get(me)?.authOrigin ?? null, owner: me }, "page");
+      return r.ok ? json(res, 202, { status: r.status }) : json(res, r.status, { error: r.error });
+    }
+    if (route === "/v1/actions/approve" && signed) {
+      const r = await signBook!.approve(body.requestId, body.hash, { pairingOrigin: pairings.get(me)?.authOrigin ?? null, owner: me });
+      return r.ok ? json(res, 202, { status: r.status, challengeId: r.challengeId, nonce: r.nonce, notBefore: r.notBefore, expiresAt: r.expiresAt, sha8: r.sha8 }) : json(res, r.status, { error: r.error });
+    }
     if (route === "/v1/actions/approve") {
       // The origin that counts is the REAL Origin header the pairing was made with (kept by the bridge): never the relay header, never a header of this request.
       const r = await actionBook.approve(body.requestId, body.hash, { pairingOrigin: pairings.get(me)?.authOrigin ?? null, owner: me });
