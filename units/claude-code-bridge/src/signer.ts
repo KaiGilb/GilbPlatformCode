@@ -1,0 +1,177 @@
+/**
+ * The bridge's own signer (0.4.3, batch 3 step S4): reads the person's update-signing key and signs ONE bridge file's canonical update text.
+ *
+ * WHY IT IS HERE AND NOT GilbApp's `npm run sign-bridge`: that script is the pull request's code, and it loads the vendored plugin (also the pull request's) after
+ * the key is in memory. This file is the bridge's own and fixed. It never imports anything from a checkout; the bytes' hash, size and version come from the
+ * confined child (signWorktree.ts computeServed) and are re-computed just before the key is read (B13/B17).
+ *
+ * The key is read only after the checks on the FILE (lstat first: a regular file, not a link, ours, mode 0600 or tighter, a plausible size, one name), and its
+ * public half must be one of the bridge's OWN pinned update keys (`updateKeys`, written into the bridge at build time, never the checkout's
+ * bridge-update-keys.json). The key id comes from that match. The private key object lives only inside signBridge; it is never logged, kept or returned.
+ * Not offered on Windows in this version (no mode bits to check, and the child cannot be confined there).
+ *
+ * The signed text and the .sig.json fields are exactly GilbApp's scripts/sign-bridge.mjs and src/bridge.ts `updateSignedText`: seven lines joined by "\n" with no
+ * trailing newline (label, origin=, version=, sha256=, size=, signedAt=, minBridge=), and `{ version, sha256, size, signedAt, [minBridge], keyId, signature }`.
+ * This file imports only fs, path and crypto (the build inlines it; see scripts/build-bridge.mjs).
+ */
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+
+export type SignRes<T extends object = object> = ({ ok: true } & T) | { ok: false; reason: string };
+export interface PinnedUpdateKey { id: string; key: string }
+export interface SignedRecord { version: string; sha256: string; size: number; signedAt: string; minBridge?: string; keyId: string; signature: string }
+const fail = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
+
+/** The fixed first line of the signed text: it binds a signature to this purpose (src/bridge.ts UPDATE_LABEL). */
+export const SIGN_LABEL = "gilb-claude-code-bridge-update-v1";
+export const KEY_MIN_BYTES = 64;
+export const KEY_MAX_BYTES = 4096;
+const ED25519_SPKI_PREFIX_LENGTH = 12;
+const HEX64 = /^[0-9a-f]{64}$/;
+const DOTTED = /^\d+(\.\d+)*$/;
+export const SIGN_LOCK_STALE_MS = 15 * 60 * 1000;
+export const SIGN_TIMEOUT_MS = 300_000;
+
+/** The exact text a signature covers (UTF-8, LF, no trailing newline). The last line is always present, with nothing after `=` when there is no minBridge. */
+export function canonicalText(m: { origin: string; version: string; sha256: string; size: number; signedAt: string; minBridge?: string | undefined }): string {
+  return [SIGN_LABEL, `origin=${m.origin}`, `version=${m.version}`, `sha256=${m.sha256}`, `size=${m.size}`, `signedAt=${m.signedAt}`, `minBridge=${m.minBridge ?? ""}`].join("\n");
+}
+
+/**
+ * The checks on the key FILE, before anything opens it. lstat, never stat: a link (the end of the path, or the file itself) is refused, not followed.
+ * POSIX: a regular file, one name, owned by this user, no group or other bits, 64 to 4096 bytes. Windows is not offered.
+ * @returns the file's size, or the plain reason (never a path's contents)
+ */
+export function keyFileCheck(file: string, o: { platform?: string | undefined; uid?: number | undefined } = {}): SignRes<{ size: number }> {
+  const platform = o.platform ?? process.platform;
+  if (platform === "win32") return fail("signing needs macOS on this version");
+  if (typeof file !== "string" || !path.isAbsolute(file)) return fail("the signing key's location is not set");
+  let st: fs.Stats;
+  try { st = fs.lstatSync(file); } catch { return fail("the signing key file is missing"); }
+  if (st.isSymbolicLink()) return fail("the signing key file is a link; it must be the file itself");
+  if (!st.isFile()) return fail("the signing key is not a plain file");
+  const uid = o.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
+  if (uid === undefined || st.uid !== uid) return fail("the signing key file is not owned by this user");
+  if ((st.mode & 0o077) !== 0) return fail("the signing key file can be read by other users; its mode must be 0600");
+  if (st.nlink !== 1) return fail("the signing key file has more than one name");
+  if (st.size < KEY_MIN_BYTES || st.size > KEY_MAX_BYTES) return fail("the signing key file has an implausible size");
+  return { ok: true, size: st.size };
+}
+
+/** Reads the key file's bytes through ONE descriptor: opened without following a link, and the descriptor (not the name) re-checked, so a swap after the lstat shows. */
+function readKeyBytes(file: string, size: number, uid: number | undefined): Buffer | null {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size !== size || (st.mode & 0o077) !== 0 || st.nlink !== 1 || (uid !== undefined && st.uid !== uid)) return null;
+    const buf = Buffer.alloc(size);
+    let got = 0;
+    while (got < size) { const n = fs.readSync(fd, buf, got, size - got, got); if (n === 0) break; got += n; }
+    return got === size ? buf : null;
+  } catch { return null; } finally { if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } } }
+}
+
+function checkPinned(keys: unknown): keys is PinnedUpdateKey[] {
+  return Array.isArray(keys) && keys.length > 0 && keys.every((k) => k && typeof k.id === "string" && k.id !== "" && typeof k.key === "string" && Buffer.from(k.key, "base64").length === 32);
+}
+
+/**
+ * Signs one bridge file's update text. Order: arguments, the key FILE's checks, then (only then) the read; the key's public half must equal a pinned update key,
+ * which gives the key id; build the canonical text; sign; verify with the public half; return the .sig.json object. Nothing here returns or logs key material.
+ * @param a.updateKeys - the bridge's own pinned keys (id, 32 raw bytes as base64), never the checkout's file
+ * @param a.origin - the bridge's own UPDATE_ORIGIN
+ * @param a.served - sha256, size and version the confined child computed and the bridge re-checked
+ */
+export function signBridge(a: { keyPath: string; updateKeys: readonly PinnedUpdateKey[]; origin: string; served: { sha256: string; size: number; version: string }; now?: Date | undefined; minBridge?: string | undefined; platform?: string | undefined; uid?: number | undefined }): SignRes<{ record: SignedRecord }> {
+  const { served } = a;
+  if (typeof a.origin !== "string" || a.origin === "") return fail("the update origin is not set");
+  if (!checkPinned(a.updateKeys)) return fail("this bridge has no usable pinned update keys");
+  if (!served || !HEX64.test(served.sha256) || !Number.isSafeInteger(served.size) || served.size <= 0 || typeof served.version !== "string" || !DOTTED.test(served.version)) return fail("the bytes to sign are not described correctly");
+  if (a.minBridge !== undefined && (typeof a.minBridge !== "string" || !DOTTED.test(a.minBridge))) return fail("minBridge must be dotted numbers");
+  // --- the key file, before it is opened ---
+  const chk = keyFileCheck(a.keyPath, { platform: a.platform, uid: a.uid });
+  if (!chk.ok) return chk;
+  const uid = a.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
+  const bytes = readKeyBytes(a.keyPath, chk.size, uid);
+  if (!bytes) return fail("the signing key file changed while it was read, or could not be read");
+  // --- the key object lives only in this block ---
+  let privateKey: crypto.KeyObject;
+  try { privateKey = crypto.createPrivateKey(bytes); } catch { return fail("the signing key file is not a private key this bridge can use"); } finally { bytes.fill(0); }
+  if (privateKey.asymmetricKeyType !== "ed25519") return fail("the signing key is not an ed25519 key");
+  const publicKey = crypto.createPublicKey(privateKey);
+  const raw = publicKey.export({ format: "der", type: "spki" }).subarray(ED25519_SPKI_PREFIX_LENGTH).toString("base64");
+  const pinned = a.updateKeys.find((k) => k.key === raw);
+  if (!pinned) return fail("that key is not one of this bridge's pinned update keys");
+  const unsigned = {
+    version: served.version, sha256: served.sha256, size: served.size,
+    signedAt: (a.now ?? new Date()).toISOString().replace(/\.\d{3}Z$/, "Z"),
+    ...(a.minBridge ? { minBridge: a.minBridge } : {}),
+  };
+  const text = canonicalText({ origin: a.origin, ...unsigned });
+  const signature = crypto.sign(null, Buffer.from(text, "utf8"), privateKey).toString("base64");
+  if (!crypto.verify(null, Buffer.from(text, "utf8"), publicKey, Buffer.from(signature, "base64"))) return fail("the new signature did not verify");
+  return { ok: true, record: { ...unsigned, keyId: pinned.id, signature } };
+}
+
+// --- One signing at a time ---------------------------------------------------------------------------------------------
+
+/** Takes the sign lock (created with the exclusive flag, holding our pid). A lock whose process is gone, or older than 15 minutes, is freed. @returns a release function, or the reason */
+export function acquireSignLock(file: string, o: { now?: (() => number) | undefined; isAlive?: ((pid: number) => boolean) | undefined } = {}): SignRes<{ release: () => void }> {
+  const alive = o.isAlive ?? ((pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; } });
+  try { fs.mkdirSync(path.dirname(file), { recursive: true }); } catch { /* the open says it */ }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(file, "wx", 0o600);
+      try { fs.writeSync(fd, String(process.pid)); } finally { fs.closeSync(fd); }
+      return { ok: true, release: () => { try { fs.unlinkSync(file); } catch { /* ignore */ } } };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return fail("could not take the signing lock");
+      let stale = false;
+      try {
+        const pid = Number(fs.readFileSync(file, "utf8").trim());
+        const age = (o.now?.() ?? Date.now()) - fs.statSync(file).mtimeMs;
+        stale = !Number.isInteger(pid) || pid <= 0 || !alive(pid) || age > SIGN_LOCK_STALE_MS;
+      } catch { stale = true; }
+      if (!stale) return fail("another signing is running; try again when it has finished");
+      try { fs.unlinkSync(file); } catch { /* the next open decides */ }
+    }
+  }
+  return fail("could not take the signing lock");
+}
+
+// --- The signing act -------------------------------------------------------------------------------------------------------
+
+/**
+ * The act after the person's confirmed card. Takes the sign lock, then within SIGN_TIMEOUT_MS: re-computes the bytes in the confined child (`recompute`) and
+ * aborts BEFORE the key is read unless they equal the card's (B13/B17); then signs. The recompute must report `confined: true` (the child ran under the sandbox):
+ * signing never accepts an unconfined child's answer.
+ * @param a.recompute - runs the bytes computation again (signWorktree.ts recomputeSame or computeServed); an unconfined or failed run is a refusal
+ */
+export async function signNow(a: {
+  lockFile: string; keyPath: string; updateKeys: readonly PinnedUpdateKey[]; origin: string;
+  card: { sha256: string; size: number; version: string };
+  recompute: () => Promise<SignRes<{ served: { sha256: string; size: number; version: string }; confined?: boolean | undefined }>>;
+  timeoutMs?: number | undefined; now?: Date | undefined; minBridge?: string | undefined; platform?: string | undefined; uid?: number | undefined; clock?: (() => number) | undefined; isAlive?: ((pid: number) => boolean) | undefined;
+}): Promise<SignRes<{ record: SignedRecord }>> {
+  if ((a.platform ?? process.platform) === "win32") return fail("signing needs macOS on this version");
+  const lock = acquireSignLock(a.lockFile, { now: a.clock, isAlive: a.isAlive });
+  if (!lock.ok) return lock;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const work = (async (): Promise<SignRes<{ record: SignedRecord }>> => {
+      const again = await a.recompute();
+      if (!again.ok) return again;
+      if (again.confined !== true) return fail("signing runs only with the byte computation confined; it was not");
+      const s = again.served;
+      if (s.sha256 !== a.card.sha256 || s.size !== a.card.size || s.version !== a.card.version) return fail("the bridge file changed after the card was made; ask again");
+      return signBridge({ keyPath: a.keyPath, updateKeys: a.updateKeys, origin: a.origin, served: s, now: a.now, minBridge: a.minBridge, platform: a.platform, uid: a.uid });
+    })();
+    const limit = new Promise<SignRes<{ record: SignedRecord }>>((resolve) => { timer = setTimeout(() => resolve(fail("signing took too long and was stopped; nothing was signed")), a.timeoutMs ?? SIGN_TIMEOUT_MS); });
+    return await Promise.race([work, limit]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    lock.release();
+  }
+}

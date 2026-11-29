@@ -303,9 +303,11 @@ export async function preflight(cfg: SignWorktreeConfig, a: { dir: string; branc
 // =====================================================================================================================
 //
 // The card's hash is the bridge's OWN value, never the agent's: the bridge asks the checked-out repo's own byte computation (scripts/bridge-selfupdate.mjs
-// `servedBridgeBytes`) in a CHILD process that has no key in reach (no key path, no HOME or USERPROFILE, no BRIDGE_UPDATE_* variable, no bridge token). That
-// child runs the pull request's code (the vendored plugin is inside it), which is why it gets nothing worth stealing and why it prints exactly one JSON line
-// that the parent parses strictly. The signer itself (a later step) is the bridge's own fixed code; it never imports anything from the checkout.
+// `servedBridgeBytes`) in a CHILD process. The child runs as the same user, so an environment without HOME is NOT enough to keep a key out of its reach (PR code
+// can open the key by its absolute path, or find the home itself): on macOS it is run under `sandbox-exec` with a profile that denies reading and writing
+// ~/.base-deploy, ~/.ssh and the bridge's own state, and denies writing outside its worktree (see sandboxProfile). Where that is not available, signing is not
+// offered (signKindOffered). It prints one JSON line that the parent parses strictly. The signer itself (signer.ts) is the bridge's own fixed code; it never
+// imports anything from the checkout.
 
 /** A bridge build number: three dot-separated numbers, nothing else (no "v", no suffix, no spaces). */
 export const SEMVER = /^\d+\.\d+\.\d+$/;
@@ -380,7 +382,16 @@ export interface SignBytesConfig extends SignWorktreeConfig {
   /** Host-written address of the live signed manifest (LIVE_SIG_URL). */
   liveSigUrl?: string | undefined;
   fetchImpl?: typeof fetch | undefined;
+  /**
+   * Confinement of the child (macOS, `sandbox-exec`). The child runs as the same user, so env alone cannot keep PR code from opening a key by its absolute path:
+   * the profile DENIES reading and writing the person's `~/.base-deploy` and `~/.ssh` (and `stateDir`, the bridge's own state with the ship key and grant secret)
+   * and denies writing anywhere but the worktree, the npm cache under the sign root and the temp folder. `home` is the REAL home (os.userInfo().homedir, never
+   * $HOME). Without this option the child is not confined: the signing path (signNow) refuses to run that way.
+   */
+  sandbox?: SandboxOptions | undefined;
 }
+export interface SandboxOptions { home: string; tmpdir: string; stateDir?: string | undefined; sandboxExec?: string | undefined }
+export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 
 /** The ONLY variables a child gets: PATH and, for node and npm on Windows, SystemRoot, TEMP and TMP. No HOME or USERPROFILE (no reach to a person's key folder), nothing named BRIDGE_*, no tokens. */
 export function childEnv(from: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -397,37 +408,88 @@ const CHILD_PROGRAM = [
   "process.stdout.write(JSON.stringify({ sha256: m.sha256Hex(bytes), size: bytes.length, version: bridge.BRIDGE_BUILD }));",
 ].join("\n");
 
-type Ran = { code: number; stdout: string; timedOut: boolean };
-function runChild(cfg: SignBytesConfig, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<Ran> {
+/** A path as a quoted SBPL string. A newline or NUL would end the string early, so such a path is not accepted at all (throws). */
+function sbplString(p: string): string {
+  if (/[\0\r\n]/.test(p)) throw new Error("a path in the sandbox profile has a control character");
+  return `"${p.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+/** The folder as its real path when it exists (macOS /var is /private/var; the profile matches REAL paths), else as given. */
+const realOr = (p: string) => real(p) ?? path.resolve(p);
+
+/**
+ * The sandbox profile (Apple's SBPL, run by `sandbox-exec -p`). Allows everything by default, then DENIES: any read or write under the real home's `.base-deploy`
+ * and `.ssh` (and `stateDir`), and any write outside `writable`. Each protected folder is listed as given AND as its real path, so a link cannot reach round it.
+ */
+export function sandboxProfile(o: { home: string; stateDir?: string | undefined; writable: readonly string[] }): string {
+  const protectedDirs = new Set<string>();
+  for (const d of [path.join(o.home, ".base-deploy"), path.join(o.home, ".ssh"), ...(o.stateDir ? [o.stateDir] : [])]) { protectedDirs.add(path.resolve(d)); protectedDirs.add(realOr(d)); }
+  const writable = new Set<string>(["/dev"]);
+  for (const w of o.writable) { writable.add(path.resolve(w)); writable.add(realOr(w)); }
+  return [
+    "(version 1)",
+    "(allow default)",
+    `(deny file-read* file-write* ${[...protectedDirs].map((d) => `(subpath ${sbplString(d)})`).join(" ")})`,
+    `(deny file-write* (require-not (require-any ${[...writable].map((d) => `(subpath ${sbplString(d)})`).join(" ")})))`,
+  ].join("\n");
+}
+
+/** What a signing needs from the machine, said plainly. Only macOS has a usable confinement in this version. */
+export function signKindOffered(platform: string, exists: (p: string) => boolean = fs.existsSync, sandboxExec: string = SANDBOX_EXEC): { offered: true } | { offered: false; reason: string } {
+  if (platform !== "darwin" || !exists(sandboxExec)) return { offered: false, reason: "signing needs macOS on this version" };
+  return { offered: true };
+}
+
+type Ran = { code: number; stdout: string; timedOut: boolean; leaked: boolean };
+/** What the output scan looks for (B19): a child that prints a key, or anything shaped like one, has its whole output discarded and the run refused. */
+export const KEY_SHAPED = /PRIVATE KEY|BEGIN/;
+function runChild(cfg: SignBytesConfig, args: string[], cwd: string, env: NodeJS.ProcessEnv, writable: readonly string[]): Promise<Ran> {
   return new Promise((resolve) => {
-    if (!cfg.execFile) { resolve({ code: -1, stdout: "", timedOut: false }); return; }
+    if (!cfg.execFile) { resolve({ code: -1, stdout: "", timedOut: false, leaked: false }); return; }
+    let file = cfg.execPath ?? process.execPath;
+    let argv = args;
     try {
-      cfg.execFile(cfg.execPath ?? process.execPath, args, { cwd, env, shell: false, windowsHide: true, timeout: cfg.childTimeoutMs ?? CHILD_TIMEOUT_MS, maxBuffer: 1024 * 1024, encoding: "utf8" }, (err, stdout) => {
+      if (cfg.sandbox) {
+        const profile = sandboxProfile({ home: cfg.sandbox.home, stateDir: cfg.sandbox.stateDir, writable });
+        argv = ["-p", profile, file, ...args];
+        file = cfg.sandbox.sandboxExec ?? SANDBOX_EXEC;
+      }
+      cfg.execFile(file, argv, { cwd, env, shell: false, windowsHide: true, timeout: cfg.childTimeoutMs ?? CHILD_TIMEOUT_MS, maxBuffer: 1024 * 1024, encoding: "utf8" }, (err, stdout, stderr) => {
         const e = err as (NodeJS.ErrnoException & { killed?: boolean; signal?: string | null }) | null;
-        resolve({ code: e ? (typeof e.code === "number" ? e.code : -1) : 0, stdout: String(stdout ?? ""), timedOut: !!e && (e.killed === true || e.signal === "SIGTERM") });
+        const out = String(stdout ?? "");
+        const leaked = KEY_SHAPED.test(out) || KEY_SHAPED.test(String(stderr ?? ""));
+        resolve({ code: e ? (typeof e.code === "number" ? e.code : -1) : 0, stdout: leaked ? "" : out, timedOut: !!e && (e.killed === true || e.signal === "SIGTERM"), leaked });
       });
-    } catch { resolve({ code: -1, stdout: "", timedOut: false }); }
+    } catch { resolve({ code: -1, stdout: "", timedOut: false, leaked: false }); }
   });
 }
 
+const LEAK_MESSAGE = "the byte computation printed something shaped like a key; its output was thrown away and nothing was signed";
+/** Where a confined child may write: its worktree, the npm cache under the sign root, and the temp folder. */
+const writableFor = (cfg: SignBytesConfig, dir: string): string[] => [dir, path.join(cfg.signRoot, ".npm-cache"), cfg.sandbox?.tmpdir ?? ""].filter((x) => x !== "");
+
 /**
- * Works out the bytes the checkout would serve, in a child with the restricted environment (see childEnv), in the worktree as cwd. If the worktree has no
+ * Works out the bytes the checkout would serve, in a child with the restricted environment (see childEnv), in the worktree as cwd, confined by the sandbox when `cfg.sandbox` is set. If the worktree has no
  * node_modules, `npm ci --ignore-scripts` runs first the same way (npm's own script run by node, no shell; its cache is inside the sign root, not a person's home).
  * @returns the child's report after the strict parse, or the plain reason (also on a timeout)
  */
-export async function computeServed(cfg: SignBytesConfig, dir: string): Promise<Res<{ served: ServedBytes }>> {
+export async function computeServed(cfg: SignBytesConfig, dir: string): Promise<Res<{ served: ServedBytes; confined: boolean }>> {
   const env = childEnv(cfg.env ?? process.env);
   if (!fs.existsSync(path.join(dir, "node_modules"))) {
     const npm = cfg.npmCli === undefined ? findNpmCli(cfg.execPath ?? process.execPath) : cfg.npmCli;
     if (!npm) return fail("npm was not found next to node, so the signing folder's packages cannot be installed");
-    const i = await runChild(cfg, [npm, "ci", "--ignore-scripts"], dir, { ...env, npm_config_cache: path.join(cfg.signRoot, ".npm-cache"), npm_config_ignore_scripts: "true" });
+    const cache = path.join(cfg.signRoot, ".npm-cache");
+    const i = await runChild(cfg, [npm, "ci", "--ignore-scripts"], dir, { ...env, npm_config_cache: cache, npm_config_ignore_scripts: "true" }, writableFor(cfg, dir));
+    if (i.leaked) return fail(LEAK_MESSAGE);
     if (i.timedOut) return fail("installing the signing folder's packages took too long");
     if (i.code !== 0) return fail("installing the signing folder's packages failed");
   }
-  const r = await runChild(cfg, ["--input-type=module", "-e", CHILD_PROGRAM, pathToFileUrl(path.join(dir, "scripts", "bridge-selfupdate.mjs"))], dir, env);
+  const r = await runChild(cfg, ["--input-type=module", "-e", CHILD_PROGRAM, pathToFileUrl(path.join(dir, "scripts", "bridge-selfupdate.mjs"))], dir, env, writableFor(cfg, dir));
+  if (r.leaked) return fail(LEAK_MESSAGE);
   if (r.timedOut) return fail("working out the bridge file's hash took too long");
   if (r.code !== 0) return fail("working out the bridge file's hash failed");
-  return parseServed(r.stdout);
+  const p = parseServed(r.stdout);
+  // `confined` says the child really ran under the sandbox; the signing act refuses a run that was not.
+  return p.ok ? { ok: true, served: p.served, confined: !!cfg.sandbox } : p;
 }
 
 /** A file URL without the `url` module (this file imports only fs and path): the `file://` form node's import() takes, on any platform. */
@@ -493,7 +555,7 @@ export async function prepareSigning(cfg: SignBytesConfig, a: { requestId: strin
 }
 
 /** Just before use: the bytes again, and the same as on the card (B13). */
-export async function recomputeSame(cfg: SignBytesConfig, dir: string, card: ServedBytes): Promise<Res<{ served: ServedBytes }>> {
+export async function recomputeSame(cfg: SignBytesConfig, dir: string, card: ServedBytes): Promise<Res<{ served: ServedBytes; confined: boolean }>> {
   const c = await computeServed(cfg, dir);
   if (!c.ok) return c;
   const why = sameBytes(card, c.served);

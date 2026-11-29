@@ -75,6 +75,22 @@ const args = (s, over = {}) => ({ requestId: ID, branch: BRANCH, sha: s.sha, ver
 const dirOf = (c) => W.worktreeDir(c.signRoot, ID);
 const dumped = (f) => JSON.parse(fs.readFileSync(path.join(tmp, "sw", f), "utf8"));
 
+/**
+ * Names the OS itself adds to a child's environment, whatever the parent passed. macOS: __CF_USER_TEXT_ENCODING (a locale number). Windows: HOMEDRIVE, seen on CI
+ * (run 46204117594, windows 20 and 22); that log stops at the FIRST unexpected name, so this list holds only what was evidenced, and a failure here now names ALL
+ * the unexpected ones at once. Everything else must be one of the four we pass (plus npm_* for the npm run). The test still asserts that no HOME, USERPROFILE,
+ * BRIDGE_* or token name is there: if Windows turns out to inject USERPROFILE itself, that is a home-path leak into the child on Windows (signing is not
+ * offered on Windows, so it does not matter for the key, but it must be written down here, not allowed silently).
+ */
+const OS_ADDED = process.platform === "win32" ? ["HOMEDRIVE"] : process.platform === "darwin" ? ["__CF_USER_TEXT_ENCODING"] : [];
+function expectOnlyOurs(keys, extraOk = []) {
+  const ours = ["PATH", "SystemRoot", "TEMP", "TMP", ...extraOk, ...OS_ADDED];
+  const unexpected = keys.filter((k) => !ours.includes(k));
+  expect(unexpected, `unexpected names in the child's environment: ${unexpected.join(", ")}`).toEqual([]);
+  for (const k of keys) expect(/^BRIDGE_|TOKEN|SECRET/i.test(k), k).toBe(false);
+  for (const k of ["HOME", "USERPROFILE"]) expect(keys, `${k} reached the child`).not.toContain(k);
+}
+
 afterEach(async () => { if (tmp) await removeTestDir(tmp); tmp = undefined; });
 
 describe("signBytes", () => {
@@ -201,9 +217,8 @@ describe("signBytes", () => {
       const r = await W.prepareSigning(cfgOf(s), args(s));
       expect(r.ok).toBe(true);
       const keys = dumped("env-dump.json");
-      // __CF_USER_TEXT_ENCODING: macOS adds it to every process itself (a locale number, not ours).
-      for (const k of keys) expect(["PATH", "SystemRoot", "TEMP", "TMP", "__CF_USER_TEXT_ENCODING"], k).toContain(k);
-      for (const k of ["HOME", "USERPROFILE", "BRIDGE_UPDATE_SIGNING_KEY_PATH", "BRIDGE_UPDATE_KEY_ID", "BRIDGE_TOKEN", "LANG"]) expect(keys).not.toContain(k);
+      expectOnlyOurs(keys);
+      for (const k of ["BRIDGE_UPDATE_SIGNING_KEY_PATH", "BRIDGE_UPDATE_KEY_ID", "BRIDGE_TOKEN", "LANG"]) expect(keys).not.toContain(k);
     });
     it("npm ci runs through node and npm-cli.js with --ignore-scripts, the same small environment, and a cache inside the sign root", async () => {
       const s = setup(); const c = cfgOf(s);
@@ -211,8 +226,7 @@ describe("signBytes", () => {
       const n = dumped("npm-run.json");
       expect(n.argv).toEqual(["ci", "--ignore-scripts"]);
       expect(n.cache).toBe(path.join(c.signRoot, ".npm-cache"));
-      for (const k of n.env) expect(["PATH", "SystemRoot", "TEMP", "TMP", "npm_config_cache", "npm_config_ignore_scripts", "__CF_USER_TEXT_ENCODING"], k).toContain(k);
-      expect(n.env).not.toContain("HOME");
+      expectOnlyOurs(n.env, ["npm_config_cache", "npm_config_ignore_scripts"]);
     });
     it("says plainly when npm cannot be found and node_modules is missing", async () => {
       const s = setup(); const c = cfgOf(s, { npmCli: null });
