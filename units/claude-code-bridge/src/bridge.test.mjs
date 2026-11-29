@@ -839,6 +839,8 @@ describe("a hand-off to another agent is a nested turn on the same bridge", () =
     });
     expect(h.events.find((e) => e[0] === "error")[1].message).toMatch(/took too long/);
     expect(t.events.find((e) => e[0] === "message")).toBeTruthy();
+    // The bridge answers when it has sent the stop; the stand-in logs "sigterm" (off Windows) or is seen dead (Windows) a moment later, so wait for it.
+    for (let i = 0; i < 100 && !(stoppedRuns().length > 0); i++) await new Promise((r) => setTimeout(r, 50));
     expect(stoppedRuns().length > 0).toBe(true);
   });
 

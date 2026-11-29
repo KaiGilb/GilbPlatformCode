@@ -191,9 +191,12 @@ describe("--full-access is the command line only", () => {
   });
 });
 
+/** The test machine's own environment without the names these tests set or look for, so the answer never depends on what the shell or CI exported. */
+const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(GITHUB_TOKEN|OTHER_TOKEN_Q|ANTHROPIC_.*)$/i.test(k)));
+
 describe("environment", () => {
   it("computer mode: GITHUB_TOKEN reaches the child, ANTHROPIC_API_KEY does not", async () => {
-    const secret = await start({ env: { GITHUB_TOKEN: "ghp_x", ANTHROPIC_API_KEY: "sk-x", OTHER_TOKEN_Q: "q" } });
+    const secret = await start({ env: { ...cleanEnv(), GITHUB_TOKEN: "ghp_x", ANTHROPIC_API_KEY: "sk-x", OTHER_TOKEN_Q: "q" } });
     await post(secret, T());
     const run = runs()[0];
     expect(run.envKeys).toContain("GITHUB_TOKEN");
@@ -204,7 +207,7 @@ describe("environment", () => {
   });
 
   it("folder mode still drops GITHUB_TOKEN", async () => {
-    const secret = await start({ fullAccess: false, env: { GITHUB_TOKEN: "ghp_x" } });
+    const secret = await start({ fullAccess: false, env: { ...cleanEnv(), GITHUB_TOKEN: "ghp_x" } });
     await post(secret, T());
     expect(runs()[0].envKeys).not.toContain("GITHUB_TOKEN");
   });
