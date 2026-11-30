@@ -261,6 +261,16 @@ describe("secret scan before the commit", () => {
     expect(committedFiles(b.projPath)).toContain("b.txt");
   });
 
+  // Spec: S.SecretScan / D-S2-3 — the AWS secret key pattern is linear on a run of spaces
+  it("scanForSecret: the AWS secret key pattern is linear on a run of spaces, and still catches the key", () => {
+    const key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    const t0 = performance.now();
+    scanForSecret("a.txt", Buffer.from("aws_secret_access_key" + " ".repeat(1024 * 1024)));
+    expect(performance.now() - t0).toBeLessThan(200);
+    for (const line of [`aws_secret_access_key = ${key}`, `aws_secret_access_key="${key}"`, `aws_secret_access_key=    "${key}"`, `AWS_SECRET_ACCESS_KEY:${key}`])
+      expect(scanForSecret("a.txt", Buffer.from(line))).toBe("an AWS secret key");
+  });
+
   it("scanForSecret: names and contents; a file over 1 MB is not read; a clean file passes", () => {
     expect(scanForSecret("a.txt", Buffer.from("hello"))).toBeNull();
     expect(scanForSecret(".env.example", Buffer.from("A=1"))).toMatch(/env/i);

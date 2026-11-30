@@ -1922,7 +1922,8 @@ function foldName(s) {
 const SECRET_CONTENT = [
     [/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/, "a private key"],
     [/(?:AKIA|ASIA)[0-9A-Z]{16}/, "an AWS access key"],
-    [/aws_secret_access_key\s*["']?\s*[=:]\s*["']?[A-Za-z0-9/+]{40}/i, "an AWS secret key"],
+    // D-S2-3: \s*["']?\s* backtracks quadratically on a run of spaces; (?:["']\s*)? matches the same text in linear time.
+    [/aws_secret_access_key\s*(?:["']\s*)?[=:]\s*["']?[A-Za-z0-9/+]{40}/i, "an AWS secret key"],
     [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/, "a GitHub token"],
     [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/, "an API key (sk-)"],
     [/\b[sr]k_live_[A-Za-z0-9]{20,}/, "a Stripe live key"],
