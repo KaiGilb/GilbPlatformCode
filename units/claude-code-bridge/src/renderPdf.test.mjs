@@ -97,6 +97,26 @@ describe("R1 the copy and its caps (copySite)", () => {
     expect(fs.readdirSync(dest).sort()).toEqual(["a.html", "css"]);
     expect(fs.readFileSync(path.join(dest, "css", "s.css"), "utf8")).toBe("S");
   });
+  it("skips a hard-linked file (it may be a second name for a file outside the project)", () => {
+    const p = project({ "site/a.html": "A", "site/ok.txt": "ok" });
+    const outside = path.join(root(), "outside.txt");
+    fs.writeFileSync(outside, "OUTSIDE");
+    fs.linkSync(outside, path.join(p, "site", "hard.txt"));
+    const dest = path.join(root(), "copyh");
+    const c = R.copySite(path.join(p, "site", "a.html"), dest);
+    expect(fs.readdirSync(dest).sort()).toEqual(["a.html", "ok.txt"]);
+    expect(c.files).toBe(2);
+  });
+  it("skips .pdf files in any case (reports/ would fill the size cap)", () => {
+    const p = project({ "a.html": "A" });
+    fs.writeFileSync(path.join(p, "big.pdf"), Buffer.alloc(1024 * 1024));
+    fs.mkdirSync(path.join(p, "reports"));
+    fs.writeFileSync(path.join(p, "reports", "OLD.PDF"), Buffer.alloc(1024 * 1024));
+    const dest = path.join(root(), "copyp");
+    expect(R.copySite(path.join(p, "a.html"), dest).files).toBe(1);
+    expect(fs.readdirSync(dest).sort()).toEqual(["a.html", "reports"]);
+    expect(fs.readdirSync(path.join(dest, "reports"))).toEqual([]); // the folder is copied, its PDF is not
+  });
   it("refuses over the file-count cap, the size cap and the depth cap, and names the cap", () => {
     const files = { "a.html": "A" };
     for (let i = 0; i < 5; i++) files[`f${i}.txt`] = "x";
@@ -200,6 +220,17 @@ describe("R1 the report file (saveReport)", () => {
     expect(R.saveReport(p, "r", Buffer.from("N"), noBlock)).toBe("reports/r-2.pdf");
     expect(fs.existsSync(target)).toBe(false);
   });
+  // macOS only: O_NOFOLLOW_ANY exists there. On Linux the folder race is a known limit (see saveReport).
+  it.skipIf(process.platform !== "darwin")("a reports/ swapped for a link after the check does not receive the PDF; the call refuses", () => {
+    const p = project();
+    fs.mkdirSync(path.join(p, "reports"));
+    const target = path.join(root(), "target");
+    fs.mkdirSync(target);
+    // writeBlock is called after the realpath check and before the open: the swap happens there.
+    const swap = () => { fs.rmSync(path.join(p, "reports"), { recursive: true }); fs.symlinkSync(target, path.join(p, "reports")); return null; };
+    expect(refusal(() => R.saveReport(p, "r", Buffer.from("N"), swap))).toBe("The PDF could not be saved in reports/.");
+    expect(fs.readdirSync(target)).toEqual([]);
+  });
   it("refuses 50 taken names", () => {
     const p = project();
     fs.mkdirSync(path.join(p, "reports"));
@@ -238,7 +269,7 @@ describe("R1 Chrome: where, and the exact arguments", () => {
   it("the argument list is exactly the brief's", () => {
     const a = R.chromeArgs({ proxyPort: 4321, profile: "/own/profile", pdf: "/own/out.pdf", url: "http://report.invalid/t/a.html" });
     expect(a).toEqual([
-      "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-background-networking", "--disable-sync",
+      "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--use-mock-keychain", "--password-store=basic", "--disable-background-networking", "--disable-sync",
       "--disable-component-update", "--disable-features=Translate,MediaRouter,OptimizationHints", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
       "--proxy-server=http://127.0.0.1:4321", "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--user-data-dir=/own/profile",
       "--no-pdf-header-footer", "--print-to-pdf=/own/out.pdf", "--virtual-time-budget=10000", "http://report.invalid/t/a.html",

@@ -4275,7 +4275,8 @@ function copySite(htmlReal, dest, limits = RENDER_LIMITS) {
             throw new RenderRefusal(`The folder is nested deeper than ${limits.depth} levels (the depth cap).`);
         fs.mkdirSync(to, { recursive: true, mode: 0o700 });
         for (const e of fs.readdirSync(from, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
-            if (e.name.startsWith(".") || e.name === "node_modules")
+            // .pdf: reports/ collects every PDF this tool makes; copied, they would soon fill the size cap and refuse every later run. A page never needs one.
+            if (e.name.startsWith(".") || e.name === "node_modules" || /\.pdf$/i.test(e.name))
                 continue;
             const src = path.join(from, e.name);
             const lst = fs.lstatSync(src);
@@ -4428,6 +4429,8 @@ catch {
 function chromeArgs(o) {
     return [
         "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions",
+        // A fresh profile must never touch the macOS Keychain or show a Keychain prompt: a mock keychain, and Chrome's own basic password store.
+        "--use-mock-keychain", "--password-store=basic",
         // No background traffic of Chrome's own (updates, sync, translate, hints): the only traffic is the page's, and that goes to the proxy.
         "--disable-background-networking", "--disable-sync", "--disable-component-update", "--disable-features=Translate,MediaRouter,OptimizationHints",
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -4516,7 +4519,9 @@ function saveReport(projectReal, name, bytes, writeBlock, limits = RENDER_LIMITS
         const file = path.join(real, i === 1 ? `${name}.pdf` : `${name}-${i}.pdf`);
         let fd;
         try {
-            fd = fs.openSync(file, "wx", 0o644);
+            // macOS: O_NOFOLLOW_ANY refuses a link in ANY part of the path, so a reports/ (or a folder above it) swapped for a link after the check above cannot send
+            // the PDF elsewhere. Linux: "wx" (O_EXCL) refuses only a link in the LAST part; the folder race between the check and the open is a known limit there.
+            fd = O_NOFOLLOW_ANY ? fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW_ANY, 0o644) : fs.openSync(file, "wx", 0o644);
         }
         catch (e) {
             if (e.code === "EEXIST")
