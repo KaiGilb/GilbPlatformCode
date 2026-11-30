@@ -77,7 +77,7 @@ function timeLineBlock() {
 export const SETTING_GRANTS_MARKER = "/* inlined from src/settingGrants.ts by build-bridge.mjs; do not edit */";
 const SETTING_GRANTS_IMPORT = /^import \{([^}]*)\} from "\.\/settingGrants\.js";[ \t]*\n/m;
 // zlib joined the list for signCommit.ts (it unpacks the vendored tarball in memory with gunzipSync); bridge.ts imports it, so it is in scope in the built file.
-const SETTING_GRANTS_KEEP = new Set(["node:fs", "node:path", "node:crypto", "node:zlib"]);
+const SETTING_GRANTS_KEEP = new Set(["node:fs", "node:path", "node:crypto", "node:zlib", "node:http", "node:child_process"]); // http and child_process: renderPdf.ts (0.5.2); bridge.ts has both in scope
 
 /**
  * src/approvedActions.ts is inlined the same way, right after settingGrants (it uses plainFileCheck, which is then already in the built file's scope, so its
@@ -187,6 +187,14 @@ export function buildAll() {
         const sNames = sm[1].split(",").map((x) => x.trim()).filter(Boolean);
         js = js.replace(re, () => settingGrantsBlock(sNames, name, signMarker(name), []) + "\n");
       }
+    }
+    if (t.from === "src/bridge.ts") {
+      // renderPdf.ts (0.5.2) is inlined the same way as the signing modules: ONE import line in bridge.ts, no import of the bridge or of another unit file.
+      const re = /^import \{([^}]*)\} from "\.\/renderPdf\.js";[ \t]*\n/m;
+      const rm = re.exec(js);
+      if (!rm || js.split('from "./renderPdf.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./renderPdf.js"`);
+      const rNames = rm[1].split(",").map((x) => x.trim()).filter(Boolean);
+      js = js.replace(re, () => settingGrantsBlock(rNames, "renderPdf", signMarker("renderPdf"), []) + "\n");
     }
     if (t.from === "src/bridge.ts") {
       const im = INJECTOR_IMPORT.exec(js);
