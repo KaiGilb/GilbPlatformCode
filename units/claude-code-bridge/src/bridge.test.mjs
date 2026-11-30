@@ -319,7 +319,7 @@ describe("billing guard fails closed on the init event", () => {
     const { body } = await pair();
     const t = await turn(body.secret, { mode: "code", prompt: "INITTWICECWD" });
     expect(t.events.find((e) => e[0] === "message")).toBeUndefined();
-    expect(t.events.find((e) => e[0] === "error")[1].message).toBe("The bridge stopped this code turn: Claude Code did not start in the code folder.");
+    expect(t.events.find((e) => e[0] === "error")[1].message).toBe("The bridge stopped this code turn: Claude Code moved outside the code folder.");
     expect(fs.realpathSync.native(runs().find((r) => r.event === "run").cwd)).toBe(fs.realpathSync.native(ws));
   });
   it("a hand-off whose init event has no apiKeySource, or no init, is refused", async () => {
@@ -626,8 +626,10 @@ describe("pairing", () => {
       expect(res.status).toBe(401);
     }
     expect(bridge.pairingCode).not.toBe(code);
+    // the burned code is gone and, since 0.4.2, the door is shut for a while too: the old code gets 429, never a pairing
     const late = await fetch(`${base}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code }) });
-    expect(late.status).toBe(401);
+    expect(late.status).toBe(429);
+    expect((await late.json()).retryAfterSec).toBeGreaterThan(0);
   });
 
   it("unpair makes the secret useless", async () => {
@@ -837,6 +839,8 @@ describe("a hand-off to another agent is a nested turn on the same bridge", () =
     });
     expect(h.events.find((e) => e[0] === "error")[1].message).toMatch(/took too long/);
     expect(t.events.find((e) => e[0] === "message")).toBeTruthy();
+    // The bridge answers when it has sent the stop; the stand-in logs "sigterm" (off Windows) or is seen dead (Windows) a moment later, so wait for it.
+    for (let i = 0; i < 100 && !(stoppedRuns().length > 0); i++) await new Promise((r) => setTimeout(r, 50));
     expect(stoppedRuns().length > 0).toBe(true);
   });
 
@@ -1419,7 +1423,7 @@ describe("hello reports the build", () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     delete body.openFolder; // 0.3.18: true or absent depending on this computer; covered in openFolder.test.mjs
-    expect(body).toEqual({ bridge: "gilb-claude-code-bridge", version: "1", build: "0.3.22", billing: "claude-subscription", relay: true, codeTurns: true, workspace: false, codeMode: null, access: null, options: { models: ["opus", "sonnet", "haiku", "fable"], efforts: ["low", "medium", "high", "xhigh", "max"], delegateCoding: true, images: { maxCount: 4, maxBytes: 5242880, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] }, git: { save: true, push: false } } });
+    expect(body).toEqual({ bridge: "gilb-claude-code-bridge", version: "1", build: "0.6.0", billing: "claude-subscription", relay: true, codeTurns: true, workspace: false, codeMode: null, access: null, options: { models: ["opus", "sonnet", "haiku", "fable"], efforts: ["low", "medium", "high", "xhigh", "max"], delegateCoding: true, images: { maxCount: 4, maxBytes: 5242880, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] }, git: { save: true, push: false } } });
     expect(body.build).toBe(pkg.version);
     expect(body.build).toBe(BRIDGE_BUILD);
   });
@@ -1452,20 +1456,26 @@ describe("relay window (for Safari)", () => {
     expect(res.headers.get("x-frame-options")).toBe("DENY");
     expect(res.headers.get("access-control-allow-origin")).toBeNull();
     const csp = res.headers.get("content-security-policy");
-    expect(csp).toMatch(/^default-src 'none'; script-src 'sha256-[A-Za-z0-9+/=]+'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'$/);
+    expect(csp).toBe("default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     const html = await res.text();
     expect(html).toContain("Claude Code bridge window");
     expect(html).toContain("keep this open while you chat. You can minimise it.");
-    expect(html).toContain("The page that opened this window has closed. You can close it.");
-    expect(html).toContain("Connected to ");
-    // the CSP hash is the hash of the one inline script
-    const script = /<script>([\s\S]*)<\/script>/.exec(html)[1];
-    const hash = (await import("node:crypto")).createHash("sha256").update(script, "utf8").digest("base64");
-    expect(csp).toContain(`'sha256-${hash}'`);
+    const script = await (await fetch(`${base}/relay.js`)).text();
+    expect(script).toContain("The page that opened this window has closed. You can close it.");
+    expect(script).toContain("Connected to ");
+    // 0.5.0: no inline script and no inline style; the script is its own same-origin file with the same headers
+    expect(html).toContain('<script src="/relay.js"></script>');
+    expect(html).not.toMatch(/<script>|style=|<style/);
+    const js = await fetch(`${base}/relay.js`);
+    expect(js.status).toBe(200);
+    expect(js.headers.get("content-type")).toBe("text/javascript; charset=utf-8");
+    expect(js.headers.get("content-security-policy")).toBe(csp);
+    expect(js.headers.get("x-frame-options")).toBe("DENY");
+    expect(js.headers.get("access-control-allow-origin")).toBeNull();
   });
 
   it("the relay script sends the head before any answer, then the body (res) or chunks + end (stream); abort replies err 'aborted'", async () => {
-    const html = await (await fetch(`${base}/relay`)).text();
+    const html = await (await fetch(`${base}/relay.js`)).text();
     const head = html.indexOf('type: "gilb-bridge-head", status: r.status, contentType: ct');
     expect(head).toBeGreaterThan(0);
     expect(head).toBeLessThan(html.indexOf('type: "gilb-bridge-chunk"'));
@@ -1474,8 +1484,8 @@ describe("relay window (for Safari)", () => {
     expect(html).toContain('ctl.signal.aborted ? "aborted"');
   });
 
-  it("GET /relay embeds exactly the allow-list", async () => {
-    const html = await (await fetch(`${base}/relay`)).text();
+  it("GET /relay.js embeds exactly the allow-list", async () => {
+    const html = await (await fetch(`${base}/relay.js`)).text();
     expect(html).toContain(`var ALLOW = ${JSON.stringify([APP, "https://app.example.test"])};`);
   });
 
@@ -1491,13 +1501,14 @@ describe("relay window (for Safari)", () => {
     expect(res).toBe(403);
   });
 
-  it("an allow-listed origin cannot break out of the inline script", async () => {
+  it("an allow-listed origin cannot break out of the relay script (now a file; the page has no inline script to break)", async () => {
     const evil = 'https://a.test"</script><script>alert(1)</script>\u2028';
     const hostile = createBridge({ port: 0, claudeBin: FAKE, allowedOrigins: [evil], workDir: path.join(dir, "work2") });
     await hostile.start();
     try {
-      const html = await (await fetch(`http://127.0.0.1:${hostile.port}/relay`)).text();
-      expect(html.split("</script>").length).toBe(2); // only our own closing tag
+      const page = await (await fetch(`http://127.0.0.1:${hostile.port}/relay`)).text();
+      expect(page.split("</script>").length).toBe(2); // only our own closing tag, and it closes an empty script tag
+      const html = await (await fetch(`http://127.0.0.1:${hostile.port}/relay.js`)).text();
       expect(html).not.toContain("<script>alert");
       expect(html).not.toContain("\u2028");
       expect(html).toContain("\\u003c/script\\u003e");

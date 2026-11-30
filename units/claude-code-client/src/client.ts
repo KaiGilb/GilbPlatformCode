@@ -15,6 +15,8 @@
 //               with the app's own sign-in, as the person, and hands the answer back. The bridge never holds a
 //               GilbPlatform credential, and ⛔ no Claude credential is ever seen here.
 
+import { isTimeValue, type TimeValue } from "@kaigilb/gilbplatformcode-time-line";
+
 export const CLAUDE_CODE_PROVIDER = "claude-code" as const;
 
 /** What the bridge says on `/v1/hello`. */
@@ -173,6 +175,31 @@ function readTurnUsage(raw: unknown): TurnUsage | undefined {
   return usage;
 }
 
+// --- What goes to the platform as userText ---
+// Spec: S.Plan.Report. A Plan -> Report request (summary plus a hidden plan block of up to 60,000 characters) was
+// refused live (release b59369dd) with "body/userText must NOT have more than 24000 characters".
+/**
+ * The most characters the client sends as `userText` to the platform's claude-code routes. It equals GilbPlatform's
+ * `MAX_CONTENT` (`src/routes/ai-chat.ts`), which the routes enforce on `userText`. The platform reads that field only
+ * for a named role and a vault mention, so the start of the message is enough. The bridge still gets the whole message.
+ */
+export const MAX_USER_TEXT = 24_000;
+
+/**
+ * Cut `text` to at most MAX_USER_TEXT UTF-16 units for the platform's `userText` field.
+ * @param text the whole last message
+ * @returns `text` unchanged when it fits, else its first MAX_USER_TEXT units, never ending on a lone high surrogate
+ */
+export function capUserText(text: string): string {
+  if (text.length <= MAX_USER_TEXT) return text;
+  // Gotcha: Ajv's maxLength counts code points (measured: 24,000 emoji = 48,000 units passed; 24,001 emoji failed; Ajv 8.20.0,
+  // GilbPlatform's Fastify options). A code point is at most 2 units, so a cut to 24,000 units always passes.
+  // Cutting between the halves of an emoji would leave a lone high surrogate (broken text), so drop that half too.
+  const last = text.charCodeAt(MAX_USER_TEXT - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? MAX_USER_TEXT - 1 : MAX_USER_TEXT;
+  return text.slice(0, end);
+}
+
 /** The model names a turn may ask for (bridge 0.3.5); a full name like `claude-opus-5-5` is allowed too. */
 export const MODEL_ALIASES = ["opus", "sonnet", "haiku", "fable"] as const;
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -258,6 +285,9 @@ export type ClaudeCodeStreamEvent =
   | { event: "code_activity"; data: { tool: string; summary: string }; hop?: true }
   | { event: "code_tool_error"; data: { tool: string; summary: string; text: string }; hop?: true }
   | { event: "files_changed"; data: FilesChanged }
+  // The agent's own estimate of the time until it needs the person, sent during a turn (client 0.4.0, bridge 0.4.0; any mode).
+  // Only the top turn sends it; a malformed one is dropped, never thrown.
+  | { event: "time_left"; data: { value: TimeValue } }
   | { event: "approval_request"; data: ApprovalRequest }
   | { event: "approval_done"; data: { id: string; allow: boolean; scope?: ApprovalScope } }
   // Code mode only (bridge 0.3.22): after the answer, the bridge saved the turn's files as a local git commit, or could not.
@@ -452,6 +482,11 @@ export interface SendClaudeCodeOpts {
   /** Code turns only (bridge 0.3.22): the author and committer the bridge's git save names. Not sent for a chat turn. */
   gitIdentity?: GitIdentity;
   /**
+   * Tells the bridge this page shows an Open button for the built app (bridge 0.3.22). Only `preview: true` is sent, as `client: { preview: true }`
+   * in the person's turn; false, missing or any other field sends no `client` key at all. A hand-off's nested turn never carries it.
+   */
+  client?: { preview?: boolean };
+  /**
    * Pictures for the last user turn (bridge 0.3.6): at most 4 of PNG, JPEG, GIF or WebP, each at most 5 MiB and 10 MiB together
    * (decoded), base64 with no `data:` prefix. Checked before any request (ClaudeCodeBridgeError 400 with a plain sentence). They go to
    * the bridge only; the platform context request carries the text alone. With pictures, the message text may be empty.
@@ -540,6 +575,12 @@ export interface ClaudeCodeClient {
    * code folder itself. Throws ClaudeCodeBridgeError: 401 not connected, the bridge's own sentence for 400/404/500, 502 for an unexpected answer.
    */
   gitSync(req: { project?: string; sync?: boolean }): Promise<{ project: string | null; sync: boolean }>;
+  /**
+   * Asks the bridge (0.3.22, `POST /v1/preview`) to copy the project's built app and serve it read-only on its pinned port. Needs the pairing; goes
+   * through the relay when open. Never throws: `{ ok: true, url, project, folder }` or `{ ok: false, code, message?, port? }`. Call it on every press:
+   * the bridge serves a COPY made at each call. A bridge older than 0.3.22 gives `unsupported`.
+   */
+  preview(project: string): Promise<PreviewResult>;
   /** Makes the project `name` (a subfolder) in the code folder. 409 when it exists, 400 for a bad name, with the bridge's sentence. */
   createProject(name: string): Promise<{ name: string }>;
   /** Trades the code printed in the bridge's terminal for a secret and keeps it for this tab. Wrong code -> 401 with the bridge's own sentence. */
@@ -578,12 +619,73 @@ export interface ClaudeCodeClient {
   /** Sends the thread to the person's Claude Code and returns the assistant turn. */
   sendTurn(messages: ClaudeCodeTurn[], opts: SendClaudeCodeOpts): Promise<ClaudeCodeReply>;
   /**
+   * True when `sendTurn` with these options and `messageCount` messages will RESUME a kept Claude Code session (0.4.3). Then
+   * the bridge passes only the newest message on, so a host that puts context in front of the first message knows it would
+   * not reach the agent. The one owner of the resume rule (a kept session that covers the thread before this message).
+   */
+  sessionWillResume(thread: string, messageCount: number, opts?: { mode?: "chat" | "code"; project?: string | null }): boolean;
+  /**
    * The turns running on the bridge for this pairing (`POST /v1/turns`, bridge 0.3.2), so a page that lost track of one (a reload)
    * can learn it. An older bridge without the route -> []. Needs the pairing; goes through the relay when open.
    */
   listTurns(): Promise<RunningTurn[]>;
   /** Asks the bridge to stop one of this pairing's turns (`POST /v1/turn/cancel`). false when it is not running, is not this pairing's, or the bridge is older and has no such route. */
   cancelTurn(turnId: string): Promise<boolean>;
+  /**
+   * POSTs JSON to one of the bridge's approval routes (`/v1/settings/*`, `/v1/actions/*`; see {@link BRIDGE_POST_PATHS}) with
+   * the pairing's own authentication, so the page never holds the secret. Direct or through the relay, whichever is open.
+   * Resolves `{ status, json }` for ANY HTTP status (a 4xx is the bridge's own sentence for the card; `json` is null when the
+   * body is not JSON). Throws ClaudeCodeBridgeError for a path outside the list (before any network call), when not paired
+   * (401), and when the bridge cannot be reached (status 0). Adds no rule of its own: the bridge decides what a relay may do.
+   */
+  bridgePost(path: string, body: unknown): Promise<{ status: number; json: unknown }>;
+}
+
+/** The only paths {@link ClaudeCodeClient.bridgePost} will call. Closed: an exact match, never a prefix. */
+export const BRIDGE_POST_PATHS = [
+  "/v1/settings/requests",
+  "/v1/settings/grant",
+  "/v1/settings/decline",
+  "/v1/settings/grants",
+  "/v1/settings/revoke",
+  "/v1/actions/requests",
+  "/v1/actions/approve",
+  "/v1/actions/decline",
+  "/v1/actions/status",
+  "/v1/actions/confirm",
+] as const;
+
+/**
+ * Why the bridge (0.5.0) refuses to let a pairing ask for, approve or confirm a ship or a signing. `relay-repair-needed`: the pairing was made before the bridge
+ * could prove a relay window, so the person pairs again (the Connect flow). `relay-unproven`: this request did not carry a valid relay proof. `origin`: the pairing was
+ * not made from the ship origin. `not-key-holder`, `not-owner`: this computer has no key, or the request belongs to another pairing.
+ */
+export const RELEASE_REASONS = ["relay-unproven", "relay-repair-needed", "not-key-holder", "not-owner", "origin"] as const;
+export type ReleaseReason = (typeof RELEASE_REASONS)[number];
+/** The bridge's verdict on one request of this pairing, as `/v1/actions/requests` answers it (`release`). */
+export interface ReleaseState {
+  ok: boolean;
+  reason?: ReleaseReason;
+  /** `relay-repair-needed` only: this pairing's chat asked for a ship or a signing in the last 10 minutes and was refused for it, so the person is told to pair again (not before). */
+  asked?: boolean;
+}
+
+/** The `code` of a refused approval answer (`{ error, code }`), or null when there is none or it is not one the bridge sends. Never throws. */
+export function releaseReasonOf(json: unknown): ReleaseReason | null {
+  const c = (json as { code?: unknown } | null | undefined)?.code;
+  return typeof c === "string" && (RELEASE_REASONS as readonly string[]).includes(c) ? (c as ReleaseReason) : null;
+}
+
+/**
+ * The `release` verdict of a `/v1/actions/requests` answer, or null when the bridge sends none (a bridge before 0.5.0) or it is malformed.
+ * `{ ok: true }` means this pairing, on this request, may approve a ship or a signing; a malformed `ok: false` without a known reason is `relay-unproven`.
+ */
+export function releaseStateOf(json: unknown): ReleaseState | null {
+  const r = (json as { release?: unknown } | null | undefined)?.release as { ok?: unknown; reason?: unknown; asked?: unknown } | null | undefined;
+  if (!r || typeof r !== "object" || typeof r.ok !== "boolean") return null;
+  if (r.ok) return { ok: true };
+  const reason = typeof r.reason === "string" && (RELEASE_REASONS as readonly string[]).includes(r.reason) ? (r.reason as ReleaseReason) : "relay-unproven";
+  return r.asked === true && reason === "relay-repair-needed" ? { ok: false, reason, asked: true } : { ok: false, reason };
 }
 
 /** Most tool requests of one turn handled at once; the rest wait their turn. A running hand-off counts as one. */
@@ -606,6 +708,20 @@ interface BridgeTurnOut {
   delegateCoding?: boolean;
   usage?: TurnUsage;
 }
+
+/** Why `preview()` did not give an address. `unsupported`, `unpaired`, `unreachable` and `failed` are this client's own words; the rest are the bridge's `error` codes. */
+export type PreviewCode =
+  | "bad-project" | "no-build" | "build-too-large" | "closing"
+  | "no-port" | "bad-port" | "port-in-use" | "origin-paired" | "build-changed" | "no-preview-place"
+  | "unsupported" | "unpaired" | "unreachable" | "failed";
+
+/** The answer of `preview()`. It is always a value, never a throw, for any answer or failure of the bridge. */
+export type PreviewResult =
+  | { ok: true; url: string; project: string; folder: string }
+  | { ok: false; code: PreviewCode; message?: string; port?: number };
+
+/** The 409 codes the bridge sends for a preview (bridge.ts, PreviewRefusal). */
+const PREVIEW_409 = new Set(["no-port", "bad-port", "port-in-use", "origin-paired", "build-changed", "no-preview-place"]);
 
 /** A tool name is plain: letters, digits, underscore, hyphen (defence in depth; the bridge checks the same). */
 const TOOL_NAME_OK = /^[A-Za-z0-9_-]{1,128}$/;
@@ -752,6 +868,22 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       return null;
     }
   };
+  /**
+   * The storage key of a kept session, with the turn's mode and its cleaned project (the one place both are worked out).
+   * Each component is encoded, so project "alpha" with thread "notes" can never be the key of no project with thread "alpha/notes".
+   */
+  const sessionKey = (thread: string, mode?: string, project?: string | null): { key: string; codeMode: boolean; project: string } => {
+    const codeMode = mode === "code";
+    const proj = codeMode && typeof project === "string" && project ? project : "";
+    const key = codeMode ? `${sessionPrefix}mode-code/${proj ? `${encodeURIComponent(proj)}/` : ""}${encodeURIComponent(thread)}` : `${sessionPrefix}${thread}`;
+    return { key, codeMode, project: proj };
+  };
+  /** The kept session that covers the thread before this message (`messageCount` messages), or undefined. Throws on bad JSON. */
+  const keptSessionFor = (skey: string, messageCount: number): string | undefined => {
+    const kept = JSON.parse(store()?.getItem(skey) ?? "null") as { sessionId?: string; covers?: number } | null;
+    return kept && typeof kept.sessionId === "string" && kept.covers === messageCount - 1 ? kept.sessionId : undefined;
+  };
+
   const storageKey = `${ns}.claude-code-bridge.${principal}`;
   const sessionPrefix = `${ns}.claude-code-session.${principal}.`;
 
@@ -1015,7 +1147,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     if (!conn) throw new ClaudeCodeBridgeError(401, "Claude Code is not connected. Press Connect.");
 
     const vaults = (opts.contentVaultIds ?? []).map((id) => id.trim()).filter((id) => id.startsWith("http"));
-    const turnFields: Record<string, unknown> = { userText: last.content, turnId: newTurnId() };
+    const turnFields: Record<string, unknown> = { userText: capUserText(last.content), turnId: newTurnId() };
     if (vaults.length > 0) turnFields.contentVaultIds = vaults;
     const agentEntry = opts.agentEntry?.trim();
     if (agentEntry) turnFields.agentEntry = agentEntry;
@@ -1225,6 +1357,10 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           } else if (ev.event === "budget_spent") {
             spent = true;
             turnBudgetSpent = true;
+          } else if (ev.event === "time_left") {
+            // The agent's own estimate (bridge 0.4.0), any mode. Only the person's own turn passes it on: a hand-off's nested turn
+            // (`announceStart` false) drops it. Only a valid `value` goes on, and only `value`: no other key, so no text can travel here.
+            if (announceStart && isTimeValue(data.value)) opts.onEvent?.({ event: "time_left", data: { value: data.value } });
           } else if (ev.event === "message") {
             if (data.budgetSpent === true) {
               spent = true;
@@ -1399,14 +1535,10 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
 
     // 2. The turn, on the person's computer. A session is reused only when it already covers the thread before this message.
     // A code session lives in the bridge's code folder, a chat session in its empty one: they are never resumed into each other.
-    const codeMode = opts.mode === "code";
-    const project = codeMode && typeof opts.project === "string" && opts.project ? opts.project : "";
-    // Each component is encoded, so project "alpha" with thread "notes" can never be the key of no project with thread "alpha/notes".
-    const skey = codeMode ? `${sessionPrefix}mode-code/${project ? `${encodeURIComponent(project)}/` : ""}${encodeURIComponent(opts.thread)}` : `${sessionPrefix}${opts.thread}`;
+    const { key: skey, codeMode, project } = sessionKey(opts.thread, opts.mode, opts.project);
     let sessionId: string | undefined;
     try {
-      const kept = JSON.parse(store()?.getItem(skey) ?? "null") as { sessionId?: string; covers?: number } | null;
-      if (kept && typeof kept.sessionId === "string" && kept.covers === messages.length - 1) sessionId = kept.sessionId;
+      sessionId = keptSessionFor(skey, messages.length);
     } catch {
       sessionId = undefined;
     }
@@ -1424,6 +1556,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         ...(opts.images && opts.images.length > 0 ? { images: opts.images.map((im) => ({ mediaType: im.mediaType, data: im.data })) } : {}),
         ...(codeMode && opts.delegateCoding !== undefined ? { delegateCoding: opts.delegateCoding } : {}),
         ...(codeMode && opts.gitIdentity ? { gitIdentity: opts.gitIdentity } : {}),
+        // Built field by field, never spread from opts.client: a page cannot add keys the bridge did not ask for.
+        ...(opts.client?.preview === true ? { client: { preview: true } } : {}),
       },
       (name, args, bridgeTurnId, toolSig, callId) => callTool(name, args, undefined, bridgeTurnId, toolSig, callId),
       true,
@@ -1655,6 +1789,36 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       return { project: body.project as string | null, sync: body.sync };
     },
 
+    async preview(project) {
+      const conn = client.load();
+      if (!conn) return { ok: false, code: "unpaired" };
+      let res: Response;
+      try {
+        res = await bridgeFetch("/v1/preview", { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify({ project }) });
+      } catch {
+        return { ok: false, code: "unreachable" }; // no answer: the bridge is off, or the relay window went away
+      }
+      const body = (await res.json().catch(() => null)) as { url?: unknown; project?: unknown; folder?: unknown; error?: unknown; message?: unknown; port?: unknown } | null;
+      if (res.status === 200 && typeof body?.url === "string" && body.url !== "") {
+        return { ok: true, url: body.url, project: typeof body.project === "string" ? body.project : project, folder: typeof body.folder === "string" ? body.folder : "" };
+      }
+      const detail = { ...(typeof body?.message === "string" && body.message !== "" ? { message: body.message } : {}), ...(typeof body?.port === "number" ? { port: body.port } : {}) };
+      if (res.status === 401 || res.status === 403) return { ok: false, code: "unpaired" };
+      if (res.status === 503) return { ok: false, code: "closing" };
+      if (res.status === 413) return { ok: false, code: "build-too-large", ...detail };
+      if (res.status === 400) return { ok: false, code: "bad-project", ...detail };
+      const code = typeof body?.error === "string" ? body.error : "";
+      // The bridge's real 404 refusal is `no-build`; its other plain 404 ("not found") is the route missing in an older bridge.
+      if (res.status === 404 && code === "no-build") return { ok: false, code: "no-build", ...detail };
+      // A bridge started with no code folder answers 404 with a sentence (bridge.ts NO_WORKSPACE); that is a refusal, not a missing route.
+      if (res.status === 404 && typeof body?.error === "string" && body.error.startsWith("This bridge has no code folder")) return { ok: false, code: "failed", message: body.error };
+      if (res.status === 404) return { ok: false, code: "unsupported" };
+      // DECISION: a 409 whose code this client does not know (e.g. `preview-cancelled`, or a newer bridge) is `failed`, not `unsupported`: the bridge understood
+      // the request and refused it, so "update the bridge" would mislead. The bridge's own `message` is kept so the page can still say why. Same for any other status.
+      if (res.status === 409 && PREVIEW_409.has(code)) return { ok: false, code: code as PreviewCode, ...detail };
+      return { ok: false, code: "failed", ...detail };
+    },
+
     async createProject(name) {
       const conn = client.load();
       if (!conn) throw new ClaudeCodeBridgeError(401, "Connect to Claude Code first.");
@@ -1821,6 +1985,14 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       }
     },
 
+    sessionWillResume(thread, messageCount, opts) {
+      try {
+        return keptSessionFor(sessionKey(thread, opts?.mode, opts?.project).key, messageCount) !== undefined;
+      } catch {
+        return false;
+      }
+    },
+
     sendTurn(messages, opts) {
       const ctl = new AbortController();
       inflight.add(ctl);
@@ -1875,6 +2047,27 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       const body = (await res.json().catch(() => null)) as { cancelled?: unknown; error?: unknown } | null;
       if (!res.ok) throw new ClaudeCodeBridgeError(res.status, typeof body?.error === "string" && body.error ? body.error : "The bridge could not cancel the turn.");
       return body?.cancelled === true;
+    },
+
+    async bridgePost(path, body) {
+      // --- Check the path ---
+      // An exact-match list, not a prefix: "/v1/settings/../hello", a query, an absolute URL or "/v1/turn" must never leave this page.
+      if (typeof path !== "string" || !(BRIDGE_POST_PATHS as readonly string[]).includes(path)) {
+        throw new ClaudeCodeBridgeError(400, "That bridge path is not allowed.");
+      }
+      const conn = client.load();
+      if (!conn) throw new ClaudeCodeBridgeError(401, "Connect to Claude Code first.");
+      // --- Send ---
+      // The same transport and header as every other bridge call. The relay's wait is longer than its 15 s default because an approval may sign or write before it answers.
+      const res = await bridgeFetch(
+        path,
+        { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify(body ?? {}) },
+        60_000,
+      );
+      // --- Answer ---
+      // No throw for an HTTP status: the card shows the bridge's own refusal sentence.
+      const parsed: unknown = await res.json().catch(() => null);
+      return { status: res.status, json: parsed };
     },
   };
   return client;

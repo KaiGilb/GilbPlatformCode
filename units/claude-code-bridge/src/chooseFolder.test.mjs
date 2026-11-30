@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { codeTurnSettings, createBridge, FILES_ONLY_TOOLS } from "../bridge/bridge.mjs";
+import { bridgeLogPlaces, DEFAULT_LABEL, codeTurnSettings, createBridge, FILES_ONLY_TOOLS } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -142,7 +142,7 @@ describe("POST /v1/workspace/choose", () => {
     const running = turn(secret, { mode: "code", prompt: "WAITFOREVER" }).catch(() => {}); // closing the bridge ends this stream with a socket error
     for (let i = 0; i < 100 && runs().length === 0; i++) await new Promise((r) => setTimeout(r, 50));
     const r = await call(secret, "/v1/workspace/choose");
-    expect(r).toEqual({ status: 409, json: { error: "A code turn is running. Wait for it to finish." } });
+    expect(r).toEqual({ status: 409, json: { error: "A code turn is running. Wait for it to finish.", runningProjectFolder: "Work" } }); // 0.3.23: a paired caller also gets the folder name of the running turn
     expect(called).toBe(false);
     const c = await call(secret, "/v1/workspace/create", { name: "Other" });
     expect(c.status).toBe(409);
@@ -309,7 +309,7 @@ describe("files-only mode (Windows)", () => {
     const settings = JSON.parse(val("--settings"));
     expect(settings).not.toHaveProperty("sandbox");
     expect({ ...settings.permissions, deny: settings.permissions.deny.filter((r) => !/^(Read|Edit)\(/.test(r)) }).toEqual({ deny: ["WebFetch", "WebSearch"], disableBypassPermissionsMode: "disable" });
-    expect(settings).toEqual(codeTurnSettings(os.homedir(), "win32", [], "session", process.env.CLAUDE_CONFIG_DIR ?? "", false, [fs.realpathSync.native(ws)]));
+    expect(settings).toEqual(codeTurnSettings(os.homedir(), "win32", bridgeLogPlaces(os.homedir(), "win32", DEFAULT_LABEL, process.env), "session", process.env.CLAUDE_CONFIG_DIR ?? "", false, [], [fs.realpathSync.native(ws)])); // the bridge's own log folder is always denied (0.4.2)
     const sys = val("--append-system-prompt");
     expect(sys).toContain("You cannot run commands on this computer: you can only read and write files in this folder. If a step needs a command (install, build, run), tell the person the exact command to run themselves.");
     expect(sys).not.toContain("The network reaches only package registries and GitHub's read-only download hosts (codeload.github.com, raw.githubusercontent.com).");

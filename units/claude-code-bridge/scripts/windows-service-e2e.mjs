@@ -147,7 +147,7 @@ async function scenario(name, { home, label, port }) {
     const body = await turn.text();
     check(turn.status === 200 && body.includes("echo: hello always on"), "one full turn answered through claude, under the supervisor");
     const log1 = fs.readFileSync(logFile, "utf8");
-    check(/Pairing code: [A-Z0-9]{3}-[A-Z0-9]{3}/.test(log1) && /supervisor: bridge started/.test(log1), "the log holds the banner (with the code) and the supervisor's lines");
+    check(!log1.includes(codeText) && !/Pairing code: [A-Z0-9]{3}-[A-Z0-9]{3}/.test(log1) && /Listening/.test(log1) && /supervisor: bridge started/.test(log1), "the log holds the banner and the supervisor's lines, and no pairing code (0.4.2)");
 
     // ---- kill the bridge: it comes back
     const s1 = readJson(path.join(stateDir, "status.json"));

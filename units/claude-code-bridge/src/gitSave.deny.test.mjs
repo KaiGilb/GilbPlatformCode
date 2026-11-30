@@ -8,7 +8,7 @@ const WANT = [`${ROOT}/.git`, `${ROOT}/.git/**`, `${ROOT}/**/.git`, `${ROOT}/**/
 describe("folder-mode .git write deny", () => {
   for (const approval of ["session", "each-write"]) {
     it(`sandbox denyWrite and Edit deny cover .git (${approval})`, () => {
-      const s = codeTurnSettings("/home/u", "darwin", [], approval, "", false, [ROOT]);
+      const s = codeTurnSettings("/home/u", "darwin", [], approval, "", false, [], [ROOT]);
       for (const g of WANT) {
         expect(s.sandbox.filesystem.denyWrite).toContain(g);
         expect(s.permissions.deny).toContain(`Edit(/${g})`);
@@ -16,7 +16,7 @@ describe("folder-mode .git write deny", () => {
     });
   }
   it("Windows files-only: the Edit deny covers .git", () => {
-    const s = codeTurnSettings("C:/Users/u", "win32", [], "session", "", false, [ROOT]);
+    const s = codeTurnSettings("C:/Users/u", "win32", [], "session", "", false, [], [ROOT]);
     for (const g of WANT) expect(s.permissions.deny).toContain(`Edit(/${g})`);
   });
 });

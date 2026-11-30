@@ -409,6 +409,30 @@ describe("sendClaudeCodeTurn", () => {
     expect(String(bodies[2]!.history)).toContain("Person: a");
   });
 
+  // 0.4.3: the host asks the client, the one owner of the resume rule, whether a send will resume (GilbApp's fresh-start
+  // context goes only into a send that opens a session).
+  it("sessionWillResume says beforehand exactly what sendTurn will do", async () => {
+    client.save("s3cret");
+    const SID = "11111111-2222-4333-8444-555555555555";
+    const bodies: Record<string, unknown>[] = [];
+    fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+      if (url === AI_CLAUDE_CODE_CONTEXT_URL) return json(200, CONTEXT);
+      if (url === `${CLAUDE_CODE_BRIDGE_URL}/v1/turn`) {
+        bodies.push(JSON.parse(String(init.body)));
+        return sse([["start", { turnId: "t" }], ["message", { content: "ok", sessionId: SID }]]);
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    expect(client.sessionWillResume("Willow", 1)).toBe(false);
+    await client.sendTurn([{ role: "user", content: "one" }], { thread: "Willow" });
+    expect(client.sessionWillResume("Willow", 3)).toBe(true);
+    expect(client.sessionWillResume("Willow", 5)).toBe(false);
+    expect(client.sessionWillResume("Willow", 3, { mode: "code", project: "alpha" })).toBe(false);
+    await client.sendTurn([{ role: "user", content: "one" }, { role: "assistant", content: "ok" }, { role: "user", content: "two" }], { thread: "Willow" });
+    expect(bodies[1]).toHaveProperty("sessionId", SID);
+    expect(client.sessionWillResume("Other", 3)).toBe(false);
+  });
+
   it("a bridge that no longer knows the secret (restarted) drops the connection with a plain sentence", async () => {
     client.save("stale");
     fetchMock.mockImplementation(async (url: string) => {
