@@ -22,6 +22,9 @@ const FAKE = path.join(HERE, "fake-claude.mjs");
 const APP = "http://localhost:5197";
 const MIN = 60_000;
 const HOUR = 60 * MIN;
+// On Windows the bridge looks at a turn's process tree only every 5 s (each look starts PowerShell) and not at the turn's start, so a stop a moment after
+// the child started can honestly count 0 descendants there (seen in CI run 46533689626). Elsewhere the look runs every 40 ms here and must have seen the child.
+const DESC = process.platform === "win32" ? "\\d+" : "[1-9]\\d*";
 
 let dir;
 let bridge;
@@ -189,9 +192,10 @@ describe("background agent ceiling (code turn)", () => {
     expect(alive(t.claudePid)).toBe(false);
     // WHY this line: the reap after claude's exit kills the group anyway, so the end state alone cannot tell a Stop that signals the whole group
     // from one that kills only the parent. The graceful group SIGTERM (claude logs it) is what Stop must send first.
-    expect(rows("sigterm")).toHaveLength(1);
+    // Windows has no SIGTERM to catch: the bridge ends the tree with taskkill /F, so the stand-in logs nothing there (as selfupdate.route.test.mjs).
+    if (process.platform !== "win32") expect(rows("sigterm")).toHaveLength(1);
     expect(stops("cancel")).toHaveLength(1);
-    expect(stops("cancel")[0]).toMatch(new RegExp(`^turn-stop reason=cancel turn=${t.turnId} pid=${t.claudePid} descendants=[1-9]\\d* turnAgeMs=${3 * MIN}$`));
+    expect(stops("cancel")[0]).toMatch(new RegExp(`^turn-stop reason=cancel turn=${t.turnId} pid=${t.claudePid} descendants=${DESC} turnAgeMs=${3 * MIN}$`));
   });
 
   // Spec: Background job runtime — ... only its own end, Stop, or a bridge restart ends it.
@@ -220,7 +224,7 @@ describe("background agent ceiling (code turn)", () => {
     expect(exits).toEqual([75]);
     await until(() => !alive(t.claudePid) && !alive(t.kidPid));
     expect(stops("update-restart")).toHaveLength(1);
-    expect(stops("update-restart")[0]).toMatch(new RegExp(`^turn-stop reason=update-restart turn=${t.turnId} pid=${t.claudePid} descendants=[1-9]\\d* turnAgeMs=\\d+$`));
+    expect(stops("update-restart")[0]).toMatch(new RegExp(`^turn-stop reason=update-restart turn=${t.turnId} pid=${t.claudePid} descendants=${DESC} turnAgeMs=\\d+$`));
   });
 
   // Spec: Background job runtime — ... only its own end, Stop, or a bridge restart ends it. (A page that leaves is a later increment; today it still stops the turn.)
@@ -230,6 +234,6 @@ describe("background agent ceiling (code turn)", () => {
     t.ctl.abort();
     await until(() => !alive(t.claudePid) && !alive(t.kidPid));
     expect(stops("request-close")).toHaveLength(1);
-    expect(stops("request-close")[0]).toMatch(new RegExp(`^turn-stop reason=request-close turn=${t.turnId} pid=${t.claudePid} descendants=[1-9]\\d* turnAgeMs=\\d+$`));
+    expect(stops("request-close")[0]).toMatch(new RegExp(`^turn-stop reason=request-close turn=${t.turnId} pid=${t.claudePid} descendants=${DESC} turnAgeMs=\\d+$`));
   });
 });
