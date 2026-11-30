@@ -58,6 +58,7 @@ import { createSignBook } from "./signBook.js";
 import type { SignOps } from "./signBook.js";
 import type { SignCommitConfig } from "./signCommit.js";
 import { injectBridge, normalizeOrigin } from "./bridgeInject.js";
+import { RENDER_PDF_TOOL, renderPdf, renderPdfDescription, renderPdfSchema } from "./renderPdf.js";
 import { createNonceCache, relayWindowCheck, relayProof, releaseFor } from "./releaseAuthority.js";
 import type { ReleasePairing, ReleaseReq, ReleaseResult, ReleaseWho } from "./releaseAuthority.js";
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
@@ -1960,6 +1961,16 @@ const underPlace = (ci: boolean, real: string, place: string) => {
   const b = lowerIf(ci, place);
   return a === b || a.startsWith(b.endsWith(path.sep) || b.endsWith("/") ? b : `${b}${path.sep}`);
 };
+/**
+ * The one shape Claude Code accepts from the permission prompt tool: {"behavior":"allow","updatedInput":<object>} or {"behavior":"deny","message":<non-empty string>}.
+ * A decision of any other shape is turned into a deny (never into an allow), so the answer is always valid and never more open than what was decided.
+ */
+export function validApproval(d: unknown): Record<string, unknown> {
+  const o = d && typeof d === "object" && !Array.isArray(d) ? (d as Record<string, unknown>) : null;
+  if (o?.behavior === "allow" && o.updatedInput && typeof o.updatedInput === "object" && !Array.isArray(o.updatedInput)) return o;
+  if (o?.behavior === "deny" && typeof o.message === "string" && o.message !== "") return o;
+  return { behavior: "deny", message: "The bridge could not decide this request. Write inside the project folder instead." };
+}
 /** The protected place this path reaches (written plainly, through `~`, `$HOME`, `..` or a link, even a dangling one), or null. A path that cannot be read as one (a NUL byte) counts as protected: it is refused. */
 export function protectedHit(raw: string, o: ProtectOpts): string | null {
   if (raw.includes("\0")) return raw;
@@ -4193,13 +4204,15 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (method === "tools/list") {
       return ok({
         tools: [
-          ...turn.tools.filter((t: ToolSpec) => !(settingTurn(turn) && t.name === REQUEST_SETTING_TOOL) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t: ToolSpec) => ({
+          ...turn.tools.filter((t: ToolSpec) => !(settingTurn(turn) && (t.name === REQUEST_SETTING_TOOL || t.name === RENDER_PDF_TOOL)) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t: ToolSpec) => ({
             name: t.name,
             description: t.description ?? "",
             inputSchema: t.inputSchema ?? { type: "object", properties: {} },
           })),
           ...(askingTurn ? [{ name: APPROVE_TOOL, description: "Permission prompt tool: decides whether Claude Code may run a tool.", inputSchema: approveSchema }] : []),
           ...(settingTurn(turn) ? [{ name: REQUEST_SETTING_TOOL, description: requestSettingDescription, inputSchema: requestSettingSchema }] : []),
+          // 0.5.2: offered exactly where request_setting is (a sandboxed code turn in a project), because the bridge prints the PDF outside the sandbox where Chrome cannot run.
+          ...(settingTurn(turn) ? [{ name: RENDER_PDF_TOOL, description: renderPdfDescription, inputSchema: renderPdfSchema }] : []),
           ...(actionTurn(turn) && actionKindsNow(turn).length > 0 ? [{ name: REQUEST_ACTION_TOOL, description: requestActionDescription(actionKindsNow(turn)), inputSchema: requestActionSchema(actionKindsNow(turn)) }, { name: ACTION_STATUS_TOOL, description: "The state and, at the end, the result of an action you asked for.", inputSchema: actionStatusSchema }] : []),
         ],
       });
@@ -4207,8 +4220,13 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (method === "tools/call") {
       const name = params?.name;
       // The bridge answers this one itself: never relayed to the page, never counted against the tool budget.
-      if (askingTurn && name === APPROVE_TOOL) {
-        return decideApproval(turn, (params?.arguments ?? {}) as Record<string, unknown>).then((d) => ok({ content: [{ type: "text", text: JSON.stringify(d) }] }));
+      // 0.5.2: ALWAYS a valid answer (see approveAnswer): Claude Code reads anything else as "Permission prompt tool returned an invalid result".
+      if (name === APPROVE_TOOL && (askingTurn || !turn.tools.some((t: ToolSpec) => t.name === APPROVE_TOOL))) {
+        return approveAnswer(turn, askingTurn, (params?.arguments ?? {}) as Record<string, unknown>).then((d) => ok({ content: [{ type: "text", text: JSON.stringify(d) }] }));
+      }
+      // The bridge makes the PDF itself, outside the sandbox: never relayed to the page. One at a time per turn, and it counts against the turn's tool budget.
+      if (name === RENDER_PDF_TOOL && settingTurn(turn)) {
+        return renderPdfFor(turn, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
       }
       // Also answered by the bridge itself. It can only ASK: it saves one pending request and never touches a grant.
       if (name === REQUEST_SETTING_TOOL && settingTurn(turn)) {
@@ -4587,6 +4605,26 @@ export function createBridge(opts: BridgeOptions = {}) {
     return null;
   }
 
+  /**
+   * What `bridge_approve` ANSWERS, always in the one shape Claude Code accepts: {"behavior":"allow","updatedInput":<object>} or {"behavior":"deny","message":<non-empty string>}.
+   * WHY: before 0.5.2 a throw inside decideApproval left the HTTP request without a result, and a turn the bridge does not ask for approvals in answered an MCP error.
+   * Claude Code shows both as "Permission prompt tool returned an invalid result", which tells the agent nothing. No allow or deny DECISION changes here: only what
+   * used to be no answer becomes a deny that says where to write.
+   */
+  async function approveAnswer(turn: Turn, asking: boolean, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const deny = (message: string) => ({ behavior: "deny", message });
+    if (!asking) return deny("The bridge does not ask for approvals in this turn. Write inside the project folder instead.");
+    // A turn that has ended cannot be answered by a person any more; without this the question would wait the whole approval time.
+    if (turn.closed) return deny("This turn has ended. Write inside the project folder instead.");
+    try {
+      return validApproval(await decideApproval(turn, args));
+    } catch (e) {
+      const why = String((e as ErrLike)?.message ?? e).replace(/\s+/g, " ").slice(0, 100);
+      try { log(`bridge_approve: decideApproval failed (${why}); answered a deny`); } catch { /* a log that fails must not take the answer with it */ }
+      return deny(`The bridge could not decide this request: ${why || "an internal error"}. Write inside the project folder instead.`);
+    }
+  }
+
   /** What `bridge_approve` answers to Claude Code: {"behavior":"allow","updatedInput":...} or {"behavior":"deny","message":...}. */
   async function decideApproval(turn: Turn, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (opts.logApproveArgs) log(`bridge_approve raw arguments: ${JSON.stringify(args)}`);
@@ -4806,9 +4844,11 @@ export function createBridge(opts: BridgeOptions = {}) {
       res.writeHead(405, { allow: "POST" });
       return res.end();
     }
+    // Up to MAX_TURN_BODY (16 MB), not the 2 MB of the other routes: a Write's whole content rides in its bridge_approve request, and a 413 here is what Claude Code shows as
+    // "Permission prompt tool returned an invalid result". Above 16 MB the answer stays 413.
     let body;
     try {
-      body = await readBody(req);
+      body = await readBody(req, MAX_TURN_BODY);
     } catch (e) {
       return json(res, (e as ErrLike).status ?? 400, { error: (e as ErrLike).message });
     }
@@ -5667,6 +5707,38 @@ export function createBridge(opts: BridgeOptions = {}) {
   const rmSnap = (dir: string) => fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
   /** A leftover snapshot (a crash, a kill) is never served: they are all removed when the bridge starts. */
   const sweepSnapshots = () => { if (previewsDir) try { fs.rmSync(previewsDir, { recursive: true, force: true }); } catch { /* the next start tries again */ } };
+
+  // ---- render_pdf (0.5.2): the bridge prints a project's HTML with Chrome, outside the sandbox (the logic is src/renderPdf.ts; this only wires it) ----
+  /** The bridge-owned folder of the PDF runs: inside the state folder, which a sandboxed turn can neither read nor write. */
+  const renderDir = opts.stateDir ? path.join(opts.stateDir, "render") : null;
+  /** Turns that have a PDF running now: one at a time per turn. */
+  const renderingTurns = new Set<string>();
+  /** Aborted by close(): a Chrome still running is killed. */
+  const renderAbort = new AbortController();
+  /** A leftover run folder (a crash, a kill) is removed when the bridge starts. */
+  const sweepRender = () => { if (renderDir) try { fs.rmSync(renderDir, { recursive: true, force: true }); } catch { /* the next start tries again */ } };
+  async function renderPdfFor(turn: Turn, args: unknown): Promise<{ text: string; isError: boolean }> {
+    if (!turn.proj || !workspace) return { text: "This turn cannot make a PDF.", isError: true };
+    if (idOf(turn.proj.path) !== turn.proj.id) return { text: "The project folder changed on disk, so this turn cannot make a PDF.", isError: true };
+    // Same test as the preview copy: no state folder that a code turn cannot change, no place that is safe for the copy.
+    if (!renderDir || stateDirProblem(opts.stateDir!, workspace.path, home, platform) !== "") return { text: "This bridge has no state folder that a code turn cannot change, so it cannot make a PDF.", isError: true };
+    const key = personTurn(turn).id; // a hand-off shares its person's turn: one PDF at a time for both
+    if (renderingTurns.has(key)) return { text: "A PDF is already being made in this turn. Wait for it.", isError: true };
+    if (!spendToolCall(turn)) return { text: BUDGET_MSG, isError: true };
+    renderingTurns.add(key);
+    try {
+      fs.mkdirSync(renderDir, { recursive: true, mode: 0o700 });
+      const po = protectOpts(turn);
+      return await renderPdf(args, {
+        project: turn.proj.path, projectName: turn.proj.name, ownRoot: renderDir,
+        protectedHit: (p) => protectedHit(p, po),
+        writeBlock: (p) => writeBlock(p, po, writableAreas(home, workspace?.path ?? home, sandboxTmpDirs()), writeOnlyPlaces(home)),
+        platform: codePlatform, env, signal: renderAbort.signal, log,
+      });
+    } finally {
+      renderingTurns.delete(key);
+    }
+  }
   const closeRunning = async (p: Running) => { await closePreviewServers(p); await rmSnap(p.snap); };
   const closeAllPreviews = async (): Promise<void> => {
     previewGen += 1;
@@ -6464,6 +6536,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   };
   const closeBridge = (): Promise<void> => {
     bridgeClosing = true; // from here no preview starts, even on a connection that is still open
+    renderAbort.abort(); // a Chrome of render_pdf still running is killed
     closeListingDeadline = Date.now() + SNAPSHOT_CAP_MS;
     closeCapLogged = false;
     const previewsClosed = closeAllPreviews();
@@ -6530,6 +6603,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       fs.mkdirSync(workDir, { recursive: true, mode: 0o700 });
       await takeLock(); // one bridge per state folder: a second refuses here
+      sweepRender();
       sweepSnapshots(); // the lock is ours, so no other bridge's snapshots are here
       try {
         return await new Promise<number>((resolve, reject) => {
