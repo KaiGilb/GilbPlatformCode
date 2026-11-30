@@ -4844,9 +4844,11 @@ export function createBridge(opts: BridgeOptions = {}) {
       res.writeHead(405, { allow: "POST" });
       return res.end();
     }
+    // Up to MAX_TURN_BODY (16 MB), not the 2 MB of the other routes: a Write's whole content rides in its bridge_approve request, and a 413 here is what Claude Code shows as
+    // "Permission prompt tool returned an invalid result". Above 16 MB the answer stays 413.
     let body;
     try {
-      body = await readBody(req);
+      body = await readBody(req, MAX_TURN_BODY);
     } catch (e) {
       return json(res, (e as ErrLike).status ?? 400, { error: (e as ErrLike).message });
     }

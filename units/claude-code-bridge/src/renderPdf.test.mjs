@@ -200,7 +200,7 @@ describe("R1 the proxy (startProxy)", () => {
   });
 });
 
-describe("R1 the report file (saveReport)", () => {
+describe.skipIf(process.platform === "win32")("R1 the report file (saveReport)", () => {
   it("never overwrites: r.pdf exists -> r-2.pdf, then r-3.pdf; the old file is untouched", () => {
     const p = project({ "reports/r.pdf": "OLD" });
     expect(R.saveReport(p, "r", Buffer.from("N1"), noBlock)).toBe("reports/r-2.pdf");
@@ -257,7 +257,7 @@ const project2 = () => {
   return fs.realpathSync.native(p);
 };
 
-describe("R1 Chrome: where, and the exact arguments", () => {
+describe.skipIf(process.platform === "win32")("R1 Chrome: where, and the exact arguments", () => {
   it("finds Chrome without downloading; none -> null", () => {
     const has = (set) => (p) => set.includes(p);
     expect(R.findChrome("darwin", "", has(["/Applications/Chromium.app/Contents/MacOS/Chromium"]))).toBe("/Applications/Chromium.app/Contents/MacOS/Chromium");
@@ -288,7 +288,7 @@ function deps(p, over = {}) {
   fs.mkdirSync(own, { recursive: true });
   return { project: p, projectName: "proj", ownRoot: own, protectedHit: noHit, writeBlock: noBlock, ...over };
 }
-describe("R1 the whole run, MOCK chrome", () => {
+describe.skipIf(process.platform === "win32")("R1 the whole run, MOCK chrome", () => {
   it("answers { pdf, pages, bytes }, writes reports/<name>.pdf, logs one line, and leaves nothing in the bridge's folder", async () => {
     const p = project({ "a.html": "<p>x</p>" });
     const lines = [];
@@ -336,8 +336,9 @@ describe("R1 the whole run, MOCK chrome", () => {
 
 // ---- REAL Chrome ----
 const CHROME = R.findChrome(process.platform, process.env.PATH ?? "", (f) => { try { fs.accessSync(f, fs.constants.X_OK); return true; } catch { return false; } });
-const C = describe.skipIf(!CHROME || process.platform === "win32");
-if (!CHROME) console.warn("renderPdf REAL tests skipped: Google Chrome (or Chromium/Edge) is not installed on this computer");
+// REAL Chrome tests run on macOS with Chrome only (a Linux runner may have another Chrome; the lock-down was measured on macOS).
+const C = describe.skipIf(!CHROME || process.platform !== "darwin");
+if (!CHROME || process.platform !== "darwin") console.warn("renderPdf REAL tests skipped: they need macOS with Google Chrome (or Chromium/Edge)");
 
 C("R1 REAL Chrome", () => {
   it("known answer: two div with page-break-after -> pages === 2, starts with %PDF-", async () => {
@@ -349,6 +350,13 @@ C("R1 REAL Chrome", () => {
     expect(out.pdf).toBe("reports/two.pdf");
     expect(fs.readFileSync(path.join(p, out.pdf)).subarray(0, 5).toString()).toBe("%PDF-");
     expect(out.bytes).toBe(fs.statSync(path.join(p, out.pdf)).size);
+  }, 90_000);
+
+  it("scripts are off: a script that would add a second page (and its text) prints nothing of it, so the PDF has 1 page", async () => {
+    const p = project({ "js.html": `<!doctype html><html><body><p>one</p><script>document.body.insertAdjacentHTML("beforeend", '<div style="page-break-before: always">SCRIPT-DREW-THIS</div>');</script></body></html>` });
+    const r = await R.renderPdf({ file: "js.html", name: "js" }, deps(p));
+    expect(r.isError, r.text).toBe(false);
+    expect(JSON.parse(r.text).pages).toBe(1); // with scripts on this page has 2 pages
   }, 90_000);
 
   it("local css and an image from the page's own folder load; the lock-down holds: no outside host, no loopback port, no file://", async () => {

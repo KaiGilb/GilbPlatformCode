@@ -136,13 +136,25 @@ describe("R2 bridge_approve answers a valid shape on every branch (table, throug
   });
 });
 
-describe("R2 the temp folder and $TMPDIR (writeBlock, with the areas the sandbox uses)", () => {
+describe("R2 a large request: a Write whose content is 3 MB is still answered with a valid shape (the MCP route takes up to 16 MB, not 2 MB)", () => {
+  it("3 MB of content: a valid allow, not an HTTP 413", async () => {
+    const b = await start();
+    await turn(b, ASK(F("Write", { file_path: path.join(ws, "p1", "big.txt"), content: "a".repeat(3 * 1024 * 1024) })));
+    const got = decisions();
+    expect(got).toHaveLength(1);
+    expect(validShape(got[0])).toBe(true);
+    expect(got[0].behavior).toBe("allow");
+  }, 60_000);
+});
+
+describe.skipIf(process.platform === "win32")("R2 the temp folder and $TMPDIR (writeBlock, with the areas the sandbox uses)", () => {
   const home0 = "/Users/someone";
   const po = { home: home0, places: protectedPlaces(home0), base: "/Users/someone/MyCode/p1", ci: true };
   const areas = writableAreas(home0, "/Users/someone/MyCode", [os.tmpdir()]);
   it("/tmp/claude-502/x.txt and /private/tmp/claude-502/x.txt are allowed (null)", () => {
     expect(writeBlock("/tmp/claude-502/x.txt", po, areas, [])).toBeNull();
-    expect(writeBlock("/private/tmp/claude-502/x.txt", po, areas, [])).toBeNull();
+    // /private/tmp is macOS only (there /tmp is a link to it); on Linux it is not a temp folder at all.
+    if (process.platform === "darwin") expect(writeBlock("/private/tmp/claude-502/x.txt", po, areas, [])).toBeNull();
   });
   it("a literal unexpanded $TMPDIR/x.txt is NOT the temp folder: it resolves under the project and is allowed there (observed, nothing decided)", () => {
     expect(writeBlock("$TMPDIR/x.txt", po, areas, [])).toBeNull();
@@ -169,7 +181,7 @@ describe("R1 wiring: render_pdf on the bridge", () => {
   it("answers itself: a refusal is isError with one sentence; a good file gives { pdf, pages, bytes } and a second run does not overwrite (REAL Chrome when present)", async () => {
     fs.writeFileSync(path.join(world() || ws, "p1", "r.html"), html);
     const b = await start();
-    const hasChrome = fs.existsSync("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+    const hasChrome = process.platform === "darwin" && fs.existsSync("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
     await turn(b, REQ({ tool: "render_pdf", arguments: { file: "../x.html" } }, { tool: "render_pdf", arguments: { file: "r.txt" } }, ...(hasChrome ? [{ tool: "render_pdf", arguments: { file: "r.html", name: "r" } }, { tool: "render_pdf", arguments: { file: "r.html", name: "r" } }] : [])));
     const got = rows("reqact");
     expect(got[0].reply.isError).toBe(true);

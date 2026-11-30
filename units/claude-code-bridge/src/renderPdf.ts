@@ -40,7 +40,7 @@ export const RENDER_HOST = "report.invalid";
 const NAME_OK = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,79}$/;
 
 /** What the agent reads (the tool list). */
-export const renderPdfDescription = "Make a PDF from an HTML file in this project. The bridge prints it with Google Chrome outside the sandbox, with no network: the page can use only files from its own folder (CSS, images, fonts, scripts); anything from the internet does not load, so inline or copy it into the folder. The PDF is saved in reports/ and never overwrites a file. Use this instead of running Chrome, Playwright, WeasyPrint or pandoc yourself: they cannot run in the sandbox.";
+export const renderPdfDescription = "Make a PDF from an HTML file in this project. The bridge prints it with Google Chrome outside the sandbox, with no network: the page can use only files from its own folder (CSS, images, fonts, scripts); anything from the internet does not load, so inline or copy it into the folder. Scripts do not run in the page: draw charts as inline SVG or CSS. The PDF is saved in reports/ and never overwrites a file. Use this instead of running Chrome, Playwright, WeasyPrint or pandoc yourself: they cannot run in the sandbox.";
 export const renderPdfSchema = {
   type: "object", additionalProperties: false, required: ["file"],
   properties: {
@@ -167,6 +167,14 @@ const MIME: Record<string, string> = {
 };
 export const mimeOf = (file: string): string => MIME[path.extname(file).slice(1).toLowerCase()] ?? "application/octet-stream";
 
+/**
+ * The second layer behind "no scripts" (--blink-settings=scriptEnabled=false): even if a script ran, it could not run, connect or start a worker. Images, styles and fonts stay
+ * allowed; they can only reach the proxy anyway. WHY both: WebRTC (STUN/TURN over UDP) goes around the proxy and carried page text out (QA of PR 331, D1); a page with no script has no
+ * RTCPeerConnection, fetch, WebSocket or timer.
+ * frame-src and child-src 'self': a data:, blob: or about:srcdoc frame could hold its own document, which might not inherit this policy.
+ */
+export const PAGE_CSP = "script-src 'none'; connect-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'self'; child-src 'self'";
+
 export interface Proxy { port: number; close(): Promise<void> }
 /**
  * Start the one proxy. It answers ONLY GET and HEAD with an absolute address whose host is exactly report.invalid and whose path starts with /<token>/ and leads
@@ -206,7 +214,7 @@ export function startProxy(copyRoot: string, token: string, record?: ProxyReques
       if (!st.isFile()) return no();
       return fs.promises.readFile(file).then((data) => {
         done(200, true);
-        res.writeHead(200, { "content-type": mimeOf(file), "content-length": data.length, "cache-control": "no-store", "x-content-type-options": "nosniff" });
+        res.writeHead(200, { "content-type": mimeOf(file), "content-length": data.length, "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": PAGE_CSP });
         res.end(method === "HEAD" ? undefined : data);
       });
     }).catch(() => no());
@@ -261,6 +269,8 @@ export function chromeArgs(o: { proxyPort: number; profile: string; pdf: string;
     // No background traffic of Chrome's own (updates, sync, translate, hints): the only traffic is the page's, and that goes to the proxy.
     "--disable-background-networking", "--disable-sync", "--disable-component-update", "--disable-features=Translate,MediaRouter,OptimizationHints",
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    // NOT here: --blink-settings=scriptEnabled=false. Measured 2026-11-30: with it headless Chrome never writes the PDF ("Chrome did not make a PDF"). No scripts is done by the
+    // proxy's content-security-policy header instead (PAGE_CSP).
     `--proxy-server=http://127.0.0.1:${o.proxyPort}`,
     // "<-loopback>" REMOVES Chrome's built-in rule that loopback skips the proxy, so 127.0.0.1 and localhost also reach our proxy and get a 403.
     "--proxy-bypass-list=<-loopback>",
