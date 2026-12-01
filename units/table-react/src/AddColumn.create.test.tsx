@@ -132,7 +132,7 @@ describe("table-react: the field picker offers a new field (AddColumnHost.create
     expect(nameIn().value).toBe("Marital status");
     expect(nameIn().getAttribute("aria-label")).toBe("New field name");
     expect(meaningIn().getAttribute("aria-label")).toBe("What it means");
-    expect(meaningIn().placeholder).toBe("One line, e.g. whether a person is single, married or widowed");
+    expect(meaningIn().placeholder).toBe("e.g. Whether a person is single, married, divorced or widowed");
     expect(meaningIn().value).toBe("");
     expect(document.activeElement).toBe(meaningIn());
     expect(screen.queryByLabelText("Find a field")).toBeNull();
@@ -240,6 +240,19 @@ describe("table-react: the field picker offers a new field (AddColumnHost.create
     expect(finder().value).toBe("Marital status");
     expect(screen.getAllByTestId("add-column-option").length).toBe(1);
     expect(document.activeElement).toBe(finder());
+  });
+
+  test("C15 each box has a visible label; the meaning is not a value; the placeholder is exact", async () => {
+    await toForm();
+    const nl = screen.getByTestId("add-column-new-name-label") as HTMLLabelElement;
+    const ml = screen.getByTestId("add-column-new-meaning-label") as HTMLLabelElement;
+    expect(nl.textContent).toBe("Field name");
+    expect(ml.textContent).toBe("What the field means (one line — not a value)");
+    expect(nl.htmlFor).toBe(nameIn().id);
+    expect(ml.htmlFor).toBe(meaningIn().id);
+    expect(nameIn().getAttribute("aria-label")).toBe("New field name");
+    expect(meaningIn().getAttribute("aria-label")).toBe("What it means");
+    expect(meaningIn().placeholder).toBe("e.g. Whether a person is single, married, divorced or widowed");
   });
 
   test("C13 Escape during a run closes the panel; the later settle touches nothing", async () => {

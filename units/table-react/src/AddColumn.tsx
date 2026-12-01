@@ -409,7 +409,11 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
                   <div data-testid="add-column-new-shared" className="px-1 pb-1 text-[12px] text-[var(--ink-soft)]">
                     {SHARED_LINE}
                   </div>
+                  <label htmlFor={`${uid}-new-name`} data-testid="add-column-new-name-label" className="px-1 pb-[2px] block text-[12px] text-[var(--ink-soft)]">
+                    Field name
+                  </label>
                   <input
+                    id={`${uid}-new-name`}
                     ref={nameRef}
                     type="text"
                     aria-label="New field name"
@@ -419,12 +423,16 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
                     onChange={(e) => setNewName(e.target.value)}
                     className="mb-1 h-[30px] w-full min-w-0 rounded-[var(--r-sm)] border border-[var(--line)] bg-transparent px-2 text-[13px] outline-none"
                   />
+                  <label htmlFor={`${uid}-new-meaning`} data-testid="add-column-new-meaning-label" className="px-1 pb-[2px] block text-[12px] text-[var(--ink-soft)]">
+                    What the field means (one line — not a value)
+                  </label>
                   <input
+                    id={`${uid}-new-meaning`}
                     ref={meaningRef}
                     type="text"
                     aria-label="What it means"
                     data-testid="add-column-new-meaning"
-                    placeholder="One line, e.g. whether a person is single, married or widowed"
+                    placeholder="e.g. Whether a person is single, married, divorced or widowed"
                     value={newMeaning}
                     disabled={making !== null}
                     onChange={(e) => setNewMeaning(e.target.value)}
