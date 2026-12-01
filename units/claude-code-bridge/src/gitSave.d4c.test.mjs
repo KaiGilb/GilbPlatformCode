@@ -340,6 +340,44 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
     expectHardLinked(Pp, O);
   });
 
+  // Spec: P.Rel.NoCorruption (B, the hard-link rule): a linked object that only OLDER history holds, with no trusted source for a copy, is not moved, removed or read. Two commits; the first commit (or the blob
+  // that only the first commit holds) is hard-linked to an outside copy of its own bytes. The refused save changes no name under .git/objects (a quarantine note is the only addition), the link stays,
+  // and the outside file keeps its bytes, mtime and inode. (The walk that decides what history needs follows parent lines and cannot go below a linked commit, so then everything linked stays.)
+  for (const [what, pick] of [
+    ["the first commit", (t) => ({ id: t.P, why: "an older commit" })],
+    ["a blob that only the first commit holds", (t) => ({ id: gitIn(t.proj, ["rev-parse", `${t.P}:b.txt`]), why: "an older blob" })],
+  ]) {
+    it(`${what} hard-linked to an outside copy of its own bytes, a later commit on top: refused, no name under objects/ changes, the outside file is untouched`, async () => {
+      const t = await primed();
+      const r1 = await save(t, "second"); // commit 2 holds b.txt = beta-2; the blob "beta" is now held only by commit 1
+      expect(r1.ok, r1.reason).toBe(true);
+      fs.writeFileSync(path.join(t.proj, "b.txt"), "beta-3\n"); // the next turn's change
+      const { id } = pick(t);
+      const Op = objPath(t.proj, id);
+      const O = path.join(t.out, "copy-of-old-object");
+      fs.copyFileSync(Op, O);
+      fs.chmodSync(O, 0o644);
+      fs.rmSync(Op);
+      fs.linkSync(O, Op);
+      backdate(O);
+      expectHardLinked(Op, O); // the plant is in place
+      const namesBefore = looseNames(t.proj);
+      const tip = gitIn(t.proj, ["rev-parse", "HEAD"]);
+      const before = stat(O);
+      const r = await save(t, "third");
+      expect(r.ok, "no checked copy of an object only older history holds").toBe(false);
+      expect(r.reason).toMatch(/hard-linked/);
+      expect(gitIn(t.proj, ["rev-parse", "HEAD"])).toBe(tip);
+      expect(looseNames(t.proj), "no object name was removed").toEqual(namesBefore);
+      expectHardLinked(Op, O);
+      const after = stat(O);
+      expect(after.bytes).toBe(before.bytes);
+      expect(after.mtimeNs).toBe(before.mtimeNs);
+      expect(after.ino).toBe(before.ino);
+      expect(after.nlink).toBe(2n);
+    });
+  }
+
   // Spec: P.Rel.NoCorruption (D-R7-1): a pack file with link count above 1 is refused, never copied, and nothing at all is changed.
   it("a pack hard-linked to an outside file: refused with nothing changed (not copied), the outside file keeps its mtime", async () => {
     const t = await primed();

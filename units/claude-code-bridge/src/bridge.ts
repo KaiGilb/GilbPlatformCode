@@ -3605,8 +3605,9 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
           const h = fs.readFileSync(path.join(gitDir!, "HEAD"), "latin1").trim();
           const tipNow = readRefTip(gitDir!, h.startsWith("ref:") ? h.slice(4).trim() : "HEAD");
           const reached = new Set<string>();
-          if (tipNow) await parentProblems(tipNow, reached);
-          neededLinked = new Set([...linkedIds].filter((x) => reached.has(x)));
+          const walk = tipNow ? await parentProblems(tipNow, reached) : [];
+          // If the walk could not read everything (it cannot go below a linked commit or tree: its bytes are not read), what the history needs is not known: every linked object stays.
+          neededLinked = walk.length > 0 ? new Set(linkedIds) : new Set([...linkedIds].filter((x) => reached.has(x)));
         } catch {
           neededLinked = new Set(linkedIds); // not sure: leave every one of them where it is
         }
@@ -3761,6 +3762,17 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
             const m = /^tree ([0-9a-f]{40,64})\n/.exec(g.body.subarray(0, 100).toString("latin1"));
             if (m) add(m[1]!);
             else problems.push({ id, why: "has a damaged header" });
+            if (reached) {
+              // For the reach set of the hard-link rule, older commits count too (an object only they hold is still the saved history's).
+              const headEnd = g.body.indexOf("\n\n");
+              const head = g.body.subarray(0, headEnd < 0 ? Math.min(g.body.length, 4096) : headEnd).toString("latin1");
+              for (const pm of head.matchAll(/^parent ([0-9a-f]{40,64})$/gm)) {
+                if (!seen.has(pm[1]!)) {
+                  seen.add(pm[1]!);
+                  next.push({ id: pm[1]!, want: "commit" });
+                }
+              }
+            }
             continue;
           }
           let pos = 0;
