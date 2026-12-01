@@ -22,6 +22,9 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const STREAM = path.join(HERE, "fake-claude-stream.mjs");
 const ONESHOT = path.join(HERE, "fake-claude.mjs");
 const APP = "http://localhost:5197";
+// Windows has no POSIX signals: process.kill(pid, "SIGKILL") on itself ends the stand-in with exit code 1 and signal null, and Stop is taskkill /T /F, which
+// leaves no SIGTERM for a grandchild to catch. The bridge is right there; these tests assert the Windows truth where the POSIX fact cannot exist.
+const WIN = process.platform === "win32";
 const GRACE = 120; // the bridge's wait before it closes the CLI's stdin, made short for the tests (the real one is seconds)
 
 let dir;
@@ -363,9 +366,14 @@ describe("a job that dies is reported with its reason", () => {
     await until(() => t.of("bg_status").length > 0);
     ctl({ cmd: "kill", signal: "SIGKILL" });
     await until(() => t.of("bg_died").length === 1);
-    expect(t.of("bg_died")[0].data.reason).toBe("Claude Code was stopped by signal SIGKILL while background work was running.");
     await until(() => t.of("turn_end").length === 1);
-    expect(t.of("turn_end")[0].data).toMatchObject({ signal: "SIGKILL", reason: "killed by signal SIGKILL" });
+    if (WIN) {
+      expect(t.of("bg_died")[0].data.reason).toBe("Claude Code exited with code 1 while background work was running.");
+      expect(t.of("turn_end")[0].data).toMatchObject({ signal: null, code: 1, reason: "exited with code 1" });
+    } else {
+      expect(t.of("bg_died")[0].data.reason).toBe("Claude Code was stopped by signal SIGKILL while background work was running.");
+      expect(t.of("turn_end")[0].data).toMatchObject({ signal: "SIGKILL", reason: "killed by signal SIGKILL" });
+    }
     for (const o of opened.splice(0)) o.abort();
     await bridge.close();
     await removeTestDir(dir);
@@ -410,7 +418,8 @@ describe("a job that dies is reported with its reason", () => {
     ctl({ cmd: "kill", signal: "SIGKILL" });
     await until(() => t.of("turn_end").length === 1);
     expect(t.of("bg_died")).toEqual([]);
-    expect(t.of("turn_end")[0].data.signal).toBe("SIGKILL"); // the end is still told, with its reason
+    if (WIN) expect(t.of("turn_end")[0].data).toMatchObject({ signal: null, code: 1, reason: "exited with code 1" });
+    else expect(t.of("turn_end")[0].data.signal).toBe("SIGKILL"); // the end is still told, with its reason
     for (const o of opened.splice(0)) o.abort();
     await bridge.close();
     await removeTestDir(dir);
@@ -441,9 +450,12 @@ describe("Stop and restart end everything", () => {
     expect((await (await cancel(t.turnId)).json()).cancelled).toBe(true);
     // The claude of this stand-in ignores SIGTERM, so a Stop that signalled only claude's pid would leave the grandchild alone until the escalation
     // (1.5 s later). A Stop that signals the group reaches the grandchild at once.
-    await until(() => rows("grandchild-sigterm").length === 1, 1000);
-    expect(Date.now() - sentAt).toBeLessThan(1000);
-    expect(alive(claudePid)).toBe(true); // still ignoring SIGTERM: proof the grandchild was reached by the group signal, not by claude's exit
+    // Windows has no SIGTERM to catch (taskkill /T /F ends the tree at once): there the proof is the end state below.
+    if (!WIN) {
+      await until(() => rows("grandchild-sigterm").length === 1, 1000);
+      expect(Date.now() - sentAt).toBeLessThan(1000);
+      expect(alive(claudePid)).toBe(true); // still ignoring SIGTERM: proof the grandchild was reached by the group signal, not by claude's exit
+    }
     await until(() => !alive(claudePid) && !alive(g.sleepPid) && !alive(g.trapPid), 6000);
     expect(stops("cancel")).toHaveLength(1);
   });
@@ -565,7 +577,7 @@ describe("Batch A3: Stop by clientRef, turn_end after an error, the turn-result 
     const claudePid = rows("run")[0].pid;
     expect((await listed()).map((x) => x.id ?? x.turnId)).toContain(t.turnId);
     expect((await (await cancelRef(REF)).json()).cancelled).toBe(true);
-    await until(() => rows("grandchild-sigterm").length === 1, 1000); // the group signal reached the grandchild
+    if (!WIN) await until(() => rows("grandchild-sigterm").length === 1, 1000); // the group signal reached the grandchild (Windows: no SIGTERM; the end state below is the proof)
     await until(() => !alive(claudePid) && !alive(g.sleepPid) && !alive(g.trapPid), 6000);
     await until(async () => !(await listed()).some((x) => (x.id ?? x.turnId) === t.turnId));
     expect(stops("cancel")).toHaveLength(1);
