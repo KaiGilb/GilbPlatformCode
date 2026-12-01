@@ -8066,24 +8066,30 @@ export function createBridge(opts: BridgeOptions = {}) {
     let summary = "";
     /** After the answer: the bridge (never the code turn) commits what the turn changed. A failure is an event, never the turn's error. */
     const saveToGit = async () => {
-      const d = changed as ReturnType<typeof diffSnapshots> | null;
-      if (!isCode || !workspace || !d) return;
+      if (!isCode || !workspace || !before) return;
       const folder = proj ? proj.path : workspace.path;
-      const after = afterSnap as { files: Map<string, string>; truncated: boolean } | null;
       if (gitOff.has(folder)) {
         lastAfterSnap.delete(folder); // changes made while off are saved as "outside the chat" once it is on again
         return;
       }
-      if (d.addedCount + d.changedCount + d.removedCount === 0) {
-        if (after) lastAfterSnap.set(folder, after);
-        return;
-      }
-      if (after) lastAfterSnap.set(folder, after);
+      // A FRESH look at the folder, now that the child has exited (4(b)). A live turn took its snapshot at its last `result`, and the child may have
+      // written a file after that: the cached snapshot never decides. A file seen only now is told to the page as one more `files_changed`.
+      const fresh = snapshotFolder(folder);
+      const d = diffSnapshots(before, fresh);
+      const told = changed as ReturnType<typeof diffSnapshots> | null;
+      afterSnap = fresh;
+      changed = d;
+      const noChangeSeen = d.addedCount + d.changedCount + d.removedCount === 0;
+      if (told ? JSON.stringify(told) !== JSON.stringify(d) : !noChangeSeen) turn.send("files_changed", d);
+      lastAfterSnap.set(folder, fresh);
+      // No change seen in the files: when there is a repo, git itself says so (`git status`, inside the hardened save). No repo and no change: nothing to do.
+      if (noChangeSeen && !fs.existsSync(path.join(folder, ".git"))) return;
       // Nothing of the turn may still run while the bridge's git does: it could change .git between the checks and git.
       // Windows outside computer mode is files-only (no command tool), so the turn starts no process of its own; the look (a
       // PowerShell start, seconds) is skipped there.
       const alive = platform === "win32" && !turn.computer ? null : await turnProcsStillAlive(turn.codePids);
       if (alive) {
+        if (noChangeSeen) return; // nothing was seen to save: no error for a process that still runs
         log(`git save in ${folder}: ${alive}`);
         send("git_error", { reason: alive });
         return;
@@ -8097,6 +8103,21 @@ export function createBridge(opts: BridgeOptions = {}) {
         send("git_error", { reason: r.reason });
       } else if (r.commit || r.skipped.length > 0) {
         send("git_saved", { commit: r.commit, files: r.files, skipped: r.skipped, pushed: "no-link", ...(r.recovered ? { recovered: r.recovered } : {}), ...(r.healed ? { healed: r.healed } : {}) });
+      }
+      if (r.ok) lastAfterSnap.set(folder, snapshotFolder(folder)); // the save may have written the default .gitignore: the next turn's outside-changes check starts from here
+    };
+    /**
+     * The save runs ONCE, and before `turn_end` is sent (4(a)): a page that closes its stream or stops reading at `turn_end` has already read git_saved / git_error.
+     * (The save always completes before turn_end can be sent: it is awaited here.) A failure is an event, never the turn's error.
+     */
+    let saveStarted = false;
+    const saveOnce = async () => {
+      if (saveStarted) return;
+      saveStarted = true;
+      try {
+        await saveToGit();
+      } catch (e) {
+        send("git_error", { reason: `The save failed: ${(e as ErrLike)?.message ?? e}` });
       }
     };
     /** One answer of the CLI as the page's event: `message`, or `error` when the CLI called it one. */
@@ -8167,6 +8188,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         out = await runClaude(turn, { sessionId: out.sessionId, resume: true }, queued);
         sendOut(out);
       }
+      await saveOnce(); // before turn_end: the git event is in the log ahead of it
       if (L) {
         const ex = L.exit;
         send("turn_end", {
@@ -8178,13 +8200,12 @@ export function createBridge(opts: BridgeOptions = {}) {
     } catch (e) {
       send("error", { message: `The bridge failed: ${(e as ErrLike)?.message ?? e}` });
       // A live page reads until `turn_end`; after an error it would otherwise wait for an end that never comes.
-      if (L && !L.log.has("turn_end")) send("turn_end", { code: L.exit?.code ?? null, signal: L.exit?.signal ?? null, reason: "error" });
-    } finally {
-      try {
-        await saveToGit();
-      } catch (e) {
-        send("git_error", { reason: `The save failed: ${(e as ErrLike)?.message ?? e}` });
+      if (L && !L.log.has("turn_end")) {
+        await saveOnce(); // still before turn_end
+        send("turn_end", { code: L.exit?.code ?? null, signal: L.exit?.signal ?? null, reason: "error" });
       }
+    } finally {
+      await saveOnce(); // a turn that is not live, or one that ended some other way: the save runs here (a no-op when it already ran)
       finish();
       if (L) {
         // The log is kept (keepLog, from finish) for the page that comes back; the responses still reading it are done.
