@@ -7590,16 +7590,44 @@ export function sweepObjectFiles(gitDir, algo, max = GIT_DIR_SCAN_MAX) {
  * reads a loose file or a pack entry without checking that it is the object its name says, so a planted file or a crafted .idx
  * would hand foreign bytes to the commit. cat-file reads loose and packed objects alike, so one pass covers both. Memory is one
  * object's hash state, not the repo: the body is hashed as it streams.
+ *
+ * Why every answer is matched to its request, and where a body ends (CI r8-9, git 2.56): the header line (type, size) and the body
+ * of one answer need not come from the same copy of the object. git 2.50 printed both from the first copy it found (the pack); git 2.56
+ * prints the size of the PACKED copy and the bytes of the LOOSE copy, so a crafted pack's size (15) sat in front of a good loose body
+ * (6 bytes), and a reader that counted `size` bytes ran into the next answer and refused with "not asked for". So the end of a body is
+ * not taken from its header. After every id the bridge asks for a name that cannot exist (`gilb-end-<random>-<n>`); git answers
+ * `<name> missing`, and the body of the answer before it ends at that line. Each answer is then held to its request in order:
+ * `<id> <type> <size>`, `<id> missing` or `<id> ambiguous` for an id, `<mark> missing` for a mark; anything else, and any body
+ * whose length is not the size in its header, is not trusted (the second marks the object bad; the first refuses and quotes git).
+ * `nonce` is random for each call (a body cannot hold the end line before it is asked for); a test passes one to record answers.
  */
-export function objectBatchVerifier(ids, algoOf) {
+export function objectBatchVerifier(ids, algoOf, nonce = crypto.randomBytes(16).toString("hex")) {
     const bad = [];
+    const marks = ids.map((_, i) => `gilb-end-${nonce}-${i}`);
+    /** What to write to git's stdin: each id, then its end mark. */
+    const input = ids.map((id, i) => `${id}\n${marks[i]}\n`).join("");
     let hdr = Buffer.alloc(0);
-    let state = 0; // 0 header line, 1 body, 2 the newline that ends a body
-    let remaining = 0;
-    let count = 0;
+    let state = 0; // 0 header line, 1 body (up to the end mark)
+    let at = 0; // index of the id whose answer is expected next
+    let wantMark = false; // the next header is the end mark of ids[at] (after a header that has no body)
+    let end = Buffer.alloc(0); // "\n<mark> missing\n": what follows the body
+    let pend = Buffer.alloc(0); // the last bytes of the body so far, held back in case they start the end line
+    let bodyLen = 0;
+    let declared = 0;
     let cur = null;
     let broken = null;
+    const quote = (line) => JSON.stringify(line.length > 100 ? `${line.slice(0, 100)}...` : line);
+    const feed = (b) => {
+        if (b.length === 0)
+            return;
+        const room = declared - bodyLen;
+        if (room > 0)
+            cur.hash.update(room >= b.length ? b : b.subarray(0, room));
+        bodyLen += b.length;
+    };
     return {
+        /** The ids and end marks to write to git's stdin. */
+        input,
         /** Feed the next piece of git's output. */
         push(chunk) {
             let i = 0;
@@ -7615,41 +7643,69 @@ export function objectBatchVerifier(ids, algoOf) {
                     const line = Buffer.concat([hdr, chunk.subarray(i, nl)]).toString("latin1");
                     hdr = Buffer.alloc(0);
                     i = nl + 1;
-                    const parts = line.split(" ");
-                    const want = ids[count++];
-                    if (want === undefined || parts[0] !== want) {
-                        broken = "git answered for an object that was not asked for";
+                    const id = ids[at];
+                    if (id === undefined) {
+                        broken = `git answered ${quote(line)} after every object asked for was answered`;
                         return;
                     }
-                    if (parts[1] === "missing" || parts.length !== 3 || !/^(?:blob|tree|commit|tag)$/.test(parts[1]) || !/^\d+$/.test(parts[2])) {
-                        bad.push({ id: want, why: parts[1] === "missing" ? "is missing" : "cannot be read" });
+                    const parts = line.split(" ");
+                    if (wantMark) {
+                        if (line !== `${marks[at]} missing`) {
+                            broken = `git answered ${quote(line)} where the end of the answer for object ${id} was expected`;
+                            return;
+                        }
+                        wantMark = false;
+                        at++;
                         continue;
                     }
-                    remaining = Number(parts[2]);
-                    cur = { id: want, hash: crypto.createHash(algoOf(want)) };
-                    cur.hash.update(`${parts[1]} ${remaining}\0`);
-                    state = remaining > 0 ? 1 : 2;
-                }
-                else if (state === 1) {
-                    const take = Math.min(remaining, chunk.length - i);
-                    cur.hash.update(chunk.subarray(i, i + take));
-                    i += take;
-                    remaining -= take;
-                    if (remaining === 0)
-                        state = 2;
+                    if (parts[0] !== id) {
+                        broken = `git answered for an object that was not asked for (${quote(line)} came where object ${id} was expected)`;
+                        return;
+                    }
+                    if (parts.length === 2 && (parts[1] === "missing" || parts[1] === "ambiguous")) {
+                        bad.push({ id, why: parts[1] === "missing" ? "is missing" : "is ambiguous" });
+                        wantMark = true;
+                        continue;
+                    }
+                    if (parts.length !== 3 || !/^(?:blob|tree|commit|tag)$/.test(parts[1]) || !/^\d{1,15}$/.test(parts[2])) {
+                        broken = `git answered ${quote(line)}, which is not a form the bridge knows, for object ${id}`;
+                        return;
+                    }
+                    declared = Number(parts[2]);
+                    bodyLen = 0;
+                    cur = { id, hash: crypto.createHash(algoOf(id)) };
+                    cur.hash.update(`${parts[1]} ${declared}\0`);
+                    end = Buffer.from(`\n${marks[at]} missing\n`, "latin1");
+                    pend = Buffer.alloc(0);
+                    state = 1;
                 }
                 else {
-                    i++; // the newline after the body
-                    if (cur.hash.digest("hex") !== cur.id)
-                        bad.push({ id: cur.id, why: "does not hash back to its id" });
-                    cur = null;
-                    state = 0;
+                    const data = pend.length > 0 ? Buffer.concat([pend, chunk.subarray(i)]) : chunk.subarray(i);
+                    const found = data.indexOf(end);
+                    if (found >= 0) {
+                        feed(data.subarray(0, found));
+                        i = chunk.length - (data.length - (found + end.length));
+                        if (bodyLen !== declared)
+                            bad.push({ id: cur.id, why: "is answered with a size that is not the length of the bytes git sent" });
+                        else if (cur.hash.digest("hex") !== cur.id)
+                            bad.push({ id: cur.id, why: "does not hash back to its id" });
+                        cur = null;
+                        pend = Buffer.alloc(0);
+                        state = 0;
+                        at++;
+                    }
+                    else {
+                        const keep = Math.min(end.length - 1, data.length);
+                        feed(data.subarray(0, data.length - keep));
+                        pend = Buffer.from(data.subarray(data.length - keep));
+                        i = chunk.length;
+                    }
                 }
             }
         },
         /** After git ended: what did not hash back, or an error text when git's output was not whole. */
         finish() {
-            if (!broken && (count !== ids.length || state !== 0 || hdr.length > 0))
+            if (!broken && (at !== ids.length || state !== 0 || wantMark || hdr.length > 0))
                 broken = "an object of this save could not be read back";
             return { bad, error: broken };
         },
@@ -7717,6 +7773,14 @@ export function adoptQuarantineObjects(quarantine, objectsDir, keep) {
 const OWN_QUARANTINE = /^gilb-bridge-(?:q|index)-\d+-[0-9a-f]{8}(?:\.lock)?$/;
 /** The git calls that take the index lock. */
 const INDEX_LOCKING = new Set(["add", "reset", "rm", "update-index", "read-tree", "write-tree"]);
+/**
+ * The oldest git the local save is built for. Why a floor: the save reads git's `cat-file --batch` answers and holds each to its request
+ * (objectBatchVerifier); how git words and orders those answers has changed between releases (CI r8-9: 2.56 printed the size of one copy
+ * and the bytes of another), so a git whose answers were never looked at is not trusted with "nothing corrupt was saved". 2.41 is the
+ * oldest version the suite runs the save against (a wrapper that reports it, N4; the real gits here are 2.50.1 and 2.56.1, both with
+ * recorded answers in gitSave.d4c.test.mjs). Raise it only with a recorded answer from the new floor.
+ */
+export const MIN_GIT_VERSION = [2, 41];
 /** The git version as [major, minor], or null. */
 function gitVersionOf(text) {
     const m = /git version (\d+)\.(\d+)/.exec(text);
@@ -7892,6 +7956,12 @@ async function saveOnce(o, retried) {
         if (version === undefined) {
             version = gitVersionOf((await run(["version"])).toString("utf8"));
             gitVersionCache.set(gitBin, version);
+        }
+        if (!version || version[0] < MIN_GIT_VERSION[0] || (version[0] === MIN_GIT_VERSION[0] && version[1] < MIN_GIT_VERSION[1])) {
+            return {
+                ok: false,
+                reason: `This computer's git is ${version ? `version ${version[0]}.${version[1]}` : "a version the bridge cannot read"}, and the bridge saves only with git ${MIN_GIT_VERSION[0]}.${MIN_GIT_VERSION[1]} or newer, because it checks every object git hands back and has not been tested with older answers, so nothing was saved and nothing was changed. Update git and try again.`,
+            };
         }
         let made = false;
         if (!gitDir) {
@@ -8679,7 +8749,7 @@ async function saveOnce(o, retried) {
                 resolve(ver.finish());
             });
             child.stdin.on("error", () => undefined);
-            child.stdin.end(reachedIds.join("\n") + "\n");
+            child.stdin.end(ver.input);
         });
         // When git itself fails while it builds the commit, a damaged object it had to read is the usual cause (a forged tree or commit gives
         // "too-short tree object" or a usage message). Every object the repo holds is then hashed, so the refusal names the real cause.

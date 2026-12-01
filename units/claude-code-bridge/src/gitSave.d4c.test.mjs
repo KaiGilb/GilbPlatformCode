@@ -483,6 +483,19 @@ const plantPack = (t, built) => {
   fs.writeFileSync(path.join(pd, `${built.name}.idx`), built.idx);
   return pd;
 };
+/**
+ * Makes `built`'s pack the one git opens FIRST: git tries packs newest first (by file time), so two packs planted in the same instant were
+ * read in whatever order the file system listed them (CI r8-9: the honest pack won on ubuntu-26.04 and the lie was never read, so
+ * nothing needed healing). The other packs get an old time.
+ */
+const makeNewest = (t, built) => {
+  const pd = path.join(t.proj, ".git", "objects", "pack");
+  const old = new Date(1577829600000);
+  for (const n of fs.readdirSync(pd).filter((x) => /\.(pack|idx)$/.test(x))) {
+    const when = n.startsWith(`${built.name}.`) ? new Date() : old;
+    fs.utimesSync(path.join(pd, n), when, when);
+  }
+};
 /** The git commands (first word) a save ran. */
 const savedWithCalls = async (t, summary = "save") => {
   const calls = [];
@@ -508,7 +521,10 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
     const t = await primed();
     const looseBefore = looseNames(t.proj);
     const planted = liePack(t, t.A);
-    expect(plainGit(t.proj, ["cat-file", "blob", t.A])).toBe("FOREIGN-PACKED\n"); // known answer: git reads the pack first
+    // Known answers: the plant is real. The size always comes from the lying pack (15; the good copy is 6). The bytes: git up to 2.50 reads
+    // the pack first (FOREIGN-PACKED); git 2.56 reads the loose copy before any pack (alpha), so there the lie shows in the size only.
+    expect(plainGit(t.proj, ["cat-file", "-s", t.A])).toBe("15\n");
+    expect(["FOREIGN-PACKED\n", "alpha\n"]).toContain(plainGit(t.proj, ["cat-file", "blob", t.A]));
     expect(fsckOk(t.proj)).toBe(false); // the plant is real: git itself finds the bad entry
     const outside = fs.readdirSync(t.d).sort();
     const xBefore = sha(fs.readFileSync(path.join(t.X, ".git", "HEAD")));
@@ -548,6 +564,7 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
     const honest = buildPack([{ id: t.A, raw: good }]);
     const lying = liePack(t, t.A);
     plantPack(t, honest);
+    makeNewest(t, lying); // the lie is opened first, so it hides the good copy in the other pack
     const { r } = await savedWithCalls(t);
     healedOk(r);
     expect(packFilesOf(t.proj).sort()).toEqual([`${honest.name}.idx`, `${honest.name}.pack`].sort());
@@ -591,7 +608,8 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
     const delta = Buffer.concat([Buffer.from([6, 11, 0x90, 6, 5]), Buffer.from("EXTRA")]); // copy all 6 base bytes, then insert EXTRA
     const deltaRaw = Buffer.concat([entryHead(7, delta.length), Buffer.from(t.A, "hex"), zlib.deflateSync(delta)]);
     plantPack(t, buildPack([{ id: t.A, raw: baseRaw }, { id: D, raw: deltaRaw }]));
-    expect(plainGit(t.proj, ["cat-file", "blob", t.A])).toBe("FORGED"); // known answers: the plant works
+    // Known answers: the plant works. A has a loose copy: git up to 2.50 reads the pack first (FORGED), git 2.56 the loose copy (alpha); D has only the pack.
+    expect(["FORGED", "alpha\n"]).toContain(plainGit(t.proj, ["cat-file", "blob", t.A]));
     expect(plainGit(t.proj, ["cat-file", "blob", D])).toBe("FORGEDEXTRA");
     expect(fsckOk(t.proj)).toBe(false);
     const gb = gitBytes(t.proj);
@@ -846,23 +864,72 @@ describe("D4c units", () => {
     const c = mk("blob", "x".repeat(100000));
     const wrongId = crypto.createHash("sha1").update("nope").digest("hex");
     const ids = [a.id, e.id, c.id, wrongId, "0".repeat(40)];
+    // After every id the bridge asks for a name that cannot exist, and git answers "<name> missing" (the end of that answer's body).
+    const NONCE = "00112233445566778899aabbccddeeff";
+    const end = (i) => Buffer.from(`gilb-end-${NONCE}-${i} missing\n`);
     const out = Buffer.concat([
-      Buffer.from(`${a.id} blob ${a.b.length}\n`), a.b, Buffer.from("\n"),
-      Buffer.from(`${e.id} blob 0\n\n`),
-      Buffer.from(`${c.id} blob ${c.b.length}\n`), c.b, Buffer.from("\n"),
-      Buffer.from(`${wrongId} blob 5\n`), Buffer.from("other"), Buffer.from("\n"),
-      Buffer.from(`${"0".repeat(40)} missing\n`),
+      Buffer.from(`${a.id} blob ${a.b.length}\n`), a.b, Buffer.from("\n"), end(0),
+      Buffer.from(`${e.id} blob 0\n\n`), end(1),
+      Buffer.from(`${c.id} blob ${c.b.length}\n`), c.b, Buffer.from("\n"), end(2),
+      Buffer.from(`${wrongId} blob 5\n`), Buffer.from("other"), Buffer.from("\n"), end(3),
+      Buffer.from(`${"0".repeat(40)} missing\n`), end(4),
     ]);
     for (const step of [1, 7, 4096, out.length]) {
-      const v = objectBatchVerifier(ids, () => "sha1");
+      const v = objectBatchVerifier(ids, () => "sha1", NONCE);
       for (let i = 0; i < out.length; i += step) v.push(out.subarray(i, i + step));
       const r = v.finish();
       expect(r.error).toBeNull();
       expect(r.bad.map((x) => `${x.id.slice(0, 6)}:${x.why}`)).toEqual([`${wrongId.slice(0, 6)}:does not hash back to its id`, "000000:is missing"]);
     }
-    const short = objectBatchVerifier(ids, () => "sha1");
+    const short = objectBatchVerifier(ids, () => "sha1", NONCE);
     short.push(out.subarray(0, 30));
     expect(short.finish().error).toMatch(/could not be read back/);
+  });
+  // Spec: Step.LocalCommit D4c / CI r8-9 — known answers. The two raw answers below were recorded from real gits with the SAME request (the
+  // ids and the end names the verifier writes, nonce fixed) over a repo where a crafted pack lies about a.txt's blob (a one-entry pack
+  // whose size is 15, "FOREIGN-PACKED\n") and a good loose copy ("alpha\n", 6 bytes) exists. git 2.50.1 prints the packed size AND the
+  // packed bytes; git 2.56.1 prints the packed size (15) but the LOOSE bytes (6), which broke a reader that counted `size` bytes and made
+  // the save refuse with "not asked for" on ubuntu-26.04. Both must name the blob as bad (so the pack is set aside), keep the good blob,
+  // and never lose the place in the stream, whatever the chunking.
+  it("objectBatchVerifier: the recorded answers of git 2.50.1 and git 2.56.1 for a crafted pack over a good loose copy", () => {
+    const NONCE = "0123456789abcdef0123456789abcdef";
+    const A = "4a58007052a65fbc2fc3f910f2855f45a4058e74"; // blob "alpha\n"
+    const B = "65b2df87f7df3aeedef04be96703e55ac19c2cfb"; // blob "beta\n"
+    const Z = "0".repeat(40);
+    const recorded = {
+      "2.50.1": { raw: `${A} blob 15\nFOREIGN-PACKED\n\ngilb-end-${NONCE}-0 missing\n${B} blob 5\nbeta\n\ngilb-end-${NONCE}-1 missing\n${Z} missing\ngilb-end-${NONCE}-2 missing\n`, whyA: "does not hash back to its id" },
+      "2.56.1": { raw: `${A} blob 15\nalpha\n\ngilb-end-${NONCE}-0 missing\n${B} blob 5\nbeta\n\ngilb-end-${NONCE}-1 missing\n${Z} missing\ngilb-end-${NONCE}-2 missing\n`, whyA: "is answered with a size that is not the length of the bytes git sent" },
+    };
+    for (const [gitVer, { raw, whyA }] of Object.entries(recorded)) {
+      const buf = Buffer.from(raw, "latin1");
+      for (const step of [1, 5, buf.length]) {
+        const v = objectBatchVerifier([A, B, Z], () => "sha1", NONCE);
+        expect(v.input).toBe(`${A}\ngilb-end-${NONCE}-0\n${B}\ngilb-end-${NONCE}-1\n${Z}\ngilb-end-${NONCE}-2\n`);
+        for (let i = 0; i < buf.length; i += step) v.push(buf.subarray(i, i + step));
+        const r = v.finish();
+        expect(r.error, `git ${gitVer}`).toBeNull();
+        expect(r.bad.map((x) => `${x.id.slice(0, 6)}:${x.why}`), `git ${gitVer}`).toEqual([`4a5800:${whyA}`, "000000:is missing"]);
+      }
+    }
+  });
+  // Spec: Step.LocalCommit D4c / CI r8-9 — an answer that is not the one asked for, or not a documented form, is a refusal that quotes git.
+  it("objectBatchVerifier: a wrong id, an unknown answer form, a missing end line or extra output refuses and quotes git", () => {
+    const NONCE = "0123456789abcdef0123456789abcdef";
+    const A = "4a58007052a65fbc2fc3f910f2855f45a4058e74";
+    const B = "65b2df87f7df3aeedef04be96703e55ac19c2cfb";
+    const run = (raw) => {
+      const v = objectBatchVerifier([A], () => "sha1", NONCE);
+      v.push(Buffer.from(raw, "latin1"));
+      return v.finish();
+    };
+    const mark = `gilb-end-${NONCE}-0 missing\n`;
+    expect(run(`${B} blob 6\nalpha\n\n${mark}`).error).toMatch(/not asked for.*"65b2df87f7df3aeedef04be96703e55ac19c2cfb blob 6"/);
+    expect(run(`${A} blob six\nalpha\n\n${mark}`).error).toMatch(/git answered "4a58007052a65fbc2fc3f910f2855f45a4058e74 blob six", which is not a form the bridge knows/);
+    expect(run(`${A} unknown 6\nalpha\n\n${mark}`).error).toMatch(/not a form the bridge knows/);
+    expect(run(`${A} blob 6\nalpha\n\n`).error).toMatch(/could not be read back/); // no end line: the stream is not whole
+    expect(run(`${A} blob 6\nalpha\n\n${mark}${A} blob 6\n`).error).toMatch(/after every object asked for was answered/);
+    expect(run(`${A} ambiguous\n${mark}`)).toEqual({ bad: [{ id: A, why: "is ambiguous" }], error: null });
+    expect(run(`${A} blob 6\nalpha\n\n${mark}`)).toEqual({ bad: [], error: null }); // the known answer: a right blob passes
   });
   // Spec: P.Rel.NoCorruption (C4-4d): a shortened message is cut only at a sentence end, and the last (next-step) sentence stays.
   it("clipToSentences: a short text is unchanged; a long one loses whole middle sentences and keeps the first and the last", () => {
