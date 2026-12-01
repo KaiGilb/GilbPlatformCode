@@ -730,6 +730,34 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
     });
   }
 
+  // Spec: Step.LocalCommit D4c-2 / P.Rel.NoCorruption, residual R-LyingPack (NOT fixed this round, no heal code): this pins TODAY's behaviour. A lying pack over the parent's ROOT TREE
+  // (a one-entry pack whose index says it is the tree's id, its entry a foreign blob) gives a refusal (ok:false, git's own words) and no commit, and the next save is refused the same way.
+  // Both cases are pinned: the tree also has a good loose copy, and the tree has none. If a later change makes this save or heal, this test must be changed ON PURPOSE, with the heal's own proof.
+  it("R-LyingPack (open): a lying pack over the parent's root tree: refused (ok:false), no commit, and the next save is refused the same way", async () => {
+    for (const loose of [true, false]) {
+      const t = await primed();
+      const tree = gitIn(t.proj, ["rev-parse", "HEAD^{tree}"]);
+      liePack(t, tree);
+      if (!loose) fs.rmSync(objPath(t.proj, tree));
+      // Known answers: the plant is real (git reads the lying entry's size, 15; the tree's own is not 15), and git itself finds the damage.
+      expect(plainGit(t.proj, ["cat-file", "-s", tree]), `loose copy ${loose}`).toBe("15\n");
+      expect(fsckOk(t.proj), `loose copy ${loose}`).toBe(false);
+      const reasons = [];
+      for (let i = 1; i <= 2; i++) {
+        fs.writeFileSync(path.join(t.proj, `new${i}.txt`), `new ${i}\n`);
+        const { r } = await savedWithCalls(t, `save ${i}`);
+        expect(r.ok, `save ${i}, loose copy ${loose}: refused`).toBe(false);
+        expect(r.commit ?? null).toBeNull();
+        expect(gitIn(t.proj, ["rev-parse", "HEAD"]), `save ${i}: no commit`).toBe(t.P);
+        expect(plainGit(t.proj, ["rev-list", "--count", "HEAD"])).toBe("1\n");
+        expect(r.reason).not.toMatch(/FOREIGN-PACKED/);
+        reasons.push(r.reason);
+      }
+      expect(reasons[1], "the next save is refused the same way").toBe(reasons[0]);
+      expect(reasons[0]).toMatch(/bad tree object/);
+    }
+  });
+
   // Spec: P.Rel.NoCorruption (D4c-2): the good copy of the bad object may be in ANOTHER pack, not only loose.
   it("the good copy is in another pack: the bad pack is set aside, the repo is whole", async () => {
     const t = await primed();
