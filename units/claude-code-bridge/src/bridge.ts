@@ -4107,12 +4107,17 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     const scanBad: { id: string; why: string }[] = [];
     const scan = files.filter((f) => f.status !== "D");
     const oids = new Map<string, string>();
+    // A gitlink (mode 160000, a nested repo) names a commit that lives in the nested repo, not in this one: there is no object here to read or scan.
+    const gitlinks = new Set<string>();
     const ls = (await run(["ls-files", "--stage", "-z"])).toString("utf8").split("\0");
     for (const row of ls) {
       const m = /^(\d+) ([0-9a-f]+) \d\t([\s\S]*)$/.exec(row);
-      if (m) oids.set(m[3]!, m[2]!);
+      if (m) {
+        oids.set(m[3]!, m[2]!);
+        if (m[1] === "160000") gitlinks.add(m[3]!);
+      }
     }
-    const want2 = scan.filter((f) => oids.has(f.path) && scanForSecret(f.path, null) === null);
+    const want2 = scan.filter((f) => oids.has(f.path) && !gitlinks.has(f.path) && scanForSecret(f.path, null) === null);
     for (const f of scan) {
       const why = scanForSecret(f.path, null);
       if (why) skipped.push({ path: f.path, reason: why });
