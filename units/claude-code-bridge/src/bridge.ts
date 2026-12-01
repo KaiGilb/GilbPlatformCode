@@ -2974,9 +2974,16 @@ export function sweepObjectFiles(gitDir: string, algo: "sha1" | "sha256", max = 
  * `<id> <type> <size>`, `<id> missing` or `<id> ambiguous` for an id, `<mark> missing` for a mark; anything else, and any body
  * whose length is not the size in its header, is not trusted (the second marks the object bad; the first refuses and quotes git).
  * `nonce` is random for each call (a body cannot hold the end line before it is asked for); a test passes one to record answers.
+ *
+ * This is the ONE reader of `cat-file --batch` in the save: the check of every reached object (objectBatchVerifier, bodies not kept), the
+ * read of the parent's objects (loadObjects) and the read of the staged blobs for the secret scan all use it. With `keep` the bytes of an
+ * object that passed (right length, hashes to its id) are returned in `got`; the bytes of an object that did not are never returned.
  */
-export function objectBatchVerifier(ids: readonly string[], algoOf: (id: string) => "sha1" | "sha256", nonce: string = crypto.randomBytes(16).toString("hex")) {
+export function objectBatchReader(ids: readonly string[], algoOf: (id: string) => "sha1" | "sha256", nonce: string = crypto.randomBytes(16).toString("hex"), keep = false) {
   const bad: { id: string; why: string }[] = [];
+  const got = new Map<string, { type: string; body: Buffer }>();
+  let kept: Buffer[] = [];
+  let curType = "";
   const marks = ids.map((_, i) => `gilb-end-${nonce}-${i}`);
   /** What to write to git's stdin: each id, then its end mark. */
   const input = ids.map((id, i) => `${id}\n${marks[i]}\n`).join("");
@@ -2994,7 +3001,11 @@ export function objectBatchVerifier(ids: readonly string[], algoOf: (id: string)
   const feed = (b: Buffer) => {
     if (b.length === 0) return;
     const room = declared - bodyLen;
-    if (room > 0) cur!.hash.update(room >= b.length ? b : b.subarray(0, room));
+    if (room > 0) {
+      const part = room >= b.length ? b : b.subarray(0, room);
+      cur!.hash.update(part);
+      if (keep) kept.push(part);
+    }
     bodyLen += b.length;
   };
   return {
@@ -3045,6 +3056,8 @@ export function objectBatchVerifier(ids: readonly string[], algoOf: (id: string)
           declared = Number(parts[2]);
           bodyLen = 0;
           cur = { id, hash: crypto.createHash(algoOf(id)) };
+          curType = parts[1]!;
+          kept = [];
           cur.hash.update(`${parts[1]} ${declared}\0`);
           end = Buffer.from(`\n${marks[at]} missing\n`, "latin1");
           pend = Buffer.alloc(0);
@@ -3057,6 +3070,8 @@ export function objectBatchVerifier(ids: readonly string[], algoOf: (id: string)
             i = chunk.length - (data.length - (found + end.length));
             if (bodyLen !== declared) bad.push({ id: cur!.id, why: "is answered with a size that is not the length of the bytes git sent" });
             else if (cur!.hash.digest("hex") !== cur!.id) bad.push({ id: cur!.id, why: "does not hash back to its id" });
+            else if (keep) got.set(cur!.id, { type: curType, body: Buffer.concat(kept) });
+            kept = [];
             cur = null;
             pend = Buffer.alloc(0);
             state = 0;
@@ -3071,9 +3086,22 @@ export function objectBatchVerifier(ids: readonly string[], algoOf: (id: string)
       }
     },
     /** After git ended: what did not hash back, or an error text when git's output was not whole. */
-    finish(): { bad: { id: string; why: string }[]; error: string | null } {
+    finish(): { bad: { id: string; why: string }[]; error: string | null; got: Map<string, { type: string; body: Buffer }> } {
       if (!broken && (at !== ids.length || state !== 0 || wantMark || hdr.length > 0)) broken = "an object of this save could not be read back";
-      return { bad, error: broken };
+      return { bad, error: broken, got: broken ? new Map() : got };
+    },
+  };
+}
+
+/** The check of every reached object: `objectBatchReader` without keeping the bytes. */
+export function objectBatchVerifier(ids: readonly string[], algoOf: (id: string) => "sha1" | "sha256", nonce?: string) {
+  const rd = objectBatchReader(ids, algoOf, nonce, false);
+  return {
+    input: rd.input,
+    push: (chunk: Buffer): void => rd.push(chunk),
+    finish: (): { bad: { id: string; why: string }[]; error: string | null } => {
+      const { bad, error } = rd.finish();
+      return { bad, error };
     },
   };
 }
@@ -3574,32 +3602,24 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
         const nul = raw.indexOf(0);
         out.set(id, { type: raw.subarray(0, raw.indexOf(32)).toString("latin1"), body: raw.subarray(nul + 1) });
       }
-      const parse = (buf: Buffer) => {
-        let at = 0;
-        while (at < buf.length) {
-          const nl = buf.indexOf(10, at);
-          if (nl < 0) break;
-          const [id, type, size] = buf.subarray(at, nl).toString("latin1").split(" ");
-          if (type === "missing" || size === undefined) {
-            out.set(id!, { why: "is missing" });
-            at = nl + 1;
-            continue;
-          }
-          const n = Number(size);
-          const body = buf.subarray(nl + 1, nl + 1 + n);
-          const ok = crypto.createHash(objectAlgo).update(Buffer.concat([Buffer.from(`${type} ${n}\0`), body])).digest("hex") === id;
-          out.set(id!, ok ? { type: type!, body } : { why: "does not hash back to its id" });
-          at = nl + 1 + n + 1;
-        }
+      // The one batch reader (objectBatchReader): an end mark after each id, each answer matched to its request, a body whose length is not
+      // its header's size marks the object bad (never returned), and git's own output that is not a documented form throws.
+      const readViaGit = async (list: string[]) => {
+        const rd = objectBatchReader(list, (id) => (id.length === 64 ? "sha256" : "sha1"), undefined, true);
+        rd.push(await run(["cat-file", "--batch"], rd.input, true));
+        const res = rd.finish();
+        if (res.error) throw new Error(res.error);
+        for (const b of res.bad) out.set(b.id, { why: b.why });
+        for (const [id, g] of res.got) out.set(id, g);
       };
       if (viaGit.length > 0) {
         try {
-          parse(await run(["cat-file", "--batch"], viaGit.join("\n") + "\n", true));
+          await readViaGit(viaGit);
         } catch {
           // git stopped at an object it cannot read: each one alone, so the unreadable one is named.
           for (const id of viaGit) {
             try {
-              parse(await run(["cat-file", "--batch"], id + "\n", true));
+              await readViaGit([id]);
             } catch {
               out.set(id, { why: "cannot be read" });
             }
@@ -3865,6 +3885,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
 
     // Secret scan of what is staged (the index, not the disk): names first, then each blob up to 1 MB, read in batches.
     const skipped: { path: string; reason: string }[] = [];
+    const scanBad: { id: string; why: string }[] = [];
     const scan = files.filter((f) => f.status !== "D");
     const oids = new Map<string, string>();
     const ls = (await run(["ls-files", "--stage", "-z"])).toString("utf8").split("\0");
@@ -3903,19 +3924,16 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
       }
       if (cur.length > 0) batches.push(cur);
       for (const batch of batches) {
-        const buf = await run(["cat-file", "--batch"], batch.map((f) => oids.get(f.path)).join("\n") + "\n");
-        let at = 0;
-        const blob = new Map<string, Buffer>();
-        while (at < buf.length) {
-          const nl = buf.indexOf(10, at);
-          if (nl < 0) break;
-          const [id, , size] = buf.subarray(at, nl).toString("latin1").split(" ");
-          const n = Number(size);
-          blob.set(id!, buf.subarray(nl + 1, nl + 1 + n));
-          at = nl + 1 + n + 1;
-        }
+        // The same batch reader as every other object read. An object that is bad (wrong length, not its id) is not scanned and its bytes are not used; the check of every reached object below finds it and the save stops there (scanBad makes sure of that).
+        const rd = objectBatchReader(batch.map((f) => oids.get(f.path)!), (id) => (id.length === 64 ? "sha256" : "sha1"), undefined, true);
+        rd.push(await run(["cat-file", "--batch"], rd.input));
+        const res = rd.finish();
+        if (res.error) throw new GitRefused(`${res.error[0]!.toUpperCase()}${res.error.slice(1)}, so nothing was saved (the branch was not moved).`);
+        scanBad.push(...res.bad);
+        const blob = new Map<string, Buffer>([...res.got].map(([id, g]) => [id, g.body]));
         for (const f of batch) {
-          const content = blob.get(oids.get(f.path)!) ?? Buffer.alloc(0);
+          if (!blob.has(oids.get(f.path)!)) continue;
+          const content = blob.get(oids.get(f.path)!)!;
           const why = scanForSecret(f.path, content.length <= GIT_SCAN_MAX_BYTES ? content : null);
           if (why) skipped.push({ path: f.path, reason: why });
         }
@@ -4188,6 +4206,8 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     }
     if (checked.error) throw new GitRefused(`${checked.error[0]!.toUpperCase()}${checked.error.slice(1)}, so nothing was saved (the branch was not moved).`);
     if (checked.bad.length > 0) await settleBad(checked.bad);
+    // An object the secret scan could not read as itself was not scanned; the check above must have found it too. It did not (git answered differently the second time): nothing is saved.
+    if (scanBad.length > 0) throw new GitRefused(`Object ${scanBad[0]!.id} ${scanBad[0]!.why} when the bridge read it for the check of secrets, but not when it checked every object, so nothing was saved (the branch was not moved).`);
     // Checked: only now do the new objects enter the repo (no overwrite, never through a link).
     adoptQuarantineObjects(qDir, path.join(gitDir, "objects"), reached);
     fs.rmSync(qDir, { recursive: true, force: true });

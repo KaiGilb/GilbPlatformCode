@@ -12,7 +12,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { execFileSync, spawnSync } from "node:child_process";
-import { saveTurnToGit, objectBatchVerifier, adoptQuarantineObjects, sweepObjectFiles, objectFormatOf, clipToSentences } from "../bridge/bridge.mjs";
+import { saveTurnToGit, objectBatchVerifier, objectBatchReader, adoptQuarantineObjects, sweepObjectFiles, objectFormatOf, clipToSentences } from "../bridge/bridge.mjs";
 import { fsckOk, plainGit } from "./gitTestKit.mjs";
 
 const posix = process.platform !== "win32";
@@ -25,6 +25,41 @@ const gitIn = (cwd, args, input) =>
   execFileSync("git", ["-c", "gc.auto=0", "-c", "maintenance.auto=false", ...args], { cwd, input, encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t.invalid" } }).trim();
 const save = (t, summary = "save") => saveTurnToGit({ folder: t.proj, summary, turnId: `t${Math.random()}`, env: process.env, privateDir: t.priv });
 const objPath = (repo, id) => path.join(repo, ".git", "objects", id.slice(0, 2), id.slice(2));
+
+const readEnv = () => ({ PATH: process.env.PATH, HOME: os.tmpdir(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", LC_ALL: "C" });
+/** The running git as [major, minor] (the git the tests find first on PATH). */
+const gitVersion = () => {
+  const m = /git version (\d+)\.(\d+)/.exec(execFileSync("git", ["--version"], { encoding: "utf8", env: readEnv() }));
+  return [Number(m[1]), Number(m[2])];
+};
+/**
+ * Which copy `git cat-file --batch` prints the bytes of when a crafted pack and a good loose copy hold the same id. Recorded with
+ * real gits, same repo, same request: git 2.50.1 (Apple Git-155) prints the PACK's bytes, git 2.56.1 prints the LOOSE copy's
+ * (d4c2-2-probe-git2.50.1.txt and d4c2-2-probe-git2.56.1.txt, lines "--batch"). The probes pin 2.50.1 and 2.56.1 only; the boundary
+ * between them is taken as 2.56 (the minor of the newer probe, and the version that broke the reader on CI r8-9): a git older than 2.56
+ * must give the pack's form, a git of 2.56 or newer the loose form. No other answer passes.
+ */
+const looseFirst = () => {
+  const [ma, mi] = gitVersion();
+  return ma > 2 || (ma === 2 && mi >= 56);
+};
+/** The raw bytes of `git cat-file --batch` for one id, as text (latin1), untrimmed. */
+const rawBatch = (cwd, id) => execFileSync("git", ["cat-file", "--batch"], { cwd, input: `${id}\n`, encoding: "latin1", env: readEnv() });
+/** The exact raw answer: `<id> <type> <header size>\n<bytes>\n`, the bytes being the pack's (git < 2.56) or the loose copy's (git >= 2.56). */
+const expectPlantAnswer = (proj, id, headerSize, packBytes, looseBytes) => {
+  const v = gitVersion().join(".");
+  expect(rawBatch(proj, id), `raw --batch answer of git ${v} (${looseFirst() ? "loose form, probe git2.56.1" : "pack form, probe git2.50.1"})`).toBe(`${id} blob ${headerSize}\n${looseFirst() ? looseBytes : packBytes}\n`);
+};
+/** A copy of the repo kept outside t.d: with "pack-only" the loose copy of a.txt's blob is removed, with "loose-only" every pack file is. */
+const storeCopy = (t, which) => {
+  const dst = path.join(fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-git-d4c-copy-"))), "proj");
+  temps.push(path.dirname(dst));
+  fs.cpSync(t.proj, dst, { recursive: true });
+  const pd = path.join(dst, ".git", "objects", "pack");
+  if (which === "pack-only") fs.rmSync(objPath(dst, t.A));
+  else for (const n of fs.readdirSync(pd)) fs.rmSync(path.join(pd, n));
+  return dst;
+};
 
 /** A saved repo (a.txt, b.txt, sub/c.txt; a.txt's blob is unchanged from now on), a foreign repo X with a foreign object, and a place outside. */
 async function primed({ sha256 = false, plainFirst = false } = {}) {
@@ -524,7 +559,10 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
     // Known answers: the plant is real. The size always comes from the lying pack (15; the good copy is 6). The bytes: git up to 2.50 reads
     // the pack first (FOREIGN-PACKED); git 2.56 reads the loose copy before any pack (alpha), so there the lie shows in the size only.
     expect(plainGit(t.proj, ["cat-file", "-s", t.A])).toBe("15\n");
-    expect(["FOREIGN-PACKED\n", "alpha\n"]).toContain(plainGit(t.proj, ["cat-file", "blob", t.A]));
+    expectPlantAnswer(t.proj, t.A, 15, "FOREIGN-PACKED\n", "alpha\n"); // exact raw --batch answer, by git version (see looseFirst)
+    // The two copies alone, on copies of the store: the plant holds the foreign bytes; the loose copy holds the good ones.
+    expect(plainGit(storeCopy(t, "pack-only"), ["cat-file", "blob", t.A])).toBe("FOREIGN-PACKED\n");
+    expect(plainGit(storeCopy(t, "loose-only"), ["cat-file", "blob", t.A])).toBe("alpha\n");
     expect(fsckOk(t.proj)).toBe(false); // the plant is real: git itself finds the bad entry
     const outside = fs.readdirSync(t.d).sort();
     const xBefore = sha(fs.readFileSync(path.join(t.X, ".git", "HEAD")));
@@ -556,6 +594,59 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
     expect(fs.readFileSync(path.join(t.proj, "a.txt"), "utf8")).toBe("alpha\n");
   });
 
+  /** Every object of the repo as git prints it, to find bytes that must never have entered it. */
+  const allObjectBytes = (proj) => execFileSync("git", ["cat-file", "--batch-all-objects", "--batch"], { cwd: proj, encoding: "latin1", env: readEnv(), maxBuffer: 1 << 26 });
+  // Spec: Step.LocalCommit D4c-2 / P.Rel.NoCorruption: the blob read for the secret scan goes through the one batch reader. A NEW blob (b.txt's) sits in a
+  // crafted pack whose size (15) is not the blob's (7), and a good loose copy exists. git < 2.56 prints the pack's bytes, git >= 2.56 prints the loose
+  // bytes under the pack's size (see looseFirst). Either way the answer is refused as bad: the foreign bytes are never used, the pack is set aside,
+  // and the next save commits "beta-2\n".
+  it("a crafted pack over a good loose copy of a NEW blob, read for the secret scan: never the foreign bytes, never the next answer's bytes", async () => {
+    const t = await primed();
+    const newId = gitIn(t.proj, ["hash-object", "--stdin"], "beta-2\n");
+    liePack(t, newId); // a one-entry pack: "FOREIGN-PACKED\n" (15 bytes) under the id of beta-2's blob (7 bytes)
+    expect(plainGit(t.proj, ["cat-file", "blob", newId])).toBe("FOREIGN-PACKED\n"); // known answer: while only the pack holds it, git prints the foreign bytes
+    fs.mkdirSync(path.dirname(objPath(t.proj, newId)), { recursive: true });
+    fs.writeFileSync(objPath(t.proj, newId), zlib.deflateSync(Buffer.from("blob 7\0beta-2\n")), { mode: 0o444 }); // the good loose copy
+    expectPlantAnswer(t.proj, newId, 15, "FOREIGN-PACKED\n", "beta-2\n");
+    const { r } = await savedWithCalls(t);
+    healedOk(r);
+    expect(heldFiles(t.proj).length).toBe(2); // the crafted pack's .pack and .idx, renamed away
+    expect(packFilesOf(t.proj)).toEqual([]);
+    expect(fsckOk(t.proj)).toBe(true);
+    expect(allObjectBytes(t.proj)).not.toContain("FOREIGN-PACKED");
+    expect(plainGit(t.proj, ["cat-file", "blob", newId])).toBe("beta-2\n");
+    await nextSaveClean(t);
+    expect(allObjectBytes(t.proj)).not.toContain("FOREIGN-PACKED");
+  });
+
+  // Spec: Step.LocalCommit D4c-2 / P.Rel.NoCorruption: the parent's root tree has a lying pack entry (a blob under the tree's id). With a good loose copy
+  // the parent check (loadObjects) reads the loose file; with NO loose copy it reads through git and the one batch reader marks the bytes bad.
+  // Either way: a refusal or a heal, never a commit over the lie, never the foreign bytes read as the tree. (What happens after the first save
+  // is not asserted: on both gits tested a later git command, `add`, still reads the lying pack and the save is refused with git's own words;
+  // that is open, see the report.)
+  for (const loose of [true, false]) {
+    it(`the parent's root tree: lying pack entry, ${loose ? "good loose copy" : "no loose copy"}: the foreign bytes are never read as the tree`, async () => {
+      const t = await primed();
+      const tree = gitIn(t.proj, ["rev-parse", "HEAD^{tree}"]);
+      const treeBytes = fs.readFileSync(objPath(t.proj, tree));
+      liePack(t, tree);
+      if (!loose) fs.rmSync(objPath(t.proj, tree));
+      const { r } = await savedWithCalls(t);
+      // A refusal (the branch stays on the parent, nothing new is committed) or a heal; never a commit over the lie.
+      if (r.ok) {
+        expect(r.healed?.length ?? 0).toBeGreaterThan(0);
+        expect(fsckOk(t.proj)).toBe(true);
+        expect(allObjectBytes(t.proj)).not.toContain("FOREIGN-PACKED");
+        expect(plainGit(t.proj, ["show", "HEAD:a.txt"])).toBe("alpha\n");
+      } else {
+        expect(gitIn(t.proj, ["rev-parse", "HEAD"])).toBe(t.P);
+        expect(plainGit(t.proj, ["rev-list", "--count", "HEAD"])).toBe("1\n");
+        expect(r.reason).not.toMatch(/FOREIGN-PACKED/);
+      }
+      if (loose) expect(fs.readFileSync(objPath(t.proj, tree)).equals(treeBytes)).toBe(true); // the good loose copy was not touched
+    });
+  }
+
   // Spec: P.Rel.NoCorruption (D4c-2): the good copy of the bad object may be in ANOTHER pack, not only loose.
   it("the good copy is in another pack: the bad pack is set aside, the repo is whole", async () => {
     const t = await primed();
@@ -565,6 +656,10 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
     const lying = liePack(t, t.A);
     plantPack(t, honest);
     makeNewest(t, lying); // the lie is opened first, so it hides the good copy in the other pack
+    // The pack order took effect: the lying pack is the newer file, and with no loose copy git answers from it (on every git, so the lie is really read first).
+    const packTime = (n) => fs.statSync(path.join(t.proj, ".git", "objects", "pack", n)).mtimeMs;
+    expect(packTime(`${lying.name}.pack`)).toBeGreaterThan(packTime(`${honest.name}.pack`));
+    expect(plainGit(t.proj, ["cat-file", "blob", t.A])).toBe("FOREIGN-PACKED\n");
     const { r } = await savedWithCalls(t);
     healedOk(r);
     expect(packFilesOf(t.proj).sort()).toEqual([`${honest.name}.idx`, `${honest.name}.pack`].sort());
@@ -608,8 +703,10 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
     const delta = Buffer.concat([Buffer.from([6, 11, 0x90, 6, 5]), Buffer.from("EXTRA")]); // copy all 6 base bytes, then insert EXTRA
     const deltaRaw = Buffer.concat([entryHead(7, delta.length), Buffer.from(t.A, "hex"), zlib.deflateSync(delta)]);
     plantPack(t, buildPack([{ id: t.A, raw: baseRaw }, { id: D, raw: deltaRaw }]));
-    // Known answers: the plant works. A has a loose copy: git up to 2.50 reads the pack first (FORGED), git 2.56 the loose copy (alpha); D has only the pack.
-    expect(["FORGED", "alpha\n"]).toContain(plainGit(t.proj, ["cat-file", "blob", t.A]));
+    // Known answers: the plant works. A has a loose copy; its header size is 6 in both copies. git < 2.56 prints the pack's FORGED, git >= 2.56 the loose copy's alpha (see looseFirst); D has only the pack.
+    expectPlantAnswer(t.proj, t.A, 6, "FORGED", "alpha\n");
+    expect(plainGit(storeCopy(t, "pack-only"), ["cat-file", "blob", t.A])).toBe("FORGED");
+    expect(plainGit(storeCopy(t, "loose-only"), ["cat-file", "blob", t.A])).toBe("alpha\n");
     expect(plainGit(t.proj, ["cat-file", "blob", D])).toBe("FORGEDEXTRA");
     expect(fsckOk(t.proj)).toBe(false);
     const gb = gitBytes(t.proj);
@@ -911,6 +1008,33 @@ describe("D4c units", () => {
         expect(r.bad.map((x) => `${x.id.slice(0, 6)}:${x.why}`), `git ${gitVer}`).toEqual([`4a5800:${whyA}`, "000000:is missing"]);
       }
     }
+  });
+  // Spec: Step.LocalCommit D4c-2 / P.Rel.NoCorruption: objectBatchReader (the one reader behind the check of reached objects, loadObjects and the blob read for the
+  // secret scan) with the bytes kept. The recorded answers of git 2.50.1 and 2.56.1 (probe files d4c2-2-probe-git2.50.1.txt, ...2.56.1.txt): the lying
+  // blob A is bad and its bytes are NOT returned (not the pack's FOREIGN-PACKED, not the loose "alpha\n" under a size that is not its own); B comes back
+  // with exactly its own bytes, whatever the chunking, and no byte of an end line or of the next answer sits in any body.
+  it("objectBatchReader keeps the bytes of a good object only: the recorded answers of git 2.50.1 and git 2.56.1", () => {
+    const NONCE = "0123456789abcdef0123456789abcdef";
+    const A = "4a58007052a65fbc2fc3f910f2855f45a4058e74";
+    const B = "65b2df87f7df3aeedef04be96703e55ac19c2cfb";
+    const Z = "0".repeat(40);
+    for (const body of ["FOREIGN-PACKED\n", "alpha\n"]) {
+      const buf = Buffer.from(`${A} blob 15\n${body}\ngilb-end-${NONCE}-0 missing\n${B} blob 5\nbeta\n\ngilb-end-${NONCE}-1 missing\n${Z} missing\ngilb-end-${NONCE}-2 missing\n`, "latin1");
+      for (const step of [1, 5, buf.length]) {
+        const rd = objectBatchReader([A, B, Z], () => "sha1", NONCE, true);
+        for (let i = 0; i < buf.length; i += step) rd.push(buf.subarray(i, i + step));
+        const r = rd.finish();
+        expect(r.error, JSON.stringify(body)).toBeNull();
+        expect([...r.got.keys()], JSON.stringify(body)).toEqual([B]);
+        expect(r.got.get(B).body.toString("latin1")).toBe("beta\n");
+        expect(r.got.get(B).type).toBe("blob");
+        expect(r.bad.map((x) => x.id.slice(0, 6))).toEqual(["4a5800", "000000"]);
+      }
+    }
+    // The known right answer passes and its bytes come back whole.
+    const ok = objectBatchReader([A], () => "sha1", NONCE, true);
+    ok.push(Buffer.from(`${A} blob 6\nalpha\n\ngilb-end-${NONCE}-0 missing\n`, "latin1"));
+    expect([...ok.finish().got.get(A).body]).toEqual([...Buffer.from("alpha\n")]);
   });
   // Spec: Step.LocalCommit D4c / CI r8-9 — an answer that is not the one asked for, or not a documented form, is a refusal that quotes git.
   it("objectBatchVerifier: a wrong id, an unknown answer form, a missing end line or extra output refuses and quotes git", () => {
