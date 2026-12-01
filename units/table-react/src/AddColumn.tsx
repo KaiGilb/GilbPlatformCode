@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
+import { withoutInvisible } from "./blankName";
 
 /** A field the person may add as a column, as the host's search found it. */
 export interface ColumnCandidate {
@@ -9,17 +10,38 @@ export interface ColumnCandidate {
   text?: string;
 }
 
+/** What the host gives to make a NEW field when none found fits. Absent: the panel offers nothing new (as in 0.8.x). */
+export interface AddColumnCreate {
+  /** A sentence: why a new field cannot be made now. A string turns the action off and is shown. */
+  disabledReason?: string | null;
+  /** Make the field and add it as a column. Resolves when the column is added; rejects with an Error whose message is shown. */
+  run: (input: { label: string; meaning: string }) => Promise<void>;
+}
+
 /** What the host gives the "Add a column" button (`TableEditing.addColumn`). */
 export interface AddColumnHost {
   search: (query: string) => Promise<{ candidates: ColumnCandidate[] }>;
   add: (candidate: ColumnCandidate) => Promise<void>;
   disabledReason?: string | null;
+  create?: AddColumnCreate;
 }
 
 const DEBOUNCE_MS = 250;
 const MIN_QUERY = 2;
 const TEXT_LIMIT = 140;
 const PANEL_WIDTH = 340;
+const NAME_MAX = 80;
+const MEANING_MAX = 200;
+const SHARED_LINE = "A new field's name and meaning are shared: everyone on GilbPlatform can see and use them. Do not put private words in them.";
+
+/** The first reason a new field's name or meaning cannot be sent, or null when both can. */
+function whyNot(name: string, meaning: string): string | null {
+  if (name.length < 1) return "Give the field a name.";
+  if (name.length > NAME_MAX) return "The name can be at most 80 characters.";
+  if (meaning.length < 1) return "Say in one line what it means.";
+  if (meaning.length > MEANING_MAX) return "The meaning can be at most 200 characters.";
+  return null;
+}
 
 /** The words a rejection carries, or a fallback when it carries none. */
 function messageOf(e: unknown, fallback: string): string {
@@ -50,11 +72,20 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
   const [active, setActive] = useState(-1);
   const [adding, setAdding] = useState<ColumnCandidate | null>(null);
   const [addError, setAddError] = useState<string | null>(null);
+  const [mode, setMode] = useState<"find" | "new">("find");
+  const [newName, setNewName] = useState("");
+  const [newMeaning, setNewMeaning] = useState("");
+  const [making, setMaking] = useState<string | null>(null);
+  const [makeError, setMakeError] = useState<string | null>(null);
   const [pos, setPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const uid = useId();
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const nameRef = useRef<HTMLInputElement | null>(null);
+  const meaningRef = useRef<HTMLInputElement | null>(null);
+  const runSeq = useRef(0);
+  const making_ = useRef(false);
   const seq = useRef(0);
   const inFlight = useRef(false);
   const alive = useRef(true);
@@ -82,12 +113,19 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
     setFound({ kind: "none" });
     setActive(-1);
     setAddError(null);
+    // A run that is still going is not cancelled, but its settle is never heard again.
+    runSeq.current++;
+    making_.current = false;
+    setMode("find");
+    setNewName("");
+    setNewMeaning("");
+    setMaking(null);
+    setMakeError(null);
   }, []);
 
   useLayoutEffect(() => {
     if (!open) return;
     place();
-    inputRef.current?.focus();
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     return () => {
@@ -95,6 +133,17 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
       window.removeEventListener("scroll", place, true);
     };
   }, [open, place]);
+
+  // The focus follows the mode: the search box in find mode, the meaning in the form.
+  useLayoutEffect(() => {
+    if (!open) return;
+    (mode === "new" ? meaningRef.current : inputRef.current)?.focus();
+  }, [open, mode]);
+
+  // A refused make puts the focus back on the name, once its box is enabled again.
+  useLayoutEffect(() => {
+    if (makeError !== null) nameRef.current?.focus();
+  }, [makeError]);
 
   // A click outside the panel and its button closes it without adding anything.
   useEffect(() => {
@@ -185,6 +234,40 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
     );
   };
 
+  const cleanName = withoutInvisible(newName).trim();
+  const cleanMeaning = newMeaning.trim();
+  const invalidWhy = whyNot(cleanName, cleanMeaning);
+
+  const make = () => {
+    if (making_.current || whyNot(cleanName, cleanMeaning) !== null) return;
+    const run = hostRef.current.create?.run;
+    if (!run) return;
+    making_.current = true;
+    const mine = ++runSeq.current;
+    setMaking(cleanName);
+    setMakeError(null);
+    let done: Promise<void>;
+    try {
+      done = Promise.resolve(run({ label: cleanName, meaning: cleanMeaning }));
+    } catch (e) {
+      done = Promise.reject(e);
+    }
+    done.then(
+      () => {
+        if (!alive.current || runSeq.current !== mine) return;
+        making_.current = false;
+        close();
+        buttonRef.current?.focus();
+      },
+      (e: unknown) => {
+        if (!alive.current || runSeq.current !== mine) return;
+        making_.current = false;
+        setMaking(null);
+        setMakeError(messageOf(e, "The field could not be made."));
+      },
+    );
+  };
+
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     // Keys typed here are never the grid's (no cell selection, no row opened by Space).
     e.stopPropagation();
@@ -193,6 +276,12 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
       e.preventDefault();
       close();
       buttonRef.current?.focus();
+    } else if (mode === "new") {
+      // Enter in either text box sends the form when it is valid; on a button it keeps its own meaning.
+      if (e.key === "Enter" && (e.target as HTMLElement).tagName === "INPUT") {
+        e.preventDefault();
+        make();
+      }
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
       if (candidates.length > 0) setActive((a) => Math.min(candidates.length - 1, a + 1));
@@ -236,11 +325,13 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
                 const t = e.target as HTMLElement;
                 if (t.closest("input, button, [role='option']")) return;
                 e.preventDefault();
-                inputRef.current?.focus();
+                (mode === "new" ? meaningRef : inputRef).current?.focus();
               }}
               className="rounded-[var(--r-md,6px)] border border-[var(--line)] bg-[var(--surface)] p-2 text-[13px] text-[var(--ink)] shadow-lg"
               style={{ position: "fixed", top: pos.top, left: pos.left, width: PANEL_WIDTH, maxWidth: "calc(100vw - 16px)", zIndex: 60 }}
             >
+              {mode === "find" ? (
+                <>
               <input
                 ref={inputRef}
                 type="text"
@@ -266,7 +357,7 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
                 ) : null}
                 {found.kind === "list" && found.candidates.length === 0 ? (
                   <div data-testid="add-column-none" className="px-1 py-1 text-[12px] text-[var(--ink-soft)]">
-                    {`No live field is named “${found.query}”. New names come with a later step.`}
+                    {`No live field is named “${found.query}”.` + (addColumn.create ? "" : " New names come with a later step.")}
                   </div>
                 ) : null}
                 {candidates.map((c, i) => (
@@ -289,6 +380,96 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
                   </div>
                 ))}
               </div>
+                  {found.kind === "list" && addColumn.create ? (
+                    <div className="px-1 pt-1">
+                      <button
+                        type="button"
+                        data-testid="add-column-new"
+                        disabled={typeof addColumn.create.disabledReason === "string"}
+                        onClick={() => {
+                          setNewName(found.query);
+                          setNewMeaning("");
+                          setMakeError(null);
+                          setMode("new");
+                        }}
+                        className="w-full rounded-[var(--r-sm)] border border-[var(--line)] px-2 py-1 text-left text-[12px] disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {(found.candidates.length === 0 ? "" : "None of these? ") + `Make “${found.query}” a new field…`}
+                      </button>
+                      {typeof addColumn.create.disabledReason === "string" ? (
+                        <div data-testid="add-column-new-off" className="pt-1 text-[12px] text-[var(--ink-soft)]">
+                          {addColumn.create.disabledReason}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
+              ) : (
+                <div data-testid="add-column-new-form">
+                  <div data-testid="add-column-new-shared" className="px-1 pb-1 text-[12px] text-[var(--ink-soft)]">
+                    {SHARED_LINE}
+                  </div>
+                  <input
+                    ref={nameRef}
+                    type="text"
+                    aria-label="New field name"
+                    data-testid="add-column-new-name"
+                    value={newName}
+                    disabled={making !== null}
+                    onChange={(e) => setNewName(e.target.value)}
+                    className="mb-1 h-[30px] w-full min-w-0 rounded-[var(--r-sm)] border border-[var(--line)] bg-transparent px-2 text-[13px] outline-none"
+                  />
+                  <input
+                    ref={meaningRef}
+                    type="text"
+                    aria-label="What it means"
+                    data-testid="add-column-new-meaning"
+                    placeholder="One line, e.g. whether a person is single, married or widowed"
+                    value={newMeaning}
+                    disabled={making !== null}
+                    onChange={(e) => setNewMeaning(e.target.value)}
+                    className="h-[30px] w-full min-w-0 rounded-[var(--r-sm)] border border-[var(--line)] bg-transparent px-2 text-[13px] outline-none"
+                  />
+                  {invalidWhy !== null && making === null ? (
+                    <div data-testid="add-column-new-why" className="px-1 pt-1 text-[12px] text-[var(--ink-soft)]">
+                      {invalidWhy}
+                    </div>
+                  ) : null}
+                  {making !== null ? (
+                    <div role="status" data-testid="add-column-new-working" className="px-1 pt-1 text-[12px] text-[var(--ink-soft)]">
+                      {`Making “${making}”… This can take a minute.`}
+                    </div>
+                  ) : null}
+                  {makeError !== null ? (
+                    <div role="alert" data-testid="add-column-new-error" className="px-1 pt-1 text-[12px] text-[var(--bad,#9c4438)]">
+                      {makeError}
+                    </div>
+                  ) : null}
+                  <div className="flex justify-end gap-1 pt-2">
+                    <button
+                      type="button"
+                      data-testid="add-column-new-back"
+                      disabled={making !== null}
+                      onClick={() => {
+                        setMakeError(null);
+                        setMode("find");
+                      }}
+                      className="rounded-[var(--r-sm)] border border-[var(--line)] px-2 py-1 text-[12px] disabled:opacity-50"
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="add-column-new-submit"
+                      disabled={invalidWhy !== null || making !== null}
+                      onClick={make}
+                      className="rounded-[var(--r-sm)] border border-[var(--line)] px-2 py-1 text-[12px] font-semibold disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Make field
+                    </button>
+                  </div>
+                </div>
+              )}
               {adding ? <div className="px-1 pt-1 text-[12px] text-[var(--ink-soft)]">{`Adding ${adding.label}…`}</div> : null}
               {addError !== null ? (
                 <div role="alert" data-testid="add-column-error" className="px-1 pt-1 text-[12px] text-[var(--bad,#9c4438)]">
