@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { execFileSync } from "node:child_process";
 import { saveTurnToGit } from "../bridge/bridge.mjs";
 import { fsckOk, plainGit } from "./gitTestKit.mjs";
@@ -79,6 +80,29 @@ const expectSymlinkTo = (p, target) => {
 };
 const allObjectBytes = (proj) => String(execFileSync("git", ["cat-file", "--batch-all-objects", "--batch"], { cwd: proj, encoding: "latin1", maxBuffer: 1 << 26, env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" } }));
 
+/** True when the two names are one file (the same device and file number). */
+const sharesInode = (a, b) => {
+  const x = fs.statSync(a, { bigint: true });
+  const y = fs.statSync(b, { bigint: true });
+  return x.ino === y.ino && x.dev === y.dev;
+};
+const gitRaw = (cwd, args) => execFileSync("git", ["-c", "gc.auto=0", "-c", "maintenance.auto=false", ...args], { cwd, maxBuffer: 1 << 26, env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" } }); // a Buffer
+const blobId = (bytes) => crypto.createHash("sha1").update(Buffer.concat([Buffer.from(`blob ${bytes.length}\0`), bytes])).digest("hex");
+/**
+ * What a heal must leave (B, the hard-link rule): the object's bytes, read with git cat-file as a Buffer, hash back to its name; the loose file itself, inflated here, hashes back
+ * too; fsck is clean; the file outside the repo is byte for byte what it was before the save; and the object file no longer shares a file with it (link count 1, another inode).
+ */
+function expectHealedObject(t, id, outsidePath, outsideBefore) {
+  const viaGit = gitRaw(t.proj, ["cat-file", "blob", id]);
+  expect(blobId(viaGit), "git cat-file's bytes hash to the object's name").toBe(id);
+  const loose = zlib.inflateSync(fs.readFileSync(t.aPath));
+  expect(crypto.createHash("sha1").update(loose).digest("hex"), "the loose file inflates to bytes that hash to its name").toBe(id);
+  expect(fsckOk(t.proj), "git fsck is clean").toBe(true);
+  expect(fs.readFileSync(outsidePath).equals(outsideBefore), "the file outside the repo is byte for byte the same").toBe(true);
+  expect(fs.lstatSync(t.aPath).nlink, "the object file has its own inode").toBe(1);
+  expect(sharesInode(t.aPath, outsidePath), "the object file is no longer the outside file").toBe(false);
+}
+
 describe("D4b: an unchanged file's blob (held by the parent) replaced by a link to foreign bytes", () => {
   // Spec: Step 1 (automatic local commit), D4b / P.Rel.NoCorruption. What the save does with a planted object is the D4c contract (see gitSave.d4c.test.mjs, "D4c sweep" and
   // "D4c links and planted names"): the foreign bytes are never in a commit, nothing outside the repo is written, the bad name is set aside in .git/gilb-quarantine, a good copy
@@ -97,6 +121,8 @@ describe("D4b: an unchanged file's blob (held by the parent) replaced by a link 
       fs.rmSync(t.aPath, { force: true });
       const foreign = plant(t);
       expect(fs.readFileSync(t.aPath).equals(good), "the plant replaced the blob's bytes").toBe(false);
+      if (kind === "a hard link") expect(sharesInode(t.aPath, foreign), "known answer: before the save the object file IS the outside file").toBe(true);
+      const outsideBefore = fs.readFileSync(foreign);
       const before = outsideBytes(t);
       fs.writeFileSync(path.join(t.proj, "b.txt"), "bee\n"); // only b.txt changes; a.txt is unchanged
       const r = await saveTurnToGit({ folder: t.proj, summary: "second", turnId: "t2", env: process.env, privateDir: t.priv });
@@ -105,6 +131,7 @@ describe("D4b: an unchanged file's blob (held by the parent) replaced by a link 
       expect(plainGit(t.proj, ["rev-parse", "HEAD^"]).trim()).toBe(t.tip); // the branch moved once, over the healed repo
       expect(outsideBytes(t)).toBe(before); // nothing outside changed (only the planted name was set aside)
       expect(fs.existsSync(foreign)).toBe(true);
+      expectHealedObject(t, t.aId, foreign, outsideBefore);
       // Healed: a.txt's blob is a plain file again with its own bytes, the repo is valid, and the foreign bytes are in no object.
       expect(fs.lstatSync(t.aPath).isFile()).toBe(true);
       expect(fs.lstatSync(t.aPath).nlink).toBe(1);
@@ -131,9 +158,11 @@ describe("D4b: an unchanged file's blob (held by the parent) replaced by a link 
     expect(fs.lstatSync(t.aPath).nlink, "a plain copy, not a link").toBe(1);
     expect(fs.readFileSync(t.aPath).equals(fs.readFileSync(foreign)), "the plant is in place").toBe(true);
     expect(fs.readFileSync(t.aPath).equals(good)).toBe(false);
+    const outsideBefore = fs.readFileSync(foreign);
     fs.writeFileSync(path.join(t.proj, "b.txt"), "bee\n");
     const r = await saveTurnToGit({ folder: t.proj, summary: "second", turnId: "t2", env: process.env, privateDir: t.priv });
     expect(r.ok, r.reason).toBe(true);
+    expectHealedObject(t, t.aId, foreign, outsideBefore);
     expect(r.healed?.join(" ") ?? "").toMatch(/does not hash back|is missing/);
     expect(plainGit(t.proj, ["rev-parse", "HEAD^"]).trim()).toBe(t.tip);
     expect(plainGit(t.proj, ["cat-file", "blob", t.aId])).toBe("a\n");
@@ -141,6 +170,41 @@ describe("D4b: an unchanged file's blob (held by the parent) replaced by a link 
     expect(plainGit(t.proj, ["show", "HEAD:a.txt"])).toBe("a\n");
     expect(fsckOk(t.proj)).toBe(true);
   });
+});
+
+describe("D4b: a hard-linked object that no checked copy can replace is refused", () => {
+  // Spec: Step 1 (automatic local commit), D4b / P.Rel.NoCorruption (B, the hard-link rule): a linked object's bytes are never read, reused or written through. The only good copy is made from the
+  // work-tree file and hashed back to the object's name. When the work-tree file changed or is gone, no checked copy exists: the save is refused with a reason, the branch does not move,
+  // the file outside the repo keeps its bytes, and the foreign bytes are in no object. (The same plant with the file as it was is healed: see the cases above, which are the known answer.)
+  const worktreeCases = [
+    ["the work-tree file changed after the save", (t) => fs.writeFileSync(path.join(t.proj, "a.txt"), "a changed\n")],
+    ["the work-tree file is missing", (t) => fs.rmSync(path.join(t.proj, "a.txt"))],
+  ];
+  const plants = [
+    ["another repo's object", foreignObject],
+    ["a plain outside file", plainOutside],
+  ];
+  for (const [why, change] of worktreeCases) {
+    for (const [target, make] of plants) {
+      it(`a hard link to ${target}, and ${why}: refused, the branch does not move, nothing outside changes`, async () => {
+        const t = await primed();
+        fs.rmSync(t.aPath, { force: true });
+        const foreign = make(t);
+        fs.linkSync(foreign, t.aPath);
+        expectHardLinked(t.aPath, foreign);
+        const outsideBefore = fs.readFileSync(foreign);
+        const before = outsideBytes(t);
+        change(t);
+        const r = await saveTurnToGit({ folder: t.proj, summary: "second", turnId: "t2", env: process.env, privateDir: t.priv });
+        expect(r.ok, "no checked copy can be made, so the save is refused").toBe(false);
+        expect(r.reason).toMatch(/no good copy/);
+        expect(plainGit(t.proj, ["rev-parse", "HEAD"]).trim()).toBe(t.tip);
+        expect(fs.readFileSync(foreign).equals(outsideBefore)).toBe(true);
+        expect(outsideBytes(t)).toBe(before);
+        expect(allObjectBytes(t.proj)).not.toMatch(/FOREIGN SECRET CONTENT|VICTIM/);
+      });
+    }
+  }
 });
 
 describe("a pack entry whose content does not hash to its id is never committed (the packed-object check)", () => {
