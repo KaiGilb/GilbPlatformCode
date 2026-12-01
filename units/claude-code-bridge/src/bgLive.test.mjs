@@ -547,3 +547,122 @@ describe("a finished turn's log is kept until it is read", () => {
     for (const id of ids.slice(2)) expect((await attach(id, 0)).status).toBe(200);
   }, 60000);
 });
+
+// Batch A3: three gaps found in Batch B, and the older-bridge case. All on the stand-ins (MOCK).
+const REF = "abcdefghij0123456789"; // 20 characters of the clientRef alphabet
+const cancelRef = (clientRef, s = secret) => fetch(`${base}/v1/turn/cancel`, { method: "POST", headers: headers(s), body: JSON.stringify({ clientRef }) });
+const postRaw = (body, s = secret) => fetch(`${base}/v1/turn`, { method: "POST", headers: headers(s), body: JSON.stringify({ system: "s", prompt: "work", mode: "code", live: true, ...body }) });
+
+describe("Batch A3: Stop by clientRef, turn_end after an error, the turn-result line, hello", () => {
+  // Spec: Background job runtime — A9 Stop (the page stops a turn it cannot name yet, by its own clientRef).
+  it("A3-1 a live turn is stopped by clientRef after turn_started: the process group is gone and the turn leaves /v1/turns", async () => {
+    await start({ env: { FAKE_STREAM_FIRST: "bg", FAKE_STREAM_IGNORETERM: "1" }, opts: { killGraceMs: 1500 } });
+    const t = await startTurn("work", { clientRef: REF });
+    await until(() => t.of("bg_status").length > 0);
+    ctl({ cmd: "spawn" });
+    const g = await until(() => rows("grandchildren")[0]);
+    await until(() => rows("grandchild-ready").length === 1); // its SIGTERM handler is in place
+    const claudePid = rows("run")[0].pid;
+    expect((await listed()).map((x) => x.id ?? x.turnId)).toContain(t.turnId);
+    expect((await (await cancelRef(REF)).json()).cancelled).toBe(true);
+    await until(() => rows("grandchild-sigterm").length === 1, 1000); // the group signal reached the grandchild
+    await until(() => !alive(claudePid) && !alive(g.sleepPid) && !alive(g.trapPid), 6000);
+    await until(async () => !(await listed()).some((x) => (x.id ?? x.turnId) === t.turnId));
+    expect(stops("cancel")).toHaveLength(1);
+  });
+
+  // Spec: Background job runtime — A9 Stop: a Stop that reaches the bridge before the turn is registered is not lost.
+  it("A3-2 a Stop by clientRef BEFORE the POST: the POST is refused 409 TurnCancelled and nothing is spawned", async () => {
+    await start();
+    expect((await (await cancelRef(REF)).json()).cancelled).toBe(false); // nothing to stop yet
+    const r = await postRaw({ clientRef: REF });
+    expect(r.status).toBe(409);
+    expect(await r.json()).toEqual({ error: "This turn was stopped.", code: "TurnCancelled" });
+    await sleep(400);
+    expect(rows("boot")).toHaveLength(0); // the stand-in writes a boot row the moment it starts: none
+    expect(await listed()).toEqual([]);
+    // 60 s later the memory is gone (fake clock): the same clientRef is a fresh turn.
+    clock.t += 61_000;
+    const again = await postRaw({ clientRef: REF });
+    expect(again.status).toBe(200);
+    const t = readFrames(again);
+    opened.push(t);
+    await until(() => t.of("turn_started").length === 1);
+    await cancelRef(REF);
+  });
+
+  // Spec: Background job runtime — A9 Stop: only the pairing that started the turn may stop it.
+  it("A3-3 another pairing's clientRef does not stop the turn", async () => {
+    await start({ env: { FAKE_STREAM_FIRST: "bg" } });
+    const t = await startTurn("work", { clientRef: REF });
+    const other = await pair(bridge);
+    expect((await (await cancelRef(REF, other)).json()).cancelled).toBe(false);
+    await sleep(300);
+    expect((await listed()).map((x) => x.id ?? x.turnId)).toContain(t.turnId);
+    expect(stops("cancel")).toHaveLength(0);
+    // and the other pairing's Stop did not poison this pairing's own use of the reference: its POST would be refused only for the OTHER pairing
+    expect((await (await cancelRef(REF)).json()).cancelled).toBe(true);
+  });
+
+  it("A3-4 a clientRef that is not 16-64 of A-Za-z0-9_- is a 400, on the POST and on the cancel", async () => {
+    await start();
+    for (const bad of ["short", "has space has space!!", "x".repeat(65), 5, null, ""]) {
+      const r = await postRaw({ clientRef: bad });
+      expect(r.status).toBe(400);
+      expect((await r.json()).error).toBe("clientRef is not valid.");
+    }
+    expect((await cancelRef("short")).status).toBe(400);
+    expect(rows("boot")).toHaveLength(0);
+  });
+
+  // Spec: Background job runtime — A3 `turn_end` closes every turn the page reads.
+  it("A3-6 a bridge failure inside a live turn: the frames end `error`, then `turn_end` with reason \"error\"", async () => {
+    await start({ opts: { beforeSpawn: () => { throw new Error("boom"); } } });
+    const t = await startTurn();
+    await until(() => t.ended);
+    const names = t.frames.map((x) => x.event);
+    expect(names.slice(-2)).toEqual(["error", "turn_end"]);
+    expect(t.of("error")[0].data.message).toContain("The bridge failed: boom");
+    expect(t.of("turn_end")).toHaveLength(1);
+    expect(t.of("turn_end")[0].data).toEqual({ code: null, signal: null, reason: "error" });
+  });
+
+  // Spec: Background job runtime — V1 Reply.Promptness is measured from this line (the CLI's result as the bridge read it) to the text in the chat.
+  it("A3-8 a live turn logs one `turn-result` line per message frame, with that frame's seq", async () => {
+    await start({ env: { FAKE_STREAM_FIRST: "bg" } });
+    const t = await startTurn();
+    await until(() => messages(t).length === 1);
+    ctl({ cmd: "emit", lines: ["task_notification_completed", "background_tasks_changed_empty"] });
+    ctl({ cmd: "init" });
+    ctl({ cmd: "result", text: "the agent finished" });
+    await until(() => messages(t).length === 2);
+    const msgSeqs = t.of("message").map((x) => x.id);
+    const got = lines.filter((l) => l.startsWith("turn-result "));
+    expect(got).toHaveLength(2);
+    got.forEach((l, i) => {
+      const m = /^turn-result turnId=(\S+) seq=(\d+) ms=(\d+)$/.exec(l);
+      expect(m).not.toBeNull();
+      expect(m[1]).toBe(t.turnId);
+      expect(Number(m[2])).toBe(msgSeqs[i]);
+      expect(Math.abs(Number(m[3]) - Date.now())).toBeLessThan(20_000);
+    });
+    await cancel(t.turnId);
+  });
+
+  it("A3-8b a one-shot turn (no live:true) logs no `turn-result` line", async () => {
+    await start({ bin: ONESHOT, env: {} });
+    const t = await startTurn("hi", { live: false });
+    await until(() => t.ended && t.of("message").length >= 1, 15000);
+    expect(lines.filter((l) => l.startsWith("turn-result "))).toEqual([]);
+  });
+
+  // Spec: Background job runtime — an older page or client asks the bridge what it can do before it asks for a live turn.
+  it("A3-9 GET /v1/hello carries liveTurns: true for a paired caller (not unpaired, not when live input is off)", async () => {
+    await start();
+    expect((await (await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } })).json()).liveTurns).toBe(true);
+    expect((await (await fetch(`${base}/v1/hello`)).json()).liveTurns).toBeUndefined(); // the unpaired hello is the 0.3.22 answer
+    await bridge.close();
+    await start({ bin: ONESHOT, opts: { liveInput: false } });
+    expect((await (await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } })).json()).liveTurns).toBeUndefined();
+  });
+});

@@ -7051,6 +7051,8 @@ export class TurnLog {
     /** Says the page has every event up to `seq` (a GET with `after=seq`): a message at or below it may now be evicted like any other. */
     ack(seq) { if (seq > this.acked)
         this.acked = seq; }
+    /** True when an event of this name is in the log (an evicted one is not searched). */
+    has(event) { return this.events.some((e) => e.event === event); }
     /** True when the page has the newest event, i.e. nothing is left to read. */
     get read() { return this.acked >= this.last; }
     /**
@@ -7090,6 +7092,11 @@ const MAX_TURNS_AT_ONCE = 4;
 export const MAX_HANDOFFS_AT_ONCE = 4;
 /** `parentCallId` on a nested turn: the bridge's own id for the relayed call that asked. */
 const PARENT_CALL_ID = /^[0-9a-f]{16}$/;
+/** A page's own reference for a turn it is about to start (POST /v1/turn `clientRef`). */
+const CLIENT_REF = /^[A-Za-z0-9_-]{16,64}$/;
+/** How long a Stop for a clientRef is remembered (ms), and how many per pairing. */
+const CANCELLED_REF_MS = 60_000;
+const CANCELLED_REF_MAX = 100;
 // A person turn and every hand-off it opens (a nested `claude -p`) draw on ONE budget of tool calls, as /base/ai/chat's
 // turn and its hops draw on one round ceiling (the server's Claude Code route allows the same 600 and refuses past it).
 export const TURN_MAX_TOOL_CALLS = 600;
@@ -10563,7 +10570,14 @@ export function createBridge(opts = {}) {
             return json(res, 400, { error: "That effort is not allowed." });
         if (body.delegateCoding !== undefined && (typeof body.delegateCoding !== "boolean" || (body.mode !== "code" && body.delegateCoding)))
             return json(res, 400, { error: typeof body.delegateCoding === "boolean" ? "delegateCoding is only for code turns." : BAD_REQUEST });
+        // A random reference the page makes before it posts, so it can Stop a turn it cannot name yet (it has not read `turn_started`).
+        if (body.clientRef !== undefined && !(typeof body.clientRef === "string" && CLIENT_REF.test(body.clientRef)))
+            return json(res, 400, { error: "clientRef is not valid." });
+        const clientRef = typeof body.clientRef === "string" ? body.clientRef : "";
         const me = callerKey(req);
+        // WHY here and again before the turn is registered: the Stop for this clientRef may have arrived while this request was still being read, or while the folder snapshot ran.
+        if (clientRef && refCancelled(me, clientRef))
+            return json(res, 409, { error: "This turn was stopped.", code: "TurnCancelled" });
         const isCode = body.mode === "code";
         let proj = null;
         if (isCode) {
@@ -10658,6 +10672,8 @@ export function createBridge(opts = {}) {
         }
         if (updating())
             return json(res, 409, UPDATING); // an update began while this request was read; no await from here to the turn being registered
+        if (clientRef && refCancelled(me, clientRef))
+            return json(res, 409, { error: "This turn was stopped.", code: "TurnCancelled" });
         const turn = {
             id: crypto.randomBytes(8).toString("hex"),
             images: imgCheck.images,
@@ -10693,6 +10709,7 @@ export function createBridge(opts = {}) {
             toolCalls: 0,
             handoffCount: 0,
             cancelRequested: false,
+            ...(clientRef ? { clientRef } : {}),
             // Background job runtime: a code turn keeps its CLI session open, numbers its events and lets the page leave and come back.
             // Only a page that asks for it (`live: true`, a page that can re-attach) gets a live turn; an older page keeps the one-shot turn that ends with its request.
             ...(isCode && !parent && liveInputOn && body.live === true ? { live: { log: new TurnLog(opts.liveLog?.maxEvents, opts.liveLog?.maxBytes), attached: new Set(), bg: new Map(), all: new Set(), awaitingResult: false, pending: [], answers: 0, progressAt: -Infinity, cliStopLine: "", stdinClosed: false, resultSeen: false, lastEventAt: now() } } : {}),
@@ -10828,7 +10845,15 @@ export function createBridge(opts = {}) {
             }
         };
         // A live turn shows each result when the CLI writes it (V1), after the folder's changes so far.
-        const onResult = L ? (ev, info) => { sendFilesChanged(); sendAnswer(ev, info.model, info.lastStep, info.sessionId); } : undefined;
+        // `turn-result` (live turns only) is what makes V1 measurable: the time the bridge read the CLI's result line, and the seq of the `message` it became.
+        // The time is taken before the folder snapshot (sendFilesChanged), which can be slow and is not part of what the CLI took.
+        const onResult = L ? (ev, info) => {
+            const readAt = Date.now();
+            sendFilesChanged();
+            sendAnswer(ev, info.model, info.lastStep, info.sessionId);
+            if (!ev.is_error)
+                log(`turn-result turnId=${turn.id} seq=${L.log.last} ms=${readAt}`);
+        } : undefined;
         try {
             // A resumed session already holds the thread. A new one is given the earlier turns as text.
             const history = !parent && typeof body.history === "string" ? body.history.slice(0, 60000) : "";
@@ -10859,6 +10884,9 @@ export function createBridge(opts = {}) {
         }
         catch (e) {
             send("error", { message: `The bridge failed: ${e?.message ?? e}` });
+            // A live page reads until `turn_end`; after an error it would otherwise wait for an end that never comes.
+            if (L && !L.log.has("turn_end"))
+                send("turn_end", { code: L.exit?.code ?? null, signal: L.exit?.signal ?? null, reason: "error" });
         }
         finally {
             finish();
@@ -10957,6 +10985,41 @@ export function createBridge(opts = {}) {
      * @param folder One folder (a project, or the code folder itself): its path and its device:inode, or nothing for any folder.
      * @returns The code turn in the table that runs there, `true` for a live child whose turn has left the table, or null when there is none.
      */
+    /**
+     * Stops that named a clientRef before a turn with that clientRef existed, per pairing (the SHA-256 of its secret), oldest first.
+     * WHY: a page that aborts before it has read `turn_started` posts its Stop while the POST /v1/turn may still be being read or checked;
+     * with nothing to find, that Stop would be lost and the job would then start and run unseen. So the Stop is remembered for 60 s (at most 100 per
+     * pairing, oldest dropped) and a POST /v1/turn that names the same clientRef is refused at once. Per pairing, so no other pairing can use it.
+     */
+    const cancelledRefs = new Map();
+    const refCancelled = (owner, ref) => {
+        const m = cancelledRefs.get(owner);
+        if (!m)
+            return false;
+        const at = m.get(ref);
+        if (at === undefined)
+            return false;
+        if (now() - at > CANCELLED_REF_MS) {
+            m.delete(ref);
+            return false;
+        }
+        return true;
+    };
+    const rememberCancelledRef = (owner, ref) => {
+        let m = cancelledRefs.get(owner);
+        if (!m)
+            cancelledRefs.set(owner, (m = new Map()));
+        const t = now();
+        for (const [k, at] of m)
+            if (t - at > CANCELLED_REF_MS)
+                m.delete(k);
+            else
+                break;
+        m.delete(ref);
+        m.set(ref, t);
+        while (m.size > CANCELLED_REF_MAX)
+            m.delete(m.keys().next().value);
+    };
     const codeChildAlive = (folder) => {
         if (folder === undefined)
             return [...turns.values()].find((t) => t.code) ?? (liveGroups.size > 0 ? true : null);
@@ -11944,7 +12007,8 @@ export function createBridge(opts = {}) {
             // The next use after code mode was switched off: check the saved folder again (a paired caller only, so an unpaired hello does no work on disk).
             if (paired)
                 recheckSavedFolder();
-            return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: filesOnlyFor(accessMode) ? { search: false, fetch: "off" } : { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] } }, ...(hasSecret(req, origin) ? { update: await updateHello(), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
+            return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: filesOnlyFor(accessMode) ? { search: false, fetch: "off" } : { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
+                ...(hasSecret(req, origin) ? { update: await updateHello(), ...(liveInputOn ? { liveTurns: true } : {}), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
         }
         if (req.method === "POST" && url.pathname === "/v1/pair") {
             if (pairLockLevel > 0 && now() - pairLastFailureAt >= PAIR_LOCK_DECAY_MS)
@@ -12064,12 +12128,21 @@ export function createBridge(opts = {}) {
                 catch (e) {
                     return json(res, e.status ?? 400, { error: e.message });
                 }
-                if (typeof body.turnId !== "string")
+                const ref = typeof body.clientRef === "string" ? body.clientRef : "";
+                const byRef = body.turnId === undefined && typeof body.clientRef === "string";
+                if (typeof body.turnId !== "string" && !byRef)
                     return json(res, 400, { error: BAD_REQUEST });
-                const t = turns.get(body.turnId);
+                if (byRef && !CLIENT_REF.test(ref))
+                    return json(res, 400, { error: "clientRef is not valid." });
+                const mine = callerKey(req);
+                const t = byRef ? [...turns.values()].find((x) => x.clientRef === ref && x.owner === mine && !x.parent && !x.closed) : turns.get(body.turnId);
                 // Only the pairing that started the turn may cancel it; any other gets the same answer as an unknown turn.
-                if (!t || t.parent || t.closed || t.owner !== callerKey(req))
+                if (!t || t.parent || t.closed || t.owner !== mine) {
+                    // A Stop that arrives before its turn exists is kept, so the turn is refused when it comes (see cancelledRefs).
+                    if (byRef)
+                        rememberCancelledRef(mine, ref);
                     return json(res, 200, { cancelled: false });
+                }
                 t.cancelRequested = true;
                 for (const h of t.handoffs) {
                     h.closed = true;

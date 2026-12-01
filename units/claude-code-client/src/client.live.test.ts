@@ -70,6 +70,7 @@ const calls: { method: string; url: string; body: string }[] = [];
 const breakers: (() => void)[] = [];
 const toCancel: ClaudeCodeClient[] = [];
 const aborts: AbortController[] = [];
+let holdHead = false;
 
 const rows = (event: string): Record<string, unknown>[] => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>).filter((r) => r.event === event) : []);
 const ctl = (cmd: unknown) => fs.appendFileSync(ctlFile, JSON.stringify(cmd) + "\n");
@@ -112,6 +113,16 @@ async function boot(env: Record<string, string> = {}, opts: Record<string, unkno
     calls.push({ method: init.method ?? "GET", url: u, body: typeof init.body === "string" ? init.body : "" });
     if (u === CONTEXT_URL) return json(200, { system: "You are the agent.", tools: [] });
     if (u === TOOL_URL) return json(200, { result: JSON.stringify({ vaults: ["v1"] }) });
+    if (holdHead && init.method === "POST" && u.endsWith("/v1/turn")) {
+      // The bridge gets the turn and starts it; the page never receives the answer's head, as when it is cut off before the first frame. It sees only its own abort.
+      const sig = init.signal as AbortSignal;
+      void realFetch(u, { ...init, signal: undefined });
+      return new Promise<Response>((_, rej) => {
+        const stop = () => rej(new DOMException("aborted", "AbortError"));
+        if (sig.aborted) stop();
+        else sig.addEventListener("abort", stop, { once: true });
+      });
+    }
     const res = await realFetch(u, init);
     return (init.method === "POST" && u.endsWith("/v1/turn")) || /\/events\?/.test(u) ? tap(res) : res;
   });
@@ -148,6 +159,7 @@ afterEach(async () => {
     } catch { /* the bridge is gone already */ }
   }
   vi.unstubAllGlobals();
+  holdHead = false;
   await bridge?.close();
   bridge = undefined;
   if (dir) fs.rmSync(dir, { recursive: true, force: true });
@@ -612,5 +624,124 @@ describe("live turn against a stub bridge", () => {
     client.disconnect();
     await until(() => cancelled !== "");
     expect(JSON.parse(cancelled)).toEqual({ turnId: TID });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------- Batch A3
+describe("Batch A3: Stop before the first frame, one turn_end, an older bridge", () => {
+  // Spec: Background job runtime — A9 Stop: a page that stops before it has read `turn_started` cannot name the turn, so it names its clientRef.
+  it("A3-5 aborting a live sendTurn before any frame arrived stops the job on the bridge (by clientRef): not listed after, group gone", async () => {
+    const c = await boot({ FAKE_STREAM_FIRST: "bg" });
+    holdHead = true;
+    const ac = new AbortController();
+    const p = c.sendTurn(MSGS, { thread: "t", mode: "code", live: true, signal: ac.signal }).then(() => "answered", (e: unknown) => e);
+    await until(() => rows("run").length === 1); // the bridge started the job; the page has read nothing
+    const pid = rows("run")[0]!.pid as number;
+    expect(alive(pid)).toBe(true);
+    ac.abort();
+    expect(await within(p)).toMatchObject({ status: 499 });
+    const cancel = await until(() => calls.find((x) => x.url.endsWith("/v1/turn/cancel")));
+    const post = JSON.parse(calls.find((x) => x.method === "POST" && x.url.endsWith("/v1/turn"))!.body) as { clientRef: string };
+    expect(post.clientRef).toMatch(/^[A-Za-z0-9_-]{16,64}$/);
+    expect(JSON.parse(cancel.body)).toEqual({ clientRef: post.clientRef });
+    await until(async () => (await turnsOnBridge(c)).length === 0);
+    await until(() => !alive(pid));
+  });
+
+  // Spec: Background job runtime — A3 `turn_end` closes a turn; the page gets exactly one.
+  it("A3-7 an error frame and the bridge's own turn_end after it: onEvent gets exactly one turn_end", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const client = mk();
+    client.save("s3cret");
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === CONTEXT_URL) return json(200, { system: "You are the agent.", tools: [] });
+      if (url === `${STUB}/v1/turn`) return new Response(fr(1, "turn_started", STARTED) + fr(2, "start", { ok: true, turnId: TID }) + fr(3, "message", msg("one")) + fr(4, "error", { message: "The bridge failed: boom" }) + fr(5, "turn_end", { code: null, signal: null, reason: "error" }), { status: 200 });
+      throw new Error(`unexpected ${url}`);
+    });
+    const events: ClaudeCodeStreamEvent[] = [];
+    await within(client.sendTurn(MSGS, { thread: "t", mode: "code", live: true, onEvent: (e) => events.push(e) }));
+    await until(() => of(events, "turn_end").length > 0);
+    await sleep(150);
+    expect(of(events, "turn_end")).toEqual([{ event: "turn_end", data: { turnId: TID, code: null, signal: null, reason: "error" } }]);
+  });
+
+  it("A3-7b an old-style end (error, no turn_end): the client makes one, and a real one that comes later is dropped", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const client = mk();
+    client.save("s3cret");
+    let reattach = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === CONTEXT_URL) return json(200, { system: "You are the agent.", tools: [] });
+      if (url === `${STUB}/v1/turn`) return new Response(fr(1, "turn_started", STARTED) + fr(2, "start", { ok: true, turnId: TID }) + fr(3, "message", msg("one")) + fr(4, "error", { message: "boom" }), { status: 200 });
+      if (url.includes("/events?")) { reattach += 1; return new Response("", { status: 200 }); }
+      throw new Error(`unexpected ${url}`);
+    });
+    const events: ClaudeCodeStreamEvent[] = [];
+    await within(client.sendTurn(MSGS, { thread: "t", mode: "code", live: true, onEvent: (e) => events.push(e) }));
+    await until(() => of(events, "turn_end").length > 0);
+    await sleep(150);
+    expect(of(events, "turn_end")).toEqual([{ event: "turn_end", data: { turnId: TID, code: null, signal: null, reason: "boom" } }]);
+    expect(reattach).toBe(0);
+    // A real turn_end handled by the same session after the client's own is dropped: attach to a stream that has both orders.
+    const again: ClaudeCodeStreamEvent[] = [];
+    fetchMock.mockImplementation(async () => new Response(fr(10, "error", { message: "x" }) + fr(11, "turn_end", { code: 0, signal: null, reason: "finished" }) + fr(12, "turn_end", { code: 0, signal: null, reason: "finished" }), { status: 200 }));
+    await within(client.attachTurn("t9", { thread: "t", onEvent: (e) => again.push(e) }).done);
+    expect(of(again, "turn_end")).toHaveLength(1);
+  });
+
+  // Spec: Background job runtime — an older bridge (0.5.2) ignores `live: true` and runs a one-shot turn: no `id:` lines, no /events route.
+  it("A3-10 a live sendTurn against a bridge whose frames carry no ids behaves as a non-live turn: reply, no re-attach, no link / turn_gone / turn_end", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const client = mk();
+    client.save("s3cret");
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === CONTEXT_URL) return json(200, { system: "You are the agent.", tools: [] });
+      if (url === `${STUB}/v1/turn`) return new Response(fr(undefined, "turn_started", STARTED) + fr(undefined, "start", { ok: true, turnId: TID }) + fr(undefined, "message", msg("done")), { status: 200 });
+      if (url.includes("/events")) return json(404, { error: "no such route" });
+      throw new Error(`unexpected ${url}`);
+    });
+    const events: ClaudeCodeStreamEvent[] = [];
+    const reply = await within(client.sendTurn(MSGS, { thread: "t", mode: "code", live: true, onEvent: (e) => events.push(e) }));
+    expect(reply.content).toBe("done");
+    expect(reply).not.toHaveProperty("live");
+    expect(reply).not.toHaveProperty("turnId");
+    await sleep(1500); // longer than the first re-attach wait (1 s): a re-attach would have been made by now
+    expect(fetchMock.mock.calls.filter((x) => String(x[0]).includes("/events"))).toHaveLength(0);
+    expect(fetchMock.mock.calls.filter((x) => String(x[0]).endsWith("/v1/turn/cancel"))).toHaveLength(0);
+    for (const n of ["turn_gone", "link", "turn_end", "reply"]) expect(of(events, n)).toEqual([]);
+  });
+
+  it("A3-10b the same older bridge answering with an error frame: sendTurn rejects with its text, no re-attach", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const client = mk();
+    client.save("s3cret");
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === CONTEXT_URL) return json(200, { system: "You are the agent.", tools: [] });
+      if (url === `${STUB}/v1/turn`) return new Response(fr(undefined, "turn_started", STARTED) + fr(undefined, "error", { message: "Claude Code could not answer." }), { status: 200 });
+      throw new Error(`unexpected ${url}`);
+    });
+    await expect(within(client.sendTurn(MSGS, { thread: "t", mode: "code", live: true }))).rejects.toMatchObject({ status: 502, message: "Claude Code could not answer." });
+    expect(fetchMock.mock.calls.filter((x) => String(x[0]).includes("/events"))).toHaveLength(0);
+  });
+
+  // Spec: Background job runtime — the page asks for a live turn only when the bridge says it can run one.
+  it("A3-11 bridgeInfo().liveTurns is true only when the hello says so", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const client = mk();
+    const hello = (extra: Record<string, unknown>) => json(200, { bridge: "gilb-claude-code-bridge", build: "b", codeTurns: true, workspace: true, codeMode: "full", access: "folder", ...extra });
+    fetchMock.mockImplementationOnce(async () => hello({ liveTurns: true }));
+    expect((await client.bridgeInfo()).liveTurns).toBe(true);
+    fetchMock.mockImplementationOnce(async () => hello({}));
+    expect(await client.bridgeInfo()).not.toHaveProperty("liveTurns");
+    fetchMock.mockImplementationOnce(async () => hello({ liveTurns: "yes" }));
+    expect(await client.bridgeInfo()).not.toHaveProperty("liveTurns");
+    // Against the real bridge of this worktree.
+    const c = await boot();
+    expect((await c.bridgeInfo()).liveTurns).toBe(true);
   });
 });

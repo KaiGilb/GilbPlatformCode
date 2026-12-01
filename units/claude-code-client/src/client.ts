@@ -573,7 +573,7 @@ export interface ClaudeCodeClient {
   /** True when a bridge answers on this computer. Does not need the secret. */
   probe(): Promise<boolean>;
   /** The same check as probe(), plus the build `/v1/hello` reports. An older bridge sends none, so `build` is null. */
-  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true }>;
+  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; liveTurns?: true; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true }>;
   /**
    * Updates the bridge from the app (`POST /v1/update`, bridge 0.3.16; needs the pairing; goes through the relay when open).
    * `{ check: true }` only asks: `{ check, current, latest, available }`. Otherwise the bridge downloads, checks our signature and
@@ -891,6 +891,13 @@ function newTurnId(): string {
   const c = globalThis.crypto;
   if (c && typeof c.randomUUID === "function") return c.randomUUID();
   return `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/** A random reference for one live turn (16-64 of A-Za-z0-9_-): lets Stop name a turn whose id the page has not read yet. */
+function newClientRef(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === "function") return `c${c.randomUUID().replace(/-/g, "")}`;
+  return `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}${Math.random().toString(36).slice(2, 14)}`;
 }
 
 function defaultErrorText(status: number, body: unknown, fallback: string): string {
@@ -1271,6 +1278,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     readonly stopped: boolean;
     /** A valid `turn_end` was handled. */
     readonly endSeen: boolean;
+    /** Frames came, and none had an event number: the bridge did not run this turn live. */
+    readonly notLive: boolean;
+    synthEnd(reason: string): void;
     readonly readError: unknown;
   }
 
@@ -1286,6 +1296,11 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     let spent = false;
     let firstDone = false;
     let endSeen = false;
+    /** One `turn_end` per turn: the bridge's own, or the one the client makes when the stream ended on an error. Whichever comes second is dropped. */
+    let endEmitted = false;
+    /** The stream carried at least one frame with an event number, and at least one without (an older bridge numbers none). */
+    let sawSeq = false;
+    let sawUnnumbered = false;
     let readError: unknown = null;
     const opts = { onEvent: a.onEvent, onApproval: a.onApproval };
     const onStatus = a.onStatus;
@@ -1476,7 +1491,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         const content = typeof data.content === "string" ? data.content.trim() : "";
         if (content) {
           const o = outOf(data, content);
-          if (!live) out = o;
+          // A live turn's frames all carry an event number. A message without one (and none before it) comes from a bridge that ignored `live: true`: it is a one-shot turn's reply.
+          if (!live || (!sawSeq && ev.seq === undefined)) out = o;
           else if (a.onFirstReply && !firstDone) {
             firstDone = true;
             out = o;
@@ -1501,6 +1517,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       } else if (announceStart && ev.event === "turn_end") {
         if ((data.code === null || (typeof data.code === "number" && Number.isInteger(data.code))) && (data.signal === null || isStr(data.signal)) && isStr(data.reason)) {
           endSeen = true;
+          if (endEmitted) return;
+          endEmitted = true;
           opts.onEvent?.({ event: "turn_end", data: { turnId, code: data.code as number | null, signal: data.signal as string | null, reason: data.reason } });
         }
       } else if (announceStart && ev.event === "gap") {
@@ -1528,6 +1546,10 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         try {
           for await (const ev of readBridgeSse(res, stop.signal)) {
             session.onFrame?.(); // the link works, even when the frame is one this page already has
+            if (ev.event !== KEEPALIVE && ev.event !== "gap") {
+              if (ev.seq !== undefined) sawSeq = true;
+              else sawUnnumbered = true;
+            }
             // V3: a frame at or below the newest handled number is a replay; it is dropped before ANY handling (a replayed tool_request must not run twice).
             if (ev.seq !== undefined && turnId !== "" && ev.seq <= lastSeqOf(turnId)) continue;
             fromHandler = true;
@@ -1556,6 +1578,17 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       get fatal() { return fatal; },
       get stopped() { return stop.signal.aborted; },
       get endSeen() { return endSeen; },
+      get notLive() { return sawUnnumbered && !sawSeq; },
+      /** The client's own `turn_end` (the stream ended on an error and the bridge sent none): emitted only when no `turn_end` was emitted yet. */
+      synthEnd(reason: string) {
+        if (endEmitted) return;
+        endEmitted = true;
+        try {
+          opts.onEvent?.({ event: "turn_end", data: { turnId, code: null, signal: null, reason } });
+        } catch {
+          /* the app's handler failed; the turn is over anyway */
+        }
+      },
       get readError() { return readError; },
     };
     return session;
@@ -1569,7 +1602,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     /** The turn cannot go on from this page: a tool answer the bridge did not take, or a handler that failed before the first reply. */
     | { how: "failed" }
     /** The stream broke before the page learned the turn's id, so there is nothing to re-attach to. */
-    | { how: "lost" };
+    | { how: "lost" }
+    /** The first stream had frames and none carried an event number: an older bridge ran a one-shot turn. Not re-attached. */
+    | { how: "notLive" };
 
   /**
    * Keeps reading a live turn: the stream it was given, then, whenever a stream ends or breaks before the turn is over, GET /v1/turns/:id/events?after=<lastSeq>.
@@ -1649,10 +1684,13 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           reconnecting = false;
           link("attached");
         }
+        const firstStream = o.first !== undefined && res === o.first;
         const rd = await session.consume(res);
         res = null;
         if (o.signal.aborted) return { how: "abort" };
         if (session.fatal !== null) return { how: "failed" };
+        // WHY before the re-attach: an older bridge (no /events route) would answer 404, and the page would say the bridge restarted when the turn simply was not live.
+        if (firstStream && session.notLive) return { how: "notLive" };
         if (session.endSeen || session.streamError !== null) return { how: "end" };
         if (rd && rd.fromHandler && o.handlerFailureIsFatal()) {
           session.fail(rd.error);
@@ -1710,12 +1748,24 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       turnSignal: AbortSignal = signal,
       live = false,
     ): Promise<BridgeTurnOut> {
-      const res = await bridgeFetch("/v1/turn", {
-        signal: turnSignal,
-        method: "POST",
-        headers: { "content-type": "application/json", "x-bridge-secret": conn!.secret },
-        body: JSON.stringify(body),
-      });
+      // A live turn names itself to the bridge, so a Stop before the page has read `turn_started` can still end it (see cancelRemote below).
+      const clientRef = live ? newClientRef() : "";
+      /** Asks the bridge to stop a live turn (closing its stream only detaches). It names the turn by its id, or by clientRef while the id is not known. */
+      const postCancel = (id: string) =>
+        void bridgeFetch("/v1/turn/cancel", { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn!.secret }, body: JSON.stringify(id === "" ? { clientRef } : { turnId: id }) }).then((r) => void r.body?.cancel().catch(() => undefined), () => undefined);
+      let res: Response;
+      try {
+        res = await bridgeFetch("/v1/turn", {
+          signal: turnSignal,
+          method: "POST",
+          headers: { "content-type": "application/json", "x-bridge-secret": conn!.secret },
+          body: JSON.stringify(live ? { ...body, clientRef } : body),
+        });
+      } catch (e) {
+        // WHY: the page stopped before the bridge's answer arrived. The bridge may already be running the turn, and the page has no turn id to name: the clientRef is all it has.
+        if (live && turnSignal.aborted) postCancel("");
+        throw e;
+      }
       if (res.status === 401) throw bridgeForgotUs();
       if (!res.ok) {
         const err = (await res.json().catch(() => null)) as { error?: unknown; code?: unknown; project?: unknown; ownTurn?: unknown; turnId?: unknown; startedAt?: unknown } | null;
@@ -1775,9 +1825,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         });
         // Stop: closing the stream of a live turn only detaches, so the bridge is told to end it (the whole process group). Before the first event the page cannot name the turn.
         const cancelRemote = () => {
-          const id = session.turnId;
-          if (id === "") return;
-          void bridgeFetch("/v1/turn/cancel", { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn!.secret }, body: JSON.stringify({ turnId: id }) }).then((r) => void r.body?.cancel().catch(() => undefined), () => undefined);
+          // The turn's id when the page knows it, else the reference it posted the turn with.
+          postCancel(session.turnId);
         };
         if (turnSignal.aborted) cancelRemote();
         else turnSignal.addEventListener("abort", cancelRemote, { once: true });
@@ -1788,6 +1837,20 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           .then(async (end) => {
             if (end.how === "failed") cancelRemote(); // the page can no longer serve the turn: leaving it would only detach
             await session.finish(end.how !== "end" || session.streamError !== null);
+            if (end.how === "notLive") {
+              // Exactly a non-live turn: the last reply, or the same errors; no re-attach, no link, turn_gone or turn_end events.
+              settle(() => {
+                if (session.fatal !== null) return reject(session.fatal);
+                if (turnSignal.aborted) return reject(new ClaudeCodeBridgeError(499, DISCONNECTED));
+                if (session.readError) return reject(session.readError);
+                if (session.streamError) return reject(new ClaudeCodeBridgeError(502, session.streamError));
+                const o = session.out;
+                if (!o) return reject(new ClaudeCodeBridgeError(502, "Claude Code returned no answer."));
+                if (session.spent || (announceStart && turnBudgetSpent)) o.budgetSpent = true;
+                resolve(o);
+              });
+              return;
+            }
             if (!settled) {
               settle(() => reject(
                 session.fatal !== null ? session.fatal
@@ -1801,8 +1864,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
             }
             // The first reply is long gone: the app learns how the turn ended through events.
             if (end.how === "unauthorized") emit({ event: "turn_gone", data: { turnId: session.turnId, message: bridgeForgotUs().message } });
-            else if (end.how === "failed" && session.fatal !== null) emit({ event: "turn_end", data: { turnId: session.turnId, code: null, signal: null, reason: session.fatal instanceof Error ? session.fatal.message : "The turn was stopped." } });
-            else if (end.how === "end" && !session.endSeen && session.streamError) emit({ event: "turn_end", data: { turnId: session.turnId, code: null, signal: null, reason: session.streamError } });
+            else if (end.how === "failed" && session.fatal !== null) session.synthEnd(session.fatal instanceof Error ? session.fatal.message : "The turn was stopped.");
+            else if (end.how === "end" && !session.endSeen && session.streamError) session.synthEnd(session.streamError);
           })
           .catch((e: unknown) => settle(() => reject(e)))
           .finally(() => {
@@ -2004,7 +2067,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         const conn = client.load();
         const res = await bridgeRequest("/v1/hello", { method: "GET", ...(conn ? { headers: { "x-bridge-secret": conn.secret } } : {}) });
         if (!res.ok) return { reachable: false, build: null, codeTurns: false, workspace: false, codeMode: null, access: null };
-        const body = (await res.json()) as { bridge?: unknown; build?: unknown; codeTurns?: unknown; workspace?: unknown; codeMode?: unknown; access?: unknown; options?: unknown; update?: unknown; openFolder?: unknown; accessChangeable?: unknown; accessSource?: unknown; accessSaveFailed?: unknown };
+        const body = (await res.json()) as { bridge?: unknown; build?: unknown; codeTurns?: unknown; workspace?: unknown; codeMode?: unknown; access?: unknown; options?: unknown; update?: unknown; openFolder?: unknown; liveTurns?: unknown; accessChangeable?: unknown; accessSource?: unknown; accessSaveFailed?: unknown };
         // Self-update (bridge 0.3.16): four booleans, or absent (an older bridge).
         const up = body.update && typeof body.update === "object" ? (body.update as Record<string, unknown>) : null;
         const update = up && typeof up.supported === "boolean" && typeof up.supervised === "boolean" && typeof up.canWrite === "boolean" && typeof up.busy === "boolean" ? { supported: up.supported, supervised: up.supervised, canWrite: up.canWrite, busy: up.busy } : null;
@@ -2035,6 +2098,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           ...(update ? { update } : {}),
           // Bridge 0.3.18: only a literal true; an older bridge sends none.
           ...(body.openFolder === true ? { openFolder: true as const } : {}),
+          // Background job runtime: only a literal true. An older bridge ignores `live: true` and runs a one-shot turn, so the page asks for a live turn only when this is true.
+          ...(body.liveTurns === true ? { liveTurns: true as const } : {}),
           // Bridge 0.3.19: only a literal true, and only the three known sources.
           ...(body.accessChangeable === true ? { accessChangeable: true as const } : {}),
           // Bridge 0.3.19: only a literal true: "folder" could not be saved on this computer, so code turns are stopped.
