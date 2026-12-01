@@ -59,12 +59,13 @@ function mkApp(name, port, { config = `export default { preview: { port: ${port}
   if (config !== null) fs.writeFileSync(path.join(p, "vite.config.ts"), config);
   return p;
 }
-// connection: close on the helpers below. WHY: a pooled keep-alive socket reused when the server's 5 s keepAliveTimeout fires gets ECONNRESET on a starved Windows
-// runner (reproduced in plain node, .sonnet-runs/bg-live/w2-repro/repro.mjs). These tests check snapshot bytes, not connection reuse.
+// connection: close on `open` only. WHY: a pooled keep-alive socket reused when the server's 5 s keepAliveTimeout fires gets ECONNRESET on a starved Windows
+// runner (reproduced in plain node, .sonnet-runs/bg-live/w2-repro/repro.mjs); this test checks snapshot bytes, not connection reuse. `get` keeps its pooled sockets:
+// 2000+ fresh connections time the test out on Windows (CI 4e7aed87, windows (20)).
 const open = (project, sec = secret, origin = APP) => fetch(`${base}/v1/preview`, { method: "POST", headers: { connection: "close", "content-type": "application/json", origin, ...(sec ? { "x-bridge-secret": sec } : {}) }, body: JSON.stringify({ project }) }).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null), headers: r.headers }));
 /** A raw request to the preview server: the path is sent exactly as written (fetch would tidy ../). */
 const get = (port, p, { method = "GET", host = `localhost:${port}` } = {}) => new Promise((resolve, reject) => {
-  const rq = http.request({ host: "127.0.0.1", port, path: p, method, headers: { host, connection: "close" } }, (res) => {
+  const rq = http.request({ host: "127.0.0.1", port, path: p, method, headers: { host } }, (res) => {
     const chunks = [];
     res.on("data", (c) => chunks.push(c));
     res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
