@@ -312,6 +312,34 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
     expect(held(t.proj)).toEqual([t.P]); // the bad commit file is held, not deleted
   });
 
+  // Spec: P.Rel.NoCorruption (B, the hard-link rule): a linked object's bytes are never read, reused or written through, EVEN WHEN they are exactly the object's own. The parent commit is hard-linked to an
+  // outside file holding its own bytes; the work tree cannot make a commit (no trusted source), so there is no checked copy: the save is refused, the branch does not move, nothing in the repo is changed
+  // (the linked name stays), and the outside file keeps its bytes, mtime and inode. (Before B the sweep read these bytes, found they hashed, and saved.)
+  it("the parent commit hard-linked to an outside copy of its own bytes: no checked copy can be made, so it is refused and nothing changes", async () => {
+    const t = await primed();
+    const Pp = objPath(t.proj, t.P);
+    const O = path.join(t.out, "copy-of-parent-commit");
+    fs.copyFileSync(Pp, O);
+    fs.chmodSync(O, 0o644);
+    fs.rmSync(Pp);
+    fs.linkSync(O, Pp);
+    backdate(O);
+    expectHardLinked(Pp, O); // the plant is in place: the commit's name is the outside file
+    expect(fs.readFileSync(O).equals(fs.readFileSync(Pp)), "known answer: the bytes ARE the commit's own").toBe(true);
+    const before = stat(O);
+    const r = await save(t);
+    expect(r.ok, "no checked copy of a commit can be made").toBe(false);
+    expect(r.reason).toMatch(/hard-linked/);
+    expect(r.reason).toMatch(/no good copy/);
+    expect(gitIn(t.proj, ["rev-parse", "HEAD"])).toBe(t.P);
+    const after = stat(O);
+    expect(after.bytes).toBe(before.bytes);
+    expect(after.mtimeNs).toBe(before.mtimeNs);
+    expect(after.ino).toBe(before.ino);
+    expect(after.nlink).toBe(2n); // the repo did not let go of it: nothing in the repo was changed
+    expectHardLinked(Pp, O);
+  });
+
   // Spec: P.Rel.NoCorruption (D-R7-1): a pack file with link count above 1 is refused, never copied, and nothing at all is changed.
   it("a pack hard-linked to an outside file: refused with nothing changed (not copied), the outside file keeps its mtime", async () => {
     const t = await primed();
@@ -1272,7 +1300,7 @@ describe("D4c units", () => {
   // Spec: P.Rel.NoCorruption: the sweep reports a hash-mismatching hard link, and leaves a repo with none alone.
   it("sweepObjectFiles: a clean repo has no problems; a hard-linked foreign object is a removable problem", async () => {
     const t = await primed();
-    expect(sweepObjectFiles(path.join(t.proj, ".git"), "sha1")).toEqual({ problems: [], reowned: 0 });
+    expect(sweepObjectFiles(path.join(t.proj, ".git"), "sha1")).toEqual({ problems: [] }); // B: the sweep no longer re-owns (no `reowned` field): a linked object is a problem for the caller to heal or refuse
     const F = foreignFile(t);
     fs.rmSync(t.Ap);
     fs.linkSync(F, t.Ap);

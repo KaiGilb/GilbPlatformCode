@@ -175,7 +175,7 @@ describe("D4b: an unchanged file's blob (held by the parent) replaced by a link 
 describe("D4b: a hard-linked object that no checked copy can replace is refused", () => {
   // Spec: Step 1 (automatic local commit), D4b / P.Rel.NoCorruption (B, the hard-link rule): a linked object's bytes are never read, reused or written through. The only good copy is made from the
   // work-tree file and hashed back to the object's name. When the work-tree file changed or is gone, no checked copy exists: the save is refused with a reason, the branch does not move,
-  // the file outside the repo keeps its bytes, and the foreign bytes are in no object. (The same plant with the file as it was is healed: see the cases above, which are the known answer.)
+  // the file outside the repo keeps its bytes, and the linked name is left where it is (nothing of the repo is changed). (The same plant with the file as it was is healed: see the cases above, which are the known answer.)
   const worktreeCases = [
     ["the work-tree file changed after the save", (t) => fs.writeFileSync(path.join(t.proj, "a.txt"), "a changed\n")],
     ["the work-tree file is missing", (t) => fs.rmSync(path.join(t.proj, "a.txt"))],
@@ -201,7 +201,11 @@ describe("D4b: a hard-linked object that no checked copy can replace is refused"
         expect(plainGit(t.proj, ["rev-parse", "HEAD"]).trim()).toBe(t.tip);
         expect(fs.readFileSync(foreign).equals(outsideBefore)).toBe(true);
         expect(outsideBytes(t)).toBe(before);
-        expect(allObjectBytes(t.proj)).not.toMatch(/FOREIGN SECRET CONTENT|VICTIM/);
+        // Nothing in the repo was changed: the linked name is left as it is (its bytes are never read, moved or written through), so the foreign bytes reach no commit
+        // only because the branch did not move. A note of it is kept in the quarantine.
+        expectHardLinked(t.aPath, foreign);
+        expect(fs.existsSync(path.join(t.proj, ".git", "gilb-quarantine", t.aId)), "a note of the linked file is in the quarantine").toBe(true);
+        expect(r.reason).toMatch(/hard-linked/);
       });
     }
   }

@@ -7441,6 +7441,8 @@ function looseObjectProblem(file, id) {
     const st = fs.lstatSync(file);
     if (st.isSymbolicLink() || !st.isFile())
         return "is not a plain file";
+    if (st.nlink > 1)
+        return `is hard-linked to another file (link count ${st.nlink}); its bytes are not read`; // B: a linked file's bytes are never read, reused or written through
     let raw;
     try {
         raw = inflateSync(fs.readFileSync(file), { maxOutputLength: LOOSE_INFLATE_MAX });
@@ -7482,90 +7484,26 @@ function looseBlobFileFor(id, body, algo) {
     return crypto.createHash(algo).update(raw).digest("hex") === id ? deflateSync(raw) : null;
 }
 /**
- * Takes a loose object whose file has a link count above 1 (a hard link: it may be the very file of a foreign repo or of a file outside
- * the repo) out of that sharing, WITHOUT writing to it. Why this is safe: the bytes are opened with O_NOFOLLOW and inflated here, and
- * only when they hash to the object's own name are they written again to a NEW file in the same folder (O_EXCL, never through a link,
- * mode 0444), flushed, and renamed over the name. A rename replaces the name, not the file the name pointed at, so the outside file
- * keeps its bytes and its mtime (only its link count, and so its ctime, change). Nothing git does later (it freshens an existing
- * object with utime) can then reach the outside file. Returns null when done, else why this object is refused.
- */
-function reownLooseObject(file, id, algo, lst) {
-    let compressed;
-    let fd;
-    try {
-        fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-    }
-    catch {
-        return "is a link or cannot be opened safely";
-    }
-    try {
-        const st = fs.fstatSync(fd);
-        // The same file lstat saw: a swap between the look and the open is refused.
-        if (!st.isFile() || st.ino !== lst.ino || st.dev !== lst.dev)
-            return "is not a plain file";
-        compressed = fs.readFileSync(fd);
-    }
-    finally {
-        fs.closeSync(fd);
-    }
-    let raw;
-    try {
-        raw = inflateSync(compressed, { maxOutputLength: LOOSE_INFLATE_MAX });
-    }
-    catch {
-        return "is hard-linked and cannot be read as a git object";
-    }
-    const bad = inflatedObjectProblem(raw, id, algo);
-    if (bad)
-        return `is hard-linked to another file (link count ${lst.nlink}) and ${bad}`;
-    const tmp = path.join(path.dirname(file), `tmp_obj_gilb${crypto.randomBytes(6).toString("hex")}`);
-    try {
-        const wfd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o444);
-        try {
-            fs.writeSync(wfd, compressed);
-            fs.fsyncSync(wfd);
-        }
-        finally {
-            fs.closeSync(wfd);
-        }
-        try {
-            moveObjectFile(tmp, file); // `file` has a link count above 1 here, so its mode (the other file's) is not touched
-        }
-        catch (e) {
-            // Windows will not rename over a read-only file: its bytes were just proved good and are held in the new file, so the name goes first.
-            if (!["EPERM", "EACCES", "EEXIST"].includes(String(e.code)))
-                throw e;
-            removeObjectFile(file);
-            moveObjectFile(tmp, file);
-        }
-    }
-    catch {
-        fs.rmSync(tmp, { force: true });
-        return "is hard-linked to another file and could not be re-written as its own";
-    }
-    const after = fs.lstatSync(file, { throwIfNoEntry: false });
-    return after && after.isFile() && after.nlink === 1 ? null : "is still hard-linked after it was re-written";
-}
-/**
  * D4c sweep: BEFORE any git call that can write or freshen an object (git writes the mtime of an object it finds already there, and
  * through a hard link that is a write outside the repo), lstat every file under objects/xx/ and objects/pack/.
  *  - not a plain file (a link, junction, pipe, device, folder): a problem; the name of a loose one may be removed, a pack file's never;
- *  - a loose object with a link count above 1: re-owned when its bytes hash to its name (see reownLooseObject), else a problem;
+ *  - a loose object with a link count above 1: a problem, WITHOUT opening it (B, the hard-link rule: a linked file's bytes are never read,
+ *    reused or written through; it may be a file of a foreign repo or outside the repo). The caller heals it with a fresh copy made from a
+ *    trusted source and hashed back to the name, renamed over it, or refuses when no checked copy can be made;
  *  - a .pack, .idx or .rev with a link count above 1: a problem, never copied (a pack can be gigabytes, and it is not the bridge's to rewrite).
- * It only looks (lstat) and re-owns; it runs no git. The hash is the repo's own (`algo`). Returns what it found; the caller decides.
+ * It only looks (lstat); it runs no git and reads no object. Returns what it found; the caller decides.
  */
 export function sweepObjectFiles(gitDir, algo, max = GIT_DIR_SCAN_MAX) {
     const problems = [];
-    let reowned = 0;
+    const restLen = algo === "sha256" ? 62 : 38;
     let seen = 0;
     const objects = path.join(gitDir, "objects");
-    const restLen = algo === "sha256" ? 62 : 38;
     let top;
     try {
         top = fs.readdirSync(objects);
     }
     catch {
-        return { problems, reowned };
+        return { problems };
     }
     for (const xx of top) {
         if (!/^[0-9a-f]{2}$/.test(xx))
@@ -7596,11 +7534,7 @@ export function sweepObjectFiles(gitDir, algo, max = GIT_DIR_SCAN_MAX) {
             }
             if (!isObjectName || st.nlink <= 1)
                 continue; // git's temp files (tmp_obj_…) are not objects; a file of link count 1 is its own
-            const why = reownLooseObject(file, xx + name, algo, st);
-            if (why === null)
-                reowned++;
-            else
-                problems.push({ file, id: xx + name, why, removable: true });
+            problems.push({ file, id: xx + name, why: `is hard-linked to another file (link count ${st.nlink}); its bytes are not read`, removable: true, linked: true });
         }
     }
     const packDir = path.join(objects, "pack");
@@ -7627,7 +7561,7 @@ export function sweepObjectFiles(gitDir, algo, max = GIT_DIR_SCAN_MAX) {
         else if (st.nlink > 1 && /\.(?:pack|idx|rev)$/.test(name))
             problems.push({ file, id: null, why: `is hard-linked to another file (link count ${st.nlink})`, removable: false });
     }
-    return { problems, reowned };
+    return { problems };
 }
 /**
  * Reads what `git cat-file --batch` prints for a list of object ids, as it arrives, and hashes every object in THIS process
@@ -8108,7 +8042,14 @@ async function saveOnce(o, retried) {
             let dest = path.join(holdRoot, label);
             for (let n = 2; fs.lstatSync(dest, { throwIfNoEntry: false }); n++)
                 dest = path.join(holdRoot, `${label}.${n}`);
-            if (st.isFile()) {
+            if (st.isFile() && st.nlink > 1) {
+                // B: a hard-linked file is never read, copied or written through (its bytes belong to another file). A plain file that says so is held, and the name goes
+                // (or is replaced by the caller): the other file keeps every byte and its mtime.
+                fs.writeFileSync(dest, `The bridge set aside a hard link (link count ${st.nlink}) to another file that was at .git/objects/${path.basename(path.dirname(file))}/${path.basename(file)}. Its bytes were not read or copied.\n`, { flag: "wx", mode: 0o600 });
+                if (!replacing)
+                    removeObjectFile(file);
+            }
+            else if (st.isFile()) {
                 fs.copyFileSync(file, dest, fs.constants.COPYFILE_EXCL);
                 if (fs.statSync(dest).size !== st.size)
                     throw new GitRefused("The bridge could not set a damaged file aside in .git/gilb-quarantine, so nothing was saved and nothing was changed; the branch was not moved.");
@@ -8295,9 +8236,36 @@ async function saveOnce(o, retried) {
                 held.set(id, installGood(id, bytes));
             const lacking = bad.filter((b) => !copies.has(b.id));
             const wasLink = new Set();
+            const stayedLinked = new Set();
+            // B: a linked file that the saved history needs and that has no checked copy is NOT read, moved or removed: it may be the only name its bytes have in this repo (a clone made
+            // with hard links). One that the saved history does not reach (a link planted where the NEXT blob goes) holds nothing to lose: it is treated like a planted symlink (note, name removed).
+            const linkedIds = new Set(lacking.filter((b) => { const st = fs.lstatSync(objPathOf(b.id), { throwIfNoEntry: false }); return !!st && st.isFile() && st.nlink > 1; }).map((b) => b.id));
+            let neededLinked = new Set();
+            if (linkedIds.size > 0) {
+                try {
+                    const h = fs.readFileSync(path.join(gitDir, "HEAD"), "latin1").trim();
+                    const tipNow = readRefTip(gitDir, h.startsWith("ref:") ? h.slice(4).trim() : "HEAD");
+                    const reached = new Set();
+                    if (tipNow)
+                        await parentProblems(tipNow, reached);
+                    neededLinked = new Set([...linkedIds].filter((x) => reached.has(x)));
+                }
+                catch {
+                    neededLinked = new Set(linkedIds); // not sure: leave every one of them where it is
+                }
+            }
             for (const b of lacking) {
                 const f = objPathOf(b.id);
                 const st = fs.lstatSync(f, { throwIfNoEntry: false });
+                if (st && linkedIds.has(b.id) && neededLinked.has(b.id)) {
+                    stayedLinked.add(b.id);
+                    // A note that says so is kept in the quarantine (once per object: the name is not changed, so every later save finds it again).
+                    if (!fs.lstatSync(path.join(holdRoot, b.id), { throwIfNoEntry: false }))
+                        held.set(b.id, setAside(f, b.id, true));
+                    continue;
+                }
+                if (st && linkedIds.has(b.id))
+                    wasLink.add(b.id);
                 if (st && !(st.isFile() && looseObjectProblem(f, b.id) === null)) {
                     if (!st.isFile())
                         wasLink.add(b.id);
@@ -8330,7 +8298,9 @@ async function saveOnce(o, retried) {
                     throw new GitRefused(`${what} is a link in place of a git object: ${objShown(first.id)}. The bridge did not follow the link: it took the link out of the way and kept a note of it in ${at}. Nothing was saved this time, and nothing else was changed.`);
             }
             const earlier = !at && fs.lstatSync(path.join(holdRoot, first.id), { throwIfNoEntry: false }) ? `.git/gilb-quarantine/${first.id}` : null;
-            const did = at ? `the bridge set the damaged file aside in ${at}` : earlier ? `the damaged file was set aside earlier in ${earlier}` : "the bridge changed nothing in the repo (the object is in a pack, which is not the bridge's to rewrite)";
+            const did = stayedLinked.has(first.id)
+                ? `the bridge left the object file where it is (it is hard-linked to another file, and the bridge never reads that file's bytes or writes through the link) and kept a note of it in ${at ?? earlier ?? ".git/gilb-quarantine"}`
+                : at ? `the bridge set the damaged file aside in ${at}` : earlier ? `the damaged file was set aside earlier in ${earlier}` : "the bridge changed nothing in the repo (the object is in a pack, which is not the bridge's to rewrite)";
             throw new GitRefused(`${what} is damaged${more}: ${where}, and the bridge found no good copy of it on this computer, so ${did}; nothing was saved; the branch was not moved; to fix this, restore the project from a backup or from a fresh clone, or ask for help and quote this message.`);
         };
         /** Objects git reads only from a pack (no loose file): a good loose copy is written first, so the bad pack can be set aside (setAsideBadPack). */
@@ -8355,6 +8325,10 @@ async function saveOnce(o, retried) {
                 }
                 if (!st.isFile()) {
                     out.set(id, { why: "is not a plain file" });
+                    continue;
+                }
+                if (st.nlink > 1) {
+                    out.set(id, { why: `is hard-linked to another file (link count ${st.nlink}); its bytes are not read` }); // B
                     continue;
                 }
                 let raw;
@@ -8408,7 +8382,8 @@ async function saveOnce(o, retried) {
             return out;
         };
         /** BEFORE any git command parses the parent's commit or trees: each exists, has the right type, and hashes to its id (a forged one makes git die with "too-short tree object"). */
-        const parentProblems = async (tip) => {
+        /** The problems of the objects `tip` reaches (commit, trees, and that each blob exists). With `reached`, every id it reaches (blobs too) is added to that set. */
+        const parentProblems = async (tip, reached) => {
             const problems = [];
             const seen = new Set([tip]);
             const idLen = objectAlgo === "sha256" ? 32 : 20;
@@ -8460,6 +8435,12 @@ async function saveOnce(o, retried) {
                 }
                 level = next;
             }
+            if (reached) {
+                for (const id of seen)
+                    reached.add(id);
+                for (const id of blobs)
+                    reached.add(id);
+            }
             // The blobs: only that each one exists (its bytes are hashed later, with every object the new commit reaches). A loose file is seen by its name; the rest ask git (names only).
             const unseen = [...blobs].filter((id) => !fs.lstatSync(objPathOf(id), { throwIfNoEntry: false }));
             if (unseen.length > 0) {
@@ -8479,6 +8460,8 @@ async function saveOnce(o, retried) {
         // THE SWEEP (D4c), before any git call that can write or freshen an object: `git add` and `write-tree` set the mtime of an object
         // they find already there, which through a hard link is a write to a file outside the repo. Only lstat, open and rename are used here.
         mark("setup");
+        /** What the sweep healed in this pass (hard-linked objects replaced by fresh copies); told in `healed` of the result. */
+        const inlineHealed = [];
         const sweep = sweepObjectFiles(gitDir, objectAlgo);
         mark("sweep");
         if (sweep.problems.length > 0) {
@@ -8487,6 +8470,23 @@ async function saveOnce(o, retried) {
                 const stuck = sweep.problems.find((pr) => !pr.removable);
                 return { ok: false, reason: `The repo's ${path.relative(gitDir, stuck.file).split(path.sep).join("/").replace(/^/, ".git/")} ${stuck.why}, so nothing was saved and nothing was changed; the branch was not moved.` };
             }
+            // B: hard-linked loose objects are replaced by fresh copies made from a trusted source (the work-tree file, the index's trees, an alternate's loose file), each hashed back
+            // to its name and renamed over the link, and the save GOES ON in this same pass (the link is out of the way, as the old re-own did; it is not a retry). Only when every one of them
+            // has such a copy and nothing else is wrong; otherwise the whole set goes to settleBad below, which heals what it can and refuses, naming the rest.
+            const linkedOnly = sweep.problems.every((pr) => pr.linked);
+            if (linkedOnly) {
+                await endGit();
+                const copies = await goodCopies(new Set(sweep.problems.map((pr) => pr.id)));
+                if (sweep.problems.every((pr) => copies.has(pr.id))) {
+                    for (const pr of sweep.problems) {
+                        const at = installGood(pr.id, copies.get(pr.id));
+                        inlineHealed.push(`${pr.id} ${objShown(pr.id)} ${pr.why}: healed${at ? `, hard link set aside in ${at}` : ""}`);
+                    }
+                    sweep.problems.length = 0;
+                }
+            }
+        }
+        if (sweep.problems.length > 0) {
             const withId = sweep.problems.filter((pr) => pr.id !== null);
             // A name that is no object's at all (an odd link or pipe in objects/xx) holds nothing to lose: set aside, not deleted.
             const odd = [];
@@ -8695,7 +8695,7 @@ async function saveOnce(o, retried) {
             files = await staged();
         }
         if (files.length === 0)
-            return { ok: true, commit: null, files: [], skipped: [], ...(recovered.length ? { recovered } : {}) };
+            return { ok: true, commit: null, files: [], skipped: [], ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
         // Secret scan of what is staged (the index, not the disk): names first, then each blob up to 1 MB, read in batches.
         const skipped = [];
         const scanBad = [];
@@ -8820,7 +8820,7 @@ async function saveOnce(o, retried) {
         skipped.length = 0;
         skipped.push(...newSkipped);
         if (files.length === 0)
-            return { ok: true, commit: null, files: [], skipped: skipped.slice(0, GIT_LIST_CAP), ...(recovered.length ? { recovered } : {}) };
+            return { ok: true, commit: null, files: [], skipped: skipped.slice(0, GIT_LIST_CAP), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
         const verifyIds = (reachedIds) => new Promise((resolve, reject) => {
             const left = total - (now() - t0);
             if (left <= 0)
@@ -9192,7 +9192,7 @@ async function saveOnce(o, retried) {
             return { ok: false, reason: `The repo changed while the bridge saved (${e.message}); commit ${commit.slice(0, 12)} was made, but something may still be writing in this project.` };
         }
         mark("commit");
-        return { ok: true, commit, files: files.map((f) => f.path).slice(0, GIT_LIST_CAP), skipped: skipped.slice(0, GIT_LIST_CAP), ...(recovered.length ? { recovered } : {}) };
+        return { ok: true, commit, files: files.map((f) => f.path).slice(0, GIT_LIST_CAP), skipped: skipped.slice(0, GIT_LIST_CAP), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
     }
     catch (e) {
         // Healed: run again once (the retry's own heal is reported as a refusal that says what was done, never a loop).
