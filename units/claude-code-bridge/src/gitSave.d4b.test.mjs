@@ -11,12 +11,27 @@ import { execFileSync } from "node:child_process";
 import { saveTurnToGit } from "../bridge/bridge.mjs";
 import { fsckOk, plainGit } from "./gitTestKit.mjs";
 
-const posix = process.platform !== "win32";
+/**
+ * Whether this account can make a symbolic link. On Windows that needs Developer Mode or an elevated account; the CI runners are elevated, so these tests run there.
+ * A test that needs a symlink is skipped ONLY when making one fails with EPERM (then it says why in the test name's skip reason); any other error lets it run and fail.
+ */
+const symlinkProbe = (() => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-d4b-probe-"));
+  try {
+    fs.symlinkSync(d, path.join(d, "l"));
+    return "ok";
+  } catch (e) {
+    return e?.code === "EPERM" ? "EPERM" : `other:${e?.code}`;
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+})();
+const skipSymlink = symlinkProbe === "EPERM"; // skipped only for EPERM: "this account is not allowed to create symbolic links"
 const temps = [];
 afterEach(() => {
   for (const t of temps.splice(0)) fs.rmSync(t, { recursive: true, force: true });
 });
-const gitIn = (cwd, args, input) => execFileSync("git", ["-c", "gc.auto=0", "-c", "maintenance.auto=false", ...args], { cwd, input, encoding: input === undefined ? "utf8" : undefined, env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" } });
+const gitIn = (cwd, args, input) => execFileSync("git", ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", ...args], { cwd, input, encoding: input === undefined ? "utf8" : undefined, env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" } });
 
 /** A saved repo with a.txt; the path of a.txt's blob (the parent holds it), and a place outside. */
 async function primed() {
@@ -49,47 +64,81 @@ function plainOutside(t) {
 }
 const outsideBytes = (t) => fs.readdirSync(t.out).map((n) => `${n}:${crypto.createHash("sha1").update(fs.readFileSync(path.join(t.out, n))).digest("hex")}`).join(",");
 
+/** Proof that `a` and `b` are one file (a hard link): the same device and file number, a link count of 2 or more, the same bytes. */
+const expectHardLinked = (a, b) => {
+  const x = fs.lstatSync(a, { bigint: true });
+  const y = fs.lstatSync(b, { bigint: true });
+  expect(x.isFile() && x.ino === y.ino && x.dev === y.dev, `${a} and ${b} are one file`).toBe(true);
+  expect(x.nlink >= 2n, `link count ${x.nlink}`).toBe(true);
+  expect(fs.readFileSync(a).equals(fs.readFileSync(b))).toBe(true);
+};
+/** Proof that `p` is a symbolic link that leads to the file `target`. */
+const expectSymlinkTo = (p, target) => {
+  expect(fs.lstatSync(p).isSymbolicLink()).toBe(true);
+  expect(fs.realpathSync.native(p)).toBe(fs.realpathSync.native(target));
+};
+const allObjectBytes = (proj) => String(execFileSync("git", ["cat-file", "--batch-all-objects", "--batch"], { cwd: proj, encoding: "latin1", maxBuffer: 1 << 26, env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" } }));
+
 describe("D4b: an unchanged file's blob (held by the parent) replaced by a link to foreign bytes", () => {
+  // Spec: Step 1 (automatic local commit), D4b / P.Rel.NoCorruption. What the save does with a planted object is the D4c contract (see gitSave.d4c.test.mjs, "D4c sweep" and
+  // "D4c links and planted names"): the foreign bytes are never in a commit, nothing outside the repo is written, the bad name is set aside in .git/gilb-quarantine, a good copy
+  // is written back from the work-tree file, and the save goes on (a heal: ok with `healed` notes). This file once expected a refusal here; D4c replaced that with the heal.
+  // Each case first proves its plant is in place (the link or the bytes read back), so a plant that did not take can never pass as a refusal.
   const cases = [
-    ["a symlink", "another repo's object", (t) => fs.symlinkSync(foreignObject(t), t.aPath), posix],
-    ["a symlink", "a plain outside file", (t) => fs.symlinkSync(plainOutside(t), t.aPath), posix],
-    ["a hard link", "another repo's object", (t) => fs.linkSync(foreignObject(t), t.aPath), true],
-    ["a hard link", "a plain outside file", (t) => fs.linkSync(plainOutside(t), t.aPath), true],
+    ["a symlink", "another repo's object", (t) => { const f = foreignObject(t); fs.symlinkSync(f, t.aPath); expectSymlinkTo(t.aPath, f); return f; }, !skipSymlink],
+    ["a symlink", "a plain outside file", (t) => { const f = plainOutside(t); fs.symlinkSync(f, t.aPath); expectSymlinkTo(t.aPath, f); return f; }, !skipSymlink],
+    ["a hard link", "another repo's object", (t) => { const f = foreignObject(t); fs.linkSync(f, t.aPath); expectHardLinked(t.aPath, f); return f; }, true],
+    ["a hard link", "a plain outside file", (t) => { const f = plainOutside(t); fs.linkSync(f, t.aPath); expectHardLinked(t.aPath, f); return f; }, true],
   ];
   for (const [kind, target, plant, runs] of cases) {
-    it.skipIf(!runs)(`${kind} to ${target}: refused, the branch does not move, the blob is written back, the next save is clean`, async () => {
+    it.skipIf(!runs)(`${kind} to ${target}: healed, the foreign bytes are in no commit, nothing outside changes, the blob is written back, the next save is clean`, async () => {
       const t = await primed();
+      const good = fs.readFileSync(t.aPath);
       fs.rmSync(t.aPath, { force: true });
-      plant(t);
+      const foreign = plant(t);
+      expect(fs.readFileSync(t.aPath).equals(good), "the plant replaced the blob's bytes").toBe(false);
       const before = outsideBytes(t);
       fs.writeFileSync(path.join(t.proj, "b.txt"), "bee\n"); // only b.txt changes; a.txt is unchanged
       const r = await saveTurnToGit({ folder: t.proj, summary: "second", turnId: "t2", env: process.env, privateDir: t.priv });
-      expect(r.ok).toBe(false);
-      expect(r.reason).toMatch(/is not a plain file|does not hash back|cannot be read|damaged header|a link in place of a git object/);
-      expect(plainGit(t.proj, ["rev-parse", "HEAD"]).trim()).toBe(t.tip);
-      expect(outsideBytes(t)).toBe(before); // nothing outside changed (only a planted name was removed)
-      // Healed: a.txt's blob is a plain file again with its own bytes, the repo is valid, and the next save commits b.txt.
+      expect(r.ok, r.reason).toBe(true);
+      expect(r.healed?.join(" ") ?? "").toContain(t.aId); // the heal names the object
+      expect(plainGit(t.proj, ["rev-parse", "HEAD^"]).trim()).toBe(t.tip); // the branch moved once, over the healed repo
+      expect(outsideBytes(t)).toBe(before); // nothing outside changed (only the planted name was set aside)
+      expect(fs.existsSync(foreign)).toBe(true);
+      // Healed: a.txt's blob is a plain file again with its own bytes, the repo is valid, and the foreign bytes are in no object.
       expect(fs.lstatSync(t.aPath).isFile()).toBe(true);
       expect(fs.lstatSync(t.aPath).nlink).toBe(1);
+      expect(plainGit(t.proj, ["cat-file", "blob", t.aId])).toBe("a\n"); // the bytes are the blob's own (the file's compression may differ from git's)
       expect(fsckOk(t.proj)).toBe(true);
-      const r3 = await saveTurnToGit({ folder: t.proj, summary: "third", turnId: "t3", env: process.env, privateDir: t.priv });
-      expect(r3.ok && r3.commit).toBeTruthy();
+      expect(allObjectBytes(t.proj)).not.toMatch(/FOREIGN SECRET CONTENT|VICTIM/);
       expect(plainGit(t.proj, ["show", "HEAD:a.txt"])).toBe("a\n");
       expect(plainGit(t.proj, ["show", "HEAD:b.txt"])).toBe("bee\n");
+      const r3 = await saveTurnToGit({ folder: t.proj, summary: "third", turnId: "t3", env: process.env, privateDir: t.priv });
+      expect(r3.ok, r3.reason).toBe(true);
+      expect(r3.commit).toBeNull(); // nothing left to save
+      expect(fsckOk(t.proj)).toBe(true);
     });
   }
 
-  it("a plain file copied over an old object (no link, link count 1) after the last save: its newer time gets it hashed, and refused", async () => {
+  // Spec: Step 1 (automatic local commit), D4b / P.Rel.NoCorruption: a plain file (link count 1) copied over an old object after the last save is hashed and healed like the cases above.
+  it("a plain file copied over an old object (no link, link count 1) after the last save: its newer time gets it hashed, and it is healed", async () => {
     const t = await primed();
+    const good = fs.readFileSync(t.aPath);
     const foreign = foreignObject(t);
     await new Promise((r) => setTimeout(r, 20));
     fs.rmSync(t.aPath, { force: true });
     fs.copyFileSync(foreign, t.aPath);
+    expect(fs.lstatSync(t.aPath).nlink, "a plain copy, not a link").toBe(1);
+    expect(fs.readFileSync(t.aPath).equals(fs.readFileSync(foreign)), "the plant is in place").toBe(true);
+    expect(fs.readFileSync(t.aPath).equals(good)).toBe(false);
     fs.writeFileSync(path.join(t.proj, "b.txt"), "bee\n");
     const r = await saveTurnToGit({ folder: t.proj, summary: "second", turnId: "t2", env: process.env, privateDir: t.priv });
-    expect(r.ok).toBe(false);
-    expect(r.reason).toMatch(/does not hash back/);
-    expect(plainGit(t.proj, ["rev-parse", "HEAD"]).trim()).toBe(t.tip);
+    expect(r.ok, r.reason).toBe(true);
+    expect(r.healed?.join(" ") ?? "").toMatch(/does not hash back|is missing/);
+    expect(plainGit(t.proj, ["rev-parse", "HEAD^"]).trim()).toBe(t.tip);
+    expect(plainGit(t.proj, ["cat-file", "blob", t.aId])).toBe("a\n");
+    expect(allObjectBytes(t.proj)).not.toContain("FOREIGN SECRET CONTENT");
+    expect(plainGit(t.proj, ["show", "HEAD:a.txt"])).toBe("a\n");
     expect(fsckOk(t.proj)).toBe(true);
   });
 });
@@ -125,6 +174,7 @@ describe("a pack entry whose content does not hash to its id is never committed 
     return { x, y };
   }
 
+  // Spec: Step 1 (automatic local commit), D4b / P.Rel.NoCorruption: a pack entry that does not hash to its id is never committed over; the branch does not move.
   it("b.txt's blob is already in a pack, but its pack entry holds other bytes: refused, the branch does not move", async () => {
     const t = await primed();
     const { x } = swappedPack(t.proj, "bee\n", "FOREIGN SECRET CONTENT\n");
@@ -138,7 +188,8 @@ describe("a pack entry whose content does not hash to its id is never committed 
 });
 
 describe("a planted link at the path of the NEXT tree object (git refuses to write it, but leaves it)", () => {
-  it.skipIf(!posix)("the planted name is removed, nothing is saved, and the next save writes the tree and commits", async () => {
+  // Spec: Step 1 (automatic local commit), D4b / P.Rel.NoCorruption: a symlink at the name of the next tree object is set aside, never followed; nothing is saved this time, the next save commits.
+  it.skipIf(skipSymlink)("the planted name is removed, nothing is saved, and the next save writes the tree and commits", async () => {
     const t = await primed();
     fs.mkdirSync(path.join(t.proj, "sub"));
     fs.writeFileSync(path.join(t.proj, "sub", "x.txt"), "x\n");
@@ -149,6 +200,7 @@ describe("a planted link at the path of the NEXT tree object (git refuses to wri
     const treePath = path.join(t.proj, ".git", "objects", treeId.slice(0, 2), treeId.slice(2));
     fs.mkdirSync(path.dirname(treePath), { recursive: true });
     fs.symlinkSync(plainOutside(t), treePath);
+    expectSymlinkTo(treePath, path.join(t.out, "victim")); // the plant is in place
     const r = await saveTurnToGit({ folder: t.proj, summary: "second", turnId: "t2", env: process.env, privateDir: t.priv });
     expect(r.ok).toBe(false);
     expect(r.reason).toMatch(/a link in place of a git object/);

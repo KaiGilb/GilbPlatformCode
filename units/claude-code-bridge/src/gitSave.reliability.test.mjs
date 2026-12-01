@@ -153,13 +153,30 @@ describe("P.Turn.NoDelay", () => {
     expect(first.ok && first.commit).toBeTruthy();
     const times = [];
     const starts = [];
+    // Spec: P.Turn.NoDelay (measurement only; the 2 s assertion below is unchanged): where a one-file save spends its time, per phase of the save, so a CI log shows
+    // what Windows spends. Phases in order: setup (before the sweep: checks, parent check), sweep (lstat of every loose object), config-listing (repo config, secret
+    // scan setup, file listing), status-add (git add), diff-scan (diff --cached and the secret scan), write-tree (write-tree, commit-tree, rev-list), hash (D4c: every
+    // reached object hashed by the bridge) and commit (adopt the new objects, write the ref). "other" is the rest of the call (before setup starts, and after the last mark).
+    const phases = new Map();
+    const gitStarts = new Map();
     for (let i = 0; i < 20; i++) {
       fs.writeFileSync(path.join(repo, "d7", "f7.js"), `export const v = ${i};\n`);
       t = performance.now();
       let n = 0;
-      const r = await saveTurnToGit({ folder: repo, summary: `edit ${i}`, turnId: `t${i + 1}`, env: process.env, privateDir: priv, onGitRun: () => n++ });
+      const mine = new Map();
+      const r = await saveTurnToGit({
+        folder: repo, summary: `edit ${i}`, turnId: `t${i + 1}`, env: process.env, privateDir: priv,
+        onGitRun: (args) => { n++; mine.set(`git ${args[0]}`, (mine.get(`git ${args[0]}`) ?? 0) + 1); },
+        onPhase: (name, ms) => mine.set(name, (mine.get(name) ?? 0) + ms),
+      });
       starts.push(n);
-      times.push(performance.now() - t);
+      const total = performance.now() - t;
+      times.push(total);
+      mine.set("other", total - [...mine].filter(([k]) => !k.startsWith("git ")).reduce((a, [, v]) => a + v, 0));
+      for (const [k, v] of mine) {
+        if (k.startsWith("git ")) gitStarts.set(k, Math.max(gitStarts.get(k) ?? 0, v));
+        else phases.set(k, [...(phases.get(k) ?? []), v]);
+      }
       if (!(r.ok && r.commit)) console.log(`[timing] one-file save ${i}: ${r.ok ? "no commit" : r.reason}`);
       expect(r.ok && r.commit).toBeTruthy();
     }
@@ -168,6 +185,8 @@ describe("P.Turn.NoDelay", () => {
     scanGitDir(path.join(repo, ".git"));
     const walkMs = performance.now() - t;
     console.log(`[timing-profile] ${process.platform}: git starts per one-file save ${Math.min(...starts)}-${Math.max(...starts)}; one .git walk ${walkMs.toFixed(1)} ms`);
+    for (const [k, v] of phases) console.log(`[timing-phase] ${process.platform}: ${k.padEnd(15)} p50 ${Math.round(pct(v, 50))} ms, p95 ${Math.round(pct(v, 95))} ms, max ${Math.round(Math.max(...v))} ms (${v.length} runs)`);
+    console.log(`[timing-phase] ${process.platform}: git starts per save, by command: ${[...gitStarts].map(([k, v]) => `${k.slice(4)} ${v}`).join(", ")}`);
     console.log(`[timing] 5000 files: first full save ${Math.round(firstMs)} ms; one-file save p50 ${Math.round(pct(times, 50))} ms, p95 ${Math.round(pct(times, 95))} ms, max ${Math.round(Math.max(...times))} ms`);
     expect(pct(times, 95)).toBeLessThanOrEqual(2000);
   }, 300_000);

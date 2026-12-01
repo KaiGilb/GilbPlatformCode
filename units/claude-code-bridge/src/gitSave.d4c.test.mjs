@@ -12,17 +12,34 @@ import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { execFileSync, spawnSync } from "node:child_process";
-import { saveTurnToGit, objectBatchVerifier, objectBatchReader, adoptQuarantineObjects, sweepObjectFiles, objectFormatOf, clipToSentences } from "../bridge/bridge.mjs";
+import { saveTurnToGit, retryWhileBusy, moveObjectFile, objectBatchVerifier, objectBatchReader, adoptQuarantineObjects, sweepObjectFiles, objectFormatOf, clipToSentences } from "../bridge/bridge.mjs";
 import { fsckOk, plainGit } from "./gitTestKit.mjs";
 
-const posix = process.platform !== "win32";
+const posix = process.platform !== "win32"; // only the named-pipe test (mkfifo) needs this: a named pipe cannot be made from Node on Windows
+/**
+ * Whether this account can make a symbolic link. On Windows that needs Developer Mode or an elevated account; the CI runners are elevated, so these tests run there.
+ * A test that needs a symlink is skipped ONLY when making one fails with EPERM ("this account is not allowed to create symbolic links"); any other error lets it run and fail.
+ * Hard links (fs.link) work on NTFS: no hard-link test is skipped on any system.
+ */
+const symlinkProbe = (() => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-d4c-probe-"));
+  try {
+    fs.symlinkSync(d, path.join(d, "l"));
+    return "ok";
+  } catch (e) {
+    return e?.code === "EPERM" ? "EPERM" : `other:${e?.code}`;
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+})();
+const skipSymlink = symlinkProbe === "EPERM";
 const temps = [];
 afterEach(() => {
   for (const t of temps.splice(0)) fs.rmSync(t, { recursive: true, force: true });
 });
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 const gitIn = (cwd, args, input) =>
-  execFileSync("git", ["-c", "gc.auto=0", "-c", "maintenance.auto=false", ...args], { cwd, input, encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t.invalid" } }).trim();
+  execFileSync("git", ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", ...args], { cwd, input, encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t.invalid" } }).trim();
 const save = (t, summary = "save") => saveTurnToGit({ folder: t.proj, summary, turnId: `t${Math.random()}`, env: process.env, privateDir: t.priv });
 const objPath = (repo, id) => path.join(repo, ".git", "objects", id.slice(0, 2), id.slice(2));
 
@@ -58,6 +75,14 @@ const storeCopy = (t, which) => {
   const pd = path.join(dst, ".git", "objects", "pack");
   if (which === "pack-only") fs.rmSync(objPath(dst, t.A));
   else for (const n of fs.readdirSync(pd)) fs.rmSync(path.join(pd, n));
+  // The copy is what its name says (CI Windows once read the good bytes from a "pack-only" copy): the files that must be gone are gone, the others are there.
+  if (which === "pack-only") {
+    expect(fs.existsSync(objPath(dst, t.A)), "pack-only copy: no loose copy of a.txt's blob").toBe(false);
+    expect(fs.readdirSync(pd).some((n) => n.endsWith(".pack")), "pack-only copy: the pack is there").toBe(true);
+  } else {
+    expect(fs.readdirSync(pd), "loose-only copy: no pack file").toEqual([]);
+    expect(fs.existsSync(objPath(dst, t.A)), "loose-only copy: the loose copy is there").toBe(true);
+  }
   return dst;
 };
 
@@ -116,7 +141,29 @@ const stat = (p) => {
   return { mtimeNs: s.mtimeNs, ino: s.ino, nlink: s.nlink, ctimeNs: s.ctimeNs, bytes: sha(fs.readFileSync(p)) };
 };
 /** Sets an old mtime so a later write by anything shows. */
-const backdate = (p) => fs.utimesSync(p, new Date(1577829600000), new Date(1577829600000));
+const backdate = (p) => {
+  const old = new Date(1577829600000);
+  try {
+    fs.utimesSync(p, old, old);
+  } catch (e) {
+    if (!["EPERM", "EACCES"].includes(e?.code)) throw e;
+    fs.chmodSync(p, 0o666); // Windows: a read-only file (git's objects and packs are 0444); only a file of the test's own is ever passed here
+    fs.utimesSync(p, old, old);
+  }
+};
+/** Proof that `a` and `b` are one file (a hard link): the same device and file number, a link count of 2 or more, the same bytes. */
+const expectHardLinked = (a, b) => {
+  const x = fs.lstatSync(a, { bigint: true });
+  const y = fs.lstatSync(b, { bigint: true });
+  expect(x.isFile() && x.ino === y.ino && x.dev === y.dev, `${a} and ${b} are one file`).toBe(true);
+  expect(x.nlink >= 2n, `link count ${x.nlink}`).toBe(true);
+  expect(fs.readFileSync(a).equals(fs.readFileSync(b))).toBe(true);
+};
+/** Proof that `p` is a symbolic link that leads to the file `target`. */
+const expectSymlinkTo = (p, target) => {
+  expect(fs.lstatSync(p).isSymbolicLink()).toBe(true);
+  expect(fs.realpathSync.native(p)).toBe(fs.realpathSync.native(target));
+};
 const noQuarantineLeft = (proj) => expect(fs.readdirSync(path.join(proj, ".git")).filter((n) => /^gilb-bridge-(q|index)-|^gilb-quarantine$/.test(n))).toEqual([]);
 /** The bridge's own temp folders and index copies are gone (the held bad files in .git/gilb-quarantine stay, by design). */
 const noTempLeft = (proj) => expect(fs.readdirSync(path.join(proj, ".git")).filter((n) => /^gilb-bridge-(q|index)-/.test(n))).toEqual([]);
@@ -169,8 +216,17 @@ function expectWholeSentences(reason, id) {
 }
 
 describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
+  // Spec: Step 1 (automatic local commit), D4c: the hard-link plants below need fs.link, and the git in use is named in the log so a CI log pins it against the 2.56 boundary (see looseFirst).
+  it("this system makes hard links (the tests below run everywhere) and names its git", () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-d4c-link-"));
+    temps.push(d);
+    fs.writeFileSync(path.join(d, "a"), "x");
+    fs.linkSync(path.join(d, "a"), path.join(d, "b"));
+    expectHardLinked(path.join(d, "a"), path.join(d, "b"));
+    console.log(`[d4c] platform ${process.platform}, git ${gitVersion().join(".")}, symlink probe ${symlinkProbe}, looseFirst ${looseFirst()}`);
+  });
   // Spec: P.Rel.NoCorruption (H5, D-R7-1): an object hard-linked to an outside file whose bytes ARE the object is re-owned, so a later write to the outside file cannot change history; the outside file keeps its bytes and mtime.
-  it.skipIf(!posix)("an object hard-linked to an outside copy of its own bytes: saved, re-owned (link count 1), the outside file's bytes and mtime are unchanged", async () => {
+  it("an object hard-linked to an outside copy of its own bytes: saved, re-owned (link count 1), the outside file's bytes and mtime are unchanged", async () => {
     const t = await primed();
     const O = path.join(t.out, "copy-of-a");
     fs.copyFileSync(t.Ap, O);
@@ -178,6 +234,7 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
     fs.rmSync(t.Ap);
     fs.linkSync(O, t.Ap);
     backdate(O);
+    expectHardLinked(t.Ap, O); // the plant is in place
     const before = stat(O);
     expect(before.nlink).toBe(2n);
     const r = await save(t);
@@ -196,12 +253,14 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
   });
 
   // Spec: P.Rel.NoCorruption (P3/P4, D-R7-5): a hard link to FOREIGN bytes is refused, the foreign file is not written (not even its mtime), the repo heals on the next save.
-  it.skipIf(!posix)("an object hard-linked to a foreign object: refused before git runs, the foreign file keeps its mtime, the next save is clean", async () => {
+  it("an object hard-linked to a foreign object: refused before git runs, the foreign file keeps its mtime, the next save is clean", async () => {
     const t = await primed();
     const F = foreignFile(t);
     backdate(F);
     fs.rmSync(t.Ap);
     fs.linkSync(F, t.Ap);
+    expectHardLinked(t.Ap, F); // the plant is in place: the blob's name leads to the foreign file
+    expect(fs.readFileSync(t.Ap, "latin1")).not.toContain("alpha");
     const before = stat(F);
     const r = await save(t);
     healedOk(r);
@@ -215,13 +274,14 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
   });
 
   // Spec: P.Rel.NoCorruption (P4, D-R7-5): a hard link to a plain outside file is refused without touching that file.
-  it.skipIf(!posix)("an object hard-linked to a plain outside file: refused, that file keeps its bytes and mtime, the next save is clean", async () => {
+  it("an object hard-linked to a plain outside file: refused, that file keeps its bytes and mtime, the next save is clean", async () => {
     const t = await primed();
     const O = path.join(t.out, "victim");
     fs.writeFileSync(O, "VICTIM\n");
     backdate(O);
     fs.rmSync(t.Ap);
     fs.linkSync(O, t.Ap);
+    expectHardLinked(t.Ap, O); // the plant is in place: the blob's name leads to the outside file
     const before = stat(O);
     const r = await save(t);
     healedOk(r);
@@ -233,7 +293,7 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
   });
 
   // Spec: P.Rel.NoCorruption (H7b, D-R7-2): the parent commit hard-linked to a foreign commit is never saved over; the branch does not move.
-  it.skipIf(!posix)("the parent commit hard-linked to a foreign commit: refused, HEAD is where it was, the foreign file is untouched", async () => {
+  it("the parent commit hard-linked to a foreign commit: refused, HEAD is where it was, the foreign file is untouched", async () => {
     const t = await primed();
     const tree = gitIn(t.X, ["mktree"], `100644 blob ${gitIn(t.X, ["hash-object", "-w", "--stdin"], "x\n")}\tx\n`);
     const fc = gitIn(t.X, ["commit-tree", tree, "-m", "foreign commit"]);
@@ -241,6 +301,7 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
     backdate(F);
     fs.rmSync(objPath(t.proj, t.P));
     fs.linkSync(F, objPath(t.proj, t.P));
+    expectHardLinked(objPath(t.proj, t.P), F); // the plant is in place: the parent commit's name leads to the foreign commit
     const before = stat(F);
     const r = await save(t);
     expect(r.ok).toBe(false);
@@ -252,13 +313,14 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
   });
 
   // Spec: P.Rel.NoCorruption (D-R7-1): a pack file with link count above 1 is refused, never copied, and nothing at all is changed.
-  it.skipIf(!posix)("a pack hard-linked to an outside file: refused with nothing changed (not copied), the outside file keeps its mtime", async () => {
+  it("a pack hard-linked to an outside file: refused with nothing changed (not copied), the outside file keeps its mtime", async () => {
     const t = await primed();
     gitIn(t.proj, ["repack", "-a", "-d", "-q"]);
     const pd = path.join(t.proj, ".git", "objects", "pack");
     const pk = fs.readdirSync(pd).find((n) => n.endsWith(".pack"));
     const O = path.join(t.out, "pack-link");
     fs.linkSync(path.join(pd, pk), O);
+    expectHardLinked(path.join(pd, pk), O); // the plant is in place: the pack is shared with an outside name
     backdate(O);
     const gb = gitBytes(t.proj);
     const before = stat(O);
@@ -271,11 +333,13 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
   });
 
   // Spec: P.Rel.NoCorruption (D-R7-1): a link inside objects/pack is refused and not removed.
-  it.skipIf(!posix)("a symlink in objects/pack: refused, nothing changed", async () => {
+  it.skipIf(skipSymlink)("a symlink in objects/pack: refused, nothing changed", async () => {
     const t = await primed();
     const pd = path.join(t.proj, ".git", "objects", "pack");
     fs.mkdirSync(pd, { recursive: true });
     fs.symlinkSync(path.join(t.out, "nowhere"), path.join(pd, "pack-evil.pack"));
+    expect(fs.lstatSync(path.join(pd, "pack-evil.pack")).isSymbolicLink()).toBe(true); // the plant is in place (a link to a name that does not exist)
+    expect(fs.readlinkSync(path.join(pd, "pack-evil.pack"))).toContain("nowhere");
     const gb = gitBytes(t.proj);
     const r = await save(t);
     expect(r.ok).toBe(false);
@@ -283,12 +347,17 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
   });
 
   // Spec: P.Rel.NoCorruption (never follows a link): a clone made with hard links (git clone --local) still saves; the origin's objects are not changed.
-  it.skipIf(!posix)("a git clone (objects hard-linked to the origin) saves; the origin's object files keep their bytes", async () => {
+  it("a git clone (objects hard-linked to the origin) saves; the origin's object files keep their bytes", async () => {
     const t = await primed();
     const r0 = await save(t, "second");
     expect(r0.ok).toBe(true);
     const clone = path.join(t.d, "clone");
     gitIn(t.d, ["clone", "-q", "--local", t.proj, clone]);
+    const looseInClone = looseNames(clone);
+    expect(looseInClone.length).toBeGreaterThan(0);
+    const some = looseInClone[0];
+    expect(fs.lstatSync(objPath(clone, some)).nlink, "the clone's object is hard-linked to the origin's (the plant)").toBeGreaterThan(1);
+    expectHardLinked(objPath(clone, some), objPath(t.proj, some));
     const originBefore = gitBytes(t.proj);
     fs.writeFileSync(path.join(clone, "b.txt"), "changed in the clone\n");
     const t2 = { ...t, proj: clone, priv: path.join(t.d, "priv-clone") };
@@ -302,13 +371,14 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
 
 describe("D4c links and planted names under objects/ (the repo heals, nothing outside is touched)", () => {
   // Spec: P.Rel.NoCorruption (P1/P2, never follows a link): a symlink where an unchanged blob was is removed (only the name), the blob is written back, the next save is clean.
-  it.skipIf(!posix)("a symlink at an unchanged blob: refused, the name is removed, the foreign target is untouched, the next save is clean", async () => {
+  it.skipIf(skipSymlink)("a symlink at an unchanged blob: refused, the name is removed, the foreign target is untouched, the next save is clean", async () => {
     const t = await primed();
     const F = foreignFile(t);
     backdate(F);
     const before = stat(F);
     fs.rmSync(t.Ap);
     fs.symlinkSync(F, t.Ap);
+    expectSymlinkTo(t.Ap, F); // the plant is in place
     const r = await save(t);
     healedOk(r);
     expect(stat(F)).toEqual(before);
@@ -318,6 +388,7 @@ describe("D4c links and planted names under objects/ (the repo heals, nothing ou
   });
 
   // Spec: P.Rel.NoCorruption (H3): a pipe at an object name is never opened (that would hang); refused and healed.
+  // Skipped on Windows only: Node cannot make a named pipe in the file system there (mkfifo does not exist), so the plant cannot be built; named residual, nothing replaces it.
   it.skipIf(!posix)("a named pipe at an object: refused (not opened), healed", async () => {
     const t = await primed();
     fs.rmSync(t.Ap);
@@ -356,8 +427,11 @@ describe("D4c every reached object is hashed, every save (D-R7-3, D-R7-4)", () =
   // Spec: P.Rel.NoCorruption (C4-4a, D-R7-3): an unchanged blob overwritten in place with its old mtime is never committed over; the repo heals.
   it("a blob overwritten in place with the old mtime and size: refused; no foreign bytes in any commit; the next save is clean", async () => {
     const t = await primed();
+    const goodBytes = fs.readFileSync(t.Ap);
     swapInPlace(t.Ap);
     const forged = fs.readFileSync(t.Ap);
+    expect(forged.equals(goodBytes), "the plant: the blob's file holds other bytes now").toBe(false);
+    expect(fs.statSync(t.Ap).size).toBeGreaterThan(0);
     const r = await save(t);
     healedOk(r);
     expect(gitIn(t.proj, ["rev-parse", "HEAD^"])).toBe(t.P); // the save went on over the healed repo
@@ -372,10 +446,18 @@ describe("D4c every reached object is hashed, every save (D-R7-3, D-R7-4)", () =
   it("a blob replaced by rename of a forged sibling with the old mtime: refused, healed", async () => {
     const t = await primed();
     const sib = `${t.Ap}.sib`;
+    const goodBytes = fs.readFileSync(t.Ap);
     fs.copyFileSync(t.Ap, sib);
     swapInPlace(sib);
     fs.utimesSync(sib, fs.statSync(t.Ap).atime, fs.statSync(t.Ap).mtime);
+    const forgedBytes = fs.readFileSync(sib);
+    // Windows will not rename a file onto git's read-only (0444) object file (CI: EPERM at this line): the plant makes ITS OWN target writable first (link count 1).
+    expect(fs.lstatSync(t.Ap).nlink).toBe(1);
+    fs.chmodSync(t.Ap, 0o666);
     fs.renameSync(sib, t.Ap);
+    expect(fs.existsSync(sib)).toBe(false);
+    expect(fs.readFileSync(t.Ap).equals(forgedBytes), "the plant: the blob's name now holds the forged sibling's bytes").toBe(true);
+    expect(forgedBytes.equals(goodBytes)).toBe(false);
     const r = await save(t);
     healedOk(r);
     expect(held(t.proj)).toEqual([t.A]);
@@ -399,6 +481,7 @@ describe("D4c every reached object is hashed, every save (D-R7-3, D-R7-4)", () =
     const tree = gitIn(t.proj, ["rev-parse", "HEAD:sub"]);
     fs.chmodSync(objPath(t.proj, tree), 0o644);
     fs.writeFileSync(objPath(t.proj, tree), zlib.deflateSync(Buffer.from("tree 0\0")));
+    expect(fs.readFileSync(objPath(t.proj, tree)).equals(zlib.deflateSync(Buffer.from("tree 0\0"))), "the plant: the tree's file holds the forged bytes").toBe(true);
     const r = await save(t);
     healedOk(r); // rebuilt from the index (write-tree over its entries), accepted because the id is the same
     expect(held(t.proj)).toEqual([tree]);
@@ -671,7 +754,7 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
 
   // Spec: P.Rel.NoCorruption (D4c-2, D-R7-1): the sweep ran before anything else. A loose object hard-linked to a file outside is taken out of the
   // sharing first, so no later step reaches the outside file.
-  it.skipIf(!posix)("the sweep comes first: a hard-linked loose object's outside file keeps its mtime and bytes", async () => {
+  it("the sweep comes first: a hard-linked loose object's outside file keeps its mtime and bytes", async () => {
     const t = await primed();
     const C = gitIn(t.proj, ["rev-parse", "HEAD:sub/c.txt"]);
     const Cp = objPath(t.proj, C);
@@ -681,6 +764,7 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
     fs.rmSync(Cp);
     fs.linkSync(O, Cp);
     backdate(O);
+    expectHardLinked(Cp, O); // the plant is in place
     liePack(t, t.A);
     const before = stat(O);
     const { r } = await savedWithCalls(t);
@@ -733,6 +817,29 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
     const { r } = await savedWithCalls(t);
     expect(r.ok).toBe(false);
     expect(r.reason).toMatch(/the pack was put back as it was/);
+    expectWholeSentences(r.reason);
+    expect(diffKeys(gb, gitBytes(t.proj))).toEqual([]);
+    expect(heldFiles(t.proj)).toEqual([]);
+    expect(fs.existsSync(quarantineRoot(t.proj))).toBe(false);
+  });
+
+  // Spec: Step 1 (automatic local commit), D4c-2 / P.Rel.NoCorruption: a pack file that cannot be moved (after trying again for a second) means nothing is moved, nothing is saved, the pack stays as it was, and the text says so in plain words.
+  // POSIX only: a folder that cannot be written is how the move is made to fail here (Windows folders have no such lock, so the plant cannot be built there); named residual: the Windows busy-file case is covered by the retry unit test above and by CI only.
+  it.skipIf(!posix || process.getuid?.() === 0)("a pack file that cannot be moved: nothing moved, the pack is as it was, refused in plain words", async () => {
+    const t = await primed();
+    liePack(t, t.A);
+    const pd = path.join(t.proj, ".git", "objects", "pack");
+    const gb = gitBytes(t.proj);
+    fs.chmodSync(pd, 0o555);
+    let r;
+    try {
+      expect(() => fs.writeFileSync(path.join(pd, "probe"), "x"), "the plant: the pack folder cannot be written").toThrow(/EACCES|EPERM/);
+      r = await save(t);
+    } finally {
+      fs.chmodSync(pd, 0o755);
+    }
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/a file of the pack could not be moved \(pk-[0-9a-f]+\.(idx|pack): (EACCES|EPERM)\) even after trying again for a second, so the pack was not moved and the pack was put back as it was; nothing was saved; the branch was not moved/);
     expectWholeSentences(r.reason);
     expect(diffKeys(gb, gitBytes(t.proj))).toEqual([]);
     expect(heldFiles(t.proj)).toEqual([]);
@@ -881,13 +988,14 @@ describe("C4 4a/4c/4d: a damaged object is healed from a verified copy, or set a
   });
   // Spec: Step 1 (automatic local commit), scene C4 4d (link): a symlink where the last-save record was has no good copy; the link is set aside (a plain file says
   // what it was), nothing outside is touched, the branch stays.
-  it.skipIf(!posix)("4d: a link where the last-save record was: no copy, set aside, the foreign file is untouched, the next save says the same", async () => {
+  it.skipIf(skipSymlink)("4d: a link where the last-save record was: no copy, set aside, the foreign file is untouched, the next save says the same", async () => {
     const t = await primed();
     const F = foreignFile(t);
     backdate(F);
     const before = stat(F);
     fs.rmSync(objPath(t.proj, t.P));
     fs.symlinkSync(F, objPath(t.proj, t.P));
+    expectSymlinkTo(objPath(t.proj, t.P), F); // the plant is in place
     const r = await save(t);
     expect(r.ok).toBe(false);
     expectWholeSentences(r.reason, t.P);
@@ -926,7 +1034,7 @@ describe("D4c a good save", () => {
     expect(fs.existsSync(objPath(t.proj, id))).toBe(false);
   });
   // Spec: P.Rel.NoCorruption: the repo's own hash is read from extensions.objectFormat; a SHA-256 repo saves and its hard-linked object is re-owned with the right hash.
-  it.skipIf(!posix)("a SHA-256 repo: saves; a hard-linked object of the right bytes is re-owned", async () => {
+  it("a SHA-256 repo: saves; a hard-linked object of the right bytes is re-owned", async () => {
     let t;
     try {
       t = await primed({ sha256: true });
@@ -940,6 +1048,7 @@ describe("D4c a good save", () => {
     fs.rmSync(t.Ap);
     fs.linkSync(O, t.Ap);
     backdate(O);
+    expectHardLinked(t.Ap, O); // the plant is in place
     const before = stat(O);
     const r = await save(t);
     expect(r.ok, r.reason).toBe(true);
@@ -1071,7 +1180,7 @@ describe("D4c units", () => {
     expect(clipToSentences("", 5)).toBe("");
   });
   // Spec: P.Rel.NoCorruption (never overwrite): moving the quarantine into the repo skips an object that exists, moves only the ids kept, and refuses a link as the target folder.
-  it.skipIf(!posix)("adoptQuarantineObjects: no overwrite, only kept ids, a linked target folder is refused", () => {
+  it.skipIf(skipSymlink)("adoptQuarantineObjects: no overwrite, only kept ids, a linked target folder is refused", () => {
     const d = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-adopt-"));
     temps.push(d);
     const q = path.join(d, "q");
@@ -1089,15 +1198,57 @@ describe("D4c units", () => {
     fs.mkdirSync(path.join(q, "cd"));
     fs.writeFileSync(path.join(q, "cd", "x1"), "X");
     fs.symlinkSync(d, path.join(real, "cd"));
+    expectSymlinkTo(path.join(real, "cd"), d); // the plant is in place
     expect(() => adoptQuarantineObjects(q, real, new Set(["cdx1"]))).toThrow(/not a plain folder/);
   });
+  // Spec: Step 1 (automatic local commit), D4c / P.Rel.NoCorruption (Windows: an object file may be held for a moment): a rename or delete is tried again on EPERM, EACCES and EBUSY for at most 1 s, and on nothing else.
+  it("retryWhileBusy: a busy answer is tried again and then succeeds; it gives up at the limit with that error; any other error is thrown at once", () => {
+    for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+      let n = 0;
+      expect(retryWhileBusy(() => { if (++n < 4) throw Object.assign(new Error("busy"), { code }); return "done"; })).toBe("done");
+      expect(n).toBe(4);
+    }
+    let tries = 0;
+    const t0 = Date.now();
+    expect(() => retryWhileBusy(() => { tries++; throw Object.assign(new Error("busy"), { code: "EBUSY" }); }, 150)).toThrow(/busy/);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(50); // it waited through several pauses before giving up (the limit is 150 ms here)
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(tries).toBeGreaterThan(2);
+    let once = 0;
+    expect(() => retryWhileBusy(() => { once++; throw Object.assign(new Error("gone"), { code: "ENOENT" }); })).toThrow(/gone/);
+    expect(once).toBe(1);
+  });
+  // Spec: Step 1 (automatic local commit), D4c / P.Rel.NoCorruption: a read-only object file (git's 0444) is made writable before it is renamed over; a hard-linked name keeps the OUTSIDE file's mode and bytes (never changed).
+  it("moveObjectFile: a read-only target of link count 1 is replaced; a read-only hard-linked target never has its mode or bytes changed", () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-move-"));
+    temps.push(d);
+    const w = (n, text, mode) => { fs.writeFileSync(path.join(d, n), text, { mode }); fs.chmodSync(path.join(d, n), mode); return path.join(d, n); };
+    const target = w("target", "OLD", 0o444);
+    const from = w("from", "NEW", 0o444);
+    moveObjectFile(from, target);
+    expect(fs.readFileSync(target, "utf8")).toBe("NEW");
+    expect(fs.existsSync(from)).toBe(false);
+    const outside = w("outside", "OUTSIDE", 0o444);
+    const linked = path.join(d, "linked");
+    fs.linkSync(outside, linked);
+    expectHardLinked(linked, outside);
+    const from2 = w("from2", "NEW2", 0o444);
+    try {
+      moveObjectFile(from2, linked); // POSIX replaces the name; Windows refuses a rename over a read-only hard link, which is also right (the caller then removes the name)
+    } catch (e) {
+      expect(["EPERM", "EACCES", "EBUSY"]).toContain(e.code);
+    }
+    expect(fs.readFileSync(outside, "utf8")).toBe("OUTSIDE"); // the outside file's bytes
+    expect(fs.statSync(outside).mode & 0o200).toBe(0); // and its read-only mode: not chmod-ed through the link
+  });
   // Spec: P.Rel.NoCorruption: the sweep reports a hash-mismatching hard link, and leaves a repo with none alone.
-  it.skipIf(!posix)("sweepObjectFiles: a clean repo has no problems; a hard-linked foreign object is a removable problem", async () => {
+  it("sweepObjectFiles: a clean repo has no problems; a hard-linked foreign object is a removable problem", async () => {
     const t = await primed();
     expect(sweepObjectFiles(path.join(t.proj, ".git"), "sha1")).toEqual({ problems: [], reowned: 0 });
     const F = foreignFile(t);
     fs.rmSync(t.Ap);
     fs.linkSync(F, t.Ap);
+    expectHardLinked(t.Ap, F); // the plant is in place
     const s = sweepObjectFiles(path.join(t.proj, ".git"), "sha1");
     expect(s.problems.map((p) => [p.id, p.removable])).toEqual([[t.A, true]]);
   });
