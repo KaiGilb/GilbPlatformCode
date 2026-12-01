@@ -2517,6 +2517,10 @@ export interface GitSaveOptions {
   beforeRefWrite?: (() => void | Promise<void>) | undefined;
   /** TEST-ONLY (B′): called with the object's path after the sweep has opened a hard-linked loose object and before it reads it, so a test can change the other file there. Only a test passes it: the bridge's own calls never do, and nothing in a request or the environment reaches it. */
   afterObjectOpen?: ((file: string) => void) | undefined;
+  /** The idle wait, in ms, before the at-rest re-hash of the saved commit starts in the background (default GIT_REHASH_IDLE_MS). A test passes a short one. */
+  rehashIdleMs?: number | undefined;
+  /** The background re-hash after a save: on by default only when `children` is given (the bridge's own saves); true forces it, false turns it off. The tip is kept either way. */
+  rehash?: boolean | undefined;
 }
 export type GitSaveResult =
   | { ok: true; commit: string | null; files: string[]; skipped: { path: string; reason: string }[]; recovered?: string[]; healed?: string[] }
@@ -3282,6 +3286,184 @@ function gitVersionOf(text: string): [number, number] | null {
 /** Most bytes read back from git in one `cat-file --batch` call of the secret scan. */
 const GIT_SCAN_BATCH_BYTES = 64 * 1024 * 1024;
 
+// ---------------------------------------------------------------------------------------------------------------------------
+// VERIFIED TIP (P.Turn.NoDelay) -- the bridge's own record of the last commit whose whole reach (the commit, and every tree and blob its tree reaches) was hashed.
+// Kept in the bridge's private folder, one file per repo (sha256 of the repo's git dir, like the "told" file). A save whose parent is the verified tip hashes only
+// what the new tree reaches and the parent's tree does not (`rev-list --objects <newTree> --not <parentTree>`); any other parent gets the full check. The tip is
+// written only after a check passed and the ref is written; any refusal, heal, sweep problem or failed re-hash clears it. A background job re-hashes the tip's whole reach
+// while the bridge is idle; it is ended (and waited for) when the next save starts, so it never runs with a save of the same repo, and its git is a child process, with the
+// hashing done in small steps between event-loop turns.
+export const GIT_REHASH_IDLE_MS = 1500;
+const GIT_REHASH_MAX_MS = 10 * 60 * 1000;
+const verifiedTipFile = (privateDir: string, gitDir: string): string => path.join(privateDir, "verified", `${crypto.createHash("sha256").update(gitDir).digest("hex").slice(0, 32)}.json`);
+const OBJECT_ID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+export function readVerifiedTip(file: string): string | null {
+  try {
+    const j = JSON.parse(fs.readFileSync(file, "utf8")) as { tip?: unknown };
+    return typeof j.tip === "string" && OBJECT_ID_RE.test(j.tip) ? j.tip : null;
+  } catch {
+    return null;
+  }
+}
+function writeVerifiedTip(file: string, tip: string): void {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ tip }), { mode: 0o600, flag: "wx" });
+    fs.renameSync(tmp, file);
+  } catch {
+    /* no tip: the next save checks everything */
+  }
+}
+/** Removes the record; with `only`, only while it still names that commit (a re-hash never clears a newer save's tip). */
+function clearVerifiedTip(file: string, only?: string): void {
+  try {
+    if (only !== undefined && readVerifiedTip(file) !== only) return;
+    fs.rmSync(file, { force: true });
+  } catch {
+    /* an unreadable record is never trusted by readVerifiedTip anyway */
+  }
+}
+/** How many files under objects/ are not plain, single-link object files (read only; the re-hash opens none of them). */
+function objectFilesNotPlain(gitDir: string, algo: "sha1" | "sha256", max = GIT_DIR_SCAN_MAX): number {
+  const restLen = algo === "sha256" ? 62 : 38;
+  const objects = path.join(gitDir, "objects");
+  let bad = 0;
+  let seen = 0;
+  const look = (dir: string, loose: boolean) => {
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (++seen > max) throw new Error("too many files");
+      const st = fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false });
+      if (!st) continue;
+      if (!st.isFile()) bad++;
+      else if (st.nlink > 1 && (loose ? name.length === restLen : /\.(?:pack|idx|rev)$/.test(name))) bad++;
+    }
+  };
+  for (const xx of fs.readdirSync(objects)) if (/^[0-9a-f]{2}$/.test(xx)) look(path.join(objects, xx), true);
+  look(path.join(objects, "pack"), false);
+  return bad;
+}
+const rehashJobs = new Map<string, { owner: unknown; cancel: () => Promise<void>; done: Promise<void>; start: () => void }>();
+/** Ends the background re-hash of this repo, if one is waiting or running, and waits until it is gone. */
+export async function cancelRehash(gitDir: string): Promise<void> {
+  await rehashJobs.get(gitDir)?.cancel();
+}
+/** Ends every background re-hash that belongs to this owner (a bridge's set of git children), and waits. */
+export async function cancelRehashesOf(owner: unknown): Promise<void> {
+  await Promise.all([...rehashJobs.values()].filter((j) => j.owner === owner).map((j) => j.cancel()));
+}
+/** Resolves when the background re-hash of this repo (if any) has ended. */
+export function rehashDone(gitDir: string): Promise<void> {
+  return rehashJobs.get(gitDir)?.done ?? Promise.resolve();
+}
+/** TEST-ONLY: starts the waiting re-hash of this repo now (instead of after the idle wait) and resolves when it has ended. */
+export function rehashNow(gitDir: string): Promise<void> {
+  const j = rehashJobs.get(gitDir);
+  j?.start();
+  return j?.done ?? Promise.resolve();
+}
+function scheduleRehash(a: { algo: "sha1" | "sha256"; gitDir: string; folder: string; tip: string; tipFile: string; gitBin: string; hard: string[]; env: NodeJS.ProcessEnv; idleMs: number; owner: Set<ChildProcess> | undefined }): void {
+  let cancelled = false;
+  let started = false;
+  let child: ChildProcess | null = null;
+  let timer: NodeJS.Timeout | null = null;
+  let finish!: () => void;
+  const done = new Promise<void>((r) => (finish = r));
+  const mine = a.owner ?? new Set<ChildProcess>();
+  /** One git; resolves with its exit code, or null when it was ended by a signal. */
+  const gitRun = (args: string[], onData: (b: Buffer, c: ChildProcess) => void, input?: string) =>
+    new Promise<number | null>((resolve, reject) => {
+      const c = spawn(a.gitBin, [...a.hard, "--git-dir", a.gitDir, "--work-tree", a.folder, ...args], { cwd: os.tmpdir(), env: a.env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+      child = c;
+      mine.add(c);
+      c.once("close", () => mine.delete(c));
+      c.stdout!.on("data", (b: Buffer) => onData(b, c));
+      c.on("error", reject);
+      c.on("close", (code, signal) => resolve(signal ? null : code));
+      c.stdin!.on("error", () => undefined);
+      c.stdin!.end(input);
+    });
+  const body = async (): Promise<void> => {
+    // A look (lstat only, nothing is changed, unlike the save's sweep) before any git reads an object: a link, pipe, folder, or hard-linked object file is not opened by a git here; the tip is cleared and the next save's sweep deals with it.
+    let sweepProblems = 1;
+    try {
+      sweepProblems = objectFilesNotPlain(a.gitDir, a.algo);
+    } catch {
+      /* not trusted: cleared below */
+    }
+    if (sweepProblems > 0) return clearVerifiedTip(a.tipFile, a.tip);
+    const out: Buffer[] = [];
+    const code = await gitRun(["rev-list", "--objects", "--no-walk=unsorted", `${a.tip}^{tree}`], (b) => out.push(b));
+    if (cancelled || code === null) return;
+    if (code !== 0) return clearVerifiedTip(a.tipFile, a.tip);
+    const ids = new Set<string>([a.tip]);
+    for (const l of Buffer.concat(out).toString("utf8").split("\n")) {
+      const id = l.split(" ")[0]!;
+      if (OBJECT_ID_RE.test(id)) ids.add(id);
+    }
+    const ver = objectBatchVerifier([...ids], (id) => (id.length === 64 ? "sha256" : "sha1"));
+    const code2 = await gitRun(
+      ["cat-file", "--batch"],
+      (b, c) => {
+        ver.push(b);
+        // Hash a piece, then let the event loop run before the next one.
+        c.stdout!.pause();
+        setImmediate(() => c.stdout!.resume());
+      },
+      ver.input,
+    );
+    if (cancelled || code2 === null) return;
+    if (code2 !== 0) return clearVerifiedTip(a.tipFile, a.tip);
+    const r = ver.finish();
+    if (r.error || r.bad.length > 0) clearVerifiedTip(a.tipFile, a.tip);
+  };
+  const end = () => {
+    if (timer) clearTimeout(timer);
+    if (rehashJobs.get(a.gitDir) === job) rehashJobs.delete(a.gitDir);
+    finish();
+  };
+  const run = (): void => {
+    if (cancelled || started) return;
+    started = true;
+    const cap = setTimeout(() => child?.kill("SIGTERM"), GIT_REHASH_MAX_MS);
+    cap.unref();
+    void body()
+      .catch(() => undefined)
+      .finally(() => {
+        clearTimeout(cap);
+        end();
+      });
+  };
+  const job = {
+    owner: a.owner,
+    done,
+    start: () => {
+      if (timer) clearTimeout(timer);
+      run();
+    },
+    cancel: async () => {
+      cancelled = true;
+      if (!started) return end();
+      try {
+        child?.kill("SIGTERM");
+      } catch {
+        /* gone */
+      }
+      await done;
+    },
+  };
+  void rehashJobs.get(a.gitDir)?.cancel();
+  rehashJobs.set(a.gitDir, job);
+  timer = setTimeout(run, Math.max(0, a.idleMs));
+  timer.unref();
+}
+
 /**
  * Saves the turn's folder as one commit. Never throws; a failure is { ok: false, reason }.
  * When the save finds a damaged object and heals it (a verified good copy put in place, the bad file set aside in
@@ -3307,6 +3489,8 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
   // The quarantine of this save (D4c): a folder for new objects and a copy of the index, both inside .git; removed in `finally`.
   let qDir = "";
   let qIndex = "";
+  /** Set once the repo is known: any refusal or failure of this save clears the verified tip (the next save checks everything). */
+  let clearTipOnFailure = (): void => undefined;
   try {
     fs.mkdirSync(o.privateDir, { recursive: true, mode: 0o700 });
     const nul = gitEmptyFile(o.privateDir, platform);
@@ -3326,6 +3510,13 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     const hard = gitHardenedArgs(hooksPath, excludes, nul);
 
     let gitDir = gitDirOf(folder);
+    // A background re-hash of this repo ends (and is waited for) before anything of this save runs: the two never run together.
+    if (gitDir) await cancelRehash(gitDir);
+    const tipFileOf = () => verifiedTipFile(o.privateDir, gitDir!);
+    const clearTip = () => {
+      if (gitDir) clearVerifiedTip(tipFileOf());
+    };
+    clearTipOnFailure = clearTip;
     // A call record an earlier, killed save left: read BEFORE this save's own first git call replaces it.
     let rec: GitCallRecord | null = null;
     if (gitDir) {
@@ -3663,6 +3854,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
      * healed: the save goes on (GitHealed). A bad file that git reads only from a pack is not moved (the pack is dealt with by setAsideBadPack).
      */
     const settleBad = async (bad: { id: string; why: string }[]): Promise<never> => {
+      clearTip();
       await endGit(); // nothing of this save runs while a bad name is set aside and a good copy goes on
       const looseGoodNow = (id: string) => {
         const f = objPathOf(id);
@@ -3896,6 +4088,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     const sweep = sweepObjectFiles(gitDir, objectAlgo, undefined, o.afterObjectOpen);
     mark("sweep");
     if (sweep.problems.length > 0) {
+      clearTip();
       // A pack file, or a folder where an object should be, is not the bridge's to move: nothing at all is changed.
       if (sweep.problems.some((pr) => !pr.removable)) {
         const stuck = sweep.problems.find((pr) => !pr.removable)!;
@@ -4276,14 +4469,15 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     try {
     mark("diff-scan");
     tree = (await run(["write-tree"])).toString("utf8").trim();
-    commit = (await run(["commit-tree", tree, ...(parent ? ["-p", parent] : []), "-F", "-"], message)).toString("utf8").trim();
+    // ORDER (P.Turn.NoDelay, D4c): write-tree, the two rev-lists and the hash of the new objects come first; the commit object is made (commit-tree, into the quarantine) only
+    // after every object it newly reaches passed, and is hashed back in this process before it is adopted and the branch is written.
     // VERIFY THE REACHED SET (D4c), every save, with or without saved state (no mtime, size or "changed since" shortcut: a swap can keep
     // all three). The set: the new commit, the parent commit, and every tree and blob either tree reaches (`rev-list --objects` over the
     // two TREES, so history is not walked). Each is read through `cat-file --batch` (loose and packed alike) and hashed here against
     // its name. git trusts a file or a pack entry that is at the right place, so a link, a hard link, a copy with the same mtime or a
     // crafted .idx would otherwise put foreign bytes into the commit.
     reachedLines = (await run(["rev-list", "--objects", "--no-walk=unsorted", tree, ...(parent ? [`${parent}^{tree}`] : [])])).toString("utf8").split("\n");
-    for (const x of [commit, ...(parent ? [parent] : []), tree]) reached.add(x);
+    for (const x of [...(parent ? [parent] : []), tree]) reached.add(x);
     mark("write-tree");
     for (const l of reachedLines) {
       const id = l.slice(0, 64).split(" ")[0]!;
@@ -4293,6 +4487,27 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
       await explainFailure(e);
     }
     const reachedIds = [...reached];
+    // THE LIST TO HASH (P.Turn.NoDelay). A parent that is the verified tip was hashed whole when the tip was set, so only what the new tree reaches and the parent's tree
+    // does not is hashed now: `rev-list --objects <newTree> --not <parentTree>` (tree against tree: an object the parent's tree reaches is skipped, one that only
+    // an older commit reached is listed, and a renamed file's blob is not). The new tree, and every object git wrote into the quarantine that the commit reaches, are
+    // always in the list, so no object this save adopts goes unhashed. Any other parent: everything the two trees reach (the full check).
+    let hashIds = reachedIds;
+    if (parent && readVerifiedTip(tipFileOf()) === parent) {
+      try {
+        const need = new Set<string>([tree]);
+        for (const l of (await run(["rev-list", "--objects", tree, "--not", `${parent}^{tree}`])).toString("utf8").split("\n")) {
+          const id = l.split(" ")[0]!;
+          if (OBJECT_ID_RE.test(id)) need.add(id);
+        }
+        for (const xx of fs.readdirSync(qDir)) {
+          if (!/^[0-9a-f]{2}$/.test(xx)) continue;
+          for (const n of fs.readdirSync(path.join(qDir, xx))) if (reached.has(xx + n)) need.add(xx + n);
+        }
+        hashIds = [...need];
+      } catch (e) {
+        await explainFailure(e);
+      }
+    }
     // SET A BAD PACK ASIDE (D4c-2). git reads a pack before a loose file, so a pack entry that is not the object its id says (a crafted
     // .idx, or an entry swapped inside a pack) hides a good copy of that object, and git never looks at the copy. When EVERY object the
     // pack lists has a correct copy outside that pack, nothing is lost by moving the pack away: its files (.pack .idx .rev .bitmap .keep)
@@ -4444,7 +4659,8 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
         );
       }
     };
-    const checked = await verifyIds(reachedIds).catch((e: unknown) => explainFailure(e));
+    const checked = await verifyIds(hashIds).catch((e: unknown) => explainFailure(e));
+    if (checked.error || checked.bad.length > 0) clearTip();
     if (!checked.error && checked.bad.length > 0) {
       await materializeCopies(checked.bad);
       await setAsideBadPack(checked.bad);
@@ -4453,6 +4669,23 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     if (checked.bad.length > 0) await settleBad(checked.bad);
     // An object the secret scan could not read as itself was not scanned; the check above must have found it too. It did not (git answered differently the second time): nothing is saved.
     if (scanBad.length > 0) throw new GitRefused(`Object ${scanBad[0]!.id} ${scanBad[0]!.why} when the bridge read it for the check of secrets, but not when it checked every object, so nothing was saved (the branch was not moved).`);
+    // Every object the new commit reaches has passed. Only now is the commit object made (in the quarantine) and hashed back here, with no git started for it.
+    try {
+      commit = (await run(["commit-tree", tree, ...(parent ? ["-p", parent] : []), "-F", "-"], message)).toString("utf8").trim();
+    } catch (e) {
+      await explainFailure(e);
+    }
+    if (!OBJECT_ID_RE.test(commit)) throw new GitRefused("git did not name the new commit, so nothing was saved (the branch was not moved).");
+    {
+      const own = path.join(qDir, commit.slice(0, 2), commit.slice(2));
+      const there = fs.existsSync(own) ? own : path.join(gitDir, "objects", commit.slice(0, 2), commit.slice(2)); // the same commit already in the repo (same tree, parent, message, second)
+      const bad = fs.existsSync(there) ? looseObjectProblem(there, commit) : "was not written where git was told to write it";
+      if (bad) {
+        clearTip();
+        throw new GitRefused(`The new commit ${commit.slice(0, 12)} ${bad}, so nothing was saved (the branch was not moved).`);
+      }
+    }
+    reached.add(commit);
     mark("hash");
     // Checked: only now do the new objects enter the repo (no overwrite, never through a link). No git of this save is alive while they move.
     await endGit();
@@ -4548,9 +4781,13 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     } catch (e) {
       return { ok: false, reason: `The repo changed while the bridge saved (${(e as Error).message}); commit ${commit.slice(0, 12)} was made, but something may still be writing in this project.` };
     }
+    // Every object of this commit was hashed (all of them, or the new ones on top of a verified parent): it is the new tip, and the idle re-hash of its whole reach is queued.
+    writeVerifiedTip(tipFileOf(), commit);
+    if (o.rehash === true || (o.rehash !== false && o.children)) scheduleRehash({ algo: objectAlgo, gitDir, folder, tip: commit, tipFile: tipFileOf(), gitBin, hard, env, idleMs: o.rehashIdleMs ?? GIT_REHASH_IDLE_MS, owner: o.children });
     mark("commit");
     return { ok: true, commit, files: files.map((f) => f.path).slice(0, GIT_LIST_CAP), skipped: skipped.slice(0, GIT_LIST_CAP), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
   } catch (e) {
+    clearTipOnFailure();
     // Healed: run again once (the retry's own heal is reported as a refusal that says what was done, never a loop).
     if (e instanceof GitHealed) return retried ? { ok: false, reason: e.message } : ({ ok: false, reason: e.message, healedRetry: e.notes } as GitSaveResult);
     if (e instanceof GitRefused) return { ok: false, reason: e.message };
@@ -9522,6 +9759,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   const endGitSaves = async (): Promise<void> => {
     const until = Date.now() + GIT_CLOSE_WAIT_MS;
     while ((gitChains.size > 0 || [...turns.values()].some((t) => t.code)) && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
+    await cancelRehashesOf(gitChildren); // an idle re-hash that a finished save queued is ended (a running one is waited for)
     const alive = [...gitChildren].filter((c) => c.exitCode === null && c.signalCode === null);
     for (const c of alive) {
       try {

@@ -9,7 +9,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { execFileSync } from "node:child_process";
-import { saveTurnToGit } from "../bridge/bridge.mjs";
+import { saveTurnToGit, rehashNow } from "../bridge/bridge.mjs";
 import { fsckOk, plainGit } from "./gitTestKit.mjs";
 
 /**
@@ -35,7 +35,9 @@ afterEach(() => {
 const gitIn = (cwd, args, input) => execFileSync("git", ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", ...args], { cwd, input, encoding: input === undefined ? "utf8" : undefined, env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" } });
 
 /** A saved repo with a.txt; the path of a.txt's blob (the parent holds it), and a place outside. */
-async function primed() {
+// Spec: P.Turn.NoDelay (verified tip) with D4c: the save after a verified save hashes only what it newly reaches; the idle re-hash hashes the rest and clears the tip when it finds a bad object.
+// A test that changes an OLD object between two saves passes `{ idle: true }`: the first save queues the re-hash, and the test runs it (rehashNow) just before the next save, as the bridge does between turns.
+async function primed({ idle = false } = {}) {
   const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-git-d4b-")));
   temps.push(d);
   const proj = path.join(d, "proj");
@@ -44,7 +46,7 @@ async function primed() {
   fs.mkdirSync(out);
   const priv = path.join(d, "priv");
   fs.writeFileSync(path.join(proj, "a.txt"), "a\n");
-  const r = await saveTurnToGit({ folder: proj, summary: "first", turnId: "t1", env: process.env, privateDir: priv });
+  const r = await saveTurnToGit({ folder: proj, summary: "first", turnId: "t1", env: process.env, privateDir: priv, ...(idle ? { rehash: true, rehashIdleMs: 1e9 } : {}) });
   expect(r.ok && r.commit).toBeTruthy();
   const aId = plainGit(proj, ["rev-parse", "HEAD:a.txt"]).trim();
   return { d, proj, out, priv, aId, aPath: path.join(proj, ".git", "objects", aId.slice(0, 2), aId.slice(2)), tip: plainGit(proj, ["rev-parse", "HEAD"]).trim() };
@@ -149,7 +151,7 @@ describe("D4b: an unchanged file's blob (held by the parent) replaced by a link 
 
   // Spec: Step 1 (automatic local commit), D4b / P.Rel.NoCorruption: a plain file (link count 1) copied over an old object after the last save is hashed and healed like the cases above.
   it("a plain file copied over an old object (no link, link count 1) after the last save: its newer time gets it hashed, and it is healed", async () => {
-    const t = await primed();
+    const t = await primed({ idle: true });
     const good = fs.readFileSync(t.aPath);
     const foreign = foreignObject(t);
     await new Promise((r) => setTimeout(r, 20));
@@ -160,7 +162,8 @@ describe("D4b: an unchanged file's blob (held by the parent) replaced by a link 
     expect(fs.readFileSync(t.aPath).equals(good)).toBe(false);
     const outsideBefore = fs.readFileSync(foreign);
     fs.writeFileSync(path.join(t.proj, "b.txt"), "bee\n");
-    const r = await saveTurnToGit({ folder: t.proj, summary: "second", turnId: "t2", env: process.env, privateDir: t.priv });
+    await rehashNow(path.join(t.proj, ".git"));
+    const r = await saveTurnToGit({ folder: t.proj, summary: "second", turnId: "t2", env: process.env, privateDir: t.priv, rehash: true, rehashIdleMs: 1e9 });
     expect(r.ok, r.reason).toBe(true);
     expectHealedObject(t, t.aId, foreign, outsideBefore);
     expect(r.healed?.join(" ") ?? "").toMatch(/does not hash back|is missing/);

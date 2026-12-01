@@ -12,7 +12,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { execFileSync, spawnSync } from "node:child_process";
-import { saveTurnToGit, retryWhileBusy, moveObjectFile, objectBatchVerifier, objectBatchReader, adoptQuarantineObjects, sweepObjectFiles, objectFormatOf, clipToSentences } from "../bridge/bridge.mjs";
+import { saveTurnToGit, rehashNow, retryWhileBusy, moveObjectFile, objectBatchVerifier, objectBatchReader, adoptQuarantineObjects, sweepObjectFiles, objectFormatOf, clipToSentences } from "../bridge/bridge.mjs";
 import { fsckOk, plainGit } from "./gitTestKit.mjs";
 
 const posix = process.platform !== "win32"; // only the named-pipe test (mkfifo) needs this: a named pipe cannot be made from Node on Windows
@@ -40,7 +40,17 @@ afterEach(() => {
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 const gitIn = (cwd, args, input) =>
   execFileSync("git", ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", ...args], { cwd, input, encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t.invalid" } }).trim();
-const save = (t, summary = "save") => saveTurnToGit({ folder: t.proj, summary, turnId: `t${Math.random()}`, env: process.env, privateDir: t.priv });
+// Spec: P.Turn.NoDelay (verified tip) with D4c: a save whose parent is the bridge's verified tip hashes only what the new commit newly reaches; the bridge's idle re-hash hashes the rest while
+// idle and clears the tip when it finds a bad object. A test that changes an OLD object between two saves (an at-rest change) and expects the next save to find it sets `idle: true` on its
+// sandbox: its first save queues the re-hash, and the re-hash is run (and waited for) just before the next save, as the bridge does between two turns. Tests without it are unchanged.
+const idleOpts = (t) => (t.idle ? { rehash: true, rehashIdleMs: 1e9 } : {});
+const idleRun = async (t) => {
+  if (t.idle) await rehashNow(path.join(fs.realpathSync.native(t.proj), ".git"));
+};
+const save = async (t, summary = "save") => {
+  await idleRun(t);
+  return saveTurnToGit({ folder: t.proj, summary, turnId: `t${Math.random()}`, env: process.env, privateDir: t.priv, ...idleOpts(t) });
+};
 const objPath = (repo, id) => path.join(repo, ".git", "objects", id.slice(0, 2), id.slice(2));
 
 const readEnv = () => ({ PATH: process.env.PATH, HOME: os.tmpdir(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", LC_ALL: "C" });
@@ -87,10 +97,10 @@ const storeCopy = (t, which) => {
 };
 
 /** A saved repo (a.txt, b.txt, sub/c.txt; a.txt's blob is unchanged from now on), a foreign repo X with a foreign object, and a place outside. */
-async function primed({ sha256 = false, plainFirst = false } = {}) {
+async function primed({ sha256 = false, plainFirst = false, idle = false } = {}) {
   const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-git-d4c-")));
   temps.push(d);
-  const t = { d, proj: path.join(d, "proj"), priv: path.join(d, "priv"), out: path.join(d, "outside"), X: path.join(d, "x") };
+  const t = { d, proj: path.join(d, "proj"), priv: path.join(d, "priv"), out: path.join(d, "outside"), X: path.join(d, "x"), idle };
   for (const p of [t.proj, t.out, t.X]) fs.mkdirSync(p);
   gitIn(t.proj, ["init", "-q", "-b", "main", ...(sha256 ? ["--object-format=sha256"] : [])]);
   gitIn(t.X, ["init", "-q", "--template=", ...(sha256 ? ["--object-format=sha256"] : [])]);
@@ -607,7 +617,7 @@ describe("D4c every reached object is hashed, every save (D-R7-3, D-R7-4)", () =
   }
   // Spec: P.Rel.NoCorruption (C4-4a, D-R7-3): an unchanged blob overwritten in place with its old mtime is never committed over; the repo heals.
   it("a blob overwritten in place with the old mtime and size: refused; no foreign bytes in any commit; the next save is clean", async () => {
-    const t = await primed();
+    const t = await primed({ idle: true });
     const goodBytes = fs.readFileSync(t.Ap);
     swapInPlace(t.Ap);
     const forged = fs.readFileSync(t.Ap);
@@ -625,7 +635,7 @@ describe("D4c every reached object is hashed, every save (D-R7-3, D-R7-4)", () =
 
   // Spec: P.Rel.NoCorruption (C4-4b, D-R7-3): the same swap done by rename of a sibling file.
   it("a blob replaced by rename of a forged sibling with the old mtime: refused, healed", async () => {
-    const t = await primed();
+    const t = await primed({ idle: true });
     const sib = `${t.Ap}.sib`;
     const goodBytes = fs.readFileSync(t.Ap);
     fs.copyFileSync(t.Ap, sib);
@@ -695,13 +705,14 @@ describe("D4c crafted pack (D-R7-7) and the refusal leaves .git byte-identical (
   // Spec: Step 1 (automatic local commit), scene C7 D4c-1 (and P.Rel.NoCorruption D-R7-7, D-R7-6): an unchanged blob that git reads only from a crafted pack (no good copy anywhere) is not
   // committed over; the pack is not changed (no byte of .git), no unpack ran, and the refusal text is plain.
   it("D4c-1: blob only in the crafted pack, a good copy in the work tree: healed, the pack set aside, the save goes on, nothing unpacked", async () => {
-    const t = await primed();
+    const t = await primed({ idle: true });
     fs.rmSync(t.Ap);
     const looseBefore = looseNames(t.proj);
     craftedPack(t, t.A);
     const gb = gitBytes(t.proj);
     const calls = [];
-    const r = await saveTurnToGit({ folder: t.proj, summary: "s", turnId: "t1", env: process.env, privateDir: t.priv, onGitRun: (args) => calls.push(args[0]) });
+    await idleRun(t);
+    const r = await saveTurnToGit({ folder: t.proj, summary: "s", turnId: "t1", env: process.env, privateDir: t.priv, ...idleOpts(t), onGitRun: (args) => calls.push(args[0]) });
     healedOk(r); // the work tree has a.txt: a good loose copy is written, the crafted pack is set aside, the save goes on
     for (const c of ["unpack-objects", "gc", "repack", "prune", "pack-objects"]) expect(calls).not.toContain(c);
     expect(diffKeys(gb, gitBytes(t.proj)).some((k) => k.includes("objects/pack/"))).toBe(true); // the pack moved (a rename) into the quarantine...
@@ -798,7 +809,8 @@ const makeNewest = (t, built) => {
 /** The git commands (first word) a save ran. */
 const savedWithCalls = async (t, summary = "save") => {
   const calls = [];
-  const r = await saveTurnToGit({ folder: t.proj, summary, turnId: `t${Math.random()}`, env: process.env, privateDir: t.priv, onGitRun: (args) => calls.push(args[0]) });
+  await idleRun(t);
+  const r = await saveTurnToGit({ folder: t.proj, summary, turnId: `t${Math.random()}`, env: process.env, privateDir: t.priv, ...idleOpts(t), onGitRun: (args) => calls.push(args[0]) });
   return { r, calls };
 };
 const packFilesOf = (proj) => fs.readdirSync(path.join(proj, ".git", "objects", "pack")).filter((n) => /\.(pack|idx)$/.test(n));
@@ -817,7 +829,7 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
   // Spec: Step 1 (automatic local commit), scene C7 D4c-2 (and P.Rel.NoCorruption): a good loose copy exists under a crafted pack's lie. The pack set is renamed into .git/gilb-quarantine/<UTC time>/,
   // fsck is clean, the save goes on (no refusal), and the next save works and commits the work tree's bytes.
   it("a pack with a bad object whose good copy is loose: the pack set is renamed away, fsck is clean, the save goes on, the next save works", async () => {
-    const t = await primed();
+    const t = await primed({ idle: true });
     const looseBefore = looseNames(t.proj);
     const planted = liePack(t, t.A);
     // Known answers: the plant is real. The size always comes from the lying pack (15; the good copy is 6). The bytes: git up to 2.50 reads
@@ -941,7 +953,7 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
 
   // Spec: P.Rel.NoCorruption (D4c-2): the good copy of the bad object may be in ANOTHER pack, not only loose.
   it("the good copy is in another pack: the bad pack is set aside, the repo is whole", async () => {
-    const t = await primed();
+    const t = await primed({ idle: true });
     fs.rmSync(objPath(t.proj, t.A)); // no loose copy; the good one goes into a second, honest pack
     const good = Buffer.concat([entryHead(3, 6), zlib.deflateSync(Buffer.from("alpha\n"))]);
     const honest = buildPack([{ id: t.A, raw: good }]);
@@ -964,7 +976,7 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
   // Spec: P.Rel.NoCorruption (D4c-2, D-R7-1): the sweep ran before anything else. A loose object hard-linked to a file outside is taken out of the
   // sharing first, so no later step reaches the outside file.
   it("the sweep comes first: a hard-linked loose object's outside file keeps its mtime and bytes", async () => {
-    const t = await primed();
+    const t = await primed({ idle: true });
     const C = gitIn(t.proj, ["rev-parse", "HEAD:sub/c.txt"]);
     const Cp = objPath(t.proj, C);
     const O = path.join(t.out, "copy");
@@ -987,7 +999,7 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
   // Spec: P.Rel.NoCorruption (D4c-2): one object of the pack (D) has no other copy. Nothing moves (no byte of .git changes), the text is whole
   // sentences ending in the next step, and the save is refused.
   it("a pack holding an object with no other copy: nothing is moved, the refusal ends in the next step", async () => {
-    const t = await primed();
+    const t = await primed({ idle: true });
     const D = gitIn(t.proj, ["rev-parse", "HEAD:sub/c.txt"]);
     fs.rmSync(objPath(t.proj, D)); // D has no good copy (its work-tree file is edited below); A has one
     fs.writeFileSync(path.join(t.proj, "sub", "c.txt"), "gamma, edited\n");
@@ -1019,7 +1031,7 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
   // Spec: P.Rel.NoCorruption (D4c-2): fsck must be clean after the move. Another fault in the repo (a branch that points at nothing) keeps it
   // unclean, so the pack set goes back byte for byte and the save is refused with the next step.
   it("fsck not clean after the move: the pack set is put back as it was, refused, nothing held", async () => {
-    const t = await primed();
+    const t = await primed({ idle: true });
     liePack(t, t.A);
     fs.writeFileSync(path.join(t.proj, ".git", "refs", "heads", "broken"), `${"ab".repeat(20)}\n`);
     const gb = gitBytes(t.proj);
@@ -1035,7 +1047,7 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
   // Spec: Step 1 (automatic local commit), D4c-2 / P.Rel.NoCorruption: a pack file that cannot be moved (after trying again for a second) means nothing is moved, nothing is saved, the pack stays as it was, and the text says so in plain words.
   // POSIX only: a folder that cannot be written is how the move is made to fail here (Windows folders have no such lock, so the plant cannot be built there); named residual: the Windows busy-file case is covered by the retry unit test above and by CI only.
   it.skipIf(!posix || process.getuid?.() === 0)("a pack file that cannot be moved: nothing moved, the pack is as it was, refused in plain words", async () => {
-    const t = await primed();
+    const t = await primed({ idle: true });
     liePack(t, t.A);
     const pd = path.join(t.proj, ".git", "objects", "pack");
     const gb = gitBytes(t.proj);
@@ -1057,7 +1069,7 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
 
   // Spec: P.Rel.NoCorruption (D4c-2): a pack someone asked to keep is part of the pack set and moves with it.
   it("a .keep file is part of the pack set", async () => {
-    const t = await primed();
+    const t = await primed({ idle: true });
     const planted = liePack(t, t.A);
     fs.writeFileSync(path.join(t.proj, ".git", "objects", "pack", `${planted.name}.keep`), "");
     const { r } = await savedWithCalls(t);
@@ -1176,7 +1188,7 @@ describe("C4 4a/4c/4d: a damaged object is healed from a verified copy, or set a
   // Spec: Step 1 (automatic local commit), scene C4 4a: a damaged blob is named by its file's path; the damaged copy is replaced from the work-tree file, the bad file is
   // set aside, and the save goes on.
   it("4a: a damaged blob is healed from the file, the bad copy is in the quarantine, and the save goes on", async () => {
-    const t = await primed();
+    const t = await primed({ idle: true });
     forgeSameSize(t.Ap, "blob");
     const forged = fs.readFileSync(t.Ap);
     const r = await save(t);
@@ -1188,7 +1200,7 @@ describe("C4 4a/4c/4d: a damaged object is healed from a verified copy, or set a
   // Spec: Step 1 (automatic local commit), scene C4 4d (blob): the work-tree file no longer matches the saved blob (edited), so there is no good copy. Question 1:
   // the bad file is set aside, the refusal names the object, the branch stays.
   it("4d: a damaged blob whose file was edited since: no copy, set aside, one whole refusal sentence, the next save says the same", async () => {
-    const t = await primed();
+    const t = await primed({ idle: true });
     forgeSameSize(t.Ap, "blob");
     const forged = fs.readFileSync(t.Ap);
     fs.writeFileSync(path.join(t.proj, "a.txt"), "alpha-edited\n");
