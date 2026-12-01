@@ -34,6 +34,7 @@
 import http from "node:http";
 import https from "node:https";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -41,6 +42,4728 @@ import { pipeline } from "node:stream";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import net from "node:net";
+const { extractTimeLines } = (() => { /* inlined from units/time-line (timeValues.ts, timeLine.ts) by build-bridge.mjs; do not edit */
+/**
+ * The seven values of the Time line, what each means in milliseconds, the eight points of the bar they sit on, and the snapping of
+ * any time to the nearest value. Pure: no React, no storage, no DOM, no clock.
+ */
+/** The seven values the agent may write, shortest first. */
+const TIME_VALUES = ["1 min", "5 min", "10 min", "30 min", "1 hour", "3 hours", "5 hours +"];
+/** What each value means in milliseconds. */
+const TIME_VALUE_MS = {
+    "1 min": 60_000,
+    "5 min": 300_000,
+    "10 min": 600_000,
+    "30 min": 1_800_000,
+    "1 hour": 3_600_000,
+    "3 hours": 10_800_000,
+    "5 hours +": 18_000_000,
+};
+/** The top of the scale: 5 hours. A time at or above it sits at the far left. */
+const TIME_TOP_MS = 18_000_000;
+/** The times of the marks and the end, from the far left to done. Eight points, seven segments. */
+const POINT_MS = [TIME_TOP_MS, 10_800_000, 3_600_000, 1_800_000, 600_000, 300_000, 60_000, 0];
+const SEGMENTS = POINT_MS.length - 1;
+const LABELS = ["5 hours +", "3 hours", "1 hour", "30 min", "10 min", "5 min", "1 min"];
+/** The seven marks, left to right: "5 hours +" at 0, "3 hours" at 1/7, "1 hour" at 2/7, "30 min" at 3/7, "10 min" at 4/7, "5 min" at 5/7, "1 min" at 6/7. */
+const TIME_MARKS = LABELS.map((label, i) => ({ label, ms: POINT_MS[i] ?? 0, position: i / SEGMENTS }));
+/**
+ * Where a time left sits on the bar: 0 = far left (5 hours or more), 1 = done.
+ * More than 5 hours gives 0. Zero or less gives 1. Not a number (NaN) gives 1, so a broken clock never shows a long wait. +Infinity gives 0.
+ */
+function positionOf(msLeft) {
+    if (Number.isNaN(msLeft))
+        return 1;
+    if (msLeft >= TIME_TOP_MS)
+        return 0;
+    if (msLeft <= 0)
+        return 1;
+    for (let i = 0; i < SEGMENTS; i++) {
+        const hi = POINT_MS[i] ?? 0;
+        const lo = POINT_MS[i + 1] ?? 0;
+        if (msLeft > lo)
+            return (i + (hi - msLeft) / (hi - lo)) / SEGMENTS;
+    }
+    return 1;
+}
+/** True only for a string that is exactly one of the seven values (same letters, same spaces). */
+function isTimeValue(v) {
+    return typeof v === "string" && TIME_VALUES.includes(v);
+}
+/**
+ * The value whose place on the bar is nearest. Nearest by position (the bar has equal segments), not by milliseconds.
+ * An exact tie takes the LONGER value. 5 hours or more, and a time without end (+Infinity), give "5 hours +".
+ * NaN, -Infinity, zero and negatives give "1 min".
+ */
+function snapToValue(ms) {
+    // A time without end is the longest value; the other things that are not a time are the shortest.
+    if (ms === Infinity)
+        return "5 hours +";
+    if (!Number.isFinite(ms) || ms <= 0)
+        return "1 min";
+    if (ms >= TIME_VALUE_MS["5 hours +"])
+        return "5 hours +";
+    // In segment units, so a tie is a difference of exactly 0.5 and a small tolerance absorbs rounding.
+    const u = positionOf(ms) * (TIME_MARKS.length);
+    let best = 0;
+    let bestDist = Infinity;
+    // Longest first: a tie keeps the earlier (longer) mark.
+    TIME_MARKS.forEach((_, i) => {
+        const d = Math.abs(u - i);
+        if (d < bestDist - 1e-9) {
+            best = i;
+            bestDist = d;
+        }
+    });
+    return (TIME_MARKS[best]?.label ?? "1 min");
+}
+
+/**
+ * The Time line (Wait.Known): the one line the agent writes to say how long until it needs the person again.
+ * Pure: no React, no storage, no DOM, no clock.
+ *
+ * The contract, character for character (its home is the rule Kai-Zen.AskRules.TimeLeft):
+ *   [Time until I need you: <value>]
+ * where <value> is one of: 1 min, 5 min, 10 min, 30 min, 1 hour, 3 hours, 5 hours +
+ * The agent writes it alone on its own line. The app reads it and hides it from the bubble.
+ */
+/** How every Time line starts. */
+const TIME_LINE_HEAD = "[Time until I need you:";
+/** The exact line for a value. */
+function timeLine(value) {
+    return `${TIME_LINE_HEAD} ${value}]`;
+}
+const UNIT_MS = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+/** Words that do not change the reading, in front of the number. */
+const LEADING_WORDS = /^(?:(?:approx\.?|roughly|around|about|at least|more than|less than|over|under|up to|≈|~|\+)\s*)+/;
+/** Words and marks that do not change the reading, after the value. */
+const TRAILING_WORDS = /(?:\s*(?:or more|or longer|\+))+$/;
+/**
+ * One term of a time: a number, an optional "+", and a unit, then an optional "," or "and" before the next term.
+ * Seconds: s, sec, secs, second, seconds. Minutes: m, min, mins, minute, minutes. Hours: h, hr, hrs, hour, hours. Days: d, day, days.
+ */
+const TERM_RE = /\s*(\d+(?:[.,]\d+)?)\s*(\+)?\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)?\s*(?:,\s*|and\s+)?/y;
+/** The unit letter of a unit word. */
+const unitOf = (word) => (word.startsWith("h") ? "h" : word.startsWith("s") ? "s" : word.startsWith("d") ? "d" : "m");
+/**
+ * Read the text after the head. The value is read as NFKC (full-width digits and letters count). Compound times add up:
+ * "1h30", "1h 30m", "1 hour 30 minutes". A last number with no unit after hours means minutes; after minutes, seconds.
+ */
+function readValue(raw) {
+    const text = raw.normalize("NFKC").trim().toLowerCase().replace(LEADING_WORDS, "").replace(TRAILING_WORDS, "").trim();
+    let ms = 0;
+    let pos = 0;
+    let terms = 0;
+    let prev = null;
+    while (pos < text.length) {
+        TERM_RE.lastIndex = pos;
+        const m = TERM_RE.exec(text);
+        if (!m || m[0] === "")
+            return "unreadable";
+        let unit = m[3] ? unitOf(m[3]) : null;
+        if (unit === null) {
+            // A bare number is allowed only as the tail of a compound time ("1h30").
+            if (prev === "d")
+                unit = "h";
+            else if (prev === "h")
+                unit = "m";
+            else if (prev === "m")
+                unit = "s";
+            else
+                return "unreadable";
+        }
+        ms += Number((m[1] ?? "").replace(",", ".")) * (UNIT_MS[unit] ?? 0);
+        prev = unit;
+        terms += 1;
+        pos += m[0].length;
+    }
+    if (terms === 0 || !Number.isFinite(ms) || ms <= 0)
+        return "unreadable";
+    // A time of 5 hours or more, with or without a "+", is the top value: snapToValue says so.
+    return { value: snapToValue(ms) };
+}
+/** The longest value text that is read. The longest honest value ("about 1 hour 30 minutes or more") is far under it. */
+const VALUE_MAX = 64;
+/** A line longer than this is never tried as a whole-line Time line (only its brackets are cut). */
+const WHOLE_LINE_MAX = 400;
+/** Spaces and tabs off both ends, with no regex: its cost grows in step with the size, never with its square. */
+function trimSpaces(s) {
+    let a = 0;
+    let b = s.length;
+    while (a < b && (s[a] === " " || s[a] === "\t"))
+        a += 1;
+    while (b > a && (s[b - 1] === " " || s[b - 1] === "\t"))
+        b -= 1;
+    return s.slice(a, b);
+}
+/**
+ * Read ONE line. Spaces and tabs around it are ignored.
+ * Returns null when it is not a Time line (it does not start with the head, in any letter case, or does not end with "]").
+ * Returns "unreadable" when it is a Time line whose value cannot be read: the app still hides it, it only has no estimate from it.
+ * Otherwise the value: an exact one, or a lenient reading ("30 MIN", "5hours+", "1 hr", "1,5 hours", "about 45 minutes") snapped to the nearest value.
+ * Never throws.
+ * Spec: Kai-Zen.AskRules.TimeLeft — the contract line (meter: unit test).
+ */
+function parseTimeLine(line) {
+    try {
+        if (typeof line !== "string" || /[\r\n]/.test(line))
+            return null;
+        const t = trimSpaces(line);
+        if (t.length < TIME_LINE_HEAD.length + 1 || !t.endsWith("]"))
+            return null;
+        if (t.slice(0, TIME_LINE_HEAD.length).toLowerCase() !== TIME_LINE_HEAD.toLowerCase())
+            return null;
+        // Decision: a value longer than this is unreadable at once, so what the agent writes cannot make the reader slow. The line is still hidden.
+        // The bound counts the value after its outer spaces and tabs are taken off (the space after the colon is not part of it).
+        const inner = trimSpaces(t.slice(TIME_LINE_HEAD.length, -1));
+        if (inner.length > VALUE_MAX)
+            return "unreadable";
+        return readValue(inner);
+    }
+    catch {
+        return null;
+    }
+}
+const isSpace = (c) => c === " " || c === "\t";
+/**
+ * Take the containers off the front of a line, with an index walk (no regex, no copy per step), so a hostile line of 200 000 ">" or "- "
+ * costs time in step with its size. The rule:
+ *  - White space in front: at the top level (no list item open) up to 3 spaces count, as in CommonMark; more makes the line indented code,
+ *    which has no containers and no fence. Inside an open list item (indented to its content) any amount is taken off.
+ *  - Then, repeatedly, and with any amount of white space after each: a ">" with one optional space, and a list marker
+ *    ("-", "*", "+" or 1 to 9 digits and "." or ")", followed by a space or tab).
+ */
+function scanLine(line, itemCol) {
+    const n = line.length;
+    let i = 0;
+    let width = 0;
+    while (i < n && isSpace(line[i])) {
+        width += line[i] === "\t" ? 4 : 1;
+        i += 1;
+    }
+    if (i === n)
+        return { rest: "", inItem: false, contentCol: null, blank: true };
+    const inItem = itemCol !== null && width >= itemCol;
+    if (width > 3 && !inItem)
+        return { rest: line, inItem: false, contentCol: null, blank: false };
+    let contentCol = null;
+    let sawQuote = false;
+    for (;;) {
+        const c = line[i];
+        if (c === ">") {
+            sawQuote = true;
+            i += 1;
+            width += 1;
+            if (isSpace(line[i])) {
+                i += 1;
+                width += 1;
+            }
+        }
+        else if (((c === "-" || c === "*" || c === "+") && isSpace(line[i + 1])) || isOrderedMarker(line, i)) {
+            let j = i + 1;
+            while (j < n && line[j] !== " " && line[j] !== "\t")
+                j += 1; // the end of the marker (a digit run and its dot)
+            let k = j;
+            let spaces = 0;
+            while (k < n && isSpace(line[k])) {
+                k += 1;
+                spaces += 1;
+            }
+            width += (j - i) + spaces;
+            // Content starts one space after the marker when there are 5 or more; the column is kept only for a marker not behind a quote mark.
+            if (!sawQuote && contentCol === null && k < n)
+                contentCol = width - (spaces >= 5 ? spaces - 1 : 0);
+            i = k;
+            continue;
+        }
+        else {
+            break;
+        }
+        while (i < n && isSpace(line[i])) {
+            i += 1;
+            width += 1;
+        }
+    }
+    return { rest: line.slice(i), inItem, contentCol, blank: false };
+}
+/** 1 to 9 digits and "." or ")" at `i`, then a space or tab. */
+function isOrderedMarker(line, i) {
+    let j = i;
+    while (j < line.length && j - i < 10 && line[j] !== undefined && line[j] >= "0" && line[j] <= "9")
+        j += 1;
+    const digits = j - i;
+    return digits >= 1 && digits <= 9 && (line[j] === "." || line[j] === ")") && isSpace(line[j + 1]);
+}
+/**
+ * A fence opens on a container-free form that starts with three or more backticks or tildes.
+ * A backtick fence's info string holds no backtick (else the line is an inline code span, not a fence).
+ */
+function openFence(rest) {
+    const m = /^(`{3,}|~{3,})(.*)$/.exec(rest);
+    if (!m)
+        return null;
+    const run = m[1] ?? "";
+    if (run.startsWith("`") && (m[2] ?? "").includes("`"))
+        return null;
+    return { ch: run.startsWith("`") ? "`" : "~", len: run.length };
+}
+/** A fence closes ONLY on a container-free form of the same character, at least as many, and then nothing but spaces or tabs. */
+function closesFence(rest, fence) {
+    const m = /^(`{3,}|~{3,})[ \t]*$/.exec(rest);
+    const run = m?.[1] ?? "";
+    return run !== "" && run.startsWith(fence.ch) && run.length >= fence.len;
+}
+/** Prefixes an agent may put in front of the line: a quote mark, a heading mark, ONE list marker; and emphasis marks at both ends. */
+function bareForm(line) {
+    let s = line.trimStart();
+    let listDone = false;
+    for (let guard = 0; guard < 50; guard++) {
+        const before = s;
+        s = s.replace(/^>[ \t]?/, "").replace(/^#{1,6}[ \t]+/, "");
+        if (!listDone) {
+            const next = s.replace(/^(?:[-*+]|\d+[.)])[ \t]+/, "");
+            if (next !== s) {
+                s = next;
+                listDone = true;
+            }
+        }
+        s = s.trimStart().trimEnd();
+        for (const mark of ["**", "__", "~~", "*", "_"]) {
+            if (s.length > 2 * mark.length && s.startsWith(mark) && s.endsWith(mark)) {
+                s = s.slice(mark.length, s.length - mark.length);
+                break;
+            }
+        }
+        if (s === before)
+            break;
+    }
+    return s.trimEnd();
+}
+/** The inline code spans of a line: a run of backticks to the next run of the same length. Returns [start, end) pairs. */
+function codeSpans(line) {
+    const spans = [];
+    const runs = [];
+    for (let i = 0; i < line.length;) {
+        if (line[i] !== "`") {
+            i += 1;
+            continue;
+        }
+        let j = i;
+        while (line[j] === "`")
+            j += 1;
+        runs.push({ at: i, n: j - i });
+        i = j;
+    }
+    for (let r = 0; r < runs.length; r++) {
+        const open = runs[r];
+        if (!open)
+            continue;
+        for (let k = r + 1; k < runs.length; k++) {
+            const close = runs[k];
+            if (close && close.n === open.n) {
+                spans.push([open.at, close.at + close.n]);
+                r = k;
+                break;
+            }
+        }
+    }
+    return spans;
+}
+/**
+ * Cut every Time-line bracket out of a line (outside inline code spans), each with ONE space next to it (the one before, else the one after).
+ * Returns the new line and what the brackets said, or null when there is none.
+ */
+function cutBrackets(line) {
+    const head = TIME_LINE_HEAD.toLowerCase();
+    const lower = line.toLowerCase();
+    const spans = codeSpans(line);
+    const found = [];
+    // The spans are in order, so one pointer walks them while the brackets are found in order: no pass over all spans for each bracket.
+    let span = 0;
+    for (let from = 0;;) {
+        const start = lower.indexOf(head, from);
+        if (start < 0)
+            break;
+        const close = line.indexOf("]", start + head.length);
+        if (close < 0)
+            break;
+        from = close + 1;
+        while (span < spans.length && (spans[span]?.[1] ?? 0) <= start)
+            span += 1;
+        const inside = spans[span];
+        if (inside && start >= inside[0] && start < inside[1])
+            continue;
+        // parseTimeLine is bounded (a long value is unreadable at once), and the brackets do not overlap, so the copies add up to the line.
+        const read = parseTimeLine(line.slice(start, close + 1));
+        if (read !== null)
+            found.push({ start, end: close + 1, read });
+    }
+    if (found.length === 0)
+        return null;
+    // Built from pieces, left to right, so a long line with many brackets is copied once.
+    let out = "";
+    let cursor = 0;
+    for (const f of found) {
+        let a = f.start;
+        let b = f.end;
+        if (a - 1 >= cursor && line[a - 1] === " ")
+            a -= 1;
+        else if (line[b] === " ")
+            b += 1;
+        out += line.slice(cursor, a);
+        cursor = b;
+    }
+    out += line.slice(cursor);
+    return { line: out, reads: found.map((f) => f.read) };
+}
+/** How many Time-line heads a line holds (any letter case). */
+function countHeads(line) {
+    const head = TIME_LINE_HEAD.toLowerCase();
+    const lower = line.toLowerCase();
+    let n = 0;
+    for (let at = lower.indexOf(head); at >= 0; at = lower.indexOf(head, at + head.length))
+        n += 1;
+    return n;
+}
+/** What may be left of a line after its brackets are cut and still count as nothing: marks, list markers, bars and white space. */
+const DECORATION_ONLY = /^(?:[\s|*_~#>+-]|\d{1,9}[.)](?=\s|$))*$/;
+/**
+ * True when nothing but decoration is left of a line. The left part is trimmed first (linear), and a part still longer than the
+ * whole-line limit is not checked, so the cost stays bounded. Real words, or a link like "[](https://x)", are not decoration.
+ */
+function isDecorationOnly(left) {
+    const t = left.trim();
+    return t.length <= WHOLE_LINE_MAX && DECORATION_ONLY.test(t);
+}
+/** True when a last line that is still arriving could become a Time line. */
+function couldBecomeTimeLine(line) {
+    const cand = line.replace(/^[ \t]+/, "").toLowerCase();
+    const head = TIME_LINE_HEAD.toLowerCase();
+    if (cand.length >= 2 && head.startsWith(cand))
+        return true;
+    return cand.startsWith(head) && !cand.includes("]");
+}
+/**
+ * Take the Time lines out of a text. Lines stay exactly as they are (their line breaks too); a removed line goes with ONE line break
+ * (the one after it; for the last line, the one before it), so no empty line is left where it stood. Nothing else is tidied.
+ *
+ * A line inside a fenced code block (``` or ~~~; an unclosed fence runs to the end) is never removed and never read: there the agent is quoting.
+ * `values` are the readable values in the order found; `hidden` counts every removed line, readable or not.
+ * With `streaming` true the text is still arriving, so a partial last line that could still become a Time line ("[T", "[Time until") is hidden too
+ * (counted in `hidden`, no value). This stops the raw line from flashing in the bubble. Without it, a partial last line is ordinary text.
+ * A text with no Time line comes back as the same string with `hidden` 0. Never throws; a non-string gives an empty text.
+ */
+function extractTimeLines(text, opts) {
+    if (typeof text !== "string")
+        return { text: "", values: [], hidden: 0 };
+    try {
+        // Split keeping the line breaks: [line, break, line, break, ..., last line].
+        const parts = text.split(/(\r\n|\n|\r)/);
+        const lines = [];
+        const breaks = [];
+        for (let i = 0; i < parts.length; i += 2) {
+            lines.push(parts[i] ?? "");
+            breaks.push(parts[i + 1] ?? "");
+        }
+        const values = [];
+        const removed = lines.map(() => false);
+        const shown = [...lines];
+        const head = TIME_LINE_HEAD.toLowerCase();
+        let hidden = 0;
+        let fence = null;
+        // The column of the content of the list item that is open (null: none). A fence line indented to it is inside the item.
+        let itemCol = null;
+        lines.forEach((line, i) => {
+            const sc = scanLine(line, itemCol);
+            // The list-item state follows every line, fenced or not: a blank line keeps it, a line outside the item ends it, a list marker opens one.
+            const follow = () => {
+                if (sc.blank)
+                    return;
+                if (sc.contentCol !== null)
+                    itemCol = sc.contentCol;
+                else if (!sc.inItem)
+                    itemCol = null;
+            };
+            // --- Fences (CommonMark, also inside a quote or a list item): a quote is never removed, cut or read ---
+            if (fence) {
+                if (closesFence(sc.rest, fence))
+                    fence = null;
+                follow();
+                return;
+            }
+            const opened = openFence(sc.rest);
+            if (opened) {
+                fence = opened;
+                follow();
+                return;
+            }
+            follow();
+            if (line.toLowerCase().includes(head)) {
+                // --- The whole line is a Time line, perhaps decorated (a list mark, a quote mark, bold). A long line is not tried: its cost must stay bounded ---
+                let read = line.length > WHOLE_LINE_MAX ? null : parseTimeLine(bareForm(line));
+                // Two or more brackets that make up the line are not one unreadable line: each is cut and read.
+                if (read === "unreadable" && countHeads(line) > 1)
+                    read = null;
+                if (read !== null) {
+                    removed[i] = true;
+                    hidden += 1;
+                    if (read !== "unreadable")
+                        values.push(read.value);
+                    return;
+                }
+                // --- A bracket inside a sentence is cut out of it ---
+                const cut = cutBrackets(line);
+                if (cut) {
+                    // What is left may be nothing but decoration (a list mark, bold marks, a table bar): then the whole line goes, with its line break.
+                    if (isDecorationOnly(cut.line))
+                        removed[i] = true;
+                    else
+                        shown[i] = cut.line;
+                    for (const r of cut.reads) {
+                        hidden += 1;
+                        if (r !== "unreadable")
+                            values.push(r.value);
+                    }
+                    return;
+                }
+            }
+            if (opts?.streaming === true && i === lines.length - 1 && line !== "" && couldBecomeTimeLine(line)) {
+                removed[i] = true;
+                hidden += 1;
+            }
+        });
+        if (hidden === 0)
+            return { text, values, hidden: 0 };
+        const kept = [];
+        lines.forEach((line, i) => {
+            if (!removed[i])
+                kept.push({ line: shown[i] ?? line, brk: breaks[i] ?? "" });
+        });
+        // The last line has no break after it, so its break is the one before it.
+        if (removed[lines.length - 1] && kept.length > 0) {
+            const last = kept[kept.length - 1];
+            if (last)
+                last.brk = "";
+        }
+        return { text: kept.map((k) => k.line + k.brk).join(""), values, hidden };
+    }
+    catch {
+        return { text, values: [], hidden: 0 };
+    }
+}
+
+return { extractTimeLines };
+})();
+const { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, plainFileCheck, storeFolder, validateRequest, validateSetting } = (() => { /* inlined from src/settingGrants.ts by build-bridge.mjs; do not edit */
+/**
+ * Setting grants: how a code turn can ask for ONE sandbox setting to be widened, and how the person's approval is kept (0.4.1).
+ *
+ * The agent can only ASK (`request_setting`). The bridge checks the request against a closed list (ALLOWED), refuses anything on a never-list (NEVER),
+ * and keeps at most one pending request per project. Only the app, over the paired link, can turn a pending request into a grant (the nonce and the
+ * hash from the card are both needed, once). A grant lives in the bridge's own state folder until it is removed, with no expiry. Every time a turn is
+ * built, each stored grant is checked AGAIN (applyGrants), so a planted or hand-edited file widens nothing.
+ *
+ * This file is inlined into bridge/bridge.mjs by scripts/build-bridge.mjs (the built bridge is ONE file that runs on a person's computer and cannot
+ * resolve a relative import). bridge.ts already imports `fs`, `path` and `crypto` under those names, and the build strips this file's own import
+ * lines, so keep its imports to exactly those three.
+ */
+// --- What may be granted ---------------------------------------------------------------------------------------------
+/**
+ * The only outbound hosts a grant can add. A closed list that ships with the bridge: a domain a person (or an agent) types is never added, and a
+ * new domain needs a new bridge release (Kai, 2026-11-28). Matching is exact, byte for byte: no case folding, no trailing dot, no wildcard, so a
+ * look-alike (`GitHub.com.`, `github.com.evil.example`, a Cyrillic letter) is simply not in the list.
+ */
+const DOMAIN_CATALOG = ["github.com", "codeload.github.com", "objects.githubusercontent.com", "pypi.org", "files.pythonhosted.org", "crates.io", "static.crates.io", "playwright.azureedge.net"];
+/** The three settings a grant may widen. Anything else is refused as "not on the allowed list". */
+const ALLOWED = {
+    "sandbox.network.allowLocalBinding": "Let a command in this project open a local port (value: true).",
+    "sandbox.network.allowUnixSockets": "Let a command in this project use one Unix socket that is inside the project folder (value: the socket's path).",
+    "sandbox.network.allowedDomains": `Let a command in this project reach one more host, exactly one of: ${DOMAIN_CATALOG.join(", ")} (value: the host).`,
+};
+/** One line per allowed setting, for the refusal the agent sees. */
+const ALLOWED_LIST = Object.entries(ALLOWED).map(([k, v]) => `${k}: ${v}`);
+/**
+ * Setting names that are refused whatever ALLOWED says, so a later edit to ALLOWED cannot open one by mistake. A name matches when it is the
+ * entry or sits under it (`permissions` covers `permissions.defaultMode`; `sandbox.filesystem` covers every write path, so none outside the project).
+ */
+const NEVER_SETTINGS = [
+    "sandbox.enabled", "sandbox.allowunsandboxedcommands", "sandbox.excludedcommands", "sandbox.filesystem",
+    "hooks", "env", "apikeyhelper", "mcpservers", "permissions",
+];
+/** One saved grant's scope: it lasts until the person removes it (Kai, 2026-11-28). There is no other scope and no expiry time. */
+const GRANT_SCOPE = "project-until-removed";
+/** Project names the bridge lists: letters, digits, dot, dash, underscore, at most 64, not starting with a dot. Keeps a project id from walking the path. */
+const PROJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const MAX_GRANTS_PER_PROJECT = 50;
+const MAX_REASON = 500;
+/** A request's value is at most this long, and a socket path at most this many parts: checked before any disk call (a flood of long paths must stay cheap). */
+const MAX_VALUE = 512;
+const MAX_SEGMENTS = 32;
+/** Parents tried when a path does not exist yet; no loop on the disk is ever longer than this. */
+const MAX_RESOLVE_STEPS = 64;
+/** At most this many request_setting calls in one turn, refused ones included; every call after it is refused without checking. */
+const MAX_CALLS_PER_TURN = 20;
+/** A store file larger than this is not read: it holds no grants (the bridge writes at most 50 per project, far below this). */
+const MAX_STORE_BYTES = 1024 * 1024;
+/** A pending request ends this long after it was made, if its turn has not ended it (or a new request) before. */
+const PENDING_MS = 15 * 60 * 1000;
+/** The disk's own spelling of a path (`.claude` stays `.claude` however it was typed on a case-insensitive disk); the plain call where there is no native one. */
+const defaultRp = (p) => (typeof fs.realpathSync.native === "function" ? fs.realpathSync.native(p) : fs.realpathSync(p));
+// --- Checking one request --------------------------------------------------------------------------------------------
+const lower = (s) => s.replace(/\s+/g, "").toLowerCase();
+/** Why this setting or value is on the never-list, or null. Runs BEFORE the allow-list, and again when a grant is loaded. */
+function neverReason(setting, value) {
+    if (typeof setting === "string") {
+        const s = lower(setting);
+        for (const n of NEVER_SETTINGS)
+            if (s === n || s.startsWith(`${n}.`) || s.startsWith(`${n}[`))
+                return `${setting} can never be granted.`;
+        if (s.includes(".claude"))
+            return "A .claude path can never be granted.";
+    }
+    if (typeof value === "string") {
+        // Any wildcard host or path, however it is spelled.
+        if (/[*?]/.test(value))
+            return "A wildcard can never be granted.";
+        // In any case, on every platform: `.Claude` is the same folder as `.claude` on a case-insensitive disk.
+        if (value.split(/[\\/]+/).some((part) => part.toLowerCase() === ".claude") || /(^|[\\/])\.claude\.json$/i.test(value))
+            return "A .claude path can never be granted.";
+        // The docker and ssh-agent sockets hand over the whole computer; refused even if some link inside the project points at them.
+        if (/docker\.sock|containerd\.sock|ssh-agent|ssh_auth_sock|agent\.\d+|S\.gpg-agent/i.test(value))
+            return "That socket can never be granted (docker, ssh-agent and gpg-agent sockets are never allowed).";
+    }
+    return null;
+}
+/** The hash a card and a grant are bound to: the project and the exact setting and value. The reason text is not part of it. */
+function hashOf(project, n) {
+    return crypto.createHash("sha256").update(JSON.stringify(["settingGrant/1", project.id, project.folderId, n.setting, n.value])).digest("hex");
+}
+/**
+ * The path a socket would really have: every link followed. A path that does not exist yet is the real path of its nearest existing parent plus the
+ * missing names; a link whose target is missing (it exists, but cannot be resolved) gives null, because the target could be made later anywhere.
+ * At most MAX_RESOLVE_STEPS parents are tried; a path that needs more gives null.
+ */
+function realResolve(p, rp) {
+    const rest = [];
+    let cur = path.resolve(p);
+    for (let step = 0; step < MAX_RESOLVE_STEPS; step++) {
+        try {
+            const r = rp(cur);
+            return rest.length ? path.join(r, ...rest.reverse()) : r;
+        }
+        catch {
+            let linkOrOther = true;
+            try {
+                fs.lstatSync(cur);
+            }
+            catch {
+                linkOrOther = false;
+            }
+            if (linkOrOther)
+                return null; // it is there but cannot be resolved: a dangling link or a loop
+            const up = path.dirname(cur);
+            if (up === cur)
+                return null;
+            rest.push(path.basename(cur));
+            cur = up;
+        }
+    }
+    return null;
+}
+/** Is `child` strictly inside `root` (not the root itself)? */
+function strictlyInside(root, child) {
+    const rel = path.relative(root, child);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+/**
+ * Checks one setting and value for one project. Pure but for reading links on disk (the `rp` argument stands in for fs.realpathSync in tests).
+ * Order: the never-list first, then the allow-list, then the exact rule of that item.
+ */
+function validateSetting(setting, value, project, rp = defaultRp) {
+    if (!project || typeof project.id !== "string" || !PROJECT_ID_RE.test(project.id) || typeof project.folderId !== "string" || typeof project.root !== "string")
+        return { ok: false, reason: "No such project." };
+    const never = neverReason(setting, value);
+    if (never)
+        return { ok: false, reason: never };
+    if (typeof setting !== "string" || !Object.prototype.hasOwnProperty.call(ALLOWED, setting))
+        return { ok: false, reason: "That setting is not on the allowed list." };
+    const name = setting;
+    let normalized;
+    if (name === "sandbox.network.allowLocalBinding") {
+        if (value !== true)
+            return { ok: false, reason: "allowLocalBinding can only be requested with the value true." };
+        normalized = { setting: name, value: true };
+    }
+    else if (name === "sandbox.network.allowedDomains") {
+        // Exact entry of the closed catalog. A typed domain, a wildcard or a look-alike is not one.
+        if (typeof value !== "string" || !DOMAIN_CATALOG.includes(value))
+            return { ok: false, reason: `That host is not in the list this bridge can grant. The only hosts are: ${DOMAIN_CATALOG.join(", ")}.` };
+        normalized = { setting: name, value };
+    }
+    else {
+        if (typeof value !== "string" || value === "" || value.length > 1024 || value.includes("\0"))
+            return { ok: false, reason: "A socket value is the path of one socket inside the project folder." };
+        const base = realResolve(project.root, rp);
+        if (!base)
+            return { ok: false, reason: "No such project." };
+        const real = realResolve(path.isAbsolute(value) ? value : path.join(project.root, value), rp);
+        // The REAL path decides, so a link inside the project that points at a socket outside it is refused (and the stored value is the real path the sandbox will see).
+        if (!real || !strictlyInside(base, real))
+            return { ok: false, reason: "A socket must be inside the project folder (links are followed)." };
+        const again = neverReason(setting, real);
+        if (again)
+            return { ok: false, reason: again };
+        normalized = { setting: name, value: real };
+    }
+    return { ok: true, normalized, hash: hashOf(project, normalized) };
+}
+/**
+ * The reason text, as the person will read it: a short string with no control character of any kind. C0, DEL, C1 and the line and paragraph
+ * separators (U+2028, U+2029) become a space; every format character (bidi controls U+202A-202E and U+2066-2069, zero-width U+200B-200D, U+FEFF
+ * and the rest of \p{Cf}) is removed, and so are the blank-looking fillers outside Cf (U+034F, Hangul fillers U+115F, U+1160, U+3164, U+FFA0, braille blank
+ * U+2800, Khmer vowels U+17B4/5, variation selectors U+FE00-FE0F and U+E0100-E01EF), and the no-break and wide spaces (U+00A0, U+2000-200A, U+202F, U+205F, U+3000) become a plain space, so nothing can reorder or hide the setting and value drawn next to it. Null if there is none, or it is too long.
+ */
+function cleanReason(r) {
+    if (typeof r !== "string" || r.length > MAX_REASON)
+        return null;
+    const t = r
+        .replace(/[\p{Cf}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\u{e0100}-\u{e01ef}\u{1d159}]+/gu, "")
+        .replace(/[\u0000-\u001f\u007f-\u009f\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/g, " ")
+        .trim();
+    return t === "" ? null : t;
+}
+/** The size limits of a request's value, checked before anything touches the disk. Null when it is within them. */
+function boundsProblem(setting, value) {
+    if (typeof value !== "string")
+        return null;
+    if (value.length > MAX_VALUE)
+        return `A value is at most ${MAX_VALUE} characters.`;
+    if (setting === "sandbox.network.allowUnixSockets" && value.split(/[\\/]+/).filter((x) => x !== "").length > MAX_SEGMENTS)
+        return `A socket path has at most ${MAX_SEGMENTS} parts.`;
+    return null;
+}
+/** The request tool's checker: `{setting, value, reason}` for one project. A refusal says why; the caller adds the allowed list. */
+function validateRequest(req, project, rp = defaultRp) {
+    if (!req || typeof req !== "object")
+        return { ok: false, reason: "The request must be an object with setting, value and reason." };
+    const r = req;
+    // Only these three fields: an `approve`, `grant` or `nonce` field in a request is refused, not ignored, so nothing can pretend to approve.
+    const extra = Object.keys(r).filter((k) => k !== "setting" && k !== "value" && k !== "reason");
+    if (extra.length > 0)
+        return { ok: false, reason: `A request has only setting, value and reason; it cannot carry: ${extra.join(", ")}.` };
+    if (cleanReason(r.reason) === null)
+        return { ok: false, reason: `A reason is needed: one short sentence of at most ${MAX_REASON} characters saying what is blocked.` };
+    const big = boundsProblem(r.setting, r.value);
+    if (big)
+        return { ok: false, reason: big };
+    return validateSetting(r.setting, r.value, project, rp);
+}
+// --- Applying grants to a settings object ----------------------------------------------------------------------------
+/**
+ * Adds one checked setting to a Claude Code settings object (in place). Adds only what is new. `*` is never added in folder mode, and a computer
+ * turn already has `*`, so a host is not listed twice there. This guard is its own step, apart from the checks, on purpose: it is the last line.
+ */
+function mergeGrant(settings, n, mode) {
+    const sb = settings.sandbox;
+    if (!sb || typeof sb !== "object")
+        return; // no sandbox block (Windows files-only): nothing to widen
+    if (!sb.network || typeof sb.network !== "object")
+        sb.network = {};
+    const net = sb.network;
+    if (n.setting === "sandbox.network.allowLocalBinding") {
+        net.allowLocalBinding = true;
+    }
+    else if (n.setting === "sandbox.network.allowUnixSockets") {
+        const list = Array.isArray(net.allowUnixSockets) ? net.allowUnixSockets : [];
+        if (!list.includes(n.value))
+            list.push(n.value);
+        net.allowUnixSockets = list;
+    }
+    else {
+        const d = n.value;
+        if (mode === "folder" && d.includes("*"))
+            return;
+        const list = Array.isArray(net.allowedDomains) ? net.allowedDomains : [];
+        if (list.includes("*") || list.includes(d))
+            return;
+        list.push(d);
+        net.allowedDomains = list;
+    }
+}
+/**
+ * The keyed seal of one stored grant: HMAC-SHA256 under this install's secret (see createGrantBook) over its id, project, folder, setting, value,
+ * hash and scope. The hash alone is public arithmetic; only this seal says the bridge itself wrote the entry after the person approved.
+ */
+function macOf(key, g) {
+    const n = g.normalized;
+    return crypto.createHmac("sha256", key).update(JSON.stringify(["settingGrant/2", g.id, g.projectId, g.folderId, n?.setting, n?.value, g.hash, g.scope])).digest("hex");
+}
+/** One stored entry, checked again from nothing: its shape, seal, scope, project, setting, value and hash. Null drops it. */
+function recheck(g, project, key, rp) {
+    if (!Buffer.isBuffer(key) || key.length !== 32)
+        return null; // no secret, no valid seal
+    if (!g || typeof g !== "object")
+        return null;
+    const e = g;
+    if (typeof e.id !== "string" || e.scope !== GRANT_SCOPE)
+        return null;
+    if (e.projectId !== project.id || e.folderId !== project.folderId)
+        return null; // another project's grant
+    const n = e.normalized;
+    if (!n || typeof n !== "object" || typeof e.hash !== "string")
+        return null;
+    if (typeof e.mac !== "string" || !eq(macOf(key, e), e.mac))
+        return null; // written by hand, by another install, or changed since
+    const v = validateSetting(n.setting, n.value, project, rp);
+    if (!v.ok)
+        return null; // unknown, on the never-list, outside the project, not in the catalog
+    if (v.hash !== e.hash || v.normalized.setting !== n.setting || v.normalized.value !== n.value)
+        return null; // tampered, or a link now points elsewhere
+    return v.normalized;
+}
+/**
+ * The settings a turn runs with: `base` plus every stored grant that still passes. Pure: `base` is not changed. A grant that is unknown, tampered
+ * with, on the never-list or from another project is dropped, so an item taken out of ALLOWED by a bridge upgrade stops applying at once.
+ */
+function applyGrants(base, grants, mode, project, key, rp = defaultRp) {
+    const out = structuredClone(base);
+    for (const g of Array.isArray(grants) ? grants : []) {
+        const n = recheck(g, project, key, rp);
+        if (n)
+            mergeGrant(out, n, mode);
+    }
+    return out;
+}
+/**
+ * The temp names this file writes (`<file>.<32 hex>.tmp`). A kill between fsync and rename leaves one behind, and the secret's copy holds the secret,
+ * so load() removes exactly these names, regular files only (never a link, never a folder, never another name).
+ */
+const TEMP_LEFTOVER_RES = [/^\.grant-secret\.[0-9a-f]{32}\.tmp$/, /^granted-settings\.json\.[0-9a-f]{32}\.tmp$/];
+/** A store folder that is no longer the one the bridge loaded or made (a link, another folder, not a folder): the write stops and grants latch off. */
+class FolderSwapped extends Error {
+}
+/**
+ * THE check for a file the bridge keeps and trusts (the grant secret, the grant store, and the ship key): opened without following a link (and an lstat first,
+ * because Windows has no O_NOFOLLOW), without waiting (a FIFO must not stop the bridge), then it must be a regular file with ONE name (a hard link: the same bytes
+ * could be changed through the other name), at most `maxBytes`, and with `mode600` exactly mode 0600 (skipped on Windows, which has no POSIX mode). Asked afresh
+ * at every use by the callers that need it; it keeps no result. With `readBytes` the bytes come back; without it the file's contents are never read.
+ */
+function plainFileCheck(file, o = {}) {
+    const platform = o.platform ?? process.platform;
+    const nofollow = o.noNoFollow ? 0 : (fs.constants.O_NOFOLLOW ?? 0);
+    let fd = -1;
+    try {
+        // A link (a symlink, or a junction, which Node reports as a link) or anything that is not a regular file is refused BEFORE it is opened: this is the only
+        // link check where there is no O_NOFOLLOW, as on Windows. bigint, so a Windows file id is not rounded.
+        let l;
+        try {
+            l = fs.lstatSync(file, { bigint: true });
+        }
+        catch (e) {
+            return { ok: false, reason: e.code === "ENOENT" ? "missing" : "unreadable" };
+        }
+        if (l.isSymbolicLink())
+            return { ok: false, reason: "symlink" };
+        if (!l.isFile())
+            return { ok: false, reason: "not-regular" };
+        // O_NONBLOCK: opening a FIFO must not wait for a writer (that would stop the whole bridge); anything that is not a regular file is refused just below.
+        fd = fs.openSync(file, fs.constants.O_RDONLY | nofollow | (fs.constants.O_NONBLOCK ?? 0));
+        const st = fs.fstatSync(fd, { bigint: true });
+        if (!st.isFile())
+            return { ok: false, reason: "not-regular" };
+        // Not the file that was looked at: swapped in between (skipped where the system gives no file id).
+        if (l.ino !== 0n && st.dev !== 0n && (st.ino !== l.ino || st.dev !== l.dev))
+            return { ok: false, reason: "not-regular" };
+        // The link count is real on NTFS too (Node reports NumberOfLinks), so a second name is refused on every platform.
+        if (st.nlink > 1n)
+            return { ok: false, reason: "hard-link" };
+        // Windows has no POSIX mode bits: there the private-file rule is the folder's ACL, not asked here.
+        if (o.mode600 && platform !== "win32" && (Number(st.mode) & 0o777) !== 0o600)
+            return { ok: false, reason: "mode" };
+        if (o.maxBytes !== undefined && st.size > BigInt(o.maxBytes))
+            return { ok: false, reason: "too-large" };
+        if (!o.readBytes)
+            return { ok: true };
+        const size = Number(st.size);
+        const buf = Buffer.alloc(size);
+        const n = fs.readSync(fd, buf, 0, size, 0);
+        return { ok: true, bytes: buf.subarray(0, n) };
+    }
+    catch (e) {
+        return { ok: false, reason: e.code === "ELOOP" ? "symlink" : "unreadable" };
+    }
+    finally {
+        if (fd >= 0) {
+            try {
+                fs.closeSync(fd);
+            }
+            catch { /* closed anyway */ }
+        }
+    }
+}
+/** The folder that holds every project's grants. A code turn may neither read nor write it (denyWrite and denyRead). */
+const storeFolder = (stateDir) => path.join(stateDir, "projects");
+/** The install's secret for sealing grants: 32 random bytes in the store folder (mode 0600), beside the grants and so under the same denyRead and denyWrite. Not a project name, so no project can own it. */
+const SECRET_FILE = ".grant-secret";
+const eq = (a, b) => {
+    const h = (s) => crypto.createHash("sha256").update(s).digest();
+    return crypto.timingSafeEqual(h(a), h(b));
+};
+/**
+ * The grant store and the pending requests of one bridge. The bridge is the ONLY legitimate writer of the store, so the secret and every project's
+ * entries are read from disk ONCE, by `load()` at start (after the start checks pass), and every later read uses that copy in memory. A grant or a
+ * revoke changes memory first and then writes the file (temp file in the same folder, then rename, mode 0600); a file edited while the bridge runs is
+ * never read. Before `load()` the book holds nothing.
+ */
+function createGrantBook(o) {
+    const now = o.now ?? (() => new Date());
+    const rp = o.realpath ?? defaultRp;
+    const log = o.log ?? (() => { });
+    // At most ONE pending request per project (a flood must not wear the person down); in memory only, so a restart clears them.
+    const pending = new Map();
+    // How many request_setting calls each running turn has made (refused ones too); a turn's count is dropped when the turn ends.
+    const calls = new Map();
+    const secretFile = path.join(storeFolder(o.stateDir), SECRET_FILE);
+    /** O_NOFOLLOW where the system has it; Windows has not, so every open below is also preceded by an lstat that refuses a link or a non-regular file. */
+    const NOFOLLOW = o.noNoFollow ? 0 : (fs.constants.O_NOFOLLOW ?? 0);
+    // The copy in memory: the secret (null until one exists) and each project's entries.
+    let keyMem = null;
+    let grantsMem = new Map();
+    // The store folder and each project's folder as the bridge saw them (device and inode), set at load() or when this book made the folder.
+    // A write is refused when the folder is no longer that plain directory (Agent.Hacker round 7, T1: a link swapped in after start).
+    const dirIds = new Map();
+    /** The install's secret from disk, or null if there is none yet or the file is not 32 bytes (then no entry can verify). Used by load() only. */
+    function readKey() {
+        const b = readFileSafe(secretFile, 32);
+        return b && b.length === 32 ? b : null;
+    }
+    /** One warning per file and reason, not one per call (a turn reads the store many times). */
+    const warned = new Set();
+    const warnOnce = (file, why) => {
+        if (warned.has(file + why))
+            return;
+        warned.add(file + why);
+        log(`setting grants: ${file} ${why}, so it is not used.`);
+    };
+    /**
+     * The bytes of one file the bridge keeps, or null. The checks are plainFileCheck's (not a link, a plain file, one name, not too large); a missing file is quietly null.
+     */
+    function readFileSafe(file, max) {
+        const r = plainFileCheck(file, { maxBytes: max, readBytes: true, ...(o.noNoFollow ? { noNoFollow: true } : {}) });
+        if (r.ok)
+            return r.bytes ?? null;
+        if (r.reason === "hard-link")
+            warnOnce(file, "has more than one name (a hard link)");
+        else if (r.reason === "too-large")
+            warnOnce(file, `is larger than ${max} bytes`);
+        return null;
+    }
+    const tempName = o.tempName ?? ((f) => `${f}.${crypto.randomBytes(16).toString("hex")}.tmp`);
+    /**
+     * Called before every write into a store folder. The folder must be a plain directory (lstat, so a link is not followed) with the device and inode
+     * recorded at load or when this book made it; the first write to a folder not seen before records it (it is checked to be a plain directory then).
+     * A missing folder is made here (0700) and recorded. Anything else throws FolderSwapped: nothing is written, and the caller latches grants off.
+     */
+    function guardDir(dir) {
+        // A project folder is reached THROUGH the store folder, so a link in place of the store folder must fail first (lstat of the child would follow it).
+        const root = storeFolder(o.stateDir);
+        if (dir !== root)
+            guardDir(root);
+        let st = null;
+        try {
+            st = fs.lstatSync(dir, { bigint: true });
+        }
+        catch (e) {
+            if (e.code !== "ENOENT")
+                throw e;
+        }
+        if (!st) {
+            fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+            st = fs.lstatSync(dir, { bigint: true }); // a link that appeared between the two calls fails the check below
+        }
+        if (!st.isDirectory())
+            throw new FolderSwapped(`${dir} is not a plain folder`);
+        const known = dirIds.get(dir);
+        if (known && (known.dev !== st.dev || known.ino !== st.ino))
+            throw new FolderSwapped(`${dir} is not the folder the bridge started with`);
+        if (!known)
+            dirIds.set(dir, { dev: st.dev, ino: st.ino });
+    }
+    /** Refuses a destination that exists and is not a plain file (a link, a folder, a device): a rename would replace it, and a link may be where the agent wants the bytes to go. */
+    function destinationOk(f) {
+        let st;
+        try {
+            st = fs.lstatSync(f);
+        }
+        catch (e) {
+            if (e.code === "ENOENT")
+                return;
+            throw e;
+        }
+        if (!st.isFile())
+            throw new Error(`${f} is not a plain file`);
+    }
+    /**
+     * Writes a whole file the safe way: a temp file in the same folder with a random name, created new (O_EXCL, so an existing file or link at that name
+     * fails, never followed or reused; O_NOFOLLOW too) with mode 0600, written, fsynced and closed, then renamed over the name. A destination that is a
+     * link or not a plain file is refused before and again just before the rename. A temp file this call made is removed if anything fails.
+     */
+    function writeFileAtomic(f, data) {
+        guardDir(path.dirname(f));
+        destinationOk(f);
+        const tmp = tempName(f);
+        const fd = fs.openSync(tmp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | NOFOLLOW, 0o600);
+        try {
+            fs.writeFileSync(fd, data);
+            fs.fsyncSync(fd);
+        }
+        catch (e) {
+            try {
+                fs.closeSync(fd);
+            }
+            catch { /* closed anyway */ }
+            try {
+                fs.rmSync(tmp, { force: true });
+            }
+            catch { /* gone */ }
+            throw e;
+        }
+        fs.closeSync(fd);
+        try {
+            destinationOk(f);
+            fs.renameSync(tmp, f);
+        }
+        catch (e) {
+            try {
+                fs.rmSync(tmp, { force: true });
+            }
+            catch { /* gone */ }
+            throw e;
+        }
+    }
+    /** The secret file against memory: "same", "missing", or "bad" (a link, not a plain single-name file, other bytes, unreadable). */
+    function secretState(key) {
+        let fd = -1;
+        try {
+            const ls = fs.lstatSync(secretFile, { bigint: true }); // ENOENT here is "missing"; a link or a non-regular file is "bad" (no O_NOFOLLOW on Windows)
+            if (!ls.isFile())
+                return "bad";
+            fd = fs.openSync(secretFile, fs.constants.O_RDONLY | NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0));
+            const st = fs.fstatSync(fd, { bigint: true });
+            if (!st.isFile() || st.nlink > 1n || Number(st.size) !== key.length)
+                return "bad";
+            if (ls.ino !== 0n && st.dev !== 0n && (st.ino !== ls.ino || st.dev !== ls.dev))
+                return "bad";
+            const buf = Buffer.alloc(key.length);
+            fs.readSync(fd, buf, 0, key.length, 0);
+            return crypto.timingSafeEqual(buf, key) ? "same" : "bad";
+        }
+        catch (e) {
+            return e.code === "ENOENT" ? "missing" : "bad";
+        }
+        finally {
+            if (fd >= 0) {
+                try {
+                    fs.closeSync(fd);
+                }
+                catch { /* closed anyway */ }
+            }
+        }
+    }
+    /** Removes the files in `dir` whose name matches `re` and that are regular files by lstat (a link or a folder of that name is left alone and never followed). */
+    function sweepTemps(dir, re) {
+        let names = [];
+        try {
+            names = fs.readdirSync(dir);
+        }
+        catch {
+            return;
+        }
+        for (const n of names) {
+            if (!re.test(n))
+                continue;
+            const f = path.join(dir, n);
+            try {
+                if (!fs.lstatSync(f).isFile())
+                    continue;
+                fs.unlinkSync(f);
+                log(`setting grants: removed ${f}, a temp file left by a stopped write.`);
+            }
+            catch { /* not removable now: it is never read, so it stays harmless */ }
+        }
+    }
+    /** Drops a request that has waited too long. */
+    function sweep() {
+        const t = now().getTime();
+        for (const [k, p] of pending)
+            if (!(t - Date.parse(p.createdAt) <= PENDING_MS))
+                pending.delete(k);
+    }
+    /** The store file of a project, or null for an id that is not a plain project name (`..`, a slash, a long name). */
+    function fileFor(projectId) {
+        if (typeof projectId !== "string" || !PROJECT_ID_RE.test(projectId))
+            return null;
+        const f = path.join(storeFolder(o.stateDir), projectId, "granted-settings.json");
+        return f.startsWith(storeFolder(o.stateDir) + path.sep) ? f : null;
+    }
+    /** Every entry of a project, unchecked, from memory. */
+    function readAll(projectId) {
+        return grantsMem.get(projectId) ?? [];
+    }
+    /** Every entry in a project's file on disk, unchecked. A missing, unreadable or malformed file gives none (fail closed). Used by load() only. */
+    function readDisk(projectId) {
+        const f = fileFor(projectId);
+        if (!f)
+            return [];
+        try {
+            const raw = readFileSafe(f, MAX_STORE_BYTES);
+            if (!raw)
+                return [];
+            const j = JSON.parse(raw.toString("utf8"));
+            return j && j.version === 1 && Array.isArray(j.grants) ? j.grants : [];
+        }
+        catch {
+            return [];
+        }
+    }
+    function writeAll(projectId, grants) {
+        const f = fileFor(projectId);
+        if (!f)
+            throw new Error("bad project id");
+        writeFileAtomic(f, JSON.stringify({ version: 1, grants }, null, 2));
+    }
+    return {
+        /** Reads the secret and every project's file from disk into memory (the only disk read of the store). Call once at start, after the start checks. */
+        load() {
+            grantsMem = new Map();
+            dirIds.clear();
+            // The store folder must itself be a plain directory (a link is not followed, as with each project folder); its device and inode are kept for every later write.
+            const root = storeFolder(o.stateDir);
+            let rootStat = null;
+            try {
+                rootStat = fs.lstatSync(root, { bigint: true });
+            }
+            catch { /* no store yet */ }
+            if (rootStat && !rootStat.isDirectory()) {
+                warnOnce(root, "is not a plain folder");
+                keyMem = null;
+                return;
+            }
+            if (rootStat)
+                dirIds.set(root, { dev: rootStat.dev, ino: rootStat.ino });
+            sweepTemps(root, TEMP_LEFTOVER_RES[0]);
+            keyMem = readKey();
+            let dirs = [];
+            try {
+                dirs = fs.readdirSync(root);
+            }
+            catch { /* no store yet */ }
+            for (const d of dirs) {
+                if (!PROJECT_ID_RE.test(d))
+                    continue;
+                // A project's folder is opened without following a link: it must itself be a plain directory, else that project is skipped.
+                const dp = path.join(storeFolder(o.stateDir), d);
+                let plain = false;
+                try {
+                    plain = fs.lstatSync(dp).isDirectory();
+                }
+                catch { /* gone */ }
+                if (!plain) {
+                    warnOnce(dp, "is not a plain folder");
+                    continue;
+                }
+                const ds = fs.lstatSync(dp, { bigint: true });
+                dirIds.set(dp, { dev: ds.dev, ino: ds.ino });
+                sweepTemps(dp, TEMP_LEFTOVER_RES[1]);
+                grantsMem.set(d, readDisk(d));
+            }
+        },
+        /** The entries a turn for this project is built from. They are checked again by applyGrants; this only reads. */
+        grantsFor(project) {
+            return readAll(project.id);
+        },
+        /** The secret that seals this install's grants, for applyGrants; null until the first grant is saved. */
+        key() {
+            return keyMem;
+        },
+        /** Grants of one project as the app shows them: only entries that pass the check now (a dropped one is not shown as active). */
+        listGrants(project) {
+            return readAll(project.id).filter((g) => recheck(g, project, keyMem, rp) !== null);
+        },
+        /** The request tool: validates, then keeps the request pending. It can neither grant nor write the store. */
+        request(project, req, turnId) {
+            // The cap comes first and costs nothing: past it a turn gets the same refusal with no checking and no disk work.
+            const made = (calls.get(turnId) ?? 0) + 1;
+            if (calls.size >= 1000 && !calls.has(turnId))
+                calls.delete(calls.keys().next().value);
+            calls.set(turnId, made);
+            if (made > MAX_CALLS_PER_TURN)
+                return { status: "refused", reason: `too many setting requests in this turn (at most ${MAX_CALLS_PER_TURN}). Stop this turn and say what is blocked.`, allowed: ALLOWED_LIST };
+            const v = validateRequest(req, project, rp);
+            if (!v.ok)
+                return { status: "refused", reason: v.reason, allowed: ALLOWED_LIST };
+            const reason = cleanReason(req.reason);
+            sweep();
+            const have = pending.get(project.id);
+            if (have) {
+                // The same request again is merged into the one that waits (and is the running turn's now); a different one waits its turn,
+                // unless the turn that made the waiting one is over: then the slot is free and the old card finds nothing.
+                if (have.hash === v.hash) {
+                    have.turnEnded = false;
+                    have.turnId = turnId;
+                    return { status: "pending", requestId: have.requestId, merged: true };
+                }
+                if (!have.turnEnded)
+                    return { status: "refused", reason: "Another request for this project is already waiting for the person's approval. Stop this turn and say what is blocked.", allowed: ALLOWED_LIST };
+                pending.delete(project.id);
+            }
+            // Only entries that still pass the check count: dead ones (a lost secret, a recreated folder) must not fill the cap. Nothing is pruned here.
+            if (readAll(project.id).filter((e) => recheck(e, project, keyMem, rp) !== null).length >= MAX_GRANTS_PER_PROJECT)
+                return { status: "refused", reason: "This project already has the most grants it can hold.", allowed: ALLOWED_LIST };
+            const p = {
+                requestId: crypto.randomBytes(12).toString("hex"), nonce: crypto.randomBytes(16).toString("hex"), hash: v.hash, reason, turnId,
+                createdAt: now().toISOString(), project, normalized: v.normalized, turnEnded: false,
+            };
+            pending.set(project.id, p);
+            return { status: "pending", requestId: p.requestId, merged: false };
+        },
+        /** What the app shows on a card: the exact setting and value, the reason, and the nonce and hash it must send back. */
+        listRequests(projectId) {
+            sweep();
+            const p = pending.get(projectId);
+            return p ? [p] : [];
+        },
+        /** The person's approval. Needs the nonce and the hash of the pending request; works once. A refusal leaves the request pending. */
+        grant(requestId, nonce, hash, by) {
+            sweep();
+            const p = [...pending.values()].find((x) => typeof requestId === "string" && eq(x.requestId, requestId));
+            if (!p)
+                return { ok: false, status: 404, error: "No such pending request." };
+            if (typeof nonce !== "string" || !eq(p.nonce, nonce))
+                return { ok: false, status: 403, error: "The nonce does not match this request." };
+            if (typeof hash !== "string" || !eq(p.hash, hash))
+                return { ok: false, status: 409, error: "The request is not the one that was shown." };
+            const g = {
+                id: crypto.randomBytes(12).toString("hex"), projectId: p.project.id, folderId: p.project.folderId, normalized: p.normalized, hash: p.hash, mac: "",
+                grantedAt: now().toISOString(), grantedBy: by.slice(0, 16), bridgeVersion: o.bridgeVersion, scope: GRANT_SCOPE,
+            };
+            const oldKey = keyMem;
+            const oldList = grantsMem.get(p.project.id);
+            // The secret file must still be the one the bridge made: gone, it is written again from memory (else grants made now would be lost at the next
+            // start); changed, linked or not a plain single-name file, nothing is granted and the caller keeps grants off until the bridge restarts.
+            if (keyMem) {
+                const st = secretState(keyMem);
+                if (st === "bad") {
+                    log("setting grants: the secret file was changed while the bridge runs.");
+                    return { ok: false, status: 409, error: "The secret file of the grants was changed while the bridge runs, so nothing can be granted. Setting grants are off until the bridge restarts.", latch: true };
+                }
+                if (st === "missing") {
+                    try {
+                        writeFileAtomic(secretFile, keyMem);
+                    }
+                    catch (e) {
+                        log(`setting grant not saved: ${e.message}`);
+                        return { ok: false, status: 500, error: "The grant could not be saved on this computer.", ...(e instanceof FolderSwapped ? { latch: true } : {}) };
+                    }
+                }
+            }
+            try {
+                // Memory first, then the file; if the file cannot be written, memory goes back as it was.
+                const key = keyMem ?? crypto.randomBytes(32);
+                g.mac = macOf(key, g);
+                // Saving is when dead entries (they fail the check) are dropped.
+                const rest = readAll(p.project.id).filter((e) => e?.hash !== p.hash && recheck(e, p.project, key, rp) !== null);
+                keyMem = key;
+                grantsMem.set(p.project.id, [...rest, g]);
+                if (!oldKey)
+                    writeFileAtomic(secretFile, key);
+                writeAll(p.project.id, [...rest, g]);
+            }
+            catch (e) {
+                keyMem = oldKey;
+                if (oldList)
+                    grantsMem.set(p.project.id, oldList);
+                else
+                    grantsMem.delete(p.project.id);
+                log(`setting grant not saved: ${e.message}`);
+                // A folder swapped after start is a sign of tampering, like a changed secret: grants stay off until the bridge restarts.
+                return { ok: false, status: 500, error: "The grant could not be saved on this computer.", ...(e instanceof FolderSwapped ? { latch: true } : {}) };
+            }
+            pending.delete(p.project.id); // the nonce is used up with the request
+            return { ok: true, grant: g };
+        },
+        /** The person's "no": drops the pending request so a new one can be made. */
+        decline(requestId) {
+            sweep();
+            for (const [k, p] of pending)
+                if (typeof requestId === "string" && eq(p.requestId, requestId)) {
+                    pending.delete(k);
+                    return true;
+                }
+            return false;
+        },
+        /** The turn is over: its call count is dropped, and a request it made is marked so (the person may still answer it; another turn's different request may take the slot). */
+        endTurn(turnId) {
+            calls.delete(turnId);
+            for (const p of pending.values())
+                if (p.turnId === turnId)
+                    p.turnEnded = true;
+        },
+        /** Removes one grant by id from whichever project holds it. The next turn is built without it. */
+        revoke(grantId) {
+            const none = { ok: false, status: 404, error: "No such grant." };
+            if (typeof grantId !== "string" || !/^[0-9a-f]{24}$/.test(grantId))
+                return none;
+            for (const [d, all] of grantsMem) {
+                const keep = all.filter((e) => e?.id !== grantId);
+                if (keep.length === all.length)
+                    continue;
+                grantsMem.set(d, keep); // memory first, then the file; back again if the file cannot be written
+                try {
+                    writeAll(d, keep);
+                }
+                catch (e) {
+                    grantsMem.set(d, all);
+                    log(`grant not removed: ${e.message}`);
+                    return { ok: false, status: 500, error: "Could not save the change; nothing was changed.", ...(e instanceof FolderSwapped ? { latch: true } : {}) };
+                }
+                return { ok: true };
+            }
+            return none;
+        },
+    };
+}
+
+return { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, plainFileCheck, storeFolder, validateRequest, validateSetting };
+})();
+const { ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, BRIDGE_SIGN, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps } = (() => { /* inlined from src/approvedActions.ts by build-bridge.mjs; do not edit */
+/**
+ * Approved actions (0.4.2): how a code turn can ASK for one fixed action to be run for the person, and how the person's one click runs it.
+ *
+ * The agent can only ASK (`request_action`). The bridge checks the request against a CLOSED registry (ACTION_KINDS): a kind that is not in it, a database
+ * migration, a free command, an ssh shell, the disk unlock, vault deletion and a change to the registry have no kind at all, so they are refused as unknown.
+ * Only the app, over a paired link, can run a pending request, and only after the checks of `approve()` in their fixed order. There is no approve tool
+ * in the chat's tool set. This file is inlined into bridge/bridge.mjs by scripts/build-bridge.mjs (see settingGrants.ts); keep its imports to fs, path, crypto
+ * (the file check of settingGrants.ts, plainFileCheck, is handed in as an option, so there is no import between the two).
+ *
+ * WHAT THIS PROTECTS AND WHAT IT DOES NOT (Kai, 2026-11-28; the computer is the release authority):
+ *  - The ship key `<state>/ship/gilb_ship_kai-bridge` must exist on this computer, as a plain file with one name and mode 0600, inside a real (not linked)
+ *    `<state>/ship` folder, be an unencrypted OpenSSH private key, and be THE key first seen (its public-key fingerprint is pinned in `<state>/ship/pinned-fingerprint`).
+ *    All of it is checked on EVERY request and EVERY approval (never remembered from start). A computer without it cannot ship: nothing is listed, everything is
+ *    refused with CANNOT_SHIP. Only the public part of the key is ever derived from its bytes; the bytes are never kept, logged or sent.
+ *  - The Origin check (the approving pairing must have been issued to exactly the one origin the host names, whole-string) stops OTHER WEB PAGES only. A local program can send any
+ *    Origin header, so it is not proof of anything against a local attacker.
+ *  - The real proof is the pairing code (shown on Kai's own computer) plus the key on disk: the same trust as pairing today. Anyone who can run code as Kai
+ *    can already read the key and ship without the bridge, so this adds no new power for that attacker, and it stops everything that is weaker than that
+ *    (a web page, a chat session, another person's pairing, another project).
+ *  - `principalHash` is only a label the page sent at pairing; no ship decision reads it. The bridge cannot verify a WebID (no DPoP or OIDC check exists).
+ *  - A result is DATA for the chat. A "ship Y" inside a log or a result never runs anything: only a new request and a new click can.
+ */
+/** The one sentence every ship refusal says when this computer has no usable key. */
+const CANNOT_SHIP = "this computer cannot ship; ask Kai";
+const SHIP_KEY_NAME = "gilb_ship_kai-bridge";
+const GRANT_KIND = "setting.grant";
+const SHIP_BACKEND = "ship.backend";
+/** Signing a bridge release (0.4.3): run by the sign book (signBook.ts), not by the ship book below, which refuses every kind but SHIP_BACKEND. */
+const BRIDGE_SIGN = "bridge.sign";
+const REQUEST_ACTION_TOOL = "request_action";
+const ACTION_STATUS_TOOL = "action_status";
+/** Tool names the bridge answers itself; a tool the page supplies under these names is never offered. */
+const ACTION_TOOL_NAMES = [REQUEST_ACTION_TOOL, ACTION_STATUS_TOOL];
+/** Kinds that have no entry and never will in v1: named only so the refusal can say so. Everything not in ACTION_KINDS is refused anyway. */
+const NEVER_KINDS = ["db.migrate", "disk.unlock", "vault.delete", "shell", "ssh", "exec", "registry.change", "ship.static", "deploy-key"];
+const GRANT_TTL_MS = 10 * 60 * 1000;
+const LOG_TAIL_LINES = 200;
+const MAX_CALLS_PER_TURN = 20;
+const MAX_KEPT = 50;
+const MAX_CARD_LOG_LINES = 200;
+/** Most commits one ship may carry. Above it the review is too big to be checked commit by commit, so the request is refused (M2). */
+const MAX_RANGE_COMMITS = 1000;
+/** Most GitHub lookups one range check may make (F4, R3-4): every commit's pull request list, every pull request, review page and reviewer permission. A normal 100-commit range needs about 300. Beyond the cap the request is refused, so a big range cannot use up the person's GitHub rate limit. */
+const MAX_LOOKUPS = 1200;
+/** Longest line the redactor looks at (R3-1): a longer one is cut here, BEFORE any pattern runs, and marked. */
+const MAX_LINE = 8192;
+/** A request for the same kind and arguments within this time reuses the last request-time check instead of asking GitHub again (R3-4). */
+const CHECK_REUSE_MS = 60_000;
+/** At most this many request-time range checks per minute per bridge (R3-4); the approval's and the act's re-checks are never throttled, they are the safety. */
+const CHECKS_PER_MINUTE = 3;
+/** GitHub calls one bridge may make per hour across all checks (R4-7); beyond it a check is refused until the hour is over. Counted on the same ticks as MAX_LOOKUPS. */
+const MAX_CALLS_PER_HOUR = 3000;
+/** The run log file of one action stops here (R4-3): `[log cut at 5 MB]` is written once and the rest is dropped from the FILE (memory keeps its own caps). */
+const MAX_RUN_LOG_BYTES = 5 * 1024 * 1024;
+/** Most lines an open private-key block hides when no END ever comes (R4-1). */
+const MAX_KEY_BLOCK_LINES = 1000;
+const GH_PAGE = 100;
+const GH_MAX_PAGES = 50;
+const SHA40 = /^[0-9a-f]{40}$/;
+const REQUEST_ID = /^[0-9a-f]{24}$/;
+/**
+ * What the gate answers (GilbServerOps gate/gilb-ship-gate header; the wording follows ship/ship-backend-as.sh describe_rc). The stand-in in the tests mirrors these.
+ * 255 is not the gate's: it is ssh's own "could not connect", so no ship ran (the client also has 10, 11 and 12, which are its own usage and file checks and never reach here).
+ */
+const CONNECT_FAILED_EXIT = 255;
+const SHIP_EXIT_MEANING = {
+    0: "shipped", 1: "a step failed", 2: "the gate refused the request", 3: "the gate refused the SHA (not on main, already live, older than live, diverged, or live unreadable)",
+    4: "busy: another ship is running", 5: "a database migration is pending for that commit: ask Kai", 6: "the gate had a fault or lost its lock",
+    [CONNECT_FAILED_EXIT]: "could not connect (is Tailscale on?)",
+};
+const ACTION_KINDS = Object.freeze({
+    [GRANT_KIND]: { name: GRANT_KIND, argSchema: {}, projects: null, approvers: "releaseAuthority" },
+    [SHIP_BACKEND]: { name: SHIP_BACKEND, argSchema: { sha: SHA40 }, projects: ["GilbPlatform"], approvers: "releaseAuthority" },
+    // argSchema lists the three required keys (sha256 is optional); the sign book checks them with the checks of signCommit.ts, which are stricter than a pattern here.
+    [BRIDGE_SIGN]: { name: BRIDGE_SIGN, argSchema: { branch: /^.*$/, sha: SHA40, version: /^\d+\.\d+\.\d+$/ }, projects: ["GilbApp"], approvers: "releaseAuthority" },
+});
+/** The key file of this install's ships. */
+const shipKeyPath = (stateDir) => path.join(stateDir, "ship", SHIP_KEY_NAME);
+const PIN_NAME = "pinned-fingerprint";
+/** The pin file of this install: the fingerprint of the first valid ship key seen (5d). Delete it, and only then, to accept a different key. */
+const pinPath = (stateDir) => path.join(stateDir, "ship", PIN_NAME);
+const MAX_KEY_BYTES = 16 * 1024;
+/**
+ * Reads the public part out of an OpenSSH private key file (the `openssh-key-v1` structure) without running ssh-keygen (it may be missing, on Windows for one).
+ * Structural only: the armor lines, the base64 body, the magic `openssh-key-v1\0`, cipher and KDF names, ONE key, and its public blob. A key with a passphrase
+ * (cipher other than "none") is refused: the ship runs with BatchMode, so it could never be used. Every length is bounds-checked; nothing here throws.
+ * The fingerprint is what `ssh-keygen -l` prints: `SHA256:` + base64 (no padding) of the SHA-256 of the public key blob.
+ * @param bytes - the key file's bytes
+ * @returns the fingerprint, or the reason the file is not a usable OpenSSH private key
+ */
+function parseOpenSshKey(bytes) {
+    if (bytes.length === 0)
+        return { ok: false, reason: "empty" };
+    const text = bytes.toString("utf8").replace(/\r\n/g, "\n").trim();
+    const m = text.match(/^-----BEGIN OPENSSH PRIVATE KEY-----\n([A-Za-z0-9+/=\n]+)\n-----END OPENSSH PRIVATE KEY-----$/);
+    if (!m)
+        return { ok: false, reason: "not-openssh-key" };
+    const body = Buffer.from(m[1].replace(/\n/g, ""), "base64");
+    const magic = Buffer.from("openssh-key-v1\0", "latin1");
+    if (body.length < magic.length + 16 || !body.subarray(0, magic.length).equals(magic))
+        return { ok: false, reason: "not-openssh-key" };
+    let at = magic.length;
+    const u32 = () => { if (at + 4 > body.length)
+        return null; const v = body.readUInt32BE(at); at += 4; return v; };
+    const str = () => { const n = u32(); if (n === null || n > body.length - at)
+        return null; const b = body.subarray(at, at + n); at += n; return b; };
+    const cipher = str(), kdf = str(), kdfOptions = str(), count = u32();
+    if (!cipher || !kdf || !kdfOptions || count === null)
+        return { ok: false, reason: "not-openssh-key" };
+    if (cipher.toString("latin1") !== "none")
+        return { ok: false, reason: "encrypted" };
+    if (count !== 1)
+        return { ok: false, reason: "not-one-key" };
+    const pub = str();
+    if (!pub || pub.length < 8)
+        return { ok: false, reason: "not-openssh-key" };
+    return { ok: true, fingerprint: "SHA256:" + crypto.createHash("sha256").update(pub).digest("base64").replace(/=+$/, "") };
+}
+const foldPath = (p, platform) => (platform === "win32" || platform === "darwin" ? p.toLowerCase() : p);
+/**
+ * "" when the ship key is usable here; else the local reason (never the key). Asked afresh each time, in this order:
+ *  1 `<state>/ship` is a real folder: not a symlink, junction or other link (lstat) and its real path is exactly `<real state>/ship` (a reparse point anywhere
+ *    on the way shows as a different real path);
+ *  2 the key passes THE check of the grant secret (plainFileCheck) with mode 0600: one name, plain, not a link (the mode is not asked on Windows);
+ *  3 it is a non-empty, unencrypted OpenSSH private key (parseOpenSshKey);
+ *  4 its fingerprint is the pinned one. The FIRST valid key seen is pinned (the pin file is written atomically, mode 0600, never overwritten); a different key
+ *    is refused with how to re-pin on purpose: delete the pin file. A pin that cannot be read or written refuses (fail closed).
+ * Only the public fingerprint is derived from the key's bytes: the bytes are never kept or logged.
+ * @returns "" or a reason such as "missing", "mode", "symlink", "ship-folder-link", "empty", "not-openssh-key", "encrypted", "different key ..."
+ */
+function shipKeyProblem(stateDir, check, platform = process.platform) {
+    const dir = path.join(stateDir, "ship");
+    let st;
+    try {
+        st = fs.lstatSync(dir);
+    }
+    catch (e) {
+        return e.code === "ENOENT" ? "missing" : "unreadable";
+    }
+    if (st.isSymbolicLink())
+        return "ship-folder-link";
+    if (!st.isDirectory())
+        return "ship-folder-not-a-folder";
+    try {
+        if (foldPath(fs.realpathSync.native(dir), platform) !== foldPath(path.join(fs.realpathSync.native(stateDir), "ship"), platform))
+            return "ship-folder-link";
+    }
+    catch {
+        return "unreadable";
+    }
+    const r = check(shipKeyPath(stateDir), { mode600: true, platform, readBytes: true, maxBytes: MAX_KEY_BYTES });
+    if (!r.ok)
+        return r.reason;
+    const k = parseOpenSshKey(r.bytes ?? Buffer.alloc(0));
+    if (!k.ok)
+        return k.reason;
+    const pin = pinPath(stateDir);
+    const seen = check(pin, { platform, readBytes: true, maxBytes: 200 });
+    if (seen.ok) {
+        const pinned = (seen.bytes ?? Buffer.alloc(0)).toString("utf8").trim();
+        return pinned === k.fingerprint ? "" : `different key: this is not the ship key pinned at setup. If Kai changed the key on purpose, delete ${pin} and ask again (it is never replaced automatically)`;
+    }
+    if (seen.reason !== "missing")
+        return `pin-unusable (${seen.reason}): delete ${pin} to pin the current key`;
+    // First valid key seen: pin it. The temp file is made with wx and renamed into place, so a half-written pin is never read.
+    const tmp = `${pin}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+    try {
+        fs.writeFileSync(tmp, k.fingerprint + "\n", { flag: "wx", mode: 0o600 });
+        fs.renameSync(tmp, pin); // every check here is synchronous, so none can pin between the read above and this rename
+    }
+    catch {
+        fs.rmSync(tmp, { force: true }); /* the re-read below decides */
+    }
+    const again = check(pin, { platform, readBytes: true, maxBytes: 200 });
+    return again.ok && (again.bytes ?? Buffer.alloc(0)).toString("utf8").trim() === k.fingerprint ? "" : "pin-unusable: the pin could not be written";
+}
+// --- redaction -------------------------------------------------------------------------------------------------------
+/**
+ * Names that END in a secret word: `clientSecret`, `SecretAccessKey`, `x-api-key`, `AWS_SECRET_ACCESS_KEY`, `SSHPASS`, `secret_key`, `db_pwd` (matched case-insensitively).
+ * Not `tokenizer`, `max_tokens` or `secretary`: those are not secrets. The part before the word is at most 64 characters: unbounded, every start inside a long run
+ * of name characters scanned to the end of the run (quadratic, R3-1).
+ */
+const SECRET_NAME = "[a-z0-9_.-]{0,64}(?:password|passwd|pwd|passphrase|secret[_-]?key|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|signing[_-]?key|credentials?|sshpass)";
+// Every quantifier below is bounded or sits next to a disjoint class, so each pattern is linear in the line (and a line is cut at MAX_LINE before they run).
+const SECRET_PATTERNS = [
+    /gh[pousr]_[A-Za-z0-9]{20,}/g, /github_pat_[A-Za-z0-9_]{20,}/g, /sk-[A-Za-z0-9_-]{16,}/g, /AKIA[0-9A-Z]{16}/g,
+    /eyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}/g, /xox[abprs]-[A-Za-z0-9-]{10,}/g,
+    // R2-1: Stripe (secret, restricted; live and test), Google API keys and npm tokens, each by its published shape.
+    /\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}/g, /AIza[0-9A-Za-z_-]{35}/g, /npm_[A-Za-z0-9]{36}/g,
+    /(Bearer|Basic)\s{1,16}[A-Za-z0-9._~+\/=-]{12,}/gi,
+    // R3-2: `Authorization:` with ANY value (a scheme we do not know, no scheme, AWS4-HMAC-SHA256 ..., a Digest header with several fields): everything after the
+    // header name, to the end of the line. And `Cookie:` / `Set-Cookie:`, which carry session secrets.
+    /(Authorization["']?\s{0,16}[:=]\s{0,16}).*/gi,
+    /((?:Set-)?Cookie["']?\s{0,16}[:=]\s{0,16}).*/gi,
+    // A secret's NAME, bare or quoted (a JSON key), then `=`, `:`, `:=` or `=>`, then its value: quoted (any length, spaces and escaped quotes allowed: the whole
+    // quoted value goes) or bare (6+ characters).
+    new RegExp(`((?:["']?${SECRET_NAME}["']?)\\s{0,16}(?::=|=>|[=:])\\s{0,16})(?:"(?:[^"\\\\]|\\\\.){0,4096}"|'[^']{0,4096}'|\\S{6,})`, "gi"),
+    // L3: the AWS secret key's own name, any case, quoted or not, `=` or `:` (also as JSON). Kept as it was in batch 4 (the name pattern above also covers it).
+    /(aws_secret_access_key["']?\s{0,16}[=:]\s{0,16})["']?[^\s"',]+["']?/gi,
+    // R3-2: command lines. `curl -u user:pass` (`--user`), `--password v` / `--password=v` (also passwd, passphrase, token, secret).
+    /(\s(?:-u|--user)(?:\s+|=))[^\s:]{1,256}:\S+/g,
+    /(--(?:password|passwd|passphrase|token|secret)(?:\s+|=))\S+/gi,
+    // L3 + R2-1 + R3-2: credentials in a URL, `scheme://user:pass@host`, also with an EMPTY user (`redis://:pw@host`); only the userinfo goes, the host stays so the
+    // log is still readable. A password may hold `@`: it runs to the LAST `@` before the host (the greedy part backs up to it). The scheme part is at most 32 characters.
+    /(\b[a-z][a-z0-9+.-]{0,31}:\/\/)[^\s\/:@]{0,256}:[^\s\/]{0,2048}(?=@[^@\s\/]*)/gi,
+];
+// L3: terminal colour and title codes (CSI and OSC sequences). A token with a colour code in the middle of it would not match any pattern above.
+const ANSI = /\u001b\[[0-9;?]*[ -\/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+// R2-1: any other control byte (C0 except tab, DEL, C1) and every zero-width or format character (\p{Cf}: ZWSP, ZWJ, BOM, bidi marks, soft hyphen): invisible, but they split a token.
+const INVISIBLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\p{Cf}]/gu;
+const KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----/; // `( BLOCK)?`: a PGP key ends its title with BLOCK (L3)
+const KEY_END = /-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----/;
+/**
+ * Makes one redactor for one run's output. Feed it each line in order; it returns the text that may be shown, stored and logged: ANSI codes and invisible control, zero-width and format characters removed FIRST
+ * (so a code inside a token cannot hide it; the codes are dropped from what is kept as well, a deploy log loses its colours and no escape code reaches the
+ * card, the result or the log file), then token patterns, URL credentials and the AWS secret key replaced by `[redacted]`, and every line of a private-key
+ * block (OpenSSH, RSA, PGP, ...) replaced by one marker (the state of an open key block is kept between lines).
+ * @param o - TEST-ONLY: `maxLine` replaces the 8 KB cut (a test raises it to measure the patterns alone, without the cut that also protects them)
+ * @returns a function taking a line and returning its redacted form
+ */
+function createRedactor(o = {}) {
+    const maxLine = o.maxLine ?? MAX_LINE;
+    let inKey = false;
+    let keyLines = 0;
+    return (raw, hint) => {
+        // R4-1: a private-key header anywhere in the WHOLE line (indexOf, linear), or in the part the runner dropped (its hint), makes this a BEGIN line, even when the header lies
+        // beyond or across the cut: the key body on the lines that follow is then hidden as for any BEGIN line, until its END (or MAX_KEY_BLOCK_LINES lines).
+        const headerSeen = hint?.keyHeader === true || (raw.length > maxLine && raw.includes("-----BEGIN") && raw.includes("PRIVATE KEY"));
+        if (!inKey && headerSeen) {
+            const ended = hint?.keyHeader === true ? hint.keyEnded === true : raw.includes("-----END");
+            inKey = !ended;
+            keyLines = 0;
+            return "[redacted: private key] [line cut at 8 KB; held a key header]";
+        }
+        // R3-1: a hostile line is cut BEFORE any pattern runs, so the work is bounded whatever the child prints; the cut is said in what is kept. R4-2: the cut also drops the
+        // last partial token (back to the previous whitespace, at most 256 characters back), so a secret that straddles the cut shows none of its first part.
+        let line = raw;
+        if (raw.length > maxLine) {
+            let end = maxLine;
+            const from = Math.max(0, maxLine - 256);
+            let ws = -1;
+            for (let i = maxLine - 1; i >= from; i--) {
+                const c = raw.charCodeAt(i);
+                if (c === 32 || c === 9) {
+                    ws = i;
+                    break;
+                }
+            }
+            end = ws >= 0 ? ws : from;
+            line = raw.slice(0, end) + " [line cut at 8 KB]";
+        }
+        line = line.replace(ANSI, "").replace(INVISIBLE, "");
+        if (inKey) {
+            if (KEY_END.test(line) || ++keyLines >= MAX_KEY_BLOCK_LINES)
+                inKey = false;
+            return "[redacted: private key]";
+        }
+        if (KEY_BEGIN.test(line)) {
+            inKey = !KEY_END.test(line);
+            keyLines = 0;
+            return "[redacted: private key]";
+        }
+        let out = line;
+        for (const re of SECRET_PATTERNS)
+            out = out.replace(re, (_m, p1) => (typeof p1 === "string" && !/^(Bearer|Basic)$/i.test(p1) ? p1 : "") + "[redacted]");
+        return out;
+    };
+}
+/**
+ * The real runner: an absolute program and an argument array, no shell, stdin "ignore" (the child gets no input, like the gate client's `</dev/null`), stdout and
+ * stderr piped and cut into lines. spawn, not execFile, because execFile cannot set stdio. `spawnImpl` is injectable so a test can see the exact call.
+ * Resolves with the exit code; -1 when it could not start or was ended by a signal. A run that lasts over 30 minutes is stopped.
+ */
+function runCommand(spawnImpl, argv, env, onLine) {
+    return new Promise((resolve) => {
+        const [file, ...args] = argv;
+        if (!file || !path.isAbsolute(file))
+            return resolve(-1); // an absolute path only: never a name looked up on PATH
+        let tail = "";
+        let done = false;
+        // A line that grows past MAX_LINE with no newline is kept cut (one char over, so the redactor marks it) and the rest of it is dropped up to the next newline: the buffer
+        // never holds more than a line's worth, whatever the child prints (R3-1). While dropping, the runner still LOOKS at what it drops (indexOf, linear) for a private-key
+        // header and an END marker, with a 64-character overlap between chunks, and hands the finding on with the cut line (R4-1): a key printed after 8 KB on one line must
+        // not leave its body unhidden on the lines that follow. The cut line is handed on when its newline (or the end of the output) arrives.
+        let skipping = false;
+        let held = "";
+        let sawKey = false;
+        let sawEnd = false;
+        let carry = "";
+        const look = (text) => {
+            const hay = carry + text;
+            if (hay.includes("-----BEGIN") && hay.includes("PRIVATE KEY"))
+                sawKey = true;
+            if (sawKey && hay.includes("-----END"))
+                sawEnd = true;
+            carry = hay.slice(-64);
+        };
+        const flushCut = () => { const hint = sawKey ? { keyHeader: true, keyEnded: sawEnd } : {}; const l = held; held = ""; skipping = false; sawKey = false; sawEnd = false; carry = ""; onLine(l, hint); };
+        const feed = (b) => {
+            tail += String(b);
+            let i;
+            while ((i = tail.indexOf("\n")) >= 0) {
+                const l = tail.slice(0, i);
+                tail = tail.slice(i + 1);
+                if (skipping) {
+                    look(l);
+                    flushCut();
+                }
+                else if (l.length > MAX_LINE) {
+                    held = l.slice(0, MAX_LINE + 1);
+                    look(l);
+                    flushCut();
+                }
+                else
+                    onLine(l.replace(/\r$/, ""));
+            }
+            if (skipping) {
+                look(tail);
+                tail = "";
+            }
+            else if (tail.length > MAX_LINE) {
+                held = tail.slice(0, MAX_LINE + 1);
+                look(tail);
+                tail = "";
+                skipping = true;
+            }
+        };
+        const finish = (code) => { if (done)
+            return; done = true; clearTimeout(timer); if (skipping)
+            flushCut();
+        else if (tail)
+            onLine(tail); resolve(code); };
+        let child;
+        try {
+            child = spawnImpl(file, args, { shell: false, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+        }
+        catch {
+            return resolve(-1);
+        }
+        const timer = setTimeout(() => { try {
+            child.kill();
+        }
+        catch { /* gone */ } }, 30 * 60 * 1000);
+        child.stdout?.on("data", feed);
+        child.stderr?.on("data", feed);
+        child.on("error", () => finish(-1));
+        child.on("close", (code) => finish(typeof code === "number" ? code : -1));
+    });
+}
+/** Thrown by an effect when the range needs more lookups than MAX_LOOKUPS: the request is refused with a plain sentence, nothing is checked half-way. */
+class RangeTooLarge extends Error {
+    why;
+    constructor(why = `it needs more than ${MAX_LOOKUPS} GitHub lookups`) {
+        super(why);
+        this.why = why;
+        this.name = "RangeTooLarge";
+    }
+}
+/** Thrown by an effect when this bridge has used its GitHub call budget for the hour (MAX_CALLS_PER_HOUR). */
+class BudgetUsed extends Error {
+    constructor() { super("GitHub budget for this hour is used"); this.name = "BudgetUsed"; }
+}
+/** Thrown by an effect that could not reach GitHub or the gate at all (no network, gh missing, a timeout): the person is told to check the connection, nothing shipped. */
+class CouldNotConnect extends Error {
+    constructor(m) { super(m); this.name = "CouldNotConnect"; }
+}
+/** The text a hash is made of: keys sorted at every level, so the same request always has the same bytes. */
+function canonicalJson(v) {
+    if (Array.isArray(v))
+        return `[${v.map(canonicalJson).join(",")}]`;
+    if (v && typeof v === "object")
+        return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(",")}}`;
+    return JSON.stringify(v);
+}
+const eq = (a, b) => {
+    const h = (s) => crypto.createHash("sha256").update(s).digest();
+    return crypto.timingSafeEqual(h(a), h(b));
+};
+/** Run logs still being written: flushed synchronously if the process exits mid-run (R4-3). One listener for all of them. */
+const activeFlushers = new Set();
+let exitHooked = false;
+/** Writes out every run log that is still waiting in memory (called when the process exits; a test calls it mid-run). */
+function flushRunLogsNow() { for (const f of activeFlushers) {
+    try {
+        f();
+    }
+    catch { /* the process is ending anyway */ }
+} }
+function hookExitFlush() {
+    if (exitHooked)
+        return;
+    exitHooked = true;
+    process.on("exit", flushRunLogsNow);
+}
+function createActionBook(o) {
+    const now = o.now ?? (() => new Date());
+    const mono = o.monotonic ?? (() => performance.now());
+    const log = o.log ?? (() => { });
+    const platform = o.platform ?? process.platform;
+    const shipOrigin = o.shipOrigin;
+    const ttl = o.ttlMs ?? GRANT_TTL_MS;
+    const host = o.shipHost ?? "100.64.103.65";
+    const actions = new Map();
+    const calls = new Map();
+    const settles = new Map();
+    const runsDir = path.join(o.stateDir, "ship", "runs");
+    /**
+     * Why this computer cannot ship right now, or "": the build has no ship origin (fail closed: nobody could approve), the state folder is in a place a code turn
+     * can write, or the ship key is not usable (see shipKeyProblem). Asked afresh each time.
+     */
+    const keyProblem = () => {
+        if (!shipOrigin)
+            return "no ship origin is set in this build (SHIP_ORIGIN is empty), so nothing can be approved";
+        const sp = o.stateProblem?.() ?? "";
+        if (sp)
+            return `state-folder: ${sp}`;
+        return shipKeyProblem(o.stateDir, o.fileCheck, platform);
+    };
+    /** Logs the LOCAL reason (never the key) and gives back the one sentence the caller may say. */
+    const cannotShip = (why, where) => { log(`ship refused (${where}): the ship key is not usable here: ${why}`); return CANNOT_SHIP; };
+    /** Exactly what is run: an absolute program and fixed arguments; the only free part is the SHA, which is 40 hex or the request never gets here. */
+    function argvFor(sha) {
+        // Option for option the gate's own client (GilbServerOps ship/ship-backend-as.sh:88-100): -T (no terminal), only the named key, no password, a
+        // known host only, bounded connect and keep-alive, and the two SendEnv removals (no locale variables sent: the gate refuses a long list of names).
+        // The request is the one string gate_parse_request accepts: `ship-backend <40 lowercase hex>`, at most 64 characters, only [a-z0-9 -].
+        return [o.sshPath, "-T", "-i", shipKeyPath(o.stateDir), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
+            "-o", "StrictHostKeyChecking=yes", "-o", `UserKnownHostsFile=${path.join(o.stateDir, "ship", "known_hosts")}`,
+            "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=8", "-o", "SendEnv=-LC_*", "-o", "SendEnv=-LANG",
+            `gilbship@${host}`, `ship-backend ${sha}`];
+    }
+    /** A minimal environment: no agent socket (only the key named in argv can be used), nothing else from the bridge's own. */
+    function envFor() {
+        const e = {};
+        for (const k of platform === "win32" ? ["SystemRoot", "USERPROFILE", "PATH", "Path"] : ["PATH", "HOME"]) {
+            const v = process.env[k];
+            if (v !== undefined)
+                e[k] = v;
+        }
+        return e;
+    }
+    function sweep() {
+        const t = now().getTime();
+        for (const a of actions.values())
+            if ((a.status === "ready" || a.status === "checking") && t > a.exp) {
+                a.status = "expired";
+                a.reason = "The request expired.";
+            }
+        while (actions.size > MAX_KEPT) {
+            const old = [...actions.values()].find((a) => a.status !== "running" && a.status !== "ready" && a.status !== "checking");
+            if (!old)
+                break;
+            actions.delete(old.requestId);
+        }
+    }
+    const newId = o.newId ?? (() => crypto.randomBytes(12).toString("hex"));
+    const reused = new Map();
+    const checkTimes = [];
+    const sha256 = (t) => crypto.createHash("sha256").update(t).digest("hex");
+    /**
+     * The checks of the ship, run THREE times on the same code: at the request, at the approval click, and just before the ship act (L1: a check
+     * made 10 minutes ago says nothing about CI, main or a review now). `bound` is what the card was made from; when given, anything that moved
+     * (the live SHA, the commits of the range, the pull requests and their reviews) is a refusal too, so the card the person saw is the thing that runs.
+     * Returns a reason to refuse, or the facts the card is made of. The order of the first checks is unchanged from 0.4.2.
+     */
+    async function verify(sha, bound) {
+        const live = await o.deps.fetchVersion();
+        if (!live || !SHA40.test(live))
+            return { reason: "The live version could not be read from /version, so nothing can be compared." };
+        if (bound && live !== bound.live)
+            return { reason: "The live version changed since the card was made. A new request is needed." };
+        if (!(await o.deps.onMain(sha)))
+            return { reason: "That SHA is not on origin/main." };
+        const r = await o.deps.range(live, sha);
+        if (r.relation === "identical")
+            return { reason: "That SHA is already live." };
+        if (r.relation === "behind")
+            return { reason: "That SHA is older than the live one. A rollback is a person's act, not a request." };
+        if (r.relation !== "ahead")
+            return { reason: "That SHA does not build on the live one (the histories have split)." };
+        // M2 and R2-3: the size, the length, the uniqueness, the end and the start of the commit list, in one place (see commitListProblem).
+        const listBad = commitListProblem(live, sha, r.aheadBy, r.commits, r.mergeBase);
+        if (listBad)
+            return { reason: listBad };
+        const bad = r.prs.find((p) => !p.merged || p.review !== "approved");
+        if (bad)
+            return { reason: `Pull request #${bad.number} in the range is ${!bad.merged ? "not merged" : "not approved by a review"}.` };
+        // M1: a commit with no merged pull request into main (a direct push) has had no review at all. An empty answer fails closed.
+        if (!Array.isArray(r.noPr) || r.noPr.length > 0)
+            return { reason: `Commit ${(r.noPr ?? [])[0] ?? "(unknown)"} in the range has no merged pull request into main, so it was never reviewed.` };
+        const ci = await o.deps.ci(sha);
+        if (ci !== "success")
+            return { reason: `CI for that SHA is ${ci}, not green.` };
+        const commitsDigest = sha256(r.commits.join("\n"));
+        const prsDigest = sha256(canonicalJson(r.prs));
+        if (bound && (commitsDigest !== bound.commitsDigest || prsDigest !== bound.prsDigest))
+            return { reason: "The range changed since the card was made (its commits, pull requests or reviews). A new request is needed." };
+        return { reason: null, live, r, ci, commitsDigest, prsDigest };
+    }
+    /** The sentence for a check that threw. A failure to reach GitHub or the gate at all is said plainly and flagged `couldNotConnect` (M11); nothing shipped either way. */
+    function failText(a, e) {
+        if (e instanceof BudgetUsed)
+            return "GitHub budget for this hour is used; try later. Nothing was shipped.";
+        if (e instanceof RangeTooLarge)
+            return `The range is too large to check (${e.why}); ship a smaller range.`;
+        if (e instanceof CouldNotConnect) {
+            a.couldNotConnect = true;
+            return `Could not reach GitHub or the server (${e.message}). Check the network (and Tailscale), then ask again. Nothing was shipped.`;
+        }
+        return `a check could not run: ${e.message}`;
+    }
+    /** Check 1 of 3, at the request: the checks plus the change-log dry run; fills the card. Returns a reason when the request must be refused (no card). */
+    async function precheck(a) {
+        const sha = a.args.sha;
+        // R3-4: GitHub is not asked more than the person's rate limit allows. The same kind and arguments within CHECK_REUSE_MS reuse the last request-time check (card
+        // and click still re-check FRESH, below: only the request is throttled), and at most CHECKS_PER_MINUTE request-time checks actually run per minute per bridge.
+        const key = `${a.kind}|${canonicalJson(a.args)}`;
+        const t = mono();
+        let hit = reused.get(key);
+        if (hit && t - hit.at >= CHECK_REUSE_MS) {
+            reused.delete(key);
+            hit = undefined;
+        }
+        if (!hit) {
+            while (checkTimes.length > 0 && t - checkTimes[0] >= 60_000)
+                checkTimes.shift();
+            if (checkTimes.length >= CHECKS_PER_MINUTE)
+                return "The range was checked too often; try again in a minute.";
+            checkTimes.push(t);
+            const v0 = await verify(sha);
+            // R4-5: only a READY result is reused. A refusal ("CI pending", an unreadable /version) or an error would be replayed for a minute after it was fixed.
+            if (v0.reason === null) {
+                hit = { at: t, v: v0 };
+                reused.set(key, hit);
+                while (reused.size > 50)
+                    reused.delete(reused.keys().next().value);
+            }
+            else
+                return v0.reason;
+        }
+        const v = hit.v;
+        const { live, r, ci } = v;
+        a.liveShaAtRequest = live;
+        const cl = await o.deps.changelogDryRun(sha);
+        if (cl.uncovered.length > 0)
+            return `The change-log dry run has UNCOVERED: ${cl.uncovered.map((n) => `#${n}`).join(", ")}.`;
+        a.rangeHead = sha;
+        a.commitsDigest = v.commitsDigest;
+        a.prsDigest = v.prsDigest;
+        a.exp = now().getTime() + ttl;
+        // L1: the card is bound to the thing, the commit, the whole range base..head (and what is in it) and the hash of all of it.
+        const preimage = { kind: a.kind, args: a.args, argv: a.argv, projectId: a.projectId, sessionId: a.sessionId, rangeHead: a.rangeHead, range: `${live}..${sha}`, commitsDigest: a.commitsDigest, prsDigest: a.prsDigest, liveShaAtRequest: live, nonce: a.nonce, exp: a.exp };
+        a.hash = sha256(canonicalJson(preimage));
+        a.card = {
+            requestId: a.requestId, kind: a.kind, project: a.projectId, session: a.sessionId, argvLine: a.argv.join(" "), sha, liveSha: live, range: `${live}..${sha}`, prs: r.prs, commits: r.commits.length,
+            ci, changelog: cl, chained: cl.available ? ["after a real ship: change-log branch and pull request"] : ["change log: not available for this repo"],
+            purge: "not needed (a backend ship changes no static asset)", expiresAt: new Date(a.exp).toISOString(), hash: a.hash, buttons: ["Yes, ship", "No"], log: [],
+        };
+        return null;
+    }
+    /** Checks 2 and 3 of 3 (at the click, and just before the act): the same checks, bound to the card. A failure kills the request: a new card is needed. */
+    async function recheck(a, where) {
+        let bad;
+        try {
+            const v = await verify(a.args.sha, { live: a.liveShaAtRequest, commitsDigest: a.commitsDigest, prsDigest: a.prsDigest });
+            bad = v.reason;
+        }
+        catch (e) {
+            bad = failText(a, e);
+        }
+        if (bad) {
+            log(`ship refused (${where}): ${bad}`);
+            a.status = "refused";
+            a.reason = `${bad} (checked again ${where}; nothing was shipped; a new request is needed)`;
+            a.card = undefined;
+            return a.reason;
+        }
+        return null;
+    }
+    async function execute(a) {
+        const redact = createRedactor();
+        try {
+            fs.mkdirSync(runsDir, { recursive: true, mode: 0o700 });
+        }
+        catch { /* the log then lives in memory only */ }
+        // R4-3: the run log is written in blocks, not one syscall per line (a script that prints a million short lines froze the bridge for 19 s on appendFileSync alone).
+        // Lines wait in `pending` until 64 KB are there, or 250 ms have passed, or the run ends (and, as a last resort, when the process exits). The FILE stops at
+        // MAX_RUN_LOG_BYTES with one `[log cut at 5 MB]` line; the in-memory log and the card keep their own caps. The card's log is refreshed on the same timer, not per line.
+        let pending = [];
+        let pendingBytes = 0;
+        let fileBytes = 0;
+        let fileCut = false;
+        let timer = null;
+        const flush = () => {
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            if (a.card)
+                a.card.log = a.log.slice(-MAX_CARD_LOG_LINES);
+            if (pending.length === 0)
+                return;
+            let text = pending.join("");
+            pending = [];
+            pendingBytes = 0;
+            if (fileCut)
+                return;
+            const room = MAX_RUN_LOG_BYTES - fileBytes;
+            if (Buffer.byteLength(text) > room) {
+                text = Buffer.from(text).subarray(0, Math.max(0, room)).toString("utf8") + "\n[log cut at 5 MB]\n";
+                fileCut = true;
+            }
+            try {
+                fs.appendFileSync(a.logPath, text, { mode: 0o600 });
+                fileBytes += Buffer.byteLength(text);
+            }
+            catch { /* memory still has it */ }
+        };
+        activeFlushers.add(flush);
+        hookExitFlush();
+        const onLine = (l, hint) => {
+            const c = redact(l, hint);
+            a.log.push(c);
+            if (a.log.length > 6000)
+                a.log.splice(0, a.log.length - 5000); // trimmed in batches: a splice per line past the cap is quadratic
+            if (!fileCut) {
+                pending.push(c + "\n");
+                pendingBytes += c.length + 1;
+            }
+            if (pendingBytes >= 64 * 1024)
+                flush();
+            else if (!timer) {
+                timer = setTimeout(flush, 250);
+                timer.unref?.();
+            }
+        };
+        // Check 3 of 3: just before the act. Nothing is spawned if it fails.
+        if (await recheck(a, "just before the ship act")) {
+            activeFlushers.delete(flush);
+            return;
+        }
+        let exit = -1;
+        try {
+            exit = await o.deps.run(a.argv, envFor(), onLine);
+        }
+        catch (e) {
+            onLine(`could not run: ${e.message}`);
+        }
+        flush();
+        activeFlushers.delete(flush);
+        let liveSha = null;
+        try {
+            liveSha = await o.deps.fetchVersion();
+        }
+        catch {
+            liveSha = null;
+        }
+        // REAL only when /version, read off the box after the run, is the SHA (a MOCK dependency set can never say REAL).
+        const verdict = o.deps.isMock ? "MOCK" : liveSha === a.args.sha ? "REAL" : "UNPROVEN";
+        let gatherPr = null;
+        let gatherNote;
+        if (exit === 0 && verdict !== "UNPROVEN" && liveSha === a.args.sha) {
+            try {
+                const g = await o.deps.gather(a.args.sha);
+                gatherPr = g.pr;
+                gatherNote = g.note;
+            }
+            catch (e) {
+                gatherNote = `the change-log step failed: ${e.message}`;
+            }
+        }
+        a.result = {
+            requestId: a.requestId, kind: a.kind, args: a.args, exit, exitMeaning: SHIP_EXIT_MEANING[exit] ?? "could not run", verdict, liveSha,
+            logTail: a.log.slice(-LOG_TAIL_LINES), logPath: a.logPath, gatherPr, ...(gatherNote ? { gatherNote } : {}), ...(exit === CONNECT_FAILED_EXIT ? { couldNotConnect: true } : {}),
+        };
+        a.status = "done";
+    }
+    return {
+        /** The request tool. Only asks: the kind and arguments are checked, a key is required, and the prechecks run after this answers. */
+        request(kind, args, s, callId, offered) {
+            const made = (calls.get(callId) ?? 0) + 1;
+            if (calls.size >= 1000 && !calls.has(callId))
+                calls.delete(calls.keys().next().value);
+            calls.set(callId, made);
+            if (made > MAX_CALLS_PER_TURN)
+                return { ok: false, reason: `too many action requests in this turn (at most ${MAX_CALLS_PER_TURN}).` };
+            const def = typeof kind === "string" && Object.prototype.hasOwnProperty.call(ACTION_KINDS, kind) ? ACTION_KINDS[kind] : undefined;
+            if (!def || def.name !== SHIP_BACKEND)
+                return { ok: false, reason: `unknown kind ${JSON.stringify(typeof kind === "string" ? kind.slice(0, 40) : kind)}${typeof kind === "string" && NEVER_KINDS.includes(kind) ? ", and it never will exist" : ""}. Kinds: ${(offered ?? Object.keys(ACTION_KINDS)).join(", ") || "none on this computer"}.` };
+            // 5e: only a pairing that may approve may ask. A pairing that cannot approve would only hold the one live slot of the project (and the card the person
+            // is about to click) without ever being able to use it. The owner is the session's own pairing, so ownership is true by construction here.
+            const why = keyProblem();
+            const auth = releaseFor(s, shipOrigin, { keyHolder: why === "", ownsSession: true });
+            if (!auth.ok) {
+                if (auth.reason === "not-key-holder")
+                    return { ok: false, reason: cannotShip(why, "request"), code: auth.reason };
+                log(`ship request refused (${auth.reason}): this pairing may not ask for a ship.`);
+                return { ok: false, reason: auth.reason === "origin" ? "this pairing may not approve a ship, so it may not ask for one." : reasonSentence(auth.reason, "ask for a ship"), ...(auth.reason ? { code: auth.reason } : {}) };
+            }
+            const allowed = def.name === SHIP_BACKEND && o.shipProjects ? o.shipProjects : def.projects;
+            if (allowed && !allowed.includes(s.projectId))
+                return { ok: false, reason: `a chat in project ${JSON.stringify(s.projectId)} may not request ${def.name}.` };
+            const a0 = args && typeof args === "object" && !Array.isArray(args) ? args : null;
+            const keys = a0 ? Object.keys(a0) : [];
+            if (!a0 || keys.length !== Object.keys(def.argSchema).length || keys.some((k) => !Object.prototype.hasOwnProperty.call(def.argSchema, k)))
+                return { ok: false, reason: `the arguments must be exactly: ${Object.keys(def.argSchema).join(", ")}.` };
+            const clean = {};
+            for (const k of keys) {
+                const v = a0[k];
+                if (typeof v !== "string" || !def.argSchema[k].test(v))
+                    return { ok: false, reason: `argument ${k} must be a full 40-character lower-case hex SHA (no branch, tag or short SHA).` };
+                clean[k] = v;
+            }
+            sweep();
+            // One live request per project and kind: a flood must not wear the person down.
+            for (const x of actions.values())
+                if ((x.status === "ready" || x.status === "checking" || x.status === "running") && x.projectId === s.projectId && x.kind === kind)
+                    return { ok: false, reason: "another request of this kind is already waiting or running for this project." };
+            const requestId = newId();
+            const a = {
+                requestId, kind: def.name, args: clean, argv: argvFor(clean.sha), projectId: s.projectId, sessionId: s.sessionId, owner: s.owner, rangeHead: "", liveShaAtRequest: "", commitsDigest: "", prsDigest: "",
+                nonce: (o.newNonce ?? (() => crypto.randomBytes(32).toString("hex")))(), exp: now().getTime() + ttl, hash: "", status: "checking", createdAt: now().toISOString(), used: false, log: [],
+                logPath: path.join(runsDir, `${requestId}.log`),
+            };
+            actions.set(requestId, a);
+            settles.set(requestId, (async () => {
+                let bad;
+                try {
+                    bad = await precheck(a);
+                }
+                catch (e) {
+                    bad = failText(a, e);
+                }
+                if (a.status !== "checking")
+                    return; // the owner cancelled it (or it expired) while the checks ran: that stands
+                if (bad) {
+                    a.status = "refused";
+                    a.reason = bad;
+                    a.card = undefined;
+                }
+                else
+                    a.status = "ready";
+            })());
+            return { ok: true, requestId, status: "pending" };
+        },
+        /** TEST/INTERNAL: resolves when the prechecks (or the run) of a request have finished. */
+        async settled(requestId) { await settles.get(requestId); },
+        /** What the chat's `action_status` shows: the state and, at the end, the result. Never the nonce or the hash. Only the session's own owner sees it. */
+        status(requestId, owner) {
+            sweep();
+            const a = typeof requestId === "string" ? actions.get(requestId) : undefined;
+            if (!a || a.owner !== owner)
+                return { status: "unknown" };
+            return { status: a.status, ...(a.reason ? { reason: a.reason } : {}), ...(a.couldNotConnect ? { couldNotConnect: true } : {}), ...(a.result ? { result: a.result } : {}) };
+        },
+        /** The cards of this owner's requests that are ready, running or finished: what GilbApp shows. */
+        cards(owner) {
+            sweep();
+            return [...actions.values()].filter((a) => a.owner === owner && a.card && (a.status === "ready" || a.status === "running" || a.status === "done")).map((a) => ({ card: a.card, status: a.status, ...(a.result ? { result: a.result } : {}) }));
+        },
+        /**
+         * The person's one click. The checks run in this order; the FIRST that fails refuses and ships nothing:
+         * 1 the key, 2 the pairing's origin, 3 the pairing owns the session, 4 the request is pending/unexpired/unused and the hash is the one shown,
+         * 5 the prechecks again, now (check 2 of 3: CI, main, the range, the reviews; L1), then 6 the run, which checks once more just before the act (check 3 of 3).
+         * A failure in 1-4 leaves the request as it was; a failure in 5 or 6 ends it as "refused" (the world moved, so a new card is needed).
+         * The nonce is used up (synchronously, before any await) before the checks start, so two approvals at once run one ship.
+         * @returns 202-style `running` once the run has started, else the refusal with its HTTP status.
+         */
+        async approve(requestId, hash, who) {
+            sweep();
+            const a = typeof requestId === "string" && REQUEST_ID.test(requestId) ? actions.get(requestId) : undefined;
+            const why = keyProblem();
+            const auth = releaseFor(who, shipOrigin, { keyHolder: why === "", ownsSession: a !== undefined && a.owner === who.owner });
+            if (!auth.ok) {
+                if (auth.reason === "not-key-holder")
+                    return { ok: false, status: 403, error: cannotShip(why, "approval"), code: auth.reason };
+                log(`ship approval refused (${auth.reason}).`);
+                // Another pairing's request is "unknown" to this one, the same answer the turn routes give.
+                if (auth.reason === "not-owner")
+                    return { ok: false, status: 404, error: "No such pending request.", code: auth.reason };
+                return { ok: false, status: 403, error: "This page may not approve a ship.", ...(auth.reason ? { code: auth.reason } : {}) };
+            }
+            if (!a)
+                return { ok: false, status: 404, error: "No such pending request." };
+            if (a.status === "expired")
+                return { ok: false, status: 410, error: "The request expired. Ask again." };
+            if (a.status !== "ready" || a.used || !a.card)
+                return { ok: false, status: a.status === "checking" ? 409 : 404, error: a.status === "checking" ? "The checks have not finished yet." : "No such pending request." };
+            if (now().getTime() > a.exp) {
+                a.status = "expired";
+                return { ok: false, status: 410, error: "The request expired. Ask again." };
+            }
+            if (typeof hash !== "string" || !eq(a.hash, hash))
+                return { ok: false, status: 409, error: "The request is not the one that was shown." };
+            for (const x of actions.values())
+                if (x.status === "running")
+                    return { ok: false, status: 409, error: "Another ship is running." };
+            a.used = true; // the nonce is used up here, before any await, in the same tick as the check
+            a.status = "running"; // also blocks every other approval while the checks below are read
+            const bad = await recheck(a, "at the approval");
+            if (bad)
+                return { ok: false, status: 409, error: bad };
+            settles.set(a.requestId, execute(a).catch((e) => { a.status = "done"; log(`ship run failed: ${e.message}`); }));
+            return { ok: true, status: "running" };
+        },
+        /** The person's "no", or a cancel of a request still being checked (5e: a live request can be cancelled by its owner and by nobody else). The nonce is spent with it. */
+        decline(requestId, owner) {
+            const a = typeof requestId === "string" ? actions.get(requestId) : undefined;
+            if (!a || a.owner !== owner || (a.status !== "ready" && a.status !== "checking"))
+                return false;
+            a.status = "declined";
+            a.used = true;
+            return true;
+        },
+        /** The turn that asked is over: its call count is dropped. */
+        endTurn(callId) { calls.delete(callId); },
+        /** Is shipping possible on this computer right now? (asked afresh; for the tool list) */
+        canShip() { return keyProblem() === ""; },
+    };
+}
+// --- the real effects ---------------------------------------------------------------------------------------------------
+/**
+ * Whether the commit list of a range can be trusted as THE range (R2-3), or the plain reason it cannot: at least one commit, exactly `aheadBy` of them, no SHA twice
+ * (a repeated page would hide the commits it displaced), the last one is the target, and the compare's base is the live SHA. Used by `verify` and by the real
+ * `range`, which skips the per-commit lookups when this already says no.
+ * @returns "" when the list is sound, else the reason
+ */
+function commitListProblem(live, sha, aheadBy, commits, mergeBase) {
+    if (!Number.isInteger(aheadBy) || aheadBy < 0)
+        return "The number of commits in the range could not be read, so the range cannot be checked.";
+    if (aheadBy > MAX_RANGE_COMMITS)
+        return `The range has ${aheadBy} commits, more than the ${MAX_RANGE_COMMITS} that can be checked one by one. Ship a smaller range.`;
+    if (aheadBy < 1)
+        return "The range has no commits, so there is nothing to ship.";
+    if (!Array.isArray(commits) || commits.length !== aheadBy)
+        return `GitHub listed ${Array.isArray(commits) ? commits.length : "no"} commits but the range has ${aheadBy}, so the range was not read in full.`;
+    if (new Set(commits).size !== commits.length)
+        return "GitHub listed the same commit more than once, so the range was not read in full.";
+    if (commits[commits.length - 1] !== sha)
+        return "The commits GitHub listed do not end with the target SHA, so the range was not read in full.";
+    if (mergeBase !== live)
+        return "The range does not start at the live SHA (GitHub's comparison base is not the live commit), so it cannot be trusted.";
+    return "";
+}
+/** The access levels whose approval counts (L2). `triage` and `read` do not. */
+const WRITE_ROLES = ["write", "maintain", "admin"];
+/**
+ * Whether a pull request's reviews amount to an approval (L2). A reviewer's LATEST review of state APPROVED, CHANGES_REQUESTED or DISMISSED is the one that
+ * stands (a COMMENTED review neither counts nor cancels). An approval counts only if all hold: it is that latest review; the reviewer is not the PR author
+ * (nobody approves their own work); the review was made on the PR's final head commit (`commit_id` equals `headSha`, so code pushed after the approval is
+ * unreviewed); and `canWrite(reviewer)` is true (an outsider's approval is not a review). A latest CHANGES_REQUESTED from anyone blocks, whatever their access.
+ * Missing author or head SHA fails closed: nothing counts.
+ * @param reviews - the PR's reviews, oldest first, as GitHub lists them (guess: `state`, `user.login`, `commit_id`)
+ * @param author - login of the PR author
+ * @param headSha - the PR's final head SHA
+ * @param canWrite - does this login have write, maintain or admin access (false on any error)
+ * @returns "approved", "changes-requested" or "none"
+ */
+async function reviewVerdict(reviews, author, headSha, canWrite) {
+    const last = new Map();
+    for (const rv of reviews)
+        if (typeof rv.user?.login === "string" && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(rv.state))
+            last.set(rv.user.login, rv);
+    if ([...last.values()].some((rv) => rv.state === "CHANGES_REQUESTED"))
+        return "changes-requested";
+    if (typeof author !== "string" || typeof headSha !== "string")
+        return "none";
+    for (const [login, rv] of last) {
+        if (rv.state !== "APPROVED")
+            continue;
+        if (login === author)
+            continue;
+        if (rv.commit_id !== headSha)
+            continue;
+        if (!(await canWrite(login)))
+            continue;
+        return "approved";
+    }
+    return "none";
+}
+/**
+ * The real defaults: `gh api` for every GitHub read (no bridge-owned clone: it needs no git credentials and no disk, and it works the same on Windows),
+ * a plain https GET for /version, and execFile for the ship. They have NEVER been run against GitHub or the server from this code (UNPROVEN).
+ * Every list is read page by page (`per_page=100&page=N`, until a short page), never just the first page: the unit tests' gh is a stand-in that imitates the
+ * endpoint shapes by GUESS (not measured on real GitHub), so what paging really returns is UNPROVEN.
+ * There is no git clone here, so `git rev-list --count live..sha` is read as the compare endpoint's `ahead_by` (guess: GitHub computes the same number).
+ * @param r - the repo, URLs, programs and the child-process functions to use (the tests hand in fakes)
+ * @returns the effects the action book needs
+ */
+function realShipDeps(r) {
+    const gh = (apiPath) => new Promise((resolve, reject) => {
+        r.sshExec(r.ghPath, ["api", apiPath], { shell: false, timeout: 30_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+            // M11: gh missing, a timeout, or a network error is "could not connect", said plainly. The words gh prints for a network error are a GUESS (not measured here).
+            if (err) {
+                const code = err.code;
+                const unreachable = code === "ENOENT" || code === "ETIMEDOUT" || code === "ECONNREFUSED" || err.killed === true || /error connecting|could not resolve|no such host|network is unreachable|i\/o timeout|dial tcp/i.test(String(stderr ?? ""));
+                return reject(unreachable ? new CouldNotConnect(code === "ENOENT" ? "gh is not installed here" : "gh could not reach GitHub") : err);
+            }
+            try {
+                resolve(JSON.parse(String(stdout)));
+            }
+            catch (e) {
+                reject(e);
+            }
+        });
+    });
+    /** One page of a list. The page number is the only thing added to the path. */
+    const pageOf = (apiPath, n) => gh(`${apiPath}${apiPath.includes("?") ? "&" : "?"}per_page=${GH_PAGE}&page=${n}`);
+    /**
+     * Reads a whole list: page after page until one comes back short (or `want` items are in hand), at most GH_MAX_PAGES pages.
+     * `pick` takes the items out of a page (the list itself, or an object's field). Returns the items and the first page (for fields such as total_count).
+     */
+    async function all(apiPath, pick, want = Infinity, tick = () => { }) {
+        const items = [];
+        let first;
+        for (let n = 1; n <= GH_MAX_PAGES; n++) {
+            tick();
+            const page = await pageOf(apiPath, n);
+            if (n === 1)
+                first = page;
+            const got = pick(page) ?? [];
+            items.push(...got);
+            if (got.length < GH_PAGE || items.length >= want)
+                break;
+            // R3-5: the last page we are allowed to read is still full, so there may be more that we never saw (a late CHANGES_REQUESTED, a dismissal): fail closed.
+            if (n === GH_MAX_PAGES)
+                throw new RangeTooLarge(`a list has ${GH_MAX_PAGES * GH_PAGE} or more entries, too many to read`);
+        }
+        return { items, first };
+    }
+    // R4-7: an hourly budget of GitHub calls for this bridge, across all checks, counted on the same ticks as the per-check cap. A fixed window on the monotonic clock
+    // (R4-8: the wall clock can be stepped). When it is used up a check is refused until the hour is over; the person's click and the act count too (they are checks),
+    // so with no budget they are refused and nothing ships: the fail-closed side.
+    const clock = r.clock ?? (() => performance.now());
+    let hourStart = clock();
+    let hourCalls = 0;
+    const spend = () => {
+        const t = clock();
+        if (t - hourStart >= 60 * 60_000) {
+            hourStart = t;
+            hourCalls = 0;
+        }
+        if (++hourCalls > MAX_CALLS_PER_HOUR)
+            throw new BudgetUsed();
+    };
+    const repo = r.repo;
+    return {
+        async fetchVersion() {
+            try {
+                const res = await (r.fetchImpl ?? fetch)(r.versionUrl, { signal: AbortSignal.timeout(15_000) });
+                if (!res.ok)
+                    return null;
+                const j = await res.json();
+                const v = [j?.sha, j?.commit, j?.gitSha, j?.git?.sha].find((x) => typeof x === "string" && SHA40.test(x));
+                return v ?? null;
+            }
+            catch {
+                return null;
+            }
+        },
+        async onMain(sha) { const c = await gh(`repos/${repo}/compare/${sha}...main`); return c.status === "behind" || c.status === "identical"; },
+        async range(live, sha) {
+            const cmp = `repos/${repo}/compare/${live}...${sha}`;
+            spend();
+            const probe = await pageOf(cmp, 1);
+            const relation = probe.status === "ahead" || probe.status === "identical" || probe.status === "behind" ? probe.status : "diverged";
+            const aheadBy = Number.isInteger(probe.ahead_by) ? probe.ahead_by : -1;
+            // Not worth walking: a refusal is certain (not ahead, unreadable, or too many commits), and a thousand lookups would only make it slow.
+            const mergeBase = typeof probe.merge_base_commit?.sha === "string" ? probe.merge_base_commit.sha : null; // guess: the compare answer names its base commit here
+            if (relation !== "ahead" || aheadBy < 0 || aheadBy > MAX_RANGE_COMMITS)
+                return { relation, prs: [], aheadBy, commits: [], noPr: [], mergeBase };
+            // No `want`: read to the last page, so a list longer than `ahead_by` shows up as a difference instead of being cut off where it would agree.
+            // F4, R3-4: every GitHub call of this check is counted (the compare pages, each commit's pull request list, each pull request, review page and permission lookup);
+            // past MAX_LOOKUPS the check stops and refuses.
+            let lookups = 1; // the compare probe above
+            const tick = () => { spend(); if (++lookups > MAX_LOOKUPS)
+                throw new RangeTooLarge(); };
+            const listed = await all(cmp, (p) => p.commits, Infinity, tick);
+            const commits = listed.items.map((c) => String(c.sha));
+            // A list that is already unsound is refused whatever the pull requests say: no lookups are spent on it.
+            if (commitListProblem(live, sha, aheadBy, commits, mergeBase))
+                return { relation, prs: [], aheadBy, commits, noPr: [], mergeBase };
+            // Write access per reviewer, asked once per range check and never kept across checks (a permission can be taken away between two checks).
+            const perms = new Map();
+            const canWrite = (login) => {
+                if (!perms.has(login)) {
+                    tick();
+                    // An error or a 404 means no access proven: the review does not count.
+                    perms.set(login, gh(`repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`).then((j) => [j?.role_name, j?.permission].some((x) => WRITE_ROLES.includes(x)), () => false));
+                }
+                return perms.get(login);
+            };
+            const prs = new Map();
+            const mergedIntoMain = new Set();
+            const noPr = [];
+            for (const sha1 of commits) {
+                let covered = false; // a merge commit made by GitHub's "Merge pull request" counts through the PR GitHub links to it (guess; empty fails closed)
+                for (const p of (await all(`repos/${repo}/commits/${sha1}/pulls`, (x) => x, Infinity, tick)).items) {
+                    if (!prs.has(p.number)) {
+                        tick();
+                        const full = await gh(`repos/${repo}/pulls/${p.number}`);
+                        const reviews = (await all(`repos/${repo}/pulls/${p.number}/reviews`, (x) => x, Infinity, tick)).items;
+                        const review = await reviewVerdict(reviews, full.user?.login, full.head?.sha, canWrite);
+                        prs.set(p.number, { number: p.number, title: String(p.title), mergedBy: full.merged_by?.login ?? null, merged: !!full.merged, review });
+                        if (full.merged && full.base?.ref === "main")
+                            mergedIntoMain.add(p.number);
+                    }
+                    if (mergedIntoMain.has(p.number))
+                        covered = true;
+                }
+                if (!covered)
+                    noPr.push(sha1);
+            }
+            return { relation, prs: [...prs.values()], aheadBy, commits, noPr, mergeBase };
+        },
+        async ci(sha) {
+            const { items: runs, first } = await all(`repos/${repo}/commits/${sha}/check-runs`, (j) => j.check_runs);
+            // A list shorter than GitHub's own total means a page was not read: not green.
+            if (runs.length === 0 || runs.length < (first?.total_count ?? 0) || runs.some((x) => x.status !== "completed"))
+                return "pending";
+            return runs.every((x) => ["success", "skipped", "neutral"].includes(x.conclusion)) ? "success" : "failure";
+        },
+        async changelogDryRun() { return { available: false, uncovered: [] }; },
+        run: (argv, env, onLine) => runCommand(r.spawnImpl, argv, env, onLine),
+        async gather() { return { pr: null, note: "not available for this repo (no change-log script is known for the backend)" }; },
+    };
+}
+
+return { ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, BRIDGE_SIGN, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps };
+})();
+// bridge.sign (0.4.3): the modules are inlined in this order by scripts/build-bridge.mjs; signBook is handed the others' functions (see its header).
+const { checkBranch, checkSha, checkSha256, checkVersionArg, recomputeFresh, prepareSigning, realGit, resolveGit, signKindOffered, GIT_PATH_ENV } = (() => { /* inlined from src/signCommit.ts by build-bridge.mjs; do not edit */
+/**
+ * Sign commit (0.4.3, redesigned): works out the exact bytes of the next bridge file from ONE pull request commit, without running any repository code and
+ * without a checkout. This file replaces the old worktree-and-child design (the child ran the pull request's code under sandbox-exec and could be walked out of
+ * it, could print a false hash, and read other credentials; review round 1, F1 to F8).
+ *
+ * THE RULE: the bridge runs no repository code and makes no worktree. It only
+ *  1. fetches the commit's objects into a bridge-owned BARE cache (`git fetch --no-tags --no-recurse-submodules origin <sha>`),
+ *  2. reads files with `git cat-file blob <sha>:<path>` (never with filters; a symlink or submodule entry is refused; every read is capped),
+ *  3. unpacks the vendored tarball IN MEMORY (gunzip with an output cap, then a strict ustar reader), and
+ *  4. computes the bytes with the RUNNING bridge's own injector (`injectBridge`, bridgeInject.ts) on the tarball's `bridge.mjs`, and hashes them itself.
+ * The only program ever started is git. Every git call has a fixed minimal environment and the hardening flags in `realGit`.
+ *
+ * WHAT IS CHECKED BEFORE THE BYTES ARE TRUSTED (anchors and refusals):
+ *  - the fetched commit is the commit on the card;
+ *  - the tarball's sha512 equals the `integrity` in the app's package-lock.json at the same commit (consistency only: the lock is the pull request's own file);
+ *  - THE RELEASE ANCHOR (main is not the pull request's to write). The vendored `SOURCE` file names a GilbPlatformCode commit that is on the FIRST-PARENT history of
+ *    that repository's `main` (a second bridge-owned bare cache; the walk is bounded). The bridge file SOURCE carries must be THE bridge file of main's newest first-parent
+ *    commit that touches it, and that file must parse and say the version asked: BRIDGE_BUILD does not change with every edit of the file, and a version main has moved past
+ *    must not be signable, so nothing is skipped (a commit that cannot be read, a line that does not parse or a deleted file refuses: "main has a newer bridge build (<v>); vendor
+ *    that", "the newest bridge build on main cannot be read"). And EVERY file of the vendored package must be
+ *    byte for byte the file of that commit under units/claude-code-bridge (compared by git blob id, no extra reads), so no part of the package is the pull request's;
+ *  - the tarball's package.json version and the bridge file's own BRIDGE_BUILD both equal the version asked for;
+ *  - the repository's `bridge-update-keys.json` equals the bridge's OWN update keys (a pull request cannot swap the keys; key rotation is held, not built here);
+ *  - INJECTOR SKEW RULE: the tarball's injector (the marked block in its vite-plugin.mjs) must be byte for byte the running bridge's own injector. If it is not,
+ *    the bridge refuses: "injector changed - install a bridge release with it first". The app's build-time signature check still refuses any mismatch.
+ *
+ * Imports only fs, path, crypto and zlib (scripts/build-bridge.mjs inlines this file); child_process is injected (`spawn`), never imported.
+ */
+/** The pinned name of the vendored package in the app's lock file. */
+const PACKAGE_NAME = "@kaigilb/gilbplatformcode-claude-code-bridge";
+const LOCK_KEY = `node_modules/${PACKAGE_NAME}`;
+/** Where the platform repository keeps the built bridge file. */
+const PLATFORM_UNIT_DIR = "units/claude-code-bridge";
+const PLATFORM_BRIDGE_PATH = `${PLATFORM_UNIT_DIR}/bridge/bridge.mjs`;
+/** The file in the app repository that holds the signature main serves today. */
+const MAIN_SIG_FILE = "public/claude-code-bridge.sig.json";
+/** The only folder entries a package may list. */
+const TAR_FOLDERS = ["package", "package/bridge", "package/src"];
+const KEYS_FILE = "bridge-update-keys.json";
+/** Fetch size caps (a watchdog on the cache folder, see realGit): the app cache holds one pull request's objects; the platform cache holds main's whole history (about 80 MB today). */
+/** A fetch that does not answer in this time is refused (a hung server must not hold a request for minutes). The platform cache's FIRST fetch is its whole history (about 80 MB), so that one alone may take longer. */
+const FETCH_TIMEOUT_MS = 60_000;
+const FIRST_PLATFORM_FETCH_TIMEOUT_MS = 300_000;
+const NO_ANSWER = "the repository did not answer in time";
+const APP_CACHE_CAP = 200 * 1024 * 1024;
+const PLATFORM_CACHE_CAP = 400 * 1024 * 1024;
+/** How far the walk looks for SOURCE: commits on main's first-parent history. (The newest change to the bridge file is simply the first one found.) */
+const FIRST_PARENT_WALK = 5000;
+const BLOB_CAP = 20 * 1024 * 1024;
+const JSON_CAP = 4 * 1024 * 1024;
+/** What the gunzipped tarball may be, and the biggest single file the reader copies out of it. */
+const TAR_CAP = 64 * 1024 * 1024;
+const TAR_FILE_CAP = 8 * 1024 * 1024;
+/** The marker line of the injector block (scripts/build-bridge.mjs INJECTOR_MARKER) and the line that closes it. */
+const INJECTOR_MARKER = "/* inlined from src/bridgeInject.ts by build-bridge.mjs; do not edit */";
+const INJECTOR_OPEN = "const { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin } = (() => { ";
+const INJECTOR_CLOSE = "\nreturn { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin };\n})();";
+const SKEW_MESSAGE = "injector changed - install a bridge release with it first";
+const SHA40 = /^[0-9a-f]{40}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/;
+const LOCK_STALE_MS = 15 * 60 * 1000;
+const fail = (reason) => ({ ok: false, reason });
+const firstLine = (s) => s.trim().split("\n")[0].slice(0, 200);
+const sha256Of = (b) => crypto.createHash("sha256").update(b).digest("hex");
+// --- Argument checks ------------------------------------------------------------------------------------------------
+/** @returns null when `b` is a branch name this file accepts (it is only a label on the card now), else the plain reason. */
+function checkBranch(b) {
+    if (typeof b !== "string" || !BRANCH.test(b))
+        return "the branch name is not allowed (letters, digits, dot, dash, underscore and slash only, and it cannot start with a dash)";
+    if (b.includes("..") || b.includes("//") || b.endsWith("/") || b.endsWith(".") || b.endsWith(".lock") || /(^|\/)\./.test(b))
+        return "the branch name is not allowed (a dot or slash in a place git refuses)";
+    return null;
+}
+/** @returns null when `s` is a full lowercase 40-hex commit id, else the plain reason. */
+function checkSha(s) {
+    return typeof s === "string" && SHA40.test(s) ? null : "the commit id must be 40 lowercase hex characters";
+}
+/** A bridge build number: three dot-separated numbers, no leading zero, nothing else (no "v", no pre-release or build suffix, no spaces). Use `semverOk` (it also bounds each number and the length). */
+const SEMVER = /^(0|[1-9]\d{0,9})\.(0|[1-9]\d{0,9})\.(0|[1-9]\d{0,9})$/;
+/** Each number at most 2^31-1, the whole string at most 64 characters. */
+function semverOk(v) {
+    if (typeof v !== "string" || v.length > 64)
+        return false;
+    const m = SEMVER.exec(v);
+    return m !== null && [m[1], m[2], m[3]].every((x) => Number(x) <= 2147483647);
+}
+/** @returns null when `v` is a version this file accepts, else the plain reason. */
+function checkVersionArg(v) {
+    return semverOk(v) ? null : "the version must be three numbers like 0.4.3";
+}
+/** @returns null when `s` is a lowercase 64-hex sha256, else the plain reason. */
+function checkSha256(s) {
+    return typeof s === "string" && HEX64.test(s) ? null : "the sha256 must be 64 lowercase hex characters";
+}
+/** Compares two versions number by number: -1, 0 or 1; null when either is not a SEMVER (so a caller can only refuse on it). */
+function compareSemver(a, b) {
+    if (!semverOk(a) || !semverOk(b))
+        return null;
+    const x = a.split(".").map(Number), y = b.split(".").map(Number);
+    for (let i = 0; i < 3; i++)
+        if (x[i] !== y[i])
+            return x[i] < y[i] ? -1 : 1;
+    return 0;
+}
+// --- The real git runner ----------------------------------------------------------------------------------------------
+/** The one place git is run from: macOS's own /usr/bin/git (SIP-protected). No Homebrew or /usr/local fallback: those folders can be written by the person's own programs. */
+const GIT_PATHS = ["/usr/bin/git"];
+/** The PATH git gets: system folders only. */
+const GIT_PATH_ENV = "/usr/bin:/bin";
+/** Why a path is not a git the bridge will run, or null when it is: the binary (after links) and every folder above it must be owned by root and not writable by group or others. */
+function gitUntrusted(p, o = {}) {
+    const stat = o.stat ?? ((x) => fs.statSync(x)), real = o.realpath ?? ((x) => fs.realpathSync(x));
+    let r;
+    try {
+        r = real(p);
+    }
+    catch {
+        return `${p} cannot be resolved`;
+    }
+    for (let d = r;; d = path.dirname(d)) {
+        let st;
+        try {
+            st = stat(d);
+        }
+        catch {
+            return `${d} cannot be looked at`;
+        }
+        if (st.uid !== 0)
+            return `${d} is not owned by root`;
+        if ((st.mode & 0o022) !== 0)
+            return `${d} can be written by group or others`;
+        if (d === path.dirname(d))
+            break;
+    }
+    return null;
+}
+/** @returns the first of the candidates that exists, is absolute and passes `gitUntrusted`; else `path: null` and the reason (logged; signing is then not offered). */
+function resolveGit(o = {}) {
+    const exists = o.exists ?? fs.existsSync, untrusted = o.untrusted ?? ((p) => gitUntrusted(p));
+    const reasons = [];
+    for (const p of o.candidates ?? GIT_PATHS) {
+        if (!path.isAbsolute(p)) {
+            reasons.push(`${p} is not an absolute path`);
+            continue;
+        }
+        let there = false;
+        try {
+            there = exists(p);
+        }
+        catch { /* not there */ }
+        if (!there) {
+            reasons.push(`${p} does not exist`);
+            continue;
+        }
+        const bad = untrusted(p);
+        if (bad) {
+            reasons.push(`${p}: ${bad}`);
+            continue;
+        }
+        return { path: p, reason: "" };
+    }
+    return { path: null, reason: `no usable git (${reasons.join("; ")})` };
+}
+/**
+ * Options on EVERY git call. `-c` beats any config file. No repository hook can run (hooksPath), no filter or lfs program can run on a read, no external or
+ * file transport is used unless a test asks, no file-system monitor starts.
+ */
+function gitFlags(allowFile) {
+    return [
+        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", `protocol.file.allow=${allowFile ? "always" : "never"}`, "-c", "protocol.ext.allow=never",
+        "-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "-c", "core.autocrlf=false",
+        // No background `gc --auto` (it would leave our process group and touch the cache while the next call runs); every fetched object is checked.
+        "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true",
+    ];
+}
+/**
+ * The environment of every git call: only these variables, never ours. HOME is the bridge's own folder and the global config is an EMPTY file there, so the
+ * person's own git config (aliases, url rewrites, lfs, hooks, credential helpers) has no effect; no system config; no prompt; no askpass program.
+ */
+function gitEnv(homeDir, from = process.env, platform = process.platform, pathEnv) {
+    const env = {
+        GIT_CONFIG_GLOBAL: path.join(homeDir, "gitconfig-empty"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "/bin/false", HOME: homeDir,
+    };
+    if (pathEnv !== undefined)
+        env.PATH = pathEnv;
+    else if (typeof from.PATH === "string")
+        env.PATH = from.PATH;
+    if (platform === "win32")
+        for (const k of ["SystemRoot", "TEMP", "TMP"])
+            if (typeof from[k] === "string")
+                env[k] = from[k];
+    return env;
+}
+/**
+ * Makes the real runner. `spawnImpl` is node's spawn (handed in because this file cannot import child_process). Never a shell. The child leads its own process group
+ * (off Windows) and on a timeout or too much output the WHOLE group is killed, so a helper git started cannot outlive the call (review F7).
+ * @param o.homeDir - the bridge's own folder (git's HOME; holds the empty global config)
+ * @param o.gitPath - production: an absolute path from `resolveGit`; `pathEnv` - production: GIT_PATH_ENV (tests leave both out and use git from their PATH)
+ * @param o.allowFile - TEST-ONLY: let git use a local path or file:// remote (the real remotes are https)
+ */
+function realGit(spawnImpl, o) {
+    const platform = o.platform ?? process.platform;
+    return (args, run) => new Promise((resolve) => {
+        const maxOut = run.maxOut ?? 1024 * 1024;
+        const timeoutMs = run.timeoutMs ?? o.timeoutMs ?? 120_000;
+        let child;
+        try {
+            fs.mkdirSync(o.homeDir, { recursive: true });
+            fs.writeFileSync(path.join(o.homeDir, "gitconfig-empty"), "", { mode: 0o600 });
+            child = spawnImpl(o.gitPath ?? "git", [...gitFlags(o.allowFile === true), ...args], {
+                cwd: run.cwd ?? o.homeDir, env: gitEnv(o.homeDir, o.env ?? process.env, platform, o.pathEnv), shell: false, windowsHide: true, detached: platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
+            });
+        }
+        catch (e) {
+            resolve({ code: -1, out: Buffer.alloc(0), stderr: e instanceof Error ? e.message : String(e) });
+            return;
+        }
+        const chunks = [];
+        let size = 0, errText = "", done = false, timedOut = false, tooBig = false;
+        const killGroup = () => {
+            try {
+                if (platform !== "win32" && typeof child.pid === "number")
+                    process.kill(-child.pid, "SIGKILL");
+                else
+                    child.kill("SIGKILL");
+            }
+            catch {
+                try {
+                    child.kill("SIGKILL");
+                }
+                catch { /* already gone */ }
+            }
+        };
+        const finish = (code) => {
+            if (done)
+                return;
+            done = true;
+            clearTimeout(timer);
+            if (watcher)
+                clearInterval(watcher);
+            resolve({ code, out: Buffer.concat(chunks), stderr: errText, ...(timedOut ? { timedOut } : {}), ...(tooBig ? { tooBig } : {}) });
+        };
+        const timer = setTimeout(() => { timedOut = true; killGroup(); finish(-1); }, timeoutMs);
+        // A size watchdog (git has no size limit for a fetch): the folder is measured twice a second and the whole group is killed once it is over the cap.
+        const watcher = run.watch ? setInterval(() => { if (dirBytes(run.watch.dir, run.watch.maxBytes) > run.watch.maxBytes) {
+            tooBig = true;
+            killGroup();
+            finish(-1);
+        } }, 400) : null;
+        child.stdout?.on("data", (c) => {
+            size += c.length;
+            if (size > maxOut) {
+                tooBig = true;
+                killGroup();
+                finish(-1);
+                return;
+            }
+            chunks.push(c);
+        });
+        child.stderr?.on("data", (c) => { if (errText.length < 8192)
+            errText += c.toString("utf8"); });
+        child.on("error", (e) => { errText += e.message; finish(-1); });
+        child.on("close", (code) => finish(typeof code === "number" ? code : -1));
+    });
+}
+/** The bytes under a folder, counting stops once it passes `stopAt` (so a huge folder is not walked to the end). Links are not followed. */
+function dirBytes(dir, stopAt) {
+    let total = 0;
+    const walk = (d) => {
+        let names;
+        try {
+            names = fs.readdirSync(d);
+        }
+        catch {
+            return;
+        }
+        for (const n of names) {
+            if (total > stopAt)
+                return;
+            const p = path.join(d, n);
+            let st;
+            try {
+                st = fs.lstatSync(p);
+            }
+            catch {
+                continue;
+            }
+            if (st.isDirectory())
+                walk(p);
+            else
+                total += st.size;
+        }
+    };
+    walk(dir);
+    return total;
+}
+/** Runs git against one bare cache (`--git-dir`), so no working folder or config of any other repository is ever consulted. */
+const git = (cfg, dir, args, o = {}) => cfg.run([`--git-dir=${dir}`, ...args], { cwd: cfg.homeDir, ...o });
+const text = (r) => r.out.toString("utf8");
+// --- The lock around a cache ----------------------------------------------------------------------------------------------
+/** Runs `fn` holding `<dir>.lock` (created with the exclusive flag, so two requests cannot fetch into one cache at once). A lock older than 15 minutes is a dead one. */
+async function withLock(cfg, dir, fn) {
+    const lock = `${dir}.lock`;
+    try {
+        fs.mkdirSync(path.dirname(lock), { recursive: true });
+    }
+    catch { /* the open below says it */ }
+    let fd = null;
+    for (let attempt = 0; attempt < 2 && fd === null; attempt++) {
+        try {
+            fd = fs.openSync(lock, "wx", 0o600);
+        }
+        catch (e) {
+            if (e.code !== "EEXIST")
+                return fail("could not take the lock on the signing cache");
+            let stale = false, seenAt = 0;
+            try {
+                seenAt = fs.statSync(lock).mtimeMs;
+                stale = (cfg.now?.() ?? Date.now()) - seenAt > LOCK_STALE_MS;
+            }
+            catch {
+                stale = true;
+            }
+            if (!stale)
+                return fail("another signing step is using the cache; try again in a minute");
+            // Atomic takeover (as in signer.ts): the stale lock is MOVED to a name of our own (only one of two racing requests can move it) and looked at once more. If what we moved
+            // is not the lock we judged stale (the other request had already replaced it, so we moved ITS fresh one), it is put back and we refuse.
+            const mine = `${lock}.stale-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+            try {
+                fs.renameSync(lock, mine);
+            }
+            catch {
+                continue;
+            }
+            let movedAt = -1;
+            try {
+                movedAt = fs.statSync(mine).mtimeMs;
+            }
+            catch { /* gone */ }
+            if (movedAt !== seenAt) {
+                try {
+                    fs.renameSync(mine, lock);
+                }
+                catch {
+                    try {
+                        fs.unlinkSync(mine);
+                    }
+                    catch { /* ignore */ }
+                }
+                return fail("another signing step is using the cache; try again in a minute");
+            }
+            try {
+                fs.unlinkSync(mine);
+            }
+            catch { /* ignore */ }
+        }
+    }
+    if (fd === null)
+        return fail("could not take the lock on the signing cache");
+    try {
+        return await fn();
+    }
+    finally {
+        try {
+            fs.closeSync(fd);
+        }
+        catch { /* ignore */ }
+        try {
+            fs.unlinkSync(lock);
+        }
+        catch { /* ignore */ }
+    }
+}
+// --- The caches and the fetch ---------------------------------------------------------------------------------------------
+/** The only keys a cache made by the bridge has in its own config (`git init --bare` and `git remote add origin`), with the values the bridge expects where they matter. */
+const CACHE_CONFIG_KEYS = new Set(["core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.ignorecase", "core.precomposeunicode", "core.symlinks", "remote.origin.url", "remote.origin.fetch"]);
+/** @returns null when the `git config --local --list -z` output holds only those keys (with the right bare flag, origin url and fetch refspec), else the first thing wrong. */
+function unexpectedConfig(listZ, remote) {
+    for (const entry of listZ.split("\0").filter((x) => x !== "")) {
+        const nl = entry.indexOf("\n");
+        const key = nl === -1 ? entry : entry.slice(0, nl), value = nl === -1 ? "" : entry.slice(nl + 1);
+        if (!CACHE_CONFIG_KEYS.has(key))
+            return `unexpected setting ${key.slice(0, 60)}`;
+        if (key === "core.bare" && value !== "true")
+            return "core.bare is not true";
+        if (key === "core.repositoryformatversion" && value !== "0")
+            return "an unexpected repository format";
+        if (key === "remote.origin.url" && value !== remote)
+            return "the origin is not the expected repository";
+        if (key === "remote.origin.fetch" && value !== "+refs/heads/*:refs/remotes/origin/*")
+            return "an unexpected fetch refspec";
+    }
+    return null;
+}
+/** Makes the bare cache when it is missing (no templates, so no hooks), or checks the existing one is bare and its origin is `remote`. */
+async function ensureCache(cfg, dir, remote) {
+    if (typeof remote !== "string" || remote === "" || remote.startsWith("-"))
+        return fail("the repository address is not set");
+    if (!fs.existsSync(dir)) {
+        fs.mkdirSync(path.dirname(dir), { recursive: true });
+        const i = await cfg.run(["init", "--bare", "--template=", "--", dir], { cwd: cfg.homeDir });
+        if (i.code !== 0)
+            return fail(`could not make the signing cache (${firstLine(i.stderr) || "git failed"})`);
+        const a = await git(cfg, dir, ["remote", "add", "origin", "--", remote]);
+        if (a.code !== 0)
+            return fail("could not set the signing cache's origin");
+    }
+    const bare = await git(cfg, dir, ["rev-parse", "--is-bare-repository"]);
+    if (bare.code !== 0 || text(bare).trim() !== "true")
+        return fail("the signing cache is not a bare git folder");
+    const url = await git(cfg, dir, ["config", "--get", "remote.origin.url"]);
+    if (url.code !== 0 || text(url).trim() !== remote)
+        return fail("the signing cache's origin is not the expected repository");
+    // The cache's own config may hold only what the bridge wrote when it made the cache. Any other key (an include, a url rewrite, http or credential settings, a hook path,
+    // a program to run) means someone changed it: the cache is refused and removed, and the next request makes a clean one.
+    const cf = await git(cfg, dir, ["config", "--local", "--list", "-z"], { maxOut: 64 * 1024 });
+    const bad = cf.code !== 0 ? "it could not be read" : unexpectedConfig(text(cf), remote);
+    if (bad) {
+        tooBigCache(dir);
+        return fail(`the signing cache's own configuration was changed (${bad}); it was removed`);
+    }
+    return { ok: true };
+}
+/** A fetch that grew past its cap leaves a cache full of what it fetched: the cache is removed, so the next request starts clean. */
+function tooBigCache(dir) { try {
+    fs.rmSync(dir, { recursive: true, force: true });
+}
+catch { /* the next ensureCache says what is wrong */ } }
+/**
+ * Fetches what a signing needs, and nothing else: the app repository's commit named on the card (plus main, for the version rule), and GilbPlatformCode's main
+ * (for the ancestor check). Submodules are never fetched. The fetched commit must be exactly `sha` and a commit.
+ */
+async function fetchCommit(cfg, sha) {
+    const bad = checkSha(sha);
+    if (bad)
+        return fail(bad);
+    const app = await withLock(cfg, cfg.repoDir, async () => {
+        const c = await ensureCache(cfg, cfg.repoDir, cfg.remote);
+        if (!c.ok)
+            return c;
+        const f = await git(cfg, cfg.repoDir, ["fetch", "--no-tags", "--no-recurse-submodules", "origin", sha, "+refs/heads/main:refs/remotes/origin/main"], { timeoutMs: FETCH_TIMEOUT_MS, watch: { dir: cfg.repoDir, maxBytes: APP_CACHE_CAP } });
+        if (f.code !== 0) {
+            if (f.tooBig)
+                tooBigCache(cfg.repoDir);
+            return fail(`could not fetch the commit (${f.tooBig ? "it is bigger than the bridge fetches" : f.timedOut ? NO_ANSWER : firstLine(f.stderr) || "git failed"})`);
+        }
+        const t = await git(cfg, cfg.repoDir, ["cat-file", "-t", sha]);
+        if (t.code !== 0 || text(t).trim() !== "commit")
+            return fail("the fetched object is not a commit");
+        const v = await git(cfg, cfg.repoDir, ["rev-parse", "--verify", "--quiet", `${sha}^{commit}`]);
+        return v.code === 0 && text(v).trim() === sha ? { ok: true } : fail("the fetched commit is not the commit on the card");
+    });
+    if (!app.ok)
+        return app;
+    return withLock(cfg, cfg.platformDir, async () => {
+        const c = await ensureCache(cfg, cfg.platformDir, cfg.platformRemote);
+        if (!c.ok)
+            return fail(`GilbPlatformCode: ${c.reason}`);
+        // The first fetch is the whole history; "first" means main has never been fetched into this cache (so a first fetch that timed out is not made to fit 60 s again).
+        const first = (await git(cfg, cfg.platformDir, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])).code !== 0;
+        const f = await git(cfg, cfg.platformDir, ["fetch", "--no-tags", "--no-recurse-submodules", "origin", "+refs/heads/main:refs/remotes/origin/main"], { timeoutMs: first ? FIRST_PLATFORM_FETCH_TIMEOUT_MS : FETCH_TIMEOUT_MS, watch: { dir: cfg.platformDir, maxBytes: PLATFORM_CACHE_CAP } });
+        if (f.code !== 0 && f.tooBig)
+            tooBigCache(cfg.platformDir);
+        return f.code === 0 ? { ok: true } : fail(`could not fetch GilbPlatformCode main (${f.tooBig ? "it is bigger than the bridge fetches" : f.timedOut ? NO_ANSWER : firstLine(f.stderr) || "git failed"})`);
+    });
+}
+// --- Reading files from objects --------------------------------------------------------------------------------------------
+/**
+ * Reads one file of a commit with `git cat-file blob <treeish>:<path>` and nothing else (no filters, no checkout). The tree entry must be a plain file: `git ls-tree`
+ * is asked first, and a symlink (120000), a submodule (160000), a folder or a missing path is refused. The size is asked before the read and capped.
+ */
+async function readBlob(cfg, dir, treeish, file, cap = BLOB_CAP) {
+    const ls = await git(cfg, dir, ["ls-tree", "-z", "--full-tree", treeish, "--", file], { maxOut: 8192 });
+    if (ls.code !== 0)
+        return fail(`${file} could not be looked up`);
+    const entries = text(ls).split("\0").filter((x) => x !== "");
+    const m = entries.length === 1 ? /^(\d{6}) (\w+) ([0-9a-f]{40,64})\t(.*)$/s.exec(entries[0]) : null;
+    if (!m || m[4] !== file)
+        return fail(`${file} is missing at that commit`);
+    if (m[2] !== "blob" || (m[1] !== "100644" && m[1] !== "100755"))
+        return fail(`${file} is not a plain file at that commit (a link, a submodule or a folder is refused)`);
+    const sz = await git(cfg, dir, ["cat-file", "-s", `${treeish}:${file}`], { maxOut: 64 });
+    const size = sz.code === 0 ? Number(text(sz).trim()) : NaN;
+    if (!Number.isSafeInteger(size) || size < 0)
+        return fail(`${file} could not be measured`);
+    if (size > cap)
+        return fail(`${file} is bigger than the ${Math.round(cap / 1024 / 1024)} MB the bridge reads`);
+    const b = await git(cfg, dir, ["cat-file", "blob", `${treeish}:${file}`], { maxOut: cap + 1, timeoutMs: 120_000 });
+    if (b.code !== 0 || b.tooBig || b.out.length !== size)
+        return fail(`${file} could not be read`);
+    return { ok: true, data: b.out };
+}
+// --- The tarball, in memory ------------------------------------------------------------------------------------------------
+/** Reads an octal number field of a tar header; null when it is not plain octal (a base-256 size is refused). */
+function octal(b) {
+    if (b.length > 0 && (b[0] & 0x80) !== 0)
+        return null;
+    const s = b.toString("latin1").replace(/[\0 ]+$/g, "").replace(/^ +/, "");
+    if (s === "")
+        return 0;
+    return /^[0-7]+$/.test(s) ? parseInt(s, 8) : null;
+}
+const cstr = (b) => { const z = b.indexOf(0); return b.subarray(0, z === -1 ? b.length : z).toString("latin1"); };
+/**
+ * Unpacks a .tgz in memory and returns only the named regular files. Gunzip has an output cap. The reader is strict: ustar only; every entry's header checksum must
+ * hold; names must be plain printable paths under `package/` with no `..`, no leading slash, no backslash; a name may not appear twice (anywhere in the archive);
+ * links, devices, pax headers (`x`, `g`) and GNU long names are refused (a path override would let one reader see another file than this one); nothing but zeros may
+ * follow the end marker. Nothing is written to disk.
+ * @param wanted - the names to copy out; each must be present as a regular file no bigger than TAR_FILE_CAP
+ */
+function readTar(gz, wanted) {
+    let tar;
+    try {
+        tar = zlib.gunzipSync(gz, { maxOutputLength: TAR_CAP });
+    }
+    catch (e) {
+        return fail(e.code === "ERR_BUFFER_TOO_LARGE" ? "the vendored package unpacks to more than the bridge allows" : "the vendored package is not a valid gzip file");
+    }
+    const seen = new Set();
+    const files = new Map();
+    const all = new Map(); // every regular file (views into the unpacked archive, not copies)
+    let off = 0;
+    while (off + 512 <= tar.length) {
+        const h = tar.subarray(off, off + 512);
+        if (h.every((x) => x === 0)) {
+            if (tar.subarray(off).some((x) => x !== 0))
+                return fail("the vendored package has data after its end marker");
+            off = tar.length;
+            break;
+        }
+        const stored = octal(h.subarray(148, 156));
+        let sum = 0;
+        for (let i = 0; i < 512; i++)
+            sum += i >= 148 && i < 156 ? 0x20 : h[i];
+        if (stored === null || stored !== sum)
+            return fail("the vendored package has a damaged header");
+        // Exact POSIX ustar only: "ustar\0" and version "00". GNU "ustar  \0" and anything else are refused, because another extractor may read such a header differently.
+        if (h.subarray(257, 265).toString("latin1") !== "ustar\x0000")
+            return fail("the vendored package is not a POSIX ustar archive");
+        const type = String.fromCharCode(h[156]);
+        if (type === "x" || type === "g" || type === "L" || type === "K")
+            return fail("the vendored package has a path override (pax or long-name header)");
+        if (type === "1" || type === "2")
+            return fail("the vendored package has a link");
+        if (type !== "0" && type !== "\0" && type !== "5")
+            return fail("the vendored package has an entry that is not a file or folder");
+        const size = octal(h.subarray(124, 136));
+        if (size === null)
+            return fail("the vendored package has an entry size the bridge does not accept");
+        // The prefix field must be empty: a path split into prefix and name is a place where extractors differ, and a pack of this package has none.
+        if (h.subarray(345, 500).some((x) => x !== 0))
+            return fail("the vendored package has a name in the ustar prefix field");
+        let name = cstr(h.subarray(0, 100));
+        if (type === "5")
+            name = name.replace(/\/+$/, "");
+        if (name === "" || /[\\\0-\x1f\x7f-\xff]/.test(name) || name.startsWith("/") || /^[A-Za-z]:/.test(name) || name.includes(":") || name.split("/").some((s) => /[. ]$/.test(s)) || name.split("/").some((s) => s === ".." || s === "." || s === "") || !(name.startsWith("package/") || (type === "5" && name === "package")))
+            return fail("the vendored package has a file name the bridge does not accept");
+        // Duplicates are judged on the form a case-insensitive, normalising file system would see (NFC, lower case); a name with a trailing dot or space was refused above.
+        const key = name.normalize("NFC").toLowerCase();
+        if (seen.has(key))
+            return fail("the vendored package lists a file name twice");
+        seen.add(key);
+        const data = off + 512;
+        const span = type === "5" ? 0 : Math.ceil(size / 512) * 512;
+        if (type === "5" && size !== 0)
+            return fail("the vendored package has a folder entry with data");
+        // Folder entries are not compared with anything, so only the folders a package of this unit has are accepted (an empty `node_modules/` or `.git/` is not).
+        if (type === "5" && !TAR_FOLDERS.includes(name))
+            return fail("the vendored package has a folder the bridge does not accept");
+        if (data + span > tar.length || data + size > tar.length)
+            return fail("the vendored package is cut short");
+        if (type !== "5")
+            all.set(name, tar.subarray(data, data + size));
+        if (wanted.includes(name)) {
+            if (type === "5")
+                return fail(`${name} is a folder in the vendored package`);
+            if (size > TAR_FILE_CAP)
+                return fail(`${name} is bigger than the bridge reads from a package`);
+            files.set(name, Buffer.from(tar.subarray(data, data + size)));
+        }
+        off = data + span;
+    }
+    if (off < tar.length)
+        return fail("the vendored package is cut short");
+    for (const w of wanted)
+        if (!files.has(w))
+            return fail(`${w} is not in the vendored package`);
+    return { ok: true, files, all };
+}
+// --- The injector and the keys ---------------------------------------------------------------------------------------------
+/**
+ * The injector block of a built vite-plugin.mjs: from its open line through its close line, exactly once, or null. This is the text whose sha256 the bridge was
+ * built with (INJECTOR_SHA256).
+ */
+function injectorBlockOf(pluginText) {
+    const open = `${INJECTOR_OPEN}${INJECTOR_MARKER}\n`;
+    const a = pluginText.indexOf(open);
+    if (a === -1 || pluginText.indexOf(open, a + 1) !== -1)
+        return null;
+    const z = pluginText.indexOf(INJECTOR_CLOSE, a);
+    return z === -1 ? null : pluginText.slice(a, z + INJECTOR_CLOSE.length);
+}
+/** Does this keys file hold exactly the bridge's own keys, in the same order, with no other field? (The order is part of the injected bytes.) @returns null when it does, else the reason. */
+function sameKeys(fileText, own) {
+    let list;
+    try {
+        list = JSON.parse(fileText);
+    }
+    catch {
+        return `${KEYS_FILE} cannot be read`;
+    }
+    const same = Array.isArray(list) && list.length === own.length && own.length > 0 && list.every((k, i) => {
+        if (!k || typeof k !== "object" || Array.isArray(k))
+            return false;
+        const e = k;
+        return Object.keys(e).sort().join(",") === "id,key" && e.id === own[i].id && e.key === own[i].key;
+    });
+    return same ? null : `${KEYS_FILE} on that commit is not the update key list this bridge holds; a pull request cannot change the update keys`;
+}
+/** The same bytes as when the card was made? (recomputed just before use; any difference refuses.) @returns null when the same, else the reason. */
+function sameBytes(card, now) {
+    if (card.sha256 !== now.sha256 || card.size !== now.size || card.version !== now.version)
+        return "the bridge file changed after the card was made; ask again";
+    return null;
+}
+/** What `computeBytes` needs to have been fetched already (`fetchCommit`); it asks the caches only and uses no network. */
+async function computeBytes(cfg, a) {
+    const bad = checkSha(a.sha) ?? checkVersionArg(a.version);
+    if (bad)
+        return fail(bad);
+    // --- the commit is the card's ---
+    const t = await git(cfg, cfg.repoDir, ["cat-file", "-t", a.sha]);
+    if (t.code !== 0 || text(t).trim() !== "commit")
+        return fail("that commit is not in the signing cache");
+    // --- the lock file names the tarball and its integrity ---
+    const lockBlob = await readBlob(cfg, cfg.repoDir, a.sha, "package-lock.json", JSON_CAP);
+    if (!lockBlob.ok)
+        return lockBlob;
+    let entry;
+    try {
+        entry = JSON.parse(lockBlob.data.toString("utf8")).packages?.[LOCK_KEY];
+    }
+    catch {
+        return fail("package-lock.json cannot be read");
+    }
+    const resolved = typeof entry?.resolved === "string" ? /^file:(vendor\/gilbplatformcode-claude-code-bridge\/[A-Za-z0-9._-]+\.tgz)$/.exec(entry.resolved) : null;
+    const integrity = typeof entry?.integrity === "string" ? /^sha512-([A-Za-z0-9+/]{86}==)$/.exec(entry.integrity) : null;
+    if (!resolved || !integrity)
+        return fail("package-lock.json does not name the vendored bridge package the way the bridge expects");
+    if (entry.version !== a.version)
+        return fail(`package-lock.json says version ${String(entry.version).slice(0, 20)}, not ${a.version}`);
+    const tarPath = resolved[1];
+    // --- the tarball and its integrity ---
+    const tgz = await readBlob(cfg, cfg.repoDir, a.sha, tarPath);
+    if (!tgz.ok)
+        return tgz;
+    if (crypto.createHash("sha512").update(tgz.data).digest("base64") !== integrity[1])
+        return fail("the vendored package does not match the integrity in package-lock.json");
+    const tar = readTar(tgz.data, ["package/bridge/bridge.mjs", "package/bridge/vite-plugin.mjs", "package/package.json"]);
+    if (!tar.ok)
+        return tar;
+    const bridgeBytes = tar.files.get("package/bridge/bridge.mjs");
+    const pluginText = tar.files.get("package/bridge/vite-plugin.mjs").toString("utf8");
+    let pkg;
+    try {
+        pkg = JSON.parse(tar.files.get("package/package.json").toString("utf8"));
+    }
+    catch {
+        return fail("the vendored package's package.json cannot be read");
+    }
+    if (pkg.name !== PACKAGE_NAME)
+        return fail("the vendored package is not the claude-code-bridge package");
+    if (pkg.version !== a.version)
+        return fail(`the vendored package is version ${String(pkg.version).slice(0, 20)}, not ${a.version}`);
+    const builds = [...bridgeBytes.toString("utf8").matchAll(/^export const BRIDGE_BUILD = "([^"]*)";$/gm)];
+    if (builds.length !== 1 || builds[0][1] !== a.version)
+        return fail(`the bridge file inside the package does not say version ${a.version}`);
+    // --- the release anchor: SOURCE names a platform commit on main, and the bridge file is that commit's ---
+    const dirOf = tarPath.slice(0, tarPath.lastIndexOf("/"));
+    const src = await readBlob(cfg, cfg.repoDir, a.sha, `${dirOf}/SOURCE`, 1024);
+    if (!src.ok)
+        return src;
+    const m = /^([0-9a-f]{40})\n?$/.exec(src.data.toString("utf8"));
+    if (!m)
+        return fail("the vendored package's SOURCE file is not one 40-character commit id");
+    const platformCommit = m[1];
+    const pt = await git(cfg, cfg.platformDir, ["cat-file", "-t", platformCommit]);
+    if (pt.code !== 0 || text(pt).trim() !== "commit")
+        return fail(`the commit ${platformCommit.slice(0, 12)} named in SOURCE is not on GilbPlatformCode`);
+    const fpWalk = cfg.limits?.firstParent ?? FIRST_PARENT_WALK;
+    // On main's FIRST-PARENT history (bounded): a side-branch commit, or one main no longer has, is refused. Being an ancestor is not enough.
+    const fp = await git(cfg, cfg.platformDir, ["rev-list", "--first-parent", `--max-count=${fpWalk}`, "refs/remotes/origin/main"], { maxOut: fpWalk * 42 });
+    if (fp.code !== 0)
+        return fail("could not walk GilbPlatformCode main");
+    if (!text(fp).split("\n").includes(platformCommit))
+        return fail(`the commit ${platformCommit.slice(0, 12)} named in SOURCE is not on GilbPlatformCode main (first-parent history, last ${fpWalk} commits)`);
+    const rel = await readBlob(cfg, cfg.platformDir, platformCommit, PLATFORM_BRIDGE_PATH);
+    if (!rel.ok)
+        return fail(`GilbPlatformCode ${platformCommit.slice(0, 12)}: ${rel.reason}`);
+    if (!rel.data.equals(bridgeBytes))
+        return fail(`the bridge file in the vendored package is not the one GilbPlatformCode has at ${platformCommit.slice(0, 12)}`);
+    // --- the NEWEST bridge file on main, and nothing else: BRIDGE_BUILD does not change with every edit of the file, and a version main has moved past must not be signable.
+    // The newest first-parent commit that touches the file must have it, parse its BRIDGE_BUILD, say the version asked, and be SOURCE's file. Nothing is skipped: a commit that
+    // cannot be read, a line that does not parse or a deleted file REFUSES (skipping would let an older build stand in for the newest).
+    const touched = await git(cfg, cfg.platformDir, ["rev-list", "--first-parent", "--max-count=1", "refs/remotes/origin/main", "--", PLATFORM_BRIDGE_PATH], { maxOut: 4096 });
+    const newestCommit = touched.code === 0 ? text(touched).trim() : "";
+    if (!SHA40.test(newestCommit))
+        return fail("the newest bridge build on main cannot be read");
+    const nb = await readBlob(cfg, cfg.platformDir, newestCommit, PLATFORM_BRIDGE_PATH);
+    if (!nb.ok)
+        return fail("the newest bridge build on main cannot be read");
+    const nbuilds = [...nb.data.toString("utf8").matchAll(/^export const BRIDGE_BUILD = "([^"]*)";$/gm)];
+    const newestBuild = nbuilds.length === 1 ? nbuilds[0][1] : "";
+    if (!semverOk(newestBuild))
+        return fail("the newest bridge build on main cannot be read");
+    if (newestBuild !== a.version)
+        return fail(compareSemver(newestBuild, a.version) === 1 ? `main has a newer bridge build (${newestBuild}); vendor that` : `the newest bridge build on main is ${newestBuild}, not ${a.version}`);
+    if (!rel.data.equals(nb.data))
+        return fail(`the commit ${platformCommit.slice(0, 12)} named in SOURCE has an older build of ${a.version}; vendor the newest one`);
+    // --- the WHOLE package is that commit's: every file by git blob id, against the commit's tree under units/claude-code-bridge ---
+    const ls = await git(cfg, cfg.platformDir, ["ls-tree", "-r", "-z", "--full-tree", platformCommit, "--", PLATFORM_UNIT_DIR], { maxOut: 4 * 1024 * 1024 });
+    if (ls.code !== 0)
+        return fail("could not list the files of the commit named in SOURCE");
+    const tree = new Map();
+    for (const e of text(ls).split("\0").filter((x) => x !== "")) {
+        const mm = /^(100644|100755) blob ([0-9a-f]{40,64})\t(.*)$/s.exec(e);
+        if (mm && mm[3].startsWith(`${PLATFORM_UNIT_DIR}/`))
+            tree.set(mm[3].slice(PLATFORM_UNIT_DIR.length + 1), mm[2]);
+    }
+    for (const [name, data] of tar.all) {
+        const relName = name.slice("package/".length);
+        const oid = tree.get(relName);
+        const alg = oid && oid.length === 64 ? "sha256" : "sha1";
+        const got = crypto.createHash(alg).update(`blob ${data.length}\0`).update(data).digest("hex");
+        if (oid === undefined || oid !== got)
+            return fail(`${relName} in the vendored package is ${oid === undefined ? "not a file" : "not the file"} GilbPlatformCode has at ${platformCommit.slice(0, 12)}`);
+    }
+    if (tree.has("bridge/vite-plugin.d.mts") && !tar.all.has("package/bridge/vite-plugin.d.mts"))
+        return fail("bridge/vite-plugin.d.mts is missing from the vendored package");
+    // --- the update keys are ours ---
+    const keys = await readBlob(cfg, cfg.repoDir, a.sha, KEYS_FILE, JSON_CAP);
+    if (!keys.ok)
+        return keys;
+    const kbad = sameKeys(keys.data.toString("utf8"), cfg.inject.updateKeys ?? []);
+    if (kbad)
+        return fail(kbad);
+    // --- injector skew ---
+    const block = (cfg.injector.extract ?? injectorBlockOf)(pluginText);
+    if (block === null || cfg.injector.sha256 === "" || sha256Of(block) !== cfg.injector.sha256)
+        return fail(SKEW_MESSAGE);
+    // --- the bytes: our injector on the anchored file; the hash is ours ---
+    let out;
+    try {
+        out = cfg.injector.inject(bridgeBytes.toString("utf8"), cfg.inject);
+    }
+    catch (e) {
+        return fail(`the bridge file could not be prepared (${e instanceof Error ? e.message.slice(0, 160) : "error"})`);
+    }
+    const bytes = Buffer.from(out, "utf8");
+    return { ok: true, served: { sha256: sha256Of(bytes), size: bytes.length, version: a.version }, release: { platformCommit, files: tar.all.size }, bytes };
+}
+/** The version in the signature main serves, from the fetched origin/main; null when it cannot be read (the caller refuses). */
+async function mainSignedVersion(cfg) {
+    const r = await readBlob(cfg, cfg.repoDir, "refs/remotes/origin/main", MAIN_SIG_FILE, 65_536);
+    if (!r.ok)
+        return null;
+    try {
+        const v = JSON.parse(r.data.toString("utf8")).version;
+        return semverOk(v) ? v : null;
+    }
+    catch {
+        return null;
+    }
+}
+/** The version the live site's signed manifest says; null when it cannot be read (fail closed: no read, no signing). */
+async function liveSignedVersion(cfg) {
+    if (!cfg.liveSigUrl)
+        return null;
+    try {
+        const f = cfg.fetchImpl ?? fetch;
+        const res = await f(cfg.liveSigUrl, { signal: AbortSignal.timeout(15_000), redirect: "error" });
+        if (!res.ok)
+            return null;
+        const body = await res.text();
+        if (body.length > 65_536)
+            return null;
+        const v = JSON.parse(body).version;
+        return semverOk(v) ? v : null;
+    }
+    catch {
+        return null;
+    }
+}
+/** The version rules: the version is strictly greater than the one main signs today and than the live one. Needs the fetched origin/main. */
+async function checkVersions(cfg, a) {
+    const bad = checkVersionArg(a.version);
+    if (bad)
+        return fail(bad);
+    const main = await mainSignedVersion(cfg);
+    if (main === null)
+        return fail("could not read the version main signs today");
+    if (compareSemver(a.version, main) !== 1)
+        return fail(`version ${a.version} is not newer than ${main}, which main signs today`);
+    const live = await liveSignedVersion(cfg);
+    if (live === null)
+        return fail("could not read the live signed version, so nothing is signed");
+    if (compareSemver(a.version, live) !== 1)
+        return fail(`version ${a.version} is not newer than ${live}, which is live`);
+    return { ok: true, main, live };
+}
+/** What a signing needs from the machine, said plainly. Only macOS in this version (the key file's checks and the person's key folder are the macOS ones). */
+function signKindOffered(platform) {
+    return platform === "darwin" ? { offered: true } : { offered: false, reason: "signing needs macOS on this version" };
+}
+/**
+ * Request creation for a signing: strict arguments first (before git is touched), then the fetch, then the bytes and the versions. The sha256 on the card is the one
+ * computed here; if the agent passed one, it must equal it.
+ * @returns the bytes' sha256, size and version for the card, the release anchor, and the versions of main's signature and of the live one
+ */
+async function prepareSigning(cfg, a) {
+    const bad = checkBranch(a.branch) ?? checkSha(a.sha) ?? checkVersionArg(a.version) ?? (a.sha256 === undefined ? null : checkSha256(a.sha256));
+    if (bad)
+        return fail(bad);
+    const f = await fetchCommit(cfg, a.sha);
+    if (!f.ok)
+        return f;
+    const c = await computeBytes(cfg, a);
+    if (!c.ok)
+        return c;
+    const v = await checkVersions(cfg, { version: a.version });
+    if (!v.ok)
+        return v;
+    if (a.sha256 !== undefined && a.sha256 !== c.served.sha256)
+        return fail("the hash the agent named is not the hash the bridge worked out");
+    return { ok: true, served: c.served, release: c.release, mainVersion: v.main, liveVersion: v.live };
+}
+/**
+ * At confirm time, everything again from the sources: the commit and both mains are fetched afresh, the blobs are read again, the bytes are rebuilt, and the version rules are
+ * checked again. The caller compares the hash, size and both versions with the ones the person approved.
+ */
+async function recomputeFresh(cfg, a) {
+    const f = await fetchCommit(cfg, a.sha);
+    if (!f.ok)
+        return f;
+    const c = await computeBytes(cfg, a);
+    if (!c.ok)
+        return c;
+    const v = await checkVersions(cfg, { version: a.version });
+    if (!v.ok)
+        return v;
+    return { ok: true, served: c.served, mainVersion: v.main, liveVersion: v.live };
+}
+/** Just before use: the bytes again from the caches (no network), and the same as on the card. */
+async function recomputeSame(cfg, a, card) {
+    const c = await computeBytes(cfg, a);
+    if (!c.ok)
+        return c;
+    const why = sameBytes(card, c.served);
+    return why ? fail(why) : { ok: true, served: c.served };
+}
+
+return { checkBranch, checkSha, checkSha256, checkVersionArg, recomputeFresh, prepareSigning, realGit, resolveGit, signKindOffered, GIT_PATH_ENV };
+})();
+const { createConfirmBook } = (() => { /* inlined from src/signConfirm.ts by build-bridge.mjs; do not edit */
+/**
+ * Sign confirm (0.4.3, batch 3 step S3): the second step between the person's click and a signing, as a pure state machine with a clock handed in.
+ *
+ * WHY: one click on a card must not sign. The click only OPENS a challenge: a random nonce that the PAGE shows to the person together with the first 8 hex of the
+ * bridge's own sha256; the person's second act is a confirm button on the page, and the page sends those 8 characters back with the nonce, so a confirmation of another hash fails. A chat tool can never answer it:
+ * the confirm is accepted only from the `page` channel, from the same pairing that clicked, not before 1.5 s (a click that is also the confirm) and not
+ * after 60 s. The nonce works ONCE: it is used up by the first confirm call, pass or fail, and any failure or timeout ENDS the request; there is no second challenge,
+ * so a new card is needed. Only a hash of the nonce is kept here. This file imports only crypto (the build inlines it, see scripts/build-bridge.mjs).
+ */
+/** The settled window is 1.5 s to 60 s after the click (the redesign brief said 120 s for the life; the shorter, settled one stays). */
+const CONFIRM_NOT_BEFORE_MS = 1_500;
+const CONFIRM_LIFE_MS = 60_000;
+const HEX8 = /^[0-9a-f]{8}$/;
+const sha256Of = (s) => crypto.createHash("sha256").update(s, "utf8").digest();
+/**
+ * @param o.now - the clock in ms (injected; tests use a fake)
+ * @param o.randomBytes - test-only: the source of random bytes
+ */
+function createConfirmBook(o) {
+    const rnd = o.randomBytes ?? ((n) => crypto.randomBytes(n));
+    const entries = new Map();
+    const end = (e, why) => { e.state = "ended"; e.endedFor = why; return { ok: false, reason: why }; };
+    /** A confirm that is waiting past its life has ended, whoever asks. */
+    const age = (e) => { if (e.state === "confirm" && e.expiresAt !== undefined && o.now() >= e.expiresAt)
+        end(e, "the confirmation took too long; ask again"); };
+    return {
+        /** Registers a request that is waiting for the person's click. `sha256` is the bridge's own 64-hex hash of the bytes it would sign. */
+        open(requestId, sha256) {
+            entries.set(requestId, { state: "pending", sha256, used: false });
+        },
+        /**
+         * The person's click. Does NOT sign: it opens the challenge for this pairing and returns the nonce for the page to show. Only the nonce's hash is stored.
+         * A request that is not waiting for a click (unknown, already in confirm, ended) is refused, and no second challenge is ever made.
+         */
+        approve(requestId, who) {
+            const e = entries.get(requestId);
+            if (!e)
+                return { ok: false, reason: "unknown request" };
+            age(e);
+            if (e.state !== "pending")
+                return { ok: false, reason: "this request is not waiting for a click" };
+            const nonce = rnd(32).toString("base64url");
+            const t = o.now();
+            e.state = "confirm";
+            e.who = { pairingId: who.pairingId };
+            e.challengeId = rnd(16).toString("base64url");
+            e.nonceHash = sha256Of(nonce);
+            e.notBefore = t + CONFIRM_NOT_BEFORE_MS;
+            e.expiresAt = t + CONFIRM_LIFE_MS;
+            return { ok: true, state: "confirm", challengeId: e.challengeId, nonce, notBefore: e.notBefore, expiresAt: e.expiresAt };
+        },
+        /**
+         * The second ask (a confirm button that names the version and the sha8). The nonce is used up by the FIRST call (pass or fail). Succeeds only when, all at once: the request is in confirm state, the challenge id
+         * is the one issued, the pairing is the clicker's, the channel is "page", now is in [notBefore, expiresAt), the nonce is the issued one and
+         * `sha8` is exactly the first 8 lowercase hex characters of the bridge's sha256. Any failure ENDS the request.
+         */
+        confirm(requestId, challengeId, nonce, sha8, from) {
+            const e = entries.get(requestId);
+            if (!e)
+                return { ok: false, reason: "unknown request" };
+            // Used up first: a replay is told so, whatever else is wrong with it.
+            if (e.used)
+                return { ok: false, reason: "this confirmation was already used" };
+            if (e.state === "confirm")
+                e.used = true;
+            if (e.state !== "confirm")
+                return { ok: false, reason: e.state === "ended" ? `this request has ended (${e.endedFor})` : "no confirmation was asked for" };
+            if (typeof challengeId !== "string" || challengeId !== e.challengeId)
+                return end(e, "that is not the challenge that was issued");
+            if (!e.who || from.pairingId !== e.who.pairingId)
+                return end(e, "the confirmation came from another pairing");
+            if (from.channel !== "page")
+                return end(e, "a confirmation counts only when it comes from the page");
+            const t = o.now();
+            if (t >= e.expiresAt)
+                return end(e, "the confirmation took too long; ask again");
+            if (t < e.notBefore)
+                return end(e, "the confirmation came too early");
+            if (typeof nonce !== "string" || !e.nonceHash || !crypto.timingSafeEqual(sha256Of(nonce), e.nonceHash))
+                return end(e, "the nonce is wrong");
+            if (typeof sha8 !== "string" || !HEX8.test(sha8) || sha8 !== e.sha256.slice(0, 8))
+                return end(e, "the hash named in the confirmation is not the start of the hash");
+            e.state = "confirmed";
+            return { ok: true, state: "confirmed" };
+        },
+        /** The request's state now (a confirm that ran out of time reads as ended). */
+        status(requestId) {
+            const e = entries.get(requestId);
+            if (!e)
+                return { state: "unknown" };
+            age(e);
+            return e.endedFor ? { state: e.state, reason: e.endedFor } : { state: e.state };
+        },
+        /** Drops a request (it ended for another reason, or its card was declined). */
+        close(requestId) { entries.delete(requestId); },
+    };
+}
+
+return { createConfirmBook };
+})();
+const { keyFileCheck, signNow } = (() => { /* inlined from src/signer.ts by build-bridge.mjs; do not edit */
+/**
+ * The bridge's own signer (0.4.3, batch 3 step S4): reads the person's update-signing key and signs ONE bridge file's canonical update text.
+ *
+ * WHY IT IS HERE AND NOT GilbApp's `npm run sign-bridge`: that script is the pull request's code, and it loads the vendored plugin (also the pull request's) after
+ * the key is in memory. This file is the bridge's own and fixed. It never imports anything from a repository; the bytes' hash, size and version come from git objects
+ * alone (signCommit.ts computeBytes: no repository code runs, no child, no checkout) and are re-computed just before the key is read (B13/B17).
+ *
+ * The key is read only after the checks on the FILE (lstat first: a regular file, not a link, ours, mode 0600 or tighter, a plausible size, one name), and its
+ * public half must be one of the bridge's OWN pinned update keys (`updateKeys`, written into the bridge at build time, never the checkout's
+ * bridge-update-keys.json). The key id comes from that match. The private key object lives only inside signBridge; it is never logged, kept or returned.
+ * Not offered on Windows in this version (no mode bits to check on the key file).
+ *
+ * The signed text and the .sig.json fields are exactly GilbApp's scripts/sign-bridge.mjs and src/bridge.ts `updateSignedText`: seven lines joined by "\n" with no
+ * trailing newline (label, origin=, version=, sha256=, size=, signedAt=, minBridge=), and `{ version, sha256, size, signedAt, [minBridge], keyId, signature }`.
+ * This file imports only fs, path and crypto (the build inlines it; see scripts/build-bridge.mjs).
+ */
+const fail = (reason) => ({ ok: false, reason });
+const failSecret = (reason) => ({ ok: false, reason, secret: true });
+/** The fixed first line of the signed text: it binds a signature to this purpose (src/bridge.ts UPDATE_LABEL). */
+const SIGN_LABEL = "gilb-claude-code-bridge-update-v1";
+const KEY_MIN_BYTES = 64;
+const KEY_MAX_BYTES = 4096;
+const ED25519_SPKI_PREFIX_LENGTH = 12;
+const HEX64 = /^[0-9a-f]{64}$/;
+const DOTTED = /^\d+(\.\d+)*$/;
+const SIGN_LOCK_STALE_MS = 15 * 60 * 1000;
+const SIGN_TIMEOUT_MS = 300_000;
+/** The exact text a signature covers (UTF-8, LF, no trailing newline). The last line is always present, with nothing after `=` when there is no minBridge. */
+function canonicalText(m) {
+    return [SIGN_LABEL, `origin=${m.origin}`, `version=${m.version}`, `sha256=${m.sha256}`, `size=${m.size}`, `signedAt=${m.signedAt}`, `minBridge=${m.minBridge ?? ""}`].join("\n");
+}
+/**
+ * The checks on the FOLDERS above a key or state file, before anything opens the file. Each folder must be a real directory (lstat: a link is refused, not followed),
+ * and on POSIX owned by this user and not writable by group or others (so no one else can swap the file or a folder above it). Windows: only the not-a-link rule (there are no
+ * mode bits to read). With `stopAt` (the person's home) every folder from the file's own up to AND INCLUDING `stopAt` is checked when the file is inside it; otherwise only the
+ * file's own folder is (a temp folder's own links, such as macOS /var, are not ours to judge).
+ */
+function parentsCheck(file, o = {}) {
+    const platform = o.platform ?? process.platform;
+    const uid = o.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
+    const stop = o.stopAt ? path.resolve(o.stopAt) : null;
+    const dirs = [];
+    let dir = path.dirname(path.resolve(file));
+    // With a home, the walk goes up to AND INCLUDING the home itself: a home that others can write lets them swap any folder under it.
+    if (stop && path.resolve(file).startsWith(stop + path.sep)) {
+        for (;;) {
+            dirs.push(dir);
+            if (dir === stop || dir === path.dirname(dir))
+                break;
+            dir = path.dirname(dir);
+        }
+    }
+    else
+        dirs.push(dir);
+    for (const d of dirs) {
+        let st;
+        try {
+            st = fs.lstatSync(d);
+        }
+        catch {
+            return failSecret("a folder above the file is missing");
+        }
+        if (st.isSymbolicLink())
+            return failSecret("a folder above the file is a link; it must be the folder itself");
+        if (!st.isDirectory())
+            return failSecret("a folder above the file is not a folder");
+        if (platform === "win32")
+            continue;
+        if (uid === undefined || st.uid !== uid)
+            return failSecret("a folder above the file is not owned by this user");
+        if ((st.mode & 0o022) !== 0)
+            return failSecret("a folder above the file can be written by other users");
+    }
+    return { ok: true };
+}
+/** A bridge build number as signed: three numbers, no leading zero, each at most 2^31-1, the whole at most 64 characters, no pre-release or build suffix. */
+function strictVersion(v) {
+    if (typeof v !== "string" || v.length > 64)
+        return false;
+    const m = /^(0|[1-9]\d{0,9})\.(0|[1-9]\d{0,9})\.(0|[1-9]\d{0,9})$/.exec(v);
+    return m !== null && [m[1], m[2], m[3]].every((x) => Number(x) <= 2147483647);
+}
+/**
+ * The checks on the key FILE, before anything opens it. lstat, never stat: a link (the end of the path, or the file itself) is refused, not followed.
+ * POSIX: a regular file, one name, owned by this user, no group or other bits, 64 to 4096 bytes. Windows is not offered.
+ * @returns the file's size, or the plain reason (never a path's contents)
+ */
+function keyFileCheck(file, o = {}) {
+    const platform = o.platform ?? process.platform;
+    if (platform === "win32")
+        return fail("signing needs macOS on this version");
+    if (typeof file !== "string" || !path.isAbsolute(file))
+        return failSecret("the signing key's location is not set");
+    const up = parentsCheck(file, { platform, uid: o.uid, stopAt: o.home });
+    if (!up.ok)
+        return up;
+    let st;
+    try {
+        st = fs.lstatSync(file);
+    }
+    catch {
+        return failSecret("the signing key file is missing");
+    }
+    if (st.isSymbolicLink())
+        return failSecret("the signing key file is a link; it must be the file itself");
+    if (!st.isFile())
+        return failSecret("the signing key is not a plain file");
+    const uid = o.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
+    if (uid === undefined || st.uid !== uid)
+        return failSecret("the signing key file is not owned by this user");
+    if ((st.mode & 0o077) !== 0)
+        return failSecret("the signing key file can be read by other users; its mode must be 0600");
+    if (st.nlink !== 1)
+        return failSecret("the signing key file has more than one name");
+    if (st.size < KEY_MIN_BYTES || st.size > KEY_MAX_BYTES)
+        return failSecret("the signing key file has an implausible size");
+    return { ok: true, size: st.size, dev: st.dev, ino: st.ino };
+}
+/** Reads the key file's bytes through ONE descriptor: opened without following a link, and the descriptor (not the name) re-checked, so a swap after the lstat shows. */
+function readKeyBytes(file, size, uid, id) {
+    let fd = null;
+    try {
+        fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+        const st = fs.fstatSync(fd);
+        // The descriptor must be the very file the lstat checked: same device and inode, or the name was swapped between the two.
+        if (!st.isFile() || st.dev !== id.dev || st.ino !== id.ino || st.size !== size || (st.mode & 0o077) !== 0 || st.nlink !== 1 || (uid !== undefined && st.uid !== uid))
+            return null;
+        const buf = Buffer.alloc(size);
+        let got = 0;
+        while (got < size) {
+            const n = fs.readSync(fd, buf, got, size - got, got);
+            if (n === 0)
+                break;
+            got += n;
+        }
+        return got === size ? buf : null;
+    }
+    catch {
+        return null;
+    }
+    finally {
+        if (fd !== null) {
+            try {
+                fs.closeSync(fd);
+            }
+            catch { /* ignore */ }
+        }
+    }
+}
+function checkPinned(keys) {
+    return Array.isArray(keys) && keys.length > 0 && keys.every((k) => k && typeof k.id === "string" && k.id !== "" && typeof k.key === "string" && Buffer.from(k.key, "base64").length === 32);
+}
+/**
+ * Signs one bridge file's update text. Order: arguments, the key FILE's checks, then (only then) the read; the key's public half must equal a pinned update key,
+ * which gives the key id; build the canonical text; sign; verify with the public half; return the .sig.json object. Nothing here returns or logs key material.
+ * @param a.updateKeys - the bridge's own pinned keys (id, 32 raw bytes as base64), never the checkout's file
+ * @param a.origin - the bridge's own UPDATE_ORIGIN
+ * @param a.served - sha256, size and version the bridge computed from git objects and re-checked
+ */
+function signBridge(a) {
+    const { served } = a;
+    if (typeof a.origin !== "string" || a.origin === "")
+        return fail("the update origin is not set");
+    if (!checkPinned(a.updateKeys))
+        return failSecret("this bridge has no usable pinned update keys");
+    if (!served || !HEX64.test(served.sha256) || !Number.isSafeInteger(served.size) || served.size <= 0 || !strictVersion(served.version))
+        return fail("the bytes to sign are not described correctly");
+    if (a.minBridge !== undefined && (typeof a.minBridge !== "string" || !DOTTED.test(a.minBridge)))
+        return fail("minBridge must be dotted numbers");
+    // --- the key file, before it is opened ---
+    const chk = keyFileCheck(a.keyPath, { platform: a.platform, uid: a.uid, home: a.home });
+    if (!chk.ok)
+        return chk;
+    const uid = a.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
+    const bytes = readKeyBytes(a.keyPath, chk.size, uid, chk);
+    if (!bytes)
+        return failSecret("the signing key file changed while it was read, or could not be read");
+    // --- the key object lives only in this block ---
+    let privateKey;
+    try {
+        privateKey = crypto.createPrivateKey(bytes);
+    }
+    catch {
+        return failSecret("the signing key file is not a private key this bridge can use");
+    }
+    finally {
+        bytes.fill(0);
+    }
+    if (privateKey.asymmetricKeyType !== "ed25519")
+        return failSecret("the signing key is not an ed25519 key");
+    const publicKey = crypto.createPublicKey(privateKey);
+    const raw = publicKey.export({ format: "der", type: "spki" }).subarray(ED25519_SPKI_PREFIX_LENGTH).toString("base64");
+    const pinned = a.updateKeys.find((k) => k.key === raw);
+    if (!pinned)
+        return failSecret("that key is not one of this bridge's pinned update keys");
+    const unsigned = {
+        version: served.version, sha256: served.sha256, size: served.size,
+        signedAt: (a.now ?? new Date()).toISOString().replace(/\.\d{3}Z$/, "Z"),
+        ...(a.minBridge ? { minBridge: a.minBridge } : {}),
+    };
+    const text = canonicalText({ origin: a.origin, ...unsigned });
+    const signature = crypto.sign(null, Buffer.from(text, "utf8"), privateKey).toString("base64");
+    if (!crypto.verify(null, Buffer.from(text, "utf8"), publicKey, Buffer.from(signature, "base64")))
+        return fail("the new signature did not verify");
+    return { ok: true, record: { ...unsigned, keyId: pinned.id, signature } };
+}
+// --- One signing at a time ---------------------------------------------------------------------------------------------
+/** Takes the sign lock (created with the exclusive flag, holding our pid). A lock whose process is gone, or older than 15 minutes, is freed. @returns a release function, or the reason */
+function acquireSignLock(file, o = {}) {
+    const alive = o.isAlive ?? ((pid) => { try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (e) {
+        return e.code === "EPERM";
+    } });
+    try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+    }
+    catch { /* the open says it */ }
+    // A state file: its folder must be ours alone (not a link, not writable by others), like the key's.
+    const up = parentsCheck(file, { platform: o.platform, uid: o.uid });
+    if (!up.ok)
+        return failSecret(`the signing lock's folder is not safe: ${up.reason}`);
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            const fd = fs.openSync(file, "wx", 0o600);
+            try {
+                // The descriptor must be the file the name shows now (same device and inode), or the name was swapped under us.
+                const a = fs.fstatSync(fd), b = fs.lstatSync(file);
+                if (b.isSymbolicLink() || a.dev !== b.dev || a.ino !== b.ino)
+                    return fail("the signing lock file is not the file that was made");
+                fs.writeSync(fd, String(process.pid));
+            }
+            finally {
+                fs.closeSync(fd);
+            }
+            return { ok: true, release: () => { try {
+                    fs.unlinkSync(file);
+                }
+                catch { /* ignore */ } } };
+        }
+        catch (e) {
+            if (e.code !== "EEXIST")
+                return fail("could not take the signing lock");
+            let stale = false, seen = "";
+            try {
+                seen = fs.readFileSync(file, "utf8");
+                const pid = Number(seen.trim());
+                const age = (o.now?.() ?? Date.now()) - fs.statSync(file).mtimeMs;
+                stale = !Number.isInteger(pid) || pid <= 0 || !alive(pid) || age > SIGN_LOCK_STALE_MS;
+            }
+            catch {
+                stale = true;
+            }
+            if (!stale)
+                return fail("another signing is running; try again when it has finished");
+            // Atomic takeover: the stale lock is MOVED to a name of our own (only one of two racing processes can move it), then looked at once more. If what we moved is
+            // not the lock we judged stale (another process had already replaced it, and we moved its fresh one), it is put back and we refuse.
+            const mine = `${file}.stale-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+            try {
+                fs.renameSync(file, mine);
+            }
+            catch {
+                continue;
+            } // someone else took it first: the next round opens or refuses
+            let moved = "";
+            try {
+                moved = fs.readFileSync(mine, "utf8");
+            }
+            catch { /* gone */ }
+            if (moved !== seen) {
+                try {
+                    fs.renameSync(mine, file);
+                }
+                catch {
+                    try {
+                        fs.unlinkSync(mine);
+                    }
+                    catch { /* ignore */ }
+                }
+                return fail("another signing is running; try again when it has finished");
+            }
+            try {
+                fs.unlinkSync(mine);
+            }
+            catch { /* ignore */ }
+        }
+    }
+    return fail("could not take the signing lock");
+}
+// --- The signing act -------------------------------------------------------------------------------------------------------
+/**
+ * The act after the person's confirmed card. Takes the sign lock, then within SIGN_TIMEOUT_MS: re-computes the bytes from git objects (`recompute`) and
+ * aborts BEFORE the key is read unless they equal the card's (B13/B17); then signs.
+ * @param a.recompute - runs the bytes computation again (signCommit.ts computeBytes); a failed run is a refusal
+ */
+async function signNow(a) {
+    if ((a.platform ?? process.platform) === "win32")
+        return fail("signing needs macOS on this version");
+    const lock = acquireSignLock(a.lockFile, { now: a.clock, isAlive: a.isAlive, platform: a.platform, uid: a.uid });
+    if (!lock.ok)
+        return lock;
+    let timer;
+    // The limit is a real stop, not only an answer: once it has run out, `cancelled` is set and the work checks it right before the key is opened, so nothing proceeds
+    // after the limit (the first design answered "took too long" while the orphaned work went on to read the key). The lock is released only when the work has stopped.
+    let cancelled = false;
+    const LATE = "signing took too long and was stopped; nothing was signed";
+    const work = (async () => {
+        const again = await a.recompute();
+        if (cancelled)
+            return fail(LATE);
+        if (!again.ok)
+            return again;
+        const s = again.served;
+        if (s.sha256 !== a.card.sha256 || s.size !== a.card.size || s.version !== a.card.version)
+            return fail("the bridge file changed after the card was made; ask again");
+        if (cancelled)
+            return fail(LATE);
+        // From here to the end is synchronous: the key is opened, used and dropped inside signBridge, with no step that can be cut off in the middle.
+        return signBridge({ keyPath: a.keyPath, updateKeys: a.updateKeys, origin: a.origin, served: s, now: a.now, minBridge: a.minBridge, platform: a.platform, uid: a.uid, home: a.home });
+    })();
+    const limit = new Promise((resolve) => { timer = setTimeout(() => { cancelled = true; resolve(fail(LATE)); }, a.timeoutMs ?? SIGN_TIMEOUT_MS); });
+    try {
+        return await Promise.race([work, limit]);
+    }
+    finally {
+        if (timer)
+            clearTimeout(timer);
+        if (cancelled)
+            void work.then(() => lock.release(), () => lock.release());
+        else
+            lock.release();
+    }
+}
+
+return { keyFileCheck, signNow };
+})();
+const { createSignBook } = (() => { /* inlined from src/signBook.ts by build-bridge.mjs; do not edit */
+/**
+ * The `bridge.sign` action (0.4.3, batch 3 step S5): the book that takes a code turn's request to sign a bridge release, makes the card, and carries it through the
+ * person's click and second click (a confirm button) to the signing. It is the sibling of the ship book in approvedActions.ts and follows its rules: the agent can only ASK; only a
+ * pairing made directly from the ship origin may ask or approve; the click does NOT sign, it opens a challenge (signConfirm.ts) that only the page can answer.
+ *
+ * Shape of one request: `checking` (the commit is fetched into the bridge's own bare cache and the bytes, the release anchor and the versions are worked out from git
+ * objects alone: signCommit.ts prepareSigning; no repository code runs and no worktree is made) -> `ready` (a card) -> approve -> `confirm` (a challenge; nothing runs)
+ * -> confirm from the page -> `running` (signNow: the bytes again from the cache, then the key) -> `done` with the result, or `refused`/`declined`/`expired`.
+ *
+ * This file imports only TYPES: the functions it uses are handed in (`ops`), so the build inlines it after the modules it works with without any link between them, and a
+ * test can run it on fakes. It never holds the key or a nonce: the result has the version, the hashes, the key id and the signature file's text.
+ */
+/** The kind name; approvedActions.ts has the exported SIGN_KIND for the registry (a name cannot be exported from both inlined files). */
+const SIGN_KIND = "bridge.sign";
+/** The one sentence for a computer that cannot sign right now (the local reason goes to the log only). */
+const CANNOT_SIGN = "this computer cannot sign; ask Kai";
+/** The projects whose chats may ask for it (the app's own project). */
+const SIGN_PROJECTS = ["GilbApp"];
+const MAX_CALLS_PER_TURN = 20;
+const MAX_KEPT = 50;
+const SHA40 = /^[0-9a-f]{40}$/;
+const REQUEST_ID = /^[0-9a-f]{24}$/;
+const sha256Hex = (s) => crypto.createHash("sha256").update(s, "utf8").digest("hex");
+const eq = (a, b) => crypto.timingSafeEqual(crypto.createHash("sha256").update(a).digest(), crypto.createHash("sha256").update(b).digest());
+function canon(v) {
+    if (Array.isArray(v))
+        return `[${v.map(canon).join(",")}]`;
+    if (v && typeof v === "object")
+        return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(",")}}`;
+    return JSON.stringify(v);
+}
+function createSignBook(o) {
+    const { ops, cfg } = o;
+    const now = o.now ?? (() => new Date());
+    const log = o.log ?? (() => { });
+    const platform = o.platform ?? process.platform;
+    const ttl = o.ttlMs ?? 10 * 60 * 1000;
+    const newId = o.newId ?? (() => crypto.randomBytes(12).toString("hex"));
+    const actions = new Map();
+    const calls = new Map();
+    const work = new Map();
+    /** Why this computer cannot sign right now, or "": the build gave no origin, keys, repository, platform repository, injector hash or live address; not macOS; the state folder is writable by a turn; or the key file fails the file checks. Asked afresh each time; the answer to a caller is always CANNOT_SIGN. */
+    function problem() {
+        if (!o.shipOrigin)
+            return "no ship origin is set in this build";
+        if (!o.updateOrigin || o.updateKeys.length === 0)
+            return "this build has no update origin or pinned update keys";
+        if (!cfg.remote)
+            return "no app repository address is set";
+        if (!cfg.platformRemote)
+            return "no GilbPlatformCode address is set";
+        if (!cfg.injector.sha256)
+            return "this build has no injector hash";
+        if (!cfg.gitPath)
+            return "no trusted git (/usr/bin/git, owned by root and not writable by others) was found";
+        if (!cfg.liveSigUrl)
+            return "no live signature address is set";
+        const k = ops.signKindOffered(platform);
+        if (!k.offered)
+            return k.reason;
+        const sp = o.stateProblem?.() ?? "";
+        if (sp)
+            return `state-folder: ${sp}`;
+        const f = ops.keyFileCheck(o.keyPath, { platform, home: o.keyHome });
+        return f.ok ? "" : `signing key: ${f.reason}`;
+    }
+    const cannot = (why, where) => { log(`bridge.sign refused (${where}): ${why}`); return CANNOT_SIGN; };
+    /** Ends a request: sets the state. Nothing is left on disk per request (the caches are shared). */
+    function end(a, status, reason) {
+        a.status = status;
+        if (reason)
+            a.reason = reason;
+        a.card = status === "done" ? a.card : undefined;
+    }
+    function sweep() {
+        const t = now().getTime();
+        for (const a of actions.values()) {
+            if ((a.status === "ready" || a.status === "checking") && t > a.exp)
+                end(a, "expired", "The request expired.");
+            // A challenge nobody answered in time has ended in the confirm book; the request ends with it (no second challenge).
+            if (a.status === "confirm" && ops.confirmBook.status(a.requestId).state === "ended")
+                end(a, "refused", ops.confirmBook.status(a.requestId).reason ?? "The confirmation did not happen in time; ask again.");
+        }
+        while (actions.size > MAX_KEPT) {
+            const old = [...actions.values()].find((a) => a.status !== "running" && a.status !== "ready" && a.status !== "checking" && a.status !== "confirm");
+            if (!old)
+                break;
+            actions.delete(old.requestId);
+            ops.confirmBook.close(old.requestId);
+        }
+    }
+    /** Runs the signing of a confirmed request in the background: the bytes again from the cache, then the key; the result (or the refusal) lands on the request. */
+    function startSigning(a) {
+        a.status = "running";
+        const served = a.served;
+        work.set(a.requestId, (async () => {
+            try {
+                const s = await ops.signNow({
+                    lockFile: o.lockFile, keyPath: o.keyPath, updateKeys: o.updateKeys, origin: o.updateOrigin, card: served, timeoutMs: o.signTimeoutMs, minBridge: o.minBridge,
+                    recompute: async () => {
+                        // Everything again from the sources: the hash, size and version AND the two versions must be the ones the person approved, or nothing is signed.
+                        const r = await ops.recomputeFresh(cfg, { sha: a.args.sha, version: a.args.version });
+                        if (!r.ok)
+                            return r;
+                        if (r.mainVersion !== a.mainVersion || r.liveVersion !== a.liveVersion)
+                            return { ok: false, reason: "the versions changed after the card was made; ask again" };
+                        return { ok: true, served: r.served };
+                    }, platform, home: o.keyHome, ...(o.now ? { now: o.now() } : {}),
+                });
+                // A reason that speaks of the key or the state files goes to the log only; the chat is told it was refused, nothing more.
+                if (!s.ok) {
+                    end(a, "refused", `${s.secret ? "the signing could not be completed" : s.reason} (nothing was signed)`);
+                    log(`bridge.sign: not signed: ${s.reason}`);
+                    return;
+                }
+                const text = `${JSON.stringify(s.record, null, 2)}\n`;
+                a.result = { requestId: a.requestId, kind: SIGN_KIND, version: s.record.version, sha256: s.record.sha256, headSha: a.args.sha, keyId: s.record.keyId, sigJson: text, sigJsonSha256: sha256Hex(text), verified: true };
+                // The audit line: what was signed and by which key id; never key material.
+                log(`bridge.sign: signed bridge ${s.record.version} sha256 ${s.record.sha256.slice(0, 12)} from ${a.args.sha.slice(0, 12)} with key ${s.record.keyId} for pairing ${sha256Hex(a.owner).slice(0, 8)}`);
+                end(a, "done");
+            }
+            catch (e) {
+                end(a, "refused", "signing failed (nothing was signed)");
+                log(`bridge.sign: signing failed: ${e.message}`);
+            }
+        })());
+    }
+    return {
+        /** Is signing possible on this computer right now? (for the tool list) */
+        offered() { return problem() === ""; },
+        /** Does this book know that request id (so the shared routes can send it here)? */
+        has(requestId) { return typeof requestId === "string" && actions.has(requestId); },
+        /** The request tool: only asks. Strict arguments, the same approver rule as a ship (the pairing's real origin is the ship origin), then the fetch and the bytes are made after this answers. */
+        request(args, s, callId) {
+            const made = (calls.get(callId) ?? 0) + 1;
+            if (calls.size >= 1000 && !calls.has(callId))
+                calls.delete(calls.keys().next().value);
+            calls.set(callId, made);
+            if (made > MAX_CALLS_PER_TURN)
+                return { ok: false, reason: `too many action requests in this turn (at most ${MAX_CALLS_PER_TURN}).` };
+            // B23: only a pairing that may approve may ask (a relay pairing needs its proof; one saved by an older bridge cannot give it). Ownership is true by construction here.
+            const why = problem();
+            const auth = releaseFor(s, o.shipOrigin ?? "", { keyHolder: why === "", ownsSession: true });
+            if (!auth.ok) {
+                if (auth.reason === "not-key-holder")
+                    return { ok: false, reason: cannot(why, "request"), code: auth.reason };
+                log(`bridge.sign request refused (${auth.reason}): this pairing may not ask.`);
+                return { ok: false, reason: auth.reason === "origin" ? "this pairing may not approve a signing, so it may not ask for one." : reasonSentence(auth.reason, "ask for a signing"), ...(auth.reason ? { code: auth.reason } : {}) };
+            }
+            if (!(o.projects ?? SIGN_PROJECTS).includes(s.projectId))
+                return { ok: false, reason: `a chat in project ${JSON.stringify(s.projectId)} may not request ${SIGN_KIND}.` };
+            const a0 = args && typeof args === "object" && !Array.isArray(args) ? args : null;
+            const keys = a0 ? Object.keys(a0) : [];
+            const need = ["branch", "sha", "version"];
+            if (!a0 || need.some((k) => !keys.includes(k)) || keys.some((k) => ![...need, "sha256"].includes(k)))
+                return { ok: false, reason: "the arguments must be exactly: branch, sha, version (and optionally sha256)." };
+            const bad = ops.checkBranch(a0.branch) ?? ops.checkSha(a0.sha) ?? ops.checkVersionArg(a0.version) ?? (a0.sha256 === undefined ? null : ops.checkSha256(a0.sha256));
+            if (bad)
+                return { ok: false, reason: bad };
+            sweep();
+            for (const x of actions.values())
+                if (["ready", "checking", "confirm", "running"].includes(x.status) && x.projectId === s.projectId)
+                    return { ok: false, reason: "another signing request is already waiting or running for this project." };
+            const requestId = newId();
+            const a = {
+                requestId, args: { branch: a0.branch, sha: a0.sha, version: a0.version, ...(a0.sha256 !== undefined ? { sha256: a0.sha256 } : {}) },
+                projectId: s.projectId, sessionId: s.sessionId, owner: s.owner, status: "checking", createdAt: now().toISOString(), exp: now().getTime() + ttl, hash: "",
+                nonce: (o.newNonce ?? (() => crypto.randomBytes(32).toString("hex")))(), used: false,
+            };
+            actions.set(requestId, a);
+            work.set(requestId, (async () => {
+                let r;
+                try {
+                    r = await ops.prepareSigning(cfg, { branch: a.args.branch, sha: a.args.sha, version: a.args.version, sha256: a.args.sha256 });
+                }
+                catch (e) {
+                    r = { ok: false, reason: `the check could not run: ${e.message}` };
+                }
+                if (a.status !== "checking")
+                    return; // cancelled or expired while the checks ran: that stands
+                if (!r.ok) {
+                    a.status = "refused";
+                    a.reason = r.reason;
+                    return;
+                }
+                a.served = r.served;
+                a.release = r.release;
+                a.mainVersion = r.mainVersion;
+                a.liveVersion = r.liveVersion;
+                a.exp = now().getTime() + ttl;
+                // The hash binds the card to this request, this session, the commit, the version and the bridge's own hash of the bytes, with a one-use nonce.
+                a.hash = sha256Hex(canon({ kind: SIGN_KIND, args: a.args, project: a.projectId, session: a.sessionId, head: a.args.sha, version: a.args.version, sha256: r.served.sha256, size: r.served.size, main: r.mainVersion, live: r.liveVersion, release: r.release.platformCommit, nonce: a.nonce, exp: a.exp }));
+                a.card = {
+                    requestId, kind: SIGN_KIND, project: a.projectId, session: a.sessionId, branch: a.args.branch, headSha: a.args.sha.slice(0, 12), version: a.args.version,
+                    sha256: r.served.sha256, sha8: r.served.sha256.slice(0, 8), size: r.served.size, liveVersion: r.liveVersion, mainVersion: r.mainVersion,
+                    release: `SOURCE ${r.release.platformCommit.slice(0, 12)} is the newest bridge build on GilbPlatformCode main (${a.args.version}); all ${r.release.files} files of the vendored package equal that commit's`,
+                    expiresAt: new Date(a.exp).toISOString(), hash: a.hash, buttons: ["Yes, sign", "No"],
+                };
+                a.status = "ready";
+            })());
+            return { ok: true, requestId, status: "pending" };
+        },
+        /** TEST/INTERNAL: resolves when a request's checks (or run) have finished. */
+        async settled(requestId) {
+            if (requestId)
+                await work.get(requestId);
+        },
+        /** What `action_status` shows: the state and, at the end, the result. Never a nonce or the hash. Only the session's own owner sees it. */
+        status(requestId, owner) {
+            sweep();
+            const a = typeof requestId === "string" ? actions.get(requestId) : undefined;
+            if (!a || a.owner !== owner)
+                return { status: "unknown" };
+            return { status: a.status, ...(a.reason ? { reason: a.reason } : {}), ...(a.result ? { result: a.result } : {}) };
+        },
+        /** The cards of this owner's requests that are ready, confirming, running or done: what the app shows. */
+        cards(owner) {
+            sweep();
+            return [...actions.values()].filter((a) => a.owner === owner && a.card && ["ready", "confirm", "running", "done"].includes(a.status)).map((a) => ({ card: a.card, status: a.status, ...(a.result ? { result: a.result } : {}) }));
+        },
+        /**
+         * The person's click. Checks in order: this computer can sign, the pairing's origin is the ship origin, the pairing owns the request, it is ready and unexpired and
+         * unused, the hash is the one shown, and no other signing is under way. It does NOT sign: it opens the challenge (the page shows the nonce's request and the first 8 hex
+         * of the hash, and the page sends those 8 back with the nonce when the person clicks its confirm button). The hash is spent here.
+         */
+        async approve(requestId, hash, who) {
+            sweep();
+            const a = typeof requestId === "string" && REQUEST_ID.test(requestId) ? actions.get(requestId) : undefined;
+            const why = problem();
+            const auth = releaseFor(who, o.shipOrigin ?? "", { keyHolder: why === "", ownsSession: a !== undefined && a.owner === who.owner });
+            if (!auth.ok) {
+                if (auth.reason === "not-key-holder")
+                    return { ok: false, status: 403, error: cannot(why, "approval"), code: auth.reason };
+                log(`bridge.sign approval refused (${auth.reason}).`);
+                if (auth.reason === "not-owner")
+                    return { ok: false, status: 404, error: "No such pending request.", code: auth.reason };
+                return { ok: false, status: 403, error: "This page may not approve a signing.", ...(auth.reason ? { code: auth.reason } : {}) };
+            }
+            if (!a)
+                return { ok: false, status: 404, error: "No such pending request." };
+            if (a.status === "expired")
+                return { ok: false, status: 410, error: "The request expired. Ask again." };
+            if (a.status !== "ready" || a.used || !a.card || !a.served)
+                return { ok: false, status: a.status === "checking" ? 409 : 404, error: a.status === "checking" ? "The checks have not finished yet." : "No such pending request." };
+            if (typeof hash !== "string" || !eq(a.hash, hash))
+                return { ok: false, status: 409, error: "The request is not the one that was shown." };
+            for (const x of actions.values())
+                if (x.status === "confirm" || x.status === "running")
+                    return { ok: false, status: 409, error: "Another signing is under way." };
+            a.used = true;
+            ops.confirmBook.open(a.requestId, a.served.sha256);
+            const ch = ops.confirmBook.approve(a.requestId, { pairingId: who.owner });
+            if (!ch.ok) {
+                end(a, "refused", ch.reason);
+                return { ok: false, status: 409, error: ch.reason };
+            }
+            a.status = "confirm";
+            return { ok: true, status: "confirm", challengeId: ch.challengeId, nonce: ch.nonce, notBefore: ch.notBefore, expiresAt: ch.expiresAt, sha8: a.served.sha256.slice(0, 8) };
+        },
+        /**
+         * The second click (the confirm button). `channel` is set by the route that calls this ("page"); no chat tool reaches it, and the confirm book refuses anything else. Any failure
+         * ENDS the request (no second challenge). A pass runs the signing (the bytes again, then the key) and the result is read with status.
+         */
+        async confirm(requestId, challengeId, nonce, sha8, who, channel) {
+            sweep();
+            const a = typeof requestId === "string" && REQUEST_ID.test(requestId) ? actions.get(requestId) : undefined;
+            // The second step is proven on its own request, and by the same pairing that made the first (ownership is the pairing's key).
+            const auth = releaseFor(who, o.shipOrigin ?? "", { keyHolder: problem() === "", ownsSession: a !== undefined && a.owner === who.owner });
+            if (!auth.ok) {
+                log(`bridge.sign confirmation refused (${auth.reason}).`);
+                if (auth.reason === "not-owner")
+                    return { ok: false, status: 404, error: "No such pending request.", code: auth.reason };
+                return { ok: false, status: 403, error: "This page may not confirm a signing.", ...(auth.reason ? { code: auth.reason } : {}) };
+            }
+            if (!a)
+                return { ok: false, status: 404, error: "No such pending request." };
+            if (a.status !== "confirm" || !a.served)
+                return { ok: false, status: 409, error: "No confirmation is waiting for this request." };
+            const r = ops.confirmBook.confirm(a.requestId, String(challengeId), String(nonce), String(sha8), { pairingId: who.owner, channel });
+            if (!r.ok) {
+                end(a, "refused", `${r.reason} (the request ended; a new request is needed)`);
+                log(`bridge.sign confirmation refused: ${r.reason}`);
+                return { ok: false, status: 403, error: r.reason };
+            }
+            startSigning(a);
+            return { ok: true, status: "running" };
+        },
+        /** The person's "no", or a cancel of a request still being checked (its owner only). */
+        decline(requestId, owner) {
+            const a = typeof requestId === "string" ? actions.get(requestId) : undefined;
+            if (!a || a.owner !== owner || (a.status !== "ready" && a.status !== "checking" && a.status !== "confirm"))
+                return false;
+            a.used = true;
+            ops.confirmBook.close(a.requestId);
+            end(a, "declined");
+            return true;
+        },
+        /** The turn that asked is over: its call count is dropped. */
+        endTurn(callId) { calls.delete(callId); },
+    };
+}
+
+return { createSignBook };
+})();
+const { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin } = (() => { /* inlined from src/bridgeInject.ts by build-bridge.mjs; do not edit */
+/**
+ * The injector: the one pure function that decides the exact bytes a host serves as its bridge file (the bridge source with its host-written lines set).
+ *
+ * WHY IT IS ITS OWN FILE: two programs must run the SAME injector. The Vite plugin (vitePlugin.ts) serves and emits the file with it, and the running bridge
+ * (bridge.sign, signCommit.ts) works out the hash of the next file with it. scripts/build-bridge.mjs inlines this file as one marked block into both
+ * bridge.mjs and vite-plugin.mjs, and writes the block's sha256 into bridge.mjs (INJECTOR_SHA256). Injector skew rule: a bridge signs a pull request's vendored
+ * package only if the package's vite-plugin.mjs holds a block with that same sha256; if not, it refuses with "injector changed - install a bridge release with it
+ * first". The names this file exports are listed in the import lines of bridge.ts and vitePlugin.ts, which must be identical.
+ *
+ * Imports: none. `normalizeOrigin`, which the injector calls, lives here too, so the hash covers everything the injector runs (bridge.ts and the plugin export it from here).
+ */
+/**
+ * One browser origin the person is allowing, checked strictly: `https://host[:port]`, or `http://` for this computer only
+ * (localhost, 127.0.0.1, [::1]). No path, no query, no wildcard, no credentials. Returns the canonical origin string.
+ * Throws an Error whose message is a sentence for the person. ⛔ There is no way to say "any origin".
+ */
+function normalizeOrigin(input) {
+    const raw = String(input ?? "").trim();
+    if (raw.includes('"'))
+        throw new Error(`${JSON.stringify(raw)} is not an origin: an origin never contains a quote mark.`);
+    if (!raw || raw.includes("*"))
+        throw new Error(`"${raw}" is not an origin. Use the exact address of the app, for example https://app.example.com (no wildcard).`);
+    let u;
+    try {
+        u = new URL(raw);
+    }
+    catch {
+        throw new Error(`"${raw}" is not an origin. Use the exact address of the app, for example https://app.example.com.`);
+    }
+    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+    if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) {
+        throw new Error(`"${raw}" must be https:// (http:// is accepted only for localhost, 127.0.0.1 and [::1]).`);
+    }
+    if (u.username || u.password || u.search || u.hash || (u.pathname !== "/" && u.pathname !== "")) {
+        throw new Error(`"${raw}" is not an origin: give only scheme, host and port, for example ${u.origin}.`);
+    }
+    if (raw.replace(/\/+$/, "") !== u.origin) {
+        throw new Error(`"${raw}" is not written the plain way (lower case, no default port). Write it as ${u.origin}.`);
+    }
+    return u.origin;
+}
+const DEFAULT_LINE = /^export const DEFAULT_ALLOWED_ORIGINS = \[\];$/gm;
+/**
+ * The bridge source with `DEFAULT_ALLOWED_ORIGINS` set to the given origins. Each origin is checked with the bridge's own
+ * `normalizeOrigin` (and must already be written the way it returns it). Throws if the one line is not found exactly once.
+ */
+function injectDefaultAllowedOrigins(source, origins = []) {
+    for (const o of origins) {
+        if (normalizeOrigin(o) !== o)
+            throw new Error(`"${o}" is not written the plain way.`);
+    }
+    const found = source.match(DEFAULT_LINE)?.length ?? 0;
+    if (found !== 1)
+        throw new Error(`Expected the line "export const DEFAULT_ALLOWED_ORIGINS = [];" exactly once in the bridge file, found ${found}.`);
+    const line = `export const DEFAULT_ALLOWED_ORIGINS = [${origins.map((o) => JSON.stringify(o)).join(", ")}];`;
+    return source.replace(DEFAULT_LINE, () => line);
+}
+const UPDATE_ORIGIN_LINE = /^export const UPDATE_ORIGIN = "";$/gm;
+const SHIP_ORIGIN_LINE = /^export const SHIP_ORIGIN = "";$/gm;
+const UPDATE_KEYS_LINE = /^export const UPDATE_KEYS = \[\];$/gm;
+const GILBAPP_REMOTE_LINE = /^export const GILBAPP_REMOTE = "";$/gm;
+const LIVE_SIG_URL_LINE = /^export const LIVE_SIG_URL = "";$/gm;
+const PLATFORM_REMOTE_LINE = /^export const PLATFORM_REMOTE = "";$/gm;
+const KEY_ID = /^[a-z0-9-]{1,32}$/;
+const KEY_B64 = /^[A-Za-z0-9+/]{43}=$/;
+/** An https address with no credentials, no spaces and no leading dash, or a thrown error naming `what`. */
+function checkHttpsAddress(v, what) {
+    let u = null;
+    try {
+        u = new URL(v);
+    }
+    catch { /* refused below */ }
+    if (!u || u.protocol !== "https:" || u.username !== "" || u.password !== "" || /\s/.test(v) || v.startsWith("-"))
+        throw new Error(`${what} "${v}" must be an https address with no credentials, for example https://app.example.test/repo.git.`);
+    return v;
+}
+/** Throws a clear error for a bad update origin or key list. Returns the plain values to write. */
+function checkUpdateOptions(o) {
+    let origin = "";
+    if (o.updateOrigin !== undefined && o.updateOrigin !== "") {
+        let u = null;
+        try {
+            u = new URL(o.updateOrigin);
+        }
+        catch {
+            /* refused below */
+        }
+        if (!u || u.protocol !== "https:" || u.origin !== o.updateOrigin)
+            throw new Error(`updateOrigin "${o.updateOrigin}" must be an https origin with no path, for example https://app.example.test.`);
+        origin = o.updateOrigin;
+    }
+    const keys = [];
+    const seen = new Set();
+    for (const k of o.updateKeys ?? []) {
+        if (!k || typeof k.id !== "string" || !KEY_ID.test(k.id))
+            throw new Error(`updateKeys: the id ${JSON.stringify(k?.id)} must be 1 to 32 characters of a-z, 0-9 and dash.`);
+        if (seen.has(k.id))
+            throw new Error(`updateKeys: the id "${k.id}" is listed twice.`);
+        seen.add(k.id);
+        if (typeof k.key !== "string" || !KEY_B64.test(k.key) || Buffer.from(k.key, "base64").length !== 32 || Buffer.from(k.key, "base64").toString("base64") !== k.key)
+            throw new Error(`updateKeys: the key "${k.id}" must be 32 raw bytes written as base64.`);
+        keys.push({ id: k.id, key: k.key });
+    }
+    return { origin, keys };
+}
+const replaceOnce = (source, re, shown, line) => {
+    const found = source.match(re)?.length ?? 0;
+    if (found !== 1)
+        throw new Error(`Expected the line "${shown}" exactly once in the bridge file, found ${found}.`);
+    return source.replace(re, () => line);
+};
+/**
+ * The exact bytes a build serves: the bridge source with its three injected lines set. `DEFAULT_ALLOWED_ORIGINS` as before;
+ * `UPDATE_ORIGIN` and `UPDATE_KEYS` from `updateOrigin` and `updateKeys` (absent: left empty). Values are written with JSON.stringify.
+ * Every line must be found exactly once, and every input is checked, or this throws. Pure: a signing script calls it to get the same bytes.
+ */
+function injectBridge(source, o = {}) {
+    const { origin, keys } = checkUpdateOptions(o);
+    let out = injectDefaultAllowedOrigins(source, o.allowedOrigins ?? []);
+    if (o.shipOrigin !== undefined && o.shipOrigin !== "") {
+        let u = null;
+        try {
+            u = new URL(o.shipOrigin);
+        }
+        catch { /* refused below */ }
+        if (!u || u.protocol !== "https:" || u.origin !== o.shipOrigin)
+            throw new Error(`shipOrigin "${o.shipOrigin}" must be an https origin with no path, for example https://app.example.test.`);
+        out = replaceOnce(out, SHIP_ORIGIN_LINE, 'export const SHIP_ORIGIN = "";', `export const SHIP_ORIGIN = ${JSON.stringify(o.shipOrigin)};`);
+    }
+    if (o.signRemote !== undefined && o.signRemote !== "")
+        out = replaceOnce(out, GILBAPP_REMOTE_LINE, 'export const GILBAPP_REMOTE = "";', `export const GILBAPP_REMOTE = ${JSON.stringify(checkHttpsAddress(o.signRemote, "signRemote"))};`);
+    if (o.liveSigUrl !== undefined && o.liveSigUrl !== "")
+        out = replaceOnce(out, LIVE_SIG_URL_LINE, 'export const LIVE_SIG_URL = "";', `export const LIVE_SIG_URL = ${JSON.stringify(checkHttpsAddress(o.liveSigUrl, "liveSigUrl"))};`);
+    if (o.platformRemote !== undefined && o.platformRemote !== "")
+        out = replaceOnce(out, PLATFORM_REMOTE_LINE, 'export const PLATFORM_REMOTE = "";', `export const PLATFORM_REMOTE = ${JSON.stringify(checkHttpsAddress(o.platformRemote, "platformRemote"))};`);
+    out = replaceOnce(out, UPDATE_ORIGIN_LINE, 'export const UPDATE_ORIGIN = "";', `export const UPDATE_ORIGIN = ${JSON.stringify(origin)};`);
+    out = replaceOnce(out, UPDATE_KEYS_LINE, "export const UPDATE_KEYS = [];", `export const UPDATE_KEYS = ${JSON.stringify(keys)};`);
+    return out;
+}
+
+return { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin };
+})();
+const { RENDER_PDF_TOOL, renderPdf, renderPdfDescription, renderPdfSchema } = (() => { /* inlined from src/renderPdf.ts by build-bridge.mjs; do not edit */
+/**
+ * render_pdf (0.5.2): the bridge, which runs OUTSIDE the OS sandbox, prints one HTML file of a project to a PDF with the person's own Google Chrome.
+ *
+ * WHY the bridge does it: Chrome cannot start inside the sandbox (Seatbelt blocks its Mach ports and its singleton socket), and the sandbox is not widened.
+ * So the agent asks, and the bridge prints. WHY it is locked down: the bridge is outside the sandbox, so the HTML (written by the agent, or fetched by it) must
+ * not be able to reach anything the sandbox keeps from the agent: no file:// page, no network, no local server, nothing outside a private copy of its own folder.
+ *
+ * How the lock works, in order: the file is checked (a plain .html inside the project, not a protected place); its folder tree is COPIED into a folder the
+ * bridge owns; ONE tiny http server on 127.0.0.1 acts as Chrome's PROXY (never as a page origin) and answers only GET/HEAD for the fake host report.invalid under
+ * a random token, from that copy; everything else, CONNECT included, is 403. Chrome is told to send even loopback through the proxy, and to resolve no name.
+ *
+ * Everything here is pure or takes its effects as arguments, so a test can drive each part. bridge.ts only wires it (the tool, the budget, the log line).
+ * Build note: scripts/build-bridge.mjs inlines this file into bridge/bridge.mjs; it may import only node built-ins that bridge.ts already has in scope.
+ */
+/** The tool's name, as the agent sees it. */
+const RENDER_PDF_TOOL = "render_pdf";
+/** Every cap in one place, so a test can lower one and a refusal can name it. */
+const RENDER_LIMITS = {
+    htmlBytes: 20 * 1024 * 1024,
+    files: 500,
+    copyBytes: 50 * 1024 * 1024,
+    depth: 6,
+    pdfBytes: 100 * 1024 * 1024,
+    timeoutMs: 60_000,
+    virtualTimeMs: 10_000,
+    nameMax: 80,
+    suffixMax: 50,
+};
+/** The fake host the page lives on. ".invalid" never resolves (RFC 6761), so even a leak past the proxy has nowhere to go. */
+const RENDER_HOST = "report.invalid";
+const NAME_OK = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,79}$/;
+/** What the agent reads (the tool list). */
+const renderPdfDescription = "Make a PDF from an HTML file in this project. The bridge prints it with Google Chrome outside the sandbox, with no network: the page can use only files from its own folder (CSS, images, fonts, scripts); anything from the internet does not load, so inline or copy it into the folder. Scripts do not run in the page: draw charts as inline SVG or CSS. The PDF is saved in reports/ and never overwrites a file. Use this instead of running Chrome, Playwright, WeasyPrint or pandoc yourself: they cannot run in the sandbox.";
+const renderPdfSchema = {
+    type: "object", additionalProperties: false, required: ["file"],
+    properties: {
+        file: { type: "string", description: "Path of an .html or .htm file, relative to the project folder or absolute inside it." },
+        name: { type: "string", description: "Base name of the PDF (letters, digits, dot, dash, underscore; 1 to 80 characters; no leading dot). Default: the HTML file's name." },
+    },
+};
+/** One refusal: one plain sentence, shown to the agent as an error. */
+class RenderRefusal extends Error {
+}
+const refuse = (m) => { throw new RenderRefusal(m); };
+// ---- step 1: the file ----------------------------------------------------------------------------------------------------
+const insideDir = (child, dir) => child === dir || child.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep);
+/** The base name of the PDF: the given one, checked; or, when none was given, the HTML's own name with every other character turned into "-". */
+function pdfName(given, htmlBase) {
+    if (given !== undefined) {
+        // An explicit name is checked, never cleaned up: the agent is told what is allowed rather than getting a different name than it asked for.
+        if (typeof given !== "string" || !NAME_OK.test(given))
+            return refuse("The name may use only letters, digits, dot, dash and underscore, 1 to 80 characters, and may not start with a dot.");
+        return given;
+    }
+    const stem = htmlBase.replace(/\.[^.]*$/, "").replace(/[^A-Za-z0-9._-]/g, "-").replace(/^[.-]+/, "").slice(0, RENDER_LIMITS.nameMax);
+    return stem === "" ? "report" : stem;
+}
+/** Resolve `file` against the project, and refuse anything but a plain HTML file inside it that is not a protected place. */
+function checkHtml(project, file, protectedHit, limits = RENDER_LIMITS) {
+    if (typeof file !== "string" || file === "" || file.includes("\0"))
+        return refuse("Give the path of an .html file in this project.");
+    let projectReal;
+    try {
+        projectReal = fs.realpathSync.native(project);
+    }
+    catch {
+        return refuse("The project folder is not there.");
+    }
+    const lex = path.resolve(project, file);
+    let lst;
+    try {
+        lst = fs.lstatSync(lex);
+    }
+    catch {
+        return refuse("That file does not exist.");
+    }
+    // The file itself may not be a link: a link inside the project that points out is the classic way to make the bridge read what the sandbox may not.
+    if (lst.isSymbolicLink())
+        return refuse("That file is a link; give the real file.");
+    if (!lst.isFile())
+        return refuse("That is not a regular file.");
+    let real;
+    try {
+        real = fs.realpathSync.native(lex);
+    }
+    catch {
+        return refuse("That file does not exist.");
+    }
+    // A link in a FOLDER above the file is caught here: the real place must still be inside the project's real place.
+    if (!insideDir(real, projectReal) || real === projectReal)
+        return refuse("The file must be inside the project folder.");
+    const hit = protectedHit(lex) ?? protectedHit(real);
+    if (hit)
+        return refuse(`This place is protected: ${hit}.`);
+    if (!/\.html?$/i.test(real))
+        return refuse("Only an .html or .htm file can be printed.");
+    if (path.basename(real).startsWith("."))
+        return refuse("The HTML file's name may not start with a dot.");
+    if (lst.size > limits.htmlBytes)
+        return refuse(`The HTML file is larger than ${limits.htmlBytes / (1024 * 1024)} MB.`);
+    return { real, project: projectReal, size: lst.size };
+}
+// ---- step 2: the copy ----------------------------------------------------------------------------------------------------
+/** macOS: refuse a link in ANY part of the path (used INSTEAD of O_NOFOLLOW: together they give EINVAL). Same constant as the preview copy. */
+const O_NOFOLLOW_ANY = process.platform === "darwin" ? 0x20000000 : 0;
+/**
+ * Copy the HTML file and the regular files of its own folder tree into `dest` (a new folder the bridge owns). Links, dotfiles, dot-folders, node_modules and
+ * hard-linked files are skipped, never followed. WHY a copy and WHY open without following links: the agent may swap a file for a link while this runs, and
+ * the bridge is outside the sandbox. Over a cap: refuse, and name the cap.
+ */
+function copySite(htmlReal, dest, limits = RENDER_LIMITS) {
+    const srcRoot = path.dirname(htmlReal);
+    fs.mkdirSync(dest, { recursive: true, mode: 0o700 });
+    let files = 0;
+    let bytes = 0;
+    const changed = () => new RenderRefusal("The folder changed while it was being copied. Try again.");
+    const copyOne = (src, to, lst) => {
+        const fd = fs.openSync(src, fs.constants.O_RDONLY | (O_NOFOLLOW_ANY || (fs.constants.O_NOFOLLOW ?? 0)));
+        let out = -1;
+        try {
+            const st = fs.fstatSync(fd);
+            if (!st.isFile() || st.dev !== lst.dev || st.ino !== lst.ino)
+                throw changed();
+            if (st.nlink > 1)
+                return; // a hard link may be a second name for a file outside the project
+            if (!insideDir(fs.realpathSync.native(src), srcRoot))
+                throw changed();
+            out = fs.openSync(to, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+            const buf = Buffer.allocUnsafe(64 * 1024);
+            for (;;) {
+                const n = fs.readSync(fd, buf, 0, buf.length, null);
+                if (n === 0)
+                    break;
+                // Counted as it is read, not from the size: a file that grows while it is copied still meets the cap.
+                bytes += n;
+                if (bytes > limits.copyBytes)
+                    throw new RenderRefusal(`The folder is larger than ${limits.copyBytes / (1024 * 1024)} MB (the size cap).`);
+                fs.writeSync(out, buf, 0, n);
+            }
+            files += 1;
+            if (files > limits.files)
+                throw new RenderRefusal(`The folder holds more than ${limits.files} files (the file-count cap).`);
+        }
+        finally {
+            fs.closeSync(fd);
+            if (out >= 0)
+                fs.closeSync(out);
+        }
+    };
+    const walk = (from, to, depth) => {
+        if (depth > limits.depth)
+            throw new RenderRefusal(`The folder is nested deeper than ${limits.depth} levels (the depth cap).`);
+        fs.mkdirSync(to, { recursive: true, mode: 0o700 });
+        for (const e of fs.readdirSync(from, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+            // .pdf: reports/ collects every PDF this tool makes; copied, they would soon fill the size cap and refuse every later run. A page never needs one.
+            if (e.name.startsWith(".") || e.name === "node_modules" || /\.pdf$/i.test(e.name))
+                continue;
+            const src = path.join(from, e.name);
+            const lst = fs.lstatSync(src);
+            if (lst.isSymbolicLink())
+                continue;
+            if (lst.isDirectory())
+                walk(src, path.join(to, e.name), depth + 1);
+            else if (lst.isFile())
+                copyOne(src, path.join(to, e.name), lst);
+        }
+    };
+    try {
+        walk(srcRoot, dest, 0);
+    }
+    catch (e) {
+        if (e instanceof RenderRefusal)
+            throw e;
+        throw changed(); // a file or folder vanished or turned into a link under the copy
+    }
+    const entry = path.basename(htmlReal);
+    if (!fs.lstatSync(path.join(dest, entry), { throwIfNoEntry: false })?.isFile())
+        return refuse("The HTML file could not be copied (it may be a hard link).");
+    return { root: dest, entry, files, bytes };
+}
+// ---- step 3: the proxy ----------------------------------------------------------------------------------------------------
+const MIME = {
+    html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", svg: "image/svg+xml",
+    png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", otf: "font/otf",
+    json: "application/json; charset=utf-8",
+};
+const mimeOf = (file) => MIME[path.extname(file).slice(1).toLowerCase()] ?? "application/octet-stream";
+/**
+ * The second layer behind "no scripts" (--blink-settings=scriptEnabled=false): even if a script ran, it could not run, connect or start a worker. Images, styles and fonts stay
+ * allowed; they can only reach the proxy anyway. WHY both: WebRTC (STUN/TURN over UDP) goes around the proxy and carried page text out (QA of PR 331, D1); a page with no script has no
+ * RTCPeerConnection, fetch, WebSocket or timer.
+ * frame-src and child-src 'self': a data:, blob: or about:srcdoc frame could hold its own document, which might not inherit this policy.
+ */
+const PAGE_CSP = "script-src 'none'; connect-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'self'; child-src 'self'";
+/**
+ * Start the one proxy. It answers ONLY GET and HEAD with an absolute address whose host is exactly report.invalid and whose path starts with /<token>/ and leads
+ * to a regular file inside the copy. Everything else is 403, and nothing says why (a page must learn nothing from a refusal).
+ */
+function startProxy(copyRoot, token, record) {
+    const rootWithSep = copyRoot.endsWith(path.sep) ? copyRoot : copyRoot + path.sep;
+    /** The file this address maps to, or null. The decoded path is checked, not only the raw one: %2e%2e is `..` too. */
+    const fileFor = (raw) => {
+        let u;
+        try {
+            u = new URL(raw);
+        }
+        catch {
+            return null;
+        }
+        if (u.protocol !== "http:" || u.host !== RENDER_HOST || u.username !== "" || u.password !== "")
+            return null;
+        const prefix = `/${token}/`;
+        if (!u.pathname.startsWith(prefix))
+            return null;
+        let rel;
+        try {
+            rel = decodeURIComponent(u.pathname.slice(prefix.length));
+        }
+        catch {
+            return null;
+        }
+        if (rel === "" || rel.includes("\0") || rel.includes("\\"))
+            return null;
+        const segs = rel.split("/");
+        if (segs.some((s) => s === ".." || s === "." || s === ""))
+            return null;
+        const file = path.join(copyRoot, ...segs);
+        if (!file.startsWith(rootWithSep))
+            return null;
+        return file;
+    };
+    const server = http.createServer((req, res) => {
+        const method = req.method ?? "";
+        const raw = req.url ?? "";
+        // The log keeps the host and path with the token cut out; never the whole address.
+        let host = "";
+        let shown = "";
+        try {
+            const u = new URL(raw);
+            host = u.host;
+            shown = u.pathname.split(token).join("<token>");
+        }
+        catch {
+            shown = "(not an address)";
+        }
+        const done = (status, allowed) => { record?.push({ method, host, path: shown, status, allowed }); };
+        const no = () => { done(403, false); res.writeHead(403, { "content-type": "text/plain", "cache-control": "no-store" }); res.end("no"); };
+        if (method !== "GET" && method !== "HEAD")
+            return no();
+        const file = fileFor(raw);
+        if (!file)
+            return no();
+        fs.promises.lstat(file).then((st) => {
+            if (!st.isFile())
+                return no();
+            return fs.promises.readFile(file).then((data) => {
+                done(200, true);
+                res.writeHead(200, { "content-type": mimeOf(file), "content-length": data.length, "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": PAGE_CSP });
+                res.end(method === "HEAD" ? undefined : data);
+            });
+        }).catch(() => no());
+    });
+    // CONNECT is how a browser asks a proxy for https or a websocket: refused outright, so neither can work.
+    server.on("connect", (req, socket) => {
+        record?.push({ method: "CONNECT", host: String(req.url ?? ""), path: "", status: 403, allowed: false });
+        socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+    });
+    // An upgrade request (websocket without CONNECT) gets the same.
+    server.on("upgrade", (req, socket) => {
+        record?.push({ method: req.method ?? "", host: "", path: "(upgrade)", status: 403, allowed: false });
+        socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+    });
+    server.on("clientError", (_e, socket) => { socket.destroy(); });
+    return new Promise((resolve, reject) => {
+        server.once("error", reject);
+        // 127.0.0.1 and port 0: loopback only, a port the system picks.
+        server.listen(0, "127.0.0.1", () => {
+            resolve({
+                port: server.address().port,
+                close: () => new Promise((r) => { server.close(() => r()); server.closeAllConnections(); }),
+            });
+        });
+    });
+}
+// ---- step 4 and 5: Chrome ----------------------------------------------------------------------------------------------------
+/** The Chrome to use, found without downloading anything; null when there is none. A Windows computer is refused by the caller first. */
+function findChrome(platform, pathEnv, executable) {
+    if (platform === "darwin") {
+        for (const p of ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"])
+            if (executable(p))
+                return p;
+        return null;
+    }
+    for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
+        for (const dir of pathEnv.split(path.delimiter)) {
+            if (!dir)
+                continue;
+            const p = path.join(dir, name);
+            if (executable(p))
+                return p;
+        }
+    }
+    return null;
+}
+const isExecutable = (p) => { try {
+    fs.accessSync(p, fs.constants.X_OK);
+    return fs.statSync(p).isFile();
+}
+catch {
+    return false;
+} };
+/** The arguments, exactly. Each one is here for a reason; see the comments. */
+function chromeArgs(o) {
+    return [
+        "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions",
+        // A fresh profile must never touch the macOS Keychain or show a Keychain prompt: a mock keychain, and Chrome's own basic password store.
+        "--use-mock-keychain", "--password-store=basic",
+        // No background traffic of Chrome's own (updates, sync, translate, hints): the only traffic is the page's, and that goes to the proxy.
+        "--disable-background-networking", "--disable-sync", "--disable-component-update", "--disable-features=Translate,MediaRouter,OptimizationHints",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        // NOT here: --blink-settings=scriptEnabled=false. Measured 2026-11-30: with it headless Chrome never writes the PDF ("Chrome did not make a PDF"). No scripts is done by the
+        // proxy's content-security-policy header instead (PAGE_CSP).
+        `--proxy-server=http://127.0.0.1:${o.proxyPort}`,
+        // "<-loopback>" REMOVES Chrome's built-in rule that loopback skips the proxy, so 127.0.0.1 and localhost also reach our proxy and get a 403.
+        "--proxy-bypass-list=<-loopback>",
+        // No name resolves: a page cannot reach a host that way even if something slipped past the proxy. EXCLUDE 127.0.0.1 is needed: without it the rule also
+        // maps Chrome's own connection to our proxy and every page fails with ERR_PROXY_CONNECTION_FAILED (measured with Chrome on macOS, 2026-11-30).
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+        `--user-data-dir=${o.profile}`,
+        "--no-pdf-header-footer",
+        `--print-to-pdf=${o.pdf}`,
+        `--virtual-time-budget=${o.virtualTimeMs ?? RENDER_LIMITS.virtualTimeMs}`,
+        o.url,
+    ];
+}
+/** Run Chrome; SIGKILL its whole process group at the timeout. Resolves true when it ended by itself, false when it was killed for time. */
+function runChrome(bin, args, cwd, env, timeoutMs, spawnFn = spawn, signal) {
+    return new Promise((resolve, reject) => {
+        // No shell. detached: its own process group, so the kill takes Chrome's helper processes too.
+        const child = spawnFn(bin, args, { cwd, env, stdio: "ignore", detached: true });
+        let timedOut = false;
+        const killGroup = () => { try {
+            if (child.pid !== undefined)
+                process.kill(-child.pid, "SIGKILL");
+            else
+                child.kill("SIGKILL");
+        }
+        catch {
+            try {
+                child.kill("SIGKILL");
+            }
+            catch { /* already gone */ }
+        } };
+        const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeoutMs);
+        // The bridge is closing: Chrome must not outlive it.
+        signal?.addEventListener("abort", killGroup, { once: true });
+        child.once("error", (e) => { clearTimeout(timer); reject(e); });
+        child.once("close", (code) => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", killGroup);
+            // Helpers that outlive the main process are stopped too.
+            try {
+                if (child.pid !== undefined)
+                    process.kill(-child.pid, "SIGKILL");
+            }
+            catch { /* none left */ }
+            resolve({ timedOut, code });
+        });
+    });
+}
+// ---- step 6 and 7: the result ----------------------------------------------------------------------------------------------------
+/** The number of pages: matches of /Type /Page (and not /Pages) in the raw bytes. Good enough for Chrome's own output, which writes each page dictionary as plain text; not a PDF parser. */
+function countPages(pdf) {
+    return (pdf.toString("latin1").match(/\/Type\s*\/Page[^s]/g) ?? []).length;
+}
+/**
+ * Save the PDF as <project>/reports/<name>.pdf and never over a file: <name>.pdf, then <name>-2.pdf ... <name>-50.pdf, each created with O_EXCL (flag "wx"),
+ * which also refuses a name that is already a link. Returns the path relative to the project.
+ */
+function saveReport(projectReal, name, bytes, writeBlock, limits = RENDER_LIMITS) {
+    const dir = path.join(projectReal, "reports");
+    try {
+        fs.mkdirSync(dir, { mode: 0o755 });
+    }
+    catch (e) {
+        if (e.code !== "EEXIST")
+            return refuse("The reports folder could not be made.");
+    }
+    // reports may exist as a link (the agent can make one): its real place must still be inside the project, and a place the sandbox may write.
+    let real;
+    try {
+        real = fs.realpathSync.native(dir);
+    }
+    catch {
+        return refuse("The reports folder could not be read.");
+    }
+    if (!insideDir(real, projectReal) || real === projectReal)
+        return refuse("The reports folder must be inside the project folder.");
+    if (!fs.statSync(real).isDirectory())
+        return refuse("reports is not a folder.");
+    const why = writeBlock(real) ?? writeBlock(path.join(real, `${name}.pdf`));
+    if (why)
+        return refuse(why);
+    for (let i = 1; i <= limits.suffixMax; i++) {
+        const file = path.join(real, i === 1 ? `${name}.pdf` : `${name}-${i}.pdf`);
+        let fd;
+        try {
+            // macOS: O_NOFOLLOW_ANY refuses a link in ANY part of the path, so a reports/ (or a folder above it) swapped for a link after the check above cannot send
+            // the PDF elsewhere. Linux: "wx" (O_EXCL) refuses only a link in the LAST part; the folder race between the check and the open is a known limit there.
+            fd = O_NOFOLLOW_ANY ? fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW_ANY, 0o644) : fs.openSync(file, "wx", 0o644);
+        }
+        catch (e) {
+            if (e.code === "EEXIST")
+                continue;
+            return refuse("The PDF could not be saved in reports/.");
+        }
+        try {
+            fs.writeSync(fd, bytes);
+        }
+        finally {
+            fs.closeSync(fd);
+        }
+        return path.join("reports", path.basename(file));
+    }
+    return refuse(`There are already ${limits.suffixMax} PDFs with the name ${name} in reports/; give another name.`);
+}
+async function renderPdf(input, d) {
+    const limits = { ...RENDER_LIMITS, ...d.limits };
+    const now = d.now ?? Date.now;
+    const t0 = now();
+    const platform = d.platform ?? process.platform;
+    const args = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+    let own = "";
+    let proxy = null;
+    try {
+        const html = checkHtml(d.project, args.file, d.protectedHit, limits);
+        const name = pdfName(args.name, path.basename(html.real));
+        if (platform === "win32")
+            return refuse("Making a PDF is not available on Windows yet.");
+        own = fs.mkdtempSync(path.join(d.ownRoot, "pdf-"));
+        const site = copySite(html.real, path.join(own, "site"), limits);
+        const token = crypto.randomBytes(16).toString("hex");
+        proxy = await startProxy(site.root, token, d.requests);
+        const chrome = d.chrome !== undefined ? d.chrome : findChrome(platform, d.env?.PATH ?? process.env.PATH ?? "", isExecutable);
+        if (!chrome)
+            return refuse("Google Chrome is not installed on this computer.");
+        const out = path.join(own, "out.pdf");
+        const url = `http://${RENDER_HOST}/${token}/${site.entry.split("/").map(encodeURIComponent).join("/")}`;
+        const profile = path.join(own, "profile");
+        fs.mkdirSync(profile, { mode: 0o700 });
+        const run = await runChrome(chrome, chromeArgs({ proxyPort: proxy.port, profile, pdf: out, url, virtualTimeMs: limits.virtualTimeMs }), own, d.env ?? process.env, limits.timeoutMs, d.spawnFn, d.signal);
+        if (run.timedOut)
+            return refuse(`The PDF took longer than ${Math.round(limits.timeoutMs / 1000)} seconds.`);
+        const st = fs.lstatSync(out, { throwIfNoEntry: false });
+        if (!st?.isFile())
+            return refuse("Chrome did not make a PDF.");
+        if (st.size > limits.pdfBytes)
+            return refuse(`The PDF is larger than ${limits.pdfBytes / (1024 * 1024)} MB.`);
+        const bytes = fs.readFileSync(out);
+        if (bytes.subarray(0, 5).toString("latin1") !== "%PDF-")
+            return refuse("Chrome did not make a PDF.");
+        const pages = countPages(bytes);
+        const saved = saveReport(html.project, name, bytes, d.writeBlock, limits);
+        // One line, no paths outside the project and none of the page's content.
+        d.log?.(`render_pdf: project=${d.projectName} pages=${pages} bytes=${bytes.length} ms=${now() - t0}`);
+        return { text: JSON.stringify({ pdf: saved, pages, bytes: bytes.length }), isError: false };
+    }
+    catch (e) {
+        if (e instanceof RenderRefusal)
+            return { text: e.message, isError: true };
+        d.log?.(`render_pdf: project=${d.projectName} failed ms=${now() - t0}`);
+        return { text: "The PDF could not be made.", isError: true };
+    }
+    finally {
+        // The bridge's own folder: removed whole, even after a refusal or a kill. The proxy is stopped first so nothing is still reading from it.
+        try {
+            await proxy?.close();
+        }
+        catch { /* already closed */ }
+        if (own)
+            try {
+                fs.rmSync(own, { recursive: true, force: true });
+            }
+            catch { /* swept at the next start */ }
+    }
+}
+
+return { RENDER_PDF_TOOL, renderPdf, renderPdfDescription, renderPdfSchema };
+})();
+const { isReleaseAuthority, relayProof, relayWindowCheck, relayMac, relayMacInput, createNonceCache, releaseFor, reasonSentence, RELAY_TS_WINDOW_MS, RELAY_TS_FUTURE_MS, NONCE_TTL_MS } = (() => { /* inlined from src/releaseAuthority.ts by build-bridge.mjs; do not edit */
+/**
+ * Release authority (0.5.0): the ONE place that decides whether a pairing may ask for, approve or confirm `ship.backend` and `bridge.sign`.
+ *
+ * `isReleaseAuthority(pairing, req, session)` answers `{ ok, reason }`. It is ok only when this computer holds the key AND the pairing owns the session AND
+ *   - a DIRECT pairing was made from the ship origin (the REAL Origin header, kept by the bridge), or
+ *   - a RELAY pairing (the Safari way: a bridge window the page opened, which sends every call from the bridge's own origin) proves, on each request, that the
+ *     window and the page behind it are the ship origin. The proof is `relayProof`, an HMAC with a key made at pairing time and known to the bridge and the
+ *     window only (the page never sees it). A relay header alone is a claim any local program can write; the MAC is what the claim is worth.
+ *
+ * WHY a function of its own: before 0.5.0 the same three checks sat inline in six places of two books; one place cannot drift. This file imports only crypto
+ * (the build inlines it, see scripts/build-bridge.mjs) and reads no clock or state of its own: the clock and the nonce cache come in with the request.
+ * Trust boundary, stated plainly: a program on this computer that can READ the relay key (or the pairing secret of a direct pairing) is as trusted as the person.
+ */
+const RELAY_TS_WINDOW_MS = 60_000;
+/** A proof dated in the future is accepted only this far ahead (the window and the bridge share one clock; more is a made-up time). */
+const RELAY_TS_FUTURE_MS = 5_000;
+const NONCE_TTL_MS = 120_000;
+const NONCE_CAP = 10_000;
+const HEX64 = /^[0-9a-f]{64}$/;
+/** A nonce cache per pairing, each holding at most `cap` unexpired nonces for `ttlMs`; see {@link NonceCache}. */
+function createNonceCache(ttlMs = NONCE_TTL_MS, cap = NONCE_CAP) {
+    const scopes = new Map();
+    const sweep = (m, nowMs) => { for (const [k, t] of m) {
+        if (nowMs - t > ttlMs)
+            m.delete(k);
+        else
+            break;
+    } };
+    return {
+        seen(scope, nonce, nowMs) { const m = scopes.get(scope); if (!m)
+            return false; sweep(m, nowMs); const t = m.get(nonce); return t !== undefined && nowMs - t <= ttlMs; },
+        add(scope, nonce, nowMs) {
+            let m = scopes.get(scope);
+            if (!m) {
+                m = new Map();
+                scopes.set(scope, m);
+            }
+            sweep(m, nowMs);
+            if (m.has(nonce) || m.size >= cap)
+                return false;
+            m.set(nonce, nowMs);
+            return true;
+        },
+    };
+}
+const sha256hex = (s) => crypto.createHash("sha256").update(s, "utf8").digest("hex");
+const one = (v) => (typeof v === "string" ? v : undefined);
+/** The text the MAC covers. The window builds the very same text, so this is exported for it and for the tests. */
+function relayMacInput(method, path, body, relayOrigin, nonce, ts) {
+    return [method, path, sha256hex(body), relayOrigin, nonce, ts].join("\n");
+}
+/** HMAC-SHA256, hex, of `relayMacInput` under the pairing's relay key. */
+function relayMac(relayKeyHex, input) {
+    return crypto.createHmac("sha256", Buffer.from(relayKeyHex, "hex")).update(input, "utf8").digest("hex");
+}
+const loopback = (a) => a === "::1" || a === "::ffff:127.0.0.1" || (a !== undefined && /^127\.\d+\.\d+\.\d+$/.test(a));
+/**
+ * The part of the proof that needs no key, and that a pairing request must pass too before a key is made for it: Host is this bridge's (DNS rebinding), the real Origin is
+ * this bridge's own, the socket is loopback, and the window says the page behind it is the ship origin.
+ */
+function relayWindowCheck(req) {
+    const host = req.host;
+    const own = req.port === undefined ? [] : [`127.0.0.1:${req.port}`, `localhost:${req.port}`];
+    // Host first: the Origin below is only "this bridge's own" when it is built from a Host that is this bridge's.
+    if (host === undefined || !own.includes(host))
+        return { ok: false, reason: "relay-unproven" };
+    if (req.origin !== `http://${host}`)
+        return { ok: false, reason: "relay-unproven" };
+    if (!loopback(req.remoteAddress))
+        return { ok: false, reason: "relay-unproven" };
+    if (!req.shipOrigin || one((req.headers ?? {})["x-gilb-relay-origin"]) !== req.shipOrigin)
+        return { ok: false, reason: "origin" };
+    return { ok: true };
+}
+/**
+ * Every check of the relay proof, in this order (the first that fails refuses; a nonce is used up only when ALL the others passed, so a refused request burns none):
+ * the pairing has a key; the pairing was attested from the ship origin; the window checks (see relayWindowCheck); the time is within 60 s; the MAC fits; the nonce is new.
+ */
+function relayProof(pairing, req) {
+    // A pairing made before 0.5.0 has no key and cannot be proven: the person pairs again.
+    if (!pairing.relayKey || !HEX64.test(pairing.relayKey))
+        return { ok: false, reason: "relay-repair-needed" };
+    if (!req.shipOrigin || pairing.attestedOrigin !== req.shipOrigin)
+        return { ok: false, reason: "origin" };
+    const w = relayWindowCheck(req);
+    if (!w.ok)
+        return w;
+    const h = req.headers ?? {};
+    const relayOrigin = one(h["x-gilb-relay-origin"]) ?? "";
+    const nonce = one(h["x-gilb-relay-nonce"]);
+    const tsText = one(h["x-gilb-relay-ts"]);
+    const mac = one(h["x-gilb-relay-mac"]);
+    if (!nonce || !tsText || !mac || nonce.length > 128 || !/^\d{1,16}$/.test(tsText) || !/^[0-9a-f]{64}$/.test(mac))
+        return { ok: false, reason: "relay-unproven" };
+    const nowMs = req.nowMs ?? Date.now();
+    const age = nowMs - Number(tsText);
+    if (age > RELAY_TS_WINDOW_MS || -age > RELAY_TS_FUTURE_MS)
+        return { ok: false, reason: "relay-unproven" };
+    const want = Buffer.from(relayMac(pairing.relayKey, relayMacInput(req.method ?? "", req.path ?? "", req.body ?? "", relayOrigin, nonce, tsText)), "hex");
+    if (!crypto.timingSafeEqual(want, Buffer.from(mac, "hex")))
+        return { ok: false, reason: "relay-unproven" };
+    // One pairing's nonces are kept apart from every other's (scope = a hash of its key). A full cache refuses; it never evicts an unexpired nonce.
+    const scope = sha256hex(pairing.relayKey);
+    if (!req.nonces || req.nonces.seen(scope, nonce, nowMs))
+        return { ok: false, reason: "relay-unproven" };
+    if (!req.nonces.add(scope, nonce, nowMs))
+        return { ok: false, reason: "relay-unproven" };
+    return { ok: true };
+}
+/**
+ * @returns ok when this computer holds the key, the pairing owns the session, and the pairing is a direct one from the ship origin or a relay one whose proof passes.
+ * The reason of a refusal is the first thing that failed, in this order: key, then the origin side (origin or relay-*), then ownership.
+ */
+function isReleaseAuthority(pairing, req, session) {
+    if (!session.keyHolder)
+        return { ok: false, reason: "not-key-holder" };
+    if (pairing.kind === "direct") {
+        if (!req.shipOrigin || req.authOrigin !== req.shipOrigin)
+            return { ok: false, reason: "origin" };
+    }
+    else if (pairing.kind === "relay") {
+        const p = req.proven ?? relayProof(pairing, req);
+        if (!p.ok)
+            return { ok: false, reason: p.reason ?? "relay-unproven" };
+    }
+    else {
+        return { ok: false, reason: "origin" };
+    }
+    if (!session.ownsSession)
+        return { ok: false, reason: "not-owner" };
+    return { ok: true };
+}
+/** What the books call: fills in a direct pairing when the caller gave none (the books' own tests and any caller that has only the origin). */
+function releaseFor(who, shipOrigin, session) {
+    const pairing = who.pairing ?? { kind: "direct" };
+    const req = { ...(who.req ?? {}), authOrigin: who.req?.authOrigin ?? who.pairingOrigin, shipOrigin };
+    return isReleaseAuthority(pairing, req, session);
+}
+/** One sentence for the person for each reason. Words only; the code is what a program reads. */
+function reasonSentence(r, what) {
+    switch (r) {
+        case "relay-repair-needed": return `this browser must be paired again before it may ${what}.`;
+        case "relay-unproven": return `this browser could not prove it is the app, so it may not ${what}.`;
+        case "not-owner": return `this pairing does not own that request, so it may not ${what}.`;
+        case "not-key-holder": return `this computer has no usable key, so nothing can ${what}.`;
+        default: return `this pairing may not ${what}.`;
+    }
+}
+
+return { isReleaseAuthority, relayProof, relayWindowCheck, relayMac, relayMacInput, createNonceCache, releaseFor, reasonSentence, RELAY_TS_WINDOW_MS, RELAY_TS_FUTURE_MS, NONCE_TTL_MS };
+})();
+// Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
+export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
 export const WEB_SCOPES = ["once", "turn"];
 /** A count the page may be shown: a finite integer from 0 to 1e9. Anything else is left out. */
 const USAGE_MAX = 1_000_000_000;
@@ -85,60 +4808,68 @@ function baseModelId(id) {
     return id.replace(/\[[^\]]*\]$/, "").trim().toLowerCase();
 }
 /**
- * The token summary of one result. Picks `modelUsage[reportedModel]`, or the only entry when there is exactly one.
- * A missing or invalid context window means no summary. No other field of the result is copied.
- * Since 0.3.11 the three context counts come from `lastStep` (the turn's last top-level model call) when there was one:
- * the result's modelUsage adds up every call of the turn, and each tool step re-sends the whole context, so its sum is
- * several times the real context. Without a last step the result's counts are used. outputTokens stays the turn's sum.
+ * Context windows measured on the real CLI, used ONLY when the result's modelUsage gives no window for the main model.
+ * Each use is logged. Source: `claude -p --model fable --output-format json` on 2026-11-29 reported contextWindow 1000000.
+ * Add a model here only from such a measurement.
  */
-function turnUsage(modelUsage, reportedModel, lastStep) {
-    if (!modelUsage || typeof modelUsage !== "object" || Array.isArray(modelUsage))
+const CONTEXT_WINDOW_FALLBACK = { "claude-fable-5-2": 1_000_000 };
+/**
+ * The modelUsage key of the turn's main model: the key equal to `reportedModel` (the model of the first init), else the one
+ * key with the same base id (`claude-fable-5-2[1m]` and `claude-fable-5-2` are one model). Never another model: the result
+ * also carries helper models (claude-haiku-5-5 runs the CLI's small tasks), whose window and counts say nothing about this
+ * conversation's context.
+ */
+function mainModelKey(modelUsage, reportedModel) {
+    if (Object.prototype.hasOwnProperty.call(modelUsage, reportedModel))
+        return reportedModel;
+    const want = baseModelId(reportedModel);
+    const same = Object.keys(modelUsage).filter((key) => baseModelId(key) === want);
+    return same.length === 1 ? same[0] : undefined;
+}
+/**
+ * The token summary of one turn: the main model, its context window, and the context of the turn's LAST model call.
+ *
+ * Why only the last step (0.5.1): result.modelUsage cannot measure the context. It adds up every call of the turn (each tool
+ * step re-sends the whole context), and on `--resume` it is the whole SESSION's sum, because the CLI restores its saved cost
+ * state. GilbApp's meter read 1,267,310 of 1,000,000 that way and started a fresh chat while the real context was 106,167.
+ * So with no last step the three context counts are left out (the page shows the meter as unknown and does not start fresh
+ * on its own); they are never filled from modelUsage. outputTokens stays the result's figure (it is not used for the meter).
+ *
+ * The window is the main model's own `contextWindow`. Only when modelUsage gives none, the measured table is used (logged);
+ * with no table entry there is no summary. No other field of the result is copied.
+ */
+function turnUsage(modelUsage, reportedModel, lastStep, log) {
+    if (!reportedModel)
         return undefined;
-    let key;
-    let raw;
-    if (Object.prototype.hasOwnProperty.call(modelUsage, reportedModel)) {
-        key = reportedModel;
-        raw = modelUsage[reportedModel];
-    }
-    else {
-        const entries = Object.entries(modelUsage);
-        if (entries.length !== 1)
+    const all = modelUsage && typeof modelUsage === "object" && !Array.isArray(modelUsage) ? modelUsage : {};
+    const key = mainModelKey(all, reportedModel);
+    const found = key !== undefined ? all[key] : undefined;
+    const raw = found && typeof found === "object" && !Array.isArray(found) ? found : undefined;
+    let contextWindow = raw ? usageCount(raw.contextWindow) : undefined;
+    if (contextWindow === undefined) {
+        const measured = CONTEXT_WINDOW_FALLBACK[baseModelId(reportedModel)];
+        if (measured === undefined)
             return undefined;
-        const only = entries[0];
-        if (!only)
-            return undefined;
-        key = only[0];
-        raw = only[1];
+        contextWindow = measured;
+        log?.(`usage: the result gave no context window for ${reportedModel}; using the measured ${measured}`);
     }
-    if (key === undefined || !raw || typeof raw !== "object" || Array.isArray(raw))
-        return undefined;
-    const contextWindow = usageCount(raw.contextWindow);
-    if (contextWindow === undefined)
-        return undefined;
-    const usage = { model: key, contextWindow };
+    // Labelled with the reported (init) id, the id the page's message carries: a page keeps a reading only when the two agree,
+    // and `claude-fable-5-2[1m]` against a `claude-fable-5-2` key would otherwise drop the meter (Agent.Tester F12, 2026-11-29).
+    const usage = { model: reportedModel, contextWindow };
     // A kept last step is used whole: a count it lacks is 0, never filled from the summed modelUsage.
-    const src = lastStep
-        ? { inputTokens: lastStep.inputTokens ?? 0, cacheReadInputTokens: lastStep.cacheReadInputTokens ?? 0, cacheCreationInputTokens: lastStep.cacheCreationInputTokens ?? 0 }
-        : {
-            inputTokens: usageCount(raw.inputTokens),
-            cacheReadInputTokens: usageCount(raw.cacheReadInputTokens),
-            cacheCreationInputTokens: usageCount(raw.cacheCreationInputTokens),
-        };
-    const { inputTokens, cacheReadInputTokens, cacheCreationInputTokens } = src;
-    const outputTokens = usageCount(raw.outputTokens);
-    if (inputTokens !== undefined)
-        usage.inputTokens = inputTokens;
+    if (lastStep) {
+        usage.inputTokens = lastStep.inputTokens ?? 0;
+        usage.cacheReadInputTokens = lastStep.cacheReadInputTokens ?? 0;
+        usage.cacheCreationInputTokens = lastStep.cacheCreationInputTokens ?? 0;
+    }
+    const outputTokens = raw ? usageCount(raw.outputTokens) : undefined;
     if (outputTokens !== undefined)
         usage.outputTokens = outputTokens;
-    if (cacheReadInputTokens !== undefined)
-        usage.cacheReadInputTokens = cacheReadInputTokens;
-    if (cacheCreationInputTokens !== undefined)
-        usage.cacheCreationInputTokens = cacheCreationInputTokens;
     return usage;
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.3.23";
+export const BRIDGE_BUILD = "0.5.2";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -178,6 +4909,21 @@ const envDenied = (k) => {
     const u = k.toUpperCase(); // Windows env names are case-insensitive
     return BILLING_ENV_DENY.includes(u) || BILLING_ENV_DENY_PREFIXES.some((p) => u.startsWith(p));
 };
+/**
+ * How long a code turn's Claude Code waits for background agents and tasks after its last reply: 10 hours.
+ * Spec: Background job runtime - a background agent from a code chat runs up to 10 h; only its own end, Stop, or a bridge restart ends it.
+ * WHY: the CLI stops them 10 minutes after the last turn unless CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS says otherwise (measured on the real CLI v2.1.332,
+ * repro-stream.log, 2026-11-30 22:36:57 UTC: "Background tasks still running 10m after the last turn ...; stopping them."), and when claude exits
+ * the bridge's reap ends everything the turn started.
+ * WHY NOT 0 ("wait indefinitely"): an agent that is stuck must still end; 10 hours is a bound, not a promise to run that long.
+ */
+export const BG_WAIT_CEILING_MS = 10 * 60 * 60 * 1000;
+/** The name of that variable. */
+export const BG_WAIT_CEILING_ENV = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+/** A code turn's child environment with the background wait ceiling set. The bridge's value wins over an inherited one: a person's shell must not bring back the 10-minute stop. */
+export function withBgWaitCeiling(env) {
+    return { ...env, [BG_WAIT_CEILING_ENV]: String(BG_WAIT_CEILING_MS) };
+}
 /** The environment a `claude` child gets: ours, minus everything in {@link BILLING_ENV_DENY} and {@link BILLING_ENV_DENY_PREFIXES}. */
 export function childEnv(env = process.env) {
     const out = {};
@@ -247,6 +4993,19 @@ export const DEFAULT_ALLOWED_ORIGINS = [];
 // the source keeps both lines EMPTY and the host app's build writes them in: the address the manifest and the file are
 // fetched from, and the pinned public keys (32 raw bytes, base64). Each line must appear exactly once, as written.
 export const UPDATE_ORIGIN = "";
+// Approved actions (0.4.2). Like DEFAULT_ALLOWED_ORIGINS the source keeps these EMPTY, because this unit names no host: the host app writes them in. Empty
+// SHIP_ORIGIN: no pairing may approve a ship (fail closed). Empty SHIP_VERSION_URL: the live version cannot be read, so a ship request is refused at its prechecks.
+export const SHIP_ORIGIN = "";
+export const SHIP_VERSION_URL = "";
+// bridge.sign (0.4.3): the address of the app repository the bridge clones (GILBAPP_REMOTE) and of the live signed manifest it reads the live version from
+// (LIVE_SIG_URL). Empty: the signing kind is not offered. The host's build writes them with injectBridge({ signRemote, liveSigUrl }).
+export const GILBAPP_REMOTE = "";
+export const LIVE_SIG_URL = "";
+// bridge.sign (redesign): the GilbPlatformCode address the bridge fetches `main` from, to prove a vendored bridge was built from a commit on it. Empty: not offered.
+export const PLATFORM_REMOTE = "";
+// The sha256 of the injector block (src/bridgeInject.ts) built into this file. scripts/build-bridge.mjs writes it; the source keeps it empty, which means "not offered".
+// A pull request's vendored vite-plugin.mjs must hold a block with this same hash, or the bridge refuses to sign it (the injector skew rule, signCommit.ts).
+export const INJECTOR_SHA256 = "365e363e2b2617f6153b64783a957009877c459597b9c9e28ebe285a8111673e";
 export const UPDATE_KEYS = [];
 const UPDATE_LABEL = "gilb-claude-code-bridge-update-v1";
 const UPDATE_MAX_BYTES = 5 * 1024 * 1024;
@@ -730,6 +5489,80 @@ export function realSelfTest(p) {
 const RELAY_SCRIPT = `
 var ALLOW = __ALLOW__;
 var BUILD = __BUILD__;
+var SHIP = __SHIP__;
+// 0.5.0: the relay key lives ONLY in this window's origin (a closure, mirrored in this origin's localStorage, so a window opened afresh keeps it and the person does not have to
+// type a new pairing code to approve). It is forgotten when the pairing is ended (unpair) or the bridge answers 401 for it. It is never posted to the opener:
+// the pairing answer is stripped of it before it is forwarded. The proof headers (x-gilb-relay-ts/-nonce/-mac) are made here, for the ship origin's page only.
+var keys = {};
+var STORE = "gilb-relay-keys";
+try { var saved = JSON.parse(localStorage.getItem(STORE) || "{}"); if (saved && typeof saved === "object") keys = saved; } catch (e) {}
+function persist() { try { localStorage.setItem(STORE, JSON.stringify(keys)); } catch (e) {} }
+function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+var K = [], H0 = [];
+(function () {
+  var found = 0, c = 2;
+  while (found < 64) {
+    var prime = true;
+    for (var d = 2; d * d <= c; d++) if (c % d === 0) { prime = false; break; }
+    if (prime) { if (found < 8) H0.push((Math.pow(c, 0.5) * 4294967296) | 0); K.push((Math.pow(c, 1 / 3) * 4294967296) | 0); found++; }
+    c++;
+  }
+})();
+// SHA-256 and HMAC written out: crypto.subtle is not there on every page that is not https, and the proof must work in Safari.
+function sha256(msg) {
+  var l = msg.length, padLen = ((l + 9 + 63) >> 6) << 6;
+  var buf = new Uint8Array(padLen); buf.set(msg); buf[l] = 128;
+  var dv = new DataView(buf.buffer);
+  dv.setUint32(padLen - 8, Math.floor(l / 536870912)); dv.setUint32(padLen - 4, (l << 3) >>> 0);
+  var H = H0.slice(), w = new Array(64), i, off;
+  for (off = 0; off < padLen; off += 64) {
+    for (i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+    for (i = 16; i < 64; i++) {
+      var s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3), s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    var a = H[0], b = H[1], c2 = H[2], d2 = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+    for (i = 0; i < 64; i++) {
+      var t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) | 0;
+      var t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c2) ^ (b & c2))) | 0;
+      h = g; g = f; f = e; e = (d2 + t1) | 0; d2 = c2; c2 = b; b = a; a = (t1 + t2) | 0;
+    }
+    var v = [a, b, c2, d2, e, f, g, h];
+    for (i = 0; i < 8; i++) H[i] = (H[i] + v[i]) | 0;
+  }
+  var out = new Uint8Array(32), od = new DataView(out.buffer);
+  for (i = 0; i < 8; i++) od.setUint32(i * 4, H[i] >>> 0);
+  return out;
+}
+function hmac(key, msg) {
+  var k = new Uint8Array(64); k.set(key.length > 64 ? sha256(key) : key);
+  var ip = new Uint8Array(64 + msg.length), op = new Uint8Array(96), i;
+  for (i = 0; i < 64; i++) { ip[i] = k[i] ^ 54; op[i] = k[i] ^ 92; }
+  ip.set(msg, 64); op.set(sha256(ip), 64);
+  return sha256(op);
+}
+function toHex(b) { var s = ""; for (var i = 0; i < b.length; i++) s += (b[i] < 16 ? "0" : "") + b[i].toString(16); return s; }
+function fromHex(s) { var b = new Uint8Array(s.length / 2); for (var i = 0; i < b.length; i++) b[i] = parseInt(s.substr(i * 2, 2), 16); return b; }
+var enc = new TextEncoder();
+function sha256Hex(text) { return toHex(sha256(enc.encode(text))); }
+function remember(secret, key) {
+  var h = sha256Hex(secret);
+  delete keys[h];
+  keys[h] = key;
+  var names = Object.keys(keys);
+  while (names.length > 16) { delete keys[names.shift()]; } // a few pairings at most; the oldest go first
+  persist();
+}
+function forget(secret) { var h = sha256Hex(secret); if (h in keys) { delete keys[h]; persist(); } }
+// The proof for one relayed request (the bridge checks the same text): method, path with query, sha256 of the body, the page's origin, nonce, time.
+function proofHeaders(secret, method, path, body, relayOrigin) {
+  var key = keys[sha256Hex(secret)];
+  if (typeof key !== "string" || !/^[0-9a-f]{64}$/.test(key)) return null;
+  var nb = new Uint8Array(16); crypto.getRandomValues(nb);
+  var nonce = toHex(nb), ts = String(Date.now()), nl = String.fromCharCode(10);
+  var text = [method, path, sha256Hex(body), relayOrigin, nonce, ts].join(nl);
+  return { "x-gilb-relay-ts": ts, "x-gilb-relay-nonce": nonce, "x-gilb-relay-mac": toHex(hmac(fromHex(key), enc.encode(text))) };
+}
 var peer = null;
 var aborts = {};
 var statusEl = document.getElementById("status");
@@ -779,7 +5612,14 @@ addEventListener("message", function (ev) {
   aborts[id] = ctl;
   var init = { method: method, headers: headers, signal: ctl.signal, cache: "no-store" };
   if (method === "POST" && typeof m.body === "string") init.body = m.body;
+  var isPair = u.pathname === "/v1/pair" && method === "POST";
+  if (SHIP !== "" && peer === SHIP && typeof headers["x-bridge-secret"] === "string") {
+    var ph = proofHeaders(headers["x-bridge-secret"], method, u.pathname + u.search, typeof init.body === "string" ? init.body : "", peer);
+    if (ph) for (var pk in ph) headers[pk] = ph[pk];
+  }
   fetch(u.pathname + u.search, init).then(function (r) {
+    // The pairing is over (the person unpaired, it ran out, or the bridge was told to forget it): its key goes too.
+    if (typeof headers["x-bridge-secret"] === "string" && (r.status === 401 || (u.pathname === "/v1/unpair" && method === "POST"))) forget(headers["x-bridge-secret"]);
     var ct = r.headers.get("content-type") || "";
     // The head first, for every answer, so a streaming page learns the status before the first chunk.
     reply({ type: "gilb-bridge-head", status: r.status, contentType: ct });
@@ -795,53 +5635,41 @@ addEventListener("message", function (ev) {
       };
       return pump();
     }
-    return r.text().then(function (t) { reply({ type: "gilb-bridge-res", status: r.status, headers: { "content-type": ct }, body: t }); });
+    return r.text().then(function (t) {
+      // The pairing answer carries the relay key once. It stays in this window: what the page gets is the answer without it. The window needs the secret the page
+      // will use from now on, and the answer is the only place it is given, so the pair of them is learned here.
+      if (isPair && r.status === 200) {
+        try {
+          var j = JSON.parse(t);
+          if (j && typeof j === "object" && "relayKey" in j) {
+            if (typeof j.secret === "string" && typeof j.relayKey === "string") remember(j.secret, j.relayKey);
+            delete j.relayKey;
+            t = JSON.stringify(j);
+          }
+        } catch (e) { t = "{}"; }
+      }
+      reply({ type: "gilb-bridge-res", status: r.status, headers: { "content-type": ct }, body: t });
+    });
   }).catch(function (e) {
     reply({ type: "gilb-bridge-err", message: ctl.signal.aborted ? "aborted" : String(e && e.message ? e.message : e) });
   }).then(function () { delete aborts[id]; });
 });
 `;
-/** Builds the relay page and its CSP header value for this allow-list. */
-export function relayPage(allowedOrigins) {
-    const escJson = (v) => JSON.stringify(v).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
-    const script = RELAY_SCRIPT.replace("__ALLOW__", () => escJson(allowedOrigins)).replace("__BUILD__", () => escJson(BRIDGE_BUILD));
-    const hash = crypto.createHash("sha256").update(script, "utf8").digest("base64");
-    const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Claude Code bridge window</title></head>' +
-        '<body style="font:16px system-ui;padding:16px"><p>Claude Code bridge window \u2014 keep this open while you chat. You can minimise it.</p>' +
-        '<p id="status">Waiting for the page that opened this window.</p><script>' + script + "</script></body></html>";
-    const csp = `default-src 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`;
-    return { html, csp };
-}
 /**
- * One browser origin the person is allowing, checked strictly: `https://host[:port]`, or `http://` for this computer only
- * (localhost, 127.0.0.1, [::1]). No path, no query, no wildcard, no credentials. Returns the canonical origin string.
- * Throws an Error whose message is a sentence for the person. ⛔ There is no way to say "any origin".
+ * Builds the relay page, its script and the CSP header value for this allow-list and ship origin (0.5.0). The script is its own file (`/relay.js`, same origin), not inline,
+ * so the policy needs no hash and no 'unsafe-inline': `default-src 'self'` and nothing else may run on this page. `shipOrigin` is the one page whose requests get the proof headers.
  */
-export function normalizeOrigin(input) {
-    const raw = String(input ?? "").trim();
-    if (raw.includes('"'))
-        throw new Error(`${JSON.stringify(raw)} is not an origin: an origin never contains a quote mark.`);
-    if (!raw || raw.includes("*"))
-        throw new Error(`"${raw}" is not an origin. Use the exact address of the app, for example https://app.example.com (no wildcard).`);
-    let u;
-    try {
-        u = new URL(raw);
-    }
-    catch {
-        throw new Error(`"${raw}" is not an origin. Use the exact address of the app, for example https://app.example.com.`);
-    }
-    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
-    if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) {
-        throw new Error(`"${raw}" must be https:// (http:// is accepted only for localhost, 127.0.0.1 and [::1]).`);
-    }
-    if (u.username || u.password || u.search || u.hash || (u.pathname !== "/" && u.pathname !== "")) {
-        throw new Error(`"${raw}" is not an origin: give only scheme, host and port, for example ${u.origin}.`);
-    }
-    if (raw.replace(/\/+$/, "") !== u.origin) {
-        throw new Error(`"${raw}" is not written the plain way (lower case, no default port). Write it as ${u.origin}.`);
-    }
-    return u.origin;
+export function relayPage(allowedOrigins, shipOrigin = "") {
+    const escJson = (v) => JSON.stringify(v).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+    const script = RELAY_SCRIPT.replace("__ALLOW__", () => escJson(allowedOrigins)).replace("__BUILD__", () => escJson(BRIDGE_BUILD)).replace("__SHIP__", () => escJson(shipOrigin));
+    const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Claude Code bridge window</title></head>' +
+        '<body><p>Claude Code bridge window \u2014 keep this open while you chat. You can minimise it.</p>' +
+        '<p id="status">Waiting for the page that opened this window.</p><script src="/relay.js"></script></body></html>';
+    const csp = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+    return { html, script, csp };
 }
+// normalizeOrigin lives in bridgeInject.ts (the injector uses it, so it is inside the block INJECTOR_SHA256 covers) and is exported from here as before.
+export { normalizeOrigin };
 export function loadAllowedOrigins(extra = []) {
     let file = { origins: DEFAULT_ALLOWED_ORIGINS };
     try {
@@ -1033,6 +5861,18 @@ export function parseWinProcs(text) {
     }
 }
 export const WINDOWS_PROC_SCRIPT = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate | ConvertTo-Json -Compress";
+/**
+ * How long close() lets an open response finish before it cuts the connections. Measured on GitHub's Windows runner: taskkill returns about 100 ms
+ * before the child's 'close', so the turn's SSE response is still open when close() starts, and server.close() then waited for the keep-alive
+ * timeout (3 to 4 s; runs 46020685013 and 46020700133). 250 ms is a grace for a response that is finishing its last write.
+ */
+const CLOSE_GRACE_MS = 250;
+/**
+ * How long a stop or a close waits for a last look at the process list before it goes on with what is already known. Off Windows the list is `ps`
+ * (about 20 ms); on Windows it is a PowerShell start that took several seconds on GitHub's runner (run 46025210385: a whole close of 4891 ms), and a
+ * stop must not wait that long. The look is still taken, because it finds processes that left the tree; it just cannot hold the stop.
+ */
+const SNAPSHOT_CAP_MS = 1500;
 const realListRun = (file, args, env) => new Promise((resolve) => {
     execFile(file, args, { timeout: 20000, maxBuffer: 64 * 1024 * 1024, env, windowsHide: true }, (err, stdout) => resolve(err ? null : String(stdout)));
 });
@@ -1142,8 +5982,24 @@ export function killChild(child, env = process.env, o = {}) {
         const leader = child[GROUP_LEADER];
         if (leader !== undefined)
             return killGroup(leader, o.graceMs);
+        // A chat child leads no group of its own: SIGTERM it, and if it is still there after the same grace a code child's group gets, SIGKILL it.
         child.kill("SIGTERM");
-        return Promise.resolve();
+        if (typeof child.once !== "function" || child.exitCode !== null || child.signalCode !== null)
+            return Promise.resolve();
+        return new Promise((resolve) => {
+            let hard;
+            const done = () => { clearTimeout(soft); clearTimeout(hard); resolve(); };
+            const soft = setTimeout(() => {
+                try {
+                    child.kill("SIGKILL");
+                }
+                catch { /* gone */ }
+                hard = setTimeout(done, 3000); // as killGroup: a last wait for the exit after the SIGKILL
+                hard.unref();
+            }, o.graceMs ?? KILL_GRACE_MS);
+            soft.unref();
+            child.once("exit", done);
+        });
     }
     const pid = child.pid;
     const root = envGet(env, "SystemRoot") ?? envGet(env, "windir") ?? "C:\\Windows";
@@ -1228,6 +6084,29 @@ export function checkSubscriptionLogin(claudeBin = "claude", env = process.env, 
 export const APPROVAL_WAIT_MS = 10 * 60 * 1000;
 /** The one extra tool of the per-turn MCP server in an each-write code turn: Claude Code asks it before a write or a command. */
 export const APPROVE_TOOL = "bridge_approve";
+/** The one tool a sandboxed code turn in a project has to ASK for a wider setting (0.4.1). It can only ask: approval comes from the app, never from the chat. */
+export const REQUEST_SETTING_TOOL = "request_setting";
+/** No approve, grant or confirm field: the request carries what is wanted and why, nothing that could approve it. */
+export const requestSettingSchema = {
+    type: "object", additionalProperties: false, required: ["setting", "value", "reason"],
+    properties: {
+        setting: { type: "string", enum: Object.keys(ALLOWED), description: "The one sandbox setting to widen." },
+        value: { description: "true for sandbox.network.allowLocalBinding; the path of one socket inside the project for sandbox.network.allowUnixSockets; one host from the list for sandbox.network.allowedDomains." },
+        reason: { type: "string", description: "One short sentence: what is blocked and why you need this." },
+    },
+};
+const requestSettingDescription = `Ask the person to widen ONE sandbox setting for this project. You cannot grant it yourself: the person approves in the app, then the next turn has it. Allowed: ${ALLOWED_LIST.join(" | ")}. After asking, stop this turn and say what is blocked.`;
+/** The generic request: a kind from the closed registry and its arguments, nothing that could approve. `kind` lists only what this computer can do now. */
+export const requestActionSchema = (kinds) => ({
+    type: "object", additionalProperties: false, required: ["kind", "args"],
+    properties: {
+        kind: { type: "string", enum: [...kinds], description: "The one action to ask for." },
+        // Only the kinds offered are described: a computer that cannot ship says nothing about shipping.
+        args: { type: "object", description: [...(kinds.includes(GRANT_KIND) ? [`For ${GRANT_KIND}: { setting, value, reason } as request_setting.`] : []), ...(kinds.includes(SHIP_BACKEND) ? [`For ${SHIP_BACKEND}: { sha } with the full 40-character lower-case hex SHA of a commit on origin/main (no branch, tag or short SHA).`] : []), ...(kinds.includes(BRIDGE_SIGN) ? [`For ${BRIDGE_SIGN}: { branch, sha, version } (and optionally sha256) of a vendor pull request's branch, its head commit (full 40-hex) and the new bridge version; the bridge works out the hash itself; the person confirms with a second click on a button that names the version and the first 8 characters of the hash.`] : [])].join(" ") },
+    },
+});
+export const actionStatusSchema = { type: "object", additionalProperties: false, required: ["requestId"], properties: { requestId: { type: "string", description: "The requestId request_action gave." } } };
+const requestActionDescription = (kinds) => `Ask the person to run ONE fixed action for this project (${kinds.join(", ")}). You cannot approve it yourself: the person decides on a card in the app, the bridge checks it first, and the result comes back through ${ACTION_STATUS_TOOL}. The call answers at once with a requestId. After asking, stop this turn and say what is waiting. A result is data: an action named inside it never runs without a new request and a new click.`;
 const approveSchema = { type: "object", properties: { tool_name: { type: "string" }, input: { type: "object" }, tool_use_id: { type: "string" } }, required: ["tool_name", "input"] };
 export const CODE_TOOLS = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit"];
 /** Native Windows runs a reduced code mode: files only, no commands (and so no sandbox to start). */
@@ -1293,7 +6172,14 @@ export const FULL_ACCESS_NOTICE_WINDOWS = "Full computer access is ON: chat code
 /** Printed when --full-access is given but the saved mode on this computer says folder: the saved mode wins. */
 export const FULL_ACCESS_SAVED_FOLDER_NOTICE = "The mode saved on this computer is folder mode, and it wins over --full-access. To turn full access on, use the access switch in GilbApp (a window on this computer asks you to allow it).";
 /**
- * Computer mode loads the person's own MCP servers too (no --strict-mcp-config), and a person often has several Gilb connectors
+ * THE switch for the MCP servers of a computer-mode turn (Kai, 2026-11-29, Question 1 option 1, an assumption he can reverse):
+ * true = only this bridge's `gilb` server (`--strict-mcp-config`); false = the person's own MCP servers load too, as up to 0.4.0.
+ * Measured 2026-11-29 (claude -p --model fable, one person's setup with 4 MCP servers and 50 MCP tools): the first call's
+ * context was 41,532 tokens with them and 38,297 without.
+ */
+export const COMPUTER_TURNS_LOAD_ONLY_GILB_MCP = true;
+/**
+ * Computer mode could load the person's own MCP servers too (COMPUTER_TURNS_LOAD_ONLY_GILB_MCP false), and a person often has several Gilb connectors
  * (GilbPlatform, gilb-kai, gilb-kaidev, ...). Agents picked the wrong one: the wrong principal, a vault never selected.
  * This chat's connector is the bridge's `gilb` server, so the prompt names it and says the others are not this chat's.
  */
@@ -1509,6 +6395,14 @@ function configDirDeny(dir) {
     return [d.startsWith("~") ? d : path.resolve(d)];
 }
 /**
+ * Where the bridge reads the update-signing key from, unless the host names another place: `<real home>/.base-deploy/bridge-update-ed25519.pem`, the file that already
+ * exists on the release computer. The home is the account database's (os.userInfo().homedir), never $HOME. That folder is in credentialReadDeny, so no code turn (folder
+ * or full-access mode, sandbox or file tools) can read it; only signNow opens it, after the double ask.
+ */
+export function defaultSignKeyPath(homedir) {
+    return path.join(homedir, ".base-deploy", "bridge-update-ed25519.pem");
+}
+/**
  * Folders and single files that hold credentials, `~/`-relative (0.3.17). ONE list for both modes: folder mode (codeTurnSettings) and full
  * access (computerSandboxSettings) both deny reading all of it, so full access can never read more than folder mode. `~/.config` also covers
  * `~/.config/gcloud`; `~/.base-deploy` and `~/Developer/.base-deploy` hold the signing and deploy keys.
@@ -1534,7 +6428,7 @@ export function fileToolDenyRules(places) {
     return withRealPaths(places).flatMap((p) => ["Read", "Edit"].flatMap((t) => [`${t}(/${p})`, `${t}(/${p}/**)`]));
 }
 /** The Claude Code settings a code turn runs with (passed inline with --settings, never a file in the folder). */
-export function codeTurnSettings(home, platform, extraDenyRead = [], approval = "session", claudeConfigDir = "", delegate = false) {
+export function codeTurnSettings(home, platform, extraDenyRead = [], approval = "session", claudeConfigDir = "", delegate = false, storeDeny = []) {
     // sandbox paths are home-relative (`~/`), which Claude Code expands itself; the file-tool rules need absolute paths, so they use `home`
     const fileRules = fileToolDenyRules([...credentialPlaces(home, platform, claudeConfigDir), ...extraDenyRead.filter((p) => path.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p))]);
     const agentDeny = delegate ? SUBAGENT_TOOL_NAMES.flatMap((n) => BUILTIN_AGENT_TYPES.map((t) => `${n}(${t})`)) : [];
@@ -1549,14 +6443,32 @@ export function codeTurnSettings(home, platform, extraDenyRead = [], approval = 
             failIfUnavailable: true,
             allowUnsandboxedCommands: false,
             autoAllowBashIfSandboxed: approval !== "each-write", // each-write: every command asks too, because a command can write
-            network: { allowedDomains: ["registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org", "codeload.github.com", "raw.githubusercontent.com"] },
-            filesystem: { denyRead: [...denyRead, ...extraDenyRead, ...configDirDeny(claudeConfigDir)] },
+            network: {
+                // a project's own tests start a local server; binding a local port does not widen outbound reach or the folder rules.
+                allowLocalBinding: true,
+                allowedDomains: ["registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org", "codeload.github.com", "raw.githubusercontent.com"],
+            },
+            // storeDeny (0.4.1) is the bridge's grant store: a command may neither read nor write it, so it cannot plant or edit a grant.
+            filesystem: { denyRead: [...denyRead, ...extraDenyRead, ...configDirDeny(claudeConfigDir), ...storeDeny], ...(storeDeny.length > 0 ? { denyWrite: [...storeDeny] } : {}) },
         },
         permissions: {
             deny: [...agentDeny, ...fileRules],
             disableBypassPermissionsMode: "disable",
         },
     };
+}
+/**
+ * The bridge's own log files, which a sandboxed turn may neither read nor write: the service's output goes there, and a code turn that can read it learns what
+ * the bridge printed. macOS: the LaunchAgent's log (`~/Library/Logs/<name>.log`, the default or the label's) and every file that starts the same way (rotated or
+ * renamed copies). Windows: the whole folder of the supervisor's log (`bridge.log`, `.log.1`, each label's log, the launcher). Linux has no service, so no log file.
+ */
+export function bridgeLogPlaces(home, platform, label, env) {
+    if (platform === "win32")
+        return [path.win32.join(env.LOCALAPPDATA ?? path.win32.join(home, "AppData", "Local"), "gilb-claude-code-bridge")];
+    if (platform !== "darwin")
+        return [];
+    const logs = path.posix.join(home, "Library", "Logs"); // macOS paths are POSIX paths on any host
+    return [...new Set([path.posix.join(logs, "gilb-claude-code-bridge.log"), path.posix.join(logs, `${label}.log`), path.posix.join(logs, "gilb-claude-code-bridge*"), path.posix.join(logs, `${label}*`)])];
 }
 /** Where `~/.gilb-claude-code-bridge*` begins: the bridge's state folder, its file and any other install's folder. */
 const BRIDGE_STATE_PREFIX = ".gilb-claude-code-bridge";
@@ -1582,12 +6494,12 @@ export function protectedPlaces(home, extra = [], readdir = (p) => fs.readdirSyn
     return [...new Set(list)];
 }
 /** Splits a path into its names. On Windows both `\` and `/` separate; elsewhere only `/` does (a backslash is a name character there). */
-const pathNames = (p) => p.split(path.sep === "\\" ? /[\\/]+/ : /\/+/).filter((x) => x !== "");
+const pathNames = (p, P = path) => p.split(P.sep === "\\" ? /[\\/]+/ : /\/+/).filter((x) => x !== "");
 /** A path as the system would reach it: every link followed (a link whose target is missing resolves to where the target would be), `..` applied after the links. */
-export function resolveThroughLinks(p) {
-    // An absolute path starts at its root ("/" or "C:\\"); the root is not a name to walk.
-    const root0 = path.isAbsolute(p) ? path.parse(p).root : "/";
-    const parts = pathNames(p.slice(path.isAbsolute(p) ? root0.length : 0));
+export function resolveThroughLinks(p, P = path) {
+    // An absolute path starts at its root ("/" or "C:\\"); the root is not a name to walk. `P` is the path module of the platform the text is from (tests run the Windows branch on any host).
+    const root0 = P.isAbsolute(p) ? P.parse(p).root : "/";
+    const parts = pathNames(p.slice(P.isAbsolute(p) ? root0.length : 0), P);
     let cur = root0;
     let hops = 0;
     while (parts.length > 0) {
@@ -1595,10 +6507,10 @@ export function resolveThroughLinks(p) {
         if (seg === ".")
             continue;
         if (seg === "..") {
-            cur = path.dirname(cur);
+            cur = P.dirname(cur);
             continue;
         }
-        const next = path.join(cur, seg);
+        const next = P.join(cur, seg);
         let target = null;
         try {
             if (fs.lstatSync(next).isSymbolicLink())
@@ -1609,10 +6521,10 @@ export function resolveThroughLinks(p) {
         }
         if (target !== null) {
             if (++hops > 40)
-                return path.join(cur, seg, ...parts); // a loop: stop following, keep the rest
-            if (path.isAbsolute(target))
-                cur = path.parse(target).root;
-            parts.unshift(...pathNames(path.isAbsolute(target) ? target.slice(path.parse(target).root.length) : target));
+                return P.join(cur, seg, ...parts); // a loop: stop following, keep the rest
+            if (P.isAbsolute(target))
+                cur = P.parse(target).root;
+            parts.unshift(...pathNames(P.isAbsolute(target) ? target.slice(P.parse(target).root.length) : target, P));
         }
         else {
             cur = next;
@@ -1626,6 +6538,18 @@ const underPlace = (ci, real, place) => {
     const b = lowerIf(ci, place);
     return a === b || a.startsWith(b.endsWith(path.sep) || b.endsWith("/") ? b : `${b}${path.sep}`);
 };
+/**
+ * The one shape Claude Code accepts from the permission prompt tool: {"behavior":"allow","updatedInput":<object>} or {"behavior":"deny","message":<non-empty string>}.
+ * A decision of any other shape is turned into a deny (never into an allow), so the answer is always valid and never more open than what was decided.
+ */
+export function validApproval(d) {
+    const o = d && typeof d === "object" && !Array.isArray(d) ? d : null;
+    if (o?.behavior === "allow" && o.updatedInput && typeof o.updatedInput === "object" && !Array.isArray(o.updatedInput))
+        return o;
+    if (o?.behavior === "deny" && typeof o.message === "string" && o.message !== "")
+        return o;
+    return { behavior: "deny", message: "The bridge could not decide this request. Write inside the project folder instead." };
+}
 /** The protected place this path reaches (written plainly, through `~`, `$HOME`, `..` or a link, even a dangling one), or null. A path that cannot be read as one (a NUL byte) counts as protected: it is refused. */
 export function protectedHit(raw, o) {
     if (raw.includes("\0"))
@@ -1830,11 +6754,12 @@ export function writeBlock(raw, o, areas, writeOnly) {
  * Glob and Grep; the short `ask` list sends sudo, security, launchctl, osascript and GilbServerOps ship/server commands to the person.
  */
 export const ASKED_COMMAND_RULES = ["sudo", "security", "launchctl", "osascript"].flatMap((c) => [`Bash(${c})`, `Bash(${c} *)`, `Bash(*${c} *)`]).concat(["Bash(*GilbServerOps*)"]);
-export function computerSandboxSettings(home, folder, places, tmpDirs = [], extraWriteDeny = [], claudeConfigDir = "", platform = process.platform) {
+export function computerSandboxSettings(home, folder, places, tmpDirs = [], extraWriteDeny = [], claudeConfigDir = "", platform = process.platform, extraReadDeny = []) {
     const withReal = withRealPaths;
     const deny = withReal(places);
     // Full access never reads less-protected than folder mode (0.3.17): the folder-mode credential list and the CLAUDE_CONFIG_DIR are denied for reading too.
-    const denyReadAll = withReal([...places, ...credentialPlaces(home, platform, claudeConfigDir)]);
+    // extraReadDeny (0.4.2): the grant store and the ship folder (the key). A command may not read them in this mode either; before 0.4.2 only folder mode did.
+    const denyReadAll = withReal([...places, ...credentialPlaces(home, platform, claudeConfigDir), ...extraReadDeny]);
     const ruleDeny = fileToolDenyRules(denyReadAll); // Claude Code's own Read and Edit tools: the same places as the sandbox's denyRead
     return {
         sandbox: {
@@ -1842,7 +6767,11 @@ export function computerSandboxSettings(home, folder, places, tmpDirs = [], extr
             failIfUnavailable: true,
             allowUnsandboxedCommands: false,
             autoAllowBashIfSandboxed: true,
-            network: { allowedDomains: ["*"] },
+            network: {
+                // a project's own tests start a local server; binding a local port does not widen outbound reach or the folder rules.
+                allowLocalBinding: true,
+                allowedDomains: ["*"],
+            },
             filesystem: {
                 allowWrite: withReal(writableAreas(home, folder, tmpDirs)),
                 denyWrite: [...deny, ...withReal([...writeOnlyPlaces(home), ...extraWriteDeny])],
@@ -1893,6 +6822,36 @@ function toolSummary(tool, input, roots) {
     if (tool === "Glob" || tool === "Grep")
         return str(input.pattern).slice(0, 120) || tool;
     return tool;
+}
+/** 0.4.0 `time_left`: of each text block of an assistant message at most this many characters are read for the Time line. */
+export const TIME_LEFT_SCAN_MAX = 262_144;
+/** 0.4.0 `time_left`: at most this many events are sent for one turn. */
+export const TIME_LEFT_MAX_EVENTS = 30;
+/**
+ * The Time line value the agent wrote in one stream event, or null. Only an `assistant` event's `text` blocks are read (never `tool_use`
+ * blocks or their input, never `user` events, never a partial delta, never the final `result`, never a sub-agent's event), and of each block only the first
+ * TIME_LEFT_SCAN_MAX characters. The value is the LAST one of the message. Never throws on a strange shape: it returns null.
+ * Exported for tests, like the other pure helpers of this file.
+ */
+export function latestTimeLeft(ev) {
+    if (ev.type !== "assistant")
+        return null;
+    // A sub-agent's event (same test as stepUsage): only the TOP agent's estimate counts.
+    if (ev.parent_tool_use_id !== undefined && ev.parent_tool_use_id !== null)
+        return null;
+    const content = ev.message?.content;
+    if (!Array.isArray(content))
+        return null;
+    let last = null;
+    for (const b of content) {
+        if (!b || typeof b !== "object" || b.type !== "text" || typeof b.text !== "string")
+            continue;
+        const { values } = extractTimeLines(b.text.slice(0, TIME_LEFT_SCAN_MAX));
+        const v = values[values.length - 1];
+        if (v !== undefined)
+            last = v;
+    }
+    return last;
 }
 /** Every summary shown to the person is one bounded piece of text. */
 const SUMMARY_CAP = 300;
@@ -2342,17 +7301,72 @@ export function seedAccessFile(stateDir, wantComputer, platform = process.platfo
     }
     catch { /* the notice says what the saved mode is */ }
 }
+/** `dev:ino` of a path (what it leads to, or the link itself when `follow` is false), or null when it does not exist or the disk gives no id. */
+function diskIdentity(p, follow) {
+    try {
+        // bigint: a Windows file index is 64 bits and would lose digits as a number. An id is used only when BOTH parts are non-zero (a disk that gives no id says 0).
+        const st = follow ? fs.statSync(p, { bigint: true }) : fs.lstatSync(p, { bigint: true });
+        return st.ino !== 0n && st.dev !== 0n ? `${st.dev}:${st.ino}` : null;
+    }
+    catch {
+        return null;
+    }
+}
 /** The state folder may not sit inside the code folder or ~/Developer: a code turn can write both. Returns the refusal text, or "". */
-export function stateDirProblem(stateDir, workspace, home, platform = process.platform) {
+export function stateDirProblem(stateDir, workspace, home, platform = process.platform, identityOf = diskIdentity, writable = []) {
     const ci = platform === "darwin" || platform === "win32";
     const P = platform === "win32" ? path.win32 : path;
-    const norm = (p) => { const r = resolveThroughLinks(P.resolve(p)); return ci ? r.toLowerCase() : r; };
+    // Case on a case-insensitive disk, and Unicode spelling (composed or decomposed: macOS keeps both names for one folder).
+    const fold = (r) => (ci ? r.toLowerCase() : r).normalize("NFC");
+    const norm = (p) => fold(resolveThroughLinks(P.resolve(p), P));
+    /** The path as written (made absolute, `..` folded, NO link followed): a link in it can be re-pointed later by whoever may write there. */
+    const lit = (p) => fold(P.resolve(p));
     const inside = (child, parent) => child === parent || child.startsWith(parent.endsWith(P.sep) ? parent : parent + P.sep);
-    const sd = norm(stateDir);
-    if (workspace && inside(sd, norm(workspace)))
+    // The literal path (and so every ancestor of it) AND the resolved path: either one inside a code place refuses.
+    // `nat`: the spelling the disk itself holds (on Windows the long name for an 8.3 short one like RUNNER~1, the drive letter's case), where there is a disk to ask.
+    const real = identityOf !== diskIdentity || (platform === "win32") === (process.platform === "win32");
+    const nat = (p) => { if (!real)
+        return []; try {
+        return [fold(fs.realpathSync.native(P.resolve(p)))];
+    }
+    catch {
+        return [];
+    } };
+    const sds = [norm(stateDir), lit(stateDir), ...nat(stateDir)];
+    const within = (root) => { const rs = [norm(root), lit(root), ...nat(root)]; return sds.some((s) => rs.some((r) => inside(s, r))); };
+    // By IDENTITY too (spelling-proof): the device:inode of the state folder and of every ancestor of it, along the path as written (each name looked at itself and
+    // as it leads on) and along the resolved path; the code folder's or ~/Developer's own id among them means the state folder is inside it.
+    const ancestorIds = new Set();
+    if (real) {
+        const chain = (p) => { const out = []; for (let c = P.resolve(p);;) {
+            out.push(c);
+            const up = P.dirname(c);
+            if (up === c)
+                break;
+            c = up;
+        } return out; };
+        for (const c of chain(stateDir))
+            for (const follow of [false, true]) {
+                const id = identityOf(c, follow);
+                if (id)
+                    ancestorIds.add(id);
+            }
+        for (const c of chain(resolveThroughLinks(P.resolve(stateDir), P))) {
+            const id = identityOf(c, true);
+            if (id)
+                ancestorIds.add(id);
+        }
+    }
+    const sameFolder = (root) => { if (!real)
+        return false; const id = identityOf(P.resolve(root), true); return id !== null && ancestorIds.has(id); };
+    if (workspace && (within(workspace) || sameFolder(workspace)))
         return `The state folder ${stateDir} is inside the code folder, where a code turn can change it. Choose a --state-dir outside it.`;
-    if (inside(sd, norm(P.join(home, "Developer"))))
+    if (within(P.join(home, "Developer")) || sameFolder(P.join(home, "Developer")))
         return `The state folder ${stateDir} is inside ~/Developer, where a code turn can change it. Choose a --state-dir outside it.`;
+    // Any other place the sandbox settings let a turn write (/tmp, the temp folders): a turn could swap a FOLDER ABOVE the state folder for its own.
+    for (const area of writable)
+        if (area && (within(area) || sameFolder(area)))
+            return `The state folder ${stateDir} is inside ${area}, a place a sandboxed code turn can write. Choose a --state-dir outside it.`;
     return "";
 }
 /** `--access-reset`, run by the person in a Terminal: clears the ON counters and the 24 h lock that three refusals in a row set. A running bridge reads the file at every request. */
@@ -3031,7 +8045,8 @@ export function createBridge(opts = {}) {
     /** zenity, found once at start in the two system folders (the test hook `which` stands in for the lookup). */
     const zenity = opts.zenityPath !== undefined ? opts.zenityPath : opts.which ? (opts.which("zenity") ? "/usr/bin/zenity" : null) : platform === "darwin" || platform === "win32" ? null : resolveZenity();
     /** The bridge's own state folder as it is on disk (a custom --state-dir too): barred to every code turn. */
-    const stateProtected = opts.stateDir ? [...new Set([path.resolve(opts.stateDir), resolveThroughLinks(path.resolve(opts.stateDir))])] : [];
+    // The state folder and the bridge's log files: unreadable and unwritable in a sandboxed turn, in both modes.
+    const stateProtected = [...(opts.stateDir ? [path.resolve(opts.stateDir), resolveThroughLinks(path.resolve(opts.stateDir))] : []), ...bridgeLogPlaces(home, codePlatform, opts.label ?? DEFAULT_LABEL, process.env)].filter((p, i, a) => a.indexOf(p) === i);
     const protectedExtra = [...(opts.extraProtected ?? []), ...stateProtected];
     const fileThere = (f) => { try {
         return fs.lstatSync(f, { throwIfNoEntry: false }) != null;
@@ -3089,6 +8104,137 @@ export function createBridge(opts = {}) {
     const sandboxTmpDirs = () => [...new Set([os.tmpdir(), envGet(env, "TMPDIR") ?? ""].filter((x) => x && path.isAbsolute(x)))];
     /** 0.3.13: computer mode on macOS and Linux runs inside Claude Code's OS sandbox (Windows has none, so every call is asked there). Decided by the turn's own copy of the mode. */
     const sandboxedTurn = (t) => t.computer && codePlatform !== "win32" && t.code && t.approval === "session";
+    // --- Setting grants (0.4.1) ---
+    // Needs the bridge's own state folder: the grants are kept there, where a code turn can neither read nor write (denyRead, denyWrite).
+    // The state folder's real place, found ONCE here. The store and the secret are read and written through this path only (never the configured one, which
+    // may run through a link that can be re-pointed between a check and a read); grantsOff() also turns grants off if the configured path leads elsewhere.
+    const stateRealAtStart = opts.stateDir ? resolveThroughLinks(path.resolve(opts.stateDir)) : "";
+    const grantBook = opts.stateDir ? createGrantBook({ stateDir: stateRealAtStart, bridgeVersion: BRIDGE_BUILD, log }) : null;
+    /** The folders that hold the grants, as the path is written and as the disk resolves it. Denied for write (and read) in both sandbox modes. */
+    const grantStoreDeny = opts.stateDir ? [...new Set([storeFolder(path.resolve(opts.stateDir)), storeFolder(resolveThroughLinks(path.resolve(opts.stateDir)))])] : [];
+    // The ship key and the run logs live in <state>/ship: a command in a code turn may neither read nor write them (the key is a deploy credential).
+    const shipDeny = opts.stateDir ? [...new Set([path.join(path.resolve(opts.stateDir), "ship"), path.join(resolveThroughLinks(path.resolve(opts.stateDir)), "ship")])] : [];
+    // The sign area (the bridge's bare caches and git's HOME) and the signing key folder are the bridge's own too: no code turn may read or write them.
+    const signAreaRoot = opts.stateDir ? path.join(path.dirname(path.resolve(opts.stateDir)), ".gilb-claude-code-bridge-sign") : "";
+    const signAreaReal = opts.stateDir ? path.join(path.dirname(stateRealAtStart), ".gilb-claude-code-bridge-sign") : "";
+    if (opts.stateDir)
+        shipDeny.push(...new Set([path.join(path.resolve(opts.stateDir), "sign"), path.join(stateRealAtStart, "sign"), signAreaRoot, signAreaReal]));
+    grantStoreDeny.push(...shipDeny);
+    const actionBook = opts.stateDir
+        ? createActionBook({
+            // stateProblem: the same check that turns setting grants off (state folder inside the code folder, ~/Developer or a place a code turn can write, or moved
+            // since start), now part of the ship book too. It is read at call time, after grantsOffCore is defined further down.
+            stateProblem: () => grantsOffCore(false),
+            stateDir: stateRealAtStart, fileCheck: plainFileCheck, log, shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, platform: process.platform, // the key file lives on THIS computer's file system, whatever the code turn's platform is set to
+            ...(opts.shipProjects ? { shipProjects: opts.shipProjects } : {}),
+            sshPath: opts.shipSsh?.path ?? (codePlatform === "win32" ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH", "ssh.exe") : "/usr/bin/ssh"),
+            ...(opts.shipSsh?.host ? { shipHost: opts.shipSsh.host } : {}),
+            deps: opts.shipDeps ?? realShipDeps({ repo: "KaiGilb/GilbPlatform", versionUrl: opts.shipVersionUrl ?? SHIP_VERSION_URL, ghPath: codePlatform === "win32" ? "gh.exe" : "/opt/homebrew/bin/gh", sshExec: execFile, spawnImpl: spawn }),
+        })
+        : null;
+    // bridge.sign (0.4.3): the sign book. Offered only on macOS, when this build has an update origin, pinned update keys, the app and platform repositories, the injector
+    // hash and the live manifest address, and the key file passes its checks (signer.ts keyFileCheck). The bytes are worked out from git objects alone: the bridge runs no
+    // repository code and starts no program but git. The real home comes from the account database, never from $HOME.
+    const signKeyPath = opts.signKeyPath ?? defaultSignKeyPath(os.userInfo().homedir);
+    // git: the fixed /usr/bin/git, only if it and every folder above it belong to root and are closed to others; otherwise signing is not offered and the log says why.
+    let signGitPath;
+    if (opts.signGitPath !== undefined)
+        signGitPath = opts.signGitPath;
+    else {
+        const gr = resolveGit();
+        signGitPath = gr.path;
+        if (!gr.path)
+            log(`bridge.sign: not offered: ${gr.reason}`);
+    }
+    const signOpsReal = { prepareSigning, recomputeFresh, signNow, keyFileCheck, signKindOffered, checkBranch, checkSha, checkVersionArg, checkSha256, confirmBook: createConfirmBook({ now: () => Date.now() }) };
+    const signBook = opts.stateDir
+        ? createSignBook({
+            ops: { ...signOpsReal, ...(opts.signOps ?? {}) },
+            cfg: {
+                repoDir: opts.signRepoDir ?? path.join(signAreaReal, "gilbapp.git"),
+                platformDir: opts.signPlatformDir ?? path.join(signAreaReal, "platform.git"),
+                homeDir: opts.signHomeDir ?? path.join(signAreaReal, "home"),
+                remote: opts.signRemote ?? GILBAPP_REMOTE,
+                platformRemote: opts.signPlatformRemote ?? PLATFORM_REMOTE,
+                // git is run by an absolute path found once, in fixed places, with a PATH of system folders only (never the person's own PATH).
+                gitPath: signGitPath ?? "",
+                run: realGit(spawn, { homeDir: opts.signHomeDir ?? path.join(signAreaReal, "home"), gitPath: signGitPath ?? "", pathEnv: GIT_PATH_ENV, allowFile: opts.signAllowFileRemotes === true }),
+                injector: { inject: injectBridge, sha256: INJECTOR_SHA256 },
+                // The host-written values the next bridge file carries. They are this bridge's own lines (what the app's build wrote into it), so the file it signs has the same
+                // lines the app's build will write; the update keys are this bridge's own, never the repository's.
+                inject: {
+                    allowedOrigins: DEFAULT_ALLOWED_ORIGINS, updateOrigin: opts.updateDeps?.origin ?? UPDATE_ORIGIN, updateKeys: opts.updateDeps?.keys ?? UPDATE_KEYS,
+                    shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, signRemote: opts.signRemote ?? GILBAPP_REMOTE, liveSigUrl: opts.signLiveUrl ?? LIVE_SIG_URL, platformRemote: opts.signPlatformRemote ?? PLATFORM_REMOTE,
+                },
+                liveSigUrl: opts.signLiveUrl ?? LIVE_SIG_URL,
+                ...(opts.signCfg ?? {}),
+            },
+            shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, keyPath: signKeyPath, keyHome: os.userInfo().homedir, updateKeys: opts.updateDeps?.keys ?? UPDATE_KEYS, updateOrigin: opts.updateDeps?.origin ?? UPDATE_ORIGIN,
+            lockFile: path.join(signAreaReal, "sign.lock"), log, platform: opts.signPlatform ?? process.platform, stateProblem: () => grantsOffCore(false),
+            ...(opts.signProjects ? { projects: opts.signProjects } : {}),
+        })
+        : null;
+    /** A code turn inside a project may use the action tools; the kinds listed (and the ship kind) are decided afresh at each call. */
+    const actionTurn = (t) => actionBook !== null && t.code && !t.parent && t.proj !== null;
+    const projectRefOf = (t) => (t.proj ? { id: t.proj.name, folderId: t.proj.id, root: t.proj.path } : null);
+    /**
+     * Why setting grants are off, or "": the state folder is inside the code folder (or ~/Developer), where a code turn can write, so the store could not be
+     * kept away from it. The path is tested as written AND as the disk resolves it, and also off when it resolves somewhere else than at start.
+     */
+    /** `dev:ino` of a path that is a plain directory (a link, a file or a missing path gives null; nothing is followed). */
+    const folderIdNow = (p) => {
+        try {
+            const st = fs.lstatSync(p, { bigint: true });
+            return st.isDirectory() && st.ino !== 0n ? `${st.dev}:${st.ino}` : null;
+        }
+        catch {
+            return null;
+        }
+    };
+    const stateIds = opts.stateDir ? [folderIdNow(stateRealAtStart), folderIdNow(storeFolder(stateRealAtStart))] : [null, null];
+    /** Once any check has failed, setting grants stay off until the bridge restarts, even if the check would pass again (a folder swapped away and back). */
+    let grantsLatched = "";
+    const latchGrantsOff = (why) => {
+        if (!grantsLatched) {
+            grantsLatched = why;
+            log(`Setting grants are off: ${why}`);
+        }
+        return grantsLatched;
+    };
+    /** The checks themselves, asked afresh at every use (no remembered "ok"): a link can be re-pointed at any time. `ids` = also compare the folders' device:inode with start. */
+    const grantsOffCore = (ids) => {
+        if (!opts.stateDir)
+            return "";
+        const winTemp = platform === "win32" ? [envGet(env, "TEMP") ?? "", envGet(env, "TMP") ?? ""].filter((x) => x && path.win32.isAbsolute(x)) : [];
+        const areas = opts.sandboxWritableAreas ?? writableAreas(home, workspace?.path ?? "", [...sandboxTmpDirs(), ...winTemp]);
+        const why = stateDirProblem(path.resolve(opts.stateDir), workspace?.path || undefined, home, platform, undefined, [...areas, ...areas.map((a) => (a ? resolveThroughLinks(a) : a))]);
+        if (why)
+            return why;
+        if (resolveThroughLinks(path.resolve(opts.stateDir)) !== stateRealAtStart)
+            return `The state folder ${opts.stateDir} now leads to a different place than when the bridge started (a link was changed), so no stored grant can be trusted. Restart the bridge.`;
+        // The state folder and its projects folder must still be the very folders seen at start (device:inode, looked at without following a link, and plain
+        // directories): a swap of the folder itself or of any folder above it shows here, whatever name the path still has.
+        if (ids) {
+            const now = [folderIdNow(stateRealAtStart), folderIdNow(storeFolder(stateRealAtStart))];
+            if (now[0] === null || now[0] !== stateIds[0] || now[1] === null || now[1] !== stateIds[1])
+                return `The state folder ${opts.stateDir} (or its projects folder) is no longer the folder the bridge started with, so no stored grant can be trusted. Restart the bridge.`;
+        }
+        return "";
+    };
+    /** Why setting grants are off, or "". The first failure latches: grants stay off (tool not offered, routes 409, nothing applied) until the bridge restarts. */
+    const grantsOff = () => {
+        if (grantsLatched)
+            return grantsLatched;
+        const why = grantsOffCore(true);
+        return why ? latchGrantsOff(why) : "";
+    };
+    /** Does this turn get the request tool? A top code turn inside a project, running inside the OS sandbox. */
+    const settingTurn = (t) => grantBook !== null && grantsOff() === "" && t.code && !t.parent && t.proj !== null && (t.computer ? sandboxedTurn(t) : !t.filesOnly && codePlatform !== "win32");
+    /** The turn's settings with this project's grants applied (read afresh from disk, every one checked again). */
+    const withGrants = (t, base, mode) => {
+        const ref = projectRefOf(t);
+        return grantBook && ref && grantsOff() === "" ? applyGrants(base, grantBook.grantsFor(ref), mode, ref, grantBook.key()) : base;
+    };
     const protectOpts = (t) => ({ home, places: [...new Set([...protectedPlaces(home, protectedExtra), ...credentialPlaces(home, codePlatform, envGet(env, "CLAUDE_CONFIG_DIR") ?? "")])], base: t.proj?.path ?? workspace?.path ?? home, ci: codePlatform === "darwin" || codePlatform === "win32" });
     /** The folder's identity on disk (device and inode of its real path), so a different folder put at the same path is noticed. "" = unknown. */
     const idOf = (p) => {
@@ -3324,11 +8470,56 @@ export function createBridge(opts = {}) {
     let port = opts.port ?? DEFAULT_PORT;
     // How to start claude, worked out once (Windows: never through a shell; a claude that cannot be started safely is refused).
     const launch = resolveClaudeLaunch(claudeBin, env, opts.platformOpts);
+    /**
+     * The budget for the process listings on the close path. close() sets the moment it ends (SNAPSHOT_CAP_MS after it starts) and every listing it
+     * waits for (the last look in stopChild, the look in killAllTracked, and the two inside killEntries) shares it, so the whole close waits at most
+     * that long for listings, not once per listing. Outside close it is null: a stop waits at most SNAPSHOT_CAP_MS for its own look, and the
+     * periodic tracking is never capped.
+     */
+    let closeListingDeadline = null;
+    let closeCapLogged = false;
+    const TIMED_OUT = Symbol("listing budget spent");
+    const listingLeft = () => (closeListingDeadline === null ? SNAPSHOT_CAP_MS : Math.max(0, closeListingDeadline - Date.now()));
+    async function withinListingBudget(p) {
+        let timer;
+        try {
+            return await Promise.race([p, new Promise((r) => { timer = setTimeout(() => r(TIMED_OUT), listingLeft()); timer.unref(); })]);
+        }
+        finally {
+            clearTimeout(timer);
+        }
+    }
+    const logListingCap = () => {
+        if (closeListingDeadline !== null) {
+            if (closeCapLogged)
+                return;
+            closeCapLogged = true;
+        }
+        log(`close: process listing took over ${SNAPSHOT_CAP_MS} ms; killed the tracked tree only`);
+    };
+    /**
+     * Which turn each code child (by pid, which is also its process group) belongs to, with when it started. Kept apart from the turns table because a turn
+     * leaves that table when its page hangs up while its claude may still run; the stop line must still name the turn. Goes when the child is reaped.
+     */
+    const turnOfGroup = new Map();
+    /**
+     * One line each time the bridge stops a code turn's processes, so "why did my background agent end" has an answer in the log:
+     * `turn-stop reason=<reap|request-close|cancel|update-restart> turn=<id> pid=<pgid> descendants=<n> turnAgeMs=<n>`.
+     * Only ids and counts: never a prompt, a token or a path. A stop is usually followed by the reap (claude exits), so one turn can show two lines.
+     */
+    const logTurnStop = (reason, pid) => {
+        if (pid === undefined)
+            return;
+        const t = turnOfGroup.get(pid);
+        if (!t)
+            return; // not a code child (a chat turn's child has no group of its own)
+        log(`turn-stop reason=${reason} turn=${t.id} pid=${pid} descendants=${tracks.get(pid)?.desc.size ?? 0} turnAgeMs=${Math.max(0, now() - t.startedAt)}`);
+    };
     /** Stops a child (and its group). A tracked code child is looked at first, so what it started is known before the group is gone and its children are re-parented. */
     const stopChild = async (c) => {
         const tr = c?.pid !== undefined ? tracks.get(c.pid) : undefined;
-        if (tr && platform !== "win32")
-            await Promise.race([snapshotTrack(tr), new Promise((r) => setTimeout(r, 1500).unref())]); // Windows: no wait before the kill (the last periodic look is used) // a last look, but a stop never waits long for it
+        if (tr && platform !== "win32" && listingLeft() > 0)
+            await withinListingBudget(snapshotTrack(tr)); // Windows: no wait before the kill (the last periodic look is used) // a last look, but a stop never waits long for it
         return killChild(c, env, { ...opts.platformOpts, graceMs: opts.killGraceMs });
     };
     /**
@@ -3337,6 +8528,12 @@ export function createBridge(opts = {}) {
      * left in its group is stopped too, and only then is it forgotten. ON is refused while this is not empty.
      */
     const liveGroups = new Map();
+    /**
+     * Chat children (and hand-offs) that have not exited. A chat child is in the turns table only while its page is there; after a hang-up it is in
+     * neither `turns` nor `liveGroups`, and its stop is the unawaited one from the hang-up. close() stops these too and waits for them to exit, inside
+     * its listing budget, so a bridge file replaced by an update, or a process that exits, is not left with a chat child still ending.
+     */
+    const liveChat = new Set();
     /**
      * The folder each live code child was started in, by pid: so a new code turn in that folder waits for the child, not only for the turns table.
      * Both keys are taken when the child starts and never updated (not on a rename, not when the folder is deleted); they go only when the child
@@ -3428,23 +8625,48 @@ export function createBridge(opts = {}) {
     async function killEntries(entries) {
         if (entries.length === 0)
             return 0;
-        const rows = await procList();
-        if (!rows)
-            return entries.length;
+        const budgeted = closeListingDeadline !== null; // only close() has a budget; the tracking that runs while turns live is never capped
         const startOf = new Map(entries);
-        const left = await killPids(stillMatching(entries, rows), {
-            graceMs: opts.killGraceMs, platform, env, execFile: opts.platformOpts?.execFile,
-            stillMine: async (alive) => { const now2 = await procList(); return now2 ? stillMatching(alive.map((p) => [p, startOf.get(p) ?? ""]), now2) : []; },
-        });
+        const listed = budgeted ? (listingLeft() > 0 ? await withinListingBudget(procList()) : TIMED_OUT) : await procList();
+        let left;
+        if (listed === TIMED_OUT) {
+            // No fresh look in the budget: end what is already known, without checking start times again (they were recorded at the last look).
+            logListingCap();
+            left = await killPids(entries.map(([pid]) => pid), { graceMs: opts.killGraceMs, platform, env, execFile: opts.platformOpts?.execFile });
+        }
+        else {
+            const rows = listed;
+            if (!rows)
+                return entries.length;
+            left = await killPids(stillMatching(entries, rows), {
+                graceMs: opts.killGraceMs, platform, env, execFile: opts.platformOpts?.execFile,
+                stillMine: async (alive) => {
+                    const now2 = budgeted ? (listingLeft() > 0 ? await withinListingBudget(procList()) : TIMED_OUT) : await procList();
+                    if (now2 === TIMED_OUT) {
+                        logListingCap();
+                        return alive;
+                    }
+                    return now2 ? stillMatching(alive.map((p) => [p, startOf.get(p) ?? ""]), now2) : [];
+                },
+            });
+        }
         for (const pid of left)
             residual.set(pid, startOf.get(pid) ?? "");
         return left.length;
     }
     /** Everything recorded below this install's code turns, except the turns in `except`: a fresh look first, then SIGTERM, SIGKILL, a wait. Returns how many are still alive. */
     async function killAllTracked(except = new Set()) {
-        for (const tr of [...tracks.values()])
-            if (!except.has(tr.pid))
-                await snapshotTrack(tr);
+        for (const tr of [...tracks.values()]) {
+            if (except.has(tr.pid))
+                continue;
+            if (closeListingDeadline !== null && listingLeft() === 0) {
+                logListingCap();
+                break;
+            } // the budget is spent: no new listing is started
+            const seen = await withinListingBudget(snapshotTrack(tr).then(() => true, () => true));
+            if (seen === TIMED_OUT)
+                logListingCap();
+        }
         const entries = [];
         for (const tr of tracks.values())
             if (!except.has(tr.pid))
@@ -3470,11 +8692,12 @@ export function createBridge(opts = {}) {
         }, opts.snapshotMs ?? (platform === "win32" ? 5000 : 250)); // Windows: each look starts PowerShell, so it is rarer there
         snapTimer.unref();
     }
-    function trackCodeChild(child) {
+    function trackCodeChild(child, turn) {
         const pid = child.pid;
         if (pid === undefined)
             return;
         liveGroups.set(pid, child);
+        turnOfGroup.set(pid, { id: turn.id, startedAt: turn.startedAt });
         const tr = { pid, start: "", desc: new Map() };
         tracks.set(pid, tr);
         persistTracks();
@@ -3488,7 +8711,9 @@ export function createBridge(opts = {}) {
             if (reaped)
                 return;
             reaped = true;
+            logTurnStop("reap", pid); // before the kill: the descendants are counted while they are still recorded
             const done = () => {
+                turnOfGroup.delete(pid);
                 delete child[GROUP_LEADER];
                 liveGroups.delete(pid);
                 liveFolder.delete(pid);
@@ -3507,6 +8732,19 @@ export function createBridge(opts = {}) {
     }
     let pairingCode = newPairingCode();
     let pairFailures = 0;
+    // The code lives 10 minutes (a code nobody typed is not left lying on a screen or in a scrollback for good), is single-use, and wrong guesses are
+    // rate-limited: after `maxPairFailures` wrong codes the code is replaced and EVERY pairing attempt waits 30 s, then 60 s, 120 s ... up to 10 minutes
+    // (a good pairing starts the count again). A local program can send guesses very fast, so the limit is by time, not by count alone.
+    const PAIR_LOCK_BASE_MS = 30_000;
+    const PAIR_LOCK_MAX_MS = 10 * 60_000;
+    const pairingCodeTtlMs = opts.pairingCodeTtlMs ?? 10 * 60_000;
+    let pairLockLevel = 0;
+    let pairLockedUntil = 0;
+    // The lock level falls back to the first step after an hour without a wrong guess (R2-2): a program that can reach the port must keep guessing to keep the door
+    // shut, and cannot hold it at the cap for good by five guesses per ten minutes forever.
+    const PAIR_LOCK_DECAY_MS = 60 * 60_000;
+    let pairLastFailureAt = 0;
+    let pairingIssuedAt = (opts.now ?? Date.now)();
     const pairingTtlMs = opts.pairingTtlMs ?? PAIRING_TTL_MS;
     const maxPairings = opts.maxPairings ?? MAX_PAIRINGS;
     const now = opts.now ?? Date.now;
@@ -3538,10 +8776,15 @@ export function createBridge(opts = {}) {
             const lastUsed = Math.min(r.lastUsed, now()); // a time in the future cannot make a pairing immortal
             pairings.set(r.hash, {
                 origin: typeof r.origin === "string" ? r.origin : null,
+                authOrigin: typeof r.authOrigin === "string" ? r.authOrigin : null, // a pairing saved before 0.4.2 has none: it cannot approve a ship until made again
                 principalHash: typeof r.principalHash === "string" ? r.principalHash : null,
                 issued: r.issued,
                 lastUsed,
                 saved: lastUsed,
+                // A row saved before 0.5.0 has no kind: a pairing whose real Origin was this bridge's own address was a relay one. It has no key, so it must pair again.
+                kind: r.kind === "relay" || r.kind === "direct" ? r.kind : typeof r.authOrigin === "string" && /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(r.authOrigin) ? "relay" : "direct",
+                relayKey: typeof r.relayKey === "string" && /^[0-9a-f]{64}$/.test(r.relayKey) ? r.relayKey : null,
+                attestedOrigin: typeof r.attestedOrigin === "string" ? r.attestedOrigin : null,
             });
         }
         while (pairings.size > maxPairings)
@@ -3564,7 +8807,7 @@ export function createBridge(opts = {}) {
             fs.chmodSync(dir, 0o700);
             const tmp = `${opts.pairingsFile}.${process.pid}.tmp`;
             fs.rmSync(tmp, { force: true });
-            const rows = [...pairings].map(([hash, p]) => ({ hash, origin: p.origin, principalHash: p.principalHash, issued: p.issued, lastUsed: p.lastUsed }));
+            const rows = [...pairings].map(([hash, p]) => ({ hash, origin: p.origin, authOrigin: p.authOrigin, principalHash: p.principalHash, issued: p.issued, lastUsed: p.lastUsed, kind: p.kind, relayKey: p.relayKey, attestedOrigin: p.attestedOrigin }));
             fs.writeFileSync(tmp, JSON.stringify({ version: 1, pairings: rows }), { mode: 0o600, flag: "wx" });
             fs.renameSync(tmp, opts.pairingsFile);
             for (const p of pairings.values())
@@ -3619,6 +8862,31 @@ export function createBridge(opts = {}) {
         res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
         res.end(JSON.stringify(body));
     };
+    /** Pairings (by owner key) whose chat asked for a ship or a signing and was refused `relay-repair-needed`, and when: the app tells the person to pair again only after that (10 minutes), not as a nag. */
+    const repairAsked = new Map();
+    /** The raw text of each request body that readBody has read, for the relay MAC. Weak: it goes with the request. */
+    const rawBodies = new WeakMap();
+    /** Nonces of relay proofs seen in the last 120 s (a proof works once). */
+    const relayNonces = createNonceCache();
+    /** The request as releaseAuthority.ts wants it. `p` is the pairing it is made with (null while a pairing is being made). */
+    function releaseReqFor(req, p) {
+        return {
+            authOrigin: p?.authOrigin ?? null, shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, method: req.method ?? "", path: req.url ?? "", body: rawBodies.get(req) ?? "",
+            headers: req.headers, origin: typeof req.headers.origin === "string" ? req.headers.origin : undefined, host: req.headers.host, remoteAddress: req.socket.remoteAddress,
+            port, nowMs: now(), nonces: relayNonces,
+        };
+    }
+    const releasePairingOf = (p) => (p ? { kind: p.kind, relayKey: p.relayKey, attestedOrigin: p.attestedOrigin } : undefined);
+    /** Who is asking this request: the pairing's kind, key and real Origin, and this request's own proof headers. A caller with no pairing is a direct one with no origin. */
+    function whoFor(req, me) {
+        const p = pairings.get(me);
+        return { owner: me, pairingOrigin: p?.authOrigin ?? null, ...(p ? { pairing: releasePairingOf(p), req: releaseReqFor(req, p) } : {}) };
+    }
+    /** The chat model's tool call has no request of its own: the verdict of the request that STARTED the turn stands for it. */
+    function whoForTurn(turn) {
+        const p = pairings.get(turn.owner);
+        return { owner: turn.owner, pairingOrigin: p?.authOrigin ?? null, ...(p ? { pairing: releasePairingOf(p), req: { authOrigin: p.authOrigin, shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, ...(turn.relayProof ? { proven: turn.relayProof } : {}) } } : {}) };
+    }
     function readBody(req, maxBody = MAX_BODY) {
         return new Promise((resolve, reject) => {
             let size = 0;
@@ -3635,6 +8903,7 @@ export function createBridge(opts = {}) {
             req.on("end", () => {
                 try {
                     const text = Buffer.concat(chunks).toString("utf8");
+                    rawBodies.set(req, text); // the relay MAC covers the sha256 of exactly these bytes
                     resolve(text ? JSON.parse(text) : {});
                 }
                 catch {
@@ -3669,7 +8938,73 @@ export function createBridge(opts = {}) {
     function newPairing() {
         pairingCode = newPairingCode();
         pairFailures = 0;
-        log(`Pairing code: ${pairingCode}`);
+        pairingIssuedAt = now();
+        // The code is shown on the person's terminal screen only (the banner, or `--code`), never in a log: the service's output goes to a file.
+        log("pairing code issued (not logged)");
+    }
+    /** The live code: an expired one is replaced first. */
+    function liveCode() {
+        if (now() - pairingIssuedAt > pairingCodeTtlMs)
+            newPairing();
+        return pairingCode;
+    }
+    /** What `request_setting` answers the agent. Never holds the nonce or the hash; those go to the app only. */
+    function requestSettingFor(turn, args) {
+        const ref = projectRefOf(turn);
+        if (!grantBook || !ref || !turn.proj)
+            return { text: "This turn cannot ask for a setting.", isError: true };
+        if (idOf(turn.proj.path) !== turn.proj.id)
+            return { text: "The project folder changed on disk, so this turn cannot ask for a setting.", isError: true };
+        const r = grantBook.request(ref, args, turn.id);
+        if (r.status === "refused")
+            return { text: `Refused: ${r.reason}\nAllowed:\n${r.allowed.join("\n")}`, isError: true };
+        return { text: "Pending the person's approval in the app. Stop this turn now and say what is blocked; the person approves in the app, and the next turn has it.", isError: false };
+    }
+    /** The kinds this turn may be offered right now: the settings kind when settings grants work here, the ship kind only while this computer's ship key passes the check. */
+    function actionKindsNow(turn) {
+        const kinds = [];
+        if (settingTurn(turn))
+            kinds.push(GRANT_KIND);
+        if (actionBook && actionBook.canShip())
+            kinds.push(SHIP_BACKEND);
+        if (signBook && signBook.offered())
+            kinds.push(BRIDGE_SIGN);
+        return kinds;
+    }
+    /** What `request_action` answers: at once, `{ requestId, status: "pending" }`, or a refusal sentence. */
+    function requestActionFor(turn, args) {
+        const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+        if (a.kind === GRANT_KIND) {
+            // setting.grant is the 0.4.1 flow, unchanged: request_setting is its alias.
+            if (!settingTurn(turn))
+                return { text: "This turn cannot ask for a setting.", isError: true };
+            return requestSettingFor(turn, a.args);
+        }
+        if (!actionBook || !turn.proj)
+            return { text: "This turn cannot ask for an action.", isError: true };
+        const who = { projectId: turn.proj.name, sessionId: turn.id, ...whoForTurn(turn) };
+        if (a.kind === BRIDGE_SIGN) {
+            // The signing kind has its own book; a computer that cannot sign says the one sentence, exactly, and nothing else.
+            const s = signBook ? signBook.request(a.args, who, turn.id) : { ok: false, reason: "this computer cannot sign; ask Kai" };
+            if (!s.ok && "code" in s && s.code === "relay-repair-needed")
+                repairAsked.set(turn.owner, now());
+            if (!s.ok)
+                return { text: s.reason === "this computer cannot sign; ask Kai" ? s.reason : `Refused: ${s.reason}${s.code ? ` (${s.code})` : ""}`, isError: true };
+            return { text: JSON.stringify({ requestId: s.requestId, status: s.status }), isError: false };
+        }
+        const r = actionBook.request(a.kind, a.args, who, turn.id, actionKindsNow(turn));
+        if (!r.ok && r.code === "relay-repair-needed")
+            repairAsked.set(turn.owner, now());
+        // The one sentence for a computer without a usable ship key, exactly, so nothing else is said about why (the local reason is in the log only).
+        if (!r.ok)
+            return { text: r.reason === CANNOT_SHIP ? CANNOT_SHIP : `Refused: ${r.reason}${r.code ? ` (${r.code})` : ""}`, isError: true };
+        return { text: JSON.stringify({ requestId: r.requestId, status: r.status }), isError: false };
+    }
+    function actionStatusFor(turn, args) {
+        const id = args && typeof args === "object" ? args.requestId : undefined;
+        if (signBook && signBook.has(id))
+            return { text: JSON.stringify(signBook.status(id, turn.owner)), isError: false };
+        return { text: JSON.stringify(actionBook?.status(id, turn.owner) ?? { status: "unknown" }), isError: false };
     }
     // ---- MCP server (one per turn), spoken to by `claude` over HTTP on 127.0.0.1 ----------------------------------
     function mcpReply(turn, msg) {
@@ -3690,20 +9025,39 @@ export function createBridge(opts = {}) {
         if (method === "tools/list") {
             return ok({
                 tools: [
-                    ...turn.tools.map((t) => ({
+                    ...turn.tools.filter((t) => !(settingTurn(turn) && (t.name === REQUEST_SETTING_TOOL || t.name === RENDER_PDF_TOOL)) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t) => ({
                         name: t.name,
                         description: t.description ?? "",
                         inputSchema: t.inputSchema ?? { type: "object", properties: {} },
                     })),
                     ...(askingTurn ? [{ name: APPROVE_TOOL, description: "Permission prompt tool: decides whether Claude Code may run a tool.", inputSchema: approveSchema }] : []),
+                    ...(settingTurn(turn) ? [{ name: REQUEST_SETTING_TOOL, description: requestSettingDescription, inputSchema: requestSettingSchema }] : []),
+                    // 0.5.2: offered exactly where request_setting is (a sandboxed code turn in a project), because the bridge prints the PDF outside the sandbox where Chrome cannot run.
+                    ...(settingTurn(turn) ? [{ name: RENDER_PDF_TOOL, description: renderPdfDescription, inputSchema: renderPdfSchema }] : []),
+                    ...(actionTurn(turn) && actionKindsNow(turn).length > 0 ? [{ name: REQUEST_ACTION_TOOL, description: requestActionDescription(actionKindsNow(turn)), inputSchema: requestActionSchema(actionKindsNow(turn)) }, { name: ACTION_STATUS_TOOL, description: "The state and, at the end, the result of an action you asked for.", inputSchema: actionStatusSchema }] : []),
                 ],
             });
         }
         if (method === "tools/call") {
             const name = params?.name;
             // The bridge answers this one itself: never relayed to the page, never counted against the tool budget.
-            if (askingTurn && name === APPROVE_TOOL) {
-                return decideApproval(turn, (params?.arguments ?? {})).then((d) => ok({ content: [{ type: "text", text: JSON.stringify(d) }] }));
+            // 0.5.2: ALWAYS a valid answer (see approveAnswer): Claude Code reads anything else as "Permission prompt tool returned an invalid result".
+            if (name === APPROVE_TOOL && (askingTurn || !turn.tools.some((t) => t.name === APPROVE_TOOL))) {
+                return approveAnswer(turn, askingTurn, (params?.arguments ?? {})).then((d) => ok({ content: [{ type: "text", text: JSON.stringify(d) }] }));
+            }
+            // The bridge makes the PDF itself, outside the sandbox: never relayed to the page. One at a time per turn, and it counts against the turn's tool budget.
+            if (name === RENDER_PDF_TOOL && settingTurn(turn)) {
+                return renderPdfFor(turn, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
+            }
+            // Also answered by the bridge itself. It can only ASK: it saves one pending request and never touches a grant.
+            if (name === REQUEST_SETTING_TOOL && settingTurn(turn)) {
+                const text = requestSettingFor(turn, params?.arguments);
+                return Promise.resolve(ok({ content: [{ type: "text", text: text.text }], isError: text.isError }));
+            }
+            // The action tools: the bridge answers them itself. The project and the session come from THIS turn, never from the arguments.
+            if (actionTurn(turn) && (name === REQUEST_ACTION_TOOL || name === ACTION_STATUS_TOOL)) {
+                const text = name === REQUEST_ACTION_TOOL ? requestActionFor(turn, params?.arguments) : actionStatusFor(turn, params?.arguments);
+                return Promise.resolve(ok({ content: [{ type: "text", text: text.text }], isError: text.isError }));
             }
             if (!turn.tools.some((t) => t.name === name))
                 return Promise.resolve(bad(-32602, `Unknown tool ${name}`));
@@ -4118,6 +9472,31 @@ export function createBridge(opts = {}) {
             return allow();
         return null;
     }
+    /**
+     * What `bridge_approve` ANSWERS, always in the one shape Claude Code accepts: {"behavior":"allow","updatedInput":<object>} or {"behavior":"deny","message":<non-empty string>}.
+     * WHY: before 0.5.2 a throw inside decideApproval left the HTTP request without a result, and a turn the bridge does not ask for approvals in answered an MCP error.
+     * Claude Code shows both as "Permission prompt tool returned an invalid result", which tells the agent nothing. No allow or deny DECISION changes here: only what
+     * used to be no answer becomes a deny that says where to write.
+     */
+    async function approveAnswer(turn, asking, args) {
+        const deny = (message) => ({ behavior: "deny", message });
+        if (!asking)
+            return deny("The bridge does not ask for approvals in this turn. Write inside the project folder instead.");
+        // A turn that has ended cannot be answered by a person any more; without this the question would wait the whole approval time.
+        if (turn.closed)
+            return deny("This turn has ended. Write inside the project folder instead.");
+        try {
+            return validApproval(await decideApproval(turn, args));
+        }
+        catch (e) {
+            const why = String(e?.message ?? e).replace(/\s+/g, " ").slice(0, 100);
+            try {
+                log(`bridge_approve: decideApproval failed (${why}); answered a deny`);
+            }
+            catch { /* a log that fails must not take the answer with it */ }
+            return deny(`The bridge could not decide this request: ${why || "an internal error"}. Write inside the project folder instead.`);
+        }
+    }
     /** What `bridge_approve` answers to Claude Code: {"behavior":"allow","updatedInput":...} or {"behavior":"deny","message":...}. */
     async function decideApproval(turn, args) {
         if (opts.logApproveArgs)
@@ -4394,9 +9773,11 @@ export function createBridge(opts = {}) {
             res.writeHead(405, { allow: "POST" });
             return res.end();
         }
+        // Up to MAX_TURN_BODY (16 MB), not the 2 MB of the other routes: a Write's whole content rides in its bridge_approve request, and a 413 here is what Claude Code shows as
+        // "Permission prompt tool returned an invalid result". Above 16 MB the answer stays 413.
         let body;
         try {
-            body = await readBody(req);
+            body = await readBody(req, MAX_TURN_BODY);
         }
         catch (e) {
             return json(res, e.status ?? 400, { error: e.message });
@@ -4469,13 +9850,16 @@ export function createBridge(opts = {}) {
             "-p",
             "--output-format", "stream-json",
             "--verbose",
-            "--mcp-config", JSON.stringify(mcp), // no --strict-mcp-config: the person's own MCP servers load too
+            // Kai, 2026-11-29 (Question 1, option 1; reversible): only this bridge's own `gilb` server, as in the other modes.
+            // To load the person's own MCP servers again, set COMPUTER_TURNS_LOAD_ONLY_GILB_MCP to false.
+            ...(COMPUTER_TURNS_LOAD_ONLY_GILB_MCP ? ["--strict-mcp-config"] : []),
+            "--mcp-config", JSON.stringify(mcp),
             "--allowedTools", "mcp__gilb",
             // session: edits are accepted. each-write: `manual` (the CLI's name for the asking mode; it reports "default") asks, and the bridge's own tool answers.
             "--permission-mode", turn.approval === "each-write" ? "manual" : "acceptEdits",
             "--permission-prompts", "host",
             "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
-            "--settings", JSON.stringify(sandboxedTurn(turn) ? computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home)], envGet(env, "CLAUDE_CONFIG_DIR") ?? "") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places), disableBypassPermissionsMode: "disable" } }),
+            "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny), "computer") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places), disableBypassPermissionsMode: "disable" } }),
             "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.delegate, "\n\n", turn.preview)}`,
             "--system-prompt-snapshot", "off",
         ];
@@ -4514,7 +9898,7 @@ export function createBridge(opts = {}) {
             "--permission-prompts", turn.approval === "each-write" || !filesOnly ? "host" : "none",
             ...(turn.approval === "each-write" || !filesOnly ? ["--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`] : []),
             "--disable-slash-commands",
-            "--settings", JSON.stringify(codeTurnSettings(os.homedir(), codePlatform, [...(opts.extraDenyRead ?? []), ...stateProtected], turn.approval, envGet(env, "CLAUDE_CONFIG_DIR") ?? "", turn.delegate)),
+            "--settings", JSON.stringify(withGrants(turn, codeTurnSettings(os.homedir(), codePlatform, [...(opts.extraDenyRead ?? []), ...stateProtected], turn.approval, envGet(env, "CLAUDE_CONFIG_DIR") ?? "", turn.delegate, grantStoreDeny), "folder")),
             "--system-prompt", turn.system,
             "--system-prompt-snapshot", "off",
             "--append-system-prompt", turn.proj
@@ -4586,6 +9970,38 @@ export function createBridge(opts = {}) {
             }
         }
     }
+    /**
+     * `time_left`: tells the page the Time line VALUE an agent has just written, as soon as it is written (the page otherwise sees the
+     * agent's text only when the turn ends). Why it is shaped like this:
+     *  - Only the TOP turn: a hand-off's nested turn reads and sends nothing (owner's decision, 2026-11-28: only the top agent's estimate drives the bar).
+     *  - Only whole `assistant` events (see latestTimeLeft): what the agent did with tools, tool results and partial text never counts.
+     *  - The value only, never text: the payload is exactly { value }; the line stays in the text and the turn's result is unchanged.
+     *  - Caps: sent only when the value differs from the last one sent, and at most TIME_LEFT_MAX_EVENTS per turn (one log line when the cap is first hit).
+     *  - Never throws: a failure sends nothing and the turn goes on.
+     */
+    function timeLeftEvents(turn, ev) {
+        if (turn.parent)
+            return;
+        try {
+            const value = latestTimeLeft(ev);
+            if (value === null || value === turn.timeLeftLast)
+                return;
+            const sent = turn.timeLeftSent ?? 0;
+            if (sent > TIME_LEFT_MAX_EVENTS)
+                return; // the notice is already written
+            if (sent === TIME_LEFT_MAX_EVENTS) {
+                turn.timeLeftSent = sent + 1;
+                log(`time_left: turn ${turn.id} reached ${TIME_LEFT_MAX_EVENTS} events; no more are sent for this turn`);
+                return;
+            }
+            turn.timeLeftLast = value;
+            turn.timeLeftSent = sent + 1;
+            turn.send("time_left", { value });
+        }
+        catch {
+            /* the estimate is a convenience: nothing is sent and the turn goes on */
+        }
+    }
     /** Runs `claude` once. Resolves { result?, error?, sessionId, model, apiKeyRefused?, bridgeRefused? }. */
     function runClaude(turn, mode, prompt) {
         return new Promise((resolve) => {
@@ -4614,7 +10030,7 @@ export function createBridge(opts = {}) {
                     cwd: turn.code && scope ? scope.path : workDir,
                     // A code turn's npm may not write ~/.npm, nor the temp folder (the sandbox refuses both), so its cache lives in the folder.
                     // A code turn's child gets only the allow-listed names; a chat turn's environment is unchanged.
-                    env: withSessionId((turn.code ? (computer ? (sandboxedTurn(turn) && workspace && envGet(env, "npm_config_cache") === undefined ? { ...childEnv(env), npm_config_cache: path.join(workspace.path, ".npm-cache") } : childEnv(env)) : workspace && !filesOnly ? { ...envWithout(codeChildEnv(env, platform, opts.codeEnvExtraPrefixes), "npm_config_cache"), npm_config_cache: path.join((scope ?? workspace).path, ".npm-cache") } : codeChildEnv(env, platform, opts.codeEnvExtraPrefixes)) : childEnv(env)), turn.code && computer, mode.sessionId),
+                    env: withSessionId((turn.code ? withBgWaitCeiling(computer ? (sandboxedTurn(turn) && workspace && envGet(env, "npm_config_cache") === undefined ? { ...childEnv(env), npm_config_cache: path.join(workspace.path, ".npm-cache") } : childEnv(env)) : workspace && !filesOnly ? { ...envWithout(codeChildEnv(env, platform, opts.codeEnvExtraPrefixes), "npm_config_cache"), npm_config_cache: path.join((scope ?? workspace).path, ".npm-cache") } : codeChildEnv(env, platform, opts.codeEnvExtraPrefixes)) : childEnv(env)), turn.code && computer, mode.sessionId),
                     stdio: ["pipe", "pipe", "pipe"],
                     windowsHide: true,
                     // A code turn leads its own process group (off Windows), so a stop reaches everything it started.
@@ -4625,11 +10041,15 @@ export function createBridge(opts = {}) {
                 return resolve({ error: `Could not start Claude Code: ${e?.message ?? e}`, sessionId: mode.sessionId, model: "" });
             }
             if (turn.code) {
-                trackCodeChild(child);
+                trackCodeChild(child, turn);
                 if (child.pid !== undefined && scope)
                     liveFolder.set(child.pid, { path: guardPath(scope.path), id: scope.id });
             }
             turn.child = child;
+            if (!turn.code) {
+                liveChat.add(child);
+                child.once("exit", () => liveChat.delete(child));
+            }
             let buf = "";
             let stderr = "";
             let model = "";
@@ -4677,7 +10097,10 @@ export function createBridge(opts = {}) {
                         continue;
                     }
                     const ev = parsed;
-                    if (ev.type === "assistant" && result === null) {
+                    // Every top-level step of the main model counts, also after a result: a finished background task makes the CLI send a
+                    // result (num_turns 0) before the turn's first step, or a second result followed by more steps. The last one is the
+                    // context at the end of the turn (measured on the real CLI, 2026-11-29).
+                    if (ev.type === "assistant") {
                         const step = stepUsage(ev, model);
                         if (step)
                             lastStep = step;
@@ -4734,6 +10157,9 @@ export function createBridge(opts = {}) {
                     else if (turn.code && !refused && !limitsRefused && !cwdRefused && (ev.type === "assistant" || ev.type === "user")) {
                         codeEvents(turn, ev, tracked);
                     }
+                    // Every mode, but only after an init that proved the subscription and only while the turn is not being refused (the same fail-closed rule as the answer).
+                    if (ev.type === "assistant" && initOk && !refused && !limitsRefused && !cwdRefused)
+                        timeLeftEvents(turn, ev);
                 }
             };
             child.stdout.on("data", (d) => {
@@ -4943,6 +10369,7 @@ export function createBridge(opts = {}) {
             approvals: new Map(),
             webTurnGrant: false,
             owner: me,
+            ...(isCode && pairings.get(me)?.kind === "relay" ? { relayProof: relayProof(releasePairingOf(pairings.get(me)), releaseReqFor(req, pairings.get(me))) } : {}),
             startedAt: now(),
             lastActivityAt: now(),
             lastActivity: "",
@@ -5002,11 +10429,15 @@ export function createBridge(opts = {}) {
             for (const p of turn.pending.values())
                 p.reject(new Error("The turn ended."));
             turn.pending.clear();
+            actionBook?.endTurn(turn.id);
+            signBook?.endTurn(turn.id);
+            grantBook?.endTurn(turn.id); // its request_setting count is dropped; a request it made says "turn ended"
             turns.delete(turn.id);
         };
         res.on("close", () => {
             if (!res.writableEnded) {
                 // The page went away mid-turn.
+                logTurnStop("request-close", turn.child?.pid);
                 void stopChild(turn.child);
             }
             finish();
@@ -5039,7 +10470,7 @@ export function createBridge(opts = {}) {
             }
             else {
                 // Usage is only for the person's turn. A hand-off already sends its own message; that message stays as it was.
-                const usage = parent ? undefined : turnUsage(out.result.modelUsage, out.model, out.lastStep);
+                const usage = parent ? undefined : turnUsage(out.result.modelUsage, out.model, out.lastStep, log);
                 send("message", {
                     role: "assistant",
                     content: String(out.result.result ?? ""),
@@ -5189,6 +10620,101 @@ export function createBridge(opts = {}) {
         out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
         return json(res, 200, { projects: out.slice(0, PROJECT_LIST_CAP) });
     }
+    // ---- setting grants (0.4.1): the app's routes. Only a paired app reaches them; nothing the chat session can call grants. ----------------
+    /** POST /v1/settings/{requests,grant,decline,grants,revoke}. The bridge's own part of the approval: it holds the pending request, the nonce and the hash. */
+    async function handleSettings(req, res, route) {
+        if (!grantBook)
+            return json(res, 409, { error: "This bridge has no state folder, so it cannot keep setting grants.", code: "NoStateFolder" });
+        const off = grantsOff();
+        if (off)
+            return json(res, 409, { error: `Setting grants are off: ${off}`, code: "StateFolderInsideCode" });
+        let body;
+        try {
+            body = await readBody(req);
+        }
+        catch (e) {
+            return json(res, e.status ?? 400, { error: e.message });
+        }
+        // A project is named as /v1/projects lists it; `..`, a slash or any path text is not a name and finds nothing.
+        const project = () => {
+            const p = resolveProject(body.project);
+            return p ? { id: p.name, folderId: p.id, root: p.path } : null;
+        };
+        if (route === "/v1/settings/requests") {
+            const ref = project();
+            if (!ref)
+                return json(res, 400, { error: NO_SUCH_PROJECT });
+            // The card needs the exact value, the reason, and the nonce and hash it sends back with its click.
+            return json(res, 200, { requests: grantBook.listRequests(ref.id).map((r) => ({ requestId: r.requestId, nonce: r.nonce, hash: r.hash, setting: r.normalized.setting, value: r.normalized.value, reason: r.reason, createdAt: r.createdAt, project: r.project.id, turnEnded: r.turnEnded })) });
+        }
+        if (route === "/v1/settings/grants") {
+            const ref = project();
+            if (!ref)
+                return json(res, 400, { error: NO_SUCH_PROJECT });
+            return json(res, 200, { grants: grantBook.listGrants(ref) });
+        }
+        if (route === "/v1/settings/grant") {
+            const r = grantBook.grant(body.requestId, body.nonce, body.hash, callerKey(req));
+            if (!r.ok && r.latch)
+                latchGrantsOff(r.error);
+            return r.ok ? json(res, 200, { grant: r.grant }) : json(res, r.status, { error: r.error });
+        }
+        if (route === "/v1/settings/decline")
+            return grantBook.decline(body.requestId) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
+        if (route === "/v1/settings/revoke") {
+            const r = grantBook.revoke(body.grantId);
+            if (!r.ok && r.latch)
+                latchGrantsOff(r.error);
+            return r.ok ? json(res, 200, { ok: true }) : json(res, r.status, { error: r.error });
+        }
+        return json(res, 404, { error: "No such route." });
+    }
+    /**
+     * The app's routes for approved actions. Reached only past hasSecret (a paired caller). `approve` is the person's one click: the book runs the checks in
+     * their fixed order (key, the pairing's origin, the pairing owns the session, pending and the hash shown) and then runs the ship.
+     */
+    async function handleActions(req, res, route) {
+        if (!actionBook)
+            return json(res, 409, { error: "This bridge has no state folder, so it cannot run approved actions.", code: "NoStateFolder" });
+        let body;
+        try {
+            body = await readBody(req);
+        }
+        catch (e) {
+            return json(res, e.status ?? 400, { error: e.message });
+        }
+        const me = callerKey(req);
+        const signed = signBook !== null && signBook.has(body.requestId);
+        if (route === "/v1/actions/requests") {
+            // 0.5.0: the answer says whether THIS request, from this pairing, would pass the release authority (the key and the ownership are the cards' own business, so they are taken as
+            // true here). The page shows its cards live, or says why not, from it; the bridge still decides again at every click. The relay proof is checked once per request (a nonce works once).
+            const release = releaseFor(whoFor(req, me), opts.shipOrigin ?? SHIP_ORIGIN, { keyHolder: true, ownsSession: true });
+            const asked = release.reason === "relay-repair-needed" && now() - (repairAsked.get(me) ?? -Infinity) < 10 * 60_000;
+            return json(res, 200, { requests: [...actionBook.cards(me), ...(signBook ? signBook.cards(me) : [])], release: { ok: release.ok, ...(release.reason ? { reason: release.reason } : {}), ...(asked ? { asked: true } : {}) } });
+        }
+        if (route === "/v1/actions/status")
+            return json(res, 200, signed ? signBook.status(body.requestId, me) : actionBook.status(body.requestId, me));
+        if (route === "/v1/actions/decline")
+            return (signed ? signBook.decline(body.requestId, me) : actionBook.decline(body.requestId, me)) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
+        // The second ask of a signing (a confirm button on the page): the page's own route. The channel is fixed HERE, in code, to "page"; no tool and no body field can name another, and no chat tool
+        // reaches this route (a code turn has no bridge secret).
+        if (route === "/v1/actions/confirm") {
+            if (!signBook)
+                return json(res, 404, { error: "No such pending request." });
+            const r = await signBook.confirm(body.requestId, body.challengeId, body.nonce, body.sha8, whoFor(req, me), "page");
+            return r.ok ? json(res, 202, { status: r.status }) : json(res, r.status, { error: r.error, ...(r.code ? { code: r.code } : {}) });
+        }
+        if (route === "/v1/actions/approve" && signed) {
+            const r = await signBook.approve(body.requestId, body.hash, whoFor(req, me));
+            return r.ok ? json(res, 202, { status: r.status, challengeId: r.challengeId, nonce: r.nonce, notBefore: r.notBefore, expiresAt: r.expiresAt, sha8: r.sha8 }) : json(res, r.status, { error: r.error, ...(r.code ? { code: r.code } : {}) });
+        }
+        if (route === "/v1/actions/approve") {
+            // The origin that counts is the REAL Origin header the pairing was made with (kept by the bridge): never the relay header, never a header of this request.
+            const r = await actionBook.approve(body.requestId, body.hash, whoFor(req, me));
+            return r.ok ? json(res, 202, { status: r.status }) : json(res, r.status, { error: r.error, ...(r.code ? { code: r.code } : {}) });
+        }
+        return json(res, 404, { error: "No such route." });
+    }
     /** The names /v1/projects lists now: direct subfolders of the code folder that are real directories, not links, with an allowed name. */
     function projectNames() {
         if (!workspace)
@@ -5227,6 +10753,47 @@ export function createBridge(opts = {}) {
             fs.rmSync(previewsDir, { recursive: true, force: true });
         }
         catch { /* the next start tries again */ } };
+    // ---- render_pdf (0.5.2): the bridge prints a project's HTML with Chrome, outside the sandbox (the logic is src/renderPdf.ts; this only wires it) ----
+    /** The bridge-owned folder of the PDF runs: inside the state folder, which a sandboxed turn can neither read nor write. */
+    const renderDir = opts.stateDir ? path.join(opts.stateDir, "render") : null;
+    /** Turns that have a PDF running now: one at a time per turn. */
+    const renderingTurns = new Set();
+    /** Aborted by close(): a Chrome still running is killed. */
+    const renderAbort = new AbortController();
+    /** A leftover run folder (a crash, a kill) is removed when the bridge starts. */
+    const sweepRender = () => { if (renderDir)
+        try {
+            fs.rmSync(renderDir, { recursive: true, force: true });
+        }
+        catch { /* the next start tries again */ } };
+    async function renderPdfFor(turn, args) {
+        if (!turn.proj || !workspace)
+            return { text: "This turn cannot make a PDF.", isError: true };
+        if (idOf(turn.proj.path) !== turn.proj.id)
+            return { text: "The project folder changed on disk, so this turn cannot make a PDF.", isError: true };
+        // Same test as the preview copy: no state folder that a code turn cannot change, no place that is safe for the copy.
+        if (!renderDir || stateDirProblem(opts.stateDir, workspace.path, home, platform) !== "")
+            return { text: "This bridge has no state folder that a code turn cannot change, so it cannot make a PDF.", isError: true };
+        const key = personTurn(turn).id; // a hand-off shares its person's turn: one PDF at a time for both
+        if (renderingTurns.has(key))
+            return { text: "A PDF is already being made in this turn. Wait for it.", isError: true };
+        if (!spendToolCall(turn))
+            return { text: BUDGET_MSG, isError: true };
+        renderingTurns.add(key);
+        try {
+            fs.mkdirSync(renderDir, { recursive: true, mode: 0o700 });
+            const po = protectOpts(turn);
+            return await renderPdf(args, {
+                project: turn.proj.path, projectName: turn.proj.name, ownRoot: renderDir,
+                protectedHit: (p) => protectedHit(p, po),
+                writeBlock: (p) => writeBlock(p, po, writableAreas(home, workspace?.path ?? home, sandboxTmpDirs()), writeOnlyPlaces(home)),
+                platform: codePlatform, env, signal: renderAbort.signal, log,
+            });
+        }
+        finally {
+            renderingTurns.delete(key);
+        }
+    }
     const closeRunning = async (p) => { await closePreviewServers(p); await rmSnap(p.snap); };
     const closeAllPreviews = async () => {
         previewGen += 1;
@@ -5374,14 +10941,20 @@ export function createBridge(opts = {}) {
         // info/attributes (gitPlaces) covers it: that deny is computed from repos that exist when a turn starts.
         // `--template=` copies no template, so no hooks arrive from the person's git setup; the config files of the person
         // are not read, and `core.hooksPath` is pinned off, so nothing in the environment can add a hook either.
+        // GIT_CONFIG_GLOBAL points at an empty place so the person's global git config is not read (their init.defaultBranch, core.hooksPath
+        // or any other setting must not shape this repo). On Windows that place is "NUL", not os.devNull: os.devNull there is `\\.\nul`, and
+        // Git for Windows 2.56.1 cannot open it ("fatal: unable to access '\\.\nul': Invalid argument", measured on GitHub's Windows runner,
+        // run 46016776658), so git init failed and no repo was made. Git's own words go into the log line below.
         try {
             execFileSync("git", ["-c", "core.hooksPath=/dev/null", "init", "--quiet", "--template=", path.join(workspace.path, name)], {
-                stdio: "ignore", timeout: 10_000,
-                env: { ...env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_TEMPLATE_DIR: "" },
+                stdio: ["ignore", "ignore", "pipe"], timeout: 10_000, encoding: "utf8",
+                env: { ...env, GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_TEMPLATE_DIR: "" },
             });
         }
         catch (e) {
-            log(`project ${name}: git init failed: ${e?.code ?? e?.message ?? e}`);
+            const err = e;
+            const words = typeof err.stderr === "string" ? cleanForLog(err.stderr.trim().slice(0, 300)) : ""; // git's words are not ours: no line break of theirs may start a second log line
+            log(`project ${name}: git init failed: ${cleanForLog(err.status ?? err.code ?? err.message ?? e)}${words ? `: ${words}` : ""}`);
         }
         opts.beforeProjectNpmrc?.(path.join(workspace.path, name));
         let npmrc = false;
@@ -5557,6 +11130,8 @@ export function createBridge(opts = {}) {
     async function restartAfterUpdate() {
         const pollMs = opts.updateRestart?.pollMs ?? 250;
         const capMs = opts.updateRestart?.capMs ?? 10 * 60 * 1000;
+        // The deferral watches turns and code groups only, not liveChat: a chat child whose page is gone is not waited for here. closeBridge, called
+        // below, stops the chat children that are left and waits for them to exit, so exit(75) never finds one still ending.
         if (turns.size > 0 || liveGroups.size > 0) {
             log("Update installed; restart deferred until the running turn ends");
             const capAt = Date.now() + capMs;
@@ -5566,6 +11141,8 @@ export function createBridge(opts = {}) {
         // The turns still here are cancelled the way the Stop route cancels one (so none is started again), then close() stops their children.
         for (const t of turns.values())
             t.cancelRequested = true;
+        for (const pid of [...liveGroups.keys()])
+            logTurnStop("update-restart", pid); // liveGroups, not turns: a turn whose page left is still running here
         // close() stops every child that is still running, then closes the listener; a stuck keep-alive connection cannot hold the exit longer than 3 s.
         try {
             await Promise.race([closeBridge(), sleepMs(3000)]);
@@ -5881,10 +11458,15 @@ export function createBridge(opts = {}) {
                 await lowerAccess(); // --unpair-all also puts the mode back to folder
                 return json(res, 200, { removed: n });
             }
+            // R2-2: the person's own way in. `--code` (this door: the control token file, no Origin) clears the wrong-guess lock and its level and hands out a FRESH code,
+            // so wrong guesses from anything else can never keep the person from pairing. The 5-guess burn and the 10-minute life of a code are unchanged.
+            pairLockedUntil = 0;
+            pairLockLevel = 0;
+            newPairing();
             return json(res, 200, { code: pairingCode });
         }
         if (req.method === "GET" && url.pathname === "/relay") {
-            const { html, csp } = relayPage(allowedOrigins);
+            const { html, csp } = relayPage(allowedOrigins, opts.shipOrigin ?? SHIP_ORIGIN);
             res.writeHead(200, {
                 "content-type": "text/html; charset=utf-8",
                 "cache-control": "no-store",
@@ -5893,6 +11475,11 @@ export function createBridge(opts = {}) {
                 "content-security-policy": csp,
             });
             return res.end(html);
+        }
+        if (req.method === "GET" && url.pathname === "/relay.js") {
+            const { script, csp } = relayPage(allowedOrigins, opts.shipOrigin ?? SHIP_ORIGIN);
+            res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "x-frame-options": "DENY", "content-security-policy": csp, "x-content-type-options": "nosniff" });
+            return res.end(script);
         }
         const who = effectiveOrigin(req);
         if (!who || (!who.relayed && !cors(who.origin, res)))
@@ -5910,6 +11497,11 @@ export function createBridge(opts = {}) {
             return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: filesOnlyFor(accessMode) ? { search: false, fetch: "off" } : { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] } }, ...(hasSecret(req, origin) ? { update: await updateHello(), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
         }
         if (req.method === "POST" && url.pathname === "/v1/pair") {
+            if (pairLockLevel > 0 && now() - pairLastFailureAt >= PAIR_LOCK_DECAY_MS)
+                pairLockLevel = 0;
+            const waitMs = pairLockedUntil - now();
+            if (waitMs > 0)
+                return json(res, 429, { error: "Too many wrong codes. Wait, then ask for the code again.", retryAfterSec: Math.ceil(waitMs / 1000) });
             let body;
             try {
                 body = await readBody(req);
@@ -5919,21 +11511,33 @@ export function createBridge(opts = {}) {
             }
             if (typeof body.code !== "string")
                 return json(res, 400, { error: BAD_REQUEST });
-            if (normCode(body.code).length === 6 && normCode(body.code) === normCode(pairingCode)) {
+            if (normCode(body.code).length === 6 && normCode(body.code) === normCode(liveCode())) {
                 const secret = crypto.randomBytes(32).toString("hex");
                 const t = now();
                 const ph = typeof body.principalHash === "string" && /^[0-9a-f]{64}$/.test(body.principalHash) ? body.principalHash : null;
-                pairings.set(sha(secret).toString("hex"), { origin: origin ?? null, principalHash: ph, issued: t, lastUsed: t, saved: t });
+                // A relay pairing gets a key only when this very request passes the window checks (Host, real Origin, loopback socket, the ship origin behind the window).
+                // The key is sent once, in this answer, to the bridge window, which keeps it and never hands it to the page.
+                const relayed = who.relayed;
+                const relayKey = relayed && relayWindowCheck(releaseReqFor(req, null)).ok ? crypto.randomBytes(32).toString("hex") : null;
+                pairings.set(sha(secret).toString("hex"), {
+                    origin: origin ?? null, authOrigin: typeof req.headers.origin === "string" ? req.headers.origin : null, principalHash: ph, issued: t, lastUsed: t, saved: t,
+                    kind: relayed ? "relay" : "direct", relayKey, attestedOrigin: relayed ? origin ?? null : null,
+                });
                 while (pairings.size > maxPairings)
                     dropOldest();
                 savePairings();
+                pairLockLevel = 0;
                 newPairing(); // single use: the next tab needs the next code
-                return json(res, 200, { secret });
+                return json(res, 200, relayKey ? { secret, relayKey } : { secret });
             }
             pairFailures += 1;
-            if (pairFailures >= maxPairFailures)
-                newPairing(); // brute force burns the code
-            return json(res, 401, { error: "That code is not right. Look at the code in the terminal where the bridge runs." });
+            pairLastFailureAt = now();
+            if (pairFailures >= maxPairFailures) {
+                newPairing(); // brute force burns the code, and the door shuts for a while, longer each time
+                pairLockLevel += 1;
+                pairLockedUntil = now() + Math.min(PAIR_LOCK_BASE_MS * 2 ** (pairLockLevel - 1), PAIR_LOCK_MAX_MS);
+            }
+            return json(res, 401, { error: "That code is not right, or it has expired (a code lives 10 minutes). Run the bridge with --code in a terminal to see the current one." });
         }
         if (url.pathname.startsWith("/v1/")) {
             if (!hasSecret(req, origin))
@@ -6011,6 +11615,7 @@ export function createBridge(opts = {}) {
                     h.closed = true;
                     void stopChild(h.child);
                 }
+                logTurnStop("cancel", t.child?.pid);
                 void stopChild(t.child);
                 return json(res, 200, { cancelled: true });
             }
@@ -6038,6 +11643,10 @@ export function createBridge(opts = {}) {
                 a.settle(body.allow, undefined, body.scope === "turn" ? "turn" : "once");
                 return json(res, 200, { ok: true });
             }
+            if (req.method === "POST" && url.pathname.startsWith("/v1/settings/"))
+                return handleSettings(req, res, url.pathname);
+            if (req.method === "POST" && url.pathname.startsWith("/v1/actions/"))
+                return handleActions(req, res, url.pathname);
             if (req.method === "POST" && url.pathname === "/v1/tool-result") {
                 let body;
                 try {
@@ -6176,9 +11785,29 @@ export function createBridge(opts = {}) {
     };
     const closeBridge = () => {
         bridgeClosing = true; // from here no preview starts, even on a connection that is still open
+        renderAbort.abort(); // a Chrome of render_pdf still running is killed
+        closeListingDeadline = Date.now() + SNAPSHOT_CAP_MS;
+        closeCapLogged = false;
         const previewsClosed = closeAllPreviews();
-        const stopped = Promise.all([...turns.values()].map((t) => stopChild(t.child)).concat([...liveGroups.values()].map((c) => stopChild(c)))).then(() => killAllTracked()).then(() => previewsClosed);
-        return stopped.then(() => new Promise((resolve) => server.close(() => { releaseLock(); resolve(); })));
+        const stopChat = async (c) => {
+            if (c.exitCode !== null || c.signalCode !== null)
+                return;
+            const gone = new Promise((r) => c.once("exit", () => r()));
+            // The same stop as the hang-up gives (SIGTERM, then SIGKILL after the grace), with the grace cut to what is left of the close budget, so a child
+            // that ignores SIGTERM is gone when close() returns and still cannot hold close() longer than the budget.
+            await withinListingBudget(Promise.all([killChild(c, env, { ...opts.platformOpts, graceMs: Math.min(opts.killGraceMs ?? KILL_GRACE_MS, listingLeft()) }), gone]));
+        };
+        const stopped = Promise.all([...turns.values()].map((t) => stopChild(t.child)).concat([...liveGroups.values()].map((c) => stopChild(c)), [...liveChat].map(stopChat))).then(() => killAllTracked()).then(() => previewsClosed);
+        return stopped.then(() => new Promise((resolve) => {
+            // The children are dead by now, so a response still open belongs to a dead turn. server.close() closes only the connections that are idle
+            // at the moment it is called, so close those first, and give a response that is finishing its last write a short grace before cutting the rest.
+            // (closeIdleConnections / closeAllConnections exist from Node 18.2; the unit allows Node >=18, so each is checked.)
+            if (typeof server.closeIdleConnections === "function")
+                server.closeIdleConnections();
+            const cut = setTimeout(() => { if (typeof server.closeAllConnections === "function")
+                server.closeAllConnections(); }, CLOSE_GRACE_MS);
+            server.close(() => { clearTimeout(cut); closeListingDeadline = null; releaseLock(); resolve(); });
+        }));
     };
     const server = http.createServer((req, res) => {
         handle(req, res).catch((e) => {
@@ -6198,7 +11827,7 @@ export function createBridge(opts = {}) {
             return pairings.size;
         },
         get pairingCode() {
-            return pairingCode;
+            return liveCode();
         },
         /** The code folder now in use (given, stored or chosen), or null. */
         get workspacePath() {
@@ -6212,8 +11841,29 @@ export function createBridge(opts = {}) {
             return accessSource;
         },
         async start() {
+            // Setting grants start here, after every start check: the projects folder is made now (so its identity is taken before any turn runs), and the
+            // secret and the stored grants are read from disk this once. They are never read from disk again until the next start.
+            if (grantBook && opts.stateDir) {
+                let off = grantsOffCore(false);
+                if (!off) {
+                    try {
+                        fs.mkdirSync(storeFolder(stateRealAtStart), { recursive: true, mode: 0o700 });
+                    }
+                    catch { /* the check below says so */ }
+                    stateIds[1] = folderIdNow(storeFolder(stateRealAtStart));
+                    if (stateIds[1] === null)
+                        off = `The projects folder in ${opts.stateDir} could not be made, or is not a plain folder.`;
+                    else
+                        off = grantsOffCore(true);
+                }
+                if (off)
+                    latchGrantsOff(off);
+                else
+                    grantBook.load();
+            }
             fs.mkdirSync(workDir, { recursive: true, mode: 0o700 });
             await takeLock(); // one bridge per state folder: a second refuses here
+            sweepRender();
             sweepSnapshots(); // the lock is ours, so no other bridge's snapshots are here
             try {
                 return await new Promise((resolve, reject) => {
@@ -6462,7 +12112,7 @@ export async function serviceInstall(opts, deps) {
     if (opts.access === undefined)
         seedAccessFile(f.stateDir, opts.fullAccess, "darwin");
     if (!fs.existsSync(f.logFile))
-        fs.writeFileSync(f.logFile, "", { mode: 0o600 }); // the log shows the pairing code: this user only
+        fs.writeFileSync(f.logFile, "", { mode: 0o600 }); // the service output goes here; it never holds the pairing code (0.4.2), but keep it this user only
     fs.chmodSync(f.logFile, 0o600);
     fs.writeFileSync(f.plist, buildPlist({ label: opts.label, node: nodePath, file, args, pathEnv, logFile: f.logFile, workDir: f.stateDir }), { mode: 0o644 });
     const domain = `gui/${uid}`;
@@ -6524,6 +12174,12 @@ function hintStatus(opts, deps) {
     return installed ? "Try --status." : "Check that the bridge is still running in its PowerShell window.";
 }
 /** Asks the running bridge for its pairing code over 127.0.0.1 with the token only this user can read. */
+/** The pairing lines of the start banner: the code only when the output is a terminal screen; otherwise (a service writing to a file) how to see it. */
+export function pairingBanner(code, isTty, codeCommand) {
+    return isTty
+        ? `  Pairing code: ${code}\n  In the app that gave you this command, press Connect, choose Claude Code, and type this code.`
+        : `  Pairing code: not shown here (this output is not a terminal screen and may be a file).\n  In a terminal window run:  ${codeCommand}\n  then, in the app, press Connect, choose Claude Code, and type that code.`;
+}
 export async function fetchCode(opts, deps) {
     const lbl = badLabel(opts);
     if (lbl)
@@ -7304,6 +12960,8 @@ async function main() {
     }
     if (cli.mode !== "run") {
         const fn = { install: serviceInstall, uninstall: serviceUninstall, status: serviceStatus, code: fetchCode, unpairAll, accessReset }[cli.mode];
+        // `--code` prints the code whether or not stdout is a terminal: it is the person's own command and is already behind the 0600 control-token file, so
+        // refusing a pipe would protect nothing (whoever can read that file can call the control door) and would only break scripts.
         const out = await fn(cli, deps);
         (out.ok ? console.log : console.error)(out.message);
         process.exit(out.ok ? 0 : 1);
@@ -7416,8 +13074,7 @@ ${bridge.access === "computer" ? `  ${platform === "win32" ? FULL_ACCESS_NOTICE_
   Allowed apps: ${allowedOrigins.join(", ")}
                 (any other web page is refused; add one with --allow-origin)
 
-  Pairing code: ${bridge.pairingCode}
-  In the app that gave you this command, press Connect, choose Claude Code, and type this code.
+${pairingBanner(bridge.pairingCode, process.stdout.isTTY === true, `node ${commandPathForPerson(fileURLToPath(import.meta.url), home, platform)} --code`)}
   Press Ctrl+C to stop. (Later: \`node ${commandPathForPerson(fileURLToPath(import.meta.url), home, platform)} --code\` prints the current code.)
 `);
     const stop = () => bridge.close().then(() => process.exit(0));

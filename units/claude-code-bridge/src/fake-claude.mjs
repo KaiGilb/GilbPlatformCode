@@ -49,7 +49,11 @@ process.stdin.on("end", async () => {
   const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
   // IGNORETERM: a child that takes its time to stop (the first SIGTERM is logged, the exit comes 3 s later), so a test can act in between.
   // IGNORETERMFOREVER: ignores SIGTERM for good, so only the bridge's own escalation (SIGKILL after its grace) can end it.
-  if (prompt.includes("IGNORETERMFOREVER")) {
+  // SLOWEXIT800: exits 800 ms after the first SIGTERM (a stand-in, to make "the child is gone when close() returns" visible off Windows).
+  if (prompt.includes("SLOWEXIT800")) {
+    process.removeAllListeners("SIGTERM");
+    process.on("SIGTERM", () => setTimeout(() => process.exit(143), 800));
+  } else if (prompt.includes("IGNORETERMFOREVER")) {
     process.removeAllListeners("SIGTERM");
     process.on("SIGTERM", () => log({ event: "sigterm-ignored" }));
   } else if (prompt.includes("IGNORETERM")) {
@@ -223,6 +227,36 @@ process.stdin.on("end", async () => {
       log({ event: "askjson", tool: ask.tool_name, decision: JSON.parse(r.result.content[0].text) });
     }
   }
+  // REQSET:<json array of request_setting arguments> (0.4.1): act as Claude Code asking the bridge's request_setting tool for each, in order; log the
+  // tool list the server offered and each reply. It can only ask: like the real tool, the reply carries no nonce, hash or approval.
+  const reqSet = /REQSET:(.*)/.exec(prompt);
+  if (reqSet && url) {
+    const rpc = async (method, params, id) =>
+      (await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) })).json();
+    await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fake", version: "0" } }, 1);
+    const list = await rpc("tools/list", {}, 2);
+    log({ event: "reqsetTools", tools: list.result.tools });
+    let n = 10;
+    for (const args of JSON.parse(reqSet[1])) {
+      const r = await rpc("tools/call", { name: "request_setting", arguments: args }, n++);
+      log({ event: "reqset", args, reply: r.result ?? r.error });
+    }
+  }
+  // REQACT:<json array of {tool, arguments}> (0.4.2): act as Claude Code calling the bridge's action tools (request_action, action_status) in order; log the
+  // tool list and each reply. Like the real tools, nothing in a reply approves anything.
+  const reqAct = /REQACT:(.*)/.exec(prompt);
+  if (reqAct && url) {
+    const rpc = async (method, params, id) =>
+      (await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) })).json();
+    await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fake", version: "0" } }, 1);
+    const list = await rpc("tools/list", {}, 2);
+    log({ event: "reqactTools", tools: list.result.tools });
+    let n = 10;
+    for (const c of JSON.parse(reqAct[1])) {
+      const r = await rpc("tools/call", { name: c.tool, arguments: c.arguments }, n++);
+      log({ event: "reqact", tool: c.tool, args: c.arguments, reply: r.result ?? r.error });
+    }
+  }
   if (prompt.includes("SPAWNCHILD")) {
     // Like the real CLI, which starts helpers (its MCP children): one grandchild that sleeps, so a test can see whether Stop took it too.
     const kid = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
@@ -241,6 +275,13 @@ process.stdin.on("end", async () => {
     setInterval(() => {}, 1000);
     return;
   }
+  // FAKESTREAM:<json array of stream events> (one line of the prompt): emits those events, in order, after init, INSTEAD of the one assistant text line
+  // below (the result still follows). FAKERESULT:<json string>: the result's text (default: the usual echo). 0.4.0, for the time_left tests.
+  const streamLine = /FAKESTREAM:(.*)/.exec(prompt);
+  const streamOnly = streamLine !== null;
+  if (streamLine) for (const e of JSON.parse(streamLine[1])) out(e);
+  const resultLine = /FAKERESULT:(.*)/.exec(prompt);
+  if (resultLine) text = JSON.parse(resultLine[1]);
   if (prompt.includes("CODEWRITE")) {
     await new Promise((r) => setTimeout(r, 200)); // after init: a bridge that refused the init has killed this process by now
     // FAKE_WRITE_PATH: name this path in the tool call instead (and write nothing), e.g. a file reached through a link.
@@ -275,7 +316,12 @@ process.stdin.on("end", async () => {
       ? { input_tokens: "10", output_tokens: 5, cache_read_input_tokens: -1, cache_creation_input_tokens: 600 }
       : stepUsageOf(5);
     out({ type: "assistant", message: { model: "fake-model", content: [{ type: "text", text }], usage: last } });
-  } else out({ type: "assistant", message: { content: [{ type: "text", text }] } });
+  } else if (!streamOnly) {
+    // The real CLI puts a usage object on every assistant line; 0.5.1 reads the context from it, never from modelUsage.
+    // NOSTEPUSAGE: the line carries none (a turn with no last step).
+    const usage = prompt.includes("NOSTEPUSAGE") ? undefined : { input_tokens: 1200, output_tokens: 340, cache_read_input_tokens: 50000, cache_creation_input_tokens: 2000 };
+    out({ type: "assistant", message: { content: [{ type: "text", text }], ...(usage ? { model: "fake-model", usage } : {}) } });
+  }
   if (prompt.includes("SUBAGENTSTEP")) {
     out({ type: "assistant", parent_tool_use_id: "ms0", message: { model: "fake-model", content: [{ type: "text", text: "sub" }], usage: { input_tokens: 777777, cache_read_input_tokens: 888888, cache_creation_input_tokens: 999999 } } });
   }
@@ -300,7 +346,41 @@ process.stdin.on("end", async () => {
   } else if (prompt.includes("USAGEONE")) modelUsage = { "other-model": { ...goodCounts } };
   else if (prompt.includes("USAGETWO")) modelUsage = { "other-model": { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 3, cacheCreationInputTokens: 4, contextWindow: 5 }, [modelReported]: { ...goodCounts, costUSD: 0.01 } };
   else modelUsage = { [modelReported]: { ...goodCounts, costUSD: 0.01 } };
+  // FAKEMODELUSAGE:<json> (one line of the prompt): the final result's modelUsage, whole. 0.5.1, for the fresh-start tests,
+  // which replay measured turns where modelUsage is the whole session's sum and carries a helper model's key.
+  const modelUsageLine = /FAKEMODELUSAGE:(.*)/.exec(prompt);
+  if (modelUsageLine) modelUsage = JSON.parse(modelUsageLine[1]);
   const result = { type: "result", subtype: "success", is_error: false, num_turns: 1, session_id: sessionId, result: text, usage: { input_tokens: 999, output_tokens: 1 }, total_cost_usd: 0.42, duration_ms: 17 };
   if (modelUsage) result.modelUsage = modelUsage;
   out(result);
+  // BGWAIT: the real CLI's print mode after its last reply while a background agent still runs. Measured on the real CLI (v2.1.332, repro-stream.log,
+  // 2026-11-30 22:36:57 UTC): it waits for background tasks, and when CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS has passed since the last turn (default 600000
+  // when unset) it prints "Background tasks still running ... stopping them.", kills them and exits.
+  // Time is injected, never real: the test writes the elapsed milliseconds into $FAKE_BG_CLOCK. The child ends when the test creates $FAKE_BG_SIGNAL,
+  // and then writes "done" into $FAKE_BG_PROOF. The ceiling this process was given is written to $FAKE_BG_ENVFILE ("unset" when it was not given).
+  if (prompt.includes("BGWAIT")) {
+    const { FAKE_BG_CLOCK, FAKE_BG_SIGNAL, FAKE_BG_PROOF, FAKE_BG_ENVFILE } = process.env;
+    const given = process.env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS;
+    fs.writeFileSync(FAKE_BG_ENVFILE, given === undefined ? "unset" : given);
+    const kidJs = `const fs=require("fs");const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(FAKE_BG_SIGNAL)})){fs.writeFileSync(${JSON.stringify(FAKE_BG_PROOF)},"done");clearInterval(t);}},20)`;
+    // Not detached: a background command of the real CLI stays in claude's process group, and the bridge finds it below claude.
+    const kid = spawn(process.execPath, ["-e", kidJs], { stdio: "ignore" });
+    log({ event: "bgchild", pid: kid.pid });
+    let kidGone = false;
+    kid.on("exit", () => (kidGone = true));
+    const ceiling = given === undefined ? 600000 : Number(given);
+    const elapsed = () => (fs.existsSync(FAKE_BG_CLOCK) ? Number(fs.readFileSync(FAKE_BG_CLOCK, "utf8")) : 0);
+    await new Promise((resolve) => {
+      const t = setInterval(() => {
+        if (kidGone) { clearInterval(t); resolve(); return; }
+        if (ceiling > 0 && elapsed() >= ceiling) {
+          process.stderr.write(`Background tasks still running ${Math.round(ceiling / 60000)}m after the last turn; stopping them.\n`);
+          try { kid.kill("SIGKILL"); } catch { /* gone */ }
+          clearInterval(t);
+          resolve();
+        }
+      }, 20);
+    });
+    process.exit(0);
+  }
 });

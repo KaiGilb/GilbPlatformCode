@@ -108,6 +108,7 @@ describe("computer mode arguments", () => {
     expect(JSON.parse(mcp).mcpServers.gilb.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp\/[0-9a-f]+\/[0-9a-f]+$/);
     expect(run.argv).toEqual([
       "-p", "--output-format", "stream-json", "--verbose",
+      "--strict-mcp-config", // 0.5.1: only the bridge's own server (Kai, 2026-11-29; COMPUTER_TURNS_LOAD_ONLY_GILB_MCP)
       "--mcp-config", mcp,
       "--allowedTools", "mcp__gilb",
       "--permission-mode", "acceptEdits",
@@ -118,7 +119,7 @@ describe("computer mode arguments", () => {
       "--system-prompt-snapshot", "off",
       "--session-id", expect.stringMatching(/^[0-9a-f-]{36}$/),
     ]);
-    for (const f of ["--restricted", "--tools", "--disable-slash-commands", "--strict-mcp-config", "--system-prompt"]) expect(run.argv).not.toContain(f);
+    for (const f of ["--restricted", "--tools", "--disable-slash-commands", "--system-prompt"]) expect(run.argv).not.toContain(f);
     expect(JSON.parse(run.argv[run.argv.indexOf("--settings") + 1]).sandbox.enabled).toBe(true);
     expect(fs.realpathSync.native(run.cwd)).toBe(wsReal);
   });
@@ -191,9 +192,12 @@ describe("--full-access is the command line only", () => {
   });
 });
 
+/** The test machine's own environment without the names these tests set or look for, so the answer never depends on what the shell or CI exported. */
+const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(GITHUB_TOKEN|OTHER_TOKEN_Q|ANTHROPIC_.*)$/i.test(k)));
+
 describe("environment", () => {
   it("computer mode: GITHUB_TOKEN reaches the child, ANTHROPIC_API_KEY does not", async () => {
-    const secret = await start({ env: { GITHUB_TOKEN: "ghp_x", ANTHROPIC_API_KEY: "sk-x", OTHER_TOKEN_Q: "q" } });
+    const secret = await start({ env: { ...cleanEnv(), GITHUB_TOKEN: "ghp_x", ANTHROPIC_API_KEY: "sk-x", OTHER_TOKEN_Q: "q" } });
     await post(secret, T());
     const run = runs()[0];
     expect(run.envKeys).toContain("GITHUB_TOKEN");
@@ -204,7 +208,7 @@ describe("environment", () => {
   });
 
   it("folder mode still drops GITHUB_TOKEN", async () => {
-    const secret = await start({ fullAccess: false, env: { GITHUB_TOKEN: "ghp_x" } });
+    const secret = await start({ fullAccess: false, env: { ...cleanEnv(), GITHUB_TOKEN: "ghp_x" } });
     await post(secret, T());
     expect(runs()[0].envKeys).not.toContain("GITHUB_TOKEN");
   });
@@ -854,16 +858,18 @@ describe("R16 Lows (computer)", () => {
   });
 });
 
-// Spec (GilbAppBuild friction wave 1, Change A): the person's other Gilb connectors load in Computer mode (no --strict-mcp-config,
-// not asked for), so the prompt says which one is this chat's, and the connector is told which Claude session it is in.
+// Spec (GilbAppBuild friction wave 1, Change A): the prompt says which Gilb connector is this chat's, and the connector is told
+// which Claude session it is in. 0.5.1 (Kai, 2026-11-29, Question 1 option 1): Computer mode loads only the bridge's own server
+// (--strict-mcp-config), so the person's other connectors no longer load; the line stays, it costs nothing and helps if the switch is turned back.
 describe("this chat's Gilb connector", () => {
   const LINE = "For GilbPlatform, use only the mcp__gilb__* tools; other Gilb connectors are not this chat's.";
-  it("accept 1: the computer prompt (non-project form) has the mcp__gilb__* line, and --strict-mcp-config is still absent", async () => {
+  it("accept 1: the computer prompt (non-project form) has the mcp__gilb__* line, and only the bridge's own MCP server loads", async () => {
     const secret = await start();
     await post(secret, T());
     const a = runs()[0].argv;
     expect(a[a.indexOf("--append-system-prompt") + 1]).toContain(LINE);
-    expect(a).not.toContain("--strict-mcp-config");
+    expect(a).toContain("--strict-mcp-config");
+    expect(Object.keys(JSON.parse(a[a.indexOf("--mcp-config") + 1]).mcpServers)).toEqual(["gilb"]);
   });
 
   it("the child claude gets the session id it was started with, on the first turn and on a resumed turn", async () => {

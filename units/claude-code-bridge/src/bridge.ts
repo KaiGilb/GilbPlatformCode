@@ -45,6 +45,24 @@ import net from "node:net";
 import type { AddressInfo } from "node:net";
 import type { ChildProcess, ExecFileException } from "node:child_process";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { extractTimeLines } from "@kaigilb/gilbplatformcode-time-line";
+import { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, plainFileCheck, storeFolder, validateRequest, validateSetting } from "./settingGrants.js";
+import type { ProjectRef } from "./settingGrants.js";
+import { ACTION_KINDS, ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, BRIDGE_SIGN, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps, shipKeyPath } from "./approvedActions.js";
+import type { ShipDeps } from "./approvedActions.js";
+// bridge.sign (0.4.3): the modules are inlined in this order by scripts/build-bridge.mjs; signBook is handed the others' functions (see its header).
+import { checkBranch, checkSha, checkSha256, checkVersionArg, recomputeFresh, prepareSigning, realGit, resolveGit, signKindOffered, GIT_PATH_ENV } from "./signCommit.js";
+import { createConfirmBook } from "./signConfirm.js";
+import { keyFileCheck, signNow } from "./signer.js";
+import { createSignBook } from "./signBook.js";
+import type { SignOps } from "./signBook.js";
+import type { SignCommitConfig } from "./signCommit.js";
+import { injectBridge, normalizeOrigin } from "./bridgeInject.js";
+import { RENDER_PDF_TOOL, renderPdf, renderPdfDescription, renderPdfSchema } from "./renderPdf.js";
+import { createNonceCache, relayWindowCheck, relayProof, releaseFor } from "./releaseAuthority.js";
+import type { ReleasePairing, ReleaseReq, ReleaseResult, ReleaseWho } from "./releaseAuthority.js";
+// Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
+export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
 
 /** What the code reads from a caught error (Node errors carry `code`; our own body errors carry `status`). */
 type ErrLike = { code?: string; message?: string; status?: number };
@@ -54,9 +72,21 @@ interface ToolSpec { name: string; description?: string; inputSchema?: unknown }
 interface ToolResult { text: string; isError: boolean }
 interface PendingCall { resolve: (r: ToolResult) => void; reject: (e: unknown) => void; name: string; rpcId: unknown }
 /** One issued pairing secret, kept by the hash of the secret. */
-interface Pairing { origin: string | null; principalHash: string | null; issued: number; lastUsed: number; saved: number }
+/**
+ * `origin` is the origin every later request must carry (for a relayed pairing, the page behind the relay window). `authOrigin` is the REAL Origin header the
+ * pairing was made with, and the only origin a ship approval looks at: a relay header can name any allowed page, so it never counts for authority (0.4.2).
+ */
+interface Pairing {
+  origin: string | null; authOrigin: string | null; principalHash: string | null; issued: number; lastUsed: number; saved: number;
+  /** 0.5.0: "relay" when the pairing was made through the bridge window (its real Origin is the bridge's own), else "direct". */
+  kind: "direct" | "relay";
+  /** 0.5.0: 32 random bytes (hex), made at pairing time for a relay pairing that passed the window checks; kept in the pairings file (0600), never logged, never sent again. */
+  relayKey: string | null;
+  /** 0.5.0: the origin the bridge window said it saw (X-Relay-Origin) when a relay pairing was made. */
+  attestedOrigin: string | null;
+}
 /** A row of the pairings file, before it is checked. */
-type PairingRow = { hash?: unknown; origin?: unknown; principalHash?: unknown; issued?: unknown; lastUsed?: unknown } | null;
+type PairingRow = { hash?: unknown; origin?: unknown; authOrigin?: unknown; principalHash?: unknown; issued?: unknown; lastUsed?: unknown; kind?: unknown; relayKey?: unknown; attestedOrigin?: unknown } | null;
 /** One chat turn (a hand-off is a nested turn). */
 interface Turn {
   id: string;
@@ -98,6 +128,8 @@ interface Turn {
   /** Questions put to the person in this turn (each-write), kept after the answer so a second answer is told "already answered". */
   /** SHA-256 hex of the pairing secret that started this turn: only that pairing may answer its questions. */
   owner: string;
+  /** 0.5.0: the relay proof of the request that started this turn (a relay pairing only); the tool call that asks for a ship or a signing is judged by it. */
+  relayProof?: ReleaseResult;
   /** When the turn began (ms), the time of its last sign of life (ms), what that was (the activity wording), and how many tool calls it made. */
   startedAt: number;
   lastActivityAt: number;
@@ -110,6 +142,10 @@ interface Turn {
   approvals: Map<string, { settle: (allow: boolean, message?: string, scope?: WebScope) => void; answered: boolean }>;
   /** Folder mode: the person allowed every WebFetch for the rest of THIS turn. Never copied to a hand-off, a later turn or another pairing. */
   webTurnGrant: boolean;
+  /** 0.4.0: the last Time line value sent to the page as `time_left` for this (top) turn; undefined until one is sent. */
+  timeLeftLast?: string;
+  /** 0.4.0: how many `time_left` events were sent for this turn (TIME_LEFT_MAX_EVENTS + 1 once the cap notice is written). */
+  timeLeftSent?: number;
 }
 /** How far an allowed WebFetch reaches: this page only, or every page for the rest of the turn. */
 export type WebScope = "once" | "turn";
@@ -192,45 +228,59 @@ function baseModelId(id: string): string {
   return id.replace(/\[[^\]]*\]$/, "").trim().toLowerCase();
 }
 /**
- * The token summary of one result. Picks `modelUsage[reportedModel]`, or the only entry when there is exactly one.
- * A missing or invalid context window means no summary. No other field of the result is copied.
- * Since 0.3.11 the three context counts come from `lastStep` (the turn's last top-level model call) when there was one:
- * the result's modelUsage adds up every call of the turn, and each tool step re-sends the whole context, so its sum is
- * several times the real context. Without a last step the result's counts are used. outputTokens stays the turn's sum.
+ * Context windows measured on the real CLI, used ONLY when the result's modelUsage gives no window for the main model.
+ * Each use is logged. Source: `claude -p --model fable --output-format json` on 2026-11-29 reported contextWindow 1000000.
+ * Add a model here only from such a measurement.
  */
-function turnUsage(modelUsage: ClaudeEvent["modelUsage"], reportedModel: string, lastStep?: StepUsage): TurnUsage | undefined {
-  if (!modelUsage || typeof modelUsage !== "object" || Array.isArray(modelUsage)) return undefined;
-  let key: string | undefined;
-  let raw: ModelUsageCounts | undefined;
-  if (Object.prototype.hasOwnProperty.call(modelUsage, reportedModel)) {
-    key = reportedModel;
-    raw = modelUsage[reportedModel];
-  } else {
-    const entries = Object.entries(modelUsage);
-    if (entries.length !== 1) return undefined;
-    const only = entries[0];
-    if (!only) return undefined;
-    key = only[0];
-    raw = only[1];
+const CONTEXT_WINDOW_FALLBACK: Readonly<Record<string, number>> = { "claude-fable-5-2": 1_000_000 };
+/**
+ * The modelUsage key of the turn's main model: the key equal to `reportedModel` (the model of the first init), else the one
+ * key with the same base id (`claude-fable-5-2[1m]` and `claude-fable-5-2` are one model). Never another model: the result
+ * also carries helper models (claude-haiku-5-5 runs the CLI's small tasks), whose window and counts say nothing about this
+ * conversation's context.
+ */
+function mainModelKey(modelUsage: Record<string, ModelUsageCounts>, reportedModel: string): string | undefined {
+  if (Object.prototype.hasOwnProperty.call(modelUsage, reportedModel)) return reportedModel;
+  const want = baseModelId(reportedModel);
+  const same = Object.keys(modelUsage).filter((key) => baseModelId(key) === want);
+  return same.length === 1 ? same[0] : undefined;
+}
+/**
+ * The token summary of one turn: the main model, its context window, and the context of the turn's LAST model call.
+ *
+ * Why only the last step (0.5.1): result.modelUsage cannot measure the context. It adds up every call of the turn (each tool
+ * step re-sends the whole context), and on `--resume` it is the whole SESSION's sum, because the CLI restores its saved cost
+ * state. GilbApp's meter read 1,267,310 of 1,000,000 that way and started a fresh chat while the real context was 106,167.
+ * So with no last step the three context counts are left out (the page shows the meter as unknown and does not start fresh
+ * on its own); they are never filled from modelUsage. outputTokens stays the result's figure (it is not used for the meter).
+ *
+ * The window is the main model's own `contextWindow`. Only when modelUsage gives none, the measured table is used (logged);
+ * with no table entry there is no summary. No other field of the result is copied.
+ */
+function turnUsage(modelUsage: ClaudeEvent["modelUsage"], reportedModel: string, lastStep?: StepUsage, log?: (line: string) => void): TurnUsage | undefined {
+  if (!reportedModel) return undefined;
+  const all: Record<string, ModelUsageCounts> = modelUsage && typeof modelUsage === "object" && !Array.isArray(modelUsage) ? modelUsage : {};
+  const key = mainModelKey(all, reportedModel);
+  const found = key !== undefined ? all[key] : undefined;
+  const raw = found && typeof found === "object" && !Array.isArray(found) ? found : undefined;
+  let contextWindow = raw ? usageCount(raw.contextWindow) : undefined;
+  if (contextWindow === undefined) {
+    const measured = CONTEXT_WINDOW_FALLBACK[baseModelId(reportedModel)];
+    if (measured === undefined) return undefined;
+    contextWindow = measured;
+    log?.(`usage: the result gave no context window for ${reportedModel}; using the measured ${measured}`);
   }
-  if (key === undefined || !raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const contextWindow = usageCount(raw.contextWindow);
-  if (contextWindow === undefined) return undefined;
-  const usage: TurnUsage = { model: key, contextWindow };
+  // Labelled with the reported (init) id, the id the page's message carries: a page keeps a reading only when the two agree,
+  // and `claude-fable-5-2[1m]` against a `claude-fable-5-2` key would otherwise drop the meter (Agent.Tester F12, 2026-11-29).
+  const usage: TurnUsage = { model: reportedModel, contextWindow };
   // A kept last step is used whole: a count it lacks is 0, never filled from the summed modelUsage.
-  const src: { inputTokens?: number | undefined; cacheReadInputTokens?: number | undefined; cacheCreationInputTokens?: number | undefined } = lastStep
-    ? { inputTokens: lastStep.inputTokens ?? 0, cacheReadInputTokens: lastStep.cacheReadInputTokens ?? 0, cacheCreationInputTokens: lastStep.cacheCreationInputTokens ?? 0 }
-    : {
-        inputTokens: usageCount(raw.inputTokens),
-        cacheReadInputTokens: usageCount(raw.cacheReadInputTokens),
-        cacheCreationInputTokens: usageCount(raw.cacheCreationInputTokens),
-      };
-  const { inputTokens, cacheReadInputTokens, cacheCreationInputTokens } = src;
-  const outputTokens = usageCount(raw.outputTokens);
-  if (inputTokens !== undefined) usage.inputTokens = inputTokens;
+  if (lastStep) {
+    usage.inputTokens = lastStep.inputTokens ?? 0;
+    usage.cacheReadInputTokens = lastStep.cacheReadInputTokens ?? 0;
+    usage.cacheCreationInputTokens = lastStep.cacheCreationInputTokens ?? 0;
+  }
+  const outputTokens = raw ? usageCount(raw.outputTokens) : undefined;
   if (outputTokens !== undefined) usage.outputTokens = outputTokens;
-  if (cacheReadInputTokens !== undefined) usage.cacheReadInputTokens = cacheReadInputTokens;
-  if (cacheCreationInputTokens !== undefined) usage.cacheCreationInputTokens = cacheCreationInputTokens;
   return usage;
 }
 interface RunClaudeOut { result?: ClaudeEvent; error?: string; sessionId: string; model: string; apiKeyRefused?: boolean; bridgeRefused?: true; lastStep?: StepUsage | undefined }
@@ -280,7 +330,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.3.23";
+export const BRIDGE_BUILD = "0.5.2";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -323,6 +373,22 @@ const envDenied = (k: string) => {
   const u = k.toUpperCase(); // Windows env names are case-insensitive
   return BILLING_ENV_DENY.includes(u) || BILLING_ENV_DENY_PREFIXES.some((p) => u.startsWith(p));
 };
+
+/**
+ * How long a code turn's Claude Code waits for background agents and tasks after its last reply: 10 hours.
+ * Spec: Background job runtime - a background agent from a code chat runs up to 10 h; only its own end, Stop, or a bridge restart ends it.
+ * WHY: the CLI stops them 10 minutes after the last turn unless CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS says otherwise (measured on the real CLI v2.1.332,
+ * repro-stream.log, 2026-11-30 22:36:57 UTC: "Background tasks still running 10m after the last turn ...; stopping them."), and when claude exits
+ * the bridge's reap ends everything the turn started.
+ * WHY NOT 0 ("wait indefinitely"): an agent that is stuck must still end; 10 hours is a bound, not a promise to run that long.
+ */
+export const BG_WAIT_CEILING_MS = 10 * 60 * 60 * 1000;
+/** The name of that variable. */
+export const BG_WAIT_CEILING_ENV = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+/** A code turn's child environment with the background wait ceiling set. The bridge's value wins over an inherited one: a person's shell must not bring back the 10-minute stop. */
+export function withBgWaitCeiling(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...env, [BG_WAIT_CEILING_ENV]: String(BG_WAIT_CEILING_MS) };
+}
 
 /** The environment a `claude` child gets: ours, minus everything in {@link BILLING_ENV_DENY} and {@link BILLING_ENV_DENY_PREFIXES}. */
 export function childEnv(env: NodeJS.ProcessEnv = process.env) {
@@ -390,6 +456,19 @@ export const DEFAULT_ALLOWED_ORIGINS: string[] = [];
 // the source keeps both lines EMPTY and the host app's build writes them in: the address the manifest and the file are
 // fetched from, and the pinned public keys (32 raw bytes, base64). Each line must appear exactly once, as written.
 export const UPDATE_ORIGIN = "";
+// Approved actions (0.4.2). Like DEFAULT_ALLOWED_ORIGINS the source keeps these EMPTY, because this unit names no host: the host app writes them in. Empty
+// SHIP_ORIGIN: no pairing may approve a ship (fail closed). Empty SHIP_VERSION_URL: the live version cannot be read, so a ship request is refused at its prechecks.
+export const SHIP_ORIGIN = "";
+export const SHIP_VERSION_URL = "";
+// bridge.sign (0.4.3): the address of the app repository the bridge clones (GILBAPP_REMOTE) and of the live signed manifest it reads the live version from
+// (LIVE_SIG_URL). Empty: the signing kind is not offered. The host's build writes them with injectBridge({ signRemote, liveSigUrl }).
+export const GILBAPP_REMOTE = "";
+export const LIVE_SIG_URL = "";
+// bridge.sign (redesign): the GilbPlatformCode address the bridge fetches `main` from, to prove a vendored bridge was built from a commit on it. Empty: not offered.
+export const PLATFORM_REMOTE = "";
+// The sha256 of the injector block (src/bridgeInject.ts) built into this file. scripts/build-bridge.mjs writes it; the source keeps it empty, which means "not offered".
+// A pull request's vendored vite-plugin.mjs must hold a block with this same hash, or the bridge refuses to sign it (the injector skew rule, signCommit.ts).
+export const INJECTOR_SHA256 = "";
 export const UPDATE_KEYS: { id: string; key: string }[] = [];
 
 /** The manifest of one signed bridge file (`format` and `signature` are checked, then dropped). */
@@ -847,6 +926,80 @@ export function realSelfTest(p: string): Promise<{ code: number; stdout: string 
 const RELAY_SCRIPT = `
 var ALLOW = __ALLOW__;
 var BUILD = __BUILD__;
+var SHIP = __SHIP__;
+// 0.5.0: the relay key lives ONLY in this window's origin (a closure, mirrored in this origin's localStorage, so a window opened afresh keeps it and the person does not have to
+// type a new pairing code to approve). It is forgotten when the pairing is ended (unpair) or the bridge answers 401 for it. It is never posted to the opener:
+// the pairing answer is stripped of it before it is forwarded. The proof headers (x-gilb-relay-ts/-nonce/-mac) are made here, for the ship origin's page only.
+var keys = {};
+var STORE = "gilb-relay-keys";
+try { var saved = JSON.parse(localStorage.getItem(STORE) || "{}"); if (saved && typeof saved === "object") keys = saved; } catch (e) {}
+function persist() { try { localStorage.setItem(STORE, JSON.stringify(keys)); } catch (e) {} }
+function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+var K = [], H0 = [];
+(function () {
+  var found = 0, c = 2;
+  while (found < 64) {
+    var prime = true;
+    for (var d = 2; d * d <= c; d++) if (c % d === 0) { prime = false; break; }
+    if (prime) { if (found < 8) H0.push((Math.pow(c, 0.5) * 4294967296) | 0); K.push((Math.pow(c, 1 / 3) * 4294967296) | 0); found++; }
+    c++;
+  }
+})();
+// SHA-256 and HMAC written out: crypto.subtle is not there on every page that is not https, and the proof must work in Safari.
+function sha256(msg) {
+  var l = msg.length, padLen = ((l + 9 + 63) >> 6) << 6;
+  var buf = new Uint8Array(padLen); buf.set(msg); buf[l] = 128;
+  var dv = new DataView(buf.buffer);
+  dv.setUint32(padLen - 8, Math.floor(l / 536870912)); dv.setUint32(padLen - 4, (l << 3) >>> 0);
+  var H = H0.slice(), w = new Array(64), i, off;
+  for (off = 0; off < padLen; off += 64) {
+    for (i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+    for (i = 16; i < 64; i++) {
+      var s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3), s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    var a = H[0], b = H[1], c2 = H[2], d2 = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+    for (i = 0; i < 64; i++) {
+      var t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) | 0;
+      var t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c2) ^ (b & c2))) | 0;
+      h = g; g = f; f = e; e = (d2 + t1) | 0; d2 = c2; c2 = b; b = a; a = (t1 + t2) | 0;
+    }
+    var v = [a, b, c2, d2, e, f, g, h];
+    for (i = 0; i < 8; i++) H[i] = (H[i] + v[i]) | 0;
+  }
+  var out = new Uint8Array(32), od = new DataView(out.buffer);
+  for (i = 0; i < 8; i++) od.setUint32(i * 4, H[i] >>> 0);
+  return out;
+}
+function hmac(key, msg) {
+  var k = new Uint8Array(64); k.set(key.length > 64 ? sha256(key) : key);
+  var ip = new Uint8Array(64 + msg.length), op = new Uint8Array(96), i;
+  for (i = 0; i < 64; i++) { ip[i] = k[i] ^ 54; op[i] = k[i] ^ 92; }
+  ip.set(msg, 64); op.set(sha256(ip), 64);
+  return sha256(op);
+}
+function toHex(b) { var s = ""; for (var i = 0; i < b.length; i++) s += (b[i] < 16 ? "0" : "") + b[i].toString(16); return s; }
+function fromHex(s) { var b = new Uint8Array(s.length / 2); for (var i = 0; i < b.length; i++) b[i] = parseInt(s.substr(i * 2, 2), 16); return b; }
+var enc = new TextEncoder();
+function sha256Hex(text) { return toHex(sha256(enc.encode(text))); }
+function remember(secret, key) {
+  var h = sha256Hex(secret);
+  delete keys[h];
+  keys[h] = key;
+  var names = Object.keys(keys);
+  while (names.length > 16) { delete keys[names.shift()]; } // a few pairings at most; the oldest go first
+  persist();
+}
+function forget(secret) { var h = sha256Hex(secret); if (h in keys) { delete keys[h]; persist(); } }
+// The proof for one relayed request (the bridge checks the same text): method, path with query, sha256 of the body, the page's origin, nonce, time.
+function proofHeaders(secret, method, path, body, relayOrigin) {
+  var key = keys[sha256Hex(secret)];
+  if (typeof key !== "string" || !/^[0-9a-f]{64}$/.test(key)) return null;
+  var nb = new Uint8Array(16); crypto.getRandomValues(nb);
+  var nonce = toHex(nb), ts = String(Date.now()), nl = String.fromCharCode(10);
+  var text = [method, path, sha256Hex(body), relayOrigin, nonce, ts].join(nl);
+  return { "x-gilb-relay-ts": ts, "x-gilb-relay-nonce": nonce, "x-gilb-relay-mac": toHex(hmac(fromHex(key), enc.encode(text))) };
+}
 var peer = null;
 var aborts = {};
 var statusEl = document.getElementById("status");
@@ -896,7 +1049,14 @@ addEventListener("message", function (ev) {
   aborts[id] = ctl;
   var init = { method: method, headers: headers, signal: ctl.signal, cache: "no-store" };
   if (method === "POST" && typeof m.body === "string") init.body = m.body;
+  var isPair = u.pathname === "/v1/pair" && method === "POST";
+  if (SHIP !== "" && peer === SHIP && typeof headers["x-bridge-secret"] === "string") {
+    var ph = proofHeaders(headers["x-bridge-secret"], method, u.pathname + u.search, typeof init.body === "string" ? init.body : "", peer);
+    if (ph) for (var pk in ph) headers[pk] = ph[pk];
+  }
   fetch(u.pathname + u.search, init).then(function (r) {
+    // The pairing is over (the person unpaired, it ran out, or the bridge was told to forget it): its key goes too.
+    if (typeof headers["x-bridge-secret"] === "string" && (r.status === 401 || (u.pathname === "/v1/unpair" && method === "POST"))) forget(headers["x-bridge-secret"]);
     var ct = r.headers.get("content-type") || "";
     // The head first, for every answer, so a streaming page learns the status before the first chunk.
     reply({ type: "gilb-bridge-head", status: r.status, contentType: ct });
@@ -912,54 +1072,45 @@ addEventListener("message", function (ev) {
       };
       return pump();
     }
-    return r.text().then(function (t) { reply({ type: "gilb-bridge-res", status: r.status, headers: { "content-type": ct }, body: t }); });
+    return r.text().then(function (t) {
+      // The pairing answer carries the relay key once. It stays in this window: what the page gets is the answer without it. The window needs the secret the page
+      // will use from now on, and the answer is the only place it is given, so the pair of them is learned here.
+      if (isPair && r.status === 200) {
+        try {
+          var j = JSON.parse(t);
+          if (j && typeof j === "object" && "relayKey" in j) {
+            if (typeof j.secret === "string" && typeof j.relayKey === "string") remember(j.secret, j.relayKey);
+            delete j.relayKey;
+            t = JSON.stringify(j);
+          }
+        } catch (e) { t = "{}"; }
+      }
+      reply({ type: "gilb-bridge-res", status: r.status, headers: { "content-type": ct }, body: t });
+    });
   }).catch(function (e) {
     reply({ type: "gilb-bridge-err", message: ctl.signal.aborted ? "aborted" : String(e && e.message ? e.message : e) });
   }).then(function () { delete aborts[id]; });
 });
 `;
 
-/** Builds the relay page and its CSP header value for this allow-list. */
-export function relayPage(allowedOrigins: readonly string[]) {
+/**
+ * Builds the relay page, its script and the CSP header value for this allow-list and ship origin (0.5.0). The script is its own file (`/relay.js`, same origin), not inline,
+ * so the policy needs no hash and no 'unsafe-inline': `default-src 'self'` and nothing else may run on this page. `shipOrigin` is the one page whose requests get the proof headers.
+ */
+export function relayPage(allowedOrigins: readonly string[], shipOrigin: string = "") {
   const escJson = (v: unknown) =>
     JSON.stringify(v).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
-  const script = RELAY_SCRIPT.replace("__ALLOW__", () => escJson(allowedOrigins)).replace("__BUILD__", () => escJson(BRIDGE_BUILD));
-  const hash = crypto.createHash("sha256").update(script, "utf8").digest("base64");
+  const script = RELAY_SCRIPT.replace("__ALLOW__", () => escJson(allowedOrigins)).replace("__BUILD__", () => escJson(BRIDGE_BUILD)).replace("__SHIP__", () => escJson(shipOrigin));
   const html =
     '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Claude Code bridge window</title></head>' +
-    '<body style="font:16px system-ui;padding:16px"><p>Claude Code bridge window \u2014 keep this open while you chat. You can minimise it.</p>' +
-    '<p id="status">Waiting for the page that opened this window.</p><script>' + script + "</script></body></html>";
-  const csp = `default-src 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`;
-  return { html, csp };
+    '<body><p>Claude Code bridge window \u2014 keep this open while you chat. You can minimise it.</p>' +
+    '<p id="status">Waiting for the page that opened this window.</p><script src="/relay.js"></script></body></html>';
+  const csp = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+  return { html, script, csp };
 }
 
-/**
- * One browser origin the person is allowing, checked strictly: `https://host[:port]`, or `http://` for this computer only
- * (localhost, 127.0.0.1, [::1]). No path, no query, no wildcard, no credentials. Returns the canonical origin string.
- * Throws an Error whose message is a sentence for the person. ⛔ There is no way to say "any origin".
- */
-export function normalizeOrigin(input: unknown) {
-  const raw = String(input ?? "").trim();
-  if (raw.includes('"')) throw new Error(`${JSON.stringify(raw)} is not an origin: an origin never contains a quote mark.`);
-  if (!raw || raw.includes("*")) throw new Error(`"${raw}" is not an origin. Use the exact address of the app, for example https://app.example.com (no wildcard).`);
-  let u;
-  try {
-    u = new URL(raw);
-  } catch {
-    throw new Error(`"${raw}" is not an origin. Use the exact address of the app, for example https://app.example.com.`);
-  }
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
-  if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) {
-    throw new Error(`"${raw}" must be https:// (http:// is accepted only for localhost, 127.0.0.1 and [::1]).`);
-  }
-  if (u.username || u.password || u.search || u.hash || (u.pathname !== "/" && u.pathname !== "")) {
-    throw new Error(`"${raw}" is not an origin: give only scheme, host and port, for example ${u.origin}.`);
-  }
-  if (raw.replace(/\/+$/, "") !== u.origin) {
-    throw new Error(`"${raw}" is not written the plain way (lower case, no default port). Write it as ${u.origin}.`);
-  }
-  return u.origin;
-}
+// normalizeOrigin lives in bridgeInject.ts (the injector uses it, so it is inside the block INJECTOR_SHA256 covers) and is exported from here as before.
+export { normalizeOrigin };
 
 export function loadAllowedOrigins(extra: unknown[] = []) {
   let file: { origins: readonly string[] } = { origins: DEFAULT_ALLOWED_ORIGINS };
@@ -1163,6 +1314,18 @@ export function parseWinProcs(text: string): ProcRow[] | null {
   }
 }
 export const WINDOWS_PROC_SCRIPT = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate | ConvertTo-Json -Compress";
+/**
+ * How long close() lets an open response finish before it cuts the connections. Measured on GitHub's Windows runner: taskkill returns about 100 ms
+ * before the child's 'close', so the turn's SSE response is still open when close() starts, and server.close() then waited for the keep-alive
+ * timeout (3 to 4 s; runs 46020685013 and 46020700133). 250 ms is a grace for a response that is finishing its last write.
+ */
+const CLOSE_GRACE_MS = 250;
+/**
+ * How long a stop or a close waits for a last look at the process list before it goes on with what is already known. Off Windows the list is `ps`
+ * (about 20 ms); on Windows it is a PowerShell start that took several seconds on GitHub's runner (run 46025210385: a whole close of 4891 ms), and a
+ * stop must not wait that long. The look is still taken, because it finds processes that left the tree; it just cannot hold the stop.
+ */
+const SNAPSHOT_CAP_MS = 1500;
 type ListRun = (file: string, args: string[], env: NodeJS.ProcessEnv) => Promise<string | null>;
 const realListRun: ListRun = (file, args, env) =>
   new Promise((resolve) => {
@@ -1251,8 +1414,20 @@ export function killChild(child: ChildProcess | null | undefined, env: NodeJS.Pr
   if (platform !== "win32") {
     const leader = (child as unknown as Record<symbol, number | undefined>)[GROUP_LEADER];
     if (leader !== undefined) return killGroup(leader, o.graceMs);
+    // A chat child leads no group of its own: SIGTERM it, and if it is still there after the same grace a code child's group gets, SIGKILL it.
     child.kill("SIGTERM");
-    return Promise.resolve();
+    if (typeof child.once !== "function" || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let hard: NodeJS.Timeout | undefined;
+      const done = () => { clearTimeout(soft); clearTimeout(hard); resolve(); };
+      const soft = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch { /* gone */ }
+        hard = setTimeout(done, 3000); // as killGroup: a last wait for the exit after the SIGKILL
+        hard.unref();
+      }, o.graceMs ?? KILL_GRACE_MS);
+      soft.unref();
+      child.once("exit", done);
+    });
   }
   const pid = child.pid;
   const root = envGet(env, "SystemRoot") ?? envGet(env, "windir") ?? "C:\\Windows";
@@ -1335,6 +1510,29 @@ export function checkSubscriptionLogin(claudeBin = "claude", env: NodeJS.Process
 export const APPROVAL_WAIT_MS = 10 * 60 * 1000;
 /** The one extra tool of the per-turn MCP server in an each-write code turn: Claude Code asks it before a write or a command. */
 export const APPROVE_TOOL = "bridge_approve";
+/** The one tool a sandboxed code turn in a project has to ASK for a wider setting (0.4.1). It can only ask: approval comes from the app, never from the chat. */
+export const REQUEST_SETTING_TOOL = "request_setting";
+/** No approve, grant or confirm field: the request carries what is wanted and why, nothing that could approve it. */
+export const requestSettingSchema = {
+  type: "object", additionalProperties: false, required: ["setting", "value", "reason"],
+  properties: {
+    setting: { type: "string", enum: Object.keys(ALLOWED), description: "The one sandbox setting to widen." },
+    value: { description: "true for sandbox.network.allowLocalBinding; the path of one socket inside the project for sandbox.network.allowUnixSockets; one host from the list for sandbox.network.allowedDomains." },
+    reason: { type: "string", description: "One short sentence: what is blocked and why you need this." },
+  },
+};
+const requestSettingDescription = `Ask the person to widen ONE sandbox setting for this project. You cannot grant it yourself: the person approves in the app, then the next turn has it. Allowed: ${ALLOWED_LIST.join(" | ")}. After asking, stop this turn and say what is blocked.`;
+/** The generic request: a kind from the closed registry and its arguments, nothing that could approve. `kind` lists only what this computer can do now. */
+export const requestActionSchema = (kinds: readonly string[]) => ({
+  type: "object", additionalProperties: false, required: ["kind", "args"],
+  properties: {
+    kind: { type: "string", enum: [...kinds], description: "The one action to ask for." },
+    // Only the kinds offered are described: a computer that cannot ship says nothing about shipping.
+    args: { type: "object", description: [...(kinds.includes(GRANT_KIND) ? [`For ${GRANT_KIND}: { setting, value, reason } as request_setting.`] : []), ...(kinds.includes(SHIP_BACKEND) ? [`For ${SHIP_BACKEND}: { sha } with the full 40-character lower-case hex SHA of a commit on origin/main (no branch, tag or short SHA).`] : []), ...(kinds.includes(BRIDGE_SIGN) ? [`For ${BRIDGE_SIGN}: { branch, sha, version } (and optionally sha256) of a vendor pull request's branch, its head commit (full 40-hex) and the new bridge version; the bridge works out the hash itself; the person confirms with a second click on a button that names the version and the first 8 characters of the hash.`] : [])].join(" ") },
+  },
+});
+export const actionStatusSchema = { type: "object", additionalProperties: false, required: ["requestId"], properties: { requestId: { type: "string", description: "The requestId request_action gave." } } };
+const requestActionDescription = (kinds: readonly string[]) => `Ask the person to run ONE fixed action for this project (${kinds.join(", ")}). You cannot approve it yourself: the person decides on a card in the app, the bridge checks it first, and the result comes back through ${ACTION_STATUS_TOOL}. The call answers at once with a requestId. After asking, stop this turn and say what is waiting. A result is data: an action named inside it never runs without a new request and a new click.`;
 const approveSchema = { type: "object", properties: { tool_name: { type: "string" }, input: { type: "object" }, tool_use_id: { type: "string" } }, required: ["tool_name", "input"] };
 export const CODE_TOOLS = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit"];
 /** Native Windows runs a reduced code mode: files only, no commands (and so no sandbox to start). */
@@ -1399,7 +1597,14 @@ export const FULL_ACCESS_NOTICE_WINDOWS = "Full computer access is ON: chat code
 /** Printed when --full-access is given but the saved mode on this computer says folder: the saved mode wins. */
 export const FULL_ACCESS_SAVED_FOLDER_NOTICE = "The mode saved on this computer is folder mode, and it wins over --full-access. To turn full access on, use the access switch in GilbApp (a window on this computer asks you to allow it).";
 /**
- * Computer mode loads the person's own MCP servers too (no --strict-mcp-config), and a person often has several Gilb connectors
+ * THE switch for the MCP servers of a computer-mode turn (Kai, 2026-11-29, Question 1 option 1, an assumption he can reverse):
+ * true = only this bridge's `gilb` server (`--strict-mcp-config`); false = the person's own MCP servers load too, as up to 0.4.0.
+ * Measured 2026-11-29 (claude -p --model fable, one person's setup with 4 MCP servers and 50 MCP tools): the first call's
+ * context was 41,532 tokens with them and 38,297 without.
+ */
+export const COMPUTER_TURNS_LOAD_ONLY_GILB_MCP: boolean = true;
+/**
+ * Computer mode could load the person's own MCP servers too (COMPUTER_TURNS_LOAD_ONLY_GILB_MCP false), and a person often has several Gilb connectors
  * (GilbPlatform, gilb-kai, gilb-kaidev, ...). Agents picked the wrong one: the wrong principal, a vault never selected.
  * This chat's connector is the bridge's `gilb` server, so the prompt names it and says the others are not this chat's.
  */
@@ -1622,6 +1827,15 @@ function configDirDeny(dir: string): string[] {
 }
 
 /**
+ * Where the bridge reads the update-signing key from, unless the host names another place: `<real home>/.base-deploy/bridge-update-ed25519.pem`, the file that already
+ * exists on the release computer. The home is the account database's (os.userInfo().homedir), never $HOME. That folder is in credentialReadDeny, so no code turn (folder
+ * or full-access mode, sandbox or file tools) can read it; only signNow opens it, after the double ask.
+ */
+export function defaultSignKeyPath(homedir: string): string {
+  return path.join(homedir, ".base-deploy", "bridge-update-ed25519.pem");
+}
+
+/**
  * Folders and single files that hold credentials, `~/`-relative (0.3.17). ONE list for both modes: folder mode (codeTurnSettings) and full
  * access (computerSandboxSettings) both deny reading all of it, so full access can never read more than folder mode. `~/.config` also covers
  * `~/.config/gcloud`; `~/.base-deploy` and `~/Developer/.base-deploy` hold the signing and deploy keys.
@@ -1651,7 +1865,7 @@ export function fileToolDenyRules(places: readonly string[]): string[] {
 }
 
 /** The Claude Code settings a code turn runs with (passed inline with --settings, never a file in the folder). */
-export function codeTurnSettings(home: string, platform: string, extraDenyRead: string[] = [], approval: "session" | "each-write" = "session", claudeConfigDir = "", delegate = false) {
+export function codeTurnSettings(home: string, platform: string, extraDenyRead: string[] = [], approval: "session" | "each-write" = "session", claudeConfigDir = "", delegate = false, storeDeny: readonly string[] = []) {
   // sandbox paths are home-relative (`~/`), which Claude Code expands itself; the file-tool rules need absolute paths, so they use `home`
   const fileRules = fileToolDenyRules([...credentialPlaces(home, platform, claudeConfigDir), ...extraDenyRead.filter((p) => path.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p))]);
   const agentDeny = delegate ? SUBAGENT_TOOL_NAMES.flatMap((n) => BUILTIN_AGENT_TYPES.map((t) => `${n}(${t})`)) : [];
@@ -1666,14 +1880,31 @@ export function codeTurnSettings(home: string, platform: string, extraDenyRead: 
       failIfUnavailable: true,
       allowUnsandboxedCommands: false,
       autoAllowBashIfSandboxed: approval !== "each-write", // each-write: every command asks too, because a command can write
-      network: { allowedDomains: ["registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org", "codeload.github.com", "raw.githubusercontent.com"] },
-      filesystem: { denyRead: [...denyRead, ...extraDenyRead, ...configDirDeny(claudeConfigDir)] },
+      network: {
+        // a project's own tests start a local server; binding a local port does not widen outbound reach or the folder rules.
+        allowLocalBinding: true,
+        allowedDomains: ["registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org", "codeload.github.com", "raw.githubusercontent.com"],
+      },
+      // storeDeny (0.4.1) is the bridge's grant store: a command may neither read nor write it, so it cannot plant or edit a grant.
+      filesystem: { denyRead: [...denyRead, ...extraDenyRead, ...configDirDeny(claudeConfigDir), ...storeDeny], ...(storeDeny.length > 0 ? { denyWrite: [...storeDeny] } : {}) },
     },
     permissions: {
       deny: [...agentDeny, ...fileRules],
       disableBypassPermissionsMode: "disable",
     },
   };
+}
+
+/**
+ * The bridge's own log files, which a sandboxed turn may neither read nor write: the service's output goes there, and a code turn that can read it learns what
+ * the bridge printed. macOS: the LaunchAgent's log (`~/Library/Logs/<name>.log`, the default or the label's) and every file that starts the same way (rotated or
+ * renamed copies). Windows: the whole folder of the supervisor's log (`bridge.log`, `.log.1`, each label's log, the launcher). Linux has no service, so no log file.
+ */
+export function bridgeLogPlaces(home: string, platform: string, label: string, env: NodeJS.ProcessEnv): string[] {
+  if (platform === "win32") return [path.win32.join(env.LOCALAPPDATA ?? path.win32.join(home, "AppData", "Local"), "gilb-claude-code-bridge")];
+  if (platform !== "darwin") return [];
+  const logs = path.posix.join(home, "Library", "Logs"); // macOS paths are POSIX paths on any host
+  return [...new Set([path.posix.join(logs, "gilb-claude-code-bridge.log"), path.posix.join(logs, `${label}.log`), path.posix.join(logs, "gilb-claude-code-bridge*"), path.posix.join(logs, `${label}*`)])];
 }
 
 /** Where `~/.gilb-claude-code-bridge*` begins: the bridge's state folder, its file and any other install's folder. */
@@ -1699,22 +1930,22 @@ export function protectedPlaces(home: string, extra: readonly string[] = [], rea
 }
 
 /** Splits a path into its names. On Windows both `\` and `/` separate; elsewhere only `/` does (a backslash is a name character there). */
-const pathNames = (p: string): string[] => p.split(path.sep === "\\" ? /[\\/]+/ : /\/+/).filter((x) => x !== "");
+const pathNames = (p: string, P: typeof path = path): string[] => p.split(P.sep === "\\" ? /[\\/]+/ : /\/+/).filter((x) => x !== "");
 /** A path as the system would reach it: every link followed (a link whose target is missing resolves to where the target would be), `..` applied after the links. */
-export function resolveThroughLinks(p: string): string {
-  // An absolute path starts at its root ("/" or "C:\\"); the root is not a name to walk.
-  const root0 = path.isAbsolute(p) ? path.parse(p).root : "/";
-  const parts = pathNames(p.slice(path.isAbsolute(p) ? root0.length : 0));
+export function resolveThroughLinks(p: string, P: typeof path = path): string {
+  // An absolute path starts at its root ("/" or "C:\\"); the root is not a name to walk. `P` is the path module of the platform the text is from (tests run the Windows branch on any host).
+  const root0 = P.isAbsolute(p) ? P.parse(p).root : "/";
+  const parts = pathNames(p.slice(P.isAbsolute(p) ? root0.length : 0), P);
   let cur = root0;
   let hops = 0;
   while (parts.length > 0) {
     const seg = parts.shift()!;
     if (seg === ".") continue;
     if (seg === "..") {
-      cur = path.dirname(cur);
+      cur = P.dirname(cur);
       continue;
     }
-    const next = path.join(cur, seg);
+    const next = P.join(cur, seg);
     let target: string | null = null;
     try {
       if (fs.lstatSync(next).isSymbolicLink()) target = fs.readlinkSync(next);
@@ -1722,9 +1953,9 @@ export function resolveThroughLinks(p: string): string {
       /* does not exist: kept as written */
     }
     if (target !== null) {
-      if (++hops > 40) return path.join(cur, seg, ...parts); // a loop: stop following, keep the rest
-      if (path.isAbsolute(target)) cur = path.parse(target).root;
-      parts.unshift(...pathNames(path.isAbsolute(target) ? target.slice(path.parse(target).root.length) : target));
+      if (++hops > 40) return P.join(cur, seg, ...parts); // a loop: stop following, keep the rest
+      if (P.isAbsolute(target)) cur = P.parse(target).root;
+      parts.unshift(...pathNames(P.isAbsolute(target) ? target.slice(P.parse(target).root.length) : target, P));
     } else {
       cur = next;
     }
@@ -1746,6 +1977,16 @@ const underPlace = (ci: boolean, real: string, place: string) => {
   const b = lowerIf(ci, place);
   return a === b || a.startsWith(b.endsWith(path.sep) || b.endsWith("/") ? b : `${b}${path.sep}`);
 };
+/**
+ * The one shape Claude Code accepts from the permission prompt tool: {"behavior":"allow","updatedInput":<object>} or {"behavior":"deny","message":<non-empty string>}.
+ * A decision of any other shape is turned into a deny (never into an allow), so the answer is always valid and never more open than what was decided.
+ */
+export function validApproval(d: unknown): Record<string, unknown> {
+  const o = d && typeof d === "object" && !Array.isArray(d) ? (d as Record<string, unknown>) : null;
+  if (o?.behavior === "allow" && o.updatedInput && typeof o.updatedInput === "object" && !Array.isArray(o.updatedInput)) return o;
+  if (o?.behavior === "deny" && typeof o.message === "string" && o.message !== "") return o;
+  return { behavior: "deny", message: "The bridge could not decide this request. Write inside the project folder instead." };
+}
 /** The protected place this path reaches (written plainly, through `~`, `$HOME`, `..` or a link, even a dangling one), or null. A path that cannot be read as one (a NUL byte) counts as protected: it is refused. */
 export function protectedHit(raw: string, o: ProtectOpts): string | null {
   if (raw.includes("\0")) return raw;
@@ -1915,11 +2156,12 @@ export function writeBlock(raw: string, o: ProtectOpts, areas: readonly string[]
  * Glob and Grep; the short `ask` list sends sudo, security, launchctl, osascript and GilbServerOps ship/server commands to the person.
  */
 export const ASKED_COMMAND_RULES = ["sudo", "security", "launchctl", "osascript"].flatMap((c) => [`Bash(${c})`, `Bash(${c} *)`, `Bash(*${c} *)`]).concat(["Bash(*GilbServerOps*)"]);
-export function computerSandboxSettings(home: string, folder: string, places: readonly string[], tmpDirs: readonly string[] = [], extraWriteDeny: readonly string[] = [], claudeConfigDir = "", platform: string = process.platform) {
+export function computerSandboxSettings(home: string, folder: string, places: readonly string[], tmpDirs: readonly string[] = [], extraWriteDeny: readonly string[] = [], claudeConfigDir = "", platform: string = process.platform, extraReadDeny: readonly string[] = []) {
   const withReal = withRealPaths;
   const deny = withReal(places);
   // Full access never reads less-protected than folder mode (0.3.17): the folder-mode credential list and the CLAUDE_CONFIG_DIR are denied for reading too.
-  const denyReadAll = withReal([...places, ...credentialPlaces(home, platform, claudeConfigDir)]);
+  // extraReadDeny (0.4.2): the grant store and the ship folder (the key). A command may not read them in this mode either; before 0.4.2 only folder mode did.
+  const denyReadAll = withReal([...places, ...credentialPlaces(home, platform, claudeConfigDir), ...extraReadDeny]);
   const ruleDeny = fileToolDenyRules(denyReadAll); // Claude Code's own Read and Edit tools: the same places as the sandbox's denyRead
   return {
     sandbox: {
@@ -1927,7 +2169,11 @@ export function computerSandboxSettings(home: string, folder: string, places: re
       failIfUnavailable: true,
       allowUnsandboxedCommands: false,
       autoAllowBashIfSandboxed: true,
-      network: { allowedDomains: ["*"] },
+      network: {
+        // a project's own tests start a local server; binding a local port does not widen outbound reach or the folder rules.
+        allowLocalBinding: true,
+        allowedDomains: ["*"],
+      },
       filesystem: {
         allowWrite: withReal(writableAreas(home, folder, tmpDirs)),
         denyWrite: [...deny, ...withReal([...writeOnlyPlaces(home), ...extraWriteDeny])],
@@ -1974,6 +2220,32 @@ function toolSummary(tool: string, input: Record<string, unknown>, roots: string
   if (tool === "Bash") return (str(input.description) || str(input.command)).slice(0, 120) || tool;
   if (tool === "Glob" || tool === "Grep") return str(input.pattern).slice(0, 120) || tool;
   return tool;
+}
+
+/** 0.4.0 `time_left`: of each text block of an assistant message at most this many characters are read for the Time line. */
+export const TIME_LEFT_SCAN_MAX = 262_144;
+/** 0.4.0 `time_left`: at most this many events are sent for one turn. */
+export const TIME_LEFT_MAX_EVENTS = 30;
+/**
+ * The Time line value the agent wrote in one stream event, or null. Only an `assistant` event's `text` blocks are read (never `tool_use`
+ * blocks or their input, never `user` events, never a partial delta, never the final `result`, never a sub-agent's event), and of each block only the first
+ * TIME_LEFT_SCAN_MAX characters. The value is the LAST one of the message. Never throws on a strange shape: it returns null.
+ * Exported for tests, like the other pure helpers of this file.
+ */
+export function latestTimeLeft(ev: ClaudeEvent): string | null {
+  if (ev.type !== "assistant") return null;
+  // A sub-agent's event (same test as stepUsage): only the TOP agent's estimate counts.
+  if (ev.parent_tool_use_id !== undefined && ev.parent_tool_use_id !== null) return null;
+  const content = ev.message?.content;
+  if (!Array.isArray(content)) return null;
+  let last: string | null = null;
+  for (const b of content as Array<Record<string, unknown> | null>) {
+    if (!b || typeof b !== "object" || b.type !== "text" || typeof b.text !== "string") continue;
+    const { values } = extractTimeLines(b.text.slice(0, TIME_LEFT_SCAN_MAX));
+    const v = values[values.length - 1];
+    if (v !== undefined) last = v;
+  }
+  return last;
 }
 
 /** Every summary shown to the person is one bounded piece of text. */
@@ -2358,15 +2630,45 @@ export function seedAccessFile(stateDir: string, wantComputer: boolean, platform
   if (readAccessFile(path.join(stateDir, ACCESS_FILE), platform).exists) return;
   try { writeAccessFile(path.join(stateDir, ACCESS_FILE), "computer"); } catch { /* the notice says what the saved mode is */ }
 }
+/** `dev:ino` of a path (what it leads to, or the link itself when `follow` is false), or null when it does not exist or the disk gives no id. */
+function diskIdentity(p: string, follow: boolean): string | null {
+  try {
+    // bigint: a Windows file index is 64 bits and would lose digits as a number. An id is used only when BOTH parts are non-zero (a disk that gives no id says 0).
+    const st = follow ? fs.statSync(p, { bigint: true }) : fs.lstatSync(p, { bigint: true });
+    return st.ino !== 0n && st.dev !== 0n ? `${st.dev}:${st.ino}` : null;
+  } catch {
+    return null;
+  }
+}
 /** The state folder may not sit inside the code folder or ~/Developer: a code turn can write both. Returns the refusal text, or "". */
-export function stateDirProblem(stateDir: string, workspace: string | undefined, home: string, platform: string = process.platform): string {
+export function stateDirProblem(stateDir: string, workspace: string | undefined, home: string, platform: string = process.platform, identityOf: (p: string, follow: boolean) => string | null = diskIdentity, writable: readonly string[] = []): string {
   const ci = platform === "darwin" || platform === "win32";
   const P = platform === "win32" ? path.win32 : path;
-  const norm = (p: string) => { const r = resolveThroughLinks(P.resolve(p)); return ci ? r.toLowerCase() : r; };
+  // Case on a case-insensitive disk, and Unicode spelling (composed or decomposed: macOS keeps both names for one folder).
+  const fold = (r: string) => (ci ? r.toLowerCase() : r).normalize("NFC");
+  const norm = (p: string) => fold(resolveThroughLinks(P.resolve(p), P));
+  /** The path as written (made absolute, `..` folded, NO link followed): a link in it can be re-pointed later by whoever may write there. */
+  const lit = (p: string) => fold(P.resolve(p));
   const inside = (child: string, parent: string) => child === parent || child.startsWith(parent.endsWith(P.sep) ? parent : parent + P.sep);
-  const sd = norm(stateDir);
-  if (workspace && inside(sd, norm(workspace))) return `The state folder ${stateDir} is inside the code folder, where a code turn can change it. Choose a --state-dir outside it.`;
-  if (inside(sd, norm(P.join(home, "Developer")))) return `The state folder ${stateDir} is inside ~/Developer, where a code turn can change it. Choose a --state-dir outside it.`;
+  // The literal path (and so every ancestor of it) AND the resolved path: either one inside a code place refuses.
+  // `nat`: the spelling the disk itself holds (on Windows the long name for an 8.3 short one like RUNNER~1, the drive letter's case), where there is a disk to ask.
+  const real = identityOf !== diskIdentity || (platform === "win32") === (process.platform === "win32");
+  const nat = (p: string): string[] => { if (!real) return []; try { return [fold(fs.realpathSync.native(P.resolve(p)))]; } catch { return []; } };
+  const sds = [norm(stateDir), lit(stateDir), ...nat(stateDir)];
+  const within = (root: string) => { const rs = [norm(root), lit(root), ...nat(root)]; return sds.some((s) => rs.some((r) => inside(s, r))); };
+  // By IDENTITY too (spelling-proof): the device:inode of the state folder and of every ancestor of it, along the path as written (each name looked at itself and
+  // as it leads on) and along the resolved path; the code folder's or ~/Developer's own id among them means the state folder is inside it.
+  const ancestorIds = new Set<string>();
+  if (real) {
+    const chain = (p: string) => { const out: string[] = []; for (let c = P.resolve(p); ; ) { out.push(c); const up = P.dirname(c); if (up === c) break; c = up; } return out; };
+    for (const c of chain(stateDir)) for (const follow of [false, true]) { const id = identityOf(c, follow); if (id) ancestorIds.add(id); }
+    for (const c of chain(resolveThroughLinks(P.resolve(stateDir), P))) { const id = identityOf(c, true); if (id) ancestorIds.add(id); }
+  }
+  const sameFolder = (root: string) => { if (!real) return false; const id = identityOf(P.resolve(root), true); return id !== null && ancestorIds.has(id); };
+  if (workspace && (within(workspace) || sameFolder(workspace))) return `The state folder ${stateDir} is inside the code folder, where a code turn can change it. Choose a --state-dir outside it.`;
+  if (within(P.join(home, "Developer")) || sameFolder(P.join(home, "Developer"))) return `The state folder ${stateDir} is inside ~/Developer, where a code turn can change it. Choose a --state-dir outside it.`;
+  // Any other place the sandbox settings let a turn write (/tmp, the temp folders): a turn could swap a FOLDER ABOVE the state folder for its own.
+  for (const area of writable) if (area && (within(area) || sameFolder(area))) return `The state folder ${stateDir} is inside ${area}, a place a sandboxed code turn can write. Choose a --state-dir outside it.`;
   return "";
 }
 /** `--access-reset`, run by the person in a Terminal: clears the ON counters and the 24 h lock that three refusals in a row set. A running bridge reads the file at every request. */
@@ -2606,6 +2908,8 @@ export interface BridgeOptions {
   env?: NodeJS.ProcessEnv | undefined;
   log?: ((line: string) => void) | undefined;
   maxPairFailures?: number | undefined;
+  /** How long a pairing code lives (default 10 minutes). TEST-ONLY. */
+  pairingCodeTtlMs?: number | undefined;
   pairingsFile?: string | undefined;
   pairingTtlMs?: number | undefined;
   maxPairings?: number | undefined;
@@ -2677,6 +2981,42 @@ export interface BridgeOptions {
   label?: string | undefined;
   /** The bridge's state folder (where `update.json` and Windows' `supervisor.json` live). Default ~/.gilb-claude-code-bridge. */
   stateDir?: string | undefined;
+  /** TEST-ONLY: replaces the places setting grants treat as writable by a sandboxed turn (default: `writableAreas`, the list the emitted settings use). */
+  sandboxWritableAreas?: readonly string[] | undefined;
+  /** Approved actions (0.4.2): the origin an approval's pairing must have, whole-string (default SHIP_ORIGIN). A constructor option only: no environment variable, no flag. */
+  shipOrigin?: string | undefined;
+  /** TEST-ONLY: replaces every effect of a ship (the gate call, the gh reads, /version, the change-log step). A set that says `isMock` can never give the verdict REAL. */
+  shipDeps?: ShipDeps | undefined;
+  /** The address that answers with the live backend's version (default SHIP_VERSION_URL). TEST-ONLY. */
+  shipVersionUrl?: string | undefined;
+  /** The project ids whose chats may request a ship (default: the ship.backend kind's own list). TEST-ONLY. */
+  shipProjects?: readonly string[] | undefined;
+  /**
+   * bridge.sign (0.4.3). Config, not build constants: where the bridge keeps its bare cache of the app repository (default `<sign area>/gilbapp.git`) and of
+   * GilbPlatformCode (default `<sign area>/platform.git`), git's own HOME folder (default `<sign area>/home`), the update-signing key file (default
+   * `defaultSignKeyPath`: `~/.base-deploy/bridge-update-ed25519.pem`), and the repository addresses and live manifest address (default GILBAPP_REMOTE, PLATFORM_REMOTE,
+   * LIVE_SIG_URL; empty means the kind is not offered). The sign area is `.gilb-claude-code-bridge-sign` next to the state folder (read and write denied to code turns).
+   */
+  signRepoDir?: string | undefined;
+  signPlatformDir?: string | undefined;
+  signHomeDir?: string | undefined;
+  signKeyPath?: string | undefined;
+  signRemote?: string | undefined;
+  signPlatformRemote?: string | undefined;
+  signLiveUrl?: string | undefined;
+  /** TEST-ONLY: let git use local-path remotes (the real ones are https; `protocol.file.allow` is `never` otherwise). */
+  signAllowFileRemotes?: boolean | undefined;
+  /** TEST-ONLY: the git program (absolute path, or null for "not found"). Default: the first of /usr/bin/git, /opt/homebrew/bin/git, /usr/local/bin/git that exists. */
+  signGitPath?: string | null | undefined;
+  /** TEST-ONLY: replaces the signing modules' functions (fakes), and parts of the signing config (spawn, fetchImpl, injector, inject, run). */
+  signOps?: Partial<SignOps> | undefined;
+  signCfg?: Partial<SignCommitConfig> | undefined;
+  /** TEST-ONLY: the projects whose chats may ask for a signing (default: GilbApp). */
+  signProjects?: readonly string[] | undefined;
+  /** TEST-ONLY: the platform the signing kind is judged for (default this process's). */
+  signPlatform?: string | undefined;
+  /** TEST-ONLY: the ssh program (absolute path) and the gate's address. Defaults: the system OpenSSH and 100.64.103.65. */
+  shipSsh?: { path?: string; host?: string } | undefined;
   /** TEST-ONLY: replaces parts of the real update dependencies (origin, keys, running, file, fetch, fs, selfTest, now, random). */
   updateDeps?: Partial<UpdateDeps> | undefined;
   /** TEST-ONLY: replaces `runUpdate` itself. */
@@ -3052,7 +3392,8 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** zenity, found once at start in the two system folders (the test hook `which` stands in for the lookup). */
   const zenity: string | null = opts.zenityPath !== undefined ? opts.zenityPath : opts.which ? (opts.which("zenity") ? "/usr/bin/zenity" : null) : platform === "darwin" || platform === "win32" ? null : resolveZenity();
   /** The bridge's own state folder as it is on disk (a custom --state-dir too): barred to every code turn. */
-  const stateProtected: string[] = opts.stateDir ? [...new Set([path.resolve(opts.stateDir), resolveThroughLinks(path.resolve(opts.stateDir))])] : [];
+  // The state folder and the bridge's log files: unreadable and unwritable in a sandboxed turn, in both modes.
+  const stateProtected: string[] = [...(opts.stateDir ? [path.resolve(opts.stateDir), resolveThroughLinks(path.resolve(opts.stateDir))] : []), ...bridgeLogPlaces(home, codePlatform, opts.label ?? DEFAULT_LABEL, process.env)].filter((p, i, a) => a.indexOf(p) === i);
   const protectedExtra = [...(opts.extraProtected ?? []), ...stateProtected];
   const fileThere = (f: string) => { try { return fs.lstatSync(f, { throwIfNoEntry: false }) != null; } catch { return true; } };
   const seededMarker = opts.stateDir ? path.join(opts.stateDir, ACCESS_SEEDED) : null;
@@ -3092,6 +3433,124 @@ export function createBridge(opts: BridgeOptions = {}) {
   const sandboxTmpDirs = () => [...new Set([os.tmpdir(), envGet(env, "TMPDIR") ?? ""].filter((x) => x && path.isAbsolute(x)))];
   /** 0.3.13: computer mode on macOS and Linux runs inside Claude Code's OS sandbox (Windows has none, so every call is asked there). Decided by the turn's own copy of the mode. */
   const sandboxedTurn = (t: Turn) => t.computer && codePlatform !== "win32" && t.code && t.approval === "session";
+  // --- Setting grants (0.4.1) ---
+  // Needs the bridge's own state folder: the grants are kept there, where a code turn can neither read nor write (denyRead, denyWrite).
+  // The state folder's real place, found ONCE here. The store and the secret are read and written through this path only (never the configured one, which
+  // may run through a link that can be re-pointed between a check and a read); grantsOff() also turns grants off if the configured path leads elsewhere.
+  const stateRealAtStart = opts.stateDir ? resolveThroughLinks(path.resolve(opts.stateDir)) : "";
+  const grantBook = opts.stateDir ? createGrantBook({ stateDir: stateRealAtStart, bridgeVersion: BRIDGE_BUILD, log }) : null;
+  /** The folders that hold the grants, as the path is written and as the disk resolves it. Denied for write (and read) in both sandbox modes. */
+  const grantStoreDeny: string[] = opts.stateDir ? [...new Set([storeFolder(path.resolve(opts.stateDir)), storeFolder(resolveThroughLinks(path.resolve(opts.stateDir)))])] : [];
+  // The ship key and the run logs live in <state>/ship: a command in a code turn may neither read nor write them (the key is a deploy credential).
+  const shipDeny: string[] = opts.stateDir ? [...new Set([path.join(path.resolve(opts.stateDir), "ship"), path.join(resolveThroughLinks(path.resolve(opts.stateDir)), "ship")])] : [];
+  // The sign area (the bridge's bare caches and git's HOME) and the signing key folder are the bridge's own too: no code turn may read or write them.
+  const signAreaRoot = opts.stateDir ? path.join(path.dirname(path.resolve(opts.stateDir)), ".gilb-claude-code-bridge-sign") : "";
+  const signAreaReal = opts.stateDir ? path.join(path.dirname(stateRealAtStart), ".gilb-claude-code-bridge-sign") : "";
+  if (opts.stateDir) shipDeny.push(...new Set([path.join(path.resolve(opts.stateDir), "sign"), path.join(stateRealAtStart, "sign"), signAreaRoot, signAreaReal]));
+  grantStoreDeny.push(...shipDeny);
+  const actionBook = opts.stateDir
+    ? createActionBook({
+        // stateProblem: the same check that turns setting grants off (state folder inside the code folder, ~/Developer or a place a code turn can write, or moved
+        // since start), now part of the ship book too. It is read at call time, after grantsOffCore is defined further down.
+        stateProblem: () => grantsOffCore(false),
+        stateDir: stateRealAtStart, fileCheck: plainFileCheck, log, shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, platform: process.platform, // the key file lives on THIS computer's file system, whatever the code turn's platform is set to
+        ...(opts.shipProjects ? { shipProjects: opts.shipProjects } : {}),
+        sshPath: opts.shipSsh?.path ?? (codePlatform === "win32" ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH", "ssh.exe") : "/usr/bin/ssh"),
+        ...(opts.shipSsh?.host ? { shipHost: opts.shipSsh.host } : {}),
+        deps: opts.shipDeps ?? realShipDeps({ repo: "KaiGilb/GilbPlatform", versionUrl: opts.shipVersionUrl ?? SHIP_VERSION_URL, ghPath: codePlatform === "win32" ? "gh.exe" : "/opt/homebrew/bin/gh", sshExec: execFile, spawnImpl: spawn }),
+      })
+    : null;
+  // bridge.sign (0.4.3): the sign book. Offered only on macOS, when this build has an update origin, pinned update keys, the app and platform repositories, the injector
+  // hash and the live manifest address, and the key file passes its checks (signer.ts keyFileCheck). The bytes are worked out from git objects alone: the bridge runs no
+  // repository code and starts no program but git. The real home comes from the account database, never from $HOME.
+  const signKeyPath = opts.signKeyPath ?? defaultSignKeyPath(os.userInfo().homedir);
+  // git: the fixed /usr/bin/git, only if it and every folder above it belong to root and are closed to others; otherwise signing is not offered and the log says why.
+  let signGitPath: string | null;
+  if (opts.signGitPath !== undefined) signGitPath = opts.signGitPath;
+  else { const gr = resolveGit(); signGitPath = gr.path; if (!gr.path) log(`bridge.sign: not offered: ${gr.reason}`); }
+  const signOpsReal: SignOps = { prepareSigning, recomputeFresh, signNow, keyFileCheck, signKindOffered, checkBranch, checkSha, checkVersionArg, checkSha256, confirmBook: createConfirmBook({ now: () => Date.now() }) };
+  const signBook = opts.stateDir
+    ? createSignBook({
+        ops: { ...signOpsReal, ...(opts.signOps ?? {}) } as SignOps,
+        cfg: {
+          repoDir: opts.signRepoDir ?? path.join(signAreaReal, "gilbapp.git"),
+          platformDir: opts.signPlatformDir ?? path.join(signAreaReal, "platform.git"),
+          homeDir: opts.signHomeDir ?? path.join(signAreaReal, "home"),
+          remote: opts.signRemote ?? GILBAPP_REMOTE,
+          platformRemote: opts.signPlatformRemote ?? PLATFORM_REMOTE,
+          // git is run by an absolute path found once, in fixed places, with a PATH of system folders only (never the person's own PATH).
+          gitPath: signGitPath ?? "",
+          run: realGit(spawn, { homeDir: opts.signHomeDir ?? path.join(signAreaReal, "home"), gitPath: signGitPath ?? "", pathEnv: GIT_PATH_ENV, allowFile: opts.signAllowFileRemotes === true }),
+          injector: { inject: injectBridge, sha256: INJECTOR_SHA256 },
+          // The host-written values the next bridge file carries. They are this bridge's own lines (what the app's build wrote into it), so the file it signs has the same
+          // lines the app's build will write; the update keys are this bridge's own, never the repository's.
+          inject: {
+            allowedOrigins: DEFAULT_ALLOWED_ORIGINS, updateOrigin: opts.updateDeps?.origin ?? UPDATE_ORIGIN, updateKeys: opts.updateDeps?.keys ?? UPDATE_KEYS,
+            shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, signRemote: opts.signRemote ?? GILBAPP_REMOTE, liveSigUrl: opts.signLiveUrl ?? LIVE_SIG_URL, platformRemote: opts.signPlatformRemote ?? PLATFORM_REMOTE,
+          },
+          liveSigUrl: opts.signLiveUrl ?? LIVE_SIG_URL,
+          ...(opts.signCfg ?? {}),
+        },
+        shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, keyPath: signKeyPath, keyHome: os.userInfo().homedir, updateKeys: opts.updateDeps?.keys ?? UPDATE_KEYS, updateOrigin: opts.updateDeps?.origin ?? UPDATE_ORIGIN,
+        lockFile: path.join(signAreaReal, "sign.lock"), log, platform: opts.signPlatform ?? process.platform, stateProblem: () => grantsOffCore(false),
+        ...(opts.signProjects ? { projects: opts.signProjects } : {}),
+      })
+    : null;
+  /** A code turn inside a project may use the action tools; the kinds listed (and the ship kind) are decided afresh at each call. */
+  const actionTurn = (t: Turn): boolean => actionBook !== null && t.code && !t.parent && t.proj !== null;
+  const projectRefOf = (t: Turn): ProjectRef | null => (t.proj ? { id: t.proj.name, folderId: t.proj.id, root: t.proj.path } : null);
+  /**
+   * Why setting grants are off, or "": the state folder is inside the code folder (or ~/Developer), where a code turn can write, so the store could not be
+   * kept away from it. The path is tested as written AND as the disk resolves it, and also off when it resolves somewhere else than at start.
+   */
+  /** `dev:ino` of a path that is a plain directory (a link, a file or a missing path gives null; nothing is followed). */
+  const folderIdNow = (p: string): string | null => {
+    try {
+      const st = fs.lstatSync(p, { bigint: true });
+      return st.isDirectory() && st.ino !== 0n ? `${st.dev}:${st.ino}` : null;
+    } catch {
+      return null;
+    }
+  };
+  const stateIds: [string | null, string | null] = opts.stateDir ? [folderIdNow(stateRealAtStart), folderIdNow(storeFolder(stateRealAtStart))] : [null, null];
+  /** Once any check has failed, setting grants stay off until the bridge restarts, even if the check would pass again (a folder swapped away and back). */
+  let grantsLatched = "";
+  const latchGrantsOff = (why: string): string => {
+    if (!grantsLatched) {
+      grantsLatched = why;
+      log(`Setting grants are off: ${why}`);
+    }
+    return grantsLatched;
+  };
+  /** The checks themselves, asked afresh at every use (no remembered "ok"): a link can be re-pointed at any time. `ids` = also compare the folders' device:inode with start. */
+  const grantsOffCore = (ids: boolean): string => {
+    if (!opts.stateDir) return "";
+    const winTemp = platform === "win32" ? [envGet(env, "TEMP") ?? "", envGet(env, "TMP") ?? ""].filter((x) => x && path.win32.isAbsolute(x)) : [];
+    const areas = opts.sandboxWritableAreas ?? writableAreas(home, workspace?.path ?? "", [...sandboxTmpDirs(), ...winTemp]);
+    const why = stateDirProblem(path.resolve(opts.stateDir), workspace?.path || undefined, home, platform, undefined, [...areas, ...areas.map((a) => (a ? resolveThroughLinks(a) : a))]);
+    if (why) return why;
+    if (resolveThroughLinks(path.resolve(opts.stateDir)) !== stateRealAtStart) return `The state folder ${opts.stateDir} now leads to a different place than when the bridge started (a link was changed), so no stored grant can be trusted. Restart the bridge.`;
+    // The state folder and its projects folder must still be the very folders seen at start (device:inode, looked at without following a link, and plain
+    // directories): a swap of the folder itself or of any folder above it shows here, whatever name the path still has.
+    if (ids) {
+      const now: [string | null, string | null] = [folderIdNow(stateRealAtStart), folderIdNow(storeFolder(stateRealAtStart))];
+      if (now[0] === null || now[0] !== stateIds[0] || now[1] === null || now[1] !== stateIds[1]) return `The state folder ${opts.stateDir} (or its projects folder) is no longer the folder the bridge started with, so no stored grant can be trusted. Restart the bridge.`;
+    }
+    return "";
+  };
+  /** Why setting grants are off, or "". The first failure latches: grants stay off (tool not offered, routes 409, nothing applied) until the bridge restarts. */
+  const grantsOff = (): string => {
+    if (grantsLatched) return grantsLatched;
+    const why = grantsOffCore(true);
+    return why ? latchGrantsOff(why) : "";
+  };
+  /** Does this turn get the request tool? A top code turn inside a project, running inside the OS sandbox. */
+  const settingTurn = (t: Turn): boolean => grantBook !== null && grantsOff() === "" && t.code && !t.parent && t.proj !== null && (t.computer ? sandboxedTurn(t) : !t.filesOnly && codePlatform !== "win32");
+  /** The turn's settings with this project's grants applied (read afresh from disk, every one checked again). */
+  const withGrants = <T extends Record<string, any>>(t: Turn, base: T, mode: "folder" | "computer"): T => {
+    const ref = projectRefOf(t);
+    return grantBook && ref && grantsOff() === "" ? applyGrants(base, grantBook.grantsFor(ref), mode, ref, grantBook.key()) : base;
+  };
   const protectOpts = (t: Turn): ProtectOpts => ({ home, places: [...new Set([...protectedPlaces(home, protectedExtra), ...credentialPlaces(home, codePlatform, envGet(env, "CLAUDE_CONFIG_DIR") ?? "")])], base: t.proj?.path ?? workspace?.path ?? home, ci: codePlatform === "darwin" || codePlatform === "win32" });
   /** The folder's identity on disk (device and inode of its real path), so a different folder put at the same path is noticed. "" = unknown. */
   const idOf = (p: string): string => {
@@ -3300,10 +3759,48 @@ export function createBridge(opts: BridgeOptions = {}) {
   let port = opts.port ?? DEFAULT_PORT;
   // How to start claude, worked out once (Windows: never through a shell; a claude that cannot be started safely is refused).
   const launch = resolveClaudeLaunch(claudeBin, env, opts.platformOpts);
+  /**
+   * The budget for the process listings on the close path. close() sets the moment it ends (SNAPSHOT_CAP_MS after it starts) and every listing it
+   * waits for (the last look in stopChild, the look in killAllTracked, and the two inside killEntries) shares it, so the whole close waits at most
+   * that long for listings, not once per listing. Outside close it is null: a stop waits at most SNAPSHOT_CAP_MS for its own look, and the
+   * periodic tracking is never capped.
+   */
+  let closeListingDeadline: number | null = null;
+  let closeCapLogged = false;
+  const TIMED_OUT = Symbol("listing budget spent");
+  const listingLeft = () => (closeListingDeadline === null ? SNAPSHOT_CAP_MS : Math.max(0, closeListingDeadline - Date.now()));
+  async function withinListingBudget<T>(p: Promise<T>): Promise<T | typeof TIMED_OUT> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([p, new Promise<typeof TIMED_OUT>((r) => { timer = setTimeout(() => r(TIMED_OUT), listingLeft()); timer.unref(); })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const logListingCap = () => {
+    if (closeListingDeadline !== null) { if (closeCapLogged) return; closeCapLogged = true; }
+    log(`close: process listing took over ${SNAPSHOT_CAP_MS} ms; killed the tracked tree only`);
+  };
+  /**
+   * Which turn each code child (by pid, which is also its process group) belongs to, with when it started. Kept apart from the turns table because a turn
+   * leaves that table when its page hangs up while its claude may still run; the stop line must still name the turn. Goes when the child is reaped.
+   */
+  const turnOfGroup = new Map<number, { id: string; startedAt: number }>();
+  /**
+   * One line each time the bridge stops a code turn's processes, so "why did my background agent end" has an answer in the log:
+   * `turn-stop reason=<reap|request-close|cancel|update-restart> turn=<id> pid=<pgid> descendants=<n> turnAgeMs=<n>`.
+   * Only ids and counts: never a prompt, a token or a path. A stop is usually followed by the reap (claude exits), so one turn can show two lines.
+   */
+  const logTurnStop = (reason: "reap" | "request-close" | "cancel" | "update-restart", pid: number | undefined) => {
+    if (pid === undefined) return;
+    const t = turnOfGroup.get(pid);
+    if (!t) return; // not a code child (a chat turn's child has no group of its own)
+    log(`turn-stop reason=${reason} turn=${t.id} pid=${pid} descendants=${tracks.get(pid)?.desc.size ?? 0} turnAgeMs=${Math.max(0, now() - t.startedAt)}`);
+  };
   /** Stops a child (and its group). A tracked code child is looked at first, so what it started is known before the group is gone and its children are re-parented. */
   const stopChild = async (c: ChildProcess | null | undefined): Promise<void> => {
     const tr = c?.pid !== undefined ? tracks.get(c.pid) : undefined;
-    if (tr && platform !== "win32") await Promise.race([snapshotTrack(tr), new Promise((r) => setTimeout(r, 1500).unref())]); // Windows: no wait before the kill (the last periodic look is used) // a last look, but a stop never waits long for it
+    if (tr && platform !== "win32" && listingLeft() > 0) await withinListingBudget(snapshotTrack(tr)); // Windows: no wait before the kill (the last periodic look is used) // a last look, but a stop never waits long for it
     return killChild(c, env, { ...opts.platformOpts, graceMs: opts.killGraceMs });
   };
   /**
@@ -3312,6 +3809,12 @@ export function createBridge(opts: BridgeOptions = {}) {
    * left in its group is stopped too, and only then is it forgotten. ON is refused while this is not empty.
    */
   const liveGroups = new Map<number, ChildProcess>();
+  /**
+   * Chat children (and hand-offs) that have not exited. A chat child is in the turns table only while its page is there; after a hang-up it is in
+   * neither `turns` nor `liveGroups`, and its stop is the unawaited one from the hang-up. close() stops these too and waits for them to exit, inside
+   * its listing budget, so a bridge file replaced by an update, or a process that exits, is not left with a chat child still ending.
+   */
+  const liveChat = new Set<ChildProcess>();
   /**
    * The folder each live code child was started in, by pid: so a new code turn in that folder waits for the child, not only for the turns table.
    * Both keys are taken when the child starts and never updated (not on a rename, not when the folder is deleted); they go only when the child
@@ -3387,19 +3890,37 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** Ends recorded processes: SIGTERM, then SIGKILL, after a fresh look at each one's start time; whatever survives is remembered. Returns how many survive. */
   async function killEntries(entries: [number, string][]): Promise<number> {
     if (entries.length === 0) return 0;
-    const rows = await procList();
-    if (!rows) return entries.length;
+    const budgeted = closeListingDeadline !== null; // only close() has a budget; the tracking that runs while turns live is never capped
     const startOf = new Map(entries);
-    const left = await killPids(stillMatching(entries, rows), {
-      graceMs: opts.killGraceMs, platform, env, execFile: opts.platformOpts?.execFile,
-      stillMine: async (alive) => { const now2 = await procList(); return now2 ? stillMatching(alive.map((p): [number, string] => [p, startOf.get(p) ?? ""]), now2) : []; },
-    });
+    const listed = budgeted ? (listingLeft() > 0 ? await withinListingBudget(procList()) : TIMED_OUT) : await procList();
+    let left: number[];
+    if (listed === TIMED_OUT) {
+      // No fresh look in the budget: end what is already known, without checking start times again (they were recorded at the last look).
+      logListingCap();
+      left = await killPids(entries.map(([pid]) => pid), { graceMs: opts.killGraceMs, platform, env, execFile: opts.platformOpts?.execFile });
+    } else {
+      const rows = listed;
+      if (!rows) return entries.length;
+      left = await killPids(stillMatching(entries, rows), {
+        graceMs: opts.killGraceMs, platform, env, execFile: opts.platformOpts?.execFile,
+        stillMine: async (alive) => {
+          const now2 = budgeted ? (listingLeft() > 0 ? await withinListingBudget(procList()) : TIMED_OUT) : await procList();
+          if (now2 === TIMED_OUT) { logListingCap(); return alive; }
+          return now2 ? stillMatching(alive.map((p): [number, string] => [p, startOf.get(p) ?? ""]), now2) : [];
+        },
+      });
+    }
     for (const pid of left) residual.set(pid, startOf.get(pid) ?? "");
     return left.length;
   }
   /** Everything recorded below this install's code turns, except the turns in `except`: a fresh look first, then SIGTERM, SIGKILL, a wait. Returns how many are still alive. */
   async function killAllTracked(except: ReadonlySet<number> = new Set()): Promise<number> {
-    for (const tr of [...tracks.values()]) if (!except.has(tr.pid)) await snapshotTrack(tr);
+    for (const tr of [...tracks.values()]) {
+      if (except.has(tr.pid)) continue;
+      if (closeListingDeadline !== null && listingLeft() === 0) { logListingCap(); break; } // the budget is spent: no new listing is started
+      const seen = await withinListingBudget(snapshotTrack(tr).then(() => true, () => true));
+      if (seen === TIMED_OUT) logListingCap();
+    }
     const entries: [number, string][] = [];
     for (const tr of tracks.values()) if (!except.has(tr.pid)) entries.push(...tr.desc);
     return killEntries(entries);
@@ -3416,10 +3937,11 @@ export function createBridge(opts: BridgeOptions = {}) {
     }, opts.snapshotMs ?? (platform === "win32" ? 5000 : 250)); // Windows: each look starts PowerShell, so it is rarer there
     snapTimer.unref();
   }
-  function trackCodeChild(child: ChildProcess) {
+  function trackCodeChild(child: ChildProcess, turn: { id: string; startedAt: number }) {
     const pid = child.pid;
     if (pid === undefined) return;
     liveGroups.set(pid, child);
+    turnOfGroup.set(pid, { id: turn.id, startedAt: turn.startedAt });
     const tr: Track = { pid, start: "", desc: new Map() };
     tracks.set(pid, tr);
     persistTracks();
@@ -3430,7 +3952,9 @@ export function createBridge(opts: BridgeOptions = {}) {
     const reap = () => {
       if (reaped) return;
       reaped = true;
+      logTurnStop("reap", pid); // before the kill: the descendants are counted while they are still recorded
       const done = () => {
+        turnOfGroup.delete(pid);
         delete (child as unknown as Record<symbol, number | undefined>)[GROUP_LEADER];
         liveGroups.delete(pid);
         liveFolder.delete(pid);
@@ -3449,6 +3973,19 @@ export function createBridge(opts: BridgeOptions = {}) {
 
   let pairingCode = newPairingCode();
   let pairFailures = 0;
+  // The code lives 10 minutes (a code nobody typed is not left lying on a screen or in a scrollback for good), is single-use, and wrong guesses are
+  // rate-limited: after `maxPairFailures` wrong codes the code is replaced and EVERY pairing attempt waits 30 s, then 60 s, 120 s ... up to 10 minutes
+  // (a good pairing starts the count again). A local program can send guesses very fast, so the limit is by time, not by count alone.
+  const PAIR_LOCK_BASE_MS = 30_000;
+  const PAIR_LOCK_MAX_MS = 10 * 60_000;
+  const pairingCodeTtlMs = opts.pairingCodeTtlMs ?? 10 * 60_000;
+  let pairLockLevel = 0;
+  let pairLockedUntil = 0;
+  // The lock level falls back to the first step after an hour without a wrong guess (R2-2): a program that can reach the port must keep guessing to keep the door
+  // shut, and cannot hold it at the cap for good by five guesses per ten minutes forever.
+  const PAIR_LOCK_DECAY_MS = 60 * 60_000;
+  let pairLastFailureAt = 0;
+  let pairingIssuedAt = (opts.now ?? Date.now)();
   const pairingTtlMs = opts.pairingTtlMs ?? PAIRING_TTL_MS;
   const maxPairings = opts.maxPairings ?? MAX_PAIRINGS;
   const now = opts.now ?? Date.now;
@@ -3473,10 +4010,15 @@ export function createBridge(opts: BridgeOptions = {}) {
       const lastUsed = Math.min(r.lastUsed, now()); // a time in the future cannot make a pairing immortal
       pairings.set(r.hash, {
         origin: typeof r.origin === "string" ? r.origin : null,
+        authOrigin: typeof r.authOrigin === "string" ? r.authOrigin : null, // a pairing saved before 0.4.2 has none: it cannot approve a ship until made again
         principalHash: typeof r.principalHash === "string" ? r.principalHash : null,
         issued: r.issued,
         lastUsed,
         saved: lastUsed,
+        // A row saved before 0.5.0 has no kind: a pairing whose real Origin was this bridge's own address was a relay one. It has no key, so it must pair again.
+        kind: r.kind === "relay" || r.kind === "direct" ? r.kind : typeof r.authOrigin === "string" && /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(r.authOrigin) ? "relay" : "direct",
+        relayKey: typeof r.relayKey === "string" && /^[0-9a-f]{64}$/.test(r.relayKey) ? r.relayKey : null,
+        attestedOrigin: typeof r.attestedOrigin === "string" ? r.attestedOrigin : null,
       });
     }
     while (pairings.size > maxPairings) dropOldest();
@@ -3494,7 +4036,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       fs.chmodSync(dir, 0o700);
       const tmp = `${opts.pairingsFile}.${process.pid}.tmp`;
       fs.rmSync(tmp, { force: true });
-      const rows = [...pairings].map(([hash, p]) => ({ hash, origin: p.origin, principalHash: p.principalHash, issued: p.issued, lastUsed: p.lastUsed }));
+      const rows = [...pairings].map(([hash, p]) => ({ hash, origin: p.origin, authOrigin: p.authOrigin, principalHash: p.principalHash, issued: p.issued, lastUsed: p.lastUsed, kind: p.kind, relayKey: p.relayKey, attestedOrigin: p.attestedOrigin }));
       fs.writeFileSync(tmp, JSON.stringify({ version: 1, pairings: rows }), { mode: 0o600, flag: "wx" });
       fs.renameSync(tmp, opts.pairingsFile);
       for (const p of pairings.values()) p.saved = p.lastUsed;
@@ -3548,6 +4090,32 @@ export function createBridge(opts: BridgeOptions = {}) {
     res.end(JSON.stringify(body));
   };
 
+  /** Pairings (by owner key) whose chat asked for a ship or a signing and was refused `relay-repair-needed`, and when: the app tells the person to pair again only after that (10 minutes), not as a nag. */
+  const repairAsked = new Map<string, number>();
+  /** The raw text of each request body that readBody has read, for the relay MAC. Weak: it goes with the request. */
+  const rawBodies = new WeakMap<IncomingMessage, string>();
+  /** Nonces of relay proofs seen in the last 120 s (a proof works once). */
+  const relayNonces = createNonceCache();
+  /** The request as releaseAuthority.ts wants it. `p` is the pairing it is made with (null while a pairing is being made). */
+  function releaseReqFor(req: IncomingMessage, p: Pairing | null): ReleaseReq {
+    return {
+      authOrigin: p?.authOrigin ?? null, shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, method: req.method ?? "", path: req.url ?? "", body: rawBodies.get(req) ?? "",
+      headers: req.headers, origin: typeof req.headers.origin === "string" ? req.headers.origin : undefined, host: req.headers.host, remoteAddress: req.socket.remoteAddress,
+      port, nowMs: now(), nonces: relayNonces,
+    };
+  }
+  const releasePairingOf = (p: Pairing | undefined): ReleasePairing | undefined => (p ? { kind: p.kind, relayKey: p.relayKey, attestedOrigin: p.attestedOrigin } : undefined);
+  /** Who is asking this request: the pairing's kind, key and real Origin, and this request's own proof headers. A caller with no pairing is a direct one with no origin. */
+  function whoFor(req: IncomingMessage, me: string): ReleaseWho {
+    const p = pairings.get(me);
+    return { owner: me, pairingOrigin: p?.authOrigin ?? null, ...(p ? { pairing: releasePairingOf(p)!, req: releaseReqFor(req, p) } : {}) };
+  }
+  /** The chat model's tool call has no request of its own: the verdict of the request that STARTED the turn stands for it. */
+  function whoForTurn(turn: Turn): ReleaseWho {
+    const p = pairings.get(turn.owner);
+    return { owner: turn.owner, pairingOrigin: p?.authOrigin ?? null, ...(p ? { pairing: releasePairingOf(p)!, req: { authOrigin: p.authOrigin, shipOrigin: opts.shipOrigin ?? SHIP_ORIGIN, ...(turn.relayProof ? { proven: turn.relayProof } : {}) } } : {}) };
+  }
+
   function readBody(req: IncomingMessage, maxBody = MAX_BODY): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
       let size = 0;
@@ -3564,6 +4132,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       req.on("end", () => {
         try {
           const text = Buffer.concat(chunks).toString("utf8");
+          rawBodies.set(req, text); // the relay MAC covers the sha256 of exactly these bytes
           resolve(text ? JSON.parse(text) : {});
         } catch {
           reject(Object.assign(new Error("not json"), { status: 400 }));
@@ -3595,7 +4164,61 @@ export function createBridge(opts: BridgeOptions = {}) {
   function newPairing() {
     pairingCode = newPairingCode();
     pairFailures = 0;
-    log(`Pairing code: ${pairingCode}`);
+    pairingIssuedAt = now();
+    // The code is shown on the person's terminal screen only (the banner, or `--code`), never in a log: the service's output goes to a file.
+    log("pairing code issued (not logged)");
+  }
+  /** The live code: an expired one is replaced first. */
+  function liveCode(): string {
+    if (now() - pairingIssuedAt > pairingCodeTtlMs) newPairing();
+    return pairingCode;
+  }
+
+  /** What `request_setting` answers the agent. Never holds the nonce or the hash; those go to the app only. */
+  function requestSettingFor(turn: Turn, args: unknown): { text: string; isError: boolean } {
+    const ref = projectRefOf(turn);
+    if (!grantBook || !ref || !turn.proj) return { text: "This turn cannot ask for a setting.", isError: true };
+    if (idOf(turn.proj.path) !== turn.proj.id) return { text: "The project folder changed on disk, so this turn cannot ask for a setting.", isError: true };
+    const r = grantBook.request(ref, args, turn.id);
+    if (r.status === "refused") return { text: `Refused: ${r.reason}\nAllowed:\n${r.allowed.join("\n")}`, isError: true };
+    return { text: "Pending the person's approval in the app. Stop this turn now and say what is blocked; the person approves in the app, and the next turn has it.", isError: false };
+  }
+
+  /** The kinds this turn may be offered right now: the settings kind when settings grants work here, the ship kind only while this computer's ship key passes the check. */
+  function actionKindsNow(turn: Turn): string[] {
+    const kinds: string[] = [];
+    if (settingTurn(turn)) kinds.push(GRANT_KIND);
+    if (actionBook && actionBook.canShip()) kinds.push(SHIP_BACKEND);
+    if (signBook && signBook.offered()) kinds.push(BRIDGE_SIGN);
+    return kinds;
+  }
+  /** What `request_action` answers: at once, `{ requestId, status: "pending" }`, or a refusal sentence. */
+  function requestActionFor(turn: Turn, args: unknown): { text: string; isError: boolean } {
+    const a = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
+    if (a.kind === GRANT_KIND) {
+      // setting.grant is the 0.4.1 flow, unchanged: request_setting is its alias.
+      if (!settingTurn(turn)) return { text: "This turn cannot ask for a setting.", isError: true };
+      return requestSettingFor(turn, a.args);
+    }
+    if (!actionBook || !turn.proj) return { text: "This turn cannot ask for an action.", isError: true };
+    const who = { projectId: turn.proj.name, sessionId: turn.id, ...whoForTurn(turn) };
+    if (a.kind === BRIDGE_SIGN) {
+      // The signing kind has its own book; a computer that cannot sign says the one sentence, exactly, and nothing else.
+      const s = signBook ? signBook.request(a.args, who, turn.id) : { ok: false as const, reason: "this computer cannot sign; ask Kai" };
+      if (!s.ok && "code" in s && s.code === "relay-repair-needed") repairAsked.set(turn.owner, now());
+      if (!s.ok) return { text: s.reason === "this computer cannot sign; ask Kai" ? s.reason : `Refused: ${s.reason}${s.code ? ` (${s.code})` : ""}`, isError: true };
+      return { text: JSON.stringify({ requestId: s.requestId, status: s.status }), isError: false };
+    }
+    const r = actionBook.request(a.kind, a.args, who, turn.id, actionKindsNow(turn));
+    if (!r.ok && r.code === "relay-repair-needed") repairAsked.set(turn.owner, now());
+    // The one sentence for a computer without a usable ship key, exactly, so nothing else is said about why (the local reason is in the log only).
+    if (!r.ok) return { text: r.reason === CANNOT_SHIP ? CANNOT_SHIP : `Refused: ${r.reason}${r.code ? ` (${r.code})` : ""}`, isError: true };
+    return { text: JSON.stringify({ requestId: r.requestId, status: r.status }), isError: false };
+  }
+  function actionStatusFor(turn: Turn, args: unknown): { text: string; isError: boolean } {
+    const id = args && typeof args === "object" ? (args as Record<string, unknown>).requestId : undefined;
+    if (signBook && signBook.has(id)) return { text: JSON.stringify(signBook.status(id, turn.owner)), isError: false };
+    return { text: JSON.stringify(actionBook?.status(id, turn.owner) ?? { status: "unknown" }), isError: false };
   }
 
   // ---- MCP server (one per turn), spoken to by `claude` over HTTP on 127.0.0.1 ----------------------------------
@@ -3616,20 +4239,39 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (method === "tools/list") {
       return ok({
         tools: [
-          ...turn.tools.map((t: ToolSpec) => ({
+          ...turn.tools.filter((t: ToolSpec) => !(settingTurn(turn) && (t.name === REQUEST_SETTING_TOOL || t.name === RENDER_PDF_TOOL)) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t: ToolSpec) => ({
             name: t.name,
             description: t.description ?? "",
             inputSchema: t.inputSchema ?? { type: "object", properties: {} },
           })),
           ...(askingTurn ? [{ name: APPROVE_TOOL, description: "Permission prompt tool: decides whether Claude Code may run a tool.", inputSchema: approveSchema }] : []),
+          ...(settingTurn(turn) ? [{ name: REQUEST_SETTING_TOOL, description: requestSettingDescription, inputSchema: requestSettingSchema }] : []),
+          // 0.5.2: offered exactly where request_setting is (a sandboxed code turn in a project), because the bridge prints the PDF outside the sandbox where Chrome cannot run.
+          ...(settingTurn(turn) ? [{ name: RENDER_PDF_TOOL, description: renderPdfDescription, inputSchema: renderPdfSchema }] : []),
+          ...(actionTurn(turn) && actionKindsNow(turn).length > 0 ? [{ name: REQUEST_ACTION_TOOL, description: requestActionDescription(actionKindsNow(turn)), inputSchema: requestActionSchema(actionKindsNow(turn)) }, { name: ACTION_STATUS_TOOL, description: "The state and, at the end, the result of an action you asked for.", inputSchema: actionStatusSchema }] : []),
         ],
       });
     }
     if (method === "tools/call") {
       const name = params?.name;
       // The bridge answers this one itself: never relayed to the page, never counted against the tool budget.
-      if (askingTurn && name === APPROVE_TOOL) {
-        return decideApproval(turn, (params?.arguments ?? {}) as Record<string, unknown>).then((d) => ok({ content: [{ type: "text", text: JSON.stringify(d) }] }));
+      // 0.5.2: ALWAYS a valid answer (see approveAnswer): Claude Code reads anything else as "Permission prompt tool returned an invalid result".
+      if (name === APPROVE_TOOL && (askingTurn || !turn.tools.some((t: ToolSpec) => t.name === APPROVE_TOOL))) {
+        return approveAnswer(turn, askingTurn, (params?.arguments ?? {}) as Record<string, unknown>).then((d) => ok({ content: [{ type: "text", text: JSON.stringify(d) }] }));
+      }
+      // The bridge makes the PDF itself, outside the sandbox: never relayed to the page. One at a time per turn, and it counts against the turn's tool budget.
+      if (name === RENDER_PDF_TOOL && settingTurn(turn)) {
+        return renderPdfFor(turn, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
+      }
+      // Also answered by the bridge itself. It can only ASK: it saves one pending request and never touches a grant.
+      if (name === REQUEST_SETTING_TOOL && settingTurn(turn)) {
+        const text = requestSettingFor(turn, params?.arguments);
+        return Promise.resolve(ok({ content: [{ type: "text", text: text.text }], isError: text.isError }));
+      }
+      // The action tools: the bridge answers them itself. The project and the session come from THIS turn, never from the arguments.
+      if (actionTurn(turn) && (name === REQUEST_ACTION_TOOL || name === ACTION_STATUS_TOOL)) {
+        const text = name === REQUEST_ACTION_TOOL ? requestActionFor(turn, params?.arguments) : actionStatusFor(turn, params?.arguments);
+        return Promise.resolve(ok({ content: [{ type: "text", text: text.text }], isError: text.isError }));
       }
       if (!turn.tools.some((t: ToolSpec) => t.name === name)) return Promise.resolve(bad(-32602, `Unknown tool ${name}`));
       noteActivity(turn, cap(String(name)), true);
@@ -3998,6 +4640,26 @@ export function createBridge(opts: BridgeOptions = {}) {
     return null;
   }
 
+  /**
+   * What `bridge_approve` ANSWERS, always in the one shape Claude Code accepts: {"behavior":"allow","updatedInput":<object>} or {"behavior":"deny","message":<non-empty string>}.
+   * WHY: before 0.5.2 a throw inside decideApproval left the HTTP request without a result, and a turn the bridge does not ask for approvals in answered an MCP error.
+   * Claude Code shows both as "Permission prompt tool returned an invalid result", which tells the agent nothing. No allow or deny DECISION changes here: only what
+   * used to be no answer becomes a deny that says where to write.
+   */
+  async function approveAnswer(turn: Turn, asking: boolean, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const deny = (message: string) => ({ behavior: "deny", message });
+    if (!asking) return deny("The bridge does not ask for approvals in this turn. Write inside the project folder instead.");
+    // A turn that has ended cannot be answered by a person any more; without this the question would wait the whole approval time.
+    if (turn.closed) return deny("This turn has ended. Write inside the project folder instead.");
+    try {
+      return validApproval(await decideApproval(turn, args));
+    } catch (e) {
+      const why = String((e as ErrLike)?.message ?? e).replace(/\s+/g, " ").slice(0, 100);
+      try { log(`bridge_approve: decideApproval failed (${why}); answered a deny`); } catch { /* a log that fails must not take the answer with it */ }
+      return deny(`The bridge could not decide this request: ${why || "an internal error"}. Write inside the project folder instead.`);
+    }
+  }
+
   /** What `bridge_approve` answers to Claude Code: {"behavior":"allow","updatedInput":...} or {"behavior":"deny","message":...}. */
   async function decideApproval(turn: Turn, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (opts.logApproveArgs) log(`bridge_approve raw arguments: ${JSON.stringify(args)}`);
@@ -4217,9 +4879,11 @@ export function createBridge(opts: BridgeOptions = {}) {
       res.writeHead(405, { allow: "POST" });
       return res.end();
     }
+    // Up to MAX_TURN_BODY (16 MB), not the 2 MB of the other routes: a Write's whole content rides in its bridge_approve request, and a 413 here is what Claude Code shows as
+    // "Permission prompt tool returned an invalid result". Above 16 MB the answer stays 413.
     let body;
     try {
-      body = await readBody(req);
+      body = await readBody(req, MAX_TURN_BODY);
     } catch (e) {
       return json(res, (e as ErrLike).status ?? 400, { error: (e as ErrLike).message });
     }
@@ -4285,13 +4949,16 @@ export function createBridge(opts: BridgeOptions = {}) {
       "-p",
       "--output-format", "stream-json",
       "--verbose",
-      "--mcp-config", JSON.stringify(mcp), // no --strict-mcp-config: the person's own MCP servers load too
+      // Kai, 2026-11-29 (Question 1, option 1; reversible): only this bridge's own `gilb` server, as in the other modes.
+      // To load the person's own MCP servers again, set COMPUTER_TURNS_LOAD_ONLY_GILB_MCP to false.
+      ...(COMPUTER_TURNS_LOAD_ONLY_GILB_MCP ? ["--strict-mcp-config"] : []),
+      "--mcp-config", JSON.stringify(mcp),
       "--allowedTools", "mcp__gilb",
       // session: edits are accepted. each-write: `manual` (the CLI's name for the asking mode; it reports "default") asks, and the bridge's own tool answers.
       "--permission-mode", turn.approval === "each-write" ? "manual" : "acceptEdits",
       "--permission-prompts", "host",
       "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
-      "--settings", JSON.stringify(sandboxedTurn(turn) ? computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home)], envGet(env, "CLAUDE_CONFIG_DIR") ?? "") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places), disableBypassPermissionsMode: "disable" } }),
+      "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny), "computer") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places), disableBypassPermissionsMode: "disable" } }),
       "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.delegate, "\n\n", turn.preview)}`,
       "--system-prompt-snapshot", "off",
     ];
@@ -4325,7 +4992,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       "--permission-prompts", turn.approval === "each-write" || !filesOnly ? "host" : "none",
       ...(turn.approval === "each-write" || !filesOnly ? ["--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`] : []),
       "--disable-slash-commands",
-      "--settings", JSON.stringify(codeTurnSettings(os.homedir(), codePlatform, [...(opts.extraDenyRead ?? []), ...stateProtected], turn.approval, envGet(env, "CLAUDE_CONFIG_DIR") ?? "", turn.delegate)),
+      "--settings", JSON.stringify(withGrants(turn, codeTurnSettings(os.homedir(), codePlatform, [...(opts.extraDenyRead ?? []), ...stateProtected], turn.approval, envGet(env, "CLAUDE_CONFIG_DIR") ?? "", turn.delegate, grantStoreDeny), "folder")),
       "--system-prompt", turn.system,
       "--system-prompt-snapshot", "off",
       "--append-system-prompt", turn.proj
@@ -4388,6 +5055,35 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
   }
 
+  /**
+   * `time_left`: tells the page the Time line VALUE an agent has just written, as soon as it is written (the page otherwise sees the
+   * agent's text only when the turn ends). Why it is shaped like this:
+   *  - Only the TOP turn: a hand-off's nested turn reads and sends nothing (owner's decision, 2026-11-28: only the top agent's estimate drives the bar).
+   *  - Only whole `assistant` events (see latestTimeLeft): what the agent did with tools, tool results and partial text never counts.
+   *  - The value only, never text: the payload is exactly { value }; the line stays in the text and the turn's result is unchanged.
+   *  - Caps: sent only when the value differs from the last one sent, and at most TIME_LEFT_MAX_EVENTS per turn (one log line when the cap is first hit).
+   *  - Never throws: a failure sends nothing and the turn goes on.
+   */
+  function timeLeftEvents(turn: Turn, ev: ClaudeEvent) {
+    if (turn.parent) return;
+    try {
+      const value = latestTimeLeft(ev);
+      if (value === null || value === turn.timeLeftLast) return;
+      const sent = turn.timeLeftSent ?? 0;
+      if (sent > TIME_LEFT_MAX_EVENTS) return; // the notice is already written
+      if (sent === TIME_LEFT_MAX_EVENTS) {
+        turn.timeLeftSent = sent + 1;
+        log(`time_left: turn ${turn.id} reached ${TIME_LEFT_MAX_EVENTS} events; no more are sent for this turn`);
+        return;
+      }
+      turn.timeLeftLast = value;
+      turn.timeLeftSent = sent + 1;
+      turn.send("time_left", { value });
+    } catch {
+      /* the estimate is a convenience: nothing is sent and the turn goes on */
+    }
+  }
+
   /** Runs `claude` once. Resolves { result?, error?, sessionId, model, apiKeyRefused?, bridgeRefused? }. */
   function runClaude(turn: Turn, mode: ClaudeMode, prompt: string): Promise<RunClaudeOut> {
     return new Promise((resolve) => {
@@ -4410,7 +5106,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           cwd: turn.code && scope ? scope.path : workDir,
           // A code turn's npm may not write ~/.npm, nor the temp folder (the sandbox refuses both), so its cache lives in the folder.
           // A code turn's child gets only the allow-listed names; a chat turn's environment is unchanged.
-          env: withSessionId((turn.code ? (computer ? (sandboxedTurn(turn) && workspace && envGet(env, "npm_config_cache") === undefined ? { ...childEnv(env), npm_config_cache: path.join(workspace.path, ".npm-cache") } : childEnv(env)) : workspace && !filesOnly ? { ...envWithout(codeChildEnv(env, platform, opts.codeEnvExtraPrefixes), "npm_config_cache"), npm_config_cache: path.join((scope ?? workspace).path, ".npm-cache") } : codeChildEnv(env, platform, opts.codeEnvExtraPrefixes)) : childEnv(env)), turn.code && computer, mode.sessionId),
+          env: withSessionId((turn.code ? withBgWaitCeiling(computer ? (sandboxedTurn(turn) && workspace && envGet(env, "npm_config_cache") === undefined ? { ...childEnv(env), npm_config_cache: path.join(workspace.path, ".npm-cache") } : childEnv(env)) : workspace && !filesOnly ? { ...envWithout(codeChildEnv(env, platform, opts.codeEnvExtraPrefixes), "npm_config_cache"), npm_config_cache: path.join((scope ?? workspace).path, ".npm-cache") } : codeChildEnv(env, platform, opts.codeEnvExtraPrefixes)) : childEnv(env)), turn.code && computer, mode.sessionId),
           stdio: ["pipe", "pipe", "pipe"],
           windowsHide: true,
           // A code turn leads its own process group (off Windows), so a stop reaches everything it started.
@@ -4420,10 +5116,14 @@ export function createBridge(opts: BridgeOptions = {}) {
         return resolve({ error: `Could not start Claude Code: ${(e as ErrLike)?.message ?? e}`, sessionId: mode.sessionId, model: "" });
       }
       if (turn.code) {
-        trackCodeChild(child);
+        trackCodeChild(child, turn);
         if (child.pid !== undefined && scope) liveFolder.set(child.pid, { path: guardPath(scope.path), id: scope.id });
       }
       turn.child = child;
+      if (!turn.code) {
+        liveChat.add(child);
+        child.once("exit", () => liveChat.delete(child));
+      }
       let buf = "";
       let stderr = "";
       let model = "";
@@ -4467,7 +5167,10 @@ export function createBridge(opts: BridgeOptions = {}) {
             continue;
           }
           const ev = parsed as ClaudeEvent;
-          if (ev.type === "assistant" && result === null) {
+          // Every top-level step of the main model counts, also after a result: a finished background task makes the CLI send a
+          // result (num_turns 0) before the turn's first step, or a second result followed by more steps. The last one is the
+          // context at the end of the turn (measured on the real CLI, 2026-11-29).
+          if (ev.type === "assistant") {
             const step = stepUsage(ev, model);
             if (step) lastStep = step;
           }
@@ -4516,6 +5219,8 @@ export function createBridge(opts: BridgeOptions = {}) {
           } else if (turn.code && !refused && !limitsRefused && !cwdRefused && (ev.type === "assistant" || ev.type === "user")) {
             codeEvents(turn, ev, tracked);
           }
+          // Every mode, but only after an init that proved the subscription and only while the turn is not being refused (the same fail-closed rule as the answer).
+          if (ev.type === "assistant" && initOk && !refused && !limitsRefused && !cwdRefused) timeLeftEvents(turn, ev);
         }
       };
       child.stdout!.on("data", (d) => {
@@ -4695,6 +5400,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       approvals: new Map(),
       webTurnGrant: false,
       owner: me,
+      ...(isCode && pairings.get(me)?.kind === "relay" ? { relayProof: relayProof(releasePairingOf(pairings.get(me))!, releaseReqFor(req, pairings.get(me)!)) } : {}),
       startedAt: now(),
       lastActivityAt: now(),
       lastActivity: "",
@@ -4748,11 +5454,15 @@ export function createBridge(opts: BridgeOptions = {}) {
       for (const a of [...turn.approvals.values()]) a.settle(false, "The person did not answer."); // the page left the turn: deny what still waits
       for (const p of turn.pending.values()) p.reject(new Error("The turn ended."));
       turn.pending.clear();
+      actionBook?.endTurn(turn.id);
+      signBook?.endTurn(turn.id);
+      grantBook?.endTurn(turn.id); // its request_setting count is dropped; a request it made says "turn ended"
       turns.delete(turn.id);
     };
     res.on("close", () => {
       if (!res.writableEnded) {
         // The page went away mid-turn.
+        logTurnStop("request-close", turn.child?.pid);
         void stopChild(turn.child);
       }
       finish();
@@ -4782,7 +5492,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         send("error", { message: `Claude Code: ${String(out.result.result ?? "the turn failed").slice(0, 500)}` });
       } else {
         // Usage is only for the person's turn. A hand-off already sends its own message; that message stays as it was.
-        const usage = parent ? undefined : turnUsage(out.result.modelUsage, out.model, out.lastStep);
+        const usage = parent ? undefined : turnUsage(out.result.modelUsage, out.model, out.lastStep, log);
         send("message", {
           role: "assistant",
           content: String(out.result.result ?? ""),
@@ -4915,6 +5625,90 @@ export function createBridge(opts: BridgeOptions = {}) {
     return json(res, 200, { projects: out.slice(0, PROJECT_LIST_CAP) });
   }
 
+  // ---- setting grants (0.4.1): the app's routes. Only a paired app reaches them; nothing the chat session can call grants. ----------------
+  /** POST /v1/settings/{requests,grant,decline,grants,revoke}. The bridge's own part of the approval: it holds the pending request, the nonce and the hash. */
+  async function handleSettings(req: IncomingMessage, res: ServerResponse, route: string) {
+    if (!grantBook) return json(res, 409, { error: "This bridge has no state folder, so it cannot keep setting grants.", code: "NoStateFolder" });
+    const off = grantsOff();
+    if (off) return json(res, 409, { error: `Setting grants are off: ${off}`, code: "StateFolderInsideCode" });
+    let body: Record<string, unknown>;
+    try {
+      body = await readBody(req);
+    } catch (e) {
+      return json(res, (e as ErrLike).status ?? 400, { error: (e as ErrLike).message });
+    }
+    // A project is named as /v1/projects lists it; `..`, a slash or any path text is not a name and finds nothing.
+    const project = (): ProjectRef | null => {
+      const p = resolveProject(body.project);
+      return p ? { id: p.name, folderId: p.id, root: p.path } : null;
+    };
+    if (route === "/v1/settings/requests") {
+      const ref = project();
+      if (!ref) return json(res, 400, { error: NO_SUCH_PROJECT });
+      // The card needs the exact value, the reason, and the nonce and hash it sends back with its click.
+      return json(res, 200, { requests: grantBook.listRequests(ref.id).map((r) => ({ requestId: r.requestId, nonce: r.nonce, hash: r.hash, setting: r.normalized.setting, value: r.normalized.value, reason: r.reason, createdAt: r.createdAt, project: r.project.id, turnEnded: r.turnEnded })) });
+    }
+    if (route === "/v1/settings/grants") {
+      const ref = project();
+      if (!ref) return json(res, 400, { error: NO_SUCH_PROJECT });
+      return json(res, 200, { grants: grantBook.listGrants(ref) });
+    }
+    if (route === "/v1/settings/grant") {
+      const r = grantBook.grant(body.requestId, body.nonce, body.hash, callerKey(req));
+      if (!r.ok && r.latch) latchGrantsOff(r.error);
+      return r.ok ? json(res, 200, { grant: r.grant }) : json(res, r.status, { error: r.error });
+    }
+    if (route === "/v1/settings/decline") return grantBook.decline(body.requestId) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
+    if (route === "/v1/settings/revoke") {
+      const r = grantBook.revoke(body.grantId);
+      if (!r.ok && r.latch) latchGrantsOff(r.error);
+      return r.ok ? json(res, 200, { ok: true }) : json(res, r.status, { error: r.error });
+    }
+    return json(res, 404, { error: "No such route." });
+  }
+
+  /**
+   * The app's routes for approved actions. Reached only past hasSecret (a paired caller). `approve` is the person's one click: the book runs the checks in
+   * their fixed order (key, the pairing's origin, the pairing owns the session, pending and the hash shown) and then runs the ship.
+   */
+  async function handleActions(req: IncomingMessage, res: ServerResponse, route: string) {
+    if (!actionBook) return json(res, 409, { error: "This bridge has no state folder, so it cannot run approved actions.", code: "NoStateFolder" });
+    let body: Record<string, unknown>;
+    try {
+      body = await readBody(req);
+    } catch (e) {
+      return json(res, (e as ErrLike).status ?? 400, { error: (e as ErrLike).message });
+    }
+    const me = callerKey(req);
+    const signed = signBook !== null && signBook.has(body.requestId);
+    if (route === "/v1/actions/requests") {
+      // 0.5.0: the answer says whether THIS request, from this pairing, would pass the release authority (the key and the ownership are the cards' own business, so they are taken as
+      // true here). The page shows its cards live, or says why not, from it; the bridge still decides again at every click. The relay proof is checked once per request (a nonce works once).
+      const release = releaseFor(whoFor(req, me), opts.shipOrigin ?? SHIP_ORIGIN, { keyHolder: true, ownsSession: true });
+      const asked = release.reason === "relay-repair-needed" && now() - (repairAsked.get(me) ?? -Infinity) < 10 * 60_000;
+      return json(res, 200, { requests: [...actionBook.cards(me), ...(signBook ? signBook.cards(me) : [])], release: { ok: release.ok, ...(release.reason ? { reason: release.reason } : {}), ...(asked ? { asked: true } : {}) } });
+    }
+    if (route === "/v1/actions/status") return json(res, 200, signed ? signBook!.status(body.requestId, me) : actionBook.status(body.requestId, me));
+    if (route === "/v1/actions/decline") return (signed ? signBook!.decline(body.requestId, me) : actionBook.decline(body.requestId, me)) ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such pending request." });
+    // The second ask of a signing (a confirm button on the page): the page's own route. The channel is fixed HERE, in code, to "page"; no tool and no body field can name another, and no chat tool
+    // reaches this route (a code turn has no bridge secret).
+    if (route === "/v1/actions/confirm") {
+      if (!signBook) return json(res, 404, { error: "No such pending request." });
+      const r = await signBook.confirm(body.requestId, body.challengeId, body.nonce, body.sha8, whoFor(req, me), "page");
+      return r.ok ? json(res, 202, { status: r.status }) : json(res, r.status, { error: r.error, ...(r.code ? { code: r.code } : {}) });
+    }
+    if (route === "/v1/actions/approve" && signed) {
+      const r = await signBook!.approve(body.requestId, body.hash, whoFor(req, me));
+      return r.ok ? json(res, 202, { status: r.status, challengeId: r.challengeId, nonce: r.nonce, notBefore: r.notBefore, expiresAt: r.expiresAt, sha8: r.sha8 }) : json(res, r.status, { error: r.error, ...(r.code ? { code: r.code } : {}) });
+    }
+    if (route === "/v1/actions/approve") {
+      // The origin that counts is the REAL Origin header the pairing was made with (kept by the bridge): never the relay header, never a header of this request.
+      const r = await actionBook.approve(body.requestId, body.hash, whoFor(req, me));
+      return r.ok ? json(res, 202, { status: r.status }) : json(res, r.status, { error: r.error, ...(r.code ? { code: r.code } : {}) });
+    }
+    return json(res, 404, { error: "No such route." });
+  }
+
   /** The names /v1/projects lists now: direct subfolders of the code folder that are real directories, not links, with an allowed name. */
   function projectNames(): string[] {
     if (!workspace) return [];
@@ -4949,6 +5743,38 @@ export function createBridge(opts: BridgeOptions = {}) {
   const rmSnap = (dir: string) => fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
   /** A leftover snapshot (a crash, a kill) is never served: they are all removed when the bridge starts. */
   const sweepSnapshots = () => { if (previewsDir) try { fs.rmSync(previewsDir, { recursive: true, force: true }); } catch { /* the next start tries again */ } };
+
+  // ---- render_pdf (0.5.2): the bridge prints a project's HTML with Chrome, outside the sandbox (the logic is src/renderPdf.ts; this only wires it) ----
+  /** The bridge-owned folder of the PDF runs: inside the state folder, which a sandboxed turn can neither read nor write. */
+  const renderDir = opts.stateDir ? path.join(opts.stateDir, "render") : null;
+  /** Turns that have a PDF running now: one at a time per turn. */
+  const renderingTurns = new Set<string>();
+  /** Aborted by close(): a Chrome still running is killed. */
+  const renderAbort = new AbortController();
+  /** A leftover run folder (a crash, a kill) is removed when the bridge starts. */
+  const sweepRender = () => { if (renderDir) try { fs.rmSync(renderDir, { recursive: true, force: true }); } catch { /* the next start tries again */ } };
+  async function renderPdfFor(turn: Turn, args: unknown): Promise<{ text: string; isError: boolean }> {
+    if (!turn.proj || !workspace) return { text: "This turn cannot make a PDF.", isError: true };
+    if (idOf(turn.proj.path) !== turn.proj.id) return { text: "The project folder changed on disk, so this turn cannot make a PDF.", isError: true };
+    // Same test as the preview copy: no state folder that a code turn cannot change, no place that is safe for the copy.
+    if (!renderDir || stateDirProblem(opts.stateDir!, workspace.path, home, platform) !== "") return { text: "This bridge has no state folder that a code turn cannot change, so it cannot make a PDF.", isError: true };
+    const key = personTurn(turn).id; // a hand-off shares its person's turn: one PDF at a time for both
+    if (renderingTurns.has(key)) return { text: "A PDF is already being made in this turn. Wait for it.", isError: true };
+    if (!spendToolCall(turn)) return { text: BUDGET_MSG, isError: true };
+    renderingTurns.add(key);
+    try {
+      fs.mkdirSync(renderDir, { recursive: true, mode: 0o700 });
+      const po = protectOpts(turn);
+      return await renderPdf(args, {
+        project: turn.proj.path, projectName: turn.proj.name, ownRoot: renderDir,
+        protectedHit: (p) => protectedHit(p, po),
+        writeBlock: (p) => writeBlock(p, po, writableAreas(home, workspace?.path ?? home, sandboxTmpDirs()), writeOnlyPlaces(home)),
+        platform: codePlatform, env, signal: renderAbort.signal, log,
+      });
+    } finally {
+      renderingTurns.delete(key);
+    }
+  }
   const closeRunning = async (p: Running) => { await closePreviewServers(p); await rmSnap(p.snap); };
   const closeAllPreviews = async (): Promise<void> => {
     previewGen += 1;
@@ -5065,13 +5891,19 @@ export function createBridge(opts: BridgeOptions = {}) {
     // info/attributes (gitPlaces) covers it: that deny is computed from repos that exist when a turn starts.
     // `--template=` copies no template, so no hooks arrive from the person's git setup; the config files of the person
     // are not read, and `core.hooksPath` is pinned off, so nothing in the environment can add a hook either.
+    // GIT_CONFIG_GLOBAL points at an empty place so the person's global git config is not read (their init.defaultBranch, core.hooksPath
+    // or any other setting must not shape this repo). On Windows that place is "NUL", not os.devNull: os.devNull there is `\\.\nul`, and
+    // Git for Windows 2.56.1 cannot open it ("fatal: unable to access '\\.\nul': Invalid argument", measured on GitHub's Windows runner,
+    // run 46016776658), so git init failed and no repo was made. Git's own words go into the log line below.
     try {
       execFileSync("git", ["-c", "core.hooksPath=/dev/null", "init", "--quiet", "--template=", path.join(workspace.path, name)], {
-        stdio: "ignore", timeout: 10_000,
-        env: { ...env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_TEMPLATE_DIR: "" },
+        stdio: ["ignore", "ignore", "pipe"], timeout: 10_000, encoding: "utf8",
+        env: { ...env, GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_TEMPLATE_DIR: "" },
       });
     } catch (e) {
-      log(`project ${name}: git init failed: ${(e as ErrLike)?.code ?? (e as ErrLike)?.message ?? e}`);
+      const err = e as ErrLike & { status?: number | null; stderr?: unknown };
+      const words = typeof err.stderr === "string" ? cleanForLog(err.stderr.trim().slice(0, 300)) : ""; // git's words are not ours: no line break of theirs may start a second log line
+      log(`project ${name}: git init failed: ${cleanForLog(err.status ?? err.code ?? err.message ?? e)}${words ? `: ${words}` : ""}`);
     }
     opts.beforeProjectNpmrc?.(path.join(workspace.path, name));
     let npmrc = false;
@@ -5222,6 +6054,8 @@ export function createBridge(opts: BridgeOptions = {}) {
   async function restartAfterUpdate() {
     const pollMs = opts.updateRestart?.pollMs ?? 250;
     const capMs = opts.updateRestart?.capMs ?? 10 * 60 * 1000;
+    // The deferral watches turns and code groups only, not liveChat: a chat child whose page is gone is not waited for here. closeBridge, called
+    // below, stops the chat children that are left and waits for them to exit, so exit(75) never finds one still ending.
     if (turns.size > 0 || liveGroups.size > 0) {
       log("Update installed; restart deferred until the running turn ends");
       const capAt = Date.now() + capMs;
@@ -5229,6 +6063,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     // The turns still here are cancelled the way the Stop route cancels one (so none is started again), then close() stops their children.
     for (const t of turns.values()) t.cancelRequested = true;
+    for (const pid of [...liveGroups.keys()]) logTurnStop("update-restart", pid); // liveGroups, not turns: a turn whose page left is still running here
     // close() stops every child that is still running, then closes the listener; a stuck keep-alive connection cannot hold the exit longer than 3 s.
     try {
       await Promise.race([closeBridge(), sleepMs(3000)]);
@@ -5481,11 +6316,16 @@ export function createBridge(opts: BridgeOptions = {}) {
         await lowerAccess(); // --unpair-all also puts the mode back to folder
         return json(res, 200, { removed: n });
       }
+      // R2-2: the person's own way in. `--code` (this door: the control token file, no Origin) clears the wrong-guess lock and its level and hands out a FRESH code,
+      // so wrong guesses from anything else can never keep the person from pairing. The 5-guess burn and the 10-minute life of a code are unchanged.
+      pairLockedUntil = 0;
+      pairLockLevel = 0;
+      newPairing();
       return json(res, 200, { code: pairingCode });
     }
 
     if (req.method === "GET" && url.pathname === "/relay") {
-      const { html, csp } = relayPage(allowedOrigins);
+      const { html, csp } = relayPage(allowedOrigins, opts.shipOrigin ?? SHIP_ORIGIN);
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
         "cache-control": "no-store",
@@ -5494,6 +6334,11 @@ export function createBridge(opts: BridgeOptions = {}) {
         "content-security-policy": csp,
       });
       return res.end(html);
+    }
+    if (req.method === "GET" && url.pathname === "/relay.js") {
+      const { script, csp } = relayPage(allowedOrigins, opts.shipOrigin ?? SHIP_ORIGIN);
+      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "x-frame-options": "DENY", "content-security-policy": csp, "x-content-type-options": "nosniff" });
+      return res.end(script);
     }
 
     const who = effectiveOrigin(req);
@@ -5510,6 +6355,9 @@ export function createBridge(opts: BridgeOptions = {}) {
       return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: filesOnlyFor(accessMode) ? { search: false, fetch: "off" } : { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] } }, ...(hasSecret(req, origin) ? { update: await updateHello(), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
     }
     if (req.method === "POST" && url.pathname === "/v1/pair") {
+      if (pairLockLevel > 0 && now() - pairLastFailureAt >= PAIR_LOCK_DECAY_MS) pairLockLevel = 0;
+      const waitMs = pairLockedUntil - now();
+      if (waitMs > 0) return json(res, 429, { error: "Too many wrong codes. Wait, then ask for the code again.", retryAfterSec: Math.ceil(waitMs / 1000) });
       let body;
       try {
         body = await readBody(req);
@@ -5517,19 +6365,32 @@ export function createBridge(opts: BridgeOptions = {}) {
         return json(res, (e as ErrLike).status ?? 400, { error: (e as ErrLike).message });
       }
       if (typeof body.code !== "string") return json(res, 400, { error: BAD_REQUEST });
-      if (normCode(body.code).length === 6 && normCode(body.code) === normCode(pairingCode)) {
+      if (normCode(body.code).length === 6 && normCode(body.code) === normCode(liveCode())) {
         const secret = crypto.randomBytes(32).toString("hex");
         const t = now();
         const ph = typeof body.principalHash === "string" && /^[0-9a-f]{64}$/.test(body.principalHash) ? body.principalHash : null;
-        pairings.set(sha(secret).toString("hex"), { origin: origin ?? null, principalHash: ph, issued: t, lastUsed: t, saved: t });
+        // A relay pairing gets a key only when this very request passes the window checks (Host, real Origin, loopback socket, the ship origin behind the window).
+        // The key is sent once, in this answer, to the bridge window, which keeps it and never hands it to the page.
+        const relayed = who.relayed;
+        const relayKey = relayed && relayWindowCheck(releaseReqFor(req, null)).ok ? crypto.randomBytes(32).toString("hex") : null;
+        pairings.set(sha(secret).toString("hex"), {
+          origin: origin ?? null, authOrigin: typeof req.headers.origin === "string" ? req.headers.origin : null, principalHash: ph, issued: t, lastUsed: t, saved: t,
+          kind: relayed ? "relay" : "direct", relayKey, attestedOrigin: relayed ? origin ?? null : null,
+        });
         while (pairings.size > maxPairings) dropOldest();
         savePairings();
+        pairLockLevel = 0;
         newPairing(); // single use: the next tab needs the next code
-        return json(res, 200, { secret });
+        return json(res, 200, relayKey ? { secret, relayKey } : { secret });
       }
       pairFailures += 1;
-      if (pairFailures >= maxPairFailures) newPairing(); // brute force burns the code
-      return json(res, 401, { error: "That code is not right. Look at the code in the terminal where the bridge runs." });
+      pairLastFailureAt = now();
+      if (pairFailures >= maxPairFailures) {
+        newPairing(); // brute force burns the code, and the door shuts for a while, longer each time
+        pairLockLevel += 1;
+        pairLockedUntil = now() + Math.min(PAIR_LOCK_BASE_MS * 2 ** (pairLockLevel - 1), PAIR_LOCK_MAX_MS);
+      }
+      return json(res, 401, { error: "That code is not right, or it has expired (a code lives 10 minutes). Run the bridge with --code in a terminal to see the current one." });
     }
     if (url.pathname.startsWith("/v1/")) {
       if (!hasSecret(req, origin)) return json(res, 401, { error: "Pair first." });
@@ -5589,6 +6450,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           h.closed = true;
           void stopChild(h.child);
         }
+        logTurnStop("cancel", t.child?.pid);
         void stopChild(t.child);
         return json(res, 200, { cancelled: true });
       }
@@ -5610,6 +6472,8 @@ export function createBridge(opts: BridgeOptions = {}) {
         a.settle(body.allow, undefined, body.scope === "turn" ? "turn" : "once");
         return json(res, 200, { ok: true });
       }
+      if (req.method === "POST" && url.pathname.startsWith("/v1/settings/")) return handleSettings(req, res, url.pathname);
+      if (req.method === "POST" && url.pathname.startsWith("/v1/actions/")) return handleActions(req, res, url.pathname);
       if (req.method === "POST" && url.pathname === "/v1/tool-result") {
         let body;
         try {
@@ -5710,9 +6574,26 @@ export function createBridge(opts: BridgeOptions = {}) {
   };
   const closeBridge = (): Promise<void> => {
     bridgeClosing = true; // from here no preview starts, even on a connection that is still open
+    renderAbort.abort(); // a Chrome of render_pdf still running is killed
+    closeListingDeadline = Date.now() + SNAPSHOT_CAP_MS;
+    closeCapLogged = false;
     const previewsClosed = closeAllPreviews();
-    const stopped = Promise.all([...turns.values()].map((t) => stopChild(t.child)).concat([...liveGroups.values()].map((c) => stopChild(c)))).then(() => killAllTracked()).then(() => previewsClosed);
-    return stopped.then(() => new Promise<void>((resolve) => server.close(() => { releaseLock(); resolve(); })));
+    const stopChat = async (c: ChildProcess) => {
+      if (c.exitCode !== null || c.signalCode !== null) return;
+      const gone = new Promise<void>((r) => c.once("exit", () => r()));
+      // The same stop as the hang-up gives (SIGTERM, then SIGKILL after the grace), with the grace cut to what is left of the close budget, so a child
+      // that ignores SIGTERM is gone when close() returns and still cannot hold close() longer than the budget.
+      await withinListingBudget(Promise.all([killChild(c, env, { ...opts.platformOpts, graceMs: Math.min(opts.killGraceMs ?? KILL_GRACE_MS, listingLeft()) }), gone]));
+    };
+    const stopped = Promise.all([...turns.values()].map((t) => stopChild(t.child)).concat([...liveGroups.values()].map((c) => stopChild(c)), [...liveChat].map(stopChat))).then(() => killAllTracked()).then(() => previewsClosed);
+    return stopped.then(() => new Promise<void>((resolve) => {
+      // The children are dead by now, so a response still open belongs to a dead turn. server.close() closes only the connections that are idle
+      // at the moment it is called, so close those first, and give a response that is finishing its last write a short grace before cutting the rest.
+      // (closeIdleConnections / closeAllConnections exist from Node 18.2; the unit allows Node >=18, so each is checked.)
+      if (typeof server.closeIdleConnections === "function") server.closeIdleConnections();
+      const cut = setTimeout(() => { if (typeof server.closeAllConnections === "function") server.closeAllConnections(); }, CLOSE_GRACE_MS);
+      server.close(() => { clearTimeout(cut); closeListingDeadline = null; releaseLock(); resolve(); });
+    }));
   };
   const server = http.createServer((req, res) => {
     handle(req, res).catch((e) => {
@@ -5731,7 +6612,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       return pairings.size;
     },
     get pairingCode() {
-      return pairingCode;
+      return liveCode();
     },
     /** The code folder now in use (given, stored or chosen), or null. */
     get workspacePath() {
@@ -5745,8 +6626,22 @@ export function createBridge(opts: BridgeOptions = {}) {
       return accessSource;
     },
     async start() {
+      // Setting grants start here, after every start check: the projects folder is made now (so its identity is taken before any turn runs), and the
+      // secret and the stored grants are read from disk this once. They are never read from disk again until the next start.
+      if (grantBook && opts.stateDir) {
+        let off = grantsOffCore(false);
+        if (!off) {
+          try { fs.mkdirSync(storeFolder(stateRealAtStart), { recursive: true, mode: 0o700 }); } catch { /* the check below says so */ }
+          stateIds[1] = folderIdNow(storeFolder(stateRealAtStart));
+          if (stateIds[1] === null) off = `The projects folder in ${opts.stateDir} could not be made, or is not a plain folder.`;
+          else off = grantsOffCore(true);
+        }
+        if (off) latchGrantsOff(off);
+        else grantBook.load();
+      }
       fs.mkdirSync(workDir, { recursive: true, mode: 0o700 });
       await takeLock(); // one bridge per state folder: a second refuses here
+      sweepRender();
       sweepSnapshots(); // the lock is ours, so no other bridge's snapshots are here
       try {
         return await new Promise<number>((resolve, reject) => {
@@ -5974,7 +6869,7 @@ export async function serviceInstall(opts: CliOptions, deps: ServiceDeps): Promi
   const accessSet = applyAccessFlag(f.stateDir, opts.access);
   if (!accessSet.ok) return { ok: false, message: `Not installed.\n${accessSet.message}` };
   if (opts.access === undefined) seedAccessFile(f.stateDir, opts.fullAccess, "darwin");
-  if (!fs.existsSync(f.logFile)) fs.writeFileSync(f.logFile, "", { mode: 0o600 }); // the log shows the pairing code: this user only
+  if (!fs.existsSync(f.logFile)) fs.writeFileSync(f.logFile, "", { mode: 0o600 }); // the service output goes here; it never holds the pairing code (0.4.2), but keep it this user only
   fs.chmodSync(f.logFile, 0o600);
   fs.writeFileSync(f.plist, buildPlist({ label: opts.label, node: nodePath, file, args, pathEnv, logFile: f.logFile, workDir: f.stateDir }), { mode: 0o644 });
   const domain = `gui/${uid}`;
@@ -6034,6 +6929,12 @@ function hintStatus(opts: CliOptions, deps: ServiceDeps): string {
 }
 
 /** Asks the running bridge for its pairing code over 127.0.0.1 with the token only this user can read. */
+/** The pairing lines of the start banner: the code only when the output is a terminal screen; otherwise (a service writing to a file) how to see it. */
+export function pairingBanner(code: string, isTty: boolean, codeCommand: string): string {
+  return isTty
+    ? `  Pairing code: ${code}\n  In the app that gave you this command, press Connect, choose Claude Code, and type this code.`
+    : `  Pairing code: not shown here (this output is not a terminal screen and may be a file).\n  In a terminal window run:  ${codeCommand}\n  then, in the app, press Connect, choose Claude Code, and type that code.`;
+}
 export async function fetchCode(opts: CliOptions, deps: ServiceDeps): Promise<ServiceResult> {
   const lbl = badLabel(opts);
   if (lbl) return lbl;
@@ -6790,6 +7691,8 @@ async function main() {
   }
   if (cli.mode !== "run") {
     const fn = { install: serviceInstall, uninstall: serviceUninstall, status: serviceStatus, code: fetchCode, unpairAll, accessReset }[cli.mode];
+    // `--code` prints the code whether or not stdout is a terminal: it is the person's own command and is already behind the 0600 control-token file, so
+    // refusing a pipe would protect nothing (whoever can read that file can call the control door) and would only break scripts.
     const out = await fn!(cli, deps);
     (out.ok ? console.log : console.error)(out.message);
     process.exit(out.ok ? 0 : 1);
@@ -6892,8 +7795,7 @@ ${bridge.access === "computer" ? `  ${platform === "win32" ? FULL_ACCESS_NOTICE_
   Allowed apps: ${allowedOrigins.join(", ")}
                 (any other web page is refused; add one with --allow-origin)
 
-  Pairing code: ${bridge.pairingCode}
-  In the app that gave you this command, press Connect, choose Claude Code, and type this code.
+${pairingBanner(bridge.pairingCode, process.stdout.isTTY === true, `node ${commandPathForPerson(fileURLToPath(import.meta.url), home, platform)} --code`)}
   Press Ctrl+C to stop. (Later: \`node ${commandPathForPerson(fileURLToPath(import.meta.url), home, platform)} --code\` prints the current code.)
 `);
   const stop = () => bridge.close().then(() => process.exit(0));

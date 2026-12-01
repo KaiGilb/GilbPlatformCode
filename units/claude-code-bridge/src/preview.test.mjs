@@ -341,32 +341,39 @@ describe("snapshot: the symlink swap race", () => {
     const stop = path.join(dir, "stop-swap");
     const kids = [swapper(path.join(p, "dist"), "sub", stop), swapper(p, "dist", stop)];
     const seen = { open: {}, hits: 0, requests: 0 };
-    // During Open: every answer is a refusal or a clean snapshot; no snapshot ever holds marker bytes.
-    for (let i = 0; i < 150; i++) {
-      const r = await open("app");
-      seen.open[r.status] = (seen.open[r.status] ?? 0) + 1;
-      expect([200, 404, 409]).toContain(r.status);
-      if (r.status === 409 && r.json.error === "build-changed") expect(r.json.message).toBe("The build changed while it was being opened. Press Open again.");
-      expect(snapHasMarker()).toBe(false);
-    }
-    // During serving, with Open pressed now and then.
-    const worker = async () => {
-      for (let i = 0; i < 300; i++) {
-        for (const u of ["/sub/id", "/id", "/"]) {
-          const r = await get(port, u);
-          seen.requests += 1;
-          if (r.body.includes(MARKER)) seen.hits += 1;
-        }
+    try {
+      // During Open: every answer is a refusal or a clean snapshot; no snapshot ever holds marker bytes.
+      for (let i = 0; i < 150; i++) {
+        const r = await open("app");
+        seen.open[r.status] = (seen.open[r.status] ?? 0) + 1;
+        expect([200, 404, 409]).toContain(r.status);
+        if (r.status === 409 && r.json.error === "build-changed") expect(r.json.message).toBe("The build changed while it was being opened. Press Open again.");
+        expect(snapHasMarker()).toBe(false);
       }
-    };
-    await Promise.all([worker(), worker(), worker(), worker(), (async () => { for (let i = 0; i < 20; i++) { await open("app"); await sleep(20); } })()]);
-    await stopSwap(stop, kids);
+      // During serving, with Open pressed now and then.
+      const worker = async () => {
+        for (let i = 0; i < 300; i++) {
+          for (const u of ["/sub/id", "/id", "/"]) {
+            const r = await get(port, u);
+            seen.requests += 1;
+            if (r.body.includes(MARKER)) seen.hits += 1;
+          }
+        }
+      };
+      await Promise.all([worker(), worker(), worker(), worker(), (async () => { for (let i = 0; i < 20; i++) { await open("app"); await sleep(20); } })()]);
+    } finally {
+      await stopSwap(stop, kids); // also when an expect above throws: a swapper left running keeps renaming inside the folder the teardown removes and breaks the tests after this one
+    }
     expect(seen.requests).toBeGreaterThanOrEqual(2000);
     expect(seen.hits).toBe(0);
     expect(snapHasMarker()).toBe(false);
   }, 120_000);
 
-  it("snapshotBuild alone: 300 copies while dist/sub is swapped never hold a marker byte", async () => {
+  // Harness size, not a product Value: how many copies the test makes while the swapper runs. One copy of this 401-file fixture takes 37 ms on macOS and
+  // 125 to 486 ms on GitHub's Windows runner (Defender off, symlinks cost 1 ms: the per-file open, fstat and realpath of the safe copy), so 300 copies took
+  // 68 to 177 s there against the 120 s test timeout (runs 46031602424 to 46033129124), and the timed-out test left its swapper running into the next tests.
+  const SWAP_COPIES = process.platform === "win32" ? 60 : 300;
+  it(`snapshotBuild alone: ${SWAP_COPIES} copies while dist/sub is swapped never hold a marker byte`, async () => {
     // Spec: H1a.F1h — the copy checks (no link followed, same file, still inside) hold under the swap (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild)
     await start();
     const p = raceFixture(await freePort());
@@ -374,14 +381,17 @@ describe("snapshot: the symlink swap race", () => {
     const stop = path.join(dir, "stop-swap");
     const kid = swapper(dist, "sub", stop);
     const out = { ok: 0, changed: 0, marker: 0 };
-    for (let i = 0; i < 300; i++) {
-      const dest = path.join(dir, `direct-${i}`);
-      try { await snapshotBuild(dist, dest); out.ok += 1; } catch (e) { if (e.body?.error === "build-changed") out.changed += 1; else throw e; }
-      if (fs.existsSync(dest) && allFiles(dest).some((f) => fs.readFileSync(f, "utf8").includes(MARKER))) out.marker += 1;
+    try {
+      for (let i = 0; i < SWAP_COPIES; i++) {
+        const dest = path.join(dir, `direct-${i}`);
+        try { await snapshotBuild(dist, dest); out.ok += 1; } catch (e) { if (e.body?.error === "build-changed") out.changed += 1; else throw e; }
+        if (fs.existsSync(dest) && allFiles(dest).some((f) => fs.readFileSync(f, "utf8").includes(MARKER))) out.marker += 1;
+      }
+    } finally {
+      await stopSwap(stop, [kid]); // also when a copy throws: a swapper left running keeps renaming inside the folder the teardown removes
     }
-    await stopSwap(stop, [kid]);
     expect(out.marker).toBe(0);
-    expect(out.ok + out.changed).toBe(300);
+    expect(out.ok + out.changed).toBe(SWAP_COPIES);
   }, 120_000);
 
   it("copies no symlink and no hard-linked file, and skips dot-entries", async () => {
@@ -427,7 +437,11 @@ describe("snapshot: the symlink swap race", () => {
 });
 
 describe("snapshot: the event loop", () => {
-  it("keeps answering /v1/check during an Open of 5,000 small files (no stall over 150 ms)", async () => {
+  // These two limits are test-harness numbers, not a Value. They were set on a Mac. On GitHub's Windows runner with Node 22 the max measured 662 to 1,037 ms
+  // with no product fault, so the test failed there now and then. Kai chose 300 / 1,500 for win32 on 2026-11-27; macOS and Linux keep 150 / 600.
+  const POLL_P95_LIMIT_MS = process.platform === "win32" ? 300 : 150;
+  const POLL_MAX_LIMIT_MS = process.platform === "win32" ? 1_500 : 600;
+  it(`keeps answering /v1/check during an Open of 5,000 small files (p95 under ${POLL_P95_LIMIT_MS} ms, no stall over ${POLL_MAX_LIMIT_MS} ms)`, async () => {
     // Spec: H1a.N1 — the copy yields to the event loop (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild)
     await start();
     const p = mkApp("app", await freePort());
@@ -452,8 +466,8 @@ describe("snapshot: the event loop", () => {
     console.log(`/v1/check during Open of ~5,000 files: ${waits.length} polls, p95 ${p95} ms, max ${max} ms`);
     expect(r.status).toBe(200);
     // The p95 is the bound (one slow poll on a shared CI runner is noise); the max only guards against a real stall like the 1.3 s of the blocking copy.
-    expect(p95).toBeLessThanOrEqual(150);
-    expect(max).toBeLessThanOrEqual(600);
+    expect(p95, `p95 ${p95} ms is over the ${POLL_P95_LIMIT_MS} ms limit`).toBeLessThanOrEqual(POLL_P95_LIMIT_MS);
+    expect(max, `max ${max} ms is over the ${POLL_MAX_LIMIT_MS} ms limit`).toBeLessThanOrEqual(POLL_MAX_LIMIT_MS);
   }, 60_000);
 });
 

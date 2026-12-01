@@ -1,22 +1,155 @@
 #!/usr/bin/env node
 /**
  * Builds bridge/bridge.mjs and bridge/vite-plugin.mjs from src/bridge.ts and src/vitePlugin.ts.
- * Type annotations are removed and nothing else is changed (ts.transpileModule, ES2022, comments kept).
- * The output is committed, because a person takes the file as it is. A test fails if the committed files differ from a fresh build.
+ * Type annotations are removed and nothing else is changed (ts.transpileModule, ES2022, comments kept),
+ * with ONE exception, for bridge.mjs: the Time line reader.
+ *
+ * What is inlined, from where, and why: src/bridge.ts has one line, `import { extractTimeLines } from "@kaigilb/gilbplatformcode-time-line";`
+ * (so tsc and the tests see the real unit units/time-line). The built bridge.mjs is ONE file that runs on a person's computer and cannot resolve
+ * a package there, so this build replaces that import line with the unit's own code: src/timeValues.ts and src/timeLine.ts of ../time-line,
+ * transpiled with the same options, their relative imports and `export` keywords taken off, wrapped in one block that exposes only
+ * extractTimeLines. The reader therefore exists once as source (the unit) and the built file always holds its current code. The build FAILS
+ * (throws) when the import line is not found exactly once, a unit file is missing, the unit's src/index.ts exports a file this build does not
+ * inline, an import or export is left at the start of a line, or the block does not parse. A test (src/build.test.mjs) runs the built block
+ * on every case of the unit's fixtures.
  *   node scripts/build-bridge.mjs           writes the two files
  *   import { buildAll } from "./build-bridge.mjs"   returns { "bridge.mjs": text, "vite-plugin.mjs": text } without writing
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
+const sha256Text = (t) => createHash("sha256").update(t, "utf8").digest("hex");
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+const COMPILER_OPTIONS = { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022, removeComments: false };
+
+/** The one import line of src/bridge.ts that the build replaces by the unit's code. */
+export const TIME_LINE_IMPORT = 'import { extractTimeLines } from "@kaigilb/gilbplatformcode-time-line";';
+/** The unit's source files that are inlined, in this order (timeValues first: timeLine uses it), and nothing else may be exported by its index. */
+const TIME_LINE_FILES = ["timeValues", "timeLine"];
+const TIME_LINE_DIR = join(root, "..", "time-line");
+export const TIME_LINE_MARKER = "/* inlined from units/time-line (timeValues.ts, timeLine.ts) by build-bridge.mjs; do not edit */";
+export const TIME_LINE_OPEN = "const { extractTimeLines } = (() => { " + TIME_LINE_MARKER;
+export const TIME_LINE_CLOSE = "return { extractTimeLines };\n})();";
+
+/** The text of one unit source file, as the bridge needs it: transpiled, without its relative imports and without `export `. */
+function unitCode(name) {
+  const file = join(TIME_LINE_DIR, "src", `${name}.ts`);
+  if (!existsSync(file)) throw new Error(`time-line inline: the unit file ${file} is missing`);
+  let js = ts.transpileModule(readFileSync(file, "utf8"), { fileName: `units/time-line/src/${name}.ts`, compilerOptions: COMPILER_OPTIONS }).outputText;
+  js = js.replace(/^import\s[^;]*?from\s+"\.\/[^"]*";[ \t]*\n/gm, ""); // import ... from "./x";
+  js = js.replace(/^export\s*\{[^}]*\}\s*;?[ \t]*\n/gm, ""); // export { a, b };
+  js = js.replace(/^export (?=(?:async |const |let |var |function|class |enum ))/gm, "");
+  const left = /^(import|export) /m.exec(js);
+  if (left) throw new Error(`time-line inline: ${name}.ts still has "${left[1]} " at the start of a line after stripping; the build cannot inline it`);
+  return js;
+}
+
+/** The block that replaces the import line. Throws when the unit is not what the build expects. */
+function timeLineBlock() {
+  const indexFile = join(TIME_LINE_DIR, "src", "index.ts");
+  if (!existsSync(indexFile)) throw new Error(`time-line inline: ${indexFile} is missing`);
+  const named = new Set([...readFileSync(indexFile, "utf8").matchAll(/from\s+["']([^"']+)["']/g)].map((m) => m[1]));
+  const want = new Set(TIME_LINE_FILES.map((f) => `./${f}`));
+  const extra = [...named].filter((n) => !want.has(n));
+  const missing = [...want].filter((n) => !named.has(n));
+  if (extra.length > 0 || missing.length > 0) {
+    throw new Error(`time-line inline: units/time-line/src/index.ts exports from [${[...named].join(", ")}] but this build inlines [${[...want].join(", ")}]; change TIME_LINE_FILES in scripts/build-bridge.mjs (extra: ${extra.join(", ") || "none"}; missing: ${missing.join(", ") || "none"})`);
+  }
+  const block = `${TIME_LINE_OPEN}\n${TIME_LINE_FILES.map(unitCode).join("\n")}\n${TIME_LINE_CLOSE}`;
+  // Two unit files must not declare the same name: a duplicate would stop the built file at start-up. Say it here, not on a person's computer.
+  try {
+    new Function(block.slice(block.indexOf("=> {") + 4, block.lastIndexOf(TIME_LINE_CLOSE)) + "\nreturn { extractTimeLines };");
+  } catch (e) {
+    throw new Error(`time-line inline: the inlined block does not parse: ${e instanceof Error ? e.message : e}`);
+  }
+  return block;
+}
+
+/**
+ * src/settingGrants.ts is inlined the same way (the built bridge is one file). bridge.ts imports its names with ONE line,
+ * `import { a, b } from "./settingGrants.js";`; the build replaces it with `const { a, b } = (() => { <file>; return { a, b }; })();`.
+ * The file's own imports (fs, path, crypto) are dropped because bridge.ts already has them in scope; any other import fails the build.
+ */
+export const SETTING_GRANTS_MARKER = "/* inlined from src/settingGrants.ts by build-bridge.mjs; do not edit */";
+const SETTING_GRANTS_IMPORT = /^import \{([^}]*)\} from "\.\/settingGrants\.js";[ \t]*\n/m;
+// zlib joined the list for signCommit.ts (it unpacks the vendored tarball in memory with gunzipSync); bridge.ts imports it, so it is in scope in the built file.
+const SETTING_GRANTS_KEEP = new Set(["node:fs", "node:path", "node:crypto", "node:zlib", "node:http", "node:child_process"]); // http and child_process: renderPdf.ts (0.5.2); bridge.ts has both in scope
+
+/**
+ * src/approvedActions.ts is inlined the same way, right after settingGrants (it uses plainFileCheck, which is then already in the built file's scope, so its
+ * `import ... from "./settingGrants.js"` line is dropped; bridge.ts must import that name too, and the build fails if it does not).
+ */
+export const APPROVED_ACTIONS_MARKER = "/* inlined from src/approvedActions.ts by build-bridge.mjs; do not edit */";
+const APPROVED_ACTIONS_IMPORT = /^import \{([^}]*)\} from "\.\/approvedActions\.js";[ \t]*\n/m;
+
+/**
+ * The signing modules (bridge.sign, 0.4.3) are inlined the same way, in this order, each by ONE `import { a, b } from "./<name>.js";` line of bridge.ts. They import
+ * nothing from each other or from the bridge at run time (signBook.ts is handed the others' functions; its imports of them are `import type`, which the transpile drops),
+ * and their own imports may only be fs, path, crypto and zlib (child_process is injected, so it stays off the list).
+ */
+export const SIGN_MODULES = ["signCommit", "signConfirm", "signer", "signBook"];
+
+/**
+ * The injector (src/bridgeInject.ts) is inlined into BOTH built files, as the same block, so the running bridge and the Vite plugin run the same injector code.
+ * Its one import, `normalizeOrigin` from bridge.ts, is in scope in bridge.mjs, and vite-plugin.mjs imports it from bridge.mjs. The block's sha256 is written into
+ * bridge.mjs as INJECTOR_SHA256: that is what signCommit.ts compares a pull request's vendored vite-plugin.mjs against (the injector skew rule).
+ */
+export const INJECTOR_MARKER = "/* inlined from src/bridgeInject.ts by build-bridge.mjs; do not edit */";
+export const INJECTOR_NAMES = ["injectBridge", "injectDefaultAllowedOrigins", "normalizeOrigin"];
+const INJECTOR_IMPORT = /^import \{([^}]*)\} from "\.\/bridgeInject\.js";[ \t]*\n/m;
+const INJECTOR_SHA_LINE = 'export const INJECTOR_SHA256 = "";';
+/** The injector block exactly as it appears in both built files. */
+export function injectorBlock() {
+  return settingGrantsBlock(INJECTOR_NAMES, "bridgeInject", INJECTOR_MARKER, []);
+}
+/**
+ * src/releaseAuthority.ts (0.5.0, the one place that decides who may approve a ship or a signing) is inlined BEFORE the books that use it. The block is always built with
+ * ALL its runtime names, so approvedActions.ts and signBook.ts may `import { ... } from "./releaseAuthority.js"`: that line is dropped there, the names being in scope.
+ */
+export const RELEASE_AUTHORITY_MARKER = "/* inlined from src/releaseAuthority.ts by build-bridge.mjs; do not edit */";
+export const RELEASE_AUTHORITY_NAMES = ["isReleaseAuthority", "relayProof", "relayWindowCheck", "relayMac", "relayMacInput", "createNonceCache", "releaseFor", "reasonSentence", "RELAY_TS_WINDOW_MS", "RELAY_TS_FUTURE_MS", "NONCE_TTL_MS"];
+const RELEASE_AUTHORITY_IMPORT = /^import \{([^}]*)\} from "\.\/releaseAuthority\.js";[ \t]*\n/m;
+export const signMarker = (name) => `/* inlined from src/${name}.ts by build-bridge.mjs; do not edit */`;
+
+function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_GRANTS_MARKER, scopeNames = [], scopeFrom = "./settingGrants.js") {
+  const file = join(root, "src", `${srcName}.ts`);
+  if (!existsSync(file)) throw new Error(`setting grants inline: ${file} is missing`);
+  let js = ts.transpileModule(readFileSync(file, "utf8"), { fileName: `src/${srcName}.ts`, compilerOptions: COMPILER_OPTIONS }).outputText;
+  js = js.replace(/^import\s*(?:\{([^}]*)\}\s*)?[^;]*?from\s+"([^"]+)";[ \t]*\n/gm, (all, imported, from) => {
+    if (from === "./releaseAuthority.js" && srcName !== "releaseAuthority") {
+      const missing = (imported ?? "").split(",").map((x) => x.trim()).filter(Boolean).filter((n) => !RELEASE_AUTHORITY_NAMES.includes(n));
+      if (missing.length > 0) throw new Error(`inline: ${srcName}.ts uses ${missing.join(", ")} from ./releaseAuthority.js, which is not in scope in the built file`);
+      return "";
+    }
+    if (from === scopeFrom && srcName !== "settingGrants") {
+      const missing = (imported ?? "").split(",").map((x) => x.trim()).filter(Boolean).filter((n) => !scopeNames.includes(n));
+      if (missing.length > 0) throw new Error(`inline: ${srcName}.ts uses ${missing.join(", ")} from ${scopeFrom}, which is not in scope in the built file`);
+      return "";
+    }
+    if (!SETTING_GRANTS_KEEP.has(from)) throw new Error(`setting grants inline: ${srcName}.ts imports "${from}", which the build cannot inline (only fs, path, crypto, zlib)`);
+    return "";
+  });
+  js = js.replace(/^export (?=(?:async |const |let |var |function|class |enum ))/gm, "");
+  const left = /^(import|export) /m.exec(js);
+  if (left) throw new Error(`setting grants inline: ${srcName}.ts still has "${left[1]} " at the start of a line after stripping`);
+  const list = names.join(", ");
+  const block = `const { ${list} } = (() => { ${marker}\n${js}\nreturn { ${list} };\n})();`;
+  try {
+    new Function("fs", "path", "crypto", block.slice(block.indexOf("=> {") + 4, block.lastIndexOf("\nreturn {")) + `\nreturn { ${list} };`);
+  } catch (e) {
+    throw new Error(`setting grants inline: the inlined block does not parse or a name is missing: ${e instanceof Error ? e.message : e}`);
+  }
+  return block;
+}
 
 const TARGETS = [
   { from: "src/bridge.ts", to: "bridge/bridge.mjs" },
-  // The plugin imports the bridge by its source name; in the built folder that file is bridge.mjs.
-  { from: "src/vitePlugin.ts", to: "bridge/vite-plugin.mjs", swap: ['from "./bridge.js"', 'from "./bridge.mjs"'] },
+  // The plugin imports nothing from the bridge any more: the injector (with normalizeOrigin) is inlined into it.
+  { from: "src/vitePlugin.ts", to: "bridge/vite-plugin.mjs" },
 ];
 
 export function buildAll() {
@@ -25,8 +158,68 @@ export function buildAll() {
     const text = readFileSync(join(root, t.from), "utf8");
     let js = ts.transpileModule(text, {
       fileName: t.from,
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022, removeComments: false },
+      compilerOptions: COMPILER_OPTIONS,
     }).outputText;
+    if (t.from === "src/bridge.ts") {
+      if (js.split(TIME_LINE_IMPORT).length !== 2) throw new Error(`${t.from}: expected the line ${TIME_LINE_IMPORT} exactly once`);
+      const block = timeLineBlock();
+      js = js.replace(TIME_LINE_IMPORT, () => block);
+    }
+    if (t.from === "src/bridge.ts") {
+      const rm = RELEASE_AUTHORITY_IMPORT.exec(js);
+      if (!rm || js.split('from "./releaseAuthority.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./releaseAuthority.js"`);
+      js = js.replace(RELEASE_AUTHORITY_IMPORT, () => settingGrantsBlock(RELEASE_AUTHORITY_NAMES, "releaseAuthority", RELEASE_AUTHORITY_MARKER, []) + "\n");
+      const m = SETTING_GRANTS_IMPORT.exec(js);
+      if (!m || js.split('from "./settingGrants.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./settingGrants.js"`);
+      const names = m[1].split(",").map((x) => x.trim()).filter(Boolean);
+      const block = settingGrantsBlock(names);
+      js = js.replace(SETTING_GRANTS_IMPORT, () => block + "\n");
+      const am = APPROVED_ACTIONS_IMPORT.exec(js);
+      if (!am || js.split('from "./approvedActions.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./approvedActions.js"`);
+      const aNames = am[1].split(",").map((x) => x.trim()).filter(Boolean);
+      js = js.replace(APPROVED_ACTIONS_IMPORT, () => settingGrantsBlock(aNames, "approvedActions", APPROVED_ACTIONS_MARKER, names) + "\n");
+    }
+    if (t.from === "src/bridge.ts") {
+      for (const name of SIGN_MODULES) {
+        const re = new RegExp(`^import \\{([^}]*)\\} from "\\./${name}\\.js";[ \\t]*\\n`, "m");
+        const sm = re.exec(js);
+        if (!sm || js.split(`from "./${name}.js"`).length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./${name}.js"`);
+        const sNames = sm[1].split(",").map((x) => x.trim()).filter(Boolean);
+        js = js.replace(re, () => settingGrantsBlock(sNames, name, signMarker(name), []) + "\n");
+      }
+    }
+    if (t.from === "src/bridge.ts") {
+      // renderPdf.ts (0.5.2) is inlined the same way as the signing modules: ONE import line in bridge.ts, no import of the bridge or of another unit file.
+      const re = /^import \{([^}]*)\} from "\.\/renderPdf\.js";[ \t]*\n/m;
+      const rm = re.exec(js);
+      if (!rm || js.split('from "./renderPdf.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./renderPdf.js"`);
+      const rNames = rm[1].split(",").map((x) => x.trim()).filter(Boolean);
+      js = js.replace(re, () => settingGrantsBlock(rNames, "renderPdf", signMarker("renderPdf"), []) + "\n");
+    }
+    if (t.from === "src/bridge.ts") {
+      const im = INJECTOR_IMPORT.exec(js);
+      if (!im || js.split('from "./bridgeInject.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./bridgeInject.js"`);
+      const iNames = im[1].split(",").map((x) => x.trim()).filter(Boolean);
+      // bridge.ts needs only injectBridge, but the block is always built with ALL the names so it is the same text in both built files.
+      if (iNames.length === 0 || iNames.some((n) => !INJECTOR_NAMES.includes(n))) throw new Error(`${t.from}: the injector import may name only ${INJECTOR_NAMES.join(", ")}`);
+      const block = injectorBlock();
+      js = js.replace(INJECTOR_IMPORT, () => block + "\n");
+      if (js.split(INJECTOR_SHA_LINE).length !== 2) throw new Error(`${t.from}: expected the line ${INJECTOR_SHA_LINE} exactly once`);
+      js = js.replace(INJECTOR_SHA_LINE, () => `export const INJECTOR_SHA256 = ${JSON.stringify(sha256Text(block))};`);
+    }
+    if (t.from === "src/vitePlugin.ts") {
+      const im = INJECTOR_IMPORT.exec(js);
+      if (!im || js.split('from "./bridgeInject.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./bridgeInject.js"`);
+      const iNames = im[1].split(",").map((x) => x.trim()).filter(Boolean);
+      if (iNames.join(",") !== INJECTOR_NAMES.join(",")) throw new Error(`${t.from}: the injector import must name exactly ${INJECTOR_NAMES.join(", ")}`);
+            js = js.replace(INJECTOR_IMPORT, () => `${injectorBlock()}\n`);
+    }
+    if (t.from === "src/bridge.ts") {
+      // The inlined signCommit block uses `zlib`. bridge.ts itself never does, and the transpile drops an unused import, so the build adds the import line.
+      if (/^import zlib from "node:zlib";/m.test(js)) throw new Error(`${t.from}: it already imports zlib; the build adds that line itself`);
+      if (js.split('import crypto from "node:crypto";\n').length !== 2) throw new Error(`${t.from}: expected the line import crypto from "node:crypto"; exactly once`);
+      js = js.replace('import crypto from "node:crypto";\n', () => 'import crypto from "node:crypto";\nimport zlib from "node:zlib";\n');
+    }
     if (t.swap) {
       if (js.split(t.swap[0]).length !== 2) throw new Error(`${t.from}: expected ${t.swap[0]} exactly once`);
       js = js.replace(t.swap[0], t.swap[1]);
