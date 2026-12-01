@@ -373,4 +373,34 @@ process.stdin.on("end", async () => {
   const result = { type: "result", subtype: "success", is_error: false, num_turns: 1, session_id: sessionId, result: text, usage: { input_tokens: 999, output_tokens: 1 }, total_cost_usd: 0.42, duration_ms: 17 };
   if (modelUsage) result.modelUsage = modelUsage;
   out(result);
+  // BGWAIT: the real CLI's print mode after its last reply while a background agent still runs. Measured on the real CLI (v2.1.332, repro-stream.log,
+  // 2026-11-30 22:36:57 UTC): it waits for background tasks, and when CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS has passed since the last turn (default 600000
+  // when unset) it prints "Background tasks still running ... stopping them.", kills them and exits.
+  // Time is injected, never real: the test writes the elapsed milliseconds into $FAKE_BG_CLOCK. The child ends when the test creates $FAKE_BG_SIGNAL,
+  // and then writes "done" into $FAKE_BG_PROOF. The ceiling this process was given is written to $FAKE_BG_ENVFILE ("unset" when it was not given).
+  if (prompt.includes("BGWAIT")) {
+    const { FAKE_BG_CLOCK, FAKE_BG_SIGNAL, FAKE_BG_PROOF, FAKE_BG_ENVFILE } = process.env;
+    const given = process.env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS;
+    fs.writeFileSync(FAKE_BG_ENVFILE, given === undefined ? "unset" : given);
+    const kidJs = `const fs=require("fs");const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(FAKE_BG_SIGNAL)})){fs.writeFileSync(${JSON.stringify(FAKE_BG_PROOF)},"done");clearInterval(t);}},20)`;
+    // Not detached: a background command of the real CLI stays in claude's process group, and the bridge finds it below claude.
+    const kid = spawn(process.execPath, ["-e", kidJs], { stdio: "ignore" });
+    log({ event: "bgchild", pid: kid.pid });
+    let kidGone = false;
+    kid.on("exit", () => (kidGone = true));
+    const ceiling = given === undefined ? 600000 : Number(given);
+    const elapsed = () => (fs.existsSync(FAKE_BG_CLOCK) ? Number(fs.readFileSync(FAKE_BG_CLOCK, "utf8")) : 0);
+    await new Promise((resolve) => {
+      const t = setInterval(() => {
+        if (kidGone) { clearInterval(t); resolve(); return; }
+        if (ceiling > 0 && elapsed() >= ceiling) {
+          process.stderr.write(`Background tasks still running ${Math.round(ceiling / 60000)}m after the last turn; stopping them.\n`);
+          try { kid.kill("SIGKILL"); } catch { /* gone */ }
+          clearInterval(t);
+          resolve();
+        }
+      }, 20);
+    });
+    process.exit(0);
+  }
 });

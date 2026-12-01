@@ -378,6 +378,22 @@ const envDenied = (k: string) => {
   return BILLING_ENV_DENY.includes(u) || BILLING_ENV_DENY_PREFIXES.some((p) => u.startsWith(p));
 };
 
+/**
+ * How long a code turn's Claude Code waits for background agents and tasks after its last reply: 10 hours.
+ * Spec: Background job runtime - a background agent from a code chat runs up to 10 h; only its own end, Stop, or a bridge restart ends it.
+ * WHY: the CLI stops them 10 minutes after the last turn unless CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS says otherwise (measured on the real CLI v2.1.332,
+ * repro-stream.log, 2026-11-30 22:36:57 UTC: "Background tasks still running 10m after the last turn ...; stopping them."), and when claude exits
+ * the bridge's reap ends everything the turn started.
+ * WHY NOT 0 ("wait indefinitely"): an agent that is stuck must still end; 10 hours is a bound, not a promise to run that long.
+ */
+export const BG_WAIT_CEILING_MS = 10 * 60 * 60 * 1000;
+/** The name of that variable. */
+export const BG_WAIT_CEILING_ENV = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+/** A code turn's child environment with the background wait ceiling set. The bridge's value wins over an inherited one: a person's shell must not bring back the 10-minute stop. */
+export function withBgWaitCeiling(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...env, [BG_WAIT_CEILING_ENV]: String(BG_WAIT_CEILING_MS) };
+}
+
 /** The environment a `claude` child gets: ours, minus everything in {@link BILLING_ENV_DENY} and {@link BILLING_ENV_DENY_PREFIXES}. */
 export function childEnv(env: NodeJS.ProcessEnv = process.env) {
   const out: NodeJS.ProcessEnv = {};
@@ -5694,6 +5710,22 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (closeListingDeadline !== null) { if (closeCapLogged) return; closeCapLogged = true; }
     log(`close: process listing took over ${SNAPSHOT_CAP_MS} ms; killed the tracked tree only`);
   };
+  /**
+   * Which turn each code child (by pid, which is also its process group) belongs to, with when it started. Kept apart from the turns table because a turn
+   * leaves that table when its page hangs up while its claude may still run; the stop line must still name the turn. Goes when the child is reaped.
+   */
+  const turnOfGroup = new Map<number, { id: string; startedAt: number }>();
+  /**
+   * One line each time the bridge stops a code turn's processes, so "why did my background agent end" has an answer in the log:
+   * `turn-stop reason=<reap|request-close|cancel|update-restart> turn=<id> pid=<pgid> descendants=<n> turnAgeMs=<n>`.
+   * Only ids and counts: never a prompt, a token or a path. A stop is usually followed by the reap (claude exits), so one turn can show two lines.
+   */
+  const logTurnStop = (reason: "reap" | "request-close" | "cancel" | "update-restart", pid: number | undefined) => {
+    if (pid === undefined) return;
+    const t = turnOfGroup.get(pid);
+    if (!t) return; // not a code child (a chat turn's child has no group of its own)
+    log(`turn-stop reason=${reason} turn=${t.id} pid=${pid} descendants=${tracks.get(pid)?.desc.size ?? 0} turnAgeMs=${Math.max(0, now() - t.startedAt)}`);
+  };
   /** Stops a child (and its group). A tracked code child is looked at first, so what it started is known before the group is gone and its children are re-parented. */
   const stopChild = async (c: ChildProcess | null | undefined): Promise<void> => {
     const tr = c?.pid !== undefined ? tracks.get(c.pid) : undefined;
@@ -5869,10 +5901,11 @@ export function createBridge(opts: BridgeOptions = {}) {
   }
   /** Each code child's reap (its group, then its recorded descendants) and what was recorded below it: a git save waits on these. */
   const reapsOf = new Map<number, { done: Promise<void>; desc: Map<number, string> }>();
-  function trackCodeChild(child: ChildProcess) {
+  function trackCodeChild(child: ChildProcess, turn: { id: string; startedAt: number }) {
     const pid = child.pid;
     if (pid === undefined) return;
     liveGroups.set(pid, child);
+    turnOfGroup.set(pid, { id: turn.id, startedAt: turn.startedAt });
     const tr: Track = { pid, start: "", desc: new Map() };
     tracks.set(pid, tr);
     let reapSettled!: () => void;
@@ -5885,7 +5918,9 @@ export function createBridge(opts: BridgeOptions = {}) {
     const reap = () => {
       if (reaped) return;
       reaped = true;
+      logTurnStop("reap", pid); // before the kill: the descendants are counted while they are still recorded
       const done = () => {
+        turnOfGroup.delete(pid);
         delete (child as unknown as Record<symbol, number | undefined>)[GROUP_LEADER];
         liveGroups.delete(pid);
         liveFolder.delete(pid);
@@ -7058,7 +7093,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           cwd: turn.code && scope ? scope.path : workDir,
           // A code turn's npm may not write ~/.npm, nor the temp folder (the sandbox refuses both), so its cache lives in the folder.
           // A code turn's child gets only the allow-listed names; a chat turn's environment is unchanged.
-          env: withSessionId((turn.code ? (computer ? (sandboxedTurn(turn) && workspace && envGet(env, "npm_config_cache") === undefined ? { ...childEnv(env), npm_config_cache: path.join(workspace.path, ".npm-cache") } : childEnv(env)) : workspace && !filesOnly ? { ...envWithout(codeChildEnv(env, platform, opts.codeEnvExtraPrefixes), "npm_config_cache"), npm_config_cache: path.join((scope ?? workspace).path, ".npm-cache") } : codeChildEnv(env, platform, opts.codeEnvExtraPrefixes)) : childEnv(env)), turn.code && computer, mode.sessionId),
+          env: withSessionId((turn.code ? withBgWaitCeiling(computer ? (sandboxedTurn(turn) && workspace && envGet(env, "npm_config_cache") === undefined ? { ...childEnv(env), npm_config_cache: path.join(workspace.path, ".npm-cache") } : childEnv(env)) : workspace && !filesOnly ? { ...envWithout(codeChildEnv(env, platform, opts.codeEnvExtraPrefixes), "npm_config_cache"), npm_config_cache: path.join((scope ?? workspace).path, ".npm-cache") } : codeChildEnv(env, platform, opts.codeEnvExtraPrefixes)) : childEnv(env)), turn.code && computer, mode.sessionId),
           stdio: ["pipe", "pipe", "pipe"],
           windowsHide: true,
           // A code turn leads its own process group (off Windows), so a stop reaches everything it started.
@@ -7068,7 +7103,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         return resolve({ error: `Could not start Claude Code: ${(e as ErrLike)?.message ?? e}`, sessionId: mode.sessionId, model: "" });
       }
       if (turn.code) {
-        trackCodeChild(child);
+        trackCodeChild(child, turn);
         if (child.pid !== undefined) turn.codePids.push(child.pid);
         if (child.pid !== undefined && scope) liveFolder.set(child.pid, { path: guardPath(scope.path), id: scope.id });
       }
@@ -7419,6 +7454,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     res.on("close", () => {
       if (!res.writableEnded) {
         // The page went away mid-turn.
+        logTurnStop("request-close", turn.child?.pid);
         void stopChild(turn.child);
       }
       finish();
@@ -8157,6 +8193,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     // The turns still here are cancelled the way the Stop route cancels one (so none is started again), then close() stops their children.
     for (const t of turns.values()) t.cancelRequested = true;
+    for (const pid of [...liveGroups.keys()]) logTurnStop("update-restart", pid); // liveGroups, not turns: a turn whose page left is still running here
     // close() stops every child that is still running, then closes the listener; a stuck keep-alive connection cannot hold the exit longer than 3 s.
     try {
       await Promise.race([closeBridge(), sleepMs(3000)]);
@@ -8544,6 +8581,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           h.closed = true;
           void stopChild(h.child);
         }
+        logTurnStop("cancel", t.child?.pid);
         void stopChild(t.child);
         return json(res, 200, { cancelled: true });
       }
