@@ -312,10 +312,9 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
     expect(held(t.proj)).toEqual([t.P]); // the bad commit file is held, not deleted
   });
 
-  // Spec: P.Rel.NoCorruption (B, the hard-link rule): a linked object's bytes are never read, reused or written through, EVEN WHEN they are exactly the object's own. The parent commit is hard-linked to an
-  // outside file holding its own bytes; the work tree cannot make a commit (no trusted source), so there is no checked copy: the save is refused, the branch does not move, nothing in the repo is changed
-  // (the linked name stays), and the outside file keeps its bytes, mtime and inode. (Before B the sweep read these bytes, found they hashed, and saved.)
-  it("the parent commit hard-linked to an outside copy of its own bytes: no checked copy can be made, so it is refused and nothing changes", async () => {
+  // Spec: P.Rel.NoCorruption (B′, D4c settled): a linked object whose bytes match its own name is re-owned from ONE checked read of one handle. The parent commit (which no work tree or index can rebuild) is
+  // hard-linked to an outside copy of its own bytes: the save goes on, the repo's name is now a NEW file of link count 1, and the outside file keeps its bytes, mtime and inode (its link count drops to 1).
+  it("the parent commit hard-linked to an outside copy of its own bytes: re-owned from one checked read, saved, the outside file is untouched", async () => {
     const t = await primed();
     const Pp = objPath(t.proj, t.P);
     const O = path.join(t.out, "copy-of-parent-commit");
@@ -328,26 +327,26 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
     expect(fs.readFileSync(O).equals(fs.readFileSync(Pp)), "known answer: the bytes ARE the commit's own").toBe(true);
     const before = stat(O);
     const r = await save(t);
-    expect(r.ok, "no checked copy of a commit can be made").toBe(false);
-    expect(r.reason).toMatch(/hard-linked/);
-    expect(r.reason).toMatch(/no good copy/);
-    expect(gitIn(t.proj, ["rev-parse", "HEAD"])).toBe(t.P);
+    expect(r.ok, r.reason).toBe(true);
+    expect(gitIn(t.proj, ["rev-parse", "HEAD~1"])).toBe(t.P);
     const after = stat(O);
     expect(after.bytes).toBe(before.bytes);
     expect(after.mtimeNs).toBe(before.mtimeNs);
     expect(after.ino).toBe(before.ino);
-    expect(after.nlink).toBe(2n); // the repo did not let go of it: nothing in the repo was changed
-    expectHardLinked(Pp, O);
+    expect(after.nlink).toBe(1n); // the repo let go of it
+    const now = fs.lstatSync(Pp);
+    expect(now.nlink).toBe(1); // a new file of its own
+    expect(BigInt(now.ino)).not.toBe(before.ino);
+    expect(fs.readFileSync(Pp).equals(fs.readFileSync(O))).toBe(true);
+    expect(fsckOk(t.proj)).toBe(true);
   });
 
-  // Spec: P.Rel.NoCorruption (B, the hard-link rule): a linked object that only OLDER history holds, with no trusted source for a copy, is not moved, removed or read. Two commits; the first commit (or the blob
-  // that only the first commit holds) is hard-linked to an outside copy of its own bytes. The refused save changes no name under .git/objects (a quarantine note is the only addition), the link stays,
-  // and the outside file keeps its bytes, mtime and inode. (The walk that decides what history needs follows parent lines and cannot go below a linked commit, so then everything linked stays.)
+  // Spec: P.Rel.NoCorruption (B′): the same re-own for OLDER history (the first commit, or a blob only it holds) under a later commit: saved, link count 1, the outside file untouched.
   for (const [what, pick] of [
-    ["the first commit", (t) => ({ id: t.P, why: "an older commit" })],
-    ["a blob that only the first commit holds", (t) => ({ id: gitIn(t.proj, ["rev-parse", `${t.P}:b.txt`]), why: "an older blob" })],
+    ["the first commit", (t) => ({ id: t.P })],
+    ["a blob that only the first commit holds", (t) => ({ id: gitIn(t.proj, ["rev-parse", `${t.P}:b.txt`]) })],
   ]) {
-    it(`${what} hard-linked to an outside copy of its own bytes, a later commit on top: refused, no name under objects/ changes, the outside file is untouched`, async () => {
+    it(`${what} hard-linked to an outside copy of its own bytes, a later commit on top: re-owned and saved, the outside file is untouched`, async () => {
       const t = await primed();
       const r1 = await save(t, "second"); // commit 2 holds b.txt = beta-2; the blob "beta" is now held only by commit 1
       expect(r1.ok, r1.reason).toBe(true);
@@ -362,21 +361,137 @@ describe("D4c sweep: hard links, before any git write (D-R7-1, D-R7-5)", () => {
       backdate(O);
       expectHardLinked(Op, O); // the plant is in place
       const namesBefore = looseNames(t.proj);
-      const tip = gitIn(t.proj, ["rev-parse", "HEAD"]);
       const before = stat(O);
       const r = await save(t, "third");
-      expect(r.ok, "no checked copy of an object only older history holds").toBe(false);
-      expect(r.reason).toMatch(/hard-linked/);
-      expect(gitIn(t.proj, ["rev-parse", "HEAD"])).toBe(tip);
-      expect(looseNames(t.proj), "no object name was removed").toEqual(namesBefore);
-      expectHardLinked(Op, O);
+      expect(r.ok, r.reason).toBe(true);
+      noObjectDeleted(t.proj, namesBefore);
       const after = stat(O);
       expect(after.bytes).toBe(before.bytes);
       expect(after.mtimeNs).toBe(before.mtimeNs);
       expect(after.ino).toBe(before.ino);
-      expect(after.nlink).toBe(2n);
+      expect(after.nlink).toBe(1n);
+      expect(fs.lstatSync(Op).nlink).toBe(1);
+      expect(fsckOk(t.proj)).toBe(true);
     });
   }
+
+  /** Plants the parent commit as a hard link to an outside file holding `bytes`; returns the outside path. */
+  const plantParentLink = (t, bytes) => {
+    const Pp = objPath(t.proj, t.P);
+    const O = path.join(t.out, "linked-parent");
+    fs.writeFileSync(O, bytes);
+    fs.chmodSync(O, 0o644);
+    fs.rmSync(Pp);
+    fs.linkSync(O, Pp);
+    backdate(O);
+    expectHardLinked(Pp, O);
+    return { Pp, O };
+  };
+  /** A zlib object of another commit-shaped body: a valid object that hashes to a different id. */
+  const otherCommitBytes = () => zlib.deflateSync(Buffer.from("commit 0\0"));
+
+  // Spec: P.Rel.NoCorruption (B′, step 8): a linked object with WRONG bytes and NO trusted source (a commit: neither work tree nor index can rebuild it) is refused; the origin's bytes and inode are
+  // unchanged, the repo's link stays, the branch does not move, nothing is copied into the repo.
+  it("a linked object with wrong bytes and no trusted source: refused, the origin's bytes and inode are unchanged", async () => {
+    const t = await primed();
+    const wrong = otherCommitBytes();
+    const { Pp, O } = plantParentLink(t, wrong);
+    const before = stat(O);
+    const r = await save(t);
+    expect(r.ok, "the bytes do not match the name and no source can make a checked copy").toBe(false);
+    expect(r.reason).toMatch(/hard-linked/);
+    expect(r.reason).toMatch(/no good copy/);
+    expect(gitIn(t.proj, ["rev-parse", "HEAD"])).toBe(t.P);
+    const after = stat(O);
+    expect(after.bytes).toBe(before.bytes);
+    expect(after.mtimeNs).toBe(before.mtimeNs);
+    expect(after.ino).toBe(before.ino);
+    expect(after.nlink).toBe(2n); // nothing of the repo was changed
+    expectHardLinked(Pp, O);
+    expect(fs.readFileSync(O).equals(wrong)).toBe(true);
+    expect(fs.readdirSync(path.dirname(Pp)).filter((n) => n.startsWith("tmp_obj_gilb")), "no temp file is left").toEqual([]);
+  });
+
+  // Spec: P.Rel.NoCorruption (B′, step 8, second case): the same wrong-bytes link where a trusted source EXISTS (the unchanged blob's work-tree file): healed from the work tree, the save goes on,
+  // the repo's name is a new file of link count 1, and the origin keeps its (wrong) bytes, mtime and inode.
+  it("a linked object with wrong bytes and a trusted source (the work-tree file): healed, the origin is untouched", async () => {
+    const t = await primed();
+    const F = foreignFile(t);
+    backdate(F);
+    fs.rmSync(t.Ap);
+    fs.linkSync(F, t.Ap);
+    expectHardLinked(t.Ap, F);
+    const before = stat(F);
+    const r = await save(t);
+    healedOk(r);
+    const after = stat(F);
+    expect(after.bytes).toBe(before.bytes);
+    expect(after.mtimeNs).toBe(before.mtimeNs);
+    expect(after.ino).toBe(before.ino);
+    expect(fs.lstatSync(t.Ap).nlink).toBe(1);
+    expect(fs.lstatSync(t.Ap).isFile()).toBe(true);
+    expect(fsckOk(t.proj)).toBe(true);
+    expect(plainGit(t.proj, ["show", "HEAD:a.txt"])).toBe("alpha\n");
+  });
+
+  // Spec: P.Rel.NoCorruption (B′, step 9): the object's path is a SYMLINK to an outside file holding the object's own correct bytes, and no trusted source exists (the parent commit): the link is never
+  // opened or followed, so the save is refused and the target keeps its bytes, mtime, inode and link count.
+  it.skipIf(skipSymlink)("the object's path is a symlink to a file with its own bytes: refused, the target is untouched", async () => {
+    const t = await primed();
+    const Pp = objPath(t.proj, t.P);
+    const O = path.join(t.out, "target-of-link");
+    fs.copyFileSync(Pp, O);
+    fs.chmodSync(O, 0o644);
+    fs.rmSync(Pp);
+    fs.symlinkSync(O, Pp);
+    backdate(O);
+    expectSymlinkTo(Pp, O); // the plant is in place
+    const bytes = fs.readFileSync(O);
+    const before = stat(O);
+    const r = await save(t);
+    expect(r.ok, "a link is never followed, so no checked copy exists").toBe(false);
+    expect(gitIn(t.proj, ["rev-parse", "HEAD"])).toBe(t.P);
+    const after = stat(O);
+    expect(after.bytes).toBe(before.bytes);
+    expect(after.mtimeNs).toBe(before.mtimeNs);
+    expect(after.ino).toBe(before.ino);
+    expect(after.nlink).toBe(1n);
+    expect(fs.readFileSync(O).equals(bytes)).toBe(true);
+    expect(fs.lstatSync(Pp, { throwIfNoEntry: false })?.nlink ?? 1, "the repo's name is not the target's file").toBeGreaterThanOrEqual(1);
+    expect(fs.readdirSync(path.dirname(Pp)).filter((n) => n.startsWith("tmp_obj_gilb")), "no temp file is left").toEqual([]);
+  });
+
+  // Spec: P.Rel.NoCorruption (B′, step 10): the origin's content changes AFTER the bridge opened it and BEFORE it reads it (a test-only hook between open and read writes other bytes into the same file,
+  // so the handle reads the swapped bytes). The bytes no longer hash to the name: refused, not copied into the repo, the link stays, and the bridge wrote nothing to the origin (it holds exactly the swap).
+  it("the origin's content changes between open and read: the hash fails, refused, the swapped bytes are not copied", async () => {
+    const t = await primed();
+    const Pp = objPath(t.proj, t.P);
+    const O = path.join(t.out, "copy-of-parent-commit");
+    fs.copyFileSync(Pp, O);
+    fs.chmodSync(O, 0o644);
+    fs.rmSync(Pp);
+    fs.linkSync(O, Pp);
+    backdate(O);
+    expectHardLinked(Pp, O);
+    const swapped = otherCommitBytes();
+    const seen = [];
+    const r = await saveTurnToGit({
+      folder: t.proj, summary: "save", turnId: "t-swap", env: process.env, privateDir: t.priv,
+      afterObjectOpen: (f) => {
+        seen.push(f);
+        fs.writeFileSync(O, swapped); // the same file (one inode), other bytes
+      },
+    });
+    expect(seen, "the hook ran for the linked object, between open and read").toEqual([Pp]);
+    expect(r.ok, "the swapped bytes do not hash to the name").toBe(false);
+    expect(r.reason).toMatch(/hard-linked/);
+    expect(gitIn(t.proj, ["rev-parse", "HEAD"])).toBe(t.P);
+    expect(fs.readFileSync(O).equals(swapped), "the bridge wrote nothing to the origin").toBe(true);
+    expectHardLinked(Pp, O); // not re-owned
+    expect(fs.readFileSync(Pp).equals(swapped)).toBe(true);
+    expect(fs.lstatSync(Pp).nlink).toBe(2);
+    expect(fs.readdirSync(path.dirname(Pp)).filter((n) => n.startsWith("tmp_obj_gilb")), "no temp file is left").toEqual([]);
+  });
 
   // Spec: P.Rel.NoCorruption (D-R7-1): a pack file with link count above 1 is refused, never copied, and nothing at all is changed.
   it("a pack hard-linked to an outside file: refused with nothing changed (not copied), the outside file keeps its mtime", async () => {

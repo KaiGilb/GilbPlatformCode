@@ -7484,16 +7484,106 @@ function looseBlobFileFor(id, body, algo) {
     return crypto.createHash(algo).update(raw).digest("hex") === id ? deflateSync(raw) : null;
 }
 /**
+ * B′: takes a loose object whose file has a link count above 1 (a hard link: it may be the very file of a foreign repo or of a file outside the repo)
+ * out of that sharing WITHOUT writing to it. ONE handle is used: the file is opened once with O_NOFOLLOW (where the system has it; on Windows a symlink or
+ * junction is refused by lstat first), fstat on that handle must say a plain file, and the bytes are read ONCE from that handle. They are inflated and the
+ * header (type, length) and the hash must equal the object's own name; only then are those same bytes written to a NEW private file in the same folder
+ * (O_EXCL, mode 0444), flushed, and renamed over the name. A rename replaces the name, not the file it pointed at, so the other file keeps its bytes
+ * and mtime. The result must be a new file of link count 1. Any mismatch, error, short read or non-plain file returns why (the caller heals the object from
+ * the work tree or the index, or refuses); the temp file is removed; nothing is ever written through the link. Null: done.
+ */
+function reownLinkedLooseObject(file, id, algo, afterOpen) {
+    const pre = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!pre || pre.isSymbolicLink() || !pre.isFile())
+        return "is not a plain file"; // Windows has no O_NOFOLLOW: this is its refusal of a symlink or junction
+    let fd;
+    try {
+        fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    }
+    catch {
+        return "is a link or cannot be opened safely";
+    }
+    let compressed;
+    let nlink;
+    try {
+        afterOpen?.(file); // TEST-ONLY hook: nothing in production passes it
+        const st = fs.fstatSync(fd);
+        if (!st.isFile())
+            return "is not a plain file";
+        if (st.ino !== pre.ino || st.dev !== pre.dev)
+            return "was swapped while it was opened";
+        nlink = st.nlink;
+        compressed = Buffer.alloc(st.size);
+        let got = 0;
+        while (got < compressed.length) {
+            const n = fs.readSync(fd, compressed, got, compressed.length - got, got);
+            if (n === 0)
+                break;
+            got += n;
+        }
+        if (got !== compressed.length)
+            return "could not be read whole";
+        const end = fs.fstatSync(fd); // the same file, unchanged by anyone while it was read
+        if (end.size !== st.size || end.mtimeMs !== st.mtimeMs || end.ino !== st.ino || end.dev !== st.dev)
+            return "changed while it was read";
+    }
+    catch {
+        return "could not be read";
+    }
+    finally {
+        fs.closeSync(fd);
+    }
+    let raw;
+    try {
+        raw = inflateSync(compressed, { maxOutputLength: LOOSE_INFLATE_MAX });
+    }
+    catch {
+        return "is hard-linked and cannot be read as a git object";
+    }
+    const bad = inflatedObjectProblem(raw, id, algo);
+    if (bad)
+        return `is hard-linked to another file (link count ${nlink}) and ${bad}`;
+    const tmp = path.join(path.dirname(file), `tmp_obj_gilb${crypto.randomBytes(6).toString("hex")}`);
+    try {
+        const wfd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o444);
+        try {
+            fs.writeSync(wfd, compressed);
+            fs.fsyncSync(wfd);
+        }
+        finally {
+            fs.closeSync(wfd);
+        }
+        try {
+            moveObjectFile(tmp, file); // `file` has a link count above 1, so its mode (the other file's) is not touched
+        }
+        catch (e) {
+            // Windows will not rename over a read-only file: its bytes were just proved good and are held in the new file, so the name goes first.
+            if (!["EPERM", "EACCES", "EEXIST"].includes(String(e.code)))
+                throw e;
+            removeObjectFile(file);
+            moveObjectFile(tmp, file);
+        }
+    }
+    catch {
+        fs.rmSync(tmp, { force: true });
+        return "is hard-linked to another file and could not be re-written as its own";
+    }
+    const after = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (after && after.isFile() && after.nlink === 1 && after.ino !== pre.ino)
+        return null;
+    return "is still hard-linked after it was re-written";
+}
+/**
  * D4c sweep: BEFORE any git call that can write or freshen an object (git writes the mtime of an object it finds already there, and
  * through a hard link that is a write outside the repo), lstat every file under objects/xx/ and objects/pack/.
  *  - not a plain file (a link, junction, pipe, device, folder): a problem; the name of a loose one may be removed, a pack file's never;
- *  - a loose object with a link count above 1: a problem, WITHOUT opening it (B, the hard-link rule: a linked file's bytes are never read,
- *    reused or written through; it may be a file of a foreign repo or outside the repo). The caller heals it with a fresh copy made from a
- *    trusted source and hashed back to the name, renamed over it, or refuses when no checked copy can be made;
+ *  - a loose object with a link count above 1: re-owned when one checked read of one handle shows its bytes ARE the object named (B′, see
+ *    reownLinkedLooseObject); otherwise a problem {linked}. The caller heals that with a fresh copy made from a trusted source (work tree,
+ *    index, alternate) and hashed back to the name, renamed over it, or refuses when no checked copy can be made;
  *  - a .pack, .idx or .rev with a link count above 1: a problem, never copied (a pack can be gigabytes, and it is not the bridge's to rewrite).
- * It only looks (lstat); it runs no git and reads no object. Returns what it found; the caller decides.
+ * It only looks (lstat) and re-owns; it runs no git. Returns what it found; the caller decides.
  */
-export function sweepObjectFiles(gitDir, algo, max = GIT_DIR_SCAN_MAX) {
+export function sweepObjectFiles(gitDir, algo, max = GIT_DIR_SCAN_MAX, afterOpen) {
     const problems = [];
     const restLen = algo === "sha256" ? 62 : 38;
     let seen = 0;
@@ -7534,7 +7624,9 @@ export function sweepObjectFiles(gitDir, algo, max = GIT_DIR_SCAN_MAX) {
             }
             if (!isObjectName || st.nlink <= 1)
                 continue; // git's temp files (tmp_obj_…) are not objects; a file of link count 1 is its own
-            problems.push({ file, id: xx + name, why: `is hard-linked to another file (link count ${st.nlink}); its bytes are not read`, removable: true, linked: true });
+            const why = reownLinkedLooseObject(file, xx + name, algo, afterOpen);
+            if (why !== null)
+                problems.push({ file, id: xx + name, why, removable: true, linked: true });
         }
     }
     const packDir = path.join(objects, "pack");
@@ -8473,7 +8565,7 @@ async function saveOnce(o, retried) {
         mark("setup");
         /** What the sweep healed in this pass (hard-linked objects replaced by fresh copies); told in `healed` of the result. */
         const inlineHealed = [];
-        const sweep = sweepObjectFiles(gitDir, objectAlgo);
+        const sweep = sweepObjectFiles(gitDir, objectAlgo, undefined, o.afterObjectOpen);
         mark("sweep");
         if (sweep.problems.length > 0) {
             // A pack file, or a folder where an object should be, is not the bridge's to move: nothing at all is changed.
