@@ -72,7 +72,16 @@ type ErrLike = { code?: string; message?: string; status?: number };
 interface ToolSpec { name: string; description?: string; inputSchema?: unknown }
 /** The answer to one relayed tool call. */
 interface ToolResult { text: string; isError: boolean }
-interface PendingCall { resolve: (r: ToolResult) => void; reject: (e: unknown) => void; name: string; rpcId: unknown }
+interface PendingCall {
+  resolve: (r: ToolResult) => void; reject: (e: unknown) => void; name: string; rpcId: unknown;
+  /** Live turn with a tool context only: the arguments as sent (an attaching page is handed a call no page has claimed yet), and the seq of its `tool_request` event. */
+  args?: string;
+  seq?: number;
+  /** Live turn with a tool context only: the pageId of the one page that claimed this call (POST /v1/tool-claim). Unset while the call waits for a page. */
+  claimedBy?: string;
+  /** The page's own random id of the claim that won (POST /v1/tool-claim `claimId`), so the same page asking again with it (its answer was lost) gets the same 200. */
+  claimId?: string;
+}
 /** One issued pairing secret, kept by the hash of the secret. */
 /**
  * `origin` is the origin every later request must carry (for a relayed pairing, the page behind the relay window). `authOrigin` is the REAL Origin header the
@@ -186,7 +195,19 @@ interface LiveState {
   lastEventAt: number;
   /** Writes one message of the person to the open stdin as a stream-json line; false when stdin is closed or gone. Undefined while no child runs. */
   write?: ((text: string) => boolean) | undefined;
+  /**
+   * Tool calls that survive a reload: what the page that started the job told the bridge it needs to run a platform call (POST /v1/turn `toolContext`).
+   * Memory only: never written to disk, a log or an event, and dropped with the turn. It holds no token and no secret, because every platform request is
+   * still signed by a page as the person. Unset for a page that sent none: that turn's calls are relayed as they were before claims existed.
+   */
+  toolCtx?: ToolContext | undefined;
+  /** The person's texts for this job: the first one, then each one the bridge answered 202 to (recorded before the line goes to the CLI). Only the newest that can ever fit MAX_USER_TEXT are kept. */
+  texts: string[];
+  /** The pages (a page object's random pageId) that read this turn, and when the last stream of one closed (see PAGE_GRACE_MS). */
+  pages: Map<string, { streams: number; timer: ReturnType<typeof setTimeout> | null }>;
 }
+/** What a page needs to run a platform call for a live turn, as it posted it. */
+interface ToolContext { principal: string; fields: { turnId: string; contentVaultIds?: string[]; agent?: string; agentEntry?: string }; userText: string }
 /** How far an allowed WebFetch reaches: this page only, or every page for the rest of the turn. */
 export type WebScope = "once" | "turn";
 export const WEB_SCOPES: WebScope[] = ["once", "turn"];
@@ -5205,6 +5226,17 @@ const LIVE_PROGRESS_EVERY_MS = 5000;
 const LIVE_DIED_SETTLE_MS = 150;
 // Matches the longest hand-off the connector allows (HOP_MAX_MS_BY_ROLE in gilb-connector).
 const TOOL_WAIT_MS = 30 * 60 * 1000;
+/**
+ * How long a page that has no stream open may stay away before the calls it claimed are failed. WHY: a reload leaves the platform call it was running
+ * without anyone to answer it, and the CLI would wait for TOOL_WAIT_MS (30 min). A drop shorter than this (the same pageId back) loses nothing.
+ */
+export const PAGE_GRACE_MS = 60_000;
+/** The most a `toolContext` may weigh as JSON (bytes of text); more is a 400. */
+const TOOL_CONTEXT_MAX = 64 * 1024;
+/** The most the texts of a job are kept at (UTF-16 units): the platform reads at most MAX_USER_TEXT of them, so an older text can never be needed. */
+const TEXTS_KEEP = 24_000;
+/** What the CLI is told when the page that claimed its call has gone and not come back. */
+export const PAGE_GONE_SENTENCE = "The page that ran this call is gone. The call may or may not have run. Check the result on the platform before you repeat it.";
 const MAX_TURNS_AT_ONCE = 4;
 /** How many nested hand-offs one turn may have running at once. */
 export const MAX_HANDOFFS_AT_ONCE = 4;
@@ -5212,6 +5244,43 @@ export const MAX_HANDOFFS_AT_ONCE = 4;
 const PARENT_CALL_ID = /^[0-9a-f]{16}$/;
 /** A page's own reference for a turn it is about to start (POST /v1/turn `clientRef`). */
 const CLIENT_REF = /^[A-Za-z0-9_-]{16,64}$/;
+/** A page object's own random id (POST /v1/turn `pageId`, GET events `page=`, POST /v1/tool-claim): the same spelling as a clientRef. */
+const PAGE_ID = CLIENT_REF;
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+/**
+ * Checks the `toolContext` a page posts with a live turn: exactly the keys principal, fields and userText, the fields turnId (required), contentVaultIds, agent and
+ * agentEntry, and at most TOOL_CONTEXT_MAX bytes as JSON. Nothing else is kept, so nothing a page adds can ride along.
+ * @returns The context, or the sentence for the 400.
+ */
+function checkToolContext(v: unknown): ToolContext | string {
+  const bad = "toolContext is not valid.";
+  if (!isObj(v)) return bad;
+  if (JSON.stringify(v).length > TOOL_CONTEXT_MAX) return "toolContext is too big.";
+  if (Object.keys(v).some((k) => k !== "principal" && k !== "fields" && k !== "userText")) return bad;
+  const { principal, fields, userText } = v;
+  if (typeof principal !== "string" || principal === "" || typeof userText !== "string" || !isObj(fields)) return bad;
+  if (Object.keys(fields).some((k) => k !== "turnId" && k !== "contentVaultIds" && k !== "agent" && k !== "agentEntry")) return bad;
+  if (typeof fields.turnId !== "string" || fields.turnId === "") return bad;
+  if (fields.contentVaultIds !== undefined && !(Array.isArray(fields.contentVaultIds) && fields.contentVaultIds.every((x) => typeof x === "string"))) return bad;
+  if (fields.agent !== undefined && typeof fields.agent !== "string") return bad;
+  if (fields.agentEntry !== undefined && typeof fields.agentEntry !== "string") return bad;
+  return {
+    principal,
+    userText,
+    fields: {
+      turnId: fields.turnId,
+      ...(fields.contentVaultIds !== undefined ? { contentVaultIds: [...fields.contentVaultIds as string[]] } : {}),
+      ...(fields.agent !== undefined ? { agent: fields.agent as string } : {}),
+      ...(fields.agentEntry !== undefined ? { agentEntry: fields.agentEntry as string } : {}),
+    },
+  };
+}
+/** The first `max` UTF-16 units of `t`, never ending on a lone high surrogate. */
+function cutUnits(t: string, max: number): string {
+  if (t.length <= max) return t;
+  const last = t.charCodeAt(max - 1);
+  return t.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
 /** How long a Stop for a clientRef is remembered (ms), and how many per pairing. */
 const CANCELLED_REF_MS = 60_000;
 const CANCELLED_REF_MAX = 100;
@@ -5788,6 +5857,8 @@ export interface BridgeOptions {
   liveInput?: boolean | undefined;
   /** How long the bridge waits, after the CLI is idle (a result, no background task, no input waiting), before it closes the CLI's stdin so the child exits on its own (default 3000 ms). */
   liveCloseGraceMs?: number | undefined;
+  /** How long a page may have no stream open before the tool calls it claimed are failed (default 60000 ms, PAGE_GRACE_MS). Tests make it short. */
+  pageGraceMs?: number | undefined;
   /** A message the CLI has not shown an `init` for within this long no longer counts as waiting (default 30000 ms), so a message the CLI merged into a running turn cannot hold stdin open for good. */
   liveInputStaleMs?: number | undefined;
   /** The bound of one live turn's event log (default 5000 events and 16 MiB). Tests make it small. */
@@ -6616,6 +6687,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   // Background job runtime: code turns keep the CLI session open unless the one-shot way is asked for.
   const liveInputOn = opts.liveInput !== false;
   const liveCloseGraceMs = opts.liveCloseGraceMs ?? LIVE_CLOSE_GRACE_MS;
+  const pageGraceMs = opts.pageGraceMs ?? PAGE_GRACE_MS;
   const liveInputStaleMs = opts.liveInputStaleMs ?? LIVE_INPUT_STALE_MS;
   const hopMaxMs = opts.hopMaxMs ?? HOP_MAX_MS;
   const progressEveryMs = opts.progressEveryMs ?? PROGRESS_EVERY_MS;
@@ -7767,7 +7839,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     return a.allow ? { behavior: "allow", updatedInput: input } : deny(a.message);
   }
 
-  function relayToolCall(turn: Turn, name: string, args: unknown, rpcId?: unknown): Promise<ToolResult> {
+  function relayToolCall(turn: Turn, name: string, args: string, rpcId?: unknown): Promise<ToolResult> {
     return new Promise((resolve, reject) => {
       if (turn.closed) return reject(new Error("The app page left; the turn was cancelled."));
       // One budget for the turn and its hand-offs: past it nothing more is relayed, and the model is told so.
@@ -7803,10 +7875,71 @@ export function createBridge(opts: BridgeOptions = {}) {
         fail(new Error("The app did not answer the tool call in time."));
         cancelCall(turn, id);
       }, TOOL_WAIT_MS);
-      turn.pending.set(id, { resolve: fulfill, reject: fail, name, rpcId });
+      const call: PendingCall = { resolve: fulfill, reject: fail, name, rpcId };
+      turn.pending.set(id, call);
+      if (turn.live?.toolCtx) call.args = args;
       turn.send("tool_request", { id, name, arguments: args });
+      if (turn.live?.toolCtx) call.seq = turn.live.log.last;
     });
   }
+
+  // ---- tool calls that survive a reload (live turns that came with a toolContext) -------------------------------------------
+  /**
+   * A live turn's page reads the turn through one or more streams (the POST /v1/turn response, each GET /v1/turns/:id/events). When the last stream of a
+   * page closes, it has pageGraceMs to come back (the same pageId); if it does not, every call it claimed is failed with PAGE_GONE_SENTENCE. WHY: nobody else
+   * may run a call that page may already have run on the platform, so the only honest end is to tell the CLI. Calls nobody claimed are not touched: they wait for a page.
+   */
+  function pageEntry(L: LiveState, pageId: string) {
+    let e = L.pages.get(pageId);
+    if (!e) { e = { streams: 0, timer: null }; L.pages.set(pageId, e); }
+    return e;
+  }
+  function armPage(turn: Turn, pageId: string) {
+    const L = turn.live;
+    if (!L || !L.toolCtx || turn.closed) return;
+    const e = pageEntry(L, pageId);
+    if (e.streams > 0) return;
+    if (e.timer) clearTimeout(e.timer);
+    e.timer = setTimeout(() => {
+      e.timer = null;
+      if (e.streams > 0 || turn.closed) return;
+      for (const [id, p] of [...turn.pending]) if (p.claimedBy === pageId) failClaimed(turn, id, p);
+      L.pages.delete(pageId);
+    }, pageGraceMs);
+    e.timer.unref();
+  }
+  /** A stream of `pageId` opened on this turn (and closes when `res` does). */
+  function pageStream(turn: Turn, pageId: string, res: ServerResponse) {
+    const L = turn.live;
+    if (!L || !L.toolCtx || pageId === "") return;
+    const e = pageEntry(L, pageId);
+    e.streams += 1;
+    if (e.timer) { clearTimeout(e.timer); e.timer = null; }
+    let done = false;
+    res.on("close", () => {
+      if (done) return;
+      done = true;
+      e.streams -= 1;
+      if (e.streams <= 0) armPage(turn, pageId);
+    });
+  }
+  /** A claimed call whose page is gone: the CLI is told, a hand-off the call asked for is stopped, and a page that comes back later is told to drop it. */
+  function failClaimed(turn: Turn, id: string, p: PendingCall) {
+    stopHandoffFor(turn, id);
+    turn.pending.delete(id);
+    turn.cancelled.add(id);
+    if (turn.cancelled.size > MAX_CANCELLED_KEPT) turn.cancelled.delete(turn.cancelled.values().next().value as string);
+    p.resolve({ text: PAGE_GONE_SENTENCE, isError: true });
+    turn.send("tool_cancelled", { type: "tool_cancelled", id });
+  }
+  /** Keeps a text the person sent into a job (only the newest that can fit what the platform reads). */
+  function recordText(L: LiveState, text: string) {
+    L.texts.push(cutUnits(text, TEXTS_KEEP));
+    let sum = 0;
+    for (let i = 1; i < L.texts.length; i++) sum += L.texts[i]!.length;
+    while (L.texts.length > 2 && sum > TEXTS_KEEP) sum -= L.texts.splice(1, 1)[0]!.length;
+  }
+  const hashOf = (t: string) => crypto.createHash("sha256").update(t).digest("hex");
 
   async function handleMcp(req: IncomingMessage, res: ServerResponse, turnId: string, token: string) {
     // Only the local claude process uses this; a browser must never reach it.
@@ -8390,6 +8523,15 @@ export function createBridge(opts: BridgeOptions = {}) {
     // A random reference the page makes before it posts, so it can Stop a turn it cannot name yet (it has not read `turn_started`).
     if (body.clientRef !== undefined && !(typeof body.clientRef === "string" && CLIENT_REF.test(body.clientRef))) return json(res, 400, { error: "clientRef is not valid." });
     const clientRef = typeof body.clientRef === "string" ? body.clientRef : "";
+    // Tool calls that survive a reload: the page names itself (pageId) and gives the context a platform call needs (toolContext, live turns only). Shape and size are checked here.
+    if (body.pageId !== undefined && !(typeof body.pageId === "string" && PAGE_ID.test(body.pageId))) return json(res, 400, { error: "pageId is not valid." });
+    const pageId = typeof body.pageId === "string" ? body.pageId : "";
+    let toolCtx: ToolContext | undefined;
+    if (body.toolContext !== undefined) {
+      const c = checkToolContext(body.toolContext);
+      if (typeof c === "string") return json(res, 400, { error: c });
+      toolCtx = c;
+    }
     const me = callerKey(req);
     // WHY here and again before the turn is registered: the Stop for this clientRef may have arrived while this request was still being read, or while the folder snapshot ran.
     if (clientRef && refCancelled(me, clientRef)) return json(res, 409, { error: "This turn was stopped.", code: "TurnCancelled" });
@@ -8516,7 +8658,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       ...(clientRef ? { clientRef } : {}),
       // Background job runtime: a code turn keeps its CLI session open, numbers its events and lets the page leave and come back.
       // Only a page that asks for it (`live: true`, a page that can re-attach) gets a live turn; an older page keeps the one-shot turn that ends with its request.
-      ...(isCode && !parent && liveInputOn && body.live === true ? { live: { log: new TurnLog(opts.liveLog?.maxEvents, opts.liveLog?.maxBytes), attached: new Set<ServerResponse>(), bg: new Map<string, string>(), all: new Set<string>(), awaitingResult: false, pending: [], answers: 0, progressAt: -Infinity, cliStopLine: "", stdinClosed: false, resultSeen: false, lastEventAt: now() } satisfies LiveState } : {}),
+      ...(isCode && !parent && liveInputOn && body.live === true ? { live: { log: new TurnLog(opts.liveLog?.maxEvents, opts.liveLog?.maxBytes), attached: new Set<ServerResponse>(), bg: new Map<string, string>(), all: new Set<string>(), awaitingResult: false, pending: [], answers: 0, progressAt: -Infinity, cliStopLine: "", stdinClosed: false, resultSeen: false, lastEventAt: now(), toolCtx, texts: toolCtx ? [toolCtx.userText] : [], pages: new Map() } satisfies LiveState } : {}),
       ...(isCode && !parent && !(liveInputOn && body.live === true) ? { inputQueue: [] as string[] } : {}),
     };
     if (parent) {
@@ -8542,6 +8684,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         };
     turn.send = send;
     L?.attached.add(res);
+    if (L) pageStream(turn, pageId, res);
     send("turn_started", { turnId: turn.id, startedAt: new Date(turn.startedAt).toISOString(), mode: isCode ? "code" : "chat", project: proj ? proj.name : null });
     send("start", { ok: true, turnId: turn.id });
     const beat = setInterval(() => {
@@ -8578,7 +8721,14 @@ export function createBridge(opts: BridgeOptions = {}) {
       signBook?.endTurn(turn.id);
       grantBook?.endTurn(turn.id); // its request_setting count is dropped; a request it made says "turn ended"
       turns.delete(turn.id);
-      if (L) keepLog(turn, L);
+      if (L) {
+        // The tool context and the texts live and die with the turn; a finished job keeps only its event log.
+        for (const e of L.pages.values()) if (e.timer) clearTimeout(e.timer);
+        L.pages.clear();
+        L.toolCtx = undefined;
+        L.texts = [];
+        keepLog(turn, L);
+      }
     };
     res.on("close", () => {
       // A live turn is not the page's: a closed request only detaches the page (it comes back with GET /v1/turns/:id/events). Its ends are Stop, its own end,
@@ -8811,6 +8961,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     const raw = url.searchParams.get("after");
     const after = raw === null || raw === "" ? 0 : Number(raw);
     if (!Number.isInteger(after) || after < 0) return json(res, 400, { error: "after must be a whole number from 0." });
+    const pageRaw = url.searchParams.get("page");
+    if (pageRaw !== null && !PAGE_ID.test(pageRaw)) return json(res, 400, { error: "page is not valid." });
     const me = callerKey(req);
     const t = turns.get(id);
     const live = t && t.live && !t.closed && t.owner === me ? t.live : null;
@@ -8819,9 +8971,17 @@ export function createBridge(opts: BridgeOptions = {}) {
     // The same answer for every turn that is not there for this pairing, so a pairing learns nothing about another's turns.
     if (!log) return json(res, 404, { error: "This job ended: the bridge restarted, or its events were already read.", code: "TurnGone" });
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+    // WHY: with nothing to replay and no context to name, no byte is written, and node holds the headers back until the first one (a keepalive, 10 s later): the page's fetch would not resolve.
+    res.flushHeaders();
     log.ack(after); // the page says it has everything up to `after`
+    // A turn with a tool context first tells the page WHOSE context it holds (a hash, never the principal): a page of another person must not claim its calls. Not a numbered event.
+    if (live?.toolCtx) res.write(`event: tool_principal\ndata: ${JSON.stringify({ principalHash: hashOf(live.toolCtx.principal) })}\n\n`);
     for (const f of log.since(after)) res.write(f);
-    if (live) {
+    if (live && t) {
+      // A call no page has claimed yet is handed to the page again, even when its event is at or below `after`: the claim is what stops a second run.
+      // A call whose event the replay just wrote is not written twice.
+      if (live.toolCtx) for (const [cid, p] of t.pending) if (p.claimedBy === undefined && p.seq !== undefined && p.seq <= after) res.write(`event: tool_request\ndata: ${JSON.stringify({ id: cid, name: p.name, arguments: p.args ?? "{}" })}\n\n`);
+      if (pageRaw !== null) pageStream(t, pageRaw, res);
       live.attached.add(res);
       res.on("close", () => live.attached.delete(res));
       return;
@@ -8848,7 +9008,13 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (t.cancelRequested) return json(res, 409, { error: "This turn is being stopped.", code: "TurnEnding" });
     if (updating()) return json(res, 409, UPDATING);
     if (t.live) {
-      if (!t.live.write?.(body.text)) return json(res, 409, { error: "This job is ending. Send the message as a new message.", code: "TurnEnding" });
+      // The text is kept BEFORE its line is written: a platform call the CLI makes right after it is judged by a userText that holds it.
+      const kept = t.live.toolCtx !== undefined;
+      if (kept) recordText(t.live, body.text);
+      if (!t.live.write?.(body.text)) {
+        if (kept) t.live.texts.pop();
+        return json(res, 409, { error: "This job is ending. Send the message as a new message.", code: "TurnEnding" });
+      }
       return json(res, 202, { ok: true });
     }
     if (t.inputQueue) {
@@ -9768,7 +9934,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // The next use after code mode was switched off: check the saved folder again (a paired caller only, so an unpaired hello does no work on disk).
       if (paired) recheckSavedFolder();
       return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: filesOnlyFor(accessMode) ? { search: false, fetch: "off" } : { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] }, git: { save: true, push: false } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
-  ...(hasSecret(req, origin) ? { update: await updateHello(), ...(liveInputOn ? { liveTurns: true } : {}), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
+  ...(hasSecret(req, origin) ? { update: await updateHello(), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
     }
     if (req.method === "POST" && url.pathname === "/v1/pair") {
       if (pairLockLevel > 0 && now() - pairLastFailureAt >= PAIR_LOCK_DECAY_MS) pairLockLevel = 0;
@@ -9909,6 +10075,33 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       if (req.method === "POST" && url.pathname.startsWith("/v1/settings/")) return handleSettings(req, res, url.pathname);
       if (req.method === "POST" && url.pathname.startsWith("/v1/actions/")) return handleActions(req, res, url.pathname);
+      if (req.method === "POST" && url.pathname === "/v1/tool-claim") {
+        let body;
+        try {
+          body = await readBody(req);
+        } catch (e) {
+          return json(res, (e as ErrLike).status ?? 400, { error: (e as ErrLike).message });
+        }
+        if (typeof body.turnId !== "string" || typeof body.id !== "string" || typeof body.pageId !== "string" || !PAGE_ID.test(body.pageId)) return json(res, 400, { error: BAD_REQUEST });
+        const turn = turns.get(body.turnId);
+        const L = turn?.live;
+        const p = turn?.pending.get(body.id);
+        // The same owner rule as /v1/tool-result: another pairing's turn is answered like an unknown one. A turn without a tool context has no claims.
+        if (!turn || !L || !L.toolCtx || turn.owner !== callerKey(req) || !p) return json(res, 404, { error: "No such tool call is waiting." });
+        if (body.claimId !== undefined && !(typeof body.claimId === "string" && PAGE_ID.test(body.claimId))) return json(res, 400, { error: BAD_REQUEST });
+        const claimAnswer = () => json(res, 200, { toolContext: { principal: L.toolCtx!.principal, fields: L.toolCtx!.fields, userText: L.toolCtx!.userText }, texts: [...L.texts] });
+        // ONE page runs one call, once: a second claim (another page, or the same page with another claimId) never runs it twice.
+        // The one exception is the SAME page with the SAME claimId while the call is still pending: its answer was lost on the way, and it gets the same answer again (idempotent).
+        if (p.claimedBy !== undefined) {
+          if (body.claimId !== undefined && p.claimId === body.claimId && p.claimedBy === body.pageId) return claimAnswer();
+          return json(res, 409, { error: "This tool call is already taken by a page." });
+        }
+        p.claimedBy = body.pageId;
+        if (typeof body.claimId === "string") p.claimId = body.claimId;
+        // A page that claims without any stream open (its streams closed since) still has the grace to answer.
+        if ((L.pages.get(body.pageId)?.streams ?? 0) === 0) armPage(turn, body.pageId);
+        return claimAnswer();
+      }
       if (req.method === "POST" && url.pathname === "/v1/tool-result") {
         let body;
         try {
@@ -9923,6 +10116,8 @@ export function createBridge(opts: BridgeOptions = {}) {
         if (turn && turn.owner !== callerKey(req)) return json(res, 404, { error: "No such tool call is waiting." });
         if (turn && !p && turn.cancelled.has(body.id)) return json(res, 200, { ignored: true, reason: "cancelled" });
         if (!turn || !p) return json(res, 404, { error: "No such tool call is waiting." });
+        // A live turn with claims takes the answer only from the page that claimed the call; any other answer leaves the call waiting.
+        if (turn.live?.toolCtx && (typeof body.pageId !== "string" || body.pageId !== p.claimedBy)) return json(res, 409, { error: "This tool call was not claimed by this page." });
         turn.pending.delete(body.id);
         p.resolve({ text: typeof body.result === "string" ? body.result : JSON.stringify(body.result ?? null), isError: body.isError === true });
         return json(res, 200, { ok: true });

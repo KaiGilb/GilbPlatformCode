@@ -13,6 +13,9 @@
  *   {"cmd":"stderr","text":"..."}     write to the error output (the CLI's "stopping them" line goes there)
  *   {"cmd":"spawn"}                   start a real `sleep 600` and a trap child in this process group; their pids go to the log
  *   {"cmd":"exit","code":1}           exit with this code;  {"cmd":"kill","signal":"SIGKILL"}   signal itself
+ *   {"cmd":"mcp","ref":"c1","tool":"list_vaults","arguments":{}}   act as the CLI calling one of the turn's platform tools over the --mcp-config server (like fake-claude.mjs
+ *                                    does); the answer is logged as {event:"mcp-result", ref, reply}. Several may be open at once. Batch T1 (tools that survive a reload).
+ * FAKE_STREAM_NESTED_HANG=1: a run that is NOT stream-json input (a hand-off's nested turn) logs {event:"nested", pid} and stays alive until it is killed.
  * Automatic replies: the first stdin line answers "started" (and announces one background agent when FAKE_STREAM_FIRST=bg); every later line answers
  * `reply:<its text>`. FAKE_STREAM_MANUAL=1 turns the automatic replies off (the test sends every line itself).
  */
@@ -39,6 +42,13 @@ log({ event: "run", argv, pid: process.pid, cwd: process.cwd(), inputFormat: arg
 // FAKE_STREAM_IGNORETERM=1: a claude that does not leave on SIGTERM, so only what the bridge sends the whole group (or its SIGKILL) ends it.
 process.on("SIGTERM", () => { log({ event: process.env.FAKE_STREAM_IGNORETERM === "1" ? "sigterm-ignored" : "sigterm" }); if (process.env.FAKE_STREAM_IGNORETERM !== "1") process.exit(143); });
 
+// A hand-off's nested turn is a plain `claude -p` run: with this on it stays until the bridge stops it, so a test can look at its pid.
+if (process.env.FAKE_STREAM_NESTED_HANG === "1" && arg("--input-format") !== "stream-json") {
+  log({ event: "nested", pid: process.pid });
+  process.stdin.resume();
+  setInterval(() => {}, 1000);
+}
+
 const init = () => {
   const pm = arg("--permission-mode") === "manual" ? "default" : arg("--permission-mode") ?? "acceptEdits";
   out({ type: "system", subtype: "init", cwd: process.cwd(), session_id: sessionId, tools: ["mcp__gilb__list_vaults"], mcp_servers: [{ name: "gilb", status: "connected" }], model: "fake-model", permissionMode: pm, apiKeySource: "none" });
@@ -51,7 +61,25 @@ const emitLine = (l) => {
   if (o.subtype === "background_tasks_changed") bgOpen = o.tasks.length;
   out(o);
 };
-const maybeExit = () => { if (exitWhenFree && bgOpen === 0) setTimeout(() => process.exit(0), 20); };
+const hangs = process.env.FAKE_STREAM_NESTED_HANG === "1" && arg("--input-format") !== "stream-json";
+const maybeExit = () => { if (!hangs && exitWhenFree && bgOpen === 0) setTimeout(() => process.exit(0), 20); };
+
+// The CLI as an MCP client of the bridge's per-turn server (the URL is in --mcp-config).
+const mcpUrl = (() => { try { return JSON.parse(arg("--mcp-config") ?? "{}").mcpServers?.gilb?.url; } catch { return undefined; } })();
+let mcpReady = null;
+const rpc = async (method, params, id) =>
+  (await fetch(mcpUrl, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) })).json();
+let mcpId = 100;
+const mcpCall = async (c) => {
+  try {
+    mcpReady ??= rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fake", version: "0" } }, 1);
+    await mcpReady;
+    const r = await rpc("tools/call", { name: c.tool, arguments: c.arguments ?? {} }, mcpId++);
+    log({ event: "mcp-result", ref: c.ref, reply: r.result ?? r.error });
+  } catch (e) {
+    log({ event: "mcp-result", ref: c.ref, reply: { error: String(e) } });
+  }
+};
 
 let n = 0;
 let buf = "";
@@ -75,6 +103,8 @@ process.stdin.on("data", (d) => {
   }
 });
 process.stdin.on("end", () => {
+  // A prompt written without a final newline (a hand-off's nested turn is `claude -p` with the prompt on stdin) is still one message.
+  if (buf.trim()) process.stdin.emit("data", "\n");
   log({ event: "stdin-end", bgOpen });
   exitWhenFree = true;
   maybeExit();
@@ -100,7 +130,8 @@ if (ctl) {
         const sleeper = spawn("sleep", ["600"], { stdio: "ignore" });
         const trap = spawn(process.execPath, ["-e", `process.on("SIGTERM",()=>{require("fs").appendFileSync(${JSON.stringify(logPath ?? "/dev/null")},JSON.stringify({event:"grandchild-sigterm",pid:process.pid})+"\\n");process.exit(0)});require("fs").appendFileSync(${JSON.stringify(logPath ?? "/dev/null")},JSON.stringify({event:"grandchild-ready",pid:process.pid})+"\\n");setInterval(()=>{},1000)`], { stdio: "ignore" });
         log({ event: "grandchildren", sleepPid: sleeper.pid, trapPid: trap.pid });
-      } else if (c.cmd === "exit") process.exit(c.code ?? 0);
+      } else if (c.cmd === "mcp") void mcpCall(c);
+      else if (c.cmd === "exit") process.exit(c.code ?? 0);
       else if (c.cmd === "kill") process.kill(process.pid, c.signal);
     }
     maybeExit();

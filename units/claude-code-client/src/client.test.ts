@@ -668,7 +668,9 @@ describe("sendClaudeCodeTurn", () => {
       await tick();
       const byId = Object.fromEntries(r.results.map((x) => [x.id, x]));
       expect(byId.bad1).toMatchObject({ isError: true });
-      expect(String(byId.bad1!.result)).toContain("platform exploded");
+      // T1d: a platform request that died after it was sent (the stub throws a TypeError) is "no answer, may or may not have run", not the browser's own error text.
+      expect(String(byId.bad1!.result)).toContain("The call may or may not have run");
+      expect(String(byId.bad1!.result)).not.toContain("platform exploded");
       expect(byId.good1).toMatchObject({ isError: false });
       r.live.emit("message", { content: "ok", model: "m" });
       r.live.end();

@@ -620,6 +620,11 @@ describe("preview: ports from other services (F3)", () => {
 
 describe("preview: a start in flight when a close comes (F4)", () => {
   const settle = async (port, what) => { await sleep(150); expect(await nothingAt(port), what).toBe(true); };
+  // WHY wait: a workspace switch answers BEFORE its clean-up is over (switchTo runs `void closeAllPreviews()`), so a preview that had just started is removed a moment after
+  // the response. Measured on macOS 2026-12-02 (.sonnet-runs/bg-live/x1/probeB.log): the snapshot folder was still there at the response 30 of 30 times and gone 0-2 ms later;
+  // a Windows runner removes a folder slower (the 2026-12-02 CI failure "switch 3" and the 2026-11-29 one). The promise is "removed", not "removed before the answer",
+  // so the wait is bounded (10 s) and the assertion stays: a folder that never goes still fails.
+  const snapsGone = async () => { for (let t = 0; t < 10_000 && snaps().length > 0; t += 20) await sleep(20); return snaps(); };
   it("leaves no listener after closeBridge, unpair or a workspace switch, 30 times each", async () => {
     // Spec: H1a.F4 — a start that ends after a close never listens (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild)
     for (const kind of ["close", "unpair", "switch"]) {
@@ -636,7 +641,7 @@ describe("preview: a start in flight when a close comes (F4)", () => {
         };
         await Promise.all([open("app").catch(() => null), act()]);
         await settle(port, `${kind} ${i}`);
-        expect(snaps(), `${kind} ${i}`).toEqual([]);
+        expect(await snapsGone(), `${kind} ${i}`).toEqual([]);
         if (kind === "close") bridge = undefined;
         else await bridge.close();
         bridge = undefined;
