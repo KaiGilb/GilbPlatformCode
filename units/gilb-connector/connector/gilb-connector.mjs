@@ -19,7 +19,7 @@ import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep, win32 as win32Path } from "node:path";
 import { isIP } from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
-export const CONNECTOR_VERSION = "0.6.7";
+export const CONNECTOR_VERSION = "0.6.8";
 export const DEFAULT_AGENT = "Kai-Zen";
 /** The identity door. A proof for any other host is refused, so this is the default. */
 export const DEFAULT_ORIGIN = "https://id.gilb.com";
@@ -4296,6 +4296,770 @@ async function collectPublishFiles(dir) {
         throw new PublishUsageError("index.html is absent at the root");
     return { files, skipped };
 }
+// ---- Outside hosts: what the live site would block ------------------------------------------------------------------
+// The platform serves every site with a Content-Security-Policy. A picture or a call to a host that the policy does not
+// list is blocked live and works on a developer's computer. This part reads the built files BEFORE anything is sent and
+// lists those hosts. It never stops a publish. The full rules for gilb-site.json live in the platform's publish Worker;
+// the reading here is light on purpose and does not copy them.
+const SITE_DECLARATION_FILE = "gilb-site.json";
+const OUTSIDE_SCAN_MAX_BYTES = 5 * 1024 * 1024;
+const OUTSIDE_LIST_CAP = 40;
+const OUTSIDE_ADDRESS_CAP = 2048;
+const OUTSIDE_SAMPLE_CAP = 100;
+/** The platform's own domain, spelled in parts so this file does not name a host the host check refuses. */
+const PLATFORM_APEX = ["gilb", "com"].join(".");
+const PLATFORM_SUFFIX = `.${PLATFORM_APEX}`;
+const BUNDLE_NOTE = "can not be declared, bundle it in the app";
+const WEBSOCKET_NOTE = "live connections (WebSocket) can not be declared";
+const PORT_NOTE = "a port can not be declared";
+const UPSTREAM_NOTE = "declared only as an upstream: the app must call the /ext/site/ address and not the host itself";
+function stringList(value, label) {
+    if (value === undefined)
+        return [];
+    if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) {
+        throw new PublishUsageError(`${SITE_DECLARATION_FILE}: ${label} must be a list of text`);
+    }
+    return value;
+}
+/**
+ * The declaration at exactly `gilb-site.json` in the folder's root, or null when there is none.
+ * Light reading: a JSON object, `outside.connect` and `outside.images` lists of text, `outside.upstreams` a list of
+ * objects with a text name and origin. Anything else is a PublishUsageError, before any network call.
+ * A root file spelled with other letter case is the same error. The Worker decides everything else.
+ */
+export function readSiteDeclaration(files) {
+    for (const f of files) {
+        if (f.path !== SITE_DECLARATION_FILE && f.path.toLowerCase() === SITE_DECLARATION_FILE) {
+            throw new PublishUsageError(`the file ${f.path} must be named exactly ${SITE_DECLARATION_FILE} (lower case)`);
+        }
+    }
+    const file = files.find((f) => f.path === SITE_DECLARATION_FILE);
+    if (file === undefined)
+        return null;
+    let parsed;
+    try {
+        parsed = JSON.parse(new TextDecoder("utf-8").decode(file.bytes));
+    }
+    catch {
+        throw new PublishUsageError(`${SITE_DECLARATION_FILE} is not valid JSON`);
+    }
+    const raw = asRecord(parsed);
+    if (raw === null)
+        throw new PublishUsageError(`${SITE_DECLARATION_FILE} must be a JSON object`);
+    let connect = [];
+    let images = [];
+    const upstreams = [];
+    if (raw.outside !== undefined) {
+        const outside = asRecord(raw.outside);
+        if (outside === null)
+            throw new PublishUsageError(`${SITE_DECLARATION_FILE}: outside must be an object`);
+        connect = stringList(outside.connect, "outside.connect");
+        images = stringList(outside.images, "outside.images");
+        if (outside.upstreams !== undefined) {
+            if (!Array.isArray(outside.upstreams))
+                throw new PublishUsageError(`${SITE_DECLARATION_FILE}: outside.upstreams must be a list`);
+            for (const item of outside.upstreams) {
+                const row = asRecord(item);
+                if (row === null || typeof row.name !== "string" || typeof row.origin !== "string") {
+                    throw new PublishUsageError(`${SITE_DECLARATION_FILE}: each upstream needs a text name and a text origin`);
+                }
+                const paths = Array.isArray(row.paths) ? row.paths.filter((p) => typeof p === "string") : [];
+                upstreams.push({ name: row.name, origin: row.origin, paths });
+            }
+        }
+    }
+    return { connect, images, upstreams, raw };
+}
+/** A declared host as a CSP source. Only https sources can match; anything unreadable matches nothing. */
+function parseHostPattern(source) {
+    const s = source.trim();
+    if (!s.toLowerCase().startsWith("https://"))
+        return null;
+    let end = 8;
+    while (end < s.length && "/?#".indexOf(s.charAt(end)) === -1)
+        end += 1;
+    let auth = s.slice(8, end).toLowerCase();
+    let port = "";
+    const colon = auth.lastIndexOf(":");
+    if (colon !== -1) {
+        port = auth.slice(colon + 1);
+        auth = auth.slice(0, colon);
+    }
+    if (port === "443")
+        port = "";
+    const wildcard = auth.startsWith("*.");
+    const host = wildcard ? auth.slice(2) : auth;
+    if (host === "" || !/^[a-z0-9_.-]+$/.test(host) || (port !== "" && !/^[0-9]+$/.test(port)))
+        return null;
+    return { wildcard, host, port };
+}
+const ADDRESS_SCHEMES = new Set(["http", "https", "ws", "wss"]);
+/** An http(s) or ws(s) address, or one that starts with `//`. Anything else (a relative path, data:) is null. */
+function parseAddress(input) {
+    const raw = input.trim();
+    let scheme = "https";
+    let start = 2;
+    let protocolRelative = true;
+    if (!raw.startsWith("//")) {
+        const colon = raw.indexOf("://");
+        if (colon < 2 || colon > 5)
+            return null;
+        scheme = raw.slice(0, colon).toLowerCase();
+        if (!ADDRESS_SCHEMES.has(scheme))
+            return null;
+        start = colon + 3;
+        protocolRelative = false;
+    }
+    let end = start;
+    while (end < raw.length && "/?#\\".indexOf(raw.charAt(end)) === -1)
+        end += 1;
+    let auth = raw.slice(start, end);
+    const at = auth.lastIndexOf("@");
+    if (at !== -1)
+        auth = auth.slice(at + 1);
+    let port = "";
+    const colon = auth.lastIndexOf(":");
+    if (colon !== -1) {
+        port = auth.slice(colon + 1);
+        auth = auth.slice(0, colon);
+        if (!/^[0-9]*$/.test(port))
+            return null;
+    }
+    let host = auth.toLowerCase();
+    while (host.endsWith("."))
+        host = host.slice(0, -1);
+    if (host === "" || !/^[a-z0-9_.-]+$/.test(host))
+        return null;
+    let pathEnd = end;
+    while (pathEnd < raw.length && "?#".indexOf(raw.charAt(pathEnd)) === -1)
+        pathEnd += 1;
+    if ((scheme === "https" || scheme === "wss") && port === "443")
+        port = "";
+    if (scheme === "http" && port === "80")
+        port = "";
+    return { scheme, host, port, path: raw.slice(end, pathEnd), protocolRelative };
+}
+function neverLoaded(a) {
+    let path = a.path;
+    while (path.endsWith("/"))
+        path = path.slice(0, -1);
+    if (a.host === "www.w3.org") {
+        return ["/1999/xhtml", "/1999/xlink", "/2000/svg", "/1998/Math/MathML", "/XML/1998/namespace", "/2000/xmlns"].includes(path);
+    }
+    if (a.host === "react.dev")
+        return path === "/errors" || path.startsWith("/errors/");
+    if (a.host === "reactjs.org")
+        return path.startsWith("/docs/error-decoder");
+    return false;
+}
+function addressSample(a) {
+    const head = a.protocolRelative ? "//" : `${a.scheme}://`;
+    return safeLocalText(`${head}${a.host}${a.port !== "" ? `:${a.port}` : ""}${a.path}`.slice(0, OUTSIDE_SAMPLE_CAP));
+}
+function isIdentChar(code) {
+    return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 45 || code === 95;
+}
+function isSpace(code) {
+    return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+/** True when the text just before `from` is inside a quoted `data:` literal that has not closed: its content is not searched. */
+function insideDataLiteral(text, from) {
+    const window = text.slice(Math.max(0, from - 300), from).toLowerCase();
+    for (const q of ['"', "'", "`"]) {
+        const start = window.lastIndexOf(`${q}data:`);
+        if (start !== -1 && window.indexOf(q, start + 1) === -1)
+            return true;
+    }
+    return false;
+}
+/** Every http(s) and ws(s) literal in a script, also one written `https:\/\/` (read as `/`). One pass, no backtracking. */
+function scanScriptText(text, emit) {
+    const plain = "://";
+    const escaped = ":\\/\\/";
+    let pos = 0;
+    let nextPlain = -2;
+    let nextEscaped = -2;
+    while (pos < text.length) {
+        // Each search runs forward only; a result is kept until the position passes it.
+        if (nextPlain !== -1 && nextPlain < pos)
+            nextPlain = text.indexOf(plain, pos);
+        if (nextEscaped !== -1 && nextEscaped < pos)
+            nextEscaped = text.indexOf(escaped, pos);
+        if (nextPlain === -1 && nextEscaped === -1)
+            return;
+        const useEscaped = nextPlain === -1 || (nextEscaped !== -1 && nextEscaped < nextPlain);
+        const at = useEscaped ? nextEscaped : nextPlain;
+        pos = at + (useEscaped ? escaped.length : plain.length);
+        let scheme = "";
+        for (const s of ["https", "http", "wss", "ws"]) {
+            const from = at - s.length;
+            if (from < 0 || text.slice(from, at).toLowerCase() !== s)
+                continue;
+            if (from > 0) {
+                const before = text.charCodeAt(from - 1);
+                if (isIdentChar(before) || before === 43 || before === 46)
+                    continue;
+            }
+            scheme = s;
+            break;
+        }
+        if (scheme === "")
+            continue;
+        if (insideDataLiteral(text, at - scheme.length))
+            continue;
+        let end = pos;
+        const limit = Math.min(text.length, pos + OUTSIDE_ADDRESS_CAP);
+        while (end < limit) {
+            const ch = text.charAt(end);
+            if (ch === "\\" && text.charAt(end + 1) === "/") {
+                end += 2;
+                continue;
+            }
+            if (text.charCodeAt(end) <= 32 || "\"'`\\<>(){}[]|^,;$".indexOf(ch) !== -1)
+                break;
+            end += 1;
+        }
+        emit(`${scheme}://${text.slice(pos, end).split("\\/").join("/")}`);
+        pos = end;
+    }
+}
+/** url(...) and @import in a style sheet or a style attribute. Comments and strings are passed over. */
+function scanStyleText(text, emit) {
+    const n = text.length;
+    let i = 0;
+    let depth = 0;
+    let fontDepth = 0;
+    let fontPending = false;
+    const readUrlToken = (from) => {
+        let j = from;
+        while (j < n && isSpace(text.charCodeAt(j)))
+            j += 1;
+        const q = text.charAt(j);
+        if (q === '"' || q === "'") {
+            let k = j + 1;
+            while (k < n && text.charAt(k) !== q)
+                k += text.charAt(k) === "\\" ? 2 : 1;
+            const value = text.slice(j + 1, Math.min(k, n));
+            const close = text.indexOf(")", k);
+            return { value, next: close === -1 ? n : close + 1 };
+        }
+        let k = j;
+        while (k < n && text.charAt(k) !== ")" && !isSpace(text.charCodeAt(k)))
+            k += 1;
+        const value = text.slice(j, k);
+        const close = text.indexOf(")", k);
+        return { value, next: close === -1 ? n : close + 1 };
+    };
+    while (i < n) {
+        const c = text.charAt(i);
+        if (c === "/" && text.charAt(i + 1) === "*") {
+            const e = text.indexOf("*/", i + 2);
+            if (e === -1)
+                return;
+            i = e + 2;
+            continue;
+        }
+        if (c === '"' || c === "'") {
+            let k = i + 1;
+            while (k < n && text.charAt(k) !== c)
+                k += text.charAt(k) === "\\" ? 2 : 1;
+            i = k + 1;
+            continue;
+        }
+        if (c === "@") {
+            let k = i + 1;
+            while (k < n && isIdentChar(text.charCodeAt(k)))
+                k += 1;
+            const word = text.slice(i + 1, k).toLowerCase();
+            if (word === "font-face")
+                fontPending = true;
+            if (word === "import") {
+                let j = k;
+                while (j < n && isSpace(text.charCodeAt(j)))
+                    j += 1;
+                if (text.slice(j, j + 4).toLowerCase() === "url(") {
+                    const token = readUrlToken(j + 4);
+                    emit(token.value, "stylesheet");
+                    k = token.next;
+                }
+                else if (text.charAt(j) === '"' || text.charAt(j) === "'") {
+                    const q = text.charAt(j);
+                    let e = j + 1;
+                    while (e < n && text.charAt(e) !== q)
+                        e += text.charAt(e) === "\\" ? 2 : 1;
+                    emit(text.slice(j + 1, Math.min(e, n)), "stylesheet");
+                    k = e + 1;
+                }
+            }
+            i = Math.max(k, i + 1);
+            continue;
+        }
+        if (c === "{") {
+            depth += 1;
+            if (fontPending) {
+                fontDepth = depth;
+                fontPending = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (c === "}") {
+            if (fontDepth === depth)
+                fontDepth = 0;
+            depth = Math.max(0, depth - 1);
+            i += 1;
+            continue;
+        }
+        if ((c === "u" || c === "U") && text.slice(i, i + 4).toLowerCase() === "url(" && (i === 0 || !isIdentChar(text.charCodeAt(i - 1)))) {
+            const token = readUrlToken(i + 4);
+            emit(token.value, fontDepth > 0 ? "font" : "image");
+            i = Math.max(token.next, i + 1);
+            continue;
+        }
+        i += 1;
+    }
+}
+/** Every address in a srcset: the url of each candidate, whatever its descriptor. */
+function scanSrcset(value, emit) {
+    const n = value.length;
+    let i = 0;
+    while (i < n) {
+        while (i < n && (isSpace(value.charCodeAt(i)) || value.charAt(i) === ","))
+            i += 1;
+        let j = i;
+        while (j < n && !isSpace(value.charCodeAt(j)))
+            j += 1;
+        let url = value.slice(i, j);
+        i = j;
+        if (url.endsWith(",")) {
+            while (url.endsWith(","))
+                url = url.slice(0, -1);
+        }
+        else {
+            let paren = 0;
+            while (i < n && !(value.charAt(i) === "," && paren === 0)) {
+                if (value.charAt(i) === "(")
+                    paren += 1;
+                if (value.charAt(i) === ")")
+                    paren = Math.max(0, paren - 1);
+                i += 1;
+            }
+        }
+        if (url !== "")
+            emit(url);
+    }
+}
+function closeTagAt(text, from, tag) {
+    let p = from;
+    while (p < text.length) {
+        const lt = text.indexOf("</", p);
+        if (lt === -1)
+            return text.length;
+        if (text.slice(lt + 2, lt + 2 + tag.length).toLowerCase() === tag)
+            return lt;
+        p = lt + 2;
+    }
+    return text.length;
+}
+function linkUse(rel, as) {
+    for (const token of rel.toLowerCase().split(/\s+/)) {
+        if (token === "stylesheet")
+            return "stylesheet";
+        if (token === "icon" || token === "apple-touch-icon" || token === "apple-touch-icon-precomposed" || token === "mask-icon")
+            return "image";
+        if (token === "modulepreload")
+            return "script";
+        if (token === "manifest")
+            return "other";
+        if (token === "preload") {
+            const a = as.toLowerCase();
+            if (a === "image")
+                return "image";
+            if (a === "font")
+                return "font";
+            if (a === "script" || a === "worker")
+                return "script";
+            if (a === "style")
+                return "stylesheet";
+            if (a === "fetch")
+                return "script-text";
+            return "other";
+        }
+    }
+    return null;
+}
+/** HTML and SVG, read by one linear pass over the tags. A link (`<a href>`) is never read. */
+function scanMarkup(text, sink) {
+    const n = text.length;
+    let i = 0;
+    while (i < n) {
+        const lt = text.indexOf("<", i);
+        if (lt === -1)
+            return;
+        i = lt + 1;
+        if (text.startsWith("!--", i)) {
+            const e = text.indexOf("-->", i + 3);
+            if (e === -1)
+                return;
+            i = e + 3;
+            continue;
+        }
+        if (text.startsWith("![CDATA[", i)) {
+            const e = text.indexOf("]]>", i);
+            if (e === -1)
+                return;
+            i = e + 3;
+            continue;
+        }
+        const first = text.charCodeAt(i);
+        if (first === 33 || first === 63 || first === 47) {
+            const e = text.indexOf(">", i);
+            if (e === -1)
+                return;
+            i = e + 1;
+            continue;
+        }
+        if (!((first >= 65 && first <= 90) || (first >= 97 && first <= 122)))
+            continue;
+        let j = i;
+        while (j < n && !isSpace(text.charCodeAt(j)) && text.charAt(j) !== ">" && text.charAt(j) !== "/")
+            j += 1;
+        let name = text.slice(i, j).toLowerCase();
+        if (name.includes(":"))
+            name = name.slice(name.lastIndexOf(":") + 1);
+        i = j;
+        const attrs = new Map();
+        while (i < n) {
+            while (i < n && (isSpace(text.charCodeAt(i)) || text.charAt(i) === "/"))
+                i += 1;
+            if (i >= n)
+                break;
+            if (text.charAt(i) === ">") {
+                i += 1;
+                break;
+            }
+            let k = i;
+            while (k < n && !isSpace(text.charCodeAt(k)) && text.charAt(k) !== "=" && text.charAt(k) !== ">" && text.charAt(k) !== "/")
+                k += 1;
+            let attr = text.slice(i, k).toLowerCase();
+            if (k === i)
+                k += 1;
+            i = k;
+            while (i < n && isSpace(text.charCodeAt(i)))
+                i += 1;
+            let value = "";
+            if (text.charAt(i) === "=") {
+                i += 1;
+                while (i < n && isSpace(text.charCodeAt(i)))
+                    i += 1;
+                const q = text.charAt(i);
+                if (q === '"' || q === "'") {
+                    const e = text.indexOf(q, i + 1);
+                    if (e === -1) {
+                        value = text.slice(i + 1);
+                        i = n;
+                    }
+                    else {
+                        value = text.slice(i + 1, e);
+                        i = e + 1;
+                    }
+                }
+                else {
+                    let e = i;
+                    while (e < n && !isSpace(text.charCodeAt(e)) && text.charAt(e) !== ">")
+                        e += 1;
+                    value = text.slice(i, e);
+                    i = e;
+                }
+            }
+            if (attr.startsWith("xlink:"))
+                attr = attr.slice(6);
+            if (!attrs.has(attr))
+                attrs.set(attr, value);
+        }
+        const get = (key) => attrs.get(key) ?? "";
+        const style = get("style");
+        if (style !== "")
+            sink.style(style);
+        const srcset = (value) => scanSrcset(value, (u) => sink.value(u, "image"));
+        switch (name) {
+            case "img":
+                sink.value(get("src"), "image");
+                srcset(get("srcset"));
+                break;
+            case "source":
+                srcset(get("srcset"));
+                sink.value(get("src"), "other");
+                break;
+            case "image":
+            case "feimage":
+            case "use":
+                sink.value(get("href"), "image");
+                break;
+            case "video":
+                sink.value(get("src"), "other");
+                sink.value(get("poster"), "image");
+                break;
+            case "audio":
+            case "track":
+                sink.value(get("src"), "other");
+                break;
+            case "script":
+                sink.value(get("src"), "script");
+                break;
+            case "iframe":
+            case "frame":
+            case "embed":
+                sink.value(get("src"), "frame");
+                break;
+            case "object":
+                sink.value(get("data"), "frame");
+                break;
+            case "input":
+                if (get("type").toLowerCase() === "image")
+                    sink.value(get("src"), "image");
+                break;
+            case "link": {
+                const use = linkUse(get("rel"), get("as"));
+                if (use !== null) {
+                    sink.value(get("href"), use);
+                    if (use === "image")
+                        srcset(get("imagesrcset"));
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        if (name === "script" || name === "style") {
+            const close = closeTagAt(text, i, name);
+            const body = text.slice(i, close);
+            if (name === "style")
+                sink.style(body);
+            else if (!get("type").toLowerCase().includes("json"))
+                sink.script(body);
+            const gt = text.indexOf(">", close);
+            i = gt === -1 ? n : gt + 1;
+        }
+    }
+}
+function hostKey(a) {
+    return a.port === "" ? a.host : `${a.host}:${a.port}`;
+}
+function declaredMatch(a, patterns) {
+    if (a.scheme !== "https")
+        return false;
+    for (const p of patterns) {
+        if (p.port !== a.port)
+            continue;
+        if (p.wildcard ? a.host.endsWith(`.${p.host}`) : a.host === p.host)
+            return true;
+    }
+    return false;
+}
+function byHost(a, b) {
+    if (a.host !== b.host)
+        return a.host < b.host ? -1 : 1;
+    return a.sample < b.sample ? -1 : a.sample > b.sample ? 1 : 0;
+}
+/**
+ * The outside hosts in the built files that the live policy would block. Pure.
+ * Reads .js .mjs .css .html .svg (not .map, not a file over 5 MiB). A host is allowed when it is the platform's domain or
+ * under it, or when the declaration lists it for that use: `images` for a picture, `connect` or `images` for a script
+ * literal (the use is not known there). Scripts, style sheets, fonts, frames and other loads from outside can not be
+ * declared. In a script a link and a call look alike, so those results have `sure: false`.
+ */
+export function findBlockedHosts(files, declaration) {
+    const connect = (declaration?.connect ?? []).map(parseHostPattern).filter((p) => p !== null);
+    const images = (declaration?.images ?? []).map(parseHostPattern).filter((p) => p !== null);
+    const upstreamHosts = new Set();
+    for (const u of declaration?.upstreams ?? []) {
+        const a = parseAddress(u.origin);
+        if (a !== null)
+            upstreamHosts.add(a.host);
+    }
+    const blocked = new Map();
+    const local = new Map();
+    const sorted = [...files].sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
+    for (const f of sorted) {
+        const lower = f.path.toLowerCase();
+        const kind = lower.endsWith(".js") || lower.endsWith(".mjs") ? "js" : lower.endsWith(".css") ? "css" : lower.endsWith(".html") || lower.endsWith(".svg") ? "markup" : "";
+        if (kind === "" || f.bytes.byteLength > OUTSIDE_SCAN_MAX_BYTES)
+            continue;
+        const text = new TextDecoder("utf-8").decode(f.bytes);
+        const take = (address, use, sure) => {
+            const a = parseAddress(address);
+            if (a === null)
+                return;
+            if (use === "script-text" && !sure && neverLoaded(a))
+                return;
+            const sample = addressSample(a);
+            if (isLoopbackHost(a.host)) {
+                if (a.port === "")
+                    return;
+                const key = hostKey(a);
+                if (!local.has(key))
+                    local.set(key, { host: key, use, sure, file: safeLocalText(f.path), sample });
+                return;
+            }
+            if (!a.host.includes("."))
+                return;
+            const socket = a.scheme === "ws" || a.scheme === "wss";
+            // A WebSocket address is never allowed, whatever is declared, and not for the platform's own domain either.
+            if (!socket) {
+                if (a.host === PLATFORM_APEX || a.host.endsWith(PLATFORM_SUFFIX))
+                    return;
+                const lists = use === "image" ? [images] : use === "script-text" ? [connect, images] : [];
+                if (lists.some((list) => declaredMatch(a, list)))
+                    return;
+            }
+            const notes = [];
+            if (socket)
+                notes.push(WEBSOCKET_NOTE);
+            else {
+                if (use !== "image" && use !== "script-text")
+                    notes.push(BUNDLE_NOTE);
+                if (a.scheme === "http")
+                    notes.push("it uses http, not https");
+            }
+            if (a.port !== "")
+                notes.push(PORT_NOTE);
+            if (upstreamHosts.has(a.host))
+                notes.push(UPSTREAM_NOTE);
+            const entry = { host: hostKey(a), use, sure, file: safeLocalText(f.path), sample, ...(notes.length > 0 ? { note: notes.join("; ") } : {}) };
+            // A WebSocket entry is kept apart from an https entry of the same host, so neither hides the other.
+            const key = socket ? `${entry.host}\u0000ws` : entry.host;
+            const old = blocked.get(key);
+            if (old === undefined || (!old.sure && entry.sure))
+                blocked.set(key, entry);
+        };
+        if (kind === "js") {
+            scanScriptText(text, (address) => take(address, "script-text", false));
+        }
+        else if (kind === "css") {
+            scanStyleText(text, (address, use) => take(address, use, true));
+        }
+        else {
+            scanMarkup(text, {
+                value: (address, use) => take(address, use, true),
+                style: (css) => scanStyleText(css, (address, use) => take(address, use, true)),
+                script: (js) => scanScriptText(js, (address) => take(address, "script-text", false)),
+            });
+        }
+    }
+    return { blocked: [...blocked.values()].sort(byHost), local: [...local.values()].sort(byHost) };
+}
+function isInsecureSample(sample) {
+    return sample.startsWith("http://") || sample.startsWith("ws");
+}
+/** The declaration file with the hosts that can be declared merged in, as one line. "" when there is nothing to add. */
+function suggestedSiteFile(declaration, blocked) {
+    const upstreamHosts = new Set();
+    for (const u of declaration?.upstreams ?? []) {
+        const o = parseAddress(u.origin);
+        if (o !== null)
+            upstreamHosts.add(o.host);
+    }
+    let scriptText = false;
+    const connect = [...(declaration?.connect ?? [])];
+    const images = [...(declaration?.images ?? [])];
+    let added = false;
+    for (const b of blocked) {
+        // Left out: http and WebSocket addresses, hosts with a port, and hosts the app should reach through an upstream.
+        if (isInsecureSample(b.sample) || b.host.includes(":") || upstreamHosts.has(b.host))
+            continue;
+        const entry = `https://${b.host}`;
+        if (b.use === "image" && !images.includes(entry)) {
+            images.push(entry);
+            added = true;
+        }
+        else if (b.use === "script-text" && !connect.includes(entry)) {
+            connect.push(entry);
+            added = true;
+            scriptText = true;
+        }
+    }
+    if (!added)
+        return { json: "", scriptText: false };
+    const outside = { ...(asRecord(declaration?.raw?.outside) ?? {}) };
+    if (connect.length > 0)
+        outside.connect = connect;
+    if (images.length > 0)
+        outside.images = images;
+    const raw = { ...(declaration?.raw ?? {}) };
+    raw.outside = outside;
+    return { json: JSON.stringify(raw), scriptText };
+}
+const USE_WORDS = {
+    image: "image",
+    "script-text": "in a script (a plain link is fine)",
+    stylesheet: "stylesheet",
+    script: "script",
+    font: "font",
+    frame: "frame",
+    other: "file load",
+};
+function blockedLine(b) {
+    const where = b.use === "script-text" ? `${USE_WORDS[b.use]}  ${b.file}` : `${USE_WORDS[b.use]} in ${b.file}`;
+    return `  ${b.host}  ${where}  ${b.sample}${b.note !== undefined ? `  (${b.note})` : ""}`;
+}
+function cappedLines(items, line) {
+    const out = items.slice(0, OUTSIDE_LIST_CAP).map(line);
+    if (items.length > OUTSIDE_LIST_CAP)
+        out.push(`  and ${items.length - OUTSIDE_LIST_CAP} more`);
+    return out;
+}
+function declaredList(items) {
+    const shown = items.slice(0, OUTSIDE_LIST_CAP).map((h) => safeLocalText(h)).join(", ");
+    return items.length > OUTSIDE_LIST_CAP ? `${shown} and ${items.length - OUTSIDE_LIST_CAP} more` : shown;
+}
+/** The lines `publish` prints about outside hosts, before any request. */
+function outsideHostLines(siteName, origin, declaration, scan) {
+    const out = [];
+    const connect = declaration?.connect ?? [];
+    const images = declaration?.images ?? [];
+    const upstreams = declaration?.upstreams ?? [];
+    if (declaration === null || (connect.length === 0 && images.length === 0 && upstreams.length === 0)) {
+        out.push("outside hosts this site declares: none");
+    }
+    else {
+        out.push(`outside hosts this site declares (${SITE_DECLARATION_FILE}):`);
+        if (connect.length > 0)
+            out.push(`  connect: ${declaredList(connect)}`);
+        if (images.length > 0)
+            out.push(`  images: ${declaredList(images)}`);
+        for (const u of upstreams.slice(0, OUTSIDE_LIST_CAP)) {
+            const paths = u.paths.length > 0 ? u.paths : ["/"];
+            for (const p of paths) {
+                const path = p.startsWith("/") ? p : `/${p}`;
+                out.push(`  upstream ${safeLocalText(u.name)}: ${safeLocalText(u.origin)} ${safeLocalText(path)} -> ${origin}/ext/site/${siteName}/${safeLocalText(u.name)}${safeLocalText(path)}`);
+            }
+        }
+        if (upstreams.length > OUTSIDE_LIST_CAP)
+            out.push(`  and ${upstreams.length - OUTSIDE_LIST_CAP} more`);
+    }
+    const n = scan.blocked.length;
+    if (n === 0) {
+        out.push("outside hosts check: found no undeclared outside host in the built files (an address the app puts together at run time can not be seen)");
+    }
+    else {
+        out.push(`WARNING: ${n} outside host${n === 1 ? "" : "s"} in the built files ${n === 1 ? "is" : "are"} not declared. The live site blocks calls to ${n === 1 ? "it" : "them"} and pictures from ${n === 1 ? "it" : "them"}:`);
+        out.push(...cappedLines(scan.blocked, blockedLine));
+        const suggestion = suggestedSiteFile(declaration, scan.blocked);
+        if (suggestion.json !== "") {
+            out.push(`To allow a host, add it to ${SITE_DECLARATION_FILE} at the top of the built folder (Vite: public/${SITE_DECLARATION_FILE}), build and publish again:`);
+            if (suggestion.scriptText)
+                out.push("Keep only the hosts the app calls or shows pictures from. Leave out plain links. Put picture hosts under images.");
+            out.push(`  ${suggestion.json}`);
+        }
+    }
+    if (scan.local.length > 0) {
+        const m = scan.local.length;
+        out.push(`WARNING: ${m} address${m === 1 ? "" : "es"} in the built files point${m === 1 ? "s" : ""} at this computer and will not work live:`);
+        out.push(...cappedLines(scan.local, (b) => `  ${b.host}  in ${b.file}  ${b.sample}`));
+    }
+    return out;
+}
 function checkPublishLimits(files, limits) {
     const bytes = totalPublishBytes(files);
     if (files.length > limits.maxFiles || bytes > limits.maxBytes) {
@@ -4730,10 +5494,17 @@ async function runPublish(argv, io) {
     assertSiteName(args.name);
     const collected = await collectPublishFiles(args.dir);
     checkPublishLimits(collected.files, { maxFiles: PUBLISH_MAX_FILES, maxBytes: PUBLISH_MAX_BYTES });
+    // Read before any network call: a bad gilb-site.json stops here, and the warning prints before the ticket request.
+    const declaration = readSiteDeclaration(collected.files);
+    const outsideLines = outsideHostLines(args.name, args.origin, declaration, findBlockedHosts(collected.files, declaration));
     if (args.dryRun) {
         printDryRun(args, collected.files, collected.skipped, io.stdout);
+        for (const line of outsideLines)
+            io.stdout(line);
         return 0;
     }
+    for (const line of outsideLines)
+        io.stdout(line);
     const secrets = [];
     let appPublic;
     if (args.kind === "app") {

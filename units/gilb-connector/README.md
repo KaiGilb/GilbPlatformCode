@@ -82,6 +82,8 @@ When the person names a vault to work in, call gilbplatform_use_vault with the n
 
 A long run does not stop at the server's turn limits. When the server answers that a turn has used all its tool rounds, or has handed over as many times as one turn may, it has refused the call before running it. The connector then starts a fresh platform turn and sends the same call once more, and writes one line to stderr. It does this at most 40 times per process (after that the answer says to start a new chat), and never inside a hand-off. It sends the call again only once, and never for Agent.Concept (a mint is not safe to repeat), nor for a `run_named_role` whose role name contains "concept" (Agent.Concept, or a bare Concept the server may resolve to it) or looks like an address, or whose role cannot be read. Such a call still gets a fresh turn but is not sent again: the answer says the turn was renewed, that the call did not run, and to call it again (after a check if unsure) instead of "stop". Since the W4.4 change (Kai, Q17/Q18) this holds for Agent.Concept too, whether it is the connector's own agent or a hand-off: a turn limit no longer makes it wait for the person's next message. The one thing that does is the person's daily limit of term packages (30 a day, counted by the server for the person): when a Concept hand-off closes with the server's word that this limit (or the person's term quota) was reached, a local flag stops every further Agent.Concept call (`run_named_role` for Concept, `ask_agent_concept`) from being sent. They answer `conceptPaused` ("Agent.Concept reached the daily limit of term packages for this person, so it stopped; the concept needs were not lost. Carry on with other work. Tell the person in plain words that the daily limit is reached and that Agent.Concept can go on later. ...") until `gilbplatform_task` is called with the person's next message, which clears the flag. A connector that is itself Agent.Concept stops sending `mint_term`, `mint_taxa` and `change_term` after the server answers one of them with ConceptDailyLimitReached or MintQuotaReached, until the next `gilbplatform_task`; its reads keep working. A hand-off that is already running keeps its own turn.
 
+Connector 0.6.8: `publish` and `publish --dry-run` now list, before anything is sent, every outside host in the built files that the live site's policy would block, and print the `gilb-site.json` to paste. The warning never stops a publish. A `gilb-site.json` that is not valid JSON, has the wrong shape, or is spelled with other letter case (`Gilb-Site.json`) stops the publish before any network call. A real publish now prints the outside-hosts lines before the address and the state, which stay the last two lines.
+
 Connector 0.6.7: (1) a Connected AI whose Client ID is bound now says `state: bound` when the platform's prompt names it as "You are the AI <ai vault>, acting for <person>." (the platform writes that sentence instead of "That person is identified as" since GilbPlatform #791); before, it said "not bound" while it printed "acting for". (2) Only the identity sentence in its place, right after "You talk with one signed-in person. ", names the principal and the person; a later copy of either sentence (in standing text or a selected vault id) is ignored.
 
 Connector 0.6.6: Agent.Concept goes on by itself after a turn limit (the connector renews the turn, also when the connector is itself Agent.Concept), and stops only when the platform says the person's daily limit of term packages is reached. (0.6.5 was already in use with different code, so this change carries a new number.)
@@ -182,6 +184,27 @@ node gilb-connector.mjs publish --dir <built folder> --name <name>
 That publishes the built folder. The live address is `https://<name>.pages.dev`. `--dry-run` only lists what would be sent.
 
 One retry: when the Worker answers `hosting_failed` with a Cloudflare HTTP 5xx and says nothing was admitted, `publish` waits about four seconds, asks for a new ticket and tries once more. It never retries after something was admitted, on a 4xx, or a second time. If the retry fails, the report is the same as without it. The "5xx" and "nothing admitted" are read from the Worker's message text, because its answer has no field for them.
+
+## Read from an outside service
+
+By default a live site may load pictures and make calls only to itself and to the platform's own domain. Any other host is blocked live, even if it works on your computer. `publish` checks the built files for you and lists each outside host that would be blocked, before it sends anything. It is a warning only. The publish goes on.
+
+To allow a host, put a file called `gilb-site.json` at the top of the built folder. With Vite, put it in `public/gilb-site.json`. The name must be exactly that, in lower case.
+
+```json
+{ "outside": { "connect": ["https://api.example.org"], "images": ["https://img.example.org", "https://*.archive.org"], "upstreams": [ { "name": "tides", "origin": "https://data.example.com", "paths": ["/v1/"], "redirects": [], "perSecond": 2 } ] } }
+```
+
+There are two ways.
+
+- `connect` and `images`: use these when the service allows calls from a browser. `connect` is for calls from your code. `images` is for pictures. `https://*.archive.org` means any subdomain, but not `archive.org` itself. A plain `http://` address never works.
+- `upstreams`: use this when the service does not allow browser calls. The platform fetches for you. Your app calls `https://id.gilb.com/ext/site/<site name>/<upstream name>/<path>` and never the service itself. A picture that comes this way needs `<img crossorigin="anonymous">`.
+
+Scripts, style sheets, fonts and frames from outside can not be declared. Bundle them in the app.
+
+A service that redirects to another host needs that host declared too. For example, pictures from `coverartarchive.org` redirect to `archive.org` and to `*.archive.org`, so list all three in `images`. WebSockets (`ws://` and `wss://`) can not be declared. A secret key must never be in the app or in an address, because the built files and `gilb-site.json` are public.
+
+The local check: run `publish --dry-run --dir <built folder> --name <name>`. It prints what the site declares, then a `WARNING` for each host that is not declared, then a line you can paste into `gilb-site.json`. In a script, a link and a call look alike, so a host found only in a script is marked "in a script (a plain link is fine)": a plain link is not blocked, so declare only the hosts the app calls or shows pictures from. An address with a port that points at this computer is listed on its own, because it will not work live. A host with a port can not be declared, and an upstream is reached at its `/ext/site/` address, so neither is put in the suggested file. The check cannot see an address the app puts together at run time. The full rules for `gilb-site.json` are checked by the platform when you publish, not by this check.
 
 ## Options
 
