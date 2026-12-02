@@ -4383,13 +4383,18 @@ function startProxy(copyRoot, token, record) {
             });
         }).catch(() => no());
     });
+    // WHY the error listeners below: after a "connect" or "upgrade" event Node hands the raw socket over and REMOVES its own error listener from it. Chrome resets such a
+    // socket when it gives up (ECONNRESET on read); with no listener that is an uncaught exception, and the bridge has no handler, so the whole process and every running job would die (batch X1).
+    const ignoreSocketError = () => { };
     // CONNECT is how a browser asks a proxy for https or a websocket: refused outright, so neither can work.
     server.on("connect", (req, socket) => {
+        socket.on("error", ignoreSocketError);
         record?.push({ method: "CONNECT", host: String(req.url ?? ""), path: "", status: 403, allowed: false });
         socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
     });
     // An upgrade request (websocket without CONNECT) gets the same.
     server.on("upgrade", (req, socket) => {
+        socket.on("error", ignoreSocketError);
         record?.push({ method: req.method ?? "", host: "", path: "(upgrade)", status: 403, allowed: false });
         socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
     });
