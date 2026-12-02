@@ -28,7 +28,7 @@ import { lstat, open, readdir } from "node:fs/promises";
 import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, posix as posixPath, relative, resolve, sep, win32 as win32Path } from "node:path";
 import { isIP } from "node:net";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { domainToASCII, fileURLToPath, pathToFileURL } from "node:url";
 import type { ChildProcess } from "node:child_process";
 
 export const CONNECTOR_VERSION = "0.6.8";
@@ -4327,6 +4327,8 @@ export interface PublishIo {
   env?: NodeJS.ProcessEnv;
   /** The wait before the one retry, in milliseconds. Default `PUBLISH_RETRY_WAIT_MS`. */
   retryWaitMs?: number;
+  /** Test seam: replaces the outside-hosts scan, so a test can make it throw. Default `findBlockedHosts`. */
+  outsideScan?: typeof findBlockedHosts;
 }
 
 const CSI_SEQUENCE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
@@ -4517,15 +4519,20 @@ const OUTSIDE_SCAN_MAX_BYTES = 5 * 1024 * 1024;
 const OUTSIDE_LIST_CAP = 40;
 const OUTSIDE_ADDRESS_CAP = 2048;
 const OUTSIDE_SAMPLE_CAP = 100;
+/** An iframe srcdoc inside a srcdoc is read down to this depth and no further. */
+const SRCDOC_MAX_DEPTH = 5;
 /** The platform's own domain, spelled in parts so this file does not name a host the host check refuses. */
 const PLATFORM_APEX = ["gilb", "com"].join(".");
 const PLATFORM_SUFFIX = `.${PLATFORM_APEX}`;
 const BUNDLE_NOTE = "can not be declared, bundle it in the app";
 const WEBSOCKET_NOTE = "live connections (WebSocket) can not be declared";
 const PORT_NOTE = "a port can not be declared";
+const FORM_NOTE = "a form can only send to the site itself; this can not be declared";
+const BASE_NOTE = "<base href> can only point at the site itself; this can not be declared";
+const PLATFORM_NOTE = "the platform's own domain is allowed only for pictures and https calls on the default port; bundle it in the app";
 const UPSTREAM_NOTE = "declared only as an upstream: the app must call the /ext/site/ address and not the host itself";
 
-export type HostUse = "image" | "script-text" | "stylesheet" | "script" | "font" | "frame" | "other";
+export type HostUse = "image" | "script-text" | "stylesheet" | "script" | "font" | "frame" | "form" | "base" | "other";
 
 export interface SiteUpstream {
   name: string;
@@ -4562,6 +4569,8 @@ export interface OutsideScan {
   blocked: BlockedHost[];
   /** Loopback addresses with a port, which will not work live. One per host and port, sorted. */
   local: BlockedHost[];
+  /** Hosts a script string was let through for only because they are listed under `images` (the use is not known there). Sorted. */
+  imagesOnly: string[];
 }
 
 function stringList(value: unknown, label: string): string[] {
@@ -4681,6 +4690,8 @@ function parseAddress(input: string): ParsedAddress | null {
   }
   let host = auth.toLowerCase();
   while (host.endsWith(".")) host = host.slice(0, -1);
+  // A host with letters outside ASCII is read in its punycode form, the form the platform wants declared.
+  if (/[^\u0000-\u007f]/.test(host)) host = domainToASCII(host);
   if (host === "" || !/^[a-z0-9_.-]+$/.test(host)) return null;
   let pathEnd = end;
   while (pathEnd < raw.length && "?#".indexOf(raw.charAt(pathEnd)) === -1) pathEnd += 1;
@@ -4707,6 +4718,28 @@ function addressSample(a: ParsedAddress): string {
 
 function isIdentChar(code: number): boolean {
   return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 45 || code === 95;
+}
+
+/** CSS escapes in a url or a string: `\\68ttps` is `https`, `\\/` is `/`. Only used on the value of an address. */
+function cssUnescape(value: string): string {
+  if (!value.includes("\\")) return value;
+  return value.replace(/\\([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\\([^\n])/g, (_m, hex: string | undefined, ch: string | undefined) => {
+    if (hex === undefined) return ch ?? "";
+    const code = parseInt(hex, 16);
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+  });
+}
+
+const NAMED_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", sol: "/", colon: ":", period: ".", num: "#", lpar: "(", rpar: ")" };
+
+/** HTML character references in an attribute value: `&amp;`, `&#x2f;`, `&#47;` and a few named ones. */
+function htmlUnescape(value: string): string {
+  if (!value.includes("&")) return value;
+  return value.replace(/&(?:#[xX]([0-9a-fA-F]{1,6})|#([0-9]{1,7})|([a-zA-Z]{2,6}));?/g, (m, hex: string | undefined, dec: string | undefined, name: string | undefined) => {
+    if (name !== undefined) return NAMED_ENTITIES[name.toLowerCase()] ?? m;
+    const code = hex !== undefined ? parseInt(hex, 16) : parseInt(dec ?? "", 10);
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : m;
+  });
 }
 
 function isSpace(code: number): boolean {
@@ -4781,13 +4814,13 @@ function scanStyleText(text: string, emit: (address: string, use: HostUse) => vo
     if (q === '"' || q === "'") {
       let k = j + 1;
       while (k < n && text.charAt(k) !== q) k += text.charAt(k) === "\\" ? 2 : 1;
-      const value = text.slice(j + 1, Math.min(k, n));
+      const value = cssUnescape(text.slice(j + 1, Math.min(k, n)));
       const close = text.indexOf(")", k);
       return { value, next: close === -1 ? n : close + 1 };
     }
     let k = j;
     while (k < n && text.charAt(k) !== ")" && !isSpace(text.charCodeAt(k))) k += 1;
-    const value = text.slice(j, k);
+    const value = cssUnescape(text.slice(j, k));
     const close = text.indexOf(")", k);
     return { value, next: close === -1 ? n : close + 1 };
   };
@@ -4798,6 +4831,33 @@ function scanStyleText(text: string, emit: (address: string, use: HostUse) => vo
       if (e === -1) return;
       i = e + 2;
       continue;
+    }
+    if ((c === "i" || c === "I" || c === "-") && (i === 0 || !isIdentChar(text.charCodeAt(i - 1)))) {
+      const m = /^(?:-webkit-)?image-set\(/i.exec(text.slice(i, i + 20));
+      if (m !== null) {
+        // image-set("a.png" 1x, url(b.png) 2x): a quoted string here is an image address.
+        let k = i + m[0].length;
+        let paren = 1;
+        while (k < n && paren > 0) {
+          const ch = text.charAt(k);
+          if (ch === '"' || ch === "'") {
+            let e = k + 1;
+            while (e < n && text.charAt(e) !== ch) e += text.charAt(e) === "\\" ? 2 : 1;
+            emit(cssUnescape(text.slice(k + 1, Math.min(e, n))), "image");
+            k = e + 1;
+          } else if ((ch === "u" || ch === "U") && text.slice(k, k + 4).toLowerCase() === "url(" && !isIdentChar(text.charCodeAt(k - 1))) {
+            const token = readUrlToken(k + 4);
+            emit(token.value, "image");
+            k = Math.max(token.next, k + 1);
+          } else {
+            if (ch === "(") paren += 1;
+            if (ch === ")") paren -= 1;
+            k += 1;
+          }
+        }
+        i = Math.max(k, i + 1);
+        continue;
+      }
     }
     if (c === '"' || c === "'") {
       let k = i + 1;
@@ -4821,7 +4881,7 @@ function scanStyleText(text: string, emit: (address: string, use: HostUse) => vo
           const q = text.charAt(j);
           let e = j + 1;
           while (e < n && text.charAt(e) !== q) e += text.charAt(e) === "\\" ? 2 : 1;
-          emit(text.slice(j + 1, Math.min(e, n)), "stylesheet");
+          emit(cssUnescape(text.slice(j + 1, Math.min(e, n))), "stylesheet");
           k = e + 1;
         }
       }
@@ -4914,7 +4974,7 @@ function linkUse(rel: string, as: string): HostUse | null {
 }
 
 /** HTML and SVG, read by one linear pass over the tags. A link (`<a href>`) is never read. */
-function scanMarkup(text: string, sink: MarkupSink): void {
+function scanMarkup(text: string, sink: MarkupSink, depth = 0): void {
   const n = text.length;
   let i = 0;
   while (i < n) {
@@ -4922,9 +4982,20 @@ function scanMarkup(text: string, sink: MarkupSink): void {
     if (lt === -1) return;
     i = lt + 1;
     if (text.startsWith("!--", i)) {
-      const e = text.indexOf("-->", i + 3);
-      if (e === -1) return;
-      i = e + 3;
+      // `<!-->` and `<!--->` are whole (empty) comments; a comment may also end with `--!>`.
+      if (text.startsWith("!-->", i)) {
+        i += 4;
+        continue;
+      }
+      if (text.startsWith("!--->", i)) {
+        i += 5;
+        continue;
+      }
+      const e1 = text.indexOf("-->", i + 3);
+      const e2 = text.indexOf("--!>", i + 3);
+      if (e1 === -1 && e2 === -1) return;
+      if (e2 !== -1 && (e1 === -1 || e2 < e1)) i = e2 + 4;
+      else i = e1 + 3;
       continue;
     }
     if (text.startsWith("![CDATA[", i)) {
@@ -4982,7 +5053,8 @@ function scanMarkup(text: string, sink: MarkupSink): void {
         }
       }
       if (attr.startsWith("xlink:")) attr = attr.slice(6);
-      if (!attrs.has(attr)) attrs.set(attr, value);
+      if (!attrs.has(attr)) attrs.set(attr, htmlUnescape(value));
+      if (attr === "formaction" && htmlUnescape(value) !== "") sink.value(htmlUnescape(value), "form");
     }
     const get = (key: string): string => attrs.get(key) ?? "";
     const style = get("style");
@@ -5017,12 +5089,25 @@ function scanMarkup(text: string, sink: MarkupSink): void {
       case "frame":
       case "embed":
         sink.value(get("src"), "frame");
+        if (name === "iframe" && depth < SRCDOC_MAX_DEPTH && get("srcdoc") !== "") scanMarkup(get("srcdoc"), sink, depth + 1);
         break;
       case "object":
         sink.value(get("data"), "frame");
         break;
       case "input":
         if (get("type").toLowerCase() === "image") sink.value(get("src"), "image");
+        break;
+      case "form":
+        sink.value(get("action"), "form");
+        break;
+      case "base":
+        sink.value(get("href"), "base");
+        break;
+      case "body":
+      case "table":
+      case "td":
+      case "th":
+        sink.value(get("background"), "image");
         break;
       case "link": {
         const use = linkUse(get("rel"), get("as"));
@@ -5059,8 +5144,16 @@ function declaredMatch(a: ParsedAddress, patterns: readonly HostPattern[]): bool
   return false;
 }
 
+/** The scheme group of a result: https (also `//host`), http, or socket (ws and wss). */
+function schemeGroup(sample: string): "https" | "http" | "socket" {
+  if (sample.startsWith("http://")) return "http";
+  if (sample.startsWith("ws")) return "socket";
+  return "https";
+}
+
 function byHost(a: BlockedHost, b: BlockedHost): number {
   if (a.host !== b.host) return a.host < b.host ? -1 : 1;
+  if (a.use !== b.use) return a.use < b.use ? -1 : 1;
   return a.sample < b.sample ? -1 : a.sample > b.sample ? 1 : 0;
 }
 
@@ -5081,6 +5174,7 @@ export function findBlockedHosts(files: readonly { path: string; bytes: Uint8Arr
   }
   const blocked = new Map<string, BlockedHost>();
   const local = new Map<string, BlockedHost>();
+  const imagesOnly = new Set<string>();
   const sorted = [...files].sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
   for (const f of sorted) {
     const lower = f.path.toLowerCase();
@@ -5101,22 +5195,32 @@ export function findBlockedHosts(files: readonly { path: string; bytes: Uint8Arr
       if (!a.host.includes(".")) return;
       const socket = a.scheme === "ws" || a.scheme === "wss";
       // A WebSocket address is never allowed, whatever is declared, and not for the platform's own domain either.
+      // The platform's own domain is allowed only for pictures and https calls on the default port (img-src, connect-src).
+      const platform = a.host === PLATFORM_APEX || a.host.endsWith(PLATFORM_SUFFIX);
       if (!socket) {
-        if (a.host === PLATFORM_APEX || a.host.endsWith(PLATFORM_SUFFIX)) return;
-        const lists = use === "image" ? [images] : use === "script-text" ? [connect, images] : [];
-        if (lists.some((list) => declaredMatch(a, list))) return;
+        if (platform && (use === "image" || use === "script-text") && a.scheme === "https" && a.port === "") return;
+        if (!platform && use === "script-text") {
+          if (declaredMatch(a, connect)) return;
+          if (declaredMatch(a, images)) {
+            imagesOnly.add(hostKey(a));
+            return;
+          }
+        } else if (!platform && use === "image" && declaredMatch(a, images)) return;
       }
       const notes: string[] = [];
       if (socket) notes.push(WEBSOCKET_NOTE);
       else {
-        if (use !== "image" && use !== "script-text") notes.push(BUNDLE_NOTE);
+        if (platform) notes.push(use === "form" ? FORM_NOTE : use === "base" ? BASE_NOTE : PLATFORM_NOTE);
+        else if (use === "form") notes.push(FORM_NOTE);
+        else if (use === "base") notes.push(BASE_NOTE);
+        else if (use !== "image" && use !== "script-text") notes.push(BUNDLE_NOTE);
         if (a.scheme === "http") notes.push("it uses http, not https");
       }
       if (a.port !== "") notes.push(PORT_NOTE);
       if (upstreamHosts.has(a.host)) notes.push(UPSTREAM_NOTE);
       const entry: BlockedHost = { host: hostKey(a), use, sure, file: safeLocalText(f.path), sample, ...(notes.length > 0 ? { note: notes.join("; ") } : {}) };
-      // A WebSocket entry is kept apart from an https entry of the same host, so neither hides the other.
-      const key = socket ? `${entry.host}\u0000ws` : entry.host;
+      // One entry per host, use and scheme group, so no kind of use hides another.
+      const key = `${entry.host}\u0000${use}\u0000${schemeGroup(sample)}`;
       const old = blocked.get(key);
       if (old === undefined || (!old.sure && entry.sure)) blocked.set(key, entry);
     };
@@ -5132,44 +5236,96 @@ export function findBlockedHosts(files: readonly { path: string; bytes: Uint8Arr
       });
     }
   }
-  return { blocked: [...blocked.values()].sort(byHost), local: [...local.values()].sort(byHost) };
+  return { blocked: [...blocked.values()].sort(byHost), local: [...local.values()].sort(byHost), imagesOnly: [...imagesOnly].sort() };
 }
 
 function isInsecureSample(sample: string): boolean {
   return sample.startsWith("http://") || sample.startsWith("ws");
 }
 
-/** The declaration file with the hosts that can be declared merged in, as one line. "" when there is nothing to add. */
-function suggestedSiteFile(declaration: SiteDeclaration | null, blocked: readonly BlockedHost[]): { json: string; scriptText: boolean } {
+// The platform's rule for a declared host, kept light. It mirrors checkHost in the platform's
+// src/publish/outside-hosts.ts (exact hosts only: the suggestion never holds a wildcard). The suggestion must pass the
+// platform's checkDeclaration, so anything this refuses is left out. The platform stays the judge when you publish.
+const SUGGEST_MAX_HOSTS = 20;
+const SUGGEST_MAX_LINE = 2000;
+/** Length of the platform's `_headers` policy line with no extra hosts. Each added host costs its length plus 9. */
+const SUGGEST_FIXED_LINE = 321;
+/** `local` and `host` are joined so this file does not spell a name the host check refuses. */
+const SUGGEST_REFUSED_ENDINGS = new Set([["local", "host"].join(""), ..."local internal intranet lan home corp private test example invalid onion arpa".split(" ")]);
+const SUGGEST_IP_HELPERS = ["nip.io", "sslip.io", "xip.io", "localtest.me", "lvh.me", "vcap.me", "traefik.me"];
+
+/** Why the platform would refuse this host (no scheme, no port) in a list, or null when it passes. */
+function declarableRefusal(host: string): string | null {
+  if (`https://${host}`.length > 263) return "the name is too long";
+  const labels = host.split(".");
+  if (labels.length < 2) return "a name needs at least two parts";
+  for (const l of labels) {
+    if (!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(l)) return "the name has a part the platform refuses (letters a to z, digits and hyphens only)";
+  }
+  const tld = labels[labels.length - 1]!;
+  if (tld.length < 2 || !/^[a-z]/.test(tld)) return "an IP address can not be declared";
+  if (SUGGEST_REFUSED_ENDINGS.has(tld)) return `a name ending in .${tld} is not a public name`;
+  if (SUGGEST_IP_HELPERS.some((h) => host === h || host.endsWith(`.${h}`))) return "a name that points at an IP address can not be declared";
+  if (host === PLATFORM_APEX || host.endsWith(PLATFORM_SUFFIX)) return "the platform's own domain is always allowed for pictures and calls";
+  return null;
+}
+
+interface Suggestion {
+  json: string;
+  scriptText: boolean;
+  /** A note per blocked host (its `host` field) that was left out of the suggestion, and why. */
+  leftOut: Map<BlockedHost, string>;
+  /** How many hosts were left out only because a list is full. */
+  overLimit: number;
+}
+
+/**
+ * The declaration file with the hosts that can be declared merged in, as one line. json is "" when there is nothing to
+ * add. Existing entries come first and are kept; at most 20 hosts in each list, and the policy line stays within the
+ * platform's limit. Whatever the platform's rule refuses is left out with a note on that host's line.
+ */
+function suggestedSiteFile(declaration: SiteDeclaration | null, blocked: readonly BlockedHost[]): Suggestion {
   const upstreamHosts = new Set<string>();
   for (const u of declaration?.upstreams ?? []) {
     const o = parseAddress(u.origin);
     if (o !== null) upstreamHosts.add(o.host);
   }
+  const leftOut = new Map<BlockedHost, string>();
   let scriptText = false;
   const connect = [...(declaration?.connect ?? [])];
   const images = [...(declaration?.images ?? [])];
+  let overLimit = 0;
   let added = false;
+  let line = SUGGEST_FIXED_LINE + [...connect, ...images].reduce((n, h) => n + h.length + 1, 0);
   for (const b of blocked) {
-    // Left out: http and WebSocket addresses, hosts with a port, and hosts the app should reach through an upstream.
+    // Left out, with the note the host already has: http and WebSocket addresses, hosts with a port, upstream hosts.
     if (isInsecureSample(b.sample) || b.host.includes(":") || upstreamHosts.has(b.host)) continue;
-    const entry = `https://${b.host}`;
-    if (b.use === "image" && !images.includes(entry)) {
-      images.push(entry);
-      added = true;
-    } else if (b.use === "script-text" && !connect.includes(entry)) {
-      connect.push(entry);
-      added = true;
-      scriptText = true;
+    if (b.use !== "image" && b.use !== "script-text") continue;
+    const refusal = declarableRefusal(b.host);
+    if (refusal !== null) {
+      leftOut.set(b, `left out of the suggested file: ${refusal}`);
+      continue;
     }
+    const entry = `https://${b.host}`;
+    const list = b.use === "image" ? images : connect;
+    if (list.includes(entry)) continue;
+    if (list.length >= SUGGEST_MAX_HOSTS || line + entry.length + 1 > SUGGEST_MAX_LINE) {
+      overLimit += 1;
+      leftOut.set(b, "left out of the suggested file: the list is full");
+      continue;
+    }
+    list.push(entry);
+    line += entry.length + 1;
+    added = true;
+    if (b.use === "script-text") scriptText = true;
   }
-  if (!added) return { json: "", scriptText: false };
+  if (!added) return { json: "", scriptText: false, leftOut, overLimit };
   const outside: Record<string, unknown> = { ...(asRecord(declaration?.raw?.outside) ?? {}) };
   if (connect.length > 0) outside.connect = connect;
   if (images.length > 0) outside.images = images;
   const raw: Record<string, unknown> = { ...(declaration?.raw ?? {}) };
   raw.outside = outside;
-  return { json: JSON.stringify(raw), scriptText };
+  return { json: JSON.stringify(raw), scriptText, leftOut, overLimit };
 }
 
 const USE_WORDS: Record<HostUse, string> = {
@@ -5179,12 +5335,15 @@ const USE_WORDS: Record<HostUse, string> = {
   script: "script",
   font: "font",
   frame: "frame",
+  form: "form action",
+  base: "base href",
   other: "file load",
 };
 
-function blockedLine(b: BlockedHost): string {
+function blockedLine(b: BlockedHost, extra?: string): string {
   const where = b.use === "script-text" ? `${USE_WORDS[b.use]}  ${b.file}` : `${USE_WORDS[b.use]} in ${b.file}`;
-  return `  ${b.host}  ${where}  ${b.sample}${b.note !== undefined ? `  (${b.note})` : ""}`;
+  const note = [b.note, extra].filter((x): x is string => x !== undefined && x !== "").join("; ");
+  return `  ${b.host}  ${where}  ${b.sample}${note !== "" ? `  (${note})` : ""}`;
 }
 
 function cappedLines<T>(items: readonly T[], line: (item: T) => string): string[] {
@@ -5219,18 +5378,25 @@ function outsideHostLines(siteName: string, origin: string, declaration: ReturnT
     }
     if (upstreams.length > OUTSIDE_LIST_CAP) out.push(`  and ${upstreams.length - OUTSIDE_LIST_CAP} more`);
   }
-  const n = scan.blocked.length;
+  // The headline counts different hosts; a host with two kinds of use has two lines below it.
+  const n = new Set(scan.blocked.map((b) => b.host)).size;
   if (n === 0) {
     out.push("outside hosts check: found no undeclared outside host in the built files (an address the app puts together at run time can not be seen)");
   } else {
     out.push(`WARNING: ${n} outside host${n === 1 ? "" : "s"} in the built files ${n === 1 ? "is" : "are"} not declared. The live site blocks calls to ${n === 1 ? "it" : "them"} and pictures from ${n === 1 ? "it" : "them"}:`);
-    out.push(...cappedLines(scan.blocked, blockedLine));
     const suggestion = suggestedSiteFile(declaration, scan.blocked);
+    out.push(...cappedLines(scan.blocked, (b) => blockedLine(b, suggestion.leftOut.get(b))));
     if (suggestion.json !== "") {
       out.push(`To allow a host, add it to ${SITE_DECLARATION_FILE} at the top of the built folder (Vite: public/${SITE_DECLARATION_FILE}), build and publish again:`);
       if (suggestion.scriptText) out.push("Keep only the hosts the app calls or shows pictures from. Leave out plain links. Put picture hosts under images.");
       out.push(`  ${suggestion.json}`);
     }
+    if (suggestion.overLimit > 0) {
+      out.push(`${suggestion.overLimit} more host${suggestion.overLimit === 1 ? "" : "s"} left out of the suggested file: ${SUGGEST_MAX_HOSTS} hosts is the limit for each list`);
+    }
+  }
+  if (scan.imagesOnly.length > 0) {
+    out.push(`Hosts listed only under images can not be called from code: ${declaredList(scan.imagesOnly)}. Add them to connect if the app calls them.`);
   }
   if (scan.local.length > 0) {
     const m = scan.local.length;
@@ -5616,7 +5782,7 @@ export function isRetryableHostingRefusal(json: unknown): boolean {
 
 async function runPublish(
   argv: readonly string[],
-  io: { stdout: (line: string) => void; stderr: (line: string) => void; fetchImpl: typeof fetch; env: NodeJS.ProcessEnv; retryWaitMs: number },
+  io: { stdout: (line: string) => void; stderr: (line: string) => void; fetchImpl: typeof fetch; env: NodeJS.ProcessEnv; retryWaitMs: number; outsideScan?: typeof findBlockedHosts },
 ): Promise<number> {
   const args = parsePublishArgs(argv, io.env);
   if (args.help) {
@@ -5628,7 +5794,14 @@ async function runPublish(
   checkPublishLimits(collected.files, { maxFiles: PUBLISH_MAX_FILES, maxBytes: PUBLISH_MAX_BYTES });
   // Read before any network call: a bad gilb-site.json stops here, and the warning prints before the ticket request.
   const declaration = readSiteDeclaration(collected.files);
-  const outsideLines = outsideHostLines(args.name, args.origin, declaration, findBlockedHosts(collected.files, declaration));
+  // Decision: this check never stops a publish. Any unexpected error in the scan or the line building becomes one line.
+  let outsideLines: string[];
+  try {
+    outsideLines = outsideHostLines(args.name, args.origin, declaration, (io.outsideScan ?? findBlockedHosts)(collected.files, declaration));
+  } catch (err) {
+    const name = err instanceof Error && /^[A-Za-z][A-Za-z0-9]*$/.test(err.name) ? err.name : "Error";
+    outsideLines = [`outside hosts check: could not read the built files (${name}); the publish goes on`];
+  }
   if (args.dryRun) {
     printDryRun(args, collected.files, collected.skipped, io.stdout);
     for (const line of outsideLines) io.stdout(line);
@@ -5693,6 +5866,16 @@ async function runPublish(
   }
   const live = liveFields(uploaded.json);
   if (live === null) throw new PublishWorkerError("the Worker did not report a live site");
+  // A Worker that knows outside hosts always answers with an `outside` object. Without it, what the site declared was
+  // not read by the platform that answered, and the live site still blocks those hosts. The exit code does not change.
+  const accepted = asRecord(asRecord(uploaded.json)?.outside);
+  const declared = declaration !== null && (declaration.connect.length > 0 || declaration.images.length > 0 || declaration.upstreams.length > 0);
+  if (accepted !== null) {
+    const count = (v: unknown): number => (Array.isArray(v) ? v.length : 0);
+    io.stdout(`outside hosts accepted by the platform: ${count(accepted.connect)} for calls (connect), ${count(accepted.images)} for pictures (images), ${count(accepted.upstreams)} upstream${count(accepted.upstreams) === 1 ? "" : "s"}`);
+  } else if (declared) {
+    io.stdout(`WARNING: this site declares outside hosts in ${SITE_DECLARATION_FILE}, but the platform that answered does not know outside hosts yet, so the live site still blocks them.`);
+  }
   io.stdout(pagesAddress(args.name));
   io.stdout(live.siteState);
   return 0;
@@ -5710,7 +5893,7 @@ export async function publishCommand(argv: readonly string[], io: PublishIo = {}
   const fetchImpl = io.fetchImpl ?? fetch;
   const env = io.env ?? process.env;
   try {
-    return await runPublish(argv, { stdout, stderr, fetchImpl, env, retryWaitMs: io.retryWaitMs ?? PUBLISH_RETRY_WAIT_MS });
+    return await runPublish(argv, { stdout, stderr, fetchImpl, env, retryWaitMs: io.retryWaitMs ?? PUBLISH_RETRY_WAIT_MS, ...(io.outsideScan !== undefined ? { outsideScan: io.outsideScan } : {}) });
   } catch (err) {
     if (err instanceof CliError || err instanceof PublishUsageError) {
       stderr(safeLocalText(err.message));

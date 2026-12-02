@@ -220,10 +220,11 @@ describe("findBlockedHosts: the declaration", () => {
     expect(one(r, "data.example.com").note).toContain("must call the /ext/site/ address and not the host itself");
   });
 
-  it("keeps one entry per host and prefers a sure one", () => {
-    const r = scan([file("a.js", `"https://both.example.net/x"`), file("z.css", `a{background:url(https://both.example.net/y.png)}`)]);
-    expect(r.blocked).toHaveLength(1);
-    expect(r.blocked[0]).toMatchObject({ use: "image", sure: true, file: "z.css" });
+  it("keeps one entry per host, use and scheme group, and prefers a sure one within a group", () => {
+    const r = scan([file("a.js", `"https://both.example.net/x"`), file("z.css", `a{background:url(https://both.example.net/y.png)}`), file("y.css", `a{background:url(https://both.example.net/z.png)}`)]);
+    expect(r.blocked).toHaveLength(2);
+    expect(r.blocked.map((b) => b.use)).toEqual(["image", "script-text"]);
+    expect(r.blocked[0]).toMatchObject({ sure: true, file: "y.css" });
   });
 });
 
@@ -423,7 +424,7 @@ describe("batch 4 review fixes", () => {
     return run(["--dir", siteDir({ "index.html": "<p>x</p>", "a.js": `a("wss://both.example.org/s"),b("https://both.example.org/api")` }), "--name", NAME, "--dry-run"], tempEnv(), fake().fetchImpl).then((out) => {
       suggestion.push(out.stdout.at(-1));
       expect(suggestion[0]).toBe(`  {"outside":{"connect":["https://both.example.org"]}}`);
-      expect(out.stdout.join("\n")).toContain("WARNING: 2 outside hosts");
+      expect(out.stdout.join("\n")).toContain("WARNING: 1 outside host in the built files is not declared");
     });
   });
 
@@ -491,5 +492,255 @@ describe("batch 4 review fixes", () => {
 
   it("a host with a port gets the note in the scan result", () => {
     expect(one(scan([html('<img src="https://p.example.net:8443/a.png">')]), "p.example.net:8443").note).toBe("a port can not be declared");
+  });
+});
+
+// ---- QA findings 6, 7, 8 (2026-12-02) ---------------------------------------------------------------------------------
+const APEX = ["gilb", "com"].join(".");
+const dry = async (files) => (await run(["--dir", siteDir(files), "--name", NAME, "--dry-run"], tempEnv(), fake().fetchImpl)).stdout;
+const suggestedOf = (out) => {
+  const l = out.find((x) => x.startsWith('  {"outside"'));
+  return l === undefined ? null : JSON.parse(l.trim());
+};
+
+describe("the platform's own domain", () => {
+  const html = (body) => file("index.html", body);
+  it.each([
+    ["an image over https", `<img src="https://id.${APEX}/a.png">`, false],
+    ["an image from the apex", `<img src="https://${APEX}/a.png">`, false],
+    ["a script", `<script src="https://id.${APEX}/a.js"></script>`, true],
+    ["a style sheet link", `<link rel="stylesheet" href="https://id.${APEX}/a.css">`, true],
+    ["an @import", `<style>@import "https://id.${APEX}/a.css";</style>`, true],
+    ["a frame", `<iframe src="https://id.${APEX}/x"></iframe>`, true],
+    ["a font", `<style>@font-face{src:url(https://id.${APEX}/f.woff2)}</style>`, true],
+    ["an image over http", `<img src="http://id.${APEX}/a.png">`, true],
+    ["an image on a port", `<img src="https://id.${APEX}:8443/a.png">`, true],
+    ["a form action", `<form action="https://id.${APEX}/post"></form>`, true],
+  ])("%s", (_l, body, reported) => {
+    const r = scan([html(body)]);
+    expect(r.blocked.length).toBe(reported ? 1 : 0);
+    if (reported) expect(r.blocked[0].note).not.toMatch(/declare (it|the platform)|add it/i);
+  });
+
+  it("an https call in a script is fine, an http call or a port is reported, and the note never says to declare it", () => {
+    expect(scan([file("a.js", `fetch("https://id.${APEX}/ext/x")`)]).blocked).toEqual([]);
+    const r = scan([file("a.js", `a("http://id.${APEX}/x"),b("https://geo.${APEX}:444/y")`)]);
+    expect(r.blocked.map((b) => b.host)).toEqual([`geo.${APEX}:444`, `id.${APEX}`]);
+  });
+
+  it("is never put in the suggested file, and its line tells the builder to bundle it", async () => {
+    const out = await dry({ "index.html": `<script src="https://id.${APEX}/a.js"></script><img src="https://pic.example.net/a.png">` });
+    expect(suggestedOf(out)).toEqual({ outside: { images: ["https://pic.example.net"] } });
+    const line = out.find((l) => l.startsWith(`  id.${APEX}`));
+    expect(line).toContain("bundle it in the app");
+    expect(JSON.stringify(suggestedOf(out))).not.toContain(APEX);
+  });
+});
+
+describe("the suggested gilb-site.json passes the platform's rule", () => {
+  // host, kept in the suggestion
+  const TABLE = [
+    ["covers.example.net", true],
+    ["api.other.org", true],
+    ["xn--bcher-kva.example.org", true],
+    ["a-b.example.org", true],
+    ["site.example", false],
+    ["site.test", false],
+    ["site.invalid", false],
+    ["printer.local", false],
+    ["db.internal", false],
+    ["app.corp", false],
+    ["x.onion", false],
+    ["1.2.168.19.in-addr.arpa", false],
+    ["10.0.0.5", false],
+    ["192.168.1.20", false],
+    ["127.0.0.1.nip.io", false],
+    ["a.sslip.io", false],
+    ["my_cdn.example.org", false],
+    ["-bad.example.org", false],
+    [`id.${APEX}`, false],
+    [APEX, false],
+  ];
+
+  it.each(TABLE)("%s kept: %s", async (host, kept) => {
+    const out = await dry({ "index.html": `<img src="https://${host}/a.png"><img src="https://keep.example.net/a.png">` });
+    const images = suggestedOf(out).outside.images;
+    expect(images.includes(`https://${host}`)).toBe(kept);
+    expect(images).toContain("https://keep.example.net");
+    if (!kept && host !== APEX && !host.endsWith(`.${APEX}`)) {
+      const line = out.find((l) => l.startsWith(`  ${host}  `));
+      expect(line).toContain("left out of the suggested file");
+    }
+  });
+
+  it("leaves out http, ws and a port, which already have a note", async () => {
+    const out = await dry({ "index.html": `<img src="http://h.example.net/a.png"><img src="https://p.example.net:8443/a.png"><img src="https://ok.example.net/a.png">`, "a.js": `new WebSocket("wss://ws.example.net/s")` });
+    expect(suggestedOf(out)).toEqual({ outside: { images: ["https://ok.example.net"] } });
+  });
+
+  it("keeps existing entries first, stops at 20 per list and says how many were left out", async () => {
+    const existing = Array.from({ length: 18 }, (_, i) => `https://old${i}.example.org`);
+    const imgs = Array.from({ length: 5 }, (_, i) => `<img src="https://new${i}.example.net/a.png">`).join("");
+    const out = await dry({ "index.html": imgs, "gilb-site.json": JSON.stringify({ outside: { images: existing } }) });
+    const images = suggestedOf(out).outside.images;
+    expect(images.slice(0, 18)).toEqual(existing);
+    expect(images).toHaveLength(20);
+    expect(images.slice(18)).toEqual(["https://new0.example.net", "https://new1.example.net"]);
+    expect(out).toContain("3 more hosts left out of the suggested file: 20 hosts is the limit for each list");
+  });
+
+  it("adds nothing and prints the limit line when a list is already full", async () => {
+    const existing = Array.from({ length: 20 }, (_, i) => `https://old${i}.example.org`);
+    const out = await dry({ "index.html": `<img src="https://n.example.net/a.png">`, "gilb-site.json": JSON.stringify({ outside: { images: existing } }) });
+    expect(suggestedOf(out)).toBeNull();
+    expect(out).toContain("1 more host left out of the suggested file: 20 hosts is the limit for each list");
+  });
+
+  it("keeps the policy line within the platform's 2000 characters", async () => {
+    const long = (i) => `${"a".repeat(55)}${i}.${"b".repeat(60)}.example.net`;
+    const imgs = Array.from({ length: 25 }, (_, i) => `<img src="https://${long(i)}/a.png">`).join("");
+    const out = await dry({ "index.html": imgs });
+    const images = suggestedOf(out).outside.images;
+    expect(321 + images.reduce((n, h) => n + h.length + 1, 0)).toBeLessThanOrEqual(2000);
+    expect(out.some((l) => /more hosts? left out of the suggested file/.test(l))).toBe(true);
+  });
+});
+
+describe("more loads the live policy blocks", () => {
+  const html = (body) => file("index.html", body);
+  const only = (r) => r.blocked.map((b) => `${b.host}:${b.use}`);
+  it("reads form action, formaction and base href, none of which can be declared", () => {
+    const r = scan([html(`<form action="https://f.example.net/p"></form><button formaction="https://g.example.net/q">x</button><base href="https://b.example.net/">`)], { connect: ["https://f.example.net"], images: ["https://g.example.net", "https://b.example.net"] });
+    expect(only(r)).toEqual(["b.example.net:base", "f.example.net:form", "g.example.net:form"]);
+    expect(r.blocked[0].note).toContain("can not be declared");
+  });
+  it("does not report a form to the same site or a mailto", () => {
+    expect(scan([html(`<form action="/post"></form><form action="mailto:a@b.org"></form><form></form>`)]).blocked).toEqual([]);
+  });
+  it("reads body background and image-set", () => {
+    const r = scan([html(`<body background="https://bg.example.net/a.png">`), file("a.css", `a{background:image-set("https://s1.example.net/a.png" 1x, url(https://s2.example.net/b.png) 2x)}b{background:-webkit-image-set('https://s3.example.net/c.png' 1x)}`)]);
+    expect(only(r)).toEqual(["bg.example.net:image", "s1.example.net:image", "s2.example.net:image", "s3.example.net:image"]);
+  });
+  it("reads an iframe srcdoc", () => {
+    const r = scan([html(`<iframe srcdoc="&lt;img src=&quot;https://sd.example.net/a.png&quot;&gt;"></iframe>`)]);
+    expect(only(r)).toEqual(["sd.example.net:image"]);
+  });
+  it("reads an image after <!--> and <!---> and a comment ended by --!>", () => {
+    const r = scan([html(`<!--><img src="https://c1.example.net/a.png"><!---><img src="https://c2.example.net/a.png"><!-- x --!><img src="https://c3.example.net/a.png"><!-- real --><img src="https://hidden.example.net/a.png">`)]);
+    expect(only(r)).toEqual(["c1.example.net:image", "c2.example.net:image", "c3.example.net:image", "hidden.example.net:image"]);
+  });
+  it("reads a host with letters outside ASCII in its punycode form", () => {
+    const r = scan([html(`<img src="https://b\u00fccher.example.org/a.png">`)]);
+    expect(hostsOf(r)).toEqual(["xn--bcher-kva.example.org"]);
+  });
+  it("reads escaped HTML and escaped CSS", () => {
+    const r = scan([html(`<img src="https:&#47;&#x2f;e1.example.net/a.png?a=1&amp;b=2">`), file("a.css", `a{background:url("\\68ttps://e2.example.net/a.png")}b{background:url(https:\\/\\/e3.example.net/a.png)}`)]);
+    expect(hostsOf(r)).toEqual(["e1.example.net", "e2.example.net", "e3.example.net"]);
+  });
+});
+
+describe("a real publish says what the platform did with the declaration", () => {
+  const withOutside = (outside) => async (url) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/publish") return json(200, { url: `https://${NAME}.pages.dev`, siteState: "t:SiteStateLive", ticket: TICKET, ...(outside === undefined ? {} : { outside }) });
+    return fake().fetchImpl(url);
+  };
+  const files = { "index.html": "<p>x</p>", "gilb-site.json": SITE };
+
+  it("warns before the address and state when the answer has no outside object, and the exit code stays 0", async () => {
+    const r = await run(["--dir", siteDir(files), "--name", NAME, "--origin", ORIGIN], tempEnv(), withOutside(undefined));
+    expect(r.code).toBe(0);
+    const at = r.stdout.findIndex((l) => l.startsWith("WARNING: this site declares outside hosts"));
+    expect(at).toBe(r.stdout.length - 3);
+    expect(r.stdout[at]).toContain("does not know outside hosts yet, so the live site still blocks them");
+    expect(r.stdout.slice(-2)).toEqual([`https://${NAME}.pages.dev`, "t:SiteStateLive"]);
+  });
+
+  it("says nothing extra when the site declared nothing and the answer has no outside object", async () => {
+    const r = await run(["--dir", siteDir({ "index.html": "<p>x</p>" }), "--name", NAME, "--origin", ORIGIN], tempEnv(), withOutside(undefined));
+    expect(r.stdout.some((l) => l.includes("does not know outside hosts"))).toBe(false);
+  });
+
+  it("prints one confirming line when the answer has outside, and the last two lines stay", async () => {
+    const outside = { connect: ["https://api.example.org"], images: ["https://*.archive.org"], upstreams: [{ name: "tides" }] };
+    const r = await run(["--dir", siteDir(files), "--name", NAME, "--origin", ORIGIN], tempEnv(), withOutside(outside));
+    expect(r.code).toBe(0);
+    expect(r.stdout.filter((l) => l.startsWith("outside hosts accepted by the platform"))).toEqual(["outside hosts accepted by the platform: 1 for calls (connect), 1 for pictures (images), 1 upstream"]);
+    expect(r.stdout.some((l) => l.startsWith("WARNING: this site declares"))).toBe(false);
+    expect(r.stdout.slice(-2)).toEqual([`https://${NAME}.pages.dev`, "t:SiteStateLive"]);
+  });
+});
+
+describe("one line for each kind of use (batch 6)", () => {
+  const html = (body) => file("index.html", body);
+  it("reports a script and an http picture from the same platform host on two lines", () => {
+    const r = scan([html(`<script src="https://id.${APEX}/x.js"></script><img src="http://id.${APEX}/b.png">`)]);
+    expect(r.blocked.map((b) => `${b.use}:${b.sample.slice(0, 5)}`)).toEqual(["image:http:", "script:https"]);
+  });
+
+  it("lists a picture host that is also a script string on two lines and suggests it under both lists", async () => {
+    const out = await dry({ "index.html": `<img src="https://both.example.net/a.png">`, "a.js": `fetch("https://both.example.net/api")` });
+    expect(out.filter((l) => l.startsWith("  both.example.net  "))).toHaveLength(2);
+    expect(out.some((l) => l.startsWith("WARNING: 1 outside host in the built files is not declared"))).toBe(true);
+    expect(suggestedOf(out)).toEqual({ outside: { connect: ["https://both.example.net"], images: ["https://both.example.net"] } });
+  });
+
+  it("puts a leftOut note only on the lines it belongs to", async () => {
+    const out = await dry({ "index.html": `<img src="http://h.example.net/a.png"><img src="https://h.example.net/b.png"><img src="https://x.example.net/c.png">`, "a.js": `a("https://h.example.net/api")` });
+    const lines = out.filter((l) => l.startsWith("  h.example.net  "));
+    expect(lines).toHaveLength(3);
+    expect(lines.filter((l) => l.includes("it uses http"))).toHaveLength(1);
+    expect(suggestedOf(out)).toEqual({ outside: { connect: ["https://h.example.net"], images: ["https://h.example.net", "https://x.example.net"] } });
+  });
+
+  it("caps the lines at 40, sorted", async () => {
+    const imgs = Array.from({ length: 45 }, (_, i) => `<img src="https://h${String(i).padStart(2, "0")}.example.net/a.png">`).join("");
+    const out = await dry({ "index.html": imgs });
+    const hostLines = out.filter((l) => /^  h\d\d\./.test(l));
+    expect(hostLines).toHaveLength(40);
+    expect([...hostLines].sort()).toEqual(hostLines);
+    expect(out).toContain("  and 5 more");
+  });
+});
+
+describe("hosts listed only under images (batch 6)", () => {
+  it("says so once, after the list, with the hosts", async () => {
+    const out = await dry({ "index.html": "<p>x</p>", "a.js": `a("https://p.example.net/x"),b("https://q.example.net/y"),c("https://other.example.org/z")`, "gilb-site.json": JSON.stringify({ outside: { images: ["https://p.example.net", "https://q.example.net"] } }) });
+    const say = out.filter((l) => l.startsWith("Hosts listed only under images"));
+    expect(say).toEqual(["Hosts listed only under images can not be called from code: https://p.example.net, https://q.example.net. Add them to connect if the app calls them."].map((l) => l.replaceAll("https://", "")));
+    expect(out.indexOf(say[0])).toBeGreaterThan(out.findIndex((l) => l.startsWith("  other.example.org")));
+  });
+  it("says nothing when there are none, or when the host is also under connect", async () => {
+    const out = await dry({ "index.html": "<p>x</p>", "a.js": `a("https://p.example.net/x")`, "gilb-site.json": JSON.stringify({ outside: { images: ["https://p.example.net"], connect: ["https://p.example.net"] } }) });
+    expect(out.some((l) => l.startsWith("Hosts listed only under images"))).toBe(false);
+  });
+});
+
+describe("the check never stops a publish (batch 6)", () => {
+  it("reads an iframe srcdoc down to depth 5 and no further, without failing", () => {
+    let doc = `<img src="https://deep.example.net/a.png">`;
+    for (let i = 0; i < 8; i++) doc = `<iframe srcdoc="${doc.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;")}"></iframe>`;
+    expect(() => scan([file("index.html", doc)])).not.toThrow();
+    let near = `<img src="https://near.example.net/a.png">`;
+    for (let i = 0; i < 5; i++) near = `<iframe srcdoc="${near.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;")}"></iframe>`;
+    expect(hostsOf(scan([file("index.html", near)]))).toEqual(["near.example.net"]);
+    expect(hostsOf(scan([file("index.html", doc)]))).toEqual([]);
+  });
+
+  it.each([[[]], [["--dry-run"]]])("a scan that throws prints one line and the publish goes on %j", async (extra) => {
+    const dir = siteDir({ "index.html": "<p>x</p>" });
+    const stdout = [];
+    const boom = () => {
+      throw new RangeError("boom");
+    };
+    const code = await publishCommand(["--dir", dir, "--name", NAME, "--origin", ORIGIN, ...extra], { env: tempEnv(), fetchImpl: fake().fetchImpl, stdout: (l) => stdout.push(l), stderr: () => undefined, retryWaitMs: 0, outsideScan: boom });
+    expect(code).toBe(0);
+    expect(stdout).toContain("outside hosts check: could not read the built files (RangeError); the publish goes on");
+    if (extra.length === 0) expect(stdout.slice(-2)).toEqual([`https://${NAME}.pages.dev`, "t:SiteStateLive"]);
+  });
+
+  it("a broken gilb-site.json still stops it", async () => {
+    const r = await run(["--dir", siteDir({ "index.html": "<p>x</p>", "gilb-site.json": "{nope" }), "--name", NAME, "--origin", ORIGIN], tempEnv(), fake().fetchImpl);
+    expect(r.code).toBe(2);
   });
 });
