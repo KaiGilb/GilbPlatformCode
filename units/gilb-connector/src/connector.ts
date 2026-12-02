@@ -4758,6 +4758,47 @@ function insideDataLiteral(text: string, from: number): boolean {
 
 /** Every http(s) and ws(s) literal in a script, also one written `https:\/\/` (read as `/`). One pass, no backtracking. */
 function scanScriptText(text: string, emit: (address: string) => void): void {
+  scanScriptAddresses(text, emit);
+  scanQuotedProtocolRelative(text, emit);
+}
+
+/**
+ * A quoted string that starts with `//` and then a host name with a dot and a top-level name of letters, followed by
+ * `/`, `?`, `#` or the closing quote, is read as an https address: `"//cdn.example.org/x"`. A `//` that does not follow
+ * a quote (a comment, a regular expression) and `"//"` alone are not. One forward pass; each hit is bounded.
+ */
+function scanQuotedProtocolRelative(text: string, emit: (address: string) => void): void {
+  let at = text.indexOf("//");
+  while (at !== -1) {
+    const next = at + 2;
+    const q = at > 0 ? text.charAt(at - 1) : "";
+    if (q === '"' || q === "'" || q === "`") {
+      // The host: letters, digits, hyphen and dots, at most 253 characters.
+      let end = next;
+      const limit = Math.min(text.length, next + 254);
+      while (end < limit) {
+        const c = text.charCodeAt(end);
+        if (!(isIdentChar(c) && c !== 95) && c !== 46) break;
+        end += 1;
+      }
+      const host = text.slice(next, end);
+      const follow = end < text.length ? text.charAt(end) : "";
+      if (/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/.test(host) && (follow === "/" || follow === "?" || follow === "#" || follow === q) && !insideDataLiteral(text, at)) {
+        let stop = end;
+        const cap = Math.min(text.length, end + OUTSIDE_ADDRESS_CAP);
+        while (stop < cap) {
+          const ch = text.charAt(stop);
+          if (text.charCodeAt(stop) <= 32 || "\"'`\\<>(){}[]|^,;$".indexOf(ch) !== -1) break;
+          stop += 1;
+        }
+        emit(`https://${text.slice(next, stop)}`);
+      }
+    }
+    at = text.indexOf("//", at + 1);
+  }
+}
+
+function scanScriptAddresses(text: string, emit: (address: string) => void): void {
   const plain = "://";
   const escaped = ":\\/\\/";
   let pos = 0;
@@ -4977,6 +5018,16 @@ function linkUse(rel: string, as: string): HostUse | null {
 function scanMarkup(text: string, sink: MarkupSink, depth = 0): void {
   const n = text.length;
   let i = 0;
+  // A closing form that was searched for and not found is not searched for again; one that was found is kept until passed.
+  const seen = new Map<string, number>();
+  const findFrom = (needle: string, from: number): number => {
+    const known = seen.get(needle);
+    if (known === -1) return -1;
+    if (known !== undefined && known >= from) return known;
+    const at = text.indexOf(needle, from);
+    seen.set(needle, at);
+    return at;
+  };
   while (i < n) {
     const lt = text.indexOf("<", i);
     if (lt === -1) return;
@@ -4991,15 +5042,15 @@ function scanMarkup(text: string, sink: MarkupSink, depth = 0): void {
         i += 5;
         continue;
       }
-      const e1 = text.indexOf("-->", i + 3);
-      const e2 = text.indexOf("--!>", i + 3);
+      const e1 = findFrom("-->", i + 3);
+      const e2 = findFrom("--!>", i + 3);
       if (e1 === -1 && e2 === -1) return;
       if (e2 !== -1 && (e1 === -1 || e2 < e1)) i = e2 + 4;
       else i = e1 + 3;
       continue;
     }
     if (text.startsWith("![CDATA[", i)) {
-      const e = text.indexOf("]]>", i);
+      const e = findFrom("]]>", i);
       if (e === -1) return;
       i = e + 3;
       continue;

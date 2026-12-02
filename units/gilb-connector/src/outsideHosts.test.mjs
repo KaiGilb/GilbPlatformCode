@@ -744,3 +744,84 @@ describe("the check never stops a publish (batch 6)", () => {
     expect(r.code).toBe(2);
   });
 });
+
+describe("linear time on 2 MB of one shape (batch 7)", () => {
+  const MB2 = 2 * 1024 * 1024;
+  const fill = (piece) => piece.repeat(Math.ceil(MB2 / piece.length)).slice(0, MB2);
+  const markup = [
+    ["only comments", "<!-- a -->"],
+    ["comments closed only by --!>", "<!-- a --!>"],
+    ["empty comments", "<!--><!--->"],
+    ["unclosed comments after a --!> form", "<!-- a --!> "],
+    ["CDATA blocks", "<![CDATA[ x ]]>"],
+    ["unclosed CDATA starts", "<![CDATA[ x "],
+    ["unclosed quoted attributes", '<img alt="x '],
+    ["unclosed tags", "<img src=a "],
+    ["unclosed script tags", "<script>var a=1; </b>"],
+    ["unclosed style tags", "<style>a{} </b>"],
+    ["declarations without an end", "<!DOCTYPE x "],
+    ["srcdoc iframes", '<iframe srcdoc="&lt;p&gt;x&lt;/p&gt;"></iframe>'],
+  ];
+  const css = [
+    ["unclosed url(", "a{b:url( "],
+    ["unclosed quoted url", 'a{b:url("x '],
+    ["unclosed comments", "/* x "],
+    ["unclosed @import strings", '@import "x '],
+    ["unclosed image-set", 'a{b:image-set("x" 1x, '],
+    ["unclosed strings", "a{content:'x "],
+  ];
+  const js = [
+    ["quote then //", `"//`],
+    ["quote, //, a dotted name and no end", `"//a.b.c.d`],
+    ["a scheme with no host", "http:// "],
+    ["escaped schemes", "https:\\/\\/"],
+    ["data: literals", `"data:http://a.b/`],
+  ];
+  it.each(markup)("markup: %s", (_l, piece) => {
+    const t0 = Date.now();
+    scan([file("index.html", fill(piece))]);
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+  it.each(css)("css: %s", (_l, piece) => {
+    const t0 = Date.now();
+    scan([file("a.css", fill(piece))]);
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+  it.each(js)("script: %s", (_l, piece) => {
+    const t0 = Date.now();
+    scan([file("a.js", fill(piece))]);
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+  it("a comment ended by --!> followed by hosts: still read after 100 KB of such comments", () => {
+    const r = scan([file("index.html", `${"<!-- a --!>".repeat(10000)}<img src="https://late.example.net/a.png">`)]);
+    expect(hostsOf(r)).toEqual(["late.example.net"]);
+  });
+});
+
+describe("a quoted protocol-relative address in a script (batch 7)", () => {
+  const hosts = (js) => hostsOf(scan([file("a.js", js)]));
+  it.each([
+    [`a("//cdn.example.org/x")`, ["cdn.example.org"]],
+    [`a('//cdn.example.org')`, ["cdn.example.org"]],
+    ["a(`//cdn.example.org?q=1`)", ["cdn.example.org"]],
+    [`a("//cdn.example.org#top")`, ["cdn.example.org"]],
+    [`a("//a.b.example.org/x")`, ["a.b.example.org"]],
+    [`a("//")`, []],
+    [`a("//x/y")`, []],
+    [`a("//nodot")`, []],
+    [`a("//host.123/x")`, []],
+    [`a("//cdn.example.org:8080/x")`, []],
+    [`// see //cdn.example.org/x`, []],
+    [`a = b //cdn.example.org/x`, []],
+    [`a = /^\\/\\/cdn.example.org\\//`, []],
+    [`a("x//cdn.example.org/x")`, []],
+    [`a("//cdn.example.org x")`, []],
+  ])("%s", (js, expected) => {
+    expect(hosts(js)).toEqual(expected);
+  });
+  it("is reported as a script string and goes to connect in the suggestion", async () => {
+    const out = await dry({ "index.html": "<p>x</p>", "a.js": `fetch("//cdn.example.org/x")` });
+    expect(one(scan([file("a.js", `fetch("//cdn.example.org/x")`)]), "cdn.example.org")).toMatchObject({ use: "script-text", sure: false });
+    expect(suggestedOf(out)).toEqual({ outside: { connect: ["https://cdn.example.org"] } });
+  });
+});
