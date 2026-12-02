@@ -157,8 +157,10 @@ async function boot(env: Record<string, string> = {}, opts: Record<string, unkno
   toCancel.push(c);
   return c;
 }
+/** What the pages' getAuthHeaders does (a test makes it throw to model a failure BEFORE a request is sent). */
+let authImpl: (method: string, url: string) => Promise<Record<string, string>> = async () => ({});
 function mk(principal = PRINCIPAL): ClaudeCodeClient {
-  return createClaudeCodeClient({ principal, platformOrigin: PLATFORM, bridgeUrl: `http://127.0.0.1:${bridge!.port}`, getAuthHeaders: async () => ({}), storage: memoryStorage() });
+  return createClaudeCodeClient({ principal, platformOrigin: PLATFORM, bridgeUrl: `http://127.0.0.1:${bridge!.port}`, getAuthHeaders: (m: string, u: string) => authImpl(m, u), storage: memoryStorage() });
 }
 /** Another page of the same person (a second tab, or the page after a reload): its own client object, the same pairing. */
 function otherPage(principal = PRINCIPAL): ClaudeCodeClient {
@@ -205,6 +207,7 @@ afterEach(async () => {
   for (const b of breakers.splice(0)) b();
   deadPages.clear();
   fault = null;
+  authImpl = async () => ({});
   vi.unstubAllGlobals();
   await bridge?.close();
   bridge = undefined;
@@ -727,4 +730,134 @@ describe("soak at the client (H5)", () => {
     console.log(`soak seed ${seed}: calls 200, answered ${answered}, sentence ${gone}, platform runs ${platform.length}, reloads ${reloads}`);
     for (const p of pages) p.ac.abort();
   }, 240_000);
+});
+
+describe("a platform call with no definite answer (T1d)", () => {
+  const NO_ANSWER = "The platform gave no answer. The call may or may not have run. Check the result on the platform before you repeat it.";
+  const callAndRead = async (ref = "c1", tool = "list_vaults") => {
+    cliCall(ref, tool);
+    await until(() => cliText(ref), 15000);
+    return { text: cliText(ref)!, isError: cliResult(ref)!.isError };
+  };
+  const errorOf = (text: string) => (JSON.parse(text) as { error: string }).error;
+
+  // Spec: V2 — the AI is not told a call FAILED while the platform may still be running it; it is told the outcome is unknown.
+  it("U1 the page's fetch rejects after the stub got the call: the sentence, and the stub saw the call once", async () => {
+    const c = await boot();
+    await startJob(c);
+    platformImpl = () => Promise.reject(new TypeError("Failed to fetch"));
+    const r = await callAndRead();
+    expect(errorOf(r.text)).toBe(NO_ANSWER);
+    expect(r.isError).toBe(true);
+    expect(platform).toHaveLength(1);
+    await sleep(300);
+    expect(platform).toHaveLength(1); // never retried by itself
+  });
+
+  it("U2 the answer's body breaks after the headers, and a 200 whose JSON cannot be read: the sentence", async () => {
+    const c = await boot();
+    await startJob(c);
+    platformImpl = () => new Response(new ReadableStream({ start(ctl) { ctl.enqueue(new TextEncoder().encode('{"res')); ctl.error(new TypeError("body broke")); } }), { status: 200, headers: { "content-type": "application/json" } });
+    expect(errorOf((await callAndRead("c1")).text)).toBe(NO_ANSWER);
+    platformImpl = () => new Response("<<not json>>", { status: 200 });
+    expect(errorOf((await callAndRead("c2")).text)).toBe(NO_ANSWER);
+    expect(platform).toHaveLength(2);
+  });
+
+  it.each([[502, "<html>Bad gateway</html>"], [503, ""], [504, "<html>timeout</html>"], [524, "<html>A timeout occurred</html>"], [521, "<html>down</html>"]] as [number, string][])("U3 a %i with no JSON from the platform: the sentence", async (status, html) => {
+    const c = await boot();
+    await startJob(c);
+    platformImpl = () => new Response(html, { status, headers: { "content-type": "text/html" } });
+    expect(errorOf((await callAndRead()).text)).toBe(NO_ANSWER);
+  });
+
+  it.each([[500, { error: "the platform broke while doing it" }], [403, { message: "this person may not do that" }], [502, { error: "the upstream said no way" }]] as [number, unknown][])("U3b a %i with the platform's own JSON: today's text, not the sentence", async (status, body) => {
+    const c = await boot();
+    await startJob(c);
+    platformImpl = () => json(status, body);
+    const r = await callAndRead();
+    const want = (body as { error?: string; message?: string }).error ?? (body as { message: string }).message;
+    expect(errorOf(r.text)).toBe(want);
+    expect(r.isError).toBe(true);
+  });
+
+  // Spec: V2 — a failure BEFORE the request was sent keeps today's text: the platform was never asked.
+  it("U4 getAuthHeaders throws: today's text, and the stub saw nothing", async () => {
+    const c = await boot();
+    await startJob(c);
+    authImpl = async (_m, u) => {
+      if (u === TOOL_URL) throw new Error("sign-in is not ready");
+      return {};
+    };
+    const r = await callAndRead();
+    expect(errorOf(r.text)).toBe("sign-in is not ready");
+    expect(platform).toEqual([]);
+  });
+
+  // Spec: V2 / D4 — a page that is gone for good cannot post anything; the bridge's own sentence still comes after the grace.
+  it("U5 the page is gone for good before it can post: the bridge's D4 sentence still comes", async () => {
+    const c = await boot({}, { pageGraceMs: 500 });
+    await startJob(c);
+    let fail: (e: unknown) => void = () => undefined;
+    platformImpl = () => new Promise<Response>((_, rej) => { fail = rej; });
+    cliCall("c1");
+    await until(() => platform.length === 1);
+    deadPages.add(pageIdOfStart()); // the page can reach the bridge no more...
+    for (const b of breakers.splice(0)) b();
+    fail(new TypeError("Failed to fetch")); // ...and its platform request dies with it
+    await until(() => cliText("c1"), 10000);
+    expect(cliText("c1")).toBe(GONE);
+  });
+
+  // Spec: V2 — a hand-off cut off after it started says the Agent may have done part of its work; one refused before it started keeps today's text.
+  it("U6 a nested hand-off cut off (its stream breaks): the Agent may have done part of its work; HAND_OFF_FAILED_NEXT stays", async () => {
+    const c = await boot({ FAKE_STREAM_NESTED_HANG: "1" });
+    await startJob(c);
+    platformImpl = (body) => (body.name === "run_named_role" ? json(200, { result: "{}", hop: { id: "hop1", system: "sys", task: "do it", tools: [], role: "coder", answer: { done: true } } }) : json(200, { result: "{}" }));
+    cliCall("h1", "run_named_role");
+    await until(() => rows("nested").length === 1);
+    for (const b of breakers.splice(0)) b(); // the nested stream (and the others) break
+    await until(() => cliText("h1"), 15000);
+    const r = JSON.parse(cliText("h1")!) as Record<string, string>;
+    expect(r.error).toContain("may have done part of its work");
+    expect(r.error).toContain("Check the result");
+    expect(r.role).toBe("coder");
+    expect(r.next).toContain("Do not call this hand-off again");
+  });
+
+  it("U6b a hand-off the bridge refuses before it starts keeps today's text", async () => {
+    const c = await boot();
+    await startJob(c);
+    platformImpl = (body) => (body.name === "run_named_role" ? json(200, { result: "{}", hop: { id: "hop1", system: "sys", task: "do it", tools: [], role: "coder", answer: { done: true } } }) : json(200, { result: "{}" }));
+    faultFirst("/v1/turn", 429, 1);
+    cliCall("h1", "run_named_role");
+    await until(() => cliText("h1"), 15000);
+    const r = JSON.parse(cliText("h1")!) as Record<string, string>;
+    expect(r.error).toBe("the Agent's run failed");
+    expect(r.next).toContain("Do not call this hand-off again");
+  });
+
+  // Spec: V2 — the rule is about the outcome, so a one-shot turn gets it too.
+  it("U7 a one-shot turn: the same sentence", async () => {
+    const c = await boot({ FAKE_STREAM_NESTED_HANG: "1" });
+    const ac = new AbortController();
+    const p = c.sendTurn(MSGS, { thread: "t", mode: "code", signal: ac.signal });
+    p.catch(() => undefined);
+    await until(() => rows("nested").length >= 1);
+    platformImpl = () => Promise.reject(new TypeError("Failed to fetch"));
+    expect(errorOf((await callAndRead()).text)).toBe(NO_ANSWER);
+    ac.abort();
+  });
+
+  it("U8 Stop: a call whose page pressed Stop posts nothing (as today)", async () => {
+    const c = await boot();
+    const ac = new AbortController();
+    await startJob(c, { signal: ac.signal });
+    platformImpl = (body) => new Promise<Response>((_, rej) => { void body; setTimeout(() => rej(new TypeError("Failed to fetch")), 300); });
+    cliCall("c1");
+    await until(() => platform.length === 1);
+    ac.abort();
+    await sleep(900);
+    expect(calls.filter((x) => x.url.endsWith("/v1/tool-result"))).toEqual([]);
+  });
 });

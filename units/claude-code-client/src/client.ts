@@ -784,6 +784,20 @@ const DISCONNECTED = "Claude Code was disconnected, so the turn was stopped.";
 const HAND_OFF_FAILED_NEXT =
   "Do not call this hand-off again with the same Agent. Tell the person which Agent could not take the work, and why.";
 
+/**
+ * What the AI is told when a platform call may have reached the platform and no definite answer came back (the page's request died, the answer's body broke or could not be read, a
+ * gateway error with no answer of the platform's own). Not "the call failed": it may be running, or done. Never retried by the page.
+ */
+export const PLATFORM_NO_ANSWER = "The platform gave no answer. The call may or may not have run. Check the result on the platform before you repeat it.";
+/** The text of a nested turn whose stream ended with no answer (cut off); a hand-off that ends this way may have done part of its work. */
+const STREAM_CUT = "Claude Code returned no answer.";
+/** What the AI is told when a hand-off's nested turn was cut off after it started: the Agent may have done part of its work. */
+const HAND_OFF_CUT_OFF = "The Agent's run was cut off. The Agent may have done part of its work. Check the result on the platform before you repeat it.";
+/** Statuses that a gateway or proxy sends when it got no answer from the platform; with no JSON error body of the platform's own they mean "outcome unknown". */
+const GATEWAY_NO_ANSWER = (status: number) => status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 527);
+/** postPlatform's own signal: the request WAS sent (getAuthHeaders had answered) and fetch then failed, so nobody knows whether the platform ran it. */
+class PlatformNoAnswer extends Error {}
+
 interface BridgeTurnOut {
   content: string;
   model: string;
@@ -1247,18 +1261,18 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     }
   }
 
-  async function postPlatform(url: string, payload: unknown, sig?: AbortSignal): Promise<Response> {
-    const send = async () =>
-      fetch(url, {
-        ...(sig ? { signal: sig } : {}),
-        method: "POST",
-        headers: {
-          ...(await config.getAuthHeaders("POST", url)),
-          "content-type": "application/json",
-          accept: "application/json",
-        },
-        body: JSON.stringify(payload),
-      });
+  async function postPlatform(url: string, payload: unknown, sig?: AbortSignal, markUnsent = false): Promise<Response> {
+    const send = async () => {
+      // Before the request is sent: a failure here (the sign-in, the headers) means the platform was never asked, and stays as it was.
+      const headers = { ...(await config.getAuthHeaders("POST", url)), "content-type": "application/json", accept: "application/json" };
+      try {
+        return await fetch(url, { ...(sig ? { signal: sig } : {}), method: "POST", headers, body: JSON.stringify(payload) });
+      } catch (e) {
+        // Sent, and no answer came: when the caller asks (a tool call), say so in a type of its own. A Stop (sig aborted) stays the plain error.
+        if (markUnsent && !sig?.aborted) throw new PlatformNoAnswer(e instanceof Error ? e.message : "no answer");
+        throw e;
+      }
+    };
     let res = await send();
     if (res.status === 401) {
       config.invalidateAuth?.();
@@ -1962,7 +1976,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         if (rd) throw rd.error;
         if (session.streamError) throw new ClaudeCodeBridgeError(502, session.streamError);
         const out = session.out;
-        if (!out) throw new ClaudeCodeBridgeError(502, "Claude Code returned no answer.");
+        if (!out) throw new ClaudeCodeBridgeError(502, STREAM_CUT);
         // The person's turn also picks up a hand-off, or a platform tool answer, that spent the budget.
         if (session.spent || (announceStart && turnBudgetSpent)) out.budgetSpent = true;
         return out;
@@ -2016,7 +2030,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
                 if (session.readError) return reject(session.readError);
                 if (session.streamError) return reject(new ClaudeCodeBridgeError(502, session.streamError));
                 const o = session.out;
-                if (!o) return reject(new ClaudeCodeBridgeError(502, "Claude Code returned no answer."));
+                if (!o) return reject(new ClaudeCodeBridgeError(502, STREAM_CUT));
                 if (session.spent || (announceStart && turnBudgetSpent)) o.budgetSpent = true;
                 resolve(o);
               });
@@ -2030,7 +2044,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
                 : end.how === "gone" ? new ClaudeCodeBridgeError(404, end.message)
                 : end.how === "lost" ? (session.readError ?? new ClaudeCodeBridgeError(502, "The bridge returned an unexpected answer."))
                 : session.streamError ? new ClaudeCodeBridgeError(502, session.streamError)
-                : new ClaudeCodeBridgeError(502, "Claude Code returned no answer.")));
+                : new ClaudeCodeBridgeError(502, STREAM_CUT)));
               return;
             }
             // The first reply is long gone: the app learns how the turn ended through events.
@@ -2059,15 +2073,33 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     ): Promise<{ result: string; isError: boolean }> => {
       let result: string;
       let isError = false;
+      /** The platform's answer has started to arrive (its headers came): an error after this point is a broken answer, not a call that never went. */
+      let gotHeaders = false;
       const parsedArgs = parseMaybeJson(args);
       const roleField = hopId && typeof hopRole === "string" && hopRole !== "" ? { role: hopRole } : {};
       opts.onEvent?.({ event: "tool_start", data: { name, at: new Date().toISOString(), callId, args: parsedArgs, ...roleField }, ...(hopId ? { hop: true as const } : {}) });
       try {
-        const tr = await postPlatform(toolUrl, { ...fields, name, arguments: args, ...(hopId ? { hop: { id: hopId } } : {}) }, sig);
-        const body = await readJson(tr);
+        const tr = await postPlatform(toolUrl, { ...fields, name, arguments: args, ...(hopId ? { hop: { id: hopId } } : {}) }, sig, true);
+        gotHeaders = true;
+        const text = await tr.text();
+        let parsed = false;
+        let body: unknown = null;
+        if (text) {
+          try {
+            body = JSON.parse(text) as unknown;
+            parsed = body !== null && typeof body === "object";
+          } catch {
+            body = { message: text };
+          }
+        }
         if (!tr.ok) {
           isError = true;
-          result = JSON.stringify({ error: errorText(tr.status, body, `${name} could not run`) });
+          // A gateway error with no JSON answer of the platform's own: the call may have reached it. Any platform JSON error (4xx or 5xx) is a definite answer.
+          result = JSON.stringify({ error: GATEWAY_NO_ANSWER(tr.status) && !parsed ? PLATFORM_NO_ANSWER : errorText(tr.status, body, `${name} could not run`) });
+        } else if (!parsed) {
+          // A 200 whose body is not JSON (or is empty): the answer cannot be read, so the outcome is unknown.
+          isError = true;
+          result = JSON.stringify({ error: PLATFORM_NO_ANSWER });
         } else {
           const b = body && typeof body === "object" ? (body as { result?: unknown; hop?: unknown }) : {};
           if (b.hop && typeof b.hop === "object" && !hopId) {
@@ -2083,7 +2115,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         }
       } catch (err) {
         isError = true;
-        result = JSON.stringify({ error: err instanceof Error ? err.message : `${name} could not run` });
+        // Sent and no definite answer (the request died, or the answer's body broke): one sentence, never the browser's "Failed to fetch". A Stop stays as it was (nothing is posted).
+        const unknown = !sig.aborted && (err instanceof PlatformNoAnswer || gotHeaders);
+        result = JSON.stringify({ error: unknown ? PLATFORM_NO_ANSWER : err instanceof Error ? err.message : `${name} could not run` });
       }
       if (platformBudgetSpent(result)) turnBudgetSpent = true;
       // What the page tells the app: taken before any slipped text is appended, and only handed to `onEvent`.
@@ -2133,9 +2167,12 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         return { result: JSON.stringify({ ...hop.answer, content: done.content }), isError: false };
       } catch (err) {
         await closeHop();
+        // Refused before it started (the bridge said no, or could not be reached) keeps today's text. A Stop stays as it was.
+        // A report the bridge itself sent ("took too long", a CLI error) is a definite answer and stays as it was; a stream that broke, ended with no answer, or a page that was unloading is a cut-off.
+        const cutOff = !sig.aborted && (!(err instanceof ClaudeCodeBridgeError) || err.message === STREAM_CUT);
         return {
           result: JSON.stringify({
-            error: "the Agent's run failed",
+            error: cutOff ? HAND_OFF_CUT_OFF : "the Agent's run failed",
             role: hop.role,
             reason: err instanceof Error ? err.message : "the hand-off could not run",
             next: HAND_OFF_FAILED_NEXT,
