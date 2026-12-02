@@ -5528,6 +5528,8 @@ export interface BridgeOptions {
   accessDialog?: ((origin: string) => Promise<AccessDialogResult>) | undefined;
   /** TEST-ONLY: replaces the program runner under the real access dialog (so the command and its environment can be seen without a window). */
   accessRun?: AccessRun | undefined;
+  /** TEST-ONLY: awaited at the start of each preview's close (so a test can make the close slow or make it fail). Only a test passes it: the bridge's own calls never do, and nothing in a request or the environment reaches it. */
+  previewCloseHook?: (() => Promise<void>) | undefined;
   /** TEST-ONLY: the zenity to use (null: none). Default: found once at start in /usr/bin then /bin. */
   zenityPath?: string | null | undefined;
   /** How long a stopped process group gets after SIGTERM before SIGKILL (default 2000 ms). Tests make it short. */
@@ -8677,14 +8679,22 @@ export function createBridge(opts: BridgeOptions = {}) {
     const folder = t ? (t.proj ? t.proj.name : workspace ? workspace.name : savedFolder ? savedFolder.name : "") : live ? path.basename(live.path) : "";
     return { error: "A code turn is running. Wait for it to finish.", ...(folder ? { runningProjectFolder: folder } : {}) };
   };
-  const switchTo = (v: { path: string; name: string }) => {
+  // Spec: H1a.F4 — a start that ends after a close never listens (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild): a switch answers only after its previews are closed
+  const switchTo = async (v: { path: string; name: string }): Promise<boolean> => {
     workspace = { path: v.path, name: v.name, id: idOf(v.path) };
     workspaceGiven = v.path;
     codeOff = null; // choosing or creating a folder starts code mode again; the old reason must not answer the next turn
     savedFolder = null;
     saveWorkspace(v.path);
-    void closeAllPreviews(); // a preview belongs to the code folder it was started in
+    try {
+      await closeAllPreviews(); // a preview belongs to the code folder it was started in
+      return true;
+    } catch (e) {
+      log(`workspace switch: a preview did not close: ${(e as ErrLike)?.message ?? e}`);
+      return false;
+    }
   };
+  const previewNotClosed = { error: "The folder was changed, but a preview did not close cleanly. Press Open again after checking the preview.", code: "PreviewNotClosed" };
 
   async function handleChoose(req: IncomingMessage, res: ServerResponse) {
     let body;
@@ -8716,7 +8726,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (codeChildAlive()) return json(res, 409, runningAnswer());
     const v = checkFolder(picked);
     if (!v.ok) return json(res, 422, { error: v.reason });
-    switchTo(v);
+    if (!(await switchTo(v))) return json(res, 500, { ...previewNotClosed, name: v.name, path: v.path });
     return json(res, 200, { chosen: true, name: v.name, path: v.path });
   }
 
@@ -8894,7 +8904,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       renderingTurns.delete(key);
     }
   }
-  const closeRunning = async (p: Running) => { await closePreviewServers(p); await rmSnap(p.snap); };
+  const closeRunning = async (p: Running) => { await opts.previewCloseHook?.(); await closePreviewServers(p); await rmSnap(p.snap); };
   const closeAllPreviews = async (): Promise<void> => {
     previewGen += 1;
     const all = [...previews.values()];
@@ -9114,7 +9124,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       return json(res, 422, { error: v.reason });
     }
-    switchTo(v);
+    if (!(await switchTo(v))) return json(res, 500, { ...previewNotClosed, name: v.name, path: v.path });
     return json(res, 200, { name: v.name, path: v.path });
   }
 

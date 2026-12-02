@@ -13929,14 +13929,23 @@ export function createBridge(opts = {}) {
         const folder = t ? (t.proj ? t.proj.name : workspace ? workspace.name : savedFolder ? savedFolder.name : "") : live ? path.basename(live.path) : "";
         return { error: "A code turn is running. Wait for it to finish.", ...(folder ? { runningProjectFolder: folder } : {}) };
     };
-    const switchTo = (v) => {
+    // Spec: H1a.F4 — a start that ends after a close never listens (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild): a switch answers only after its previews are closed
+    const switchTo = async (v) => {
         workspace = { path: v.path, name: v.name, id: idOf(v.path) };
         workspaceGiven = v.path;
         codeOff = null; // choosing or creating a folder starts code mode again; the old reason must not answer the next turn
         savedFolder = null;
         saveWorkspace(v.path);
-        void closeAllPreviews(); // a preview belongs to the code folder it was started in
+        try {
+            await closeAllPreviews(); // a preview belongs to the code folder it was started in
+            return true;
+        }
+        catch (e) {
+            log(`workspace switch: a preview did not close: ${e?.message ?? e}`);
+            return false;
+        }
     };
+    const previewNotClosed = { error: "The folder was changed, but a preview did not close cleanly. Press Open again after checking the preview.", code: "PreviewNotClosed" };
     async function handleChoose(req, res) {
         let body;
         try {
@@ -13978,7 +13987,8 @@ export function createBridge(opts = {}) {
         const v = checkFolder(picked);
         if (!v.ok)
             return json(res, 422, { error: v.reason });
-        switchTo(v);
+        if (!(await switchTo(v)))
+            return json(res, 500, { ...previewNotClosed, name: v.name, path: v.path });
         return json(res, 200, { chosen: true, name: v.name, path: v.path });
     }
     // ---- projects: the direct subfolders of the code folder ----------------------------------------------------------
@@ -14184,7 +14194,7 @@ export function createBridge(opts = {}) {
             renderingTurns.delete(key);
         }
     }
-    const closeRunning = async (p) => { await closePreviewServers(p); await rmSnap(p.snap); };
+    const closeRunning = async (p) => { await opts.previewCloseHook?.(); await closePreviewServers(p); await rmSnap(p.snap); };
     const closeAllPreviews = async () => {
         previewGen += 1;
         const all = [...previews.values()];
@@ -14456,7 +14466,8 @@ export function createBridge(opts = {}) {
             }
             return json(res, 422, { error: v.reason });
         }
-        switchTo(v);
+        if (!(await switchTo(v)))
+            return json(res, 500, { ...previewNotClosed, name: v.name, path: v.path });
         return json(res, 200, { name: v.name, path: v.path });
     }
     // ---- opening the code folder (or a project) in Finder / Explorer ------------------------------------------------
