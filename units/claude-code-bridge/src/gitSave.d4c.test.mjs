@@ -1473,7 +1473,7 @@ describe("D4c units", () => {
     expect(once).toBe(1);
   });
   // Spec: Step 1 (automatic local commit), D4c / P.Rel.NoCorruption: a read-only object file (git's 0444) is made writable before it is renamed over; a hard-linked name keeps the OUTSIDE file's mode and bytes (never changed).
-  it("moveObjectFile: a read-only target of link count 1 is replaced; a read-only hard-linked target never has its mode or bytes changed", () => {
+  it("moveObjectFile itself keeps its busy retry: a read-only target of link count 1 is replaced, and a read-only hard-linked target never has its mode or bytes changed (the replace path of the sweep does not wait: see the REAL test below)", () => {
     const d = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-move-"));
     temps.push(d);
     const w = (n, text, mode) => { fs.writeFileSync(path.join(d, n), text, { mode }); fs.chmodSync(path.join(d, n), mode); return path.join(d, n); };
@@ -1537,7 +1537,7 @@ const linkOut = (t, n) =>
 const expectOutsideUnchanged = (links) => {
   for (const l of links) {
     expect(fs.readFileSync(l.out).equals(l.bytes), `outside bytes of ${l.id}`).toBe(true);
-    // Off Windows only: whether deleting a hard-linked name changes the shared read-only attribute on Windows is not known (the [d4c-probe] lines measure it), and no test may assert a guess.
+    // Off Windows only: what a replace does to the shared read-only flag on Windows depends on the node version (measured: node 20.20.2 clears it on the other name, 22.23.5 keeps it; other versions are not measured), so no mode is asserted there.
     if (process.platform !== "win32") expect(fs.statSync(l.out).mode & 0o777, `outside mode of ${l.id}`).toBe(l.mode);
   }
 };
@@ -1560,7 +1560,7 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
   };
 
   // Spec: Step 1 (automatic local commit), D4c / P.Turn.NoDelay: five read-only hard-linked objects (a clone made with hard links) are re-owned without ONE pause. Old code waited 910 ms for each (CI Windows node 22 timed out at 15 s).
-  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is a guess (not measured until the [d4c-probe] test has run on Windows).
+  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is MEASURED (Windows CI, node 20.20.2 and 22.23.5, 2026-12-02, head a1114155: renameSync onto a read-only hard link gives EPERM).
   it("Windows mock: five read-only linked objects are re-owned with no wait at all, and the outside files keep their bytes and, off Windows, mode", async () => {
     const t = await primed();
     const links = linkOut(t, 5);
@@ -1578,6 +1578,26 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
     }
     expectOutsideUnchanged(links);
     expect(looseNames(t.proj).length).toBeGreaterThanOrEqual(5);
+    expect(links.flatMap((l) => tmpsIn(l.name))).toEqual([]);
+  });
+
+  // Spec: Step 1 (automatic local commit), D4c / P.Turn.NoDelay: the same five read-only hard-linked objects through the sweep's replace path (replaceObjectFile is private), with NO fakes: no pause at all.
+  // On POSIX the rename just replaces the name; on Windows it is the real refusal (MEASURED: EPERM, node 20.20.2 and 22.23.5, 2026-12-02, head a1114155), which must end the retry at once.
+  // On a real Windows a scanner holding a file could still cause one EBUSY wait: that is accepted and no retry is added for it, so a run there that fails only by one wait is that scanner, not this code.
+  // (The Atomics.wait spy only counts; it calls through.)
+  it("REAL, no fakes: five read-only linked objects are re-owned through the sweep without one pause on this system", async () => {
+    const t = await primed();
+    const links = linkOut(t, 5);
+    expect(links).toHaveLength(5);
+    const waits = vi.spyOn(Atomics, "wait");
+    const s = sweepObjectFiles(path.join(t.proj, ".git"), "sha1");
+    expect(waits.mock.calls.length, "the bridge did not sleep").toBe(0);
+    expect(s).toEqual({ problems: [] });
+    for (const l of links) {
+      expect(fs.lstatSync(l.name).nlink, `${l.id} is its own file`).toBe(1);
+      expect(fs.readFileSync(l.name).equals(l.bytes)).toBe(true);
+    }
+    expectOutsideUnchanged(links);
     expect(links.flatMap((l) => tmpsIn(l.name))).toEqual([]);
   });
 
@@ -1607,7 +1627,7 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
     expectOutsideUnchanged(links);
   });
 
-  // Spec: Step 1 (automatic local commit), D4c / P.Rel.NoCorruption: a busy answer on the DELETE is tried again. Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is a guess (not measured until the [d4c-probe] test has run on Windows); EBUSY on a delete is a guess.
+  // Spec: Step 1 (automatic local commit), D4c / P.Rel.NoCorruption: a busy answer on the DELETE is tried again. Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is MEASURED (Windows CI, node 20.20.2 and 22.23.5, 2026-12-02, head a1114155: renameSync onto a read-only hard link gives EPERM); EBUSY on a delete is a guess.
   it("Windows mock: the rename is refused, EBUSY once on the delete is tried again, and the object is re-owned", async () => {
     const t = await primed();
     const links = linkOut(t, 1);
@@ -1627,7 +1647,7 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
   });
 
   // Spec: P.Rel.NoCorruption (the last good copy of an object is never lost): the name was deleted, the second move AND the link are refused: the checked bytes stay in a temp file and the problem says where.
-  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is a guess (not measured until the [d4c-probe] test has run on Windows) (also for the second move and for fs.linkSync).
+  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is MEASURED (Windows CI, node 20.20.2 and 22.23.5, 2026-12-02, head a1114155: renameSync onto a read-only hard link gives EPERM) (EPERM on the second move and on fs.linkSync is a guess, not measured).
   it("Windows mock: the name is deleted, the second move and the link both fail: the last copy is kept in a temp file and named in the reason", async () => {
     const t = await primed();
     const links = linkOut(t, 1);
@@ -1656,7 +1676,7 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
   });
 
   // Spec: P.Rel.NoCorruption: the same, but the link works: the name has the good bytes again as its own file, no temp file is left.
-  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is a guess (not measured until the [d4c-probe] test has run on Windows) (for the second move too).
+  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is MEASURED (Windows CI, node 20.20.2 and 22.23.5, 2026-12-02, head a1114155: renameSync onto a read-only hard link gives EPERM) (EPERM on the second move is a guess, not measured).
   it("Windows mock: the name is deleted, the second move fails, the link works: re-owned, no temp file, nlink 1", async () => {
     const t = await primed();
     const links = linkOut(t, 1);
@@ -1676,7 +1696,7 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
   });
 
   // Spec: P.Rel.NoCorruption (guard, true on the old code too): when the DELETE itself is refused for good, the name is untouched, no temp file is left, the outside file is untouched. This test waits about 1 s by design (the delete is tried again).
-  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is a guess (not measured until the [d4c-probe] test has run on Windows) (a delete refused for good is a guess).
+  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is MEASURED (Windows CI, node 20.20.2 and 22.23.5, 2026-12-02, head a1114155: renameSync onto a read-only hard link gives EPERM) (a delete refused for good is a guess).
   it("Windows mock: the delete is always refused: the name stays, no temp file is left", async () => {
     const t = await primed();
     const links = linkOut(t, 1);
@@ -1706,7 +1726,7 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
   };
 
   // Spec: P.Rel.NoCorruption through a real save (installGood): the bad name is deleted, the second move and the link are refused: nothing is saved, the branch stays, the good bytes are kept in a temp file named in the one-sentence refusal.
-  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is a guess (not measured until the [d4c-probe] test has run on Windows). (process.platform is not faked here: the save is asynchronous, so the first rename is tried again for its full time.)
+  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is MEASURED (Windows CI, node 20.20.2 and 22.23.5, 2026-12-02, head a1114155: renameSync onto a read-only hard link gives EPERM). (process.platform is not faked here: the save is asynchronous, so the first rename is tried again for its full time.)
   it("Windows mock, a real save: installGood loses the name and cannot put the copy back: refused in one sentence naming the id and the kept file", async () => {
     const t = await primed();
     const { F, before } = wrongLinkWithSource(t);
@@ -1741,7 +1761,7 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
   });
 
   // Spec: P.Rel.NoCorruption through a real save (installGood): the same, but the link works: the save goes on, the name is the good bytes as its own file, no temp file is left, the outside file is untouched.
-  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is a guess (not measured until the [d4c-probe] test has run on Windows).
+  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is MEASURED (Windows CI, node 20.20.2 and 22.23.5, 2026-12-02, head a1114155: renameSync onto a read-only hard link gives EPERM).
   it("Windows mock, a real save: installGood loses the name, the second move fails, the link works: healed, no temp file", async () => {
     const t = await primed();
     const { F, before } = wrongLinkWithSource(t);
@@ -1763,7 +1783,7 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
   });
 
   // Spec: P.Rel.NoCorruption through a real save: the linked object has the RIGHT bytes, no trusted source can make a copy (the work-tree file was edited), the bridge takes the link off the name and cannot put the bytes back: the one-sentence refusal says the bytes are kept in the temp file, and does not say the repo was left unchanged.
-  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is a guess (not measured until the [d4c-probe] test has run on Windows) (also for fs.linkSync).
+  // Fakes: MOCK of Windows; copies the CI measurement: a rename onto a read-only hard link waits out 910 ms (Windows node 20 and 22, 2026-12); the error code EPERM for it is MEASURED (Windows CI, node 20.20.2 and 22.23.5, 2026-12-02, head a1114155: renameSync onto a read-only hard link gives EPERM) (EPERM on fs.linkSync is a guess, not measured).
   it("Windows mock, a real save: a linked object with right bytes and no other source, put back refused: the refusal says the bytes are kept in the temp file", async () => {
     const t = await primed();
     const F = path.join(t.out, "right-bytes-outside");
@@ -1805,8 +1825,10 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
   });
 });
 
-describe("D4c [d4c-probe]: what this system does with a read-only hard link (REAL on every platform; prints, asserts only that the outside bytes are unchanged)", () => {
-  // Spec: Step 1 (automatic local commit), D4c / P.Turn.NoDelay: the measurement that turns the Windows guesses above (error codes, time) into facts when it runs on Windows. No assert on mode, code or time.
+describe("D4c [d4c-probe]: what this system does with a read-only hard link (REAL on every platform; prints; asserts the outside bytes everywhere, and the outside mode only on Windows with node 22)", () => {
+  // Spec: Step 1 (automatic local commit), D4c / P.Turn.NoDelay: the measurement that turns the Windows guesses above (error codes, time) into facts when it runs on Windows. No assert on code or time.
+  // MEASURED: renameSync onto a read-only hard link gives EPERM (Windows CI, node 20.20.2 and 22.23.5, 2026-12-02, head a1114155). The outside mode after unlink and rmSync is asserted (444) only on win32 with node 22 (measured on 22.23.5):
+  // node 20.20.2 on Windows clears the read-only flag on the other name, and no other version was measured, so elsewhere the mode is only printed (a fixed expectation there would be a guess).
   it("[d4c-probe] rename onto, unlink and rmSync of a read-only hard-linked name: code, ms, and the outside file's mode and link count", () => {
     const d = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-d4c-probe-"));
     temps.push(d);
@@ -1847,6 +1869,7 @@ describe("D4c [d4c-probe]: what this system does with a read-only hard link (REA
         const ms = (performance.now() - t0).toFixed(1);
         say(`node ${process.version} libuv ${process.versions.uv} ${process.platform}: ${act} -> ${result} in ${ms} ms; outside file before: ${before}; after: mode ${modeOf(out)} nlink ${fs.statSync(out).nlink}`);
         expect(fs.readFileSync(out, "utf8"), `${act}: the outside file's bytes`).toBe("OUTSIDE");
+        if (process.platform === "win32" && Number(process.versions.node.split(".")[0]) === 22 && act !== "renameSync onto") expect(modeOf(out), `${act}: the outside file's mode (measured on node 22.23.5)`).toBe("444");
       }
     } finally {
       // A read-only leftover (a refused delete) must not break the cleanup: these are the test's own files.
@@ -1858,5 +1881,271 @@ describe("D4c [d4c-probe]: what this system does with a read-only hard link (REA
         }
       }
     }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+// The save's own temporary names (quarantine folder, index copy, its lock, excludes file): a refused delete of them never changes the save's result.
+// Windows 22 CI on a1114155: the first save of 5000 files threw ENOTEMPTY out of the `finally` that removed the quarantine folder, and the throw replaced the save's result.
+// Labels: ENOTEMPTY below is "copied from the Windows 22 CI red on a1114155, 2026-12-02"; EBUSY and EPERM are "a guess" (never measured for these names). Fakes: fs.rmSync only, limited to the exact name pattern; every other call is the real one.
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+describe("D4c cleanup: a delete of the save's own temporary names that is refused never changes the save's result", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  const isQDir = (p) => /[\\/]\.git[\\/]gilb-bridge-q-\d+-[0-9a-f]{8}$/.test(p);
+  const isIndex = (p) => /[\\/]\.git[\\/]gilb-bridge-index-\d+-[0-9a-f]{8}$/.test(p);
+  const isLock = (p) => /[\\/]\.git[\\/]gilb-bridge-index-\d+-[0-9a-f]{8}\.lock$/.test(p);
+  const isExcludes = (p) => /[\\/]excludes-\d+-[0-9a-f]{12}$/.test(p);
+  /** Every rmSync of a path that `match` names throws `code` (the first `times` of them); the others are the real one. */
+  const refuseRm = (match, code, times = Infinity) => {
+    const real = fs.rmSync;
+    let n = 0;
+    return vi.spyOn(fs, "rmSync").mockImplementation((p, o) => {
+      if (match(String(p)) && n < times) {
+        n++;
+        throw Object.assign(new Error(`${code}: fake refusal, rm '${p}'`), { code });
+      }
+      return real(p, o);
+    });
+  };
+  const run = (t, extra = {}) => saveTurnToGit({ folder: t.proj, summary: "cleanup", turnId: `t${Math.random()}`, env: process.env, privateDir: t.priv, cleanupWait: async () => {}, ...extra });
+  const head = (t) => gitIn(t.proj, ["rev-parse", "HEAD"]);
+  const mineLeft = (t) => fs.readdirSync(path.join(t.proj, ".git")).filter((n) => /^gilb-bridge-(q|index)-/.test(n));
+  const dropLeftovers = (t) => {
+    for (const n of mineLeft(t)) fs.rmSync(path.join(t.proj, ".git", n), { recursive: true, force: true });
+  };
+  /** A refusal that has a quarantine folder: another git moves the branch after the bridge checked it and before it takes the ref lock. */
+  const moveBranch = (t) => () => {
+    fs.writeFileSync(path.join(t.proj, "other.txt"), "other\n");
+    gitIn(t.proj, ["add", "other.txt"]);
+    gitIn(t.proj, ["commit", "-q", "-m", "other"]);
+  };
+  const MOVED = "Another git moved the branch while the bridge saved, so nothing was saved this time.";
+
+  // Spec: Step 1 (automatic local commit) / P.Rel.NoCorruption: the ok result of a save whose quarantine folder cannot be removed (ENOTEMPTY, every time) reaches the caller unchanged: the commit is made and the branch moved. Old code: "The save failed: ENOTEMPTY".
+  it("ENOTEMPTY on the quarantine folder every time: the ok result reaches the caller, the commit is made, the branch moved, and the log names the folder without its path", async () => {
+    const t = await primed();
+    const waits = [];
+    const lines = [];
+    const rm = refuseRm(isQDir, "ENOTEMPTY");
+    const r = await run(t, { cleanupWait: async (ms) => void waits.push(ms), log: (l) => void lines.push(l) });
+    rm.mockRestore();
+    expect(r.ok, r.ok ? "" : r.reason).toBe(true);
+    expect(r.commit).toBeTruthy();
+    expect(head(t)).toBe(r.commit);
+    expect(r.commit).not.toBe(t.P);
+    expect(waits, "awaited waits, one budget").toEqual([100, 200, 400, 800]);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/gilb-bridge-q-\d+-[0-9a-f]{8} \(ENOTEMPTY\)/);
+    expect(lines[0], "no full path in the log").not.toContain(t.d);
+    expect(mineLeft(t).filter((n) => n.startsWith("gilb-bridge-q-"))).toHaveLength(1);
+  });
+
+  // Spec: Step 1 (automatic local commit) / P.Rel.NoCorruption: a refusal's reason reaches the caller unchanged when the quarantine folder cannot be removed (ENOTEMPTY, every time). The same refusal without the fake is the baseline.
+  it("ENOTEMPTY on the quarantine folder every time: a refusal's reason reaches the caller word for word", async () => {
+    const base = await primed();
+    const r0 = await run(base, { beforeRefWrite: moveBranch(base) });
+    expect(r0).toEqual({ ok: false, reason: MOVED });
+    const t = await primed();
+    const rm = refuseRm(isQDir, "ENOTEMPTY");
+    const r = await run(t, { beforeRefWrite: moveBranch(t) });
+    rm.mockRestore();
+    expect(r).toEqual({ ok: false, reason: MOVED });
+    expect(mineLeft(t).filter((n) => n.startsWith("gilb-bridge-q-"))).toHaveLength(1);
+  });
+
+  // Spec: Step 1 (automatic local commit) / P.Rel.NoCorruption: ENOTEMPTY on the first three tries, then the delete works: the same ok result, the folder is gone, after two awaited waits and three tries. (The first try is the one in mid-save.)
+  it("ENOTEMPTY three times then works: the same ok result, the folder is gone after waits of 100 and 200 ms", async () => {
+    const t = await primed();
+    const waits = [];
+    const info = {};
+    const rm = refuseRm(isQDir, "ENOTEMPTY", 3);
+    const r = await run(t, { cleanupWait: async (ms) => void waits.push(ms), onPhase: (n, ms) => { if (n.startsWith("cleanup")) info[n] = ms; } });
+    rm.mockRestore();
+    expect(r.ok, r.ok ? "" : r.reason).toBe(true);
+    expect(head(t)).toBe(r.commit);
+    expect(waits).toEqual([100, 200]);
+    expect(info["cleanup-tries"]).toBe(3);
+    expect(mineLeft(t)).toEqual([]);
+  });
+
+  // Spec: Step 1 (automatic local commit) / P.Commit.Coverage: the delete in mid-save (after the objects are adopted, before the ref is written) is refused: the branch still moves, and the repo does not need that folder (fsck --strict in a clean environment: nothing missing, HEAD reads).
+  // EBUSY on a delete is a guess (never measured).
+  it("the mid-save delete of the quarantine folder is refused (EBUSY, a guess): the branch moves; with the folder removed by the test, fsck --strict finds nothing and HEAD reads", async () => {
+    const t = await primed();
+    const rm = refuseRm(isQDir, "EBUSY");
+    const r = await run(t);
+    rm.mockRestore();
+    expect(r.ok, r.ok ? "" : r.reason).toBe(true);
+    expect(head(t)).toBe(r.commit);
+    expect(mineLeft(t).filter((n) => n.startsWith("gilb-bridge-q-"))).toHaveLength(1);
+    dropLeftovers(t);
+    expect(fsckFindings(t.proj)).toEqual([]);
+    expect(gitIn(t.proj, ["cat-file", "-t", "HEAD"])).toBe("commit");
+    expect(gitIn(t.proj, ["show", "HEAD:b.txt"])).toBe("beta-2");
+  });
+
+  // Spec: Step 1 (automatic local commit) / P.Rel.NoCorruption: a leftover quarantine folder of this process (the result of the test above) is removed at the start of the next save, though that save's own cleanup never named it.
+  it("a leftover quarantine folder and index copy of this process go at the next save", async () => {
+    const t = await primed();
+    const rm = refuseRm((p) => isQDir(p) || isIndex(p) || isLock(p), "ENOTEMPTY");
+    const r1 = await run(t);
+    rm.mockRestore();
+    expect(r1.ok, r1.ok ? "" : r1.reason).toBe(true);
+    expect(mineLeft(t).length).toBeGreaterThan(0);
+    fs.writeFileSync(path.join(t.proj, "b.txt"), "beta-3\n");
+    const r2 = await run(t);
+    expect(r2.ok, r2.ok ? "" : r2.reason).toBe(true);
+    expect(r2.commit).toBeTruthy();
+    expect(mineLeft(t)).toEqual([]);
+    expect(fsckOk(t.proj)).toBe(true);
+  });
+
+  // Spec: Step 1 (automatic local commit) / P.Rel.NoCorruption: a save that is running keeps its quarantine folder and index copy when another save of the same repo starts: that one removes the stale leftover of this pid and nothing else.
+  // (Green on old code only in its last two lines; the first part needs the mid-save delete to be survivable. EBUSY on a delete is a guess.)
+  it("a second save in the same repo removes a stale leftover of this pid but not the folder and index copy of the save that is running", async () => {
+    const t = await primed();
+    const gd = path.join(t.proj, ".git");
+    const stale = path.join(gd, `gilb-bridge-q-${process.pid}-deadbeef`);
+    fs.mkdirSync(stale);
+    fs.writeFileSync(path.join(stale, "x"), "stale");
+    let failing = true;
+    const real = fs.rmSync;
+    vi.spyOn(fs, "rmSync").mockImplementation((p, o) => {
+      if (failing && isQDir(String(p)) && String(p) !== stale) throw Object.assign(new Error(`EBUSY: fake refusal, rm '${p}'`), { code: "EBUSY" });
+      return real(p, o);
+    });
+    let release;
+    const gate = new Promise((r) => (release = r));
+    let aHeld;
+    const reached = new Promise((r) => (aHeld = r));
+    const a = run(t, { beforeRefWrite: async () => { failing = false; aHeld(true); await gate; } });
+    const first = await Promise.race([reached, a.then(() => "A ended before it was held")]);
+    expect(first, "A is held with its quarantine folder still there").toBe(true);
+    const aNames = mineLeft(t);
+    expect(aNames.filter((n) => n.startsWith("gilb-bridge-q-") && !n.includes("deadbeef"))).toHaveLength(1);
+    expect(aNames.some((n) => n.startsWith("gilb-bridge-index-"))).toBe(true);
+    let seen = null;
+    const b = await run(t, { summary: "B", beforeRefWrite: () => { seen = { stale: fs.existsSync(stale), names: mineLeft(t) }; } });
+    expect(b.ok, b.ok ? "" : b.reason).toBe(true);
+    release();
+    const ra = await a; // A finds the branch moved by B: a refusal, never a throw
+    expect(ra.ok).toBe(false);
+    expect(seen.stale, "the stale leftover was removed by the second save").toBe(false);
+    for (const n of aNames.filter((x) => !x.includes("deadbeef"))) expect(seen.names, `${n} was still there while A ran`).toContain(n);
+    expect(mineLeft(t)).toEqual([]);
+  });
+
+  // Spec: Step 1 (automatic local commit) / P.Rel.NoCorruption: a symbolic link with a matching name and this pid in .git is never followed and never removed by the leftover rule; its targets are untouched.
+  // scanGitDir refuses a link anywhere in .git, so the save is refused: that refusal is asserted (and the same on old code: the own-pid rule never touched such names).
+  it("a symbolic link named like a quarantine folder or index copy of this pid: never followed, targets untouched, the save refused for the link", { skip: skipSymlink }, async () => {
+    const t = await primed();
+    const gd = path.join(t.proj, ".git");
+    const dirTarget = path.join(t.out, "target-dir");
+    fs.mkdirSync(dirTarget);
+    fs.writeFileSync(path.join(dirTarget, "keep.txt"), "KEEP");
+    const fileTarget = path.join(t.out, "target-file");
+    fs.writeFileSync(fileTarget, "KEEP-FILE");
+    const qLink = path.join(gd, `gilb-bridge-q-${process.pid}-0badf00d`);
+    const iLink = path.join(gd, `gilb-bridge-index-${process.pid}-0badf00d`);
+    fs.symlinkSync(dirTarget, qLink, "dir");
+    fs.symlinkSync(fileTarget, iLink);
+    const r = await run(t);
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/The repo has a link at \.git\/gilb-bridge-(q|index)-/);
+    expect(fs.readFileSync(path.join(dirTarget, "keep.txt"), "utf8")).toBe("KEEP");
+    expect(fs.readFileSync(fileTarget, "utf8")).toBe("KEEP-FILE");
+    expect(fs.lstatSync(qLink).isSymbolicLink()).toBe(true);
+    expect(fs.lstatSync(iLink).isSymbolicLink()).toBe(true);
+  });
+
+  // Spec: Step 1 (automatic local commit) / P.Rel.NoCorruption: the scan after the ref write skips only the CONTENT of this save's live quarantine folder, not the name: a link planted at that name during the save is refused, never followed.
+  // The folder's delete is faked as refused (EBUSY, a guess) so the name is still there for the hook, which swaps it for a link to a folder outside.
+  it("a symbolic link planted at the live quarantine folder's name during the save: refused for the link, the target untouched", { skip: skipSymlink }, async () => {
+    const t = await primed();
+    const gd = path.join(t.proj, ".git");
+    const target = path.join(t.out, "target-dir");
+    fs.mkdirSync(target);
+    fs.writeFileSync(path.join(target, "keep.txt"), "KEEP");
+    const realRm = fs.rmSync;
+    const rm = refuseRm(isQDir, "EBUSY");
+    const plant = () => {
+      const name = fs.readdirSync(gd).find((n) => /^gilb-bridge-q-\d+-[0-9a-f]{8}$/.test(n));
+      expect(name, "the live folder is still there").toBeTruthy();
+      realRm(path.join(gd, name), { recursive: true, force: true });
+      fs.symlinkSync(target, path.join(gd, name), "dir");
+    };
+    const r = await run(t, { beforeRefWrite: plant });
+    rm.mockRestore();
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/The repo changed while the bridge saved.*link/);
+    expect(fs.readFileSync(path.join(target, "keep.txt"), "utf8")).toBe("KEEP");
+    expect(fs.readdirSync(target)).toEqual(["keep.txt"]);
+  });
+
+  // Spec: Step 1 (automatic local commit) / P.Rel.NoCorruption: after the ref lock is linked, the delete of its temp file is part of the work: while that file exists the lock, and then the branch file, has link count 2 and every later save is refused. A refusal to delete it (EBUSY every time, a guess) fails this save with the branch not moved and no lock left; the next save is clean.
+  it("the ref write's temp file cannot be deleted (EBUSY every time, a guess): the save fails, no ref lock is left, the branch is not moved; the next save works with a link count of 1", async () => {
+    const t = await primed();
+    const gd = path.join(t.proj, ".git");
+    const rm = refuseRm((p) => /[\\/]\.git[\\/]gilb-bridge-ref-\d+-[0-9a-f]{8}\.tmp$/.test(p), "EBUSY");
+    const r = await run(t);
+    rm.mockRestore();
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/^The save failed: /);
+    expect(head(t)).toBe(t.P);
+    expect(fs.existsSync(path.join(gd, "refs", "heads", "main.lock"))).toBe(false);
+    const r2 = await run(t);
+    expect(r2.ok, r2.ok ? "" : r2.reason).toBe(true);
+    expect(head(t)).toBe(r2.commit);
+    expect(r2.commit).not.toBe(t.P);
+    expect(fsckOk(t.proj)).toBe(true);
+    expect(fs.lstatSync(path.join(gd, "refs", "heads", "main")).nlink).toBe(1);
+  });
+
+  // Spec: Step 1 (automatic local commit) / P.Rel.NoCorruption: the same delete refused twice (EBUSY, a guess), then it works: the save is ok, the branch moved, link count 1.
+  it("the ref write's temp file delete is refused twice (EBUSY, a guess) then works: ok, the branch moved, link count 1", async () => {
+    const t = await primed();
+    const rm = refuseRm((p) => /[\\/]\.git[\\/]gilb-bridge-ref-\d+-[0-9a-f]{8}\.tmp$/.test(p), "EBUSY", 2);
+    const r = await run(t);
+    rm.mockRestore();
+    expect(r.ok, r.ok ? "" : r.reason).toBe(true);
+    expect(head(t)).toBe(r.commit);
+    expect(r.commit).not.toBe(t.P);
+    expect(fs.lstatSync(path.join(t.proj, ".git", "refs", "heads", "main")).nlink).toBe(1);
+  });
+
+  // Spec: Step 1 (automatic local commit) / P.Rel.NoCorruption: a refused delete of the excludes file, of the index copy, or of its .lock does not change the save's result. EPERM on these deletes is a guess (never measured).
+  for (const [what, match] of [["excludes file", isExcludes], ["index copy", isIndex], ["index copy's .lock", isLock]]) {
+    it(`a refused delete of the ${what} (EPERM, a guess): the ok result is the same, and the log names it without its path`, async () => {
+      const t = await primed();
+      const lines = [];
+      const rm = refuseRm(match, "EPERM");
+      const r = await run(t, { log: (l) => void lines.push(l) });
+      rm.mockRestore();
+      expect(r.ok, r.ok ? "" : r.reason).toBe(true);
+      expect(head(t)).toBe(r.commit);
+      expect(lines.join("\n")).toMatch(what === "excludes file" ? /excludes-\d+-[0-9a-f]{12} \(EPERM\)/ : what === "index copy" ? /gilb-bridge-index-\d+-[0-9a-f]{8} \(EPERM\)/ : /gilb-bridge-index-\d+-[0-9a-f]{8}\.lock \(EPERM\)/);
+      expect(lines.join("\n")).not.toContain(t.d);
+      fs.rmSync(path.join(t.d, "priv"), { recursive: true, force: true });
+    });
+  }
+
+  // Spec: Step 1 (automatic local commit) / P.Rel.NoCorruption: the same for the copies made while a damaged tree is healed (treeCopies): a refused delete (ENOTEMPTY, copied from the Windows 22 CI red) does not replace the heal's result, and the leftovers go at the next save.
+  it("healing a forged tree while the temporary folder cannot be removed (ENOTEMPTY): the save still heals and goes on; the leftovers go at the next save", async () => {
+    const t = await primed();
+    const tree = gitIn(t.proj, ["rev-parse", "HEAD:sub"]);
+    fs.chmodSync(objPath(t.proj, tree), 0o644);
+    fs.writeFileSync(objPath(t.proj, tree), zlib.deflateSync(Buffer.from("tree 0\0")));
+    const rm = refuseRm((p) => isQDir(p) || isIndex(p) || isLock(p), "ENOTEMPTY");
+    const r = await run(t);
+    rm.mockRestore();
+    healedOk(r);
+    expect(mineLeft(t).length).toBeGreaterThan(0);
+    fs.writeFileSync(path.join(t.proj, "b.txt"), "beta-4\n");
+    const r2 = await run(t);
+    expect(r2.ok, r2.ok ? "" : r2.reason).toBe(true);
+    expect(mineLeft(t)).toEqual([]);
+    expect(fsckOk(t.proj)).toBe(true);
   });
 });

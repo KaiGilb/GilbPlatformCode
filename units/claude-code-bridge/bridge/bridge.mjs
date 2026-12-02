@@ -7303,8 +7303,9 @@ class KeptObjectError extends Error {
     }
 }
 /**
- * Puts the file `tmp` on the name `to`. On Windows a rename onto a read-only name of link count above 1 is refused for good (measured on CI: 910 ms of retries every
- * time), so that one refusal ends the retry at once; EBUSY (something holds the file) and every other answer are still tried again. Then the name is deleted and the
+ * Puts the file `tmp` on the name `to`. On Windows a rename onto a read-only name of link count above 1 is refused for good: MEASURED on CI, it gives EPERM (node 20.20.2 and 22.23.5, 2026-12-02,
+ * head a1114155; before this the retries took 910 ms every time), so that one refusal ends the retry at once. EACCES is treated the same but was never measured. EBUSY (something holds the file)
+ * and every other answer are still tried again: on a real Windows a scanner could make one EBUSY wait happen, which is accepted (no further retry is added). Then the name is deleted and the
  * file moved on. If the second move fails after the delete, `tmp` holds the only copy of the bytes in this repo: it is hard-linked onto the name (a link is atomic, a copy
  * is not), and only if that fails too is it kept and KeptObjectError thrown. Where the delete itself fails, nothing was lost and that error is thrown (the caller removes `tmp`).
  * `fallbackCodes`: only these errors of the first rename lead to the delete (all, when absent). Returns true when `tmp` stays as a second name of the file.
@@ -7523,6 +7524,9 @@ export function scanGitDir(gitDir, max = GIT_DIR_SCAN_MAX) {
                     }
                     continue;
                 }
+                // Only the folder's CONTENT is skipped, never the name's own check above: a name a running save of THIS process made and has not finished removing (liveTemps) is its quarantine folder, which holds hard links of the adopted objects, so while a refused delete leaves it there, walking into it would take those for planted hard links and turn a made commit into a refusal. A link or a file planted at that name is still refused as at any other.
+                if (liveTemps.has(path.join(gitDir, r)))
+                    continue;
                 stack.push(r);
                 continue;
             }
@@ -7742,7 +7746,12 @@ function reownLinkedLooseObject(file, id, algo, afterOpen) {
         // Nothing else holds these bytes now: the file stays, and the reason (which the caller puts in a sentence, and which is shown only when no good copy can be made) says where.
         if (e instanceof KeptObjectError)
             return `is no longer at its name (the last step of putting it back failed; its checked bytes are kept in ${tmp} as the only copy of object ${id} in this repo, so ${KEPT_NOTE})`;
-        fs.rmSync(tmp, { force: true });
+        try {
+            fs.rmSync(tmp, { force: true });
+        }
+        catch {
+            /* a leftover temp file must not replace the answer below */
+        }
         return "is hard-linked to another file and could not be re-written as its own";
     }
     const after = fs.lstatSync(file, { throwIfNoEntry: false });
@@ -8050,6 +8059,113 @@ const OWN_QUARANTINE = /^gilb-bridge-(?:q|index)-\d+-[0-9a-f]{8}(?:\.lock)?$/;
 /** The git calls that take the index lock. */
 const INDEX_LOCKING = new Set(["add", "reset", "rm", "update-index", "read-tree", "write-tree"]);
 /**
+ * The names (full paths) of the folders and files THIS process's running saves made and have not finished removing (quarantine folder, index copy, its lock, excludes file).
+ * Added BEFORE the thing is made and removed only after its cleanup ended, so the start of another save (two folders are saved at once) never takes a live one for a leftover.
+ */
+const liveTemps = new Set();
+/** Codes a Windows file system gives while something (a scanner, a git that is ending) still holds a file or folder: the cleanup tries again. */
+const CLEANUP_RETRY_CODES = new Set(["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"]);
+/** The waits between the tries of one cleanup, shared by all its paths: 1.5 s at most in all. */
+const CLEANUP_WAITS_MS = [100, 200, 400, 800];
+/** The most time the cleanup waits for this save's git children to end (endGit itself waits up to 3 s per child). */
+const CLEANUP_END_GIT_MS = 5000;
+/**
+ * The cleanup of a save's temporary names. It NEVER throws: a thrown error in a `finally` replaces the save's result (an ok result, or a refusal's reason), and on Windows
+ * a delete fails while a git of this save still holds a file in the folder (CI: ENOTEMPTY on .git/gilb-bridge-q-*). So this save's own git children end first (with a time limit), then each path is
+ * deleted; a busy answer is tried again after an awaited wait of 100, 200, 400, 800 ms, one wait for all paths together. What is still there is told to the log by name and code only
+ * (never the path: it holds the person's folder names), and the next save of this process removes it (removeOwnLeftovers).
+ */
+async function removeTemps(paths, endOwnGit, o) {
+    const t0 = Date.now();
+    let tries = 0;
+    try {
+        let timer;
+        try {
+            await Promise.race([
+                endOwnGit(),
+                new Promise((resolve) => {
+                    timer = setTimeout(resolve, CLEANUP_END_GIT_MS);
+                    timer.unref();
+                }),
+            ]);
+        }
+        catch {
+            /* an error of ending a git must not replace the save's result either */
+        }
+        finally {
+            if (timer)
+                clearTimeout(timer);
+        }
+        const failed = new Map();
+        let again = paths.filter((p) => p !== "");
+        for (let round = 0; again.length > 0; round++) {
+            tries++;
+            for (const p of again) {
+                try {
+                    fs.rmSync(p, { recursive: true, force: true });
+                    failed.delete(p);
+                }
+                catch (e) {
+                    failed.set(p, String(e?.code ?? "error"));
+                }
+            }
+            again = again.filter((p) => failed.has(p) && CLEANUP_RETRY_CODES.has(failed.get(p)));
+            if (again.length === 0 || round >= CLEANUP_WAITS_MS.length)
+                break;
+            try {
+                await (o.cleanupWait ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))))(CLEANUP_WAITS_MS[round]);
+            }
+            catch {
+                /* a wait that fails is no wait */
+            }
+        }
+        if (failed.size > 0)
+            o.log?.(`git save: could not remove ${[...failed].map(([p, code]) => `${path.basename(p)} (${code})`).join(", ")}; the next save removes it`);
+    }
+    catch {
+        /* never throws */
+    }
+    finally {
+        try {
+            o.onPhase?.("cleanup", Date.now() - t0);
+            o.onPhase?.("cleanup-tries", tries);
+        }
+        catch {
+            /* a test's hook */
+        }
+    }
+}
+/**
+ * Removes what an earlier save of THIS process left in `dir` (a name that `wants` as a "directory" or a "file", made by this pid) and that no running save of this process owns (liveTemps).
+ * lstat decides: a link, a junction or the wrong kind is never touched (and never followed). One try, no wait; a failed removal never stops the save.
+ */
+function removeOwnLeftovers(dir, pidOf, wants) {
+    let names;
+    try {
+        names = fs.readdirSync(dir);
+    }
+    catch {
+        return;
+    }
+    for (const n of names) {
+        const want = wants(n);
+        if (!want || pidOf(n) !== process.pid)
+            continue;
+        const full = path.join(dir, n);
+        if (liveTemps.has(full))
+            continue;
+        try {
+            const st = fs.lstatSync(full);
+            if (want === "directory" ? !st.isDirectory() : !st.isFile())
+                continue;
+            fs.rmSync(full, { recursive: want === "directory", force: true });
+        }
+        catch {
+            /* left for the next save */
+        }
+    }
+}
+/**
  * The oldest git the local save is built for. Why a floor: the save reads git's `cat-file --batch` answers and holds each to its request
  * (objectBatchVerifier); how git words and orders those answers has changed between releases (CI r8-9: 2.56 printed the size of one copy
  * and the bytes of another), so a git whose answers were never looked at is not trusted with "nothing corrupt was saved". 2.41 is the
@@ -8287,16 +8403,21 @@ async function saveOnce(o, retried) {
     // The quarantine of this save (D4c): a folder for new objects and a copy of the index, both inside .git; removed in `finally`.
     let qDir = "";
     let qIndex = "";
+    /** Ends this save's own git children (set once they can exist); the cleanup in `finally` waits on it. */
+    let endOwnGit = async () => undefined;
     /** Set once the repo is known: any refusal or failure of this save clears the verified tip (the next save checks everything). */
     let clearTipOnFailure = () => undefined;
     try {
         fs.mkdirSync(o.privateDir, { recursive: true, mode: 0o700 });
+        // An excludes file an earlier save of this process left (its cleanup was refused): regular files of this pid only, none a running save owns.
+        removeOwnLeftovers(o.privateDir, (n) => Number(/^excludes-(\d+)-/.exec(n)?.[1]), (n) => (/^excludes-\d+-[0-9a-f]{12}$/.test(n) ? "file" : null));
         const nul = gitEmptyFile(o.privateDir, platform);
         const env = gitHardenedEnv(o.env, identity, nul);
         const folder = fs.realpathSync.native(o.folder);
         // The excludes of THIS save: the default list, plus the subfolders that must not be saved here. A file of its own, removed after.
         const exclude = [...new Set((o.exclude ?? []).map((e) => e.replace(/^\/+|\/+$/g, "")).filter((e) => e !== "" && !e.split("/").includes("..")))];
         excludes = path.join(o.privateDir, `excludes-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
+        liveTemps.add(excludes);
         fs.writeFileSync(excludes, [...DEFAULT_GITIGNORE, ...exclude.map((e) => `/${e.replace(/([\\*?[\]!#])/g, "\\$1")}/`)].join("\n") + "\n", { mode: 0o600, flag: "wx" });
         // Hooks: a place that cannot hold any. On Windows, an empty folder of the bridge's own, checked empty before each save.
         let hooksPath = "/dev/null";
@@ -8337,12 +8458,14 @@ async function saveOnce(o, retried) {
                         continue;
                     const pid = Number(n.split("-")[3]);
                     if (pid !== process.pid && pidGone(pid))
-                        fs.rmSync(path.join(gitDir, n), { force: true, recursive: true });
+                        fs.rmSync(path.join(gitDir, n), { force: true, recursive: true }); // rmSync recursive removes a link itself and never follows it (lstat-based walk, also in node 22's std::filesystem::remove_all)
                 }
             }
             catch {
                 /* the walk below reports what it must */
             }
+            // The leftovers of THIS process (a cleanup that was refused, a busy file on Windows): a real folder for q-, a regular file for index- and its .lock, never a link; none a running save owns.
+            removeOwnLeftovers(gitDir, (n) => Number(n.split("-")[3]), (n) => (!OWN_QUARANTINE.test(n) ? null : n.startsWith("gilb-bridge-q-") ? "directory" : "file"));
         }
         let attrSource = null;
         const t0 = now();
@@ -8355,13 +8478,19 @@ async function saveOnce(o, retried) {
         };
         /** Every git this save starts, so it can be ended and waited for before an object file is moved (and by close()). */
         const liveGit = o.children ?? new Set();
+        /** Only the git of THIS save: o.children is shared by every save of the bridge (two folders are saved at once), and the cleanup must not end another folder's git. */
+        const ownGit = new Set();
         const track = (child) => {
             liveGit.add(child);
-            child.once("close", () => liveGit.delete(child));
+            ownGit.add(child);
+            child.once("close", () => {
+                liveGit.delete(child);
+                ownGit.delete(child);
+            });
         };
         /** Ends every git process of this save that is still alive and waits for its exit (at most 3 s). Nothing of this save may hold an object file while it is moved. */
-        const endGit = async () => {
-            const alive = [...liveGit].filter((c) => c.exitCode === null && c.signalCode === null);
+        const endGit = async (set = liveGit) => {
+            const alive = [...set].filter((c) => c.exitCode === null && c.signalCode === null);
             for (const c of alive) {
                 try {
                     c.kill("SIGTERM");
@@ -8380,6 +8509,7 @@ async function saveOnce(o, retried) {
                 });
             })));
         };
+        endOwnGit = () => endGit(ownGit);
         let total = GIT_SAVE_TOTAL_MS;
         // Set once the quarantine exists: git then writes its new objects and its index there and only READS the repo's own (see below).
         let qEnv = {};
@@ -8392,11 +8522,25 @@ async function saveOnce(o, retried) {
             const base = gitDir ? ["--git-dir", gitDir, "--work-tree", folder] : [];
             const attr = attrSource ? [`--attr-source=${attrSource}`] : [];
             o.onGitRun?.(args, timeout);
+            const startedAt = Date.now();
             const child = execFile(gitBin, [...hard, ...base, ...attr, ...args], { cwd: o.privateDir, env: real === true ? env : typeof real === "object" ? { ...env, ...real } : { ...env, ...qEnv }, timeout: limit, killSignal: "SIGTERM", maxBuffer: 256 * 1024 * 1024, encoding: "buffer", windowsHide: true }, (err, stdout, stderr) => {
                 if (watchLock)
                     clearInterval(watchLock);
-                if (callFile)
-                    fs.rmSync(callFile, { force: true });
+                try {
+                    const x = err;
+                    o.onGitDone?.(args, { ms: Date.now() - startedAt, code: x ? (x.code ?? null) : 0, signal: x?.signal ?? null, killed: x?.killed ?? false });
+                }
+                catch {
+                    /* a test's hook */
+                }
+                // Inside a callback a throw would be an uncaught exception, and this promise would never settle: the call record of a git that has ended is only cleanup (a stale one proves nothing without a lock that matches it).
+                try {
+                    if (callFile)
+                        fs.rmSync(callFile, { force: true });
+                }
+                catch {
+                    /* left; the next call of this folder replaces it */
+                }
                 if (err) {
                     const e = err;
                     if (e.code === "ENOENT")
@@ -8558,6 +8702,9 @@ async function saveOnce(o, retried) {
             const tag = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
             const tdir = path.join(gitDir, `gilb-bridge-q-${tag}`);
             const tidx = path.join(gitDir, `gilb-bridge-index-${tag}`);
+            const tnames = [tdir, tidx, `${tidx}.lock`];
+            for (const n of tnames)
+                liveTemps.add(n);
             try {
                 const ist = fs.lstatSync(path.join(gitDir, "index"), { throwIfNoEntry: false });
                 if (!ist || !ist.isFile())
@@ -8578,9 +8725,9 @@ async function saveOnce(o, retried) {
                 /* no usable index: no copy from it */
             }
             finally {
-                fs.rmSync(tdir, { recursive: true, force: true });
-                fs.rmSync(tidx, { force: true });
-                fs.rmSync(`${tidx}.lock`, { force: true });
+                await removeTemps(tnames, endOwnGit, o);
+                for (const n of tnames)
+                    liveTemps.delete(n);
             }
         };
         /** The loose-file bytes of a good copy per id that has one (see the sources above). */
@@ -8645,7 +8792,12 @@ async function saveOnce(o, retried) {
             const tmp = path.join(dir, `tmp_obj_gilb_${process.pid}_${crypto.randomBytes(4).toString("hex")}`);
             fs.writeFileSync(tmp, bytes, { flag: "wx", mode: 0o444 });
             if (looseObjectProblem(tmp, id) !== null) {
-                fs.rmSync(tmp, { force: true });
+                try {
+                    fs.rmSync(tmp, { force: true });
+                }
+                catch {
+                    /* the refusal below is the answer */
+                }
                 throw new GitRefused(`The good copy of object ${id} did not hash back to its id, so nothing was saved and nothing was changed; the branch was not moved.`);
             }
             const held = setAside(loose, id, true);
@@ -8997,7 +9149,7 @@ async function saveOnce(o, retried) {
         }
         // The repo's own config: read by git itself (not parsed here), names only, no includes followed.
         const cfgNames = async () => fs.existsSync(path.join(gitDir, "config"))
-            ? (await run(["config", "--file", path.join(gitDir, "config"), "--no-includes", "--list", "--name-only", "-z"])).toString("utf8").split("\0").filter(Boolean)
+            ? (await run(["config", "--file", path.join(gitDir, "config"), "--no-includes", "--list", "--name-only", "-z"], undefined, true)).toString("utf8").split("\0").filter(Boolean)
             : [];
         const cfgBytes = () => {
             try {
@@ -9116,8 +9268,10 @@ async function saveOnce(o, retried) {
             if (realObjects.includes(path.delimiter) || realObjects.startsWith('"'))
                 return { ok: false, reason: "The repo's path has a character git cannot take in an object folder list, so nothing was saved." };
             qDir = path.join(gitDir, `gilb-bridge-q-${tag}`);
-            fs.mkdirSync(qDir, { mode: 0o700 });
             qIndex = path.join(gitDir, `gilb-bridge-index-${tag}`);
+            for (const n of [qDir, qIndex, `${qIndex}.lock`])
+                liveTemps.add(n);
+            fs.mkdirSync(qDir, { mode: 0o700 });
             const realIndex = path.join(gitDir, "index");
             const ist = fs.lstatSync(realIndex, { throwIfNoEntry: false });
             if (ist && !ist.isFile())
@@ -9342,6 +9496,7 @@ async function saveOnce(o, retried) {
             o.onGitRun?.(args, timeout);
             // This one call may use the rest of the save's time (it reads the whole tree), not just the per-call limit.
             const child = spawn(gitBin, [...hard, "--git-dir", gitDir, "--work-tree", folder, ...args], { cwd: o.privateDir, env: { ...env, ...qEnv }, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+            const startedAt = Date.now();
             track(child);
             const ver = objectBatchVerifier(reachedIds, (id) => (id.length === 64 ? "sha256" : "sha1"));
             let errText = "";
@@ -9363,6 +9518,12 @@ async function saveOnce(o, retried) {
             child.on("close", (code, signal) => {
                 clearTimeout(timer);
                 done = true;
+                try {
+                    o.onGitDone?.(args, { ms: Date.now() - startedAt, code, signal, killed: child.killed });
+                }
+                catch {
+                    /* a test's hook */
+                }
                 if (signal)
                     return reject(new GitRefused(`Reading the objects took longer than the save's ${Math.round(total / 1000)} s and was stopped, so nothing was saved.`));
                 if (code !== 0)
@@ -9646,8 +9807,18 @@ async function saveOnce(o, retried) {
         mark("hash");
         // Checked: only now do the new objects enter the repo (no overwrite, never through a link). No git of this save is alive while they move.
         await endGit();
+        const adoptAt = Date.now();
         adoptQuarantineObjects(qDir, path.join(gitDir, "objects"), reached);
-        fs.rmSync(qDir, { recursive: true, force: true });
+        o.onPhase?.("adopt", Date.now() - adoptAt);
+        // The adopted objects are hard links (or copies) of the quarantine's files: the repo's own store is complete without this folder, and no git call after this one points at it
+        // (the config read below runs against the repo, not the quarantine). Removing it now only brings the link count of each adopted object back to 1. One try, no wait, and never a
+        // reason to stop a good save: the cleanup in `finally` tries again with waits.
+        try {
+            fs.rmSync(qDir, { recursive: true, force: true });
+        }
+        catch {
+            /* the cleanup in `finally` tries again */
+        }
         // The ref is written by the bridge itself, not `git update-ref`: no reflog line is ever written (an existing log file would be
         // appended to even with core.logAllRefUpdates=false), and the lock is made with O_EXCL (a planted link or file there refuses).
         // The branch was named by HEAD above (refRel); it is checked against the parent again once the lock is held (FN1).
@@ -9677,6 +9848,8 @@ async function saveOnce(o, retried) {
         const tmpPath = path.join(gitDir, tmpName);
         fs.writeFileSync(tmpPath, `${commit}\n`, { flag: "wx", mode: 0o644 });
         writeCallRecord(ownRecord, { pid: process.pid, start: ownStart, limit: timeout, gitDir, lockRel, expect: commit, tmp: tmpName, takesIndexLock: true });
+        // Set when a lock of this save could not be removed after a failure: the record is then the only proof for removing it later, so the `finally` keeps it. That removal needs rec.pid !== process.pid (see the sweep above), so it works only after a restart of the bridge.
+        let lockStays = false;
         try {
             try {
                 fs.linkSync(tmpPath, lockPath);
@@ -9697,8 +9870,9 @@ async function saveOnce(o, retried) {
                 fs.fsyncSync(fd);
                 fs.closeSync(fd);
             }
-            fs.rmSync(tmpPath, { force: true });
             try {
+                // Part of the work, not cleanup: while the temp file exists the lock, and then the branch file, has a link count of 2, and the scan refuses every later save. A delete that fails fails this save (the catch below removes the lock; the branch is not moved).
+                retryWhileBusy(() => fs.rmSync(tmpPath, { force: true }));
                 // Compare-after-lock (as `git update-ref <ref> <new> <old>` does): another git that moved the branch between the check above
                 // and this lock is not overwritten; nothing is written and the save is "busy".
                 if (readRefTip(gitDir, refRel) !== parent)
@@ -9728,19 +9902,38 @@ async function saveOnce(o, retried) {
                     fs.renameSync(indexLock, path.join(gitDir, "index"));
                 }
                 catch (e) {
-                    fs.rmSync(indexLock, { force: true });
+                    // A failed delete here must not replace `e`, the real reason; the lock then stays and the record is kept as its proof.
+                    try {
+                        retryWhileBusy(() => fs.rmSync(indexLock, { force: true }));
+                    }
+                    catch {
+                        lockStays = true;
+                    }
                     throw e;
                 }
                 fs.renameSync(lockPath, target); // replaces a link at the target itself; never writes through it
             }
             catch (e) {
-                fs.rmSync(lockPath, { force: true });
+                // Same: the original error is the reason, so a failed delete of the lock is not thrown over it.
+                try {
+                    retryWhileBusy(() => fs.rmSync(lockPath, { force: true }));
+                }
+                catch {
+                    lockStays = true;
+                }
                 throw e;
             }
         }
         finally {
-            fs.rmSync(tmpPath, { force: true });
-            fs.rmSync(ownRecord, { force: true });
+            // The branch may have moved already: a throw here would turn a made commit into "The save failed". Both are only cleanup (the record proves nothing without a matching lock), except that a record is kept while a lock of this save stays.
+            for (const f of lockStays ? [tmpPath] : [tmpPath, ownRecord]) {
+                try {
+                    fs.rmSync(f, { force: true });
+                }
+                catch {
+                    /* left */
+                }
+            }
         }
         // After: the same checks again. A change here means something still wrote in the repo while git ran.
         try {
@@ -9774,15 +9967,11 @@ async function saveOnce(o, retried) {
         return { ok: false, reason: `The save failed: ${e?.message ?? e}` };
     }
     finally {
-        if (excludes)
-            fs.rmSync(excludes, { force: true });
-        // The quarantine goes on every path: a refusal leaves nothing of it in the repo.
-        if (qDir)
-            fs.rmSync(qDir, { recursive: true, force: true });
-        if (qIndex) {
-            fs.rmSync(qIndex, { force: true });
-            fs.rmSync(`${qIndex}.lock`, { force: true });
-        }
+        // The quarantine goes on every path: a refusal leaves nothing of it in the repo. The helper never throws, so it never replaces the result above.
+        const mine = [excludes, qDir, qIndex, qIndex ? `${qIndex}.lock` : ""].filter((p) => p !== "");
+        await removeTemps(mine, endOwnGit, o);
+        for (const p of mine)
+            liveTemps.delete(p);
     }
 }
 /** The per-folder switch, kept in the bridge's state folder (never in a code folder): the real paths whose save is off. */
@@ -13798,7 +13987,7 @@ export function createBridge(opts = {}) {
             }
             const ws = workspace.path;
             const exclude = proj ? [] : [...gitOff].filter((p) => path.dirname(p) === ws).map((p) => path.basename(p));
-            const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary: "", turnId: turn.id, outside: true, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, children: gitChildren }));
+            const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary: "", turnId: turn.id, outside: true, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, children: gitChildren, log }));
             if (!r.ok) {
                 log(`git save (outside changes) in ${folder}: ${r.reason}`);
                 send("git_error", { reason: r.reason, outside: true });
@@ -13846,7 +14035,7 @@ export function createBridge(opts = {}) {
             // A save of the code folder itself leaves out every project whose own switch is off.
             const ws = workspace.path;
             const exclude = proj ? [] : [...gitOff].filter((p) => path.dirname(p) === ws).map((p) => path.basename(p));
-            const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary, turnId: turn.id, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, children: gitChildren }));
+            const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary, turnId: turn.id, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, children: gitChildren, log }));
             if (!r.ok) {
                 log(`git save in ${folder}: ${r.reason}`);
                 send("git_error", { reason: r.reason });

@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { saveTurnToGit, scanGitDir } from "../bridge/bridge.mjs";
 import { commitCount, committedFiles, ev, fsckOk, plainGit, startGitBridge, writes } from "./gitTestKit.mjs";
@@ -141,15 +141,48 @@ describe("P.Turn.NoDelay", () => {
   it("a one-file save in a 5 000-file project is <= 2 s at p95 (and the first, full save is measured)", async () => {
     const repo = tmp("bridge-git-time-");
     const priv = tmp("bridge-git-priv-");
+    const makeAt = performance.now();
     for (let d = 0; d < 50; d++) {
       fs.mkdirSync(path.join(repo, `d${d}`));
       for (let f = 0; f < 100; f++) fs.writeFileSync(path.join(repo, `d${d}`, `f${f}.js`), `export const v = ${d * 100 + f};\n`.repeat(20));
     }
+    const makeMs = performance.now() - makeAt;
     let t = performance.now();
     // The first, full save of an existing big project runs with the bridge's own first-save limit (GIT_FIRST_SAVE_TIMEOUT_MS).
-    const first = await saveTurnToGit({ folder: repo, summary: "all", turnId: "t0", env: process.env, privateDir: priv });
-    const firstMs = performance.now() - t;
-    console.log(`[timing] ${process.platform}: first full save of 5000 files ${Math.round(firstMs)} ms: ${first.ok ? "ok" : first.reason}`);
+    // Measurement only (the assertions below are unchanged): the [timing] line for the first save is printed in a `finally`, so it is there when the save throws or is refused too:
+    // the ms of making the files (apart from the save), each git call with its ms, exit code, signal and killed flag, the phases (with the ms of adopting the objects and of the cleanup, and its number of tries), and the result or error.
+    const gitCalls = [];
+    const firstPhases = [];
+    let first;
+    let firstErr;
+    let firstMs = 0;
+    try {
+      first = await saveTurnToGit({
+        folder: repo, summary: "all", turnId: "t0", env: process.env, privateDir: priv,
+        onGitRun: (args) => gitCalls.push({ args: args.slice(0, 2).join(" ") }),
+        onGitDone: (args, r) => { const c = gitCalls.find((x) => x.args === args.slice(0, 2).join(" ") && x.r === undefined); if (c) c.r = r; else gitCalls.push({ args: args.slice(0, 2).join(" "), r }); },
+        onPhase: (name, ms) => firstPhases.push(`${name} ${Math.round(ms)}${name === "cleanup-tries" ? " tries" : " ms"}`),
+      });
+    } catch (e) {
+      firstErr = e;
+      throw e;
+    } finally {
+      firstMs = performance.now() - t;
+      const calls = gitCalls.map((c) => `${c.args} ${c.r ? `${Math.round(c.r.ms)} ms code=${c.r.code} signal=${c.r.signal} killed=${c.r.killed}` : "no end seen"}`).join("; ");
+      console.log(`[timing] ${process.platform}: first full save of 5000 files: making the files ${Math.round(makeMs)} ms, the save ${Math.round(firstMs)} ms: ${firstErr ? `threw ${firstErr?.code ?? ""} ${firstErr?.message ?? firstErr}` : first?.ok ? "ok" : `refused: ${first?.reason}`}; git calls [${calls}]; phases [${firstPhases.join(", ")}]`);
+      if (process.platform === "win32" && gitCalls.some((c) => c.r?.killed)) {
+        try {
+          console.log(`[timing] git.exe used: ${execFileSync("where", ["git"], { encoding: "utf8" }).trim().split(/\r?\n/).join(" | ")}`);
+        } catch (e) {
+          console.log(`[timing] where git failed: ${e?.message}`);
+        }
+        try {
+          console.log(`[timing] git.exe still running: ${execFileSync("tasklist", ["/FI", "IMAGENAME eq git.exe"], { encoding: "utf8" }).trim().replace(/\r?\n/g, " | ")}`);
+        } catch (e) {
+          console.log(`[timing] tasklist failed: ${e?.message}`);
+        }
+      }
+    }
     expect(first.ok && first.commit).toBeTruthy();
     const times = [];
     const starts = [];
@@ -167,7 +200,7 @@ describe("P.Turn.NoDelay", () => {
       const r = await saveTurnToGit({
         folder: repo, summary: `edit ${i}`, turnId: `t${i + 1}`, env: process.env, privateDir: priv,
         onGitRun: (args) => { n++; mine.set(`git ${args[0]}`, (mine.get(`git ${args[0]}`) ?? 0) + 1); },
-        onPhase: (name, ms) => mine.set(name, (mine.get(name) ?? 0) + ms),
+        onPhase: (name, ms) => { if (name !== "adopt" && name !== "cleanup-tries") mine.set(name, (mine.get(name) ?? 0) + ms); }, // "adopt" overlaps "commit" and "cleanup-tries" is a count: neither is a share of the save's time
       });
       starts.push(n);
       const total = performance.now() - t;
