@@ -210,6 +210,45 @@ export function capUserText(text: string): string {
   return text.slice(0, end);
 }
 
+/** The most of the first message of a job that is kept in a call's `userText` once later messages must fit beside it. */
+const FIRST_TEXT_KEEP = 8_000;
+const TEXT_GAP = "\n\n";
+/** The first `max` UTF-16 units of `t`, never ending on a lone high surrogate (the cut capUserText makes). */
+function cutUnits(t: string, max: number): string {
+  if (t.length <= max) return t;
+  const last = t.charCodeAt(max - 1);
+  return t.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+/**
+ * The `userText` of a platform call in a job the person wrote to again: the platform reads only this field to decide which vaults a call may use, so "put this in
+ * vault Y" sent into a running job must be in it.
+ * Rule (Batch T1, D8): the first text, then the later ones, joined by a blank line, at most MAX_USER_TEXT units. When all of them fit they are all there. When they do not,
+ * at most 8,000 units of the first text, then the NEWEST later texts that fit (a newer text first, then the one before it, stopping at the first that does not fit), in their own order.
+ * A later text is never cut: an older one is left out whole. Only when the newest alone does not fit is it cut, as capUserText cuts (the first units, never a lone high surrogate).
+ * @param texts The job's texts: the first one, then each later one, oldest first. Empty gives "".
+ */
+export function jobUserText(texts: readonly string[]): string {
+  if (texts.length === 0) return "";
+  if (texts.length === 1) return capUserText(texts[0]!);
+  const all = texts.join(TEXT_GAP);
+  if (all.length <= MAX_USER_TEXT) return all;
+  const first = cutUnits(texts[0]!, FIRST_TEXT_KEEP);
+  let room = MAX_USER_TEXT - first.length;
+  const kept: string[] = [];
+  for (let i = texts.length - 1; i >= 1; i--) {
+    const t = texts[i]!;
+    const cost = t.length + TEXT_GAP.length;
+    if (cost > room) {
+      // The newest alone does not fit: it is cut to the room there is.
+      if (kept.length === 0) kept.unshift(cutUnits(t, room - TEXT_GAP.length));
+      break;
+    }
+    kept.unshift(t);
+    room -= cost;
+  }
+  return [first, ...kept].join(TEXT_GAP);
+}
+
 /** The model names a turn may ask for (bridge 0.3.5); a full name like `claude-opus-5-5` is allowed too. */
 export const MODEL_ALIASES = ["opus", "sonnet", "haiku", "fable"] as const;
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -573,7 +612,7 @@ export interface ClaudeCodeClient {
   /** True when a bridge answers on this computer. Does not need the secret. */
   probe(): Promise<boolean>;
   /** The same check as probe(), plus the build `/v1/hello` reports. An older bridge sends none, so `build` is null. */
-  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; liveTurns?: true; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true }>;
+  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; liveTurns?: true; toolClaims?: true; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true }>;
   /**
    * Updates the bridge from the app (`POST /v1/update`, bridge 0.3.16; needs the pairing; goes through the relay when open).
    * `{ check: true }` only asks: `{ check, current, latest, available }`. Otherwise the bridge downloads, checks our signature and
@@ -782,10 +821,11 @@ const BG_TEXT_MAX = 400;
 /** Re-attach waits (ms): 1 s first, doubling to 16 s, then 30 s; back to 1 s once a frame has arrived. */
 const RECONNECT_FIRST_MS = 1000;
 const RECONNECT_MAX_MS = 30_000;
+/** Waits (ms) between tries of a bridge POST that a live turn must get through (claim, tool answer, approval answer): 0.2 s, doubling to 2 s. */
+const RETRY_FIRST_MS = 200;
+const RETRY_MAX_MS = 2000;
 /** What a page is told when the bridge answers 404 for a live turn without a sentence of its own. */
 const GONE_DEFAULT = "This job ended: the bridge restarted.";
-/** What the bridge is told when a platform tool call reaches a page that only re-attached: the page that holds the turn's context is gone. */
-const ATTACHED_TOOL_ERROR = "This page re-attached to the turn after the page that started it was gone, so the tool could not run here.";
 /** The bridge events only a code turn sends. */
 const CODE_BRIDGE_EVENTS = new Set(["activity", "tool_error", "files_changed", "approval_request", "approval_done"]);
 
@@ -900,6 +940,29 @@ function newClientRef(): string {
   return `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}${Math.random().toString(36).slice(2, 14)}`;
 }
 
+/**
+ * A random id for ONE page object (one createClaudeCodeClient): 16-64 of A-Za-z0-9_-. The bridge uses it to know which page claimed a tool call and whether that
+ * page is still there. A reload makes a new page object and so a new id, which is the point: the old page's calls are not the new page's.
+ */
+function newPageId(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === "function") return `p${c.randomUUID().replace(/-/g, "")}`;
+  return `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}${Math.random().toString(36).slice(2, 14)}`;
+}
+
+/** A random id for ONE claim of ONE call (16-64 of A-Za-z0-9_-), kept for every try of that claim. */
+function newClaimId(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === "function") return `k${c.randomUUID().replace(/-/g, "")}`;
+  return `k${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}${Math.random().toString(36).slice(2, 14)}`;
+}
+
+/** The fields of a platform call that the bridge keeps for a live job (all of the call's fields but its userText, which is built from the job's texts at each claim). */
+function toolFields(turnFields: Record<string, unknown>): Record<string, unknown> {
+  const { userText: _text, ...rest } = turnFields;
+  return rest;
+}
+
 function defaultErrorText(status: number, body: unknown, fallback: string): string {
   if (body && typeof body === "object") {
     const b = body as { message?: unknown; error?: unknown };
@@ -918,6 +981,8 @@ function defaultErrorText(status: number, body: unknown, fallback: string): stri
  */
 export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCodeClient {
   const { principal } = config;
+  /** This page object's own id (see newPageId). */
+  const pageId = newPageId();
   if (typeof config.bridgeUrl !== "string" || config.bridgeUrl === "") {
     throw new Error("createClaudeCodeClient: bridgeUrl is required (the URL the bridge listens on, on the person's own computer).");
   }
@@ -1216,6 +1281,84 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     return new ClaudeCodeBridgeError(401, "The bridge no longer knows this pairing. Press Connect and enter its new code.");
   };
 
+  /** Waits `ms`, or until `sig` aborts. */
+  const pause = (ms: number, sig: AbortSignal) =>
+    new Promise<void>((resolve) => {
+      const t = setTimeout(done, ms);
+      function done() {
+        clearTimeout(t);
+        sig.removeEventListener("abort", done);
+        resolve();
+      }
+      if (sig.aborted) done();
+      else sig.addEventListener("abort", done, { once: true });
+    });
+  /**
+   * POSTs `body` (a string, so every try sends the SAME bytes) to the bridge and keeps trying, 0.2 s then doubling to 2 s, until it has a DEFINITE answer: any status below 500.
+   * A network error and a 5xx are not definite (the request or its answer may have been lost). Returns null when `sig` aborts first (the turn was left).
+   * WHY: a live job outlives a dropped request, so a lost claim, tool answer or approval answer must not end it or leave the CLI waiting for 30 minutes; and because the body never changes,
+   * a try that reaches a bridge that already has the first one gets a 404 or 409 (never a second run, never another decision).
+   */
+  async function postUntilDefinite(path: string, body: string, secret: string, sig: AbortSignal): Promise<Response | null> {
+    let wait = RETRY_FIRST_MS;
+    for (;;) {
+      if (sig.aborted) return null;
+      try {
+        const res = await bridgeFetch(path, { signal: sig, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body });
+        if (res.status < 500) return res;
+        void res.body?.cancel().catch(() => undefined);
+      } catch {
+        if (sig.aborted) return null;
+      }
+      await pause(wait, sig);
+      wait = Math.min(wait * 2, RETRY_MAX_MS);
+    }
+  }
+  /** The calls this page object has started to run (`<bridge turn>/<call id>`): a call starts at most once per page object, whatever the bridge hands over or answers. */
+  const startedCalls = new Set<string>();
+  /**
+   * Claims one tool call of a live job (POST /v1/tool-claim) so that exactly one page runs it, once.
+   * The page makes ONE random claimId for the call and sends it with every try: a try whose answer was lost is answered again by the bridge (same pageId, same claimId), and the page keeps trying
+   * (network error, 5xx, an answer it cannot read) until it has a definite one.
+   * - "drop": someone else has it, or it is no longer waiting (409, 404), or the turn was left: do nothing, emit nothing.
+   * - "retry": nothing was decided (the principal is not known to be this page's): a later hand-over of the call may be tried again.
+   * - { refused }: the call is claimed but its context is another person's (it cannot be run here); the CLI is told, so it need not wait for the grace.
+   * - { fields }: the fields to run it with, from the bridge's answer: the job's original turnId, vaults and agent, and the userText built from ALL the job's texts.
+   * The principal is checked BEFORE claiming (the attach frame names whose context the bridge holds) and fails closed: a page that cannot tell, or is another person's, claims nothing.
+   */
+  async function claimCall(c: { pageId: string; own: boolean }, secret: string, bridgeTurnId: string, id: string, sig: AbortSignal, heldFor: string): Promise<"drop" | "retry" | { fields: Record<string, unknown> } | { refused: string }> {
+    if (!c.own) {
+      const mine = await hashPrincipal(principal);
+      if (mine === "" || heldFor === "" || mine !== heldFor) return "retry";
+    }
+    const request = JSON.stringify({ turnId: bridgeTurnId, id, pageId: c.pageId, claimId: newClaimId() });
+    let wait = RETRY_FIRST_MS;
+    for (;;) {
+      const res = await postUntilDefinite("/v1/tool-claim", request, secret, sig);
+      if (res === null) return "drop";
+      if (res.status === 401) {
+        void res.body?.cancel().catch(() => undefined);
+        throw bridgeForgotUs();
+      }
+      if (res.status !== 200) {
+        void res.body?.cancel().catch(() => undefined);
+        return "drop";
+      }
+      const body = (await res.json().catch(() => null)) as { toolContext?: unknown; texts?: unknown } | null;
+      const tc = body && typeof body.toolContext === "object" && body.toolContext !== null ? (body.toolContext as { principal?: unknown; fields?: unknown; userText?: unknown }) : null;
+      if (!tc) {
+        // A 200 whose body cannot be read: the claim is the page's (same claimId), so ask again for the same answer.
+        await pause(wait, sig);
+        wait = Math.min(wait * 2, RETRY_MAX_MS);
+        continue;
+      }
+      if (typeof tc.principal !== "string" || typeof tc.userText !== "string" || typeof tc.fields !== "object" || tc.fields === null) return { refused: "The bridge gave this page no tool context for the call, so it was not run." };
+      if (tc.principal !== principal) return { refused: "This job belongs to another person's sign-in, so this page did not run the call." };
+      const texts = Array.isArray(body?.texts) && body!.texts.length > 0 && (body!.texts as unknown[]).every((t) => typeof t === "string") ? (body!.texts as string[]) : [tc.userText];
+      return { fields: { ...(tc.fields as Record<string, unknown>), userText: jobUserText(texts) } };
+    }
+  }
+
   // ---- Live turns: the newest event number handled per turn (V3 Message.ExactlyOnce), and the readers that can be nudged -------------
   const seqMemory = new Map<string, number>();
   const seqStore: TurnSeqStore = config.seqStore ?? { get: (t) => seqMemory.get(t), set: (t, s) => void seqMemory.set(t, s) };
@@ -1243,6 +1386,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     /** True when the error came out of handling a frame (the app's handler threw), not out of reading the stream. */
     fromHandler: boolean;
   }
+  /** What a claim gave the page: the fields a platform call of this job carries (turnId, vaults, agent, and the userText built from the job's texts). */
+  interface ClaimedCall { fields: Record<string, unknown> }
   interface TurnSessionArgs {
     secret: string;
     turnSignal: AbortSignal;
@@ -1254,7 +1399,12 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     turnId: string;
     onEvent?: (ev: ClaudeCodeStreamEvent) => void;
     onApproval?: SendClaudeCodeOpts["onApproval"];
-    onTool: (name: string, args: string, bridgeTurnId: string, sig: AbortSignal, callId: string) => Promise<{ result: string; isError: boolean }>;
+    onTool: (name: string, args: string, bridgeTurnId: string, sig: AbortSignal, callId: string, claimed?: ClaimedCall) => Promise<{ result: string; isError: boolean }>;
+    /**
+     * Live turn only: the page claims each tool call (POST /v1/tool-claim) before it runs it and answers with its pageId. `own`: this page posted the turn's tool context
+     * itself (sendTurn), so the principal needs no check; an attaching page (own false) must see that the context is its own principal's, and claims nothing when it cannot.
+     */
+    claim?: { pageId: string; own: boolean };
     onStatus?: (data: { apiKeySource: string | null; model: string }) => void;
     /** A hand-off or a platform tool answer spent the turn's tool rounds. */
     onBudget?: () => void;
@@ -1305,6 +1455,10 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     const opts = { onEvent: a.onEvent, onApproval: a.onApproval };
     const onStatus = a.onStatus;
     const onTool = a.onTool;
+    /** The hash of the principal the bridge says holds this job's tool context (the `tool_principal` frame of an attach), "" until it is known. */
+    let toolPrincipal = "";
+    /** The call ids this session has taken: a call handed twice (a replay and the bridge's hand-over of an unclaimed call) is handled once. */
+    const callsSeen = new Set<string>();
 
     // Tool requests are handled side by side, so one long call (a hand-off) never holds up the others. At most
     // MAX_CONCURRENT_TOOLS run at once; the rest wait in order. Each is keyed by its request id, as the bridge sent it.
@@ -1345,15 +1499,38 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           }
           running += 1;
           try {
-            const answer = await onTool(name, args, forTurn, ctl.signal, id);
+            let claimed: ClaimedCall | undefined;
+            let answer: { result: string; isError: boolean };
+            if (a.claim) {
+              // One page runs one call: claim it first. A 409 or 404 (someone else has it, or it is no longer waiting): do nothing and say nothing.
+              const c = await claimCall(a.claim, secret, forTurn, id, ctl.signal, toolPrincipal);
+              if (c === "drop" || c === "retry") {
+                if (c === "retry") callsSeen.delete(id); // not decided: a later hand-over of the same call may be tried again
+                return;
+              }
+              if ("refused" in c) answer = { result: JSON.stringify({ error: c.refused }), isError: true };
+              else if (startedCalls.has(`${forTurn}/${id}`)) return; // this page object has started this call already: never twice
+              else {
+                startedCalls.add(`${forTurn}/${id}`);
+                claimed = c;
+                answer = await onTool(name, args, forTurn, ctl.signal, id, claimed);
+              }
+            } else {
+              answer = await onTool(name, args, forTurn, ctl.signal, id);
+            }
             // Cancelled (the bridge's call was abandoned) or the turn is over: nothing to answer.
             if (ctl.signal.aborted) return;
-            const back = await bridgeFetch("/v1/tool-result", {
-              signal: ctl.signal,
-              method: "POST",
-              headers: { "content-type": "application/json", "x-bridge-secret": secret },
-              body: JSON.stringify({ turnId: forTurn, id, result: answer.result, isError: answer.isError }),
-            });
+            const resultBody = JSON.stringify({ turnId: forTurn, id, result: answer.result, isError: answer.isError, ...(a.claim ? { pageId: a.claim.pageId } : {}) });
+            // A live turn: the answer is posted until the bridge gives a definite reply (the same bytes each time; the tool is never run again). 404 and 409 mean the call is closed
+            // (grace, cancel, or already answered by an earlier try whose reply was lost): dropped quietly, the job goes on. A one-shot turn posts once, as before.
+            const back = a.claim
+              ? await postUntilDefinite("/v1/tool-result", resultBody, secret, ctl.signal)
+              : await bridgeFetch("/v1/tool-result", { signal: ctl.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: resultBody });
+            if (back === null) return;
+            if (a.claim && (back.status === 404 || back.status === 409)) {
+              void back.body?.cancel().catch(() => undefined);
+              return;
+            }
             // The bridge did not take the answer (restarted, disconnected, or the turn is gone): it would wait for it
             // for 15 minutes. Stop here instead; leaving the stream (see readBridgeSse) ends the turn on the bridge.
             if (back.status === 401) throw bridgeForgotUs();
@@ -1404,12 +1581,12 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           }
           if (q.done || stop.signal.aborted) return;
           try {
-            const back = await bridgeFetch("/v1/approval", {
-              signal: stop.signal,
-              method: "POST",
-              headers: { "content-type": "application/json", "x-bridge-secret": secret },
-              body: JSON.stringify({ turnId, id: req.id, allow, ...(allow && scope ? { scope } : {}) }),
-            });
+            // A live turn keeps trying the SAME decision until the bridge answers for sure (the person chose once; a try never changes it): the first answer the bridge gets wins, a later one is 409.
+            const decision = JSON.stringify({ turnId, id: req.id, allow, ...(allow && scope ? { scope } : {}) });
+            const back = live
+              ? await postUntilDefinite("/v1/approval", decision, secret, stop.signal)
+              : await bridgeFetch("/v1/approval", { signal: stop.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: decision });
+            if (back === null) return;
             if (back.status === 401) throw bridgeForgotUs();
             // 404 or 409: the question timed out or was answered already; nothing more to do.
           } catch (err) {
@@ -1424,12 +1601,11 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       handlers.push(
         (async () => {
           try {
-            const back = await bridgeFetch("/v1/approval", {
-              signal: stop.signal,
-              method: "POST",
-              headers: { "content-type": "application/json", "x-bridge-secret": secret },
-              body: JSON.stringify({ turnId, id, allow: false }),
-            });
+            const denial = JSON.stringify({ turnId, id, allow: false });
+            const back = live
+              ? await postUntilDefinite("/v1/approval", denial, secret, stop.signal)
+              : await bridgeFetch("/v1/approval", { signal: stop.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: denial });
+            if (back === null) return;
             if (back.status === 401) throw bridgeForgotUs();
           } catch (err) {
             if (!stop.signal.aborted) failTurn(err);
@@ -1471,8 +1647,14 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         if (announceStart) opts.onEvent?.({ event: "start", data: { ok: true } });
       } else if (ev.event === "status") {
         onStatus?.({ apiKeySource: typeof data.apiKeySource === "string" ? data.apiKeySource : null, model: typeof data.model === "string" ? data.model : "" });
+      } else if (ev.event === "tool_principal") {
+        // A live turn's attach tells whose tool context the bridge holds (a hash). Not a numbered event; only a string is taken.
+        if (isStr(data.principalHash)) toolPrincipal = data.principalHash;
       } else if (ev.event === "tool_request") {
-        handle(String(data.id ?? ""), String(data.name ?? "tool"), typeof data.arguments === "string" ? data.arguments : "{}", turnId);
+        const callId = String(data.id ?? "");
+        if (callsSeen.has(callId)) return;
+        callsSeen.add(callId);
+        handle(callId, String(data.name ?? "tool"), typeof data.arguments === "string" ? data.arguments : "{}", turnId);
       } else if (ev.event === "tool_cancelled") {
         // The bridge's call for this id was abandoned (its Claude Code gave up on it): stop working on it, answer nothing.
         open.get(String(data.id ?? ""))?.abort();
@@ -1546,7 +1728,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         try {
           for await (const ev of readBridgeSse(res, stop.signal)) {
             session.onFrame?.(); // the link works, even when the frame is one this page already has
-            if (ev.event !== KEEPALIVE && ev.event !== "gap") {
+            if (ev.event !== KEEPALIVE && ev.event !== "gap" && ev.event !== "tool_principal") {
               if (ev.seq !== undefined) sawSeq = true;
               else sawUnnumbered = true;
             }
@@ -1566,7 +1748,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       },
       async finish(abortHandlers) {
         for (const id of [...questions.keys()]) closeQuestion(id); // the reading is over: no question is still open
-        if (abortHandlers) abortAll();
+        // A live turn that ended: a call, answer or approval still being tried is over with it (nothing waits for it any more).
+        if (abortHandlers || (a.claim && endSeen)) abortAll();
         await Promise.allSettled(handlers);
         turnSignal.removeEventListener("abort", onTurnLeft);
       },
@@ -1653,7 +1836,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           firstTry = false;
           let r: Response;
           try {
-            r = await bridgeFetch(`/v1/turns/${encodeURIComponent(session.turnId)}/events?after=${after}`, { method: "GET", signal: o.signal, headers: { "x-bridge-secret": o.secret } });
+            r = await bridgeFetch(`/v1/turns/${encodeURIComponent(session.turnId)}/events?after=${after}&page=${pageId}`, { method: "GET", signal: o.signal, headers: { "x-bridge-secret": o.secret } });
           } catch {
             if (o.signal.aborted) return { how: "abort" };
             if (!reconnecting) {
@@ -1709,28 +1892,14 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
   /** The bridge requests of turns that are running now, so Disconnect can stop them at once. */
   const inflight = new Set<AbortController>();
 
-  /** `keepOpen` is called by a live turn with the promise that settles when its reading ends: the caller's abort wiring must stay until then (a Stop after the first reply still has to reach the bridge). */
-  async function runTurn(messages: ClaudeCodeTurn[], opts: SendClaudeCodeOpts, signal: AbortSignal, keepOpen: (ended: Promise<void>) => void): Promise<ClaudeCodeReply> {
-    const last = messages[messages.length - 1];
-    if (!last || last.role !== "user") throw new ClaudeCodePlatformError(400, "Write a message first.");
-    // The person's choices are checked before anything goes out (the bridge checks them again).
-    if (opts.model !== undefined && !(typeof opts.model === "string" && ((MODEL_ALIASES as readonly string[]).includes(opts.model) || FULL_MODEL.test(opts.model)))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
-    if (opts.effort !== undefined && !(typeof opts.effort === "string" && (EFFORTS as readonly string[]).includes(opts.effort))) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");
-    if (opts.delegateCoding !== undefined && typeof opts.delegateCoding !== "boolean") throw new ClaudeCodeBridgeError(400, "delegateCoding must be true or false.");
-    if (opts.delegateCoding === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "delegateCoding is only for code turns.");
-    if (opts.live !== undefined && typeof opts.live !== "boolean") throw new ClaudeCodeBridgeError(400, "live must be true or false.");
-    if (opts.live === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "live is only for code turns.");
-    checkImages(opts.images);
-    const conn = client.load();
-    if (!conn) throw new ClaudeCodeBridgeError(401, "Claude Code is not connected. Press Connect.");
-
-    const vaults = (opts.contentVaultIds ?? []).map((id) => id.trim()).filter((id) => id.startsWith("http"));
-    const turnFields: Record<string, unknown> = { userText: capUserText(last.content), turnId: newTurnId() };
-    if (vaults.length > 0) turnFields.contentVaultIds = vaults;
-    const agentEntry = opts.agentEntry?.trim();
-    if (agentEntry) turnFields.agentEntry = agentEntry;
-    else if (opts.agent?.trim()) turnFields.agent = opts.agent.trim();
-
+  /** What a turn's runtime reads from the app: its events, its questions, the texts a tool answer slips in, and the bridge's status. */
+  type RuntimeOpts = Pick<SendClaudeCodeOpts, "onEvent" | "onApproval" | "takeSlipped" | "onBridgeStatus">;
+  /**
+   * The ONE tool runner of a turn: it reads a turn from the bridge (streamBridgeTurn, for the person's turn and for a hand-off's nested turn) and runs a tool call
+   * on GilbPlatform as the person (callTool, runHop). sendTurn and attachTurn both build one, so a page that re-attached after a reload runs a call exactly as the page
+   * that started the turn does (before this, attachTurn answered every call with an error). `keepOpen` is what a live sendTurn tells when its reading ends.
+   */
+  function makeTurnRuntime(conn: { secret: string }, opts: RuntimeOpts, signal: AbortSignal, keepOpen: (ended: Promise<void>) => void) {
     /** Set when this person turn, or a hand-off inside it, ran out of tool rounds. The reply carries it. */
     let turnBudgetSpent = false;
 
@@ -1742,7 +1911,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
      */
     async function streamBridgeTurn(
       body: Record<string, unknown>,
-      onTool: (name: string, args: string, bridgeTurnId: string, sig: AbortSignal, callId: string) => Promise<{ result: string; isError: boolean }>,
+      onTool: (name: string, args: string, bridgeTurnId: string, sig: AbortSignal, callId: string, claimed?: ClaimedCall) => Promise<{ result: string; isError: boolean }>,
       announceStart: boolean,
       onStatus?: (data: { apiKeySource: string | null; model: string }) => void,
       turnSignal: AbortSignal = signal,
@@ -1752,13 +1921,13 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       const clientRef = live ? newClientRef() : "";
       /** Asks the bridge to stop a live turn (closing its stream only detaches). It names the turn by its id, or by clientRef while the id is not known. */
       const postCancel = (id: string) =>
-        void bridgeFetch("/v1/turn/cancel", { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn!.secret }, body: JSON.stringify(id === "" ? { clientRef } : { turnId: id }) }).then((r) => void r.body?.cancel().catch(() => undefined), () => undefined);
+        void bridgeFetch("/v1/turn/cancel", { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify(id === "" ? { clientRef } : { turnId: id }) }).then((r) => void r.body?.cancel().catch(() => undefined), () => undefined);
       let res: Response;
       try {
         res = await bridgeFetch("/v1/turn", {
           signal: turnSignal,
           method: "POST",
-          headers: { "content-type": "application/json", "x-bridge-secret": conn!.secret },
+          headers: { "content-type": "application/json", "x-bridge-secret": conn.secret },
           body: JSON.stringify(live ? { ...body, clientRef } : body),
         });
       } catch (e) {
@@ -1782,7 +1951,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       }
 
       if (!live) {
-        const session = makeTurnSession({ secret: conn!.secret, turnSignal, announceStart, live: false, turnId: "", ...(opts.onEvent ? { onEvent: opts.onEvent } : {}), ...(opts.onApproval ? { onApproval: opts.onApproval } : {}), onTool, ...(onStatus ? { onStatus } : {}), onBudget: () => { turnBudgetSpent = true; } });
+        const session = makeTurnSession({ secret: conn.secret, turnSignal, announceStart, live: false, turnId: "", ...(opts.onEvent ? { onEvent: opts.onEvent } : {}), ...(opts.onApproval ? { onApproval: opts.onApproval } : {}), onTool, ...(onStatus ? { onStatus } : {}), onBudget: () => { turnBudgetSpent = true; } });
         const rd = await session.consume(res);
         // The turn is over. A turn that failed or was left stops its handlers and drops their answers; one that ended with
         // its answer waits for the handlers still running, so an answer the bridge cannot take is still reported.
@@ -1815,7 +1984,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           }
         };
         const session: TurnSession = makeTurnSession({
-          secret: conn!.secret, turnSignal, announceStart, live: true, turnId: "",
+          secret: conn.secret, turnSignal, announceStart, live: true, turnId: "",
+          // The page that starts the turn claims its calls too (one tool runner for sendTurn and attachTurn); it posted the context itself, so its principal needs no check.
+          claim: { pageId, own: true },
           ...(opts.onEvent ? { onEvent: opts.onEvent } : {}), ...(opts.onApproval ? { onApproval: opts.onApproval } : {}), onTool, ...(onStatus ? { onStatus } : {}),
           onBudget: () => { turnBudgetSpent = true; },
           onFirstReply: (o) => {
@@ -1830,7 +2001,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         };
         if (turnSignal.aborted) cancelRemote();
         else turnSignal.addEventListener("abort", cancelRemote, { once: true });
-        const follower = followTurn(session, { secret: conn!.secret, signal: turnSignal, emit, first: res, handlerFailureIsFatal: () => !settled });
+        const follower = followTurn(session, { secret: conn.secret, signal: turnSignal, emit, first: res, handlerFailureIsFatal: () => !settled });
         followers.add(follower.nudge);
         keepOpen(follower.done.then(() => undefined));
         void follower.done
@@ -1875,25 +2046,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       });
     }
 
-    // 1. What makes this the platform's agent: the composed prompt and the tools.
-    const ctxRes = await postPlatform(contextUrl, turnFields, signal);
-    const ctxBody = await readJson(ctxRes);
-    if (!ctxRes.ok) {
-      const code = ctxBody && typeof ctxBody === "object" ? (ctxBody as { error?: unknown }).error : undefined;
-      throw new ClaudeCodePlatformError(
-        ctxRes.status,
-        errorText(ctxRes.status, ctxBody, "The agent could not answer"),
-        typeof code === "string" ? code : undefined,
-      );
-    }
-    const ctx = ctxBody as { system?: unknown; tools?: unknown; standing?: unknown };
-    if (typeof ctx.system !== "string" || !Array.isArray(ctx.tools)) {
-      throw new ClaudeCodePlatformError(502, "The agent returned an unexpected answer.");
-    }
-    if (ctx.standing !== undefined && ctx.standing !== null) opts.onEvent?.({ event: "standing", data: ctx.standing });
-
     /** One tool call of the person's turn (hopId unset) or of a hand-off's nested turn (hopId set), run on GilbPlatform as the person. */
     const callTool = async (
+      fields: Record<string, unknown>,
       name: string,
       args: string,
       hopId: string | undefined,
@@ -1908,7 +2063,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       const roleField = hopId && typeof hopRole === "string" && hopRole !== "" ? { role: hopRole } : {};
       opts.onEvent?.({ event: "tool_start", data: { name, at: new Date().toISOString(), callId, args: parsedArgs, ...roleField }, ...(hopId ? { hop: true as const } : {}) });
       try {
-        const tr = await postPlatform(toolUrl, { ...turnFields, name, arguments: args, ...(hopId ? { hop: { id: hopId } } : {}) }, sig);
+        const tr = await postPlatform(toolUrl, { ...fields, name, arguments: args, ...(hopId ? { hop: { id: hopId } } : {}) }, sig);
         const body = await readJson(tr);
         if (!tr.ok) {
           isError = true;
@@ -1917,7 +2072,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           const b = body && typeof body === "object" ? (body as { result?: unknown; hop?: unknown }) : {};
           if (b.hop && typeof b.hop === "object" && !hopId) {
             // A hand-off: GilbPlatform prepared it; the model runs here, on the person's own Claude Code.
-            const done = await runHop(b.hop as ClaudeCodeHop, bridgeTurnId, sig, callId);
+            const done = await runHop(fields, b.hop as ClaudeCodeHop, bridgeTurnId, sig, callId);
             result = done.result;
             isError = done.isError;
           } else {
@@ -1947,14 +2102,14 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     };
 
     /** Runs a hand-off as a nested turn and answers the tool call that asked for it. */
-    const runHop = async (hop: ClaudeCodeHop, parentTurnId: string, sig: AbortSignal, callId: string): Promise<{ result: string; isError: boolean }> => {
+    const runHop = async (fields: Record<string, unknown>, hop: ClaudeCodeHop, parentTurnId: string, sig: AbortSignal, callId: string): Promise<{ result: string; isError: boolean }> => {
       if (typeof hop.id !== "string" || typeof hop.system !== "string" || typeof hop.task !== "string" || !Array.isArray(hop.tools)) {
         return { result: JSON.stringify({ error: "The hand-off returned an unexpected answer.", next: HAND_OFF_FAILED_NEXT }), isError: true };
       }
       // However the nested turn ends (or never starts), its id stops working on GilbPlatform once its answer goes back to the asking turn.
       const closeHop = async () => {
         try {
-          await postPlatform(toolUrl, { ...turnFields, name: "hop_done", arguments: "{}", hop: { id: hop.id, done: true } });
+          await postPlatform(toolUrl, { ...fields, name: "hop_done", arguments: "{}", hop: { id: hop.id, done: true } });
         } catch {
           // Best effort: an id that is never closed still expires on the server.
         }
@@ -1969,7 +2124,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         if (typeof callId === "string" && callId !== "") nestedBody.parentCallId = callId;
         const done = await streamBridgeTurn(
           nestedBody,
-          (name, args, _turn, toolSig, nestedCallId) => callTool(name, args, hop.id, "", toolSig, nestedCallId, hop.role),
+          (name, args, _turn, toolSig, nestedCallId) => callTool(fields, name, args, hop.id, "", toolSig, nestedCallId, hop.role),
           false,
           (d) => opts.onBridgeStatus?.({ nested: true, ...d }),
           sig,
@@ -1990,6 +2145,49 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       }
     };
 
+    return { streamBridgeTurn, callTool, markBudgetSpent: () => { turnBudgetSpent = true; } };
+  }
+
+  /** `keepOpen` is called by a live turn with the promise that settles when its reading ends: the caller's abort wiring must stay until then (a Stop after the first reply still has to reach the bridge). */
+  async function runTurn(messages: ClaudeCodeTurn[], opts: SendClaudeCodeOpts, signal: AbortSignal, keepOpen: (ended: Promise<void>) => void): Promise<ClaudeCodeReply> {
+    const last = messages[messages.length - 1];
+    if (!last || last.role !== "user") throw new ClaudeCodePlatformError(400, "Write a message first.");
+    // The person's choices are checked before anything goes out (the bridge checks them again).
+    if (opts.model !== undefined && !(typeof opts.model === "string" && ((MODEL_ALIASES as readonly string[]).includes(opts.model) || FULL_MODEL.test(opts.model)))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
+    if (opts.effort !== undefined && !(typeof opts.effort === "string" && (EFFORTS as readonly string[]).includes(opts.effort))) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");
+    if (opts.delegateCoding !== undefined && typeof opts.delegateCoding !== "boolean") throw new ClaudeCodeBridgeError(400, "delegateCoding must be true or false.");
+    if (opts.delegateCoding === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "delegateCoding is only for code turns.");
+    if (opts.live !== undefined && typeof opts.live !== "boolean") throw new ClaudeCodeBridgeError(400, "live must be true or false.");
+    if (opts.live === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "live is only for code turns.");
+    checkImages(opts.images);
+    const conn = client.load();
+    if (!conn) throw new ClaudeCodeBridgeError(401, "Claude Code is not connected. Press Connect.");
+
+    const vaults = (opts.contentVaultIds ?? []).map((id) => id.trim()).filter((id) => id.startsWith("http"));
+    const turnFields: Record<string, unknown> = { userText: capUserText(last.content), turnId: newTurnId() };
+    if (vaults.length > 0) turnFields.contentVaultIds = vaults;
+    const agentEntry = opts.agentEntry?.trim();
+    if (agentEntry) turnFields.agentEntry = agentEntry;
+    else if (opts.agent?.trim()) turnFields.agent = opts.agent.trim();
+    const rt = makeTurnRuntime(conn, opts, signal, keepOpen);
+
+    // 1. What makes this the platform's agent: the composed prompt and the tools.
+    const ctxRes = await postPlatform(contextUrl, turnFields, signal);
+    const ctxBody = await readJson(ctxRes);
+    if (!ctxRes.ok) {
+      const code = ctxBody && typeof ctxBody === "object" ? (ctxBody as { error?: unknown }).error : undefined;
+      throw new ClaudeCodePlatformError(
+        ctxRes.status,
+        errorText(ctxRes.status, ctxBody, "The agent could not answer"),
+        typeof code === "string" ? code : undefined,
+      );
+    }
+    const ctx = ctxBody as { system?: unknown; tools?: unknown; standing?: unknown };
+    if (typeof ctx.system !== "string" || !Array.isArray(ctx.tools)) {
+      throw new ClaudeCodePlatformError(502, "The agent returned an unexpected answer.");
+    }
+    if (ctx.standing !== undefined && ctx.standing !== null) opts.onEvent?.({ event: "standing", data: ctx.standing });
+
     // 2. The turn, on the person's computer. A session is reused only when it already covers the thread before this message.
     // A code session lives in the bridge's code folder, a chat session in its empty one: they are never resumed into each other.
     const { key: skey, codeMode, project } = sessionKey(opts.thread, opts.mode, opts.project);
@@ -2000,7 +2198,15 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       sessionId = undefined;
     }
     const earlier = messages.slice(0, -1);
-    const out = await streamBridgeTurn(
+    // D10: a live turn is asked for only of a bridge that says it can hold the tool calls (`liveTurns` AND `toolClaims`); any other bridge runs the turn one-shot, as 0.4.3 did.
+    // WHY a fresh /v1/hello here and not a remembered answer: it is one local GET per live turn, and a bridge that updated itself or was swapped since an earlier answer would
+    // otherwise be given a `live: true` it cannot serve (its calls would never be claimable). A hello that fails counts as "not live"; the turn's own POST then reports the real problem.
+    let live = codeMode && opts.live === true;
+    if (live) {
+      const info = await client.bridgeInfo();
+      live = info.reachable && info.liveTurns === true && info.toolClaims === true;
+    }
+    const out = await rt.streamBridgeTurn(
       {
         prompt: last.content,
         history: earlier.length > 0 ? transcriptOf(earlier) : "",
@@ -2015,13 +2221,15 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         // Built field by field, never spread from opts.client: a page cannot add keys the bridge did not ask for.
         ...(opts.client?.preview === true ? { client: { preview: true } } : {}),
         // Only the person's own code turn is live: a hand-off's nested body (above, in runHop) never carries it.
-        ...(codeMode && opts.live === true ? { live: true } : {}),
+        // The tool context goes with it (D1): what a platform call needs, so any page that re-attaches can run a call. It holds no token: the page signs every request as the person.
+        ...(live ? { live: true, pageId, toolContext: { principal, fields: toolFields(turnFields), userText: String(turnFields.userText) } } : {}),
       },
-      (name, args, bridgeTurnId, toolSig, callId) => callTool(name, args, undefined, bridgeTurnId, toolSig, callId),
+      // The live turn's calls are claimed (D3) and run with the fields from the claim's answer; a one-shot turn runs them with its own.
+      (name, args, bridgeTurnId, toolSig, callId, claimed) => rt.callTool(claimed ? claimed.fields : turnFields, name, args, undefined, bridgeTurnId, toolSig, callId),
       true,
       (d) => opts.onBridgeStatus?.({ nested: false, ...d }),
       signal,
-      codeMode && opts.live === true,
+      live,
     );
     if (out.sessionId) {
       try {
@@ -2067,7 +2275,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         const conn = client.load();
         const res = await bridgeRequest("/v1/hello", { method: "GET", ...(conn ? { headers: { "x-bridge-secret": conn.secret } } : {}) });
         if (!res.ok) return { reachable: false, build: null, codeTurns: false, workspace: false, codeMode: null, access: null };
-        const body = (await res.json()) as { bridge?: unknown; build?: unknown; codeTurns?: unknown; workspace?: unknown; codeMode?: unknown; access?: unknown; options?: unknown; update?: unknown; openFolder?: unknown; liveTurns?: unknown; accessChangeable?: unknown; accessSource?: unknown; accessSaveFailed?: unknown };
+        const body = (await res.json()) as { bridge?: unknown; build?: unknown; codeTurns?: unknown; workspace?: unknown; codeMode?: unknown; access?: unknown; options?: unknown; update?: unknown; openFolder?: unknown; liveTurns?: unknown; toolClaims?: unknown; accessChangeable?: unknown; accessSource?: unknown; accessSaveFailed?: unknown };
         // Self-update (bridge 0.3.16): four booleans, or absent (an older bridge).
         const up = body.update && typeof body.update === "object" ? (body.update as Record<string, unknown>) : null;
         const update = up && typeof up.supported === "boolean" && typeof up.supervised === "boolean" && typeof up.canWrite === "boolean" && typeof up.busy === "boolean" ? { supported: up.supported, supervised: up.supervised, canWrite: up.canWrite, busy: up.busy } : null;
@@ -2100,6 +2308,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           ...(body.openFolder === true ? { openFolder: true as const } : {}),
           // Background job runtime: only a literal true. An older bridge ignores `live: true` and runs a one-shot turn, so the page asks for a live turn only when this is true.
           ...(body.liveTurns === true ? { liveTurns: true as const } : {}),
+          // Tool calls that survive a reload (bridge 0.5.4 and later): only a literal true. A live turn needs BOTH this and liveTurns.
+          ...(body.toolClaims === true ? { toolClaims: true as const } : {}),
           // Bridge 0.3.19: only a literal true, and only the three known sources.
           ...(body.accessChangeable === true ? { accessChangeable: true as const } : {}),
           // Bridge 0.3.19: only a literal true: "folder" could not be saved on this computer, so code turns are stopped.
@@ -2509,11 +2719,14 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       const onOuter = () => ctl.abort();
       if (outer?.aborted) ctl.abort();
       else outer?.addEventListener("abort", onOuter, { once: true });
+      // The same tool runner as sendTurn's: this page claims a call (the bridge holds the job's context, D1) and runs it as the person.
+      const rt = makeTurnRuntime(conn, { onEvent: opts.onEvent, ...(opts.onApproval ? { onApproval: opts.onApproval } : {}) }, ctl.signal, () => undefined);
       const session = makeTurnSession({
         secret: conn.secret, turnSignal: ctl.signal, announceStart: true, live: true, turnId,
         onEvent: opts.onEvent, ...(opts.onApproval ? { onApproval: opts.onApproval } : {}),
-        // The platform tool needs the context of the page that started the turn; this page does not have it, so the CLI is told at once (it would wait 15 minutes).
-        onTool: async () => ({ result: JSON.stringify({ error: ATTACHED_TOOL_ERROR }), isError: true }),
+        claim: { pageId, own: false },
+        onBudget: rt.markBudgetSpent,
+        onTool: (name, args, bridgeTurnId, toolSig, callId, claimed) => rt.callTool(claimed!.fields, name, args, undefined, bridgeTurnId, toolSig, callId),
       });
       const follower = followTurn(session, { secret: conn.secret, signal: ctl.signal, emit: (ev) => { try { opts.onEvent(ev); } catch { /* the app's handler failed; the turn goes on */ } }, ...(opts.after !== undefined ? { after: opts.after } : {}), handlerFailureIsFatal: () => false });
       followers.add(follower.nudge);
