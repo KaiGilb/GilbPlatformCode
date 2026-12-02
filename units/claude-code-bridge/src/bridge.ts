@@ -2680,7 +2680,7 @@ export const GIT_FIRST_SAVE_TOTAL_MS = 300_000;
  */
 /** A lock the bridge saw its own git (or its own ref write) make: where, and which file exactly (device, inode, birth time). */
 interface GitLockSeen { rel: string; dev: string; ino: string; birth: number; mtime?: number }
-interface GitCallRecord { pid: number; start: number; limit: number; gitDir: string; locks?: GitLockSeen[]; takesIndexLock?: boolean; lockRel?: string; expect?: string; tmp?: string }
+interface GitCallRecord { pid: number; start: number; limit: number; gitDir: string; locks?: GitLockSeen[]; takesIndexLock?: boolean; lockRel?: string; expect?: string; tmp?: string; idxSrc?: GitLockSeen }
 /** A call record, written whole or not at all (a kill mid-write must not leave half a record). */
 function writeCallRecord(file: string, rec: GitCallRecord): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -4186,6 +4186,16 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
         recovered.push(unnoted);
       }
     }
+    // The bridge's own index lock made by renaming its quarantine index onto index.lock: the same file (device, inode, birth time) its
+    // record named before the rename. Only the dead bridge's own record can name it; another git's lock is another file.
+    if (rec && rec.idxSrc && rec.idxSrc.rel !== undefined && rec.pid !== process.pid && pidGone(rec.pid) && locks.includes("index.lock") && !recovered.includes("index.lock")) {
+      const seen = rec.idxSrc;
+      const now2 = lockIdentity(gitDir, "index.lock");
+      if (now2 && now2.dev === String(seen.dev) && now2.ino === String(seen.ino) && (seen.birth === 0 || now2.birth === 0 || now2.birth === seen.birth)) {
+        fs.rmSync(path.join(gitDir, "index.lock"), { force: true });
+        recovered.push("index.lock");
+      }
+    }
     if (rec && Array.isArray(rec.locks) && (rec.pid === process.pid ? false : pidGone(rec.pid))) {
       for (const seen of rec.locks) {
         if (!seen || typeof seen.rel !== "string" || !locks.includes(seen.rel)) continue;
@@ -4745,6 +4755,11 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
         // (a record names it, so a kill in between is proved by the same 1 s window as any other index lock of the bridge), the
         // quarantine's copy renamed onto it, then onto .git/index. A rename replaces the name, never writes through a link there.
         const indexLock = path.join(gitDir, "index.lock");
+        // Proof for a kill between here and the second rename (S1G): the quarantine's index is renamed onto index.lock and keeps its
+        // inode and birth time (older than this call's start, so the 1 s birth window cannot prove it); its identity is written down
+        // first, and a fresh start narrows the window for the empty lock made next.
+        const idxSrc = lockIdentity(gitDir, path.basename(qIndex));
+        writeCallRecord(ownRecord, { pid: process.pid, start: now(), limit: timeout, gitDir, lockRel, expect: commit, tmp: tmpName, takesIndexLock: true, ...(idxSrc ? { idxSrc } : {}) });
         let lockFd: number;
         try {
           lockFd = fs.openSync(indexLock, "wx", 0o644);
