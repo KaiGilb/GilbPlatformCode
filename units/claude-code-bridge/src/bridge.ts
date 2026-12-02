@@ -2595,14 +2595,14 @@ const FS_BUSY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 /** The most time one rename or delete of an object file is tried again (a pause, then a longer one, and so on). */
 export const FS_BUSY_RETRY_MS = 1000;
 const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-/** Runs `op`; on EPERM, EACCES or EBUSY tries again with a growing pause for at most `totalMs` in all, then throws what the last try threw. */
-export function retryWhileBusy<T>(op: () => T, totalMs: number = FS_BUSY_RETRY_MS): T {
+/** Runs `op`; on EPERM, EACCES or EBUSY tries again with a growing pause for at most `totalMs` in all, then throws what the last try threw. `giveUp(error)` true after a failed try: thrown at once, no pause. */
+export function retryWhileBusy<T>(op: () => T, totalMs: number = FS_BUSY_RETRY_MS, giveUp?: (e: unknown) => boolean): T {
   const end = Date.now() + totalMs;
   for (let pause = 10; ; pause = Math.min(pause * 2, 200)) {
     try {
       return op();
     } catch (e) {
-      if (!FS_BUSY_CODES.has(String((e as ErrLike).code)) || Date.now() + pause > end) throw e;
+      if (!FS_BUSY_CODES.has(String((e as ErrLike).code)) || giveUp?.(e) || Date.now() + pause > end) throw e;
       sleepSync(pause);
     }
   }
@@ -2626,6 +2626,62 @@ export function moveObjectFile(from: string, to: string): void {
 export function removeObjectFile(file: string): void {
   makeMovable(file);
   retryWhileBusy(() => fs.rmSync(file, { force: true }));
+}
+
+/** The words that tell a person the one good copy of an object is in a temp file; the refusal in settleBad finds the kept case by them in the problem's reason. */
+const KEPT_NOTE = "do not run git gc or prune";
+/** The object's good bytes were taken off its name and could not be put back: they are kept in `tmp`, the last copy this repo has. */
+class KeptObjectError extends Error {
+  constructor(readonly tmp: string) {
+    super(`the last copy is kept in ${tmp}`);
+  }
+}
+/**
+ * Puts the file `tmp` on the name `to`. On Windows a rename onto a read-only name of link count above 1 is refused for good (measured on CI: 910 ms of retries every
+ * time), so that one refusal ends the retry at once; EBUSY (something holds the file) and every other answer are still tried again. Then the name is deleted and the
+ * file moved on. If the second move fails after the delete, `tmp` holds the only copy of the bytes in this repo: it is hard-linked onto the name (a link is atomic, a copy
+ * is not), and only if that fails too is it kept and KeptObjectError thrown. Where the delete itself fails, nothing was lost and that error is thrown (the caller removes `tmp`).
+ * `fallbackCodes`: only these errors of the first rename lead to the delete (all, when absent). Returns true when `tmp` stays as a second name of the file.
+ */
+function replaceObjectFile(tmp: string, to: string, platform: string = process.platform, fallbackCodes?: readonly string[]): boolean {
+  makeMovable(tmp);
+  makeMovable(to);
+  const readOnlyLinkRefused = (e: unknown): boolean => {
+    if (platform !== "win32" || !["EPERM", "EACCES"].includes(String((e as ErrLike).code))) return false;
+    try {
+      const st = fs.lstatSync(to, { throwIfNoEntry: false });
+      return !!st && st.isFile() && st.nlink > 1 && (st.mode & 0o222) === 0;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    retryWhileBusy(() => fs.renameSync(tmp, to), FS_BUSY_RETRY_MS, readOnlyLinkRefused);
+    return false;
+  } catch (e) {
+    if (fallbackCodes && !fallbackCodes.includes(String((e as ErrLike).code))) throw e;
+  }
+  try {
+    removeObjectFile(to);
+  } catch (e) {
+    if ((e as ErrLike).code !== "ENOENT") throw e; // not existsSync: on Windows a name whose delete is pending can still look there
+  }
+  try {
+    moveObjectFile(tmp, to);
+    return false;
+  } catch {
+    try {
+      fs.linkSync(tmp, to);
+    } catch {
+      throw new KeptObjectError(tmp);
+    }
+  }
+  try {
+    fs.rmSync(tmp, { force: true });
+    return false;
+  } catch {
+    return true; // the name is good; the next sweep sees link count 2 and re-owns it
+  }
 }
 
 const isInside = (folder: string, p: string) => p === folder || p.startsWith(folder.endsWith(path.sep) ? folder : folder + path.sep);
@@ -2926,9 +2982,10 @@ export interface ObjectFileProblem {
  * out of that sharing WITHOUT writing to it. ONE handle is used: the file is opened once with O_NOFOLLOW (where the system has it; on Windows a symlink or
  * junction is refused by lstat first), fstat on that handle must say a plain file, and the bytes are read ONCE from that handle. They are inflated and the
  * header (type, length) and the hash must equal the object's own name; only then are those same bytes written to a NEW private file in the same folder
- * (O_EXCL, mode 0444), flushed, and renamed over the name. A rename replaces the name, not the file it pointed at, so the other file keeps its bytes
+ * (O_EXCL, mode 0444), flushed, and put on the name (replaceObjectFile: renamed over it, or, where the system refuses that, the name is deleted and the file moved on). That replaces the name, not the file it pointed at, so the other file keeps its bytes
  * and mtime. The result must be a new file of link count 1. Any mismatch, error, short read or non-plain file returns why (the caller heals the object from
- * the work tree or the index, or refuses); the temp file is removed; nothing is ever written through the link. Null: done.
+ * the work tree or the index, or refuses); the temp file is removed, EXCEPT when the name was deleted and the file could not be put on it: that file is the object's last copy, it stays and the reason names it;
+ * nothing is ever written through the link. Null: done.
  */
 function reownLinkedLooseObject(file: string, id: string, algo: "sha1" | "sha256", afterOpen?: (file: string) => void): string | null {
   const pre = fs.lstatSync(file, { throwIfNoEntry: false });
@@ -2971,6 +3028,7 @@ function reownLinkedLooseObject(file: string, id: string, algo: "sha1" | "sha256
   const bad = inflatedObjectProblem(raw, id, algo);
   if (bad) return `is hard-linked to another file (link count ${nlink}) and ${bad}`;
   const tmp = path.join(path.dirname(file), `tmp_obj_gilb${crypto.randomBytes(6).toString("hex")}`);
+  let tmpLeft = false;
   try {
     const wfd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o444);
     try {
@@ -2979,20 +3037,16 @@ function reownLinkedLooseObject(file: string, id: string, algo: "sha1" | "sha256
     } finally {
       fs.closeSync(wfd);
     }
-    try {
-      moveObjectFile(tmp, file); // `file` has a link count above 1, so its mode (the other file's) is not touched
-    } catch (e) {
-      // Windows will not rename over a read-only file: its bytes were just proved good and are held in the new file, so the name goes first.
-      if (!["EPERM", "EACCES", "EEXIST"].includes(String((e as ErrLike).code))) throw e;
-      removeObjectFile(file);
-      moveObjectFile(tmp, file);
-    }
-  } catch {
+    // `file` has a link count above 1, so its mode (the other file's) is not touched. Windows will not rename over a read-only file: its bytes were just proved good and are held in the new file, so the name goes first.
+    tmpLeft = replaceObjectFile(tmp, file, process.platform, ["EPERM", "EACCES", "EEXIST"]);
+  } catch (e) {
+    // Nothing else holds these bytes now: the file stays, and the reason (which the caller puts in a sentence, and which is shown only when no good copy can be made) says where.
+    if (e instanceof KeptObjectError) return `is no longer at its name (the last step of putting it back failed; its checked bytes are kept in ${tmp} as the only copy of object ${id} in this repo, so ${KEPT_NOTE})`;
     fs.rmSync(tmp, { force: true });
     return "is hard-linked to another file and could not be re-written as its own";
   }
   const after = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (after && after.isFile() && after.nlink === 1 && after.ino !== pre.ino) return null;
+  if (after && after.isFile() && (after.nlink === 1 || (tmpLeft && after.nlink === 2)) && after.ino !== pre.ino) return null;
   return "is still hard-linked after it was re-written";
 }
 
@@ -3809,11 +3863,16 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
       }
       const held = setAside(loose, id, true);
       try {
-        moveObjectFile(tmp, loose); // writable first, tried again while busy (at most 1 s)
-      } catch {
-        // Still refused (a hard-linked name keeps the other file's read-only mode, which is not changed): the good copy is written and checked, and the bad file is already held, so the name goes.
-        removeObjectFile(loose);
-        moveObjectFile(tmp, loose);
+        // A hard-linked name keeps the other file's read-only mode (not changed), so a refused rename is followed by the delete of the name: the good copy is written and checked, and the bad file is already held.
+        replaceObjectFile(tmp, loose);
+      } catch (e) {
+        if (e instanceof KeptObjectError) throw new GitRefused(`The bridge removed the damaged file of object ${id} but could not put the good copy on its name, so nothing was saved; the good bytes are kept in ${tmp} as the only copy of this object in this repo, so ${KEPT_NOTE}; the branch was not moved.`);
+        try {
+          fs.rmSync(tmp, { force: true }); // the bad name is still there: the good copy is not the last one
+        } catch {
+          /* the first error is the one to tell */
+        }
+        throw e;
       }
       return held;
     };
@@ -3926,6 +3985,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
       const earlier = !at && fs.lstatSync(path.join(holdRoot, first.id), { throwIfNoEntry: false }) ? `.git/gilb-quarantine/${first.id}` : null;
       const did = stayedLinked.has(first.id)
         ? `the bridge left the object file where it is (it is hard-linked to another file, and the bridge never reads that file's bytes or writes through the link) and kept a note of it in ${at ?? earlier ?? ".git/gilb-quarantine"}`
+        : first.why.includes(KEPT_NOTE) ? "the bridge took the hard link off the name and kept the checked bytes in the file named above"
         : at ? `the bridge set the damaged file aside in ${at}` : earlier ? `the damaged file was set aside earlier in ${earlier}` : "the bridge changed nothing in the repo (the object is in a pack, which is not the bridge's to rewrite)";
       throw new GitRefused(
         `${what} is damaged${more}: ${where}, and the bridge found no good copy of it on this computer, so ${did}; nothing was saved; the branch was not moved; to fix this, restore the project from a backup or from a fresh clone, or ask for help and quote this message.`,
