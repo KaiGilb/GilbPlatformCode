@@ -90,14 +90,15 @@ C("QA331 REAL Chrome: network lock, canary listeners that must see nothing", () 
       </script></body></html>`;
     const p = project({ "page.html": html, "s.css": ".red{color:red}", "sw.js": "self.addEventListener('fetch',()=>{});" });
     const requests = [];
+    const logLines = [];
     let r;
     try {
-      r = await R.renderPdf({ file: "page.html" }, deps(p, { requests }));
+      r = await R.renderPdf({ file: "page.html" }, deps(p, { requests, log: (l) => logLines.push(l) }));
       await new Promise((res) => setTimeout(res, 1500)); // a late straggler would still show
     } finally {
       await new Promise((res) => httpSpy.close(res)); await new Promise((res) => tcpSpy.close(res)); udpSpy.close();
     }
-    expect(r.isError, r.text).toBe(false);
+    expect(r.isError, `${r.text} | bridge log: ${logLines.join(" / ")}`).toBe(false);
     expect(hits.http, "HTTP canary hit directly").toEqual([]);
     expect(hits.tcp, "TCP canary (websocket) hit directly").toBe(0);
     if (hits.udp) console.log("QA331 UDP datagrams:", JSON.stringify(hits.udpInfo));
