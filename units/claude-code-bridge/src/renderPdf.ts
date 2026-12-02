@@ -173,8 +173,10 @@ export const mimeOf = (file: string): string => MIME[path.extname(file).slice(1)
  * allowed; they can only reach the proxy anyway. WHY both: WebRTC (STUN/TURN over UDP) goes around the proxy and carried page text out (QA of PR 331, D1); a page with no script has no
  * RTCPeerConnection, fetch, WebSocket or timer.
  * frame-src and child-src 'self': a data:, blob: or about:srcdoc frame could hold its own document, which might not inherit this policy.
+ * sandbox allow-same-origin: A meta refresh would replace the page before Chrome prints it. Without allow-scripts, sandbox blocks it for every target. allow-same-origin keeps
+ * the page's own styles and fonts loading. Never add allow-scripts (it turns meta refresh back on), allow-top-navigation*, allow-popups or allow-forms.
  */
-export const PAGE_CSP = "script-src 'none'; connect-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'self'; child-src 'self'";
+export const PAGE_CSP = "script-src 'none'; connect-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'self'; child-src 'self'; sandbox allow-same-origin";
 
 export interface Proxy { port: number; close(): Promise<void> }
 /**

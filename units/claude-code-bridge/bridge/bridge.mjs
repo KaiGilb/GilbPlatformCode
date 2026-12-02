@@ -4315,8 +4315,10 @@ const mimeOf = (file) => MIME[path.extname(file).slice(1).toLowerCase()] ?? "app
  * allowed; they can only reach the proxy anyway. WHY both: WebRTC (STUN/TURN over UDP) goes around the proxy and carried page text out (QA of PR 331, D1); a page with no script has no
  * RTCPeerConnection, fetch, WebSocket or timer.
  * frame-src and child-src 'self': a data:, blob: or about:srcdoc frame could hold its own document, which might not inherit this policy.
+ * sandbox allow-same-origin: A meta refresh would replace the page before Chrome prints it. Without allow-scripts, sandbox blocks it for every target. allow-same-origin keeps
+ * the page's own styles and fonts loading. Never add allow-scripts (it turns meta refresh back on), allow-top-navigation*, allow-popups or allow-forms.
  */
-const PAGE_CSP = "script-src 'none'; connect-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'self'; child-src 'self'";
+const PAGE_CSP = "script-src 'none'; connect-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'self'; child-src 'self'; sandbox allow-same-origin";
 /**
  * Start the one proxy. It answers ONLY GET and HEAD with an absolute address whose host is exactly report.invalid and whose path starts with /<token>/ and leads
  * to a regular file inside the copy. Everything else is 403, and nothing says why (a page must learn nothing from a refusal).

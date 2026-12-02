@@ -87,7 +87,7 @@ C("QA331 REAL Chrome: network lock, canary listeners that must see nothing", () 
         try{location.href="http://127.0.0.1:${port}/nav";}catch(e){}
         try{new Worker("http://127.0.0.1:${port}/worker.js");}catch(e){}
         try{import("http://127.0.0.1:${port}/mod.js").catch(function(){});}catch(e){}
-      </script></body></html>`;
+      </script>${[1, 2, 3].map((n) => `<div style="page-break-after:always">PAGE ${n}</div>`).join("")}</body></html>`;
     const p = project({ "page.html": html, "s.css": ".red{color:red}", "sw.js": "self.addEventListener('fetch',()=>{});" });
     const requests = [];
     const logLines = [];
@@ -99,6 +99,8 @@ C("QA331 REAL Chrome: network lock, canary listeners that must see nothing", () 
       await new Promise((res) => httpSpy.close(res)); await new Promise((res) => tcpSpy.close(res)); udpSpy.close();
     }
     expect(r.isError, `${r.text} | bridge log: ${logLines.join(" / ")}`).toBe(false);
+    // The meta refresh above must not replace the page: the PDF is this page, exactly three pages.
+    expect(JSON.parse(r.text).pages).toBe(3);
     expect(hits.http, "HTTP canary hit directly").toEqual([]);
     expect(hits.tcp, "TCP canary (websocket) hit directly").toBe(0);
     if (hits.udp) console.log("QA331 UDP datagrams:", JSON.stringify(hits.udpInfo));
