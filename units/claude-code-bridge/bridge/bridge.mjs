@@ -4385,13 +4385,18 @@ function startProxy(copyRoot, token, record) {
             });
         }).catch(() => no());
     });
+    // Node detaches its own http handlers from the socket at these two events, so a reset with no listener ends the bridge process. The client was
+    // already refused, so there is nothing to report. destroy() is only in the listener: right after end() it can lose the 403.
+    const ignoreReset = (socket) => { socket.on("error", () => socket.destroy()); };
     // CONNECT is how a browser asks a proxy for https or a websocket: refused outright, so neither can work.
     server.on("connect", (req, socket) => {
+        ignoreReset(socket);
         record?.push({ method: "CONNECT", host: String(req.url ?? ""), path: "", status: 403, allowed: false });
         socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
     });
     // An upgrade request (websocket without CONNECT) gets the same.
     server.on("upgrade", (req, socket) => {
+        ignoreReset(socket);
         record?.push({ method: req.method ?? "", host: "", path: "(upgrade)", status: 403, allowed: false });
         socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
     });
