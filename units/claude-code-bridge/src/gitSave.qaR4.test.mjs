@@ -20,7 +20,7 @@ async function primed() {
   fs.writeFileSync(path.join(f, "b.txt"), "b");
   return { d, f, priv, gitDir: path.join(f, ".git") };
 }
-const plant = (priv, gitDir, rec) => { fs.mkdirSync(path.join(priv, "calls"), { recursive: true }); fs.writeFileSync(record(priv, gitDir), JSON.stringify({ gitDir, lockRel: "refs/heads/main.lock", start: Date.now() - 1000, limit: 20000, ...rec })); };
+const plant = (priv, gitDir, rec) => { fs.mkdirSync(path.join(priv, "calls"), { recursive: true }); fs.writeFileSync(record(priv, gitDir), JSON.stringify({ gitDir, lockRel: "refs/heads/main.lock", start: Date.now() - 1000, limit: 20000, directGit: true, ...rec })); };
 const X = "1".repeat(40), Y = "2".repeat(40);
 describe.skipIf(!posix)("ref-lock recovery by content", () => {
   it("L0 control: dead pid, the lock holds exactly the recorded id -> removed, save goes on", async () => {

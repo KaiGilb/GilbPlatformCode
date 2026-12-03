@@ -187,7 +187,7 @@ describe.skipIf(!posix)("F1 the bridge's own ref writer", () => {
 describe.skipIf(!posix)("F2 the lock proof: identity, and the 250 ms fallback", () => {
   const writeRec = (s, rec) => {
     fs.mkdirSync(path.join(s.priv, "calls"), { recursive: true });
-    fs.writeFileSync(callFile(s.priv, s.git), JSON.stringify({ limit: 20_000, gitDir: s.git, ...rec }));
+    fs.writeFileSync(callFile(s.priv, s.git), JSON.stringify({ limit: 20_000, gitDir: s.git, directGit: true, ...rec }));
   };
   const lock = (s, rel) => {
     const p = path.join(s.git, rel);

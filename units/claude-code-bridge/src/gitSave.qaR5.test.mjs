@@ -17,7 +17,7 @@ describe.skipIf(process.platform === "win32")("N7 strict expect", () => {
       fs.writeFileSync(lock, bad ? `${bad}\n` : "");
       const dead = spawn("true").pid; await new Promise((r) => setTimeout(r, 200));
       fs.mkdirSync(path.join(priv, "calls"), { recursive: true });
-      fs.writeFileSync(path.join(priv, "calls", `${crypto.createHash("sha256").update(gitDir).digest("hex").slice(0, 32)}.json`), JSON.stringify({ pid: dead, start: Date.now() - 1000, limit: 20000, gitDir, lockRel: "refs/heads/main.lock", expect: bad }));
+      fs.writeFileSync(path.join(priv, "calls", `${crypto.createHash("sha256").update(gitDir).digest("hex").slice(0, 32)}.json`), JSON.stringify({ pid: dead, start: Date.now() - 1000, limit: 20000, gitDir, directGit: true, lockRel: "refs/heads/main.lock", expect: bad }));
       const r = await saveTurnToGit({ folder: f, summary: "s", turnId: "t1", env: process.env, privateDir: priv });
       expect(r.ok).toBe(false);
       expect(fs.existsSync(lock)).toBe(true);

@@ -29,7 +29,7 @@ describe.skipIf(!posix)("P: a lock held by a LIVE recorded process is kept", () 
     const lock = path.join(gitDir, "index.lock"); fs.writeFileSync(lock, "");
     const st = fs.lstatSync(lock, { bigint: true });
     fs.mkdirSync(path.join(priv, "calls"), { recursive: true });
-    fs.writeFileSync(record(priv, gitDir), JSON.stringify({ pid: livePid(), start: Date.now() - 100, limit: 20000, gitDir, takesIndexLock: true, locks: [{ rel: "index.lock", dev: String(st.dev), ino: String(st.ino), birth: st.birthtimeMs > 0n ? Number(st.birthtimeMs) : 0 }] }));
+    fs.writeFileSync(record(priv, gitDir), JSON.stringify({ pid: livePid(), start: Date.now() - 100, limit: 20000, gitDir, directGit: true, takesIndexLock: true, locks: [{ rel: "index.lock", dev: String(st.dev), ino: String(st.ino), birth: st.birthtimeMs > 0n ? Number(st.birthtimeMs) : 0 }] }));
     const r = await saveTurnToGit({ folder: f, summary: "s", turnId: "t1", env: process.env, privateDir: priv });
     expect(r.ok).toBe(false);
     expect(fs.existsSync(lock)).toBe(true);
@@ -41,7 +41,7 @@ describe.skipIf(!posix)("P: a lock held by a LIVE recorded process is kept", () 
     const birth = Number(fs.lstatSync(lock, { bigint: true }).birthtimeMs);
     if (!(birth > 0)) return;
     fs.mkdirSync(path.join(priv, "calls"), { recursive: true });
-    fs.writeFileSync(record(priv, gitDir), JSON.stringify({ pid: livePid(), start: Math.round(birth) - 5, limit: 20000, gitDir, takesIndexLock: true }));
+    fs.writeFileSync(record(priv, gitDir), JSON.stringify({ pid: livePid(), start: Math.round(birth) - 5, limit: 20000, gitDir, directGit: true, takesIndexLock: true }));
     const r = await saveTurnToGit({ folder: f, summary: "s", turnId: "t1", env: process.env, privateDir: priv });
     expect(r.ok).toBe(false);
     expect(fs.existsSync(lock)).toBe(true);

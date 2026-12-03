@@ -59,6 +59,7 @@ describe.skipIf(process.platform === "win32")("P.Rel.NoCorruption, a lock the ki
     const rec = JSON.parse(fs.readFileSync(rf, "utf8"));
     expect(rec.idxSrc?.rel).toBeTruthy(); // the record names the lock-to-be before the rename
     rec.idxSrc.ino = String(BigInt(rec.idxSrc.ino) + 12345n); // as if the lock were some other file
+    rec.directGit = true; // the record stands for a direct git (on Windows a record without it proves nothing)
     fs.writeFileSync(rf, JSON.stringify(rec));
     const next = await save(repo, priv, "next");
     expect(next.ok).toBe(false);

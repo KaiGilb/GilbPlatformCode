@@ -1471,7 +1471,21 @@ export async function killPids(pids: readonly number[], o: { graceMs?: number | 
 
 /** State-folder lock files held by bridges of this process (a second bridge on the same folder is refused even in the same process). */
 const HELD_LOCKS = new Set<string>();
-export function killChild(child: ChildProcess | null | undefined, env: NodeJS.ProcessEnv = process.env, o: PlatformOpts = {}): Promise<void> {
+/** Children that `killChild` has called child.kill() on (win32): a git that exits after that proves nothing about its own end. */
+const KILL_CALLED = new WeakSet<ChildProcess>();
+/** How many taskkills `killChild` has started on a child (win32): taskkill's answer "no such process" (128) counts only for the first. */
+const TASKKILLS = new WeakMap<ChildProcess, number>();
+/** What taskkill's run came to: `code` is its own exit code (0 when it succeeded; null when it did not run, timed out, or gave no numeric code), `first` is whether it was the first taskkill on that child, `killed` whether child.kill() was called. */
+export interface TaskkillResult {
+  code: number | null;
+  first: boolean;
+  killed: boolean;
+}
+/**
+ * `taskkillMs`: gives taskkill that long (then child.kill() and "failed"); only the git ending passes it, every other caller waits as before.
+ * `taskkillOk`: told whether taskkill itself ran and succeeded (not whether the process is gone: the caller waits for its exit), and how it ended (TaskkillResult).
+ */
+export function killChild(child: ChildProcess | null | undefined, env: NodeJS.ProcessEnv = process.env, o: PlatformOpts & { taskkillMs?: number | undefined; taskkillOk?: ((ok: boolean, result: TaskkillResult) => void) | undefined } = {}): Promise<void> {
   if (!child) return Promise.resolve();
   const platform = o.platform ?? process.platform;
   if (platform !== "win32") {
@@ -1495,19 +1509,43 @@ export function killChild(child: ChildProcess | null | undefined, env: NodeJS.Pr
   const pid = child.pid;
   const root = envGet(env, "SystemRoot") ?? envGet(env, "windir") ?? "C:\\Windows";
   const run = o.execFile ?? ((file, args, opts, cb) => execFile(file, args, opts, (e) => cb(e)));
+  const first = (TASKKILLS.get(child) ?? 0) === 0;
+  const kill = () => {
+    KILL_CALLED.add(child);
+    child.kill();
+  };
   return new Promise<void>((resolve) => {
+    let settled = false;
+    let limit: NodeJS.Timeout | undefined;
+    const finish = (ok: boolean, code: number | null) => {
+      if (settled) return;
+      settled = true;
+      if (limit) clearTimeout(limit);
+      o.taskkillOk?.(ok, { code, first, killed: KILL_CALLED.has(child) });
+      resolve();
+    };
     if (pid === undefined) {
-      child.kill();
-      return resolve();
+      kill();
+      return finish(false, null);
+    }
+    TASKKILLS.set(child, (TASKKILLS.get(child) ?? 0) + 1);
+    if (o.taskkillMs !== undefined) {
+      limit = setTimeout(() => {
+        kill();
+        finish(false, null);
+      }, o.taskkillMs);
+      limit.unref();
     }
     try {
       run(path.win32.join(root, "System32", "taskkill.exe"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (err) => {
-        if (err) child.kill(); // taskkill could not run, or the process is already gone
-        resolve();
+        if (settled) return;
+        if (err) kill(); // taskkill could not run, or the process is already gone
+        const code = (err as { code?: unknown } | null)?.code;
+        finish(!err, err ? (typeof code === "number" ? code : null) : 0);
       });
     } catch {
-      child.kill();
-      resolve();
+      kill();
+      finish(false, null);
     }
   });
 }
@@ -2401,8 +2439,8 @@ export function diffSnapshots(a: { files: Map<string, string>; truncated: boolea
 /** Written as .gitignore when the bridge makes the repo and none exists; also the bridge's own excludes for every save. */
 export const DEFAULT_GITIGNORE = ["node_modules", ".npm-cache", "dist", "build", ".env", ".env.*", "*.pem", "*.key", "*.p12", ".DS_Store"] as const;
 export const GIT_TIMEOUT_MS = 20_000;
-/** The limit for each git call of a folder's FIRST save (no commit and no ref at all yet): adding a big existing project takes long on Windows (42-49 s for 5 000 files on CI). A repo with any commit or ref always gets GIT_TIMEOUT_MS. */
-export const GIT_FIRST_SAVE_TIMEOUT_MS = 120_000;
+/** The limit for each git call of a folder's FIRST save (no commit and no ref at all yet): adding a big existing project takes long on Windows (42-49 s for 5 000 files on CI in one run; on Windows 22 the `git add --all` of 5 000 files was still running when the old 120 s limit killed it). Each call also stops at what is left of GIT_FIRST_SAVE_TOTAL_MS. A repo with any commit or ref always gets GIT_TIMEOUT_MS. */
+export const GIT_FIRST_SAVE_TIMEOUT_MS = 240_000;
 /** An index.lock older than this is reported as stale; younger, as another git at work. It is never deleted. */
 export const GIT_LOCK_STALE_MS = 10 * 60_000;
 /** Content larger than this is not read by the secret scan (its name still is). */
@@ -2548,6 +2586,25 @@ export interface GitSaveOptions {
   rehashIdleMs?: number | undefined;
   /** The background re-hash after a save: on by default only when `children` is given (the bridge's own saves); true forces it, false turns it off. The tip is kept either way. */
   rehash?: boolean | undefined;
+  /** TEST-ONLY: replaces what a save needs from Windows, so its win32 branches run on another system. The bridge's own calls never pass it. */
+  testWin?: GitWinSeams | undefined;
+}
+/** TEST-ONLY (see GitSaveOptions.testWin). */
+export interface GitWinSeams {
+  /** Starts every git call of the save (instead of execFile). */
+  execFile?: typeof execFile | undefined;
+  /** Starts the streaming cat-file and the re-hash's git (instead of spawn). */
+  spawn?: typeof spawn | undefined;
+  /** taskkill.exe (the same shape as PlatformOpts.execFile). */
+  taskkill?: PlatformOpts["execFile"] | undefined;
+  /** Says whether the git is the real git.exe itself, and skips the look for it. */
+  direct?: boolean | undefined;
+  /** How long taskkill, and then the wait for the exit, may each take (default 10 s). */
+  endStepMs?: number | undefined;
+  /** The re-hash's time cap (default GIT_REHASH_MAX_MS). */
+  rehashMaxMs?: number | undefined;
+  /** Told the limit each git call really gets (the smaller of its limit and what is left of the whole save). */
+  onLimit?: ((args: readonly string[], ms: number) => void) | undefined;
 }
 export type GitSaveResult =
   | { ok: true; commit: string | null; files: string[]; skipped: { path: string; reason: string }[]; recovered?: string[]; healed?: string[] }
@@ -2597,6 +2654,8 @@ export function gitHardenedEnv(env: NodeJS.ProcessEnv, identity: GitIdentity, nu
     GIT_TERMINAL_PROMPT: "0",
     GIT_LITERAL_PATHSPECS: "1",
     GIT_OPTIONAL_LOCKS: "0",
+    // A partial clone must not start a fetch (a child process) for a missing object: git 2.44 and newer read this; older ones are stopped by protocol.allow=never, and the proof of their end stays strict (see repoIsPartial).
+    GIT_NO_LAZY_FETCH: "1",
     GIT_AUTHOR_NAME: identity.authorName,
     GIT_AUTHOR_EMAIL: identity.authorEmail,
     GIT_COMMITTER_NAME: identity.committerName,
@@ -2764,7 +2823,8 @@ export const GIT_FIRST_SAVE_TOTAL_MS = 300_000;
  */
 /** A lock the bridge saw its own git (or its own ref write) make: where, and which file exactly (device, inode, birth time). */
 interface GitLockSeen { rel: string; dev: string; ino: string; birth: number; mtime?: number }
-interface GitCallRecord { pid: number; start: number; limit: number; gitDir: string; locks?: GitLockSeen[]; takesIndexLock?: boolean; lockRel?: string; expect?: string; tmp?: string; idxSrc?: GitLockSeen }
+/** `directGit`: the pid is the real git's own, so its end proves git is gone. On win32 a pid without it may be a starter's (see GitExe) and proves nothing. */
+interface GitCallRecord { pid: number; start: number; limit: number; gitDir: string; directGit?: boolean; locks?: GitLockSeen[]; takesIndexLock?: boolean; lockRel?: string; expect?: string; tmp?: string; idxSrc?: GitLockSeen }
 /** A call record, written whole or not at all (a kill mid-write must not leave half a record). */
 function writeCallRecord(file: string, rec: GitCallRecord): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -2809,6 +2869,8 @@ function gitLockFiles(gitDir: string): string[] {
     for (const n of names) {
       const r = rel ? `${rel}/${n}` : n;
       if (r === "objects" || r === "hooks" || r === "logs") continue;
+      // A name of this process's own quarantine that a save left in place because its git is not proven gone (liveTemps): the lock there is the quarantine index's, which no other save's git uses, so it must not turn a later save into "busy".
+      if (liveTemps.has(path.join(gitDir, r))) continue;
       let st: fs.Stats;
       try {
         st = fs.lstatSync(path.join(gitDir, r));
@@ -3357,6 +3419,326 @@ const OWN_QUARANTINE = /^gilb-bridge-(?:q|index)-\d+-[0-9a-f]{8}(?:\.lock)?$/;
 /** The git calls that take the index lock. */
 const INDEX_LOCKING = new Set(["add", "reset", "rm", "update-index", "read-tree", "write-tree"]);
 
+// ---- ending a git on Windows ---------------------------------------------------------------------------------------
+// MEASURED (Windows 22 CI, 2026-12-03): the first save of 5 000 files had `git add --all` killed at 120 006 ms (SIGTERM); `where git` listed
+// C:\Program Files\Git\bin\git.exe first, and afterwards the repo folder could not be deleted (EBUSY). INFERRED, not measured: that bin\git.exe is
+// only a starter that runs the real git (...\ucrt64\bin\git.exe), so a kill of the starter leaves the real git running and holding the repo.
+// So on Windows the bridge looks for the real git once (resolveRealGit), ends a git by its whole tree (endGitTree), and never takes the end of a
+// pid it cannot tie to the real git for proof that git is gone.
+
+/** The git a save runs: its path, and whether it is the real git.exe itself (`direct`) or may be a starter that runs another git. */
+export interface GitExe {
+  bin: string;
+  direct: boolean;
+}
+export type GitEnd = "gone" | "notProven";
+/** The one limit for ending a git on Windows: taskkill, the wait for the exit, and (for a git that is not ended by a good taskkill) the wait for its close, all inside it. */
+const GIT_END_STEP_MS = 10_000;
+/** What close() waits for a git's end: its shutdown limit, which is shorter than GIT_END_STEP_MS. */
+const GIT_CLOSE_END_MS = 3000;
+export interface EndGitTreeOptions {
+  platform?: string | undefined;
+  env?: NodeJS.ProcessEnv | undefined;
+  taskkill?: PlatformOpts["execFile"] | undefined;
+  /** The one limit for everything of the ending (default GIT_END_STEP_MS; off win32 the wait for the exit is 3 s). */
+  waitMs?: number | undefined;
+}
+/** Git children the bridge started with the real git.exe itself: their end is the end of git. */
+const DIRECT_GIT = new WeakSet<ChildProcess>();
+/** Children whose ending could not be proven: a later "already exited" must not turn that into "gone" (the starter we killed has exited, the real git may not have). */
+const NOT_PROVEN = new WeakSet<ChildProcess>();
+const ENDING = new WeakMap<ChildProcess, Promise<GitEnd>>();
+
+/**
+ * The git calls that start no process of their own, by their exact argument form (`args`: the subcommand and what follows it, without the `-c` settings in front).
+ * Every option must be on the list for its command; anything else (an option not listed, `--`, a form with a filter, a signing key or an editor) is refused, and the git then
+ * keeps the strict proof. add, diff, status and reset are never on it (a filter or a hook-like helper may run there).
+ */
+const NO_CHILD_FLAGS: Record<string, readonly (string | RegExp)[]> = {
+  "cat-file": ["--batch", "--batch-check", "--batch-all-objects", "--buffer", "-e", "-p", "-t", "-s", /^--batch(?:-check)?=[^\0]*$/],
+  "hash-object": ["-w", "-t", "--stdin", "--no-filters"],
+  "read-tree": ["--empty", /^--index-output=[^\0]+$/],
+  "rev-parse": ["--verify", "--quiet", "-q", "--git-dir", "--git-common-dir", "--absolute-git-dir", "--show-toplevel", "--is-inside-work-tree", "--is-bare-repository", "--short", "--abbrev-ref", "--symbolic-full-name", "--show-object-format"],
+  "rev-list": ["--objects", "--all", "--reflog", "--indexed-objects", "--no-walk", "--no-walk=unsorted", "--not", "--count"],
+  "commit-tree": ["-p", "-m", "-F", "--no-gpg-sign"],
+  config: ["--get", "--get-all", "--get-regexp", "--list", "-l", "--name-only", "-z", "--file", "--no-includes", "--local", "--show-origin", "--bool", "--int"],
+  "write-tree": ["--missing-ok"],
+  "symbolic-ref": ["-q", "--quiet", "--short", "-d", "--delete", "--no-recurse"],
+  "ls-tree": ["-r", "-t", "-z", "-d", "-l", "--long", "--name-only", "--full-name", "--full-tree", "--object-only"],
+};
+export function gitStartsNoChild(args: readonly string[]): boolean {
+  const flags = NO_CHILD_FLAGS[args[0] ?? ""];
+  if (!flags) return false;
+  const rest = args.slice(1);
+  for (const a of rest) {
+    if (a === "-" || !a.startsWith("-")) continue; // a plain word, an id, a path, or the dash that means "standard input"
+    if (!flags.some((f) => (typeof f === "string" ? f === a : f.test(a)))) return false;
+  }
+  // `hash-object` runs the file's filters unless told not to, or unless the content comes from standard input without a path.
+  if (args[0] === "hash-object" && !rest.includes("--no-filters") && !rest.includes("--stdin")) return false;
+  // A format with %G asks for a signature check, which starts gpg.
+  return !rest.some((a) => /%G/i.test(a));
+}
+
+/** The first word of a git command line that is no `-c name=value` pair: for the log (never a path). */
+const subcommandOf = (args: readonly string[]): string => {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "-c") i++;
+    else return String(args[i]).slice(0, 40);
+  }
+  return "";
+};
+
+/** What the bridge saw of one git of a save on win32, from its start on (see watchGit); the proof that the git is gone rests on these. */
+interface GitFacts {
+  /** The git call starts no process (gitStartsNoChild) and the repo is no partial clone. */
+  plain: boolean;
+  sub: string;
+  pid: number | undefined;
+  /** The repo's key in UNPROVEN, or undefined for a git that is not remembered (the idle re-hash only reads). */
+  key: string | undefined;
+  /** Releases the names of the save's leftovers when the memory of its git is cleared. */
+  release: (() => void) | undefined;
+  exited: boolean;
+  /** child.kill() had been called when the exit came (the exit is then no proof). */
+  killedBeforeExit: boolean;
+  closed: boolean;
+  outEnd: boolean;
+  errEnd: boolean;
+  streamError: boolean;
+  /** Node killed or cut the git itself (output over maxBuffer): what follows proves nothing. */
+  proofOff: boolean;
+  /** The last taskkill's result. */
+  tk: TaskkillResult | undefined;
+}
+const GIT_FACTS = new WeakMap<ChildProcess, GitFacts>();
+/** Whether the repo's config names a partial clone (a lazy fetch may start a process): a plain read of the text. A file that cannot be read for another reason than being absent counts as partial. */
+function repoIsPartial(gitDir: string | null | undefined): boolean {
+  if (!gitDir) return false;
+  try {
+    return /promisor|partialclone/i.test(fs.readFileSync(path.join(gitDir, "config"), "utf8"));
+  } catch (e) {
+    return (e as ErrLike)?.code !== "ENOENT";
+  }
+}
+/**
+ * win32: starts the record of one git at its START. The `end` and `error` listeners on its output are added next to the ones that read it (execFile's own, or the caller's: they keep
+ * reading, so `end` can come); a caller that stops using the output after a limit keeps reading and throwing it away.
+ */
+function watchGit(child: ChildProcess, o: { args: readonly string[]; partial: boolean; key?: string | undefined; release?: (() => void) | undefined }): void {
+  const f: GitFacts = { plain: gitStartsNoChild(o.args) && !o.partial, sub: subcommandOf(o.args), pid: child.pid, key: o.key, release: o.release, exited: false, killedBeforeExit: false, closed: false, outEnd: false, errEnd: false, streamError: false, proofOff: false, tk: undefined };
+  GIT_FACTS.set(child, f);
+  child.once("exit", () => {
+    f.exited = true;
+    f.killedBeforeExit = KILL_CALLED.has(child);
+  });
+  child.once("close", () => {
+    f.closed = true;
+  });
+  for (const [stream, flag] of [[child.stdout, "outEnd"], [child.stderr, "errEnd"]] as const) {
+    if (!stream) {
+      f[flag] = true; // no pipe: nothing can hold it
+      continue;
+    }
+    stream.once("end", () => {
+      f[flag] = true;
+    });
+    stream.once("error", () => {
+      f.streamError = true;
+    });
+  }
+}
+const hasExited = (c: ChildProcess) => c.exitCode !== null || c.signalCode !== null;
+/**
+ * R1: a direct git is gone without a successful taskkill only if its exit and its natural close were seen, it was not killed by the bridge or by Node, it started no process
+ * (`plain`), and it ended by itself with code 0, or taskkill said "no such process" (128) at its first try and git's code is 0..255.
+ */
+function endedByItself(c: ChildProcess, f: GitFacts, tk: TaskkillResult | undefined): boolean {
+  if (!DIRECT_GIT.has(c) || !f.plain || f.proofOff || !f.exited || !f.closed || f.killedBeforeExit || c.signalCode !== null || typeof c.exitCode !== "number") return false;
+  return c.exitCode === 0 || (tk?.code === 128 && tk.first && c.exitCode >= 0 && c.exitCode <= 255);
+}
+/** R2: a remembered git is proven gone now: R1, or its exit and the real end of BOTH its output streams (no error, never cut by Node). stdin proves nothing. */
+function provenGone(c: ChildProcess, f: GitFacts): boolean {
+  if (!hasExited(c) || f.proofOff) return false;
+  if (endedByItself(c, f, f.tk)) return true;
+  return f.outEnd && f.errEnd && !f.streamError;
+}
+
+/** The memory of git children that could not be proven gone, per repo (the real git common dir, case ignored on win32). Lost with the process, so with a restart of the bridge. */
+const UNPROVEN = new Map<string, Set<ChildProcess>>();
+function rememberUnproven(c: ChildProcess): void {
+  const f = GIT_FACTS.get(c);
+  if (!f?.key) return;
+  let set = UNPROVEN.get(f.key);
+  if (!set) UNPROVEN.set(f.key, (set = new Set()));
+  set.add(c);
+}
+/** The remembered git children of this repo that are not proven gone. When there are none, the memory of the repo is cleared and the leftovers' names are released (so removeOwnLeftovers can remove them). */
+function stillUnproven(key: string): { pid: number | undefined; sub: string }[] {
+  const set = UNPROVEN.get(key);
+  if (!set) return [];
+  const still = [...set].filter((c) => !provenGone(c, GIT_FACTS.get(c)!));
+  if (still.length > 0) return still.map((c) => ({ pid: GIT_FACTS.get(c)!.pid, sub: GIT_FACTS.get(c)!.sub }));
+  UNPROVEN.delete(key);
+  for (const c of set) GIT_FACTS.get(c)?.release?.();
+  return [];
+}
+
+/**
+ * Ends a git and everything it started, and says whether git is PROVEN gone. Two callers at once on one child share one ending.
+ * Off win32 it is what the bridge always did (SIGTERM, then up to 3 s for the exit) and always answers "gone": nothing is refused there on a guess.
+ * On win32: taskkill /T /F by pid comes BEFORE any child.kill(), because taskkill finds the children through their parent pid, so the starter must still be alive (child.kill()
+ * ends only it and orphans the real git); a failed taskkill is followed by child.kill(); then the exit is awaited, all inside ONE limit (waitMs). "gone" only when the git is the
+ * real git.exe itself (a starter's exit proves nothing about the git behind it), its exit was seen AND taskkill succeeded, or it ended by itself (endedByItself) and its
+ * natural close came inside the same limit. A git that was already over when this was called is judged by the same rule, without a taskkill (a pid may have been given again).
+ */
+export function endGitTree(child: ChildProcess, o: EndGitTreeOptions = {}): Promise<GitEnd> {
+  const watched = GIT_FACTS.has(child);
+  if (hasExited(child) && !watched) return Promise.resolve(NOT_PROVEN.has(child) ? "notProven" : "gone");
+  if (hasExited(child) && NOT_PROVEN.has(child)) return Promise.resolve("notProven");
+  const running = ENDING.get(child);
+  if (running) return running;
+  const p = endTree(child, o)
+    .then((r) => {
+      if (r === "notProven") {
+        NOT_PROVEN.add(child);
+        rememberUnproven(child);
+      }
+      return r;
+    })
+    .finally(() => ENDING.delete(child));
+  ENDING.set(child, p);
+  return p;
+}
+async function endTree(child: ChildProcess, o: EndGitTreeOptions): Promise<GitEnd> {
+  const platform = o.platform ?? process.platform;
+  const limit = o.waitMs ?? (platform === "win32" ? GIT_END_STEP_MS : 3000);
+  const deadline = Date.now() + limit;
+  const left = () => Math.max(0, deadline - Date.now());
+  const waitFor = (event: "exit" | "close", seen: () => boolean) =>
+    new Promise<boolean>((resolve) => {
+      if (seen()) return resolve(true);
+      const t = setTimeout(() => resolve(false), left());
+      t.unref();
+      child.once(event, () => {
+        clearTimeout(t);
+        resolve(true);
+      });
+    });
+  if (platform !== "win32") {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      /* gone */
+    }
+    await waitFor("exit", () => hasExited(child));
+    return "gone";
+  }
+  const f = GIT_FACTS.get(child);
+  let tk: TaskkillResult | undefined;
+  let taskkillOk = false;
+  if (!hasExited(child)) {
+    await killChild(child, o.env ?? process.env, {
+      platform,
+      execFile: o.taskkill,
+      taskkillMs: limit,
+      taskkillOk: (ok, r) => {
+        taskkillOk = ok;
+        tk = r;
+        if (f) f.tk = r;
+      },
+    });
+  }
+  if (!(await waitFor("exit", () => hasExited(child)))) return "notProven";
+  if (!DIRECT_GIT.has(child)) return "notProven";
+  if (taskkillOk) return "gone";
+  // Judged first as if the close were in, so a git that cannot qualify does not wait for it.
+  if (!f || !endedByItself(child, { ...f, closed: true }, tk)) return "notProven";
+  // The close needs the pipes closed too: a process behind the git that holds them keeps it away.
+  return (await waitFor("close", () => f.closed)) && endedByItself(child, f, tk) ? "gone" : "notProven";
+}
+/** Ends each of these (all of them, the exited ones too: see NOT_PROVEN) and says whether every git is proven gone. The one place the save, its cleanup and close() end gits. */
+export async function endGitChildren(children: Iterable<ChildProcess>, o: EndGitTreeOptions = {}): Promise<GitEnd> {
+  const all = await Promise.all([...children].map((c) => endGitTree(c, o)));
+  return all.includes("notProven") ? "notProven" : "gone";
+}
+
+type GitExecFile = (file: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv; windowsHide: boolean }, cb: (err: Error | null, stdout: string, stderr: string) => void) => unknown;
+/** Whether `p` is `dir` or below it (Windows paths: case does not matter, `/` and `\` are the same). */
+const winInside = (p: string, dir: string): boolean => {
+  const r = path.win32.relative(dir, p);
+  return r === "" || (r.split("\\")[0] !== ".." && !path.win32.isAbsolute(r));
+};
+/**
+ * Finds the real git.exe behind the git the bridge would start by name (Windows): asks that git for its `--exec-path`, which must be an absolute drive-letter
+ * path (not UNC, not POSIX; it may use `/`) ending in libexec\git-core, and takes <prefix>\bin\git.exe from it (no hardcoded mingw64 or ucrt64). Accepted only
+ * if that is an existing file, outside the repo folder (when given) and the bridge's private folder, and gives the same `--version` and `--exec-path` as the starter.
+ * Anything else is null: the save then goes on with the git it found by name, and its pids prove nothing.
+ * Environment: the bridge's, minus GIT_EXEC_PATH, which would make the starter print that instead of its own answer. PATH is NOT extended with <prefix>\bin or
+ * <root>\usr\bin as the starter does: the bridge's git calls run no hook, shell, credential helper or ssh (all switched off in gitHardenedArgs), and git.exe finds
+ * its own DLLs next to itself; if that is wrong for some install, the `--version` check below fails and the starter stays in use. (Not measured on a live Windows.)
+ */
+export async function resolveRealGit(o: { env: NodeJS.ProcessEnv; privateDir: string; folder?: string | undefined; execFile?: GitExecFile | undefined; isFile?: ((p: string) => boolean) | undefined }): Promise<GitExe | null> {
+  const W = path.win32;
+  const run: GitExecFile = o.execFile ?? ((file, args, opts, cb) => execFile(file, args, { ...opts, encoding: "utf8", timeout: GIT_TIMEOUT_MS }, (e, so, se) => cb(e, so, se)));
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(o.env)) if (!/^GIT_EXEC_PATH$/i.test(k)) env[k] = v;
+  const ask = (file: string, args: string[]) =>
+    new Promise<string | null>((resolve) => {
+      try {
+        run(file, args, { cwd: o.privateDir, env, windowsHide: true }, (err, out) => resolve(err ? null : String(out).trim()));
+      } catch {
+        resolve(null);
+      }
+    });
+  const execPath = await ask("git", ["--exec-path"]);
+  if (!execPath || !/^[A-Za-z]:[\\/]/.test(execPath)) return null;
+  const libexec = W.normalize(execPath).replace(/[\\]+$/, "");
+  if (W.basename(libexec).toLowerCase() !== "git-core" || W.basename(W.dirname(libexec)).toLowerCase() !== "libexec") return null;
+  const bin = W.join(W.dirname(W.dirname(libexec)), "bin", "git.exe");
+  if ((o.folder !== undefined && winInside(bin, o.folder)) || winInside(bin, o.privateDir)) return null;
+  const isFile =
+    o.isFile ??
+    ((p: string) => {
+      try {
+        return fs.statSync(p).isFile();
+      } catch {
+        return false;
+      }
+    });
+  if (!isFile(bin)) return null;
+  const [version, binVersion, binExec] = [await ask("git", ["--version"]), await ask(bin, ["--version"]), await ask(bin, ["--exec-path"])];
+  if (version === null || version !== binVersion || binExec === null || W.normalize(binExec).replace(/[\\]+$/, "").toLowerCase() !== libexec.toLowerCase()) return null;
+  return { bin, direct: true };
+}
+/** One look per PROCESS: the same git serves every folder and every private folder, so the checks that depend on them are made per save (see usableRealGit). */
+let realGitFound: Promise<GitExe | null> | undefined;
+function realGitOf(o: { env: NodeJS.ProcessEnv; privateDir: string }, again = false): Promise<GitExe | null> {
+  if (again) realGitFound = undefined;
+  realGitFound ??= resolveRealGit(o).catch(() => null);
+  return realGitFound;
+}
+/** The real git of the process, if it is outside this save's repo folder (a code turn could plant one there) and outside this save's private folder. */
+const usableRealGit = (g: GitExe | null, folder: string, privateDir: string): g is GitExe => g !== null && !winInside(g.bin, folder) && !winInside(g.bin, privateDir);
+
+/** The refusal of a save while a git of this folder is not proven gone (its own, or one an earlier save of the folder left in the memory UNPROVEN). */
+const GIT_MAY_RUN = "git may still be running in this project, so nothing was saved this time. It will try again at the next turn.";
+/** The key of a repo in UNPROVEN: the real path of its git dir (the layout check refuses a pointer elsewhere, so that is the common dir), lower case on win32 where case does not matter. */
+function repoKeyOf(folder: string, platform: string): string {
+  let dir = path.join(folder, ".git");
+  try {
+    dir = gitDirOf(folder) ?? dir;
+  } catch {
+    /* the save's own look at it says why it is refused */
+  }
+  try {
+    dir = fs.realpathSync.native(dir);
+  } catch {
+    /* not made yet: the folder is already real */
+  }
+  return platform === "win32" ? dir.toLowerCase() : dir;
+}
+
 /**
  * The names (full paths) of the folders and files THIS process's running saves made and have not finished removing (quarantine folder, index copy, its lock, excludes file).
  * Added BEFORE the thing is made and removed only after its cleanup ended, so the start of another save (two folders are saved at once) never takes a live one for a leftover.
@@ -3366,7 +3748,7 @@ const liveTemps = new Set<string>();
 const CLEANUP_RETRY_CODES = new Set(["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"]);
 /** The waits between the tries of one cleanup, shared by all its paths: 1.5 s at most in all. */
 const CLEANUP_WAITS_MS = [100, 200, 400, 800];
-/** The most time the cleanup waits for this save's git children to end (endGit itself waits up to 3 s per child). */
+/** Off win32: the most time the cleanup waits for this save's git children to end (endGit itself waits up to 3 s per child); after it the cleanup goes on. On win32 the wait is two end steps (taskkill, then the exit: 10 s each) plus this, and when it runs out nothing is cleaned (git is not proven gone). */
 const CLEANUP_END_GIT_MS = 5000;
 
 /**
@@ -3374,17 +3756,21 @@ const CLEANUP_END_GIT_MS = 5000;
  * a delete fails while a git of this save still holds a file in the folder (CI: ENOTEMPTY on .git/gilb-bridge-q-*). So this save's own git children end first (with a time limit), then each path is
  * deleted; a busy answer is tried again after an awaited wait of 100, 200, 400, 800 ms, one wait for all paths together. What is still there is told to the log by name and code only
  * (never the path: it holds the person's folder names), and the next save of this process removes it (removeOwnLeftovers).
+ * `winWaitMs` (win32 only): how long the git ending may take; when it is not proven within it, or says "notProven", NOTHING is removed (a git that may still run
+ * holds these files and may write to them), the names are told to the log, and false is returned so the caller keeps them in liveTemps. True: they were tried.
+ * Off win32 (no `winWaitMs`) the wait is CLEANUP_END_GIT_MS and the cleanup goes on after it, as it always did.
  */
-async function removeTemps(paths: readonly string[], endOwnGit: () => Promise<void>, o: Pick<GitSaveOptions, "log" | "onPhase" | "cleanupWait">): Promise<void> {
+async function removeTemps(paths: readonly string[], endOwnGit: () => Promise<GitEnd>, o: Pick<GitSaveOptions, "log" | "onPhase" | "cleanupWait">, winWaitMs?: number): Promise<boolean> {
   const t0 = Date.now();
   let tries = 0;
   try {
     let timer: NodeJS.Timeout | undefined;
+    let ended: GitEnd = "gone";
     try {
-      await Promise.race([
+      ended = await Promise.race([
         endOwnGit(),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, CLEANUP_END_GIT_MS);
+        new Promise<GitEnd>((resolve) => {
+          timer = setTimeout(() => resolve(winWaitMs === undefined ? "gone" : "notProven"), winWaitMs ?? CLEANUP_END_GIT_MS);
           timer.unref();
         }),
       ]);
@@ -3392,6 +3778,10 @@ async function removeTemps(paths: readonly string[], endOwnGit: () => Promise<vo
       /* an error of ending a git must not replace the save's result either */
     } finally {
       if (timer) clearTimeout(timer);
+    }
+    if (ended === "notProven") {
+      o.log?.(`git save: git may still be running, so ${paths.filter((p) => p !== "").map((p) => path.basename(p)).join(", ")} stay in place`);
+      return false;
     }
     const failed = new Map<string, string>();
     let again = paths.filter((p) => p !== "");
@@ -3424,13 +3814,14 @@ async function removeTemps(paths: readonly string[], endOwnGit: () => Promise<vo
       /* a test's hook */
     }
   }
+  return true;
 }
 
 /**
  * Removes what an earlier save of THIS process left in `dir` (a name that `wants` as a "directory" or a "file", made by this pid) and that no running save of this process owns (liveTemps).
  * lstat decides: a link, a junction or the wrong kind is never touched (and never followed). One try, no wait; a failed removal never stops the save.
  */
-function removeOwnLeftovers(dir: string, pidOf: (name: string) => number, wants: (name: string) => "directory" | "file" | null): void {
+function removeOwnLeftovers(dir: string, pidOf: (name: string) => number, wants: (name: string) => "directory" | "file" | null, log?: (line: string) => void): void {
   let names: string[];
   try {
     names = fs.readdirSync(dir);
@@ -3446,8 +3837,9 @@ function removeOwnLeftovers(dir: string, pidOf: (name: string) => number, wants:
       const st = fs.lstatSync(full);
       if (want === "directory" ? !st.isDirectory() : !st.isFile()) continue;
       fs.rmSync(full, { recursive: want === "directory", force: true });
-    } catch {
-      /* left for the next save */
+    } catch (e) {
+      // Said, never told as removed (the name only: the path holds the person's folder names).
+      log?.(`git save: could not remove ${n} (${String((e as ErrLike)?.code ?? "error")}); the next save tries again`);
     }
   }
 }
@@ -3551,8 +3943,17 @@ export function rehashNow(gitDir: string): Promise<void> {
   j?.start();
   return j?.done ?? Promise.resolve();
 }
-function scheduleRehash(a: { algo: "sha1" | "sha256"; gitDir: string; folder: string; tip: string; tipFile: string; gitBin: string; hard: string[]; env: NodeJS.ProcessEnv; idleMs: number; owner: Set<ChildProcess> | undefined }): void {
+/** A re-hash git that could not be proven gone when its job was let go, per repo: no new re-hash of that repo starts until it has exited. */
+const REHASH_LET_GO = new Map<string, ChildProcess>();
+function scheduleRehash(a: { algo: "sha1" | "sha256"; gitDir: string; folder: string; tip: string; tipFile: string; git: GitExe; hard: string[]; env: NodeJS.ProcessEnv; idleMs: number; owner: Set<ChildProcess> | undefined; end: EndGitTreeOptions; spawn: typeof spawn; maxMs: number }): void {
+  const letGo = REHASH_LET_GO.get(a.gitDir);
+  if (letGo) {
+    if (!hasExited(letGo)) return;
+    REHASH_LET_GO.delete(a.gitDir);
+  }
   let cancelled = false;
+  /** Set when the time cap ended the git: that is no failure of the check, so the tip is kept (as when SIGTERM made the code null). */
+  let capped = false;
   let started = false;
   let child: ChildProcess | null = null;
   let timer: NodeJS.Timeout | null = null;
@@ -3562,11 +3963,17 @@ function scheduleRehash(a: { algo: "sha1" | "sha256"; gitDir: string; folder: st
   /** One git; resolves with its exit code, or null when it was ended by a signal. */
   const gitRun = (args: string[], onData: (b: Buffer, c: ChildProcess) => void, input?: string) =>
     new Promise<number | null>((resolve, reject) => {
-      const c = spawn(a.gitBin, [...a.hard, "--git-dir", a.gitDir, "--work-tree", a.folder, ...args], { cwd: os.tmpdir(), env: a.env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+      const c = a.spawn(a.git.bin, [...a.hard, "--git-dir", a.gitDir, "--work-tree", a.folder, ...args], { cwd: os.tmpdir(), env: a.env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+      if (a.git.direct) DIRECT_GIT.add(c);
       child = c;
       mine.add(c);
       c.once("close", () => mine.delete(c));
-      c.stdout!.on("data", (b: Buffer) => onData(b, c));
+      if (a.end.platform === "win32") watchGit(c, { args, partial: repoIsPartial(a.gitDir) });
+      // After a cancel or the time cap the result is dropped, but the output is still read, so the git is never held back by a full pipe (and its `end` can come).
+      c.stdout!.on("data", (b: Buffer) => {
+        if (cancelled || capped) return;
+        onData(b, c);
+      });
       c.on("error", reject);
       c.on("close", (code, signal) => resolve(signal ? null : code));
       c.stdin!.on("error", () => undefined);
@@ -3583,7 +3990,7 @@ function scheduleRehash(a: { algo: "sha1" | "sha256"; gitDir: string; folder: st
     if (sweepProblems > 0) return clearVerifiedTip(a.tipFile, a.tip);
     const out: Buffer[] = [];
     const code = await gitRun(["rev-list", "--objects", "--no-walk=unsorted", `${a.tip}^{tree}`], (b) => out.push(b));
-    if (cancelled || code === null) return;
+    if (cancelled || capped || code === null) return;
     if (code !== 0) return clearVerifiedTip(a.tipFile, a.tip);
     const ids = new Set<string>([a.tip]);
     for (const l of Buffer.concat(out).toString("utf8").split("\n")) {
@@ -3601,7 +4008,7 @@ function scheduleRehash(a: { algo: "sha1" | "sha256"; gitDir: string; folder: st
       },
       ver.input,
     );
-    if (cancelled || code2 === null) return;
+    if (cancelled || capped || code2 === null) return;
     if (code2 !== 0) return clearVerifiedTip(a.tipFile, a.tip);
     const r = ver.finish();
     if (r.error || r.bad.length > 0) clearVerifiedTip(a.tipFile, a.tip);
@@ -3614,7 +4021,10 @@ function scheduleRehash(a: { algo: "sha1" | "sha256"; gitDir: string; folder: st
   const run = (): void => {
     if (cancelled || started) return;
     started = true;
-    const cap = setTimeout(() => child?.kill("SIGTERM"), GIT_REHASH_MAX_MS);
+    const cap = setTimeout(() => {
+      capped = true;
+      if (child) void endGitTree(child, a.end);
+    }, a.maxMs);
     cap.unref();
     void body()
       .catch(() => undefined)
@@ -3633,12 +4043,16 @@ function scheduleRehash(a: { algo: "sha1" | "sha256"; gitDir: string; folder: st
     cancel: async () => {
       cancelled = true;
       if (!started) return end();
-      try {
-        child?.kill("SIGTERM");
-      } catch {
-        /* gone */
+      // A git that cannot be proven gone must not hold the next save up for ever: the job is let go (the re-hash only reads, and says nothing when it is cut off).
+      if (child && (await endGitTree(child, a.end).catch((): GitEnd => "gone")) === "notProven") {
+        REHASH_LET_GO.set(a.gitDir, child);
+        return end();
       }
-      await done;
+      // "Gone" but no close (a process behind a starter holding the pipes) would keep `done` open for ever: one end step, then the job is let go.
+      let wait: NodeJS.Timeout | undefined;
+      await Promise.race([done, new Promise<void>((r) => (wait = setTimeout(r, a.end.waitMs ?? GIT_END_STEP_MS)))]);
+      clearTimeout(wait);
+      end();
     },
   };
   void rehashJobs.get(a.gitDir)?.cancel();
@@ -3663,7 +4077,8 @@ export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
 
 async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveResult> {
   const platform = o.platform ?? process.platform;
-  const gitBin = o.gitBin ?? "git";
+  /** The git to run. On win32, when none was given, the real git.exe behind the starter (see resolveRealGit) once it is found; until then, or when it is not found, the git found by name, which proves nothing by its pid. */
+  let git: GitExe = { bin: o.gitBin ?? "git", direct: false };
   let timeout = o.timeoutMs ?? GIT_TIMEOUT_MS;
   const now = o.now ?? Date.now;
   const identity = o.identity ?? { ...GIT_DEFAULT_IDENTITY };
@@ -3673,20 +4088,43 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
   let qDir = "";
   let qIndex = "";
   /** Ends this save's own git children (set once they can exist); the cleanup in `finally` waits on it. */
-  let endOwnGit: () => Promise<void> = async () => undefined;
+  let endOwnGit: () => Promise<GitEnd> = async () => "gone";
+  /** How long the cleanup waits for that ending (win32 only: two end steps and the old margin; see removeTemps). */
+  let cleanupWaitMs: number | undefined;
+  /** The names this save put in liveTemps: released when the memory of its unproven git is cleared (see stillUnproven), so the next save's removeOwnLeftovers can remove them. */
+  const myTemps = new Set<string>();
+  const live = (n: string) => {
+    liveTemps.add(n);
+    myTemps.add(n);
+  };
   /** Set once the repo is known: any refusal or failure of this save clears the verified tip (the next save checks everything). */
   let clearTipOnFailure = (): void => undefined;
   try {
     fs.mkdirSync(o.privateDir, { recursive: true, mode: 0o700 });
+    const folder = fs.realpathSync.native(o.folder);
+    // FIRST, before anything that could touch the folder or its leftovers: a git of an earlier save of THIS folder that is still not proven gone refuses this save and changes nothing.
+    // Once all of them are proven, the memory is cleared and the earlier save's names are released, which is what lets the removal just below take them.
+    const repoKey = platform === "win32" ? repoKeyOf(folder, platform) : undefined;
+    if (repoKey !== undefined) {
+      const still = stillUnproven(repoKey);
+      if (still.length > 0) {
+        o.log?.(`git save: refused, a git of an earlier save of this project may still be running (${still.map((g) => `pid ${g.pid ?? "unknown"}, ${g.sub}`).join("; ")})`);
+        throw new GitRefused(GIT_MAY_RUN);
+      }
+    }
     // An excludes file an earlier save of this process left (its cleanup was refused): regular files of this pid only, none a running save owns.
-    removeOwnLeftovers(o.privateDir, (n) => Number(/^excludes-(\d+)-/.exec(n)?.[1]), (n) => (/^excludes-\d+-[0-9a-f]{12}$/.test(n) ? "file" : null));
+    removeOwnLeftovers(o.privateDir, (n) => Number(/^excludes-(\d+)-/.exec(n)?.[1]), (n) => (/^excludes-\d+-[0-9a-f]{12}$/.test(n) ? "file" : null), o.log);
     const nul = gitEmptyFile(o.privateDir, platform);
     const env = gitHardenedEnv(o.env, identity, nul);
-    const folder = fs.realpathSync.native(o.folder);
+    if (platform === "win32" && o.gitBin === undefined) {
+      // Once per process; a git inside the repo folder is refused here, per save, since the same git serves every folder (a code turn could plant one).
+      const found = o.testWin?.direct !== undefined ? { bin: git.bin, direct: o.testWin.direct } : await realGitOf({ env: o.env, privateDir: o.privateDir });
+      if (found && (!found.direct || o.testWin?.direct !== undefined || usableRealGit(found, folder, o.privateDir))) git = found;
+    }
     // The excludes of THIS save: the default list, plus the subfolders that must not be saved here. A file of its own, removed after.
     const exclude = [...new Set((o.exclude ?? []).map((e) => e.replace(/^\/+|\/+$/g, "")).filter((e) => e !== "" && !e.split("/").includes("..")))];
     excludes = path.join(o.privateDir, `excludes-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
-    liveTemps.add(excludes);
+    live(excludes);
     fs.writeFileSync(excludes, [...DEFAULT_GITIGNORE, ...exclude.map((e) => `/${e.replace(/([\\*?[\]!#])/g, "\\$1")}/`)].join("\n") + "\n", { mode: 0o600, flag: "wx" });
     // Hooks: a place that cannot hold any. On Windows, an empty folder of the bridge's own, checked empty before each save.
     let hooksPath = "/dev/null";
@@ -3715,19 +4153,22 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
         rec = null;
       }
     }
+    /** The recorded git is proven gone: its pid is. On win32 only a record that says directGit counts, because the pid of a git started by name may be a starter's, which can end while the real git behind it still holds the lock; without that mark no lock is removed on the strength of the pid. */
+    const recGone = (r: GitCallRecord): boolean => pidGone(r.pid) && (platform !== "win32" || r.directGit === true);
     // The bridge's own temporary ref file, left when it was killed mid-write: removed (it is the bridge's by its name and record).
     if (gitDir) {
       try {
         for (const n of fs.readdirSync(gitDir)) {
           if (!OWN_REF_TMP.test(n) && !OWN_QUARANTINE.test(n)) continue;
           const pid = Number(n.split("-")[3]);
+          // Named by the BRIDGE's pid (no starter in between), but on win32 a git of that bridge may still live and hold the folder: one try, a failure is ignored (the catch below), as it always was.
           if (pid !== process.pid && pidGone(pid)) fs.rmSync(path.join(gitDir, n), { force: true, recursive: true }); // rmSync recursive removes a link itself and never follows it (lstat-based walk, also in node 22's std::filesystem::remove_all)
         }
       } catch {
         /* the walk below reports what it must */
       }
       // The leftovers of THIS process (a cleanup that was refused, a busy file on Windows): a real folder for q-, a regular file for index- and its .lock, never a link; none a running save owns.
-      removeOwnLeftovers(gitDir, (n) => Number(n.split("-")[3]), (n) => (!OWN_QUARANTINE.test(n) ? null : n.startsWith("gilb-bridge-q-") ? "directory" : "file"));
+      removeOwnLeftovers(gitDir, (n) => Number(n.split("-")[3]), (n) => (!OWN_QUARANTINE.test(n) ? null : n.startsWith("gilb-bridge-q-") ? "directory" : "file"), o.log);
     }
     let attrSource: string | null = null;
     const t0 = now();
@@ -3742,7 +4183,9 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     const liveGit = o.children ?? new Set<ChildProcess>();
     /** Only the git of THIS save: o.children is shared by every save of the bridge (two folders are saved at once), and the cleanup must not end another folder's git. */
     const ownGit = new Set<ChildProcess>();
-    const track = (child: ChildProcess) => {
+    const track = (child: ChildProcess, args: readonly string[]) => {
+      if (git.direct) DIRECT_GIT.add(child);
+      if (platform === "win32") watchGit(child, { args, partial: repoIsPartial(gitDir), key: repoKey, release: () => myTemps.forEach((n) => liveTemps.delete(n)) });
       liveGit.add(child);
       ownGit.add(child);
       child.once("close", () => {
@@ -3750,76 +4193,138 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
         ownGit.delete(child);
       });
     };
-    /** Ends every git process of this save that is still alive and waits for its exit (at most 3 s). Nothing of this save may hold an object file while it is moved. */
-    const endGit = async (set: Set<ChildProcess> = liveGit): Promise<void> => {
-      const alive = [...set].filter((c) => c.exitCode === null && c.signalCode === null);
-      for (const c of alive) {
-        try {
-          c.kill("SIGTERM");
-        } catch {
-          /* gone */
-        }
+    /** Set once a git of this save could not be proven gone (see endGitTree). From then on no git of the save starts, nothing is moved, and the cleanup and the lock removal leave everything as it is. */
+    let gitNotGone = false;
+    const endOpts: EndGitTreeOptions = { platform, env: o.env, taskkill: o.testWin?.taskkill, ...(o.testWin?.endStepMs !== undefined ? { waitMs: o.testWin.endStepMs } : {}) };
+    if (platform === "win32") cleanupWaitMs = (o.testWin?.endStepMs ?? GIT_END_STEP_MS) + CLEANUP_END_GIT_MS;
+    const stdSpawn = (o.testWin?.spawn ?? spawn) as typeof spawn;
+    /** Ends every git process of THIS save and waits for its exit (o.children is the bridge's, shared by saves of other folders: theirs are not touched). Nothing of this save may hold an object file while it is moved: when a git is not proven gone the save is refused here. */
+    const endGit = async (set: Set<ChildProcess> = ownGit): Promise<void> => {
+      // The start of the save ends the re-hash of this repo too; a re-hash cannot have been queued since, except when there was no repo yet at the start (a folder whose .git was removed and made again), so this asks again at no cost.
+      if (gitDir && set === ownGit) await cancelRehash(gitDir);
+      if (gitNotGone || (await endGitChildren(set, endOpts)) === "notProven") {
+        gitNotGone = true;
+        throw new GitRefused(GIT_MAY_RUN);
       }
-      await Promise.all(
-        alive.map(
-          (c) =>
-            new Promise<void>((resolve) => {
-              if (c.exitCode !== null || c.signalCode !== null) return resolve();
-              const t = setTimeout(resolve, 3000);
-              c.once("exit", () => {
-                clearTimeout(t);
-                resolve();
-              });
-            }),
-        ),
-      );
     };
-    endOwnGit = () => endGit(ownGit);
+    endOwnGit = () => (gitNotGone ? Promise.resolve<GitEnd>("notProven") : endGitChildren(ownGit, endOpts));
     let total = GIT_SAVE_TOTAL_MS;
     // Set once the quarantine exists: git then writes its new objects and its index there and only READS the repo's own (see below).
     let qEnv: NodeJS.ProcessEnv = {};
-    /** One git call. `real`: against the repo's own index and objects (before the quarantine, and for the repair), not the quarantine. */
-    const run = (args: string[], input?: string | Buffer, real: boolean | NodeJS.ProcessEnv = false): Promise<Buffer> =>
+    const win = platform === "win32";
+    const stepMs = o.testWin?.endStepMs ?? GIT_END_STEP_MS;
+    const execGit = (o.testWin?.execFile ?? execFile) as typeof execFile;
+    /** Whether the real git was looked for again after an ENOENT (once per save). */
+    let refound = false;
+    /** One git call. `real`: against the repo's own index and objects (before the quarantine, and for the repair), not the quarantine. `pre`: `-c` settings for the started command line only, so `args` (what the hooks and the call record see) stays the subcommand and its arguments. */
+    const run = (args: string[], input?: string | Buffer, real: boolean | NodeJS.ProcessEnv = false, pre: string[] = []): Promise<Buffer> =>
       new Promise((resolve, reject) => {
+        if (gitNotGone) return reject(new GitRefused(GIT_MAY_RUN));
         const left = total - (now() - t0);
         if (left <= 0) return reject(new GitRefused(`The save took longer than ${Math.round(total / 1000)} s in all and was stopped, so nothing was saved.`));
         const limit = Math.min(timeout, left);
         const base = gitDir ? ["--git-dir", gitDir, "--work-tree", folder] : [];
         const attr = attrSource ? [`--attr-source=${attrSource}`] : [];
         o.onGitRun?.(args, timeout);
+        o.testWin?.onLimit?.(args, limit);
         const startedAt = Date.now();
-        const child = execFile(gitBin, [...hard, ...base, ...attr, ...args], { cwd: o.privateDir, env: real === true ? env : typeof real === "object" ? { ...env, ...real } : { ...env, ...qEnv }, timeout: limit, killSignal: "SIGTERM", maxBuffer: 256 * 1024 * 1024, encoding: "buffer", windowsHide: true }, (err, stdout, stderr) => {
+        const direct = git.direct;
+        /** What the refusal says of a git that was stopped for its time limit: proven gone (the usual words) or not. */
+        const limitText = (proven: boolean) =>
+          limit < timeout
+            ? `The save took longer than ${Math.round(total / 1000)} s in all and ${proven ? "was stopped" : "git may still be running"}, so nothing was saved.`
+            : `git took longer than ${Math.round(timeout / 1000)} s and ${proven ? "was stopped" : "may still be running"}, so nothing was saved.`;
+        let timedOut = false;
+        /** Set when no call back came within an end step after the exit: the refusal was made by the timer, and a call back that comes later changes nothing. */
+        let gaveUp = false;
+        let timer: NodeJS.Timeout | undefined;
+        // On win32 no `timeout` and no `killSignal` go to execFile: Node's kill ends only the starter's process and leaves the real git running, so the bridge's own timer ends the whole tree (endGitTree) and the answer is the same refusal as a kill by `timeout` gives elsewhere.
+        const child = execGit(git.bin, [...hard, ...pre, ...base, ...attr, ...args], { cwd: o.privateDir, env: real === true ? env : typeof real === "object" ? { ...env, ...real } : { ...env, ...qEnv }, ...(win ? {} : { timeout: limit, killSignal: "SIGTERM" as const }), maxBuffer: 256 * 1024 * 1024, encoding: "buffer", windowsHide: true }, (err, stdout, stderr) => {
+          if (timer) clearTimeout(timer);
           if (watchLock) clearInterval(watchLock);
           try {
             const x = err as ExecFileException | null;
-            o.onGitDone?.(args, { ms: Date.now() - startedAt, code: x ? (x.code ?? null) : 0, signal: x?.signal ?? null, killed: x?.killed ?? false });
+            o.onGitDone?.(args, { ms: Date.now() - startedAt, code: x ? (x.code ?? null) : 0, signal: x?.signal ?? null, killed: timedOut || (x?.killed ?? false) });
           } catch {
             /* a test's hook */
           }
+          // Our own timer is ending this git, or gave up on it: its result (and the record's removal) comes from there.
+          if (timedOut || gaveUp) return;
+          // Node killed git for too much output: on win32 that was a kill of one process, so unless that process IS git, git may still be running; and for either, what the git's end shows is no proof any more.
+          const cut = win && (err as ExecFileException | null)?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+          if (cut) GIT_FACTS.get(child)!.proofOff = true;
+          const unproven = cut && !direct;
+          if (unproven) {
+            gitNotGone = true;
+            rememberUnproven(child);
+          }
           // Inside a callback a throw would be an uncaught exception, and this promise would never settle: the call record of a git that has ended is only cleanup (a stale one proves nothing without a lock that matches it).
           try {
-            if (callFile) fs.rmSync(callFile, { force: true });
+            if (callFile && !unproven) fs.rmSync(callFile, { force: true });
           } catch {
             /* left; the next call of this folder replaces it */
           }
+          if (unproven) return reject(new GitRefused(GIT_MAY_RUN));
           if (err) {
             const e = err as ExecFileException;
-            if (e.code === "ENOENT") return reject(new GitRefused("git is not installed on this computer (or not on the bridge's PATH), so nothing was saved."));
+            if (e.code === "ENOENT") {
+              // The real git found earlier is not there any more (an update replaced it): look for it once more, then go on with what is found.
+              if (win && git.direct && o.testWin?.direct === undefined && !refound) {
+                refound = true;
+                void realGitOf({ env: o.env, privateDir: o.privateDir }, true)
+                  .then((g) => {
+                    git = usableRealGit(g, folder, o.privateDir) ? g : { bin: o.gitBin ?? "git", direct: false };
+                    return run(args, input, real, pre);
+                  })
+                  .then(resolve, reject);
+                return;
+              }
+              return reject(new GitRefused("git is not installed on this computer (or not on the bridge's PATH), so nothing was saved."));
+            }
             // Another git holds a lock (two saves at once, or the person's own git): say "busy", never "remove the file manually".
             if (/\.lock'?:? File exists|Unable to create .*\.lock|remove the file manually|Another git process seems to be running/i.test(String(stderr ?? ""))) return reject(new GitRefused("Another git is busy in this project, so nothing was saved this time."));
-            if (e.killed) return reject(new GitRefused(limit < timeout ? `The save took longer than ${Math.round(total / 1000)} s in all and was stopped, so nothing was saved.` : `git took longer than ${Math.round(timeout / 1000)} s and was stopped, so nothing was saved.`));
+            if (e.killed) return reject(new GitRefused(limitText(true)));
             return reject(new GitRefused(`git failed: ${String(stderr ?? "").trim().split("\n").slice(-1)[0] || e.message}`));
           }
           resolve(stdout);
         });
-        track(child);
+        track(child, args);
         let watchLock: NodeJS.Timeout | null = null;
+        if (win) {
+          timer = setTimeout(() => {
+            // Exited already: nothing to end, and its call back (it comes on 'close') brings the real result (a git that finishes just before the limit is a success).
+            // But no close ever comes while a process behind a starter holds the pipes, and `timeout` is not passed here: so the call back gets one end step, then git is not proven gone.
+            if (child.exitCode !== null || child.signalCode !== null) {
+              timer = setTimeout(() => {
+                gaveUp = true;
+                gitNotGone = true;
+                rememberUnproven(child);
+                if (watchLock) clearInterval(watchLock);
+                reject(new GitRefused(limitText(false)));
+              }, stepMs);
+              return;
+            }
+            timedOut = true;
+            void endGitTree(child, endOpts).then((ended) => {
+              if (watchLock) clearInterval(watchLock);
+              if (ended === "notProven") gitNotGone = true;
+              else {
+                try {
+                  if (callFile) fs.rmSync(callFile, { force: true });
+                } catch {
+                  /* left; the next call of this folder replaces it */
+                }
+              }
+              reject(new GitRefused(limitText(ended === "gone")));
+            });
+          }, limit);
+        }
         if (gitDir && child.pid !== undefined) {
           // Written down before the call can touch the repo, so a kill of the bridge AND git leaves proof of whose lock it is.
           callFile = gitCallFile(o.privateDir, gitDir);
           // A call against the quarantine's index locks that copy (named after this save and removed with it), not .git/index.lock.
           const locksRealIndex = INDEX_LOCKING.has(args[0] ?? "") && typeof real !== "object" && (real || !qIndex);
-          const record: GitCallRecord = { pid: child.pid, start: now(), limit, gitDir, ...(locksRealIndex ? { takesIndexLock: true } : {}) };
+          const record: GitCallRecord = { pid: child.pid, start: now(), limit, gitDir, ...(direct ? { directGit: true } : {}), ...(locksRealIndex ? { takesIndexLock: true } : {}) };
           try {
             writeCallRecord(callFile, record);
           } catch {
@@ -3865,10 +4370,10 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
         else child.stdin?.end();
       });
 
-    let version = gitVersionCache.get(gitBin);
+    let version = gitVersionCache.get(git.bin);
     if (version === undefined) {
       version = gitVersionOf((await run(["version"])).toString("utf8"));
-      gitVersionCache.set(gitBin, version);
+      gitVersionCache.set(git.bin, version);
     }
     if (!version || version[0] < MIN_GIT_VERSION[0] || (version[0] === MIN_GIT_VERSION[0] && version[1] < MIN_GIT_VERSION[1])) {
       return {
@@ -3942,7 +4447,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
       const tdir = path.join(gitDir!, `gilb-bridge-q-${tag}`);
       const tidx = path.join(gitDir!, `gilb-bridge-index-${tag}`);
       const tnames = [tdir, tidx, `${tidx}.lock`];
-      for (const n of tnames) liveTemps.add(n);
+      for (const n of tnames) live(n);
       try {
         const ist = fs.lstatSync(path.join(gitDir!, "index"), { throwIfNoEntry: false });
         if (!ist || !ist.isFile()) return;
@@ -3956,11 +4461,12 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
           const f = path.join(tdir, id.slice(0, 2), id.slice(2));
           if (fs.lstatSync(f, { throwIfNoEntry: false })?.isFile() && looseObjectProblem(f, id) === null) found.set(id, fs.readFileSync(f));
         }
-      } catch {
+      } catch (e) {
+        // A git that may still be running is no "unusable index": the save stops.
+        if (gitNotGone) throw e;
         /* no usable index: no copy from it */
       } finally {
-        await removeTemps(tnames, endOwnGit, o);
-        for (const n of tnames) liveTemps.delete(n);
+        if (await removeTemps(tnames, endOwnGit, o, cleanupWaitMs)) for (const n of tnames) liveTemps.delete(n);
       }
     };
     /** The loose-file bytes of a good copy per id that has one (see the sources above). */
@@ -4384,7 +4890,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     // birth time (macOS, Windows, Linux with statx), and only if born within GIT_LOCK_UNNOTED_MS of that call's start. A lock is
     // made with O_EXCL, so while the killed git held it no other git could make one; another git can only have made it after.
     // The bridge's own ref lock is made already holding its commit id, which its record names: it is proved by its content.
-    if (rec && typeof rec.lockRel === "string" && typeof rec.expect === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(rec.expect) && rec.pid !== process.pid && pidGone(rec.pid) && locks.includes(rec.lockRel)) {
+    if (rec && typeof rec.lockRel === "string" && typeof rec.expect === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(rec.expect) && rec.pid !== process.pid && recGone(rec) && locks.includes(rec.lockRel)) {
       let content = "";
       try {
         content = fs.readFileSync(path.join(gitDir, rec.lockRel), "latin1").trim();
@@ -4397,7 +4903,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
       }
     }
     const unnoted = rec ? (typeof rec.lockRel === "string" && typeof rec.expect !== "string" ? rec.lockRel : rec.takesIndexLock === true ? "index.lock" : null) : null;
-    if (rec && unnoted && (!rec.locks || rec.locks.length === 0) && rec.pid !== process.pid && pidGone(rec.pid) && locks.includes(unnoted)) {
+    if (rec && unnoted && (!rec.locks || rec.locks.length === 0) && rec.pid !== process.pid && recGone(rec) && locks.includes(unnoted)) {
       const id = lockIdentity(gitDir, unnoted);
       // Its birth time, or where the system keeps none (Linux often), its last write: a killed git's lock was written while it ran.
       const born = id ? (id.birth > 0 ? id.birth : (id.mtime ?? 0)) : 0;
@@ -4408,7 +4914,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     }
     // The bridge's own index lock made by renaming its quarantine index onto index.lock: the same file (device, inode, birth time) its
     // record named before the rename. Only the dead bridge's own record can name it; another git's lock is another file.
-    if (rec && rec.idxSrc && rec.idxSrc.rel !== undefined && rec.pid !== process.pid && pidGone(rec.pid) && locks.includes("index.lock") && !recovered.includes("index.lock")) {
+    if (rec && rec.idxSrc && rec.idxSrc.rel !== undefined && rec.pid !== process.pid && recGone(rec) && locks.includes("index.lock") && !recovered.includes("index.lock")) {
       const seen = rec.idxSrc;
       const now2 = lockIdentity(gitDir, "index.lock");
       if (now2 && now2.dev === String(seen.dev) && now2.ino === String(seen.ino) && (seen.birth === 0 || now2.birth === 0 || now2.birth === seen.birth)) {
@@ -4416,7 +4922,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
         recovered.push("index.lock");
       }
     }
-    if (rec && Array.isArray(rec.locks) && (rec.pid === process.pid ? false : pidGone(rec.pid))) {
+    if (rec && Array.isArray(rec.locks) && (rec.pid === process.pid ? false : recGone(rec))) {
       for (const seen of rec.locks) {
         if (!seen || typeof seen.rel !== "string" || !locks.includes(seen.rel)) continue;
         const now2 = lockIdentity(gitDir, seen.rel);
@@ -4449,7 +4955,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
       if (realObjects.includes(path.delimiter) || realObjects.startsWith('"')) return { ok: false, reason: "The repo's path has a character git cannot take in an object folder list, so nothing was saved." };
       qDir = path.join(gitDir, `gilb-bridge-q-${tag}`);
       qIndex = path.join(gitDir, `gilb-bridge-index-${tag}`);
-      for (const n of [qDir, qIndex, `${qIndex}.lock`]) liveTemps.add(n);
+      for (const n of [qDir, qIndex, `${qIndex}.lock`]) live(n);
       fs.mkdirSync(qDir, { mode: 0o700 });
       const realIndex = path.join(gitDir, "index");
       const ist = fs.lstatSync(realIndex, { throwIfNoEntry: false });
@@ -4501,7 +5007,8 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     }
 
     mark("config-listing");
-    await run(["add", "--all", "--", "."]);
+    // The first save's add only, on win32 only: git flushes each loose object file to disk on its own there (from memory; under measurement on CI), and `batch` flushes them together. Elsewhere, and for every later save, git is run as it was, and core.fsync and the compression are not touched.
+    await run(["add", "--all", "--", "."], undefined, false, platform === "win32" && !history ? ["-c", "core.fsyncMethod=batch"] : []);
     mark("status-add");
     const staged = async () => {
       const parts = (await run(["diff", "--cached", "--name-status", "--no-renames", "--no-ext-diff", "--no-textconv", "-z"])).toString("utf8").split("\0");
@@ -4638,41 +5145,74 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     }
     skipped.length = 0;
     skipped.push(...newSkipped);
+    if (gitNotGone) throw new GitRefused(GIT_MAY_RUN);
     if (files.length === 0) return { ok: true, commit: null, files: [], skipped: skipped.slice(0, GIT_LIST_CAP), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
 
     const verifyIds = (reachedIds: string[]) => new Promise<{ bad: { id: string; why: string }[]; error: string | null }>((resolve, reject) => {
+      if (gitNotGone) return reject(new GitRefused(GIT_MAY_RUN));
       const left = total - (now() - t0);
       if (left <= 0) return reject(new GitRefused(`The save took longer than ${Math.round(total / 1000)} s in all and was stopped, so nothing was saved.`));
       const args = ["cat-file", "--batch"];
       o.onGitRun?.(args, timeout);
       // This one call may use the rest of the save's time (it reads the whole tree), not just the per-call limit.
-      const child = spawn(gitBin, [...hard, "--git-dir", gitDir!, "--work-tree", folder, ...args], { cwd: o.privateDir, env: { ...env, ...qEnv }, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+      const child = stdSpawn(git.bin, [...hard, "--git-dir", gitDir!, "--work-tree", folder, ...args], { cwd: o.privateDir, env: { ...env, ...qEnv }, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
       const startedAt = Date.now();
-      track(child);
+      track(child, args);
       const ver = objectBatchVerifier(reachedIds, (id) => (id.length === 64 ? "sha256" : "sha1"));
       let errText = "";
       let done = false;
+      /** Our timer ended this git. On win32 taskkill gives exit code 1 and no signal, so the close below cannot tell by the signal. */
+      let stopped = false;
+      let closeWait: NodeJS.Timeout | undefined;
       const timer = setTimeout(() => {
-        if (!done) child.kill("SIGTERM");
+        if (done) return;
+        // Exited on its own and only the close is missing: the result of its close stands if it comes within the step below.
+        const exitedAlready = child.exitCode !== null || child.signalCode !== null;
+        if (!exitedAlready) stopped = true;
+        void endGitTree(child, endOpts).then((ended) => {
+          if (done) return;
+          if (platform !== "win32" && ended !== "notProven") return;
+          if (ended === "notProven") {
+            // No close may ever come from a git that is still running: the refusal is made here.
+            gitNotGone = true;
+            done = true;
+            return reject(new GitRefused(`Reading the objects took longer than the save's ${Math.round(total / 1000)} s and git may still be running, so nothing was saved.`));
+          }
+          // The close needs the pipes closed too, which a process behind a starter may hold: one end step, then the refusal is made here.
+          closeWait = setTimeout(() => {
+            if (done) return;
+            done = true;
+            if (exitedAlready) {
+              gitNotGone = true;
+              rememberUnproven(child);
+            }
+            reject(new GitRefused(`Reading the objects took longer than the save's ${Math.round(total / 1000)} s and ${exitedAlready ? "git may still be running" : "was stopped"}, so nothing was saved.`));
+          }, stepMs);
+        });
       }, left);
-      child.stdout!.on("data", (c: Buffer) => ver.push(c));
+      // After the save has given up on this git its output is still read, and thrown away, so the git is never held back by a full pipe and its `end` can come.
+      child.stdout!.on("data", (c: Buffer) => {
+        if (!done) ver.push(c);
+      });
       child.stderr!.on("data", (c: Buffer) => {
         if (errText.length < 2000) errText += c.toString("utf8");
       });
       child.on("error", (e) => {
         clearTimeout(timer);
+        clearTimeout(closeWait);
         done = true;
         reject(new GitRefused((e as ErrLike).code === "ENOENT" ? "git is not installed on this computer (or not on the bridge's PATH), so nothing was saved." : `git failed: ${e.message}`));
       });
       child.on("close", (code, signal) => {
         clearTimeout(timer);
+        clearTimeout(closeWait);
         done = true;
         try {
-          o.onGitDone?.(args, { ms: Date.now() - startedAt, code, signal, killed: child.killed });
+          o.onGitDone?.(args, { ms: Date.now() - startedAt, code, signal, killed: child.killed || stopped });
         } catch {
           /* a test's hook */
         }
-        if (signal) return reject(new GitRefused(`Reading the objects took longer than the save's ${Math.round(total / 1000)} s and was stopped, so nothing was saved.`));
+        if (signal || stopped) return reject(new GitRefused(`Reading the objects took longer than the save's ${Math.round(total / 1000)} s and was stopped, so nothing was saved.`));
         if (code !== 0) return reject(new GitRefused(`git failed: ${errText.trim().split("\n").slice(-1)[0] || `exit ${code}`}`));
         resolve(ver.finish());
       });
@@ -4962,7 +5502,8 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     const tmpName = `gilb-bridge-ref-${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`;
     const tmpPath = path.join(gitDir, tmpName);
     fs.writeFileSync(tmpPath, `${commit}\n`, { flag: "wx", mode: 0o644 });
-    writeCallRecord(ownRecord, { pid: process.pid, start: ownStart, limit: timeout, gitDir, lockRel, expect: commit, tmp: tmpName, takesIndexLock: true });
+    // directGit: this record holds the BRIDGE's own pid, with no starter between, and no git of this save runs while the ref is written (endGit above), so the end of this pid is a true proof.
+    writeCallRecord(ownRecord, { pid: process.pid, start: ownStart, limit: timeout, gitDir, directGit: true, lockRel, expect: commit, tmp: tmpName, takesIndexLock: true });
     // Set when a lock of this save could not be removed after a failure: the record is then the only proof for removing it later, so the `finally` keeps it. That removal needs rec.pid !== process.pid (see the sweep above), so it works only after a restart of the bridge.
     let lockStays = false;
     try {
@@ -4998,7 +5539,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
         // inode and birth time (older than this call's start, so the 1 s birth window cannot prove it); its identity is written down
         // first, and a fresh start narrows the window for the empty lock made next.
         const idxSrc = lockIdentity(gitDir, path.basename(qIndex));
-        writeCallRecord(ownRecord, { pid: process.pid, start: now(), limit: timeout, gitDir, lockRel, expect: commit, tmp: tmpName, takesIndexLock: true, ...(idxSrc ? { idxSrc } : {}) });
+        writeCallRecord(ownRecord, { pid: process.pid, start: now(), limit: timeout, gitDir, directGit: true, lockRel, expect: commit, tmp: tmpName, takesIndexLock: true, ...(idxSrc ? { idxSrc } : {}) });
         let lockFd: number;
         try {
           lockFd = fs.openSync(indexLock, "wx", 0o644);
@@ -5053,7 +5594,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     }
     // Every object of this commit was hashed (all of them, or the new ones on top of a verified parent): it is the new tip, and the idle re-hash of its whole reach is queued.
     writeVerifiedTip(tipFileOf(), commit);
-    if (o.rehash === true || (o.rehash !== false && o.children)) scheduleRehash({ algo: objectAlgo, gitDir, folder, tip: commit, tipFile: tipFileOf(), gitBin, hard, env, idleMs: o.rehashIdleMs ?? GIT_REHASH_IDLE_MS, owner: o.children });
+    if (o.rehash === true || (o.rehash !== false && o.children)) scheduleRehash({ algo: objectAlgo, gitDir, folder, tip: commit, tipFile: tipFileOf(), git, hard, env, idleMs: o.rehashIdleMs ?? GIT_REHASH_IDLE_MS, owner: o.children, end: endOpts, spawn: stdSpawn, maxMs: o.testWin?.rehashMaxMs ?? GIT_REHASH_MAX_MS });
     mark("commit");
     return { ok: true, commit, files: files.map((f) => f.path).slice(0, GIT_LIST_CAP), skipped: skipped.slice(0, GIT_LIST_CAP), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
   } catch (e) {
@@ -5064,9 +5605,9 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     return { ok: false, reason: `The save failed: ${(e as ErrLike)?.message ?? e}` };
   } finally {
     // The quarantine goes on every path: a refusal leaves nothing of it in the repo. The helper never throws, so it never replaces the result above.
+    // When a git of this save is not proven gone the names stay (and stay in liveTemps): later saves of this process skip them (removeOwnLeftovers, the scan, the lock list), do not remove them, and run as usual; the next start of the bridge removes the folder and the index copy by the old pid (a git of the old bridge may still hold them, so that is one try), and a lock a still-running git leaves is reported as busy, or as stale after 10 minutes, and never removed on the pid of a starter.
     const mine = [excludes, qDir, qIndex, qIndex ? `${qIndex}.lock` : ""].filter((p) => p !== "");
-    await removeTemps(mine, endOwnGit, o);
-    for (const p of mine) liveTemps.delete(p);
+    if (await removeTemps(mine, endOwnGit, o, cleanupWaitMs)) for (const p of mine) liveTemps.delete(p);
   }
 }
 
@@ -10211,19 +10752,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     const until = Date.now() + GIT_CLOSE_WAIT_MS;
     while ((gitChains.size > 0 || [...turns.values()].some((t) => t.code)) && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
     await cancelRehashesOf(gitChildren); // an idle re-hash that a finished save queued is ended (a running one is waited for)
-    const alive = [...gitChildren].filter((c) => c.exitCode === null && c.signalCode === null);
-    for (const c of alive) {
-      try {
-        c.kill("SIGTERM");
-      } catch {
-        /* gone */
-      }
-    }
-    await Promise.all(alive.map((c) => new Promise<void>((resolve) => {
-      if (c.exitCode !== null || c.signalCode !== null) return resolve();
-      const t = setTimeout(resolve, 3000);
-      c.once("exit", () => { clearTimeout(t); resolve(); });
-    })));
+    // The exit wait keeps close()'s own limit (3 s), shorter than the 10 s a save gives it on Windows.
+    if ((await endGitChildren(gitChildren, { platform: opts.platformOpts?.platform, env, taskkill: opts.platformOpts?.execFile, waitMs: GIT_CLOSE_END_MS })) === "notProven") log("git save: a git could not be proven gone at close; it may still be running");
   };
   const closeBridge = (): Promise<void> => {
     bridgeClosing = true; // from here no preview starts, even on a connection that is still open

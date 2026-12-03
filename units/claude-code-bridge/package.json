@@ -16,6 +16,7 @@
   "engines": { "node": ">=18" },
   "scripts": {
     "build:bridge": "node ./scripts/build-bridge.mjs",
+    "pretest": "node ./scripts/measure-first-add.mjs",
     "test": "vitest run",
     "test:windows-e2e": "node ./scripts/windows-e2e.mjs",
     "test:windows-service-e2e": "node ./scripts/windows-service-e2e.mjs",

@@ -590,8 +590,9 @@ describe.skipIf(!posix)("R8 limits: the bridge's git never runs past its limit",
     const { r, ms } = await timed(() => s.save());
     console.log(`[R8 3000 files] ${ms} ms ok=${r.ok} files=${r.ok ? r.files.length : r.reason}`);
     expect(r.ok).toBe(true);
-    expect(ms).toBeLessThan(GIT_FIRST_SAVE_TIMEOUT_MS);
-  }, GIT_FIRST_SAVE_TIMEOUT_MS + 10_000);
+    // The bound is the old 120 s on purpose: the constant has since become 240 s, and a bound that moves with it would be weaker.
+    expect(ms).toBeLessThan(120_000);
+  }, 130_000);
 
   it("270 files just under the 1 MB scan limit (270 MB to scan, over the 256 MiB read buffer): records the outcome", async () => {
     const s = await primed();

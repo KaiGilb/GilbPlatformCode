@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { saveTurnToGit, scanGitDir } from "../bridge/bridge.mjs";
+import { resolveRealGit, saveTurnToGit, scanGitDir } from "../bridge/bridge.mjs";
 import { commitCount, committedFiles, ev, fsckOk, plainGit, startGitBridge, writes } from "./gitTestKit.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -153,12 +153,14 @@ describe("P.Turn.NoDelay", () => {
     // the ms of making the files (apart from the save), each git call with its ms, exit code, signal and killed flag, the phases (with the ms of adopting the objects and of the cleanup, and its number of tries), and the result or error.
     const gitCalls = [];
     const firstPhases = [];
+    const firstLog = [];
     let first;
     let firstErr;
     let firstMs = 0;
     try {
       first = await saveTurnToGit({
         folder: repo, summary: "all", turnId: "t0", env: process.env, privateDir: priv,
+        log: (l) => firstLog.push(l),
         onGitRun: (args) => gitCalls.push({ args: args.slice(0, 2).join(" ") }),
         onGitDone: (args, r) => { const c = gitCalls.find((x) => x.args === args.slice(0, 2).join(" ") && x.r === undefined); if (c) c.r = r; else gitCalls.push({ args: args.slice(0, 2).join(" "), r }); },
         onPhase: (name, ms) => firstPhases.push(`${name} ${Math.round(ms)}${name === "cleanup-tries" ? " tries" : " ms"}`),
@@ -170,6 +172,16 @@ describe("P.Turn.NoDelay", () => {
       firstMs = performance.now() - t;
       const calls = gitCalls.map((c) => `${c.args} ${c.r ? `${Math.round(c.r.ms)} ms code=${c.r.code} signal=${c.r.signal} killed=${c.r.killed}` : "no end seen"}`).join("; ");
       console.log(`[timing] ${process.platform}: first full save of 5000 files: making the files ${Math.round(makeMs)} ms, the save ${Math.round(firstMs)} ms: ${firstErr ? `threw ${firstErr?.code ?? ""} ${firstErr?.message ?? firstErr}` : first?.ok ? "ok" : `refused: ${first?.reason}`}; git calls [${calls}]; phases [${firstPhases.join(", ")}]`);
+      for (const l of firstLog) console.log(`[timing] save log: ${l}`);
+      if (process.platform === "win32") {
+        // The save looks for the real git.exe with this same function, so its answer says which git the first save used: direct (the real git.exe itself) or the git found by name (which may be a starter).
+        try {
+          const real = await resolveRealGit({ env: process.env, privateDir: priv });
+          console.log(`[timing] git used: ${real ? `direct, ${real.bin}` : "found by name, not direct (no real git.exe was found behind it)"}`);
+        } catch (e) {
+          console.log(`[timing] git used: unknown (${e?.message})`);
+        }
+      }
       if (process.platform === "win32" && gitCalls.some((c) => c.r?.killed)) {
         try {
           console.log(`[timing] git.exe used: ${execFileSync("where", ["git"], { encoding: "utf8" }).trim().split(/\r?\n/).join(" | ")}`);
@@ -222,5 +234,6 @@ describe("P.Turn.NoDelay", () => {
     console.log(`[timing-phase] ${process.platform}: git starts per save, by command: ${[...gitStarts].map(([k, v]) => `${k.slice(4)} ${v}`).join(", ")}`);
     console.log(`[timing] 5000 files: first full save ${Math.round(firstMs)} ms; one-file save p50 ${Math.round(pct(times, 50))} ms, p95 ${Math.round(pct(times, 95))} ms, max ${Math.round(Math.max(...times))} ms`);
     expect(pct(times, 95)).toBeLessThanOrEqual(2000);
-  }, 300_000);
+    // 420 s: a first save may now take 240 s (GIT_FIRST_SAVE_TIMEOUT_MS) and must report its own refusal before this test gives up (Agent.Coder's ruling).
+  }, 420_000);
 });

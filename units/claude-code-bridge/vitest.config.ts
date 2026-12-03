@@ -7,6 +7,12 @@ const WINDOWS_RUNNER = process.platform === "win32";
 // measured; a real hang still fails. Tests that set their own timeout (vi.setConfig or a last argument) are not touched.
 const TEST_TIMEOUT_MS = WINDOWS_RUNNER ? 15_000 : 5_000;
 
+// Why the files run one after the other on the Windows runner of CI: the test of the first save of 5 000 files is the evidence for the 240 s limit of a git call
+// (it measures how long that save really takes), and it must not share the runner with other test files, which slow it down. The cost: a Windows CI run takes about
+// 30 minutes this way (measured parallel: 763 s and 686 s of wall time, with 1927 s and 1673 s of test time summed over the files, so serial is about the sum).
+// Everywhere else (and on a developer's Windows machine, where CI is not set) the files run in parallel as before.
+const SERIAL_FILES = WINDOWS_RUNNER && Boolean(process.env.CI);
+
 export default defineConfig({
-  test: { environment: "node", globals: false, testTimeout: TEST_TIMEOUT_MS },
+  test: { environment: "node", globals: false, testTimeout: TEST_TIMEOUT_MS, fileParallelism: !SERIAL_FILES },
 });

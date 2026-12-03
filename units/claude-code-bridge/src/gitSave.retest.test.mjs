@@ -136,7 +136,7 @@ describe.skipIf(!posix)("N2 lock removal proof", () => {
   async function withRecord(s, { pid, startAgo = 5000, limit = 20_000 }) {
     const gitDir = s.git;
     fs.mkdirSync(path.join(s.priv, "calls"), { recursive: true });
-    fs.writeFileSync(callFile(s.priv, gitDir), JSON.stringify({ pid, start: Date.now() - startAgo, limit, gitDir }));
+    fs.writeFileSync(callFile(s.priv, gitDir), JSON.stringify({ pid, start: Date.now() - startAgo, limit, gitDir, directGit: true }));
   }
   const lockAt = (s, rel, agoMs) => {
     const p = path.join(s.git, rel);

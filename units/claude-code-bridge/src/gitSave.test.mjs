@@ -316,7 +316,7 @@ describe("no network, and a commit failure never fails the turn", () => {
   });
 });
 
-describe("the git time limit: 120 s only for a folder's first save, 20 s once it has any commit", () => {
+describe("the git time limit: 240 s only for a folder's first save, 20 s once it has any commit", () => {
   const temps = [];
   afterEach(() => {
     for (const t of temps.splice(0)) fs.rmSync(t, { recursive: true, force: true });
@@ -336,18 +336,18 @@ describe("the git time limit: 120 s only for a folder's first save, 20 s once it
 
   it("pins the two limits", () => {
     expect(GIT_TIMEOUT_MS).toBe(20_000);
-    expect(GIT_FIRST_SAVE_TIMEOUT_MS).toBe(120_000);
+    expect(GIT_FIRST_SAVE_TIMEOUT_MS).toBe(240_000);
   });
 
-  it("a folder with no repo: init and checks at 20 s, the first add and commit at 120 s; the next save is 20 s throughout", async () => {
+  it("a folder with no repo: init and checks at 20 s, the first add and commit at 240 s; the next save is 20 s throughout", async () => {
     const f = tmp();
     const priv = tmp();
     fs.writeFileSync(path.join(f, "a.txt"), "a");
     const one = await limits(f, priv);
     expect(one.r.ok && one.r.commit).toBeTruthy();
     expect(one.of("init")).toEqual([20_000]);
-    expect(one.of("add")).toEqual([120_000]);
-    expect(one.of("commit-tree")).toEqual([120_000]);
+    expect(one.of("add")).toEqual([240_000]);
+    expect(one.of("commit-tree")).toEqual([240_000]);
     expect(one.of("update-ref")).toEqual([]); // the bridge writes the ref itself: no reflog
     expect(one.of("commit")).toEqual([]); // plumbing only: nothing writes COMMIT_EDITMSG
     fs.writeFileSync(path.join(f, "b.txt"), "b");
@@ -356,7 +356,7 @@ describe("the git time limit: 120 s only for a folder's first save, 20 s once it
     expect(two.all.every((ms) => ms === 20_000)).toBe(true);
   });
 
-  it("a repo with a commit never gets 120 s, even with HEAD pointed at an empty branch (a planted way to look new)", async () => {
+  it("a repo with a commit never gets 240 s, even with HEAD pointed at an empty branch (a planted way to look new)", async () => {
     const f = tmp();
     const priv = tmp();
     fs.writeFileSync(path.join(f, "a.txt"), "a");
@@ -387,7 +387,7 @@ describe("the git time limit: 120 s only for a folder's first save, 20 s once it
     plainGit(f, ["init", "-q", "--template="]);
     fs.writeFileSync(path.join(f, "a.txt"), "a");
     const r = await limits(f, priv);
-    expect(r.of("add")).toEqual([120_000]);
+    expect(r.of("add")).toEqual([240_000]);
   });
 });
 
@@ -428,7 +428,7 @@ describe("tester findings (Agent.Tester, 2026-11-21)", () => {
       const st = fs.lstatSync(path.join(gitDir, rel), { bigint: true });
       return { rel, dev: String(st.dev), ino: String(st.ino), birth: st.birthtimeMs > 0n ? Number(st.birthtimeMs) : 0 };
     };
-    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start, limit: 20_000, gitDir, locks: [id("index.lock"), id("refs/heads/main.lock")] }));
+    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start, limit: 20_000, gitDir, directGit: true, locks: [id("index.lock"), id("refs/heads/main.lock")] }));
     fs.writeFileSync(path.join(f, "b.txt"), "b");
     const r = await saveTurnToGit({ folder: f, summary: "s", turnId: "t1", env: process.env, privateDir: priv });
     expect(r.ok && r.commit).toBeTruthy();
@@ -447,18 +447,18 @@ describe("tester findings (Agent.Tester, 2026-11-21)", () => {
     expect(fs.existsSync(lock)).toBe(true);
     fs.mkdirSync(path.join(priv, "calls"), { recursive: true });
     // (b) the recorded git is still alive (this test's own process stands in for it)
-    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: process.pid, start: Date.now(), limit: 20_000, gitDir }));
+    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: process.pid, start: Date.now(), limit: 20_000, gitDir, directGit: true }));
     r = await saveTurnToGit({ folder: f, summary: "s", turnId: "t2", env: process.env, privateDir: priv });
     expect(r.ok).toBe(false);
     expect(fs.existsSync(lock)).toBe(true);
     // (c) the recorded git is gone, but the record names no lock (it was killed before its lock was seen): kept
-    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start: Date.now(), limit: 20_000, gitDir }));
+    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start: Date.now(), limit: 20_000, gitDir, directGit: true }));
     r = await saveTurnToGit({ folder: f, summary: "s", turnId: "t3a", env: process.env, privateDir: priv });
     expect(r.ok).toBe(false);
     expect(fs.existsSync(lock)).toBe(true);
     // (d) RT2: the recorded git is gone and the lock is at the recorded path, but it is ANOTHER file (another git made it): kept
     const st = fs.lstatSync(lock, { bigint: true });
-    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start: Date.now(), limit: 20_000, gitDir, locks: [{ rel: "index.lock", dev: String(st.dev), ino: String(st.ino + 1n), birth: 0 }] }));
+    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start: Date.now(), limit: 20_000, gitDir, directGit: true, locks: [{ rel: "index.lock", dev: String(st.dev), ino: String(st.ino + 1n), birth: 0 }] }));
     r = await saveTurnToGit({ folder: f, summary: "s", turnId: "t3", env: process.env, privateDir: priv });
     expect(r.ok).toBe(false);
     expect(fs.existsSync(lock)).toBe(true);
@@ -475,12 +475,12 @@ describe("tester findings (Agent.Tester, 2026-11-21)", () => {
     const bst = fs.lstatSync(lock, { bigint: true });
     const birth = bst.birthtimeMs > 0n ? Number(bst.birthtimeMs) : Number(bst.mtimeMs);
     // Born 3 s after the call began: another git's (RT2) - kept.
-    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start: Math.round(birth) - 3000, limit: 20_000, gitDir, takesIndexLock: true }));
+    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start: Math.round(birth) - 3000, limit: 20_000, gitDir, directGit: true, takesIndexLock: true }));
     let r = await saveTurnToGit({ folder: f, summary: "s", turnId: "t1", env: process.env, privateDir: priv });
     expect(r.ok).toBe(false);
     expect(fs.existsSync(lock)).toBe(true);
     // Born right as an index-locking call began, and that call is gone: its own - removed and said.
-    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start: Math.round(birth) - 5, limit: 20_000, gitDir, takesIndexLock: true }));
+    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start: Math.round(birth) - 5, limit: 20_000, gitDir, directGit: true, takesIndexLock: true }));
     r = await saveTurnToGit({ folder: f, summary: "s", turnId: "t2", env: process.env, privateDir: priv });
     expect(r.ok && r.commit).toBeTruthy();
     expect(r.recovered).toEqual(["index.lock"]);
@@ -495,11 +495,11 @@ describe("tester findings (Agent.Tester, 2026-11-21)", () => {
     fs.writeFileSync(lock, "");
     const birth = Number(fs.lstatSync(lock, { bigint: true }).birthtimeMs);
     if (!(birth > 0)) return;
-    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start: birth - 3000, limit: 20_000, gitDir, lockRel: "refs/heads/main.lock" }));
+    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start: birth - 3000, limit: 20_000, gitDir, directGit: true, lockRel: "refs/heads/main.lock" }));
     let r = await saveTurnToGit({ folder: f, summary: "s", turnId: "t1", env: process.env, privateDir: priv });
     expect(r.ok).toBe(false);
     expect(fs.existsSync(lock)).toBe(true);
-    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start: birth - 5, limit: 20_000, gitDir, lockRel: "refs/heads/main.lock" }));
+    fs.writeFileSync(callRecord(priv, gitDir), JSON.stringify({ pid: deadPid(), start: birth - 5, limit: 20_000, gitDir, directGit: true, lockRel: "refs/heads/main.lock" }));
     r = await saveTurnToGit({ folder: f, summary: "s", turnId: "t2", env: process.env, privateDir: priv });
     expect(r.ok && r.commit).toBeTruthy();
     expect(r.recovered).toEqual(["refs/heads/main.lock"]);
@@ -710,14 +710,14 @@ describe("the bridge's own ref lock is proved by its content (no birth time need
       const id = "a".repeat(40);
       // Someone else's content: kept.
       fs.writeFileSync(lock, `${"b".repeat(40)}\n`);
-      fs.writeFileSync(rec, JSON.stringify({ pid: dead, start: Date.now() - 60_000, limit: 20_000, gitDir, lockRel: "refs/heads/main.lock", expect: id }));
+      fs.writeFileSync(rec, JSON.stringify({ pid: dead, start: Date.now() - 60_000, limit: 20_000, gitDir, directGit: true, lockRel: "refs/heads/main.lock", expect: id }));
       fs.writeFileSync(path.join(f, "b.txt"), "b");
       let r = await saveTurnToGit({ folder: f, summary: "s", turnId: "t1", env: process.env, privateDir: priv });
       expect(r.ok).toBe(false);
       expect(fs.existsSync(lock)).toBe(true);
       // The id the record names, long after (birth time not used): removed and said.
       fs.writeFileSync(lock, `${id}\n`);
-      fs.writeFileSync(rec, JSON.stringify({ pid: dead, start: Date.now() - 60_000, limit: 20_000, gitDir, lockRel: "refs/heads/main.lock", expect: id, tmp: `gilb-bridge-ref-${dead}-0000abcd.tmp` }));
+      fs.writeFileSync(rec, JSON.stringify({ pid: dead, start: Date.now() - 60_000, limit: 20_000, gitDir, directGit: true, lockRel: "refs/heads/main.lock", expect: id, tmp: `gilb-bridge-ref-${dead}-0000abcd.tmp` }));
       fs.writeFileSync(path.join(gitDir, `gilb-bridge-ref-${dead}-0000abcd.tmp`), `${id}\n`);
       r = await saveTurnToGit({ folder: f, summary: "s", turnId: "t2", env: process.env, privateDir: priv });
       expect(r.ok && r.commit).toBeTruthy();
