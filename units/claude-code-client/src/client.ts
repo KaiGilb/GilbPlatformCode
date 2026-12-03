@@ -2784,10 +2784,12 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       for (const n of [...followers]) n();
     },
 
+    // WHY platformTurnId: a message of the person is a new person turn for GilbPlatform, which counts its rounds per turnId (600, then every call is refused for good).
+    // The bridge makes this id the job's current one at its 202 and the calls the CLI makes after it carry it. Always a fresh id, and only here: never for a retry or a timer.
     async sendInput(turnId, text) {
       const conn = client.load();
       if (!conn) throw new ClaudeCodeBridgeError(401, "Connect to Claude Code first.");
-      const res = await bridgeFetch(`/v1/turns/${encodeURIComponent(turnId)}/input`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify({ text: capUserText(text) }) });
+      const res = await bridgeFetch(`/v1/turns/${encodeURIComponent(turnId)}/input`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify({ text: capUserText(text), platformTurnId: newTurnId() }) });
       if (res.status === 401) throw bridgeForgotUs();
       const body = (await res.json().catch(() => null)) as { error?: unknown; code?: unknown; queued?: unknown; notice?: unknown } | null;
       if (res.status === 202) return { status: "sent" };
