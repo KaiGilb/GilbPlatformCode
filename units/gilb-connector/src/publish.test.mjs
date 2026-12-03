@@ -17,6 +17,7 @@ const ACCESS = "access-token-pub-SECRET-value";
 const TICKET = "ticket-secret-value-xyz";
 const CLIENT = "client-pub-1";
 const HTML = "<!doctype html><p>hi</p>";
+const NO_OUTSIDE = "outside hosts this site declares: none\noutside hosts check: found no undeclared outside host in the built files (an address the app puts together at run time can not be seen)";
 const NO_WORKER = "This platform did not say where to upload. Pass --worker-url.";
 
 const dirs = [];
@@ -214,7 +215,7 @@ describe("publish", () => {
     });
     const result = await run(args(dir, ["--worker-url", "https://other.example.workers.dev"]), env, fetchImpl);
     expect(result.code).toBe(0);
-    expect(result.stdout).toBe(`https://${NAME}.pages.dev\nt:SiteStateLive`);
+    expect(result.stdout).toBe(`${NO_OUTSIDE}\nhttps://${NAME}.pages.dev\nt:SiteStateLive`);
     expect(result.stdout).not.toContain("admitted.example");
     const ticket = tickets(calls);
     expect(ticket).toHaveLength(1);
@@ -505,7 +506,7 @@ describe("publish", () => {
     expect(tickets(calls)[0].json).toEqual({ kind: "website", siteName: NAME });
     expect(uploads(calls)[0].json.clientPublicKey).toBeUndefined();
     expect(existsSync(keyPath(home))).toBe(false);
-    expect(result.stdout).toBe(`https://${NAME}.pages.dev\nt:SiteStateLive`);
+    expect(result.stdout).toBe(`${NO_OUTSIDE}\nhttps://${NAME}.pages.dev\nt:SiteStateLive`);
   });
 
   it("publish --help prints the command and does not call the network", async () => {

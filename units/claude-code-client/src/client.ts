@@ -1461,7 +1461,11 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     /** A hand-off or a platform tool answer spent the turn's tool rounds. */
     onBudget?: () => void;
     /** A live sendTurn: the first message with content goes here (it resolves the call); every later message is a `reply` event. Without it, every message of a live turn is a `reply` event. */
-    onFirstReply?: (out: BridgeTurnOut) => void;
+    onFirstReply?: (out: BridgeTurnOut, seq: number | undefined) => void;
+    /** A live turn: a later reply was handed to the app (its event number, and the session id its frame names, if any). */
+    onLiveReply?: (turnId: string, seq: number, sessionId: string | undefined) => void;
+    /** A live turn: true once for a platform refusal not yet told to the app (it is cleared as it is read). Without it a turn has no such mark. */
+    takeRefusal?: (turnId: string) => boolean;
   }
   /** What one turn needs for as long as it runs, across the streams it is read from (the first one, then each re-attach). */
   interface TurnSession {
@@ -1725,16 +1729,20 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         const content = typeof data.content === "string" ? data.content.trim() : "";
         if (content) {
           const o = outOf(data, content);
+          // A live reply says "rounds used up" only by its own frame or by a platform refusal not yet told; `spent` is a one-shot turn's memory, never a live reply's.
+          const marked = live && sawSeq && turnId !== "" && ((a.takeRefusal?.(turnId) ?? false) || data.budgetSpent === true);
+          if (marked) o.budgetSpent = true;
           // A live turn's frames all carry an event number. A message without one (and none before it) comes from a bridge that ignored `live: true`: it is a one-shot turn's reply.
           if (!live || (!sawSeq && ev.seq === undefined)) out = o;
           else if (a.onFirstReply && !firstDone) {
             firstDone = true;
             out = o;
-            a.onFirstReply(o);
+            a.onFirstReply(o, ev.seq);
           } else if (ev.seq !== undefined && turnId !== "") {
             // A reply needs its event number: a frame without one is not something a live bridge sends, and there is nothing true to put in `seq`.
             const { sessionId: _kept, ...reply } = o;
-            opts.onEvent?.({ event: "reply", data: { role: "assistant", payer: "person-claude-code", ...reply, ...(data.budgetSpent === true ? { budgetSpent: true as const } : {}), turnId, seq: ev.seq } });
+            opts.onEvent?.({ event: "reply", data: { role: "assistant", payer: "person-claude-code", ...reply, turnId, seq: ev.seq } });
+            a.onLiveReply?.(turnId, ev.seq, typeof data.sessionId === "string" && data.sessionId !== "" ? data.sessionId : undefined);
           }
         }
       } else if (ev.event === "error") {
@@ -1944,6 +1952,48 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
   /** The bridge requests of turns that are running now, so Disconnect can stop them at once. */
   const inflight = new Set<AbortController>();
 
+  /** Live jobs (bridge turn ids) whose last platform tool answer was the platform's refusal and no reply has told the app yet. One job's mark never reaches another's reply. */
+  const liveRefusals = new Set<string>();
+  /** Per live job: the newest platform turn id this page made for it by sendInput. After a 202 only a refusal of that id counts (an older call may be answered late). */
+  const newestPlatformTurn = new Map<string, string>();
+  /** The reading of a live job is over: nothing of it stays in memory. */
+  const dropJob = (id: string) => {
+    liveRefusals.delete(id);
+    newestPlatformTurn.delete(id);
+  };
+  /**
+   * A live job adds rows to the app's thread after the first reply (each later reply, each message of the person), so the kept session must cover them too, or the next
+   * turn would not resume. The entry is found by the job's turn id (a page that re-attached after a reload has no memory of its key); none, or one of a newer turn: nothing is
+   * written, never created. `seq` (a reply): at or below the stored one it is a replay and counts nothing.
+   */
+  const countLiveRow = (jobId: string, seq?: number, sessionId?: string) => {
+    try {
+      const st = store();
+      if (!st || jobId === "") return;
+      for (let i = 0; i < st.length; i++) {
+        const k = st.key(i);
+        if (!k || !k.startsWith(sessionPrefix)) continue;
+        let e: { sessionId?: unknown; covers?: unknown; turnId?: unknown; seq?: unknown } | null;
+        try {
+          e = JSON.parse(st.getItem(k) ?? "null") as typeof e;
+        } catch {
+          continue;
+        }
+        if (!e || e.turnId !== jobId || typeof e.covers !== "number") continue;
+        if (seq !== undefined) {
+          if (typeof e.seq === "number" && seq <= e.seq) return;
+          e.seq = seq;
+          if (sessionId) e.sessionId = sessionId;
+        }
+        e.covers += 1;
+        st.setItem(k, JSON.stringify(e));
+        return;
+      }
+    } catch {
+      /* storage failed: a later turn then starts a new session from the text, which is safe */
+    }
+  };
+
   /** What a turn's runtime reads from the app: its events, its questions, the texts a tool answer slips in, and the bridge's status. */
   type RuntimeOpts = Pick<SendClaudeCodeOpts, "onEvent" | "onApproval" | "takeSlipped" | "onBridgeStatus">;
   /**
@@ -1968,6 +2018,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       onStatus?: (data: { apiKeySource: string | null; model: string }) => void,
       turnSignal: AbortSignal = signal,
       live = false,
+      firstHook?: (turnId: string, seq: number | undefined, sessionId: string | undefined) => void,
     ): Promise<BridgeTurnOut> {
       // A live turn names itself to the bridge, so a Stop before the page has read `turn_started` can still end it (see cancelRemote below).
       const clientRef = live ? newClientRef() : "";
@@ -2041,9 +2092,15 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           claim: { pageId, own: true },
           ...(opts.onEvent ? { onEvent: opts.onEvent } : {}), ...(opts.onApproval ? { onApproval: opts.onApproval } : {}), onTool, ...(onStatus ? { onStatus } : {}),
           onBudget: () => { turnBudgetSpent = true; },
-          onFirstReply: (o) => {
+          takeRefusal: (id) => liveRefusals.delete(id),
+          onLiveReply: countLiveRow,
+          onFirstReply: (o, seq) => {
             if (session.turnId === "") settle(() => reject(new ClaudeCodeBridgeError(502, "The bridge returned an unexpected answer.")));
-            else settle(() => resolve({ ...o, turnId: session.turnId, live: true }));
+            else {
+              // Stored now, in the frame's own turn: a second reply in the same chunk is handled before runTurn goes on and must find the entry.
+              firstHook?.(session.turnId, seq, o.sessionId);
+              settle(() => resolve({ ...o, turnId: session.turnId, live: true }));
+            }
           },
         });
         // Stop: closing the stream of a live turn only detaches, so the bridge is told to end it (the whole process group). Before the first event the page cannot name the turn.
@@ -2093,6 +2150,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           .catch((e: unknown) => settle(() => reject(e)))
           .finally(() => {
             followers.delete(follower.nudge);
+            dropJob(session.turnId); // the reading is over: nothing keeps the mark
             turnSignal.removeEventListener("abort", cancelRemote);
           });
       });
@@ -2108,6 +2166,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       sig: AbortSignal,
       callId: string,
       hopRole?: string,
+      liveJob?: string,
     ): Promise<{ result: string; isError: boolean }> => {
       let result: string;
       let isError = false;
@@ -2142,7 +2201,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           const b = body && typeof body === "object" ? (body as { result?: unknown; hop?: unknown }) : {};
           if (b.hop && typeof b.hop === "object" && !hopId) {
             // A hand-off: GilbPlatform prepared it; the model runs here, on the person's own Claude Code.
-            const done = await runHop(fields, b.hop as ClaudeCodeHop, bridgeTurnId, sig, callId);
+            const done = await runHop(fields, b.hop as ClaudeCodeHop, bridgeTurnId, sig, callId, liveJob);
             result = done.result;
             isError = done.isError;
           } else {
@@ -2157,7 +2216,12 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         const unknown = !sig.aborted && (err instanceof PlatformNoAnswer || gotHeaders);
         result = JSON.stringify({ error: unknown ? PLATFORM_NO_ANSWER : err instanceof Error ? err.message : `${name} could not run` });
       }
-      if (platformBudgetSpent(result)) turnBudgetSpent = true;
+      if (platformBudgetSpent(result)) {
+        turnBudgetSpent = true;
+        // `liveJob` is the person's job even for a call made inside a hand-off (its own bridge turn id is empty here).
+        // After the person's next message only a call of the newest platform turn counts: an older call may be answered late.
+        if (liveJob && (!newestPlatformTurn.has(liveJob) || fields.turnId === newestPlatformTurn.get(liveJob))) liveRefusals.add(liveJob);
+      }
       // What the page tells the app: taken before any slipped text is appended, and only handed to `onEvent`.
       const answerTooBig = result.length > TOOL_ANSWER_EVENT_CAP;
       const answerFields = answerTooBig ? { answer: undefined, answerTruncated: true as const } : { answer: parseMaybeJson(result) };
@@ -2174,7 +2238,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     };
 
     /** Runs a hand-off as a nested turn and answers the tool call that asked for it. */
-    const runHop = async (fields: Record<string, unknown>, hop: ClaudeCodeHop, parentTurnId: string, sig: AbortSignal, callId: string): Promise<{ result: string; isError: boolean }> => {
+    const runHop = async (fields: Record<string, unknown>, hop: ClaudeCodeHop, parentTurnId: string, sig: AbortSignal, callId: string, liveJob?: string): Promise<{ result: string; isError: boolean }> => {
       if (typeof hop.id !== "string" || typeof hop.system !== "string" || typeof hop.task !== "string" || !Array.isArray(hop.tools)) {
         return { result: JSON.stringify({ error: "The hand-off returned an unexpected answer.", next: HAND_OFF_FAILED_NEXT }), isError: true };
       }
@@ -2196,7 +2260,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         if (typeof callId === "string" && callId !== "") nestedBody.parentCallId = callId;
         const done = await streamBridgeTurn(
           nestedBody,
-          (name, args, _turn, toolSig, nestedCallId) => callTool(fields, name, args, hop.id, "", toolSig, nestedCallId, hop.role),
+          (name, args, _turn, toolSig, nestedCallId) => callTool(fields, name, args, hop.id, "", toolSig, nestedCallId, hop.role, liveJob),
           false,
           (d) => opts.onBridgeStatus?.({ nested: true, ...d }),
           sig,
@@ -2301,13 +2365,21 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         ...(live ? { live: true, pageId, toolContext: { principal, fields: toolFields(turnFields), userText: String(turnFields.userText) } } : {}),
       },
       // The live turn's calls are claimed (D3) and run with the fields from the claim's answer; a one-shot turn runs them with its own.
-      (name, args, bridgeTurnId, toolSig, callId, claimed) => rt.callTool(claimed ? claimed.fields : turnFields, name, args, undefined, bridgeTurnId, toolSig, callId),
+      (name, args, bridgeTurnId, toolSig, callId, claimed) => rt.callTool(claimed ? claimed.fields : turnFields, name, args, undefined, bridgeTurnId, toolSig, callId, undefined, claimed ? bridgeTurnId : undefined),
       true,
       (d) => opts.onBridgeStatus?.({ nested: false, ...d }),
       signal,
       live,
+      (jobId, seq, sid) => {
+        if (!sid) return;
+        try {
+          store()?.setItem(skey, JSON.stringify({ sessionId: sid, covers: messages.length + 1, turnId: jobId, ...(seq !== undefined ? { seq } : {}) }));
+        } catch {
+          /* quota */
+        }
+      },
     );
-    if (out.sessionId) {
+    if (out.sessionId && !out.live) {
       try {
         store()?.setItem(skey, JSON.stringify({ sessionId: out.sessionId, covers: messages.length + 1 }));
       } catch {
@@ -2816,7 +2888,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         onEvent: opts.onEvent, ...(opts.onApproval ? { onApproval: opts.onApproval } : {}),
         claim: { pageId, own: false },
         onBudget: rt.markBudgetSpent,
-        onTool: (name, args, bridgeTurnId, toolSig, callId, claimed) => rt.callTool(claimed!.fields, name, args, undefined, bridgeTurnId, toolSig, callId),
+        onTool: (name, args, bridgeTurnId, toolSig, callId, claimed) => rt.callTool(claimed!.fields, name, args, undefined, bridgeTurnId, toolSig, callId, undefined, bridgeTurnId),
+        takeRefusal: (id) => liveRefusals.delete(id),
+        onLiveReply: countLiveRow,
       });
       const follower = followTurn(session, { secret: conn.secret, signal: ctl.signal, emit: (ev) => { try { opts.onEvent(ev); } catch { /* the app's handler failed; the turn goes on */ } }, ...(opts.after !== undefined ? { after: opts.after } : {}), handlerFailureIsFatal: () => false });
       followers.add(follower.nudge);
@@ -2827,6 +2901,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         })
         .finally(() => {
           followers.delete(follower.nudge);
+          dropJob(turnId);
           inflight.delete(ctl);
           outer?.removeEventListener("abort", onOuter);
         });
@@ -2842,10 +2917,16 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     async sendInput(turnId, text) {
       const conn = client.load();
       if (!conn) throw new ClaudeCodeBridgeError(401, "Connect to Claude Code first.");
-      const res = await bridgeFetch(`/v1/turns/${encodeURIComponent(turnId)}/input`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify({ text: capUserText(text), platformTurnId: newTurnId() }) });
+      const platformTurnId = newTurnId();
+      const res = await bridgeFetch(`/v1/turns/${encodeURIComponent(turnId)}/input`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify({ text: capUserText(text), platformTurnId }) });
       if (res.status === 401) throw bridgeForgotUs();
       const body = (await res.json().catch(() => null)) as { error?: unknown; code?: unknown; queued?: unknown; notice?: unknown } | null;
-      if (res.status === 202) return { status: "sent" };
+      if (res.status === 202) {
+        newestPlatformTurn.set(turnId, platformTurnId);
+        countLiveRow(turnId);
+        liveRefusals.delete(turnId); // the bridge counts from 0 again: a refusal from before this message is not its answer's
+        return { status: "sent" };
+      }
       if (res.status === 404) return { status: "gone" };
       const said = typeof body?.error === "string" && body.error ? body.error : "The bridge could not take the message.";
       if (res.status === 409 && body?.queued === true) return { status: "queued", notice: typeof body.notice === "string" ? body.notice : "" };

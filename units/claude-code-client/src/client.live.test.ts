@@ -816,3 +816,392 @@ describe("Batch A3: Stop before the first frame, one turn_end, an older bridge",
     expect((await c.bridgeInfo()).liveTurns).toBe(true);
   });
 });
+
+// ---------------------------------------------------------------------------------------------------- Batch LC1: a live job's reply keeps its "tool rounds used up" mark
+/**
+ * MOCK, every test: a stub bridge scripts the frames. A GilbApp code chat continues by itself when a reply says `budgetSpent: true`. Since bridge 0.5.4 every code
+ * turn in a folder is live, and the live paths used to drop the mark. The platform's own refusal is a mark that is used up by ONE reply; a mark on the frame itself is
+ * the truth for that reply only (the bridge clears its flag when it takes the person's next message).
+ */
+describe("Batch LC1: live replies carry the budgetSpent mark", () => {
+  const REFUSED = { result: JSON.stringify({ error: "this turn has used all its tool rounds" }) };
+  const ID2 = "t2";
+  let fetchMock: ReturnType<typeof vi.fn>;
+  let client: ClaudeCodeClient;
+  let toolAnswers: (Response | Promise<Response>)[];
+  let store: Storage;
+  let claimQueue: string[];
+  let turnBodies: string[];
+  let inputBodies: string[];
+  let toolHits: number;
+  let results: number;
+  let inputAnswer: () => Response;
+  let posts: ReturnType<typeof controlled>[];
+  let events: ClaudeCodeStreamEvent[];
+  const attachStream = controlled; // the same stand-in: a stream the test feeds
+  let attachBody: ReturnType<typeof controlled>;
+  const head = (id: string) => [fr(1, "turn_started", { ...STARTED, turnId: id }), fr(2, "start", { ok: true, turnId: id })];
+  const hasKey = (e: ClaudeCodeStreamEvent) => Object.prototype.hasOwnProperty.call(data(e), "budgetSpent");
+
+  beforeEach(() => {
+    toolAnswers = [];
+    store = memoryStorage();
+    claimQueue = [];
+    turnBodies = [];
+    inputBodies = [];
+    toolHits = 0;
+    results = 0;
+    posts = [];
+    events = [];
+    inputAnswer = () => json(202, { ok: true });
+    attachBody = attachStream();
+    fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === CONTEXT_URL) return json(200, { system: "You are the agent.", tools: [] });
+      if (url === `${STUB}/v1/turn`) {
+        turnBodies.push(String(init?.body ?? ""));
+        const p = posts.shift();
+        if (!p) throw new Error("no more scripted turns");
+        return p.res;
+      }
+      if (url === TOOL_URL) { toolHits++; return toolAnswers.shift() ?? json(200, { result: "{}" }); }
+      if (url === `${STUB}/v1/tool-result`) { results++; return json(200, { ok: true }); }
+      if (url === `${STUB}/v1/turn/cancel`) return json(200, { cancelled: true });
+      if (url.startsWith(`${STUB}/v1/turns/${TID}/input`)) { inputBodies.push(String(init?.body ?? "")); return inputAnswer(); }
+      if (url.startsWith(`${STUB}/v1/turns/${TID}/events`)) return attachBody.res;
+      throw new Error(`unexpected ${url}`);
+    });
+    // A claim answers with the platform turn id the test queued (the call's own turn id), else the usual one.
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${STUB}/v1/tool-claim` && claimQueue.length > 0) return json(200, { toolContext: { principal: PRINCIPAL, fields: { turnId: claimQueue.shift() }, userText: "go" }, texts: ["go"] });
+      return claimingFetch(fetchMock)(url, init);
+    });
+    client = mk({ storage: store });
+    client.save("s3cret");
+    toCancel.length = 0;
+  });
+
+  const startLive = (post: ReturnType<typeof controlled>, thread = "t") => {
+    posts.push(post);
+    return client.sendTurn(MSGS, { thread, mode: "code", live: true, onEvent: (e) => events.push(e) });
+  };
+  const replies = () => of(events, "reply");
+
+  it("B1 the first message frame says budgetSpent: the resolved reply has it, with live and turnId", async () => {
+    const post = controlled();
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", { ...msg("first"), budgetSpent: true })].forEach(post.push);
+    const reply = await within(p);
+    expect(reply).toMatchObject({ content: "first", budgetSpent: true, live: true, turnId: TID });
+  });
+
+  it("B2 a platform refusal, then a message frame without the mark: the first reply has it, the next reply event has no key", async () => {
+    const post = controlled();
+    toolAnswers.push(json(200, REFUSED));
+    const p = startLive(post);
+    [...head(TID), fr(3, "tool_request", { id: "c1", name: "list_vaults", arguments: "{}" })].forEach(post.push);
+    await until(() => results === 1);
+    post.push(fr(4, "message", msg("first")));
+    const reply = await within(p);
+    expect(reply).toMatchObject({ content: "first", budgetSpent: true, live: true });
+    post.push(fr(5, "message", msg("second")));
+    await until(() => replies().length === 1);
+    expect(hasKey(replies()[0]!)).toBe(false);
+  });
+
+  it("B3 a refusal between the first and the second message marks the second reply only", async () => {
+    const post = controlled();
+    toolAnswers.push(json(200, REFUSED));
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", msg("first"))].forEach(post.push);
+    await within(p);
+    post.push(fr(4, "tool_request", { id: "c1", name: "list_vaults", arguments: "{}" }));
+    await until(() => results === 1);
+    post.push(fr(5, "message", msg("second")) + fr(6, "message", msg("third")));
+    await until(() => replies().length === 2);
+    expect(data(replies()[0]!)).toMatchObject({ content: "second", budgetSpent: true });
+    expect(hasKey(replies()[1]!)).toBe(false);
+  });
+
+  it("B4 attachTurn: a claimed call the platform refuses marks the next reply event, not the one after", async () => {
+    toolAnswers.push(json(200, REFUSED));
+    const a = client.attachTurn(TID, { thread: "t", onEvent: (e) => events.push(e) });
+    // An attaching page runs a call only when the bridge says the job's tool context is this principal's.
+    const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(PRINCIPAL)))].map((x) => x.toString(16).padStart(2, "0")).join("");
+    attachBody.push(fr(undefined, "tool_principal", { principalHash: hash }) + fr(1, "turn_started", STARTED) + fr(2, "tool_request", { id: "c1", name: "list_vaults", arguments: "{}" }));
+    await until(() => results === 1);
+    attachBody.push(fr(3, "message", msg("one")) + fr(4, "message", msg("two")));
+    await until(() => replies().length === 2);
+    expect(data(replies()[0]!)).toMatchObject({ content: "one", budgetSpent: true });
+    expect(hasKey(replies()[1]!)).toBe(false);
+    attachBody.push(fr(5, "turn_end", { code: 0, signal: null, reason: "finished" }));
+    attachBody.end();
+    await within(a.done);
+  });
+
+  // WHY: the bridge counts again from 0 at the 202, so a refusal from before the message must not mark the answer to it. A 409 took nothing, so the refusal still stands.
+  for (const [name, answer, marked] of [
+    ["202 clears the refusal", () => json(202, { ok: true }), false],
+    ["409 TurnEnding clears nothing", () => json(409, { error: "ending", code: "TurnEnding" }), true],
+  ] as const) {
+    it(`B5 sendInput: ${name}`, async () => {
+      const post = controlled();
+      toolAnswers.push(json(200, REFUSED));
+      const p = startLive(post);
+      [...head(TID), fr(3, "message", msg("first"))].forEach(post.push);
+      await within(p);
+      post.push(fr(4, "tool_request", { id: "c1", name: "list_vaults", arguments: "{}" }));
+      await until(() => results === 1);
+      inputAnswer = answer;
+      await client.sendInput(TID, "go on");
+      post.push(fr(5, "message", msg("second")));
+      await until(() => replies().length === 1);
+      expect(hasKey(replies()[0]!)).toBe(marked);
+    });
+  }
+
+  it("B6 a hand-off's inner platform call is refused: the person's next reply has the mark", async () => {
+    const post = controlled();
+    const nested = controlled();
+    posts.push(post, nested); // the first POST /v1/turn is the person's turn, the second the hand-off's nested turn
+    toolAnswers.push(json(200, { result: "", hop: { id: "h1", system: "s", task: "t", tools: [], answer: {}, role: "r" } }), json(200, REFUSED));
+    const p = client.sendTurn(MSGS, { thread: "t", mode: "code", live: true, onEvent: (e) => events.push(e) });
+    [...head(TID), fr(3, "message", msg("first"))].forEach(post.push);
+    await within(p);
+    post.push(fr(4, "tool_request", { id: "c1", name: "ask_role", arguments: "{}" }));
+    await until(() => posts.length === 0 && fetchMock.mock.calls.filter((x) => x[0] === `${STUB}/v1/turn`).length === 2);
+    nested.push(fr(undefined, "start", { turnId: "n1" }) + fr(undefined, "tool_request", { id: "n-c1", name: "list_vaults", arguments: "{}" }));
+    await until(() => results >= 1);
+    nested.push(fr(undefined, "message", msg("inner done")));
+    nested.end();
+    await until(() => results === 2);
+    post.push(fr(5, "message", msg("second")));
+    await until(() => replies().length === 1);
+    expect(data(replies()[0]!)).toMatchObject({ content: "second", budgetSpent: true });
+  });
+
+  it("B7 two live jobs in one client: the refusal in job 1 does not mark job 2's reply", async () => {
+    const one = controlled();
+    const two = controlled();
+    toolAnswers.push(json(200, REFUSED));
+    const p1 = startLive(one, "t1");
+    [...head(TID), fr(3, "message", msg("one first"))].forEach(one.push);
+    await within(p1);
+    const p2 = startLive(two, "t2");
+    [...head(ID2), fr(3, "message", msg("two first"))].forEach(two.push);
+    const r2 = await within(p2);
+    expect(r2.turnId).toBe(ID2);
+    one.push(fr(4, "tool_request", { id: "c1", name: "list_vaults", arguments: "{}" }));
+    await until(() => results === 1);
+    two.push(fr(4, "message", msg("two second")));
+    await until(() => replies().some((e) => data(e).turnId === ID2));
+    expect(hasKey(replies().find((e) => data(e).turnId === ID2)!)).toBe(false);
+    one.push(fr(5, "message", msg("one second")));
+    await until(() => replies().some((e) => data(e).turnId === TID));
+    expect(data(replies().find((e) => data(e).turnId === TID)!)).toMatchObject({ budgetSpent: true });
+  });
+
+  it("B8 a budget_spent event alone does not mark a later live reply", async () => {
+    const post = controlled();
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", msg("first")), fr(4, "budget_spent", {}), fr(5, "message", msg("second"))].forEach(post.push);
+    await within(p);
+    await until(() => replies().length === 1);
+    expect(hasKey(replies()[0]!)).toBe(false);
+  });
+
+  it("B9 no refusal and no mark: no budgetSpent key at all, on the first and the later reply", async () => {
+    const post = controlled();
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", msg("first")), fr(4, "message", msg("second"))].forEach(post.push);
+    const first = await within(p);
+    expect(Object.prototype.hasOwnProperty.call(first, "budgetSpent")).toBe(false);
+    await until(() => replies().length === 1);
+    expect(hasKey(replies()[0]!)).toBe(false);
+  });
+
+  // ---- LC3 part A: holes of the first batch
+  it("A1 a later reply whose own frame says budgetSpent is marked, the next frame without it is not (sendTurn)", async () => {
+    const post = controlled();
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", msg("first"))].forEach(post.push);
+    await within(p);
+    post.push(fr(4, "message", { ...msg("second"), budgetSpent: true }) + fr(5, "message", msg("third")));
+    await until(() => replies().length === 2);
+    expect(data(replies()[0]!)).toMatchObject({ content: "second", budgetSpent: true });
+    expect(hasKey(replies()[1]!)).toBe(false);
+  });
+
+  it("A1b the same for attachTurn", async () => {
+    const a = client.attachTurn(TID, { thread: "t", onEvent: (e) => events.push(e) });
+    attachBody.push(fr(1, "turn_started", STARTED) + fr(2, "message", { ...msg("one"), budgetSpent: true }) + fr(3, "message", msg("two")));
+    await until(() => replies().length === 2);
+    expect(data(replies()[0]!)).toMatchObject({ content: "one", budgetSpent: true });
+    expect(hasKey(replies()[1]!)).toBe(false);
+    attachBody.push(fr(4, "turn_end", { code: 0, signal: null, reason: "finished" }));
+    attachBody.end();
+    await within(a.done);
+  });
+
+  it("A2 a refusal and the frame's own mark on one reply: the next reply has no key (the refusal is used up)", async () => {
+    const post = controlled();
+    toolAnswers.push(json(200, REFUSED));
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", msg("first"))].forEach(post.push);
+    await within(p);
+    post.push(fr(4, "tool_request", { id: "c1", name: "list_vaults", arguments: "{}" }));
+    await until(() => results === 1);
+    post.push(fr(5, "message", { ...msg("second"), budgetSpent: true }) + fr(6, "message", msg("third")));
+    await until(() => replies().length === 2);
+    expect(data(replies()[0]!)).toMatchObject({ content: "second", budgetSpent: true });
+    expect(hasKey(replies()[1]!)).toBe(false);
+  });
+
+  it("A3 a call made before the new message, refused only after the 202, does not mark the answer to the new message; a call of the new turn id does", async () => {
+    const post = controlled();
+    let release!: (r: Response) => void;
+    toolAnswers.push(new Promise<Response>((r) => { release = r; }));
+    claimQueue.push("old-turn");
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", msg("first"))].forEach(post.push);
+    await within(p);
+    post.push(fr(4, "tool_request", { id: "c1", name: "list_vaults", arguments: "{}" }));
+    await until(() => toolHits === 1);
+    await client.sendInput(TID, "go on");
+    const newId = (JSON.parse(inputBodies[0]!) as { platformTurnId: string }).platformTurnId;
+    release(json(200, REFUSED));
+    await until(() => results === 1);
+    post.push(fr(5, "message", msg("second")));
+    await until(() => replies().length === 1);
+    expect(hasKey(replies()[0]!)).toBe(false);
+    // A refusal of a call that carries the new platform turn id is a real one.
+    toolAnswers.push(json(200, REFUSED));
+    claimQueue.push(newId);
+    post.push(fr(6, "tool_request", { id: "c2", name: "list_vaults", arguments: "{}" }));
+    await until(() => results === 2);
+    post.push(fr(7, "message", msg("third")));
+    await until(() => replies().length === 2);
+    expect(data(replies()[1]!)).toMatchObject({ content: "third", budgetSpent: true });
+  });
+
+  // ---- LC3 part B: the stored session follows the live job
+  const KEY = `gilb.claude-code-session.${PRINCIPAL}.mode-code/t`;
+  const entry = () => JSON.parse(store.getItem(KEY) ?? "null") as { sessionId?: string; covers?: number; turnId?: string; seq?: number } | null;
+  const sm = (content: string, sessionId = "S1") => ({ ...msg(content), sessionId });
+  const rowsOf = (n: number) => Array.from({ length: n }, (_, i) => ({ role: i === n - 1 ? ("user" as const) : ("assistant" as const), content: `m${i}` }));
+  const nextTurnSession = async (messages: number) => {
+    const post = controlled();
+    posts.push(post);
+    const p = client.sendTurn(rowsOf(messages), { thread: "t", mode: "code", live: true, onEvent: () => undefined });
+    [...head("t-next"), fr(3, "message", sm("x", "S9"))].forEach(post.push);
+    await within(p);
+    return (JSON.parse(turnBodies[turnBodies.length - 1]!) as { sessionId?: string }).sessionId;
+  };
+
+  it("S1 a live job with three replies: the next turn (5 messages) resumes the session", async () => {
+    const post = controlled();
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", sm("1")), fr(4, "message", sm("2"))].forEach(post.push);
+    await within(p);
+    post.push(fr(5, "message", sm("3")));
+    await until(() => replies().length === 2);
+    expect(entry()).toMatchObject({ sessionId: "S1", covers: 4, turnId: TID, seq: 5 });
+    expect(await nextTurnSession(5)).toBe("S1");
+  });
+
+  it("S2 a reply, a sendInput and a reply: the next turn (6 messages) resumes", async () => {
+    const post = controlled();
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", sm("1"))].forEach(post.push);
+    await within(p);
+    post.push(fr(4, "message", sm("2")));
+    await until(() => replies().length === 1);
+    await client.sendInput(TID, "more");
+    post.push(fr(5, "message", sm("3")));
+    await until(() => replies().length === 2);
+    expect(await nextTurnSession(6)).toBe("S1");
+  });
+
+  it("S3 the first and the second reply in one chunk: the count is right", async () => {
+    const post = controlled();
+    const p = startLive(post);
+    post.push([...head(TID), fr(3, "message", sm("1")), fr(4, "message", sm("2")), fr(5, "message", sm("3"))].join(""));
+    await within(p);
+    await until(() => replies().length === 2);
+    expect(entry()).toMatchObject({ covers: 4, seq: 5 });
+  });
+
+  it("S4 a reload: a new client on the same store replays seq 4 and 5, of which 4 was counted: the count is right", async () => {
+    const post = controlled();
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", sm("1")), fr(4, "message", sm("2"))].forEach(post.push);
+    await within(p);
+    await until(() => replies().length === 1);
+    expect(entry()).toMatchObject({ covers: 3, seq: 4 });
+    const c2 = mk({ storage: store });
+    c2.save("s3cret");
+    const a = c2.attachTurn(TID, { after: 0, thread: "t", onEvent: () => undefined });
+    attachBody.push(head(TID).join("") + fr(3, "message", sm("1")) + fr(4, "message", sm("2")) + fr(5, "message", sm("3")));
+    await until(() => entry()?.seq === 5);
+    expect(entry()).toMatchObject({ covers: 4, seq: 5 });
+    attachBody.push(fr(6, "turn_end", { code: 0, signal: null, reason: "finished" }));
+    attachBody.end();
+    await within(a.done);
+  });
+
+  it("S5 sendInput 409 and a throw count nothing", async () => {
+    const post = controlled();
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", sm("1"))].forEach(post.push);
+    await within(p);
+    inputAnswer = () => json(409, { error: "ending", code: "TurnEnding" });
+    await client.sendInput(TID, "a");
+    inputAnswer = () => { throw new TypeError("network lost"); };
+    await expect(client.sendInput(TID, "b")).rejects.toThrow();
+    expect(entry()).toMatchObject({ covers: 2 });
+  });
+
+  it("S6 an entry forgotten during the job stays forgotten (reply and sendInput)", async () => {
+    const post = controlled();
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", sm("1"))].forEach(post.push);
+    await within(p);
+    store.removeItem(KEY);
+    post.push(fr(4, "message", sm("2")));
+    await until(() => replies().length === 1);
+    await client.sendInput(TID, "more");
+    expect(store.getItem(KEY)).toBeNull();
+  });
+
+  it("S7 a newer turn's entry is not changed by the old job's late frames or input", async () => {
+    const post = controlled();
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", sm("1"))].forEach(post.push);
+    await within(p);
+    const newer = JSON.stringify({ sessionId: "NEW", covers: 9, turnId: "t9", seq: 1 });
+    store.setItem(KEY, newer);
+    post.push(fr(4, "message", sm("2", "S2")));
+    await until(() => replies().length === 1);
+    await client.sendInput(TID, "more");
+    expect(store.getItem(KEY)).toBe(newer);
+  });
+
+  it("S8 a one-shot turn stores exactly what it stored before", async () => {
+    const post = controlled();
+    posts.push(post);
+    const p = client.sendTurn(MSGS, { thread: "t", mode: "code", onEvent: () => undefined });
+    post.push(fr(undefined, "start", { ok: true, turnId: "o1" }) + fr(undefined, "message", sm("done")));
+    post.end();
+    await within(p);
+    expect(store.getItem(KEY)).toBe(JSON.stringify({ sessionId: "S1", covers: 2 }));
+  });
+
+  it("S9 an empty message frame counts nothing", async () => {
+    const post = controlled();
+    const p = startLive(post);
+    [...head(TID), fr(3, "message", sm("1"))].forEach(post.push);
+    await within(p);
+    post.push(fr(4, "message", { ...msg("  "), sessionId: "S1" }));
+    await sleep(150);
+    expect(entry()).toMatchObject({ covers: 2, seq: 3 });
+  });
+});
