@@ -334,6 +334,17 @@ describe("live turn against the real bridge (stand-in CLI)", () => {
   });
 });
 
+/**
+ * Batch T1: a live sendTurn asks the bridge's hello first (liveTurns AND toolClaims) and claims each tool call. The stub bridges of these tests answer both here and pass
+ * every other request to the test's own script. (A3-11 scripts the hello itself and does not use this.)
+ */
+function claimingFetch(inner: (url: string, init?: RequestInit) => unknown) {
+  return async (url: string, init?: RequestInit) => {
+    if (url === `${STUB}/v1/hello`) return json(200, { bridge: "gilb-claude-code-bridge", build: "b", codeTurns: true, workspace: true, liveTurns: true, toolClaims: true });
+    if (url === `${STUB}/v1/tool-claim`) return json(200, { toolContext: { principal: PRINCIPAL, fields: { turnId: "plat-turn" }, userText: "go" }, texts: ["go"] });
+    return inner(url, init);
+  };
+}
 // ---------------------------------------------------------------------------------------------------- stub bridge: a script answers
 /** A response whose body the test feeds, ends or breaks. */
 function controlled() {
@@ -357,7 +368,7 @@ describe("live turn against a stub bridge", () => {
   let client: ClaudeCodeClient;
   beforeEach(() => {
     fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("fetch", claimingFetch(fetchMock));
     client = mk();
     client.save("s3cret");
     toCancel.length = 0;
@@ -575,7 +586,22 @@ describe("live turn against a stub bridge", () => {
     client.save("s3cret");
     expect(await client.sendInput(TID, "hi")).toEqual({ status: "sent" });
     expect(seen.at(-1)!.url).toBe(`${STUB}/v1/turns/${TID}/input`);
-    expect(JSON.parse(seen.at(-1)!.body)).toEqual({ text: "hi" });
+    expect(JSON.parse(seen.at(-1)!.body)).toEqual({ text: "hi", platformTurnId: expect.stringMatching(/^[A-Za-z0-9_-]{8,64}$/) });
+  });
+
+  // Spec: Background job runtime V2 Job.Survival — a message of the person is a new person turn for GilbPlatform (its 600 rounds count per turnId): each sendInput names a fresh platformTurnId in the platform's pattern.
+  it("L9d sendInput names a fresh platformTurnId (the platform's pattern) with every message, and never one that was used", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return json(202, { ok: true });
+    });
+    client.save("s3cret");
+    for (let i = 0; i < 5; i++) expect(await client.sendInput(TID, `m${i}`)).toEqual({ status: "sent" });
+    const ids = bodies.map((b) => b.platformTurnId as string);
+    expect(ids.every((x) => /^[A-Za-z0-9_-]{8,64}$/.test(x))).toBe(true);
+    expect(new Set(ids).size).toBe(5);
+    expect(bodies.map((b) => b.text)).toEqual(["m0", "m1", "m2", "m3", "m4"]); // the text is unchanged
   });
 
   // Spec: Background job runtime A13/B1 — live is for the person's own code turn only.
@@ -651,7 +677,7 @@ describe("Batch A3: Stop before the first frame, one turn_end, an older bridge",
   // Spec: Background job runtime — A3 `turn_end` closes a turn; the page gets exactly one.
   it("A3-7 an error frame and the bridge's own turn_end after it: onEvent gets exactly one turn_end", async () => {
     const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("fetch", claimingFetch(fetchMock));
     const client = mk();
     client.save("s3cret");
     fetchMock.mockImplementation(async (url: string) => {
@@ -668,7 +694,7 @@ describe("Batch A3: Stop before the first frame, one turn_end, an older bridge",
 
   it("A3-7b an old-style end (error, no turn_end): the client makes one, and a real one that comes later is dropped", async () => {
     const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("fetch", claimingFetch(fetchMock));
     const client = mk();
     client.save("s3cret");
     let reattach = 0;
@@ -694,7 +720,7 @@ describe("Batch A3: Stop before the first frame, one turn_end, an older bridge",
   // Spec: Background job runtime — an older bridge (0.5.2) ignores `live: true` and runs a one-shot turn: no `id:` lines, no /events route.
   it("A3-10 a live sendTurn against a bridge whose frames carry no ids behaves as a non-live turn: reply, no re-attach, no link / turn_gone / turn_end", async () => {
     const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("fetch", claimingFetch(fetchMock));
     const client = mk();
     client.save("s3cret");
     fetchMock.mockImplementation(async (url: string) => {
@@ -716,7 +742,7 @@ describe("Batch A3: Stop before the first frame, one turn_end, an older bridge",
 
   it("A3-10b the same older bridge answering with an error frame: sendTurn rejects with its text, no re-attach", async () => {
     const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("fetch", claimingFetch(fetchMock));
     const client = mk();
     client.save("s3cret");
     fetchMock.mockImplementation(async (url: string) => {
