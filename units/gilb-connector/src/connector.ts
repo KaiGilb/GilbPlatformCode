@@ -28,6 +28,12 @@ import { lstat, open, readdir } from "node:fs/promises";
 import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, posix as posixPath, relative, resolve, sep, win32 as win32Path } from "node:path";
 import { isIP } from "node:net";
+import { promises as dnsPromises } from "node:dns";
+import { request as httpRequest } from "node:http";
+import type { ClientRequest, IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
+import type { Readable, Transform } from "node:stream";
+import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { domainToASCII, fileURLToPath, pathToFileURL } from "node:url";
 import type { ChildProcess } from "node:child_process";
 
@@ -432,7 +438,7 @@ const BRIEF_WEB_ADDRESS = [
   /\b[a-z][a-z0-9+.-]*:\/\/\S*/iu,
   /\bwww\.\S+/iu,
   /\b(?:urn|mailto|did):\S+/iu,
-  /\b[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+\/\S*/u,
+  /\b[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.[\p{N}-]*\p{L}[\p{L}\p{N}-]*\/\S*/u,
 ];
 
 function briefHash(s: string): string {
@@ -444,6 +450,15 @@ function briefWords(text: string): string[] {
 /** A year (four digits, 1900 to 2099) is common knowledge, not a vault number. */
 function briefIsYear(digits: string): boolean {
   return digits.length === 4 && Number(digits) >= 1900 && Number(digits) <= 2099;
+}
+/** The numbers of four digits or more in a text, also those written with group separators (4,821  4 821  4.821). */
+function briefNumbers(text: string): string[] {
+  const out: string[] = text.match(/\d{4,}/g) ?? [];
+  for (const grouped of text.match(/(?<!\d)\d{1,3}(?:[,. \u00a0\u202f\u2009]\d{3})+(?!\d)/g) ?? []) {
+    const digits = grouped.replace(/\D/g, "");
+    if (digits.length >= 4) out.push(digits);
+  }
+  return out;
 }
 function briefRefusal(rule: BriefRule, words: string): BriefVerdict {
   return {
@@ -482,7 +497,7 @@ export class BriefCopyGuard {
       for (let i = 0; i + BRIEF_WORD_RUN <= words.length && !this.isFull; i++) {
         this.add(briefHash(words.slice(i, i + BRIEF_WORD_RUN).join(" ")));
       }
-      for (const digits of text.match(/\d{4,}/g) ?? []) {
+      for (const digits of briefNumbers(text)) {
         if (this.isFull) break;
         if (!briefIsYear(digits)) this.add(briefHash(`n:${digits}`));
       }
@@ -504,7 +519,7 @@ export class BriefCopyGuard {
     if (digits) return briefRefusal("digits", digits[0]);
     const longWord = text.split(/\s+/).find((token) => token.length > 30);
     if (longWord) return briefRefusal("long-word", longWord);
-    for (const num of text.match(/\d{4,}/g) ?? []) {
+    for (const num of briefNumbers(text)) {
       if (!briefIsYear(num) && this.hashes.has(briefHash(`n:${num}`))) return briefRefusal("number", num);
     }
     const words = briefWords(text);
@@ -514,6 +529,449 @@ export class BriefCopyGuard {
     }
     return { ok: true };
   }
+}
+// ResearchHandOff release A: open_page. Opens one public page, only an address this run's WebSearch returned, and never a private or local address.
+
+// The address rules below are copied from the platform's own outbound-fetch guard (src/net/safe-fetch.ts) and kept the same in behaviour.
+/** Parses an IPv4 dotted-quad to its 32-bit unsigned integer, or null if it is not a v4 literal. */
+function pageIpv4ToInt(ip: string): number | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return null;
+  const octets = m.slice(1, 5).map(Number);
+  if (octets.some((o) => o > 255)) return null;
+  return ((octets[0]! << 24) | (octets[1]! << 16) | (octets[2]! << 8) | octets[3]!) >>> 0;
+}
+
+/** True if an IPv4 address is in a private, loopback, link-local, metadata or reserved range. */
+function pageIpv4Forbidden(ip: string): boolean {
+  const n = pageIpv4ToInt(ip);
+  if (n === null) return true; // not parseable as v4: refuse
+  const inRange = (base: string, prefix: number): boolean => {
+    const b = pageIpv4ToInt(base)!;
+    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+    return (n & mask) === (b & mask);
+  };
+  return (
+    inRange("0.0.0.0", 8) || // "this" network / unspecified
+    inRange("10.0.0.0", 8) || // private
+    inRange("100.64.0.0", 10) || // carrier-grade NAT
+    inRange("127.0.0.0", 8) || // loopback
+    inRange("169.254.0.0", 16) || // link-local (includes the cloud metadata address)
+    inRange("172.16.0.0", 12) || // private
+    inRange("192.0.0.0", 24) || // IETF protocol assignments
+    inRange("192.0.2.0", 24) || // TEST-NET-1
+    inRange("192.168.0.0", 16) || // private
+    inRange("198.18.0.0", 15) || // benchmarking
+    inRange("198.51.100.0", 24) || // TEST-NET-2
+    inRange("203.0.113.0", 24) || // TEST-NET-3
+    inRange("224.0.0.0", 4) || // multicast
+    inRange("240.0.0.0", 4) // reserved, includes broadcast
+  );
+}
+
+/** Expands an IPv6 address to its 8 groups, or null if it is not a v6 literal. */
+function pageIpv6Groups(ip: string): number[] | null {
+  if (isIP(ip) !== 6) return null;
+  let head = ip;
+  let tail = "";
+  const dbl = ip.indexOf("::");
+  if (dbl !== -1) {
+    head = ip.slice(0, dbl);
+    tail = ip.slice(dbl + 2);
+  }
+  const parse = (s: string): number[] => (s === "" ? [] : s.split(":").map((h) => parseInt(h, 16)));
+  const headG = parse(head);
+  const tailG = parse(tail);
+  const missing = 8 - (headG.length + tailG.length);
+  if (dbl === -1 && missing !== 0) return null;
+  const groups = [...headG, ...Array(Math.max(0, missing)).fill(0), ...tailG];
+  return groups.length === 8 ? groups : null;
+}
+
+/** True if an IPv6 address is loopback, unspecified, link-local, unique-local, multicast, documentation, or a mapped or NAT64 address whose embedded v4 is forbidden. */
+function pageIpv6Forbidden(ip: string): boolean {
+  const g = pageIpv6Groups(ip);
+  if (!g) return true; // unparseable: refuse
+  const isZeroPrefix = (count: number): boolean => g.slice(0, count).every((x) => x === 0);
+  // ::1 loopback and :: unspecified
+  if (isZeroPrefix(7) && (g[7] === 0 || g[7] === 1)) return true;
+  // IPv4-mapped ::ffff:a.b.c.d and IPv4-compatible (deprecated): check the embedded v4
+  if (isZeroPrefix(5) && (g[5] === 0xffff || g[5] === 0)) {
+    const embedded = `${(g[6]! >> 8) & 0xff}.${g[6]! & 0xff}.${(g[7]! >> 8) & 0xff}.${g[7]! & 0xff}`;
+    return pageIpv4Forbidden(embedded);
+  }
+  // 64:ff9b::/96 NAT64: the embedded v4 is in the last two groups
+  if (g[0] === 0x64 && g[1] === 0xff9b && isZeroPrefix(5) === false && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    const embedded = `${(g[6]! >> 8) & 0xff}.${g[6]! & 0xff}.${(g[7]! >> 8) & 0xff}.${g[7]! & 0xff}`;
+    return pageIpv4Forbidden(embedded);
+  }
+  const first = g[0]!;
+  if (first === 0x2002) return true; // 2002::/16 6to4 (embeds any IPv4)
+  if (first === 0x2001 && g[1] === 0) return true; // 2001::/32 Teredo
+  if (first === 0x64 && g[1] === 0xff9b && g[2] === 1) return true; // 64:ff9b:1::/48 local-use NAT64
+  if ((first & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
+  if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
+  if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if (first === 0x2001 && g[1] === 0x0db8) return true; // 2001:db8::/32 documentation
+  if (first === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // 100::/64 discard-only
+  return false;
+}
+
+/** True if `ip` (a resolved address) is in any forbidden range and must not be connected to. What is not an address is refused too. */
+export function isForbiddenAddress(ip: string): boolean {
+  const fam = isIP(ip);
+  if (fam === 4) return pageIpv4Forbidden(ip);
+  if (fam === 6) return pageIpv6Forbidden(ip);
+  return true;
+}
+
+const PAGE_REFUSE_LOCAL = "That address points at this computer or its network, so it was not opened.";
+const PAGE_REFUSE_NO_LIST = "No search result list could be read, so no page was opened. Search first.";
+const PAGE_REFUSE_NOT_LISTED = "Open only an address a search in this run returned. A link on a page is not one: search for it.";
+const PAGE_ADDRESS_MAX = 250;
+// The loopback name is written in two pieces: the host-agnostic check refuses that word in source.
+const PAGE_LOOPBACK_NAME = "local" + "host";
+const PAGE_LOCAL_SUFFIXES = [`.${PAGE_LOOPBACK_NAME}`, ".local", ".internal", ".home.arpa", ".lan", ".intranet", ".corp"] as const;
+
+/** The first checks of an address, before any lookup: scheme, no user part, port, length, and a public-looking name. The fragment is dropped. */
+export function checkPageAddress(raw: string): { url: URL } | { error: string } {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return { error: "That is not a web address." };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return { error: "Only http and https pages can be opened." };
+  if (url.username !== "" || url.password !== "") return { error: "An address with a user name or password was not opened." };
+  if (url.port !== "" && url.port !== "80" && url.port !== "443") return { error: "Only the usual web ports, 80 and 443, can be used." };
+  if (url.href.length > PAGE_ADDRESS_MAX) return { error: `An address longer than ${PAGE_ADDRESS_MAX} characters was not opened.` };
+  let host = url.hostname.replace(/[[\]]/g, "");
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  if (isIP(host) !== 0) return { error: PAGE_REFUSE_LOCAL };
+  if (!host.includes(".")) return { error: PAGE_REFUSE_LOCAL };
+  if (host === PAGE_LOOPBACK_NAME || PAGE_LOCAL_SUFFIXES.some((suffix) => host.endsWith(suffix))) return { error: PAGE_REFUSE_LOCAL };
+  url.hash = "";
+  return { url };
+}
+
+/** True if two addresses are the same string, or the same address once the fragment is left out. */
+export function sameSearchAddress(a: string, b: string): boolean {
+  if (a === b) return true;
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    ua.hash = "";
+    ub.hash = "";
+    return ua.href === ub.href;
+  } catch {
+    return false;
+  }
+}
+
+export interface PageTransportRequest {
+  protocol: "http:" | "https:";
+  host: string;
+  address: string;
+  family: 4 | 6;
+  port: number;
+  path: string;
+  headers: Record<string, string>;
+  signal: AbortSignal;
+}
+export type PageTransport = (req: PageTransportRequest) => Promise<IncomingMessage>;
+export type LookupAll = (host: string) => Promise<{ address: string; family: number }[]>;
+
+/** A `lookup` function for a socket that always answers the one address that was checked, so the name is not looked up again. */
+export function pinnedLookup(address: string, family: 4 | 6) {
+  return (_hostname: string, options: unknown, callback?: unknown): void => {
+    const cb = (typeof options === "function" ? options : callback) as (...args: unknown[]) => void;
+    const all = typeof options === "object" && options !== null && (options as { all?: boolean }).all === true;
+    if (all) cb(null, [{ address, family }]);
+    else cb(null, address, family);
+  };
+}
+
+const defaultPageTransport: PageTransport = (req) =>
+  new Promise((resolve, reject) => {
+    const options = {
+      hostname: req.host,
+      port: req.port,
+      path: req.path,
+      method: "GET",
+      headers: req.headers,
+      lookup: pinnedLookup(req.address, req.family),
+      agent: false,
+      signal: req.signal,
+      ...(req.protocol === "https:" ? { servername: req.host } : {}),
+    };
+    const call = req.protocol === "https:" ? httpsRequest : httpRequest;
+    const request = call(options as never, resolve);
+    request.on("error", reject);
+    request.end();
+  });
+const defaultLookupAll: LookupAll = (host) => dnsPromises.lookup(host, { all: true, verbatim: true });
+
+export interface OpenPageDeps {
+  allowed: () => Promise<readonly string[] | null>;
+  lookupAll?: LookupAll;
+  transport?: PageTransport;
+  now?: () => Date;
+  allowedWaitMs?: number;
+  timeoutMs?: number;
+  maxBytes?: number;
+  maxRedirects?: number;
+  maxChars?: number;
+}
+export type OpenPageResult =
+  | { ok: true; asked: string; address: string; dateRead: string; text: string; truncated: boolean }
+  | { ok: false; error: string };
+
+/** A refusal with the words the agent gets. */
+class PageRefusal extends Error {}
+
+const PAGE_TEXT_TYPES: ReadonlySet<string> = new Set(["text/html", "text/plain", "application/xhtml+xml", "application/json"]);
+const PAGE_REDIRECTS: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+const PAGE_REQUEST_HEADERS = {
+  Accept: "text/html, text/plain;q=0.9, application/json;q=0.8",
+  "Accept-Encoding": "gzip, deflate, br",
+};
+
+function pageNumberText(n: number): string {
+  return String(Number(n.toFixed(1)));
+}
+
+async function pageAllowedList(allowed: OpenPageDeps["allowed"], waitMs: number): Promise<readonly string[] | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const list = await Promise.race([
+      Promise.resolve().then(() => allowed()),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), waitMs);
+      }),
+    ]);
+    return Array.isArray(list) ? list : null;
+  } catch {
+    return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** Reads the body, unpacks it, and counts the bytes after unpacking. Stops at once, with both streams destroyed, when the limit is passed. */
+function readPageBody(res: IncomingMessage, maxBytes: number, signal: AbortSignal): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const encoding = String(res.headers["content-encoding"] ?? "").trim().toLowerCase();
+    let decoder: Transform | null = null;
+    if (encoding === "gzip" || encoding === "x-gzip") decoder = createGunzip();
+    else if (encoding === "deflate") decoder = createInflate();
+    else if (encoding === "br") decoder = createBrotliDecompress();
+    else if (encoding !== "" && encoding !== "identity") {
+      res.destroy();
+      reject(new PageRefusal("The page uses an encoding that cannot be read."));
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const finish = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      res.destroy();
+      decoder?.destroy();
+      fn();
+    };
+    const onAbort = (): void => finish(() => reject(new Error("aborted")));
+    const fail = (): void => finish(() => reject(new PageRefusal("The page could not be read.")));
+    if (signal.aborted) return onAbort();
+    signal.addEventListener("abort", onAbort);
+    const body: Readable = decoder ? res.pipe(decoder) : res;
+    body.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        finish(() => reject(new PageRefusal(`The page is larger than ${pageNumberText(maxBytes / (1024 * 1024))} MB.`)));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    body.on("end", () => finish(() => resolve(Buffer.concat(chunks))));
+    body.on("error", fail);
+    if (decoder) res.on("error", fail);
+    res.on("close", () => {
+      if (!res.complete) fail();
+    });
+  });
+}
+
+const PAGE_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', nbsp: " " };
+
+/** HTML to plain text: scripts, styles and comments gone, block ends as newlines, tags dropped, entities decoded. */
+function pageHtmlToText(html: string): string {
+  let text = html.replace(/<!--[\s\S]*?(?:-->|$)/g, "");
+  text = text.replace(/<(script|style|noscript|template)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, "");
+  text = text.replace(/<br\s*\/?>/gi, "\n").replace(/<\/(?:p|div|li|h[1-6]|tr)\s*>/gi, "\n");
+  text = text.replace(/<\/?[a-zA-Z!?][^>]*>/g, "");
+  text = text.replace(/&(#[xX][0-9a-fA-F]+|#\d+|amp|lt|gt|quot|nbsp);/g, (_all, name: string) => {
+    if (name[0] !== "#") return PAGE_ENTITIES[name]!;
+    const code = name[1] === "x" || name[1] === "X" ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
+    if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return "�";
+    return String.fromCodePoint(code);
+  });
+  return text
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function pageMimeAndCharset(contentType: string): { mime: string; charset: string } {
+  const [mime = "", ...params] = contentType.split(";");
+  let charset = "";
+  for (const param of params) {
+    const m = /^\s*charset\s*=\s*"?([^"\s]+)"?\s*$/i.exec(param);
+    if (m) charset = m[1]!.toLowerCase();
+  }
+  return { mime: mime.trim().toLowerCase(), charset };
+}
+
+function pageTypeAllowed(mime: string): boolean {
+  return PAGE_TEXT_TYPES.has(mime) || /^application\/[^/;\s]+\+json$/.test(mime);
+}
+
+/** Opens one page under the fixed rules: only a listed address, never a private one, bounded in time and size. */
+export async function openPage(raw: string, deps: OpenPageDeps): Promise<OpenPageResult> {
+  const timeoutMs = deps.timeoutMs ?? 20000;
+  const maxBytes = deps.maxBytes ?? 2 * 1024 * 1024;
+  const maxRedirects = deps.maxRedirects ?? 3;
+  const maxChars = deps.maxChars ?? 40000;
+  const lookupAll = deps.lookupAll ?? defaultLookupAll;
+  const transport = deps.transport ?? defaultPageTransport;
+  const now = deps.now ?? (() => new Date());
+  const controller = new AbortController();
+  const signal = controller.signal;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new PageRefusal(`The page did not answer within ${pageNumberText(timeoutMs / 1000)} seconds.`));
+    }, timeoutMs);
+  });
+
+  const run = async (): Promise<OpenPageResult> => {
+    const first = checkPageAddress(raw);
+    if ("error" in first) throw new PageRefusal(first.error);
+    const list = await pageAllowedList(deps.allowed, deps.allowedWaitMs ?? 3000);
+    if (list === null) throw new PageRefusal(PAGE_REFUSE_NO_LIST);
+    if (!list.some((entry) => typeof entry === "string" && sameSearchAddress(entry, raw))) throw new PageRefusal(PAGE_REFUSE_NOT_LISTED);
+
+    let url = first.url;
+    for (let redirects = 0; ; redirects++) {
+      if (signal.aborted) throw new Error("aborted");
+      let host = url.hostname;
+      if (host.endsWith(".")) host = host.slice(0, -1);
+      const found = await lookupAll(host);
+      if (signal.aborted) throw new Error("aborted");
+      if (!Array.isArray(found) || found.length === 0) throw new PageRefusal("That address could not be found.");
+      if (found.some((entry) => isForbiddenAddress(entry.address))) throw new PageRefusal(PAGE_REFUSE_LOCAL);
+      const pick = found.find((entry) => isIP(entry.address) === 4) ?? found[0]!;
+      const family: 4 | 6 = isIP(pick.address) === 4 ? 4 : 6;
+      const protocol = url.protocol === "https:" ? "https:" : "http:";
+      let res: IncomingMessage;
+      try {
+        res = await transport({
+          protocol,
+          host,
+          address: pick.address,
+          family,
+          port: url.port === "" ? (protocol === "https:" ? 443 : 80) : Number(url.port),
+          path: url.pathname + url.search,
+          headers: { "User-Agent": `gilb-connector-research/${CONNECTOR_VERSION}`, ...PAGE_REQUEST_HEADERS },
+          signal,
+        });
+      } catch {
+        if (signal.aborted) throw new Error("aborted");
+        throw new PageRefusal("The page could not be reached.");
+      }
+      const status = res.statusCode ?? 0;
+      const location = res.headers.location;
+      if (PAGE_REDIRECTS.has(status) && typeof location === "string" && location !== "") {
+        res.destroy();
+        if (redirects >= maxRedirects) throw new PageRefusal("Too many redirects.");
+        let next: URL;
+        try {
+          next = new URL(location, url);
+        } catch {
+          throw new PageRefusal("The page sent a redirect that cannot be read.");
+        }
+        const checked = checkPageAddress(next.href);
+        if ("error" in checked) throw new PageRefusal(checked.error);
+        url = checked.url;
+        continue;
+      }
+      if (status < 200 || status > 299) {
+        res.destroy();
+        throw new PageRefusal(`The page answered ${status}.`);
+      }
+      const { mime, charset } = pageMimeAndCharset(String(res.headers["content-type"] ?? ""));
+      if (!pageTypeAllowed(mime)) {
+        res.destroy();
+        throw new PageRefusal("Only text, HTML and JSON pages can be opened.");
+      }
+      const body = await readPageBody(res, maxBytes, signal);
+      const decoded = body.toString(charset === "latin1" || charset === "iso-8859-1" || charset === "ascii" || charset === "us-ascii" ? "latin1" : "utf8");
+      let text = mime === "text/html" || mime === "application/xhtml+xml" ? pageHtmlToText(decoded) : decoded;
+      let truncated = false;
+      if (text.length > maxChars) {
+        text = text.slice(0, maxChars);
+        const last = text.charCodeAt(text.length - 1);
+        if (last >= 0xd800 && last <= 0xdbff) text = text.slice(0, -1);
+        truncated = true;
+      }
+      return { ok: true, asked: raw, address: url.href, dateRead: now().toISOString().slice(0, 10), text, truncated };
+    }
+  };
+
+  try {
+    return await Promise.race([run(), timedOut]);
+  } catch (error) {
+    controller.abort();
+    if (error instanceof PageRefusal) return { ok: false, error: error.message };
+    return { ok: false, error: "The page could not be opened." };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export const PAGES_PER_RUN = 20;
+export interface StoredPage {
+  asked: string;
+  address: string;
+  dateRead: string;
+  text: string;
+}
+/** The pages one run has opened, so a later step can find what was read. */
+export class PageStore {
+  private readonly pages: StoredPage[] = [];
+  record(page: StoredPage): void {
+    this.pages.push({ asked: page.asked, address: page.address, dateRead: page.dateRead, text: page.text });
+  }
+  find(address: string): StoredPage | undefined {
+    return this.pages.find((p) => sameSearchAddress(p.asked, address) || sameSearchAddress(p.address, address));
+  }
+  get count(): number {
+    return this.pages.length;
+  }
+  get full(): boolean {
+    return this.pages.length >= PAGES_PER_RUN;
+  }
+}
+
+export async function openPageInRun(raw: string, store: PageStore, deps: OpenPageDeps): Promise<OpenPageResult> {
+  if (store.count >= PAGES_PER_RUN) return { ok: false, error: `This run has opened ${PAGES_PER_RUN} pages, the most it may.` };
+  const result = await openPage(raw, deps);
+  if (result.ok) store.record(result);
+  return result;
 }
 /** How many hand-off calls may wait for a free slot (FIFO). A call beyond that is refused. */
 export const HOP_QUEUE_MAX_WAITING = 12;

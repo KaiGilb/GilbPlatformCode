@@ -339,3 +339,41 @@ describe("Brief.FalseRefusals", () => {
     expect(refusedList.length).toBeLessThanOrEqual(2);
   });
 });
+
+describe("Brief.PartFixes", () => {
+  const passes = (q, g = new BriefCopyGuard()) => expect(g.check(ok(good(q)))).toEqual({ ok: true });
+  const guardWith = (...texts) => {
+    const g = new BriefCopyGuard();
+    for (const t of texts) g.remember(t);
+    return g;
+  };
+  const refusedNumber = (g, q) => {
+    const v = g.check(ok(good(q)));
+    expect(v.ok).toBe(false);
+    expect(v.rule).toBe("number");
+  };
+  const refusedWeb = (q) => {
+    const v = new BriefCopyGuard().check(ok(good(q)));
+    expect(v.ok).toBe(false);
+    expect(v.rule).toBe("web-address");
+  };
+  describe("web address needs a letter in the last label", () => {
+    it("apps rated above 4.5/5 passes", () => passes("Which apps are rated above 4.5/5 by users?"));
+    it("release v1.2/2 passes", () => passes("Which changes came with release v1.2/2 of the tool?"));
+    it("example.com/pricing is still refused", () => refusedWeb("What is on example.com/pricing today?"));
+    it("docs.vendor.io/api is still refused", () => refusedWeb("Where is docs.vendor.io/api described?"));
+  });
+  describe("numbers with group separators", () => {
+    it("answer '4,821 NOK' and brief 4821 is refused as number", () => refusedNumber(guardWith("It costs 4,821 NOK per year."), "Is 4821 a usual sum?"));
+    it("answer 4821 and brief '4 821' is refused as number", () => refusedNumber(guardWith("It costs 4821 NOK per year."), "Is 4 821 a usual sum?"));
+    it("answer 4821 and brief with a no-break space is refused as number", () => refusedNumber(guardWith("It costs 4821 NOK per year."), "Is 4 821 a usual sum?"));
+    it("answer 4821 and brief with a dot group is refused as number", () => refusedNumber(guardWith("It costs 4821 NOK per year."), "Is 4.821 a usual sum?"));
+    it("a grouped year is free", () => passes("Was 1,999 a good year?", guardWith("Founded in 1,999 or so.")));
+    it("answer 4821 and brief '48 21' still passes", () => passes("Is 48 21 NOK a typical sum?", guardWith("It costs 4821 NOK per year.")));
+    it("a group inside a longer number is not a number of its own: 12345 678 stores 12345 only", () => passes("Is 345678 a usual sum?", guardWith("Ids 12345 678 here")));
+    it("a group followed by one more digit is not a group: 4 8212 does not store 4821", () => passes("Is 4821 a usual sum?", guardWith("Cost 4 8212 total")));
+    it("answer '1.5 kW' stores nothing new", () => {
+      expect(guardWith("It uses 1.5 kW").size).toBe(0);
+    });
+  });
+});
