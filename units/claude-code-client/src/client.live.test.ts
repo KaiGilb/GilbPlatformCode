@@ -586,7 +586,22 @@ describe("live turn against a stub bridge", () => {
     client.save("s3cret");
     expect(await client.sendInput(TID, "hi")).toEqual({ status: "sent" });
     expect(seen.at(-1)!.url).toBe(`${STUB}/v1/turns/${TID}/input`);
-    expect(JSON.parse(seen.at(-1)!.body)).toEqual({ text: "hi" });
+    expect(JSON.parse(seen.at(-1)!.body)).toEqual({ text: "hi", platformTurnId: expect.stringMatching(/^[A-Za-z0-9_-]{8,64}$/) });
+  });
+
+  // Spec: Background job runtime V2 Job.Survival — a message of the person is a new person turn for GilbPlatform (its 600 rounds count per turnId): each sendInput names a fresh platformTurnId in the platform's pattern.
+  it("L9d sendInput names a fresh platformTurnId (the platform's pattern) with every message, and never one that was used", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return json(202, { ok: true });
+    });
+    client.save("s3cret");
+    for (let i = 0; i < 5; i++) expect(await client.sendInput(TID, `m${i}`)).toEqual({ status: "sent" });
+    const ids = bodies.map((b) => b.platformTurnId as string);
+    expect(ids.every((x) => /^[A-Za-z0-9_-]{8,64}$/.test(x))).toBe(true);
+    expect(new Set(ids).size).toBe(5);
+    expect(bodies.map((b) => b.text)).toEqual(["m0", "m1", "m2", "m3", "m4"]); // the text is unchanged
   });
 
   // Spec: Background job runtime A13/B1 — live is for the person's own code turn only.

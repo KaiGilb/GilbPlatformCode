@@ -79,6 +79,11 @@ interface PendingCall {
   claimedBy?: string;
   /** The page's own random id of the claim that won (POST /v1/tool-claim `claimId`), so the same page asking again with it (its answer was lost) gets the same 200. */
   claimId?: string;
+  /**
+   * Live turn with a tool context only: the platform turnId that was the job's CURRENT one when the CLI made this call (not when a page claims it). A claim hands out
+   * this one, so a call, the hand-off it opens and that hand-off's later calls always run under one platform turnId, whatever message arrived in between.
+   */
+  platformTurnId?: string;
 }
 /** One issued pairing secret, kept by the hash of the secret. */
 /**
@@ -93,6 +98,11 @@ interface Pairing {
   relayKey: string | null;
   /** 0.5.0: the origin the bridge window said it saw (X-Relay-Origin) when a relay pairing was made. */
   attestedOrigin: string | null;
+}
+/** What the bridge needs of its caffeinate child: stop it, and hear that it failed or ended. */
+export interface KeepAwakeChild {
+  kill(signal?: NodeJS.Signals | number): boolean;
+  on(event: "error" | "exit", listener: (...args: any[]) => void): unknown;
 }
 /** A row of the pairings file, before it is checked. */
 type PairingRow = { hash?: unknown; origin?: unknown; authOrigin?: unknown; principalHash?: unknown; issued?: unknown; lastUsed?: unknown; kind?: unknown; relayKey?: unknown; attestedOrigin?: unknown } | null;
@@ -2537,6 +2547,8 @@ const PARENT_CALL_ID = /^[0-9a-f]{16}$/;
 const CLIENT_REF = /^[A-Za-z0-9_-]{16,64}$/;
 /** A page object's own random id (POST /v1/turn `pageId`, GET events `page=`, POST /v1/tool-claim): the same spelling as a clientRef. */
 const PAGE_ID = CLIENT_REF;
+/** The platform's TURN_ID_PATTERN (GilbPlatform src/ai/claude-code-turns.ts): what a turnId may look like. */
+const PLATFORM_TURN_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 /**
  * Checks the `toolContext` a page posts with a live turn: exactly the keys principal, fields and userText, the fields turnId (required), contentVaultIds, agent and
@@ -2936,6 +2948,93 @@ export function installProcessHandlers(bridge: { close(): Promise<void>; killAll
   proc.on("exit", onExit);
   return () => { for (const sg of sigs) proc.off(sg, stop); proc.off("exit", onExit); };
 }
+/** The socket error codes a bridge lives through (see {@link isSurvivableSocketError}). */
+const SOCKET_ERROR_CODES = new Set(["ECONNRESET", "EPIPE", "ECONNABORTED", "ETIMEDOUT"]);
+/**
+ * Is this a plain socket error that Node raised from one of its own net, http or tls objects, with no 'error' listener on it?
+ * WHY not just the code: a bug of ours that throws an error with `code = "ECONNRESET"` must still end the process, so the test is the stack too:
+ * a socket error born inside Node has ONLY Node frames (`node:internal/stream_base_commons`, `node:_http_client`, `node:net`, ...), while anything thrown from
+ * bridge code has a frame in a file. ETIMEDOUT is taken only with a `syscall` (a connect or read that really timed out), never a message somebody made.
+ * @param err The thrown value.
+ * @returns True when the bridge may log it and go on.
+ */
+export function isSurvivableSocketError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const e = err as { code?: unknown; syscall?: unknown; stack?: unknown };
+  if (typeof e.code !== "string" || !SOCKET_ERROR_CODES.has(e.code)) return false;
+  if (e.code === "ETIMEDOUT" && typeof e.syscall !== "string") return false;
+  if (typeof e.stack !== "string") return false;
+  const frames = e.stack.split("\n").filter((l) => /^\s+at /.test(l));
+  return frames.length > 0 && frames.every((l) => l.includes("node:"));
+}
+/**
+ * An error as it may be written to the log: control characters out (the bridge's own cleaning, per line, so a stack keeps its lines), and everything that looks
+ * like a secret replaced: the values in `secrets`, long hex runs (every pairing secret and token the bridge makes is hex), `Bearer ...`, `token=...`-style pairs,
+ * JWT-shaped and `sk-`/`gh?_` tokens, and any 40+ character run of letters, digits, `-` and `_`. Pattern based: it keeps a stack readable, it does not prove nothing leaks.
+ * @param err The thrown value (an Error, or anything).
+ * @param secrets Exact values to take out first (the control token).
+ * @returns Name, message and stack, at most 4000 characters.
+ */
+export function errorForLog(err: unknown, secrets: readonly string[] = []): string {
+  let text: string;
+  if (err instanceof Error || (typeof err === "object" && err !== null && typeof (err as { stack?: unknown }).stack === "string")) {
+    const e = err as { name?: unknown; message?: unknown; stack?: unknown };
+    text = String(e.stack ?? `${String(e.name)}: ${String(e.message)}`);
+  } else {
+    text = `non-error value (${typeof err}): ${typeof err === "string" ? err : (() => { try { return JSON.stringify(err) ?? String(err); } catch { return String(err); } })()}`;
+  }
+  for (const s of secrets) if (s.length >= 8) text = text.split(s).join("[secret]");
+  text = text
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{6,}/gi, "$1 [secret]")
+    .replace(/\b(token|secret|password|passwd|authorization|api[_-]?key|x-bridge-secret|cookie)(["']?\s*[:=]\s*["']?)[^\s"',;&]+/gi, "$1$2[secret]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]+/g, "[secret]")
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}/g, "[secret]")
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "[secret]")
+    .replace(/\b[0-9a-fA-F]{32,}\b/g, "[secret]")
+    .replace(/[A-Za-z0-9_-]{40,}/g, "[secret]");
+  const clean = text.split("\n").map(cleanForLog).join("\n");
+  return clean.length > 4000 ? `${clean.slice(0, 4000)}...` : clean;
+}
+/** How often the same socket error code is written to the log. */
+export const SOCKET_ERROR_LOG_EVERY_MS = 60_000;
+/**
+ * The crash net of a bridge started as a program (main(), the `run` mode; never createBridge, so tests and hosts that embed the bridge keep Node's own behaviour).
+ * Before: no uncaughtException or unhandledRejection handler, so ONE stray error (a socket nobody listened to) ended the process and every running job.
+ * - A plain socket error ({@link isSurvivableSocketError}) is logged, at most once a minute per code (the count of the ones held back is added to the next line), and the bridge goes on.
+ * - Anything else is logged with its name and stack ({@link errorForLog}) and the process ends with exit code 1, as an uncaught error did before, so the supervisor restarts it.
+ *   `process.exit` runs the 'exit' handlers, so installProcessHandlers' killAllSync still ends the live groups: a crash ends the jobs exactly as it did, it only says why first.
+ * @returns A function that takes the handlers off again (tests).
+ */
+export function installCrashNet(o: { proc?: NodeJS.Process; log: (line: string) => void; errLog?: (text: string) => void; now?: () => number; secrets?: () => readonly string[] }): () => void {
+  const proc = o.proc ?? process;
+  const now = o.now ?? Date.now;
+  const errLog = o.errLog ?? ((t: string) => { try { fs.writeSync(2, `${t}\n`); } catch { console.error(t); } });
+  const last = new Map<string, number>();
+  const held = new Map<string, number>();
+  let dying = false;
+  const handle = (kind: "uncaughtException" | "unhandledRejection") => (err: unknown) => {
+    if (dying) return;
+    if (isSurvivableSocketError(err)) {
+      const code = String((err as { code: string }).code);
+      const t = now();
+      const prev = last.get(code);
+      if (prev !== undefined && t - prev < SOCKET_ERROR_LOG_EVERY_MS) { held.set(code, (held.get(code) ?? 0) + 1); return; }
+      last.set(code, t);
+      const more = held.get(code) ?? 0;
+      held.delete(code);
+      o.log(`socket error ${cleanForLog(code)} (${kind}) survived; the bridge goes on${more > 0 ? `; ${more} more of this code in the last minute were not written` : ""}`);
+      return;
+    }
+    dying = true;
+    try { errLog(`\nThe bridge stopped: ${kind}\n${errorForLog(err, o.secrets?.() ?? [])}\n`); } catch { /* the exit below is what counts */ }
+    proc.exit(1);
+  };
+  const onException = handle("uncaughtException");
+  const onRejection = handle("unhandledRejection");
+  proc.on("uncaughtException", onException);
+  proc.on("unhandledRejection", onRejection);
+  return () => { proc.off("uncaughtException", onException); proc.off("unhandledRejection", onRejection); };
+}
 /** `--uninstall`: forget the saved mode and its history markers (no file = folder, and a later `--install --full-access` seeds again) and clear the ON counters. Never throws. */
 export function clearAccessFile(stateDir: string): void {
   try {
@@ -3242,6 +3341,11 @@ export interface BridgeOptions {
   exit?: ((code: number) => void) | undefined;
   /** TEST-ONLY, undocumented: log the raw arguments object `bridge_approve` receives (the probe prints it). Off otherwise: it holds tool inputs. */
   logApproveArgs?: boolean | undefined;
+  /**
+   * macOS only: keep the Mac from idle sleep while a live code job runs (a child `/usr/bin/caffeinate -i -w <bridge pid>`). TEST-ONLY: `spawn` replaces the real one
+   * (it gets the program and its arguments and returns something with `kill` and `on`); `platform` is the platform it is judged for (default this process's).
+   */
+  keepAwake?: { spawn?: ((cmd: string, args: string[]) => KeepAwakeChild) | undefined; platform?: string | undefined } | undefined;
   /** TEST-ONLY: lower the preview copy caps (files, bytes) so the too-large answers can be tested without a huge fixture. */
   previewLimits?: { maxFiles?: number; maxBytes?: number } | undefined;
 }
@@ -4041,6 +4145,45 @@ export function createBridge(opts: BridgeOptions = {}) {
    * exits. The guard (codeChildAlive) holds a folder that matches either key.
    */
   const liveFolder = new Map<number, { path: string; id: string }>();
+  /**
+   * Keep the Mac awake while a live code job runs (macOS only; a closed lid still sleeps, only IDLE sleep is held off).
+   * One `caffeinate -i -w <bridge pid>` child for all live jobs: started with the first, stopped with the last (finish() of each live turn, Stop and a bridge close
+   * included). `-w` makes caffeinate leave by itself when this process is gone, so a crash or a SIGKILL cannot leave it holding the Mac awake; killAllSync also
+   * stops it. A missing or failing caffeinate is logged once and nothing else changes; it is not started again for the rest of this bridge's life.
+   */
+  const awakeJobs = new Set<string>();
+  let awakeChild: KeepAwakeChild | null = null;
+  let awakeFailed = false;
+  const keepAwakeSpawn = opts.keepAwake?.spawn ?? ((cmd: string, args: string[]): KeepAwakeChild => spawn(cmd, args, { stdio: "ignore" }));
+  const keepAwakeOn = (opts.keepAwake?.platform ?? platform) === "darwin";
+  const stopAwake = () => {
+    const c = awakeChild;
+    awakeChild = null;
+    if (c) { try { c.kill("SIGTERM"); } catch { /* already gone */ } }
+  };
+  const awakeProblem = (why: string) => {
+    if (awakeFailed) return;
+    awakeFailed = true;
+    log(`keep-awake: caffeinate did not run (${cleanForLog(why)}); the Mac may sleep during a long job`);
+  };
+  const awakeAcquire = (id: string) => {
+    awakeJobs.add(id);
+    if (!keepAwakeOn || awakeChild || awakeFailed) return;
+    try {
+      const c = keepAwakeSpawn("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)]);
+      awakeChild = c;
+      c.on("error", (e: unknown) => { if (awakeChild === c) awakeChild = null; awakeProblem((e as ErrLike)?.message ?? String(e)); });
+      // caffeinate ends only when we stop it or this process is gone: an exit while a job runs is a failure, said once
+      c.on("exit", (code: unknown, signal: unknown) => { if (awakeChild === c) { awakeChild = null; awakeProblem(`it exited early with ${signal ? `signal ${String(signal)}` : `code ${String(code)}`}`); } });
+    } catch (e) {
+      awakeChild = null;
+      awakeProblem((e as ErrLike)?.message ?? String(e));
+    }
+  };
+  const awakeRelease = (id: string) => {
+    awakeJobs.delete(id);
+    if (awakeJobs.size === 0) stopAwake();
+  };
   /**
    * A folder's real path as the one-turn guard compares it: `realpath.native`, which also gives the on-disk spelling of a case-insensitive disk.
    * A folder that cannot be read (deleted, or renamed away) keeps its spelling through `path.resolve`, so it can still match a stored path.
@@ -5102,7 +5245,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       }, TOOL_WAIT_MS);
       const call: PendingCall = { resolve: fulfill, reject: fail, name, rpcId };
       turn.pending.set(id, call);
-      if (turn.live?.toolCtx) call.args = args;
+      if (turn.live?.toolCtx) { call.args = args; call.platformTurnId = turn.live.toolCtx.fields.turnId; }
       turn.send("tool_request", { id, name, arguments: args });
       if (turn.live?.toolCtx) call.seq = turn.live.log.last;
     });
@@ -5886,6 +6029,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       parent.handoffCount += 1;
     }
     turns.set(turn.id, turn);
+    if (turn.live) awakeAcquire(turn.id);
     res.writeHead(200, {
       "content-type": "text/event-stream",
       "cache-control": "no-store",
@@ -5941,6 +6085,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       signBook?.endTurn(turn.id);
       grantBook?.endTurn(turn.id); // its request_setting count is dropped; a request it made says "turn ended"
       turns.delete(turn.id);
+      if (L) awakeRelease(turn.id);
       if (L) {
         // The tool context and the texts live and die with the turn; a finished job keeps only its event log.
         for (const e of L.pages.values()) if (e.timer) clearTimeout(e.timer);
@@ -6106,6 +6251,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     const t = turns.get(id);
     if (!t || t.parent || !t.code || t.closed || t.owner !== callerKey(req)) return json(res, 404, { error: "No such running turn." });
     if (typeof body.text !== "string" || !body.text.trim()) return json(res, 400, { error: "text is required." });
+    if (body.platformTurnId !== undefined && !(typeof body.platformTurnId === "string" && PLATFORM_TURN_ID.test(body.platformTurnId))) return json(res, 400, { error: "platformTurnId is not valid." });
     if (t.cancelRequested) return json(res, 409, { error: "This turn is being stopped.", code: "TurnEnding" });
     if (updating()) return json(res, 409, UPDATING);
     if (t.live) {
@@ -6115,6 +6261,17 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (!t.live.write?.(body.text)) {
         if (kept) t.live.texts.pop();
         return json(res, 409, { error: "This job is ending. Send the message as a new message.", code: "TurnEnding" });
+      }
+      // A message of the person is a new person turn for the platform: it counts its rounds per platform turnId (600, then refuses until that id has been idle 2 h, and a refused
+      // call keeps it alive), so a job that reused its first turnId would be stuck for good after 600 calls. The page names the new turnId (`platformTurnId`); from this 202 on,
+      // calls made by the CLI carry it (each call keeps the one that was current when it was made, see PendingCall.platformTurnId). The bridge's own tool budget starts again
+      // at the SAME moment and only then: the two counts move together. Without a platformTurnId (an older page, or a job with no tool context) nothing moves, neither the
+      // id nor the count. Never by a timer, a retry or a background task: only here. The hand-offs share `root`, so they get the fresh count too. One-shot turns never reach this branch.
+      const next = body.platformTurnId as string | undefined;
+      if (next !== undefined && t.live.toolCtx !== undefined && next !== t.live.toolCtx.fields.turnId) {
+        t.live.toolCtx = { ...t.live.toolCtx, fields: { ...t.live.toolCtx.fields, turnId: next } };
+        t.root.calls = 0;
+        t.budgetSpent = false;
       }
       return json(res, 202, { ok: true });
     }
@@ -7141,7 +7298,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         // The same owner rule as /v1/tool-result: another pairing's turn is answered like an unknown one. A turn without a tool context has no claims.
         if (!turn || !L || !L.toolCtx || turn.owner !== callerKey(req) || !p) return json(res, 404, { error: "No such tool call is waiting." });
         if (body.claimId !== undefined && !(typeof body.claimId === "string" && PAGE_ID.test(body.claimId))) return json(res, 400, { error: BAD_REQUEST });
-        const claimAnswer = () => json(res, 200, { toolContext: { principal: L.toolCtx!.principal, fields: L.toolCtx!.fields, userText: L.toolCtx!.userText }, texts: [...L.texts] });
+        const claimAnswer = () => json(res, 200, { toolContext: { principal: L.toolCtx!.principal, fields: { ...L.toolCtx!.fields, turnId: p.platformTurnId ?? L.toolCtx!.fields.turnId }, userText: L.toolCtx!.userText }, texts: [...L.texts] });
         // ONE page runs one call, once: a second claim (another page, or the same page with another claimId) never runs it twice.
         // The one exception is the SAME page with the SAME claimId while the call is still pending: its answer was lost on the way, and it gets the same answer again (idempotent).
         if (p.claimedBy !== undefined) {
@@ -7256,6 +7413,8 @@ export function createBridge(opts: BridgeOptions = {}) {
   };
   const closeBridge = (): Promise<void> => {
     bridgeClosing = true; // from here no preview starts, even on a connection that is still open
+    awakeJobs.clear();
+    stopAwake(); // the jobs are about to be stopped: the Mac may sleep again
     renderAbort.abort(); // a Chrome of render_pdf still running is killed
     closeListingDeadline = Date.now() + SNAPSHOT_CAP_MS;
     closeCapLogged = false;
@@ -7342,6 +7501,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     },
     /** Last resort, synchronous (for `process.on("exit")`): SIGKILL each tracked code child's group and each recorded descendant, only while its start time still matches what was seen. */
     killAllSync() {
+      stopAwake();
       const rows = (opts.procListSync ?? (() => listProcsSync(platform)))();
       if (!rows) return;
       const byPid = new Map(rows.map((r) => [r.pid, r]));
@@ -8436,6 +8596,7 @@ async function main() {
   // The local control token: a fresh one at every start, written only once the port is ours (a second bridge that fails to
   // bind must not overwrite the running one's token or status). Readable by this user only. `--code` uses it.
   const controlToken = crypto.randomBytes(32).toString("hex");
+  installCrashNet({ log: (l) => console.log(`  ${l}`), secrets: () => [controlToken] }); // one stray socket error must not end every running job
   const bridge = createBridge({ port, claudeBin, controlToken, allowedOrigins, pairingsFile: f.pairingsFile, workDir: path.join(f.stateDir, "work"), workspace, fullAccess: cli.fullAccess, workspaceFile: path.join(f.stateDir, "workspace.json"), label: cli.label, stateDir: f.stateDir, log: (l) => console.log(`  ${l}`) });
   try {
     await bridge.start();
