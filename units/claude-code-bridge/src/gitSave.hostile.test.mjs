@@ -132,14 +132,14 @@ describe.skipIf(!posix)("links and pointers out of the project folder are never 
     expect(commitCount(outside)).toBe(1);
   });
 
-  it("a gitdir: file pointing INSIDE the project folder is used", async () => {
+  it("a gitdir: file pointing INSIDE the project folder is refused (F11 of the 90fc6e5a review: the repo's own files would be committed)", async () => {
     b = await startGitBridge();
     fs.mkdirSync(path.join(b.projPath, "repo-store"));
     plainGit(b.projPath, ["init", "-q", "--template=", `--separate-git-dir=${path.join(b.projPath, "repo-store", "g")}`]);
     fs.writeFileSync(path.join(b.projPath, ".gitignore"), "repo-store\n");
     const r = await b.turn([writes([{ p: "b.txt", c: "b" }]), "x"]);
-    // .gitignore was made before the turn: saved first, as a change outside the chat.
-    expect(ev(r, "git_saved")[0].files).toEqual(["b.txt"]);
+    expect(ev(r, "git_saved")).toHaveLength(0);
+    expect(ev(r, "git_error")[0].reason).toBe("The git folder is inside the project but is not .git. Move it to .git, then save again.");
   });
 
   it.each([["commondir", "objects/../../outside/.git"], ["objects/info/alternates", "/somewhere/else/objects"]])(".git/%s pointing elsewhere is refused", async (file, text) => {

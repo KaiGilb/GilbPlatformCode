@@ -7398,8 +7398,8 @@ function replaceObjectFile(tmp, to, platform = process.platform, fallbackCodes) 
 }
 const isInside = (folder, p) => p === folder || p.startsWith(folder.endsWith(path.sep) ? folder : folder + path.sep);
 /**
- * Where git's own data for `folder` is: its .git folder, or the folder a `gitdir:` file names INSIDE `folder`. Null: no repo yet.
- * The named path is checked by its text first (no file system call for a path outside, so a network path is never opened), then
+ * Where git's own data for `folder` is: its .git folder. Null: no repo yet. Any other `.git` (a link, a file, a `gitdir:` pointer, wherever it points) is refused before git runs.
+ * A pointer's path is checked by its text first (no file system call for a path outside, so a network path is never opened), then
  * each step down from the folder is checked with lstat (no link on the way).
  */
 function gitDirOf(folder) {
@@ -7441,7 +7441,8 @@ function gitDirOf(folder) {
         if (!s2.isDirectory())
             throw new GitRefused("The project's .git file names something that is not a folder.");
     }
-    return target;
+    // Why refused and not used: a git folder inside the project is a folder `git add --all` stages (its objects, index and the save's own work folder), so every save would commit the repo's own files.
+    throw new GitRefused("The git folder is inside the project but is not .git. Move it to .git, then save again.");
 }
 /** The whole save (every git call together) stops after this: 60 s for a repo with history, 300 s for a first save. */
 export const GIT_SAVE_TOTAL_MS = 60_000;
@@ -8044,8 +8045,9 @@ const PACK_IDX_MAX = 256 * 1024 * 1024;
  * is at a name was verified (or is the repo's own); a rename here could replace an object some other git is reading. Only ids in
  * `keep` move: the objects the commit reaches. A flagged secret's blob or a stale tree that `git add` wrote stays behind and is
  * deleted with the quarantine. The target folder objects/xx must be a plain directory (made if missing), never a link.
+ * `listed` (rel paths `xx/name` and `pack/name`, from walkQuarantine): when given, only those files are placed.
  */
-export function adoptQuarantineObjects(quarantine, objectsDir, keep) {
+export function adoptQuarantineObjects(quarantine, objectsDir, keep, listed) {
     let moved = 0;
     const place = (src, dst) => {
         try {
@@ -8076,7 +8078,7 @@ export function adoptQuarantineObjects(quarantine, objectsDir, keep) {
     for (const xx of fs.readdirSync(quarantine)) {
         if (!/^[0-9a-f]{2}$/.test(xx))
             continue;
-        const names = fs.readdirSync(path.join(quarantine, xx)).filter((n) => keep.has(xx + n));
+        const names = fs.readdirSync(path.join(quarantine, xx)).filter((n) => keep.has(xx + n) && (listed === undefined || listed.has(`${xx}/${n}`)));
         if (names.length === 0)
             continue;
         dirOk(path.join(objectsDir, xx));
@@ -8086,13 +8088,47 @@ export function adoptQuarantineObjects(quarantine, objectsDir, keep) {
     // A file too big for git's loose limit is written by `git add` as a pack: the .pack first, so an .idx is never seen without its pack.
     const qp = path.join(quarantine, "pack");
     if (fs.existsSync(qp)) {
-        const packs = fs.readdirSync(qp).filter((n) => !n.startsWith("tmp_")).sort((a, b) => Number(b.endsWith(".pack")) - Number(a.endsWith(".pack")));
+        const packs = fs.readdirSync(qp).filter((n) => !n.startsWith("tmp_") && (listed === undefined || listed.has(`pack/${n}`))).sort((a, b) => Number(b.endsWith(".pack")) - Number(a.endsWith(".pack")));
         if (packs.length > 0)
             dirOk(path.join(objectsDir, "pack"));
         for (const n of packs)
             place(path.join(qp, n), path.join(objectsDir, "pack", n));
     }
     return moved;
+}
+/**
+ * The walk of a quarantine before its objects are adopted (F4): what git, or a process of the turn that outlived it, left in the folder. Allowed: `xx` folders (two hex digits) and a `pack`
+ * folder that are real folders, holding only regular files with one name; a regular file at the top (git's own temp file); nothing else. Not allowed: `info` (alternates would make git read, or
+ * write, objects of another repo), a link, a pipe, a hard-linked file, any other folder. Returns the files it saw (`xx/name`, `pack/name`): adopt places only those, so a file that
+ * arrives after the walk is never moved. It runs after the last git that writes objects (commit-tree) has ended; a file swapped for a link between the walk and the move is not seen (README).
+ */
+export function walkQuarantine(quarantine) {
+    const seen = new Set();
+    const refuse = (what) => {
+        throw new GitRefused(`${what} in the bridge's work folder for new objects (inside .git), so nothing was saved (the branch was not moved).`);
+    };
+    const top = fs.lstatSync(quarantine, { throwIfNoEntry: false });
+    if (!top || top.isSymbolicLink() || !top.isDirectory())
+        throw new GitRefused("The bridge's work folder for new objects (inside .git) is not a plain folder, so nothing was saved (the branch was not moved).");
+    for (const name of fs.readdirSync(quarantine)) {
+        const st = fs.lstatSync(path.join(quarantine, name));
+        if (st.isSymbolicLink())
+            return refuse(`There is a link (${name.slice(0, 40)})`);
+        if (st.isFile() && name !== "info") {
+            if (st.nlink > 1)
+                return refuse(`There is a hard-linked file (${name.slice(0, 40)})`);
+            continue;
+        }
+        if (!st.isDirectory() || !(/^[0-9a-f]{2}$/.test(name) || name === "pack"))
+            return refuse(`There is something that does not belong (${name.slice(0, 40)})`);
+        for (const f of fs.readdirSync(path.join(quarantine, name))) {
+            const fs2 = fs.lstatSync(path.join(quarantine, name, f));
+            if (!fs2.isFile() || fs2.nlink > 1)
+                return refuse(`There is a ${fs2.isSymbolicLink() ? "link" : fs2.isFile() ? "hard-linked file" : "something that is not a plain file"} (${name}/${f.slice(0, 40)})`);
+            seen.add(`${name}/${f}`);
+        }
+    }
+    return seen;
 }
 /** The bridge's own quarantine folder and temp index at the top of .git (named with the pid of the save that made them, so a killed save's are known and removed). */
 const OWN_QUARANTINE = /^gilb-bridge-(?:q|index)-\d+-[0-9a-f]{8}(?:\.lock)?$/;
@@ -8385,6 +8421,8 @@ function realGitOf(o, again = false) {
 const usableRealGit = (g, folder, privateDir) => g !== null && !winInside(g.bin, folder) && !winInside(g.bin, privateDir);
 /** The refusal of a save while a git of this folder is not proven gone (its own, or one an earlier save of the folder left in the memory UNPROVEN). */
 const GIT_MAY_RUN = "git may still be running in this project, so nothing was saved this time. It will try again at the next turn.";
+/** Why a save stops when the index copy was written by something else between the scan and the tree. */
+const INDEX_CHANGED = "The staged files changed while the bridge was checking them (something else wrote in the project's .git), so nothing was saved this time (the branch was not moved).";
 /** The key of a repo in UNPROVEN: the real path of its git dir (the layout check refuses a pointer elsewhere, so that is the common dir), lower case on win32 where case does not matter. */
 function repoKeyOf(folder, platform) {
     let dir = path.join(folder, ".git");
@@ -9821,73 +9859,83 @@ async function saveOnce(o, retried) {
         // No `-c core.fsyncMethod=batch` here: measured on CI on 2026-12-03 it made the first add 0.1 % (Windows 20) and 18.9 % (Windows 22) faster, under the 25 % bar, so it was left out. Add it again only with a new measurement.
         await run(["add", "--all", "--", "."]);
         mark("status-add");
-        const staged = async () => {
-            const parts = (await run(["diff", "--cached", "--name-status", "--no-renames", "--no-ext-diff", "--no-textconv", "-z"])).toString("utf8").split("\0");
-            const out = [];
-            for (let i = 0; i + 1 < parts.length; i += 2)
-                if (parts[i])
-                    out.push({ status: parts[i], path: parts[i + 1] });
-            return out;
+        // A name is kept as its bytes in a latin1 string (the key): git's names are bytes, and a UTF-8 decode turns two different names into one
+        // and a name that is not UTF-8 into one that exists nowhere. The decoded text is only for people (messages, results, the name rules).
+        const shown = (key) => Buffer.from(key, "latin1").toString("utf8");
+        const keyOfText = (text) => Buffer.from(text, "utf8").toString("latin1");
+        // `diff --raw`, not `--name-status`: the new id and mode of each change come from the same listing, so the scan needs no second one and never asks the work tree.
+        const rawEntries = (out) => {
+            const parts = out.toString("latin1").split("\0");
+            const list = [];
+            for (let i = 0; i + 1 < parts.length; i += 2) {
+                const m = /^:(\d+) (\d+) ([0-9a-f]+) ([0-9a-f]+) ([A-Z])$/.exec(parts[i]);
+                if (!m)
+                    throw new GitRefused("git printed a line of changed files that the bridge cannot read, so nothing was saved.");
+                list.push({ status: m[5], key: parts[i + 1], path: shown(parts[i + 1]), oldMode: m[1], mode: m[2], oldId: m[3], id: m[4] });
+            }
+            return list;
         };
+        const staged = async () => rawEntries(await run(["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z"]));
         let files = await staged();
         // The parent: the branch's tip as the files say (no git call); commit-tree checks that it is a commit.
         const parent = readRefTip(gitDir, refRel);
-        const unstage = async (paths) => {
-            if (paths.length === 0)
+        // The names go in as bytes with NUL between them (stdin, so no length limit and no name read as an option; every pathspec is literal by GIT_LITERAL_PATHSPECS).
+        const unstage = async (keys) => {
+            if (keys.length === 0)
                 return;
-            const list = paths.join("\0") + "\0";
+            const list = Buffer.concat(keys.map((k) => Buffer.concat([Buffer.from(k, "latin1"), Buffer.from([0])])));
             if (parent)
                 await run(["reset", "--quiet", parent, "--pathspec-from-file=-", "--pathspec-file-nul"], list);
             else
                 await run(["rm", "--cached", "-r", "--quiet", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], list);
         };
         // Subfolders this save must leave out (already tracked ones too): back to the last commit, never newer.
-        const outOfScope = files.filter((f) => exclude.some((e) => f.path === e || f.path.startsWith(`${e}/`))).map((f) => f.path);
+        const outOfScope = files.filter((f) => exclude.some((e) => f.key === keyOfText(e) || f.key.startsWith(`${keyOfText(e)}/`))).map((f) => f.key);
         if (outOfScope.length > 0) {
             await unstage(outOfScope);
             files = await staged();
         }
         if (files.length === 0)
             return { ok: true, commit: null, files: [], skipped: [], ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
-        // Secret scan of what is staged (the index, not the disk): names first, then each blob up to 1 MB, read in batches.
+        // Secret scan of what is staged (the index, not the disk): names first, then each blob up to 1 MB, read in batches. What is read is the object git holds for the id in the listing:
+        // its type and size come from git too (`cat-file --batch-check`), never from the file in the work tree, which a turn's process can change, remove or hide behind a flag of the index.
+        const UNCHECKED = "could not be checked";
         const skipped = [];
         const scanBad = [];
         const scan = files.filter((f) => f.status !== "D");
-        const oids = new Map();
+        const flag = (f, reason) => skipped.push({ path: f.path, reason, key: f.key, id: f.id });
         // A gitlink (mode 160000, a nested repo) names a commit that lives in the nested repo, not in this one: there is no object here to read or scan.
-        const gitlinks = new Set();
-        const ls = (await run(["ls-files", "--stage", "-z"])).toString("utf8").split("\0");
-        for (const row of ls) {
-            const m = /^(\d+) ([0-9a-f]+) \d\t([\s\S]*)$/.exec(row);
-            if (m) {
-                oids.set(m[3], m[2]);
-                if (m[1] === "160000")
-                    gitlinks.add(m[3]);
-            }
-        }
-        const want2 = scan.filter((f) => oids.has(f.path) && !gitlinks.has(f.path) && scanForSecret(f.path, null) === null);
+        const want2 = [];
         for (const f of scan) {
             const why = scanForSecret(f.path, null);
             if (why)
-                skipped.push({ path: f.path, reason: why });
+                flag(f, why);
+            else if (f.mode !== "160000")
+                want2.push(f);
         }
         if (want2.length > 0) {
-            // Sizes from the work tree (just added, so the same content), not a second git start; a file that cannot be looked at is not read.
-            const sizeOf = new Map();
-            for (const f of want2) {
-                try {
-                    sizeOf.set(oids.get(f.path), fs.lstatSync(path.join(folder, f.path)).size);
-                }
-                catch {
-                    sizeOf.set(oids.get(f.path), Infinity);
+            const wanted = [...new Set(want2.map((f) => f.id))].filter((id) => !/^0+$/.test(id));
+            const known = new Map();
+            if (wanted.length > 0) {
+                for (const line of (await run(["cat-file", "--batch-check"], `${wanted.join("\n")}\n`)).toString("latin1").split("\n")) {
+                    const m = /^([0-9a-f]+) (blob|tree|commit|tag) (\d{1,15})$/.exec(line);
+                    if (m)
+                        known.set(m[1], { type: m[2], size: Number(m[3]) });
                 }
             }
-            const small = want2.filter((f) => (sizeOf.get(oids.get(f.path)) ?? Infinity) <= GIT_SCAN_MAX_BYTES);
+            const small = [];
+            for (const f of want2) {
+                const k = known.get(f.id);
+                if (!k || k.type !== "blob")
+                    flag(f, UNCHECKED);
+                else if (k.size <= GIT_SCAN_MAX_BYTES)
+                    small.push(f);
+            }
             const batches = [];
             let cur = [];
             let bytes = 0;
             for (const f of small) {
-                const n = sizeOf.get(oids.get(f.path)) ?? 0;
+                const n = known.get(f.id).size;
                 if (cur.length > 0 && bytes + n > GIT_SCAN_BATCH_BYTES) {
                     batches.push(cur);
                     cur = [];
@@ -9900,30 +9948,39 @@ async function saveOnce(o, retried) {
                 batches.push(cur);
             for (const batch of batches) {
                 // The same batch reader as every other object read. An object that is bad (wrong length, not its id) is not scanned and its bytes are not used; the check of every reached object below finds it and the save stops there (scanBad makes sure of that).
-                const rd = objectBatchReader(batch.map((f) => oids.get(f.path)), (id) => (id.length === 64 ? "sha256" : "sha1"), undefined, true);
+                const rd = objectBatchReader([...new Set(batch.map((f) => f.id))], (id) => (id.length === 64 ? "sha256" : "sha1"), undefined, true);
                 rd.push(await run(["cat-file", "--batch"], rd.input));
                 const res = rd.finish();
                 if (res.error)
                     throw new GitRefused(`${res.error[0].toUpperCase()}${res.error.slice(1)}, so nothing was saved (the branch was not moved).`);
                 scanBad.push(...res.bad);
+                const badIds = new Set(res.bad.map((b) => b.id));
                 const blob = new Map([...res.got].map(([id, g]) => [id, g.body]));
                 for (const f of batch) {
-                    if (!blob.has(oids.get(f.path)))
+                    const content = blob.get(f.id);
+                    if (!content) {
+                        if (!badIds.has(f.id))
+                            flag(f, UNCHECKED);
                         continue;
-                    const content = blob.get(oids.get(f.path));
+                    }
                     const why = scanForSecret(f.path, content.length <= GIT_SCAN_MAX_BYTES ? content : null);
                     if (why)
-                        skipped.push({ path: f.path, reason: why });
+                        flag(f, why);
                 }
             }
         }
+        // Everything the listing held that is not left out was checked: the list the tree is held to after write-tree.
+        const scanned = new Set(scan.map((f) => `${f.status}\0${f.oldMode}\0${f.mode}\0${f.oldId}\0${f.id}\0${f.key}`));
         if (skipped.length > 0) {
             // Unstage: back to the last commit's version, or out of the index when there is no commit yet. The file stays on disk.
-            await unstage(skipped.map((s) => s.path));
+            await unstage([...new Set(skipped.map((s) => s.key))]);
             files = await staged();
+            // Listed again: a name that is still staged was not left out, and the commit must not hold it.
+            if (files.some((f) => skipped.some((s) => s.key === f.key)))
+                throw new GitRefused("The bridge could not leave a flagged file out of the commit, so nothing was saved (the branch was not moved).");
             // The flagged content was written into .git/objects by `git add`. Delete each such loose object that nothing reaches (no ref,
             // reflog or index entry), so the secret is not left on disk in the repo. Packed or reachable objects are left alone.
-            const flagged = [...new Set(skipped.map((k) => oids.get(k.path)).filter((x) => typeof x === "string"))];
+            const flagged = [...new Set(skipped.filter((k) => k.reason !== UNCHECKED).map((k) => k.id))].filter((x) => /^[0-9a-f]+$/.test(x) && !/^0+$/.test(x));
             if (flagged.length > 0) {
                 try {
                     // Also everything an in-progress merge, cherry-pick, revert, rebase, bisect or fetch reaches (pseudo-refs). A rebase folder,
@@ -9954,6 +10011,9 @@ async function saveOnce(o, retried) {
                 }
             }
         }
+        // What is committed is what was scanned: a change that is in the list now but was not in the one the scan read (a process of the turn wrote the index copy in between) stops the save.
+        if (files.some((f) => f.status !== "D" && !scanned.has(`${f.status}\0${f.oldMode}\0${f.mode}\0${f.oldId}\0${f.id}\0${f.key}`)))
+            throw new GitRefused(INDEX_CHANGED);
         skipped.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
         // A file kept out is reported once per content: the same path with the same content was told at an earlier save.
         const toldFile = path.join(o.privateDir, "told", `${crypto.createHash("sha256").update(gitDir).digest("hex").slice(0, 32)}.json`);
@@ -9966,7 +10026,8 @@ async function saveOnce(o, retried) {
         catch {
             /* none yet */
         }
-        const keyOf = (k) => `${k.path}\0${oids.get(k.path) ?? ""}`;
+        // The key is the shown name (as earlier saves wrote it), or the bytes where the shown name is not the name (not UTF-8): two such names must not be one.
+        const keyOf = (k) => `${keyOfText(k.path) === k.key ? k.path : `\0bytes:${k.key}`}\0${k.id}`;
         const newSkipped = skipped.filter((k) => !told.has(keyOf(k)));
         try {
             fs.mkdirSync(path.dirname(toldFile), { recursive: true, mode: 0o700 });
@@ -9980,7 +10041,7 @@ async function saveOnce(o, retried) {
         if (gitNotGone)
             throw new GitRefused(GIT_MAY_RUN);
         if (files.length === 0)
-            return { ok: true, commit: null, files: [], skipped: skipped.slice(0, GIT_LIST_CAP), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
+            return { ok: true, commit: null, files: [], skipped: skipped.slice(0, GIT_LIST_CAP).map(({ path: p, reason }) => ({ path: p, reason })), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
         const verifyIds = (reachedIds) => new Promise((resolve, reject) => {
             if (gitNotGone)
                 return reject(new GitRefused(GIT_MAY_RUN));
@@ -10094,6 +10155,15 @@ async function saveOnce(o, retried) {
         try {
             mark("diff-scan");
             tree = (await run(["write-tree"])).toString("utf8").trim();
+            // WHY THE TREE IS LISTED AGAIN (F1): the scan read the index copy, and write-tree reads it again a little later. A process of the turn that outlived it can write that file in between
+            // (it is inside .git), and a hash of the file would not show it: write-tree rewrites the file (cache-tree), and a change that is made and undone around the listing keeps the same hash.
+            // The tree is the thing that gets committed and is itself checked by hash below, so what it changes against the parent is read from it and must equal the list that was scanned.
+            // It costs one git start and only the changed entries (equal subtrees are skipped by id).
+            const treeNow = rawEntries(await run(["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", parent ? `${parent}^{tree}` : EMPTY_TREES[objectAlgo === "sha256" ? 1 : 0], tree]));
+            const sig = (f) => `${f.status}\0${f.oldMode}\0${f.mode}\0${f.oldId}\0${f.id}\0${f.key}`;
+            const listed = new Set(files.map(sig));
+            if (treeNow.length !== files.length || treeNow.some((f) => !listed.has(sig(f))))
+                throw new GitRefused(INDEX_CHANGED);
             // ORDER (P.Turn.NoDelay, D4c): write-tree, the two rev-lists and the hash of the new objects come first; the commit object is made (commit-tree, into the quarantine) only
             // after every object it newly reaches passed, and is hashed back in this process before it is adopted and the branch is written.
             // VERIFY THE REACHED SET (D4c), every save, with or without saved state (no mtime, size or "changed since" shortcut: a swap can keep
@@ -10339,7 +10409,7 @@ async function saveOnce(o, retried) {
         // Checked: only now do the new objects enter the repo (no overwrite, never through a link). No git of this save is alive while they move.
         await endGit();
         const adoptAt = Date.now();
-        adoptQuarantineObjects(qDir, path.join(gitDir, "objects"), reached);
+        adoptQuarantineObjects(qDir, path.join(gitDir, "objects"), reached, walkQuarantine(qDir));
         o.onPhase?.("adopt", Date.now() - adoptAt);
         // The adopted objects are hard links (or copies) of the quarantine's files: the repo's own store is complete without this folder, and no git call after this one points at it
         // (the config read below runs against the repo, not the quarantine). Removing it now only brings the link count of each adopted object back to 1. One try, no wait, and never a
@@ -10487,7 +10557,7 @@ async function saveOnce(o, retried) {
         if (o.rehash === true || (o.rehash !== false && o.children))
             scheduleRehash({ algo: objectAlgo, gitDir, folder, tip: commit, tipFile: tipFileOf(), git, hard, env, idleMs: o.rehashIdleMs ?? GIT_REHASH_IDLE_MS, owner: o.children, end: endOpts, spawn: stdSpawn, maxMs: o.testWin?.rehashMaxMs ?? GIT_REHASH_MAX_MS });
         mark("commit");
-        return { ok: true, commit, files: files.map((f) => f.path).slice(0, GIT_LIST_CAP), skipped: skipped.slice(0, GIT_LIST_CAP), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
+        return { ok: true, commit, files: files.map((f) => f.path).slice(0, GIT_LIST_CAP), skipped: skipped.slice(0, GIT_LIST_CAP).map(({ path: p, reason }) => ({ path: p, reason })), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
     }
     catch (e) {
         clearTipOnFailure();
