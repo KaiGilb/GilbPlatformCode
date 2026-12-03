@@ -16,6 +16,12 @@ export interface AddColumnCreate {
   disabledReason?: string | null;
   /** Make the field and add it as a column. Resolves when the column is added; rejects with an Error whose message is shown. */
   run: (input: { label: string; meaning: string }) => Promise<void>;
+  /**
+   * Called once, with the words of the rejection, when a make FAILS after its panel was closed (Escape, the "+" button, a pick elsewhere) or
+   * after the component was unmounted: nobody is left to read the panel's own error line, so the host tells it. Not called for a failure
+   * the panel shows, nor for a success. Absent: such a failure is dropped, as in 0.9.1.
+   */
+  onUntold?: (message: string) => void;
 }
 
 /** What the host gives the "Add a column" button (`TableEditing.addColumn`). */
@@ -145,12 +151,14 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
     if (makeError !== null) nameRef.current?.focus();
   }, [makeError]);
 
-  // A click outside the panel and its button closes it without adding anything.
+  // A click outside the panel and its button closes it without adding anything, except while a make runs: the person must be free to use
+  // the rest of the page (the chat, an approval card, Stop), and the outcome is shown here when the run ends.
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       const t = e.target as Node | null;
       if (t && (panelRef.current?.contains(t) || buttonRef.current?.contains(t))) return;
+      if (making_.current) return;
       close();
     };
     document.addEventListener("mousedown", onDown);
@@ -158,11 +166,17 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
   }, [open, close]);
 
   // Escape closes the panel wherever the focus is (a click on the panel's edge can leave it on the page body), unless something
-  // else already handled the key.
+  // else already handled the key. While a make runs, only an Escape that belongs to the panel, its button or the page itself counts: one
+  // pressed in another focused element (the chat's message box, a dialog) is that element's.
   useEffect(() => {
     if (!open) return;
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (making_.current) {
+        const t = e.target as Node | null;
+        const ours = !t || t === document.body || t === document.documentElement || t === document || !!panelRef.current?.contains(t) || !!buttonRef.current?.contains(t);
+        if (!ours) return;
+      }
       close();
       buttonRef.current?.focus();
     };
@@ -260,7 +274,18 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
         buttonRef.current?.focus();
       },
       (e: unknown) => {
-        if (!alive.current || runSeq.current !== mine) return;
+        // Its panel is gone (closed, or unmounted): the host is told, once, since nobody is left to read the panel's error line.
+        if (!alive.current || runSeq.current !== mine) {
+          const untold = hostRef.current.create?.onUntold;
+          if (untold) {
+            try {
+              untold(messageOf(e, "The field could not be made."));
+            } catch {
+              /* the host's own callback failing is not the panel's */
+            }
+          }
+          return;
+        }
         making_.current = false;
         setMaking(null);
         setMakeError(messageOf(e, "The field could not be made."));
