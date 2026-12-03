@@ -8925,8 +8925,8 @@ async function saveOnce(o, retried) {
         const execGit = (o.testWin?.execFile ?? execFile);
         /** Whether the real git was looked for again after an ENOENT (once per save). */
         let refound = false;
-        /** One git call. `real`: against the repo's own index and objects (before the quarantine, and for the repair), not the quarantine. `pre`: `-c` settings for the started command line only, so `args` (what the hooks and the call record see) stays the subcommand and its arguments. */
-        const run = (args, input, real = false, pre = []) => new Promise((resolve, reject) => {
+        /** One git call. `real`: against the repo's own index and objects (before the quarantine, and for the repair), not the quarantine. */
+        const run = (args, input, real = false) => new Promise((resolve, reject) => {
             if (gitNotGone)
                 return reject(new GitRefused(GIT_MAY_RUN));
             const left = total - (now() - t0);
@@ -8948,7 +8948,7 @@ async function saveOnce(o, retried) {
             let gaveUp = false;
             let timer;
             // On win32 no `timeout` and no `killSignal` go to execFile: Node's kill ends only the starter's process and leaves the real git running, so the bridge's own timer ends the whole tree (endGitTree) and the answer is the same refusal as a kill by `timeout` gives elsewhere.
-            const child = execGit(git.bin, [...hard, ...pre, ...base, ...attr, ...args], { cwd: o.privateDir, env: real === true ? env : typeof real === "object" ? { ...env, ...real } : { ...env, ...qEnv }, ...(win ? {} : { timeout: limit, killSignal: "SIGTERM" }), maxBuffer: 256 * 1024 * 1024, encoding: "buffer", windowsHide: true }, (err, stdout, stderr) => {
+            const child = execGit(git.bin, [...hard, ...base, ...attr, ...args], { cwd: o.privateDir, env: real === true ? env : typeof real === "object" ? { ...env, ...real } : { ...env, ...qEnv }, ...(win ? {} : { timeout: limit, killSignal: "SIGTERM" }), maxBuffer: 256 * 1024 * 1024, encoding: "buffer", windowsHide: true }, (err, stdout, stderr) => {
                 if (timer)
                     clearTimeout(timer);
                 if (watchLock)
@@ -8991,7 +8991,7 @@ async function saveOnce(o, retried) {
                             void realGitOf({ env: o.env, privateDir: o.privateDir }, true)
                                 .then((g) => {
                                 git = usableRealGit(g, folder, o.privateDir) ? g : { bin: o.gitBin ?? "git", direct: false };
-                                return run(args, input, real, pre);
+                                return run(args, input, real);
                             })
                                 .then(resolve, reject);
                             return;
@@ -9818,8 +9818,8 @@ async function saveOnce(o, retried) {
             }
         }
         mark("config-listing");
-        // The first save's add only, on win32 only: git flushes each loose object file to disk on its own there (from memory; under measurement on CI), and `batch` flushes them together. Elsewhere, and for every later save, git is run as it was, and core.fsync and the compression are not touched.
-        await run(["add", "--all", "--", "."], undefined, false, platform === "win32" && !history ? ["-c", "core.fsyncMethod=batch"] : []);
+        // No `-c core.fsyncMethod=batch` here: measured on CI on 2026-12-03 it made the first add 0.1 % (Windows 20) and 18.9 % (Windows 22) faster, under the 25 % bar, so it was left out. Add it again only with a new measurement.
+        await run(["add", "--all", "--", "."]);
         mark("status-add");
         const staged = async () => {
             const parts = (await run(["diff", "--cached", "--name-status", "--no-renames", "--no-ext-diff", "--no-textconv", "-z"])).toString("utf8").split("\0");

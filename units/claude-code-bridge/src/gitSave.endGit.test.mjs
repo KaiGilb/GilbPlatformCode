@@ -484,53 +484,20 @@ describe("f. on win32 a recorded pid proves git is gone only if its record says 
   }, 30_000);
 });
 
-describe("g. -c core.fsyncMethod=batch: win32, the first save, `git add --all` only, in the started command line only", () => {
-  const BATCH = "core.fsyncMethod=batch";
-  // `hooked` is what onGitRun, onLimit and the call record see (many tests, on real Windows too, read args[0] === "add" there); `started` is what execFile was given.
-  async function runs(o) {
+describe("g. win32, the first save: no core.fsyncMethod in the started command line of the add", () => {
+  it("the started add holds no core.fsyncMethod, and the hooks still see add --all -- .", async () => {
     const s = sandbox();
+    s.w("a.txt", "a");
     const hooked = [];
     const started = [];
     const exec = (file, args, opts, cb) => {
       started.push([...args]);
       return realExecFile(file, args, opts, cb);
     };
-    const save = async (name) => {
-      s.w(name, name);
-      hooked.length = 0;
-      started.length = 0;
-      await s.save({ ...o, onGitRun: (args) => hooked.push([...args]), testWin: { ...o.testWin, execFile: exec } });
-      return { hooked: [...hooked], started: [...started] };
-    };
-    const first = await save("a.txt");
-    const second = await save("b.txt");
-    return { first, second };
-  }
-  const withBatch = (calls) => calls.filter((a) => a.includes(BATCH));
-
-  it("win32: the first save's started add has it in front of the subcommand, and no hook or record sees it: args stay add --all -- .", async () => {
-    const { first, second } = await runs({ platform: "win32", testWin: world({}).seams() });
-    const batch = withBatch(first.started);
-    expect(batch.length).toBe(1);
-    expect(batch[0][batch[0].indexOf(BATCH) - 1]).toBe("-c");
-    expect(batch[0].indexOf(BATCH)).toBeLessThan(batch[0].indexOf("add"));
-    expect(batch[0].slice(batch[0].indexOf("add"))).toEqual(["add", "--all", "--", "."]);
-    expect(withBatch(first.hooked)).toEqual([]);
-    expect(first.hooked.find((a) => a.includes("add"))).toEqual(["add", "--all", "--", "."]);
-    expect(withBatch(second.started)).toEqual([]);
-  }, 30_000);
-
-  it("the default platform (macOS, Linux): never", async () => {
-    // On a real Windows host the default platform IS win32, so the test asks for what that platform does.
-    const { first, second } = await runs({});
-    expect(withBatch(first.started).length).toBe(process.platform === "win32" ? 1 : 0);
-    expect(withBatch(first.hooked)).toEqual([]);
-    expect(withBatch(second.started)).toEqual([]);
-  }, 30_000);
-
-  it("no change of core.fsync or compression", async () => {
-    const { first } = await runs({ platform: "win32", testWin: world({}).seams() });
-    expect(first.started.flat().filter((a) => /core\.fsync(?!Method)|compression/i.test(a))).toEqual([]);
+    await s.save({ platform: "win32", onGitRun: (args) => hooked.push([...args]), testWin: { ...world({}).seams(), execFile: exec } });
+    expect(started.some((a) => a.includes("add"))).toBe(true);
+    expect(started.flat().filter((a) => /fsyncMethod/i.test(a))).toEqual([]);
+    expect(hooked.find((a) => a.includes("add"))).toEqual(["add", "--all", "--", "."]);
   }, 30_000);
 });
 
