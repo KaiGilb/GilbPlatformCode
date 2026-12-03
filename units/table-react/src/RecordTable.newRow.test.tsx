@@ -141,14 +141,16 @@ describe("table-react: the blank row (TableEditing.newRow)", () => {
     expect(row().getAttribute("data-state")).toBe("idle");
   });
 
-  test("N5 in flight: read-only, saving, further keys ignored", () => {
+  // 0.10.0 (T46-14): was "read-only, saving, further keys ignored". Now the input is never read-only; the name is on a line that says
+  // Saving…, the input is empty at once; a name typed next is queued (see RecordTable.newRowQueue.test.tsx).
+  test("N5 in flight: the box stays editable, the name is on a Saving… line, the row says saving", () => {
     const a = setup();
     typeIn("Boots");
     fireEvent.keyDown(input(), { key: "Enter" });
-    expect(input().readOnly).toBe(true);
+    expect(input().readOnly).toBe(false);
+    expect(input().value).toBe("");
     expect(row().getAttribute("data-state")).toBe("saving");
-    fireEvent.keyDown(input(), { key: "Enter" });
-    fireEvent.keyDown(input(), { key: "Tab" });
+    expect(screen.getByTestId("table-new-row-pending").getAttribute("data-state")).toBe("saving");
     expect(a.calls).toEqual(["Boots"]);
   });
 
@@ -165,25 +167,26 @@ describe("table-react: the blank row (TableEditing.newRow)", () => {
     expect(document.activeElement).toBe(input());
   });
 
-  test("N7 refusal: text stays, error shown, next Enter retries, editing clears the error", async () => {
+  // 0.10.0: was "text stays, error shown, next Enter retries, editing clears the error". Now the box is empty, the refused name stays on its
+  // own line with the message and Try again (the same name is called again); the line stays until it is made or removed.
+  test("N7 refusal: the name stays on its line with the message, Try again calls again, editing the box does not clear it", async () => {
     const a = setup();
     typeIn("Boots");
     fireEvent.keyDown(input(), { key: "Enter" });
     await act(async () => { a.pending[0]!.reject(new Error("Name taken")); });
     await settle();
-    expect(input().value).toBe("Boots");
-    expect(row().getAttribute("data-state")).toBe("error");
-    const alert = screen.getByTestId("table-new-row-error");
-    expect(alert.getAttribute("role")).toBe("alert");
-    expect(alert.textContent).toContain("Name taken");
-    fireEvent.keyDown(input(), { key: "Enter" });
+    expect(input().value).toBe("");
+    const line = screen.getByTestId("table-new-row-pending");
+    expect(line.getAttribute("data-state")).toBe("error");
+    expect(line.textContent).toContain("Boots");
+    expect(line.textContent).toContain("Name taken");
+    fireEvent.click(screen.getByTestId("table-new-row-retry"));
     expect(a.calls).toEqual(["Boots", "Boots"]);
     await act(async () => { a.pending[1]!.reject(new Error("Still no")); });
     await settle();
-    expect(screen.getByTestId("table-new-row-error").textContent).toContain("Still no");
+    expect(screen.getByTestId("table-new-row-pending").textContent).toContain("Still no");
     typeIn("Boots 2");
-    expect(screen.queryByTestId("table-new-row-error")).toBeNull();
-    expect(row().getAttribute("data-state")).toBe("idle");
+    expect(screen.getByTestId("table-new-row-pending").getAttribute("data-state")).toBe("error");
   });
 
   test("N8 Esc clears the text and the error and calls nothing", async () => {

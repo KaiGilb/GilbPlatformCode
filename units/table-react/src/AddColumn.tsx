@@ -146,9 +146,17 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
     (mode === "new" ? meaningRef.current : inputRef.current)?.focus();
   }, [open, mode]);
 
-  // A refused make puts the focus back on the name, once its box is enabled again.
+  // The focus is the person's: a move after a make or a pick ends is made only when the focus is on the page body, in the panel or on the
+  // "+" button. Never out of another focused element (a dialog, the chat, a cell).
+  const mayMoveFocus = (): boolean => {
+    const a = document.activeElement;
+    if (!a || a === document.body || a === document.documentElement) return true;
+    return !!panelRef.current?.contains(a) || !!buttonRef.current?.contains(a);
+  };
+
+  // A refused make puts the focus back on the name, once its box is enabled again (only where the focus may be moved).
   useLayoutEffect(() => {
-    if (makeError !== null) nameRef.current?.focus();
+    if (makeError !== null && mayMoveFocus()) nameRef.current?.focus();
   }, [makeError]);
 
   // A click outside the panel and its button closes it without adding anything, except while a make runs: the person must be free to use
@@ -234,16 +242,18 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
         inFlight.current = false;
         if (!alive.current) return;
         setAdding(null);
+        const mayMove = mayMoveFocus();
         close();
-        buttonRef.current?.focus();
+        if (mayMove) buttonRef.current?.focus();
       },
       (e: unknown) => {
         inFlight.current = false;
         if (!alive.current) return;
         setAdding(null);
         setAddError(messageOf(e, "The column could not be added"));
-        // A mouse pick took the focus off the search box; it goes back there, its text and results kept, so typing and Escape work.
-        inputRef.current?.focus();
+        // A mouse pick took the focus off the search box; it goes back there, its text and results kept, so typing and Escape work
+        // (unless the focus is in another focused element by now).
+        if (mayMoveFocus()) inputRef.current?.focus();
       },
     );
   };
@@ -270,8 +280,9 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
       () => {
         if (!alive.current || runSeq.current !== mine) return;
         making_.current = false;
+        const mayMove = mayMoveFocus();
         close();
-        buttonRef.current?.focus();
+        if (mayMove) buttonRef.current?.focus();
       },
       (e: unknown) => {
         // Its panel is gone (closed, or unmounted): the host is told, once, since nobody is left to read the panel's error line.

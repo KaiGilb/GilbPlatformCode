@@ -116,8 +116,21 @@ export interface TableEditing<R extends BaseRecord = BaseRecord> {
    * The table only collects the name; the host creates the record and then adds its row to `table`.
    */
   newRow?: {
-    /** The person committed a name (trimmed, never empty; a name of only spaces or invisible characters such as U+200B is not committed). Resolve once the record exists; reject with an Error whose message the blank row shows. */
-    create: (name: string) => Promise<void>;
+    /**
+     * The person committed a name (trimmed, never empty; a name of only spaces or invisible characters such as U+200B is not committed).
+     * Resolve once the record exists; reject with an Error whose message the blank row shows on that name's line.
+     * Since 0.10.0 the names typed are queued and this is called ONE AT A TIME, in the order typed, never while an earlier call is
+     * pending; the box stays editable meanwhile. `extra.entry` is a stable id of the queue entry, the same on every retry of it and never
+     * given to another entry: a host that must not make a record twice keeps one idempotency key per `entry`. A host may ignore it.
+     */
+    create: (name: string, extra?: { entry: string }) => Promise<void>;
+    /**
+     * Since 0.10.0. The blank row went away (the host removed `newRow`, gave it a `disabledReason`, or the table was unmounted or keyed
+     * anew: another kind, vault or person) with names typed and not yet sent, or refused and not removed. The entry being saved at that
+     * moment finishes; these are NOT sent into another table: they are handed over here, in the order typed, once. WITHOUT this callback
+     * they are dropped, without a word.
+     */
+    onUnsent?: (names: string[]) => void;
     /** Why no record may be added here (for example the vault is read-only), or null. A string: no blank row is drawn. */
     disabledReason?: string | null;
     /** The blank Name cell's placeholder. Default "Add a record". */
@@ -1231,10 +1244,25 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
   );
 }
 
+/** One entry of the blank row's queue. */
+interface QueuedName {
+  /** Stable for the life of the entry, the same on every retry of it, never reused by another entry (also across mounts). */
+  readonly entry: string;
+  readonly name: string;
+  state: "waiting" | "saving" | "error";
+  message: string | null;
+}
+let entrySeq = 0;
+/** Lines drawn for entries not yet done; the rest are one line "and N more". */
+const MAX_PENDING_LINES = 5;
+
 /**
- * The blank row under the last row (`TableEditing.newRow`). One text input in the Name column's place: Enter or Tab with a name hands
- * it to the host's `create`; while that is pending the input is read-only and nothing more is sent; a refusal keeps the text and shows
- * its message; a success clears the input and keeps the focus there for the next record. The text is only ever an input value.
+ * The blank row under the last row (`TableEditing.newRow`). One text input in the Name column's place. Enter or Tab with a name puts it in
+ * a queue and clears the input at once; the input is never read-only and keeps the focus, so no key is refused because something is being
+ * saved. The queue calls the host's `create(name, { entry })` one at a time, in the order typed. Each entry not yet done is drawn as its
+ * own line between the last row and this row (at most five, then "and N more"): "Waiting…", "Saving…", or its refusal with "Try again"
+ * and "Remove"; a refusal does not stop the entries after it. A success removes the line (the row comes with the host's re-read) and is
+ * said in a live region; the focus is not moved. The text is only ever an input value or a text node.
  */
 function NewRowLine(props: {
   newRow: NonNullable<TableEditing["newRow"]>;
@@ -1248,96 +1276,159 @@ function NewRowLine(props: {
 }) {
   const { newRow } = props;
   const [text, setText] = useState("");
-  const [state, setState] = useState<"idle" | "saving" | "error">("idle");
-  const [error, setError] = useState<string | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const inFlight = useRef(false);
+  const [, rerender] = useState(0);
+  const [said, setSaid] = useState<{ polite: string; alert: string }>({ polite: "", alert: "" });
+  const textRef = useRef("");
+  const queue = useRef<QueuedName[]>([]);
+  const running = useRef(false);
   const alive = useRef(true);
+  const hostRef = useRef(newRow);
+  hostRef.current = newRow;
+  const redraw = () => rerender((n) => n + 1);
   useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
+      // The entry being saved finishes (it is already with the host); the others are not sent into another table: they go to the host's
+      // `onUnsent`, once, and without it they are dropped.
+      const left = queue.current.filter((q) => q.state !== "saving").map((q) => q.name);
+      queue.current = [];
+      const onUnsent = hostRef.current.onUnsent;
+      if (left.length > 0 && onUnsent) {
+        try {
+          onUnsent(left);
+        } catch {
+          /* the host's own callback failing is not the table's */
+        }
+      }
     };
   }, []);
-  const commit = (): boolean => {
-    const name = blankRowName(text);
-    if (inFlight.current || name === "") return false;
-    inFlight.current = true;
-    setState("saving");
-    setError(null);
+
+  /** Sends the first waiting entry, if none is being saved; goes on to the next when it ends. */
+  const pump = () => {
+    if (running.current || !alive.current) return;
+    const next = queue.current.find((q) => q.state === "waiting");
+    if (!next) return;
+    running.current = true;
+    next.state = "saving";
+    redraw();
     let made: Promise<void>;
     try {
-      made = Promise.resolve(newRow.create(name));
+      made = Promise.resolve(hostRef.current.create(next.name, { entry: next.entry }));
     } catch (e) {
       made = Promise.reject(e);
     }
     made.then(
       () => {
-        inFlight.current = false;
+        running.current = false;
         if (!alive.current) return;
-        setText("");
-        setState("idle");
-        inputRef.current?.focus();
+        queue.current = queue.current.filter((q) => q !== next);
+        setSaid((s) => ({ ...s, polite: `\u201C${next.name}\u201D added.` }));
+        redraw();
+        pump();
       },
       (e: unknown) => {
-        inFlight.current = false;
+        running.current = false;
         if (!alive.current) return;
-        setState("error");
-        setError(e instanceof Error && e.message ? e.message : "The record could not be added");
-        inputRef.current?.focus();
+        next.state = "error";
+        next.message = e instanceof Error && e.message ? e.message : "The record could not be added";
+        setSaid((s) => ({ ...s, alert: `\u201C${next.name}\u201D was not added: ${next.message}` }));
+        redraw();
+        pump();
       },
     );
+  };
+  /** The person committed what is in the box: the name goes in the queue and the box is empty at once. */
+  const commit = (): boolean => {
+    const name = blankRowName(textRef.current);
+    if (name === "") return false;
+    queue.current.push({ entry: `new-row-${++entrySeq}`, name, state: "waiting", message: null });
+    textRef.current = "";
+    setText("");
+    pump();
     return true;
   };
+  const retry = (q: QueuedName) => {
+    if (!queue.current.includes(q) || q.state !== "error") return;
+    queue.current = [...queue.current.filter((x) => x !== q), q];
+    q.state = "waiting";
+    q.message = null;
+    redraw();
+    pump();
+  };
+  const remove = (q: QueuedName) => {
+    queue.current = queue.current.filter((x) => x !== q);
+    redraw();
+  };
+
+  const entries = queue.current;
+  const drawn = entries.slice(0, MAX_PENDING_LINES);
+  const more = entries.length - drawn.length;
+  const rowState = entries.some((q) => q.state !== "error") ? "saving" : entries.length > 0 ? "error" : "idle";
+  const lineClass = "flex items-center gap-2 border-b border-[var(--line-2)] px-2 text-[12.5px]";
   return (
-    <div role="row" aria-rowindex={props.rowIndex} data-testid="table-new-row" data-state={state} className="grid border-b border-[var(--line-2)]" style={{ gridTemplateColumns: props.template, width: props.width, height: props.height }}>
-      <div role="gridcell" aria-colindex={1} className={props.cellBase + " flex-col items-stretch justify-center " + props.frozenCell}>
-        <input
-          ref={inputRef}
-          type="text"
-          data-testid="table-new-row-name"
-          aria-label="New record name"
-          placeholder={newRow.placeholder ?? "Add a record"}
-          value={text}
-          readOnly={state === "saving"}
-          aria-invalid={state === "error" || undefined}
-          className="h-[28px] w-full min-w-0 bg-transparent px-1 text-[13px] text-[var(--ink)] outline-none placeholder:text-[var(--ink-faint)]"
-          onChange={(e) => {
-            if (state === "saving") return;
-            setText(e.target.value);
-            if (state === "error") {
-              setState("idle");
-              setError(null);
-            }
-          }}
-          onKeyDown={(e) => {
-            // Keys typed here are never the grid's (no cell selection, no row opened by Space).
-            e.stopPropagation();
-            if (e.nativeEvent.isComposing) return;
-            if (e.key === "Enter") {
-              e.preventDefault();
-              commit();
-            } else if (e.key === "Tab" && !e.shiftKey) {
-              if (inFlight.current) {
-                if (blankRowName(text) !== "") e.preventDefault();
-              } else if (commit()) e.preventDefault();
-            } else if (e.key === "Escape" && state !== "saving") {
-              setText("");
-              setState("idle");
-              setError(null);
-            }
-          }}
-        />
-        {error !== null ? (
-          <span role="alert" data-testid="table-new-row-error" className="truncate text-[11.5px] text-[var(--bad,#9c4438)]" title={error}>
-            {error}
-          </span>
-        ) : null}
-      </div>
-      {Array.from({ length: Math.max(0, props.columnCount - 1) }, (_, i) => (
-        <div key={i} role="gridcell" aria-colindex={i + 2} className="border-r border-[var(--line-2)]" />
+    <>
+      {drawn.map((q) => (
+        <div key={q.entry} role="row" data-testid="table-new-row-pending" data-state={q.state} data-entry={q.entry} className={lineClass} style={{ width: props.width, minHeight: props.height }}>
+          <div role="gridcell" className="flex min-w-0 flex-1 items-center gap-2">
+            <span data-testid="table-new-row-pending-name" className="min-w-0 truncate text-[var(--ink)]" title={q.name}>{q.name}</span>
+            {q.state === "error" ? (
+              <>
+                <span data-testid="table-new-row-pending-message" className="min-w-0 truncate text-[var(--bad,#9c4438)]" title={q.message ?? ""}>{q.message}</span>
+                <button type="button" data-testid="table-new-row-retry" className="flex-none underline" onClick={() => retry(q)}>Try again</button>
+                <button type="button" data-testid="table-new-row-remove" className="flex-none underline" onClick={() => remove(q)}>Remove</button>
+              </>
+            ) : (
+              <span data-testid="table-new-row-pending-state" className="flex-none text-[var(--ink-soft)]">{q.state === "saving" ? "Saving…" : "Waiting…"}</span>
+            )}
+          </div>
+        </div>
       ))}
-    </div>
+      {more > 0 ? (
+        <div role="row" data-testid="table-new-row-more" className={lineClass + " text-[var(--ink-soft)]"} style={{ width: props.width, minHeight: props.height }}>
+          <div role="gridcell">{`and ${more} more`}</div>
+        </div>
+      ) : null}
+      <div role="row" aria-rowindex={props.rowIndex} data-testid="table-new-row" data-state={rowState} className="grid border-b border-[var(--line-2)]" style={{ gridTemplateColumns: props.template, width: props.width, height: props.height }}>
+        <div role="gridcell" aria-colindex={1} className={props.cellBase + " flex-col items-stretch justify-center " + props.frozenCell}>
+          <input
+            type="text"
+            data-testid="table-new-row-name"
+            aria-label="New record name"
+            placeholder={newRow.placeholder ?? "Add a record"}
+            value={text}
+            className="h-[28px] w-full min-w-0 bg-transparent px-1 text-[13px] text-[var(--ink)] outline-none placeholder:text-[var(--ink-faint)]"
+            onChange={(e) => {
+              textRef.current = e.target.value;
+              setText(e.target.value);
+            }}
+            onKeyDown={(e) => {
+              // Keys typed here are never the grid's (no cell selection, no row opened by Space).
+              e.stopPropagation();
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                // A key held down repeats Enter: that is one press, not many records.
+                if (!e.repeat) commit();
+              } else if (e.key === "Tab" && !e.shiftKey) {
+                if (blankRowName(textRef.current) === "") return;
+                e.preventDefault();
+                if (!e.repeat) commit();
+              } else if (e.key === "Escape") {
+                textRef.current = "";
+                setText("");
+              }
+            }}
+          />
+          {/* Said once to a screen reader, and not drawn: the lines above carry the same words for the eye. */}
+          <span className="sr-only" role="status" aria-live="polite" data-testid="table-new-row-said">{said.polite}</span>
+          <span className="sr-only" role="alert" data-testid="table-new-row-alert">{said.alert}</span>
+        </div>
+        {Array.from({ length: Math.max(0, props.columnCount - 1) }, (_, i) => (
+          <div key={i} role="gridcell" aria-colindex={i + 2} className="border-r border-[var(--line-2)]" />
+        ))}
+      </div>
+    </>
   );
 }
 
