@@ -163,6 +163,8 @@ describe("the tool budget of a live job starts again at each message the person 
     for (const n of [1, 2, 3]) expect(refused(await cliCall(`c${n}`))).toBe(false);
     expect(refused(await cliCall("c4"))).toBe(true);
     expect(refused(await cliCall("c4b"))).toBe(true); // nothing renews it by itself
+    // WHY wait first: the event travels on the page's stream and may arrive after the tool answer (1 of 6 full suites, 2026-12-03, load 30: "length 2 but got 1"); then the count is exact.
+    await until(() => t.of("budget_spent").length >= 1);
     expect(t.of("budget_spent")).toHaveLength(1);
     ctl({ cmd: "init" });
     ctl({ cmd: "result", text: "r1" });
@@ -172,6 +174,7 @@ describe("the tool budget of a live job starts again at each message the person 
     expect(r.status).toBe(202);
     for (const n of [5, 6, 7]) expect(refused(await cliCall(`c${n}`))).toBe(false); // a full budget of 3 again
     expect(refused(await cliCall("c8"))).toBe(true);
+    await until(() => t.of("budget_spent").length >= 2);
     expect(t.of("budget_spent")).toHaveLength(2);
     ctl({ cmd: "init" });
     ctl({ cmd: "result", text: "r2" });
@@ -535,7 +538,10 @@ describe("the Mac is kept awake while a live code job runs (caffeinate -i -w <br
     expect(mine()).toHaveLength(1);
     await cancel(b.turnId);
     await until(() => mine().length === 0);
-    expect(alive(pid)).toBe(false);
+    // WHY the command, not only the number: this Mac recycles pids within seconds under load (about 540 new pids a second measured 2026-12-03), so "the pid is alive" may be another process
+    // that took the number. Ours is gone when nothing with that pid still runs `caffeinate -i -w <bridge pid>`; the ps line is in the failure message.
+    const lineOf = () => spawnSync("ps", ["-o", "stat=,ppid=,command=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
+    await until(() => !/caffeinate -i -w/.test(lineOf()), 3000).catch(() => { throw new Error(`the caffeinate of this bridge still runs: pid ${pid}: ${lineOf()}`); });
   });
 });
 
