@@ -13,6 +13,7 @@ const {
   isForbiddenAddress,
   pinnedLookup,
   openPage,
+  pageHtmlToText,
   openPageInRun,
   PageStore,
   PAGES_PER_RUN,
@@ -745,5 +746,73 @@ describe("PageStore", () => {
     const bad = await openPageInRun("https://www.example.org/zzz", store, deps);
     expect(bad.ok).toBe(false);
     expect(store.count).toBe(1);
+  });
+});
+
+describe("HtmlText.Linear", () => {
+  // Each body is exactly 2 MiB, the most a page may be. A scanner that backtracks over the whole text from every "<" would freeze here.
+  const MIB2 = 2 * 1024 * 1024;
+  const bodies = {
+    "<a": "<a".repeat(MIB2 / 2),
+    "<script ": "<script ".repeat(MIB2 / 8),
+    "<!--": "<!--".repeat(MIB2 / 4),
+    "</": "</".repeat(MIB2 / 2),
+  };
+  for (const [name, body] of Object.entries(bodies)) {
+    it(`converts 2 MB of ${JSON.stringify(name)} repeated in under 500 ms`, () => {
+      expect(body.length).toBe(MIB2);
+      const t0 = performance.now();
+      pageHtmlToText(body);
+      expect(performance.now() - t0).toBeLessThan(500);
+    });
+  }
+  it("opens a 2 MB page of <a repeated end to end within 1 s", async () => {
+    const r = await rig(textPage(bodies["<a"], "text/html"));
+    const t0 = performance.now();
+    const res = await r.open("https://www.example.org/t");
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(res.ok).toBe(true);
+  });
+});
+
+describe("HtmlText.Scanner", () => {
+  it("a tag with no closing > drops the rest of the text", () => {
+    expect(pageHtmlToText("keep <b>this</b> <a href=x and more")).toBe("keep this");
+  });
+  it("an unclosed comment drops the rest", () => {
+    expect(pageHtmlToText("keep<!-- never closed <b>x</b>")).toBe("keep");
+  });
+  it("an unclosed raw-text element drops the rest, and a start tag with no > does too", () => {
+    expect(pageHtmlToText("keep<style>a{}")).toBe("keep");
+    expect(pageHtmlToText("keep<script src=x")).toBe("keep");
+  });
+  it("the close tag of a raw-text element matches in any case, with spaces, and only its own name", () => {
+    expect(pageHtmlToText("a<SCRIPT>x</style></Script  >b")).toBe("ab");
+    expect(pageHtmlToText("a<script>x</scripty>y</script>b")).toBe("ab");
+  });
+  it("each raw-text element closes with its own tag in any case and with spaces before the >", () => {
+    for (const name of ["script", "style", "noscript", "template"]) {
+      expect(pageHtmlToText(`a<${name}>x</${name.toUpperCase()}  \t>b`)).toBe("ab");
+      expect(pageHtmlToText(`a<${name}>x</${name}>b`)).toBe("ab");
+    }
+  });
+  it("a name that only starts like a raw-text element is an ordinary tag", () => {
+    expect(pageHtmlToText("a<scripts>b</scripts>c")).toBe("abc");
+  });
+  it("a less-than sign not followed by a letter, slash, bang or question mark stays text", () => {
+    expect(pageHtmlToText("1 < 2 <3 <= <")).toBe("1 < 2 <3 <= <");
+  });
+  it("a less-than sign at the very end stays text", () => {
+    expect(pageHtmlToText("a <")).toBe("a <");
+  });
+  it("br with slash or spaces and the listed close tags become newlines; br with attributes does not", () => {
+    expect(pageHtmlToText("a<br >b<BR/>c<br />d<br class=x>e")).toBe("a\nb\nc\nd" + "e");
+    expect(pageHtmlToText("a</p >b</H3>c</tr>d</span>e</section>f")).toBe("a\nb\nc\ndef");
+  });
+  it("an open block tag gives no newline", () => {
+    expect(pageHtmlToText("a<p>b<div>c<li>d")).toBe("abcd");
+  });
+  it("comments and doctype and processing instructions are dropped", () => {
+    expect(pageHtmlToText("<!DOCTYPE html><?xml v?>a<!---->b<!-- x -->c")).toBe("abc");
   });
 });
