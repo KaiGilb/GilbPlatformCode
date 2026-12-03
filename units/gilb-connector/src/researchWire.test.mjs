@@ -27,7 +27,6 @@ const PLATFORM_TOOLS = [
 const BRIEF = { question: "What do public sources say about tower heights?", purpose: "To compare with our plan." };
 const NOT_OFFERED = { error: "ask_agent_research is not offered here.", next: "Go on without the web, and tell the person that outside sources were not looked up." };
 const CONTRACT = "The research hand-off did not match its contract, so no web search was started.";
-const NOT_BUILT = "The research run is not built in this version yet.";
 
 let base;
 let home;
@@ -370,8 +369,6 @@ describe("Mark: the hop that comes back is checked before anything runs", () => 
     const d = await door({ ctx: { research: RESEARCH }, tool: (b) => (b.name === "run_named_role" ? researchHop({ via: "run_named_role", role: "Agent.Test", answer: { role: "Agent.Test" } }) : undefined) });
     await failsWith(d, CONTRACT, "run_named_role", { role: "Agent.Test", task: "a" });
   });
-  it("a good research hop: the not-built failure, hop closed, no child", async () => failsWith(await research({}), NOT_BUILT));
-  it("a research hop that is a good one for the contract is not mistaken for another: 'tools' empty array is required", async () => failsWith(await research({ tools: [] }), NOT_BUILT));
 });
 
 describe("NoResend", () => {

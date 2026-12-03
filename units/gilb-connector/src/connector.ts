@@ -23,7 +23,7 @@ import {
   sign as cryptoSign,
   type KeyObject,
 } from "node:crypto";
-import { appendFileSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, posix as posixPath, relative, resolve, sep, win32 as win32Path } from "node:path";
@@ -32,7 +32,7 @@ import { promises as dnsPromises } from "node:dns";
 import { request as httpRequest } from "node:http";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
-import type { Readable, Transform } from "node:stream";
+import type { Readable, Transform, Writable } from "node:stream";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { domainToASCII, fileURLToPath, pathToFileURL } from "node:url";
 import type { ChildProcess } from "node:child_process";
@@ -728,7 +728,8 @@ const defaultPageTransport: PageTransport = (req) =>
 const defaultLookupAll: LookupAll = (host) => dnsPromises.lookup(host, { all: true, verbatim: true });
 
 export interface OpenPageDeps {
-  allowed: () => Promise<readonly string[] | null>;
+  /** The addresses this run's searches returned (null: no list could be read). It gets the address that is asked for, so it may wait for that one. */
+  allowed: (raw: string) => Promise<readonly string[] | null>;
   lookupAll?: LookupAll;
   transport?: PageTransport;
   now?: () => Date;
@@ -756,11 +757,11 @@ function pageNumberText(n: number): string {
   return String(Number(n.toFixed(1)));
 }
 
-async function pageAllowedList(allowed: OpenPageDeps["allowed"], waitMs: number): Promise<readonly string[] | null> {
+async function pageAllowedList(allowed: OpenPageDeps["allowed"], raw: string, waitMs: number): Promise<readonly string[] | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const list = await Promise.race([
-      Promise.resolve().then(() => allowed()),
+      Promise.resolve().then(() => allowed(raw)),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), waitMs);
       }),
@@ -933,7 +934,7 @@ export async function openPage(raw: string, deps: OpenPageDeps): Promise<OpenPag
   const run = async (): Promise<OpenPageResult> => {
     const first = checkPageAddress(raw);
     if ("error" in first) throw new PageRefusal(first.error);
-    const list = await pageAllowedList(deps.allowed, deps.allowedWaitMs ?? 3000);
+    const list = await pageAllowedList(deps.allowed, raw, deps.allowedWaitMs ?? 3000);
     if (list === null) throw new PageRefusal(PAGE_REFUSE_NO_LIST);
     if (!list.some((entry) => typeof entry === "string" && sameSearchAddress(entry, raw))) throw new PageRefusal(PAGE_REFUSE_NOT_LISTED);
 
@@ -1201,6 +1202,259 @@ export const SAVE_FINDINGS_TOOL: ToolSpec = {
 };
 
 export const RESEARCH_HOP_TOOLS: readonly ToolSpec[] = [OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL];
+
+// ResearchHandOff release A: the nested web server. It has no platform code path at all: it never signs in, never reads a credential,
+// a profile or a vault, and never calls postPlatform. It serves open_page and save_findings and keeps the saved answer in a file.
+
+/** The search addresses the parent wrote, one per line. null: the file does not exist or cannot be read. */
+function readSearchAddresses(file: string): string[] | null {
+  try {
+    return readFileSync(file, "utf8").split("\n").map((line) => line.replace(/\r$/, "")).filter((line) => line !== "");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The list `open_page` checks an address against. It polls the file every 100 ms and answers at once when the address is in it.
+ * When the wait is over it answers the list it has (even without the address), or null when the file never existed. It never throws.
+ */
+function searchAddressWaiter(file: string, waitMs: number): (raw: string) => Promise<readonly string[] | null> {
+  // The wait ends a little before openPage's own, so that the answer is the list and not openPage's own "no list".
+  const waitFor = Math.max(0, waitMs - 250);
+  return async (raw) => {
+    try {
+      const end = Date.now() + waitFor;
+      for (;;) {
+        const list = readSearchAddresses(file);
+        if (list !== null && list.some((entry) => sameSearchAddress(entry, raw))) return list;
+        if (Date.now() >= end) return list;
+        await new Promise<void>((resolve) => setTimeout(resolve, 100));
+      }
+    } catch {
+      return null;
+    }
+  };
+}
+
+const WEB_FINDINGS_FILE_MAX = 1_000_000;
+
+/** The chat answer that says nothing was found. */
+function noFindingsChat(): ReturnType<typeof findingsForChat> {
+  return findingsForChat("Agent.Research", undefined, new PageStore());
+}
+
+const FINDINGS_CHAT_KEYS = ["answered", "dropped", "findings", "note", "opened", "role"];
+const FINDING_KEYS = ["address", "claim", "dateRead", "period", "quote"];
+
+function sameKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
+  const keys = Object.keys(value).sort();
+  return keys.length === expected.length && keys.every((key, i) => key === expected[i]);
+}
+
+function fileFinding(item: unknown): Finding | undefined {
+  if (!isPlainObject(item) || !sameKeys(item, FINDING_KEYS)) return undefined;
+  const { claim, address, quote, period, dateRead } = item;
+  if (typeof claim !== "string" || findingLine(claim, 1, 300) !== claim) return undefined;
+  if (typeof address !== "string" || address === "" || address.length > PAGE_ADDRESS_MAX || BRIEF_NOT_ONE_LINE.test(address)) return undefined;
+  if (typeof quote !== "string" || findingLine(quote, 20, 300) !== quote) return undefined;
+  if (typeof period !== "string" || findingLine(period, 1, 60) !== period) return undefined;
+  if (typeof dateRead !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(dateRead)) return undefined;
+  return { claim, address, quote, period, dateRead };
+}
+
+/**
+ * The web run's answer, read from the findings file the nested server wrote. Strict: exactly { v: 1, chat } and a chat of exactly the six
+ * fields with every limit. A file that is missing or does not pass is the answer that says nothing was found. The run's own text is never used.
+ */
+export function webAnswerFromFile(file: string): ReturnType<typeof findingsForChat> {
+  try {
+    if (statSync(file).size > WEB_FINDINGS_FILE_MAX) return noFindingsChat();
+    const root: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (!isPlainObject(root) || !sameKeys(root, ["chat", "v"]) || root.v !== 1) return noFindingsChat();
+    const chat = root.chat;
+    if (!isPlainObject(chat) || !sameKeys(chat, FINDINGS_CHAT_KEYS)) return noFindingsChat();
+    if (chat.role !== "Agent.Research" || !FINDING_ANSWERS.has(chat.answered) || chat.note !== FINDINGS_NOTE) return noFindingsChat();
+    if (!Array.isArray(chat.findings) || chat.findings.length > FINDINGS_MAX) return noFindingsChat();
+    const findings: Finding[] = [];
+    for (const item of chat.findings) {
+      const finding = fileFinding(item);
+      if (finding === undefined) return noFindingsChat();
+      findings.push(finding);
+    }
+    if (typeof chat.dropped !== "number" || !Number.isInteger(chat.dropped) || chat.dropped < 0) return noFindingsChat();
+    if (!Array.isArray(chat.opened) || chat.opened.length > PAGES_PER_RUN) return noFindingsChat();
+    const opened: string[] = [];
+    for (const item of chat.opened) {
+      if (typeof item !== "string" || item.length > PAGE_ADDRESS_MAX || BRIEF_NOT_ONE_LINE.test(item)) return noFindingsChat();
+      opened.push(item);
+    }
+    return { role: "Agent.Research", answered: chat.answered as "yes" | "partly" | "no", findings, dropped: chat.dropped, opened, note: FINDINGS_NOTE };
+  } catch {
+    return noFindingsChat();
+  }
+}
+
+export interface WebHopOptions {
+  input: Readable;
+  output: Writable;
+  findingsPath: string;
+  addressesPath: string;
+  pageDeps?: Partial<OpenPageDeps>;
+  now?: () => Date;
+  /** The time (ms since the epoch) the parent will stop this run. Every tool answer then carries a clock line. */
+  deadline?: number;
+}
+
+/** The nested web server: a minimal MCP stdio server with open_page and save_findings and nothing else. */
+export function startWebHop(opts: WebHopOptions): { done: Promise<void>; close(): void } {
+  const store = new PageStore();
+  const slot = new FindingsSlot();
+  const pageDeps = opts.pageDeps ?? {};
+  const started = Date.now();
+  const allowed = searchAddressWaiter(opts.addressesPath, pageDeps.allowedWaitMs ?? 3000);
+  const deps: OpenPageDeps = { ...pageDeps, ...(opts.now ? { now: opts.now } : {}), allowed };
+  let pending = 0;
+  let inputEnded = false;
+  let stopped = false;
+  let resolveDone: () => void = () => {};
+  const done = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
+  const checkDone = (): void => {
+    if ((inputEnded || stopped) && pending === 0) resolveDone();
+  };
+
+  /** What the parent reads when the run ends. A failed write is ignored: the parent then sees no findings. */
+  const writeFindings = (): void => {
+    try {
+      const tmp = `${opts.findingsPath}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ v: 1, chat: findingsForChat("Agent.Research", slot.last, store) }), { mode: 0o600 });
+      renameSync(tmp, opts.findingsPath);
+    } catch {
+      // The parent sees no findings.
+    }
+  };
+
+  const emit = (msg: unknown): void => {
+    try {
+      opts.output.write(JSON.stringify(msg) + "\n");
+    } catch {
+      // The reader is gone.
+    }
+  };
+
+  const withClock = (result: ToolResult): ToolResult =>
+    opts.deadline === undefined ? result : { ...result, content: [...result.content, { type: "text", text: hopClockLine(started, opts.deadline, Date.now()) }] };
+
+  async function onOpenPage(args: unknown): Promise<ToolResult> {
+    if (!isPlainObject(args) || Object.keys(args).some((key) => key !== "url") || typeof args.url !== "string") {
+      return toolResult("open_page takes only url.", true);
+    }
+    const page = await openPageInRun(args.url, store, deps);
+    if (!page.ok) return toolResult(page.error, true);
+    writeFindings();
+    return toolResult([page.address, `Date read: ${page.dateRead}`, ...(page.truncated ? ["(truncated)"] : []), "", page.text].join("\n"), false);
+  }
+
+  function onSaveFindings(args: unknown): ToolResult {
+    const checked = checkFindings(args, store);
+    if ("error" in checked) return toolResult(checked.error, true);
+    slot.save(checked);
+    writeFindings();
+    return toolResult(saveFindingsReply(checked), false);
+  }
+
+  async function dispatch(method: string, params: unknown): Promise<unknown> {
+    if (method === "initialize") {
+      const version = params && typeof params === "object" && typeof (params as { protocolVersion?: unknown }).protocolVersion === "string"
+        ? (params as { protocolVersion: string }).protocolVersion
+        : "2025-06-18";
+      return { protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: "GilbPlatform", version: CONNECTOR_VERSION }, instructions: "Tools for one GilbPlatform hand-off." };
+    }
+    if (method === "ping") return {};
+    if (method === "tools/list") return { tools: RESEARCH_HOP_TOOLS.map(mcpTool) };
+    if (method === "tools/call") {
+      const name = params && typeof params === "object" ? (params as { name?: unknown }).name : undefined;
+      const args = params && typeof params === "object" ? (params as { arguments?: unknown }).arguments : undefined;
+      if (typeof name !== "string" || name === "") return withClock(toolResult("Tool name is missing.", true));
+      if (name === "open_page") return withClock(await onOpenPage(args));
+      if (name === "save_findings") return withClock(onSaveFindings(args));
+      return withClock(toolResult(`Unknown tool ${name}`, true));
+    }
+    throw new PlatformError(-32601, `Method not found: ${method}`);
+  }
+
+  async function handle(msg: unknown): Promise<void> {
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+      emit({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid request" } });
+      return;
+    }
+    const row = msg as JsonMsg;
+    if (typeof row.method !== "string") {
+      if (row.id !== undefined) emit({ jsonrpc: "2.0", id: row.id, error: { code: -32600, message: "Invalid request" } });
+      return;
+    }
+    // A notification (notifications/initialized, notifications/cancelled) gets no answer.
+    if (row.id === undefined) return;
+    try {
+      emit({ jsonrpc: "2.0", id: row.id, result: await dispatch(row.method, row.params) });
+    } catch (err) {
+      const code = err instanceof PlatformError && err.status === -32601 ? -32601 : -32000;
+      emit({ jsonrpc: "2.0", id: row.id, error: { code, message: err instanceof Error ? err.message : "The request failed." } });
+    }
+  }
+
+  writeFindings();
+  let buf = "";
+  opts.input.setEncoding("utf8");
+  opts.input.on("data", (chunk: string) => {
+    buf += chunk;
+    if (buf.length > 8_000_000) {
+      buf = "";
+      emit({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+      return;
+    }
+    let index = buf.indexOf("\n");
+    while (index >= 0) {
+      const line = buf.slice(0, index).replace(/\r$/, "");
+      buf = buf.slice(index + 1);
+      index = buf.indexOf("\n");
+      if (!line.trim()) continue;
+      let msg: unknown;
+      try {
+        msg = JSON.parse(line) as unknown;
+      } catch {
+        emit({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+        continue;
+      }
+      pending += 1;
+      void handle(msg).finally(() => {
+        pending -= 1;
+        checkDone();
+      });
+    }
+  });
+  opts.input.on("end", () => {
+    inputEnded = true;
+    checkDone();
+  });
+  opts.input.on("error", () => {
+    stopped = true;
+    checkDone();
+  });
+  opts.input.resume();
+
+  return {
+    done,
+    close() {
+      stopped = true;
+      inputEnded = true;
+      // At once: a page that is still being read must not hold the process.
+      resolveDone();
+    },
+  };
+}
 
 /** How many hand-off calls may wait for a free slot (FIFO). A call beyond that is refused. */
 export const HOP_QUEUE_MAX_WAITING = 12;
@@ -1640,6 +1894,12 @@ export interface CliOptions {
   hopRefusedPath: string | undefined;
   /** Internal. Hop mode only: the hand-off's deadline, ms since the epoch. */
   hopDeadline: number | undefined;
+  /** Internal. The nested web server of a research run (--hop-web): no platform code runs in it. */
+  hopWeb: boolean;
+  /** File the nested web server writes its saved answer to. Set only with --hop-web. */
+  hopFindingsPath: string | undefined;
+  /** File the parent writes the search result addresses to. Set only with --hop-web. */
+  hopAddressesPath: string | undefined;
   uploadRoots: string[];
   hopModel: string | undefined;
   /** No web search through ask_agent_research (--no-web, or GILB_NO_WEB=1). */
@@ -2644,6 +2904,9 @@ const KNOWN_FLAGS = new Set([
   "--hop-created",
   "--hop-refused",
   "--hop-deadline",
+  "--hop-web",
+  "--hop-findings",
+  "--hop-addresses",
   "--upload-root",
   "--hop-model",
   "--progress-ms",
@@ -2672,6 +2935,9 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
       hopCreatedPath: undefined,
       hopRefusedPath: undefined,
       hopDeadline: undefined,
+      hopWeb: false,
+      hopFindingsPath: undefined,
+      hopAddressesPath: undefined,
       uploadRoots: [],
       hopModel: undefined,
       noWeb: false,
@@ -2710,6 +2976,8 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
   const hopToolsPath = oneFlag(argv, "--hop-tools") ?? (env.GILB_CONNECTOR_HOP_TOOLS || undefined);
   const hopCreatedPath = oneFlag(argv, "--hop-created");
   const hopRefusedPath = oneFlag(argv, "--hop-refused");
+  const hopFindingsPath = oneFlag(argv, "--hop-findings");
+  const hopAddressesPath = oneFlag(argv, "--hop-addresses");
   const hopDeadlineRaw = oneFlag(argv, "--hop-deadline") ?? (env.GILB_CONNECTOR_HOP_DEADLINE || undefined);
   let hopDeadline: number | undefined;
   if (hopDeadlineRaw !== undefined) {
@@ -2751,6 +3019,9 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
     hopCreatedPath,
     hopRefusedPath,
     hopDeadline,
+    hopWeb: argv.includes("--hop-web"),
+    hopFindingsPath,
+    hopAddressesPath,
     uploadRoots: flagValues(argv, "--upload-root").map((dir) => dir.trim()).filter((dir) => dir !== ""),
     hopModel,
     noWeb: argv.includes("--no-web") || env.GILB_NO_WEB === "1",
@@ -2791,7 +3062,6 @@ function validHop(value: unknown): value is HopShape {
 }
 
 const RESEARCH_CONTRACT_REASON = "The research hand-off did not match its contract, so no web search was started.";
-const RESEARCH_NOT_BUILT_REASON = "The research run is not built in this version yet.";
 
 /** The hop the server must send for ask_agent_research: opened by that tool, no vault tools, and web exactly { v: 1 }. */
 function isResearchHop(hop: HopShape): boolean {
@@ -2810,7 +3080,7 @@ function hopAnswer(hop: HopShape): Record<string, unknown> {
   return hop.answer && typeof hop.answer === "object" && !Array.isArray(hop.answer) ? hop.answer : {};
 }
 
-function claudeArgs(system: string, mcpConfig: string, sessionId: string, model?: string): string[] {
+export function claudeArgs(system: string, mcpConfig: string, sessionId: string, model?: string): string[] {
   const args = [
     "-p",
     "--output-format",
@@ -2835,6 +3105,20 @@ function claudeArgs(system: string, mcpConfig: string, sessionId: string, model?
     sessionId,
   ];
   if (model !== undefined) args.push("--model", model);
+  return args;
+}
+
+/**
+ * The web run's arguments: claudeArgs with two values changed, and nothing else. `--tools` names Claude Code's own WebSearch,
+ * and `--allowedTools` allows the connector's tools and WebSearch.
+ */
+export function webClaudeArgs(system: string, mcpConfig: string, sessionId: string, model?: string): string[] {
+  const args = claudeArgs(system, mcpConfig, sessionId, model);
+  const tools = args.indexOf("--tools");
+  const allowed = args.indexOf("--allowedTools");
+  if (tools < 0 || allowed < 0) throw new Error("claudeArgs lost --tools or --allowedTools.");
+  args[tools + 1] = "WebSearch";
+  args[allowed + 1] = "mcp__GilbPlatform,WebSearch";
   return args;
 }
 
@@ -2902,12 +3186,116 @@ function claudeHopRunner(claudeBin: string, env: NodeJS.ProcessEnv, hopModel: st
           }
         },
         outcome(stderr) {
-          if (refused || !initOk) return { error: "Claude Code did not confirm that this run uses your Claude subscription, so the hand-off was stopped." };
+          if (refused || !initOk) return { error: CLAUDE_NOT_SUBSCRIPTION };
           if (resultError !== null) return { error: resultError };
           if (resultText === null) return { error: `Claude Code stopped without an answer.${safeTail(stderr)}` };
           return { text: resultText };
         },
       };
+    },
+  };
+}
+
+
+/** The three tools a web run may have, as Claude Code names them. */
+const WEB_RUN_TOOLS: ReadonlySet<string> = new Set(["WebSearch", "mcp__GilbPlatform__open_page", "mcp__GilbPlatform__save_findings"]);
+const WEB_START_FAILED = "The research run did not start with exactly its three tools, so it was stopped.";
+
+/** True when the start message lists exactly the three tools (no other entry, none twice) and exactly one MCP server, named GilbPlatform. */
+function webStartIsExact(event: { tools?: unknown; mcp_servers?: unknown }): boolean {
+  try {
+    return webStartIsExactUnsafe(event);
+  } catch {
+    // A start message that cannot be read is not the exact one.
+    return false;
+  }
+}
+
+function webStartIsExactUnsafe(event: { tools?: unknown; mcp_servers?: unknown }): boolean {
+  const tools = event.tools;
+  if (!Array.isArray(tools) || tools.length !== WEB_RUN_TOOLS.size) return false;
+  if (!tools.every((name) => typeof name === "string" && WEB_RUN_TOOLS.has(name)) || new Set(tools).size !== tools.length) return false;
+  const servers = event.mcp_servers;
+  return Array.isArray(servers) && servers.length === 1 && isRecord(servers[0]) && servers[0].name === "GilbPlatform";
+}
+
+/** An address from a search result that may be opened later: http or https, at most 250 characters, one line. */
+function searchResultAddress(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > PAGE_ADDRESS_MAX || /[\r\n]/.test(value)) return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The addresses in the result of a WebSearch call: `tool_use_result.results[].content[].url`. A result that is text is ignored. */
+function searchResultAddresses(event: { tool_use_result?: unknown }): string[] {
+  const out: string[] = [];
+  const results = isRecord(event.tool_use_result) ? event.tool_use_result.results : undefined;
+  if (!Array.isArray(results)) return out;
+  for (const entry of results) {
+    if (!isRecord(entry) || !Array.isArray(entry.content)) continue;
+    for (const item of entry.content) {
+      const address = isRecord(item) ? searchResultAddress(item.url) : undefined;
+      if (address !== undefined) out.push(address);
+    }
+  }
+  return out;
+}
+
+const CLAUDE_NOT_SUBSCRIPTION = "Claude Code did not confirm that this run uses your Claude subscription, so the hand-off was stopped.";
+
+/**
+ * Reads the web run's output. The start message must show exactly the three tools and one server, or the run is stopped; so is any tool_use
+ * of another name. The addresses a WebSearch returned are appended to the addresses file for open_page. The closing text is never an answer.
+ */
+function claudeWebReader(addressesFile: string): HopLineReader {
+  let sawInit = false;
+  let notSubscription = false;
+  let wrongStart = false;
+  const searchIds = new Set<string>();
+  return {
+    onEvent(raw, progress, kill) {
+      try {
+        if (!isRecord(raw) || wrongStart || notSubscription) return;
+        if (raw.type === "system" && raw.subtype === "init") {
+          sawInit = true;
+          if (raw.apiKeySource !== "none") {
+            notSubscription = true;
+            kill();
+          } else if (!webStartIsExact(raw)) {
+            wrongStart = true;
+            kill();
+          }
+        } else if (raw.type === "assistant") {
+          noteAssistant(raw.message, progress);
+          const content = isRecord(raw.message) && Array.isArray(raw.message.content) ? raw.message.content : [];
+          for (const item of content) {
+            if (!isRecord(item) || item.type !== "tool_use") continue;
+            if (typeof item.name !== "string" || !WEB_RUN_TOOLS.has(item.name)) {
+              wrongStart = true;
+              kill();
+              return;
+            }
+            if (item.name === "WebSearch" && typeof item.id === "string") searchIds.add(item.id);
+          }
+        } else if (raw.type === "user") {
+          const content = isRecord(raw.message) && Array.isArray(raw.message.content) ? raw.message.content : [];
+          const fromSearch = content.some((item) => isRecord(item) && item.type === "tool_result" && typeof item.tool_use_id === "string" && searchIds.has(item.tool_use_id));
+          if (!fromSearch) return;
+          for (const address of searchResultAddresses(raw)) appendFileSync(addressesFile, `${address}\n`);
+        }
+      } catch {
+        // An event that cannot be read adds nothing.
+      }
+    },
+    outcome() {
+      if (sawInit && notSubscription) return { error: CLAUDE_NOT_SUBSCRIPTION };
+      if (!sawInit || wrongStart) return { error: WEB_START_FAILED };
+      // The run's own closing text is thrown away; the answer is the findings file.
+      return { text: "" };
     },
   };
 }
@@ -4074,20 +4462,24 @@ export function startConnector(opts: StartOptions): ConnectorSession {
   const hopRunner: HopRunner =
     hopCli === "codex" ? codexHopRunner(codexBin, env, hopModel, hopStdin, readCodexFeatures) : claudeHopRunner(claudeBin, env, hopModel, hopStdin);
 
-  /** `hopTurn` is the turn the hop was opened under. The child runs, and makes every call, on that turn, whatever the main process has rolled to since. */
-  async function runChild(hop: HopShape, signal: AbortSignal, hopTurn: string): Promise<{ text: string; created: string[]; refused: string[] }> {
-    const dir = mkdtempSync(join(tmpdir(), "gilb-hop-"));
-    hopFolders.set(dir, undefined);
-    const toolsFile = join(dir, "tools.json");
-    const createdFile = join(dir, "created-vaults");
-    const refusedFile = join(dir, "refused-sentences");
-    const args = [selfFile, "--as", asMode, "--hop", hop.id, "--turn", hopTurn, "--agent", agent, "--origin", origin, "--hop-tools", toolsFile, "--hop-created", createdFile, "--hop-refused", refusedFile];
-    // The live list, not a copy taken at startup, so a vault selected later is passed on.
-    for (const id of vaults) args.push("--vault", id);
-    if (profile) args.push("--profile", profile);
-    if (claudeBin !== "claude") args.push("--claude", claudeBin);
-    // The nested connector gives the hand-off a real clock. Concept hops get none, as before.
-    if (!conceptHop(hop.role)) args.push("--hop-deadline", String(Math.floor(Date.now() + hopMaxOf(hop.role))));
+  /**
+   * What every hand-off program run shares: the folder, the kill and clean-up, the timeout and the reading of its output.
+   * `setup` writes the run's files and says how to start the program; `reader` reads its output; `onClose` turns the end of the run into the
+   * answer (it may throw to fail the run); `onTimeout`, when given, answers at the time limit instead of failing with HopTimeoutError.
+   * Both run before the folder is removed.
+   */
+  async function superviseHop<T>(run: {
+    hop: HopShape;
+    dir: string;
+    toolsFile: string;
+    signal: AbortSignal;
+    setup: () => Promise<HopSpawnPlan>;
+    runnerName: string;
+    newReader: () => HopLineReader;
+    onClose: (outcome: HopOutcome) => T;
+    onTimeout?: () => T;
+  }): Promise<T> {
+    const { hop, dir, toolsFile, signal, runnerName } = run;
     // Never throws: a folder that cannot be removed is reported, not fatal. If the child still runs, it is tried again when the child closes.
     const removeHopDir = (target: string, child?: ChildProcess): void => {
       const attempt = (): string | undefined => {
@@ -4117,8 +4509,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     let plan: HopSpawnPlan | undefined;
     let child: ChildProcess;
     try {
-      writeFileSync(toolsFile, JSON.stringify({ tools: hop.tools, userText }), { mode: 0o600 });
-      plan = await hopRunner.prepare({ hop, dir, nestedArgs: args, signal });
+      plan = await run.setup();
       child = spawn(plan.command, plan.args, {
         cwd: dir,
         env: plan.env,
@@ -4162,11 +4553,11 @@ export function startConnector(opts: StartOptions): ConnectorSession {
       children.delete(child);
       stopChild();
       removeHopDir(dir, child);
-      throw new Error(`Could not start ${hopRunner.name}: pipes were not available.`);
+      throw new Error(`Could not start ${runnerName}: pipes were not available.`);
     }
     let buf = "";
     let stderr = "";
-    const reader = hopRunner.newReader();
+    const reader = run.newReader();
     const progress: HopProgress = { toolCalls: [] };
     const onAbort = () => stopChild();
     if (signal.aborted) onAbort();
@@ -4191,7 +4582,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
         reader.onEvent(event, progress, stopChild);
       }
     });
-    return await new Promise<{ text: string; created: string[]; refused: string[] }>((resolve, reject) => {
+    return await new Promise<T>((resolve, reject) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (fn: () => void) => {
@@ -4210,29 +4601,107 @@ export function startConnector(opts: StartOptions): ConnectorSession {
       };
       timer = setTimeout(() => {
         stopChild();
-        finish(() => reject(new HopTimeoutError(progress)));
+        finish(() => {
+          if (run.onTimeout === undefined) return reject(new HopTimeoutError(progress));
+          try {
+            resolve(run.onTimeout());
+          } catch (err) {
+            reject(err);
+          }
+        });
       }, hopMaxOf(hop.role));
       // The child process keeps the loop alive. The timer must not, or a finished session would wait out the full limit.
       timer.unref();
-      child.on("error", (err) => finish(() => reject(new Error(`Could not start ${hopRunner.name}: ${err.message}`))));
+      child.on("error", (err) => finish(() => reject(new Error(`Could not start ${runnerName}: ${err.message}`))));
       child.on("close", () => {
         if (signal.aborted) {
           finish(() => reject(new DOMException("The operation was aborted.", "AbortError")));
           return;
         }
         const outcome = reader.outcome(stderr);
-        if ("error" in outcome) {
-          const reason = outcome.error;
-          finish(() => reject(new Error(reason)));
-        } else {
-          const text = outcome.text;
-          const created = hopCreatedNamespaces(createdFile);
-          const refused = hopRefusedSentences(refusedFile);
-          finish(() => resolve({ text, created, refused }));
-        }
+        finish(() => {
+          try {
+            resolve(run.onClose(outcome));
+          } catch (err) {
+            reject(err);
+          }
+        });
       });
       stdin.on("error", () => undefined);
       stdin.end(plan.stdinText);
+    });
+  }
+
+  /** `hopTurn` is the turn the hop was opened under. The child runs, and makes every call, on that turn, whatever the main process has rolled to since. */
+  async function runChild(hop: HopShape, signal: AbortSignal, hopTurn: string): Promise<{ text: string; created: string[]; refused: string[] }> {
+    const dir = mkdtempSync(join(tmpdir(), "gilb-hop-"));
+    hopFolders.set(dir, undefined);
+    const toolsFile = join(dir, "tools.json");
+    const createdFile = join(dir, "created-vaults");
+    const refusedFile = join(dir, "refused-sentences");
+    const args = [selfFile, "--as", asMode, "--hop", hop.id, "--turn", hopTurn, "--agent", agent, "--origin", origin, "--hop-tools", toolsFile, "--hop-created", createdFile, "--hop-refused", refusedFile];
+    // The live list, not a copy taken at startup, so a vault selected later is passed on.
+    for (const id of vaults) args.push("--vault", id);
+    if (profile) args.push("--profile", profile);
+    if (claudeBin !== "claude") args.push("--claude", claudeBin);
+    // The nested connector gives the hand-off a real clock. Concept hops get none, as before.
+    if (!conceptHop(hop.role)) args.push("--hop-deadline", String(Math.floor(Date.now() + hopMaxOf(hop.role))));
+    return superviseHop({
+      hop,
+      dir,
+      toolsFile,
+      signal,
+      runnerName: hopRunner.name,
+      setup: async () => {
+        writeFileSync(toolsFile, JSON.stringify({ tools: hop.tools, userText }), { mode: 0o600 });
+        return hopRunner.prepare({ hop, dir, nestedArgs: args, signal });
+      },
+      newReader: () => hopRunner.newReader(),
+      onClose: (outcome) => {
+        if ("error" in outcome) throw new Error(outcome.error);
+        return { text: outcome.text, created: hopCreatedNamespaces(createdFile), refused: hopRefusedSentences(refusedFile) };
+      },
+    });
+  }
+
+  /**
+   * The research run. Claude Code with exactly three tools (WebSearch, open_page, save_findings) and nothing of the vault or the person:
+   * no vault, no profile, no text from the person, no tool of the platform. The answer is the saved findings file; the run's own closing
+   * text is thrown away. The time limit gives what was saved so far.
+   */
+  async function runWebChild(hop: HopShape, signal: AbortSignal, hopTurn: string): Promise<ReturnType<typeof findingsForChat>> {
+    const dir = mkdtempSync(join(tmpdir(), "gilb-hop-"));
+    hopFolders.set(dir, undefined);
+    const toolsFile = join(dir, "tools.json");
+    const findingsFile = join(dir, "findings.json");
+    const addressesFile = join(dir, "search-addresses");
+    const args = [selfFile, "--hop", hop.id, "--turn", hopTurn, "--hop-web", "--hop-tools", toolsFile, "--hop-findings", findingsFile, "--hop-addresses", addressesFile];
+    args.push("--hop-deadline", String(Math.floor(Date.now() + hopMaxOf(hop.role))));
+    const scriptBin = /\.(js|mjs|cjs)$/i.test(claudeBin);
+    return superviseHop({
+      hop,
+      dir,
+      toolsFile,
+      signal,
+      runnerName: "Claude Code",
+      setup: async () => {
+        writeFileSync(toolsFile, JSON.stringify({ tools: [] }), { mode: 0o600 });
+        writeFileSync(addressesFile, "", { mode: 0o600 });
+        const mcp = { mcpServers: { GilbPlatform: { command: process.execPath, args } } };
+        return {
+          command: scriptBin ? process.execPath : claudeBin,
+          args: [...(scriptBin ? [claudeBin] : []), ...webClaudeArgs(hop.system, JSON.stringify(mcp), randomUUID(), hopModel)],
+          env: { ...childEnv(env), CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" },
+          stdinText: hopStdin(hop),
+        };
+      },
+      newReader: () => claudeWebReader(addressesFile),
+      onClose: (outcome) => {
+        if ("error" in outcome) throw new Error(outcome.error);
+        // outcome.text is the run's own closing text: it is never used.
+        return webAnswerFromFile(findingsFile);
+      },
+      onTimeout: () => webAnswerFromFile(findingsFile),
     });
   }
 
@@ -4313,10 +4782,11 @@ export function startConnector(opts: StartOptions): ConnectorSession {
       await closeHop(shaped.id, hopTurn);
       return failedHop(shaped.role, RESEARCH_CONTRACT_REASON);
     }
-    if (openedBy === RESEARCH_TOOL_NAME) {
-      // Batch 4b: the web run starts here.
+    const webRun = openedBy === RESEARCH_TOOL_NAME;
+    // The web run is Claude Code only. A research hop that arrives with another runner never starts a child.
+    if (webRun && hopCli !== "claude") {
       await closeHop(shaped.id, hopTurn);
-      return failedHop(shaped.role, RESEARCH_NOT_BUILT_REASON);
+      return failedHop(shaped.role, RESEARCH_CONTRACT_REASON);
     }
     if (hopsRunning >= maxHops) {
       await closeHop(shaped.id, hopTurn);
@@ -4332,6 +4802,14 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     }
     hopsRunning += 1;
     try {
+      if (webRun) {
+        const chat = await runWebChild(shaped, signal, hopTurn);
+        if (signal.aborted) return CANCELLED;
+        await closeHop(shaped.id, hopTurn);
+        const text = JSON.stringify(chat);
+        briefGuard.remember(text);
+        return toolResult(text, false);
+      }
       const ran = await runChild(shaped, signal, hopTurn);
       if (signal.aborted) return CANCELLED;
       const closed = await closeHop(shaped.id, hopTurn);
@@ -4809,7 +5287,17 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     cache = null;
   }
 
+  /**
+   * Every tool answer the parent gives the model goes through here, so the brief guard remembers all of it: each text of a platform tool,
+   * a hand-off, a refusal or an error, and the connector's own local tools. Parent only.
+   */
   async function onToolCall(params: unknown, id: unknown): Promise<ToolResult | typeof CANCELLED> {
+    const result = await runToolCall(params, id);
+    if (!hopMode && result !== CANCELLED) for (const item of result.content) briefGuard.remember(item.text);
+    return result;
+  }
+
+  async function runToolCall(params: unknown, id: unknown): Promise<ToolResult | typeof CANCELLED> {
     const name = params && typeof params === "object" ? (params as { name?: unknown }).name : undefined;
     const args = params && typeof params === "object" ? (params as { arguments?: unknown }).arguments : undefined;
     if (typeof name !== "string" || name === "") {
@@ -6962,6 +7450,25 @@ export async function publishCommand(argv: readonly string[], io: PublishIo = {}
   }
 }
 
+/** Why the nested web server may not start, or null. It starts only as the parent starts it: no vault, no profile, an empty tool list and no person's text. */
+function webHopRefusal(argv: string[], cli: CliOptions): string | { findingsPath: string; addressesPath: string } {
+  if (cli.hopId === undefined || cli.turnId === undefined) return "--hop-web needs --hop and --turn.";
+  const { hopFindingsPath, hopAddressesPath } = cli;
+  if (hopFindingsPath === undefined || hopAddressesPath === undefined) return "--hop-web needs --hop-findings and --hop-addresses.";
+  if (argv.some((token) => ["--vault", "--profile"].includes(token.split("=")[0] ?? token))) return "--hop-web takes no --vault and no --profile.";
+  if (cli.hopToolsPath === undefined) return "--hop-web needs --hop-tools.";
+  let spec: unknown;
+  try {
+    spec = JSON.parse(readFileSync(cli.hopToolsPath, "utf8"));
+  } catch {
+    return "Could not read the hand-off's tools.";
+  }
+  if (!isRecord(spec) || Object.keys(spec).length !== 1 || !Array.isArray(spec.tools) || spec.tools.length !== 0) {
+    return "--hop-web needs a tools file that is exactly an empty list of tools, and no text from the person.";
+  }
+  return { findingsPath: hopFindingsPath, addressesPath: hopAddressesPath };
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   if (argv[0] === "publish") {
@@ -6979,6 +7486,27 @@ async function main(): Promise<void> {
   if (cli.help) {
     process.stderr.write(helpText() + "\n");
     return;
+  }
+  if (cli.hopWeb) {
+    const refusal = webHopRefusal(argv, cli);
+    if (typeof refusal === "string") {
+      process.stderr.write(refusal + "\n");
+      process.exit(2);
+    }
+    // The nested web server: no startConnector, so no sign-in, no credential, no platform request, and nothing to sweep.
+    const web = startWebHop({
+      input: process.stdin,
+      output: process.stdout,
+      findingsPath: refusal.findingsPath,
+      addressesPath: refusal.addressesPath,
+      ...(cli.hopDeadline !== undefined ? { deadline: cli.hopDeadline } : {}),
+    });
+    const stopWeb = () => web.close();
+    process.on("SIGINT", stopWeb);
+    process.on("SIGTERM", stopWeb);
+    process.on("SIGHUP", stopWeb);
+    await web.done;
+    process.exit(0);
   }
   let hopTools: ToolSpec[] | undefined;
   let hopUserText: string | undefined;
