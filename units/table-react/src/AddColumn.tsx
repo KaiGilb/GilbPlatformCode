@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { withoutInvisible } from "./blankName";
+import { placePanel } from "./placePanel";
 
 /** A field the person may add as a column, as the host's search found it. */
 export interface ColumnCandidate {
@@ -36,6 +37,8 @@ const DEBOUNCE_MS = 250;
 const MIN_QUERY = 2;
 const TEXT_LIMIT = 140;
 const PANEL_WIDTH = 340;
+/** The panel's height before it is measured (a search box and a few lines). */
+const PANEL_HEIGHT_GUESS = 200;
 const NAME_MAX = 80;
 const MEANING_MAX = 200;
 const SHARED_LINE = "A new field's name and meaning are shared: everyone on GilbPlatform can see and use them. Do not put private words in them.";
@@ -108,8 +111,17 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
     const b = buttonRef.current;
     if (!b) return;
     const r = b.getBoundingClientRect();
-    const left = Math.max(8, Math.min(r.right - PANEL_WIDTH, window.innerWidth - PANEL_WIDTH - 8));
-    setPos({ top: r.bottom + 4, left });
+    // The blank row of a short table must stay reachable while the panel is open: the panel goes above or beside it when there is room.
+    const blank = b.closest('[role="grid"]')?.querySelector('[data-testid="table-new-row"]');
+    const a = blank ? blank.getBoundingClientRect() : null;
+    const measured = panelRef.current?.getBoundingClientRect().height ?? 0;
+    const p = placePanel({
+      button: r,
+      panel: { width: Math.min(PANEL_WIDTH, window.innerWidth - 16), height: measured > 0 ? measured : PANEL_HEIGHT_GUESS },
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      avoid: a,
+    });
+    setPos({ top: p.top, left: p.left });
   }, []);
 
   const close = useCallback(() => {
@@ -139,6 +151,10 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
       window.removeEventListener("scroll", place, true);
     };
   }, [open, place]);
+  // The panel's height changes with its content (results, the form, a line of error): its place is worked out again.
+  useLayoutEffect(() => {
+    if (open) place();
+  }, [open, place, mode, found, makeError, addError, making, adding]);
 
   // The focus follows the mode: the search box in find mode, the meaning in the form.
   useLayoutEffect(() => {
@@ -325,6 +341,8 @@ export function AddColumnHeader(props: { addColumn: AddColumnHost; colIndex: num
       e.preventDefault();
       if (candidates.length > 0) setActive((a) => Math.max(0, a - 1));
     } else if (e.key === "Enter") {
+      // A button keeps its own Enter (the click that follows): the "Make a new field" button opens its form. Enter picks only in the search box.
+      if ((e.target as HTMLElement).tagName === "BUTTON") return;
       e.preventDefault();
       const chosen = active >= 0 ? candidates[active] : undefined;
       if (chosen) pick(chosen);

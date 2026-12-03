@@ -131,6 +131,17 @@ export interface TableEditing<R extends BaseRecord = BaseRecord> {
      * they are dropped, without a word.
      */
     onUnsent?: (names: string[]) => void;
+    /**
+     * Since 0.11.0. How many entries are not done (waiting, being saved, or refused and not removed), told each time that number changes and
+     * once with 0 when the RecordTable goes away. A host that asks the browser before a page is left (reload, closed tab) listens only while
+     * the count is above 0. Absent: nothing is told.
+     */
+    onPendingChange?: (count: number) => void;
+    /**
+     * Since 0.11.0. Asked with the trimmed name before it is queued. A string refuses it: nothing is queued, the text STAYS in the box, and the
+     * sentence is shown under the blank row (an alert) until the text changes or Escape clears it. null: the name is queued. A throw counts as null.
+     */
+    checkName?: (name: string) => string | null;
     /** Why no record may be added here (for example the vault is read-only), or null. A string: no blank row is drawn. */
     disabledReason?: string | null;
     /** The blank Name cell's placeholder. Default "Add a record". */
@@ -1269,7 +1280,10 @@ interface NewRowQueue {
   readonly textRef: { current: string };
   readonly canSend: boolean;
   readonly said: { polite: string; alert: string };
+  /** True when the name was queued. False: nothing typed, or `checkName` refused it (its sentence is then in `refusal.current`). */
   commit: () => boolean;
+  /** The sentence `checkName` gave for the text still in the box, or null. */
+  readonly refusal: { current: string | null };
   retry: (q: QueuedName) => void;
   remove: (q: QueuedName) => void;
   /** Ref callback of the box: remembers whether it held the focus when it went away, and gives the focus back (only from the page body). */
@@ -1300,12 +1314,26 @@ function useNewRowQueue(newRow: TableEditing["newRow"] | undefined): NewRowQueue
   const redraw = () => rerender((n) => n + 1);
   // What was said is not kept on the page: both regions are emptied after a few seconds (an alert element is present only while it has words).
   const saidTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const added = useRef(0);
+  const lastPolite = useRef("");
   const say = (next: Partial<{ polite: string; alert: string }>) => {
     setSaid((s) => ({ ...s, ...next }));
     if (saidTimer.current) clearTimeout(saidTimer.current);
     saidTimer.current = setTimeout(() => {
+      lastPolite.current = "";
       if (alive.current) setSaid({ polite: "", alert: "" });
     }, 6000);
+  };
+  // Told to the host (the app asks the browser before the page is left while this is above 0). Not told at mount; told once with 0 at unmount.
+  const lastCount = useRef(0);
+  const tell = (n: number) => {
+    if (n === lastCount.current) return;
+    lastCount.current = n;
+    try {
+      hostRef.current?.onPendingChange?.(n);
+    } catch {
+      /* the host's own callback failing is not the table's */
+    }
   };
   const handOver = (names: string[]) => {
     const onUnsent = hostRef.current?.onUnsent;
@@ -1323,6 +1351,7 @@ function useNewRowQueue(newRow: TableEditing["newRow"] | undefined): NewRowQueue
       if (saidTimer.current) clearTimeout(saidTimer.current);
       const left = queue.current.filter((q) => q.state !== "saving").map((q) => q.name);
       queue.current = [];
+      tell(0);
       handOver(left);
     };
   }, []);
@@ -1347,7 +1376,13 @@ function useNewRowQueue(newRow: TableEditing["newRow"] | undefined): NewRowQueue
         running.current = false;
         if (!alive.current) return;
         queue.current = queue.current.filter((q) => q !== next);
-        say({ polite: `“${next.name}” added.` });
+        added.current++;
+        // Two equal names one after the other would leave the same text, so the region would not change and nothing would be announced:
+        // the second says how many were added. The region is not drawn; no visible word is added.
+        const base = `“${next.name}” added.`;
+        const text = base === lastPolite.current ? `${base} ${added.current} added.` : base;
+        lastPolite.current = text;
+        say({ polite: text });
         redraw();
         pump();
       },
@@ -1371,9 +1406,27 @@ function useNewRowQueue(newRow: TableEditing["newRow"] | undefined): NewRowQueue
     if (canSend) pump();
   }, [canSend]);
 
+  const refusal = useRef<string | null>(null);
+  const count = queue.current.length;
+  useEffect(() => {
+    if (alive.current) tell(count);
+  });
+
   const commit = (): boolean => {
     const name = blankRowName(textRef.current);
+    refusal.current = null;
     if (name === "") return false;
+    let why: string | null = null;
+    try {
+      why = hostRef.current?.checkName?.(name) ?? null;
+    } catch {
+      why = null;
+    }
+    if (why) {
+      refusal.current = why;
+      redraw();
+      return false;
+    }
     queue.current.push({ entry: `new-row-${++entrySeq}`, name, state: "waiting", message: null });
     textRef.current = "";
     redraw();
@@ -1409,7 +1462,7 @@ function useNewRowQueue(newRow: TableEditing["newRow"] | undefined): NewRowQueue
       if (!a || a === document.body || a === document.documentElement) el.focus();
     }
   }, []);
-  return { entries: queue.current, textRef, canSend, said, commit, retry, remove, attachInput };
+  return { entries: queue.current, textRef, canSend, said, commit, refusal, retry, remove, attachInput };
 }
 
 /** The entries to draw: every refused one, the one being saved, and the first five waiting ones; the rest are counted. Queue order. */
@@ -1498,11 +1551,20 @@ function NewRowLine(props: {
   const [text, setTextState] = useState(q.textRef.current);
   const setText = (t: string) => {
     q.textRef.current = t;
+    q.refusal.current = null;
     setTextState(t);
   };
   const busy = q.entries.some((e) => e.state !== "error");
   const rowState = busy ? "saving" : q.entries.length > 0 ? "error" : "idle";
   return (
+    <>
+    {q.refusal.current ? (
+      <div role="row" className="flex items-center border-b border-[var(--line-2)] px-2 text-[12.5px] text-[var(--bad,#9c4438)]" style={{ width: props.width, minHeight: props.height }}>
+        <div role="gridcell">
+          <span role="alert" data-testid="table-new-row-check">{q.refusal.current}</span>
+        </div>
+      </div>
+    ) : null}
     <div role="row" aria-rowindex={props.rowIndex} data-testid="table-new-row" data-state={rowState} className="grid border-b border-[var(--line-2)]" style={{ gridTemplateColumns: props.template, width: props.width, height: props.height }}>
       <div role="gridcell" aria-colindex={1} className={props.cellBase + " flex-col items-stretch justify-center " + props.frozenCell}>
         <input
@@ -1524,8 +1586,15 @@ function NewRowLine(props: {
               if (!e.repeat && q.commit()) setTextState("");
             } else if (e.key === "Tab" && !e.shiftKey) {
               if (blankRowName(q.textRef.current) === "") return;
-              e.preventDefault();
-              if (!e.repeat && q.commit()) setTextState("");
+              if (e.repeat) {
+                e.preventDefault();
+                return;
+              }
+              // A name the host refused stays in the box with its sentence, and the Tab goes on: the focus is not trapped.
+              if (q.commit()) {
+                e.preventDefault();
+                setTextState("");
+              }
             } else if (e.key === "Escape") {
               setText("");
             }
@@ -1536,6 +1605,7 @@ function NewRowLine(props: {
         <div key={i} role="gridcell" aria-colindex={i + 2} className="border-r border-[var(--line-2)]" />
       ))}
     </div>
+    </>
   );
 }
 
