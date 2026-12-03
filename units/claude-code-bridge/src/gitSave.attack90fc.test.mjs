@@ -750,3 +750,30 @@ describe("F8: the real git.exe is inside the project by what the paths really ar
     expect(await go("C:/repo2/g", "C:\\repo", fsOf({}))).not.toBeNull();
   });
 });
+
+describe.skipIf(!posix)("a git that exits before it has read its stdin (EPIPE on the write)", () => {
+  // Since the bridge keeps running after a stray socket error, a write error nobody listened to is no longer a crash, so only a listener on the child's stdin keeps it from being
+  // a stray error at all. The stand-in git refuses the call that gets a long name list on stdin at once, without reading it; every other call is the real git.
+  it("the save fails cleanly (git's own refusal), raises no uncaught error, and the next save with the real git works", async () => {
+    const t = await project();
+    const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    const stub = path.join(t.d, "git-exits-early.sh");
+    fs.writeFileSync(stub, `#!/bin/sh\nfor a in "$@"; do if [ "$a" = "--pathspec-from-file=-" ]; then echo "fatal: stand-in git quits" >&2; exit 1; fi; done\nexec "${real}" "$@"\n`, { mode: 0o755 });
+    // 2,000 names of 70 bytes: over the pipe's buffer, so the write is still going when the git is gone. They must be tracked already: a folder left out by `exclude` is unstaged only then.
+    fs.mkdirSync(path.join(t.proj, "big"));
+    const bigFiles = Array.from({ length: 2000 }, (_, i) => path.join(t.proj, "big", `${String(i).padStart(4, "0")}-${"n".repeat(60)}.txt`));
+    for (const b of bigFiles) fs.writeFileSync(b, "x\n");
+    expect((await t.save()).ok).toBe(true);
+    for (const b of bigFiles) fs.writeFileSync(b, "y\n");
+    t.write("c.txt", "c\n");
+    // vitest ends the run with a failure on any uncaught error or unhandled rejection raised while this test (or after it) runs; the bridge code installs no handler of its own.
+    const failed = await t.save({ gitBin: stub, exclude: ["big"] });
+    expect(failed.ok).toBe(false);
+    expect(failed.reason).toMatch(/^git failed: fatal: stand-in git quits/);
+    expect(t.git(["log", "--format=%s"]).trim().split("\n")).toHaveLength(2);
+    await new Promise((r) => setTimeout(r, 200)); // WHY: a late EPIPE is emitted after the write fails, which can be after the call back
+    const next = await t.save();
+    expect(next.ok, next.ok ? "" : next.reason).toBe(true);
+    expect(t.git(["ls-tree", "-r", "--name-only", "HEAD"]).split("\n")).toContain("c.txt");
+  }, 60_000);
+});

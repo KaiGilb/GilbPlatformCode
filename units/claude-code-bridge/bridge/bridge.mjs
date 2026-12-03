@@ -4465,35 +4465,18 @@ function chromeArgs(o) {
         o.url,
     ];
 }
-/** The last part of Chrome's stderr that is kept in memory, whatever Chrome writes. */
-const STDERR_KEEP_BYTES = 16 * 1024;
-/** How long a run waits, at most, for the last stderr bytes after Chrome's main process ended. */
-const STDERR_END_WAIT_MS = 250;
-/**
- * Run Chrome; SIGKILL its whole process group at the timeout. `timedOut` is true when it was killed for time, false when it ended by itself.
- * WHY the run ends on 'exit' and not on 'close': stderr is a pipe now, and a Chrome helper that holds it open would keep 'close' from ever coming.
- * The pipe is always drained, so Chrome never blocks on a full pipe.
- */
+/** At most this many bytes of Chrome's stderr are kept (the end of it); the rest is dropped as it arrives. */
+const STDERR_KEEP = 4096;
 function runChrome(bin, args, cwd, env, timeoutMs, spawnFn = spawn, signal) {
     return new Promise((resolve, reject) => {
+        // No shell. detached: its own process group, so the kill takes Chrome's helper processes too.
+        // stderr is piped (and drained below) so that a run with no PDF can say why: Chrome's last words are the only evidence of a crash, a lock or a refused flag.
         const started = Date.now();
-        // No shell. detached: its own process group, so the kill takes Chrome's helper processes too. stdin and stdout stay closed; only stderr is read.
         const child = spawnFn(bin, args, { cwd, env, stdio: ["ignore", "ignore", "pipe"], detached: true });
-        // A stand-in child in a test may have no stderr.
-        const err = child.stderr ?? null;
+        let stderrTail = "";
+        child.stderr?.on("data", (d) => { stderrTail = (stderrTail + d.toString("latin1")).slice(-STDERR_KEEP); });
+        child.stderr?.on("error", () => { });
         let timedOut = false;
-        let settled = false;
-        let tail = Buffer.alloc(0);
-        let stderrBytes = 0;
-        err?.on("data", (chunk) => {
-            const b = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-            stderrBytes += b.length;
-            tail = Buffer.concat([tail, b]);
-            if (tail.length > STDERR_KEEP_BYTES)
-                tail = tail.subarray(tail.length - STDERR_KEEP_BYTES);
-        });
-        // A read error on the pipe must not become an uncaught error: the run just has less to tell.
-        err?.on("error", () => { });
         const killGroup = () => { try {
             if (child.pid !== undefined)
                 process.kill(-child.pid, "SIGKILL");
@@ -4509,99 +4492,19 @@ function runChrome(bin, args, cwd, env, timeoutMs, spawnFn = spawn, signal) {
         const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeoutMs);
         // The bridge is closing: Chrome must not outlive it.
         signal?.addEventListener("abort", killGroup, { once: true });
-        child.once("error", (e) => {
+        child.once("error", (e) => { clearTimeout(timer); reject(e); });
+        child.once("close", (code, sig) => {
             clearTimeout(timer);
             signal?.removeEventListener("abort", killGroup);
-            err?.destroy();
-            if (!settled) {
-                settled = true;
-                reject(e);
-            }
-        });
-        child.once("exit", (code, sig) => {
-            clearTimeout(timer);
-            signal?.removeEventListener("abort", killGroup);
-            // Helpers that outlive the main process are stopped too. That also closes the pipe they held, so the last stderr bytes arrive at once.
+            // Helpers that outlive the main process are stopped too.
             try {
                 if (child.pid !== undefined)
                     process.kill(-child.pid, "SIGKILL");
             }
             catch { /* none left */ }
-            let wait;
-            const finish = () => {
-                if (wait)
-                    clearTimeout(wait);
-                err?.destroy();
-                if (settled)
-                    return;
-                settled = true;
-                resolve({ timedOut, code, signal: sig, elapsed: Date.now() - started, stderrTail: tail, stderrBytes });
-            };
-            if (!err || err.readableEnded || err.destroyed)
-                return finish();
-            // A helper that left the group may still hold the pipe: wait for 'end' a short time, never longer.
-            wait = setTimeout(finish, STDERR_END_WAIT_MS);
-            err.once("end", finish);
-            err.once("close", finish);
+            resolve({ timedOut, code, signal: sig ?? null, stderrTail, ms: Date.now() - started });
         });
     });
-}
-const LEVEL_RE = /(?:^|:)(INFO|WARNING|ERROR|FATAL|VERBOSE\d{1,2}):(.+)$/;
-const FILE_OK = /^[A-Za-z0-9_]{1,60}\.(cc|mm|h)$/;
-/**
- * Turn Chrome's stderr into marks, by allowlist. WHY: stderr can carry page text, URLs and paths, and the log must carry none of them. A line is kept only when it has Chrome's
- * log prefix, and then only the level, the base file name, the line number, "net_error <n>" and a last "(<errno>)" are copied out. Every other line is counted, never copied.
- */
-function stderrMarks(tail) {
-    const marks = [];
-    let dropped = 0;
-    for (const raw of tail.toString("latin1").split("\n")) {
-        const line = raw.replace(/\r$/, "");
-        if (line === "")
-            continue;
-        const mark = markOf(line);
-        if (mark)
-            marks.push(mark);
-        else
-            dropped += 1;
-    }
-    return { marks, dropped };
-}
-/** One line to one mark, or null. Both prefix forms: "[pid:tid:time:LEVEL:file.cc(12)]" and "[...:LEVEL:dir/file.cc:12]". */
-function markOf(line) {
-    const m = /^\[([^\]]*)\] ?(.*)$/.exec(line);
-    if (!m)
-        return null;
-    const lv = LEVEL_RE.exec(m[1] ?? "");
-    if (!lv)
-        return null;
-    const where = /^(.*?)(?:\((\d{1,7})\)|:(\d{1,7}))$/.exec(lv[2] ?? "");
-    if (!where)
-        return null;
-    const file = (where[1] ?? "").split(/[\\/]/).pop() ?? "";
-    // This also drops every CONSOLE line: "CONSOLE" is not a source file name.
-    if (!FILE_OK.test(file))
-        return null;
-    let mark = `${lv[1]}:${file}:${where[2] ?? where[3]}`;
-    const msg = m[2] ?? "";
-    const ne = /\bnet_error[ =:]+(-?\d{1,6})\b/.exec(msg);
-    if (ne)
-        mark += ` net_error ${ne[1]}`;
-    const en = /\((-?\d{1,5})\)\s*$/.exec(msg);
-    if (en)
-        mark += ` (${en[1]})`;
-    return mark;
-}
-/** At most this many marks go in the log line (the last ones: the end of the run is what explains it). */
-const MARKS_MAX = 20;
-/**
- * The one log line for "Chrome did not make a PDF.": how Chrome ended and what it left. Only numbers, fixed words and allowlisted marks: never a path, a URL or page text.
- * `size` is the output file's size, or null when there was no file. Length: at most about 2.6 KB (20 marks of at most 110 characters, plus the fixed fields).
- */
-function noPdfLine(projectName, run, size) {
-    const { marks, dropped } = stderrMarks(run.stderrTail);
-    return `render_pdf: project=${projectName} no_pdf code=${run.code ?? "none"} signal=${run.signal ?? "none"} timeout_kill=${run.timedOut ? "yes" : "no"} ms=${run.elapsed}`
-        + ` out_file=${size === null ? "no" : "yes"} out_bytes=${size ?? 0} stderr_bytes=${run.stderrBytes} stderr_dropped=${dropped} marks=${marks.slice(-MARKS_MAX).join(";") || "none"}`;
 }
 // ---- step 6 and 7: the result ----------------------------------------------------------------------------------------------------
 /** The number of pages: matches of /Type /Page (and not /Pages) in the raw bytes. Good enough for Chrome's own output, which writes each page dictionary as plain text; not a PDF parser. */
@@ -4659,6 +4562,23 @@ function saveReport(projectReal, name, bytes, writeBlock, limits = RENDER_LIMITS
     }
     return refuse(`There are already ${limits.suffixMax} PDFs with the name ${name} in reports/; give another name.`);
 }
+/**
+ * One log line for a run that ended with no PDF: exit code and signal, how long Chrome ran, whether a profile lock or crash dump is there, and the end of its stderr.
+ * No secret and no page content: the run's token and folder are cut out of the text, control characters are dropped, and only the last 400 characters are kept.
+ */
+function noPdfLine(projectName, run, own, token, profile) {
+    let locks = "";
+    try {
+        const names = fs.readdirSync(profile);
+        locks = names.filter((n) => /^Singleton/.test(n)).join(",");
+        const crash = fs.existsSync(path.join(profile, "Crashpad", "pending")) ? fs.readdirSync(path.join(profile, "Crashpad", "pending")).length : 0;
+        if (crash)
+            locks += `${locks ? "," : ""}crashdumps=${crash}`;
+    }
+    catch { /* no profile left to look at */ }
+    const tail = run.stderrTail.split(token).join("<token>").split(own).join("<run>").replace(/[^\x20-\x7e\n]/g, "").replace(/\s*\n\s*/g, " | ").trim().slice(-400);
+    return `render_pdf: project=${projectName} no-pdf code=${run.code} signal=${run.signal ?? "none"} ran-ms=${run.ms} profile=${locks || "none"} stderr=${tail || "(empty)"}`;
+}
 async function renderPdf(input, d) {
     const limits = { ...RENDER_LIMITS, ...d.limits };
     const now = d.now ?? Date.now;
@@ -4681,6 +4601,8 @@ async function renderPdf(input, d) {
             return refuse("Google Chrome is not installed on this computer.");
         const out = path.join(own, "out.pdf");
         const url = `http://${RENDER_HOST}/${token}/${site.entry.split("/").map(encodeURIComponent).join("/")}`;
+        // No second try. A retry was built and measured on 2026-12-03 (x2 logs): in a loaded full suite BOTH runs of the same render made no PDF (exit 0 after 8.6 s and after 2.9 s), so the
+        // fault is not one unlucky run and a retry only hides it; what is kept is the evidence in the log line.
         const profile = path.join(own, "profile");
         fs.mkdirSync(profile, { mode: 0o700 });
         const run = await runChrome(chrome, chromeArgs({ proxyPort: proxy.port, profile, pdf: out, url, virtualTimeMs: limits.virtualTimeMs }), own, d.env ?? process.env, limits.timeoutMs, d.spawnFn, d.signal);
@@ -4688,14 +4610,14 @@ async function renderPdf(input, d) {
             return refuse(`The PDF took longer than ${Math.round(limits.timeoutMs / 1000)} seconds.`);
         const st = fs.lstatSync(out, { throwIfNoEntry: false });
         if (!st?.isFile()) {
-            d.log?.(noPdfLine(d.projectName, run, null));
-            return refuse("Chrome did not make a PDF.");
+            d.log?.(noPdfLine(d.projectName, run, own, token, profile));
+            return refuse(`Chrome did not make a PDF${run.signal ? ` (it was stopped by ${run.signal})` : run.code ? ` (it quit with code ${run.code})` : ""}. Try again; if it keeps happening, the bridge log has the details.`);
         }
         if (st.size > limits.pdfBytes)
             return refuse(`The PDF is larger than ${limits.pdfBytes / (1024 * 1024)} MB.`);
         const bytes = fs.readFileSync(out);
         if (bytes.subarray(0, 5).toString("latin1") !== "%PDF-") {
-            d.log?.(noPdfLine(d.projectName, run, bytes.length));
+            d.log?.(noPdfLine(d.projectName, run, own, token, profile));
             return refuse("Chrome did not make a PDF.");
         }
         const pages = countPages(bytes);
@@ -8869,7 +8791,9 @@ function scheduleRehash(a) {
         });
         c.on("error", reject);
         c.on("close", (code, signal) => resolve(signal ? null : code));
+        // The result is the git's exit; a failed read or write on its pipes (EPIPE when it exits before it has read the id list) adds nothing to that and must not go uncaught.
         c.stdin.on("error", () => undefined);
+        c.stdout.on("error", () => undefined);
         c.stdin.end(input);
     });
     const body = async () => {
@@ -9333,6 +9257,11 @@ async function saveOnce(o, retried) {
                     look();
                 }
             }
+            // WHY: a git that exits before it has read all of its stdin (a big name list) makes this write fail with EPIPE as an 'error' of the stream. With no listener that is an uncaught error;
+            // the call's own result comes from the exit (execFile's call back), so the write error is only noise. stdout and stderr: a read error of the pipe is no different.
+            child.stdin?.on("error", () => undefined);
+            child.stdout?.on("error", () => undefined);
+            child.stderr?.on("error", () => undefined);
             if (input !== undefined)
                 child.stdin?.end(input);
             else
@@ -10324,7 +10253,10 @@ async function saveOnce(o, retried) {
                     return reject(new GitRefused(`git failed: ${errText.trim().split("\n").slice(-1)[0] || `exit ${code}`}`));
                 resolve(ver.finish());
             });
+            // As in the re-hash: git may exit before it reads the whole id list (EPIPE on stdin); the close above decides the result.
             child.stdin.on("error", () => undefined);
+            child.stdout.on("error", () => undefined);
+            child.stderr.on("error", () => undefined);
             child.stdin.end(ver.input);
         });
         // When git itself fails while it builds the commit, a damaged object it had to read is the usual cause (a forged tree or commit gives
@@ -10972,6 +10904,8 @@ const PARENT_CALL_ID = /^[0-9a-f]{16}$/;
 const CLIENT_REF = /^[A-Za-z0-9_-]{16,64}$/;
 /** A page object's own random id (POST /v1/turn `pageId`, GET events `page=`, POST /v1/tool-claim): the same spelling as a clientRef. */
 const PAGE_ID = CLIENT_REF;
+/** The platform's TURN_ID_PATTERN (GilbPlatform src/ai/claude-code-turns.ts): what a turnId may look like. */
+const PLATFORM_TURN_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 /**
  * Checks the `toolContext` a page posts with a live turn: exactly the keys principal, fields and userText, the fields turnId (required), contentVaultIds, agent and
@@ -11474,6 +11408,117 @@ export function installProcessHandlers(bridge, proc = process, platform = proces
     proc.on("exit", onExit);
     return () => { for (const sg of sigs)
         proc.off(sg, stop); proc.off("exit", onExit); };
+}
+/** The socket error codes a bridge lives through (see {@link isSurvivableSocketError}). */
+const SOCKET_ERROR_CODES = new Set(["ECONNRESET", "EPIPE", "ECONNABORTED", "ETIMEDOUT"]);
+/**
+ * Is this a plain socket error that Node raised from one of its own net, http or tls objects, with no 'error' listener on it?
+ * WHY not just the code: a bug of ours that throws an error with `code = "ECONNRESET"` must still end the process, so the test is the stack too:
+ * a socket error born inside Node has ONLY Node frames (`node:internal/stream_base_commons`, `node:_http_client`, `node:net`, ...), while anything thrown from
+ * bridge code has a frame in a file. ETIMEDOUT is taken only with a `syscall` (a connect or read that really timed out), never a message somebody made.
+ * @param err The thrown value.
+ * @returns True when the bridge may log it and go on.
+ */
+export function isSurvivableSocketError(err) {
+    if (typeof err !== "object" || err === null)
+        return false;
+    const e = err;
+    if (typeof e.code !== "string" || !SOCKET_ERROR_CODES.has(e.code))
+        return false;
+    if (e.code === "ETIMEDOUT" && typeof e.syscall !== "string")
+        return false;
+    if (typeof e.stack !== "string")
+        return false;
+    const frames = e.stack.split("\n").filter((l) => /^\s+at /.test(l));
+    return frames.length > 0 && frames.every((l) => l.includes("node:"));
+}
+/**
+ * An error as it may be written to the log: control characters out (the bridge's own cleaning, per line, so a stack keeps its lines), and everything that looks
+ * like a secret replaced: the values in `secrets`, long hex runs (every pairing secret and token the bridge makes is hex), `Bearer ...`, `token=...`-style pairs,
+ * JWT-shaped and `sk-`/`gh?_` tokens, and any 40+ character run of letters, digits, `-` and `_`. Pattern based: it keeps a stack readable, it does not prove nothing leaks.
+ * @param err The thrown value (an Error, or anything).
+ * @param secrets Exact values to take out first (the control token).
+ * @returns Name, message and stack, at most 4000 characters.
+ */
+export function errorForLog(err, secrets = []) {
+    let text;
+    if (err instanceof Error || (typeof err === "object" && err !== null && typeof err.stack === "string")) {
+        const e = err;
+        text = String(e.stack ?? `${String(e.name)}: ${String(e.message)}`);
+    }
+    else {
+        text = `non-error value (${typeof err}): ${typeof err === "string" ? err : (() => { try {
+            return JSON.stringify(err) ?? String(err);
+        }
+        catch {
+            return String(err);
+        } })()}`;
+    }
+    for (const s of secrets)
+        if (s.length >= 8)
+            text = text.split(s).join("[secret]");
+    text = text
+        .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{6,}/gi, "$1 [secret]")
+        .replace(/\b(token|secret|password|passwd|authorization|api[_-]?key|x-bridge-secret|cookie)(["']?\s*[:=]\s*["']?)[^\s"',;&]+/gi, "$1$2[secret]")
+        .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]+/g, "[secret]")
+        .replace(/\bsk-[A-Za-z0-9_-]{12,}/g, "[secret]")
+        .replace(/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "[secret]")
+        .replace(/\b[0-9a-fA-F]{32,}\b/g, "[secret]")
+        .replace(/[A-Za-z0-9_-]{40,}/g, "[secret]");
+    const clean = text.split("\n").map(cleanForLog).join("\n");
+    return clean.length > 4000 ? `${clean.slice(0, 4000)}...` : clean;
+}
+/** How often the same socket error code is written to the log. */
+export const SOCKET_ERROR_LOG_EVERY_MS = 60_000;
+/**
+ * The crash net of a bridge started as a program (main(), the `run` mode; never createBridge, so tests and hosts that embed the bridge keep Node's own behaviour).
+ * Before: no uncaughtException or unhandledRejection handler, so ONE stray error (a socket nobody listened to) ended the process and every running job.
+ * - A plain socket error ({@link isSurvivableSocketError}) is logged, at most once a minute per code (the count of the ones held back is added to the next line), and the bridge goes on.
+ * - Anything else is logged with its name and stack ({@link errorForLog}) and the process ends with exit code 1, as an uncaught error did before, so the supervisor restarts it.
+ *   `process.exit` runs the 'exit' handlers, so installProcessHandlers' killAllSync still ends the live groups: a crash ends the jobs exactly as it did, it only says why first.
+ * @returns A function that takes the handlers off again (tests).
+ */
+export function installCrashNet(o) {
+    const proc = o.proc ?? process;
+    const now = o.now ?? Date.now;
+    const errLog = o.errLog ?? ((t) => { try {
+        fs.writeSync(2, `${t}\n`);
+    }
+    catch {
+        console.error(t);
+    } });
+    const last = new Map();
+    const held = new Map();
+    let dying = false;
+    const handle = (kind) => (err) => {
+        if (dying)
+            return;
+        if (isSurvivableSocketError(err)) {
+            const code = String(err.code);
+            const t = now();
+            const prev = last.get(code);
+            if (prev !== undefined && t - prev < SOCKET_ERROR_LOG_EVERY_MS) {
+                held.set(code, (held.get(code) ?? 0) + 1);
+                return;
+            }
+            last.set(code, t);
+            const more = held.get(code) ?? 0;
+            held.delete(code);
+            o.log(`socket error ${cleanForLog(code)} (${kind}) survived; the bridge goes on${more > 0 ? `; ${more} more of this code in the last minute were not written` : ""}`);
+            return;
+        }
+        dying = true;
+        try {
+            errLog(`\nThe bridge stopped: ${kind}\n${errorForLog(err, o.secrets?.() ?? [])}\n`);
+        }
+        catch { /* the exit below is what counts */ }
+        proc.exit(1);
+    };
+    const onException = handle("uncaughtException");
+    const onRejection = handle("unhandledRejection");
+    proc.on("uncaughtException", onException);
+    proc.on("unhandledRejection", onRejection);
+    return () => { proc.off("uncaughtException", onException); proc.off("unhandledRejection", onRejection); };
 }
 /** `--uninstall`: forget the saved mode and its history markers (no file = folder, and a later `--install --full-access` seeds again) and clear the ON counters. Never throws. */
 export function clearAccessFile(stateDir) {
@@ -12572,6 +12617,58 @@ export function createBridge(opts = {}) {
      */
     const liveFolder = new Map();
     /**
+     * Keep the Mac awake while a live code job runs (macOS only; a closed lid still sleeps, only IDLE sleep is held off).
+     * One `caffeinate -i -w <bridge pid>` child for all live jobs: started with the first, stopped with the last (finish() of each live turn, Stop and a bridge close
+     * included). `-w` makes caffeinate leave by itself when this process is gone, so a crash or a SIGKILL cannot leave it holding the Mac awake; killAllSync also
+     * stops it. A missing or failing caffeinate is logged once and nothing else changes; it is not started again for the rest of this bridge's life.
+     */
+    const awakeJobs = new Set();
+    let awakeChild = null;
+    let awakeFailed = false;
+    const keepAwakeSpawn = opts.keepAwake?.spawn ?? ((cmd, args) => spawn(cmd, args, { stdio: "ignore" }));
+    const keepAwakeOn = (opts.keepAwake?.platform ?? platform) === "darwin";
+    const stopAwake = () => {
+        const c = awakeChild;
+        awakeChild = null;
+        if (c) {
+            try {
+                c.kill("SIGTERM");
+            }
+            catch { /* already gone */ }
+        }
+    };
+    const awakeProblem = (why) => {
+        if (awakeFailed)
+            return;
+        awakeFailed = true;
+        log(`keep-awake: caffeinate did not run (${cleanForLog(why)}); the Mac may sleep during a long job`);
+    };
+    const awakeAcquire = (id) => {
+        awakeJobs.add(id);
+        if (!keepAwakeOn || awakeChild || awakeFailed)
+            return;
+        try {
+            const c = keepAwakeSpawn("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)]);
+            awakeChild = c;
+            c.on("error", (e) => { if (awakeChild === c)
+                awakeChild = null; awakeProblem(e?.message ?? String(e)); });
+            // caffeinate ends only when we stop it or this process is gone: an exit while a job runs is a failure, said once
+            c.on("exit", (code, signal) => { if (awakeChild === c) {
+                awakeChild = null;
+                awakeProblem(`it exited early with ${signal ? `signal ${String(signal)}` : `code ${String(code)}`}`);
+            } });
+        }
+        catch (e) {
+            awakeChild = null;
+            awakeProblem(e?.message ?? String(e));
+        }
+    };
+    const awakeRelease = (id) => {
+        awakeJobs.delete(id);
+        if (awakeJobs.size === 0)
+            stopAwake();
+    };
+    /**
      * A folder's real path as the one-turn guard compares it: `realpath.native`, which also gives the on-disk spelling of a case-insensitive disk.
      * A folder that cannot be read (deleted, or renamed away) keeps its spelling through `path.resolve`, so it can still match a stored path.
      * @param p The folder.
@@ -12622,10 +12719,12 @@ export function createBridge(opts = {}) {
         const prev = gitChains.get(folder) ?? Promise.resolve();
         const next = prev.then(run, run);
         gitChains.set(folder, next);
-        void next.finally(() => {
+        // WHY then(free, free) and not next.finally(free): finally returns a promise that rejects when `next` does, and nobody holds it, so a save that threw would be an unhandled rejection. The caller handles `next`.
+        const free = () => {
             if (gitChains.get(folder) === next)
                 gitChains.delete(folder);
-        });
+        };
+        next.then(free, free);
         return next;
     }
     const LIVE_FILE_DESC_MAX = 40;
@@ -13879,8 +13978,10 @@ export function createBridge(opts = {}) {
             }, TOOL_WAIT_MS);
             const call = { resolve: fulfill, reject: fail, name, rpcId };
             turn.pending.set(id, call);
-            if (turn.live?.toolCtx)
+            if (turn.live?.toolCtx) {
                 call.args = args;
+                call.platformTurnId = turn.live.toolCtx.fields.turnId;
+            }
             turn.send("tool_request", { id, name, arguments: args });
             if (turn.live?.toolCtx)
                 call.seq = turn.live.log.last;
@@ -14809,6 +14910,8 @@ export function createBridge(opts = {}) {
             parent.handoffCount += 1;
         }
         turns.set(turn.id, turn);
+        if (turn.live)
+            awakeAcquire(turn.id);
         res.writeHead(200, {
             "content-type": "text/event-stream",
             "cache-control": "no-store",
@@ -14877,6 +14980,8 @@ export function createBridge(opts = {}) {
             signBook?.endTurn(turn.id);
             grantBook?.endTurn(turn.id); // its request_setting count is dropped; a request it made says "turn ended"
             turns.delete(turn.id);
+            if (L)
+                awakeRelease(turn.id);
             if (L) {
                 // The tool context and the texts live and die with the turn; a finished job keeps only its event log.
                 for (const e of L.pages.values())
@@ -15203,6 +15308,8 @@ export function createBridge(opts = {}) {
             return json(res, 404, { error: "No such running turn." });
         if (typeof body.text !== "string" || !body.text.trim())
             return json(res, 400, { error: "text is required." });
+        if (body.platformTurnId !== undefined && !(typeof body.platformTurnId === "string" && PLATFORM_TURN_ID.test(body.platformTurnId)))
+            return json(res, 400, { error: "platformTurnId is not valid." });
         if (t.cancelRequested)
             return json(res, 409, { error: "This turn is being stopped.", code: "TurnEnding" });
         if (updating())
@@ -15216,6 +15323,17 @@ export function createBridge(opts = {}) {
                 if (kept)
                     t.live.texts.pop();
                 return json(res, 409, { error: "This job is ending. Send the message as a new message.", code: "TurnEnding" });
+            }
+            // A message of the person is a new person turn for the platform: it counts its rounds per platform turnId (600, then refuses until that id has been idle 2 h, and a refused
+            // call keeps it alive), so a job that reused its first turnId would be stuck for good after 600 calls. The page names the new turnId (`platformTurnId`); from this 202 on,
+            // calls made by the CLI carry it (each call keeps the one that was current when it was made, see PendingCall.platformTurnId). The bridge's own tool budget starts again
+            // at the SAME moment and only then: the two counts move together. Without a platformTurnId (an older page, or a job with no tool context) nothing moves, neither the
+            // id nor the count. Never by a timer, a retry or a background task: only here. The hand-offs share `root`, so they get the fresh count too. One-shot turns never reach this branch.
+            const next = body.platformTurnId;
+            if (next !== undefined && t.live.toolCtx !== undefined && next !== t.live.toolCtx.fields.turnId) {
+                t.live.toolCtx = { ...t.live.toolCtx, fields: { ...t.live.toolCtx.fields, turnId: next } };
+                t.root.calls = 0;
+                t.budgetSpent = false;
             }
             return json(res, 202, { ok: true });
         }
@@ -16519,7 +16637,7 @@ export function createBridge(opts = {}) {
                     return json(res, 404, { error: "No such tool call is waiting." });
                 if (body.claimId !== undefined && !(typeof body.claimId === "string" && PAGE_ID.test(body.claimId)))
                     return json(res, 400, { error: BAD_REQUEST });
-                const claimAnswer = () => json(res, 200, { toolContext: { principal: L.toolCtx.principal, fields: L.toolCtx.fields, userText: L.toolCtx.userText }, texts: [...L.texts] });
+                const claimAnswer = () => json(res, 200, { toolContext: { principal: L.toolCtx.principal, fields: { ...L.toolCtx.fields, turnId: p.platformTurnId ?? L.toolCtx.fields.turnId }, userText: L.toolCtx.userText }, texts: [...L.texts] });
                 // ONE page runs one call, once: a second claim (another page, or the same page with another claimId) never runs it twice.
                 // The one exception is the SAME page with the SAME claimId while the call is still pending: its answer was lost on the way, and it gets the same answer again (idempotent).
                 if (p.claimedBy !== undefined) {
@@ -16690,6 +16808,8 @@ export function createBridge(opts = {}) {
     };
     const closeBridge = () => {
         bridgeClosing = true; // from here no preview starts, even on a connection that is still open
+        awakeJobs.clear();
+        stopAwake(); // the jobs are about to be stopped: the Mac may sleep again
         renderAbort.abort(); // a Chrome of render_pdf still running is killed
         closeListingDeadline = Date.now() + SNAPSHOT_CAP_MS;
         closeCapLogged = false;
@@ -16788,6 +16908,7 @@ export function createBridge(opts = {}) {
         },
         /** Last resort, synchronous (for `process.on("exit")`): SIGKILL each tracked code child's group and each recorded descendant, only while its start time still matches what was seen. */
         killAllSync() {
+            stopAwake();
             const rows = (opts.procListSync ?? (() => listProcsSync(platform)))();
             if (!rows)
                 return;
@@ -17931,6 +18052,7 @@ async function main() {
     // The local control token: a fresh one at every start, written only once the port is ours (a second bridge that fails to
     // bind must not overwrite the running one's token or status). Readable by this user only. `--code` uses it.
     const controlToken = crypto.randomBytes(32).toString("hex");
+    installCrashNet({ log: (l) => console.log(`  ${l}`), secrets: () => [controlToken] }); // one stray socket error must not end every running job
     const bridge = createBridge({ port, claudeBin, controlToken, allowedOrigins, pairingsFile: f.pairingsFile, workDir: path.join(f.stateDir, "work"), workspace, fullAccess: cli.fullAccess, workspaceFile: path.join(f.stateDir, "workspace.json"), label: cli.label, stateDir: f.stateDir, log: (l) => console.log(`  ${l}`) });
     try {
         await bridge.start();

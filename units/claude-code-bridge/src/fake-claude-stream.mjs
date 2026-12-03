@@ -37,6 +37,11 @@ const sessionId = arg("--session-id") ?? arg("--resume") ?? "00000000-0000-4000-
 let bgOpen = 0;
 let exitWhenFree = false;
 
+// WHY here, before the first log line: a test waits for "boot"/"run" and then writes its first command. This count used to be taken further down, and a stand-in that a loaded
+// machine paused in between counted that first command as "written before I started" and never ran it (B3 "timed out waiting", 4 of 60 loaded runs, ctl-start ctlDone=1 in the log).
+const ctl = process.env.FAKE_STREAM_CTL;
+// Commands written before this process started belong to an earlier stand-in (the bridge may start several in one test).
+let ctlDone = ctl && fs.existsSync(ctl) ? fs.readFileSync(ctl, "utf8").split("\n").filter(Boolean).length : 0;
 log({ event: "boot", pid: process.pid });
 log({ event: "run", argv, pid: process.pid, cwd: process.cwd(), inputFormat: arg("--input-format"), ceiling: process.env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS });
 // FAKE_STREAM_IGNORETERM=1: a claude that does not leave on SIGTERM, so only what the bridge sends the whole group (or its SIGKILL) ends it.
@@ -111,9 +116,6 @@ process.stdin.on("end", () => {
 });
 
 // The test's commands: one JSON object per line, appended to the control file; each is run once, in order.
-const ctl = process.env.FAKE_STREAM_CTL;
-// Commands written before this process started belong to an earlier stand-in (the bridge may start several in one test).
-let ctlDone = ctl && fs.existsSync(ctl) ? fs.readFileSync(ctl, "utf8").split("\n").filter(Boolean).length : 0;
 if (ctl) {
   setInterval(() => {
     if (!fs.existsSync(ctl)) return;

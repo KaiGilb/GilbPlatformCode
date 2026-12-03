@@ -43,7 +43,13 @@ jobs:
           npm run build:bridge
           git diff --exit-code -- bridge
       - run: npm run typecheck
-      - run: npm test
+      # WHY two steps (measured on these runners 2026-12-03, runs 47037690530 and 47034570279): preview.test.mjs "symlink swap race" takes 12 to 36 s alone and up to its 120 s limit
+      # beside bgLive and bgTools, which start many processes. It runs first, alone; every other file then runs in a second step; on Windows CI vitest.config runs the files one at a time. --exclude, not a list of names: a new test file
+      # can never be left out of both steps.
+      - name: Preview tests alone (the race test needs a quiet machine)
+        run: npx vitest run src/preview.test.mjs
+      - name: All the other test files
+        run: npx vitest run --exclude src/preview.test.mjs
       - name: End to end on Windows (real bridge process, pair, one turn, Stop)
         run: npm run test:windows-e2e
       - name: Always On end to end (install, restart after taskkill, uninstall) as the runner's administrator

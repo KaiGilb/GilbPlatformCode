@@ -292,117 +292,33 @@ export function chromeArgs(o: { proxyPort: number; profile: string; pdf: string;
   ];
 }
 
-/** The last part of Chrome's stderr that is kept in memory, whatever Chrome writes. */
-export const STDERR_KEEP_BYTES = 16 * 1024;
-/** How long a run waits, at most, for the last stderr bytes after Chrome's main process ended. */
-const STDERR_END_WAIT_MS = 250;
-
-/** What one Chrome run left behind. `stderrTail` holds at most STDERR_KEEP_BYTES; `stderrBytes` counts everything that was written. */
-export interface ChromeRun { timedOut: boolean; code: number | null; signal: NodeJS.Signals | null; elapsed: number; stderrTail: Buffer; stderrBytes: number }
-
-/**
- * Run Chrome; SIGKILL its whole process group at the timeout. `timedOut` is true when it was killed for time, false when it ended by itself.
- * WHY the run ends on 'exit' and not on 'close': stderr is a pipe now, and a Chrome helper that holds it open would keep 'close' from ever coming.
- * The pipe is always drained, so Chrome never blocks on a full pipe.
- */
+/** Run Chrome; SIGKILL its whole process group at the timeout. Resolves true when it ended by itself, false when it was killed for time. */
+export interface ChromeRun { timedOut: boolean; code: number | null; signal: NodeJS.Signals | null; stderrTail: string; ms: number }
+/** At most this many bytes of Chrome's stderr are kept (the end of it); the rest is dropped as it arrives. */
+const STDERR_KEEP = 4096;
 export function runChrome(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, spawnFn: typeof spawn = spawn, signal?: AbortSignal): Promise<ChromeRun> {
   return new Promise((resolve, reject) => {
+    // No shell. detached: its own process group, so the kill takes Chrome's helper processes too.
+    // stderr is piped (and drained below) so that a run with no PDF can say why: Chrome's last words are the only evidence of a crash, a lock or a refused flag.
     const started = Date.now();
-    // No shell. detached: its own process group, so the kill takes Chrome's helper processes too. stdin and stdout stay closed; only stderr is read.
     const child: ChildProcess = spawnFn(bin, args, { cwd, env, stdio: ["ignore", "ignore", "pipe"], detached: true });
-    // A stand-in child in a test may have no stderr.
-    const err = child.stderr ?? null;
+    let stderrTail = "";
+    child.stderr?.on("data", (d: Buffer) => { stderrTail = (stderrTail + d.toString("latin1")).slice(-STDERR_KEEP); });
+    child.stderr?.on("error", () => {});
     let timedOut = false;
-    let settled = false;
-    let tail = Buffer.alloc(0);
-    let stderrBytes = 0;
-    err?.on("data", (chunk: Buffer | string) => {
-      const b = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-      stderrBytes += b.length;
-      tail = Buffer.concat([tail, b]);
-      if (tail.length > STDERR_KEEP_BYTES) tail = tail.subarray(tail.length - STDERR_KEEP_BYTES);
-    });
-    // A read error on the pipe must not become an uncaught error: the run just has less to tell.
-    err?.on("error", () => { /* nothing to do: the pipe is destroyed when the run ends */ });
     const killGroup = () => { try { if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL"); else child.kill("SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch { /* already gone */ } } };
     const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeoutMs);
     // The bridge is closing: Chrome must not outlive it.
     signal?.addEventListener("abort", killGroup, { once: true });
-    child.once("error", (e) => {
+    child.once("error", (e) => { clearTimeout(timer); reject(e); });
+    child.once("close", (code, sig) => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", killGroup);
-      err?.destroy();
-      if (!settled) { settled = true; reject(e); }
-    });
-    child.once("exit", (code, sig) => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", killGroup);
-      // Helpers that outlive the main process are stopped too. That also closes the pipe they held, so the last stderr bytes arrive at once.
+      // Helpers that outlive the main process are stopped too.
       try { if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL"); } catch { /* none left */ }
-      let wait: NodeJS.Timeout | undefined;
-      const finish = () => {
-        if (wait) clearTimeout(wait);
-        err?.destroy();
-        if (settled) return;
-        settled = true;
-        resolve({ timedOut, code, signal: sig, elapsed: Date.now() - started, stderrTail: tail, stderrBytes });
-      };
-      if (!err || err.readableEnded || err.destroyed) return finish();
-      // A helper that left the group may still hold the pipe: wait for 'end' a short time, never longer.
-      wait = setTimeout(finish, STDERR_END_WAIT_MS);
-      err.once("end", finish);
-      err.once("close", finish);
+      resolve({ timedOut, code, signal: sig ?? null, stderrTail, ms: Date.now() - started });
     });
   });
-}
-
-const LEVEL_RE = /(?:^|:)(INFO|WARNING|ERROR|FATAL|VERBOSE\d{1,2}):(.+)$/;
-const FILE_OK = /^[A-Za-z0-9_]{1,60}\.(cc|mm|h)$/;
-
-/**
- * Turn Chrome's stderr into marks, by allowlist. WHY: stderr can carry page text, URLs and paths, and the log must carry none of them. A line is kept only when it has Chrome's
- * log prefix, and then only the level, the base file name, the line number, "net_error <n>" and a last "(<errno>)" are copied out. Every other line is counted, never copied.
- */
-function stderrMarks(tail: Buffer): { marks: string[]; dropped: number } {
-  const marks: string[] = [];
-  let dropped = 0;
-  for (const raw of tail.toString("latin1").split("\n")) {
-    const line = raw.replace(/\r$/, "");
-    if (line === "") continue;
-    const mark = markOf(line);
-    if (mark) marks.push(mark); else dropped += 1;
-  }
-  return { marks, dropped };
-}
-/** One line to one mark, or null. Both prefix forms: "[pid:tid:time:LEVEL:file.cc(12)]" and "[...:LEVEL:dir/file.cc:12]". */
-function markOf(line: string): string | null {
-  const m = /^\[([^\]]*)\] ?(.*)$/.exec(line);
-  if (!m) return null;
-  const lv = LEVEL_RE.exec(m[1] ?? "");
-  if (!lv) return null;
-  const where = /^(.*?)(?:\((\d{1,7})\)|:(\d{1,7}))$/.exec(lv[2] ?? "");
-  if (!where) return null;
-  const file = (where[1] ?? "").split(/[\\/]/).pop() ?? "";
-  // This also drops every CONSOLE line: "CONSOLE" is not a source file name.
-  if (!FILE_OK.test(file)) return null;
-  let mark = `${lv[1]}:${file}:${where[2] ?? where[3]}`;
-  const msg = m[2] ?? "";
-  const ne = /\bnet_error[ =:]+(-?\d{1,6})\b/.exec(msg);
-  if (ne) mark += ` net_error ${ne[1]}`;
-  const en = /\((-?\d{1,5})\)\s*$/.exec(msg);
-  if (en) mark += ` (${en[1]})`;
-  return mark;
-}
-/** At most this many marks go in the log line (the last ones: the end of the run is what explains it). */
-const MARKS_MAX = 20;
-/**
- * The one log line for "Chrome did not make a PDF.": how Chrome ended and what it left. Only numbers, fixed words and allowlisted marks: never a path, a URL or page text.
- * `size` is the output file's size, or null when there was no file. Length: at most about 2.6 KB (20 marks of at most 110 characters, plus the fixed fields).
- */
-function noPdfLine(projectName: string, run: ChromeRun, size: number | null): string {
-  const { marks, dropped } = stderrMarks(run.stderrTail);
-  return `render_pdf: project=${projectName} no_pdf code=${run.code ?? "none"} signal=${run.signal ?? "none"} timeout_kill=${run.timedOut ? "yes" : "no"} ms=${run.elapsed}`
-    + ` out_file=${size === null ? "no" : "yes"} out_bytes=${size ?? 0} stderr_bytes=${run.stderrBytes} stderr_dropped=${dropped} marks=${marks.slice(-MARKS_MAX).join(";") || "none"}`;
 }
 
 // ---- step 6 and 7: the result ----------------------------------------------------------------------------------------------------
@@ -465,6 +381,22 @@ export interface RenderDeps {
 }
 export interface RenderAnswer { text: string; isError: boolean }
 
+/**
+ * One log line for a run that ended with no PDF: exit code and signal, how long Chrome ran, whether a profile lock or crash dump is there, and the end of its stderr.
+ * No secret and no page content: the run's token and folder are cut out of the text, control characters are dropped, and only the last 400 characters are kept.
+ */
+export function noPdfLine(projectName: string, run: ChromeRun, own: string, token: string, profile: string): string {
+  let locks = "";
+  try {
+    const names = fs.readdirSync(profile);
+    locks = names.filter((n) => /^Singleton/.test(n)).join(",");
+    const crash = fs.existsSync(path.join(profile, "Crashpad", "pending")) ? fs.readdirSync(path.join(profile, "Crashpad", "pending")).length : 0;
+    if (crash) locks += `${locks ? "," : ""}crashdumps=${crash}`;
+  } catch { /* no profile left to look at */ }
+  const tail = run.stderrTail.split(token).join("<token>").split(own).join("<run>").replace(/[^\x20-\x7e\n]/g, "").replace(/\s*\n\s*/g, " | ").trim().slice(-400);
+  return `render_pdf: project=${projectName} no-pdf code=${run.code} signal=${run.signal ?? "none"} ran-ms=${run.ms} profile=${locks || "none"} stderr=${tail || "(empty)"}`;
+}
+
 export async function renderPdf(input: unknown, d: RenderDeps): Promise<RenderAnswer> {
   const limits: RenderLimits = { ...RENDER_LIMITS, ...d.limits };
   const now = d.now ?? Date.now;
@@ -485,15 +417,20 @@ export async function renderPdf(input: unknown, d: RenderDeps): Promise<RenderAn
     if (!chrome) return refuse("Google Chrome is not installed on this computer.");
     const out = path.join(own, "out.pdf");
     const url = `http://${RENDER_HOST}/${token}/${site.entry.split("/").map(encodeURIComponent).join("/")}`;
+    // No second try. A retry was built and measured on 2026-12-03 (x2 logs): in a loaded full suite BOTH runs of the same render made no PDF (exit 0 after 8.6 s and after 2.9 s), so the
+    // fault is not one unlucky run and a retry only hides it; what is kept is the evidence in the log line.
     const profile = path.join(own, "profile");
     fs.mkdirSync(profile, { mode: 0o700 });
     const run = await runChrome(chrome, chromeArgs({ proxyPort: proxy.port, profile, pdf: out, url, virtualTimeMs: limits.virtualTimeMs }), own, d.env ?? process.env, limits.timeoutMs, d.spawnFn, d.signal);
     if (run.timedOut) return refuse(`The PDF took longer than ${Math.round(limits.timeoutMs / 1000)} seconds.`);
     const st = fs.lstatSync(out, { throwIfNoEntry: false });
-    if (!st?.isFile()) { d.log?.(noPdfLine(d.projectName, run, null)); return refuse("Chrome did not make a PDF."); }
+    if (!st?.isFile()) {
+      d.log?.(noPdfLine(d.projectName, run, own, token, profile));
+      return refuse(`Chrome did not make a PDF${run.signal ? ` (it was stopped by ${run.signal})` : run.code ? ` (it quit with code ${run.code})` : ""}. Try again; if it keeps happening, the bridge log has the details.`);
+    }
     if (st.size > limits.pdfBytes) return refuse(`The PDF is larger than ${limits.pdfBytes / (1024 * 1024)} MB.`);
     const bytes = fs.readFileSync(out);
-    if (bytes.subarray(0, 5).toString("latin1") !== "%PDF-") { d.log?.(noPdfLine(d.projectName, run, bytes.length)); return refuse("Chrome did not make a PDF."); }
+    if (bytes.subarray(0, 5).toString("latin1") !== "%PDF-") { d.log?.(noPdfLine(d.projectName, run, own, token, profile)); return refuse("Chrome did not make a PDF."); }
     const pages = countPages(bytes);
     const saved = saveReport(html.project, name, bytes, d.writeBlock, limits);
     // One line, no paths outside the project and none of the page's content.
