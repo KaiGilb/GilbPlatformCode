@@ -96,6 +96,12 @@ export interface RunningTurn {
   lastActivity: string;
   toolCalls: number;
   handoffs: number;
+  /** True for a live turn (a code turn the page asked for with `live: true`): it survives a closed page, and {@link ClaudeCodeClient.attachTurn} reads it again. Absent for any other turn, and on an older bridge. */
+  live?: true;
+  /** Live turn only: the number of the newest event the bridge holds for it (the `seq` a page that has them all would store). */
+  lastSeq?: number;
+  /** Live turn only: how many background tasks the CLI says are running. */
+  background?: number;
 }
 
 /** GilbPlatform refused or could not answer the turn's context request (the tool calls report their errors to the model instead). */
@@ -140,6 +146,10 @@ export interface ClaudeCodeReply {
   delegateCoding?: boolean;
   /** Token use for this turn (bridge 0.3.7). Absent on an older bridge, or when the bridge sent no valid context window. */
   usage?: TurnUsage;
+  /** Live turn only (`live: true`): the bridge's id of the turn, which keeps running after this reply. Hand it to attachTurn after a reload, to sendInput, and to cancelTurn. Absent for a turn that is not live. */
+  turnId?: string;
+  /** Live turn only: true when this reply is the FIRST of a turn that is still running. Later replies of the same turn come to `onEvent` as `reply` events. Absent for a turn that is not live. */
+  live?: true;
 }
 
 /** Token counts for one turn (bridge 0.3.7). A count is a whole number from 0 to 1e9; a missing one was not valid. */
@@ -198,6 +208,45 @@ export function capUserText(text: string): string {
   const last = text.charCodeAt(MAX_USER_TEXT - 1);
   const end = last >= 0xd800 && last <= 0xdbff ? MAX_USER_TEXT - 1 : MAX_USER_TEXT;
   return text.slice(0, end);
+}
+
+/** The most of the first message of a job that is kept in a call's `userText` once later messages must fit beside it. */
+const FIRST_TEXT_KEEP = 8_000;
+const TEXT_GAP = "\n\n";
+/** The first `max` UTF-16 units of `t`, never ending on a lone high surrogate (the cut capUserText makes). */
+function cutUnits(t: string, max: number): string {
+  if (t.length <= max) return t;
+  const last = t.charCodeAt(max - 1);
+  return t.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+/**
+ * The `userText` of a platform call in a job the person wrote to again: the platform reads only this field to decide which vaults a call may use, so "put this in
+ * vault Y" sent into a running job must be in it.
+ * Rule (Batch T1, D8): the first text, then the later ones, joined by a blank line, at most MAX_USER_TEXT units. When all of them fit they are all there. When they do not,
+ * at most 8,000 units of the first text, then the NEWEST later texts that fit (a newer text first, then the one before it, stopping at the first that does not fit), in their own order.
+ * A later text is never cut: an older one is left out whole. Only when the newest alone does not fit is it cut, as capUserText cuts (the first units, never a lone high surrogate).
+ * @param texts The job's texts: the first one, then each later one, oldest first. Empty gives "".
+ */
+export function jobUserText(texts: readonly string[]): string {
+  if (texts.length === 0) return "";
+  if (texts.length === 1) return capUserText(texts[0]!);
+  const all = texts.join(TEXT_GAP);
+  if (all.length <= MAX_USER_TEXT) return all;
+  const first = cutUnits(texts[0]!, FIRST_TEXT_KEEP);
+  let room = MAX_USER_TEXT - first.length;
+  const kept: string[] = [];
+  for (let i = texts.length - 1; i >= 1; i--) {
+    const t = texts[i]!;
+    const cost = t.length + TEXT_GAP.length;
+    if (cost > room) {
+      // The newest alone does not fit: it is cut to the room there is.
+      if (kept.length === 0) kept.unshift(cutUnits(t, room - TEXT_GAP.length));
+      break;
+    }
+    kept.unshift(t);
+    room -= cost;
+  }
+  return [first, ...kept].join(TEXT_GAP);
 }
 
 /** The model names a turn may ask for (bridge 0.3.5); a full name like `claude-opus-5-5` is allowed too. */
@@ -287,7 +336,22 @@ export type ClaudeCodeStreamEvent =
   // Only the top turn sends it; a malformed one is dropped, never thrown.
   | { event: "time_left"; data: { value: TimeValue } }
   | { event: "approval_request"; data: ApprovalRequest }
-  | { event: "approval_done"; data: { id: string; allow: boolean; scope?: ApprovalScope } };
+  | { event: "approval_done"; data: { id: string; allow: boolean; scope?: ApprovalScope } }
+  // Live turns only (`live: true`, or attachTurn). Each carries the `turnId`; a malformed one is dropped, never thrown.
+  // A reply after the one sendTurn resolved with (every reply during attachTurn): the same fields as sendTurn's reply, plus its `seq` (the bridge's event number).
+  | { event: "reply"; data: ClaudeCodeReply & { turnId: string; seq: number } }
+  // What the CLI says it runs in the background: at most 50 tasks, each description at most 400 characters.
+  | { event: "bg_status"; data: { turnId: string; running: number; tasks: { id: string; description: string }[] } }
+  // A background task died by itself: `reason` is the bridge's own sentence (1 to 400 characters).
+  | { event: "bg_died"; data: { turnId: string; taskId?: string; description?: string; reason: string } }
+  // The turn is over: `code` / `signal` are the CLI's exit, `reason` says why in words ("finished", "stopped", "killed by signal X", "exited with code N").
+  | { event: "turn_end"; data: { turnId: string; code: number | null; signal: string | null; reason: string } }
+  // The bridge dropped `dropped` older events (its log is bounded) before this page could read them.
+  | { event: "gap"; data: { turnId: string; dropped: number } }
+  // The bridge has no such job any more (it restarted, or its events were already read). `message` is the bridge's sentence.
+  | { event: "turn_gone"; data: { turnId: string; message: string } }
+  // The page's link to the live turn: "reconnecting" while the page waits to re-attach (show it quietly), "attached" once it reads again.
+  | { event: "link"; data: { turnId: string; state: "attached" | "reconnecting" } };
 
 /** What a code turn changed in the folder, as the bridge counted it. Each list holds at most 200 relative paths. */
 export interface FilesChanged {
@@ -399,7 +463,44 @@ export interface ClaudeCodeClientConfig {
   startCommand?: string | (() => string);
   /** Turns a failed response into a sentence. Default reads `message`/`error` from the body. */
   errorText?: (status: number, body: unknown, fallback: string) => string;
+  /**
+   * Where the client keeps, for each live turn, the number (`seq`) of the newest event it has handled. A frame whose seq is not above it is dropped before any
+   * handling, so an event is never handled twice (not after a re-attach, and not after a reload when the store survives it, for example sessionStorage).
+   * Default: in memory, for this client only.
+   */
+  seqStore?: TurnSeqStore;
 }
+
+/** See {@link ClaudeCodeClientConfig.seqStore}. `get` returns undefined for a turn it knows nothing of. */
+export interface TurnSeqStore {
+  get(turnId: string): number | undefined;
+  set(turnId: string, seq: number): void;
+}
+
+/** What {@link ClaudeCodeClient.attachTurn} needs. */
+export interface AttachTurnOpts {
+  /** The last event number the page already has. Default: the one the seqStore holds for this turn, else 0 (everything the bridge still keeps). */
+  after?: number;
+  /** Every event of the turn, as for sendTurn (reply, bg_status, bg_died, turn_end, gap, turn_gone, link, heartbeat, approval_request ...). */
+  onEvent: (ev: ClaudeCodeStreamEvent) => void;
+  /** Answers a write or command the bridge asks about, as for sendTurn. */
+  onApproval?: SendClaudeCodeOpts["onApproval"];
+  /** The thread the turn belongs to (the app's own key for it; the bridge needs none to re-attach). */
+  thread: string;
+  /** Aborting only detaches this reader: the turn runs on on the bridge. Stop is cancelTurn. */
+  signal?: AbortSignal;
+}
+
+/** The answer of {@link ClaudeCodeClient.sendInput}. */
+export type SendInputResult =
+  /** The message went into the running session. */
+  | { status: "sent" }
+  /** The bridge cannot take it live (it runs the one-shot way): it is queued and sent when the job ends. `notice` is the bridge's sentence for the person. */
+  | { status: "queued"; notice: string }
+  /** The turn is being stopped or is ending: send the text as a new message. */
+  | { status: "ending"; message: string }
+  /** No such running turn (it ended, or is not this pairing's). */
+  | { status: "gone" };
 
 export interface SendClaudeCodeOpts {
   /** Names the thread (the agent or own-agent entry) so its Claude Code session is kept apart. */
@@ -449,6 +550,13 @@ export interface SendClaudeCodeOpts {
    */
   delegateCoding?: boolean;
   /**
+   * Code turns only: a LIVE turn. The bridge keeps the turn running when this page closes, numbers every event, and takes the person's next messages into
+   * the running session. `sendTurn` then resolves at the FIRST reply (it carries `turnId` and `live: true`) while background work may still run; every later
+   * reply, `bg_status`, `bg_died`, `turn_end` and `link` comes to `onEvent`, and the page re-attaches by itself when its stream drops. With mode "chat" this throws
+   * (400, "live is only for code turns.") before any request. A hand-off's nested turn is never live.
+   */
+  live?: boolean;
+  /**
    * Tells the bridge this page shows an Open button for the built app (bridge 0.3.22). Only `preview: true` is sent, as `client: { preview: true }`
    * in the person's turn; false, missing or any other field sends no `client` key at all. A hand-off's nested turn never carries it.
    */
@@ -468,6 +576,8 @@ export interface SendClaudeCodeOpts {
   /**
    * Aborting closes the stream to the bridge, which stops Claude Code for this turn. The returned promise then rejects with a
    * ClaudeCodeBridgeError (status 499, "The turn was stopped."). Through the relay window the client posts `gilb-bridge-abort`.
+   * For a live turn the close alone would only detach, so aborting also asks the bridge to cancel the turn (`cancelTurn`); the promise, if it is still
+   * waiting for the first reply, rejects the same way. Disconnect does the same.
    */
   signal?: AbortSignal;
 }
@@ -502,7 +612,7 @@ export interface ClaudeCodeClient {
   /** True when a bridge answers on this computer. Does not need the secret. */
   probe(): Promise<boolean>;
   /** The same check as probe(), plus the build `/v1/hello` reports. An older bridge sends none, so `build` is null. */
-  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true }>;
+  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; liveTurns?: true; toolClaims?: true; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true }>;
   /**
    * Updates the bridge from the app (`POST /v1/update`, bridge 0.3.16; needs the pairing; goes through the relay when open).
    * `{ check: true }` only asks: `{ check, current, latest, available }`. Otherwise the bridge downloads, checks our signature and
@@ -591,6 +701,22 @@ export interface ClaudeCodeClient {
    * can learn it. An older bridge without the route -> []. Needs the pairing; goes through the relay when open.
    */
   listTurns(): Promise<RunningTurn[]>;
+  /**
+   * Reads a live turn again (`GET /v1/turns/:id/events?after=<seq>`, bridge with live turns): after a reload, or for a turn another page started. It runs the
+   * same event loop as a live `sendTurn` (replies, bg_status, bg_died, approvals ...), drops every event it already handled (see `seqStore`), and
+   * re-attaches by itself when the stream drops (waits 1, 2, 4, 8, 16, 30, 30 ... s, back to 1 s after a frame arrives; `link` events say so).
+   * `done` resolves when the turn ends (`turn_end`), is gone (`turn_gone`), or `opts.signal` aborts; it does not reject for a network error. It rejects only with the
+   * 401 ClaudeCodeBridgeError when the bridge no longer knows this pairing. `nudge()` skips the current wait (call it on visibilitychange and online).
+   * A tool call of the platform that arrives here is answered with an error: the page that holds the turn's context is gone.
+   */
+  attachTurn(turnId: string, opts: AttachTurnOpts): { done: Promise<void>; nudge(): void };
+  /** Skips the wait before the next re-attach of every live turn this client follows (sendTurn's and attachTurn's). Call it when the page becomes visible or the network is back. */
+  nudgeLive(): void;
+  /**
+   * The person's next message for a running live turn (`POST /v1/turns/:id/input`). The text is cut to MAX_USER_TEXT like a new turn's text. A 429 (too many waiting)
+   * throws a ClaudeCodeBridgeError with the bridge's sentence; a 401 forgets the pairing and throws; goes through the relay when open.
+   */
+  sendInput(turnId: string, text: string): Promise<SendInputResult>;
   /** Asks the bridge to stop one of this pairing's turns (`POST /v1/turn/cancel`). false when it is not running, is not this pairing's, or the bridge is older and has no such route. */
   cancelTurn(turnId: string): Promise<boolean>;
   /**
@@ -658,6 +784,20 @@ const DISCONNECTED = "Claude Code was disconnected, so the turn was stopped.";
 const HAND_OFF_FAILED_NEXT =
   "Do not call this hand-off again with the same Agent. Tell the person which Agent could not take the work, and why.";
 
+/**
+ * What the AI is told when a platform call may have reached the platform and no definite answer came back (the page's request died, the answer's body broke or could not be read, a
+ * gateway error with no answer of the platform's own). Not "the call failed": it may be running, or done. Never retried by the page.
+ */
+export const PLATFORM_NO_ANSWER = "The platform gave no answer. The call may or may not have run. Check the result on the platform before you repeat it.";
+/** The text of a nested turn whose stream ended with no answer (cut off); a hand-off that ends this way may have done part of its work. */
+const STREAM_CUT = "Claude Code returned no answer.";
+/** What the AI is told when a hand-off's nested turn was cut off after it started: the Agent may have done part of its work. */
+const HAND_OFF_CUT_OFF = "The Agent's run was cut off. The Agent may have done part of its work. Check the result on the platform before you repeat it.";
+/** Statuses that a gateway or proxy sends when it got no answer from the platform; with no JSON error body of the platform's own they mean "outcome unknown". */
+const GATEWAY_NO_ANSWER = (status: number) => status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 527);
+/** postPlatform's own signal: the request WAS sent (getAuthHeaders had answered) and fetch then failed, so nobody knows whether the platform ran it. */
+class PlatformNoAnswer extends Error {}
+
 interface BridgeTurnOut {
   content: string;
   model: string;
@@ -669,6 +809,8 @@ interface BridgeTurnOut {
   effort?: Effort;
   delegateCoding?: boolean;
   usage?: TurnUsage;
+  turnId?: string;
+  live?: true;
 }
 
 /** Why `preview()` did not give an address. `unsupported`, `unpaired`, `unreachable` and `failed` are this client's own words; the rest are the bridge's `error` codes. */
@@ -687,6 +829,17 @@ const PREVIEW_409 = new Set(["no-port", "bad-port", "port-in-use", "origin-paire
 
 /** A tool name is plain: letters, digits, underscore, hyphen (defence in depth; the bridge checks the same). */
 const TOOL_NAME_OK = /^[A-Za-z0-9_-]{1,128}$/;
+/** What a live turn's `bg_status` and `bg_died` may carry (bigger is dropped as malformed). */
+const BG_TASKS_MAX = 50;
+const BG_TEXT_MAX = 400;
+/** Re-attach waits (ms): 1 s first, doubling to 16 s, then 30 s; back to 1 s once a frame has arrived. */
+const RECONNECT_FIRST_MS = 1000;
+const RECONNECT_MAX_MS = 30_000;
+/** Waits (ms) between tries of a bridge POST that a live turn must get through (claim, tool answer, approval answer): 0.2 s, doubling to 2 s. */
+const RETRY_FIRST_MS = 200;
+const RETRY_MAX_MS = 2000;
+/** What a page is told when the bridge answers 404 for a live turn without a sentence of its own. */
+const GONE_DEFAULT = "This job ended: the bridge restarted.";
 /** The bridge events only a code turn sends. */
 const CODE_BRIDGE_EVENTS = new Set(["activity", "tool_error", "files_changed", "approval_request", "approval_done"]);
 
@@ -696,6 +849,8 @@ const KEEPALIVE = "\0keepalive";
 interface SseEvent {
   event: string;
   data: unknown;
+  /** The frame's SSE `id:` (a live turn's event number): a whole number from 1; anything else is undefined. */
+  seq?: number;
 }
 
 async function* readBridgeSse(res: Response, stop?: AbortSignal): AsyncGenerator<SseEvent> {
@@ -717,12 +872,17 @@ async function* readBridgeSse(res: Response, stop?: AbortSignal): AsyncGenerator
         let event = "message";
         const data: string[] = [];
         let comment = false;
+        let seq: number | undefined;
         for (const raw of part.split("\n")) {
           const line = raw.replace(/\r$/, "");
           if (line.startsWith(":")) comment = true;
           if (!line || line.startsWith(":")) continue;
           if (line.startsWith("event:")) event = line.slice(6).trim();
           else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+          else if (line.startsWith("id:")) {
+            const v = line.slice(3).trim();
+            seq = /^[1-9]\d{0,15}$/.test(v) ? Number(v) : undefined; // "0", "-3", "2.5", "abc" are no event number
+          }
         }
         if (data.length === 0) {
           if (comment) yield { event: KEEPALIVE, data: {} }; // a comment line alone is the bridge's keepalive
@@ -734,7 +894,7 @@ async function* readBridgeSse(res: Response, stop?: AbortSignal): AsyncGenerator
         } catch {
           parsed = { message: data.join("\n") };
         }
-        yield { event, data: parsed };
+        yield seq !== undefined ? { event, data: parsed, seq } : { event, data: parsed };
       }
       if (done) break;
     }
@@ -787,6 +947,36 @@ function newTurnId(): string {
   return `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
 }
 
+/** A random reference for one live turn (16-64 of A-Za-z0-9_-): lets Stop name a turn whose id the page has not read yet. */
+function newClientRef(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === "function") return `c${c.randomUUID().replace(/-/g, "")}`;
+  return `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}${Math.random().toString(36).slice(2, 14)}`;
+}
+
+/**
+ * A random id for ONE page object (one createClaudeCodeClient): 16-64 of A-Za-z0-9_-. The bridge uses it to know which page claimed a tool call and whether that
+ * page is still there. A reload makes a new page object and so a new id, which is the point: the old page's calls are not the new page's.
+ */
+function newPageId(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === "function") return `p${c.randomUUID().replace(/-/g, "")}`;
+  return `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}${Math.random().toString(36).slice(2, 14)}`;
+}
+
+/** A random id for ONE claim of ONE call (16-64 of A-Za-z0-9_-), kept for every try of that claim. */
+function newClaimId(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === "function") return `k${c.randomUUID().replace(/-/g, "")}`;
+  return `k${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}${Math.random().toString(36).slice(2, 14)}`;
+}
+
+/** The fields of a platform call that the bridge keeps for a live job (all of the call's fields but its userText, which is built from the job's texts at each claim). */
+function toolFields(turnFields: Record<string, unknown>): Record<string, unknown> {
+  const { userText: _text, ...rest } = turnFields;
+  return rest;
+}
+
 function defaultErrorText(status: number, body: unknown, fallback: string): string {
   if (body && typeof body === "object") {
     const b = body as { message?: unknown; error?: unknown };
@@ -805,6 +995,8 @@ function defaultErrorText(status: number, body: unknown, fallback: string): stri
  */
 export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCodeClient {
   const { principal } = config;
+  /** This page object's own id (see newPageId). */
+  const pageId = newPageId();
   if (typeof config.bridgeUrl !== "string" || config.bridgeUrl === "") {
     throw new Error("createClaudeCodeClient: bridgeUrl is required (the URL the bridge listens on, on the person's own computer).");
   }
@@ -1069,18 +1261,18 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     }
   }
 
-  async function postPlatform(url: string, payload: unknown, sig?: AbortSignal): Promise<Response> {
-    const send = async () =>
-      fetch(url, {
-        ...(sig ? { signal: sig } : {}),
-        method: "POST",
-        headers: {
-          ...(await config.getAuthHeaders("POST", url)),
-          "content-type": "application/json",
-          accept: "application/json",
-        },
-        body: JSON.stringify(payload),
-      });
+  async function postPlatform(url: string, payload: unknown, sig?: AbortSignal, markUnsent = false): Promise<Response> {
+    const send = async () => {
+      // Before the request is sent: a failure here (the sign-in, the headers) means the platform was never asked, and stays as it was.
+      const headers = { ...(await config.getAuthHeaders("POST", url)), "content-type": "application/json", accept: "application/json" };
+      try {
+        return await fetch(url, { ...(sig ? { signal: sig } : {}), method: "POST", headers, body: JSON.stringify(payload) });
+      } catch (e) {
+        // Sent, and no answer came: when the caller asks (a tool call), say so in a type of its own. A Stop (sig aborted) stays the plain error.
+        if (markUnsent && !sig?.aborted) throw new PlatformNoAnswer(e instanceof Error ? e.message : "no answer");
+        throw e;
+      }
+    };
     let res = await send();
     if (res.status === 401) {
       config.invalidateAuth?.();
@@ -1093,58 +1285,670 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     return res;
   }
 
+  /** The bridge does not know our secret any more (it was reset, expired the pairing, or another tab disconnected): forget it, and say so. */
+  const bridgeForgotUs = (): ClaudeCodeBridgeError => {
+    try {
+      store()?.removeItem(storageKey);
+    } catch {
+      /* ignore */
+    }
+    return new ClaudeCodeBridgeError(401, "The bridge no longer knows this pairing. Press Connect and enter its new code.");
+  };
+
+  /** Waits `ms`, or until `sig` aborts. */
+  const pause = (ms: number, sig: AbortSignal) =>
+    new Promise<void>((resolve) => {
+      const t = setTimeout(done, ms);
+      function done() {
+        clearTimeout(t);
+        sig.removeEventListener("abort", done);
+        resolve();
+      }
+      if (sig.aborted) done();
+      else sig.addEventListener("abort", done, { once: true });
+    });
+  /**
+   * POSTs `body` (a string, so every try sends the SAME bytes) to the bridge and keeps trying, 0.2 s then doubling to 2 s, until it has a DEFINITE answer: any status below 500.
+   * A network error and a 5xx are not definite (the request or its answer may have been lost). Returns null when `sig` aborts first (the turn was left).
+   * WHY: a live job outlives a dropped request, so a lost claim, tool answer or approval answer must not end it or leave the CLI waiting for 30 minutes; and because the body never changes,
+   * a try that reaches a bridge that already has the first one gets a 404 or 409 (never a second run, never another decision).
+   */
+  async function postUntilDefinite(path: string, body: string, secret: string, sig: AbortSignal): Promise<Response | null> {
+    let wait = RETRY_FIRST_MS;
+    for (;;) {
+      if (sig.aborted) return null;
+      try {
+        const res = await bridgeFetch(path, { signal: sig, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body });
+        if (res.status < 500) return res;
+        void res.body?.cancel().catch(() => undefined);
+      } catch {
+        if (sig.aborted) return null;
+      }
+      await pause(wait, sig);
+      wait = Math.min(wait * 2, RETRY_MAX_MS);
+    }
+  }
+  /** The calls this page object has started to run (`<bridge turn>/<call id>`): a call starts at most once per page object, whatever the bridge hands over or answers. */
+  const startedCalls = new Set<string>();
+  /**
+   * Claims one tool call of a live job (POST /v1/tool-claim) so that exactly one page runs it, once.
+   * The page makes ONE random claimId for the call and sends it with every try: a try whose answer was lost is answered again by the bridge (same pageId, same claimId), and the page keeps trying
+   * (network error, 5xx, an answer it cannot read) until it has a definite one.
+   * - "drop": someone else has it, or it is no longer waiting (409, 404), or the turn was left: do nothing, emit nothing.
+   * - "retry": nothing was decided (the principal is not known to be this page's): a later hand-over of the call may be tried again.
+   * - { refused }: the call is claimed but its context is another person's (it cannot be run here); the CLI is told, so it need not wait for the grace.
+   * - { fields }: the fields to run it with, from the bridge's answer: the job's original turnId, vaults and agent, and the userText built from ALL the job's texts.
+   * The principal is checked BEFORE claiming (the attach frame names whose context the bridge holds) and fails closed: a page that cannot tell, or is another person's, claims nothing.
+   */
+  async function claimCall(c: { pageId: string; own: boolean }, secret: string, bridgeTurnId: string, id: string, sig: AbortSignal, heldFor: string): Promise<"drop" | "retry" | { fields: Record<string, unknown> } | { refused: string }> {
+    if (!c.own) {
+      const mine = await hashPrincipal(principal);
+      if (mine === "" || heldFor === "" || mine !== heldFor) return "retry";
+    }
+    const request = JSON.stringify({ turnId: bridgeTurnId, id, pageId: c.pageId, claimId: newClaimId() });
+    let wait = RETRY_FIRST_MS;
+    for (;;) {
+      const res = await postUntilDefinite("/v1/tool-claim", request, secret, sig);
+      if (res === null) return "drop";
+      if (res.status === 401) {
+        void res.body?.cancel().catch(() => undefined);
+        throw bridgeForgotUs();
+      }
+      if (res.status !== 200) {
+        void res.body?.cancel().catch(() => undefined);
+        return "drop";
+      }
+      const body = (await res.json().catch(() => null)) as { toolContext?: unknown; texts?: unknown } | null;
+      const tc = body && typeof body.toolContext === "object" && body.toolContext !== null ? (body.toolContext as { principal?: unknown; fields?: unknown; userText?: unknown }) : null;
+      if (!tc) {
+        // A 200 whose body cannot be read: the claim is the page's (same claimId), so ask again for the same answer.
+        await pause(wait, sig);
+        wait = Math.min(wait * 2, RETRY_MAX_MS);
+        continue;
+      }
+      if (typeof tc.principal !== "string" || typeof tc.userText !== "string" || typeof tc.fields !== "object" || tc.fields === null) return { refused: "The bridge gave this page no tool context for the call, so it was not run." };
+      if (tc.principal !== principal) return { refused: "This job belongs to another person's sign-in, so this page did not run the call." };
+      const texts = Array.isArray(body?.texts) && body!.texts.length > 0 && (body!.texts as unknown[]).every((t) => typeof t === "string") ? (body!.texts as string[]) : [tc.userText];
+      return { fields: { ...(tc.fields as Record<string, unknown>), userText: jobUserText(texts) } };
+    }
+  }
+
+  // ---- Live turns: the newest event number handled per turn (V3 Message.ExactlyOnce), and the readers that can be nudged -------------
+  const seqMemory = new Map<string, number>();
+  const seqStore: TurnSeqStore = config.seqStore ?? { get: (t) => seqMemory.get(t), set: (t, s) => void seqMemory.set(t, s) };
+  /** The newest event number handled for the turn; 0 when none (or the store cannot say). */
+  const lastSeqOf = (turnId: string): number => {
+    try {
+      const v = seqStore.get(turnId);
+      return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0;
+    } catch {
+      return 0;
+    }
+  };
+  const rememberSeq = (turnId: string, seq: number) => {
+    try {
+      seqStore.set(turnId, seq);
+    } catch {
+      /* the store is the app's; a failure costs only a replayed (and then dropped again) frame after a reload */
+    }
+  };
+  /** One function per live turn this client reads that skips the wait before its next re-attach. */
+  const followers = new Set<() => void>();
+
+  interface ReadEnd {
+    error: unknown;
+    /** True when the error came out of handling a frame (the app's handler threw), not out of reading the stream. */
+    fromHandler: boolean;
+  }
+  /** What a claim gave the page: the fields a platform call of this job carries (turnId, vaults, agent, and the userText built from the job's texts). */
+  interface ClaimedCall { fields: Record<string, unknown> }
+  interface TurnSessionArgs {
+    secret: string;
+    turnSignal: AbortSignal;
+    /** True for the person's own turn (it passes events to the app); false for a hand-off's nested turn. */
+    announceStart: boolean;
+    /** True when the frames carry an event number (a live turn). */
+    live: boolean;
+    /** The bridge's id of the turn, when already known (attachTurn); else it is read from the first frames. */
+    turnId: string;
+    onEvent?: (ev: ClaudeCodeStreamEvent) => void;
+    onApproval?: SendClaudeCodeOpts["onApproval"];
+    onTool: (name: string, args: string, bridgeTurnId: string, sig: AbortSignal, callId: string, claimed?: ClaimedCall) => Promise<{ result: string; isError: boolean }>;
+    /**
+     * Live turn only: the page claims each tool call (POST /v1/tool-claim) before it runs it and answers with its pageId. `own`: this page posted the turn's tool context
+     * itself (sendTurn), so the principal needs no check; an attaching page (own false) must see that the context is its own principal's, and claims nothing when it cannot.
+     */
+    claim?: { pageId: string; own: boolean };
+    onStatus?: (data: { apiKeySource: string | null; model: string }) => void;
+    /** A hand-off or a platform tool answer spent the turn's tool rounds. */
+    onBudget?: () => void;
+    /** A live sendTurn: the first message with content goes here (it resolves the call); every later message is a `reply` event. Without it, every message of a live turn is a `reply` event. */
+    onFirstReply?: (out: BridgeTurnOut) => void;
+  }
+  /** What one turn needs for as long as it runs, across the streams it is read from (the first one, then each re-attach). */
+  interface TurnSession {
+    /** Reads one stream to its end. null: it ended (the bridge closed it, or the turn was left); else why it broke. */
+    consume(res: Response): Promise<ReadEnd | null>;
+    /** The turn's reading is over: let go of the open questions, stop the handlers when `abortHandlers`, wait for the ones still running. */
+    finish(abortHandlers: boolean): Promise<void>;
+    /** Marks the turn failed (a handler, or the turn's own page, could not go on): it ends, its handlers stop. */
+    fail(err: unknown): void;
+    onFrame: (() => void) | null;
+    readonly turnId: string;
+    readonly out: BridgeTurnOut | null;
+    readonly spent: boolean;
+    readonly streamError: string | null;
+    readonly fatal: unknown;
+    readonly stopped: boolean;
+    /** A valid `turn_end` was handled. */
+    readonly endSeen: boolean;
+    /** Frames came, and none had an event number: the bridge did not run this turn live. */
+    readonly notLive: boolean;
+    synthEnd(reason: string): void;
+    readonly readError: unknown;
+  }
+
+  /**
+   * The event loop of ONE turn: the same function runs the person's turn, a hand-off's nested turn, a live turn's first stream, and attachTurn's streams.
+   * The state that must outlive a stream (open tool calls, open questions, the first reply) lives here, so a live turn that is re-attached goes on where it was.
+   */
+  function makeTurnSession(a: TurnSessionArgs): TurnSession {
+    const { announceStart, live, secret, turnSignal } = a;
+    let turnId = a.turnId;
+    let out: BridgeTurnOut | null = null;
+    let streamError: string | null = null;
+    let spent = false;
+    let firstDone = false;
+    let endSeen = false;
+    /** One `turn_end` per turn: the bridge's own, or the one the client makes when the stream ended on an error. Whichever comes second is dropped. */
+    let endEmitted = false;
+    /** The stream carried at least one frame with an event number, and at least one without (an older bridge numbers none). */
+    let sawSeq = false;
+    let sawUnnumbered = false;
+    let readError: unknown = null;
+    const opts = { onEvent: a.onEvent, onApproval: a.onApproval };
+    const onStatus = a.onStatus;
+    const onTool = a.onTool;
+    /** The hash of the principal the bridge says holds this job's tool context (the `tool_principal` frame of an attach), "" until it is known. */
+    let toolPrincipal = "";
+    /** The call ids this session has taken: a call handed twice (a replay and the bridge's hand-over of an unclaimed call) is handled once. */
+    const callsSeen = new Set<string>();
+
+    // Tool requests are handled side by side, so one long call (a hand-off) never holds up the others. At most
+    // MAX_CONCURRENT_TOOLS run at once; the rest wait in order. Each is keyed by its request id, as the bridge sent it.
+    const stop = new AbortController(); // a failure in a handler, or leaving the turn, ends the read of the stream
+    const onTurnLeft = () => stop.abort();
+    if (turnSignal.aborted) stop.abort();
+    else turnSignal.addEventListener("abort", onTurnLeft, { once: true });
+    const open = new Map<string, AbortController>();
+    const waiting: (() => void)[] = [];
+    const handlers: Promise<void>[] = [];
+    let running = 0;
+    let fatal: unknown = null;
+    const failTurn = (e: unknown) => {
+      if (fatal === null) fatal = e;
+      stop.abort();
+    };
+    const abortAll = () => {
+      for (const c of open.values()) c.abort();
+    };
+    const pump = () => {
+      while (running < MAX_CONCURRENT_TOOLS && waiting.length > 0) waiting.shift()!();
+    };
+    const handle = (id: string, name: string, args: string, forTurn: string) => {
+      const ctl = new AbortController();
+      open.set(id, ctl);
+      const onLeave = () => ctl.abort();
+      if (turnSignal.aborted) ctl.abort();
+      else turnSignal.addEventListener("abort", onLeave, { once: true });
+      handlers.push(
+        new Promise<void>((started) => {
+          waiting.push(started);
+          pump();
+        }).then(async () => {
+          if (ctl.signal.aborted) {
+            open.delete(id);
+            turnSignal.removeEventListener("abort", onLeave);
+            return;
+          }
+          running += 1;
+          try {
+            let claimed: ClaimedCall | undefined;
+            let answer: { result: string; isError: boolean };
+            if (a.claim) {
+              // One page runs one call: claim it first. A 409 or 404 (someone else has it, or it is no longer waiting): do nothing and say nothing.
+              const c = await claimCall(a.claim, secret, forTurn, id, ctl.signal, toolPrincipal);
+              if (c === "drop" || c === "retry") {
+                if (c === "retry") callsSeen.delete(id); // not decided: a later hand-over of the same call may be tried again
+                return;
+              }
+              if ("refused" in c) answer = { result: JSON.stringify({ error: c.refused }), isError: true };
+              else if (startedCalls.has(`${forTurn}/${id}`)) return; // this page object has started this call already: never twice
+              else {
+                startedCalls.add(`${forTurn}/${id}`);
+                claimed = c;
+                answer = await onTool(name, args, forTurn, ctl.signal, id, claimed);
+              }
+            } else {
+              answer = await onTool(name, args, forTurn, ctl.signal, id);
+            }
+            // Cancelled (the bridge's call was abandoned) or the turn is over: nothing to answer.
+            if (ctl.signal.aborted) return;
+            const resultBody = JSON.stringify({ turnId: forTurn, id, result: answer.result, isError: answer.isError, ...(a.claim ? { pageId: a.claim.pageId } : {}) });
+            // A live turn: the answer is posted until the bridge gives a definite reply (the same bytes each time; the tool is never run again). 404 and 409 mean the call is closed
+            // (grace, cancel, or already answered by an earlier try whose reply was lost): dropped quietly, the job goes on. A one-shot turn posts once, as before.
+            const back = a.claim
+              ? await postUntilDefinite("/v1/tool-result", resultBody, secret, ctl.signal)
+              : await bridgeFetch("/v1/tool-result", { signal: ctl.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: resultBody });
+            if (back === null) return;
+            if (a.claim && (back.status === 404 || back.status === 409)) {
+              void back.body?.cancel().catch(() => undefined);
+              return;
+            }
+            // The bridge did not take the answer (restarted, disconnected, or the turn is gone): it would wait for it
+            // for 15 minutes. Stop here instead; leaving the stream (see readBridgeSse) ends the turn on the bridge.
+            if (back.status === 401) throw bridgeForgotUs();
+            if (!back.ok) throw new ClaudeCodeBridgeError(back.status, "The bridge did not take the tool's answer, so the turn was stopped. Try again.");
+          } catch (err) {
+            if (!ctl.signal.aborted) failTurn(err);
+          } finally {
+            running -= 1;
+            open.delete(id);
+            turnSignal.removeEventListener("abort", onLeave);
+            pump();
+          }
+        }),
+      );
+    };
+
+    /** The bridge asks whether a write or command may go ahead: the page's handler answers, off the read loop. */
+    // Each open question can be let go: when the bridge says it is done (answered, timed out, the turn ended) or the turn ends,
+    // the wait for the app's handler stops (as "no") and nothing is posted for it, so a handler that never settles cannot hold the turn.
+    const questions = new Map<string, { done: boolean; release: () => void }>();
+    const closeQuestion = (id: string) => {
+      const q = questions.get(id);
+      if (!q) return;
+      q.done = true;
+      q.release();
+    };
+    const askPerson = (req: ApprovalRequest) => {
+      const q = { done: false, release: () => {} };
+      const released = new Promise<boolean>((resolve) => {
+        q.release = () => resolve(false);
+      });
+      questions.set(req.id, q);
+      handlers.push(
+        (async () => {
+          let allow = false;
+          let scope: ApprovalScope | undefined;
+          try {
+            const answer = await Promise.race([Promise.resolve(opts.onApproval?.(req)), released]);
+            if (answer === true) allow = true;
+            else if (answer && typeof answer === "object" && (answer as { allow?: unknown }).allow === true) {
+              allow = true;
+              const asked = (answer as { scope?: unknown }).scope;
+              // Only a scope the bridge offered for this request goes back; any other is a plain allow (once).
+              if (asked === "turn" && req.scopes?.includes("turn")) scope = "turn";
+            }
+          } catch {
+            allow = false;
+          }
+          if (q.done || stop.signal.aborted) return;
+          try {
+            // A live turn keeps trying the SAME decision until the bridge answers for sure (the person chose once; a try never changes it): the first answer the bridge gets wins, a later one is 409.
+            const decision = JSON.stringify({ turnId, id: req.id, allow, ...(allow && scope ? { scope } : {}) });
+            const back = live
+              ? await postUntilDefinite("/v1/approval", decision, secret, stop.signal)
+              : await bridgeFetch("/v1/approval", { signal: stop.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: decision });
+            if (back === null) return;
+            if (back.status === 401) throw bridgeForgotUs();
+            // 404 or 409: the question timed out or was answered already; nothing more to do.
+          } catch (err) {
+            if (!stop.signal.aborted) failTurn(err);
+          }
+        })(),
+      );
+    };
+
+    /** An approval_request the client dropped as malformed but that has a usable id: answer it "no" so the bridge does not wait out its timeout. */
+    const denyDropped = (id: string) => {
+      handlers.push(
+        (async () => {
+          try {
+            const denial = JSON.stringify({ turnId, id, allow: false });
+            const back = live
+              ? await postUntilDefinite("/v1/approval", denial, secret, stop.signal)
+              : await bridgeFetch("/v1/approval", { signal: stop.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: denial });
+            if (back === null) return;
+            if (back.status === 401) throw bridgeForgotUs();
+          } catch (err) {
+            if (!stop.signal.aborted) failTurn(err);
+          }
+        })(),
+      );
+    };
+
+    /** One message of the bridge's stream as the turn's output (a reply). */
+    const outOf = (data: Record<string, unknown>, content: string): BridgeTurnOut => {
+      const usage = readTurnUsage(data.usage);
+      return {
+        content,
+        model: typeof data.model === "string" ? data.model : "",
+        sessionId: typeof data.sessionId === "string" ? data.sessionId : undefined,
+        ...(data.codeMode === "files-only" ? { codeMode: "files-only" as const } : {}),
+        ...(data.access === "computer" ? { access: "computer" as const } : {}),
+        ...(typeof data.project === "string" && data.project ? { project: data.project } : {}),
+        ...(typeof data.effort === "string" && (EFFORTS as readonly string[]).includes(data.effort) ? { effort: data.effort as Effort } : {}),
+        ...(typeof data.delegateCoding === "boolean" ? { delegateCoding: data.delegateCoding } : {}),
+        ...(usage ? { usage } : {}),
+      };
+    };
+
+    /** Handles ONE frame (already known to be new). */
+    const handleFrame = (ev: SseEvent) => {
+      const data = (ev.data ?? {}) as Record<string, unknown>;
+      if (ev.event === KEEPALIVE) {
+        opts.onEvent?.({ event: "heartbeat", data: { at: new Date().toISOString() } });
+      } else if (ev.event === "turn_started") {
+        // A live turn learns its id from its first frame, so its events can be numbered per turn before `start` arrives.
+        if (live && turnId === "" && isStr(data.turnId) && data.turnId !== "") turnId = data.turnId;
+        if (announceStart && isStr(data.turnId) && isStr(data.startedAt) && (data.mode === "code" || data.mode === "chat") && (data.project === null || isStr(data.project))) {
+          opts.onEvent?.({ event: "turn_started", data: { turnId: data.turnId, startedAt: data.startedAt, mode: data.mode, project: data.project } });
+        }
+      } else if (ev.event === "start") {
+        if (typeof data.turnId === "string" && (data.turnId !== "" || !live)) turnId = data.turnId;
+        else if (!live) turnId = "";
+        if (announceStart) opts.onEvent?.({ event: "start", data: { ok: true } });
+      } else if (ev.event === "status") {
+        onStatus?.({ apiKeySource: typeof data.apiKeySource === "string" ? data.apiKeySource : null, model: typeof data.model === "string" ? data.model : "" });
+      } else if (ev.event === "tool_principal") {
+        // A live turn's attach tells whose tool context the bridge holds (a hash). Not a numbered event; only a string is taken.
+        if (isStr(data.principalHash)) toolPrincipal = data.principalHash;
+      } else if (ev.event === "tool_request") {
+        const callId = String(data.id ?? "");
+        if (callsSeen.has(callId)) return;
+        callsSeen.add(callId);
+        handle(callId, String(data.name ?? "tool"), typeof data.arguments === "string" ? data.arguments : "{}", turnId);
+      } else if (ev.event === "tool_cancelled") {
+        // The bridge's call for this id was abandoned (its Claude Code gave up on it): stop working on it, answer nothing.
+        open.get(String(data.id ?? ""))?.abort();
+      } else if (ev.event === "budget_spent") {
+        spent = true;
+        a.onBudget?.();
+      } else if (ev.event === "time_left") {
+        // The agent's own estimate (bridge 0.4.0), any mode. Only the person's own turn passes it on: a hand-off's nested turn
+        // (`announceStart` false) drops it. Only a valid `value` goes on, and only `value`: no other key, so no text can travel here.
+        if (announceStart && isTimeValue(data.value)) opts.onEvent?.({ event: "time_left", data: { value: data.value } });
+      } else if (ev.event === "message") {
+        if (data.budgetSpent === true) {
+          spent = true;
+          a.onBudget?.();
+        }
+        const content = typeof data.content === "string" ? data.content.trim() : "";
+        if (content) {
+          const o = outOf(data, content);
+          // A live turn's frames all carry an event number. A message without one (and none before it) comes from a bridge that ignored `live: true`: it is a one-shot turn's reply.
+          if (!live || (!sawSeq && ev.seq === undefined)) out = o;
+          else if (a.onFirstReply && !firstDone) {
+            firstDone = true;
+            out = o;
+            a.onFirstReply(o);
+          } else if (ev.seq !== undefined && turnId !== "") {
+            // A reply needs its event number: a frame without one is not something a live bridge sends, and there is nothing true to put in `seq`.
+            const { sessionId: _kept, ...reply } = o;
+            opts.onEvent?.({ event: "reply", data: { role: "assistant", payer: "person-claude-code", ...reply, ...(data.budgetSpent === true ? { budgetSpent: true as const } : {}), turnId, seq: ev.seq } });
+          }
+        }
+      } else if (ev.event === "error") {
+        streamError = typeof data.message === "string" ? data.message : "Claude Code could not answer.";
+      } else if (announceStart && ev.event === "bg_status") {
+        const tasks = data.tasks;
+        if (isCount(data.running) && Number.isInteger(data.running) && Array.isArray(tasks) && tasks.length <= BG_TASKS_MAX && tasks.every((t) => t && typeof t === "object" && isStr((t as { id?: unknown }).id) && isStr((t as { description?: unknown }).description) && (t as { description: string }).description.length <= BG_TEXT_MAX)) {
+          opts.onEvent?.({ event: "bg_status", data: { turnId, running: data.running, tasks: (tasks as { id: string; description: string }[]).map((t) => ({ id: t.id, description: t.description })) } });
+        }
+      } else if (announceStart && ev.event === "bg_died") {
+        if (isStr(data.reason) && data.reason !== "" && data.reason.length <= BG_TEXT_MAX && (data.taskId === undefined || isStr(data.taskId)) && (data.description === undefined || isStr(data.description))) {
+          opts.onEvent?.({ event: "bg_died", data: { turnId, ...(isStr(data.taskId) ? { taskId: data.taskId } : {}), ...(isStr(data.description) ? { description: data.description } : {}), reason: data.reason } });
+        }
+      } else if (announceStart && ev.event === "turn_end") {
+        if ((data.code === null || (typeof data.code === "number" && Number.isInteger(data.code))) && (data.signal === null || isStr(data.signal)) && isStr(data.reason)) {
+          endSeen = true;
+          if (endEmitted) return;
+          endEmitted = true;
+          opts.onEvent?.({ event: "turn_end", data: { turnId, code: data.code as number | null, signal: data.signal as string | null, reason: data.reason } });
+        }
+      } else if (announceStart && ev.event === "gap") {
+        if (typeof data.dropped === "number" && Number.isInteger(data.dropped) && data.dropped >= 0) opts.onEvent?.({ event: "gap", data: { turnId, dropped: data.dropped } });
+      } else if (!announceStart && (ev.event === "activity" || ev.event === "tool_error")) {
+        // A hand-off's nested turn: its activity is passed on, marked as the hand-off's.
+        const ce = codeStreamEvent(ev.event, data);
+        if (ce && (ce.event === "code_activity" || ce.event === "code_tool_error")) opts.onEvent?.({ ...ce, hop: true });
+      } else if (announceStart && CODE_BRIDGE_EVENTS.has(ev.event)) {
+        const ce = codeStreamEvent(ev.event, data);
+        if (ce) {
+          opts.onEvent?.(ce);
+          if (ce.event === "approval_request") askPerson(ce.data);
+          else if (ce.event === "approval_done") closeQuestion(ce.data.id);
+        } else if (ev.event === "approval_request" && isStr(data.id) && data.id !== "" && data.id.length <= 128) {
+          denyDropped(data.id);
+        }
+      }
+    };
+
+    const session: TurnSession = {
+      onFrame: null,
+      async consume(res) {
+        let fromHandler = false;
+        try {
+          for await (const ev of readBridgeSse(res, stop.signal)) {
+            session.onFrame?.(); // the link works, even when the frame is one this page already has
+            if (ev.event !== KEEPALIVE && ev.event !== "gap" && ev.event !== "tool_principal") {
+              if (ev.seq !== undefined) sawSeq = true;
+              else sawUnnumbered = true;
+            }
+            // V3: a frame at or below the newest handled number is a replay; it is dropped before ANY handling (a replayed tool_request must not run twice).
+            if (ev.seq !== undefined && turnId !== "" && ev.seq <= lastSeqOf(turnId)) continue;
+            fromHandler = true;
+            handleFrame(ev);
+            fromHandler = false;
+            // After handling: a frame whose handler threw is brought again by the next re-attach, not lost.
+            if (ev.seq !== undefined && turnId !== "") rememberSeq(turnId, ev.seq);
+          }
+        } catch (err) {
+          readError = err;
+          return { error: err, fromHandler };
+        }
+        return null;
+      },
+      async finish(abortHandlers) {
+        for (const id of [...questions.keys()]) closeQuestion(id); // the reading is over: no question is still open
+        // A live turn that ended: a call, answer or approval still being tried is over with it (nothing waits for it any more).
+        if (abortHandlers || (a.claim && endSeen)) abortAll();
+        await Promise.allSettled(handlers);
+        turnSignal.removeEventListener("abort", onTurnLeft);
+      },
+      fail: failTurn,
+      get turnId() { return turnId; },
+      get out() { return out; },
+      get spent() { return spent; },
+      get streamError() { return streamError; },
+      get fatal() { return fatal; },
+      get stopped() { return stop.signal.aborted; },
+      get endSeen() { return endSeen; },
+      get notLive() { return sawUnnumbered && !sawSeq; },
+      /** The client's own `turn_end` (the stream ended on an error and the bridge sent none): emitted only when no `turn_end` was emitted yet. */
+      synthEnd(reason: string) {
+        if (endEmitted) return;
+        endEmitted = true;
+        try {
+          opts.onEvent?.({ event: "turn_end", data: { turnId, code: null, signal: null, reason } });
+        } catch {
+          /* the app's handler failed; the turn is over anyway */
+        }
+      },
+      get readError() { return readError; },
+    };
+    return session;
+  }
+
+  type FollowEnd =
+    | { how: "end" }
+    | { how: "abort" }
+    | { how: "gone"; message: string }
+    | { how: "unauthorized" }
+    /** The turn cannot go on from this page: a tool answer the bridge did not take, or a handler that failed before the first reply. */
+    | { how: "failed" }
+    /** The stream broke before the page learned the turn's id, so there is nothing to re-attach to. */
+    | { how: "lost" }
+    /** The first stream had frames and none carried an event number: an older bridge ran a one-shot turn. Not re-attached. */
+    | { how: "notLive" };
+
+  /**
+   * Keeps reading a live turn: the stream it was given, then, whenever a stream ends or breaks before the turn is over, GET /v1/turns/:id/events?after=<lastSeq>.
+   * Spec: Background job runtime — A12 / V3. Waits 1, 2, 4, 8, 16, 30, 30 ... s between attempts, back to 1 s once a frame has arrived; `nudge()` skips a wait.
+   * Why `after` is the stored lastSeq and not +1: the bridge sends events NEWER than `after`, so +1 would skip the next one.
+   */
+  function followTurn(
+    session: TurnSession,
+    o: { secret: string; signal: AbortSignal; emit: (ev: ClaudeCodeStreamEvent) => void; first?: Response; after?: number; handlerFailureIsFatal: () => boolean },
+  ): { done: Promise<FollowEnd>; nudge(): void } {
+    let wake: (() => void) | null = null;
+    const wait = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const fin = () => {
+          clearTimeout(timer);
+          o.signal.removeEventListener("abort", fin);
+          wake = null;
+          resolve();
+        };
+        const timer = setTimeout(fin, ms);
+        wake = fin;
+        if (o.signal.aborted) fin();
+        else o.signal.addEventListener("abort", fin, { once: true });
+      });
+    let delay = RECONNECT_FIRST_MS;
+    session.onFrame = () => {
+      delay = RECONNECT_FIRST_MS;
+    };
+    const nextWait = () => {
+      const d = delay;
+      delay = d >= 16_000 ? RECONNECT_MAX_MS : d * 2;
+      return d;
+    };
+    const link = (state: "attached" | "reconnecting") => o.emit({ event: "link", data: { turnId: session.turnId, state } });
+    const run = async (): Promise<FollowEnd> => {
+      let res: Response | null = o.first ?? null;
+      let reconnecting = false;
+      let firstTry = o.first === undefined;
+      for (;;) {
+        if (res === null) {
+          if (reconnecting) await wait(nextWait());
+          if (o.signal.aborted) return { how: "abort" };
+          // An explicit `after` is honoured for the first attach only (a page that wants a replay); later ones ask after what was handled.
+          const stored = lastSeqOf(session.turnId);
+          const after = firstTry ? (o.after ?? stored) : Math.max(stored, o.after ?? 0);
+          firstTry = false;
+          let r: Response;
+          try {
+            r = await bridgeFetch(`/v1/turns/${encodeURIComponent(session.turnId)}/events?after=${after}&page=${pageId}`, { method: "GET", signal: o.signal, headers: { "x-bridge-secret": o.secret } });
+          } catch {
+            if (o.signal.aborted) return { how: "abort" };
+            if (!reconnecting) {
+              reconnecting = true;
+              link("reconnecting");
+            }
+            continue;
+          }
+          if (r.status === 401) {
+            void r.body?.cancel().catch(() => undefined);
+            return { how: "unauthorized" };
+          }
+          if (r.status === 404) {
+            const b = (await r.json().catch(() => null)) as { error?: unknown } | null;
+            const message = isStr(b?.error) && b.error.trim() !== "" ? b.error : GONE_DEFAULT;
+            o.emit({ event: "turn_gone", data: { turnId: session.turnId, message } });
+            return { how: "gone", message };
+          }
+          if (!r.ok || !r.body) {
+            void r.body?.cancel().catch(() => undefined);
+            if (!reconnecting) {
+              reconnecting = true;
+              link("reconnecting");
+            }
+            continue;
+          }
+          res = r;
+          reconnecting = false;
+          link("attached");
+        }
+        const firstStream = o.first !== undefined && res === o.first;
+        const rd = await session.consume(res);
+        res = null;
+        if (o.signal.aborted) return { how: "abort" };
+        if (session.fatal !== null) return { how: "failed" };
+        // WHY before the re-attach: an older bridge (no /events route) would answer 404, and the page would say the bridge restarted when the turn simply was not live.
+        if (firstStream && session.notLive) return { how: "notLive" };
+        if (session.endSeen || session.streamError !== null) return { how: "end" };
+        if (rd && rd.fromHandler && o.handlerFailureIsFatal()) {
+          session.fail(rd.error);
+          return { how: "failed" };
+        }
+        if (session.turnId === "") return { how: "lost" };
+        if (!reconnecting) {
+          reconnecting = true;
+          link("reconnecting");
+        }
+      }
+    };
+    return { done: run(), nudge: () => wake?.() };
+  }
+
   /** The bridge requests of turns that are running now, so Disconnect can stop them at once. */
   const inflight = new Set<AbortController>();
 
-  async function runTurn(messages: ClaudeCodeTurn[], opts: SendClaudeCodeOpts, signal: AbortSignal): Promise<ClaudeCodeReply> {
-    const last = messages[messages.length - 1];
-    if (!last || last.role !== "user") throw new ClaudeCodePlatformError(400, "Write a message first.");
-    // The person's choices are checked before anything goes out (the bridge checks them again).
-    if (opts.model !== undefined && !(typeof opts.model === "string" && ((MODEL_ALIASES as readonly string[]).includes(opts.model) || FULL_MODEL.test(opts.model)))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
-    if (opts.effort !== undefined && !(typeof opts.effort === "string" && (EFFORTS as readonly string[]).includes(opts.effort))) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");
-    if (opts.delegateCoding !== undefined && typeof opts.delegateCoding !== "boolean") throw new ClaudeCodeBridgeError(400, "delegateCoding must be true or false.");
-    if (opts.delegateCoding === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "delegateCoding is only for code turns.");
-    checkImages(opts.images);
-    const conn = client.load();
-    if (!conn) throw new ClaudeCodeBridgeError(401, "Claude Code is not connected. Press Connect.");
-
-    const vaults = (opts.contentVaultIds ?? []).map((id) => id.trim()).filter((id) => id.startsWith("http"));
-    const turnFields: Record<string, unknown> = { userText: capUserText(last.content), turnId: newTurnId() };
-    if (vaults.length > 0) turnFields.contentVaultIds = vaults;
-    const agentEntry = opts.agentEntry?.trim();
-    if (agentEntry) turnFields.agentEntry = agentEntry;
-    else if (opts.agent?.trim()) turnFields.agent = opts.agent.trim();
-
-    /** The bridge does not know our secret any more (it was reset, expired the pairing, or another tab disconnected): forget it, and say so. */
-    const bridgeForgotUs = (): ClaudeCodeBridgeError => {
-      try {
-        store()?.removeItem(storageKey);
-      } catch {
-        /* ignore */
-      }
-      return new ClaudeCodeBridgeError(401, "The bridge no longer knows this pairing. Press Connect and enter its new code.");
-    };
-
+  /** What a turn's runtime reads from the app: its events, its questions, the texts a tool answer slips in, and the bridge's status. */
+  type RuntimeOpts = Pick<SendClaudeCodeOpts, "onEvent" | "onApproval" | "takeSlipped" | "onBridgeStatus">;
+  /**
+   * The ONE tool runner of a turn: it reads a turn from the bridge (streamBridgeTurn, for the person's turn and for a hand-off's nested turn) and runs a tool call
+   * on GilbPlatform as the person (callTool, runHop). sendTurn and attachTurn both build one, so a page that re-attached after a reload runs a call exactly as the page
+   * that started the turn does (before this, attachTurn answered every call with an error). `keepOpen` is what a live sendTurn tells when its reading ends.
+   */
+  function makeTurnRuntime(conn: { secret: string }, opts: RuntimeOpts, signal: AbortSignal, keepOpen: (ended: Promise<void>) => void) {
     /** Set when this person turn, or a hand-off inside it, ran out of tool rounds. The reply carries it. */
     let turnBudgetSpent = false;
 
     /**
      * Runs ONE turn on the bridge (the person's turn, or a hand-off's nested turn when `parentTurnId` is set) and relays
      * its tool calls to `onTool` until it ends. The same loop for both, so a nested turn is exactly a turn.
+     * `live` (the person's own code turn only): the call resolves at the FIRST reply with `turnId` and `live: true`, and the stream is read on in the
+     * background by the same loop that attachTurn runs (replies, bg_status ... go to `onEvent`; a dropped stream is re-attached).
      */
     async function streamBridgeTurn(
       body: Record<string, unknown>,
-      onTool: (name: string, args: string, bridgeTurnId: string, sig: AbortSignal, callId: string) => Promise<{ result: string; isError: boolean }>,
+      onTool: (name: string, args: string, bridgeTurnId: string, sig: AbortSignal, callId: string, claimed?: ClaimedCall) => Promise<{ result: string; isError: boolean }>,
       announceStart: boolean,
       onStatus?: (data: { apiKeySource: string | null; model: string }) => void,
       turnSignal: AbortSignal = signal,
+      live = false,
     ): Promise<BridgeTurnOut> {
-      const res = await bridgeFetch("/v1/turn", {
-        signal: turnSignal,
-        method: "POST",
-        headers: { "content-type": "application/json", "x-bridge-secret": conn!.secret },
-        body: JSON.stringify(body),
-      });
+      // A live turn names itself to the bridge, so a Stop before the page has read `turn_started` can still end it (see cancelRemote below).
+      const clientRef = live ? newClientRef() : "";
+      /** Asks the bridge to stop a live turn (closing its stream only detaches). It names the turn by its id, or by clientRef while the id is not known. */
+      const postCancel = (id: string) =>
+        void bridgeFetch("/v1/turn/cancel", { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify(id === "" ? { clientRef } : { turnId: id }) }).then((r) => void r.body?.cancel().catch(() => undefined), () => undefined);
+      let res: Response;
+      try {
+        res = await bridgeFetch("/v1/turn", {
+          signal: turnSignal,
+          method: "POST",
+          headers: { "content-type": "application/json", "x-bridge-secret": conn.secret },
+          body: JSON.stringify(live ? { ...body, clientRef } : body),
+        });
+      } catch (e) {
+        // WHY: the page stopped before the bridge's answer arrived. The bridge may already be running the turn, and the page has no turn id to name: the clientRef is all it has.
+        if (live && turnSignal.aborted) postCancel("");
+        throw e;
+      }
       if (res.status === 401) throw bridgeForgotUs();
       if (!res.ok) {
         const err = (await res.json().catch(() => null)) as { error?: unknown; code?: unknown; project?: unknown; ownTurn?: unknown; turnId?: unknown; startedAt?: unknown } | null;
@@ -1159,246 +1963,106 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         }
         throw new ClaudeCodeBridgeError(res.status, text);
       }
-      let turnId = "";
-      let out: BridgeTurnOut | null = null;
-      let streamError: string | null = null;
-      let spent = false;
 
-      // Tool requests are handled side by side, so one long call (a hand-off) never holds up the others. At most
-      // MAX_CONCURRENT_TOOLS run at once; the rest wait in order. Each is keyed by its request id, as the bridge sent it.
-      const stop = new AbortController(); // a failure in a handler, or leaving the turn, ends the read of the stream
-      const onTurnLeft = () => stop.abort();
-      if (turnSignal.aborted) stop.abort();
-      else turnSignal.addEventListener("abort", onTurnLeft, { once: true });
-      const open = new Map<string, AbortController>();
-      const waiting: (() => void)[] = [];
-      const handlers: Promise<void>[] = [];
-      let running = 0;
-      let fatal: unknown = null;
-      const failTurn = (e: unknown) => {
-        if (fatal === null) fatal = e;
-        stop.abort();
-      };
-      const abortAll = () => {
-        for (const c of open.values()) c.abort();
-      };
-      const pump = () => {
-        while (running < MAX_CONCURRENT_TOOLS && waiting.length > 0) waiting.shift()!();
-      };
-      const handle = (id: string, name: string, args: string, forTurn: string) => {
-        const ctl = new AbortController();
-        open.set(id, ctl);
-        const onLeave = () => ctl.abort();
-        if (turnSignal.aborted) ctl.abort();
-        else turnSignal.addEventListener("abort", onLeave, { once: true });
-        handlers.push(
-          new Promise<void>((started) => {
-            waiting.push(started);
-            pump();
-          }).then(async () => {
-            if (ctl.signal.aborted) {
-              open.delete(id);
-              turnSignal.removeEventListener("abort", onLeave);
+      if (!live) {
+        const session = makeTurnSession({ secret: conn.secret, turnSignal, announceStart, live: false, turnId: "", ...(opts.onEvent ? { onEvent: opts.onEvent } : {}), ...(opts.onApproval ? { onApproval: opts.onApproval } : {}), onTool, ...(onStatus ? { onStatus } : {}), onBudget: () => { turnBudgetSpent = true; } });
+        const rd = await session.consume(res);
+        // The turn is over. A turn that failed or was left stops its handlers and drops their answers; one that ended with
+        // its answer waits for the handlers still running, so an answer the bridge cannot take is still reported.
+        await session.finish(rd !== null || session.fatal !== null || session.streamError !== null);
+        if (session.fatal !== null) throw session.fatal;
+        // Disconnect (or a cancelled hand-off) ended the read: say so, not "the bridge returned something unexpected".
+        if (turnSignal.aborted) throw new ClaudeCodeBridgeError(499, DISCONNECTED);
+        if (rd) throw rd.error;
+        if (session.streamError) throw new ClaudeCodeBridgeError(502, session.streamError);
+        const out = session.out;
+        if (!out) throw new ClaudeCodeBridgeError(502, STREAM_CUT);
+        // The person's turn also picks up a hand-off, or a platform tool answer, that spent the budget.
+        if (session.spent || (announceStart && turnBudgetSpent)) out.budgetSpent = true;
+        return out;
+      }
+
+      // ---- a live turn: resolve at the first reply, read on in the background ----
+      return new Promise<BridgeTurnOut>((resolve, reject) => {
+        let settled = false;
+        const settle = (f: () => void) => {
+          if (settled) return;
+          settled = true;
+          f();
+        };
+        const emit = (ev: ClaudeCodeStreamEvent) => {
+          try {
+            opts.onEvent?.(ev);
+          } catch {
+            /* the app's handler failed; the turn goes on */
+          }
+        };
+        const session: TurnSession = makeTurnSession({
+          secret: conn.secret, turnSignal, announceStart, live: true, turnId: "",
+          // The page that starts the turn claims its calls too (one tool runner for sendTurn and attachTurn); it posted the context itself, so its principal needs no check.
+          claim: { pageId, own: true },
+          ...(opts.onEvent ? { onEvent: opts.onEvent } : {}), ...(opts.onApproval ? { onApproval: opts.onApproval } : {}), onTool, ...(onStatus ? { onStatus } : {}),
+          onBudget: () => { turnBudgetSpent = true; },
+          onFirstReply: (o) => {
+            if (session.turnId === "") settle(() => reject(new ClaudeCodeBridgeError(502, "The bridge returned an unexpected answer.")));
+            else settle(() => resolve({ ...o, turnId: session.turnId, live: true }));
+          },
+        });
+        // Stop: closing the stream of a live turn only detaches, so the bridge is told to end it (the whole process group). Before the first event the page cannot name the turn.
+        const cancelRemote = () => {
+          // The turn's id when the page knows it, else the reference it posted the turn with.
+          postCancel(session.turnId);
+        };
+        if (turnSignal.aborted) cancelRemote();
+        else turnSignal.addEventListener("abort", cancelRemote, { once: true });
+        const follower = followTurn(session, { secret: conn.secret, signal: turnSignal, emit, first: res, handlerFailureIsFatal: () => !settled });
+        followers.add(follower.nudge);
+        keepOpen(follower.done.then(() => undefined));
+        void follower.done
+          .then(async (end) => {
+            if (end.how === "failed") cancelRemote(); // the page can no longer serve the turn: leaving it would only detach
+            await session.finish(end.how !== "end" || session.streamError !== null);
+            if (end.how === "notLive") {
+              // Exactly a non-live turn: the last reply, or the same errors; no re-attach, no link, turn_gone or turn_end events.
+              settle(() => {
+                if (session.fatal !== null) return reject(session.fatal);
+                if (turnSignal.aborted) return reject(new ClaudeCodeBridgeError(499, DISCONNECTED));
+                if (session.readError) return reject(session.readError);
+                if (session.streamError) return reject(new ClaudeCodeBridgeError(502, session.streamError));
+                const o = session.out;
+                if (!o) return reject(new ClaudeCodeBridgeError(502, STREAM_CUT));
+                if (session.spent || (announceStart && turnBudgetSpent)) o.budgetSpent = true;
+                resolve(o);
+              });
               return;
             }
-            running += 1;
-            try {
-              const answer = await onTool(name, args, forTurn, ctl.signal, id);
-              // Cancelled (the bridge's call was abandoned) or the turn is over: nothing to answer.
-              if (ctl.signal.aborted) return;
-              const back = await bridgeFetch("/v1/tool-result", {
-                signal: ctl.signal,
-                method: "POST",
-                headers: { "content-type": "application/json", "x-bridge-secret": conn!.secret },
-                body: JSON.stringify({ turnId: forTurn, id, result: answer.result, isError: answer.isError }),
-              });
-              // The bridge did not take the answer (restarted, disconnected, or the turn is gone): it would wait for it
-              // for 15 minutes. Stop here instead; leaving the stream (see readBridgeSse) ends the turn on the bridge.
-              if (back.status === 401) throw bridgeForgotUs();
-              if (!back.ok) throw new ClaudeCodeBridgeError(back.status, "The bridge did not take the tool's answer, so the turn was stopped. Try again.");
-            } catch (err) {
-              if (!ctl.signal.aborted) failTurn(err);
-            } finally {
-              running -= 1;
-              open.delete(id);
-              turnSignal.removeEventListener("abort", onLeave);
-              pump();
+            if (!settled) {
+              settle(() => reject(
+                session.fatal !== null ? session.fatal
+                : turnSignal.aborted ? new ClaudeCodeBridgeError(499, DISCONNECTED)
+                : end.how === "unauthorized" ? bridgeForgotUs()
+                : end.how === "gone" ? new ClaudeCodeBridgeError(404, end.message)
+                : end.how === "lost" ? (session.readError ?? new ClaudeCodeBridgeError(502, "The bridge returned an unexpected answer."))
+                : session.streamError ? new ClaudeCodeBridgeError(502, session.streamError)
+                : new ClaudeCodeBridgeError(502, STREAM_CUT)));
+              return;
             }
-          }),
-        );
-      };
-
-      /** The bridge asks whether a write or command may go ahead: the page's handler answers, off the read loop. */
-      // Each open question can be let go: when the bridge says it is done (answered, timed out, the turn ended) or the turn ends,
-      // the wait for the app's handler stops (as "no") and nothing is posted for it, so a handler that never settles cannot hold the turn.
-      const questions = new Map<string, { done: boolean; release: () => void }>();
-      const closeQuestion = (id: string) => {
-        const q = questions.get(id);
-        if (!q) return;
-        q.done = true;
-        q.release();
-      };
-      const askPerson = (req: ApprovalRequest) => {
-        const q = { done: false, release: () => {} };
-        const released = new Promise<boolean>((resolve) => {
-          q.release = () => resolve(false);
-        });
-        questions.set(req.id, q);
-        handlers.push(
-          (async () => {
-            let allow = false;
-            let scope: ApprovalScope | undefined;
-            try {
-              const answer = await Promise.race([Promise.resolve(opts.onApproval?.(req)), released]);
-              if (answer === true) allow = true;
-              else if (answer && typeof answer === "object" && (answer as { allow?: unknown }).allow === true) {
-                allow = true;
-                const asked = (answer as { scope?: unknown }).scope;
-                // Only a scope the bridge offered for this request goes back; any other is a plain allow (once).
-                if (asked === "turn" && req.scopes?.includes("turn")) scope = "turn";
-              }
-            } catch {
-              allow = false;
-            }
-            if (q.done || stop.signal.aborted) return;
-            try {
-              const back = await bridgeFetch("/v1/approval", {
-                signal: stop.signal,
-                method: "POST",
-                headers: { "content-type": "application/json", "x-bridge-secret": conn!.secret },
-                body: JSON.stringify({ turnId, id: req.id, allow, ...(allow && scope ? { scope } : {}) }),
-              });
-              if (back.status === 401) throw bridgeForgotUs();
-              // 404 or 409: the question timed out or was answered already; nothing more to do.
-            } catch (err) {
-              if (!stop.signal.aborted) failTurn(err);
-            }
-          })(),
-        );
-      };
-
-      /** An approval_request the client dropped as malformed but that has a usable id: answer it "no" so the bridge does not wait out its timeout. */
-      const denyDropped = (id: string) => {
-        handlers.push(
-          (async () => {
-            try {
-              const back = await bridgeFetch("/v1/approval", {
-                signal: stop.signal,
-                method: "POST",
-                headers: { "content-type": "application/json", "x-bridge-secret": conn!.secret },
-                body: JSON.stringify({ turnId, id, allow: false }),
-              });
-              if (back.status === 401) throw bridgeForgotUs();
-            } catch (err) {
-              if (!stop.signal.aborted) failTurn(err);
-            }
-          })(),
-        );
-      };
-
-      let readErr: unknown = null;
-      try {
-        for await (const ev of readBridgeSse(res, stop.signal)) {
-          const data = (ev.data ?? {}) as Record<string, unknown>;
-          if (ev.event === KEEPALIVE) {
-            opts.onEvent?.({ event: "heartbeat", data: { at: new Date().toISOString() } });
-          } else if (ev.event === "turn_started") {
-            if (announceStart && isStr(data.turnId) && isStr(data.startedAt) && (data.mode === "code" || data.mode === "chat") && (data.project === null || isStr(data.project))) {
-              opts.onEvent?.({ event: "turn_started", data: { turnId: data.turnId, startedAt: data.startedAt, mode: data.mode, project: data.project } });
-            }
-          } else if (ev.event === "start") {
-            turnId = typeof data.turnId === "string" ? data.turnId : "";
-            if (announceStart) opts.onEvent?.({ event: "start", data: { ok: true } });
-          } else if (ev.event === "status") {
-            onStatus?.({ apiKeySource: typeof data.apiKeySource === "string" ? data.apiKeySource : null, model: typeof data.model === "string" ? data.model : "" });
-          } else if (ev.event === "tool_request") {
-            handle(String(data.id ?? ""), String(data.name ?? "tool"), typeof data.arguments === "string" ? data.arguments : "{}", turnId);
-          } else if (ev.event === "tool_cancelled") {
-            // The bridge's call for this id was abandoned (its Claude Code gave up on it): stop working on it, answer nothing.
-            open.get(String(data.id ?? ""))?.abort();
-          } else if (ev.event === "budget_spent") {
-            spent = true;
-            turnBudgetSpent = true;
-          } else if (ev.event === "time_left") {
-            // The agent's own estimate (bridge 0.4.0), any mode. Only the person's own turn passes it on: a hand-off's nested turn
-            // (`announceStart` false) drops it. Only a valid `value` goes on, and only `value`: no other key, so no text can travel here.
-            if (announceStart && isTimeValue(data.value)) opts.onEvent?.({ event: "time_left", data: { value: data.value } });
-          } else if (ev.event === "message") {
-            if (data.budgetSpent === true) {
-              spent = true;
-              turnBudgetSpent = true;
-            }
-            const content = typeof data.content === "string" ? data.content.trim() : "";
-            if (content) {
-              const usage = readTurnUsage(data.usage);
-              out = {
-                content,
-                model: typeof data.model === "string" ? data.model : "",
-                sessionId: typeof data.sessionId === "string" ? data.sessionId : undefined,
-                ...(data.codeMode === "files-only" ? { codeMode: "files-only" as const } : {}),
-                ...(data.access === "computer" ? { access: "computer" as const } : {}),
-                ...(typeof data.project === "string" && data.project ? { project: data.project } : {}),
-                ...(typeof data.effort === "string" && (EFFORTS as readonly string[]).includes(data.effort) ? { effort: data.effort as Effort } : {}),
-                ...(typeof data.delegateCoding === "boolean" ? { delegateCoding: data.delegateCoding } : {}),
-                ...(usage ? { usage } : {}),
-              };
-            }
-          } else if (ev.event === "error") {
-            streamError = typeof data.message === "string" ? data.message : "Claude Code could not answer.";
-          } else if (!announceStart && (ev.event === "activity" || ev.event === "tool_error")) {
-            // A hand-off's nested turn: its activity is passed on, marked as the hand-off's.
-            const ce = codeStreamEvent(ev.event, data);
-            if (ce && (ce.event === "code_activity" || ce.event === "code_tool_error")) opts.onEvent?.({ ...ce, hop: true });
-          } else if (announceStart && CODE_BRIDGE_EVENTS.has(ev.event)) {
-            const ce = codeStreamEvent(ev.event, data);
-            if (ce) {
-              opts.onEvent?.(ce);
-              if (ce.event === "approval_request") askPerson(ce.data);
-              else if (ce.event === "approval_done") closeQuestion(ce.data.id);
-            } else if (ev.event === "approval_request" && isStr(data.id) && data.id !== "" && data.id.length <= 128) {
-              denyDropped(data.id);
-            }
-          }
-        }
-      } catch (err) {
-        readErr = err;
-      }
-      for (const id of [...questions.keys()]) closeQuestion(id); // the stream ended: no question is still open
-      // The turn is over. A turn that failed or was left stops its handlers and drops their answers; one that ended with
-      // its answer waits for the handlers still running, so an answer the bridge cannot take is still reported.
-      if (readErr || fatal !== null || streamError) abortAll();
-      await Promise.allSettled(handlers);
-      turnSignal.removeEventListener("abort", onTurnLeft);
-      if (fatal !== null) throw fatal;
-      // Disconnect (or a cancelled hand-off) ended the read: say so, not "the bridge returned something unexpected".
-      if (turnSignal.aborted) throw new ClaudeCodeBridgeError(499, DISCONNECTED);
-      if (readErr) throw readErr;
-      if (streamError) throw new ClaudeCodeBridgeError(502, streamError);
-      if (!out) throw new ClaudeCodeBridgeError(502, "Claude Code returned no answer.");
-      // The person's turn also picks up a hand-off, or a platform tool answer, that spent the budget.
-      if (spent || (announceStart && turnBudgetSpent)) out.budgetSpent = true;
-      return out;
+            // The first reply is long gone: the app learns how the turn ended through events.
+            if (end.how === "unauthorized") emit({ event: "turn_gone", data: { turnId: session.turnId, message: bridgeForgotUs().message } });
+            else if (end.how === "failed" && session.fatal !== null) session.synthEnd(session.fatal instanceof Error ? session.fatal.message : "The turn was stopped.");
+            else if (end.how === "end" && !session.endSeen && session.streamError) session.synthEnd(session.streamError);
+          })
+          .catch((e: unknown) => settle(() => reject(e)))
+          .finally(() => {
+            followers.delete(follower.nudge);
+            turnSignal.removeEventListener("abort", cancelRemote);
+          });
+      });
     }
-
-    // 1. What makes this the platform's agent: the composed prompt and the tools.
-    const ctxRes = await postPlatform(contextUrl, turnFields, signal);
-    const ctxBody = await readJson(ctxRes);
-    if (!ctxRes.ok) {
-      const code = ctxBody && typeof ctxBody === "object" ? (ctxBody as { error?: unknown }).error : undefined;
-      throw new ClaudeCodePlatformError(
-        ctxRes.status,
-        errorText(ctxRes.status, ctxBody, "The agent could not answer"),
-        typeof code === "string" ? code : undefined,
-      );
-    }
-    const ctx = ctxBody as { system?: unknown; tools?: unknown; standing?: unknown };
-    if (typeof ctx.system !== "string" || !Array.isArray(ctx.tools)) {
-      throw new ClaudeCodePlatformError(502, "The agent returned an unexpected answer.");
-    }
-    if (ctx.standing !== undefined && ctx.standing !== null) opts.onEvent?.({ event: "standing", data: ctx.standing });
 
     /** One tool call of the person's turn (hopId unset) or of a hand-off's nested turn (hopId set), run on GilbPlatform as the person. */
     const callTool = async (
+      fields: Record<string, unknown>,
       name: string,
       args: string,
       hopId: string | undefined,
@@ -1409,20 +2073,38 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     ): Promise<{ result: string; isError: boolean }> => {
       let result: string;
       let isError = false;
+      /** The platform's answer has started to arrive (its headers came): an error after this point is a broken answer, not a call that never went. */
+      let gotHeaders = false;
       const parsedArgs = parseMaybeJson(args);
       const roleField = hopId && typeof hopRole === "string" && hopRole !== "" ? { role: hopRole } : {};
       opts.onEvent?.({ event: "tool_start", data: { name, at: new Date().toISOString(), callId, args: parsedArgs, ...roleField }, ...(hopId ? { hop: true as const } : {}) });
       try {
-        const tr = await postPlatform(toolUrl, { ...turnFields, name, arguments: args, ...(hopId ? { hop: { id: hopId } } : {}) }, sig);
-        const body = await readJson(tr);
+        const tr = await postPlatform(toolUrl, { ...fields, name, arguments: args, ...(hopId ? { hop: { id: hopId } } : {}) }, sig, true);
+        gotHeaders = true;
+        const text = await tr.text();
+        let parsed = false;
+        let body: unknown = null;
+        if (text) {
+          try {
+            body = JSON.parse(text) as unknown;
+            parsed = body !== null && typeof body === "object";
+          } catch {
+            body = { message: text };
+          }
+        }
         if (!tr.ok) {
           isError = true;
-          result = JSON.stringify({ error: errorText(tr.status, body, `${name} could not run`) });
+          // A gateway error with no JSON answer of the platform's own: the call may have reached it. Any platform JSON error (4xx or 5xx) is a definite answer.
+          result = JSON.stringify({ error: GATEWAY_NO_ANSWER(tr.status) && !parsed ? PLATFORM_NO_ANSWER : errorText(tr.status, body, `${name} could not run`) });
+        } else if (!parsed) {
+          // A 200 whose body is not JSON (or is empty): the answer cannot be read, so the outcome is unknown.
+          isError = true;
+          result = JSON.stringify({ error: PLATFORM_NO_ANSWER });
         } else {
           const b = body && typeof body === "object" ? (body as { result?: unknown; hop?: unknown }) : {};
           if (b.hop && typeof b.hop === "object" && !hopId) {
             // A hand-off: GilbPlatform prepared it; the model runs here, on the person's own Claude Code.
-            const done = await runHop(b.hop as ClaudeCodeHop, bridgeTurnId, sig, callId);
+            const done = await runHop(fields, b.hop as ClaudeCodeHop, bridgeTurnId, sig, callId);
             result = done.result;
             isError = done.isError;
           } else {
@@ -1433,7 +2115,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         }
       } catch (err) {
         isError = true;
-        result = JSON.stringify({ error: err instanceof Error ? err.message : `${name} could not run` });
+        // Sent and no definite answer (the request died, or the answer's body broke): one sentence, never the browser's "Failed to fetch". A Stop stays as it was (nothing is posted).
+        const unknown = !sig.aborted && (err instanceof PlatformNoAnswer || gotHeaders);
+        result = JSON.stringify({ error: unknown ? PLATFORM_NO_ANSWER : err instanceof Error ? err.message : `${name} could not run` });
       }
       if (platformBudgetSpent(result)) turnBudgetSpent = true;
       // What the page tells the app: taken before any slipped text is appended, and only handed to `onEvent`.
@@ -1452,14 +2136,14 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     };
 
     /** Runs a hand-off as a nested turn and answers the tool call that asked for it. */
-    const runHop = async (hop: ClaudeCodeHop, parentTurnId: string, sig: AbortSignal, callId: string): Promise<{ result: string; isError: boolean }> => {
+    const runHop = async (fields: Record<string, unknown>, hop: ClaudeCodeHop, parentTurnId: string, sig: AbortSignal, callId: string): Promise<{ result: string; isError: boolean }> => {
       if (typeof hop.id !== "string" || typeof hop.system !== "string" || typeof hop.task !== "string" || !Array.isArray(hop.tools)) {
         return { result: JSON.stringify({ error: "The hand-off returned an unexpected answer.", next: HAND_OFF_FAILED_NEXT }), isError: true };
       }
       // However the nested turn ends (or never starts), its id stops working on GilbPlatform once its answer goes back to the asking turn.
       const closeHop = async () => {
         try {
-          await postPlatform(toolUrl, { ...turnFields, name: "hop_done", arguments: "{}", hop: { id: hop.id, done: true } });
+          await postPlatform(toolUrl, { ...fields, name: "hop_done", arguments: "{}", hop: { id: hop.id, done: true } });
         } catch {
           // Best effort: an id that is never closed still expires on the server.
         }
@@ -1474,7 +2158,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         if (typeof callId === "string" && callId !== "") nestedBody.parentCallId = callId;
         const done = await streamBridgeTurn(
           nestedBody,
-          (name, args, _turn, toolSig, nestedCallId) => callTool(name, args, hop.id, "", toolSig, nestedCallId, hop.role),
+          (name, args, _turn, toolSig, nestedCallId) => callTool(fields, name, args, hop.id, "", toolSig, nestedCallId, hop.role),
           false,
           (d) => opts.onBridgeStatus?.({ nested: true, ...d }),
           sig,
@@ -1483,9 +2167,12 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         return { result: JSON.stringify({ ...hop.answer, content: done.content }), isError: false };
       } catch (err) {
         await closeHop();
+        // Refused before it started (the bridge said no, or could not be reached) keeps today's text. A Stop stays as it was.
+        // A report the bridge itself sent ("took too long", a CLI error) is a definite answer and stays as it was; a stream that broke, ended with no answer, or a page that was unloading is a cut-off.
+        const cutOff = !sig.aborted && (!(err instanceof ClaudeCodeBridgeError) || err.message === STREAM_CUT);
         return {
           result: JSON.stringify({
-            error: "the Agent's run failed",
+            error: cutOff ? HAND_OFF_CUT_OFF : "the Agent's run failed",
             role: hop.role,
             reason: err instanceof Error ? err.message : "the hand-off could not run",
             next: HAND_OFF_FAILED_NEXT,
@@ -1494,6 +2181,49 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         };
       }
     };
+
+    return { streamBridgeTurn, callTool, markBudgetSpent: () => { turnBudgetSpent = true; } };
+  }
+
+  /** `keepOpen` is called by a live turn with the promise that settles when its reading ends: the caller's abort wiring must stay until then (a Stop after the first reply still has to reach the bridge). */
+  async function runTurn(messages: ClaudeCodeTurn[], opts: SendClaudeCodeOpts, signal: AbortSignal, keepOpen: (ended: Promise<void>) => void): Promise<ClaudeCodeReply> {
+    const last = messages[messages.length - 1];
+    if (!last || last.role !== "user") throw new ClaudeCodePlatformError(400, "Write a message first.");
+    // The person's choices are checked before anything goes out (the bridge checks them again).
+    if (opts.model !== undefined && !(typeof opts.model === "string" && ((MODEL_ALIASES as readonly string[]).includes(opts.model) || FULL_MODEL.test(opts.model)))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
+    if (opts.effort !== undefined && !(typeof opts.effort === "string" && (EFFORTS as readonly string[]).includes(opts.effort))) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");
+    if (opts.delegateCoding !== undefined && typeof opts.delegateCoding !== "boolean") throw new ClaudeCodeBridgeError(400, "delegateCoding must be true or false.");
+    if (opts.delegateCoding === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "delegateCoding is only for code turns.");
+    if (opts.live !== undefined && typeof opts.live !== "boolean") throw new ClaudeCodeBridgeError(400, "live must be true or false.");
+    if (opts.live === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "live is only for code turns.");
+    checkImages(opts.images);
+    const conn = client.load();
+    if (!conn) throw new ClaudeCodeBridgeError(401, "Claude Code is not connected. Press Connect.");
+
+    const vaults = (opts.contentVaultIds ?? []).map((id) => id.trim()).filter((id) => id.startsWith("http"));
+    const turnFields: Record<string, unknown> = { userText: capUserText(last.content), turnId: newTurnId() };
+    if (vaults.length > 0) turnFields.contentVaultIds = vaults;
+    const agentEntry = opts.agentEntry?.trim();
+    if (agentEntry) turnFields.agentEntry = agentEntry;
+    else if (opts.agent?.trim()) turnFields.agent = opts.agent.trim();
+    const rt = makeTurnRuntime(conn, opts, signal, keepOpen);
+
+    // 1. What makes this the platform's agent: the composed prompt and the tools.
+    const ctxRes = await postPlatform(contextUrl, turnFields, signal);
+    const ctxBody = await readJson(ctxRes);
+    if (!ctxRes.ok) {
+      const code = ctxBody && typeof ctxBody === "object" ? (ctxBody as { error?: unknown }).error : undefined;
+      throw new ClaudeCodePlatformError(
+        ctxRes.status,
+        errorText(ctxRes.status, ctxBody, "The agent could not answer"),
+        typeof code === "string" ? code : undefined,
+      );
+    }
+    const ctx = ctxBody as { system?: unknown; tools?: unknown; standing?: unknown };
+    if (typeof ctx.system !== "string" || !Array.isArray(ctx.tools)) {
+      throw new ClaudeCodePlatformError(502, "The agent returned an unexpected answer.");
+    }
+    if (ctx.standing !== undefined && ctx.standing !== null) opts.onEvent?.({ event: "standing", data: ctx.standing });
 
     // 2. The turn, on the person's computer. A session is reused only when it already covers the thread before this message.
     // A code session lives in the bridge's code folder, a chat session in its empty one: they are never resumed into each other.
@@ -1505,7 +2235,15 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       sessionId = undefined;
     }
     const earlier = messages.slice(0, -1);
-    const out = await streamBridgeTurn(
+    // D10: a live turn is asked for only of a bridge that says it can hold the tool calls (`liveTurns` AND `toolClaims`); any other bridge runs the turn one-shot, as 0.4.3 did.
+    // WHY a fresh /v1/hello here and not a remembered answer: it is one local GET per live turn, and a bridge that updated itself or was swapped since an earlier answer would
+    // otherwise be given a `live: true` it cannot serve (its calls would never be claimable). A hello that fails counts as "not live"; the turn's own POST then reports the real problem.
+    let live = codeMode && opts.live === true;
+    if (live) {
+      const info = await client.bridgeInfo();
+      live = info.reachable && info.liveTurns === true && info.toolClaims === true;
+    }
+    const out = await rt.streamBridgeTurn(
       {
         prompt: last.content,
         history: earlier.length > 0 ? transcriptOf(earlier) : "",
@@ -1519,10 +2257,16 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         ...(codeMode && opts.delegateCoding !== undefined ? { delegateCoding: opts.delegateCoding } : {}),
         // Built field by field, never spread from opts.client: a page cannot add keys the bridge did not ask for.
         ...(opts.client?.preview === true ? { client: { preview: true } } : {}),
+        // Only the person's own code turn is live: a hand-off's nested body (above, in runHop) never carries it.
+        // The tool context goes with it (D1): what a platform call needs, so any page that re-attaches can run a call. It holds no token: the page signs every request as the person.
+        ...(live ? { live: true, pageId, toolContext: { principal, fields: toolFields(turnFields), userText: String(turnFields.userText) } } : {}),
       },
-      (name, args, bridgeTurnId, toolSig, callId) => callTool(name, args, undefined, bridgeTurnId, toolSig, callId),
+      // The live turn's calls are claimed (D3) and run with the fields from the claim's answer; a one-shot turn runs them with its own.
+      (name, args, bridgeTurnId, toolSig, callId, claimed) => rt.callTool(claimed ? claimed.fields : turnFields, name, args, undefined, bridgeTurnId, toolSig, callId),
       true,
       (d) => opts.onBridgeStatus?.({ nested: false, ...d }),
+      signal,
+      live,
     );
     if (out.sessionId) {
       try {
@@ -1543,6 +2287,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       ...(out.effort ? { effort: out.effort } : {}),
       ...(out.delegateCoding !== undefined ? { delegateCoding: out.delegateCoding } : {}),
       ...(out.usage ? { usage: out.usage } : {}),
+      ...(out.live && out.turnId ? { turnId: out.turnId, live: true as const } : {}),
     };
   }
 
@@ -1567,7 +2312,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         const conn = client.load();
         const res = await bridgeRequest("/v1/hello", { method: "GET", ...(conn ? { headers: { "x-bridge-secret": conn.secret } } : {}) });
         if (!res.ok) return { reachable: false, build: null, codeTurns: false, workspace: false, codeMode: null, access: null };
-        const body = (await res.json()) as { bridge?: unknown; build?: unknown; codeTurns?: unknown; workspace?: unknown; codeMode?: unknown; access?: unknown; options?: unknown; update?: unknown; openFolder?: unknown; accessChangeable?: unknown; accessSource?: unknown; accessSaveFailed?: unknown };
+        const body = (await res.json()) as { bridge?: unknown; build?: unknown; codeTurns?: unknown; workspace?: unknown; codeMode?: unknown; access?: unknown; options?: unknown; update?: unknown; openFolder?: unknown; liveTurns?: unknown; toolClaims?: unknown; accessChangeable?: unknown; accessSource?: unknown; accessSaveFailed?: unknown };
         // Self-update (bridge 0.3.16): four booleans, or absent (an older bridge).
         const up = body.update && typeof body.update === "object" ? (body.update as Record<string, unknown>) : null;
         const update = up && typeof up.supported === "boolean" && typeof up.supervised === "boolean" && typeof up.canWrite === "boolean" && typeof up.busy === "boolean" ? { supported: up.supported, supervised: up.supervised, canWrite: up.canWrite, busy: up.busy } : null;
@@ -1598,6 +2343,10 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           ...(update ? { update } : {}),
           // Bridge 0.3.18: only a literal true; an older bridge sends none.
           ...(body.openFolder === true ? { openFolder: true as const } : {}),
+          // Background job runtime: only a literal true. An older bridge ignores `live: true` and runs a one-shot turn, so the page asks for a live turn only when this is true.
+          ...(body.liveTurns === true ? { liveTurns: true as const } : {}),
+          // Tool calls that survive a reload (bridge 0.5.4 and later): only a literal true. A live turn needs BOTH this and liveTurns.
+          ...(body.toolClaims === true ? { toolClaims: true as const } : {}),
           // Bridge 0.3.19: only a literal true, and only the three known sources.
           ...(body.accessChangeable === true ? { accessChangeable: true as const } : {}),
           // Bridge 0.3.19: only a literal true: "folder" could not be saved on this computer, so code turns are stopped.
@@ -1947,15 +2696,21 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       const onOuter = () => ctl.abort();
       if (outer?.aborted) ctl.abort();
       else outer?.addEventListener("abort", onOuter, { once: true });
-      return runTurn(messages, opts, ctl.signal)
+      // A live turn goes on after its first reply: Stop and Disconnect must still reach it, so the wiring is let go only when its reading ends.
+      let ended: Promise<void> | null = null;
+      const release = () => {
+        inflight.delete(ctl);
+        outer?.removeEventListener("abort", onOuter);
+      };
+      return runTurn(messages, opts, ctl.signal, (p) => { ended = p; })
         .catch((e: unknown) => {
           // The caller stopped the turn (not Disconnect): say that, whatever form the failure took.
           if (outer?.aborted) throw new ClaudeCodeBridgeError(499, "The turn was stopped.");
           throw e;
         })
         .finally(() => {
-          inflight.delete(ctl);
-          outer?.removeEventListener("abort", onOuter);
+          if (ended) void (ended as Promise<void>).then(release);
+          else release();
         });
     },
 
@@ -1980,9 +2735,67 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           lastActivity: isStr(t.lastActivity) ? t.lastActivity : "",
           toolCalls: isCount(t.toolCalls) ? t.toolCalls : 0,
           handoffs: isCount(t.handoffs) ? t.handoffs : 0,
+          // The live fields of a live turn (bridge with live turns); a value of the wrong type is dropped.
+          ...(t.live === true ? { live: true as const } : {}),
+          ...(Number.isInteger(t.lastSeq) && isCount(t.lastSeq) ? { lastSeq: t.lastSeq } : {}),
+          ...(Number.isInteger(t.background) && isCount(t.background) ? { background: t.background } : {}),
         });
       }
       return out;
+    },
+
+    attachTurn(turnId, opts) {
+      const conn = client.load();
+      if (!conn) throw new ClaudeCodeBridgeError(401, "Connect to Claude Code first.");
+      if (typeof turnId !== "string" || turnId === "") throw new ClaudeCodeBridgeError(400, "turnId is required.");
+      if (opts.after !== undefined && !(Number.isInteger(opts.after) && opts.after >= 0)) throw new ClaudeCodeBridgeError(400, "after must be a whole number from 0.");
+      // Aborting (the app's signal, or Disconnect) only detaches: the turn runs on on the bridge. Stop is cancelTurn.
+      const ctl = new AbortController();
+      inflight.add(ctl);
+      const outer = opts.signal;
+      const onOuter = () => ctl.abort();
+      if (outer?.aborted) ctl.abort();
+      else outer?.addEventListener("abort", onOuter, { once: true });
+      // The same tool runner as sendTurn's: this page claims a call (the bridge holds the job's context, D1) and runs it as the person.
+      const rt = makeTurnRuntime(conn, { onEvent: opts.onEvent, ...(opts.onApproval ? { onApproval: opts.onApproval } : {}) }, ctl.signal, () => undefined);
+      const session = makeTurnSession({
+        secret: conn.secret, turnSignal: ctl.signal, announceStart: true, live: true, turnId,
+        onEvent: opts.onEvent, ...(opts.onApproval ? { onApproval: opts.onApproval } : {}),
+        claim: { pageId, own: false },
+        onBudget: rt.markBudgetSpent,
+        onTool: (name, args, bridgeTurnId, toolSig, callId, claimed) => rt.callTool(claimed!.fields, name, args, undefined, bridgeTurnId, toolSig, callId),
+      });
+      const follower = followTurn(session, { secret: conn.secret, signal: ctl.signal, emit: (ev) => { try { opts.onEvent(ev); } catch { /* the app's handler failed; the turn goes on */ } }, ...(opts.after !== undefined ? { after: opts.after } : {}), handlerFailureIsFatal: () => false });
+      followers.add(follower.nudge);
+      const done = follower.done
+        .then(async (end) => {
+          await session.finish(end.how !== "end");
+          if (end.how === "unauthorized") throw bridgeForgotUs();
+        })
+        .finally(() => {
+          followers.delete(follower.nudge);
+          inflight.delete(ctl);
+          outer?.removeEventListener("abort", onOuter);
+        });
+      return { done, nudge: follower.nudge };
+    },
+
+    nudgeLive() {
+      for (const n of [...followers]) n();
+    },
+
+    async sendInput(turnId, text) {
+      const conn = client.load();
+      if (!conn) throw new ClaudeCodeBridgeError(401, "Connect to Claude Code first.");
+      const res = await bridgeFetch(`/v1/turns/${encodeURIComponent(turnId)}/input`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify({ text: capUserText(text) }) });
+      if (res.status === 401) throw bridgeForgotUs();
+      const body = (await res.json().catch(() => null)) as { error?: unknown; code?: unknown; queued?: unknown; notice?: unknown } | null;
+      if (res.status === 202) return { status: "sent" };
+      if (res.status === 404) return { status: "gone" };
+      const said = typeof body?.error === "string" && body.error ? body.error : "The bridge could not take the message.";
+      if (res.status === 409 && body?.queued === true) return { status: "queued", notice: typeof body.notice === "string" ? body.notice : "" };
+      if (res.status === 409 && body?.code === "TurnEnding") return { status: "ending", message: said };
+      throw new ClaudeCodeBridgeError(res.status, said);
     },
 
     async cancelTurn(turnId) {

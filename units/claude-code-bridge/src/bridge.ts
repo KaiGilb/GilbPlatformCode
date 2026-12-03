@@ -70,7 +70,16 @@ type ErrLike = { code?: string; message?: string; status?: number };
 interface ToolSpec { name: string; description?: string; inputSchema?: unknown }
 /** The answer to one relayed tool call. */
 interface ToolResult { text: string; isError: boolean }
-interface PendingCall { resolve: (r: ToolResult) => void; reject: (e: unknown) => void; name: string; rpcId: unknown }
+interface PendingCall {
+  resolve: (r: ToolResult) => void; reject: (e: unknown) => void; name: string; rpcId: unknown;
+  /** Live turn with a tool context only: the arguments as sent (an attaching page is handed a call no page has claimed yet), and the seq of its `tool_request` event. */
+  args?: string;
+  seq?: number;
+  /** Live turn with a tool context only: the pageId of the one page that claimed this call (POST /v1/tool-claim). Unset while the call waits for a page. */
+  claimedBy?: string;
+  /** The page's own random id of the claim that won (POST /v1/tool-claim `claimId`), so the same page asking again with it (its answer was lost) gets the same 200. */
+  claimId?: string;
+}
 /** One issued pairing secret, kept by the hash of the secret. */
 /**
  * `origin` is the origin every later request must carry (for a relayed pairing, the page behind the relay window). `authOrigin` is the REAL Origin header the
@@ -139,6 +148,8 @@ interface Turn {
   handoffCount: number;
   /** Set when the person's pairing asked for the turn to be cancelled (POST /v1/turn/cancel). */
   cancelRequested: boolean;
+  /** The page's own random reference for this turn (POST /v1/turn `clientRef`), so a Stop that comes before the page has read `turn_started` can still name the turn. */
+  clientRef?: string;
   approvals: Map<string, { settle: (allow: boolean, message?: string, scope?: WebScope) => void; answered: boolean }>;
   /** Folder mode: the person allowed every WebFetch for the rest of THIS turn. Never copied to a hand-off, a later turn or another pairing. */
   webTurnGrant: boolean;
@@ -146,7 +157,53 @@ interface Turn {
   timeLeftLast?: string;
   /** 0.4.0: how many `time_left` events were sent for this turn (TIME_LEFT_MAX_EVENTS + 1 once the cap notice is written). */
   timeLeftSent?: number;
+  /** Background job runtime: set on a code turn that keeps its CLI session open. Its events are numbered and kept in `log`; the page may leave and come back. */
+  live?: LiveState;
+  /** The one-shot fallback (liveInput off), code turn only: messages sent while the child runs, sent (resumed) after it ends. */
+  inputQueue?: string[];
 }
+/** The state of a live code turn (see TurnLog): its numbered events, the responses that are reading them now, and what the CLI said about background work. */
+interface LiveState {
+  log: TurnLog;
+  /** The responses reading the turn now: the POST /v1/turn stream and any GET /v1/turns/:id/events. A response that closes is only taken off this list. */
+  attached: Set<ServerResponse>;
+  /** The ids and descriptions of the top-level background tasks the CLI reports running (a task a sub-agent owns is its parent's work, not listed). */
+  bg: Map<string, string>;
+  /** Every task id the CLI reports running, sub-agents' included: stdin is closed only when this is empty. */
+  all: Set<string>;
+  /** A turn of the CLI is under way (an init or a step was seen and its result has not come). */
+  awaitingResult: boolean;
+  /** When each message of the person was written to the CLI and no init has shown since (ms, bridge clock). */
+  pending: number[];
+  /** Results that were sent to the page as `message` or `error`. */
+  answers: number;
+  /** When the last progress-driven `bg_status` was sent (ms, bridge clock), so progress is at most one per 5 s. */
+  progressAt: number;
+  /** The CLI's own "Background tasks still running ... stopping them" line, when it said it (kept as the reason for the agents that die next). */
+  cliStopLine: string;
+  /** The CLI's stdin has been closed (by the bridge, when it was idle). */
+  stdinClosed: boolean;
+  /** How the CLI ended: set at its close. */
+  exit?: { code: number | null; signal: string | null };
+  /** A result of the CLI has been seen (stdin is never closed before the first). */
+  resultSeen: boolean;
+  /** When the CLI last wrote any line (ms, bridge clock). */
+  lastEventAt: number;
+  /** Writes one message of the person to the open stdin as a stream-json line; false when stdin is closed or gone. Undefined while no child runs. */
+  write?: ((text: string) => boolean) | undefined;
+  /**
+   * Tool calls that survive a reload: what the page that started the job told the bridge it needs to run a platform call (POST /v1/turn `toolContext`).
+   * Memory only: never written to disk, a log or an event, and dropped with the turn. It holds no token and no secret, because every platform request is
+   * still signed by a page as the person. Unset for a page that sent none: that turn's calls are relayed as they were before claims existed.
+   */
+  toolCtx?: ToolContext | undefined;
+  /** The person's texts for this job: the first one, then each one the bridge answered 202 to (recorded before the line goes to the CLI). Only the newest that can ever fit MAX_USER_TEXT are kept. */
+  texts: string[];
+  /** The pages (a page object's random pageId) that read this turn, and when the last stream of one closed (see PAGE_GRACE_MS). */
+  pages: Map<string, { streams: number; timer: ReturnType<typeof setTimeout> | null }>;
+}
+/** What a page needs to run a platform call for a live turn, as it posted it. */
+interface ToolContext { principal: string; fields: { turnId: string; contentVaultIds?: string[]; agent?: string; agentEntry?: string }; userText: string }
 /** How far an allowed WebFetch reaches: this page only, or every page for the rest of the turn. */
 export type WebScope = "once" | "turn";
 export const WEB_SCOPES: WebScope[] = ["once", "turn"];
@@ -330,7 +387,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.5.2";
+export const BRIDGE_BUILD = "0.5.4";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -2367,13 +2424,157 @@ function imageStdin(images: TurnImage[], prompt: string): string {
   content.push({ type: "text", text: prompt.trim() ? prompt : IMAGE_DEFAULT_PROMPT });
   return JSON.stringify({ type: "user", message: { role: "user", content } }) + "\n";
 }
+/** One event of a live turn: its number, its event name, the frame as written on the wire and its size. */
+interface LogEvent { seq: number; event: string; frame: string; bytes: number; keep: boolean }
+/** Bounds of one live turn's event log (A5): the last `maxEvents` events and `maxBytes` bytes, `message` and `bg_died` kept longest. */
+export const TURN_LOG_MAX_EVENTS = 5000;
+export const TURN_LOG_MAX_BYTES = 16 * 1024 * 1024;
+/** A finished turn's log is kept until read, or this long; at most TURN_LOGS_KEPT finished logs are kept (oldest finished first). */
+export const TURN_LOG_KEEP_MS = 24 * 60 * 60 * 1000;
+export const TURN_LOGS_KEPT = 20;
+/** Events that are never evicted before the page has read them: the replies and the report of a dead agent. */
+const LOG_KEEP_EVENTS = new Set(["message", "bg_died"]);
+
+/**
+ * The numbered event log of one live code turn: what lets a page that closed, slept or lost its network come back (GET /v1/turns/:id/events?after=<seq>)
+ * and get every missed event exactly once.
+ * Spec: Background job runtime — V3 Message.ExactlyOnce (messages lost or doubled per 100 re-attaches; Goal 0, Tolerable 0.5).
+ *
+ * Why it is shaped like this:
+ *  - Every frame carries `seq` as its SSE `id`, counted from 1 for the turn: a page that has seq N asks `after=N` and gets N+1 on.
+ *  - Bounded (A5): over the bound the oldest events that are NOT a message / bg_died go first; a message or bg_died is kept until the page has read it
+ *    (`ack`: a GET with after >= its seq proves the page has it). Only when those alone pass the bound do the oldest of them go.
+ *  - A page that asks `after=n` below what was evicted is told by one synthetic `gap {dropped}` frame, which carries no seq (a seq on it could be
+ *    higher than the frames after it, and the page would drop them as old).
+ */
+export class TurnLog {
+  private events: LogEvent[] = [];
+  private evicted: number[] = [];
+  private bytes = 0;
+  private next = 1;
+  private acked = 0;
+  constructor(private readonly maxEvents = TURN_LOG_MAX_EVENTS, private readonly maxBytes = TURN_LOG_MAX_BYTES) {}
+  /** The seq of the newest event (0 when there is none). */
+  get last(): number { return this.next - 1; }
+  /**
+   * Numbers one event and keeps it.
+   * @param event The event name.
+   * @param data The event's data (any JSON value).
+   * @returns The kept event (its `frame` is what goes on the wire).
+   */
+  append(event: string, data: unknown): LogEvent {
+    const seq = this.next++;
+    // The seq is the frame's SSE `id`, not a field of the data: the data of every event stays exactly what it was, for the clients and tests that read it.
+    const frame = `id: ${seq}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    const e: LogEvent = { seq, event, frame, bytes: Buffer.byteLength(frame), keep: LOG_KEEP_EVENTS.has(event) };
+    this.events.push(e);
+    this.bytes += e.bytes;
+    this.trim();
+    return e;
+  }
+  private trim() {
+    while (this.events.length > 1 && (this.events.length > this.maxEvents || this.bytes > this.maxBytes)) {
+      // The oldest event that is not an unread message / bg_died; if there is none, the oldest of all.
+      let i = this.events.findIndex((e) => !e.keep || e.seq <= this.acked);
+      if (i < 0) i = 0;
+      const [gone] = this.events.splice(i, 1);
+      this.bytes -= gone!.bytes;
+      this.evicted.push(gone!.seq);
+    }
+  }
+  /** Says the page has every event up to `seq` (a GET with `after=seq`): a message at or below it may now be evicted like any other. */
+  ack(seq: number) { if (seq > this.acked) this.acked = seq; }
+  /** True when an event of this name is in the log (an evicted one is not searched). */
+  has(event: string): boolean { return this.events.some((e) => e.event === event); }
+  /** True when the page has the newest event, i.e. nothing is left to read. */
+  get read(): boolean { return this.acked >= this.last; }
+  /**
+   * The frames a page that has `after` still needs, oldest first: a `gap` notice first when events after it were evicted.
+   * @param after The last seq the page has (0 for none).
+   * @returns The frames, ready to write.
+   */
+  since(after: number): string[] {
+    const frames: string[] = [];
+    const dropped = this.evicted.reduce((n, s) => (s > after ? n + 1 : n), 0);
+    if (dropped > 0) frames.push(`event: gap\ndata: ${JSON.stringify({ dropped })}\n\n`);
+    for (const e of this.events) if (e.seq > after) frames.push(e.frame);
+    return frames;
+  }
+}
+/** One message of the person as the one stdin line of a live turn (`--input-format stream-json`): the shape the CLI took in the S1 spike (2026-12-01, CLI 2.1.333). */
+function userLine(text: string): string {
+  return JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text }] } }) + "\n";
+}
+/** How long the bridge waits after the CLI's last line before it closes the CLI's stdin when it is idle. */
+export const LIVE_CLOSE_GRACE_MS = 3000;
+/** A message the CLI has shown no init for in this long no longer holds stdin open. */
+export const LIVE_INPUT_STALE_MS = 30_000;
+/** A CLI turn that has written nothing for this long, with no background task, is not waited for any more before stdin is closed. */
+const LIVE_AWAIT_MAX_MS = 30 * 60_000;
+/** The page needs the background status changed by progress at most once in this long. */
+const LIVE_PROGRESS_EVERY_MS = 5000;
+/** A report of a dead background agent waits this long for the CLI's own explanation on its other pipe. */
+const LIVE_DIED_SETTLE_MS = 150;
 // Matches the longest hand-off the connector allows (HOP_MAX_MS_BY_ROLE in gilb-connector).
 const TOOL_WAIT_MS = 30 * 60 * 1000;
+/**
+ * How long a page that has no stream open may stay away before the calls it claimed are failed. WHY: a reload leaves the platform call it was running
+ * without anyone to answer it, and the CLI would wait for TOOL_WAIT_MS (30 min). A drop shorter than this (the same pageId back) loses nothing.
+ */
+export const PAGE_GRACE_MS = 60_000;
+/** The most a `toolContext` may weigh as JSON (bytes of text); more is a 400. */
+const TOOL_CONTEXT_MAX = 64 * 1024;
+/** The most the texts of a job are kept at (UTF-16 units): the platform reads at most MAX_USER_TEXT of them, so an older text can never be needed. */
+const TEXTS_KEEP = 24_000;
+/** What the CLI is told when the page that claimed its call has gone and not come back. */
+export const PAGE_GONE_SENTENCE = "The page that ran this call is gone. The call may or may not have run. Check the result on the platform before you repeat it.";
 const MAX_TURNS_AT_ONCE = 4;
 /** How many nested hand-offs one turn may have running at once. */
 export const MAX_HANDOFFS_AT_ONCE = 4;
 /** `parentCallId` on a nested turn: the bridge's own id for the relayed call that asked. */
 const PARENT_CALL_ID = /^[0-9a-f]{16}$/;
+/** A page's own reference for a turn it is about to start (POST /v1/turn `clientRef`). */
+const CLIENT_REF = /^[A-Za-z0-9_-]{16,64}$/;
+/** A page object's own random id (POST /v1/turn `pageId`, GET events `page=`, POST /v1/tool-claim): the same spelling as a clientRef. */
+const PAGE_ID = CLIENT_REF;
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+/**
+ * Checks the `toolContext` a page posts with a live turn: exactly the keys principal, fields and userText, the fields turnId (required), contentVaultIds, agent and
+ * agentEntry, and at most TOOL_CONTEXT_MAX bytes as JSON. Nothing else is kept, so nothing a page adds can ride along.
+ * @returns The context, or the sentence for the 400.
+ */
+function checkToolContext(v: unknown): ToolContext | string {
+  const bad = "toolContext is not valid.";
+  if (!isObj(v)) return bad;
+  if (JSON.stringify(v).length > TOOL_CONTEXT_MAX) return "toolContext is too big.";
+  if (Object.keys(v).some((k) => k !== "principal" && k !== "fields" && k !== "userText")) return bad;
+  const { principal, fields, userText } = v;
+  if (typeof principal !== "string" || principal === "" || typeof userText !== "string" || !isObj(fields)) return bad;
+  if (Object.keys(fields).some((k) => k !== "turnId" && k !== "contentVaultIds" && k !== "agent" && k !== "agentEntry")) return bad;
+  if (typeof fields.turnId !== "string" || fields.turnId === "") return bad;
+  if (fields.contentVaultIds !== undefined && !(Array.isArray(fields.contentVaultIds) && fields.contentVaultIds.every((x) => typeof x === "string"))) return bad;
+  if (fields.agent !== undefined && typeof fields.agent !== "string") return bad;
+  if (fields.agentEntry !== undefined && typeof fields.agentEntry !== "string") return bad;
+  return {
+    principal,
+    userText,
+    fields: {
+      turnId: fields.turnId,
+      ...(fields.contentVaultIds !== undefined ? { contentVaultIds: [...fields.contentVaultIds as string[]] } : {}),
+      ...(fields.agent !== undefined ? { agent: fields.agent as string } : {}),
+      ...(fields.agentEntry !== undefined ? { agentEntry: fields.agentEntry as string } : {}),
+    },
+  };
+}
+/** The first `max` UTF-16 units of `t`, never ending on a lone high surrogate. */
+function cutUnits(t: string, max: number): string {
+  if (t.length <= max) return t;
+  const last = t.charCodeAt(max - 1);
+  return t.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+/** How long a Stop for a clientRef is remembered (ms), and how many per pairing. */
+const CANCELLED_REF_MS = 60_000;
+const CANCELLED_REF_MAX = 100;
 // A person turn and every hand-off it opens (a nested `claude -p`) draw on ONE budget of tool calls, as /base/ai/chat's
 // turn and its hops draw on one round ceiling (the server's Claude Code route allows the same 600 and refuses past it).
 export const TURN_MAX_TOOL_CALLS = 600;
@@ -2937,6 +3138,20 @@ export interface BridgeOptions {
   zenityPath?: string | null | undefined;
   /** How long a stopped process group gets after SIGTERM before SIGKILL (default 2000 ms). Tests make it short. */
   killGraceMs?: number | undefined;
+  /**
+   * Background job runtime (0.5.2 successor): a code turn whose request says `live: true` keeps its CLI session open (`--input-format stream-json`, stdin kept
+   * open), so the person's next message reaches it, each reply is shown at the CLI's result, and a closed page does not stop it. Default true. `false` is the
+   * one-shot way for every turn (the prompt on stdin, then stdin ends): a message sent while background work runs is queued and sent after the child ends.
+   */
+  liveInput?: boolean | undefined;
+  /** How long the bridge waits, after the CLI is idle (a result, no background task, no input waiting), before it closes the CLI's stdin so the child exits on its own (default 3000 ms). */
+  liveCloseGraceMs?: number | undefined;
+  /** How long a page may have no stream open before the tool calls it claimed are failed (default 60000 ms, PAGE_GRACE_MS). Tests make it short. */
+  pageGraceMs?: number | undefined;
+  /** A message the CLI has not shown an `init` for within this long no longer counts as waiting (default 30000 ms), so a message the CLI merged into a running turn cannot hold stdin open for good. */
+  liveInputStaleMs?: number | undefined;
+  /** The bound of one live turn's event log (default 5000 events and 16 MiB). Tests make it small. */
+  liveLog?: { maxEvents?: number; maxBytes?: number } | undefined;
   /** TEST-ONLY: replaces the process list (default: ps on macOS, /proc on Linux, PowerShell on Windows). */
   procList?: (() => Promise<ProcRow[] | null>) | undefined;
   /** TEST-ONLY: awaited right after the post-Allow scan, where a slow process list would leave a gap (a test switches to folder in it). */
@@ -3754,6 +3969,11 @@ export function createBridge(opts: BridgeOptions = {}) {
   const NO_WORKSPACE = "This bridge has no code folder. Start it with --workspace <folder>.";
   const maxPairFailures = opts.maxPairFailures ?? 5;
   const maxToolCalls = opts.maxToolCalls ?? TURN_MAX_TOOL_CALLS;
+  // Background job runtime: code turns keep the CLI session open unless the one-shot way is asked for.
+  const liveInputOn = opts.liveInput !== false;
+  const liveCloseGraceMs = opts.liveCloseGraceMs ?? LIVE_CLOSE_GRACE_MS;
+  const pageGraceMs = opts.pageGraceMs ?? PAGE_GRACE_MS;
+  const liveInputStaleMs = opts.liveInputStaleMs ?? LIVE_INPUT_STALE_MS;
   const hopMaxMs = opts.hopMaxMs ?? HOP_MAX_MS;
   const progressEveryMs = opts.progressEveryMs ?? PROGRESS_EVERY_MS;
   let port = opts.port ?? DEFAULT_PORT;
@@ -4047,6 +4267,21 @@ export function createBridge(opts: BridgeOptions = {}) {
   loadPairings();
   /** @type {Map<string, any>} */
   const turns = new Map<string, Turn>();
+  /**
+   * The event logs of live turns that have ended, kept for the page that comes back (A5): until a GET reaches the last seq (the page has everything), or
+   * TURN_LOG_KEEP_MS, and at most TURN_LOGS_KEPT of them (the oldest finished go first). Insertion order is the order they finished in.
+   */
+  const finishedLogs = new Map<string, { owner: string; log: TurnLog; finishedAt: number }>();
+  let logSweep: NodeJS.Timeout | undefined;
+  function gcLogs() {
+    const t = now();
+    for (const [id, e] of finishedLogs) if (t - e.finishedAt >= TURN_LOG_KEEP_MS || e.log.read) finishedLogs.delete(id);
+    while (finishedLogs.size > TURN_LOGS_KEPT) finishedLogs.delete(finishedLogs.keys().next().value as string);
+  }
+  function keepLog(turn: Turn, l: LiveState) {
+    finishedLogs.set(turn.id, { owner: turn.owner, log: l.log, finishedAt: now() });
+    if (!logSweep) { logSweep = setInterval(gcLogs, 60 * 60_000); logSweep.unref(); } // an hour at most past its 24 h even when nobody asks
+  }
 
   const hostOk = (req: IncomingMessage) => {
     const h = String(req.headers.host ?? "");
@@ -4829,7 +5064,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     return a.allow ? { behavior: "allow", updatedInput: input } : deny(a.message);
   }
 
-  function relayToolCall(turn: Turn, name: string, args: unknown, rpcId?: unknown): Promise<ToolResult> {
+  function relayToolCall(turn: Turn, name: string, args: string, rpcId?: unknown): Promise<ToolResult> {
     return new Promise((resolve, reject) => {
       if (turn.closed) return reject(new Error("The app page left; the turn was cancelled."));
       // One budget for the turn and its hand-offs: past it nothing more is relayed, and the model is told so.
@@ -4865,10 +5100,71 @@ export function createBridge(opts: BridgeOptions = {}) {
         fail(new Error("The app did not answer the tool call in time."));
         cancelCall(turn, id);
       }, TOOL_WAIT_MS);
-      turn.pending.set(id, { resolve: fulfill, reject: fail, name, rpcId });
+      const call: PendingCall = { resolve: fulfill, reject: fail, name, rpcId };
+      turn.pending.set(id, call);
+      if (turn.live?.toolCtx) call.args = args;
       turn.send("tool_request", { id, name, arguments: args });
+      if (turn.live?.toolCtx) call.seq = turn.live.log.last;
     });
   }
+
+  // ---- tool calls that survive a reload (live turns that came with a toolContext) -------------------------------------------
+  /**
+   * A live turn's page reads the turn through one or more streams (the POST /v1/turn response, each GET /v1/turns/:id/events). When the last stream of a
+   * page closes, it has pageGraceMs to come back (the same pageId); if it does not, every call it claimed is failed with PAGE_GONE_SENTENCE. WHY: nobody else
+   * may run a call that page may already have run on the platform, so the only honest end is to tell the CLI. Calls nobody claimed are not touched: they wait for a page.
+   */
+  function pageEntry(L: LiveState, pageId: string) {
+    let e = L.pages.get(pageId);
+    if (!e) { e = { streams: 0, timer: null }; L.pages.set(pageId, e); }
+    return e;
+  }
+  function armPage(turn: Turn, pageId: string) {
+    const L = turn.live;
+    if (!L || !L.toolCtx || turn.closed) return;
+    const e = pageEntry(L, pageId);
+    if (e.streams > 0) return;
+    if (e.timer) clearTimeout(e.timer);
+    e.timer = setTimeout(() => {
+      e.timer = null;
+      if (e.streams > 0 || turn.closed) return;
+      for (const [id, p] of [...turn.pending]) if (p.claimedBy === pageId) failClaimed(turn, id, p);
+      L.pages.delete(pageId);
+    }, pageGraceMs);
+    e.timer.unref();
+  }
+  /** A stream of `pageId` opened on this turn (and closes when `res` does). */
+  function pageStream(turn: Turn, pageId: string, res: ServerResponse) {
+    const L = turn.live;
+    if (!L || !L.toolCtx || pageId === "") return;
+    const e = pageEntry(L, pageId);
+    e.streams += 1;
+    if (e.timer) { clearTimeout(e.timer); e.timer = null; }
+    let done = false;
+    res.on("close", () => {
+      if (done) return;
+      done = true;
+      e.streams -= 1;
+      if (e.streams <= 0) armPage(turn, pageId);
+    });
+  }
+  /** A claimed call whose page is gone: the CLI is told, a hand-off the call asked for is stopped, and a page that comes back later is told to drop it. */
+  function failClaimed(turn: Turn, id: string, p: PendingCall) {
+    stopHandoffFor(turn, id);
+    turn.pending.delete(id);
+    turn.cancelled.add(id);
+    if (turn.cancelled.size > MAX_CANCELLED_KEPT) turn.cancelled.delete(turn.cancelled.values().next().value as string);
+    p.resolve({ text: PAGE_GONE_SENTENCE, isError: true });
+    turn.send("tool_cancelled", { type: "tool_cancelled", id });
+  }
+  /** Keeps a text the person sent into a job (only the newest that can fit what the platform reads). */
+  function recordText(L: LiveState, text: string) {
+    L.texts.push(cutUnits(text, TEXTS_KEEP));
+    let sum = 0;
+    for (let i = 1; i < L.texts.length; i++) sum += L.texts[i]!.length;
+    while (L.texts.length > 2 && sum > TEXTS_KEEP) sum -= L.texts.splice(1, 1)[0]!.length;
+  }
+  const hashOf = (t: string) => crypto.createHash("sha256").update(t).digest("hex");
 
   async function handleMcp(req: IncomingMessage, res: ServerResponse, turnId: string, token: string) {
     // Only the local claude process uses this; a browser must never reach it.
@@ -4975,7 +5271,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     const filesOnly = turn.filesOnly;
     if (turn.code && turn.computer) {
       const a = computerArgs(turn, mode, mcp);
-      if (turn.images.length > 0) a.push("--input-format", "stream-json");
+      if (turn.images.length > 0 || turn.live) a.push("--input-format", "stream-json");
       return a;
     }
     const args = turn.code ? [
@@ -5022,7 +5318,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (turn.effort) args.push("--effort", turn.effort);
     if (turn.delegate) args.push("--agents", delegateAgents(filesOnly, false));
     // Pictures go on stdin as one stream-json line, so they are never in the argument list.
-    if (turn.images.length > 0) args.push("--input-format", "stream-json");
+    if (turn.images.length > 0 || turn.live) args.push("--input-format", "stream-json");
     return args;
   }
 
@@ -5085,7 +5381,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   }
 
   /** Runs `claude` once. Resolves { result?, error?, sessionId, model, apiKeyRefused?, bridgeRefused? }. */
-  function runClaude(turn: Turn, mode: ClaudeMode, prompt: string): Promise<RunClaudeOut> {
+  function runClaude(turn: Turn, mode: ClaudeMode, prompt: string, onResult?: (ev: ClaudeEvent, info: { model: string; lastStep: StepUsage | undefined; sessionId: string }) => void): Promise<RunClaudeOut> {
     return new Promise((resolve) => {
       const { computer, filesOnly } = turn; // this turn's own copy of the mode
       if (!launch.ok) return resolve({ error: launch.reason, sessionId: mode.sessionId, model: "" });
@@ -5138,8 +5434,28 @@ export function createBridge(opts: BridgeOptions = {}) {
       let cwdRefused = false; // code turn: the child is not running in the checked code folder
       let cwdCode: CodeOffCode = "init-first-not-root"; // why, when cwdRefused
       const tracked = new Map<string, { tool: string; summary: string }>(); // code turn: tool_use id -> what it was
+      // Background job runtime: a live code turn keeps the CLI's stdin open; everything below is for it only (L is undefined for every other turn).
+      const L = turn.live;
+      let closeTimer: NodeJS.Timeout | undefined;
+      if (L) {
+        L.bg.clear();
+        L.all.clear();
+        L.awaitingResult = false;
+        L.resultSeen = false;
+        L.pending = [];
+        L.stdinClosed = false;
+        L.cliStopLine = "";
+        L.lastEventAt = now();
+      }
+      /** The CLI said, on either output, that its wait for background tasks ended: it is the reason the agents that die next give. */
+      const noteCliLine = (text: string) => {
+        if (!L) return;
+        const m = /Background tasks still running[^\n]*stopping them[^\n]*/.exec(text);
+        if (m) L.cliStopLine = m[0].trim().slice(0, 400);
+      };
       child.stderr!.on("data", (d) => {
         stderr = (stderr + d).slice(-2000);
+        noteCliLine(String(d));
       });
       // A line that is not one JSON object, but names an init or an apiKeySource, fails closed (a forged stream can
       // glue two values onto one line, or leave the last line without a newline). Any other unreadable line is skipped.
@@ -5147,6 +5463,119 @@ export function createBridge(opts: BridgeOptions = {}) {
       const refuseUnreadable = () => {
         refused = true;
         void stopChild(child);
+      };
+      // ---- live turn (background job runtime): what the CLI says about its background work, and when its stdin may be closed ----
+      let bgSig = "";
+      let diedTimer: NodeJS.Timeout | undefined;
+      const diedQueue: Array<{ taskId?: string; description?: string; status?: string; reason?: string }> = [];
+      const sendBg = () => {
+        if (!L) return;
+        const tasks = [...L.bg].map(([id, description]) => ({ id, description }));
+        const sig = JSON.stringify(tasks);
+        if (sig === bgSig) return; // nothing the page shows changed
+        bgSig = sig;
+        turn.send("bg_status", { running: tasks.length, tasks });
+      };
+      /** Sends the bg_died reports that were held for a moment (see below). */
+      const flushDied = () => {
+        clearTimeout(diedTimer);
+        diedTimer = undefined;
+        for (const d of diedQueue.splice(0)) {
+          const { status, reason, ...rest } = d;
+          turn.send("bg_died", { ...rest, reason: reason ?? (L!.cliStopLine || `The background task ended with status "${status}".`) });
+        }
+      };
+      const pendingInputs = () => L ? L.pending.filter((at) => now() - at < liveInputStaleMs).length : 0;
+      /**
+       * Closes the CLI's stdin so the child leaves on its own, but only when it is idle: a result has come, no turn is under way, the CLI reports no running
+       * background task, and no message of the person is waiting. It is tried liveCloseGraceMs after the last thing the CLI wrote, because the CLI sends
+       * `background_tasks_changed tasks:[]` a few ms BEFORE the init of the turn that handles the finished task (s1-stream.log, 23:13:58.916 and .933): closing at
+       * the empty list would cut that turn off.
+       */
+      const tryClose = () => {
+        if (!L || L.stdinClosed || child.exitCode !== null || child.signalCode !== null) return;
+        const stale = now() - L.lastEventAt > LIVE_AWAIT_MAX_MS; // a turn that has said nothing for this long is not waited for any more
+        if (!L.resultSeen || (L.awaitingResult && !stale) || L.all.size > 0 || pendingInputs() > 0) return;
+        L.stdinClosed = true;
+        try { child.stdin!.end(); } catch { /* gone */ }
+      };
+      const scheduleClose = () => {
+        if (!L || L.stdinClosed) return;
+        clearTimeout(closeTimer);
+        closeTimer = setTimeout(tryClose, liveCloseGraceMs);
+        closeTimer.unref();
+      };
+      if (L) {
+        L.write = (text: string) => {
+          if (L.stdinClosed || child.exitCode !== null || child.signalCode !== null || !child.stdin || child.stdin.destroyed || !child.stdin.writable) return false;
+          L.pending.push(now());
+          child.stdin.write(userLine(text));
+          scheduleClose(); // the close check runs again after this message has been answered
+          return true;
+        };
+      }
+      /** One line of the CLI that tells about background work or the state of its turn. */
+      const liveEvent = (ev: ClaudeEvent) => {
+        const l = L!;
+        const x = ev as Record<string, unknown>;
+        l.lastEventAt = now();
+        if (ev.type === "system") {
+          const id = typeof x.task_id === "string" ? x.task_id : "";
+          const description = typeof x.description === "string" ? x.description : "";
+          const top = typeof x.parent_task_id !== "string"; // a task a sub-agent owns is part of that agent's work
+          if (ev.subtype === "init") {
+            l.awaitingResult = true;
+            l.pending = [];
+          } else if (ev.subtype === "background_tasks_changed" && Array.isArray(x.tasks)) {
+            l.all.clear();
+            const next = new Map<string, string>();
+            for (const t of x.tasks as Array<Record<string, unknown>>) {
+              if (!t || typeof t.task_id !== "string") continue;
+              l.all.add(t.task_id);
+              if (typeof t.parent_task_id !== "string") next.set(t.task_id, l.bg.get(t.task_id) ?? (typeof t.description === "string" ? t.description : ""));
+            }
+            l.bg = next;
+            sendBg();
+          } else if (ev.subtype === "task_started" && id) {
+            if (top) l.all.add(id);
+            if (top && x.is_backgrounded !== false) { if (!l.bg.has(id)) l.bg.set(id, description); sendBg(); }
+          } else if (ev.subtype === "task_progress" && id && l.bg.has(id) && description && l.bg.get(id) !== description) {
+            l.bg.set(id, description);
+            if (now() - l.progressAt >= LIVE_PROGRESS_EVERY_MS) { l.progressAt = now(); sendBg(); } // the page needs no more than one of these in 5 s
+          } else if (ev.subtype === "task_notification" && id) {
+            const had = l.bg.has(id);
+            const was = l.bg.get(id);
+            l.all.delete(id);
+            l.bg.delete(id);
+            const status = typeof x.status === "string" ? x.status : "";
+            if (had && (status === "failed" || status === "killed" || status === "stopped") && !turn.cancelRequested && !bridgeClosing) {
+              // The CLI's own explanation ("stopping them") is on another pipe and may arrive a moment after this line, so the report waits a moment for it.
+              diedQueue.push({ taskId: id, ...(was ? { description: was } : {}), status });
+              clearTimeout(diedTimer);
+              diedTimer = setTimeout(flushDied, LIVE_DIED_SETTLE_MS);
+              diedTimer.unref();
+            }
+            if (had) sendBg();
+          }
+        } else if ((ev.type === "assistant" || ev.type === "user") && ev.parent_tool_use_id === undefined) {
+          l.awaitingResult = true; // the main agent is working (a sub-agent's own steps do not count)
+        }
+        scheduleClose();
+      };
+      /** A result: shown at once (V1), unless nothing ran, or the turn is being refused. */
+      const liveResult = (ev: ClaudeEvent) => {
+        const l = L!;
+        l.awaitingResult = false;
+        l.resultSeen = true;
+        if (refused || limitsRefused || cwdRefused) return;
+        // Fail closed, as at the end of the child: an answer is shown only after an init that proved the subscription. The exception is a result that says no turn ran.
+        if (!initOk) {
+          if (!(ev.num_turns === 0 && ev.is_error === true && !sawInit)) { refused = true; void stopChild(child); }
+          return;
+        }
+        if (ev.num_turns === 0) return; // nothing ran (a lost session to resume, or the CLI's empty turn before a finished task's own): there is nothing to show
+        l.answers += 1;
+        onResult?.(ev, { model, lastStep, sessionId: mode.sessionId });
       };
       const drain = () => {
         let i;
@@ -5158,6 +5587,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           try {
             parsed = JSON.parse(line);
           } catch {
+            noteCliLine(line);
             if (lineNamesInit(line)) refuseUnreadable();
             continue;
           }
@@ -5216,11 +5646,14 @@ export function createBridge(opts: BridgeOptions = {}) {
             }
           } else if (ev.type === "result") {
             result = ev;
+            if (L) liveResult(ev);
           } else if (turn.code && !refused && !limitsRefused && !cwdRefused && (ev.type === "assistant" || ev.type === "user")) {
             codeEvents(turn, ev, tracked);
           }
           // Every mode, but only after an init that proved the subscription and only while the turn is not being refused (the same fail-closed rule as the answer).
           if (ev.type === "assistant" && initOk && !refused && !limitsRefused && !cwdRefused) timeLeftEvents(turn, ev);
+          if (L && ev.type !== "result") liveEvent(ev);
+          else if (L) scheduleClose();
         }
       };
       child.stdout!.on("data", (d) => {
@@ -5228,8 +5661,21 @@ export function createBridge(opts: BridgeOptions = {}) {
         drain();
       });
       child.on("error", (e) => resolve({ error: `Could not start Claude Code: ${e.message}`, sessionId: mode.sessionId, model }));
-      child.on("close", () => {
+      child.on("close", (code, signal) => {
         turn.child = null;
+        if (L) {
+          clearTimeout(closeTimer);
+          L.write = undefined;
+          L.stdinClosed = true;
+          L.exit = { code, signal };
+          // A CLI that ended by a signal or a non-zero exit while background work ran took that work with it: say so, with the reason, unless the person stopped it.
+          const running = L.bg.size + L.all.size > 0;
+          if (running && (signal !== null || (code !== null && code !== 0)) && !turn.cancelRequested && !bridgeClosing) {
+            diedQueue.push({ reason: signal !== null ? `Claude Code was stopped by signal ${signal} while background work was running.` : `Claude Code exited with code ${code} while background work was running.` });
+          }
+          flushDied();
+          if (L.bg.size > 0) { L.bg.clear(); sendBg(); }
+        }
         // This claude is gone: nothing waits for the calls it still had open.
         for (const pid of [...turn.pending.keys()]) cancelCall(turn, pid);
         // A last line with no newline is still one event: a result may be the answer, an init runs the same checks.
@@ -5263,7 +5709,14 @@ export function createBridge(opts: BridgeOptions = {}) {
         }
       });
       child.stdin!.on("error", () => {});
-      child.stdin!.end(turn.images.length > 0 ? imageStdin(turn.images, prompt) : prompt);
+      if (L) {
+        // The first message is one stream-json line like every later one, and stdin stays open: tryClose closes it when the CLI is idle.
+        L.pending.push(now());
+        child.stdin!.write(turn.images.length > 0 ? imageStdin(turn.images, prompt) : userLine(prompt));
+        scheduleClose();
+      } else {
+        child.stdin!.end(turn.images.length > 0 ? imageStdin(turn.images, prompt) : prompt);
+      }
     });
   }
 
@@ -5291,7 +5744,21 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (body.model !== undefined && !modelAllowed(body.model)) return json(res, 400, { error: "That model is not allowed." });
     if (body.effort !== undefined && !effortAllowed(body.effort)) return json(res, 400, { error: "That effort is not allowed." });
     if (body.delegateCoding !== undefined && (typeof body.delegateCoding !== "boolean" || (body.mode !== "code" && body.delegateCoding))) return json(res, 400, { error: typeof body.delegateCoding === "boolean" ? "delegateCoding is only for code turns." : BAD_REQUEST });
+    // A random reference the page makes before it posts, so it can Stop a turn it cannot name yet (it has not read `turn_started`).
+    if (body.clientRef !== undefined && !(typeof body.clientRef === "string" && CLIENT_REF.test(body.clientRef))) return json(res, 400, { error: "clientRef is not valid." });
+    const clientRef = typeof body.clientRef === "string" ? body.clientRef : "";
+    // Tool calls that survive a reload: the page names itself (pageId) and gives the context a platform call needs (toolContext, live turns only). Shape and size are checked here.
+    if (body.pageId !== undefined && !(typeof body.pageId === "string" && PAGE_ID.test(body.pageId))) return json(res, 400, { error: "pageId is not valid." });
+    const pageId = typeof body.pageId === "string" ? body.pageId : "";
+    let toolCtx: ToolContext | undefined;
+    if (body.toolContext !== undefined) {
+      const c = checkToolContext(body.toolContext);
+      if (typeof c === "string") return json(res, 400, { error: c });
+      toolCtx = c;
+    }
     const me = callerKey(req);
+    // WHY here and again before the turn is registered: the Stop for this clientRef may have arrived while this request was still being read, or while the folder snapshot ran.
+    if (clientRef && refCancelled(me, clientRef)) return json(res, 409, { error: "This turn was stopped.", code: "TurnCancelled" });
     const isCode = body.mode === "code";
     let proj: { path: string; name: string; id: string } | null = null;
     if (isCode) {
@@ -5372,6 +5839,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (proj && !projectStillGood(proj)) return json(res, 409, { error: PROJECT_CHANGED });
     }
     if (updating()) return json(res, 409, UPDATING); // an update began while this request was read; no await from here to the turn being registered
+    if (clientRef && refCancelled(me, clientRef)) return json(res, 409, { error: "This turn was stopped.", code: "TurnCancelled" });
     const turn: Turn = {
       id: crypto.randomBytes(8).toString("hex"),
       images: imgCheck.images,
@@ -5407,6 +5875,11 @@ export function createBridge(opts: BridgeOptions = {}) {
       toolCalls: 0,
       handoffCount: 0,
       cancelRequested: false,
+      ...(clientRef ? { clientRef } : {}),
+      // Background job runtime: a code turn keeps its CLI session open, numbers its events and lets the page leave and come back.
+      // Only a page that asks for it (`live: true`, a page that can re-attach) gets a live turn; an older page keeps the one-shot turn that ends with its request.
+      ...(isCode && !parent && liveInputOn && body.live === true ? { live: { log: new TurnLog(opts.liveLog?.maxEvents, opts.liveLog?.maxBytes), attached: new Set<ServerResponse>(), bg: new Map<string, string>(), all: new Set<string>(), awaitingResult: false, pending: [], answers: 0, progressAt: -Infinity, cliStopLine: "", stdinClosed: false, resultSeen: false, lastEventAt: now(), toolCtx, texts: toolCtx ? [toolCtx.userText] : [], pages: new Map() } satisfies LiveState } : {}),
+      ...(isCode && !parent && !(liveInputOn && body.live === true) ? { inputQueue: [] as string[] } : {}),
     };
     if (parent) {
       parent.handoffs.add(turn);
@@ -5419,14 +5892,24 @@ export function createBridge(opts: BridgeOptions = {}) {
       connection: "keep-alive",
       "x-accel-buffering": "no",
     });
-    const send = (event: string, data: unknown) => {
-      if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    };
+    const L = turn.live;
+    // A live turn writes each event into its numbered log, and from there to every response that reads it now (the one that started it and any re-attached).
+    const send = L
+      ? (event: string, data: unknown) => {
+          const e = L.log.append(event, data);
+          for (const r of L.attached) if (!r.writableEnded && !r.destroyed) r.write(e.frame);
+        }
+      : (event: string, data: unknown) => {
+          if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        };
     turn.send = send;
+    L?.attached.add(res);
+    if (L) pageStream(turn, pageId, res);
     send("turn_started", { turnId: turn.id, startedAt: new Date(turn.startedAt).toISOString(), mode: isCode ? "code" : "chat", project: proj ? proj.name : null });
     send("start", { ok: true, turnId: turn.id });
     const beat = setInterval(() => {
-      if (!res.writableEnded) res.write(": keepalive\n\n");
+      if (L) { for (const r of L.attached) if (!r.writableEnded && !r.destroyed) r.write(": keepalive\n\n"); }
+      else if (!res.writableEnded) res.write(": keepalive\n\n");
     }, 10000);
 
     // A hand-off is stopped by the bridge after HOP_MAX_MS, whatever the page does.
@@ -5458,8 +5941,19 @@ export function createBridge(opts: BridgeOptions = {}) {
       signBook?.endTurn(turn.id);
       grantBook?.endTurn(turn.id); // its request_setting count is dropped; a request it made says "turn ended"
       turns.delete(turn.id);
+      if (L) {
+        // The tool context and the texts live and die with the turn; a finished job keeps only its event log.
+        for (const e of L.pages.values()) if (e.timer) clearTimeout(e.timer);
+        L.pages.clear();
+        L.toolCtx = undefined;
+        L.texts = [];
+        keepLog(turn, L);
+      }
     };
     res.on("close", () => {
+      // A live turn is not the page's: a closed request only detaches the page (it comes back with GET /v1/turns/:id/events). Its ends are Stop, its own end,
+      // a bridge restart, and the limits of a later increment.
+      if (L) { L.attached.delete(res); return; }
       if (!res.writableEnded) {
         // The page went away mid-turn.
         logTurnStop("request-close", turn.child?.pid);
@@ -5471,49 +5965,165 @@ export function createBridge(opts: BridgeOptions = {}) {
     const sendFilesChanged = () => {
       if (before && workspace) turn.send("files_changed", diffSnapshots(before, snapshotFolder(proj ? proj.path : workspace.path)));
     };
+    /** One answer of the CLI as the page's event: `message`, or `error` when the CLI called it one. */
+    const sendAnswer = (result: ClaudeEvent, model: string, lastStep: StepUsage | undefined, sid: string) => {
+      if (result.is_error) {
+        send("error", { message: `Claude Code: ${String(result.result ?? "the turn failed").slice(0, 500)}` });
+        return;
+      }
+      // Usage is only for the person's turn. A hand-off already sends its own message; that message stays as it was.
+      const usage = parent ? undefined : turnUsage(result.modelUsage, model, lastStep, log);
+      send("message", {
+        role: "assistant",
+        content: String(result.result ?? ""),
+        model,
+        ...(turn.effort ? { effort: turn.effort } : {}),
+        ...(turn.images.length > 0 ? { images: turn.images.length } : {}),
+        ...(isCode ? { delegateCoding: turn.delegate } : {}),
+        payer: "person-claude-code",
+        ...(isCode ? { mode: "code", ...(turn.filesOnly ? { codeMode: "files-only" } : {}), ...(turn.computer ? { access: "computer" } : {}), ...(proj ? { project: proj.name } : {}) } : {}),
+        sessionId: sid,
+        ...(usage ? { usage } : {}),
+        // Only the person's turn is marked, so a nested hand-off's message leaves the field out.
+        ...(turn.budgetSpent ? { budgetSpent: true } : {}),
+      });
+    };
+    /** The end of one run of the CLI as the page's events (a live turn has shown its answers already, at each result). */
+    const sendOut = (out: RunClaudeOut) => {
+      if (!L || L.answers === 0) sendFilesChanged();
+      if (turn.cancelRequested) {
+        send("error", { message: "The turn was cancelled." });
+      } else if (out.error || !out.result) {
+        send("error", { message: out.error ?? "Claude Code gave no answer." });
+      } else if (!L || L.answers === 0) {
+        sendAnswer(out.result, out.model, out.lastStep, out.sessionId);
+      }
+    };
+    // A live turn shows each result when the CLI writes it (V1), after the folder's changes so far.
+    // `turn-result` (live turns only) is what makes V1 measurable: the time the bridge read the CLI's result line, and the seq of the `message` it became.
+    // The time is taken before the folder snapshot (sendFilesChanged), which can be slow and is not part of what the CLI took.
+    const onResult = L ? (ev: ClaudeEvent, info: { model: string; lastStep: StepUsage | undefined; sessionId: string }) => {
+      const readAt = Date.now();
+      sendFilesChanged();
+      sendAnswer(ev, info.model, info.lastStep, info.sessionId);
+      if (!ev.is_error) log(`turn-result turnId=${turn.id} seq=${L.log.last} ms=${readAt}`);
+    } : undefined;
     try {
       // A resumed session already holds the thread. A new one is given the earlier turns as text.
       const history = !parent && typeof body.history === "string" ? body.history.slice(0, 60000) : "";
       const freshPrompt = history ? `Earlier in this conversation:\n${history}\n\nThe person's new message:\n${prompt}` : prompt;
       let sessionId = resumeId || crypto.randomUUID();
-      let out = await runClaude(turn, { sessionId, resume: Boolean(resumeId) }, resumeId ? prompt : freshPrompt);
+      let out = await runClaude(turn, { sessionId, resume: Boolean(resumeId) }, resumeId ? prompt : freshPrompt, onResult);
       // A turn the bridge itself refused is not retried: a retry would hide the true reason and run Claude Code again after a safety refusal.
       if (resumeId && (out.error || out.result?.num_turns === 0) && !out.apiKeyRefused && !out.bridgeRefused && !turn.closed && !turn.cancelRequested) {
         // The session is gone (different folder, cleaned up): start a new one with the thread as text.
         sessionId = crypto.randomUUID();
-        out = await runClaude(turn, { sessionId, resume: false }, freshPrompt);
+        out = await runClaude(turn, { sessionId, resume: false }, freshPrompt, onResult);
       }
-      sendFilesChanged();
-      if (turn.cancelRequested) {
-        send("error", { message: "The turn was cancelled." });
-      } else if (out.error || !out.result) {
-        send("error", { message: out.error ?? "Claude Code gave no answer." });
-      } else if (out.result.is_error) {
-        send("error", { message: `Claude Code: ${String(out.result.result ?? "the turn failed").slice(0, 500)}` });
-      } else {
-        // Usage is only for the person's turn. A hand-off already sends its own message; that message stays as it was.
-        const usage = parent ? undefined : turnUsage(out.result.modelUsage, out.model, out.lastStep, log);
-        send("message", {
-          role: "assistant",
-          content: String(out.result.result ?? ""),
-          model: out.model,
-          ...(turn.effort ? { effort: turn.effort } : {}),
-          ...(turn.images.length > 0 ? { images: turn.images.length } : {}),
-          ...(isCode ? { delegateCoding: turn.delegate } : {}),
-          payer: "person-claude-code",
-          ...(isCode ? { mode: "code", ...(turn.filesOnly ? { codeMode: "files-only" } : {}), ...(turn.computer ? { access: "computer" } : {}), ...(proj ? { project: proj.name } : {}) } : {}),
-          sessionId: out.sessionId,
-          ...(usage ? { usage } : {}),
-          // Only the person's turn is marked, so a nested hand-off's message leaves the field out.
-          ...(turn.budgetSpent ? { budgetSpent: true } : {}),
+      sendOut(out);
+      // One-shot fallback: what the person wrote while the child ran is sent now, resuming the session (a turn after the first one).
+      while (turn.inputQueue && turn.inputQueue.length > 0 && !turn.cancelRequested && !turn.closed && !out.error && !out.bridgeRefused) {
+        const queued = turn.inputQueue.splice(0).join("\n\n");
+        out = await runClaude(turn, { sessionId: out.sessionId, resume: true }, queued);
+        sendOut(out);
+      }
+      if (L) {
+        const ex = L.exit;
+        send("turn_end", {
+          code: ex?.code ?? null,
+          signal: ex?.signal ?? null,
+          reason: turn.cancelRequested ? "stopped" : ex?.signal ? `killed by signal ${ex.signal}` : ex && ex.code !== null && ex.code !== 0 ? `exited with code ${ex.code}` : "finished",
         });
       }
     } catch (e) {
       send("error", { message: `The bridge failed: ${(e as ErrLike)?.message ?? e}` });
+      // A live page reads until `turn_end`; after an error it would otherwise wait for an end that never comes.
+      if (L && !L.log.has("turn_end")) send("turn_end", { code: L.exit?.code ?? null, signal: L.exit?.signal ?? null, reason: "error" });
     } finally {
       finish();
-      res.end();
+      if (L) {
+        // The log is kept (keepLog, from finish) for the page that comes back; the responses still reading it are done.
+        for (const r of [...L.attached]) { L.attached.delete(r); if (!r.writableEnded) r.end(); }
+        gcLogs();
+      } else {
+        res.end();
+      }
     }
+  }
+
+  /**
+   * GET /v1/turns/:id/events?after=<seq>: the page comes back to a live turn (it reloaded, slept, or lost its network). It gets every event after `seq`,
+   * in the same frames as the POST /v1/turn stream, then the live ones, and no event twice: the replay is written and the response joins the readers in one
+   * synchronous step. A turn that has ended is replayed and the response ends. 404 for a turn that is not this pairing's or is gone (a bridge restart, or read).
+   * Spec: Background job runtime — V3 Message.ExactlyOnce.
+   */
+  function handleEvents(req: IncomingMessage, res: ServerResponse, id: string, url: URL) {
+    gcLogs();
+    const raw = url.searchParams.get("after");
+    const after = raw === null || raw === "" ? 0 : Number(raw);
+    if (!Number.isInteger(after) || after < 0) return json(res, 400, { error: "after must be a whole number from 0." });
+    const pageRaw = url.searchParams.get("page");
+    if (pageRaw !== null && !PAGE_ID.test(pageRaw)) return json(res, 400, { error: "page is not valid." });
+    const me = callerKey(req);
+    const t = turns.get(id);
+    const live = t && t.live && !t.closed && t.owner === me ? t.live : null;
+    const kept = live ? undefined : finishedLogs.get(id);
+    const log = live ? live.log : kept && kept.owner === me ? kept.log : null;
+    // The same answer for every turn that is not there for this pairing, so a pairing learns nothing about another's turns.
+    if (!log) return json(res, 404, { error: "This job ended: the bridge restarted, or its events were already read.", code: "TurnGone" });
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+    // WHY: with nothing to replay and no context to name, no byte is written, and node holds the headers back until the first one (a keepalive, 10 s later): the page's fetch would not resolve.
+    res.flushHeaders();
+    log.ack(after); // the page says it has everything up to `after`
+    // A turn with a tool context first tells the page WHOSE context it holds (a hash, never the principal): a page of another person must not claim its calls. Not a numbered event.
+    if (live?.toolCtx) res.write(`event: tool_principal\ndata: ${JSON.stringify({ principalHash: hashOf(live.toolCtx.principal) })}\n\n`);
+    for (const f of log.since(after)) res.write(f);
+    if (live && t) {
+      // A call no page has claimed yet is handed to the page again, even when its event is at or below `after`: the claim is what stops a second run.
+      // A call whose event the replay just wrote is not written twice.
+      if (live.toolCtx) for (const [cid, p] of t.pending) if (p.claimedBy === undefined && p.seq !== undefined && p.seq <= after) res.write(`event: tool_request\ndata: ${JSON.stringify({ id: cid, name: p.name, arguments: p.args ?? "{}" })}\n\n`);
+      if (pageRaw !== null) pageStream(t, pageRaw, res);
+      live.attached.add(res);
+      res.on("close", () => live.attached.delete(res));
+      return;
+    }
+    res.end();
+    if (log.read) finishedLogs.delete(id);
+  }
+  const QUEUED_NOTICE = "Queued — will be sent when the background work ends. [Stop to end it now]";
+  /**
+   * POST /v1/turns/:id/input {text}: the person's next message for a running code turn. Live: one stream-json line on the CLI's open stdin (202).
+   * One-shot fallback: queued, and sent when the child has ended (409 with queued:true and the notice). The checks are those of a new turn's prompt.
+   * Spec: Background job runtime — A2.
+   */
+  async function handleInput(req: IncomingMessage, res: ServerResponse, id: string) {
+    let body: Record<string, unknown>;
+    try {
+      body = await readBody(req, MAX_TURN_BODY);
+    } catch (e) {
+      return json(res, (e as ErrLike).status ?? 400, { error: (e as ErrLike).message });
+    }
+    const t = turns.get(id);
+    if (!t || t.parent || !t.code || t.closed || t.owner !== callerKey(req)) return json(res, 404, { error: "No such running turn." });
+    if (typeof body.text !== "string" || !body.text.trim()) return json(res, 400, { error: "text is required." });
+    if (t.cancelRequested) return json(res, 409, { error: "This turn is being stopped.", code: "TurnEnding" });
+    if (updating()) return json(res, 409, UPDATING);
+    if (t.live) {
+      // The text is kept BEFORE its line is written: a platform call the CLI makes right after it is judged by a userText that holds it.
+      const kept = t.live.toolCtx !== undefined;
+      if (kept) recordText(t.live, body.text);
+      if (!t.live.write?.(body.text)) {
+        if (kept) t.live.texts.pop();
+        return json(res, 409, { error: "This job is ending. Send the message as a new message.", code: "TurnEnding" });
+      }
+      return json(res, 202, { ok: true });
+    }
+    if (t.inputQueue) {
+      if (t.inputQueue.length >= 20) return json(res, 429, { error: "Too many messages are waiting for this job." });
+      t.inputQueue.push(body.text);
+      return json(res, 409, { queued: true, notice: QUEUED_NOTICE });
+    }
+    return json(res, 404, { error: "No such running turn." });
   }
 
   // ---- choosing the code folder from chat ------------------------------------------------------------------------
@@ -5528,6 +6138,30 @@ export function createBridge(opts: BridgeOptions = {}) {
    * @param folder One folder (a project, or the code folder itself): its path and its device:inode, or nothing for any folder.
    * @returns The code turn in the table that runs there, `true` for a live child whose turn has left the table, or null when there is none.
    */
+  /**
+   * Stops that named a clientRef before a turn with that clientRef existed, per pairing (the SHA-256 of its secret), oldest first.
+   * WHY: a page that aborts before it has read `turn_started` posts its Stop while the POST /v1/turn may still be being read or checked;
+   * with nothing to find, that Stop would be lost and the job would then start and run unseen. So the Stop is remembered for 60 s (at most 100 per
+   * pairing, oldest dropped) and a POST /v1/turn that names the same clientRef is refused at once. Per pairing, so no other pairing can use it.
+   */
+  const cancelledRefs = new Map<string, Map<string, number>>();
+  const refCancelled = (owner: string, ref: string): boolean => {
+    const m = cancelledRefs.get(owner);
+    if (!m) return false;
+    const at = m.get(ref);
+    if (at === undefined) return false;
+    if (now() - at > CANCELLED_REF_MS) { m.delete(ref); return false; }
+    return true;
+  };
+  const rememberCancelledRef = (owner: string, ref: string) => {
+    let m = cancelledRefs.get(owner);
+    if (!m) cancelledRefs.set(owner, (m = new Map()));
+    const t = now();
+    for (const [k, at] of m) if (t - at > CANCELLED_REF_MS) m.delete(k); else break;
+    m.delete(ref);
+    m.set(ref, t);
+    while (m.size > CANCELLED_REF_MAX) m.delete(m.keys().next().value as string);
+  };
   const codeChildAlive = (folder?: { path: string; id: string }): Turn | true | null => {
     if (folder === undefined) return [...turns.values()].find((t) => t.code) ?? (liveGroups.size > 0 ? true : null);
     // Decision: both keys, because each one alone lets a second child into the files the first child works in.
@@ -6352,7 +6986,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       const paired = hasSecret(req, origin);
       // The next use after code mode was switched off: check the saved folder again (a paired caller only, so an unpaired hello does no work on disk).
       if (paired) recheckSavedFolder();
-      return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: filesOnlyFor(accessMode) ? { search: false, fetch: "off" } : { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] } }, ...(hasSecret(req, origin) ? { update: await updateHello(), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
+      return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: filesOnlyFor(accessMode) ? { search: false, fetch: "off" } : { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
+  ...(hasSecret(req, origin) ? { update: await updateHello(), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
     }
     if (req.method === "POST" && url.pathname === "/v1/pair") {
       if (pairLockLevel > 0 && now() - pairLastFailureAt >= PAIR_LOCK_DECAY_MS) pairLockLevel = 0;
@@ -6415,6 +7050,13 @@ export function createBridge(opts: BridgeOptions = {}) {
         return json(res, 200, { ok: true });
       }
       if (req.method === "POST" && url.pathname === "/v1/turn") return handleTurn(req, res);
+      const liveRoute = /^\/v1\/turns\/([0-9a-f]{16})\/(events|input)$/.exec(url.pathname);
+      if (liveRoute) {
+        if (liveRoute[2] === "events" && req.method === "GET") return handleEvents(req, res, liveRoute[1]!, url);
+        if (liveRoute[2] === "input" && req.method === "POST") return handleInput(req, res, liveRoute[1]!);
+        res.setHeader("allow", liveRoute[2] === "events" ? "GET" : "POST");
+        return json(res, 405, { error: liveRoute[2] === "events" ? "Use GET." : "Use POST." });
+      }
       if (req.method === "POST" && url.pathname === "/v1/update") return handleUpdate(req, res);
       if (req.method === "POST" && url.pathname === "/v1/access") return handleAccess(req, res);
       if (req.method === "POST" && url.pathname === "/v1/turns") {
@@ -6430,6 +7072,7 @@ export function createBridge(opts: BridgeOptions = {}) {
             lastActivity: t.lastActivity,
             toolCalls: t.toolCalls,
             handoffs: t.handoffCount,
+            ...(t.live ? { live: true, lastSeq: t.live.log.last, background: t.live.bg.size } : {}),
             ...(t.images.length > 0 ? { images: t.images.length } : {}),
           })),
         });
@@ -6441,16 +7084,26 @@ export function createBridge(opts: BridgeOptions = {}) {
         } catch (e) {
           return json(res, (e as ErrLike).status ?? 400, { error: (e as ErrLike).message });
         }
-        if (typeof body.turnId !== "string") return json(res, 400, { error: BAD_REQUEST });
-        const t = turns.get(body.turnId);
+        const ref: string = typeof body.clientRef === "string" ? body.clientRef : "";
+        const byRef = body.turnId === undefined && typeof body.clientRef === "string";
+        if (typeof body.turnId !== "string" && !byRef) return json(res, 400, { error: BAD_REQUEST });
+        if (byRef && !CLIENT_REF.test(ref)) return json(res, 400, { error: "clientRef is not valid." });
+        const mine = callerKey(req);
+        const t = byRef ? [...turns.values()].find((x) => x.clientRef === ref && x.owner === mine && !x.parent && !x.closed) : turns.get(body.turnId as string);
         // Only the pairing that started the turn may cancel it; any other gets the same answer as an unknown turn.
-        if (!t || t.parent || t.closed || t.owner !== callerKey(req)) return json(res, 200, { cancelled: false });
+        if (!t || t.parent || t.closed || t.owner !== mine) {
+          // A Stop that arrives before its turn exists is kept, so the turn is refused when it comes (see cancelledRefs).
+          if (byRef) rememberCancelledRef(mine, ref);
+          return json(res, 200, { cancelled: false });
+        }
         t.cancelRequested = true;
         for (const h of t.handoffs) {
           h.closed = true;
           void stopChild(h.child);
         }
         logTurnStop("cancel", t.child?.pid);
+        if (t.live) t.live.pending = []; // Stop clears what was waiting to be sent
+        if (t.inputQueue) t.inputQueue.length = 0;
         void stopChild(t.child);
         return json(res, 200, { cancelled: true });
       }
@@ -6474,6 +7127,33 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       if (req.method === "POST" && url.pathname.startsWith("/v1/settings/")) return handleSettings(req, res, url.pathname);
       if (req.method === "POST" && url.pathname.startsWith("/v1/actions/")) return handleActions(req, res, url.pathname);
+      if (req.method === "POST" && url.pathname === "/v1/tool-claim") {
+        let body;
+        try {
+          body = await readBody(req);
+        } catch (e) {
+          return json(res, (e as ErrLike).status ?? 400, { error: (e as ErrLike).message });
+        }
+        if (typeof body.turnId !== "string" || typeof body.id !== "string" || typeof body.pageId !== "string" || !PAGE_ID.test(body.pageId)) return json(res, 400, { error: BAD_REQUEST });
+        const turn = turns.get(body.turnId);
+        const L = turn?.live;
+        const p = turn?.pending.get(body.id);
+        // The same owner rule as /v1/tool-result: another pairing's turn is answered like an unknown one. A turn without a tool context has no claims.
+        if (!turn || !L || !L.toolCtx || turn.owner !== callerKey(req) || !p) return json(res, 404, { error: "No such tool call is waiting." });
+        if (body.claimId !== undefined && !(typeof body.claimId === "string" && PAGE_ID.test(body.claimId))) return json(res, 400, { error: BAD_REQUEST });
+        const claimAnswer = () => json(res, 200, { toolContext: { principal: L.toolCtx!.principal, fields: L.toolCtx!.fields, userText: L.toolCtx!.userText }, texts: [...L.texts] });
+        // ONE page runs one call, once: a second claim (another page, or the same page with another claimId) never runs it twice.
+        // The one exception is the SAME page with the SAME claimId while the call is still pending: its answer was lost on the way, and it gets the same answer again (idempotent).
+        if (p.claimedBy !== undefined) {
+          if (body.claimId !== undefined && p.claimId === body.claimId && p.claimedBy === body.pageId) return claimAnswer();
+          return json(res, 409, { error: "This tool call is already taken by a page." });
+        }
+        p.claimedBy = body.pageId;
+        if (typeof body.claimId === "string") p.claimId = body.claimId;
+        // A page that claims without any stream open (its streams closed since) still has the grace to answer.
+        if ((L.pages.get(body.pageId)?.streams ?? 0) === 0) armPage(turn, body.pageId);
+        return claimAnswer();
+      }
       if (req.method === "POST" && url.pathname === "/v1/tool-result") {
         let body;
         try {
@@ -6488,6 +7168,8 @@ export function createBridge(opts: BridgeOptions = {}) {
         if (turn && turn.owner !== callerKey(req)) return json(res, 404, { error: "No such tool call is waiting." });
         if (turn && !p && turn.cancelled.has(body.id)) return json(res, 200, { ignored: true, reason: "cancelled" });
         if (!turn || !p) return json(res, 404, { error: "No such tool call is waiting." });
+        // A live turn with claims takes the answer only from the page that claimed the call; any other answer leaves the call waiting.
+        if (turn.live?.toolCtx && (typeof body.pageId !== "string" || body.pageId !== p.claimedBy)) return json(res, 409, { error: "This tool call was not claimed by this page." });
         turn.pending.delete(body.id);
         p.resolve({ text: typeof body.result === "string" ? body.result : JSON.stringify(body.result ?? null), isError: body.isError === true });
         return json(res, 200, { ok: true });
