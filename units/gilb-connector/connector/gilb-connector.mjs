@@ -323,6 +323,157 @@ export function isRepeatableCall(name, args) {
 export const MAX_HOPS_AT_ONCE = 4;
 /** The tools whose answer may open a hand-off. */
 const HAND_OFF_TOOLS = new Set(["run_named_role", "ask_agent_concept"]);
+// ResearchHandOff release A: the brief check. The run that gets the web must hold nothing private, so the brief is checked here before it is sent.
+export const RESEARCH_TOOL_NAME = "ask_agent_research";
+export const BRIEF_LIMITS = { question: 300, purpose: 200, items: 3, item: 100 };
+const BRIEF_FIELDS = new Set(["question", "purpose", "mustHave", "mustAvoid"]);
+const BRIEF_NOT_ONE_LINE = /[\p{C}\u{2028}\u{2029}]/u;
+function briefLine(value, field, max) {
+    if (typeof value !== "string" || value.trim() === "")
+        return { error: `${field} must be text.` };
+    const text = value.trim();
+    if (text.length > max)
+        return { error: `${field} may have at most ${max} characters.` };
+    if (BRIEF_NOT_ONE_LINE.test(text))
+        return { error: `${field} must be one line, without control or invisible characters.` };
+    return { text };
+}
+/** The same check as the server's parseBrief, on an object that is already parsed. */
+export function parseBriefArgs(args) {
+    if (!args || typeof args !== "object" || Array.isArray(args))
+        return { error: "The brief must be an object." };
+    const input = args;
+    for (const key of Object.keys(input)) {
+        if (!BRIEF_FIELDS.has(key))
+            return { error: "The brief has only question, purpose, mustHave and mustAvoid." };
+    }
+    const question = briefLine(input.question, "question", BRIEF_LIMITS.question);
+    if ("error" in question)
+        return question;
+    const purpose = briefLine(input.purpose, "purpose", BRIEF_LIMITS.purpose);
+    if ("error" in purpose)
+        return purpose;
+    const brief = { question: question.text, purpose: purpose.text };
+    for (const field of ["mustHave", "mustAvoid"]) {
+        const value = input[field];
+        if (value === undefined)
+            continue;
+        if (!Array.isArray(value) || value.length > BRIEF_LIMITS.items)
+            return { error: `${field} must be a list of at most ${BRIEF_LIMITS.items} items.` };
+        const items = [];
+        for (const item of value) {
+            const one = briefLine(item, field, BRIEF_LIMITS.item);
+            if ("error" in one)
+                return one;
+            items.push(one.text);
+        }
+        if (items.length > 0)
+            brief[field] = items;
+    }
+    return { brief };
+}
+export function briefText(brief) {
+    return [brief.question, brief.purpose, ...(brief.mustHave ?? []), ...(brief.mustAvoid ?? [])].join("\n");
+}
+export const BRIEF_COPY_MAX_HASHES = 500_000;
+export const BRIEF_FULL_TEXT = "Restart the connector to search again.";
+const BRIEF_WORD_RUN = 6;
+const BRIEF_EMAIL = /[^\s@<>()]+@[^\s@<>()]+\.[^\s@<>()]+/u;
+const BRIEF_WEB_ADDRESS = [
+    /\b[a-z][a-z0-9+.-]*:\/\/\S*/iu,
+    /\bwww\.\S+/iu,
+    /\b(?:urn|mailto|did):\S+/iu,
+    /\b[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+\/\S*/u,
+];
+function briefHash(s) {
+    return createHash("sha256").update(s).digest("hex").slice(0, 16);
+}
+function briefWords(text) {
+    return text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+/** A year (four digits, 1900 to 2099) is common knowledge, not a vault number. */
+function briefIsYear(digits) {
+    return digits.length === 4 && Number(digits) >= 1900 && Number(digits) <= 2099;
+}
+function briefRefusal(rule, words) {
+    return {
+        ok: false,
+        rule,
+        words,
+        message: `The brief was refused (${rule}): "${words}". Write it again in general words of your own: no text copied from a record, no address, no id and no number from a vault.`,
+    };
+}
+/** Remembers the answers the platform gave this chat, as hashes only, never text. */
+export class BriefCopyGuard {
+    maxHashes;
+    hashes = new Set();
+    isFull = false;
+    constructor(maxHashes = BRIEF_COPY_MAX_HASHES) {
+        this.maxHashes = maxHashes;
+    }
+    get size() {
+        return this.hashes.size;
+    }
+    get full() {
+        return this.isFull;
+    }
+    add(hash) {
+        if (this.isFull || this.hashes.has(hash))
+            return;
+        if (this.hashes.size >= this.maxHashes) {
+            this.isFull = true;
+            return;
+        }
+        this.hashes.add(hash);
+    }
+    remember(text) {
+        try {
+            const words = briefWords(text);
+            for (let i = 0; i + BRIEF_WORD_RUN <= words.length && !this.isFull; i++) {
+                this.add(briefHash(words.slice(i, i + BRIEF_WORD_RUN).join(" ")));
+            }
+            for (const digits of text.match(/\d{4,}/g) ?? []) {
+                if (this.isFull)
+                    break;
+                if (!briefIsYear(digits))
+                    this.add(briefHash(`n:${digits}`));
+            }
+        }
+        catch {
+            // remember never throws
+        }
+    }
+    check(brief) {
+        if (this.isFull)
+            return { ok: false, rule: "full", words: "", message: BRIEF_FULL_TEXT };
+        const text = briefText(brief);
+        const email = BRIEF_EMAIL.exec(text);
+        if (email)
+            return briefRefusal("email", email[0]);
+        for (const pattern of BRIEF_WEB_ADDRESS) {
+            const hit = pattern.exec(text);
+            if (hit)
+                return briefRefusal("web-address", hit[0]);
+        }
+        const digits = /\d{7,}/.exec(text);
+        if (digits)
+            return briefRefusal("digits", digits[0]);
+        const longWord = text.split(/\s+/).find((token) => token.length > 30);
+        if (longWord)
+            return briefRefusal("long-word", longWord);
+        for (const num of text.match(/\d{4,}/g) ?? []) {
+            if (!briefIsYear(num) && this.hashes.has(briefHash(`n:${num}`)))
+                return briefRefusal("number", num);
+        }
+        const words = briefWords(text);
+        for (let i = 0; i + BRIEF_WORD_RUN <= words.length; i++) {
+            const run = words.slice(i, i + BRIEF_WORD_RUN).join(" ");
+            if (this.hashes.has(briefHash(run)))
+                return briefRefusal("copied", run);
+        }
+        return { ok: true };
+    }
+}
 /** How many hand-off calls may wait for a free slot (FIFO). A call beyond that is refused. */
 export const HOP_QUEUE_MAX_WAITING = 12;
 /** How long one call may wait for a free slot before it is refused. */
