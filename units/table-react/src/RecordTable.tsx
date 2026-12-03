@@ -488,6 +488,8 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
   overscan = 12,
 }: RecordTableProps<R>) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  // The blank row's queue lives as long as this table does, whatever it draws (loading, narrow, no blank row).
+  const queue = useNewRowQueue(editing?.newRow);
   const columns: readonly TableColumn[] = useMemo(() => table?.columns ?? [], [table]);
   const data: TableRow<R>[] = useMemo(() => (loading || !table ? [] : table.rows), [loading, table]);
   const columnById = useMemo(() => new Map(columns.map((c) => [c.id, c])), [columns]);
@@ -991,7 +993,7 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
   const focusLinesFirst = " group-focus-visible:shadow-[inset_2px_0_0_var(--accent),inset_0_2px_0_var(--accent),inset_0_-2px_0_var(--accent)]";
 
   if (narrow) {
-    // The narrow list has no blank row yet (table view 4.1, batch B).
+    // The narrow list has no blank row yet (table view 4.1, batch B); the queue's lines and words are drawn here too.
     return (
       <div className="flex h-full min-h-0 flex-col bg-[var(--surface)]" data-testid="record-table" data-layout="list">
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto overscroll-y-contain" role="list" aria-label={label} aria-busy={skeleton || undefined}>
@@ -1062,7 +1064,9 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
               })}
             </div>
           )}
+          <PendingLines q={queue} as="listitem" height={narrowRowHeight / 2} />
         </div>
+        <QueueSaid q={queue} />
         {bar}
         {saves.machines}
       </div>
@@ -1137,6 +1141,7 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
                 ))}
               </div>
             ))}
+            <PendingLines q={queue} as="row" width={totalWidth} height={rowHeight} />
           </div>
         ) : (
           <>
@@ -1234,10 +1239,12 @@ export function RecordTable<R extends BaseRecord = BaseRecord>({
             })}
           </div>
           {/* The blank row is outside the virtualised list, directly after it in the same scrolling box, so no scroll position removes it. */}
-          {blankRow ? <NewRowLine newRow={blankRow} template={template} width={totalWidth} height={rowHeight} rowIndex={rows.length + 2} columnCount={columns.length} frozenCell={frozenCell} cellBase={cellBase} /> : null}
+          <PendingLines q={queue} as="row" width={totalWidth} height={rowHeight} />
+          {blankRow ? <NewRowLine newRow={blankRow} q={queue} template={template} width={totalWidth} height={rowHeight} rowIndex={rows.length + 2} columnCount={columns.length} frozenCell={frozenCell} cellBase={cellBase} /> : null}
           </>
         )}
       </div>
+      <QueueSaid q={queue} />
       {bar}
       {saves.machines}
     </div>
@@ -1253,29 +1260,30 @@ interface QueuedName {
   message: string | null;
 }
 let entrySeq = 0;
-/** Lines drawn for entries not yet done; the rest are one line "and N more". */
-const MAX_PENDING_LINES = 5;
+/** Waiting entries drawn as lines; the rest are one line "and N more". Refused entries and the one being saved are always drawn. */
+const MAX_WAITING_LINES = 5;
+
+interface NewRowQueue {
+  readonly entries: readonly QueuedName[];
+  /** The text typed in the box, kept here so a table that is only loading (the box not drawn for a moment) does not lose it. */
+  readonly textRef: { current: string };
+  readonly canSend: boolean;
+  readonly said: { polite: string; alert: string };
+  commit: () => boolean;
+  retry: (q: QueuedName) => void;
+  remove: (q: QueuedName) => void;
+  /** Ref callback of the box: remembers whether it held the focus when it went away, and gives the focus back (only from the page body). */
+  attachInput: (el: HTMLInputElement | null) => void;
+}
 
 /**
- * The blank row under the last row (`TableEditing.newRow`). One text input in the Name column's place. Enter or Tab with a name puts it in
- * a queue and clears the input at once; the input is never read-only and keeps the focus, so no key is refused because something is being
- * saved. The queue calls the host's `create(name, { entry })` one at a time, in the order typed. Each entry not yet done is drawn as its
- * own line between the last row and this row (at most five, then "and N more"): "Waiting…", "Saving…", or its refusal with "Try again"
- * and "Remove"; a refusal does not stop the entries after it. A success removes the line (the row comes with the host's re-read) and is
- * said in a live region; the focus is not moved. The text is only ever an input value or a text node.
+ * The queue of names typed in the blank row. It lives as long as the RecordTable does (a loading table, the narrow layout or a blank row
+ * that is not drawn for a moment do not end it); `NewRowLine` and `PendingLines` only draw it. It sends one name at a time, in the
+ * order typed, and only while the host gives a `newRow` with no `disabledReason`. When the RecordTable itself goes away the entry being
+ * saved finishes (if it then fails, its name is handed to `onUnsent` in a second call), and the names not sent or refused are handed
+ * to `onUnsent`, once, in the order typed.
  */
-function NewRowLine(props: {
-  newRow: NonNullable<TableEditing["newRow"]>;
-  template: string;
-  width: number;
-  height: number;
-  rowIndex: number;
-  columnCount: number;
-  frozenCell: string;
-  cellBase: string;
-}) {
-  const { newRow } = props;
-  const [text, setText] = useState("");
+function useNewRowQueue(newRow: TableEditing["newRow"] | undefined): NewRowQueue {
   const [, rerender] = useState(0);
   const [said, setSaid] = useState<{ polite: string; alert: string }>({ polite: "", alert: "" });
   const textRef = useRef("");
@@ -1283,38 +1291,54 @@ function NewRowLine(props: {
   const running = useRef(false);
   const alive = useRef(true);
   const hostRef = useRef(newRow);
-  hostRef.current = newRow;
+  if (newRow) hostRef.current = newRow;
+  const canSend = !!newRow && !newRow.disabledReason;
+  const sendRef = useRef(canSend);
+  sendRef.current = canSend;
+  const currentRef = useRef(newRow);
+  currentRef.current = newRow;
   const redraw = () => rerender((n) => n + 1);
+  // What was said is not kept on the page: both regions are emptied after a few seconds (an alert element is present only while it has words).
+  const saidTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const say = (next: Partial<{ polite: string; alert: string }>) => {
+    setSaid((s) => ({ ...s, ...next }));
+    if (saidTimer.current) clearTimeout(saidTimer.current);
+    saidTimer.current = setTimeout(() => {
+      if (alive.current) setSaid({ polite: "", alert: "" });
+    }, 6000);
+  };
+  const handOver = (names: string[]) => {
+    const onUnsent = hostRef.current?.onUnsent;
+    if (names.length === 0 || !onUnsent) return;
+    try {
+      onUnsent(names);
+    } catch {
+      /* the host's own callback failing is not the table's */
+    }
+  };
   useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
-      // The entry being saved finishes (it is already with the host); the others are not sent into another table: they go to the host's
-      // `onUnsent`, once, and without it they are dropped.
+      if (saidTimer.current) clearTimeout(saidTimer.current);
       const left = queue.current.filter((q) => q.state !== "saving").map((q) => q.name);
       queue.current = [];
-      const onUnsent = hostRef.current.onUnsent;
-      if (left.length > 0 && onUnsent) {
-        try {
-          onUnsent(left);
-        } catch {
-          /* the host's own callback failing is not the table's */
-        }
-      }
+      handOver(left);
     };
   }, []);
 
-  /** Sends the first waiting entry, if none is being saved; goes on to the next when it ends. */
+  /** Sends the first waiting entry, if none is being saved and the host allows it; goes on to the next when it ends. */
   const pump = () => {
-    if (running.current || !alive.current) return;
+    if (running.current || !alive.current || !sendRef.current) return;
     const next = queue.current.find((q) => q.state === "waiting");
-    if (!next) return;
+    const host = currentRef.current;
+    if (!next || !host) return;
     running.current = true;
     next.state = "saving";
     redraw();
     let made: Promise<void>;
     try {
-      made = Promise.resolve(hostRef.current.create(next.name, { entry: next.entry }));
+      made = Promise.resolve(host.create(next.name, { entry: next.entry }));
     } catch (e) {
       made = Promise.reject(e);
     }
@@ -1323,28 +1347,36 @@ function NewRowLine(props: {
         running.current = false;
         if (!alive.current) return;
         queue.current = queue.current.filter((q) => q !== next);
-        setSaid((s) => ({ ...s, polite: `\u201C${next.name}\u201D added.` }));
+        say({ polite: `“${next.name}” added.` });
         redraw();
         pump();
       },
       (e: unknown) => {
         running.current = false;
-        if (!alive.current) return;
+        // The table is gone: nobody is left to read a line, so the name goes to the host.
+        if (!alive.current) {
+          handOver([next.name]);
+          return;
+        }
         next.state = "error";
         next.message = e instanceof Error && e.message ? e.message : "The record could not be added";
-        setSaid((s) => ({ ...s, alert: `\u201C${next.name}\u201D was not added: ${next.message}` }));
+        say({ alert: `“${next.name}” was not added: ${next.message}` });
         redraw();
         pump();
       },
     );
   };
-  /** The person committed what is in the box: the name goes in the queue and the box is empty at once. */
+  // The host gives its blank row back (or lifts its reason): what waited goes on.
+  useEffect(() => {
+    if (canSend) pump();
+  }, [canSend]);
+
   const commit = (): boolean => {
     const name = blankRowName(textRef.current);
     if (name === "") return false;
     queue.current.push({ entry: `new-row-${++entrySeq}`, name, state: "waiting", message: null });
     textRef.current = "";
-    setText("");
+    redraw();
     pump();
     return true;
   };
@@ -1357,78 +1389,153 @@ function NewRowLine(props: {
     pump();
   };
   const remove = (q: QueuedName) => {
+    if (q.state === "saving") return;
     queue.current = queue.current.filter((x) => x !== q);
     redraw();
   };
+  const hadFocus = useRef(false);
+  const boxRef = useRef<HTMLInputElement | null>(null);
+  const attachInput = useCallback((el: HTMLInputElement | null) => {
+    if (el === null) {
+      const gone = boxRef.current;
+      if (gone && typeof document !== "undefined" && document.activeElement === gone) hadFocus.current = true;
+      boxRef.current = null;
+      return;
+    }
+    boxRef.current = el;
+    if (hadFocus.current) {
+      hadFocus.current = false;
+      const a = document.activeElement;
+      if (!a || a === document.body || a === document.documentElement) el.focus();
+    }
+  }, []);
+  return { entries: queue.current, textRef, canSend, said, commit, retry, remove, attachInput };
+}
 
-  const entries = queue.current;
-  const drawn = entries.slice(0, MAX_PENDING_LINES);
-  const more = entries.length - drawn.length;
-  const rowState = entries.some((q) => q.state !== "error") ? "saving" : entries.length > 0 ? "error" : "idle";
+/** The entries to draw: every refused one, the one being saved, and the first five waiting ones; the rest are counted. Queue order. */
+function linesOf(entries: readonly QueuedName[]): { drawn: QueuedName[]; more: number } {
+  let waiting = 0;
+  const drawn = entries.filter((q) => {
+    if (q.state !== "waiting") return true;
+    waiting++;
+    return waiting <= MAX_WAITING_LINES;
+  });
+  return { drawn, more: Math.max(0, waiting - MAX_WAITING_LINES) };
+}
+
+/**
+ * The lines of the queue's entries not yet done, each its own line: "Waiting…", "Saving…", or its refusal with "Try again" and "Remove".
+ * Drawn in every layout (the grid, the loading skeleton and the narrow list), with or without the blank row, because a refusal must be
+ * seen. While the host gives no blank row (or a reason against one), a waiting line offers "Remove". The names are text nodes.
+ */
+function PendingLines(props: { q: NewRowQueue; as: "row" | "listitem"; width?: number; height: number }) {
+  const { q } = props;
+  const { drawn, more } = linesOf(q.entries);
+  if (drawn.length === 0 && more === 0) return null;
   const lineClass = "flex items-center gap-2 border-b border-[var(--line-2)] px-2 text-[12.5px]";
+  const style = { ...(props.width ? { width: props.width } : {}), minHeight: props.height };
+  const inner = props.as === "row" ? ({ role: "gridcell" } as const) : {};
   return (
     <>
-      {drawn.map((q) => (
-        <div key={q.entry} role="row" data-testid="table-new-row-pending" data-state={q.state} data-entry={q.entry} className={lineClass} style={{ width: props.width, minHeight: props.height }}>
-          <div role="gridcell" className="flex min-w-0 flex-1 items-center gap-2">
-            <span data-testid="table-new-row-pending-name" className="min-w-0 truncate text-[var(--ink)]" title={q.name}>{q.name}</span>
-            {q.state === "error" ? (
+      {drawn.map((e) => (
+        <div key={e.entry} role={props.as} data-testid="table-new-row-pending" data-state={e.state} data-entry={e.entry} className={lineClass} style={style}>
+          <div {...inner} className="flex min-w-0 flex-1 items-center gap-2">
+            <span data-testid="table-new-row-pending-name" className="min-w-0 truncate text-[var(--ink)]" title={e.name}>{e.name}</span>
+            {e.state === "error" ? (
               <>
-                <span data-testid="table-new-row-pending-message" className="min-w-0 truncate text-[var(--bad,#9c4438)]" title={q.message ?? ""}>{q.message}</span>
-                <button type="button" data-testid="table-new-row-retry" className="flex-none underline" onClick={() => retry(q)}>Try again</button>
-                <button type="button" data-testid="table-new-row-remove" className="flex-none underline" onClick={() => remove(q)}>Remove</button>
+                <span data-testid="table-new-row-pending-message" className="min-w-0 truncate text-[var(--bad,#9c4438)]" title={e.message ?? ""}>{e.message}</span>
+                <button type="button" data-testid="table-new-row-retry" className="flex-none underline" onClick={() => q.retry(e)}>Try again</button>
+                <button type="button" data-testid="table-new-row-remove" className="flex-none underline" onClick={() => q.remove(e)}>Remove</button>
               </>
             ) : (
-              <span data-testid="table-new-row-pending-state" className="flex-none text-[var(--ink-soft)]">{q.state === "saving" ? "Saving…" : "Waiting…"}</span>
+              <>
+                <span data-testid="table-new-row-pending-state" className="flex-none text-[var(--ink-soft)]">{e.state === "saving" ? "Saving…" : "Waiting…"}</span>
+                {e.state === "waiting" && !q.canSend ? (
+                  <button type="button" data-testid="table-new-row-remove" className="flex-none underline" onClick={() => q.remove(e)}>Remove</button>
+                ) : null}
+              </>
             )}
           </div>
         </div>
       ))}
       {more > 0 ? (
-        <div role="row" data-testid="table-new-row-more" className={lineClass + " text-[var(--ink-soft)]"} style={{ width: props.width, minHeight: props.height }}>
-          <div role="gridcell">{`and ${more} more`}</div>
+        <div role={props.as} data-testid="table-new-row-more" className={lineClass + " text-[var(--ink-soft)]"} style={style}>
+          <div {...inner}>{`and ${more} more`}</div>
         </div>
       ) : null}
-      <div role="row" aria-rowindex={props.rowIndex} data-testid="table-new-row" data-state={rowState} className="grid border-b border-[var(--line-2)]" style={{ gridTemplateColumns: props.template, width: props.width, height: props.height }}>
-        <div role="gridcell" aria-colindex={1} className={props.cellBase + " flex-col items-stretch justify-center " + props.frozenCell}>
-          <input
-            type="text"
-            data-testid="table-new-row-name"
-            aria-label="New record name"
-            placeholder={newRow.placeholder ?? "Add a record"}
-            value={text}
-            className="h-[28px] w-full min-w-0 bg-transparent px-1 text-[13px] text-[var(--ink)] outline-none placeholder:text-[var(--ink-faint)]"
-            onChange={(e) => {
-              textRef.current = e.target.value;
-              setText(e.target.value);
-            }}
-            onKeyDown={(e) => {
-              // Keys typed here are never the grid's (no cell selection, no row opened by Space).
-              e.stopPropagation();
-              if (e.nativeEvent.isComposing) return;
-              if (e.key === "Enter") {
-                e.preventDefault();
-                // A key held down repeats Enter: that is one press, not many records.
-                if (!e.repeat) commit();
-              } else if (e.key === "Tab" && !e.shiftKey) {
-                if (blankRowName(textRef.current) === "") return;
-                e.preventDefault();
-                if (!e.repeat) commit();
-              } else if (e.key === "Escape") {
-                textRef.current = "";
-                setText("");
-              }
-            }}
-          />
-          {/* Said once to a screen reader, and not drawn: the lines above carry the same words for the eye. */}
-          <span className="sr-only" role="status" aria-live="polite" data-testid="table-new-row-said">{said.polite}</span>
-          <span className="sr-only" role="alert" data-testid="table-new-row-alert">{said.alert}</span>
-        </div>
-        {Array.from({ length: Math.max(0, props.columnCount - 1) }, (_, i) => (
-          <div key={i} role="gridcell" aria-colindex={i + 2} className="border-r border-[var(--line-2)]" />
-        ))}
-      </div>
     </>
+  );
+}
+
+/** What the queue says to a screen reader, once: a success politely, a refusal as an alert. Not drawn. Outside the grid, in every layout. */
+function QueueSaid(props: { q: NewRowQueue }) {
+  return (
+    <>
+      <span className="sr-only" role="status" aria-live="polite" data-testid="table-new-row-said">{props.q.said.polite}</span>
+      {props.q.said.alert ? <span className="sr-only" role="alert" data-testid="table-new-row-alert">{props.q.said.alert}</span> : null}
+    </>
+  );
+}
+
+/**
+ * The blank row under the last row (`TableEditing.newRow`). One text input in the Name column's place. Enter or Tab with a name puts it in
+ * the queue (`useNewRowQueue`) and clears the input at once; the input is never read-only and keeps the focus, so no key is refused because
+ * something is being saved. The text is only ever an input value; what is typed and not sent is kept by the queue, so a table that is
+ * loading for a moment does not lose it.
+ */
+function NewRowLine(props: {
+  newRow: NonNullable<TableEditing["newRow"]>;
+  q: NewRowQueue;
+  template: string;
+  width: number;
+  height: number;
+  rowIndex: number;
+  columnCount: number;
+  frozenCell: string;
+  cellBase: string;
+}) {
+  const { newRow, q } = props;
+  const [text, setTextState] = useState(q.textRef.current);
+  const setText = (t: string) => {
+    q.textRef.current = t;
+    setTextState(t);
+  };
+  const busy = q.entries.some((e) => e.state !== "error");
+  const rowState = busy ? "saving" : q.entries.length > 0 ? "error" : "idle";
+  return (
+    <div role="row" aria-rowindex={props.rowIndex} data-testid="table-new-row" data-state={rowState} className="grid border-b border-[var(--line-2)]" style={{ gridTemplateColumns: props.template, width: props.width, height: props.height }}>
+      <div role="gridcell" aria-colindex={1} className={props.cellBase + " flex-col items-stretch justify-center " + props.frozenCell}>
+        <input
+          ref={q.attachInput}
+          type="text"
+          data-testid="table-new-row-name"
+          aria-label="New record name"
+          placeholder={newRow.placeholder ?? "Add a record"}
+          value={text}
+          className="h-[28px] w-full min-w-0 bg-transparent px-1 text-[13px] text-[var(--ink)] outline-none placeholder:text-[var(--ink-faint)]"
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            // Keys typed here are never the grid's (no cell selection, no row opened by Space).
+            e.stopPropagation();
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === "Enter") {
+              e.preventDefault();
+              // A key held down repeats Enter: that is one press, not many records.
+              if (!e.repeat && q.commit()) setTextState("");
+            } else if (e.key === "Tab" && !e.shiftKey) {
+              if (blankRowName(q.textRef.current) === "") return;
+              e.preventDefault();
+              if (!e.repeat && q.commit()) setTextState("");
+            } else if (e.key === "Escape") {
+              setText("");
+            }
+          }}
+        />
+      </div>
+      {Array.from({ length: Math.max(0, props.columnCount - 1) }, (_, i) => (
+        <div key={i} role="gridcell" aria-colindex={i + 2} className="border-r border-[var(--line-2)]" />
+      ))}
+    </div>
   );
 }
 

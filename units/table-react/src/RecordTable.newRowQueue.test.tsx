@@ -220,13 +220,16 @@ describe("table-react 0.10.0: names typed in the blank row are queued (T46-14)",
     expect(onUnsent).toHaveBeenCalledTimes(1);
   });
 
-  test("Q4b the blank row going away (newRow removed) hands the waiting names over the same way; without onUnsent they are dropped and nothing throws", async () => {
+  // 0.10.1: the blank row going away no longer ends the queue (only the RecordTable going away does); see L3.
+  test("Q4b without onUnsent the names are dropped when the table goes and nothing throws; newRow removed is not the table going", async () => {
     const h = host({ hold: true });
     const onUnsent = vi.fn();
-    const v = mount({ create: h.create, onUnsent } as Newrow);
+    const v = mountX({ newRow: { create: h.create, onUnsent } });
     add("Ann");
     add("Bob");
-    v.again(null);
+    v.show({ newRow: null });
+    expect(onUnsent).not.toHaveBeenCalled();
+    v.unmount();
     expect(onUnsent).toHaveBeenCalledWith(["Bob"]);
     cleanup();
     const h2 = host({ hold: true });
@@ -260,15 +263,17 @@ describe("table-react 0.10.0: names typed in the blank row are queued (T46-14)",
     expect(lines()[1]!.textContent).toContain(html2);
   });
 
-  test("Q6 twelve names: five lines and 'and 7 more'", async () => {
+  // 0.10.1: the cap of five counts only the waiting ones; the one being saved is always drawn (was: 5 lines and "and 7 more").
+  test("Q6 twelve names: the one saving and five waiting are drawn, and 'and 6 more'", async () => {
     const h = host({ hold: true });
     mount({ create: h.create });
     for (let i = 1; i <= 12; i++) add(`N${i}`);
-    expect(lines()).toHaveLength(5);
+    expect(lines()).toHaveLength(6);
     const more = screen.getByTestId("table-new-row-more");
-    expect(more.textContent).toBe("and 7 more");
+    expect(more.textContent).toBe("and 6 more");
     expect(lineTexts()[0]).toContain("N1");
-    expect(lineTexts()[4]).toContain("N5");
+    expect(lines()[0]!.getAttribute("data-state")).toBe("saving");
+    expect(lineTexts()[5]).toContain("N6");
   });
 
   test("Q7 a double Enter on one name is one record; key auto-repeat of Enter does nothing; the same name typed twice is two records", async () => {
@@ -339,6 +344,17 @@ describe("table-react 0.10.0: names typed in the blank row are queued (T46-14)",
     expect(alerts).toContain("“Bob” was not added: Name taken");
   });
 
+  test("Q11b what was said is emptied after a few seconds; the alert element exists only while it has words", async () => {
+    const h = host({ ms: 5, refuse: () => "No" });
+    mount({ create: h.create });
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    add("Bob");
+    await flush(20);
+    expect(document.querySelector('[role="alert"]')).not.toBeNull();
+    await flush(7000);
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+  });
+
   test("Q12 a refused line has named Try again and Remove buttons; Remove drops it, the next names go on", async () => {
     const h = host({ ms: 5, refuse: (name) => (name === "Ann" ? "No" : null) });
     mount({ create: h.create });
@@ -402,5 +418,221 @@ describe("table-react 0.10.0: names typed in the blank row are queued (T46-14)",
     enter();
     expect(h.calls).toEqual([]);
     expect(lines()).toHaveLength(0);
+  });
+});
+
+// ---- 0.10.1: the queue lives as long as the RecordTable does, not the blank row ----
+interface View {
+  table?: typeof table | null;
+  loading?: boolean;
+  narrow?: boolean;
+  newRow?: Newrow | null;
+}
+function mountX(first: View) {
+  const el = (v: View) => (
+    <RecordTable
+      table={v.table === undefined ? table : v.table}
+      loading={v.loading ?? false}
+      onOpenRow={() => undefined}
+      narrow={v.narrow ?? false}
+      label="Garment stock lines"
+      editing={{ write: async () => undefined, ...(v.newRow ? { newRow: v.newRow } : {}) }}
+    />
+  );
+  let current = first;
+  const view = render(el(current));
+  return { ...view, show: (next: View) => { current = { ...current, ...next }; view.rerender(el(current)); } };
+}
+const boxText = () => (screen.queryByTestId("table-new-row-name") as HTMLInputElement | null)?.value;
+
+describe("table-react 0.10.1: a loading table, a narrow flip or a missing blank row does not end the queue (T46-14 review)", () => {
+  test("L1 the table is null for 300 ms with three names waiting and 'An' half typed: three creates in order, 'An' still there, no onUnsent", async () => {
+    const h = host({ ms: 100 });
+    const onUnsent = vi.fn();
+    const v = mountX({ newRow: { create: h.create, onUnsent } });
+    add("Ann");
+    add("Bob");
+    add("Cy");
+    typeName("An");
+    v.show({ table: null });
+    expect(screen.queryByTestId("table-new-row-name")).toBeNull();
+    expect(lines().length).toBeGreaterThan(0);
+    await flush(300);
+    v.show({ table: table });
+    expect(h.calls.map((c) => c.name)).toEqual(["Ann", "Bob", "Cy"]);
+    expect(boxText()).toBe("An");
+    expect(onUnsent).not.toHaveBeenCalled();
+    expect(lines()).toHaveLength(0);
+  });
+
+  test("L1b the same with loading true", async () => {
+    const h = host({ ms: 50 });
+    const onUnsent = vi.fn();
+    const v = mountX({ newRow: { create: h.create, onUnsent } });
+    add("Ann");
+    add("Bob");
+    typeName("An");
+    v.show({ loading: true });
+    await flush(200);
+    v.show({ loading: false });
+    expect(h.calls.map((c) => c.name)).toEqual(["Ann", "Bob"]);
+    expect(boxText()).toBe("An");
+    expect(onUnsent).not.toHaveBeenCalled();
+  });
+
+  test("L2 the layout flips to narrow and back: the queue goes on, its lines are drawn in the list, the text is back", async () => {
+    const h = host({ ms: 100 });
+    const onUnsent = vi.fn();
+    const v = mountX({ newRow: { create: h.create, onUnsent } });
+    add("Ann");
+    add("Bob");
+    typeName("An");
+    v.show({ narrow: true });
+    expect(screen.queryByTestId("table-new-row-name")).toBeNull();
+    expect(lines().length).toBe(2);
+    expect(lines()[0]!.getAttribute("role")).toBe("listitem");
+    await flush(300);
+    expect(h.calls.map((c) => c.name)).toEqual(["Ann", "Bob"]);
+    v.show({ narrow: false });
+    expect(boxText()).toBe("An");
+    expect(onUnsent).not.toHaveBeenCalled();
+  });
+
+  test("L2b a refusal while narrow is seen, with its message and buttons", async () => {
+    const h = host({ ms: 10, refuse: () => "Name taken" });
+    // No blank row is drawn in the narrow list, so the name is typed before the flip.
+    const v = mountX({ newRow: { create: h.create } });
+    add("Ann");
+    v.show({ narrow: true });
+    await flush(50);
+    const line = lines()[0]!;
+    expect(line.getAttribute("data-state")).toBe("error");
+    expect(line.textContent).toContain("Name taken");
+    expect(within(line).getByTestId("table-new-row-retry")).toBeTruthy();
+    expect(within(line).getByTestId("table-new-row-remove")).toBeTruthy();
+  });
+
+  test("L3 newRow removed and back: nothing is sent meanwhile, the lines say Waiting… with Remove, and it goes on when the row is back", async () => {
+    const h = host({ hold: true });
+    const onUnsent = vi.fn();
+    const nr: Newrow = { create: h.create, onUnsent };
+    const v = mountX({ newRow: nr });
+    add("Ann");
+    add("Bob");
+    add("Cy");
+    v.show({ newRow: null });
+    await act(async () => { h.held[0]!.resolve(); });
+    await flush(50);
+    expect(h.calls.map((c) => c.name)).toEqual(["Ann"]);
+    const waiting = lines();
+    expect(waiting.map((l) => l.getAttribute("data-state"))).toEqual(["waiting", "waiting"]);
+    expect(within(waiting[0]!).getByTestId("table-new-row-remove")).toBeTruthy();
+    v.show({ newRow: nr });
+    await flush(5);
+    expect(h.calls.map((c) => c.name)).toEqual(["Ann", "Bob"]);
+    expect(onUnsent).not.toHaveBeenCalled();
+  });
+
+  test("L3b a disabledReason for good: the same, and Remove drops a waiting name", async () => {
+    const h = host({ hold: true });
+    const v = mountX({ newRow: { create: h.create } });
+    add("Ann");
+    add("Bob");
+    v.show({ newRow: { create: h.create, disabledReason: "This vault is read-only" } });
+    await act(async () => { h.held[0]!.resolve(); });
+    await flush(50);
+    expect(h.calls.map((c) => c.name)).toEqual(["Ann"]);
+    fireEvent.click(within(lines()[0]!).getByTestId("table-new-row-remove"));
+    expect(lines()).toHaveLength(0);
+  });
+
+  test("L4 the RecordTable goes away with one in flight and two waiting: the two go to onUnsent; the one in flight fails later: its name goes in a second call", async () => {
+    const h = host({ hold: true, refuse: (name) => (name === "Ann" ? "Boom" : null) });
+    const onUnsent = vi.fn();
+    const v = mountX({ newRow: { create: h.create, onUnsent } });
+    add("Ann");
+    add("Bob");
+    add("Cy");
+    v.unmount();
+    expect(onUnsent).toHaveBeenCalledTimes(1);
+    expect(onUnsent).toHaveBeenLastCalledWith(["Bob", "Cy"]);
+    await act(async () => { h.held[0]!.resolve(); });
+    await flush(20);
+    expect(onUnsent).toHaveBeenCalledTimes(2);
+    expect(onUnsent).toHaveBeenLastCalledWith(["Ann"]);
+    expect(h.calls.map((c) => c.name)).toEqual(["Ann"]);
+  });
+
+  test("L4b the one in flight succeeds after the RecordTable is gone: nothing more is handed over", async () => {
+    const h = host({ hold: true });
+    const onUnsent = vi.fn();
+    const v = mountX({ newRow: { create: h.create, onUnsent } });
+    add("Ann");
+    v.unmount();
+    await act(async () => { h.held[0]!.resolve(); });
+    await flush(20);
+    expect(onUnsent).not.toHaveBeenCalled();
+  });
+
+  test("L5 eight names, six refused: all six refused lines are drawn, with message and buttons, and no 'and N more'", async () => {
+    const h = host({ ms: 1, refuse: (name) => (["N2", "N3", "N4", "N5", "N6", "N7"].includes(name) ? `No ${name}` : null) });
+    mountX({ newRow: { create: h.create } });
+    for (let i = 1; i <= 8; i++) add(`N${i}`);
+    await flush(100);
+    expect(h.calls).toHaveLength(8);
+    expect(lines()).toHaveLength(6);
+    expect(screen.queryByTestId("table-new-row-more")).toBeNull();
+    for (const l of lines()) {
+      expect(l.getAttribute("data-state")).toBe("error");
+      expect(within(l).getByTestId("table-new-row-retry")).toBeTruthy();
+      expect(within(l).getByTestId("table-new-row-remove")).toBeTruthy();
+    }
+  });
+
+  test("L5b refused lines stay drawn while more than five are waiting; the order is the queue's", async () => {
+    let n = 0;
+    const held: (() => void)[] = [];
+    const create: Newrow["create"] = () => {
+      n++;
+      if (n === 1) return Promise.reject(new Error("No"));
+      return new Promise<void>((r) => held.push(r));
+    };
+    mountX({ newRow: { create } });
+    add("Bad");
+    await flush(5);
+    for (let i = 1; i <= 9; i++) add(`W${i}`);
+    expect(lineTexts()[0]).toContain("Bad");
+    expect(lines()[0]!.getAttribute("data-state")).toBe("error");
+    expect(lines()[1]!.getAttribute("data-state")).toBe("saving");
+    expect(lines()).toHaveLength(1 + 1 + 5);
+    expect(screen.getByTestId("table-new-row-more").textContent).toBe("and 3 more");
+  });
+
+  test("L6 after a loading flash the focus is back in the box only if it was there and is on the page body now", async () => {
+    const h = host({ hold: true });
+    const v = mountX({ newRow: { create: h.create } });
+    act(() => input().focus());
+    v.show({ table: null });
+    v.show({ table });
+    expect(document.activeElement).toBe(input());
+    const other = document.createElement("button");
+    document.body.appendChild(other);
+    other.focus();
+    v.show({ table: null });
+    v.show({ table });
+    expect(document.activeElement).toBe(other);
+    other.remove();
+    v.show({ table: null });
+    v.show({ table });
+    expect(document.activeElement).not.toBe(input());
+  });
+
+  test("L7 the half-typed text survives a loading flash with nothing queued", () => {
+    const h = host({ hold: true });
+    const v = mountX({ newRow: { create: h.create } });
+    typeName("Half");
+    v.show({ table: null });
+    v.show({ table });
+    expect(boxText()).toBe("Half");
   });
 });
