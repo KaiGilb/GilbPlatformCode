@@ -377,11 +377,11 @@ export function isRepeatableCall(name: string, args: unknown): boolean {
 }
 /** How many hand-offs may run at once. */
 export const MAX_HOPS_AT_ONCE = 4;
-/** The tools whose answer may open a hand-off. */
-const HAND_OFF_TOOLS: ReadonlySet<string> = new Set(["run_named_role", "ask_agent_concept"]);
 
 // ResearchHandOff release A: the brief check. The run that gets the web must hold nothing private, so the brief is checked here before it is sent.
 export const RESEARCH_TOOL_NAME = "ask_agent_research";
+/** The tools whose answer may open a hand-off. */
+const HAND_OFF_TOOLS: ReadonlySet<string> = new Set(["run_named_role", "ask_agent_concept", RESEARCH_TOOL_NAME]);
 export const BRIEF_LIMITS = { question: 300, purpose: 200, items: 3, item: 100 } as const;
 export type ResearchBrief = { question: string; purpose: string; mustHave?: string[]; mustAvoid?: string[] };
 
@@ -530,6 +530,21 @@ export class BriefCopyGuard {
     return { ok: true };
   }
 }
+/** The server's research offer, kept only when it is an object with v exactly 1 and a tool named ask_agent_research. Anything else is no offer. */
+function readResearch(value: unknown): { v: 1; tool: ToolSpec } | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const row = value as { v?: unknown; tool?: unknown };
+  if (row.v !== 1) return undefined;
+  const tool = asTool(row.tool);
+  if (!tool || tool.name !== RESEARCH_TOOL_NAME) return undefined;
+  return { v: 1, tool };
+}
+
+/** Whether ask_agent_research is listed and may be called: the server offered it, this is the parent process, the runner is Claude Code, and the person did not switch it off. */
+export function researchOffered(input: { research: unknown; hopMode: boolean; hopCli: HopCli; noWeb: boolean }): boolean {
+  return readResearch(input.research) !== undefined && !input.hopMode && input.hopCli === "claude" && !input.noWeb;
+}
+
 // ResearchHandOff release A: open_page. Opens one public page, only an address this run's WebSearch returned, and never a private or local address.
 
 // The address rules below are copied from the platform's own outbound-fetch guard (src/net/safe-fetch.ts) and kept the same in behaviour.
@@ -1476,6 +1491,8 @@ interface McpTool {
 interface Ctx {
   system: string;
   tools: ToolSpec[];
+  /** The server's research offer (v 1, the tool). Never part of `tools`. */
+  research?: { v: 1; tool: ToolSpec };
 }
 
 interface SessionCred {
@@ -1550,6 +1567,8 @@ export interface StartOptions {
   selfFile?: string;
   /** Model name passed to a hand-off's `claude -p` as --model. Unset: no --model. */
   hopModel?: string;
+  /** Do not offer ask_agent_research. GILB_NO_WEB=1 in the env does the same. */
+  noWeb?: boolean;
   /** Extra folders gilbplatform_upload_file may read from, besides the working directory. */
   uploadRoots?: readonly string[];
   /** The working directory gilbplatform_upload_file reads from. Default: process.cwd(). */
@@ -1589,6 +1608,8 @@ interface HopShape {
   tools: unknown[];
   role: string;
   answer: Record<string, unknown>;
+  via?: unknown;
+  web?: unknown;
 }
 
 export class CliError extends Error {
@@ -1621,6 +1642,8 @@ export interface CliOptions {
   hopDeadline: number | undefined;
   uploadRoots: string[];
   hopModel: string | undefined;
+  /** No web search through ask_agent_research (--no-web, or GILB_NO_WEB=1). */
+  noWeb: boolean;
   progressEveryMs: number;
   help: boolean;
 }
@@ -2624,6 +2647,7 @@ const KNOWN_FLAGS = new Set([
   "--upload-root",
   "--hop-model",
   "--progress-ms",
+  "--no-web",
   "--as",
   "--name",
   "--help",
@@ -2650,6 +2674,7 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
       hopDeadline: undefined,
       uploadRoots: [],
       hopModel: undefined,
+      noWeb: false,
       progressEveryMs: PROGRESS_EVERY_MS,
       help: true,
     };
@@ -2728,13 +2753,14 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
     hopDeadline,
     uploadRoots: flagValues(argv, "--upload-root").map((dir) => dir.trim()).filter((dir) => dir !== ""),
     hopModel,
+    noWeb: argv.includes("--no-web") || env.GILB_NO_WEB === "1",
     progressEveryMs,
     help: false,
   };
 }
 
 function helpText(): string {
-  return `Usage: node gilb-connector.mjs [--as ai|me] [--name DISPLAY] [--agent NAME] [--origin URL] [--vault ID]... [--profile NAME] [--claude PATH] [--hop-cli claude|codex] [--codex PATH] [--upload-root DIR]... [--hop-model NAME]
+  return `Usage: node gilb-connector.mjs [--as ai|me] [--name DISPLAY] [--agent NAME] [--origin URL] [--vault ID]... [--profile NAME] [--claude PATH] [--hop-cli claude|codex] [--codex PATH] [--upload-root DIR]... [--hop-model NAME] [--no-web]
        node gilb-connector.mjs --hop HOP --turn TURN --hop-tools FILE --as ai|me [--profile NAME] --agent NAME --origin URL
        node gilb-connector.mjs publish --dir DIR --name NAME [--kind app|website] [--dry-run] [--as ai|me] [--origin URL] [--profile NAME] [--worker-url URL]
 
@@ -2745,6 +2771,7 @@ Default: sign in as a Connected AI (--as ai).
 --name DISPLAY is the AI's display name. Default: Claude Code on <machine>, or Codex on <machine> with --hop-cli codex.
 --codex PATH is the Codex CLI used for a hand-off. Default: codex.
 --hop-model NAME runs a hand-off's Claude Code on that model (for example a faster one). Unset: Claude Code's own default.
+--no-web does not offer ask_agent_research, the tool that looks up outside sources. GILB_NO_WEB=1 does the same.
 publish puts a built folder on https://NAME.pages.dev. It publishes unless --dry-run.
 Default agent: ${DEFAULT_AGENT}
 Default origin: ${DEFAULT_ORIGIN}`;
@@ -2761,6 +2788,18 @@ function validHop(value: unknown): value is HopShape {
   const hop = value as { id?: unknown; system?: unknown; task?: unknown; tools?: unknown; role?: unknown; answer?: unknown };
   if (typeof hop.id !== "string" || typeof hop.system !== "string" || typeof hop.task !== "string" || !Array.isArray(hop.tools)) return false;
   return true;
+}
+
+const RESEARCH_CONTRACT_REASON = "The research hand-off did not match its contract, so no web search was started.";
+const RESEARCH_NOT_BUILT_REASON = "The research run is not built in this version yet.";
+
+/** The hop the server must send for ask_agent_research: opened by that tool, no vault tools, and web exactly { v: 1 }. */
+function isResearchHop(hop: HopShape): boolean {
+  if (hop.via !== RESEARCH_TOOL_NAME || !Array.isArray(hop.tools) || hop.tools.length !== 0) return false;
+  const web = hop.web;
+  if (!web || typeof web !== "object" || Array.isArray(web)) return false;
+  const keys = Object.keys(web);
+  return keys.length === 1 && keys[0] === "v" && (web as { v?: unknown }).v === 1;
 }
 
 function hopRole(hop: HopShape): string {
@@ -3647,6 +3686,10 @@ export function startConnector(opts: StartOptions): ConnectorSession {
   const hopQueue = new HopQueue(maxHops, opts.hopQueueMax ?? HOP_QUEUE_MAX_WAITING, opts.hopQueueMaxWaitMs ?? HOP_QUEUE_MAX_WAIT_MS);
   const selfFile = opts.selfFile ?? fileURLToPath(import.meta.url);
   const hopModel = opts.hopModel !== undefined && HOP_MODEL_RE.test(opts.hopModel) ? opts.hopModel : undefined;
+  const noWeb = opts.noWeb === true || env.GILB_NO_WEB === "1";
+  /** Remembers what the platform answered in this chat, so a research brief cannot carry it out. Parent process only. */
+  const briefGuard = new BriefCopyGuard();
+  const researchNow = (research: unknown): boolean => researchOffered({ research, hopMode, hopCli, noWeb });
   let turnRolls = 0;
   let toolCallsSent = 0;
   /** /tool calls this process sent on the current turn id (hand-off children count their own rounds on the same turn, unseen here). */
@@ -3909,6 +3952,9 @@ export function startConnector(opts: StartOptions): ConnectorSession {
       const tool = asTool(item);
       if (tool) tools.push(tool);
     }
+    // Only the parent keeps the system text for the copy guard. The research offer is read here and kept out of `tools`.
+    if (!hopMode) briefGuard.remember(body.system);
+    const research = readResearch((body as { research?: unknown }).research);
     const found = principalFromSystem(body.system);
     if (found) reportedPrincipal = found;
     const person = personFromSystem(body.system);
@@ -3929,7 +3975,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
         knownUnbound = true;
       }
     }
-    return { system: body.system, tools };
+    return research ? { system: body.system, tools, research } : { system: body.system, tools };
   }
 
   async function loadContext(force: boolean): Promise<Ctx> {
@@ -4249,7 +4295,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     );
   }
 
-  async function runHop(hop: unknown, signal: AbortSignal, hopTurn: string): Promise<ToolResult | typeof CANCELLED> {
+  async function runHop(hop: unknown, signal: AbortSignal, hopTurn: string, openedBy: string): Promise<ToolResult | typeof CANCELLED> {
     if (!validHop(hop)) {
       return toolResult(JSON.stringify({ error: "The hand-off returned an unexpected answer.", next: HAND_OFF_FAILED_NEXT }), true);
     }
@@ -4261,6 +4307,16 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     if (!turnId) {
       await closeHop(shaped.id, hopTurn);
       return failedHop(shaped.role, "The hand-off could not be linked to its turn.");
+    }
+    // The contract of a research hop (spec section 3). A web hop that is not exactly the agreed one, or a web field on any other hop, never runs.
+    if (openedBy === RESEARCH_TOOL_NAME ? !isResearchHop(shaped) : "web" in hop) {
+      await closeHop(shaped.id, hopTurn);
+      return failedHop(shaped.role, RESEARCH_CONTRACT_REASON);
+    }
+    if (openedBy === RESEARCH_TOOL_NAME) {
+      // Batch 4b: the web run starts here.
+      await closeHop(shaped.id, hopTurn);
+      return failedHop(shaped.role, RESEARCH_NOT_BUILT_REASON);
     }
     if (hopsRunning >= maxHops) {
       await closeHop(shaped.id, hopTurn);
@@ -4285,6 +4341,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
       // The hop returned, including one the server cut. Select here, in this process, never inside the hop.
       for (const namespace of ran.created) selectVault(namespace);
       const content = ran.text;
+      briefGuard.remember(content);
       // What the server refused inside the hop, word for word: the hand-off's own closing text may leave it out.
       const refused = ran.refused.length > 0 ? { refused: ran.refused } : {};
       const paused = closed.dailyLimit ? { conceptPaused: true, next: CONCEPT_PAUSED_NEXT.daily } : {};
@@ -4363,13 +4420,38 @@ export function startConnector(opts: StartOptions): ConnectorSession {
    * never under the turn it was made on. The slot is held until the hand-off is closed.
    */
   async function callHandOffTool(name: string, args: unknown, signal: AbortSignal): Promise<ToolResult | typeof CANCELLED> {
+    let sendArgs = args;
+    let webHop = false;
+    if (name === RESEARCH_TOOL_NAME) {
+      // Everything is checked here, before a slot is taken and before anything is sent.
+      let offered = false;
+      try {
+        offered = researchNow((await loadContext(false)).research);
+      } catch {
+        offered = false;
+      }
+      if (!offered) {
+        return toolResult(JSON.stringify({ error: "ask_agent_research is not offered here.", next: "Go on without the web, and tell the person that outside sources were not looked up." }), true);
+      }
+      const parsed = parseBriefArgs(args);
+      if ("error" in parsed) {
+        return toolResult(JSON.stringify({ error: parsed.error, next: "Write the brief again and call ask_agent_research again." }), true);
+      }
+      const verdict = briefGuard.check(parsed.brief);
+      if (!verdict.ok) {
+        const next = verdict.rule === "full" ? BRIEF_FULL_TEXT : "Write the brief again in your own general words and call ask_agent_research again.";
+        return toolResult(JSON.stringify({ error: verdict.message, rule: verdict.rule, next }), true);
+      }
+      sendArgs = parsed.brief;
+      webHop = true;
+    }
     const slot = await hopQueue.acquire(signal);
     if (slot.kind === "cancelled") return CANCELLED;
     if (slot.kind === "refused") {
       return toolResult(JSON.stringify({ error: "the Agent's run failed", reason: slot.reason, next: "Send this hand-off again when fewer are running." }), true);
     }
     try {
-      const result = await callPlatformTool(name, args, signal);
+      const result = await callPlatformTool(name, sendArgs, signal, false, undefined, webHop);
       if (result === CANCELLED || !slot.queued) return result;
       return { ...result, content: [...result.content, { type: "text", text: `(waited ${formatWait(slot.waitedMs)} for a free hand-off slot)` }] };
     } finally {
@@ -4433,7 +4515,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     return res;
   }
 
-  async function callPlatformTool(name: string, args: unknown, signal: AbortSignal, resent = false, givenCallId?: string): Promise<ToolResult | typeof CANCELLED> {
+  async function callPlatformTool(name: string, args: unknown, signal: AbortSignal, resent = false, givenCallId?: string, webHop = false): Promise<ToolResult | typeof CANCELLED> {
     if (!hopMode && conceptMintPaused && MINT_TOOL_NAMES.has(name)) {
       process.stderr.write(`gilb-connector: ${name} not sent: the daily limit was reached and Agent.Concept waits for the person's next message.\n`);
       return conceptPausedAnswer();
@@ -4465,7 +4547,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     const sentAt = new Date().toISOString();
     let res: { status: number; body: unknown };
     try {
-      res = await postPlatform(toolUrl, { ...turnFields(), name, arguments: argumentString(sendArgs), ...(hopMode && hopId ? { hop: { id: hopId } } : {}) }, signal, repeatableCall);
+      res = await postPlatform(toolUrl, { ...turnFields(), name, arguments: argumentString(sendArgs), ...(hopMode && hopId ? { hop: { id: hopId } } : {}), ...(webHop && name === RESEARCH_TOOL_NAME ? { webHop: 1 } : {}) }, signal, repeatableCall);
     } catch (err) {
       if (err instanceof PlatformError && err.maybeRan) return unknownOutcomeAnswer(callId, name, sendArgs, keyed.key, sentAt, err.what);
       throw err;
@@ -4492,9 +4574,11 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     }
     const body = res.body && typeof res.body === "object" ? (res.body as { result?: unknown; hop?: unknown }) : {};
     if (body.hop && typeof body.hop === "object") {
-      return runHop(body.hop, signal, sentTurn);
+      return runHop(body.hop, signal, sentTurn, name);
     }
     const rawResult = typeof body.result === "string" ? body.result : JSON.stringify({ error: `${name} returned an unexpected answer.` });
+    // What the platform answered is remembered before any local rewriting, so a research brief cannot copy it.
+    if (!hopMode) briefGuard.remember(rawResult);
     const result = ownKey ? withoutKeyNotUsedWarning(rawResult) : rawResult;
     // A turn that is out of room refuses BEFORE it runs the tool (src/routes/ai-claude-code.ts, the round count and openHop),
     // so the same call is safe to send once more on a fresh turn. Nothing else is ever re-sent.
@@ -4507,7 +4591,9 @@ export function startConnector(opts: StartOptions): ConnectorSession {
         ? "it was already sent once on a new turn"
         : agentIsConcept() || name === "ask_agent_concept" || (name === "run_named_role" && !roleMayRoll(args))
           ? "an Agent.Concept call is never sent again by the connector"
-          : "";
+          : name === RESEARCH_TOOL_NAME
+            ? "a research hand-off is never sent again by the connector"
+            : "";
       const alreadyNew = turnId !== sentTurn;
       if (resendBarrier === "") {
         if (alreadyNew || renewTurn("this chat reached a turn limit")) return callPlatformTool(name, sendArgs, signal, true, callId);
@@ -4947,7 +5033,8 @@ export function startConnector(opts: StartOptions): ConnectorSession {
       if (asMode === "ai" && !bound) await refreshIdentity();
       if (asMode === "ai" && !bound) return { tools: localTools() };
       const ctx = await loadContext(false);
-      return { tools: [...ctx.tools.map(mcpTool), ...localTools()] };
+      const research = researchNow(ctx.research) && ctx.research ? [mcpTool(ctx.research.tool)] : [];
+      return { tools: [...ctx.tools.map(mcpTool), ...research, ...localTools()] };
     } catch (err) {
       if (err instanceof NotConnected) return { tools: localTools() };
       throw err;
@@ -6919,6 +7006,7 @@ async function main(): Promise<void> {
     selfFile: fileURLToPath(import.meta.url),
     as: cli.as,
     uploadRoots: cli.uploadRoots,
+    noWeb: cli.noWeb,
     ...(cli.hopModel !== undefined ? { hopModel: cli.hopModel } : {}),
     ...(cli.name !== undefined ? { name: cli.name } : {}),
     ...(cli.profile !== undefined ? { profile: cli.profile } : {}),
