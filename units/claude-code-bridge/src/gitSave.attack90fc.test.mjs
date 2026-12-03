@@ -3,12 +3,19 @@
 //   F1  the secret scan takes type and size from git (`cat-file --batch-check` on the staged ids), never from the work tree, and the commit is the tree that was scanned.
 //   F4  the quarantine is walked after the last git that writes objects and before its objects are adopted.
 //   F11 a `.git` that is not a real folder is refused before any git call.
+// Second round, same commit:
+//   F2  the config files are looked at with lstat before any git call: a pipe, a link or more than 1 MiB is refused; a git that can never be proven gone says "restart".
+//   F3  the memory of a git that may still run is keyed by the git dir's device and inode as well as its path, so a rename or a move does not pass it.
+//   F5  a git found by name is taken only from PATH entries outside the project, the code folder and the working folder; the same PATH is the child's.
+//   F8  the real git.exe is "inside the project" by what the paths really are, not by their text.
+//   F6  the refusal for a hard link in an undeletable leftover names the file and the way out.
 // Each attack test below fails on 90fc6e5a; the tests named "guard" pass on it and after. No test binds a port: the save is called directly.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import * as bridge from "../bridge/bridge.mjs";
 
 const posix = process.platform !== "win32";
@@ -386,5 +393,360 @@ describe("F11: a .git that is not a real folder is refused before any git call",
     const r = await t.save();
     expect(r.ok).toBe(true);
     expect(r.files).toEqual(["b.txt"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+// Second round
+
+const empty = Buffer.alloc(0);
+/** Folders that must outlive their test: the memory of a git that is never proven gone is keyed by device and inode, and a later temp folder could be given a freed inode again. Removed after the last test of this file. */
+const kept = [];
+afterAll(() => {
+  for (const k of kept) fs.rmSync(k, { recursive: true, force: true });
+});
+
+/** A git that is still running as far as the bridge can see: it never exits until `finish()`. Stands for a Windows git that taskkill could not end. */
+let nextPid = 700_000;
+function hungGit() {
+  const c = new EventEmitter();
+  Object.assign(c, { pid: ++nextPid, exitCode: null, signalCode: null, kill: () => true });
+  c.stdin = Object.assign(new EventEmitter(), { end() {} });
+  c.stdout = Object.assign(new EventEmitter(), { pause() {}, resume() {} });
+  c.stderr = new EventEmitter();
+  c.finish = () => {
+    c.exitCode = 1;
+    c.emit("exit", 1, null);
+    c.stdout.emit("end");
+    c.stderr.emit("end");
+    c.emit("close", 1, null);
+  };
+  return c;
+}
+const taskkillFails = (_f, _a, _o, cb) => queueMicrotask(() => cb(new Error("taskkill failed")));
+/** A win32 save (the real git of this machine, the Windows branches) whose `add` hangs for good: the save is refused and its leftovers stay. */
+async function hungSave(t, folder = t.proj) {
+  fs.writeFileSync(path.join(folder, `n${++nextPid}.txt`), "n");
+  let child;
+  const r = await t.save({
+    folder,
+    platform: "win32",
+    timeoutMs: 1500,
+    testWin: {
+      direct: true,
+      taskkill: taskkillFails,
+      endStepMs: 100,
+      execFile: (f, a, o, cb) => {
+        if (!a.includes("add")) return execFile(f, a, o, cb);
+        child = hungGit();
+        child.once("close", () => cb(Object.assign(new Error("killed"), { code: 1 }), empty, empty));
+        return child;
+      },
+    },
+  });
+  return { r, child };
+}
+const win32Save = (t, folder, extra = {}) => t.save({ folder, platform: "win32", testWin: { direct: true, taskkill: taskkillFails, endStepMs: 100 }, ...extra });
+const leftovers = (folder) => fs.readdirSync(path.join(folder, ".git")).filter((n) => /^gilb-bridge-(q|index)-/.test(n)).sort();
+/** Every git the save starts, through the two seams every start goes through. */
+const counting = (starts) => ({ testWin: { execFile: (f, a, o, cb) => (starts.push(a[0]), execFile(f, a, o, cb)), spawn: (f, a, o) => (starts.push(a[0]), spawn(f, a, o)) } });
+/** The config file made exactly `size` bytes long with comment lines (valid for git), after the text it had. */
+function padConfig(t, size) {
+  const file = path.join(t.proj, ".git", "config");
+  const base = fs.readFileSync(file, "utf8");
+  let pad = size - Buffer.byteLength(base);
+  let text = "";
+  while (pad > 0) {
+    const n = Math.min(pad, 80);
+    text += n === 1 ? "\n" : `#${"c".repeat(n - 2)}\n`;
+    pad -= n;
+  }
+  fs.writeFileSync(file, base + text);
+  expect(fs.statSync(file).size).toBe(size);
+  return base;
+}
+
+describe("F2: the config files are looked at before any git call", () => {
+  it("1 MiB + 1 byte is refused naming the file, no git starts, and the next save (config back) works", async () => {
+    const t = await project();
+    const base = padConfig(t, 1048577);
+    t.write("b.txt", "b\n");
+    const starts = [];
+    const r = await t.save(counting(starts));
+    expect(r).toEqual({ ok: false, reason: "The repo's .git/config is larger than 1 MiB, so the bridge does not save there." });
+    expect(starts).toEqual([]);
+    fs.writeFileSync(path.join(t.proj, ".git", "config"), base);
+    const again = await t.save();
+    expect(again.ok).toBe(true);
+    expect(again.files).toEqual(["b.txt"]);
+  });
+
+  it("guard: exactly 1 MiB (a valid config of comment lines) is saved", async () => {
+    const t = await project();
+    padConfig(t, 1048576);
+    t.write("b.txt", "b\n");
+    const r = await t.save();
+    expect(r.ok).toBe(true);
+    expect(r.files).toEqual(["b.txt"]);
+  });
+
+  it("a config.worktree over 1 MiB is refused naming that file, no git starts", async () => {
+    const t = await project();
+    fs.writeFileSync(path.join(t.proj, ".git", "config.worktree"), `#${"w".repeat(1048576)}\n`);
+    const starts = [];
+    const r = await t.save(counting(starts));
+    expect(r).toEqual({ ok: false, reason: "The repo's .git/config.worktree is larger than 1 MiB, so the bridge does not save there." });
+    expect(starts).toEqual([]);
+  });
+
+  describe.skipIf(!posix)("a pipe in place of a config file", () => {
+    // On 90fc6e5a this row also refuses (the walk of .git sees the pipe first, because the git version is cached by then), so it is a guard there. Its worth is the new build: no open, no hang.
+    for (const name of ["config", "config.worktree"]) {
+      it(`${name} as a pipe: refused naming it, no git starts, no hang`, async () => {
+        const t = await project();
+        const file = path.join(t.proj, ".git", name);
+        fs.rmSync(file, { force: true });
+        expect(spawnSync("/usr/bin/mkfifo", [file]).status).toBe(0);
+        const starts = [];
+        const r = await t.save(counting(starts));
+        expect(r.ok).toBe(false);
+        expect(r.reason).toContain(`.git/${name}`);
+        expect(starts).toEqual([]);
+        fs.rmSync(file, { force: true });
+        if (name === "config") fs.writeFileSync(file, "[core]\n\trepositoryformatversion = 0\n\tbare = false\n");
+        expect((await t.save()).ok).toBe(true);
+      }, 20_000);
+    }
+  });
+
+  it.skipIf(skipSymlink)("a link in place of .git/config is refused naming it, no git starts", async () => {
+    const t = await project();
+    const real = path.join(t.d, "real-config");
+    fs.renameSync(path.join(t.proj, ".git", "config"), real);
+    fs.symlinkSync(real, path.join(t.proj, ".git", "config"));
+    const starts = [];
+    const r = await t.save(counting(starts));
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain(".git/config");
+    expect(starts).toEqual([]);
+  });
+
+  it("a git whose output Node cut can never be proven gone: this and every later save say to restart the bridge, an ordinary one keeps its words", async () => {
+    const t = await project();
+    kept.push(t.d);
+    t.write("b.txt", "b\n");
+    let child;
+    const cut = {
+      platform: "win32",
+      testWin: {
+        direct: false,
+        taskkill: taskkillFails,
+        endStepMs: 100,
+        execFile: (f, a, o, cb) => {
+          if (!a.includes("add")) return execFile(f, a, o, cb);
+          child = hungGit();
+          queueMicrotask(() => cb(Object.assign(new Error("maxBuffer length exceeded"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }), empty, empty));
+          return child;
+        },
+      },
+    };
+    const restart = "git may still be running in this project, so nothing was saved this time. Restart the bridge, then save again.";
+    expect(await t.save(cut)).toEqual({ ok: false, reason: restart });
+    child.finish(); // it has exited and its output has ended, and still no proof: Node cut it
+    expect(await t.save({ platform: "win32", testWin: { direct: true, taskkill: taskkillFails, endStepMs: 100 } })).toEqual({ ok: false, reason: restart });
+  }, 30_000);
+
+  it("guard: a git that is merely not proven gone yet keeps 'It will try again at the next turn.'", async () => {
+    const t = await project();
+    const h = await hungSave(t);
+    expect(h.r.reason).toMatch(/may still be running/);
+    const again = await win32Save(t, t.proj);
+    expect(again).toEqual({ ok: false, reason: "git may still be running in this project, so nothing was saved this time. It will try again at the next turn." });
+    h.child.finish();
+    expect((await win32Save(t, t.proj)).ok).toBe(true);
+  }, 30_000);
+});
+
+describe("F3: the memory of a git that may still run is keyed by the git dir's inode too", () => {
+  it("the project folder renamed: still refused, the leftovers stay, another project saves; once the git is proven gone it saves under the new name", async () => {
+    const t = await project();
+    const h = await hungSave(t);
+    expect(h.r.ok).toBe(false);
+    const before = leftovers(t.proj);
+    expect(before.length).toBeGreaterThan(0);
+    const moved = path.join(t.d, "proj-renamed");
+    fs.renameSync(t.proj, moved);
+    const r = await win32Save(t, moved);
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/may still be running/);
+    expect(leftovers(moved)).toEqual(before);
+    const other = await project();
+    other.write("c.txt", "c\n");
+    expect((await win32Save(other, other.proj)).ok).toBe(true);
+    h.child.finish();
+    expect((await win32Save(t, moved)).ok).toBe(true);
+  }, 40_000);
+
+  it(".git moved into another folder: still refused, the leftovers stay", async () => {
+    const t = await project();
+    const h = await hungSave(t);
+    expect(h.r.ok).toBe(false);
+    const before = leftovers(t.proj);
+    const other = path.join(t.d, "other");
+    fs.mkdirSync(other);
+    fs.writeFileSync(path.join(other, "x.txt"), "x\n");
+    fs.renameSync(path.join(t.proj, ".git"), path.join(other, ".git"));
+    const r = await win32Save(t, other);
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/may still be running/);
+    expect(leftovers(other)).toEqual(before);
+    h.child.finish();
+    expect((await win32Save(t, other)).ok).toBe(true);
+  }, 40_000);
+
+  it("guard: the same folder is refused by its path too, and a folder never seen saves", async () => {
+    const t = await project();
+    const h = await hungSave(t);
+    expect((await win32Save(t, t.proj)).reason).toMatch(/may still be running/);
+    const fresh = await project();
+    fresh.write("d.txt", "d\n");
+    expect((await win32Save(fresh, fresh.proj)).ok).toBe(true);
+    h.child.finish();
+    expect((await win32Save(t, t.proj)).ok).toBe(true);
+  }, 40_000);
+
+  it("a first save: the git dir does not exist when the memory is first keyed, and a hung add is still caught by the inode after a rename", async () => {
+    const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-a90-first-")));
+    temps.push(d);
+    const proj = path.join(d, "proj");
+    fs.mkdirSync(proj);
+    fs.writeFileSync(path.join(proj, "a.txt"), "a\n");
+    const t = { d, proj, priv: path.join(d, "priv"), n: 0 };
+    t.save = (o = {}) => bridge.saveTurnToGit({ folder: t.proj, summary: "s", turnId: `f${++t.n}`, env: process.env, privateDir: t.priv, ...o });
+    const h = await hungSave(t);
+    expect(h.r.ok).toBe(false);
+    const before = leftovers(proj);
+    expect(before.length).toBeGreaterThan(0);
+    const moved = path.join(d, "moved");
+    fs.renameSync(proj, moved);
+    const r = await win32Save(t, moved);
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/may still be running/);
+    expect(leftovers(moved)).toEqual(before);
+    h.child.finish();
+    expect((await win32Save(t, moved)).ok).toBe(true);
+  }, 40_000);
+});
+
+describe("F6: the refusal for a hard link in an undeletable leftover names the file and the way out", () => {
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid; // a pid of a process that has ended
+  it.skipIf(!posix || process.getuid?.() === 0)("names the whole path and says to delete the file", async () => {
+    const t = await project();
+    const q = path.join(t.proj, ".git", `gilb-bridge-q-${dead}-deadbeef`);
+    const xx = path.join(q, "ab");
+    fs.mkdirSync(xx, { recursive: true });
+    fs.writeFileSync(path.join(t.d, "other-file"), "o");
+    fs.linkSync(path.join(t.d, "other-file"), path.join(xx, "cdef"));
+    fs.chmodSync(xx, 0o500); // a folder that cannot be emptied: the bridge cannot delete the leftover
+    try {
+      t.write("b.txt", "b\n");
+      const r = await t.save();
+      expect(r.ok).toBe(false);
+      expect(r.reason).toContain(path.join(xx, "cdef"));
+      expect(r.reason).toContain("Delete this file, then save again.");
+    } finally {
+      fs.chmodSync(xx, 0o700);
+    }
+    fs.rmSync(q, { recursive: true, force: true });
+    expect((await t.save()).ok).toBe(true);
+  });
+});
+
+describe.skipIf(!posix)("F5: a git planted where a PATH entry points into the project, or at the working folder, is never run", () => {
+  const sh = (marker, body = "exit 1") => `#!/bin/sh\n: > '${marker}'\n${body}\n`;
+  const plant = (dir, marker, body) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "git"), sh(marker, body), { mode: 0o755 });
+  };
+  /** The save, with a changed file so that there is something to commit, on a PATH that starts with `prefix` (entries and their colon) before the real one. */
+  async function saveWith(t, prefix, extra = {}) {
+    t.write("b.txt", `b ${Math.random()}\n`);
+    return t.save({ env: { ...process.env, PATH: `${prefix}${process.env.PATH}` }, ...extra });
+  }
+  // [label, the PATH prefix, where the planted git is]
+  const rows = [
+    ["an absolute entry inside the project", (t) => `${path.join(t.proj, "node_modules", ".bin")}:`, (t) => path.join(t.proj, "node_modules", ".bin")],
+    ["a relative entry (the git's working folder is the bridge's private folder)", () => "bin:", (t) => path.join(t.priv, "bin")],
+    ["an empty entry (the working folder again)", () => ":", (t) => t.priv],
+    ["a link to the project folder", (t) => `${path.join(t.d, "lnk")}:`, (t) => t.proj],
+  ];
+  for (const [label, prefix, where] of rows) {
+    it(`${label}: its marker is never made and the save is ok`, async () => {
+      const t = await project();
+      const marker = path.join(t.d, "MARKER");
+      if (label.startsWith("a link")) fs.symlinkSync(t.proj, path.join(t.d, "lnk"), "dir");
+      plant(where(t), marker);
+      const r = await saveWith(t, prefix(t));
+      expect(fs.existsSync(marker), "the planted git ran").toBe(false);
+      expect(r.ok).toBe(true);
+    });
+  }
+
+  it("an entry inside the code folder (keepOutOfPath), outside this project, is not used either", async () => {
+    const t = await project();
+    const ws = path.join(t.d, "ws");
+    const bin = path.join(ws, "other-project", "bin");
+    const marker = path.join(t.d, "MARKER");
+    plant(bin, marker);
+    const r = await saveWith(t, `${bin}:`, { keepOutOfPath: [ws] });
+    expect(fs.existsSync(marker), "the planted git ran").toBe(false);
+    expect(r.ok).toBe(true);
+  });
+
+  it("guard: a git in an entry outside every such folder is still the one that runs", async () => {
+    const t = await project();
+    const marker = path.join(t.d, "USED");
+    const real = process.env.PATH.split(":").map((d) => path.join(d, "git")).find((f) => fs.existsSync(f));
+    plant(path.join(t.d, "tools"), marker, `exec '${real}' "$@"`);
+    const r = await saveWith(t, `${path.join(t.d, "tools")}:`);
+    expect(fs.existsSync(marker), "the wrapper was not used").toBe(true);
+    expect(r.ok).toBe(true);
+  });
+
+  it("guard: with no usable git on the PATH the save says git is not installed, and starts nothing", async () => {
+    const t = await project();
+    t.write("b.txt", "b\n");
+    const r = await t.save({ env: { ...process.env, PATH: path.join(t.d, "nothing") } });
+    expect(r).toEqual({ ok: false, reason: "git is not installed on this computer (or not on the bridge's PATH), so nothing was saved." });
+  });
+});
+
+describe("F8: the real git.exe is inside the project by what the paths really are (MOCK: made-up Windows paths and a made-up realpath)", () => {
+  const ex = (root) => (f, a, o, cb) => cb(null, a[0] === "--version" ? "git version 2.50.1" : `${root}/mingw64/libexec/git-core`, "");
+  /** A made-up file system: `links` maps a lower-case path prefix to what it really is; every other path is itself. */
+  const fsOf = (links) => (p) => {
+    const w = path.win32.normalize(p);
+    for (const [from, to] of Object.entries(links)) if (w.toLowerCase().startsWith(from)) return to + w.slice(from.length);
+    return w;
+  };
+  const go = (root, folder, realpath) => bridge.resolveRealGit({ env: {}, privateDir: "C:\\priv", folder, execFile: ex(root), isFile: () => true, realpath });
+  const cases = [
+    ["a subst drive", "X:/g", { "x:": "C:\\proj" }],
+    ["a junction", "C:/link/g", { "c:\\link": "C:\\proj\\sub" }],
+    ["an 8.3 name", "C:/MYPROJ~1/g", { "c:\\myproj~1": "C:\\MyProjectFolder" }],
+  ];
+  for (const [label, root, links] of cases) {
+    it(`${label} that really is the project folder is refused, and the same layout elsewhere is accepted`, async () => {
+      const folder = label === "an 8.3 name" ? "C:\\MyProjectFolder" : "C:\\proj";
+      expect(await go(root, folder, fsOf(links))).toBeNull();
+      expect(await go(root, "C:\\unrelated", fsOf(links))).not.toBeNull();
+    });
+  }
+  it("a path that cannot be resolved counts as inside: the git is not used", async () => {
+    expect(await go("D:/tools/g", "C:\\proj", () => { throw new Error("ENOENT"); })).toBeNull();
+    expect(await go("D:/tools/g", "C:\\proj", fsOf({}))).not.toBeNull();
+  });
+  it("guard: a sibling folder whose name starts like the project's is not inside it", async () => {
+    expect(await go("C:/repo2/g", "C:\\repo", fsOf({}))).not.toBeNull();
   });
 });

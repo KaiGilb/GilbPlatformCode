@@ -7574,8 +7574,12 @@ export function scanGitDir(gitDir, max = GIT_DIR_SCAN_MAX) {
             if (!st.isFile())
                 throw new GitRefused(`The repo has something that is not a plain file at .git/${r.slice(0, 120)}, so the bridge does not save there.`);
             const inObjects = r.startsWith("objects/");
-            if (st.nlink > 1 && !inObjects)
+            if (st.nlink > 1 && !inObjects) {
+                // A folder of the bridge's own that an earlier save could not delete holds hard links of the objects it adopted: the way out is to delete that file, so the whole path is named.
+                if (OWN_QUARANTINE.test(r.split("/")[0]))
+                    throw new GitRefused(`The repo has a hard-linked file at ${path.join(gitDir, r)}, left by an earlier save of the bridge that could not delete it. Delete this file, then save again.`);
                 throw new GitRefused(`The repo has a hard-linked file at .git/${r.slice(0, 120)}, so the bridge does not save there.`);
+            }
             if (inObjects && !r.startsWith("objects/info/") && !(r.startsWith("objects/pack/") && !r.endsWith(".pack")))
                 objects++;
         }
@@ -7628,11 +7632,51 @@ function readRefTip(gitDir, refRel) {
     }
     return null;
 }
+/** The most a repo's config or config.worktree may hold: git reads it whole and a turn could make it print hundreds of times its size (`--list --name-only`). */
+export const GIT_CONFIG_MAX_BYTES = 1048576;
+/**
+ * Why a save must not let git read this repo's config files, or null. Only lstat: a pipe is never opened here (opening one for reading blocks until a writer comes),
+ * and a link is never followed.
+ */
+function configFileProblem(gitDir) {
+    for (const name of ["config", "config.worktree"]) {
+        let st;
+        try {
+            st = fs.lstatSync(path.join(gitDir, name));
+        }
+        catch (e) {
+            if (e?.code === "ENOENT")
+                continue;
+            return `The repo's .git/${name} could not be checked, so the bridge does not save there.`;
+        }
+        if (!st.isFile())
+            return `The repo's .git/${name} is not a plain file, so the bridge does not save there.`;
+        if (st.size > GIT_CONFIG_MAX_BYTES)
+            return `The repo's .git/${name} is larger than 1 MiB, so the bridge does not save there.`;
+    }
+    return null;
+}
+/**
+ * The bytes of .git/config. The check above can be a moment old (a process of the turn that outlived it could swap a pipe in), and readFileSync on a pipe blocks the
+ * whole event loop, so the file is opened without blocking and without following a link, and what was opened must be a plain file of the allowed size.
+ */
+function readConfigFile(gitDir) {
+    const fd = fs.openSync(path.join(gitDir, "config"), fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || st.size > GIT_CONFIG_MAX_BYTES)
+            throw Object.assign(new Error("not a plain config file of an allowed size"), { code: "EINVAL" });
+        return fs.readFileSync(fd);
+    }
+    finally {
+        fs.closeSync(fd);
+    }
+}
 /** The hash a repo names its objects with: `extensions.objectFormat` of its config (sha1 when it says nothing). Read here, not by git, so the sweep needs no git start. */
 export function objectFormatOf(gitDir) {
     let text = "";
     try {
-        text = fs.readFileSync(path.join(gitDir, "config"), "utf8");
+        text = readConfigFile(gitDir).toString("utf8");
     }
     catch {
         return "sha1";
@@ -8188,12 +8232,12 @@ const subcommandOf = (args) => {
     return "";
 };
 const GIT_FACTS = new WeakMap();
-/** Whether the repo's config names a partial clone (a lazy fetch may start a process): a plain read of the text. A file that cannot be read for another reason than being absent counts as partial. */
+/** Whether the repo's config names a partial clone (a lazy fetch may start a process): a plain read of the text. A file that cannot be read for another reason than being absent (a pipe, a link, too large) counts as partial. */
 function repoIsPartial(gitDir) {
     if (!gitDir)
         return false;
     try {
-        return /promisor|partialclone/i.test(fs.readFileSync(path.join(gitDir, "config"), "utf8"));
+        return /promisor|partialclone/i.test(readConfigFile(gitDir).toString("utf8"));
     }
     catch (e) {
         return e?.code !== "ENOENT";
@@ -8204,7 +8248,7 @@ function repoIsPartial(gitDir) {
  * reading, so `end` can come); a caller that stops using the output after a limit keeps reading and throwing it away.
  */
 function watchGit(child, o) {
-    const f = { plain: gitStartsNoChild(o.args) && !o.partial, sub: subcommandOf(o.args), pid: child.pid, key: o.key, release: o.release, exited: false, killedBeforeExit: false, closed: false, outEnd: false, errEnd: false, streamError: false, proofOff: false, tk: undefined };
+    const f = { plain: gitStartsNoChild(o.args) && !o.partial, sub: subcommandOf(o.args), pid: child.pid, keys: o.keys, release: o.release, exited: false, killedBeforeExit: false, closed: false, outEnd: false, errEnd: false, streamError: false, proofOff: false, tk: undefined };
     GIT_FACTS.set(child, f);
     child.once("exit", () => {
         f.exited = true;
@@ -8244,28 +8288,41 @@ function provenGone(c, f) {
         return true;
     return f.outEnd && f.errEnd && !f.streamError;
 }
-/** The memory of git children that could not be proven gone, per repo (the real git common dir, case ignored on win32). Lost with the process, so with a restart of the bridge. */
+/** The memory of git children that could not be proven gone, per repo key (see repoKeysOf). A child is in the set of each of its keys. Lost with the process, so with a restart of the bridge. */
 const UNPROVEN = new Map();
 function rememberUnproven(c) {
     const f = GIT_FACTS.get(c);
-    if (!f?.key)
+    if (!f?.keys || f.keys.length === 0)
         return;
-    let set = UNPROVEN.get(f.key);
-    if (!set)
-        UNPROVEN.set(f.key, (set = new Set()));
-    set.add(c);
+    for (const key of f.keys) {
+        let set = UNPROVEN.get(key);
+        if (!set)
+            UNPROVEN.set(key, (set = new Set()));
+        set.add(c);
+    }
 }
-/** The remembered git children of this repo that are not proven gone. When there are none, the memory of the repo is cleared and the leftovers' names are released (so removeOwnLeftovers can remove them). */
-function stillUnproven(key) {
-    const set = UNPROVEN.get(key);
-    if (!set)
-        return [];
-    const still = [...set].filter((c) => !provenGone(c, GIT_FACTS.get(c)));
+/**
+ * The remembered git children of this repo (any of its keys) that are not proven gone. When there are none, those children are forgotten under ALL their keys
+ * (a repo seen under another path must not stay refused for a git that is gone) and the leftovers' names are released (so removeOwnLeftovers can remove them).
+ * `never`: one of them can never be proven (proofOff), so waiting does not help.
+ */
+function stillUnproven(keys) {
+    const all = new Set();
+    for (const key of keys)
+        for (const c of UNPROVEN.get(key) ?? [])
+            all.add(c);
+    const still = [...all].filter((c) => !provenGone(c, GIT_FACTS.get(c)));
     if (still.length > 0)
-        return still.map((c) => ({ pid: GIT_FACTS.get(c).pid, sub: GIT_FACTS.get(c).sub }));
-    UNPROVEN.delete(key);
-    for (const c of set)
+        return still.map((c) => ({ pid: GIT_FACTS.get(c).pid, sub: GIT_FACTS.get(c).sub, never: GIT_FACTS.get(c).proofOff }));
+    for (const c of all) {
+        for (const key of GIT_FACTS.get(c).keys ?? []) {
+            const set = UNPROVEN.get(key);
+            set?.delete(c);
+            if (set?.size === 0)
+                UNPROVEN.delete(key);
+        }
         GIT_FACTS.get(c)?.release?.();
+    }
     return [];
 }
 /**
@@ -8355,11 +8412,94 @@ export async function endGitChildren(children, o = {}) {
     const all = await Promise.all([...children].map((c) => endGitTree(c, o)));
     return all.includes("notProven") ? "notProven" : "gone";
 }
-/** Whether `p` is `dir` or below it (Windows paths: case does not matter, `/` and `\` are the same). */
-const winInside = (p, dir) => {
-    const r = path.win32.relative(dir, p);
-    return r === "" || (r.split("\\")[0] !== ".." && !path.win32.isAbsolute(r));
+/** Whether `rel` (what path.relative gives from a folder to a path) says the path is that folder or below it. */
+const relInside = (rel, W) => rel === "" || (rel.split(W.sep)[0] !== ".." && !W.isAbsolute(rel));
+/**
+ * Whether `p` is `dir` or below it, by what each REALLY is (realpathSync.native on both: a junction, a `subst` drive, an 8.3 name or a link to the folder is the folder, which a
+ * comparison of the texts misses), then Windows paths compared with case ignored. A path that cannot be resolved counts as inside: it is then not used.
+ */
+const winInside = (p, dir, realpath = fs.realpathSync.native) => {
+    try {
+        return relInside(path.win32.relative(realpath(dir), realpath(p)), path.win32);
+    }
+    catch {
+        return true;
+    }
 };
+/**
+ * The git of the bridge, found by name, and the PATH its children get: ONE function for both, so the git that is chosen is the git that runs, and nothing else on the PATH can
+ * be reached by a child that starts a program by name. From the bridge's own environment (win32: `Path` in any case; the delimiter of that system) it drops each entry that is empty
+ * or relative (both mean the child's working folder), cannot be resolved, or is inside the project folder of this save or inside a folder the bridge knows holds projects (`keepOut`;
+ * both sides by realpath, so a link, junction, `subst` drive or 8.3 name to such a folder is dropped too). The first `git` (win32: `git.exe`, `git.com`: what Node can start without a shell)
+ * in what is left is the answer as an absolute path, unless that file itself resolves into such a folder. Never throws; `bin` is null when none is found, `value` undefined when there is no PATH.
+ * Not cached: it costs well under a millisecond, and a cached answer would hold a realpath of a folder a turn can swap for a link.
+ */
+export function findGitByName(o) {
+    const win = o.platform === "win32";
+    const W = win ? path.win32 : path.posix;
+    const realpath = o.realpath ?? fs.realpathSync.native;
+    const key = win ? Object.keys(o.env).find((k) => k.toLowerCase() === "path") ?? "PATH" : "PATH";
+    const raw = win ? o.env[key] : o.env.PATH;
+    if (raw === undefined)
+        return { bin: null, value: undefined, key };
+    const real = (p) => {
+        try {
+            return realpath(p);
+        }
+        catch {
+            return null;
+        }
+    };
+    // A known folder that cannot be resolved is kept as it is written: the entries are still compared to it.
+    const closed = [o.folder, ...(o.keepOut ?? [])].map((d) => real(d) ?? W.resolve(d));
+    const inClosed = (p) => closed.some((d) => relInside(W.relative(d, p), W));
+    const entries = [];
+    for (const piece of raw.split(win ? ";" : ":")) {
+        const e = win ? piece.trim().replace(/^"(.*)"$/, "$1") : piece;
+        if (e === "" || !W.isAbsolute(e))
+            continue;
+        const r = real(e);
+        if (r !== null && !inClosed(r))
+            entries.push(r);
+    }
+    const isFile = o.isFile ??
+        ((p) => {
+            try {
+                if (!fs.statSync(p).isFile())
+                    return false;
+                if (!win)
+                    fs.accessSync(p, fs.constants.X_OK);
+                return true;
+            }
+            catch {
+                return false;
+            }
+        });
+    let bin = null;
+    for (const dir of entries) {
+        for (const name of win ? ["git.com", "git.exe"] : ["git"]) {
+            const c = W.join(dir, name);
+            const rc = isFile(c) ? real(c) : null;
+            if (rc !== null && !inClosed(rc)) {
+                bin = c;
+                break;
+            }
+        }
+        if (bin)
+            break;
+    }
+    return { bin, value: entries.join(win ? ";" : ":"), key };
+}
+/** The environment with its PATH (whatever its spelling on win32) replaced by the filtered one; a copy. */
+function withGitPath(env, f, platform) {
+    const out = {};
+    for (const [k, v] of Object.entries(env))
+        if (!(platform === "win32" ? k.toLowerCase() === "path" : k === "PATH"))
+            out[k] = v;
+    if (f.value !== undefined)
+        out[f.key] = f.value;
+    return out;
+}
 /**
  * Finds the real git.exe behind the git the bridge would start by name (Windows): asks that git for its `--exec-path`, which must be an absolute drive-letter
  * path (not UNC, not POSIX; it may use `/`) ending in libexec\git-core, and takes <prefix>\bin\git.exe from it (no hardcoded mingw64 or ucrt64). Accepted only
@@ -8372,10 +8512,22 @@ const winInside = (p, dir) => {
 export async function resolveRealGit(o) {
     const W = path.win32;
     const run = o.execFile ?? ((file, args, opts, cb) => execFile(file, args, { ...opts, encoding: "utf8", timeout: GIT_TIMEOUT_MS }, (e, so, se) => cb(e, so, se)));
-    const env = {};
+    // Why the seams switch the real file system off: a test that fakes the answers of git and the file check (isFile, execFile) names Windows paths that do not exist on its own system, and a path that cannot be resolved counts as inside.
+    const virtual = o.execFile !== undefined || o.isFile !== undefined;
+    const realpath = o.realpath ?? (virtual ? (p) => W.resolve(p) : fs.realpathSync.native);
+    let env = {};
     for (const [k, v] of Object.entries(o.env))
         if (!/^GIT_EXEC_PATH$/i.test(k))
             env[k] = v;
+    // The starter is found in the filtered PATH, which is also its PATH (see findGitByName). A caller that has done that already passes `starter` and the filtered `env`.
+    let starter = o.starter ?? "git";
+    if (o.starter === undefined && !virtual) {
+        const f = findGitByName({ env, platform: process.platform, folder: o.folder ?? o.privateDir, keepOut: o.keepOut });
+        if (f.bin === null || !f.value)
+            return null;
+        starter = f.bin;
+        env = withGitPath(env, f, process.platform);
+    }
     const ask = (file, args) => new Promise((resolve) => {
         try {
             run(file, args, { cwd: o.privateDir, env, windowsHide: true }, (err, out) => resolve(err ? null : String(out).trim()));
@@ -8384,14 +8536,14 @@ export async function resolveRealGit(o) {
             resolve(null);
         }
     });
-    const execPath = await ask("git", ["--exec-path"]);
+    const execPath = await ask(starter, ["--exec-path"]);
     if (!execPath || !/^[A-Za-z]:[\\/]/.test(execPath))
         return null;
     const libexec = W.normalize(execPath).replace(/[\\]+$/, "");
     if (W.basename(libexec).toLowerCase() !== "git-core" || W.basename(W.dirname(libexec)).toLowerCase() !== "libexec")
         return null;
     const bin = W.join(W.dirname(W.dirname(libexec)), "bin", "git.exe");
-    if ((o.folder !== undefined && winInside(bin, o.folder)) || winInside(bin, o.privateDir))
+    if ((o.folder !== undefined && winInside(bin, o.folder, realpath)) || winInside(bin, o.privateDir, realpath))
         return null;
     const isFile = o.isFile ??
         ((p) => {
@@ -8404,27 +8556,34 @@ export async function resolveRealGit(o) {
         });
     if (!isFile(bin))
         return null;
-    const [version, binVersion, binExec] = [await ask("git", ["--version"]), await ask(bin, ["--version"]), await ask(bin, ["--exec-path"])];
+    const [version, binVersion, binExec] = [await ask(starter, ["--version"]), await ask(bin, ["--version"]), await ask(bin, ["--exec-path"])];
     if (version === null || version !== binVersion || binExec === null || W.normalize(binExec).replace(/[\\]+$/, "").toLowerCase() !== libexec.toLowerCase())
         return null;
     return { bin, direct: true };
 }
 /** One look per PROCESS: the same git serves every folder and every private folder, so the checks that depend on them are made per save (see usableRealGit). */
 let realGitFound;
+/** The answer holds for one starter and one PATH (the filtered one differs per project folder only when an entry of it is inside that folder). */
 function realGitOf(o, again = false) {
-    if (again)
-        realGitFound = undefined;
-    realGitFound ??= resolveRealGit(o).catch(() => null);
-    return realGitFound;
+    const key = `${o.starter}\0${String(envGet(o.env, "PATH"))}`;
+    if (again || realGitFound?.key !== key)
+        realGitFound = { key, found: resolveRealGit(o).catch(() => null) };
+    return realGitFound.found;
 }
 /** The real git of the process, if it is outside this save's repo folder (a code turn could plant one there) and outside this save's private folder. */
-const usableRealGit = (g, folder, privateDir) => g !== null && !winInside(g.bin, folder) && !winInside(g.bin, privateDir);
+const usableRealGit = (g, folder, privateDir, realpath) => g !== null && !winInside(g.bin, folder, realpath) && !winInside(g.bin, privateDir, realpath);
 /** The refusal of a save while a git of this folder is not proven gone (its own, or one an earlier save of the folder left in the memory UNPROVEN). */
 const GIT_MAY_RUN = "git may still be running in this project, so nothing was saved this time. It will try again at the next turn.";
+/** The same refusal when that git can never be proven gone (Node cut its output, so its end proves nothing, see GitFacts.proofOff): waiting does not help, only a restart clears the memory. */
+const GIT_MAY_RUN_NEVER = "git may still be running in this project, so nothing was saved this time. Restart the bridge, then save again.";
 /** Why a save stops when the index copy was written by something else between the scan and the tree. */
 const INDEX_CHANGED = "The staged files changed while the bridge was checking them (something else wrote in the project's .git), so nothing was saved this time (the branch was not moved).";
-/** The key of a repo in UNPROVEN: the real path of its git dir (the layout check refuses a pointer elsewhere, so that is the common dir), lower case on win32 where case does not matter. */
-function repoKeyOf(folder, platform) {
+/**
+ * The keys of a repo in UNPROVEN: the real path of its git dir (lower case on win32 where case does not matter) AND its device and inode. The layout check refuses a pointer elsewhere,
+ * so this is the common dir. The path alone is passed by renaming the project folder or moving .git: the git dir keeps its inode. No inode (0n, what some Windows volumes give): the
+ * path only. No birth time: a copy of a folder has none of the old ones, and the inode is the proof. A git dir that is not made yet has the path key only.
+ */
+function repoKeysOf(folder, platform) {
     let dir = path.join(folder, ".git");
     try {
         dir = gitDirOf(folder) ?? dir;
@@ -8438,7 +8597,16 @@ function repoKeyOf(folder, platform) {
     catch {
         /* not made yet: the folder is already real */
     }
-    return platform === "win32" ? dir.toLowerCase() : dir;
+    const keys = [`path:${platform === "win32" ? dir.toLowerCase() : dir}`];
+    try {
+        const st = fs.lstatSync(dir, { bigint: true });
+        if (st.ino !== 0n)
+            keys.push(`id:${st.dev}:${st.ino}`);
+    }
+    catch {
+        /* not made yet */
+    }
+    return keys;
 }
 /**
  * The names (full paths) of the folders and files THIS process's running saves made and have not finished removing (quarantine folder, index copy, its lock, excludes file).
@@ -8828,6 +8996,9 @@ async function saveOnce(o, retried) {
     let cleanupWaitMs;
     /** The names this save put in liveTemps: released when the memory of its unproven git is cleared (see stillUnproven), so the next save's removeOwnLeftovers can remove them. */
     const myTemps = new Set();
+    /** Set when a git of this save was cut by Node for too much output: its end can never be proven, so the refusals of this save say "restart". */
+    let neverProven = false;
+    const mayRun = () => new GitRefused(neverProven ? GIT_MAY_RUN_NEVER : GIT_MAY_RUN);
     const live = (n) => {
         liveTemps.add(n);
         myTemps.add(n);
@@ -8839,22 +9010,46 @@ async function saveOnce(o, retried) {
         const folder = fs.realpathSync.native(o.folder);
         // FIRST, before anything that could touch the folder or its leftovers: a git of an earlier save of THIS folder that is still not proven gone refuses this save and changes nothing.
         // Once all of them are proven, the memory is cleared and the earlier save's names are released, which is what lets the removal just below take them.
-        const repoKey = platform === "win32" ? repoKeyOf(folder, platform) : undefined;
-        if (repoKey !== undefined) {
-            const still = stillUnproven(repoKey);
+        // The keys are taken before any git of this save starts (and again before each one, see `run`: a repo that `git init` makes has no inode before it).
+        const repoKeys = platform === "win32" ? [] : undefined;
+        const takeKeys = () => {
+            if (repoKeys)
+                for (const k of repoKeysOf(folder, platform))
+                    if (!repoKeys.includes(k))
+                        repoKeys.push(k);
+        };
+        takeKeys();
+        if (repoKeys) {
+            const still = stillUnproven(repoKeys);
             if (still.length > 0) {
                 o.log?.(`git save: refused, a git of an earlier save of this project may still be running (${still.map((g) => `pid ${g.pid ?? "unknown"}, ${g.sub}`).join("; ")})`);
-                throw new GitRefused(GIT_MAY_RUN);
+                throw new GitRefused(still.some((g) => g.never) ? GIT_MAY_RUN_NEVER : GIT_MAY_RUN);
             }
         }
+        // Before any git call and before any read of the config files: git would read them whole, and a pipe in their place blocks. Only when .git is a real folder: any other .git has its own refusal below.
+        const dotGit = fs.lstatSync(path.join(folder, ".git"), { throwIfNoEntry: false });
+        if (dotGit?.isDirectory()) {
+            const why = configFileProblem(path.join(folder, ".git"));
+            if (why)
+                throw new GitRefused(why);
+        }
+        // The git found by name, and the PATH every git call of this save gets (an explicit gitBin is a test's own and is left alone). The system's own rules for PATH apply unless a test fakes a win32 save (testWin.realpath).
+        const pathPlatform = o.testWin?.realpath ? platform : process.platform;
+        const byName = o.gitBin === undefined ? findGitByName({ env: o.env, platform: pathPlatform, folder, keepOut: o.keepOutOfPath, realpath: o.testWin?.realpath }) : null;
+        if (byName) {
+            if (byName.bin === null || !byName.value)
+                throw new GitRefused("git is not installed on this computer (or not on the bridge's PATH), so nothing was saved.");
+            git = { bin: byName.bin, direct: false };
+        }
+        const filteredEnv = byName ? withGitPath(o.env, byName, pathPlatform) : o.env;
         // An excludes file an earlier save of this process left (its cleanup was refused): regular files of this pid only, none a running save owns.
         removeOwnLeftovers(o.privateDir, (n) => Number(/^excludes-(\d+)-/.exec(n)?.[1]), (n) => (/^excludes-\d+-[0-9a-f]{12}$/.test(n) ? "file" : null), o.log);
         const nul = gitEmptyFile(o.privateDir, platform);
-        const env = gitHardenedEnv(o.env, identity, nul);
+        const env = gitHardenedEnv(filteredEnv, identity, nul);
         if (platform === "win32" && o.gitBin === undefined) {
             // Once per process; a git inside the repo folder is refused here, per save, since the same git serves every folder (a code turn could plant one).
-            const found = o.testWin?.direct !== undefined ? { bin: git.bin, direct: o.testWin.direct } : await realGitOf({ env: o.env, privateDir: o.privateDir });
-            if (found && (!found.direct || o.testWin?.direct !== undefined || usableRealGit(found, folder, o.privateDir)))
+            const found = o.testWin?.direct !== undefined ? { bin: git.bin, direct: o.testWin.direct } : await realGitOf({ env: filteredEnv, privateDir: o.privateDir, starter: byName.bin, realpath: o.testWin?.realpath });
+            if (found && (!found.direct || o.testWin?.direct !== undefined || usableRealGit(found, folder, o.privateDir, o.testWin?.realpath)))
                 git = found;
         }
         // The excludes of THIS save: the default list, plus the subfolders that must not be saved here. A file of its own, removed after.
@@ -8930,7 +9125,7 @@ async function saveOnce(o, retried) {
             if (git.direct)
                 DIRECT_GIT.add(child);
             if (platform === "win32")
-                watchGit(child, { args, partial: repoIsPartial(gitDir), key: repoKey, release: () => myTemps.forEach((n) => liveTemps.delete(n)) });
+                watchGit(child, { args, partial: repoIsPartial(gitDir), keys: repoKeys, release: () => myTemps.forEach((n) => liveTemps.delete(n)) });
             liveGit.add(child);
             ownGit.add(child);
             child.once("close", () => {
@@ -8951,7 +9146,7 @@ async function saveOnce(o, retried) {
                 await cancelRehash(gitDir);
             if (gitNotGone || (await endGitChildren(set, endOpts)) === "notProven") {
                 gitNotGone = true;
-                throw new GitRefused(GIT_MAY_RUN);
+                throw mayRun();
             }
         };
         endOwnGit = () => (gitNotGone ? Promise.resolve("notProven") : endGitChildren(ownGit, endOpts));
@@ -8966,7 +9161,7 @@ async function saveOnce(o, retried) {
         /** One git call. `real`: against the repo's own index and objects (before the quarantine, and for the repair), not the quarantine. */
         const run = (args, input, real = false) => new Promise((resolve, reject) => {
             if (gitNotGone)
-                return reject(new GitRefused(GIT_MAY_RUN));
+                return reject(mayRun());
             const left = total - (now() - t0);
             if (left <= 0)
                 return reject(new GitRefused(`The save took longer than ${Math.round(total / 1000)} s in all and was stopped, so nothing was saved.`));
@@ -8975,6 +9170,7 @@ async function saveOnce(o, retried) {
             const attr = attrSource ? [`--attr-source=${attrSource}`] : [];
             o.onGitRun?.(args, timeout);
             o.testWin?.onLimit?.(args, limit);
+            takeKeys();
             const startedAt = Date.now();
             const direct = git.direct;
             /** What the refusal says of a git that was stopped for its time limit: proven gone (the usual words) or not. */
@@ -9003,8 +9199,10 @@ async function saveOnce(o, retried) {
                     return;
                 // Node killed git for too much output: on win32 that was a kill of one process, so unless that process IS git, git may still be running; and for either, what the git's end shows is no proof any more.
                 const cut = win && err?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
-                if (cut)
+                if (cut) {
                     GIT_FACTS.get(child).proofOff = true;
+                    neverProven = true;
+                }
                 const unproven = cut && !direct;
                 if (unproven) {
                     gitNotGone = true;
@@ -9019,16 +9217,16 @@ async function saveOnce(o, retried) {
                     /* left; the next call of this folder replaces it */
                 }
                 if (unproven)
-                    return reject(new GitRefused(GIT_MAY_RUN));
+                    return reject(mayRun());
                 if (err) {
                     const e = err;
                     if (e.code === "ENOENT") {
                         // The real git found earlier is not there any more (an update replaced it): look for it once more, then go on with what is found.
                         if (win && git.direct && o.testWin?.direct === undefined && !refound) {
                             refound = true;
-                            void realGitOf({ env: o.env, privateDir: o.privateDir }, true)
+                            void realGitOf({ env: filteredEnv, privateDir: o.privateDir, starter: byName.bin, realpath: o.testWin?.realpath }, true)
                                 .then((g) => {
-                                git = usableRealGit(g, folder, o.privateDir) ? g : { bin: o.gitBin ?? "git", direct: false };
+                                git = usableRealGit(g, folder, o.privateDir, o.testWin?.realpath) ? g : { bin: o.gitBin ?? byName.bin, direct: false };
                                 return run(args, input, real);
                             })
                                 .then(resolve, reject);
@@ -9158,6 +9356,9 @@ async function saveOnce(o, retried) {
             gitDir = gitDirOf(folder);
             if (!gitDir)
                 return { ok: false, reason: "git init made no repo." };
+            const afterInit = configFileProblem(gitDir);
+            if (afterInit)
+                throw new GitRefused(afterInit);
             // Run the init's branch name again, for a git older than init.defaultBranch.
             await run(["symbolic-ref", "HEAD", "refs/heads/main"]);
         }
@@ -9681,7 +9882,7 @@ async function saveOnce(o, retried) {
             : [];
         const cfgBytes = () => {
             try {
-                return fs.readFileSync(path.join(gitDir, "config"));
+                return readConfigFile(gitDir);
             }
             catch {
                 return null;
@@ -10039,17 +10240,18 @@ async function saveOnce(o, retried) {
         skipped.length = 0;
         skipped.push(...newSkipped);
         if (gitNotGone)
-            throw new GitRefused(GIT_MAY_RUN);
+            throw mayRun();
         if (files.length === 0)
             return { ok: true, commit: null, files: [], skipped: skipped.slice(0, GIT_LIST_CAP).map(({ path: p, reason }) => ({ path: p, reason })), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
         const verifyIds = (reachedIds) => new Promise((resolve, reject) => {
             if (gitNotGone)
-                return reject(new GitRefused(GIT_MAY_RUN));
+                return reject(mayRun());
             const left = total - (now() - t0);
             if (left <= 0)
                 return reject(new GitRefused(`The save took longer than ${Math.round(total / 1000)} s in all and was stopped, so nothing was saved.`));
             const args = ["cat-file", "--batch"];
             o.onGitRun?.(args, timeout);
+            takeKeys();
             // This one call may use the rest of the save's time (it reads the whole tree), not just the per-call limit.
             const child = stdSpawn(git.bin, [...hard, "--git-dir", gitDir, "--work-tree", folder, ...args], { cwd: o.privateDir, env: { ...env, ...qEnv }, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
             const startedAt = Date.now();
@@ -14750,7 +14952,7 @@ export function createBridge(opts = {}) {
             }
             const ws = workspace.path;
             const exclude = proj ? [] : [...gitOff].filter((p) => path.dirname(p) === ws).map((p) => path.basename(p));
-            const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary: "", turnId: turn.id, outside: true, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, children: gitChildren, log }));
+            const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary: "", turnId: turn.id, outside: true, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: [ws], children: gitChildren, log }));
             if (!r.ok) {
                 log(`git save (outside changes) in ${folder}: ${r.reason}`);
                 send("git_error", { reason: r.reason, outside: true });
@@ -14798,7 +15000,7 @@ export function createBridge(opts = {}) {
             // A save of the code folder itself leaves out every project whose own switch is off.
             const ws = workspace.path;
             const exclude = proj ? [] : [...gitOff].filter((p) => path.dirname(p) === ws).map((p) => path.basename(p));
-            const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary, turnId: turn.id, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, children: gitChildren, log }));
+            const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary, turnId: turn.id, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: [ws], children: gitChildren, log }));
             if (!r.ok) {
                 log(`git save in ${folder}: ${r.reason}`);
                 send("git_error", { reason: r.reason });

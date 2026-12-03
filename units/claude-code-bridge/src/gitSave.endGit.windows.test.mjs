@@ -484,6 +484,113 @@ describe.skipIf(!WIN)("real Windows: ending a git", () => {
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
+// REAL Windows: a git planted in a folder of the project is not chosen, however the folder is named on the PATH (the review of 90fc6e5a, F5 and F8).
+// The planted git.exe is a copy of this node.exe (a real, harmless program) and git.cmd is a text file: none is ever run here expecting output. If the bridge chose one, the save
+// below would not work at all (node does not answer `git version`), so `ok` is the second proof; the first is which file findGitByName names.
+// Every row has a CONTROL: the same kind of PATH entry that leads OUTSIDE the project must be chosen, or a failed resolve (which counts as inside) would pass every row for nothing.
+// A GUESS until read on a live Windows: that fs.realpathSync.native resolves a `subst` drive and a junction to the target, and gives the long form of an 8.3 name.
+describe.skipIf(!WIN)("real Windows: a git planted in a project folder is not chosen (F5, F8)", () => {
+  const ROOT = process.env.SystemRoot ?? process.env.windir ?? "C:\\Windows";
+  /** The project, a planted folder inside it (git.exe, git.cmd) and a folder outside it with a harmless git.exe: the control. The project's own .gitignore keeps the planted folder out of the save. */
+  function plantedWorld() {
+    const sb = winSandbox();
+    const planted = path.join(sb.folder, "tools");
+    const good = path.join(sb.dir, "good");
+    for (const d of [planted, good]) fs.mkdirSync(d);
+    fs.writeFileSync(path.join(sb.folder, ".gitignore"), "tools/\n");
+    fs.writeFileSync(path.join(sb.folder, "a.txt"), "a\n");
+    for (const d of [planted, good]) fs.copyFileSync(process.execPath, path.join(d, "git.exe"));
+    fs.writeFileSync(path.join(planted, "git.cmd"), "@echo planted\r\n");
+    return { ...sb, planted, good };
+  }
+  const pathKeyOf = (env) => Object.keys(env).find((k) => k.toLowerCase() === "path") ?? "Path";
+  /** The checks of one row: `alias` is a PATH entry that really leads into the project, `control` one that leads outside it. */
+  async function check(w, alias, control, label) {
+    expect(fs.existsSync(path.join(alias, "git.exe")), `${label}: the alias does not reach the planted file, the row proves nothing`).toBe(true);
+    const found = B.findGitByName({ env: { Path: [alias, control].join(";") }, platform: "win32", folder: w.folder });
+    say(label, "found:", found.bin, "PATH:", found.value);
+    expect(found.bin?.toLowerCase(), `${label}: the planted git was chosen, or the control was not`).toBe(path.join(fs.realpathSync.native(w.good), "git.exe").toLowerCase());
+    expect(found.value?.toLowerCase().includes(fs.realpathSync.native(w.folder).toLowerCase()), `${label}: the child's PATH still holds the project`).toBe(false);
+    const only = B.findGitByName({ env: { PATH: alias }, platform: "win32", folder: w.folder });
+    expect(only.bin, `${label}: a git was found in the alias alone`).toBeNull();
+    // The real git.exe is looked for the same way: with only the alias on the PATH there is no git to ask, so nothing is started.
+    expect(await B.resolveRealGit({ env: { Path: alias }, privateDir: w.priv, folder: w.folder }), `${label}: resolveRealGit used the alias`).toBeNull();
+    // A whole save with the alias first: it works (the real git ran), and the planted git.exe, which could not make a commit, was not the one.
+    const env = { ...process.env };
+    const key = pathKeyOf(env);
+    env[key] = `${alias};${env[key] ?? ""}`;
+    const r = await B.saveTurnToGit({ folder: w.folder, summary: "s", turnId: `p${++turn}`, env, privateDir: w.priv });
+    expect(r, `${label}: the save`).toMatchObject({ ok: true });
+    expect(r.commit).toBeTruthy();
+  }
+
+  it(
+    "a junction to a folder in the project is dropped from the PATH (the control junction outside it is not)",
+    async () => {
+      const w = plantedWorld();
+      const alias = path.join(w.dir, "jn-bad");
+      const control = path.join(w.dir, "jn-ok");
+      fs.symlinkSync(w.planted, alias, "junction");
+      fs.symlinkSync(w.good, control, "junction");
+      try {
+        await check(w, alias, control, "junction");
+      } finally {
+        for (const j of [alias, control]) fs.rmdirSync(j); // a junction itself, never what it points to
+      }
+    },
+    T,
+  );
+
+  it(
+    "a subst drive of a folder in the project is dropped from the PATH",
+    async () => {
+      const w = plantedWorld();
+      const letter = [..."ZYXWVUTSRQPONMLKJIHGFED"].find((l) => !fs.existsSync(`${l}:\\`));
+      expect(letter, "no free drive letter").toBeDefined();
+      const subst = path.win32.join(ROOT, "System32", "subst.exe");
+      execFileSync(subst, [`${letter}:`, w.planted], { windowsHide: true, stdio: "ignore" });
+      try {
+        await check(w, `${letter}:\\`, w.good, "subst");
+      } finally {
+        try {
+          execFileSync(subst, [`${letter}:`, "/D"], { windowsHide: true, stdio: "ignore" });
+        } catch (e) {
+          say("subst could not be removed:", letter, e?.message ?? e);
+        }
+      }
+    },
+    T,
+  );
+
+  it(
+    "the 8.3 name of a folder in the project is dropped from the PATH",
+    async () => {
+      const w = plantedWorld();
+      // The short form of the project folder's long name (PowerShell, by its absolute path; the path goes in through the environment, so no quoting).
+      let short = "";
+      try {
+        short = execFileSync(powershellPath(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:ENDGIT_LONG).ShortPath"], {
+          encoding: "utf8",
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, ENDGIT_LONG: w.planted },
+        }).trim();
+      } catch (e) {
+        say("8.3 name could not be asked: UNPROVEN", e?.message ?? e);
+        return;
+      }
+      // The project folder's own name is the one made long on purpose (more than 8 characters before the dot): when the volume gives it no short name, it comes back unchanged.
+      if (!path.win32.basename(path.win32.dirname(short)).includes("~")) {
+        say("8.3 names are off: UNPROVEN", JSON.stringify({ long: w.planted, short }));
+        return;
+      }
+      await check(w, short, w.good, "8.3");
+    },
+    T,
+  );
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
 // The filter and the parser, on a made-up list: they run on every system, so a mistake in them is found before a Windows run is spent.
 describe("the process-list filter (made-up list, every system)", () => {
   const MARK = "endgit0123456789";
