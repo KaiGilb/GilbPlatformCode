@@ -4461,11 +4461,17 @@ function chromeArgs(o) {
         o.url,
     ];
 }
-/** Run Chrome; SIGKILL its whole process group at the timeout. Resolves true when it ended by itself, false when it was killed for time. */
+/** At most this many bytes of Chrome's stderr are kept (the end of it); the rest is dropped as it arrives. */
+const STDERR_KEEP = 4096;
 function runChrome(bin, args, cwd, env, timeoutMs, spawnFn = spawn, signal) {
     return new Promise((resolve, reject) => {
         // No shell. detached: its own process group, so the kill takes Chrome's helper processes too.
-        const child = spawnFn(bin, args, { cwd, env, stdio: "ignore", detached: true });
+        // stderr is piped (and drained below) so that a run with no PDF can say why: Chrome's last words are the only evidence of a crash, a lock or a refused flag.
+        const started = Date.now();
+        const child = spawnFn(bin, args, { cwd, env, stdio: ["ignore", "ignore", "pipe"], detached: true });
+        let stderrTail = "";
+        child.stderr?.on("data", (d) => { stderrTail = (stderrTail + d.toString("latin1")).slice(-STDERR_KEEP); });
+        child.stderr?.on("error", () => { });
         let timedOut = false;
         const killGroup = () => { try {
             if (child.pid !== undefined)
@@ -4483,7 +4489,7 @@ function runChrome(bin, args, cwd, env, timeoutMs, spawnFn = spawn, signal) {
         // The bridge is closing: Chrome must not outlive it.
         signal?.addEventListener("abort", killGroup, { once: true });
         child.once("error", (e) => { clearTimeout(timer); reject(e); });
-        child.once("close", (code) => {
+        child.once("close", (code, sig) => {
             clearTimeout(timer);
             signal?.removeEventListener("abort", killGroup);
             // Helpers that outlive the main process are stopped too.
@@ -4492,7 +4498,7 @@ function runChrome(bin, args, cwd, env, timeoutMs, spawnFn = spawn, signal) {
                     process.kill(-child.pid, "SIGKILL");
             }
             catch { /* none left */ }
-            resolve({ timedOut, code });
+            resolve({ timedOut, code, signal: sig ?? null, stderrTail, ms: Date.now() - started });
         });
     });
 }
@@ -4552,6 +4558,23 @@ function saveReport(projectReal, name, bytes, writeBlock, limits = RENDER_LIMITS
     }
     return refuse(`There are already ${limits.suffixMax} PDFs with the name ${name} in reports/; give another name.`);
 }
+/**
+ * One log line for a run that ended with no PDF: exit code and signal, how long Chrome ran, whether a profile lock or crash dump is there, and the end of its stderr.
+ * No secret and no page content: the run's token and folder are cut out of the text, control characters are dropped, and only the last 400 characters are kept.
+ */
+function noPdfLine(projectName, run, own, token, profile) {
+    let locks = "";
+    try {
+        const names = fs.readdirSync(profile);
+        locks = names.filter((n) => /^Singleton/.test(n)).join(",");
+        const crash = fs.existsSync(path.join(profile, "Crashpad", "pending")) ? fs.readdirSync(path.join(profile, "Crashpad", "pending")).length : 0;
+        if (crash)
+            locks += `${locks ? "," : ""}crashdumps=${crash}`;
+    }
+    catch { /* no profile left to look at */ }
+    const tail = run.stderrTail.split(token).join("<token>").split(own).join("<run>").replace(/[^\x20-\x7e\n]/g, "").replace(/\s*\n\s*/g, " | ").trim().slice(-400);
+    return `render_pdf: project=${projectName} no-pdf code=${run.code} signal=${run.signal ?? "none"} ran-ms=${run.ms} profile=${locks || "none"} stderr=${tail || "(empty)"}`;
+}
 async function renderPdf(input, d) {
     const limits = { ...RENDER_LIMITS, ...d.limits };
     const now = d.now ?? Date.now;
@@ -4574,19 +4597,25 @@ async function renderPdf(input, d) {
             return refuse("Google Chrome is not installed on this computer.");
         const out = path.join(own, "out.pdf");
         const url = `http://${RENDER_HOST}/${token}/${site.entry.split("/").map(encodeURIComponent).join("/")}`;
+        // No second try. A retry was built and measured on 2026-12-03 (x2 logs): in a loaded full suite BOTH runs of the same render made no PDF (exit 0 after 8.6 s and after 2.9 s), so the
+        // fault is not one unlucky run and a retry only hides it; what is kept is the evidence in the log line.
         const profile = path.join(own, "profile");
         fs.mkdirSync(profile, { mode: 0o700 });
         const run = await runChrome(chrome, chromeArgs({ proxyPort: proxy.port, profile, pdf: out, url, virtualTimeMs: limits.virtualTimeMs }), own, d.env ?? process.env, limits.timeoutMs, d.spawnFn, d.signal);
         if (run.timedOut)
             return refuse(`The PDF took longer than ${Math.round(limits.timeoutMs / 1000)} seconds.`);
         const st = fs.lstatSync(out, { throwIfNoEntry: false });
-        if (!st?.isFile())
-            return refuse("Chrome did not make a PDF.");
+        if (!st?.isFile()) {
+            d.log?.(noPdfLine(d.projectName, run, own, token, profile));
+            return refuse(`Chrome did not make a PDF${run.signal ? ` (it was stopped by ${run.signal})` : run.code ? ` (it quit with code ${run.code})` : ""}. Try again; if it keeps happening, the bridge log has the details.`);
+        }
         if (st.size > limits.pdfBytes)
             return refuse(`The PDF is larger than ${limits.pdfBytes / (1024 * 1024)} MB.`);
         const bytes = fs.readFileSync(out);
-        if (bytes.subarray(0, 5).toString("latin1") !== "%PDF-")
+        if (bytes.subarray(0, 5).toString("latin1") !== "%PDF-") {
+            d.log?.(noPdfLine(d.projectName, run, own, token, profile));
             return refuse("Chrome did not make a PDF.");
+        }
         const pages = countPages(bytes);
         const saved = saveReport(html.project, name, bytes, d.writeBlock, limits);
         // One line, no paths outside the project and none of the page's content.
