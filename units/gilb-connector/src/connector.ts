@@ -3856,6 +3856,147 @@ export function codexExecArgs(input: {
   return args;
 }
 
+/** The Codex build the research run (web search through Codex) is measured on. Another line is not trusted until it is measured. */
+export const CODEX_WEB_VERSION_PREFIX = "0.174.";
+
+export function codexWebVersionOk(version: unknown): boolean {
+  return typeof version === "string" && version.startsWith(CODEX_WEB_VERSION_PREFIX);
+}
+
+/** The feature list must still know the four names the research argv relies on (hooks, multi_agent_v2 stay on; code_mode_host and shell_tool are the known-list check). */
+export function codexWebFeaturesOk(names: readonly string[]): boolean {
+  return ["hooks", "multi_agent_v2", "code_mode_host", "shell_tool"].every((name) => names.includes(name));
+}
+
+/**
+ * The hook's command line, as Codex 0.174 runs it. Source: codex-rs/hooks/src/engine/command_runner.rs (rust-v0.174.0), build_command():
+ *  - macOS and Linux: `$SHELL -lc <command>` (a login shell; /bin/sh when SHELL is not set). The whole string is one shell line, so
+ *    each path is POSIX single-quoted (an apostrophe is written '\'').
+ *  - Windows: `%COMSPEC% /C` (cmd.exe) with the line given raw as `"<command>"`. cmd drops that outer pair and keeps the inner ones,
+ *    so each path is double-quoted. A Windows path cannot hold a double quote.
+ * There is no argv split and no `command_windows` use here: the one string works on all three.
+ */
+export function codexWebHookCommand(nodePath: string, selfFile: string, logPath: string, platform: string = process.platform): string {
+  const quote = platform === "win32" ? (value: string) => `"${value}"` : (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+  return `${quote(nodePath)} ${quote(selfFile)} --codex-web-hook ${quote(logPath)}`;
+}
+
+const WEB_HOOK_ALLOWED_MCP = new Set(["mcp__GilbPlatform__open_page", "mcp__GilbPlatform__save_findings"]);
+const WEB_HOOK_SEARCH_MAX = 4;
+const WEB_HOOK_Q_MAX = 300;
+const WEB_HOOK_RESPONSE_LENGTHS = new Set(["short"]);
+
+/** What a Codex research run may do (PreToolUse). Pure. Allowed: a web search (only that sub-command), open_page and save_findings of the GilbPlatform server. Everything else is denied. */
+export function codexWebHookDecision(input: unknown): { allow: true; name: string; id: string } | { allow: false; reason: string; name: string; id: string } {
+  const rec = isRecord(input) ? input : {};
+  const name = typeof rec.tool_name === "string" ? rec.tool_name.replace(/[\r\n]/g, " ").slice(0, 80) : "?";
+  const id = typeof rec.tool_use_id === "string" ? rec.tool_use_id.replace(/[\r\n]/g, " ").slice(0, 120) : "";
+  const deny = (reason: string) => ({ allow: false as const, reason, name, id });
+  if (!isRecord(input)) return deny("not a hook input");
+  if (input.hook_event_name !== "PreToolUse") return deny("not a PreToolUse event");
+  const tool = input.tool_name;
+  if (typeof tool === "string" && WEB_HOOK_ALLOWED_MCP.has(tool)) return { allow: true, name, id };
+  if (tool !== "webrun") return deny("this tool is not allowed in a research run");
+  const args = input.tool_input;
+  if (!isRecord(args)) return deny("the web call has no arguments");
+  const keys = Object.keys(args).sort().join(",");
+  if (keys !== "search_query" && keys !== "response_length,search_query") return deny("only a web search is allowed");
+  if (args.response_length !== undefined && !(typeof args.response_length === "string" && WEB_HOOK_RESPONSE_LENGTHS.has(args.response_length))) {
+    return deny("response_length is not a known value");
+  }
+  const queries = args.search_query;
+  if (!Array.isArray(queries) || queries.length < 1 || queries.length > WEB_HOOK_SEARCH_MAX) return deny("a search call has one to four queries");
+  for (const entry of queries) {
+    if (!isRecord(entry) || Object.keys(entry).length !== 1 || typeof entry.q !== "string") return deny("a query is only a q");
+    if (entry.q.length < 1 || entry.q.length > WEB_HOOK_Q_MAX || /[\r\n]/.test(entry.q)) return deny("a query is one line of 1 to 300 characters");
+  }
+  return { allow: true, name, id };
+}
+
+const WEB_HOOK_STDIN_MAX = 1024 * 1024;
+
+/** The hook process (--codex-web-hook LOG): decides one tool call, writes one line to LOG, prints a deny on a deny. Exit 0 always. No sign-in, no network. */
+async function codexWebHookMain(logPath: string | undefined): Promise<void> {
+  const denyJson = (reason: string) =>
+    JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } });
+  let output = "";
+  try {
+    let text = "";
+    let tooBig = false;
+    let bytes = 0;
+    for await (const chunk of process.stdin) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      bytes += buf.length;
+      if (bytes > WEB_HOOK_STDIN_MAX) {
+        tooBig = true;
+        break;
+      }
+      text += buf.toString("utf8");
+    }
+    let parsed: unknown;
+    try {
+      parsed = tooBig ? undefined : JSON.parse(text);
+    } catch {
+      parsed = undefined;
+    }
+    const decision = tooBig ? ({ allow: false, reason: "the hook input is too large", name: "?", id: "" } as const) : codexWebHookDecision(parsed);
+    const keys = isRecord(parsed) && isRecord(parsed.tool_input) ? Object.keys(parsed.tool_input).sort() : [];
+    let logged = false;
+    try {
+      if (logPath !== undefined && logPath !== "") {
+        appendFileSync(logPath, JSON.stringify({ v: 1, id: decision.id, name: decision.name, allow: decision.allow, keys }) + "\n");
+        logged = true;
+      }
+    } catch {
+      logged = false;
+    }
+    if (!logged) output = denyJson("the research log could not be written");
+    else if (!decision.allow) output = denyJson(decision.reason);
+  } catch {
+    output = denyJson("the research hook failed");
+  }
+  await new Promise<void>((done) => {
+    if (output === "") return done();
+    process.stdout.write(output, () => done());
+  });
+  process.exit(0);
+}
+
+/** The research argv from a plain hand-off argv: only the web changes. Throws when the plain argv no longer carries web_search="disabled". */
+export function codexWebArgsFrom(plain: readonly string[], input: { hookCommand: string }): string[] {
+  const at = plain.indexOf('web_search="disabled"');
+  if (at < 1 || plain[at - 1] !== "-c") throw new Error('codexExecArgs no longer has web_search="disabled"; the research argv was not built.');
+  const args = [...plain];
+  args[at] = 'web_search="cached"';
+  const last = args.pop();
+  if (last !== "-") throw new Error("codexExecArgs no longer ends with the prompt marker; the research argv was not built.");
+  args.push(
+    "--dangerously-bypass-hook-trust",
+    "-c",
+    "features.multi_agent_v2.enabled=true",
+    "-c",
+    "features.multi_agent_v2.disable_native_tools=true",
+    "-c",
+    `hooks.PreToolUse=[{hooks=[{type="command",command=${tomlString(input.hookCommand)},onFailure="block"}]}]`,
+    "-",
+  );
+  return args;
+}
+
+/** The argv of `codex exec` for a research run: a hand-off's argv with web search cached, hooks and multi_agent_v2 left on, and a PreToolUse hook that blocks on failure. */
+export function codexWebExecArgs(input: {
+  dir: string;
+  instructionsPath: string;
+  nestedArgs: readonly string[];
+  disable: readonly string[];
+  hookCommand: string;
+  model?: string | undefined;
+  nodePath?: string;
+}): string[] {
+  const disable = input.disable.filter((name) => name !== "hooks" && name !== "multi_agent_v2");
+  return codexWebArgsFrom(codexExecArgs({ ...input, disable }), input);
+}
+
 /** Runs a short Codex command to the end and returns its stdout, or null when it fails, times out or is aborted. */
 function captureCodex(spawnCmd: { command: string; prefixArgs: string[] }, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number, signal: AbortSignal): Promise<string | null> {
   return new Promise((resolveRun) => {
@@ -7743,6 +7884,11 @@ async function main(): Promise<void> {
   if (argv[0] === "publish") {
     const code = await publishCommand(argv.slice(1));
     process.exit(code);
+  }
+  if (argv[0] === "--codex-web-hook") {
+    // The Codex research run's PreToolUse hook: no parseCli, no sign-in, no network, no platform code.
+    await codexWebHookMain(argv[1]);
+    return;
   }
   let cli: CliOptions;
   try {
