@@ -1,6 +1,6 @@
 // Client 0.3.7: the reply carries `usage` from the bridge's message when it is well-formed.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createClaudeCodeClient, type TurnUsage } from "./client";
+import { createClaudeCodeClient, type ClaudeCodeStreamEvent, type ReplyStats, type TurnUsage } from "./client";
 
 const PLATFORM = "https://platform.example.test";
 const BRIDGE = "http://127.0.0.1:47821";
@@ -102,5 +102,62 @@ describe("turn usage", () => {
     const absent = await replyFor(BASE_MSG);
     expect(absent).toEqual({ role: "assistant", content: "Done.", model: "fake-model", payer: "person-claude-code" });
     expect(absent).not.toHaveProperty("usage");
+  });
+});
+
+// U1: `replyStats` (the "Last reply" figures) off a `message` and off a live turn's `reply` event, with the same checks the bridge makes.
+const STATS: ReplyStats = {
+  durationMs: 4321, ttftMs: 987, numTurns: 3, helpersStarted: 2, webSearches: 2, webFetches: 1, apiPriceUsd: 0.1235,
+  models: [{ model: "claude-sonnet-5-5", inputTokens: 10, outputTokens: 900, cacheReadInputTokens: 30, cacheCreationInputTokens: 40, thinkingTokens: 5, webSearchRequests: 1 }],
+};
+describe("reply stats (U1)", () => {
+  it("passes a well-formed replyStats through, and no other field of it", async () => {
+    const reply = await replyFor({ ...BASE_MSG, replyStats: { ...STATS, sessionId: "LEAK", models: [{ ...STATS.models[0], costUSD: 9, uuid: "LEAK" }] } });
+    expect(reply.replyStats).toEqual(STATS);
+    expect(Object.keys(reply.replyStats!).sort()).toEqual(["apiPriceUsd", "durationMs", "helpersStarted", "models", "numTurns", "ttftMs", "webFetches", "webSearches"]);
+    expect(JSON.stringify(reply)).not.toMatch(/LEAK|costUSD/);
+  });
+  it("leaves a bad field out and drops a bad model", async () => {
+    const reply = await replyFor({
+      ...BASE_MSG,
+      replyStats: {
+        durationMs: -1, ttftMs: 1.5, numTurns: "3", helpersStarted: 2, webSearches: 1e10, webFetches: 0, apiPriceUsd: 100001,
+        models: [
+          { model: "claude-sonnet-5-5", inputTokens: "x", outputTokens: 7 },
+          { model: "bad model!", outputTokens: 99 },
+          { model: "claude-haiku-5-5", inputTokens: "x" },
+          { outputTokens: 5 },
+          "x",
+        ],
+      },
+    });
+    expect(reply.replyStats).toEqual({ helpersStarted: 2, webFetches: 0, models: [{ model: "claude-sonnet-5-5", outputTokens: 7 }] });
+  });
+  it("caps at 8 models and leaves replyStats off when nothing is valid or it is not an object", async () => {
+    const many = Array.from({ length: 12 }, (_, i) => ({ model: `m${i}`, outputTokens: i }));
+    expect((await replyFor({ ...BASE_MSG, replyStats: { models: many } })).replyStats!.models).toHaveLength(8);
+    for (const bad of [null, "x", [], 5, {}, { models: [] }, { durationMs: "x", models: [{ model: "bad id!", outputTokens: 1 }] }]) {
+      const reply = await replyFor({ ...BASE_MSG, replyStats: bad as never });
+      expect(reply, JSON.stringify(bad)).not.toHaveProperty("replyStats");
+      expect(reply.content).toBe("Done.");
+    }
+    expect(await replyFor(BASE_MSG)).not.toHaveProperty("replyStats");
+  });
+  it("a live turn's later `reply` event carries it too", async () => {
+    const fr = (seq: number, event: string, d: unknown) => `id: ${seq}\nevent: ${event}\ndata: ${JSON.stringify(d)}\n\n`;
+    const frames = fr(1, "message", { ...BASE_MSG, replyStats: { ...STATS, uuid: "LEAK" } }) + fr(2, "message", { ...BASE_MSG, content: "bad", replyStats: { models: [{ model: "bad id!", outputTokens: 1 }] } }) + fr(3, "turn_end", { code: 0, signal: null, reason: "finished" });
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.startsWith(`${BRIDGE}/v1/turns/t1/events`)) return new Response(frames, { status: 200 });
+      throw new Error(`unexpected ${url}`);
+    });
+    const client = createClaudeCodeClient({ principal: PRINCIPAL, platformOrigin: PLATFORM, bridgeUrl: BRIDGE, getAuthHeaders: async () => ({}) });
+    client.save("s3cret");
+    const got: ClaudeCodeStreamEvent[] = [];
+    await client.attachTurn("t1", { thread: "T", onEvent: (e) => got.push(e) }).done;
+    const replies = got.filter((e) => e.event === "reply").map((e) => e.data as unknown as Record<string, unknown>);
+    expect(replies).toHaveLength(2);
+    expect(replies[0]!.replyStats).toEqual(STATS);
+    expect(replies[1]).not.toHaveProperty("replyStats");
+    expect(JSON.stringify(replies)).not.toMatch(/LEAK/);
   });
 });
