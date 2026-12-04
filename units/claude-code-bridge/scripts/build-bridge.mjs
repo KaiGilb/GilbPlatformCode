@@ -77,7 +77,7 @@ function timeLineBlock() {
 export const SETTING_GRANTS_MARKER = "/* inlined from src/settingGrants.ts by build-bridge.mjs; do not edit */";
 const SETTING_GRANTS_IMPORT = /^import \{([^}]*)\} from "\.\/settingGrants\.js";[ \t]*\n/m;
 // zlib joined the list for signCommit.ts (it unpacks the vendored tarball in memory with gunzipSync); bridge.ts imports it, so it is in scope in the built file.
-const SETTING_GRANTS_KEEP = new Set(["node:fs", "node:path", "node:crypto", "node:zlib", "node:http", "node:child_process"]); // http and child_process: renderPdf.ts (0.5.2); bridge.ts has both in scope
+const SETTING_GRANTS_KEEP = new Set(["node:fs", "node:path", "node:crypto", "node:zlib", "node:http", "node:child_process", "node:dns", "node:https", "node:net"]); // http and child_process: renderPdf.ts (0.5.2); bridge.ts has both in scope. dns, https, net (and zlib, crypto): researchWeb.ts, whose named imports are rewritten to destructuring of hoisted default imports (see settingGrantsBlock); its type-only imports are dropped by the transpile
 
 /**
  * src/approvedActions.ts is inlined the same way, right after settingGrants (it uses plainFileCheck, which is then already in the built file's scope, so its
@@ -119,6 +119,7 @@ function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_G
   const file = join(root, "src", `${srcName}.ts`);
   if (!existsSync(file)) throw new Error(`setting grants inline: ${file} is missing`);
   let js = ts.transpileModule(readFileSync(file, "utf8"), { fileName: `src/${srcName}.ts`, compilerOptions: COMPILER_OPTIONS }).outputText;
+  const hoisted = new Set();
   js = js.replace(/^import\s*(?:\{([^}]*)\}\s*)?[^;]*?from\s+"([^"]+)";[ \t]*\n/gm, (all, imported, from) => {
     if (from === "./releaseAuthority.js" && srcName !== "releaseAuthority") {
       const missing = (imported ?? "").split(",").map((x) => x.trim()).filter(Boolean).filter((n) => !RELEASE_AUTHORITY_NAMES.includes(n));
@@ -130,14 +131,22 @@ function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_G
       if (missing.length > 0) throw new Error(`inline: ${srcName}.ts uses ${missing.join(", ")} from ${scopeFrom}, which is not in scope in the built file`);
       return "";
     }
-    if (!SETTING_GRANTS_KEEP.has(from)) throw new Error(`setting grants inline: ${srcName}.ts imports "${from}", which the build cannot inline (only fs, path, crypto, zlib)`);
+    if (!SETTING_GRANTS_KEEP.has(from)) throw new Error(`setting grants inline: ${srcName}.ts imports "${from}", which the build cannot inline (only fs, path, crypto, zlib, http, child_process, dns, https, net)`);
+    if (srcName === "researchWeb") {
+      // researchWeb.ts uses named imports (createHash, request as httpRequest, ...) that bridge.ts does not have in scope. Each becomes a destructuring of a
+      // hoisted default import with a private name, so no name leaks into the bridge's scope and the copied connector code stays byte-identical.
+      const alias = "__rw_" + from.replace(/^node:/, "").replace(/\W/g, "_");
+      hoisted.add(`import ${alias} from "${from}";`);
+      const parts = (imported ?? "").split(",").map((x) => x.trim()).filter(Boolean).map((x) => x.replace(/^(\S+)\s+as\s+(\S+)$/, "$1: $2"));
+      return parts.length ? `const { ${parts.join(", ")} } = ${alias};\n` : "";
+    }
     return "";
   });
   js = js.replace(/^export (?=(?:async |const |let |var |function|class |enum ))/gm, "");
   const left = /^(import|export) /m.exec(js);
   if (left) throw new Error(`setting grants inline: ${srcName}.ts still has "${left[1]} " at the start of a line after stripping`);
   const list = names.join(", ");
-  const block = `const { ${list} } = (() => { ${marker}\n${js}\nreturn { ${list} };\n})();`;
+  const block = `${[...hoisted].map((h) => h + "\n").join("")}const { ${list} } = (() => { ${marker}\n${js}\nreturn { ${list} };\n})();`;
   try {
     new Function("fs", "path", "crypto", block.slice(block.indexOf("=> {") + 4, block.lastIndexOf("\nreturn {")) + `\nreturn { ${list} };`);
   } catch (e) {
@@ -195,6 +204,12 @@ export function buildAll() {
       if (!rm || js.split('from "./renderPdf.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./renderPdf.js"`);
       const rNames = rm[1].split(",").map((x) => x.trim()).filter(Boolean);
       js = js.replace(re, () => settingGrantsBlock(rNames, "renderPdf", signMarker("renderPdf"), []) + "\n");
+      // researchWeb.ts (Agents.Internet B1): the research hand-off's pure logic, inlined the same way.
+      const rwRe = /^import \{([^}]*)\} from "\.\/researchWeb\.js";[ \t]*\n/m;
+      const rwm = rwRe.exec(js);
+      if (!rwm || js.split('from "./researchWeb.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./researchWeb.js"`);
+      const rwNames = rwm[1].split(",").map((x) => x.trim()).filter(Boolean);
+      js = js.replace(rwRe, () => settingGrantsBlock(rwNames, "researchWeb", signMarker("researchWeb"), []) + "\n");
     }
     if (t.from === "src/bridge.ts") {
       const im = INJECTOR_IMPORT.exec(js);

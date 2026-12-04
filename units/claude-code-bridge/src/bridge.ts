@@ -59,9 +59,12 @@ import type { SignOps } from "./signBook.js";
 import type { SignCommitConfig } from "./signCommit.js";
 import { injectBridge, normalizeOrigin } from "./bridgeInject.js";
 import { RENDER_PDF_TOOL, renderPdf, renderPdfDescription, renderPdfSchema } from "./renderPdf.js";
+import { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX } from "./researchWeb.js";
 import { createNonceCache, relayWindowCheck, relayProof, releaseFor } from "./releaseAuthority.js";
 import type { ReleasePairing, ReleaseReq, ReleaseResult, ReleaseWho } from "./releaseAuthority.js";
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
+// research hand-off logic (src/researchWeb.ts, not wired into turns yet): re-exported for the tests
+export { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX };
 export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
 
 /** What the code reads from a caught error (Node errors carry `code`; our own body errors carry `status`). */
