@@ -7702,14 +7702,32 @@ export function credentialPlaces(home, platform, claudeConfigDir = "") {
 function withRealPaths(list) {
     return [...new Set(list.flatMap((p) => [p, resolveThroughLinks(p)]))];
 }
+/**
+ * The POSIX spelling of a Windows drive path (`C:\Users\k\proj` -> `/c/Users/k/proj`), or null for any other path. Claude Code may match a Windows path in either form,
+ * and a deny rule written in only one of them would never match the other (review of #301, F1).
+ */
+export function winPosixForm(p) {
+    const m = /^([A-Za-z]):(?:[\\/]+(.*))?$/.exec(p);
+    if (!m)
+        return null;
+    const rest = (m[2] ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+    return `/${m[1].toLowerCase()}${rest ? `/${rest}` : ""}`;
+}
+/** Each path as written, and for a Windows drive path also its POSIX spelling (see winPosixForm). */
+function withPosixForms(list) {
+    return [...new Set(list.flatMap((p) => {
+            const f = winPosixForm(p);
+            return f ? [p, f] : [p];
+        }))];
+}
 /** Permission rules (0.3.17) that keep Claude Code's own file tools out of these absolute places: Read and Edit (Edit covers Write), the place and everything under it. */
 export function fileToolDenyRules(places) {
-    return withRealPaths(places).flatMap((p) => ["Read", "Edit"].flatMap((t) => [`${t}(/${p})`, `${t}(/${p}/**)`]));
+    return withPosixForms(withRealPaths(places)).flatMap((p) => ["Read", "Edit"].flatMap((t) => [`${t}(/${p})`, `${t}(/${p}/**)`]));
 }
 /** The Claude Code settings a code turn runs with (passed inline with --settings, never a file in the folder). */
 export function codeTurnSettings(home, platform, extraDenyRead = [], approval = "session", claudeConfigDir = "", delegate = false, storeDeny = [], gitRoots = []) {
     // 0.3.22: no write anywhere under a .git folder of the turn's folder (the bridge's git save owns it): the file tools and the sandbox.
-    const gitRules = gitGlobs(gitRoots).map((g) => `Edit(/${g})`);
+    const gitRules = gitGlobs(withPosixForms(gitRoots)).map((g) => `Edit(/${g})`);
     // sandbox paths are home-relative (`~/`), which Claude Code expands itself; the file-tool rules need absolute paths, so they use `home`
     const fileRules = fileToolDenyRules([...credentialPlaces(home, platform, claudeConfigDir), ...extraDenyRead.filter((p) => path.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p))]);
     const agentDeny = delegate ? SUBAGENT_TOOL_NAMES.flatMap((n) => BUILTIN_AGENT_TYPES.map((t) => `${n}(${t})`)) : [];
@@ -7940,6 +7958,14 @@ export function writeOnlyPlaces(home) {
 export function writableAreas(home, workspaceRoot, tmpDirs = []) {
     return [workspaceRoot, path.join(home, "Developer"), "/tmp", ...tmpDirs];
 }
+/**
+ * Folders the bridge's git (and the PATH its children get) is never taken from: every place a turn may write (the code folder, ~/Developer, /tmp and the temp folders),
+ * so a `git` a sandboxed turn leaves in a folder of the PATH is not started (review of #301, F2). Folder mode writes less than computer mode does; the larger list is
+ * used for both, because a PATH entry that is dropped for nothing costs nothing and one that is kept by mistake runs the turn's program.
+ */
+export function gitKeepOutOfPath(home, workspaceRoot, tmpDirs = []) {
+    return [...new Set([...writableAreas(home, workspaceRoot, tmpDirs), path.join(home, "Developer"), os.tmpdir(), ...tmpDirs].filter((x) => x !== ""))];
+}
 const WRITE_PRUNE = new Set(["node_modules", ".git", ".npm-cache", "Library", ".Trash"]);
 /** Every existing `.claude` folder under these roots (settings and hooks that Claude Code would run outside the sandbox). Bounded: depth 6, 5000 entries, one second. */
 export function claudeDirs(roots, max = 5000, ms = 1000) {
@@ -8029,7 +8055,8 @@ export function writeBlock(raw, o, areas, writeOnly) {
         const last = segs[segs.length - 1] ?? "";
         if (segs.includes(".claude") || last === ".claude.json" || last === ".mcp.json")
             return "Claude Code settings and hooks cannot be written here (a .claude folder, .claude.json or .mcp.json).";
-        if (segs.includes(".git"))
+        // Any case, also where names are case-sensitive: `.GIT` there is only a folder that no git reads, so blocking it costs nothing, and a disk that ignores case may be mounted anywhere.
+        if (segs.some((g) => g.toLowerCase() === ".git"))
             return "A code turn cannot write the project's .git folder; the bridge saves the git history after the turn.";
         for (const w of writeOnly)
             if (underPlace(o.ci, c, w) || underPlace(o.ci, c, resolveThroughLinks(w)))
@@ -8252,6 +8279,11 @@ const GIT_CONFIG_ALLOWED = [
     /^fetch\.prune$/,
     /^color\..+$/,
 ];
+/** Config names (lower case) that make git start a program of the repo's own: a filter, a diff driver's command or textconv, a hooks folder, a file system monitor. Refused with GIT_PROGRAM_REASON. */
+const GIT_PROGRAM_KEY = /^(?:filter\..+\.(?:clean|smudge|process)|diff\..+\.(?:command|textconv)|core\.(?:fsmonitor|hookspath))$/;
+/** Why a save stops when `.git/info/attributes` exists or the config names a program (git reads the attributes file whatever `--attr-source` says, and runs the filter it names). */
+const GIT_PROGRAM_REASON = "The project's .git asks git to run a program (a filter in .git/info/attributes or .git/config), so nothing was saved. Remove it, then save again.";
+const GIT_CONFIG_MOVED = "The repo's config changed while the bridge was saving, so nothing was saved.";
 /** A name folded for the secret-name rules: compatibility forms (fullwidth), accents and invisible marks removed, common Cyrillic look-alikes mapped, lower case. */
 function foldName(s) {
     const CYR = { "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0445": "x", "\u0455": "s", "\u0456": "i", "\u0458": "j", "\u0410": "a", "\u0415": "e", "\u041e": "o", "\u0420": "p", "\u0421": "c", "\u0425": "x", "\u0405": "s", "\u0406": "i" };
@@ -8397,6 +8429,8 @@ export function gitHardenedEnv(env, identity, nul = "/dev/null") {
         GIT_OPTIONAL_LOCKS: "0",
         // A partial clone must not start a fetch (a child process) for a missing object: git 2.44 and newer read this; older ones are stopped by protocol.allow=never, and the proof of their end stays strict (see repoIsPartial).
         GIT_NO_LAZY_FETCH: "1",
+        // A ref under refs/replace/ made by a turn would swap one object for another in every read of git (the bridge's scans included); no git call of the bridge honours one.
+        GIT_NO_REPLACE_OBJECTS: "1",
         GIT_AUTHOR_NAME: identity.authorName,
         GIT_AUTHOR_EMAIL: identity.authorEmail,
         GIT_COMMITTER_NAME: identity.committerName,
@@ -9541,6 +9575,12 @@ export async function endGitChildren(children, o = {}) {
 }
 /** Whether `rel` (what path.relative gives from a folder to a path) says the path is that folder or below it. */
 const relInside = (rel, W) => rel === "" || (rel.split(W.sep)[0] !== ".." && !W.isAbsolute(rel));
+/** Are these two (real) paths the same folder, or is one inside the other? Letter case is ignored where the disk ignores it (win32, darwin). */
+export function foldersOverlap(a, b, platform = process.platform) {
+    const W = platform === "win32" ? path.win32 : path.posix;
+    const f = (p) => (platform === "win32" || platform === "darwin" ? p.toLowerCase() : p);
+    return relInside(W.relative(f(a), f(b)), W) || relInside(W.relative(f(b), f(a)), W);
+}
 /**
  * Whether `p` is `dir` or below it, by what each REALLY is (realpathSync.native on both: a junction, a `subst` drive, an 8.3 name or a link to the folder is the folder, which a
  * comparison of the texts misses), then Windows paths compared with case ignored. A path that cannot be resolved counts as inside: it is then not used.
@@ -10287,6 +10327,8 @@ async function saveOnce(o, retried) {
         const execGit = (o.testWin?.execFile ?? execFile);
         /** Whether the real git was looked for again after an ENOENT (once per save). */
         let refound = false;
+        /** Set once the repo's config has been read: asked right before `git add` starts (the call that runs a filter), a text that refuses the save, or null. Nothing a turn plants after it can be seen, so it runs as late as the code can. */
+        let beforeAdd = null;
         /** One git call. `real`: against the repo's own index and objects (before the quarantine, and for the repair), not the quarantine. */
         const run = (args, input, real = false) => new Promise((resolve, reject) => {
             if (gitNotGone)
@@ -10299,6 +10341,9 @@ async function saveOnce(o, retried) {
             const attr = attrSource ? [`--attr-source=${attrSource}`] : [];
             o.onGitRun?.(args, timeout);
             o.testWin?.onLimit?.(args, limit);
+            const stopBeforeAdd = args[0] === "add" ? beforeAdd?.() : null;
+            if (stopBeforeAdd)
+                return reject(new GitRefused(stopBeforeAdd));
             takeKeys();
             const startedAt = Date.now();
             const direct = git.direct;
@@ -11023,9 +11068,36 @@ async function saveOnce(o, retried) {
             }
         };
         const cfgBefore = cfgBytes();
-        const bad = (await cfgNames()).find((n) => !GIT_CONFIG_ALLOWED.some((re) => re.test(n.toLowerCase())));
+        const configNotAllowed = async () => (await cfgNames()).find((n) => !GIT_CONFIG_ALLOWED.some((re) => re.test(n.toLowerCase())));
+        const configReason = (name) => (GIT_PROGRAM_KEY.test(name.toLowerCase()) ? GIT_PROGRAM_REASON : `The repo's config has a setting the bridge does not save with (${name.slice(0, 80)}), so nothing was saved.`);
+        const bad = await configNotAllowed();
         if (bad)
-            return { ok: false, reason: `The repo's config has a setting the bridge does not save with (${bad.slice(0, 80)}), so nothing was saved.` };
+            return { ok: false, reason: configReason(bad) };
+        // Both are looked at again right before and right after `git add`: a second process of the person's own (or a turn in another folder) can write them in between, and the add is where git would run a filter.
+        const ci = platform === "darwin" || platform === "win32";
+        const attributesPlanted = () => {
+            try {
+                return fs.readdirSync(path.join(gitDir, "info")).some((n) => (ci ? n.toLowerCase() : n) === "attributes");
+            }
+            catch (e) {
+                return e.code !== "ENOENT" && e.code !== "ENOTDIR"; // a folder that cannot be read may hold one
+            }
+        };
+        const configChanged = () => {
+            const now2 = cfgBytes();
+            return cfgBefore === null ? now2 !== null : now2 === null || !cfgBefore.equals(now2);
+        };
+        // A `commondir` file (or alternates) written now would make git read the config and attributes of another folder, where neither look above would see a filter.
+        const layoutProblem = () => {
+            try {
+                checkGitDirLayout(gitDir);
+                return null;
+            }
+            catch (e) {
+                return e.message;
+            }
+        };
+        beforeAdd = () => (attributesPlanted() ? GIT_PROGRAM_REASON : layoutProblem() ?? (configChanged() ? GIT_CONFIG_MOVED : null));
         // HEAD, read by the bridge (no git call): a branch "ref: refs/heads/<name>", or a commit id (detached). Anything else, including
         // a ref git cannot read, refuses the save: never a parentless commit over a broken HEAD (FN2).
         const headText = fs.readFileSync(path.join(gitDir, "HEAD"), "latin1").trim();
@@ -11194,6 +11266,17 @@ async function saveOnce(o, retried) {
         // No `-c core.fsyncMethod=batch` here: measured on CI on 2026-12-03 it made the first add 0.1 % (Windows 20) and 18.9 % (Windows 22) faster, under the 25 % bar, so it was left out. Add it again only with a new measurement.
         await run(["add", "--all", "--", "."]);
         mark("status-add");
+        // A filter planted while add ran may have run once; stopping here keeps what it produced out of the commit.
+        if (attributesPlanted())
+            return { ok: false, reason: GIT_PROGRAM_REASON };
+        const moved = layoutProblem();
+        if (moved)
+            return { ok: false, reason: moved };
+        if (configChanged()) {
+            const gained = await configNotAllowed();
+            if (gained)
+                return { ok: false, reason: configReason(gained) };
+        }
         // A name is kept as its bytes in a latin1 string (the key): git's names are bytes, and a UTF-8 decode turns two different names into one
         // and a name that is not UTF-8 into one that exists nowhere. The decoded text is only for people (messages, results, the name rules).
         const shown = (key) => Buffer.from(key, "latin1").toString("utf8");
@@ -13414,6 +13497,8 @@ export function createBridge(opts = {}) {
     /** Windows folder mode is files only; computer mode never is. */
     const filesOnlyFor = (m) => codePlatform === "win32" && m !== "computer";
     const sandboxTmpDirs = () => [...new Set([os.tmpdir(), envGet(env, "TMPDIR") ?? ""].filter((x) => x && path.isAbsolute(x)))];
+    /** The folders the git of a save is never taken from (see gitKeepOutOfPath); TMP and TEMP are what a Windows turn writes its temp files to. */
+    const gitKeepOut = (workspaceRoot) => gitKeepOutOfPath(home, workspaceRoot, [...sandboxTmpDirs(), ...[envGet(env, "TMP"), envGet(env, "TEMP")].filter((x) => !!x && path.isAbsolute(x))]);
     /** 0.3.13: computer mode on macOS and Linux runs inside Claude Code's OS sandbox (Windows has none, so every call is asked there). Decided by the turn's own copy of the mode. */
     const sandboxedTurn = (t) => t.computer && codePlatform !== "win32" && t.code && t.approval === "session";
     // --- Setting grants (0.4.1) ---
@@ -16543,16 +16628,16 @@ export function createBridge(opts = {}) {
                 const rows = await procList();
                 if (!rows || stillMatching([...residual], rows).length > 0) {
                     const reason = "A process left from an earlier turn is still running, so the changes made outside the chat were not saved.";
-                    log(`git save (outside changes) in ${folder}: ${reason}`);
+                    log(`git save (outside changes) in ${cleanForLog(path.basename(folder))}: ${cleanForLog(reason)}`);
                     send("git_error", { reason, outside: true });
                     return;
                 }
             }
             const ws = workspace.path;
             const exclude = proj ? [] : [...gitOff].filter((p) => path.dirname(p) === ws).map((p) => path.basename(p));
-            const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary: "", turnId: turn.id, outside: true, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: [ws], children: gitChildren, log }));
+            const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary: "", turnId: turn.id, outside: true, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: gitKeepOut(ws), children: gitChildren, log }));
             if (!r.ok) {
-                log(`git save (outside changes) in ${folder}: ${r.reason}`);
+                log(`git save (outside changes) in ${cleanForLog(path.basename(folder))}: ${cleanForLog(r.reason)}`);
                 send("git_error", { reason: r.reason, outside: true });
             }
             else if (r.commit || r.skipped.length > 0) {
@@ -16585,22 +16670,21 @@ export function createBridge(opts = {}) {
             if (noChangeSeen && !fs.existsSync(path.join(folder, ".git")))
                 return;
             // Nothing of the turn may still run while the bridge's git does: it could change .git between the checks and git.
-            // Windows outside computer mode is files-only (no command tool), so the turn starts no process of its own; the look (a
-            // PowerShell start, seconds) is skipped there.
-            const alive = platform === "win32" && !turn.computer ? null : await turnProcsStillAlive(turn.codePids);
+            // Also on Windows outside computer mode: a second turn (another project, or the code folder itself) may be writing the same .git, and its files-only tools are not a process of THIS turn.
+            const alive = await turnProcsStillAlive(turn.codePids);
             if (alive) {
                 if (noChangeSeen)
                     return; // nothing was seen to save: no error for a process that still runs
-                log(`git save in ${folder}: ${alive}`);
+                log(`git save in ${cleanForLog(path.basename(folder))}: ${cleanForLog(alive)}`);
                 send("git_error", { reason: alive });
                 return;
             }
             // A save of the code folder itself leaves out every project whose own switch is off.
             const ws = workspace.path;
             const exclude = proj ? [] : [...gitOff].filter((p) => path.dirname(p) === ws).map((p) => path.basename(p));
-            const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary, turnId: turn.id, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: [ws], children: gitChildren, log }));
+            const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary, turnId: turn.id, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: gitKeepOut(ws), children: gitChildren, log }));
             if (!r.ok) {
-                log(`git save in ${folder}: ${r.reason}`);
+                log(`git save in ${cleanForLog(path.basename(folder))}: ${cleanForLog(r.reason)}`);
                 send("git_error", { reason: r.reason });
             }
             else if (r.commit || r.skipped.length > 0) {
@@ -16909,7 +16993,9 @@ export function createBridge(opts = {}) {
         // safe side (a 429), so it is left as it is. An empty id (a folder that cannot be read) matches nothing by id.
         const real = guardPath(folder.path);
         const id = idOf(real);
-        const held = (k) => k.path === real || (id !== "" && k.id === id);
+        // - inside: the code folder holds every project, and a turn in the folder and a turn in a project of it work on the same files and the same .git (a second turn
+        //   could plant a git filter between the first one's save checks and its `git add`), so a folder and anything inside it, either way round, are one key (review of #301, F1).
+        const held = (k) => k.path === real || (id !== "" && k.id === id) || foldersOverlap(k.path, real, platform);
         // A turn's project (and the code folder) keep the real path and id taken at their check; they are compared as stored.
         const inTable = [...turns.values()].find((t) => {
             const scope = t.proj ?? workspace;
@@ -17389,10 +17475,17 @@ export function createBridge(opts = {}) {
         // or any other setting must not shape this repo). On Windows that place is "NUL", not os.devNull: os.devNull there is `\\.\nul`, and
         // Git for Windows 2.56.1 cannot open it ("fatal: unable to access '\\.\nul': Invalid argument", measured on GitHub's Windows runner,
         // run 46016776658), so git init failed and no repo was made. Git's own words go into the log line below.
+        // The same git and the same environment as a save: found by name outside every place a turn may write (a planted `git` there would run in the bridge's own name), and
+        // with every GIT_* of the bridge's environment dropped (a GIT_DIR, GIT_CONFIG_PARAMETERS or GIT_EXEC_PATH would steer this init; review of #301, F2).
         try {
-            execFileSync("git", ["-c", "core.hooksPath=/dev/null", "init", "--quiet", "--template=", path.join(workspace.path, name)], {
+            const projectDir = path.join(workspace.path, name);
+            const found = opts.gitBin === undefined ? findGitByName({ env, platform: process.platform, folder: projectDir, keepOut: gitKeepOut(workspace.path) }) : null;
+            if (found && (found.bin === null || !found.value))
+                throw new Error("git is not installed on this computer (or not on the bridge's PATH)");
+            const nul = gitEmptyFile(gitPrivateDir);
+            execFileSync(opts.gitBin ?? found.bin, ["-c", "core.hooksPath=/dev/null", "init", "--quiet", "--template=", projectDir], {
                 stdio: ["ignore", "ignore", "pipe"], timeout: 10_000, encoding: "utf8",
-                env: { ...env, GIT_CONFIG_GLOBAL: gitEmptyFile(gitPrivateDir), GIT_CONFIG_NOSYSTEM: "1", GIT_TEMPLATE_DIR: "" },
+                env: { ...gitHardenedEnv(found ? withGitPath(env, found, process.platform) : env, GIT_DEFAULT_IDENTITY, nul), GIT_TEMPLATE_DIR: "" },
             });
         }
         catch (e) {

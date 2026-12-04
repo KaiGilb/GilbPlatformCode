@@ -229,14 +229,19 @@ describe.skipIf(!posix)("R2 repo config keys and attributes: refused, never run"
     expect(ran(s)).toBe(false);
   });
 
-  it(".git/info/attributes and .gitattributes naming a filter no config defines: nothing runs, save happens", async () => {
+  // Review of #301 (F1): any .git/info/attributes refuses the save, because git reads it whatever `--attr-source` says and a filter could be put in the config just before `git add`.
+  it(".git/info/attributes naming a filter no config defines: nothing runs, the save is refused (a .gitattributes in the folder alone is still saved)", async () => {
     const s = await primed();
-    fs.mkdirSync(path.join(s.git, "info"), { recursive: true });
-    fs.writeFileSync(path.join(s.git, "info", "attributes"), "* filter=lfs diff=lfs merge=lfs\n");
     s.w(".gitattributes", "* filter=x diff=x ident\n");
     s.w("b.txt", "b");
+    const alone = await s.save();
+    expect(alone.ok && alone.commit).toBeTruthy();
+    fs.mkdirSync(path.join(s.git, "info"), { recursive: true });
+    fs.writeFileSync(path.join(s.git, "info", "attributes"), "* filter=lfs diff=lfs merge=lfs\n");
+    s.w("c.txt", "c");
     const r = await s.save();
-    expect(r.ok).toBe(true);
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/asks git to run a program/);
     expect(ran(s)).toBe(false);
   });
 
