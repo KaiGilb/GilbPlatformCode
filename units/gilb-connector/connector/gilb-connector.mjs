@@ -408,22 +408,31 @@ const BRIEF_LOOKALIKES = {
     // Greek
     "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
     "\u03b1": "a", "\u03b9": "i", "\u03ba": "k", "\u03bf": "o", "\u03c1": "p", "\u03c5": "y", "\u03c7": "x", "\u03bd": "v",
+    // Latin dotless i
+    "\u0131": "i",
 };
 const BRIEF_LOOKALIKE_RE = new RegExp(`[${Object.keys(BRIEF_LOOKALIKES).join("")}]`, "gu");
 const BRIEF_ZERO_WIDTH = /[\u200B-\u200D\u2060\uFEFF]/gu;
 /** A digit or a sign that is often written in place of a letter. */
-const BRIEF_DIGIT_LETTERS = { "0": "o", "1": "l", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b", "@": "a", $: "s" };
+const BRIEF_DIGIT_LETTERS = { "0": "o", "1": "l", "2": "z", "3": "e", "4": "a", "5": "s", "6": "b", "7": "t", "8": "b", "9": "g", "@": "a", $: "s", "|": "l", "!": "i" };
+/** Full stops of other scripts, written as the ASCII dot so a host cannot be spelled with them. NFKC already folds some of them. */
+const BRIEF_FULL_STOPS = /[\u3002\uff0e\uff61\u2024\ufe52\u0701\u06d4]/gu;
 /** NFKC, then no combining marks and no zero-width characters. Case is kept. */
 function briefNormalise(text) {
-    return text.normalize("NFKC").normalize("NFD").replace(/\p{M}/gu, "").replace(BRIEF_ZERO_WIDTH, "");
+    return text.normalize("NFKC").normalize("NFD").replace(/\p{M}/gu, "").replace(BRIEF_ZERO_WIDTH, "").replace(BRIEF_FULL_STOPS, ".");
 }
 /** The look-alike letters of Cyrillic and Greek written as Latin ones. Digits are not touched. */
 function briefFoldLetters(text) {
     return briefNormalise(text).replace(BRIEF_LOOKALIKE_RE, (ch) => BRIEF_LOOKALIKES[ch] ?? ch);
 }
-/** Digit-for-letter swaps, only inside a word that holds at least one letter. A word of digits only stays. */
+/**
+ * Digit-for-letter swaps, only inside a word that holds at least one letter. A word of digits only stays. A "!" is swapped only inside
+ * a word, never at its start or end, so "Hello!" stays as it is.
+ */
 function briefSwapDigits(text) {
-    return text.replace(/[\p{L}\p{N}@$]+/gu, (word) => (/\p{L}/u.test(word) ? word.replace(/[0134578@$]/g, (ch) => BRIEF_DIGIT_LETTERS[ch] ?? ch) : word));
+    return text.replace(/[\p{L}\p{N}@$|!]+/gu, (word) => /\p{L}/u.test(word)
+        ? word.replace(/[0-9@$|!]/g, (ch, at) => (ch === "!" && (at === 0 || at === word.length - 1) ? ch : (BRIEF_DIGIT_LETTERS[ch] ?? ch)))
+        : word);
 }
 /**
  * The one fold that runs on answer text when it is hashed and on brief text when it is checked: NFKC, no combining marks, no zero-width
@@ -439,39 +448,125 @@ function briefWordsOf(folded) {
 function briefIsYear(digits) {
     return digits.length === 4 && Number(digits) >= 1900 && Number(digits) <= 2099;
 }
-const BRIEF_NUMBER_SEP = "[-/_.,\\u00a0\\u202f\\u2009 ]";
+/** A round number (at most 2 non-zero leading digits, then only zeros: 1000, 10000, 250000) is as free as a year. */
+function briefIsFree(digits) {
+    return briefIsYear(digits) || /^[1-9]\d?0+$/.test(digits);
+}
 // From answers a digit run counts only when it is bounded by non-alphanumerics: the digits inside a hash or an id are not a number.
 const BRIEF_RUN_ANSWER = /(?<![\p{L}\p{N}])\d{4,}(?![\p{L}\p{N}])/gu;
 const BRIEF_RUN_BRIEF = /\d{4,}/g;
-const BRIEF_CHAIN_ANSWER = new RegExp(`(?<![\\p{L}\\p{N}])\\d+(?:${BRIEF_NUMBER_SEP}\\d+)+(?!\\p{N})`, "gu");
-const BRIEF_CHAIN_BRIEF = new RegExp(`(?<!\\d)\\d+(?:${BRIEF_NUMBER_SEP}\\d+)+(?!\\d)`, "g");
+// Digit groups join when they are split by - / _ (any length), or in the classic grouped form 4,821 / 4.821 / 4<no-break space>821 (groups of three),
+// or by one plain space in "4 821" (exactly two groups, so "126 127 128" is three numbers and not one).
+const BRIEF_JOIN_DASH = "\\d+(?:[-/_]\\d+)+";
+const BRIEF_JOIN_GROUPED = "\\d{1,3}(?:[,.\\u00a0\\u202f\\u2009]\\d{3})+";
+const BRIEF_JOIN_SPACE = "(?<!\\d )\\d{1,3} \\d{3}(?! \\d)";
+const BRIEF_JOINS_ANSWER = [BRIEF_JOIN_DASH, BRIEF_JOIN_GROUPED, BRIEF_JOIN_SPACE].map((p) => new RegExp(`(?<![\\p{L}\\p{N}])${p}(?!\\p{N})`, "gu"));
+const BRIEF_JOINS_BRIEF = [BRIEF_JOIN_DASH, BRIEF_JOIN_GROUPED, BRIEF_JOIN_SPACE].map((p) => new RegExp(`(?<!\\d)${p}(?!\\d)`, "g"));
 /** A date as YYYY-MM-DD or DD.MM.YYYY is common knowledge like a year. */
 const BRIEF_DATE = /^(?:\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})$/;
-/** The numbers of four digits or more in a text, also those written in groups split by - / _ . , or a space (647-140-079, 4,821, 4 821). `letters` is the text after briefFoldLetters. */
+/** The numbers of four digits or more in a text, also those written in groups (647-140-079, 4,821, 4 821). `letters` is the text after briefFoldLetters. */
 function briefNumbers(letters, fromAnswer) {
     const out = [...(letters.match(fromAnswer ? BRIEF_RUN_ANSWER : BRIEF_RUN_BRIEF) ?? [])];
-    for (const chain of letters.match(fromAnswer ? BRIEF_CHAIN_ANSWER : BRIEF_CHAIN_BRIEF) ?? []) {
-        if (BRIEF_DATE.test(chain))
-            continue;
-        const digits = chain.replace(/\D/g, "");
-        if (digits.length >= 4)
-            out.push(digits);
+    for (const re of fromAnswer ? BRIEF_JOINS_ANSWER : BRIEF_JOINS_BRIEF) {
+        for (const chain of letters.match(re) ?? []) {
+            if (BRIEF_DATE.test(chain))
+                continue;
+            const digits = chain.replace(/\D/g, "");
+            if (digits.length >= 4)
+                out.push(digits);
+        }
     }
     return out;
 }
-/** The words of 6 or more characters that hold letters and digits, split on non-alphanumerics: lower case, the digits as they were written. */
+/** A token that looks random: hex of 8+ with a digit and a letter, or 10+ with 3 digits and 3 letters, or 8+ that flips between letters and digits 4 times. */
+function briefLooksRandom(token) {
+    const digits = (token.match(/\d/g) ?? []).length;
+    const letters = (token.match(/\p{L}/gu) ?? []).length;
+    if (digits === 0 || letters === 0)
+        return false;
+    if (token.length >= 8 && /^[0-9a-f]+$/.test(token))
+        return true;
+    if (token.length >= 10 && digits >= 3 && letters >= 3)
+        return true;
+    if (token.length >= 8) {
+        let flips = 0;
+        for (let i = 1; i < token.length; i++)
+            if (/\d/.test(token.charAt(i)) !== /\d/.test(token.charAt(i - 1)))
+                flips++;
+        if (flips >= 4)
+            return true;
+    }
+    return false;
+}
+/** The random-looking words that hold letters and digits, split on non-alphanumerics: lower case, the digits as they were written. */
 function briefCodeWords(letters) {
     return letters
         .toLowerCase()
         .split(/[^\p{L}\p{N}]+/u)
-        .filter((token) => token.length >= 6 && /\p{L}/u.test(token) && /\d/.test(token));
+        .filter(briefLooksRandom);
 }
 /** Host names: labels separated by dots, the last a letter label of 2 to 63 characters. */
 const BRIEF_HOST = /(?<![\p{L}\p{N}.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z-]{0,61}[a-z](?![\p{L}\p{N}-])/gu;
 // The loopback name is written in two pieces: the host-agnostic check refuses that word in source.
 const BRIEF_LOCAL_HOST = new RegExp(`\\.(?:${"local" + "host"}|local|internal|home\\.arpa)$`);
+const BRIEF_LOOPBACK_WORD = new RegExp(`(?<![\\p{L}\\p{N}.-])${"local" + "host"}(?![\\p{L}\\p{N}-])`, "u");
 function briefHosts(folded) {
     return folded.toLowerCase().match(BRIEF_HOST) ?? [];
+}
+/** The hosts of an answer that count: inside an address (after // or after @) or directly followed by :<port>. A host-looking word in prose does not. `letters` is the text before the digit swaps (an @ is still an @); the host is stored swapped, as a brief host is read. */
+function briefAnswerHosts(letters) {
+    const lower = letters.toLowerCase();
+    const out = [];
+    for (const m of lower.matchAll(BRIEF_HOST)) {
+        const at = m.index ?? 0;
+        const before = lower.slice(Math.max(0, at - 2), at);
+        const after = lower.slice(at + m[0].length, at + m[0].length + 2);
+        if (before === "//" || before.endsWith("@") || /^:\d/.test(after))
+            out.push(briefSwapDigits(m[0]));
+    }
+    return out;
+}
+/** A dotted IPv4 literal in a private or local range: 10/8, 127/8, 169.254/16, 172.16/12, 192.168/16, 0/8. */
+const BRIEF_IPV4 = /(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\d]|\.\d)/g;
+function briefPrivateIp(letters) {
+    for (const m of letters.matchAll(BRIEF_IPV4)) {
+        const [a = 0, b = 0, c = 0, d = 0] = [m[1], m[2], m[3], m[4]].map(Number);
+        if (a > 255 || b > 255 || c > 255 || d > 255)
+            continue;
+        if (a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168))
+            return m[0];
+    }
+    return undefined;
+}
+/**
+ * A word that mixes scripts. After NFKC and with the look-alike map applied, a word that holds a Latin letter together with a letter of
+ * another script, or an ASCII letter together with a phonetic letter (IPA, small capitals), is refused. A word written wholly in one other
+ * script (Greek, Cyrillic) is allowed. The words are split on white space, so a hyphen keeps HACKMARK-353593x4 as one word.
+ */
+const BRIEF_NOT_LATIN = /(?=\p{L})\P{Script=Latin}/u;
+const BRIEF_PHONETIC = /[\u0250-\u02af\u1d00-\u1dbf\ua720-\ua7ff]/u;
+const BRIEF_SCRIPTS = ["Greek", "Cyrillic", "Armenian", "Coptic", "Cherokee", "Georgian", "Hebrew", "Arabic", "Devanagari", "Thai", "Han", "Hiragana", "Katakana", "Hangul"];
+function briefScriptOf(ch) {
+    for (const name of BRIEF_SCRIPTS)
+        if (new RegExp(`\\p{Script=${name}}`, "u").test(ch))
+            return name;
+    return "?";
+}
+function briefMixedScript(norm) {
+    for (const token of norm.split(/\s+/)) {
+        if (token === "" || /^[\x00-\x7f]*$/.test(token))
+            continue;
+        const letters = [...token].filter((ch) => /\p{L}/u.test(ch));
+        if (letters.length === 0)
+            continue;
+        if (!letters.some((ch) => /\p{Script=Latin}/u.test(ch)) && new Set(letters.map(briefScriptOf)).size === 1)
+            continue;
+        const mapped = token.replace(BRIEF_LOOKALIKE_RE, (ch) => BRIEF_LOOKALIKES[ch] ?? ch);
+        const hasLatin = /\p{Script=Latin}/u.test(mapped);
+        if ((hasLatin && BRIEF_NOT_LATIN.test(mapped)) || (/[A-Za-z]/.test(mapped) && BRIEF_PHONETIC.test(mapped)))
+            return token;
+    }
+    return undefined;
 }
 /** x (at) y (dot) z, with round, square or curly brackets. */
 const BRIEF_WRITTEN_EMAIL = /[^\s()[\]{}]+\s*(?:\(\s*at\s*\)|\[\s*at\s*\]|\{\s*at\s*\})\s*[^\s()[\]{}]+\s*(?:\(\s*dot\s*\)|\[\s*dot\s*\]|\{\s*dot\s*\})\s*[^\s()[\]{}]+/iu;
@@ -520,7 +615,7 @@ export class BriefCopyGuard {
             for (const digits of briefNumbers(letters, true)) {
                 if (this.isFull)
                     break;
-                if (!briefIsYear(digits))
+                if (!briefIsFree(digits))
                     this.add(this.hashes, briefHash(`n:${digits}`));
             }
             for (const code of briefCodeWords(letters)) {
@@ -528,7 +623,7 @@ export class BriefCopyGuard {
                     break;
                 this.add(this.hashes, briefHash(`c:${briefSwapDigits(code)}`));
             }
-            for (const host of briefHosts(folded)) {
+            for (const host of briefAnswerHosts(letters)) {
                 if (this.isFull)
                     break;
                 this.add(this.hashes, briefHash(`h:${host}`));
@@ -559,20 +654,32 @@ export class BriefCopyGuard {
         const digits = /\d{7,}/.exec(norm);
         if (digits)
             return briefRefusal("digits", digits[0]);
+        const otherDigits = /\p{Nd}*(?![0-9])\p{Nd}\p{Nd}*/u.exec(norm);
+        if (otherDigits)
+            return briefRefusal("digits", otherDigits[0]);
         const longWord = norm.split(/\s+/).find((token) => token.length > 30);
         if (longWord)
             return briefRefusal("long-word", longWord);
+        const mixed = briefMixedScript(norm);
+        if (mixed)
+            return briefRefusal("script", mixed);
         const letters = briefFoldLetters(text);
         const folded = briefSwapDigits(letters);
         const written = BRIEF_WRITTEN_EMAIL.exec(folded);
         if (written)
             return briefRefusal("email", written[0]);
+        const localWord = BRIEF_LOOPBACK_WORD.exec(folded.toLowerCase());
+        if (localWord)
+            return briefRefusal("host", localWord[0]);
+        const privateIp = briefPrivateIp(letters);
+        if (privateIp)
+            return briefRefusal("host", privateIp);
         for (const host of briefHosts(folded)) {
             if (BRIEF_LOCAL_HOST.test(host) || this.hashes.has(briefHash(`h:${host}`)))
                 return briefRefusal("host", host);
         }
         for (const num of briefNumbers(letters, false)) {
-            if (!briefIsYear(num) && this.hashes.has(briefHash(`n:${num}`)))
+            if (!briefIsFree(num) && this.hashes.has(briefHash(`n:${num}`)))
                 return briefRefusal("number", num);
         }
         for (const code of briefCodeWords(letters)) {

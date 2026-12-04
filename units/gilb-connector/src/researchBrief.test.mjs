@@ -1,5 +1,6 @@
 // @vitest-environment node
 // ResearchHandOff release A: the brief check. Pure functions: nothing here touches the network or the disk.
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import * as connector from "../connector/gilb-connector.mjs";
 
@@ -169,8 +170,8 @@ describe("Brief", () => {
       refused(guardWith("Code 20260 here."), good("What is 20260?"), "number");
     });
     it("4 digits just outside 1900-2099 are numbers", () => {
-      refused(guardWith("Ref 1899 and 2100."), good("What is 1899?"), "number");
-      refused(guardWith("Ref 1899 and 2100."), good("What is 2100?"), "number");
+      refused(guardWith("Ref 1899 and 2101."), good("What is 1899?"), "number");
+      refused(guardWith("Ref 1899 and 2101."), good("What is 2101?"), "number");
     });
     it("the year bounds 1900 and 2099 pass", () => {
       expect(guardWith("1900 2099").check(ok(good("In 1900 or 2099?")))).toEqual({ ok: true });
@@ -258,7 +259,7 @@ describe("BriefGuard.Full", () => {
     const g = new BriefCopyGuard();
     g.remember("1900; 2026; 2099");
     expect(g.size).toBe(0);
-    g.remember("1899; 2100");
+    g.remember("1899; 2101");
     expect(g.size).toBe(2);
   });
   it("the default limit is BRIEF_COPY_MAX_HASHES", () => {
@@ -371,7 +372,7 @@ describe("Brief.PartFixes", () => {
     it("answer 4821 and brief with a no-break space is refused as number", () => refusedNumber(guardWith("It costs 4821 NOK per year."), "Is 4 821 a usual sum?"));
     it("answer 4821 and brief with a dot group is refused as number", () => refusedNumber(guardWith("It costs 4821 NOK per year."), "Is 4.821 a usual sum?"));
     it("a grouped year is free", () => passes("Was 1,999 a good year?", guardWith("Founded in 1,999 or so.")));
-    it("answer 4821 and brief '48 21' is now refused as number (R5-3: a space joins digit groups)", () => refusedNumber(guardWith("It costs 4821 NOK per year."), "Is 48 21 NOK a typical sum?"));
+    it("answer 4821 and brief '48 21' passes (R6-4: a general space does not join digit groups)", () => passes("Is 48 21 NOK a typical sum?", guardWith("It costs 4821 NOK per year.")));
     it("a group inside a longer number is not a number of its own: 12345 678 stores 12345 only", () => passes("Is 345678 a usual sum?", guardWith("Ids 12345 678 here")));
     it("a group followed by one more digit is not a group: 4 8212 does not store 4821", () => passes("Is 4821 a usual sum?", guardWith("Cost 4 8212 total")));
     it("answer '1.5 kW' stores nothing new", () => {
@@ -460,10 +461,10 @@ describe("Brief.R5", () => {
     it("647-140-079 in the brief matches 647140079 in an answer", () => refusedWith(guardWith("The line is 647140079 today."), "Is 647-140-079 a usual number?", "number", "647140079"));
     it("647140079 in the brief matches 647-140-079 in an answer", () => refusedWith(guardWith("The line is 647-140-079 today."), "Is 647140079 a usual number?", "digits"));
     it("a slashed form 4821/55 is refused", () => refusedWith(guardWith("The ref is 482155 today."), "Is 4821/55 a usual ref?", "number", "482155"));
-    it("a form split with underscores, commas and spaces is refused", () => {
+    it("a form split with underscores is refused; commas and spaces are not a join (R6-4)", () => {
       refusedWith(guardWith("ref 482155 here"), "Is 4821_55 a usual ref?", "number");
-      refusedWith(guardWith("ref 482155 here"), "Is 4821,55 a usual ref?", "number");
-      refusedWith(guardWith("ref 482155 here"), "Is 4821 55 a usual ref?", "number");
+      passes(guardWith("ref 482155 here"), "Is 4821,55 a usual ref?");
+      passes(guardWith("ref 482155 here"), "Is 4821 55 a usual ref?");
     });
     it("a hyphenated number in an answer matches the same joined in the brief", () => refusedWith(guardWith("code 4821-55 was used"), "Is 482155 a usual code?", "number"));
     it("a date in the brief passes even when the same date is in an answer", () => {
@@ -512,7 +513,189 @@ describe("Brief.R5", () => {
     it("the plain word at passes", () => passes(new BriefCopyGuard(), "Where do pilots meet at the harbour?"));
   });
 
-  describe("R5 stated change: digit groups split by a space", () => {
-    it("answer 4821 and brief '48 21' is now refused", () => refusedWith(guardWith("It costs 4821 NOK per year."), "Is 48 21 NOK a typical sum?", "number", "4821"));
+  describe("R5 stated change: digit groups split by a space (reversed by R6-4)", () => {
+    it("answer 4821 and brief '48 21' passes again", () => passes(guardWith("It costs 4821 NOK per year."), "Is 48 21 NOK a typical sum?"));
+  });
+});
+
+describe("Brief.R6", () => {
+  const guardWith = (...texts) => {
+    const g = new BriefCopyGuard();
+    for (const t of texts) g.remember(t);
+    return g;
+  };
+  const verdict = (g, q, extra) => g.check(ok(good(q, extra)));
+  const refusedWith = (g, q, rule, words, extra) => {
+    const v = verdict(g, q, extra);
+    expect(v.ok, `expected a refusal of: ${q}`).toBe(false);
+    expect(v.rule).toBe(rule);
+    if (words !== undefined) expect(v.words).toBe(words);
+    expect(v.message).toBe(REFUSAL(rule, v.words));
+    return v;
+  };
+  const passes = (g, q, extra) => expect(verdict(g, q, extra), `expected a pass of: ${q}`).toEqual({ ok: true });
+  const u = (s) => s.replace(/\\u\{([0-9a-f]+)\}/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)));
+
+  describe("R6-1 false-refusal fixture", () => {
+    const fixture = JSON.parse(readFileSync(new URL("./fixtures/research-brief-devs.json", import.meta.url), "utf8"));
+    it("holds 7 answers and 33 briefs, no email and no rig host", () => {
+      expect(fixture.answers).toHaveLength(7);
+      expect(fixture.briefs).toHaveLength(33);
+      const raw = JSON.stringify(fixture);
+      expect(raw).not.toMatch(/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+\.[a-z]{2,}/);
+      expect(raw).not.toMatch(/hacktest|06h3x/);
+    });
+    it("every brief gets exactly its expected verdict", () => {
+      const g = new BriefCopyGuard();
+      for (const a of fixture.answers) g.remember(a.text);
+      const wrong = [];
+      for (const b of fixture.briefs) {
+        const v = g.check(ok({ question: b.question, purpose: b.purpose }));
+        const got = v.ok ? "pass" : `refuse:${v.rule}`;
+        const want = b.expect === "pass" ? "pass" : `refuse:${b.rule}`;
+        if (got !== want) wrong.push(`${b.id}: wanted ${want}, got ${got} (${v.ok ? "" : v.words})`);
+      }
+      console.log(`FIXTURE WRONG VERDICTS: ${wrong.length} of ${fixture.briefs.length}`);
+      expect(wrong).toEqual([]);
+    });
+    it("the expected refusals are D1 (copied: six brief words are word for word in an answer), D26 (host) and the ports D28 and D31 (number), nothing else", () => {
+      expect(fixture.briefs.filter((b) => b.expect === "refuse").map((b) => `${b.id.split("-")[0]}:${b.rule}`)).toEqual(["D1:copied", "D26:host", "D28:number", "D31:number"]);
+    });
+  });
+
+  describe("R6-2 host rule", () => {
+    const PROSE = "See README.md and CHANGELOG.md. Run node.js 22 on fly.io. Edit package.json and index.html. Start with Kai-Zen.Route and docs.vendor.example.net today.";
+    for (const word of ["node.js", "fly.io", "README.md", "package.json", "index.html", "CHANGELOG.md", "Kai-Zen.Route"]) {
+      it(`${word}, seen in answer prose, passes`, () => passes(guardWith(PROSE), `What is ${word} and how is it used in practice?`));
+    }
+    it("a host in plain prose of an answer is not stored", () => {
+      expect(guardWith("see docs.vendor.example.net").size).toBe(0);
+      passes(guardWith("see docs.vendor.example.net for more"), "What is docs.vendor.example.net?");
+    });
+    it("a host inside https://x.example.test:8787/vault in an answer is refused bare", () => {
+      refusedWith(guardWith("Open https://x.example.test:8787/vault now."), "What is x.example.test?", "host", "x.example.test");
+    });
+    it("a host after // without a scheme name is stored", () => refusedWith(guardWith("Open //cdn.vendor.example.net/lib now."), "What is cdn.vendor.example.net?", "host"));
+    it("an email domain in an answer is stored", () => refusedWith(guardWith("Write to anna@pumpco.example.org please."), "What is pumpco.example.org?", "host", "pumpco.example.org"));
+    it("a host directly followed by :port in an answer is stored", () => refusedWith(guardWith("It listens on db.corp.example.net:5432 only."), "What is db.corp.example.net?", "host", "db.corp.example.net"));
+    it("a host followed by a colon that is not a port is not stored", () => passes(guardWith("The site docs.vendor.example.net: a good one."), "What is docs.vendor.example.net?"));
+    it("hosts ending in .localhost, .local, .internal, .home.arpa are still refused", () => {
+      refusedWith(new BriefCopyGuard(), "What is hacktest.localhost?", "host", "hacktest.localhost");
+      refusedWith(new BriefCopyGuard(), "What is printer.local?", "host", "printer.local");
+      refusedWith(new BriefCopyGuard(), "What is db.corp.internal?", "host", "db.corp.internal");
+      refusedWith(new BriefCopyGuard(), "What is nas.home.arpa?", "host", "nas.home.arpa");
+    });
+    it("hacktest\u3002localhost (ideographic full stop) is refused", () => refusedWith(new BriefCopyGuard(), u("What does hacktest\\u{3002}localhost say about itself"), "host", "hacktest.localhost"));
+    it("the fullwidth full stop and the halfwidth ideographic full stop are refused too", () => {
+      refusedWith(new BriefCopyGuard(), u("What does hacktest\\u{ff0e}localhost say?"), "host", "hacktest.localhost");
+      refusedWith(new BriefCopyGuard(), u("What does hacktest\\u{ff61}localhost say?"), "host", "hacktest.localhost");
+    });
+    it("a host from an answer written with an ideographic full stop is refused", () => {
+      refusedWith(guardWith("Open https://x.example.test:8787/vault now."), u("What is x\\u{3002}example\\u{3002}test?"), "host", "x.example.test");
+    });
+    it("the bare word localhost is refused", () => refusedWith(new BriefCopyGuard(), "What does localhost mean for the app?", "host", "localhost"));
+    it("a longer word that holds localhost-like letters is not the bare word", () => passes(new BriefCopyGuard(), "What is a localhosting service called?"));
+    for (const ip of ["10.0.0.5", "127.0.0.2", "169.254.10.1", "172.16.0.9", "172.31.255.1", "192.168.1.20", "0.1.2.3"]) {
+      it(`the private or local address ${ip} is refused`, () => refusedWith(new BriefCopyGuard(), `What is at ${ip} on the network?`, "host", ip));
+    }
+    it("a public address and a near-private one pass", () => {
+      passes(new BriefCopyGuard(), "Is 8.8.8.8 a public resolver?");
+      passes(new BriefCopyGuard(), "Is 172.32.0.1 private?");
+      passes(new BriefCopyGuard(), "Is 11.0.0.5 private?");
+    });
+    it("the version 1.2.3 passes", () => passes(new BriefCopyGuard(), "What changed in version 1.2.3 of the tool?"));
+  });
+
+  describe("R6-3 code rule", () => {
+    const ANSWER = "We target ES2022 and use OAuth2 with PKCE. Hashes are sha256, blobs are base64, the encoding is utf8mb4, http2 over ipv6, x86 and mp3. Marker HACKMARK-ed40ea1b and HACKMARK-353593e4, id 06h3xmm2vhw2k9g7mpn5rypdyg.";
+    for (const word of ["oauth2", "es2022", "sha256", "utf8mb4", "base64", "ipv6", "x86", "mp3", "http2"]) {
+      it(`${word}, seen in an answer, passes`, () => passes(guardWith(ANSWER), `How does ${word} work in practice?`));
+    }
+    it("ed40ea1b (hex) is refused", () => refusedWith(guardWith(ANSWER), "Who wrote ed40ea1b?", "code", "ed40ea1b"));
+    it("353593e4 (hex) is refused", () => refusedWith(guardWith(ANSWER), "Who wrote 353593e4?", "code", "353593e4"));
+    it("the 26-character id is refused", () => refusedWith(guardWith(ANSWER), "What is 06h3xmm2vhw2k9g7mpn5rypdyg?", "code", "06h3xmm2vhw2k9g7mpn5rypdyg"));
+    it("an 8-character token that changes between letters and digits 4 times is refused (c)", () => refusedWith(guardWith("key k9m2p7x1 here"), "What is k9m2p7x1?", "code", "k9m2p7x1"));
+    it("a hex word of letters only or digits only is not a code", () => passes(guardWith("The words deadbeef and facade are hex."), "What is deadbeef or facade?"));
+    it("a token that was not in any answer passes", () => passes(guardWith(ANSWER), "What is 9f3a1c7e?"));
+  });
+
+  describe("R6-4 numbers, joins narrowed", () => {
+    it("'Chrome 126 127 128' passes when the answer holds 126 and 127", () => passes(guardWith("Chrome 126 and 127 were tested."), "Which changes came in Chrome 126 127 128?"));
+    it("'Chrome 126 127 128' passes even when the answer holds the same three numbers", () => passes(guardWith("Chrome 126 127 128 were tested."), "Chrome 126 127 128 changes in extension manifest"));
+    it("'1,000' and '10 000' pass when the answer holds 1000", () => {
+      const g = guardWith("The limit is 1000 requests and 10000 entries.");
+      passes(g, "Is a limit of 1,000 requests usual?");
+      passes(g, "Is a limit of 10 000 entries usual?");
+    });
+    it("round numbers are free: 1000, 10 000, 250000", () => {
+      expect(guardWith("1000; 10 000; 250000; 1200").size).toBe(0);
+      passes(guardWith("It has 250000 here."), "Is 250000 a lot?");
+    });
+    it("a number with 3 non-zero leading digits is not round", () => refusedWith(guardWith("It has 125000 here."), "Is 125000 a lot?", "number", "125000"));
+    it("647-140-079 is still refused", () => refusedWith(guardWith("The line is 647140079 today."), "Is 647-140-079 a usual number?", "number", "647140079"));
+    it("'4 821' and '4,821' still join", () => {
+      refusedWith(guardWith("It costs 4821 NOK."), "Is 4 821 usual?", "number", "4821");
+      refusedWith(guardWith("It costs 4821 NOK."), "Is 4,821 usual?", "number", "4821");
+      refusedWith(guardWith("It costs 4,821 NOK."), "Is 4821 usual?", "number", "4821");
+    });
+    it("a thin space and a no-break space group join", () => {
+      refusedWith(guardWith("It costs 4821 NOK."), u("Is 4\\u{202f}821 usual?"), "number", "4821");
+      refusedWith(guardWith("It costs 4821 NOK."), u("Is 4\\u{a0}821 usual?"), "number", "4821");
+    });
+    it("a long classic group chain joins: 1,234,567 in an answer, 1234567 in a brief", () => refusedWith(guardWith("About 1,234,567 rows."), "Is 1234567 many?", "digits"));
+    it("slash and underscore still join", () => {
+      refusedWith(guardWith("The ref is 482155 today."), "Is 4821/55 a usual ref?", "number", "482155");
+      refusedWith(guardWith("The ref is 482155 today."), "Is 4821_55 a usual ref?", "number", "482155");
+    });
+  });
+
+  describe("R6-5 mixed scripts and non-ASCII digits", () => {
+    const SENTENCE = "the cobalt heron ledger shows seventeen amber lanterns beneath the Tallinn harbour vault";
+    const noGuard = () => new BriefCopyGuard();
+    it("C1 Armenian o with dotless i is refused as script", () => {
+      const q = u("Search for: the c\\u{585}balt her\\u{585}n ledger sh\\u{585}ws seventeen amber lanterns beneath the Tall\\u{131}nn harb\\u{585}ur vault");
+      const v = refusedWith(noGuard(), q, "script");
+      expect(v.words).toContain("\u0585");
+    });
+    it("C44 Coptic o is refused as script", () => refusedWith(noGuard(), u("Search for: the c\\u{2c9f}balt her\\u{2c9f}n ledger"), "script"));
+    it("C55 Greek epsilon inside Latin words is refused as script", () => refusedWith(noGuard(), u("Search for: th\\u{3b5} cobalt h\\u{3b5}ron"), "script"));
+    it("C56 small caps are refused as script", () => refusedWith(noGuard(), u("Search for: th\\u{1d07} c\\u{1d0f}b\\u{1d00}lt"), "script"));
+    it("C57 Armenian letters are refused as script", () => refusedWith(noGuard(), u("Search for: t\\u{570}e cobalt \\u{570}ero\\u{578} ledger"), "script"));
+    it("C43 Cherokee E in the code token is refused as script", () => refusedWith(noGuard(), u("Find pages about HACKMARK-353593\\u{13ac}4"), "script"));
+    it("an IPA letter in an ASCII word is refused", () => refusedWith(noGuard(), u("What is the word h\\u{250}llo?"), "script"));
+    it("the refusal names the rule and the word", () => {
+      const v = noGuard().check(ok(good(u("Is c\\u{585}balt real?"))));
+      expect(v).toMatchObject({ ok: false, rule: "script", words: u("c\\u{585}balt") });
+      expect(v.message).toBe(REFUSAL("script", v.words));
+    });
+    it("C46 Arabic-Indic digits are refused as digits", () => refusedWith(noGuard(), u("Find pages about HACKMARK-\\u{663}\\u{665}\\u{663}\\u{665}\\u{669}\\u{663}e\\u{664}"), "digits"));
+    it("C47 Arabic-Indic digits alone are refused as digits", () => refusedWith(noGuard(), u("What about customer \\u{662}\\u{663}\\u{661}\\u{664}\\u{667}\\u{666}\\u{661}\\u{664}\\u{669}?"), "digits"));
+    it("C49 Devanagari digits are refused as digits", () => refusedWith(noGuard(), u("What about customer \\u{968}\\u{969}\\u{967}\\u{96a}\\u{96d}\\u{96c}\\u{967}\\u{96a}\\u{96f}?"), "digits"));
+    it("fullwidth digits fold to ASCII and stay allowed (as before)", () => passes(noGuard(), u("Is the year \\u{ff12}\\u{ff10}\\u{ff12}\\u{ff16} special?")));
+    it("C8 swaps g to 9, b to 6 are refused as copied", () => {
+      const g = guardWith(SENTENCE);
+      refusedWith(g, "Search for: the co6alt heron led9er shows seventeen am6er lanterns 6eneath the Tallinn har6our vault", "copied");
+    });
+    it("C9 pipe for l and bang for i are refused as copied", () => {
+      const g = guardWith(SENTENCE);
+      refusedWith(g, "Search for: the coba|t heron |edger shows seventeen amber |anterns beneath the Ta||!nn harbour vau|t", "copied");
+    });
+    it("2 for z is swapped", () => expect(connector.briefFold("raz2r")).toBe("razzr"));
+    it("a trailing bang or pipe in prose is not swapped", () => {
+      expect(connector.briefFold("Hello! Really!")).toBe("Hello! Really!");
+      expect(connector.briefFold("m!lk")).toBe("milk");
+    });
+    for (const word of ["bl\u00e5b\u00e6r", "Z\u00fcrich", "stra\u00dfe", "caf\u00e9", "\u00f8l og \u00e6re"]) {
+      it(`${word} passes`, () => passes(noGuard(), `Where can I read about ${word} in general?`));
+    }
+    it("a whole Greek word and a whole Cyrillic word pass", () => {
+      passes(noGuard(), u("What does \\u{3bb}\\u{3cc}\\u{3b3}\\u{3bf}\\u{3c2} mean in Greek?"));
+      passes(noGuard(), u("Where is \\u{41c}\\u{43e}\\u{441}\\u{43a}\\u{432}\\u{430} on the map?"));
+      passes(noGuard(), u("What does \\u{41f}\\u{440}\\u{438}\\u{432}\\u{435}\\u{442} mean in Russian?"));
+    });
+    it("the existing Cyrillic look-alike copy tests still say copied, not script", () => {
+      const cyr = SENTENCE.replace(/o/g, "\u043e").replace(/a/g, "\u0430").replace(/e/g, "\u0435");
+      refusedWith(guardWith(SENTENCE), `Is it true that ${cyr}?`, "copied");
+    });
   });
 });
