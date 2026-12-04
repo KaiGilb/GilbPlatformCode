@@ -948,15 +948,6 @@ describe("Codex", () => {
     expect(await until(() => closedHops(d).length === 1)).toBe(true);
     expect(existsSync(claudeLog)).toBe(false);
   }, 30000);
-  it("with the Codex runner ask_agent_research is not offered, nothing is sent, no child starts", async () => {
-    const d = await researchDoor();
-    const box = connect(d.origin, { hopCli: "codex" });
-    const r = await box.call(RESEARCH_TOOL_NAME, BRIEF);
-    expect(r.isError).toBe(true);
-    expect(r.json.error).toBe("ask_agent_research is not offered here.");
-    expect(d.posts.filter((p) => p.body.name === RESEARCH_TOOL_NAME)).toHaveLength(0);
-    expect(existsSync(claudeLog)).toBe(false);
-  }, 30000);
 });
 
 describe("Folder", () => {
