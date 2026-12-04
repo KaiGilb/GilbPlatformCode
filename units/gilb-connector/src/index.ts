@@ -27,6 +27,8 @@ export {
   codexWebFeaturesOk,
   codexWebHookCommand,
   codexWebHookDecision,
+  codexWebReader,
+  readHookLog,
   codexWebVersionOk,
   CODEX_WEB_VERSION_PREFIX,
   codexSpawnCommand,

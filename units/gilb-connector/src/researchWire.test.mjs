@@ -190,9 +190,9 @@ describe("Off: the tool is listed only when everything agrees", () => {
     expect(parseCli(["--as", "me"], { GILB_NO_WEB: "0" }).noWeb).toBe(false);
     expect(parseCli(["--help"], {}).noWeb).toBe(false);
   });
-  it("the Codex runner: not listed", async () => {
+  it("the Codex runner: listed (release C)", async () => {
     const d = await door({ ctx: { research: RESEARCH } });
-    expect(await connect(d.origin, { hopCli: "codex" }).names()).not.toContain(RESEARCH_TOOL_NAME);
+    expect(await connect(d.origin, { hopCli: "codex" }).names()).toContain(RESEARCH_TOOL_NAME);
   });
   it("good case: v 1 lists it once, after the platform tools and before the local ones", async () => {
     const d = await door({ ctx: { research: RESEARCH } });
@@ -206,13 +206,13 @@ describe("Off: the tool is listed only when everything agrees", () => {
 describe("researchOffered", () => {
   const ok = { research: RESEARCH, hopMode: false, hopCli: "claude", noWeb: false };
   it("is true when everything agrees", () => expect(researchOffered(ok)).toBe(true));
+  it("is true for the Codex runner too (release C)", () => expect(researchOffered({ ...ok, hopCli: "codex" })).toBe(true));
   it("is false for each reason alone", () => {
     expect(researchOffered({ ...ok, research: undefined })).toBe(false);
     expect(researchOffered({ ...ok, research: { ...RESEARCH, v: 2 } })).toBe(false);
     expect(researchOffered({ ...ok, research: { v: 1, tool: { name: "other" } } })).toBe(false);
     expect(researchOffered({ ...ok, research: { v: 1 } })).toBe(false);
     expect(researchOffered({ ...ok, hopMode: true })).toBe(false);
-    expect(researchOffered({ ...ok, hopCli: "codex" })).toBe(false);
     expect(researchOffered({ ...ok, noWeb: true })).toBe(false);
   });
 });
@@ -226,11 +226,11 @@ describe("NotOffered", () => {
     expect(r.json).toEqual(NOT_OFFERED);
     expect(toolPosts(d, RESEARCH_TOOL_NAME)).toHaveLength(0);
   });
-  it("a call with the Codex runner is refused the same way", async () => {
+  it("a call with the Codex runner is sent to the platform, not refused as not offered", async () => {
     const d = await door({ ctx: { research: RESEARCH } });
     const r = await connect(d.origin, { hopCli: "codex" }).call(RESEARCH_TOOL_NAME, BRIEF);
-    expect(r.json).toEqual(NOT_OFFERED);
-    expect(toolPosts(d, RESEARCH_TOOL_NAME)).toHaveLength(0);
+    expect(r.json).not.toEqual(NOT_OFFERED);
+    expect(toolPosts(d, RESEARCH_TOOL_NAME)).toHaveLength(1);
   });
   it("a call with GILB_NO_WEB=1 is refused the same way", async () => {
     const d = await door({ ctx: { research: RESEARCH } });

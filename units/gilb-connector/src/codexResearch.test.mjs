@@ -161,11 +161,9 @@ describe("hook mode (--codex-web-hook), end to end", () => {
       proc.on("close", (code) => resolve({ code, out, err }));
       proc.stdin.end(stdin);
     });
-  const isDeny = (out) => {
-    const j = JSON.parse(out);
-    return j.hookSpecificOutput?.hookEventName === "PreToolUse" && j.hookSpecificOutput?.permissionDecision === "deny" && typeof j.hookSpecificOutput?.permissionDecisionReason === "string";
-  };
-
+  // Codex 0.174 (hooks/src/events/pre_tool_use.rs): exit 2 with a non-empty stderr blocks whatever stdout holds; exit 0 with stdout that does not
+  // start with { or [ is ignored, so a deny must never travel on stdout.
+  const isDeny = (r) => r.code === 2 && r.out === "" && r.err.trim().length > 0 && !r.err.trim().includes("\n");
   it("allow: no stdout, exit 0, one log line without query text", async () => {
     const log = join(tmp(), "hook.log");
     const r = await run(log, JSON.stringify(REAL.search));
@@ -176,11 +174,11 @@ describe("hook mode (--codex-web-hook), end to end", () => {
     expect(JSON.parse(lines[0])).toEqual({ v: 1, id: REAL.search.tool_use_id, name: "webrun", allow: true, keys: ["response_length", "search_query"] });
     expect(lines[0]).not.toContain("Example Domain");
   });
-  it("deny: deny JSON, exit 0, a log line", async () => {
+  it("deny: exit 2, the reason on stderr, nothing on stdout, a log line", async () => {
     const log = join(tmp(), "hook.log");
     const r = await run(log, JSON.stringify(REAL.open));
-    expect(r.code).toBe(0);
-    expect(isDeny(r.out)).toBe(true);
+    expect(isDeny(r)).toBe(true);
+    expect(r.err.trim()).toBe("only a web search is allowed");
     const line = JSON.parse(readFileSync(log, "utf8").trim());
     expect(line).toEqual({ v: 1, id: REAL.open.tool_use_id, name: "webrun", allow: false, keys: ["open", "response_length"] });
     expect(readFileSync(log, "utf8")).not.toContain("example.com");
@@ -194,27 +192,40 @@ describe("hook mode (--codex-web-hook), end to end", () => {
   it("garbage stdin: deny", async () => {
     const log = join(tmp(), "hook.log");
     const r = await run(log, "this is not json {");
-    expect(r.code).toBe(0);
-    expect(isDeny(r.out)).toBe(true);
+    expect(isDeny(r)).toBe(true);
     expect(JSON.parse(readFileSync(log, "utf8").trim()).allow).toBe(false);
   });
   it("empty stdin: deny", async () => {
     const r = await run(join(tmp(), "hook.log"), "");
-    expect(r.code).toBe(0);
-    expect(isDeny(r.out)).toBe(true);
+    expect(isDeny(r)).toBe(true);
   });
   it("stdin over 1 MB: deny", async () => {
     const big = JSON.stringify(base("webrun", { search_query: [{ q: "a" }] }, { pad: "x".repeat(1_100_000) }));
     const r = await run(join(tmp(), "hook.log"), big);
-    expect(r.code).toBe(0);
-    expect(isDeny(r.out)).toBe(true);
+    expect(isDeny(r)).toBe(true);
   });
   it("unwritable log path: deny even for an allowed call", async () => {
     const log = join(tmp(), "no-such-folder", "deeper", "hook.log");
     const r = await run(log, JSON.stringify(REAL.search));
-    expect(r.code).toBe(0);
-    expect(isDeny(r.out)).toBe(true);
+    expect(isDeny(r)).toBe(true);
     expect(existsSync(log)).toBe(false);
+  });
+  it("a log that cannot be written: the reason says so", async () => {
+    const r = await run(join(tmp(), "no-such-folder", "hook.log"), JSON.stringify(REAL.search));
+    expect(r.err.trim()).toBe("the research log could not be written");
+  });
+  it("a hook that is not started with a log path: deny", async () => {
+    const r = await new Promise((resolve) => {
+      const proc = spawn(process.execPath, [CONNECTOR, "--codex-web-hook"], { stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      let err = "";
+      proc.stdout.on("data", (c) => (out += c));
+      proc.stderr.on("data", (c) => (err += c));
+      proc.stdin.on("error", () => undefined);
+      proc.on("close", (code) => resolve({ code, out, err }));
+      proc.stdin.end(JSON.stringify(REAL.search));
+    });
+    expect(isDeny(r)).toBe(true);
   });
   it("needs no --hop and no --turn", async () => {
     const r = await run(join(tmp(), "hook.log"), JSON.stringify(REAL.save));
@@ -340,5 +351,67 @@ describe("codexWebHookCommand quoting", () => {
   });
   it("defaults to this platform", () => {
     expect(codexWebHookCommand("/n", "/s", "/l")).toBe(codexWebHookCommand("/n", "/s", "/l", process.platform));
+  });
+});
+
+// The real command string, run the way Codex runs it: through a login shell whose profile prints a banner to stdout first.
+describe.skipIf(process.platform === "win32")("the hook command string behind a shell profile banner", () => {
+  const dirs = [];
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+  const viaShell = (input, logPath) =>
+    new Promise((resolve) => {
+      const command = codexWebHookCommand(process.execPath, CONNECTOR, logPath);
+      const proc = spawn("/bin/sh", ["-c", `echo PROFILE BANNER; ${command}`], { stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      let err = "";
+      proc.stdout.on("data", (c) => (out += c));
+      proc.stderr.on("data", (c) => (err += c));
+      proc.stdin.on("error", () => undefined);
+      proc.on("close", (code) => resolve({ code, out, err }));
+      proc.stdin.end(JSON.stringify(input));
+    });
+  const logFile = () => {
+    const d = mkdtempSync(join(tmpdir(), "codex-hook-sh-"));
+    dirs.push(d);
+    return join(d, "hook.log");
+  };
+  it("deny: exit 2 and the reason on stderr, though stdout holds a banner", async () => {
+    const r = await viaShell(REAL.click, logFile());
+    expect(r.code).toBe(2);
+    expect(r.err.trim()).toBe("only a web search is allowed");
+    expect(r.out.trim()).toBe("PROFILE BANNER");
+  });
+  it("deny of a tool that is not allowed: exit 2", async () => {
+    const r = await viaShell(base("shell", { command: "ls" }), logFile());
+    expect(r.code).toBe(2);
+    expect(r.err.trim()).toBe("this tool is not allowed in a research run");
+  });
+  it("garbage input: exit 2", async () => {
+    const r = await new Promise((resolve) => {
+      const proc = spawn("/bin/sh", ["-c", `echo PROFILE BANNER; ${codexWebHookCommand(process.execPath, CONNECTOR, logFile())}`], { stdio: ["pipe", "pipe", "pipe"] });
+      let err = "";
+      proc.stderr.on("data", (c) => (err += c));
+      proc.stdin.on("error", () => undefined);
+      proc.on("close", (code) => resolve({ code, err }));
+      proc.stdin.end("not json");
+    });
+    expect(r.code).toBe(2);
+    expect(r.err.trim().length).toBeGreaterThan(0);
+  });
+  it("allow: exit 0", async () => {
+    const log = logFile();
+    const r = await viaShell(REAL.search, log);
+    expect(r.code).toBe(0);
+    expect(r.err).toBe("");
+    expect(JSON.parse(readFileSync(log, "utf8").trim()).allow).toBe(true);
+  });
+  it("a path with a space and an apostrophe still works", async () => {
+    const d = mkdtempSync(join(tmpdir(), "codex hook o'neil "));
+    dirs.push(d);
+    const r = await viaShell(REAL.openPage, join(d, "hook.log"));
+    expect(r.code).toBe(0);
+    expect(existsSync(join(d, "hook.log"))).toBe(true);
   });
 });
