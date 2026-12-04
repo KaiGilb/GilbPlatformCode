@@ -124,6 +124,16 @@ process.stdin.on("end", async () => {
     process.stdout.write(JSON.stringify(bad));
     return;
   }
+  // RATELIMITS: three rate_limit_event lines the real CLI shape (a valid one with ids and unknown keys, a broken line, a valid-JSON one with an out-of-range value), then a second valid one with an extra window name.
+  if (prompt.includes("RATELIMITS")) {
+    out(makeInit());
+    out({ type: "rate_limit_event", rate_limit_info: { status: "allowed", resetsAt: 1795312800, rateLimitType: "seven_day", overageStatus: "rejected", overageDisabledReason: "org_level_disabled", isUsingOverage: false, unifiedWindows: { seven_day: { utilization: 0.1, resetsAt: 1795312800, status: "allowed" } } }, uuid: "UUID-LEAK-1", session_id: "SESSION-LEAK-1" });
+    process.stdout.write('{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"seven_day":{"utiliz\n');
+    out({ type: "rate_limit_event", rate_limit_info: { status: "allowed", isUsingOverage: false, unifiedWindows: { seven_day: { utilization: 7, resetsAt: "soon", status: "allowed" } } }, uuid: "UUID-LEAK-2", session_id: "SESSION-LEAK-2" });
+    out({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", resetsAt: 1795312800, rateLimitType: "seven_day", utilization: 0.63, surpassedThreshold: 0.5, isUsingOverage: false, overageDisabledReason: "x", unifiedWindows: { seven_day: { utilization: 0.63, resetsAt: 1795312800, status: "allowed_warning", surpassedThreshold: 0.5, secret: "S" }, five_hour: { utilization: 0.2, resetsAt: 1795000000, status: "allowed" }, weekly_opus: { utilization: 0.5, resetsAt: 1795312800, status: "allowed" }, "bad name!": { utilization: 0.5, resetsAt: 1795312800, status: "allowed" } } }, uuid: "UUID-LEAK-3", session_id: "SESSION-LEAK-3" });
+    answer("limits done");
+    return;
+  }
   if (prompt.includes("NOISELINE")) {
     out(makeInit());
     process.stdout.write("not json at all\n");
@@ -406,6 +416,22 @@ process.stdin.on("end", async () => {
   if (modelUsageLine) modelUsage = JSON.parse(modelUsageLine[1]);
   const result = { type: "result", subtype: "success", is_error: false, num_turns: 1, session_id: sessionId, result: text, usage: { input_tokens: 999, output_tokens: 1 }, total_cost_usd: 0.42, duration_ms: 17 };
   if (modelUsage) result.modelUsage = modelUsage;
+  // REPLYSTATS (U1): the real CLI's result fields the page's "Last reply" figures are cut from. Two models and a third with a bad id; one bad count,
+  // an unknown field per model, ids that must never reach the page. modelUsage stays the cumulative default (different from the "since last result" one).
+  if (prompt.includes("REPLYSTATS")) {
+    result.duration_ms = 4321;
+    result.ttft_ms = 987;
+    result.num_turns = 3;
+    result.total_cost_usd = 0.123456;
+    result.uuid = "uuid-LEAK";
+    result.usage = { ...result.usage, server_tool_use: { web_search_requests: 2, web_fetch_requests: 1 } };
+    result.subagent_stats = { spawned: 2, agent_id: "agent-LEAK" };
+    result.model_usage_since_last_result = {
+      [modelReported]: { inputTokens: 1300, outputTokens: 900, cacheReadInputTokens: 51000, cacheCreationInputTokens: "bad", thinkingTokens: 55, webSearchRequests: 2, costUSD: 3.5, extraField: "model-LEAK" },
+      "claude-haiku-5-5": { inputTokens: -3, outputTokens: 18, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, extraField: "model-LEAK" },
+      "bad model!": { inputTokens: 1, outputTokens: 99999 },
+    };
+  }
   out(result);
   // BGWAIT: the real CLI's print mode after its last reply while a background agent still runs. Measured on the real CLI (v2.1.332, repro-stream.log,
   // 2026-11-30 22:36:57 UTC): it waits for background tasks, and when CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS has passed since the last turn (default 600000
