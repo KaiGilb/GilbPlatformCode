@@ -416,6 +416,22 @@ process.stdin.on("end", async () => {
   if (modelUsageLine) modelUsage = JSON.parse(modelUsageLine[1]);
   const result = { type: "result", subtype: "success", is_error: false, num_turns: 1, session_id: sessionId, result: text, usage: { input_tokens: 999, output_tokens: 1 }, total_cost_usd: 0.42, duration_ms: 17 };
   if (modelUsage) result.modelUsage = modelUsage;
+  // REPLYSTATS (U1): the real CLI's result fields the page's "Last reply" figures are cut from. Two models and a third with a bad id; one bad count,
+  // an unknown field per model, ids that must never reach the page. modelUsage stays the cumulative default (different from the "since last result" one).
+  if (prompt.includes("REPLYSTATS")) {
+    result.duration_ms = 4321;
+    result.ttft_ms = 987;
+    result.num_turns = 3;
+    result.total_cost_usd = 0.123456;
+    result.uuid = "uuid-LEAK";
+    result.usage = { ...result.usage, server_tool_use: { web_search_requests: 2, web_fetch_requests: 1 } };
+    result.subagent_stats = { spawned: 2, agent_id: "agent-LEAK" };
+    result.model_usage_since_last_result = {
+      [modelReported]: { inputTokens: 1300, outputTokens: 900, cacheReadInputTokens: 51000, cacheCreationInputTokens: "bad", thinkingTokens: 55, webSearchRequests: 2, costUSD: 3.5, extraField: "model-LEAK" },
+      "claude-haiku-5-5": { inputTokens: -3, outputTokens: 18, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, extraField: "model-LEAK" },
+      "bad model!": { inputTokens: 1, outputTokens: 99999 },
+    };
+  }
   out(result);
   // BGWAIT: the real CLI's print mode after its last reply while a background agent still runs. Measured on the real CLI (v2.1.332, repro-stream.log,
   // 2026-11-30 22:36:57 UTC): it waits for background tasks, and when CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS has passed since the last turn (default 600000

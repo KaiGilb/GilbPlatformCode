@@ -175,6 +175,8 @@ export interface ClaudeCodeReply {
   delegateCoding?: boolean;
   /** Token use for this turn (bridge 0.3.7). Absent on an older bridge, or when the bridge sent no valid context window. */
   usage?: TurnUsage;
+  /** The "Last reply" figures of this reply (U1): only valid fields, no id. Absent on an older bridge, on a hand-off, or when nothing valid came. */
+  replyStats?: ReplyStats;
   /** Live turn only (`live: true`): the bridge's id of the turn, which keeps running after this reply. Hand it to attachTurn after a reload, to sendInput, and to cancelTurn. Absent for a turn that is not live. */
   turnId?: string;
   /** Live turn only: true when this reply is the FIRST of a turn that is still running. Later replies of the same turn come to `onEvent` as `reply` events. Absent for a turn that is not live. */
@@ -190,6 +192,10 @@ export interface TurnUsage {
   cacheReadInputTokens?: number;
   cacheCreationInputTokens?: number;
 }
+/** One model's share of a reply (U1). A count is a whole number from 0 to 1e9; a missing one was not valid. */
+export interface ReplyModelStats { model: string; inputTokens?: number; outputTokens?: number; cacheReadInputTokens?: number; cacheCreationInputTokens?: number; thinkingTokens?: number; webSearchRequests?: number }
+/** The "Last reply" figures of one reply (U1, bridge 0.5.x with replyStats). Times are whole milliseconds; `apiPriceUsd` is the API-price equivalent (not paid on a plan). */
+export interface ReplyStats { durationMs?: number; ttftMs?: number; numTurns?: number; helpersStarted?: number; webSearches?: number; webFetches?: number; apiPriceUsd?: number; models: ReplyModelStats[] }
 const USAGE_MAX = 1_000_000_000;
 function usageCount(v: unknown): number | undefined {
   if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > USAGE_MAX) return undefined;
@@ -212,6 +218,46 @@ function readTurnUsage(raw: unknown): TurnUsage | undefined {
   if (cacheReadInputTokens !== undefined) usage.cacheReadInputTokens = cacheReadInputTokens;
   if (cacheCreationInputTokens !== undefined) usage.cacheCreationInputTokens = cacheCreationInputTokens;
   return usage;
+}
+const REPLY_MODEL_ID = /^[A-Za-z0-9._\-\[\]]{1,80}$/;
+const REPLY_MAX_MS = 172_800_000;
+const REPLY_COUNT_KEYS = ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "thinkingTokens", "webSearchRequests"] as const;
+const replyMs = (v: unknown): number | undefined => (typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= REPLY_MAX_MS ? v : undefined);
+/** The bridge's `replyStats`, rebuilt from the fields that check out (the bridge's own checks again): a bad field is left out, a model with a bad id or no valid count is dropped, at most 8 models. Nothing valid means none. */
+function readReplyStats(raw: unknown): ReplyStats | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  const stats: ReplyStats = { models: [] };
+  const durationMs = replyMs(o.durationMs);
+  const ttftMs = replyMs(o.ttftMs);
+  const numTurns = usageCount(o.numTurns);
+  const helpersStarted = usageCount(o.helpersStarted);
+  const webSearches = usageCount(o.webSearches);
+  const webFetches = usageCount(o.webFetches);
+  const price = o.apiPriceUsd;
+  if (durationMs !== undefined) stats.durationMs = durationMs;
+  if (ttftMs !== undefined) stats.ttftMs = ttftMs;
+  if (numTurns !== undefined) stats.numTurns = numTurns;
+  if (helpersStarted !== undefined) stats.helpersStarted = helpersStarted;
+  if (webSearches !== undefined) stats.webSearches = webSearches;
+  if (webFetches !== undefined) stats.webFetches = webFetches;
+  if (typeof price === "number" && Number.isFinite(price) && price >= 0 && price <= 100000) stats.apiPriceUsd = Math.round(price * 10000) / 10000;
+  if (Array.isArray(o.models)) {
+    for (const raw1 of o.models) {
+      if (stats.models.length >= 8) break;
+      if (!raw1 || typeof raw1 !== "object" || Array.isArray(raw1)) continue;
+      const e = raw1 as Record<string, unknown>;
+      if (typeof e.model !== "string" || !REPLY_MODEL_ID.test(e.model)) continue;
+      const m: ReplyModelStats = { model: e.model };
+      let any = false;
+      for (const k of REPLY_COUNT_KEYS) {
+        const n = usageCount(e[k]);
+        if (n !== undefined) { m[k] = n; any = true; }
+      }
+      if (any) stats.models.push(m);
+    }
+  }
+  return Object.keys(stats).length > 1 || stats.models.length > 0 ? stats : undefined;
 }
 
 // --- What goes to the platform as userText ---
@@ -915,6 +961,7 @@ interface BridgeTurnOut {
   effort?: Effort;
   delegateCoding?: boolean;
   usage?: TurnUsage;
+  replyStats?: ReplyStats;
   turnId?: string;
   live?: true;
 }
@@ -1741,6 +1788,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     /** One message of the bridge's stream as the turn's output (a reply). */
     const outOf = (data: Record<string, unknown>, content: string): BridgeTurnOut => {
       const usage = readTurnUsage(data.usage);
+      const replyStats = readReplyStats(data.replyStats);
       return {
         content,
         model: typeof data.model === "string" ? data.model : "",
@@ -1751,6 +1799,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         ...(typeof data.effort === "string" && (EFFORTS as readonly string[]).includes(data.effort) ? { effort: data.effort as Effort } : {}),
         ...(typeof data.delegateCoding === "boolean" ? { delegateCoding: data.delegateCoding } : {}),
         ...(usage ? { usage } : {}),
+        ...(replyStats ? { replyStats } : {}),
       };
     };
 
@@ -2493,6 +2542,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       ...(out.effort ? { effort: out.effort } : {}),
       ...(out.delegateCoding !== undefined ? { delegateCoding: out.delegateCoding } : {}),
       ...(out.usage ? { usage: out.usage } : {}),
+      ...(out.replyStats ? { replyStats: out.replyStats } : {}),
       ...(out.live && out.turnId ? { turnId: out.turnId, live: true as const } : {}),
     };
   }

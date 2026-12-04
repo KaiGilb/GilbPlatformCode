@@ -6145,6 +6145,67 @@ function turnUsage(modelUsage, reportedModel, lastStep, log) {
         usage.outputTokens = outputTokens;
     return usage;
 }
+const REPLY_MODEL_ID = /^[A-Za-z0-9._\-\[\]]{1,80}$/;
+const REPLY_MAX_MODELS = 8;
+const REPLY_MAX_MS = 172_800_000;
+const REPLY_COUNT_KEYS = ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "thinkingTokens", "webSearchRequests"];
+const replyObj = (v) => (v !== null && typeof v === "object" && !Array.isArray(v) ? v : undefined);
+const replyMs = (v) => (typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= REPLY_MAX_MS ? v : undefined);
+/**
+ * The figures of one `result` line for the page's "Last reply" (U1), cut down to named fields. A bad value is left out, never replaced.
+ * Per model: `model_usage_since_last_result` when it is an object (the replies since the last result), else `modelUsage`.
+ * A model id outside [A-Za-z0-9._-[]]{1,80} drops its entry; so does an entry with no valid count; at most 8 models, the largest
+ * output first, then by name. Nothing valid at all gives undefined. No other field is copied (no session id, uuid, agent id, cost per model).
+ */
+export function replyStats(result) {
+    const r = replyObj(result);
+    if (!r)
+        return undefined;
+    const stats = { models: [] };
+    const durationMs = replyMs(r.duration_ms);
+    const ttftMs = replyMs(r.ttft_ms);
+    const numTurns = usageCount(r.num_turns);
+    if (durationMs !== undefined)
+        stats.durationMs = durationMs;
+    if (ttftMs !== undefined)
+        stats.ttftMs = ttftMs;
+    if (numTurns !== undefined)
+        stats.numTurns = numTurns;
+    const helpersStarted = usageCount(replyObj(r.subagent_stats)?.spawned);
+    if (helpersStarted !== undefined)
+        stats.helpersStarted = helpersStarted;
+    const tools = replyObj(replyObj(r.usage)?.server_tool_use);
+    const webSearches = usageCount(tools?.web_search_requests);
+    const webFetches = usageCount(tools?.web_fetch_requests);
+    if (webSearches !== undefined)
+        stats.webSearches = webSearches;
+    if (webFetches !== undefined)
+        stats.webFetches = webFetches;
+    const cost = r.total_cost_usd;
+    if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0 && cost <= 100000)
+        stats.apiPriceUsd = Math.round(cost * 10000) / 10000;
+    const perModel = replyObj(r.model_usage_since_last_result) ?? replyObj(r.modelUsage);
+    const models = [];
+    for (const [id, raw] of Object.entries(perModel ?? {})) {
+        const e = replyObj(raw);
+        if (!e || !REPLY_MODEL_ID.test(id))
+            continue;
+        const m = { model: id };
+        let any = false;
+        for (const k of REPLY_COUNT_KEYS) {
+            const n = usageCount(e[k]);
+            if (n !== undefined) {
+                m[k] = n;
+                any = true;
+            }
+        }
+        if (any)
+            models.push(m);
+    }
+    models.sort((a, b) => (b.outputTokens ?? 0) - (a.outputTokens ?? 0) || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
+    stats.models = models.slice(0, REPLY_MAX_MODELS);
+    return Object.keys(stats).length > 1 || stats.models.length > 0 ? stats : undefined;
+}
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
 export const BRIDGE_BUILD = "0.5.6";
@@ -12737,6 +12798,8 @@ export function createBridge(opts = {}) {
             }
             // Usage is only for the person's turn. A hand-off already sends its own message; that message stays as it was.
             const usage = parent ? undefined : turnUsage(result.modelUsage, model, lastStep, log);
+            // U1: the "Last reply" figures, under the same rule. This one function sends every answer of the page, a live turn's each result included.
+            const stats = parent ? undefined : replyStats(result);
             send("message", {
                 role: "assistant",
                 content: String(result.result ?? ""),
@@ -12748,6 +12811,7 @@ export function createBridge(opts = {}) {
                 ...(isCode ? { mode: "code", ...(turn.filesOnly ? { codeMode: "files-only" } : {}), ...(turn.computer ? { access: "computer" } : {}), ...(proj ? { project: proj.name } : {}) } : {}),
                 sessionId: sid,
                 ...(usage ? { usage } : {}),
+                ...(stats ? { replyStats: stats } : {}),
                 // Only the person's turn is marked, so a nested hand-off's message leaves the field out.
                 ...(turn.budgetSpent ? { budgetSpent: true } : {}),
             });
