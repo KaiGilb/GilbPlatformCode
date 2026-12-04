@@ -745,7 +745,12 @@ describe("the web turn's time limit", () => {
     const msgs = evs(web, "message");
     expect(msgs).toHaveLength(1);
     expect(JSON.parse(msgs[0].content)).toEqual({ role: "Agent.Research", answered: "no", findings: [], dropped: 0, opened: [], note: FINDINGS_NOTE });
-    await until(() => logRows("sigterm").length === 1, "the child to be stopped");
+    // Off Windows the stand-in logs the SIGTERM it was sent. Windows has no SIGTERM to catch (the bridge ends the tree with taskkill /F), so there
+    // the proof is the web run's stand-in process being gone (the same check bridge.test.mjs makes for WAITFOREVER).
+    if (process.platform === "win32") {
+      const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+      await until(() => webRuns().length === 1 && !alive(webRuns()[0].pid), "the child to be stopped", 10000);
+    } else await until(() => logRows("sigterm").length === 1, "the child to be stopped");
   });
 });
 
