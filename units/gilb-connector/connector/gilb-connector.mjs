@@ -2984,12 +2984,30 @@ function searchResultAddresses(event) {
     }
     return out;
 }
+/** Names from a start message, as one safe line piece: text entries only, short, no line breaks. */
+function startNames(value, pick) {
+    if (!Array.isArray(value))
+        return "[unreadable]";
+    return `[${value.slice(0, 20).map((entry) => String(typeof pick(entry) === "string" ? pick(entry) : "?").replace(/[\r\n]/g, " ").slice(0, 80)).join(",")}]`;
+}
+/** One stderr line for a web run's start message: the hop id, the tool names, the MCP server names, apiKeySource and the verdict. Nothing of the brief, the pages or the person. */
+function logWebStart(hopId, event, verdict) {
+    try {
+        const source = typeof event.apiKeySource === "string" ? event.apiKeySource.replace(/[\r\n]/g, " ").slice(0, 40) : "?";
+        const tools = startNames(event.tools, (entry) => entry);
+        const servers = startNames(event.mcp_servers, (entry) => (isRecord(entry) ? entry.name : undefined));
+        process.stderr.write(`gilb-connector: research run ${hopId.slice(0, 40)} start: tools=${tools} mcp_servers=${servers} apiKeySource=${source} verdict=${verdict}\n`);
+    }
+    catch {
+        // A line that cannot be written adds nothing.
+    }
+}
 const CLAUDE_NOT_SUBSCRIPTION = "Claude Code did not confirm that this run uses your Claude subscription, so the hand-off was stopped.";
 /**
  * Reads the web run's output. The start message must show exactly the three tools and one server, or the run is stopped; so is any tool_use
  * of another name. The addresses a WebSearch returned are appended to the addresses file for open_page. The closing text is never an answer.
  */
-function claudeWebReader(addressesFile) {
+function claudeWebReader(addressesFile, hopId) {
     let sawInit = false;
     let notSubscription = false;
     let wrongStart = false;
@@ -3001,14 +3019,18 @@ function claudeWebReader(addressesFile) {
                     return;
                 if (raw.type === "system" && raw.subtype === "init") {
                     sawInit = true;
+                    let verdict = "accepted";
                     if (raw.apiKeySource !== "none") {
                         notSubscription = true;
+                        verdict = "stopped: not on the subscription";
                         kill();
                     }
                     else if (!webStartIsExact(raw)) {
                         wrongStart = true;
+                        verdict = "stopped: not exactly the three tools and one server";
                         kill();
                     }
+                    logWebStart(hopId, raw, verdict);
                 }
                 else if (raw.type === "assistant") {
                     noteAssistant(raw.message, progress);
@@ -4444,7 +4466,7 @@ export function startConnector(opts) {
                     stdinText: hopStdin(hop),
                 };
             },
-            newReader: () => claudeWebReader(addressesFile),
+            newReader: () => claudeWebReader(addressesFile, hop.id),
             onClose: (outcome) => {
                 if ("error" in outcome)
                     throw new Error(outcome.error);

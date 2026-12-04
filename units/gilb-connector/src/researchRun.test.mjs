@@ -209,6 +209,31 @@ describe("Start: the run must begin with exactly its three tools", () => {
     const { r } = await research([{ tool_use: THREE[0] }, { tool_use: THREE[1] }, { tool_use: THREE[2] }, { result: "x" }], { env: { FAKE_CLAUDE_INIT_TOOLS: JSON.stringify(THREE) } });
     expect(r.isError).toBe(false);
   }, 30000);
+  const startLines = (spy) => spy.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("research run") && l.includes("start:"));
+  it("the start is logged in one line: hop id, tool names, server names, apiKeySource, verdict accepted; nothing of the brief", async () => {
+    const spy = vi.spyOn(process.stderr, "write");
+    await research([{ result: "done" }], { env: { FAKE_CLAUDE_INIT_TOOLS: JSON.stringify(THREE) } });
+    const lines = startLines(spy);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toBe(`gilb-connector: research run ${HOP} start: tools=[${THREE.join(",")}] mcp_servers=[GilbPlatform] apiKeySource=none verdict=accepted\n`);
+    for (const text of [BRIEF.question, BRIEF.purpose, "WEBFLOW", "STANDING-MARKER", "zeldamark", "aimark"]) expect(lines[0], text).not.toContain(text);
+  }, 30000);
+  it("a stopped start is logged in one line with the tools it listed and the reason", async () => {
+    const spy = vi.spyOn(process.stderr, "write");
+    const listed = [...THREE, "Bash"];
+    await research([{ wait: true }], { env: { FAKE_CLAUDE_INIT_TOOLS: JSON.stringify(listed) } });
+    const lines = startLines(spy);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toBe(`gilb-connector: research run ${HOP} start: tools=[${listed.join(",")}] mcp_servers=[GilbPlatform] apiKeySource=none verdict=stopped: not exactly the three tools and one server\n`);
+    for (const text of [BRIEF.question, BRIEF.purpose, "WEBFLOW", "STANDING-MARKER"]) expect(lines[0], text).not.toContain(text);
+  }, 30000);
+  it("a run not on the subscription is logged with its apiKeySource and that reason", async () => {
+    const spy = vi.spyOn(process.stderr, "write");
+    await research([{ wait: true }], { env: { FAKE_CLAUDE_INIT_TOOLS: JSON.stringify(THREE), FAKE_API_KEY_SOURCE: "ANTHROPIC_API_KEY" } });
+    const lines = startLines(spy);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("apiKeySource=ANTHROPIC_API_KEY verdict=stopped: not on the subscription");
+  }, 30000);
   it("a run that is not on the subscription keeps the old message", async () => {
     const { r } = await research([{ wait: true }], { env: { FAKE_CLAUDE_INIT_TOOLS: JSON.stringify(THREE), FAKE_API_KEY_SOURCE: "ANTHROPIC_API_KEY" } });
     expect(r.isError).toBe(true);
