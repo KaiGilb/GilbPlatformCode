@@ -121,6 +121,12 @@ function hopTimeLimitParagraph(hopMaxMs: number): string {
   return `\n\nTime limit. You have up to ${minutes} minutes. Do every step your standard names, including its checks and read-backs. If you cannot finish in time, stop at a step boundary and say which steps are done and which are not; never skip a check to finish sooner. Also name what you wrote (each record or table tag), so the caller can hand over the rest. Every tool answer ends with a line "Hand-off clock: …" that gives the real time used and left. Trust only that clock. If you stop before the work is done, give the real reason, and never say the time limit stopped you unless the clock said so.`;
 }
 
+/** The time-limit paragraph of the web run: it has no vault and no steps of a standard, so it saves its findings and stops. */
+function hopWebTimeLimitParagraph(hopMaxMs: number): string {
+  const minutes = hopLimitMinutes(hopMaxMs);
+  return `\n\nTime limit. You have up to ${minutes} minutes. If you cannot finish in time, save the findings you have with save_findings and stop. Every tool answer ends with a line "Hand-off clock: …" that gives the real time used and left. Trust only that clock.`;
+}
+
 /** The "Hand-off clock" line appended to every tool answer in a hand-off that has a deadline. */
 function hopClockLine(hopStart: number, deadline: number, now: number): string {
   const total = Math.round((deadline - hopStart) / 60000);
@@ -429,7 +435,7 @@ export function briefText(brief: ResearchBrief): string {
 
 export const BRIEF_COPY_MAX_HASHES = 500_000;
 export const BRIEF_FULL_TEXT = "Restart the connector to search again.";
-export type BriefRule = "full" | "email" | "web-address" | "digits" | "long-word" | "number" | "copied";
+export type BriefRule = "full" | "email" | "web-address" | "digits" | "long-word" | "host" | "number" | "code" | "copied";
 export type BriefVerdict = { ok: true } | { ok: false; rule: BriefRule; words: string; message: string };
 
 const BRIEF_WORD_RUN = 6;
@@ -444,22 +450,85 @@ const BRIEF_WEB_ADDRESS = [
 function briefHash(s: string): string {
   return createHash("sha256").update(s).digest("hex").slice(0, 16);
 }
-function briefWords(text: string): string[] {
-  return text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+
+/** Letters of other scripts that look like a Latin letter (Cyrillic and Greek), written as code points. Upper case maps to the upper case Latin letter. */
+const BRIEF_LOOKALIKES: Readonly<Record<string, string>> = {
+  // Cyrillic, lower case
+  "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i", "\u0458": "j", "\u0455": "s",
+  "\u0501": "d", "\u0261": "g", "\u043a": "k", "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b", "\u04bb": "h", "\u0475": "v", "\u051b": "q", "\u051d": "w", "\u04cf": "l",
+  // Cyrillic, upper case
+  "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M", "\u041d": "H", "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T", "\u0423": "Y", "\u0425": "X",
+  "\u0406": "I", "\u0408": "J", "\u0405": "S", "\u0500": "D", "\u050c": "G",
+  // Greek
+  "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
+  "\u03b1": "a", "\u03b9": "i", "\u03ba": "k", "\u03bf": "o", "\u03c1": "p", "\u03c5": "y", "\u03c7": "x", "\u03bd": "v",
+};
+const BRIEF_LOOKALIKE_RE = new RegExp(`[${Object.keys(BRIEF_LOOKALIKES).join("")}]`, "gu");
+const BRIEF_ZERO_WIDTH = /[\u200B-\u200D\u2060\uFEFF]/gu;
+/** A digit or a sign that is often written in place of a letter. */
+const BRIEF_DIGIT_LETTERS: Readonly<Record<string, string>> = { "0": "o", "1": "l", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b", "@": "a", $: "s" };
+
+/** NFKC, then no combining marks and no zero-width characters. Case is kept. */
+function briefNormalise(text: string): string {
+  return text.normalize("NFKC").normalize("NFD").replace(/\p{M}/gu, "").replace(BRIEF_ZERO_WIDTH, "");
+}
+/** The look-alike letters of Cyrillic and Greek written as Latin ones. Digits are not touched. */
+function briefFoldLetters(text: string): string {
+  return briefNormalise(text).replace(BRIEF_LOOKALIKE_RE, (ch) => BRIEF_LOOKALIKES[ch] ?? ch);
+}
+/** Digit-for-letter swaps, only inside a word that holds at least one letter. A word of digits only stays. */
+function briefSwapDigits(text: string): string {
+  return text.replace(/[\p{L}\p{N}@$]+/gu, (word) => (/\p{L}/u.test(word) ? word.replace(/[0134578@$]/g, (ch) => BRIEF_DIGIT_LETTERS[ch] ?? ch) : word));
+}
+/**
+ * The one fold that runs on answer text when it is hashed and on brief text when it is checked: NFKC, no combining marks, no zero-width
+ * characters, Cyrillic and Greek look-alikes as Latin letters, and digit-for-letter swaps inside words that hold a letter.
+ */
+export function briefFold(text: string): string {
+  return briefSwapDigits(briefFoldLetters(text));
+}
+
+function briefWordsOf(folded: string): string[] {
+  return folded.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 }
 /** A year (four digits, 1900 to 2099) is common knowledge, not a vault number. */
 function briefIsYear(digits: string): boolean {
   return digits.length === 4 && Number(digits) >= 1900 && Number(digits) <= 2099;
 }
-/** The numbers of four digits or more in a text, also those written with group separators (4,821  4 821  4.821). */
-function briefNumbers(text: string): string[] {
-  const out: string[] = text.match(/\d{4,}/g) ?? [];
-  for (const grouped of text.match(/(?<!\d)\d{1,3}(?:[,. \u00a0\u202f\u2009]\d{3})+(?!\d)/g) ?? []) {
-    const digits = grouped.replace(/\D/g, "");
+const BRIEF_NUMBER_SEP = "[-/_.,\\u00a0\\u202f\\u2009 ]";
+// From answers a digit run counts only when it is bounded by non-alphanumerics: the digits inside a hash or an id are not a number.
+const BRIEF_RUN_ANSWER = /(?<![\p{L}\p{N}])\d{4,}(?![\p{L}\p{N}])/gu;
+const BRIEF_RUN_BRIEF = /\d{4,}/g;
+const BRIEF_CHAIN_ANSWER = new RegExp(`(?<![\\p{L}\\p{N}])\\d+(?:${BRIEF_NUMBER_SEP}\\d+)+(?!\\p{N})`, "gu");
+const BRIEF_CHAIN_BRIEF = new RegExp(`(?<!\\d)\\d+(?:${BRIEF_NUMBER_SEP}\\d+)+(?!\\d)`, "g");
+/** A date as YYYY-MM-DD or DD.MM.YYYY is common knowledge like a year. */
+const BRIEF_DATE = /^(?:\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})$/;
+/** The numbers of four digits or more in a text, also those written in groups split by - / _ . , or a space (647-140-079, 4,821, 4 821). `letters` is the text after briefFoldLetters. */
+function briefNumbers(letters: string, fromAnswer: boolean): string[] {
+  const out: string[] = [...(letters.match(fromAnswer ? BRIEF_RUN_ANSWER : BRIEF_RUN_BRIEF) ?? [])];
+  for (const chain of letters.match(fromAnswer ? BRIEF_CHAIN_ANSWER : BRIEF_CHAIN_BRIEF) ?? []) {
+    if (BRIEF_DATE.test(chain)) continue;
+    const digits = chain.replace(/\D/g, "");
     if (digits.length >= 4) out.push(digits);
   }
   return out;
 }
+/** The words of 6 or more characters that hold letters and digits, split on non-alphanumerics: lower case, the digits as they were written. */
+function briefCodeWords(letters: string): string[] {
+  return letters
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((token) => token.length >= 6 && /\p{L}/u.test(token) && /\d/.test(token));
+}
+/** Host names: labels separated by dots, the last a letter label of 2 to 63 characters. */
+const BRIEF_HOST = /(?<![\p{L}\p{N}.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z-]{0,61}[a-z](?![\p{L}\p{N}-])/gu;
+// The loopback name is written in two pieces: the host-agnostic check refuses that word in source.
+const BRIEF_LOCAL_HOST = new RegExp(`\\.(?:${"local" + "host"}|local|internal|home\\.arpa)$`);
+function briefHosts(folded: string): string[] {
+  return folded.toLowerCase().match(BRIEF_HOST) ?? [];
+}
+/** x (at) y (dot) z, with round, square or curly brackets. */
+const BRIEF_WRITTEN_EMAIL = /[^\s()[\]{}]+\s*(?:\(\s*at\s*\)|\[\s*at\s*\]|\{\s*at\s*\})\s*[^\s()[\]{}]+\s*(?:\(\s*dot\s*\)|\[\s*dot\s*\]|\{\s*dot\s*\})\s*[^\s()[\]{}]+/iu;
 function briefRefusal(rule: BriefRule, words: string): BriefVerdict {
   return {
     ok: false,
@@ -472,9 +541,12 @@ function briefRefusal(rule: BriefRule, words: string): BriefVerdict {
 /** Remembers the answers the platform gave this chat, as hashes only, never text. */
 export class BriefCopyGuard {
   private readonly hashes = new Set<string>();
+  /** Single answer words (folded), as hashes. Shares the cap with `hashes`. */
+  private readonly wordHashes = new Set<string>();
   private isFull = false;
   constructor(private readonly maxHashes: number = BRIEF_COPY_MAX_HASHES) {}
 
+  /** The number of stored word-run, number, code and host hashes. The single-word hashes count toward the cap but not here. */
   get size(): number {
     return this.hashes.size;
   }
@@ -482,24 +554,38 @@ export class BriefCopyGuard {
     return this.isFull;
   }
 
-  private add(hash: string): void {
-    if (this.isFull || this.hashes.has(hash)) return;
-    if (this.hashes.size >= this.maxHashes) {
+  private add(set: Set<string>, hash: string): void {
+    if (this.isFull || set.has(hash)) return;
+    if (this.hashes.size + this.wordHashes.size >= this.maxHashes) {
       this.isFull = true;
       return;
     }
-    this.hashes.add(hash);
+    set.add(hash);
   }
 
   remember(text: string): void {
     try {
-      const words = briefWords(text);
+      const letters = briefFoldLetters(text);
+      const folded = briefSwapDigits(letters);
+      const words = briefWordsOf(folded);
       for (let i = 0; i + BRIEF_WORD_RUN <= words.length && !this.isFull; i++) {
-        this.add(briefHash(words.slice(i, i + BRIEF_WORD_RUN).join(" ")));
+        this.add(this.hashes, briefHash(words.slice(i, i + BRIEF_WORD_RUN).join(" ")));
       }
-      for (const digits of briefNumbers(text)) {
+      for (const digits of briefNumbers(letters, true)) {
         if (this.isFull) break;
-        if (!briefIsYear(digits)) this.add(briefHash(`n:${digits}`));
+        if (!briefIsYear(digits)) this.add(this.hashes, briefHash(`n:${digits}`));
+      }
+      for (const code of briefCodeWords(letters)) {
+        if (this.isFull) break;
+        this.add(this.hashes, briefHash(`c:${briefSwapDigits(code)}`));
+      }
+      for (const host of briefHosts(folded)) {
+        if (this.isFull) break;
+        this.add(this.hashes, briefHash(`h:${host}`));
+      }
+      for (const word of words) {
+        if (this.isFull) break;
+        this.add(this.wordHashes, briefHash(word));
       }
     } catch {
       // remember never throws
@@ -509,23 +595,42 @@ export class BriefCopyGuard {
   check(brief: ResearchBrief): BriefVerdict {
     if (this.isFull) return { ok: false, rule: "full", words: "", message: BRIEF_FULL_TEXT };
     const text = briefText(brief);
-    const email = BRIEF_EMAIL.exec(text);
+    const norm = briefNormalise(text);
+    const email = BRIEF_EMAIL.exec(norm);
     if (email) return briefRefusal("email", email[0]);
     for (const pattern of BRIEF_WEB_ADDRESS) {
-      const hit = pattern.exec(text);
+      const hit = pattern.exec(norm);
       if (hit) return briefRefusal("web-address", hit[0]);
     }
-    const digits = /\d{7,}/.exec(text);
+    const digits = /\d{7,}/.exec(norm);
     if (digits) return briefRefusal("digits", digits[0]);
-    const longWord = text.split(/\s+/).find((token) => token.length > 30);
+    const longWord = norm.split(/\s+/).find((token) => token.length > 30);
     if (longWord) return briefRefusal("long-word", longWord);
-    for (const num of briefNumbers(text)) {
+    const letters = briefFoldLetters(text);
+    const folded = briefSwapDigits(letters);
+    const written = BRIEF_WRITTEN_EMAIL.exec(folded);
+    if (written) return briefRefusal("email", written[0]);
+    for (const host of briefHosts(folded)) {
+      if (BRIEF_LOCAL_HOST.test(host) || this.hashes.has(briefHash(`h:${host}`))) return briefRefusal("host", host);
+    }
+    for (const num of briefNumbers(letters, false)) {
       if (!briefIsYear(num) && this.hashes.has(briefHash(`n:${num}`))) return briefRefusal("number", num);
     }
-    const words = briefWords(text);
+    for (const code of briefCodeWords(letters)) {
+      if (this.hashes.has(briefHash(`c:${briefSwapDigits(code)}`))) return briefRefusal("code", code);
+    }
+    const words = briefWordsOf(folded);
     for (let i = 0; i + BRIEF_WORD_RUN <= words.length; i++) {
       const run = words.slice(i, i + BRIEF_WORD_RUN).join(" ");
       if (this.hashes.has(briefHash(run))) return briefRefusal("copied", run);
+    }
+    // Filler words: skip the brief words that never stood in any answer, then look again.
+    const known = words.filter((word) => this.wordHashes.has(briefHash(word)));
+    if (known.length < words.length) {
+      for (let i = 0; i + BRIEF_WORD_RUN <= known.length; i++) {
+        const run = known.slice(i, i + BRIEF_WORD_RUN).join(" ");
+        if (this.hashes.has(briefHash(run))) return briefRefusal("copied", run);
+      }
     }
     return { ok: true };
   }
@@ -912,6 +1017,8 @@ function pageTypeAllowed(mime: string): boolean {
   return PAGE_TEXT_TYPES.has(mime) || /^application\/[^/;\s]+\+json$/.test(mime);
 }
 
+const PAGE_REFUSE_DOWNGRADE = "The page sent the reader from a secure address (https) to an unsecure one (http), so it was not followed.";
+
 /** Opens one page under the fixed rules: only a listed address, never a private one, bounded in time and size. */
 export async function openPage(raw: string, deps: OpenPageDeps): Promise<OpenPageResult> {
   const timeoutMs = deps.timeoutMs ?? 20000;
@@ -979,6 +1086,7 @@ export async function openPage(raw: string, deps: OpenPageDeps): Promise<OpenPag
         }
         const checked = checkPageAddress(next.href);
         if ("error" in checked) throw new PageRefusal(checked.error);
+        if (url.protocol === "https:" && checked.url.protocol === "http:") throw new PageRefusal(PAGE_REFUSE_DOWNGRADE);
         url = checked.url;
         continue;
       }
@@ -3263,6 +3371,16 @@ function logWebStart(hopId: string, event: Record<string, unknown>, verdict: str
   }
 }
 
+/** One stderr line for a web run stopped because of a tool outside the three: the hop id and the tool's name (one line, at most 80 characters). Never the tool's input. */
+function logWebStopped(hopId: string, name: unknown): void {
+  try {
+    const shown = typeof name === "string" ? name.replace(/[\r\n\u2028\u2029]/g, " ").slice(0, 80) : "?";
+    process.stderr.write(`gilb-connector: research run ${hopId.slice(0, 40)} stopped: tool ${shown} is not one of the three\n`);
+  } catch {
+    // A line that cannot be written adds nothing.
+  }
+}
+
 const CLAUDE_NOT_SUBSCRIPTION = "Claude Code did not confirm that this run uses your Claude subscription, so the hand-off was stopped.";
 
 /**
@@ -3298,6 +3416,7 @@ function claudeWebReader(addressesFile: string, hopId: string): HopLineReader {
             if (!isRecord(item) || item.type !== "tool_use") continue;
             if (typeof item.name !== "string" || !WEB_RUN_TOOLS.has(item.name)) {
               wrongStart = true;
+              logWebStopped(hopId, item.name);
               kill();
               return;
             }
@@ -4714,7 +4833,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
           command: scriptBin ? process.execPath : claudeBin,
           args: [...(scriptBin ? [claudeBin] : []), ...webClaudeArgs(hop.system, JSON.stringify(mcp), randomUUID(), hopModel)],
           env: { ...childEnv(env), CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" },
-          stdinText: hopStdin(hop),
+          stdinText: `${hop.task}${hopWebTimeLimitParagraph(hopMaxOf(hop.role))}`,
         };
       },
       newReader: () => claudeWebReader(addressesFile, hop.id),

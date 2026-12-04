@@ -241,6 +241,53 @@ describe("Start: the run must begin with exactly its three tools", () => {
   }, 30000);
 });
 
+describe("R5-8: the tool that stopped a run is named in one line", () => {
+  const stopLines = (spy) => spy.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("research run") && l.includes("stopped: tool"));
+  it("a fake run with WebSearch and then Bash writes exactly one line, without the brief", async () => {
+    const spy = vi.spyOn(process.stderr, "write");
+    const steps = [{ search: { id: "s1", urls: ["https://www.example.org/a"] } }, { tool_use: "Bash" }, { wait: true }];
+    const { r } = await research(steps, { env: { FAKE_CLAUDE_INIT_TOOLS: JSON.stringify(THREE) } });
+    expect(r.isError).toBe(true);
+    const lines = stopLines(spy);
+    expect(lines).toEqual([`gilb-connector: research run ${HOP} stopped: tool Bash is not one of the three\n`]);
+    for (const text of [BRIEF.question, BRIEF.purpose, "WEBFLOW", "STANDING-MARKER"]) expect(lines[0], text).not.toContain(text);
+  }, 30000);
+  it("the name is one line of at most 80 characters", async () => {
+    const spy = vi.spyOn(process.stderr, "write");
+    const odd = `Ba\nsh${"x".repeat(200)}`;
+    await research([{ tool_use: odd }, { wait: true }], { env: { FAKE_CLAUDE_INIT_TOOLS: JSON.stringify(THREE) } });
+    const lines = stopLines(spy);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toBe(`gilb-connector: research run ${HOP} stopped: tool ${odd.replace(/\n/g, " ").slice(0, 80)} is not one of the three\n`);
+    expect(lines[0].split("\n").filter(Boolean)).toHaveLength(1);
+  }, 30000);
+});
+
+describe("R5-9: the web run's time-limit text", () => {
+  it("the web hop stdin has no sentence about records or tables, and names save_findings and the clock", async () => {
+    await research([{ result: "done" }], { env: { FAKE_CLAUDE_INIT_TOOLS: JSON.stringify(THREE) } });
+    const [run] = runs();
+    expect(run.prompt.startsWith("Find sources. WEBFLOW")).toBe(true);
+    expect(run.prompt).not.toContain("record or table tag");
+    expect(run.prompt).not.toContain("every step your standard names");
+    expect(run.prompt).toMatch(/\n\nTime limit\. You have up to \d+ minutes\. If you cannot finish in time, save the findings you have with save_findings and stop\. Every tool answer ends with a line "Hand-off clock: …" that gives the real time used and left\. Trust only that clock\.$/);
+  }, 30000);
+  it("an ordinary hop's stdin is the old text, byte for byte", async () => {
+    const d = await door({
+      ctx: { research: RESEARCH },
+      tool: (b) => (b.name === "run_named_role" ? { hop: { id: HOP, system: "You are Agent.Test.", task: "go", tools: [PLATFORM_TOOLS[0]], role: "Agent.Test", answer: { role: "Agent.Test" } } } : undefined),
+    });
+    const box = connect(d.origin);
+    const r = await box.call("run_named_role", { role: "Agent.Test", task: "a" });
+    expect(r.isError).toBe(false);
+    const [run] = runs();
+    const minutes = /up to (\d+) minutes/.exec(run.prompt)[1];
+    expect(run.prompt).toBe(
+      `go\n\nTime limit. You have up to ${minutes} minutes. Do every step your standard names, including its checks and read-backs. If you cannot finish in time, stop at a step boundary and say which steps are done and which are not; never skip a check to finish sooner. Also name what you wrote (each record or table tag), so the caller can hand over the rest. Every tool answer ends with a line "Hand-off clock: …" that gives the real time used and left. Trust only that clock. If you stop before the work is done, give the real reason, and never say the time limit stopped you unless the clock said so.`,
+    );
+  }, 30000);
+});
+
 describe("OldHops", () => {
   it("claudeArgs of an ordinary hop is byte for byte what today's code gives", () => {
     expect(claudeArgs("SYS", "{}", "sid")).toEqual([

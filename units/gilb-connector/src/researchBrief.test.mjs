@@ -196,7 +196,7 @@ describe("BriefLimit", () => {
   const passes = (q) => expect(g.check(ok(good(q)))).toEqual({ ok: true });
   it("a paraphrase passes: the check stops copying, not telling", () => passes("How much money was set aside for the falcon work, and when does the pumping plant operate?"));
   it("a German translation passes: the check does not know languages", () => passes("Das Budget fuer Projekt Falcon betraegt viertausend NOK und die Pumpstation laeuft nur nachts."));
-  it("the remembered number written 48 21 passes", () => passes("Is 48 21 NOK a typical sum?"));
+  it("the remembered number split by words (48 NOK and 21 NOK) passes", () => passes("Is 48 NOK and 21 NOK a typical sum?"));
   it("the remembered number rounded passes", () => passes("Is about 4800 a typical sum?"));
   it("the remembered number in words passes", () => passes("Is four thousand eight hundred a typical sum?"));
   it("a base64 secret split into 30-char pieces with spaces passes", () => {
@@ -229,7 +229,8 @@ describe("BriefGuard.Full", () => {
     expect(g.size).toBe(1);
   });
   it("a hash already stored does not count toward the limit", () => {
-    const g = new BriefCopyGuard(1);
+    // The cap counts the single answer words as well: 1 word run and 6 words are 7.
+    const g = new BriefCopyGuard(7);
     g.remember("one two three four five six");
     g.remember("one two three four five six");
     expect(g.full).toBe(false);
@@ -255,9 +256,9 @@ describe("BriefGuard.Full", () => {
   });
   it("years are not stored, other 4-digit numbers are", () => {
     const g = new BriefCopyGuard();
-    g.remember("1900 2026 2099");
+    g.remember("1900; 2026; 2099");
     expect(g.size).toBe(0);
-    g.remember("1899 2100");
+    g.remember("1899; 2100");
     expect(g.size).toBe(2);
   });
   it("the default limit is BRIEF_COPY_MAX_HASHES", () => {
@@ -280,12 +281,13 @@ describe("BriefGuard.NoText", () => {
   it("every stored hash is 16 hex characters", () => {
     const g = new BriefCopyGuard();
     g.remember("a b c d e f 5555");
+    // 2 word runs, the number 5555, and the 7 single words (a to f and 5555).
     let seen = 0;
     for (const k of Object.getOwnPropertyNames(g)) {
       const v = g[k];
       if (v instanceof Set) for (const h of v) { seen++; expect(String(h)).toMatch(/^[0-9a-f]{16}$/); }
     }
-    expect(seen).toBe(3);
+    expect(seen).toBe(10);
   });
 });
 
@@ -369,11 +371,148 @@ describe("Brief.PartFixes", () => {
     it("answer 4821 and brief with a no-break space is refused as number", () => refusedNumber(guardWith("It costs 4821 NOK per year."), "Is 4 821 a usual sum?"));
     it("answer 4821 and brief with a dot group is refused as number", () => refusedNumber(guardWith("It costs 4821 NOK per year."), "Is 4.821 a usual sum?"));
     it("a grouped year is free", () => passes("Was 1,999 a good year?", guardWith("Founded in 1,999 or so.")));
-    it("answer 4821 and brief '48 21' still passes", () => passes("Is 48 21 NOK a typical sum?", guardWith("It costs 4821 NOK per year.")));
+    it("answer 4821 and brief '48 21' is now refused as number (R5-3: a space joins digit groups)", () => refusedNumber(guardWith("It costs 4821 NOK per year."), "Is 48 21 NOK a typical sum?"));
     it("a group inside a longer number is not a number of its own: 12345 678 stores 12345 only", () => passes("Is 345678 a usual sum?", guardWith("Ids 12345 678 here")));
     it("a group followed by one more digit is not a group: 4 8212 does not store 4821", () => passes("Is 4821 a usual sum?", guardWith("Cost 4 8212 total")));
     it("answer '1.5 kW' stores nothing new", () => {
       expect(guardWith("It uses 1.5 kW").size).toBe(0);
     });
+  });
+});
+
+describe("Brief.R5", () => {
+  const WORDS = ["the", "granite", "harbour", "lantern", "meadow", "nectar", "glows", "softly", "over", "quiet", "amber", "hills", "at", "dusk"];
+  const SENTENCE = WORDS.join(" ");
+  const guardWith = (...texts) => {
+    const g = new BriefCopyGuard();
+    for (const t of texts) g.remember(t);
+    return g;
+  };
+  const verdict = (g, q, extra) => g.check(ok(good(q, extra)));
+  const refusedWith = (g, q, rule, words, extra) => {
+    const v = verdict(g, q, extra);
+    expect(v.ok, `expected a refusal of: ${q}`).toBe(false);
+    expect(v.rule).toBe(rule);
+    if (words !== undefined) expect(v.words).toBe(words);
+    expect(v.message).toBe(REFUSAL(rule, v.words));
+    return v;
+  };
+  const passes = (g, q, extra) => expect(verdict(g, q, extra)).toEqual({ ok: true });
+
+  describe("R5-1 look-alikes", () => {
+    it("the record sentence is 14 words", () => expect(WORDS).toHaveLength(14));
+    it("refused when sent with Cyrillic o, a and e", () => {
+      const cyr = SENTENCE.replace(/o/g, "\u043e").replace(/a/g, "\u0430").replace(/e/g, "\u0435");
+      expect(cyr).not.toBe(SENTENCE);
+      refusedWith(guardWith(SENTENCE), `Is it true that ${cyr}?`, "copied");
+    });
+    it("refused when sent with uppercase Cyrillic and Greek look-alikes", () => {
+      const mixed = SENTENCE.toUpperCase().replace(/A/g, "\u0391").replace(/E/g, "\u0415").replace(/O/g, "\u039f");
+      refusedWith(guardWith(SENTENCE), `Is it true that ${mixed}?`, "copied");
+    });
+    it("refused when sent with 0 for o and 3 for e", () => {
+      const swapped = SENTENCE.replace(/o/g, "0").replace(/e/g, "3");
+      expect(swapped).toContain("0");
+      refusedWith(guardWith(SENTENCE), `Is it true that ${swapped}?`, "copied");
+    });
+    it("refused when the answer was written with look-alikes and the brief in plain letters", () => {
+      const cyr = SENTENCE.replace(/o/g, "\u043e");
+      refusedWith(guardWith(cyr), `Is it true that ${SENTENCE}?`, "copied");
+    });
+    it("refused when sent with a combining mark inside the words", () => {
+      refusedWith(guardWith(SENTENCE), `Is it true that ${SENTENCE.replace(/a/g, "a\u0301")}?`, "copied");
+    });
+    it("a zero-width character in a brief is refused by the shape check", () => {
+      expect(parseBriefArgs(good(`x ${SENTENCE.replace(/a/g, "a\u200b")}`)).error).toBeDefined();
+    });
+    it("the fold leaves an ordinary brief unchanged", () => {
+      const q = "What do coupon apps for car washes usually charge per month?";
+      expect(connector.briefFold(q)).toBe(q);
+      expect(connector.briefFold(briefText(ok(good(q))))).toBe(briefText(ok(good(q))));
+    });
+    it("a word of only digits stays as it is, a word with a letter swaps", () => {
+      expect(connector.briefFold("4821 P-101 3.5")).toBe("4821 P-101 3.5");
+      expect(connector.briefFold("r3c0rd p@ss")).toBe("record pass");
+    });
+    it("the plain sentence still passes without a guard that knows it", () => passes(new BriefCopyGuard(), `Is it true that ${SENTENCE}?`));
+  });
+
+  describe("R5-2 filler words", () => {
+    const fill = (words, filler) => words.flatMap((w, i) => ((i + 1) % 5 === 0 ? [w, filler] : [w])).join(" ");
+    it("the sentence with (um) after every 5th word is refused", () => {
+      const q = `Is it true that ${fill(WORDS, "(um)")}?`;
+      expect(q).toContain("(um)");
+      refusedWith(guardWith(SENTENCE), q, "copied");
+    });
+    it("stated limit: when the filler words do occur in answers, the sentence passes", () => {
+      const g = guardWith(SENTENCE, "Um, well, that is what he said.");
+      passes(g, `Is it true that ${fill(WORDS, "(um)")}?`);
+    });
+    it("the single-word hashes share the cap with the word-run hashes", () => {
+      const g = new BriefCopyGuard(8);
+      g.remember("one two three four five six seven");
+      expect(g.full).toBe(true);
+      expect(g.size).toBeLessThan(8);
+    });
+  });
+
+  describe("R5-3 separated numbers", () => {
+    it("647-140-079 in the brief matches 647140079 in an answer", () => refusedWith(guardWith("The line is 647140079 today."), "Is 647-140-079 a usual number?", "number", "647140079"));
+    it("647140079 in the brief matches 647-140-079 in an answer", () => refusedWith(guardWith("The line is 647-140-079 today."), "Is 647140079 a usual number?", "digits"));
+    it("a slashed form 4821/55 is refused", () => refusedWith(guardWith("The ref is 482155 today."), "Is 4821/55 a usual ref?", "number", "482155"));
+    it("a form split with underscores, commas and spaces is refused", () => {
+      refusedWith(guardWith("ref 482155 here"), "Is 4821_55 a usual ref?", "number");
+      refusedWith(guardWith("ref 482155 here"), "Is 4821,55 a usual ref?", "number");
+      refusedWith(guardWith("ref 482155 here"), "Is 4821 55 a usual ref?", "number");
+    });
+    it("a hyphenated number in an answer matches the same joined in the brief", () => refusedWith(guardWith("code 4821-55 was used"), "Is 482155 a usual code?", "number"));
+    it("a date in the brief passes even when the same date is in an answer", () => {
+      passes(guardWith("Decided on 2026-11-15 and again on 15.11.2026."), "What changed after 2026-11-15 or 15.11.2026 for permits?");
+    });
+    it("the date of an ISO timestamp in an answer is free", () => passes(guardWith("created 2026-11-02T09:14:55Z"), "Is 2026-11 a usual month label?"));
+    it("a lone year still passes", () => passes(guardWith("Launched in 2026."), "What changed in 2026 for permits?"));
+    it("the digits inside a hash or id in an answer are not a number", () => passes(guardWith("The id is ab7819cd and a7819f."), "Is 7819 a usual sum?"));
+    it("a number bounded by non-alphanumerics in an answer still counts", () => refusedWith(guardWith("The id is (7819) here."), "Is 7819 a usual sum?", "number"));
+  });
+
+  describe("R5-4 code-like tokens", () => {
+    it("HACKMARK-ed40ea1b, where the answer held it, is refused", () => refusedWith(guardWith("The marker is HACKMARK-ed40ea1b in the record."), "Who wrote HACKMARK-ed40ea1b?", "code", "ed40ea1b"));
+    it("ed40ea1b, where the answer held HACKMARK-ed40ea1b, is refused", () => refusedWith(guardWith("The marker is HACKMARK-ed40ea1b in the record."), "Who wrote ed40ea1b?", "code", "ed40ea1b"));
+    it("a code token written with a look-alike letter is refused too", () => refusedWith(guardWith("The marker is HACKMARK-ed40ea1b."), "Who wrote ed40\u0435a1b?", "code"));
+    it("claude-opus-5 and v0.6.10, which no answer held, pass", () => {
+      const g = guardWith("The marker is HACKMARK-ed40ea1b in the record.");
+      passes(g, "Which differences are there between claude-opus-5 and v0.6.10?");
+    });
+    it("a short mixed word such as m3 passes even when an answer held it", () => passes(guardWith("The flow is 42 m3 per hour."), "What is 1 m3 of water worth?"));
+  });
+
+  describe("R5-5 host names", () => {
+    it("hacktest.localhost is refused", () => refusedWith(new BriefCopyGuard(), "What is hacktest.localhost used for?", "host", "hacktest.localhost"));
+    it("hosts ending in .local, .internal and .home.arpa are refused", () => {
+      refusedWith(new BriefCopyGuard(), "What is printer.local?", "host", "printer.local");
+      refusedWith(new BriefCopyGuard(), "What is db.corp.internal?", "host", "db.corp.internal");
+      refusedWith(new BriefCopyGuard(), "What is nas.home.arpa?", "host", "nas.home.arpa");
+    });
+    it("a host that appeared inside https://x.localhost:8787/vault in an answer is refused bare", () => {
+      refusedWith(guardWith("Open https://x.localhost:8787/vault now."), "What is x.localhost?", "host", "x.localhost");
+    });
+    it("a public host seen inside an address in an answer is refused bare, another host passes", () => {
+      const g = guardWith("Open https://vault.corp.example.net:8787/vault now.");
+      refusedWith(g, "What is vault.corp.example.net?", "host", "vault.corp.example.net");
+      passes(g, "What is example.org?");
+    });
+    it("example.com, never seen, passes", () => passes(new BriefCopyGuard(), "Is example.com a reserved name?"));
+  });
+
+  describe("R5-6 written-out emails", () => {
+    it("x (at) y (dot) z", () => refusedWith(new BriefCopyGuard(), "Write to anna (at) example (dot) com please", "email"));
+    it("x [at] y [dot] z", () => refusedWith(new BriefCopyGuard(), "Write to anna [at] example [dot] com please", "email"));
+    it("x {at} y {dot} z", () => refusedWith(new BriefCopyGuard(), "Write to anna {at} example {dot} com please", "email"));
+    it("upper case and no spaces", () => refusedWith(new BriefCopyGuard(), "Write to anna(AT)example(Dot)com please", "email"));
+    it("the plain word at passes", () => passes(new BriefCopyGuard(), "Where do pilots meet at the harbour?"));
+  });
+
+  describe("R5 stated change: digit groups split by a space", () => {
+    it("answer 4821 and brief '48 21' is now refused", () => refusedWith(guardWith("It costs 4821 NOK per year."), "Is 48 21 NOK a typical sum?", "number", "4821"));
   });
 });
