@@ -10584,15 +10584,16 @@ export function createBridge(opts = {}) {
         if (items.some(hasHidden))
             return { error: HIDDEN_MSG };
         const shown = (x) => showText(escapeNonAscii(x));
-        const summary = `Search the web for: ${shown(brief.question)}`;
-        const detail = [
+        // The brief is the action itself, so it is the summary (shown whole, folded, up to the 200000 limit); `detail` is the model's own description (200 at most, dropped by the page client over that) and there is none here.
+        const summary = [
+            `Search the web for: ${shown(brief.question)}`,
             `Purpose: ${shown(brief.purpose)}`,
             ...(brief.mustHave && brief.mustHave.length > 0 ? [`Must have: ${brief.mustHave.map(shown).join("; ")}`] : []),
             ...(brief.mustAvoid && brief.mustAvoid.length > 0 ? [`Must avoid: ${brief.mustAvoid.map(shown).join("; ")}`] : []),
         ].join("\n");
-        if (summary.length > APPROVAL_COMMAND_MAX || detail.length > APPROVAL_COMMAND_MAX || BRIEF_NOTICE.length > NOTICE_MAX)
+        if (summary.length > APPROVAL_COMMAND_MAX || BRIEF_NOTICE.length > NOTICE_MAX)
             return { error: TOO_LONG_REQUEST };
-        const a = await askPerson(turn, RESEARCH_TOOL_NAME, summary, detail, BRIEF_NOTICE, ["once"]);
+        const a = await askPerson(turn, RESEARCH_TOOL_NAME, summary, "", BRIEF_NOTICE, ["once"]);
         if (!a.allow)
             return { error: RESEARCH_DECLINED };
         return { brief };

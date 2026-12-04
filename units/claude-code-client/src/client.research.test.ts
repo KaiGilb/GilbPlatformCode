@@ -376,13 +376,34 @@ describe("against the real bridge build of this branch", () => {
     const reply = await c.sendTurn([{ role: "user", content: ask() }], { thread: "T", onApproval: ((req: { scopes?: string[] }) => { requests.push(req); return { allow: true, scope: "turn" }; }) as never, onEvent: (e) => events.push(e) });
     expect(reply.content).toContain("echo");
     expect(requests).toHaveLength(1);
-    expect(requests[0]).toMatchObject({ tool: "ask_agent_research", summary: `Search the web for: ${BRIEF.question}`, scopes: ["once"] });
+    expect(requests[0]).toMatchObject({ tool: "ask_agent_research", summary: `Search the web for: ${BRIEF.question}\nPurpose: ${BRIEF.purpose}`, scopes: ["once"] });
     // the client never sends a scope the bridge did not offer: no "turn" for this question
     expect(platform.find((b) => b.name === "ask_agent_research")).toMatchObject({ webHop: 1 });
     expect(reqactText()).toBe(JSON.stringify(GOOD_CHAT));
     expect(JSON.parse(reqactText()).findings[0].dateRead).toBe("2026-12-03");
     expect(reqactText()).not.toContain("MODEL OWN TEXT");
     expect(events.filter((e) => e.event === "approval_request")).toHaveLength(1);
+  });
+
+  it("a MAXIMUM brief: the approval_request (no detail, summary over 200) reaches onApproval whole, and a yes leads to the /tool call with webHop 1", async () => {
+    const c = await boot();
+    const fill = (n: number, seed: number) => {
+      const w = ["river", "stone", "garden", "window", "market", "harbour", "forest", "bridge", "candle", "meadow", "winter", "copper"];
+      let t = "";
+      for (let i = seed; t.length < n; i++) t += `${w[i % w.length]} `;
+      return t.slice(0, n).replace(/ $/, "x");
+    };
+    const brief = { question: fill(300, 0), purpose: fill(200, 3), mustHave: [fill(100, 1), fill(100, 4), fill(100, 7)], mustAvoid: [fill(100, 2), fill(100, 5), fill(100, 8)] };
+    const summary = `Search the web for: ${brief.question}\nPurpose: ${brief.purpose}\nMust have: ${brief.mustHave.join("; ")}\nMust avoid: ${brief.mustAvoid.join("; ")}`;
+    const requests: Record<string, unknown>[] = [];
+    toolImpl = (b) => (b.name === "ask_agent_research"
+      ? json(200, { hop: { ...RESEARCH_HOP, task: flow([{ result: "x" }]) } })
+      : json(200, { result: "{}" }));
+    await c.sendTurn([{ role: "user", content: ask(brief) }], { thread: "T", onApproval: ((req: Record<string, unknown>) => { requests.push(req); return true; }) as never });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ tool: "ask_agent_research", summary, scopes: ["once"] });
+    expect("detail" in requests[0]!).toBe(false);
+    expect(platform.find((b) => b.name === "ask_agent_research")).toMatchObject({ webHop: 1 });
   });
 
   it("no on the card: the model gets 'The person did not allow this search.' and the platform never sees ask_agent_research", async () => {

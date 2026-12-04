@@ -191,25 +191,43 @@ describe("the brief gate (a chat turn's ask_agent_research call)", () => {
     expect(evs(parent, "approval_request")).toHaveLength(0);
   });
 
-  it("a good brief asks the person with the summary, detail, notice and scope once only; no answers no and nothing is relayed", async () => {
+  it("a good brief asks the person with the whole brief in the summary (no detail), notice and scope once only; no answers no and nothing is relayed", async () => {
     await start();
     const parent = await openParent(await pair());
     const brief = { ...GOOD, mustHave: ["a price per kilowatt", "a year"], mustAvoid: ["forum posts"] };
     const { card, reply } = await researchCall(parent, brief, false);
     expect(card.tool).toBe("ask_agent_research");
-    expect(card.summary).toBe(`Search the web for: ${GOOD.question}`);
-    expect(card.detail).toBe(`Purpose: ${GOOD.purpose}\nMust have: a price per kilowatt; a year\nMust avoid: forum posts`);
+    expect(card.summary).toBe(`Search the web for: ${GOOD.question}\nPurpose: ${GOOD.purpose}\nMust have: a price per kilowatt; a year\nMust avoid: forum posts`);
+    expect("detail" in card).toBe(false);
     expect(card.notice).toBe("Only this text leaves for the web. Check that nothing private is in it.");
     expect(card.scopes).toEqual(["once"]);
     expect(errText(await reply)).toBe("The person did not allow this search.");
     expect(evs(parent, "tool_request")).toHaveLength(0);
   });
 
-  it("the detail leaves out an empty Must have / Must avoid line", async () => {
+  it("the summary leaves out an empty Must have / Must avoid line", async () => {
     await start();
     const parent = await openParent(await pair());
     const { card } = await researchCall(parent, GOOD, false);
-    expect(card.detail).toBe(`Purpose: ${GOOD.purpose}`);
+    expect(card.summary).toBe(`Search the web for: ${GOOD.question}\nPurpose: ${GOOD.purpose}`);
+    expect("detail" in card).toBe(false);
+  });
+
+  it("a MAXIMUM brief (300 / 200 / 3x100 / 3x100) is asked whole in the summary, with no detail (a detail over 200 was dropped by the page client)", async () => {
+    await start();
+    const parent = await openParent(await pair());
+    const fill = (n, seed) => {
+      const w = ["river", "stone", "garden", "window", "market", "harbour", "forest", "bridge", "candle", "meadow", "winter", "copper"];
+      let t = "";
+      for (let i = seed; t.length < n; i++) t += `${w[i % w.length]} `;
+      return t.slice(0, n).replace(/ $/, "x");
+    };
+    const brief = { question: fill(300, 0), purpose: fill(200, 3), mustHave: [fill(100, 1), fill(100, 4), fill(100, 7)], mustAvoid: [fill(100, 2), fill(100, 5), fill(100, 8)] };
+    expect(brief.question).toHaveLength(300);
+    const { card } = await researchCall(parent, brief, false);
+    expect(card.summary).toBe(`Search the web for: ${brief.question}\nPurpose: ${brief.purpose}\nMust have: ${brief.mustHave.join("; ")}\nMust avoid: ${brief.mustAvoid.join("; ")}`);
+    expect(card.summary.length).toBeGreaterThan(200);
+    expect("detail" in card).toBe(false);
   });
 
   it("a text that cannot be shown whole (a combining mark that stays) is a tool error and never asked", async () => {
@@ -300,7 +318,7 @@ describe("the copy guard is per pairing", () => {
     const forA = await mcpCall(a.mcpUrl, "ask_agent_research", brief);
     expect(errText(forA)).toContain("(copied)");
     const { card } = await researchCall(b, brief, false);
-    expect(card.summary).toBe(`Search the web for: ${brief.question}`);
+    expect(card.summary).toBe(`Search the web for: ${brief.question}\nPurpose: ${brief.purpose}`);
   });
 
   it("a hop's answer is remembered too (every answer at /v1/tool-result)", async () => {
