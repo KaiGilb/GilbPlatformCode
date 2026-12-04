@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { bridgeLogPlaces, DEFAULT_LABEL, codeTurnSettings, createBridge, FILES_ONLY_TOOLS } from "../bridge/bridge.mjs";
+import { bridgeLogPlaces, DEFAULT_LABEL, codeTurnSettings, createBridge, FILES_ONLY_TOOLS, WEB_TOOLS, WEB_SENTENCE } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -291,7 +291,7 @@ describe("the stored folder", () => {
 
 describe("files-only mode (Windows)", () => {
   const win = { codePlatform: "win32" };
-  it("hello says files-only; a code turn gets five tools, no sandbox, no npm cache, the files-only sentence", async () => {
+  it("hello says files-only; a code turn gets the five file tools and the two web tools, no sandbox, no npm cache, the files-only sentence", async () => {
     const ws = mk("W");
     const secret = await start({ workspace: ws, ...win });
     expect(await hello()).toMatchObject({ workspace: true, codeMode: "files-only" });
@@ -301,16 +301,17 @@ describe("files-only mode (Windows)", () => {
     const run = runs()[0];
     const a = run.argv;
     const val = (f) => a[a.indexOf(f) + 1];
-    expect(val("--tools")).toBe("Read,Edit,Write,Glob,Grep");
-    expect(val("--tools")).toBe(FILES_ONLY_TOOLS.join(","));
+    expect(val("--tools")).toBe("Read,Edit,Write,Glob,Grep,WebSearch,WebFetch");
+    expect(val("--tools")).toBe([...FILES_ONLY_TOOLS, ...WEB_TOOLS].join(","));
     expect(a).toContain("--restricted");
     expect(val("--permission-mode")).toBe("acceptEdits");
-    expect(val("--permission-prompts")).toBe("none");
+    expect(val("--permission-prompts")).toBe("host");
     const settings = JSON.parse(val("--settings"));
     expect(settings).not.toHaveProperty("sandbox");
-    expect({ ...settings.permissions, deny: settings.permissions.deny.filter((r) => !/^(Read|Edit)\(/.test(r)) }).toEqual({ deny: ["WebFetch", "WebSearch"], disableBypassPermissionsMode: "disable" });
+    expect({ ...settings.permissions, deny: settings.permissions.deny.filter((r) => !/^(Read|Edit)\(/.test(r)) }).toEqual({ deny: [], disableBypassPermissionsMode: "disable" });
     expect(settings).toEqual(codeTurnSettings(os.homedir(), "win32", bridgeLogPlaces(os.homedir(), "win32", DEFAULT_LABEL, process.env), "session", process.env.CLAUDE_CONFIG_DIR ?? "")); // the bridge's own log folder is always denied (0.4.2)
     const sys = val("--append-system-prompt");
+    expect(sys).toContain(WEB_SENTENCE);
     expect(sys).toContain("You cannot run commands on this computer: you can only read and write files in this folder. If a step needs a command (install, build, run), tell the person the exact command to run themselves.");
     expect(sys).not.toContain("The network reaches only package registries and GitHub's read-only download hosts (codeload.github.com, raw.githubusercontent.com).");
     expect(sys).not.toContain("package.json");
@@ -322,11 +323,23 @@ describe("files-only mode (Windows)", () => {
     await turn(secret, { mode: "code", approval: "each-write" });
     const a = runs()[0].argv;
     expect(a[a.indexOf("--permission-mode") + 1]).toBe("manual");
-    expect(a[a.indexOf("--tools") + 1]).toBe("Read,Edit,Write,Glob,Grep");
+    expect(a[a.indexOf("--tools") + 1]).toBe("Read,Edit,Write,Glob,Grep,WebSearch,WebFetch");
   });
   it("the init check allows only the five tools: Bash in the init stops the turn", async () => {
     const ws = mk("W3");
     const secret = await start({ workspace: ws, ...win }, { FAKE_INIT_TOOLS: JSON.stringify(["Read", "Bash"]) });
+    const r = await turn(secret, { mode: "code" });
+    expect(ev(r, "message")).toHaveLength(0);
+    expect(ev(r, "error")[0].message).toMatch(/did not start with the folder limits/);
+  });
+  it("the init with the five file tools and the two web tools passes; a subagent tool without delegate stops the turn", async () => {
+    const ws = mk("W5");
+    const secret = await start({ workspace: ws, ...win }, { FAKE_INIT_TOOLS: JSON.stringify(["Read", "WebSearch", "WebFetch", "mcp__gilb__bridge_approve"]) });
+    expect(ev(await turn(secret, { mode: "code" }), "message")).toHaveLength(1);
+  });
+  it("the init with a Task tool and no delegate stops the turn", async () => {
+    const ws = mk("W6");
+    const secret = await start({ workspace: ws, ...win }, { FAKE_INIT_TOOLS: JSON.stringify(["Read", "Task"]) });
     const r = await turn(secret, { mode: "code" });
     expect(ev(r, "message")).toHaveLength(0);
     expect(ev(r, "error")[0].message).toMatch(/did not start with the folder limits/);

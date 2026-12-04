@@ -160,7 +160,7 @@ describe("claude arguments", () => {
     expect({ ...s.permissions, deny: s.permissions.deny.filter((r) => !/^(Read|Edit)\(/.test(r)) }).toEqual({ deny: [], disableBypassPermissionsMode: "disable" });
     // Windows is files-only: no sandbox block at all, the permission rules stay.
     const w = codeTurnSettings("C:\\Users\\a", "win32");
-    expect({ permissions: { ...w.permissions, deny: w.permissions.deny.filter((r) => !/^(Read|Edit)\(/.test(r)) } }).toEqual({ permissions: { deny: ["WebFetch", "WebSearch"], disableBypassPermissionsMode: "disable" } });
+    expect({ permissions: { ...w.permissions, deny: w.permissions.deny.filter((r) => !/^(Read|Edit)\(/.test(r)) } }).toEqual({ permissions: { deny: [], disableBypassPermissionsMode: "disable" } });
   });
 });
 

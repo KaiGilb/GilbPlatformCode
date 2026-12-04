@@ -266,19 +266,36 @@ describe("QA hello shapes, Windows files-only turn, README", () => {
     expect(h.access).toBe("computer");
   });
 
-  it("the Windows files-only turn gets NO web tools: files-only tools, web tools denied, no approval tool in a session turn", async () => {
+  it("the Windows files-only turn gets the web tools: WebSearch free, WebFetch asked through the bridge's tool, in a session turn", async () => {
     const secret = await start({ bridgeOpts: { codePlatform: "win32" } });
     await turn(secret, { approval: "session", prompt: "hello" });
     const a = rows("run")[0].argv;
     const val = (f) => a[a.indexOf(f) + 1];
-    expect(val("--tools")).toBe("Read,Edit,Write,Glob,Grep");
-    expect(val("--permission-prompts")).toBe("none");
-    expect(a).not.toContain("--permission-prompt-tool");
-    expect(JSON.parse(val("--settings")).permissions.deny.filter((r) => !/^(Read|Edit)\(/.test(r))).toEqual(["WebFetch", "WebSearch"]);
-    expect(val("--append-system-prompt")).not.toContain("search the web");
+    expect(val("--tools")).toBe("Read,Edit,Write,Glob,Grep,WebSearch,WebFetch");
+    expect(val("--permission-prompts")).toBe("host");
+    expect(val("--permission-prompt-tool")).toBe("mcp__gilb__bridge_approve");
+    expect(JSON.parse(val("--settings")).permissions.deny.filter((r) => !/^(Read|Edit)\(/.test(r))).toEqual([]);
+    const sys = val("--append-system-prompt");
+    expect(sys).toContain("You may search the web; opening a web page asks the person first.");
+    expect(sys).toContain("You cannot run commands on this computer");
     const h = await (await fetch(`${base}/v1/hello`)).json();
     expect(h.codeMode).toBe("files-only");
-    expect(h.options.web).toEqual({ search: false, fetch: "off" });
+    expect(h.options.web).toEqual({ search: true, fetch: "ask" });
+  });
+
+  it("the Windows files-only session turn: the approval tool answers WebSearch free, asks every WebFetch, and refuses anything else", async () => {
+    const secret = await start({ bridgeOpts: { codePlatform: "win32" } });
+    const outside = path.join(dir, "elsewhere.txt");
+    const r = await turn(secret, {
+      approval: "session",
+      prompt: ASK({ tool_name: "WebSearch", input: { query: "gilb news" } }, fetchOf("https://example.com/"), fetchOf("http://127.0.0.1:8787/"), { tool_name: "Read", input: { file_path: outside } }),
+    }, () => A({ allow: true, scope: "once" }));
+    expect(r.requests).toHaveLength(2);
+    expect(r.requests[0].scopes).toEqual(["once", "turn"]);
+    expect(r.requests[1].scopes).toEqual(["once"]);
+    expect(r.events.some((e) => e[0] === "activity")).toBe(true);
+    expect(decisions().map((d) => [d[0], d[1]])).toEqual([["WebSearch", "allow"], ["WebFetch", "allow"], ["WebFetch", "allow"], ["Read", "deny"]]);
+    expect(decisions()[3][2]).toBe("Nobody can answer here, so this is refused.");
   });
 
   it("the README states the 0.3.12 web protocol", () => {
@@ -286,13 +303,13 @@ describe("QA hello shapes, Windows files-only turn, README", () => {
     for (const s of ['scopes: ["once","turn"]', "`approval_done` echoes `{id, allow, scope}`", "options.web", "any other scope value is a 400", "0.3.12:"]) expect(readme).toContain(s);
   });
 
-  it("the README's /v1/hello line lists web and images, and the newest release note (0.5.4) is last, with the 0.5.3 note just before it", () => {
+  it("the README's /v1/hello line lists web and images, and the newest release note (0.5.5) is last, with the 0.5.4 note just before it", () => {
     const readme = fs.readFileSync(path.join(HERE, "..", "README.md"), "utf8");
     const line = readme.split("\n").find((l) => l.startsWith("- **`GET /v1/hello`** has `options:"));
     expect(line).toContain("{ web,");
     expect(line).toContain("images");
     const notes = readme.split("\n").filter((l) => /^- 0\.\d+\.\d+/.test(l));
-    expect(notes[notes.length - 1].startsWith("- 0.5.4:")).toBe(true);
-    expect(notes[notes.length - 2].startsWith("- 0.5.3")).toBe(true);
+    expect(notes[notes.length - 1].startsWith("- 0.5.5:")).toBe(true);
+    expect(notes[notes.length - 2].startsWith("- 0.5.4")).toBe(true);
   });
 });
