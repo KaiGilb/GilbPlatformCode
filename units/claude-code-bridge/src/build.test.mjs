@@ -92,7 +92,7 @@ describe("the inlined signing modules", () => {
     }
   });
   it("the build refuses a signing module that imports something it cannot inline", () => {
-    expect(fs.readFileSync(path.join(unit, "scripts/build-bridge.mjs"), "utf8")).toContain("which the build cannot inline (only fs, path, crypto, zlib)");
+    expect(fs.readFileSync(path.join(unit, "scripts/build-bridge.mjs"), "utf8")).toContain("which the build cannot inline (only fs, path, crypto, zlib, http, child_process, dns, https, net)");
   });
 });
 

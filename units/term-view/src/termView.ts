@@ -65,6 +65,10 @@ export interface ValuePlanguageView {
   meters: ValueMeterView[];
   unit: string;
   rate: string;
+  /** Scale Context (a:scaleContext): where the measure applies. */
+  context: string;
+  /** Scale Better (a:scaleDirection): lower, higher or target; empty when absent or not one of those. */
+  direction: "" | "lower" | "higher" | "target";
   scaleBest: string;
   scaleWorst: string;
   /** Stakeholder IRIs (a:valuedBy list). */
@@ -167,6 +171,34 @@ export function multilangFromRaw(raw: Record<string, unknown>): MultilangView | 
   return { languages, names, descriptions, altLabels };
 }
 
+function directionOf(v: unknown): "" | "lower" | "higher" | "target" {
+  const t = typeof v === "string" ? v.trim().toLowerCase() : "";
+  if (t === "lower" || t === "higher" || t === "target") return t;
+  if (/^lower\b/.test(t)) return "lower";
+  if (/^higher\b/.test(t)) return "higher";
+  if (/^target\b/.test(t)) return "target";
+  return "";
+}
+
+/**
+ * Read-only fallback for a Value that has only the old Scale text: its "Unit:", "Rate:", "Context:" and "Better:" lines.
+ * A line that is not one of those four is ignored.
+ */
+export function parseScaleLines(text: string): { unit: string; rate: string; context: string; direction: "" | "lower" | "higher" | "target" } {
+  const out = { unit: "", rate: "", context: "", direction: "" as "" | "lower" | "higher" | "target" };
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\s*(Unit|Rate|Context|Better)\s*:\s*(.*?)\s*$/i.exec(line);
+    if (!m) continue;
+    const key = m[1]!.toLowerCase();
+    const val = m[2]!;
+    if (key === "unit") out.unit = val;
+    else if (key === "rate") out.rate = val;
+    else if (key === "context") out.context = val;
+    else out.direction = directionOf(val);
+  }
+  return out;
+}
+
 /** Value-plane Planguage fields (scale / meter / unit / endpoints / valuedBy). */
 export function valuePlanguageFromRaw(raw: Record<string, unknown>): ValuePlanguageView | null {
   const scaleRaw = raw["a:scale"] ?? raw.scale;
@@ -185,13 +217,29 @@ export function valuePlanguageFromRaw(raw: Record<string, unknown>): ValuePlangu
   }
   const scaleAnchors = str(raw["a:scaleAnchors"] ?? raw.scaleAnchors);
   const meter = str(raw["a:meter"] ?? raw.meter);
-  let unit = str(raw["a:unit"] ?? raw.unit);
-  let rate = str(raw["a:rate"] ?? raw.rate);
+  // The Scale is four top-level fields (Unit, Rate, Context, Better). The a:scale object and its text are read only as fallback.
+  const top = {
+    unit: str(raw["a:unit"] ?? raw.unit),
+    rate: str(raw["a:rate"] ?? raw.rate),
+    context: str(raw["a:scaleContext"] ?? raw.scaleContext),
+    direction: directionOf(raw["a:scaleDirection"] ?? raw.scaleDirection),
+  };
+  const parsed = scaleStr ? parseScaleLines(scaleStr) : { unit: "", rate: "", context: "", direction: "" as const };
+  const inl = scaleObj
+    ? {
+        unit: str(scaleObj["a:unit"] ?? scaleObj.unit),
+        rate: str(scaleObj["a:rate"] ?? scaleObj.rate),
+        context: str(scaleObj["a:scaleContext"] ?? scaleObj.scaleContext),
+        direction: directionOf(scaleObj["a:scaleDirection"] ?? scaleObj.scaleDirection),
+      }
+    : { unit: "", rate: "", context: "", direction: "" as const };
+  const unit = top.unit || inl.unit || parsed.unit;
+  const rate = top.rate || inl.rate || parsed.rate;
+  const context = top.context || inl.context || parsed.context;
+  const direction = top.direction || inl.direction || parsed.direction;
   let scaleBest = str(raw["a:scaleBest"] ?? raw.scaleBest);
   let scaleWorst = str(raw["a:scaleWorst"] ?? raw.scaleWorst);
   if (scaleObj) {
-    unit = str(scaleObj["a:unit"] ?? scaleObj.unit) || unit;
-    rate = str(scaleObj["a:rate"] ?? scaleObj.rate) || rate;
     scaleBest = str(scaleObj["a:scaleBest"] ?? scaleObj.scaleBest) || scaleBest;
     scaleWorst = str(scaleObj["a:scaleWorst"] ?? scaleObj.scaleWorst) || scaleWorst;
   }
@@ -258,6 +306,8 @@ export function valuePlanguageFromRaw(raw: Record<string, unknown>): ValuePlangu
     meter ||
     meters.length ||
     unit ||
+    context ||
+    direction ||
     scaleBest ||
     scaleWorst ||
     measures ||
@@ -278,6 +328,8 @@ export function valuePlanguageFromRaw(raw: Record<string, unknown>): ValuePlangu
     meters,
     unit,
     rate,
+    context,
+    direction,
     scaleBest,
     scaleWorst,
     valuedByIris,

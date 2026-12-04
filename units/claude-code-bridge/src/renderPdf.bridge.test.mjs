@@ -128,11 +128,11 @@ describe("R2 bridge_approve answers a valid shape on every branch (table, throug
     expect(d.message).toBe("The bridge could not decide this request: log disk full. Write inside the project folder instead.");
   });
 
-  it("a turn the bridge does not ask in (Windows folder mode, files only) answers a deny, not an MCP error", async () => {
+  it("a Windows files-only session turn (0.5.5: the bridge asks there too) answers the session deny, not an MCP error", async () => {
     const b = await start({ full: false, opts: { codePlatform: "win32" } });
     await turn(b, ASK(F("Write", { file_path: path.join(ws, "p1", "a.txt"), content: "x" })));
     const [d] = decisions();
-    expect(d).toEqual({ behavior: "deny", message: "The bridge does not ask for approvals in this turn. Write inside the project folder instead." });
+    expect(d).toEqual({ behavior: "deny", message: "Nobody can answer here, so this is refused." });
   });
 });
 

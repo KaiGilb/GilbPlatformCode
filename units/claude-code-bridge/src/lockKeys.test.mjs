@@ -74,7 +74,7 @@ describe("0.3.17 permission rules for the file tools", () => {
     }
     const win = codeTurnSettings(HOME, "win32").permissions.deny;
     expect(win).toContain(`Read(/${path.join(HOME, ".base-deploy")})`);
-    expect(win).toContain("WebFetch");
+    expect(win).not.toContain("WebFetch"); // 0.5.5: Windows files-only has the web tools like folder mode
   });
 
   it("both modes take their places from the same helper", () => {

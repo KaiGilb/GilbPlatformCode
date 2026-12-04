@@ -42,6 +42,7 @@ process.stdin.on("end", async () => {
     mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     pid: process.pid,
     envKeys: Object.keys(process.env),
+    disableMds: process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS,
     cwd: process.cwd(),
     npmCache: process.env.npm_config_cache,
     claudeSessionId: process.env.GILB_CLAUDE_SESSION_ID,
@@ -170,8 +171,9 @@ process.stdin.on("end", async () => {
       type: "system",
       subtype: "init",
       session_id: sessionId,
-      tools: process.env.FAKE_INIT_TOOLS ? JSON.parse(process.env.FAKE_INIT_TOOLS) : ["mcp__gilb__list_vaults"],
-      mcp_servers: [{ name: "gilb", status: "connected" }],
+      // FAKE_INIT_TOOLS: a JSON array, or the text "omit" (no tools field). FAKE_INIT_SERVERS: a JSON array (default: one server, gilb, connected).
+      tools: process.env.FAKE_INIT_TOOLS === "omit" ? undefined : process.env.FAKE_INIT_TOOLS ? JSON.parse(process.env.FAKE_INIT_TOOLS) : ["mcp__gilb__list_vaults"],
+      mcp_servers: process.env.FAKE_INIT_SERVERS ? JSON.parse(process.env.FAKE_INIT_SERVERS) : [{ name: "gilb", status: "connected" }],
       model: "fake-model",
       apiKeySource: prompt.includes("APIKEYSOURCE") ? "ANTHROPIC_API_KEY" : (process.env.FAKE_API_KEY_SOURCE ?? "none"),
     };
@@ -181,6 +183,58 @@ process.stdin.on("end", async () => {
     if (initMode === "nofield") delete init.apiKeySource;
     if (initMode === "null") init.apiKeySource = null;
     out(init);
+  }
+  // WEBFLOW:<json array of steps> (research web turn, Agents.Internet B2): a script run after init against the bridge's MCP server, then a closing text that is NEVER the answer.
+  //   {"search":{"id":"ws1","urls":[...]}}  an assistant WebSearch tool_use, then the user event with tool_use_result.results[].content[].url (the shape the connector's reader reads)
+  //   {"call":{"name":"open_page","arguments":{...}}}  an MCP tools/call; the answer is logged as event "call"
+  //   {"tool_use":"Bash","id":"x"}  an assistant tool_use of that name      {"user_result":{"id":"ws1","urls":[...]}}  a user result for an id
+  //   {"callAsync":{"name","arguments"}}  an MCP call whose reply is awaited at the end of the script
+  //   {"isError":true}  the closing result is an error result
+  //   {"sleep":ms}  {"wait":true} (stay up until stopped)  {"result":"text"} (the closing text; default "WEBFLOW CLOSING TEXT")
+  const webFlow = /WEBFLOW:(.*)/.exec(prompt);
+  if (webFlow && url) {
+    const rpc = async (method, params, id) =>
+      (await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) })).json();
+    await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fake", version: "0" } }, 1);
+    let n = 10;
+    let closing = "WEBFLOW CLOSING TEXT";
+    const late = [];
+    let failing = false;
+    const result = (urls, id) => ({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "results" }] }, tool_use_result: { results: [{ tool_use_id: id, content: urls.map((u) => ({ title: "t", url: u })) }, "a string entry"] } });
+    for (const step of JSON.parse(webFlow[1])) {
+      if (step.search) {
+        out({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: step.search.id, name: "WebSearch", input: { query: step.search.query ?? "q" } }] } });
+        out(result(step.search.urls, step.search.id));
+      } else if (step.call) {
+        const r = await rpc("tools/call", { name: step.call.name, arguments: step.call.arguments }, n++);
+        log({ event: "call", name: step.call.name, reply: r.result ?? r.error, isError: r.result?.isError === true });
+      } else if (step.callAsync) {
+        // a call that is not waited for here (the next steps run meanwhile); its reply is logged when it comes
+        const name = step.callAsync.name;
+        late.push(rpc("tools/call", { name, arguments: step.callAsync.arguments }, n++).then((r) => log({ event: "call", name, reply: r.result ?? r.error, isError: r.result?.isError === true })));
+      } else if (step.list) {
+        const r = await rpc("tools/list", {}, n++);
+        log({ event: "list", names: r.result.tools.map((t) => t.name) });
+      } else if (step.tool_use) {
+        out({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: step.id ?? `tu-${n++}`, name: step.tool_use, input: {} }] } });
+      } else if (step.user_result) {
+        out(result(step.user_result.urls, step.user_result.id));
+      } else if (step.sleep) {
+        await new Promise((r) => setTimeout(r, step.sleep));
+      } else if (step.wait) {
+        setInterval(() => {}, 1000);
+        return;
+      } else if (step.result !== undefined) {
+        closing = step.result;
+      } else if (step.isError) {
+        failing = true; // the closing result is an error result (the model erred)
+      }
+    }
+    await Promise.all(late);
+    out({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: closing }] } });
+    if (failing) out({ type: "result", subtype: "error_during_execution", is_error: true, num_turns: 1, session_id: sessionId, result: closing });
+    else answer(closing);
+    return;
   }
   let text = `echo: ${prompt.split("\n").slice(-1)[0]}`;
   // ENVKEYS: answer with the names of the environment this process was given (a code turn's child gets no FAKE_CLAUDE_LOG, so it cannot log them).
