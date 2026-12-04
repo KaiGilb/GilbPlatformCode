@@ -87,4 +87,17 @@ describe("RollingCopyGuard", () => {
     const v = g.check(brief("A plain question about public tariffs in Europe"));
     expect(v.ok).toBe(true);
   });
+  it("answers made of long numbers across separators never give rule full at tiny sizes (998d7008 long-number hashes)", () => {
+    const seps = [" ", ".", "-", " - ", "/", ", ", "\u2013", "\u2212"];
+    for (const [rotateAt, maxHashes] of [[20, 40], [30, 60], [60, 120], [200, 400]]) {
+      const g = new RollingCopyGuard(rotateAt, maxHashes);
+      for (let i = 0; i < 30; i++) {
+        const parts = [];
+        for (let k = 0; k < 60; k++) parts.push(`${1000000 + i * 977 + k * 31}${seps[k % seps.length]}${100 + ((i + k) % 900)}${seps[(k + 3) % seps.length]}${20 + (k % 70)}`);
+        g.remember(parts.join(seps[i % seps.length]));
+        g.remember(`${4000000 + i} ${5000 + i} ${600 + i} ${77} ${8}`);
+        expect(g.check(brief("A plain question about public tariffs in Europe")).ok, `size ${rotateAt}/${maxHashes} answer ${i}`).toBe(true);
+      }
+    }
+  });
 });

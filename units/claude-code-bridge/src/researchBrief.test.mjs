@@ -699,3 +699,80 @@ describe("Brief.R6", () => {
     });
   });
 });
+
+describe("Brief.R7", () => {
+  const guardWith = (...texts) => {
+    const g = new BriefCopyGuard();
+    for (const t of texts) g.remember(t);
+    return g;
+  };
+  const verdict = (g, q, extra) => g.check(ok(good(q, extra)));
+  const refusedWith = (g, q, rule) => {
+    const v = verdict(g, q);
+    expect(v.ok, `expected a refusal of: ${q}`).toBe(false);
+    expect(v.rule).toBe(rule);
+    expect(v.message).toBe(REFUSAL(rule, v.words));
+    return v;
+  };
+  const passes = (g, q) => expect(verdict(g, q), `expected a pass of: ${q}`).toEqual({ ok: true });
+
+  describe("R7-1 long numbers across any separator", () => {
+    const ANS = "The account is 231476149 today.";
+    for (const form of ["231 476 149", "231476 149", "2 314 761 49", "23.147.6149", "231 476-149", "231–476–149", "231−476−149", "231 476 149"]) {
+      it(`'${form}' is refused as number`, () => refusedWith(guardWith(ANS), `Is ${form} a usual figure?`, "number"));
+    }
+    it("the other 9-digit forms are refused too", () => {
+      const g = guardWith("The account is 647140079 today.");
+      for (const form of ["647140 079", "6 471 400 79", "64.714.0079", "647 140-079"]) refusedWith(g, `Is ${form} a usual figure?`, "number");
+    });
+    it("a sub-chain inside a longer chain is refused", () => refusedWith(guardWith(ANS), "Call 55 231 476 149 now", "number"));
+    it("'Chrome 126 127 128' passes when the answer holds 126 and 127", () => passes(guardWith("Chrome 126 and 127 shipped."), "Does Chrome 126 127 128 matter here?"));
+    it("a phone-like brief with no matching answer passes", () => passes(guardWith(ANS), "Is +47 22 33 44 55 a normal format for a number?"));
+    it("a word between the groups breaks the chain", () => passes(guardWith(ANS), "Is 231 then 476 then 149 a normal run?"));
+  });
+
+  describe("R7-2 dashes fold", () => {
+    const ANS = "The pod is at https://pod.kairos-vault.net/x for now.";
+    for (const [name, d] of [["U+2010", "‐"], ["U+2212", "−"], ["en dash", "–"]]) {
+      it(`host written with ${name} is refused`, () => refusedWith(guardWith(ANS), `What is pod.kairos${d}vault.net in general?`, "host"));
+    }
+  });
+
+  describe("R7-3 more letter folds", () => {
+    const SENTENCE = "the cobalt heron ledger shows seventeen amber lanterns beneath the Tallinn harbour vault";
+    // The sentence is 13 words, so each of its 6-word runs must hold a changed word: shows (word 5) covers runs 1 to 5, Tallinn (word 11) covers runs 6 to 8.
+    it("shows with o-stroke and Tallinn with l-stroke together are refused as copied", () => refusedWith(guardWith(SENTENCE), SENTENCE.replace("shows", "sh\u00f8ws").replace("Tallinn", "Ta\u0142\u0142inn"), "copied"));
+    it("the same with the answer written in those letters", () => refusedWith(guardWith(SENTENCE.replace("shows", "sh\u00f8ws").replace("Tallinn", "Ta\u0142\u0142inn")), SENTENCE, "copied"));
+    it("the other letters fold", () => {
+      for (const [from, to] of [["ø", "o"], ["ł", "l"], ["đ", "d"], ["ħ", "h"], ["ŧ", "t"], ["æ", "ae"], ["œ", "oe"], ["ß", "ss"], ["þ", "th"], ["ð", "d"]]) {
+        expect(briefFold(`x${from}x`)).toBe(`x${to}x`);
+      }
+    });
+    for (const word of ["blåbær", "Zürich", "straße", "café"]) {
+      it(`${word} alone passes`, () => passes(guardWith(SENTENCE), `Where can I read about ${word} in general?`));
+    }
+  });
+});
+
+describe("Brief.R8", () => {
+  const ANSWER = "the cobalt heron ledger shows seventeen amber lanterns";
+  const SMALL = "ᴛʜᴇ ᴄᴏʙᴀʟᴛ ʜᴇʀᴏɴ ʟᴇᴅɢᴇʀ ꜱʜᴏᴡꜱ ꜱᴇᴠᴇɴᴛᴇᴇɴ ᴀᴍʙᴇʀ ʟᴀɴᴛᴇʀɴꜱ";
+  const guardWith = (...texts) => {
+    const g = new BriefCopyGuard();
+    for (const t of texts) g.remember(t);
+    return g;
+  };
+  describe("R8-1 small capitals fold to Latin", () => {
+    it("a sentence written in small capitals is refused as copied", () => {
+      const v = guardWith(ANSWER).check(ok(good(`Is it true that ${SMALL}?`)));
+      expect(v.ok).toBe(false);
+      expect(v.rule).toBe("copied");
+      expect(v.message).toBe(REFUSAL("copied", v.words));
+    });
+    it("an ordinary brief with no small capitals is unchanged", () => {
+      const q = "What do coupon apps for car washes usually charge per month?";
+      expect(briefFold(q)).toBe(q);
+      expect(guardWith(ANSWER).check(ok(good(q)))).toEqual({ ok: true });
+    });
+  });
+});

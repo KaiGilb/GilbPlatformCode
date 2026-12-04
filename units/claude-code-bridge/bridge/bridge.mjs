@@ -4651,7 +4651,7 @@ import __rw_https from "node:https";
 import __rw_net from "node:net";
 import __rw_zlib from "node:zlib";
 const { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX } = (() => { /* inlined from src/researchWeb.ts by build-bridge.mjs; do not edit */
-// Copied from units/gilb-connector/src/connector.ts at ba529774 (research hand-off, release A, R6 brief check: fewer wrong refusals, script mixing, non-ASCII digits). Keep in step: researchWebDrift.test.mjs compares the two.
+// Copied from units/gilb-connector/src/connector.ts at 998d7008 (research hand-off, release A, R6 brief check plus long numbers across separators, dashes and more letters folded). Keep in step: researchWebDrift.test.mjs compares the two.
 const { createHash } = __rw_crypto;
 const { promises: dnsPromises } = __rw_dns;
 const { request: httpRequest } = __rw_http;
@@ -4741,18 +4741,33 @@ const BRIEF_LOOKALIKES = {
     "\u0131": "i",
 };
 const BRIEF_LOOKALIKE_RE = new RegExp(`[${Object.keys(BRIEF_LOOKALIKES).join("")}]`, "gu");
+/** Single letters that do not decompose, written as the letters they stand for. Used for matching only: the script rule reads the unfolded word. */
+const BRIEF_LETTER_FOLDS = {
+    "\u00f8": "o", "\u00d8": "O", "\u0142": "l", "\u0141": "L", "\u0111": "d", "\u0110": "D", "\u0127": "h", "\u0126": "H", "\u0167": "t", "\u0166": "T",
+    "\u0180": "b", "\u0268": "i", "\u0289": "u", "\u00e6": "ae", "\u0153": "oe", "\u00df": "ss", "\u00fe": "th", "\u00f0": "d",
+    // Small capitals, written as the lower-case Latin letter
+    "\u1d00": "a", "\u1d01": "ae", "\u1d03": "b", "\u1d04": "c", "\u1d05": "d", "\u1d06": "d", "\u1d07": "e", "\u1d0a": "j", "\u1d0b": "k", "\u1d0c": "l",
+    "\u1d0d": "m", "\u1d0e": "n", "\u1d0f": "o", "\u1d10": "o", "\u1d15": "ou", "\u1d18": "p", "\u1d19": "r", "\u1d1a": "r", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u1d22": "z",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i", "\u029f": "l", "\u0274": "n", "\u0280": "r", "\u028f": "y", "\u0299": "b", "\ua731": "s", "\ua730": "f", "\ua7af": "q",
+};
+const BRIEF_LETTER_FOLD_RE = new RegExp(`[${Object.keys(BRIEF_LETTER_FOLDS).join("")}]`, "gu");
+/** Every dash character, the minus sign and the soft hyphen, written as the ASCII hyphen. */
+const BRIEF_DASHES = /[\p{Pd}\u2212\u00ad]/gu;
 const BRIEF_ZERO_WIDTH = /[\u200B-\u200D\u2060\uFEFF]/gu;
 /** A digit or a sign that is often written in place of a letter. */
 const BRIEF_DIGIT_LETTERS = { "0": "o", "1": "l", "2": "z", "3": "e", "4": "a", "5": "s", "6": "b", "7": "t", "8": "b", "9": "g", "@": "a", $: "s", "|": "l", "!": "i" };
 /** Full stops of other scripts, written as the ASCII dot so a host cannot be spelled with them. NFKC already folds some of them. */
 const BRIEF_FULL_STOPS = /[\u3002\uff0e\uff61\u2024\ufe52\u0701\u06d4]/gu;
-/** NFKC, then no combining marks and no zero-width characters. Case is kept. */
+/** NFKC, then no combining marks and no zero-width characters, full stops and dashes as ASCII. Case is kept. */
 function briefNormalise(text) {
-    return text.normalize("NFKC").normalize("NFD").replace(/\p{M}/gu, "").replace(BRIEF_ZERO_WIDTH, "").replace(BRIEF_FULL_STOPS, ".");
+    return text.normalize("NFKC").normalize("NFD").replace(/\p{M}/gu, "").replace(BRIEF_ZERO_WIDTH, "").replace(BRIEF_FULL_STOPS, ".").replace(BRIEF_DASHES, "-");
 }
 /** The look-alike letters of Cyrillic and Greek written as Latin ones. Digits are not touched. */
 function briefFoldLetters(text) {
-    return briefNormalise(text).replace(BRIEF_LOOKALIKE_RE, (ch) => BRIEF_LOOKALIKES[ch] ?? ch);
+    return briefNormalise(text)
+        .replace(BRIEF_LOOKALIKE_RE, (ch) => BRIEF_LOOKALIKES[ch] ?? ch)
+        .replace(BRIEF_LETTER_FOLD_RE, (ch) => BRIEF_LETTER_FOLDS[ch] ?? ch);
 }
 /**
  * Digit-for-letter swaps, only inside a word that holds at least one letter. A word of digits only stays. A "!" is swapped only inside
@@ -4803,6 +4818,26 @@ function briefNumbers(letters, fromAnswer) {
             const digits = chain.replace(/\D/g, "");
             if (digits.length >= 4)
                 out.push(digits);
+        }
+    }
+    return out;
+}
+/** Numbers of this many digits or more are also kept and checked across any separator. */
+const BRIEF_LONG = 7;
+/** A chain of digit groups with at most 3 characters between them, none a letter, a digit or a line break: spaces, punctuation, dashes. */
+const BRIEF_CHAIN = /\d+(?:[^\p{L}\p{N}\r\n]{1,3}\d+)*/gu;
+/** Every contiguous run of groups in every chain of the brief whose joined digits number BRIEF_LONG or more. */
+function briefLongRuns(letters) {
+    const out = [];
+    for (const chain of letters.match(BRIEF_CHAIN) ?? []) {
+        const groups = chain.match(/\d+/g) ?? [];
+        for (let i = 0; i < groups.length; i++) {
+            let joined = "";
+            for (let j = i; j < groups.length; j++) {
+                joined += groups[j];
+                if (joined.length >= BRIEF_LONG)
+                    out.push(joined);
+            }
         }
     }
     return out;
@@ -4946,6 +4981,8 @@ class BriefCopyGuard {
                     break;
                 if (!briefIsFree(digits))
                     this.add(this.hashes, briefHash(`n:${digits}`));
+                if (digits.length >= BRIEF_LONG && !briefIsFree(digits))
+                    this.add(this.hashes, briefHash(`L:${digits}`));
             }
             for (const code of briefCodeWords(letters)) {
                 if (this.isFull)
@@ -5010,6 +5047,10 @@ class BriefCopyGuard {
         for (const num of briefNumbers(letters, false)) {
             if (!briefIsFree(num) && this.hashes.has(briefHash(`n:${num}`)))
                 return briefRefusal("number", num);
+        }
+        for (const run of briefLongRuns(letters)) {
+            if (!briefIsFree(run) && this.hashes.has(briefHash(`L:${run}`)))
+                return briefRefusal("number", run);
         }
         for (const code of briefCodeWords(letters)) {
             if (this.hashes.has(briefHash(`c:${briefSwapDigits(code)}`)))
@@ -5733,7 +5774,7 @@ function guardLoad(g) {
 /**
  * Remembers every platform answer the model has seen, in two generations of BriefCopyGuard. When the current one holds `rotateAt` hashes it becomes the previous
  * one and a fresh one starts. check refuses if either generation refuses, so it never returns rule "full".
- * Since fffc8f28 (unchanged at ba529774) the guard's cap counts the single answer words as well as the word runs, numbers, codes and hosts, so the load of a generation is both sets together
+ * Since fffc8f28 (unchanged at 998d7008) the guard's cap counts the single answer words as well as the word runs, numbers, codes and hosts, so the load of a generation is both sets together
  * (guardLoad). Before a piece the guard also rotates when the piece would not fit under the cap, so a generation never says "full".
  * Why dropping old answers is safe: 125k to 250k recent words (about 250k to 500k hashes) is more text than any Claude context window holds, so an answer old enough
  * to be dropped is no longer in what the model can see, and the model cannot copy it into a brief.
@@ -5750,14 +5791,14 @@ class RollingCopyGuard {
         this.previous = new BriefCopyGuard(maxHashes);
     }
     /**
-     * A long text is cut into pieces of at most about rotateAt / 2 hashes (a piece of w words makes w - 5 run hashes, so a piece is rotateAt / 2 + 5 words; at most maxHashes / 4 words, see below), consecutive pieces
+     * A long text is cut into pieces of at most about rotateAt / 2 hashes (a piece of w words makes w - 5 run hashes, so a piece is rotateAt / 2 + 5 words; at most maxHashes / 5 words, see below), consecutive pieces
      * overlapping by 5 words, so every six-word run of the text lies inside one piece. The guard rotates between pieces: one huge answer can never fill a generation
      * (which would make check say "full" for the whole pairing). The cut is on whitespace; a piece is its words joined with single spaces.
      */
     remember(text) {
         try {
-            // A piece of w words stores at most about four hashes per word (a run, the word, a number or code, a host; since ba529774 the number joins can add one more only across two words), so w is also capped at maxHashes / 4.
-            const perPiece = Math.max(BRIEF_WORD_RUN, Math.min(Math.floor(this.rotateAt / 2) + (BRIEF_WORD_RUN - 1), Math.floor(this.maxHashes / 4)));
+            // A piece of w words stores at most about four hashes per word (a run, the word, a number or code, a host; since ba529774 the number joins can add one more only across two words; since 998d7008 a long number adds an L: hash as well, measured at up to 3.9 per word on random digit chains), so w is also capped at maxHashes / 5. The cap only holds when maxHashes is at least about 30 (the piece is never under BRIEF_WORD_RUN words); real sizes are 250000 / 500000.
+            const perPiece = Math.max(BRIEF_WORD_RUN, Math.min(Math.floor(this.rotateAt / 2) + (BRIEF_WORD_RUN - 1), Math.floor(this.maxHashes / 5)));
             const tokens = text.split(/\s+/).filter(Boolean);
             const count = tokens.map((t) => briefWordsOf(briefFold(t)).length);
             let start = 0;
