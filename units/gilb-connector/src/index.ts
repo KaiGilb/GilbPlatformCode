@@ -6,6 +6,8 @@ export {
   DEFAULT_ORIGIN,
   DEFAULT_USER_TEXT,
   HAND_OFF_FAILED_NEXT,
+  HOP_FOLDER_STALE_MS,
+  HOP_KILL_GRACE_MS,
   HOP_MAX_MS,
   HOP_MAX_MS_BY_ROLE,
   HOP_MAX_MS_DEFAULT,
@@ -27,4 +29,5 @@ export {
   CODEX_DISABLE_FEATURES,
   parseCli,
   startConnector,
+  sweepOldHopFolders,
 } from "./connector.js";

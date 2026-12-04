@@ -13,13 +13,13 @@
 // `publish` puts a built folder on https://<name>.pages.dev. It uses this file's sign-in.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, sign as cryptoSign, } from "node:crypto";
-import { appendFileSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep, win32 as win32Path } from "node:path";
 import { isIP } from "node:net";
 import { domainToASCII, fileURLToPath, pathToFileURL } from "node:url";
-export const CONNECTOR_VERSION = "0.6.8";
+export const CONNECTOR_VERSION = "0.6.9";
 export const DEFAULT_AGENT = "Kai-Zen";
 /** The identity door. A proof for any other host is refused, so this is the default. */
 export const DEFAULT_ORIGIN = "https://id.gilb.com";
@@ -2000,6 +2000,49 @@ export function killHopProcess(child, opts = {}) {
     }
     child.kill("SIGTERM");
 }
+/** How long a hand-off's program gets to end after SIGTERM before it is ended with SIGKILL. */
+export const HOP_KILL_GRACE_MS = 5 * 1000;
+/** A folder left by an earlier run is removed only when nothing in it changed for this long: far over HOP_MAX_MS, because a computer that slept stretches a run. */
+export const HOP_FOLDER_STALE_MS = Math.max(24 * 60 * 60 * 1000, 2 * HOP_MAX_MS);
+/** The folder runChild makes: the prefix and mkdtemp's six characters. */
+const HOP_FOLDER_RE = /^gilb-hop-[A-Za-z0-9]{6}$/;
+/**
+ * Removes hand-off folders an earlier run left in the temp folder (a killed connector, a power cut). Only a real folder (never a link)
+ * with the exact name form, owned by this user, closed to everyone else, in which nothing changed for HOP_FOLDER_STALE_MS.
+ * Where the owner cannot be read (Windows), nothing is removed. Never throws; returns how many folders went.
+ */
+export function sweepOldHopFolders(opts = {}) {
+    const uid = opts.uid !== undefined ? opts.uid : (process.getuid?.() ?? null);
+    if (uid === null)
+        return 0;
+    const root = opts.root ?? tmpdir();
+    const before = (opts.nowMs ?? Date.now()) - HOP_FOLDER_STALE_MS;
+    let names;
+    try {
+        names = readdirSync(root).filter((name) => HOP_FOLDER_RE.test(name));
+    }
+    catch {
+        return 0;
+    }
+    let removed = 0;
+    for (const name of names) {
+        const dir = join(root, name);
+        try {
+            const info = lstatSync(dir);
+            if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o077) !== 0 || info.mtimeMs > before)
+                continue;
+            if (readdirSync(dir).some((entry) => lstatSync(join(dir, entry)).mtimeMs > before))
+                continue;
+            // Recursive removal unlinks a link inside the folder and never follows it.
+            rmSync(dir, { recursive: true, force: true });
+            removed += 1;
+        }
+        catch {
+            // Left for the next start.
+        }
+    }
+    return removed;
+}
 /** The argv of `codex exec` for one hand-off. The prompt comes on stdin (the last `-`); the system text is in a file, not here. */
 export function codexExecArgs(input) {
     const args = [
@@ -2533,7 +2576,11 @@ export function startConnector(opts) {
     const input = opts.input;
     const output = opts.output;
     let writing = Promise.resolve();
-    const children = new Set();
+    /** Hand-off programs that run now, each with the function that stops it. */
+    const children = new Map();
+    /** Hand-off folders that may still exist, and the program started in each. Kept until the program has closed. */
+    const hopFolders = new Map();
+    const killGraceMs = opts.hopKillGraceMs ?? HOP_KILL_GRACE_MS;
     const calls = new Map();
     let hopsRunning = 0;
     let pending = 0;
@@ -2894,8 +2941,8 @@ export function startConnector(opts) {
     /** `hopTurn` is the turn the hop was opened under. The child runs, and makes every call, on that turn, whatever the main process has rolled to since. */
     async function runChild(hop, signal, hopTurn) {
         const dir = mkdtempSync(join(tmpdir(), "gilb-hop-"));
+        hopFolders.set(dir, undefined);
         const toolsFile = join(dir, "tools.json");
-        writeFileSync(toolsFile, JSON.stringify({ tools: hop.tools, userText }), { mode: 0o600 });
         const createdFile = join(dir, "created-vaults");
         const refusedFile = join(dir, "refused-sentences");
         const args = [selfFile, "--as", asMode, "--hop", hop.id, "--turn", hopTurn, "--agent", agent, "--origin", origin, "--hop-tools", toolsFile, "--hop-created", createdFile, "--hop-refused", refusedFile];
@@ -2941,26 +2988,58 @@ export function startConnector(opts) {
             report(first);
         };
         let plan;
+        let child;
         try {
+            writeFileSync(toolsFile, JSON.stringify({ tools: hop.tools, userText }), { mode: 0o600 });
             plan = await hopRunner.prepare({ hop, dir, nestedArgs: args, signal });
+            child = spawn(plan.command, plan.args, {
+                cwd: dir,
+                env: plan.env,
+                stdio: ["pipe", "pipe", "pipe"],
+                windowsHide: true,
+            });
         }
         catch (err) {
+            // Nothing runs in the folder, so nothing but this can remove it.
+            for (const file of plan?.cleanupFiles ?? [])
+                removeHopDir(file);
             removeHopDir(dir);
+            hopFolders.delete(dir);
             throw err;
         }
-        const child = spawn(plan.command, plan.args, {
-            cwd: dir,
-            env: plan.env,
-            stdio: ["pipe", "pipe", "pipe"],
-            windowsHide: true,
+        const cleanupFiles = plan.cleanupFiles ?? [];
+        hopFolders.set(dir, child);
+        let killTimer;
+        /** Stops the program: SIGTERM now, SIGKILL when it is still there after the grace time. The person's text goes at once. */
+        const stopChild = () => {
+            try {
+                rmSync(toolsFile, { force: true });
+            }
+            catch {
+                // The whole folder goes when the program has closed.
+            }
+            killHopProcess(child);
+            if (killTimer !== undefined)
+                return;
+            killTimer = setTimeout(() => {
+                if (child.exitCode === null && child.signalCode === null)
+                    child.kill("SIGKILL");
+            }, killGraceMs);
+            killTimer.unref();
+        };
+        // "close" also comes after a failed start ("error").
+        child.once("close", () => {
+            if (killTimer !== undefined)
+                clearTimeout(killTimer);
+            hopFolders.delete(dir);
         });
-        children.add(child);
+        children.set(child, stopChild);
         const stdin = child.stdin;
         const stdout = child.stdout;
         const stderrStream = child.stderr;
         if (!stdin || !stdout || !stderrStream) {
             children.delete(child);
-            killHopProcess(child);
+            stopChild();
             removeHopDir(dir, child);
             throw new Error(`Could not start ${hopRunner.name}: pipes were not available.`);
         }
@@ -2968,7 +3047,7 @@ export function startConnector(opts) {
         let stderr = "";
         const reader = hopRunner.newReader();
         const progress = { toolCalls: [] };
-        const onAbort = () => killHopProcess(child);
+        const onAbort = () => stopChild();
         if (signal.aborted)
             onAbort();
         else
@@ -2992,7 +3071,7 @@ export function startConnector(opts) {
                 catch {
                     continue;
                 }
-                reader.onEvent(event, progress, () => killHopProcess(child));
+                reader.onEvent(event, progress, stopChild);
             }
         });
         return await new Promise((resolve, reject) => {
@@ -3011,13 +3090,13 @@ export function startConnector(opts) {
                     fn();
                 }
                 finally {
-                    for (const file of plan.cleanupFiles ?? [])
+                    for (const file of cleanupFiles)
                         removeHopDir(file, child);
                     removeHopDir(dir, child);
                 }
             };
             timer = setTimeout(() => {
-                killHopProcess(child);
+                stopChild();
                 finish(() => reject(new HopTimeoutError(progress)));
             }, hopMaxOf(hop.role));
             // The child process keeps the loop alive. The timer must not, or a finished session would wait out the full limit.
@@ -4041,11 +4120,29 @@ export function startConnector(opts) {
                 return;
             stopped = true;
             inputEnded = true;
-            for (const child of children)
-                killHopProcess(child);
+            for (const stop of children.values())
+                stop();
             for (const ac of calls.values())
                 ac.abort();
             checkDone();
+        },
+        cleanUpNow() {
+            for (const [dir, child] of hopFolders) {
+                try {
+                    if (child && child.exitCode === null && child.signalCode === null)
+                        child.kill("SIGKILL");
+                }
+                catch {
+                    // Already gone.
+                }
+                try {
+                    rmSync(dir, { recursive: true, force: true });
+                }
+                catch {
+                    // The next start removes it (sweepOldHopFolders).
+                }
+            }
+            hopFolders.clear();
         },
     };
 }
@@ -5921,6 +6018,13 @@ async function main() {
     const stop = () => session.close();
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
+    // A closed terminal. Without a handler Node ends at once and the hand-off and its folder stay.
+    process.on("SIGHUP", stop);
+    // Every other end that Node reports, a crash too.
+    process.on("exit", () => session.cleanUpNow());
+    // A hand-off process has nothing to sweep: the connector that started it did.
+    if (cli.hopId === undefined)
+        sweepOldHopFolders();
     await session.done;
     process.exit(0);
 }

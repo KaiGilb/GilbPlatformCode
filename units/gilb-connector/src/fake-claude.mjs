@@ -2,7 +2,7 @@
 // A stand-in for the `claude` CLI, for the connector's hermetic tests.
 //   claude -p ... (prompt on stdin) -> stream-json on stdout
 // When --mcp-config names a stdio server, this speaks JSON-RPC to it and calls its first tool.
-// A prompt that contains WAITFOREVER stays running until SIGTERM (a hand-off that does not finish).
+// A prompt that contains WAITFOREVER stays running until SIGTERM (a hand-off that does not finish). With IGNORETERM it ignores SIGTERM too.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 
@@ -16,6 +16,8 @@ const log = (row) => logPath && fs.appendFileSync(logPath, JSON.stringify(row) +
 
 process.on("SIGTERM", () => {
   log({ event: "sigterm" });
+  // A program that ignores the polite stop: only SIGKILL ends it.
+  if (prompt.includes("IGNORETERM")) return;
   process.exit(143);
 });
 
