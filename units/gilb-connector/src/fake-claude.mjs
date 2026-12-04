@@ -42,19 +42,34 @@ async function run() {
     hasApiKey: Object.prototype.hasOwnProperty.call(process.env, "ANTHROPIC_API_KEY"),
     mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT ?? null,
     idleTimeout: process.env.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT ?? null,
+    cwd: process.cwd(),
+    envKeys: Object.keys(process.env),
+    env: { ...process.env },
   });
   const out = (row) => process.stdout.write(JSON.stringify(row) + "\n");
   const sessionId = arg("--session-id") ?? arg("--resume") ?? "";
   const apiKeySource = process.env.FAKE_API_KEY_SOURCE ?? "none";
-  out({
+  // FAKE_CLAUDE_INIT_TOOLS (a JSON array, or the text "omit") and FAKE_CLAUDE_INIT_SERVERS (a JSON array) shape the start message.
+  const initTools = process.env.FAKE_CLAUDE_INIT_TOOLS;
+  const initServers = process.env.FAKE_CLAUDE_INIT_SERVERS;
+  const init = {
     type: "system",
     subtype: "init",
     session_id: sessionId,
     model: "fake-model",
     apiKeySource,
-    tools: [],
-    mcp_servers: [{ name: "GilbPlatform", status: "connected" }],
-  });
+    tools: initTools === undefined || initTools === "omit" ? [] : JSON.parse(initTools),
+    mcp_servers: initServers === undefined ? [{ name: "GilbPlatform", status: "connected" }] : JSON.parse(initServers),
+  };
+  if (initTools === "omit") delete init.tools;
+  // FAKE_CLAUDE_NO_INIT=1 sends no start message at all.
+  if (process.env.FAKE_CLAUDE_NO_INIT !== "1") out(init);
+  // WEBFLOW: a script of steps from FAKE_CLAUDE_WEBFLOW, run against the MCP server (see runWebflow).
+  if (prompt.includes("WEBFLOW") && !assistantLines(prompt, sessionId)) {
+    const mcpFlow = JSON.parse(arg("--mcp-config") ?? "{}");
+    await runWebflow(mcpFlow.mcpServers && mcpFlow.mcpServers.GilbPlatform, JSON.parse(process.env.FAKE_CLAUDE_WEBFLOW ?? "[]"), out, sessionId);
+    return;
+  }
   // A prompt that names assistant messages emits them, then stays up so the parent can hit its time limit.
   const streamed = assistantLines(prompt, sessionId);
   if (streamed) {
@@ -74,6 +89,9 @@ async function run() {
   if (server && server.command) {
     text = await callFirstTool(server, prompt.includes("EACHTOOL"));
   }
+  // FINALTEXT:<text>ENDFINAL in the prompt replaces the closing text.
+  const finalAt = prompt.indexOf("FINALTEXT:");
+  if (finalAt >= 0 && prompt.indexOf("ENDFINAL", finalAt) > 0) text = prompt.slice(finalAt + "FINALTEXT:".length, prompt.indexOf("ENDFINAL", finalAt));
   // Opt-in for a hop whose tool ran and the run then failed. Default runs are unchanged.
   if (prompt.includes("FAILAFTERTOOL")) {
     out({ type: "result", subtype: "error", is_error: true, num_turns: 1, session_id: sessionId, result: "the hand-off broke after its tool" });
@@ -177,4 +195,110 @@ function callFirstTool(server, every = false) {
       }
     })();
   });
+}
+
+/**
+ * Steps: { search: { id, urls } } emits a WebSearch tool_use and its tool_result; { call: { name, arguments } } calls a tool on the MCP server and logs the answer;
+ * { read: file } logs a file of the run's folder, { write: { file, text } } writes one, { sleep: ms } waits;
+ * { user_result: { id, urls } } emits only the user event; { tool_use: name, id? } emits a tool_use of that name; { result: text } emits the result event and ends; { wait: true } stays up until SIGTERM.
+ */
+async function runWebflow(server, steps, out, sessionId) {
+  let rpc = null;
+  let nextId = 1;
+  let child = null;
+  const open = () =>
+    new Promise((resolve, reject) => {
+      child = spawn(server.command, server.args ?? [], { env: server.env ?? process.env, stdio: ["pipe", "pipe", "pipe"] });
+      const pending = new Map();
+      let buf = "";
+      child.stdout.on("data", (d) => {
+        buf += d;
+        let i;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i).trim();
+          buf = buf.slice(i + 1);
+          if (!line) continue;
+          try {
+            const msg = JSON.parse(line);
+            if (msg.id !== undefined && pending.has(String(msg.id))) {
+              pending.get(String(msg.id))(msg);
+              pending.delete(String(msg.id));
+            }
+          } catch {
+            // not a message
+          }
+        }
+      });
+      child.stderr.on("data", () => undefined);
+      child.on("error", reject);
+      child.stdin.on("error", () => undefined);
+      rpc = (method, params) =>
+        new Promise((res, rej) => {
+          const id = nextId++;
+          const timer = setTimeout(() => rej(new Error(`no answer to ${method}`)), 15000);
+          pending.set(String(id), (msg) => {
+            clearTimeout(timer);
+            res(msg);
+          });
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        });
+      rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "0" } }).then(() => {
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+        resolve();
+      }, reject);
+    });
+  if (server && server.command) await open();
+  const finish = async () => {
+    if (child) {
+      child.stdin.end();
+      await new Promise((res) => (child.exitCode !== null ? res() : child.on("close", res)));
+    }
+  };
+  for (const step of steps) {
+    if (step.search) {
+      const { id, urls } = step.search;
+      out({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id, name: "WebSearch", input: { query: "q" } }] }, session_id: sessionId });
+      out({
+        type: "user",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "results" }] },
+        tool_use_result: { results: [{ tool_use_id: id, content: urls.map((url) => ({ title: "t", url })) }, "a string entry"] },
+        session_id: sessionId,
+      });
+    } else if (step.call) {
+      const answer = await rpc("tools/call", { name: step.call.name, arguments: step.call.arguments });
+      const result = answer.result ?? { error: answer.error };
+      log({ event: "call", name: step.call.name, answer: result.content ? result.content.map((c) => c.text).join("\n") : JSON.stringify(result), isError: result.isError === true });
+    } else if (step.read) {
+      let text = null;
+      try {
+        text = fs.readFileSync(step.read, "utf8");
+      } catch {
+        // missing
+      }
+      log({ event: "read", file: step.read, text });
+    } else if (step.write) {
+      fs.writeFileSync(step.write.file, step.write.text);
+    } else if (step.sleep) {
+      await new Promise((res) => setTimeout(res, step.sleep));
+    } else if (step.user_result) {
+      const { id, urls } = step.user_result;
+      out({
+        type: "user",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "results" }] },
+        tool_use_result: { results: [{ tool_use_id: id, content: urls.map((url) => ({ title: "t", url })) }] },
+        session_id: sessionId,
+      });
+    } else if (step.tool_use) {
+      out({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: step.id ?? `tu-${nextId++}`, name: step.tool_use, input: {} }] }, session_id: sessionId });
+    } else if (step.result !== undefined) {
+      await finish();
+      out({ type: "result", subtype: "success", is_error: false, num_turns: 1, session_id: sessionId, result: step.result });
+      return;
+    } else if (step.wait) {
+      setInterval(() => {}, 1000);
+      return;
+    }
+  }
+  await finish();
+  out({ type: "result", subtype: "success", is_error: false, num_turns: 1, session_id: sessionId, result: "webflow done" });
 }
