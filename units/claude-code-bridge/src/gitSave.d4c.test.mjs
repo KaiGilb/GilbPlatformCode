@@ -1748,7 +1748,9 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
     const tmp = path.join(path.dirname(t.Ap), tmps[0]);
     expect(hashesTo(tmp, t.A)).toBe(true);
     expect(r.reason).toContain(t.A);
-    expect(r.reason).toContain(tmp);
+    // the temp file is named relative to the project (a refusal carries no absolute path)
+    expect(r.reason).toContain(path.relative(t.proj, tmp).split(path.sep).join("/"));
+    expect(r.reason).not.toContain(t.d);
     expect(r.reason).toContain("nothing was saved");
     expect(r.reason).toContain("the branch was not moved");
     expect(r.reason.trim()).toMatch(/\.$/);
@@ -1812,7 +1814,9 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
     const tmp = path.join(path.dirname(t.Ap), tmps[0]);
     expect(hashesTo(tmp, t.A)).toBe(true);
     expect(r.reason).toContain(t.A);
-    expect(r.reason).toContain(tmp);
+    // the temp file is named relative to the project (a refusal carries no absolute path)
+    expect(r.reason).toContain(path.relative(t.proj, tmp).split(path.sep).join("/"));
+    expect(r.reason).not.toContain(t.d);
     expect(r.reason).toContain("do not run git gc or prune");
     expect(r.reason).not.toContain("in a pack");
     expect(r.reason.trim()).toMatch(/\.$/);

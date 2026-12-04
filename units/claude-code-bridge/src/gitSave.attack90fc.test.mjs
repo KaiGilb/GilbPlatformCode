@@ -647,7 +647,7 @@ describe("F3: the memory of a git that may still run is keyed by the git dir's i
 
 describe("F6: the refusal for a hard link in an undeletable leftover names the file and the way out", () => {
   const dead = spawnSync(process.execPath, ["-e", ""]).pid; // a pid of a process that has ended
-  it.skipIf(!posix || process.getuid?.() === 0)("names the whole path and says to delete the file", async () => {
+  it.skipIf(!posix || process.getuid?.() === 0)("names the path (relative to the project) and says to delete the file", async () => {
     const t = await project();
     const q = path.join(t.proj, ".git", `gilb-bridge-q-${dead}-deadbeef`);
     const xx = path.join(q, "ab");
@@ -659,7 +659,9 @@ describe("F6: the refusal for a hard link in an undeletable leftover names the f
       t.write("b.txt", "b\n");
       const r = await t.save();
       expect(r.ok).toBe(false);
-      expect(r.reason).toContain(path.join(xx, "cdef"));
+      // relative to the project: a refusal carries no absolute path
+      expect(r.reason).toContain(path.relative(t.proj, path.join(xx, "cdef")).split(path.sep).join("/"));
+      expect(r.reason).not.toContain(t.d);
       expect(r.reason).toContain("Delete this file, then save again.");
     } finally {
       fs.chmodSync(xx, 0o700);
