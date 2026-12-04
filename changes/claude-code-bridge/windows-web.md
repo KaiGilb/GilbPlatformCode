@@ -1,7 +1,7 @@
 ---
 unit: claude-code-bridge
 kind: feature
-audience: user
+audience: developer
 breaking: false
 action: none
 pr: 0
