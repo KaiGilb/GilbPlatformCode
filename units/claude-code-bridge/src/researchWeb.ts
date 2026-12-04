@@ -872,12 +872,44 @@ export class RollingCopyGuard {
     this.current = new BriefCopyGuard(maxHashes);
     this.previous = new BriefCopyGuard(maxHashes);
   }
+  /**
+   * A long text is cut into pieces of at most about rotateAt / 2 hashes (a piece of w words makes w - 5 hashes, so a piece is rotateAt / 2 + 5 words), consecutive pieces
+   * overlapping by 5 words, so every six-word run of the text lies inside one piece. The guard rotates between pieces: one huge answer can never fill a generation
+   * (which would make check say "full" for the whole pairing). The cut is on whitespace; a piece is its words joined with single spaces.
+   */
   remember(text: string): void {
+    try {
+      const perPiece = Math.max(BRIEF_WORD_RUN, Math.floor(this.rotateAt / 2) + (BRIEF_WORD_RUN - 1));
+      const tokens = text.split(/\s+/).filter(Boolean);
+      const count = tokens.map((t) => briefWords(t).length);
+      let start = 0;
+      while (start < tokens.length) {
+        let end = start;
+        let words = 0;
+        while (end < tokens.length && (end === start || words + count[end]! <= perPiece)) {
+          words += count[end]!;
+          end++;
+        }
+        this.rememberPiece(tokens.slice(start, end).join(" "));
+        if (end >= tokens.length) break;
+        let next = end;
+        let overlap = 0;
+        while (next > start + 1 && overlap < BRIEF_WORD_RUN - 1) {
+          next--;
+          overlap += count[next]!;
+        }
+        start = next;
+      }
+    } catch {
+      // remember never throws
+    }
+  }
+  private rememberPiece(piece: string): void {
     if (this.current.size >= this.rotateAt) {
       this.previous = this.current;
       this.current = new BriefCopyGuard(this.maxHashes);
     }
-    this.current.remember(text);
+    this.current.remember(piece);
   }
   check(brief: ResearchBrief): BriefVerdict {
     const a = this.current.check(brief);

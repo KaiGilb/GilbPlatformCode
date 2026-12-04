@@ -45,4 +45,20 @@ describe("RollingCopyGuard", () => {
     }
     expect(g.check(brief("A plain question about public tariffs")).ok).toBe(true);
   });
+  it("one huge answer never fills a generation: 200 words at rotateAt 10 / maxHashes 20 never give rule full, and a run from its last 20 words is refused", () => {
+    const g = new RollingCopyGuard(10, 20);
+    const huge = Array.from({ length: 200 }, (_, i) => `hw${i}z`).join(" ");
+    g.remember(huge);
+    const all = huge.split(" ");
+    const lastRun = all.slice(194, 200).join(" ");
+    const v = g.check(brief(`Tell me about ${lastRun} please`));
+    expect(v.ok).toBe(false);
+    expect(v.rule).toBe("copied");
+    const nearEnd = all.slice(182, 188).join(" "); // inside the last 20 words
+    const v2 = g.check(brief(`Tell me about ${nearEnd} please`));
+    expect(v2.ok).toBe(false);
+    expect(v2.rule).toBe("copied");
+    const plain = g.check(brief("A plain question about public tariffs in Europe"));
+    expect(plain.ok).toBe(true);
+  });
 });
