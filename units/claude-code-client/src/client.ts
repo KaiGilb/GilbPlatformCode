@@ -62,6 +62,35 @@ export type BridgeUpdateResult =
   | { updated: true; from: string; to: string; restart: "automatic" | "manual"; cameBack: boolean };
 
 /** What `/v1/hello` says about self-update (bridge 0.3.16). */
+/** One window of the Claude plan's limit (from the bridge, which read it from the CLI). `utilization` is the fraction used (0..1), `resetsAt` Unix seconds. */
+export interface PlanLimitWindow { name: string; utilization: number; resetsAt: number; status: "allowed" | "allowed_warning" | "rejected"; surpassedThreshold?: number }
+/** The latest plan limits the bridge read (bridge after 0.5.6). `seenAt` is when the bridge read them (ISO time). */
+export interface PlanLimits { status: "allowed" | "allowed_warning" | "rejected"; rateLimitType?: string; isUsingOverage?: boolean; windows: PlanLimitWindow[]; seenAt: string }
+const LIMIT_STATUS = ["allowed", "allowed_warning", "rejected"] as const;
+const LIMIT_NAME_RE = /^[a-z0-9_]{1,40}$/;
+const isUnit = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
+const isLimitStatus = (v: unknown): v is PlanLimits["status"] => typeof v === "string" && (LIMIT_STATUS as readonly string[]).includes(v);
+/** A reading the page may show, or null. Numbers in range, known statuses, window names of lower-case letters, digits and "_"; every other key is dropped; a bad window is left out; no good window means null. */
+export function parsePlanLimits(v: unknown): PlanLimits | null {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  if (!isLimitStatus(o.status) || typeof o.seenAt !== "string" || o.seenAt.length > 40 || !Number.isFinite(Date.parse(o.seenAt)) || !Array.isArray(o.windows)) return null;
+  const windows: PlanLimitWindow[] = [];
+  for (const w of o.windows.slice(0, 8)) {
+    if (w === null || typeof w !== "object") continue;
+    const x = w as Record<string, unknown>;
+    if (typeof x.name !== "string" || !LIMIT_NAME_RE.test(x.name) || !isUnit(x.utilization) || typeof x.resetsAt !== "number" || !Number.isInteger(x.resetsAt) || x.resetsAt < 1_000_000_000 || x.resetsAt > 40_000_000_000 || !isLimitStatus(x.status)) continue;
+    windows.push({ name: x.name, utilization: x.utilization, resetsAt: x.resetsAt, status: x.status, ...(isUnit(x.surpassedThreshold) ? { surpassedThreshold: x.surpassedThreshold } : {}) });
+  }
+  if (windows.length === 0) return null;
+  return {
+    status: o.status,
+    ...(typeof o.rateLimitType === "string" && LIMIT_NAME_RE.test(o.rateLimitType) ? { rateLimitType: o.rateLimitType } : {}),
+    ...(typeof o.isUsingOverage === "boolean" ? { isUsingOverage: o.isUsingOverage } : {}),
+    windows,
+    seenAt: o.seenAt,
+  };
+}
 export interface BridgeUpdateInfo { supported: boolean; supervised: boolean; canWrite: boolean; busy: boolean }
 
 /** The bridge refused a code turn because one is already running in that project (HTTP 429, code CodeTurnRunning). Its text is the bridge's own sentence. */
@@ -335,6 +364,8 @@ export type ClaudeCodeStreamEvent =
   // The agent's own estimate of the time until it needs the person, sent during a turn (client 0.4.0, bridge 0.4.0; any mode).
   // Only the top turn sends it; a malformed one is dropped, never thrown.
   | { event: "time_left"; data: { value: TimeValue } }
+  // The latest plan limits the bridge read from the CLI (bridge after 0.5.6, any mode). Only the top turn passes it; a malformed one is dropped, never thrown.
+  | { event: "rate_limits"; data: { limits: PlanLimits } }
   | { event: "approval_request"; data: ApprovalRequest }
   | { event: "approval_done"; data: { id: string; allow: boolean; scope?: ApprovalScope } }
   // Live turns only (`live: true`, or attachTurn). Each carries the `turnId`; a malformed one is dropped, never thrown.
@@ -614,7 +645,7 @@ export interface ClaudeCodeClient {
   /** True when a bridge answers on this computer. Does not need the secret. */
   probe(): Promise<boolean>;
   /** The same check as probe(), plus the build `/v1/hello` reports. An older bridge sends none, so `build` is null. */
-  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; liveTurns?: true; toolClaims?: true; webHop?: 1; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true }>;
+  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; liveTurns?: true; toolClaims?: true; webHop?: 1; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true; limits?: PlanLimits }>;
   /**
    * Updates the bridge from the app (`POST /v1/update`, bridge 0.3.16; needs the pairing; goes through the relay when open).
    * `{ check: true }` only asks: `{ check, current, latest, available }`. Otherwise the bridge downloads, checks our signature and
@@ -1758,6 +1789,10 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         // The agent's own estimate (bridge 0.4.0), any mode. Only the person's own turn passes it on: a hand-off's nested turn
         // (`announceStart` false) drops it. Only a valid `value` goes on, and only `value`: no other key, so no text can travel here.
         if (announceStart && isTimeValue(data.value)) opts.onEvent?.({ event: "time_left", data: { value: data.value } });
+      } else if (ev.event === "rate_limits") {
+        // The plan limits (bridge after 0.5.6). Only the person's own turn passes them on, and only the parsed fields.
+        const limits = parsePlanLimits(data.limits);
+        if (announceStart && limits) opts.onEvent?.({ event: "rate_limits", data: { limits } });
       } else if (ev.event === "message") {
         if (data.budgetSpent === true) {
           spent = true;
@@ -2483,7 +2518,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         const conn = client.load();
         const res = await bridgeRequest("/v1/hello", { method: "GET", ...(conn ? { headers: { "x-bridge-secret": conn.secret } } : {}) });
         if (!res.ok) return { reachable: false, build: null, codeTurns: false, workspace: false, codeMode: null, access: null };
-        const body = (await res.json()) as { bridge?: unknown; build?: unknown; codeTurns?: unknown; workspace?: unknown; codeMode?: unknown; access?: unknown; options?: unknown; update?: unknown; openFolder?: unknown; liveTurns?: unknown; toolClaims?: unknown; webHop?: unknown; accessChangeable?: unknown; accessSource?: unknown; accessSaveFailed?: unknown };
+        const body = (await res.json()) as { bridge?: unknown; build?: unknown; codeTurns?: unknown; workspace?: unknown; codeMode?: unknown; access?: unknown; options?: unknown; update?: unknown; openFolder?: unknown; liveTurns?: unknown; toolClaims?: unknown; webHop?: unknown; accessChangeable?: unknown; accessSource?: unknown; accessSaveFailed?: unknown; limits?: unknown };
         // Self-update (bridge 0.3.16): four booleans, or absent (an older bridge).
         const up = body.update && typeof body.update === "object" ? (body.update as Record<string, unknown>) : null;
         const update = up && typeof up.supported === "boolean" && typeof up.supervised === "boolean" && typeof up.canWrite === "boolean" && typeof up.busy === "boolean" ? { supported: up.supported, supervised: up.supervised, canWrite: up.canWrite, busy: up.busy } : null;
@@ -2524,6 +2559,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           ...(body.accessChangeable === true ? { accessChangeable: true as const } : {}),
           // Bridge 0.3.19: only a literal true: "folder" could not be saved on this computer, so code turns are stopped.
           ...(body.accessSaveFailed === true ? { accessSaveFailed: true as const } : {}),
+          // The plan limits the bridge last read from the CLI (bridge after 0.5.6): kept only when valid; an older bridge sends none.
+          ...(parsePlanLimits(body.limits) ? { limits: parsePlanLimits(body.limits)! } : {}),
           ...(body.accessSource === "flag" || body.accessSource === "file" || body.accessSource === "default" ? { accessSource: body.accessSource } : {}),
           // Present only when the bridge (0.3.5 and later) says what the page may choose.
           // `options` is also returned when the hello has only `web` or `approvals`: models and efforts are then empty.

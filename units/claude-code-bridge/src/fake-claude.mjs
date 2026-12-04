@@ -124,6 +124,16 @@ process.stdin.on("end", async () => {
     process.stdout.write(JSON.stringify(bad));
     return;
   }
+  // RATELIMITS: three rate_limit_event lines the real CLI shape (a valid one with ids and unknown keys, a broken line, a valid-JSON one with an out-of-range value), then a second valid one with an extra window name.
+  if (prompt.includes("RATELIMITS")) {
+    out(makeInit());
+    out({ type: "rate_limit_event", rate_limit_info: { status: "allowed", resetsAt: 1795312800, rateLimitType: "seven_day", overageStatus: "rejected", overageDisabledReason: "org_level_disabled", isUsingOverage: false, unifiedWindows: { seven_day: { utilization: 0.1, resetsAt: 1795312800, status: "allowed" } } }, uuid: "UUID-LEAK-1", session_id: "SESSION-LEAK-1" });
+    process.stdout.write('{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"seven_day":{"utiliz\n');
+    out({ type: "rate_limit_event", rate_limit_info: { status: "allowed", isUsingOverage: false, unifiedWindows: { seven_day: { utilization: 7, resetsAt: "soon", status: "allowed" } } }, uuid: "UUID-LEAK-2", session_id: "SESSION-LEAK-2" });
+    out({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", resetsAt: 1795312800, rateLimitType: "seven_day", utilization: 0.63, surpassedThreshold: 0.5, isUsingOverage: false, overageDisabledReason: "x", unifiedWindows: { seven_day: { utilization: 0.63, resetsAt: 1795312800, status: "allowed_warning", surpassedThreshold: 0.5, secret: "S" }, five_hour: { utilization: 0.2, resetsAt: 1795000000, status: "allowed" }, weekly_opus: { utilization: 0.5, resetsAt: 1795312800, status: "allowed" }, "bad name!": { utilization: 0.5, resetsAt: 1795312800, status: "allowed" } } }, uuid: "UUID-LEAK-3", session_id: "SESSION-LEAK-3" });
+    answer("limits done");
+    return;
+  }
   if (prompt.includes("NOISELINE")) {
     out(makeInit());
     process.stdout.write("not json at all\n");

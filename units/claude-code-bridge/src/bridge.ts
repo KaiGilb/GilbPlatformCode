@@ -263,6 +263,8 @@ interface ClaudeEvent {
   parent_tool_use_id?: unknown;
   /** Per-model token counts on a `result` line. Only the fields named here are read. */
   modelUsage?: Record<string, ModelUsageCounts>;
+  /** A `rate_limit_event` line: the plan's limit windows. Read only through sanitizeRateLimit. */
+  rate_limit_info?: unknown;
 }
 /** The counts a `modelUsage` entry may carry. Anything else on the entry is ignored. */
 interface ModelUsageCounts {
@@ -273,6 +275,44 @@ interface ModelUsageCounts {
   contextWindow?: unknown;
 }
 /** A count the page may be shown: a finite integer from 0 to 1e9. Anything else is left out. */
+/** One plan limit window the page may be shown (GZ1). */
+export interface LimitWindow { name: string; utilization: number; resetsAt: number; status: LimitStatus; surpassedThreshold?: number }
+export type LimitStatus = "allowed" | "allowed_warning" | "rejected";
+/** The latest limits the CLI printed: only these fields ever leave the bridge. `seenAt` is when the bridge read them (ISO). */
+export interface PlanLimits { status: LimitStatus; rateLimitType?: string; isUsingOverage?: boolean; windows: LimitWindow[]; seenAt: string }
+const LIMIT_STATUSES: readonly string[] = ["allowed", "allowed_warning", "rejected"];
+const LIMIT_NAME = /^[a-z0-9_]{1,40}$/;
+const LIMIT_MAX_WINDOWS = 8;
+const unit = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
+/**
+ * The CLI's `rate_limit_info`, cut down to what the page shows. A number must be in range, a status one of the three known, a window name
+ * lower-case letters, digits and "_" (up to 40). Unknown keys are dropped (so no id, no uuid, no overage reason travels); a window that
+ * fails is left out; a line with a bad top-level status or with no valid window is dropped as a whole (null).
+ */
+export function sanitizeRateLimit(info: unknown, seenAt: string): PlanLimits | null {
+  if (info === null || typeof info !== "object" || Array.isArray(info)) return null;
+  const i = info as Record<string, unknown>;
+  if (typeof i.status !== "string" || !LIMIT_STATUSES.includes(i.status)) return null;
+  const uw = i.unifiedWindows;
+  if (uw === null || typeof uw !== "object" || Array.isArray(uw)) return null;
+  const windows: LimitWindow[] = [];
+  for (const [name, w] of Object.entries(uw as Record<string, unknown>)) {
+    if (windows.length >= LIMIT_MAX_WINDOWS) break;
+    if (!LIMIT_NAME.test(name) || w === null || typeof w !== "object" || Array.isArray(w)) continue;
+    const x = w as Record<string, unknown>;
+    if (!unit(x.utilization) || typeof x.resetsAt !== "number" || !Number.isInteger(x.resetsAt) || x.resetsAt < 1_000_000_000 || x.resetsAt > 40_000_000_000) continue;
+    if (typeof x.status !== "string" || !LIMIT_STATUSES.includes(x.status)) continue;
+    windows.push({ name, utilization: x.utilization, resetsAt: x.resetsAt, status: x.status as LimitStatus, ...(unit(x.surpassedThreshold) ? { surpassedThreshold: x.surpassedThreshold } : {}) });
+  }
+  if (windows.length === 0) return null;
+  return {
+    status: i.status as LimitStatus,
+    ...(typeof i.rateLimitType === "string" && LIMIT_NAME.test(i.rateLimitType) ? { rateLimitType: i.rateLimitType } : {}),
+    ...(typeof i.isUsingOverage === "boolean" ? { isUsingOverage: i.isUsingOverage } : {}),
+    windows,
+    seenAt,
+  };
+}
 const USAGE_MAX = 1_000_000_000;
 function usageCount(v: unknown): number | undefined {
   if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > USAGE_MAX) return undefined;
@@ -3945,6 +3985,24 @@ export function createBridge(opts: BridgeOptions = {}) {
       return "";
     }
   };
+  /** The latest valid plan limits any turn's CLI printed since this bridge started (GZ1). Read by the paired hello; sent to the page as `rate_limits`. */
+  let latestLimits: PlanLimits | null = null;
+  const limitsSentJson = new WeakMap<Turn, string>();
+  function noteRateLimit(turn: Turn, ev: ClaudeEvent) {
+    try {
+      const got = sanitizeRateLimit(ev.rate_limit_info, new Date().toISOString());
+      if (!got) return;
+      latestLimits = got;
+      if (turn.parent) return; // a hand-off's nested turn only keeps it
+      const { seenAt: _seen, ...content } = got;
+      const json = JSON.stringify(content);
+      if (limitsSentJson.get(turn) === json) return; // the CLI repeats the same reading: tell the page once per change
+      limitsSentJson.set(turn, json);
+      turn.send("rate_limits", { limits: got });
+    } catch {
+      /* the gauge is a convenience: nothing is sent and the turn goes on */
+    }
+  }
   let workspace: { path: string; name: string; id: string } | null = null;
   /**
    * Code mode is off while a folder IS saved: why (a fixed code), a path-free sentence, and since when.
@@ -5971,6 +6029,8 @@ export function createBridge(opts: BridgeOptions = {}) {
             const step = stepUsage(ev, model);
             if (step) lastStep = step;
           }
+          // Only after an init that proved the subscription, like the answer.
+          if (ev.type === "rate_limit_event" && initOk && !refused) noteRateLimit(turn, ev);
           if (ev.type === "system" && ev.subtype === "init") {
             initCount += 1; // 1 is the first init of this child, even when a later one is the one that is refused
             const later = sawInit;
@@ -7428,7 +7488,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // The next use after code mode was switched off: check the saved folder again (a paired caller only, so an unpaired hello does no work on disk).
       if (paired) recheckSavedFolder();
       return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
-  ...(hasSecret(req, origin) ? { update: await updateHello(), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
+  ...(hasSecret(req, origin) ? { update: await updateHello(), ...(latestLimits ? { limits: latestLimits } : {}), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
     }
     if (req.method === "POST" && url.pathname === "/v1/pair") {
       if (pairLockLevel > 0 && now() - pairLastFailureAt >= PAIR_LOCK_DECAY_MS) pairLockLevel = 0;
