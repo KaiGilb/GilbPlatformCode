@@ -12,7 +12,7 @@ const connectorText = fs.readFileSync(connectorFile, "utf8");
 const bridgeText = fs.readFileSync(bridgeFile, "utf8");
 
 const NAMES = [
-  "parseBriefArgs", "BriefCopyGuard", "briefHash", "briefNormalise", "briefFoldLetters", "briefSwapDigits", "briefFold", "briefWordsOf", "briefNumbers", "briefCodeWords", "briefHosts", "isForbiddenAddress", "checkPageAddress", "sameSearchAddress", "pinnedLookup", "openPage",
+  "parseBriefArgs", "BriefCopyGuard", "briefHash", "briefNormalise", "briefFoldLetters", "briefSwapDigits", "briefFold", "briefWordsOf", "briefNumbers", "briefCodeWords", "briefHosts", "briefIsFree", "briefLooksRandom", "briefAnswerHosts", "briefPrivateIp", "briefScriptOf", "briefMixedScript", "isForbiddenAddress", "checkPageAddress", "sameSearchAddress", "pinnedLookup", "openPage",
   "pageHtmlToText", "PageStore", "openPageInRun", "checkOneFinding", "checkFindings", "FindingsSlot", "saveFindingsReply", "findingsForChat", "searchResultAddresses",
 ];
 
@@ -31,10 +31,10 @@ function declaration(text, name) {
 const connectorHasResearch = connectorText.includes("RESEARCH_TOOL_NAME");
 
 describe("researchWeb.ts against the connector", () => {
-  it("carries the fffc8f28 comment at the top", () => {
-    expect(bridgeText.startsWith("// Copied from units/gilb-connector/src/connector.ts at fffc8f28 (research hand-off, release A, stricter brief check, no https to http redirect). Keep in step: researchWebDrift.test.mjs compares the two.")).toBe(true);
-    expect(bridgeText.split("\n")[0]).toContain("fffc8f28");
-    expect(bridgeText.split("\n")[0]).not.toContain("04d6a6ac");
+  it("carries the ba529774 comment at the top", () => {
+    expect(bridgeText.startsWith("// Copied from units/gilb-connector/src/connector.ts at ba529774 (research hand-off, release A, R6 brief check: fewer wrong refusals, script mixing, non-ASCII digits). Keep in step: researchWebDrift.test.mjs compares the two.")).toBe(true);
+    expect(bridgeText.split("\n")[0]).toContain("ba529774");
+    expect(bridgeText.split("\n")[0]).not.toContain("fffc8f28");
   });
   it("finds every name in the bridge copy", () => {
     for (const name of NAMES) expect(declaration(bridgeText, name), name).not.toBeNull();

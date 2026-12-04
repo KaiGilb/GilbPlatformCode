@@ -77,4 +77,14 @@ describe("RollingCopyGuard", () => {
     for (let i = 0; i < 50; i++) g.remember(Array.from({ length: 40 }, (_, k) => `ab${i}${k}cd${letters(k)}`).join(" "));
     expect(g.check(brief("A plain question about public tariffs in Europe")).ok).toBe(true);
   });
+  it("answers made only of hosts, numbers and joined number groups never give rule full (R6 stored forms)", () => {
+    const g = new RollingCopyGuard(60, 120);
+    for (let i = 0; i < 50; i++) {
+      const parts = [];
+      for (let k = 0; k < 40; k++) parts.push(k % 3 === 0 ? `https://${letters(i)}${letters(k)}.example.test:8${k}/x` : k % 3 === 1 ? `${4000 + i * 40 + k}-${5000 + k}` : `${1 + (k % 9)}.${100 + k}`);
+      g.remember(parts.join(" "));
+    }
+    const v = g.check(brief("A plain question about public tariffs in Europe"));
+    expect(v.ok).toBe(true);
+  });
 });
