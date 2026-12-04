@@ -403,6 +403,29 @@ describe("Redirect", () => {
     expect(res.error).toBe("Too many redirects.");
     expect(r.lookupCalls.length).toBe(2);
   });
+  it("refuses a redirect from an https page to an http address, with a plain reason", async () => {
+    const r = await rig(to("http://www.example.net/plain"));
+    const res = await r.open(START);
+    expect(res).toEqual({ ok: false, error: "The page sent the reader from a secure address (https) to an unsecure one (http), so it was not followed." });
+    expect(r.transportCalls.length).toBe(1);
+  });
+  it("still follows http to https and https to https", async () => {
+    const up = await rig((req, res) => {
+      if (req.url === "/p0") {
+        res.writeHead(302, { location: "https://www.example.org/p1" });
+        res.end();
+      } else {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("secure");
+      }
+    });
+    const res = await up.open("http://www.example.org/p0");
+    expect(res.ok).toBe(true);
+    expect(res.text).toBe("secure");
+    expect(res.address).toBe("https://www.example.org/p1");
+    const same = await rig(chain(1, "same"));
+    expect((await same.open(START)).ok).toBe(true);
+  });
 });
 
 describe("Status", () => {

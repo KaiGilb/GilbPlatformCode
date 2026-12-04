@@ -4,8 +4,18 @@ import { describe, expect, it } from "vitest";
 import { RollingCopyGuard } from "../bridge/bridge.mjs";
 
 const brief = (question) => ({ question, purpose: "general background" });
-/** n distinct words, w<tag>x0 ... */
-const words = (tag, n) => Array.from({ length: n }, (_, i) => `${tag}word${i}`).join(" ");
+/** The index as letters only (a, b, ... z, ba, bb ...): a word with a digit is a code token to the guard since fffc8f28, and would be refused as "code". */
+const letters = (i) => {
+  let out = "";
+  let n = i;
+  do {
+    out = String.fromCharCode(97 + (n % 26)) + out;
+    n = Math.floor(n / 26);
+  } while (n > 0);
+  return out;
+};
+/** n distinct words, <tag>word<letters> ... */
+const words = (tag, n) => Array.from({ length: n }, (_, i) => `${tag}word${letters(i)}`).join(" ");
 
 describe("RollingCopyGuard", () => {
   it("refuses a brief that copies 6 words of a remembered 40-word text, rule copied", () => {
@@ -20,14 +30,15 @@ describe("RollingCopyGuard", () => {
   });
 
   it("keeps the previous generation after one rotation and drops it after two (the stated limit)", () => {
-    const g = new RollingCopyGuard(10, 20);
-    const a = words("aaa", 8); // 3 hashes
+    // A generation's load is its run hashes plus its single-word hashes: a text of w distinct words is (w - 5) + w.
+    const g = new RollingCopyGuard(30, 60);
+    const a = words("aaa", 8); // 3 runs + 8 words = 11
     g.remember(a);
     const copiedA = a.split(" ").slice(0, 6).join(" ");
     const askA = () => g.check(brief(`Tell me about ${copiedA} please`));
     expect(askA().ok).toBe(false);
-    // fill the current generation to the rotation threshold (10 hashes), then one more remember rotates once
-    g.remember(words("bbb", 14)); // +9 -> 12 hashes in current
+    // fill the current generation to the rotation threshold (30), then one more remember rotates once
+    g.remember(words("bbb", 14)); // +23 -> 34 in current
     expect(askA().ok).toBe(false);
     g.remember(words("ccc", 8)); // rotation 1: A's generation becomes previous
     expect(askA().ok).toBe(false);
@@ -37,7 +48,7 @@ describe("RollingCopyGuard", () => {
   });
 
   it("never returns rule full, even after 1000 remembers at tiny size", () => {
-    const g = new RollingCopyGuard(10, 20);
+    const g = new RollingCopyGuard(60, 120);
     for (let i = 0; i < 1000; i++) {
       g.remember(words(`t${i}`, 8));
       const v = g.check(brief(`A question number ${i} about public tariffs`));
@@ -45,9 +56,9 @@ describe("RollingCopyGuard", () => {
     }
     expect(g.check(brief("A plain question about public tariffs")).ok).toBe(true);
   });
-  it("one huge answer never fills a generation: 200 words at rotateAt 10 / maxHashes 20 never give rule full, and a run from its last 20 words is refused", () => {
-    const g = new RollingCopyGuard(10, 20);
-    const huge = Array.from({ length: 200 }, (_, i) => `hw${i}z`).join(" ");
+  it("one huge answer never fills a generation: 200 words at rotateAt 60 / maxHashes 120 never give rule full, and a run from its last 20 words is refused", () => {
+    const g = new RollingCopyGuard(60, 120);
+    const huge = Array.from({ length: 200 }, (_, i) => `hw${letters(i)}z`).join(" ");
     g.remember(huge);
     const all = huge.split(" ");
     const lastRun = all.slice(194, 200).join(" ");
@@ -60,5 +71,10 @@ describe("RollingCopyGuard", () => {
     expect(v2.rule).toBe("copied");
     const plain = g.check(brief("A plain question about public tariffs in Europe"));
     expect(plain.ok).toBe(true);
+  });
+  it("answers made only of code tokens (the most hashes per word) never give rule full", () => {
+    const g = new RollingCopyGuard(60, 120);
+    for (let i = 0; i < 50; i++) g.remember(Array.from({ length: 40 }, (_, k) => `ab${i}${k}cd${letters(k)}`).join(" "));
+    expect(g.check(brief("A plain question about public tariffs in Europe")).ok).toBe(true);
   });
 });

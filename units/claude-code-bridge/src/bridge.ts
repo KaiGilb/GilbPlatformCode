@@ -59,13 +59,13 @@ import type { SignOps } from "./signBook.js";
 import type { SignCommitConfig } from "./signCommit.js";
 import { injectBridge, normalizeOrigin } from "./bridgeInject.js";
 import { RENDER_PDF_TOOL, renderPdf, renderPdfDescription, renderPdfSchema } from "./renderPdf.js";
-import { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX } from "./researchWeb.js";
+import { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX } from "./researchWeb.js";
 import type { OpenPageDeps, ResearchBrief } from "./researchWeb.js";
 import { createNonceCache, relayWindowCheck, relayProof, releaseFor } from "./releaseAuthority.js";
 import type { ReleasePairing, ReleaseReq, ReleaseResult, ReleaseWho } from "./releaseAuthority.js";
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 // research hand-off logic (src/researchWeb.ts): re-exported for the tests
-export { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX };
+export { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX };
 export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
 
 /** What the code reads from a caught error (Node errors carry `code`; our own body errors carry `status`). */
@@ -2628,6 +2628,14 @@ const MAX_CANCELLED_KEPT = 256;
 const HAND_OFF_TOOLS = new Set(["run_named_role", "ask_agent_concept", RESEARCH_TOOL_NAME]);
 // The research web turn (Agents.Internet B2): the connector's hand-off limit for a role that is not on its long list (HOP_MAX_MS_DEFAULT there).
 export const WEB_MAX_MS = 15 * 60 * 1000;
+/**
+ * The time-limit paragraph the bridge appends to a research web turn's prompt (the connector's hopWebTimeLimitParagraph, without its "Hand-off clock" sentence: the bridge
+ * writes no such line into tool answers). The web run has no vault and no standard's steps, so it saves its findings and stops.
+ */
+export function webTimeLimitParagraph(maxMs: number): string {
+  const minutes = Math.max(1, Math.round(maxMs / 60000));
+  return `\n\nTime limit. You have up to ${minutes} minutes. If you cannot finish in time, save the findings you have with save_findings and stop.`;
+}
 /** Claude Code's names for the three tools a web turn may have: its own WebSearch and the two the bridge serves on the turn's MCP server `gilb`. */
 const WEB_RUN_TOOLS: ReadonlySet<string> = new Set(["WebSearch", "mcp__gilb__open_page", "mcp__gilb__save_findings"]);
 const WEB_STOP_ERROR = "The web search could not start safely, so it was stopped.";
@@ -5658,7 +5666,11 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (ev.type === "assistant") {
         for (const b of content) {
           if (!isRec(b) || b.type !== "tool_use") continue;
-          if (typeof b.name !== "string" || !WEB_RUN_TOOLS.has(b.name)) return "refuse";
+          if (typeof b.name !== "string" || !WEB_RUN_TOOLS.has(b.name)) {
+            // One line: the turn and the tool's name, the way the connector's logWebStopped writes it. Never the tool's input.
+            try { log(`research run ${turn.id.slice(0, 40)} stopped: tool ${typeof b.name === "string" ? cleanForLog(b.name).slice(0, 80) : "?"} is not one of the three`); } catch { /* a line that cannot be written adds nothing */ }
+            return "refuse";
+          }
           if (b.name !== "WebSearch") continue;
           if (typeof b.id === "string" && web.searchIds.size < 1000) web.searchIds.add(b.id);
           const query = isRec(b.input) && typeof b.input.query === "string" ? b.input.query : "";
@@ -6427,13 +6439,14 @@ export function createBridge(opts: BridgeOptions = {}) {
       // A resumed session already holds the thread. A new one is given the earlier turns as text.
       const history = !parent && typeof body.history === "string" ? body.history.slice(0, 60000) : "";
       const freshPrompt = history ? `Earlier in this conversation:\n${history}\n\nThe person's new message:\n${prompt}` : prompt;
+      const webLimit = turn.web ? webTimeLimitParagraph(webMaxMs) : "";
       let sessionId = resumeId || crypto.randomUUID();
-      let out = await runClaude(turn, { sessionId, resume: Boolean(resumeId) }, resumeId ? prompt : freshPrompt, onResult);
+      let out = await runClaude(turn, { sessionId, resume: Boolean(resumeId) }, resumeId ? prompt : `${freshPrompt}${webLimit}`, onResult);
       // A turn the bridge itself refused is not retried: a retry would hide the true reason and run Claude Code again after a safety refusal.
       if (resumeId && (out.error || out.result?.num_turns === 0) && !out.apiKeyRefused && !out.bridgeRefused && !turn.closed && !turn.cancelRequested) {
         // The session is gone (different folder, cleaned up): start a new one with the thread as text.
         sessionId = crypto.randomUUID();
-        out = await runClaude(turn, { sessionId, resume: false }, freshPrompt, onResult);
+        out = await runClaude(turn, { sessionId, resume: false }, `${freshPrompt}${webLimit}`, onResult);
       }
       sendOut(out);
       // One-shot fallback: what the person wrote while the child ran is sent now, resuming the session (a turn after the first one).

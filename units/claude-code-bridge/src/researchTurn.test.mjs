@@ -522,6 +522,34 @@ describe("the web turn's stream", () => {
     });
   }
 
+  it("a foreign tool_use writes exactly one bridge log line naming the tool, without the brief or any argument (B3, as the connector's logWebStopped)", async () => {
+    const lines = [];
+    await start({ env: webEnv, log: (l) => lines.push(String(l)) });
+    const secret = await pair();
+    const { parent, callId } = await approvedResearch(secret);
+    const web = await openTurn(secret, hopBody(parent, callId, { prompt: flow([{ search: { id: "s1", urls: ["https://www.example.org/a"] } }, { tool_use: "Bash" }, { wait: true }]) }));
+    await web.done;
+    const stopped = lines.filter((l) => l.includes("research run") && l.includes("stopped: tool"));
+    expect(stopped).toHaveLength(1);
+    expect(stopped[0]).toMatch(/^research run [0-9a-f]{16} stopped: tool Bash is not one of the three$/);
+    for (const text of [GOOD.question, GOOD.purpose, "WEBFLOW"]) expect(stopped[0]).not.toContain(text);
+  });
+
+  it("the tool name in that line is one line of at most 80 characters", async () => {
+    const lines = [];
+    await start({ env: webEnv, log: (l) => lines.push(String(l)) });
+    const secret = await pair();
+    const { parent, callId } = await approvedResearch(secret);
+    const odd = `Ba\nsh${"x".repeat(200)}`;
+    const web = await openTurn(secret, hopBody(parent, callId, { prompt: flow([{ tool_use: odd }, { wait: true }]) }));
+    await web.done;
+    const stopped = lines.filter((l) => l.includes("stopped: tool"));
+    expect(stopped).toHaveLength(1);
+    expect(stopped[0]).toMatch(/stopped: tool Bash?x* is not one of the three$/);
+    expect(stopped[0]).not.toMatch(/[\r\n]/);
+    expect(stopped[0].split(" stopped: tool ")[1].replace(" is not one of the three", "").length).toBeLessThanOrEqual(80);
+  });
+
   it("the server lists only open_page and save_findings; any other tool is an MCP error and nothing is relayed", async () => {
     await start({ env: webEnv });
     const secret = await pair();
@@ -744,5 +772,39 @@ describe("hello and the switch", () => {
   it("--no-web is a command-line flag (research only)", () => {
     expect(parseCli(["--no-web"]).noWeb).toBe(true);
     expect(parseCli([]).noWeb).toBe(false);
+  });
+});
+
+describe("the web turn's time-limit paragraph (B3, the connector's hopWebTimeLimitParagraph without its clock sentence)", () => {
+  it("the web run's prompt ends with the bridge's own limit, in minutes of webMaxMs, after the page's task", async () => {
+    await start({ env: webEnv, webMaxMs: 7 * 60 * 1000 });
+    const secret = await pair();
+    const { parent, callId } = await approvedResearch(secret);
+    const web = await openTurn(secret, hopBody(parent, callId, { prompt: flow([{ result: "done" }]) }));
+    await web.done;
+    const [run] = webRuns();
+    expect(run.prompt.startsWith(`WEBFLOW:${JSON.stringify([{ result: "done" }])}\n\nTime limit. You have up to 7 minutes. `)).toBe(true);
+    expect(run.prompt.endsWith("If you cannot finish in time, save the findings you have with save_findings and stop.")).toBe(true);
+    expect(run.prompt).not.toContain("Hand-off clock");
+    expect(run.prompt).not.toContain("record or table tag");
+  });
+  it("the default limit is the bridge's 15 minutes", async () => {
+    await start({ env: webEnv });
+    const secret = await pair();
+    const { parent, callId } = await approvedResearch(secret);
+    const web = await openTurn(secret, hopBody(parent, callId, { prompt: flow([{ result: "done" }]) }));
+    await web.done;
+    expect(webRuns()[0].prompt).toContain("\n\nTime limit. You have up to 15 minutes. ");
+  });
+  it("an ordinary hand-off's prompt is the task, unchanged", async () => {
+    await start();
+    const secret = await pair();
+    const parent = await openParent(secret);
+    void mcpCall(parent.mcpUrl, "run_named_role", { role: "R", task: "t" }, 62);
+    await until(() => evs(parent, "tool_request").length > 0, "the role call");
+    const id = evs(parent, "tool_request")[0].id;
+    const plain = await openTurn(secret, { system: "You are Agent.X.", tools: [], prompt: "the plain task", parentTurnId: parent.turnId, parentCallId: id });
+    await plain.done;
+    expect(runs().find((r) => r.prompt.includes("the plain task")).prompt).toBe("the plain task");
   });
 });

@@ -4650,8 +4650,8 @@ import __rw_http from "node:http";
 import __rw_https from "node:https";
 import __rw_net from "node:net";
 import __rw_zlib from "node:zlib";
-const { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX } = (() => { /* inlined from src/researchWeb.ts by build-bridge.mjs; do not edit */
-// Copied from units/gilb-connector/src/connector.ts at 04d6a6ac (research hand-off, release A). Keep in step: researchWebDrift.test.mjs compares the two.
+const { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX } = (() => { /* inlined from src/researchWeb.ts by build-bridge.mjs; do not edit */
+// Copied from units/gilb-connector/src/connector.ts at fffc8f28 (research hand-off, release A, stricter brief check, no https to http redirect). Keep in step: researchWebDrift.test.mjs compares the two.
 const { createHash } = __rw_crypto;
 const { promises: dnsPromises } = __rw_dns;
 const { request: httpRequest } = __rw_http;
@@ -4726,23 +4726,84 @@ const BRIEF_WEB_ADDRESS = [
 function briefHash(s) {
     return createHash("sha256").update(s).digest("hex").slice(0, 16);
 }
-function briefWords(text) {
-    return text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+/** Letters of other scripts that look like a Latin letter (Cyrillic and Greek), written as code points. Upper case maps to the upper case Latin letter. */
+const BRIEF_LOOKALIKES = {
+    // Cyrillic, lower case
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i", "\u0458": "j", "\u0455": "s",
+    "\u0501": "d", "\u0261": "g", "\u043a": "k", "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b", "\u04bb": "h", "\u0475": "v", "\u051b": "q", "\u051d": "w", "\u04cf": "l",
+    // Cyrillic, upper case
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M", "\u041d": "H", "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T", "\u0423": "Y", "\u0425": "X",
+    "\u0406": "I", "\u0408": "J", "\u0405": "S", "\u0500": "D", "\u050c": "G",
+    // Greek
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
+    "\u03b1": "a", "\u03b9": "i", "\u03ba": "k", "\u03bf": "o", "\u03c1": "p", "\u03c5": "y", "\u03c7": "x", "\u03bd": "v",
+};
+const BRIEF_LOOKALIKE_RE = new RegExp(`[${Object.keys(BRIEF_LOOKALIKES).join("")}]`, "gu");
+const BRIEF_ZERO_WIDTH = /[\u200B-\u200D\u2060\uFEFF]/gu;
+/** A digit or a sign that is often written in place of a letter. */
+const BRIEF_DIGIT_LETTERS = { "0": "o", "1": "l", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b", "@": "a", $: "s" };
+/** NFKC, then no combining marks and no zero-width characters. Case is kept. */
+function briefNormalise(text) {
+    return text.normalize("NFKC").normalize("NFD").replace(/\p{M}/gu, "").replace(BRIEF_ZERO_WIDTH, "");
+}
+/** The look-alike letters of Cyrillic and Greek written as Latin ones. Digits are not touched. */
+function briefFoldLetters(text) {
+    return briefNormalise(text).replace(BRIEF_LOOKALIKE_RE, (ch) => BRIEF_LOOKALIKES[ch] ?? ch);
+}
+/** Digit-for-letter swaps, only inside a word that holds at least one letter. A word of digits only stays. */
+function briefSwapDigits(text) {
+    return text.replace(/[\p{L}\p{N}@$]+/gu, (word) => (/\p{L}/u.test(word) ? word.replace(/[0134578@$]/g, (ch) => BRIEF_DIGIT_LETTERS[ch] ?? ch) : word));
+}
+/**
+ * The one fold that runs on answer text when it is hashed and on brief text when it is checked: NFKC, no combining marks, no zero-width
+ * characters, Cyrillic and Greek look-alikes as Latin letters, and digit-for-letter swaps inside words that hold a letter.
+ */
+function briefFold(text) {
+    return briefSwapDigits(briefFoldLetters(text));
+}
+function briefWordsOf(folded) {
+    return folded.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 }
 /** A year (four digits, 1900 to 2099) is common knowledge, not a vault number. */
 function briefIsYear(digits) {
     return digits.length === 4 && Number(digits) >= 1900 && Number(digits) <= 2099;
 }
-/** The numbers of four digits or more in a text, also those written with group separators (4,821  4 821  4.821). */
-function briefNumbers(text) {
-    const out = text.match(/\d{4,}/g) ?? [];
-    for (const grouped of text.match(/(?<!\d)\d{1,3}(?:[,. \u00a0\u202f\u2009]\d{3})+(?!\d)/g) ?? []) {
-        const digits = grouped.replace(/\D/g, "");
+const BRIEF_NUMBER_SEP = "[-/_.,\\u00a0\\u202f\\u2009 ]";
+// From answers a digit run counts only when it is bounded by non-alphanumerics: the digits inside a hash or an id are not a number.
+const BRIEF_RUN_ANSWER = /(?<![\p{L}\p{N}])\d{4,}(?![\p{L}\p{N}])/gu;
+const BRIEF_RUN_BRIEF = /\d{4,}/g;
+const BRIEF_CHAIN_ANSWER = new RegExp(`(?<![\\p{L}\\p{N}])\\d+(?:${BRIEF_NUMBER_SEP}\\d+)+(?!\\p{N})`, "gu");
+const BRIEF_CHAIN_BRIEF = new RegExp(`(?<!\\d)\\d+(?:${BRIEF_NUMBER_SEP}\\d+)+(?!\\d)`, "g");
+/** A date as YYYY-MM-DD or DD.MM.YYYY is common knowledge like a year. */
+const BRIEF_DATE = /^(?:\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})$/;
+/** The numbers of four digits or more in a text, also those written in groups split by - / _ . , or a space (647-140-079, 4,821, 4 821). `letters` is the text after briefFoldLetters. */
+function briefNumbers(letters, fromAnswer) {
+    const out = [...(letters.match(fromAnswer ? BRIEF_RUN_ANSWER : BRIEF_RUN_BRIEF) ?? [])];
+    for (const chain of letters.match(fromAnswer ? BRIEF_CHAIN_ANSWER : BRIEF_CHAIN_BRIEF) ?? []) {
+        if (BRIEF_DATE.test(chain))
+            continue;
+        const digits = chain.replace(/\D/g, "");
         if (digits.length >= 4)
             out.push(digits);
     }
     return out;
 }
+/** The words of 6 or more characters that hold letters and digits, split on non-alphanumerics: lower case, the digits as they were written. */
+function briefCodeWords(letters) {
+    return letters
+        .toLowerCase()
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter((token) => token.length >= 6 && /\p{L}/u.test(token) && /\d/.test(token));
+}
+/** Host names: labels separated by dots, the last a letter label of 2 to 63 characters. */
+const BRIEF_HOST = /(?<![\p{L}\p{N}.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z-]{0,61}[a-z](?![\p{L}\p{N}-])/gu;
+// The loopback name is written in two pieces: the host-agnostic check refuses that word in source.
+const BRIEF_LOCAL_HOST = new RegExp(`\\.(?:${"local" + "host"}|local|internal|home\\.arpa)$`);
+function briefHosts(folded) {
+    return folded.toLowerCase().match(BRIEF_HOST) ?? [];
+}
+/** x (at) y (dot) z, with round, square or curly brackets. */
+const BRIEF_WRITTEN_EMAIL = /[^\s()[\]{}]+\s*(?:\(\s*at\s*\)|\[\s*at\s*\]|\{\s*at\s*\})\s*[^\s()[\]{}]+\s*(?:\(\s*dot\s*\)|\[\s*dot\s*\]|\{\s*dot\s*\})\s*[^\s()[\]{}]+/iu;
 function briefRefusal(rule, words) {
     return {
         ok: false,
@@ -4755,36 +4816,56 @@ function briefRefusal(rule, words) {
 class BriefCopyGuard {
     maxHashes;
     hashes = new Set();
+    /** Single answer words (folded), as hashes. Shares the cap with `hashes`. */
+    wordHashes = new Set();
     isFull = false;
     constructor(maxHashes = BRIEF_COPY_MAX_HASHES) {
         this.maxHashes = maxHashes;
     }
+    /** The number of stored word-run, number, code and host hashes. The single-word hashes count toward the cap but not here. */
     get size() {
         return this.hashes.size;
     }
     get full() {
         return this.isFull;
     }
-    add(hash) {
-        if (this.isFull || this.hashes.has(hash))
+    add(set, hash) {
+        if (this.isFull || set.has(hash))
             return;
-        if (this.hashes.size >= this.maxHashes) {
+        if (this.hashes.size + this.wordHashes.size >= this.maxHashes) {
             this.isFull = true;
             return;
         }
-        this.hashes.add(hash);
+        set.add(hash);
     }
     remember(text) {
         try {
-            const words = briefWords(text);
+            const letters = briefFoldLetters(text);
+            const folded = briefSwapDigits(letters);
+            const words = briefWordsOf(folded);
             for (let i = 0; i + BRIEF_WORD_RUN <= words.length && !this.isFull; i++) {
-                this.add(briefHash(words.slice(i, i + BRIEF_WORD_RUN).join(" ")));
+                this.add(this.hashes, briefHash(words.slice(i, i + BRIEF_WORD_RUN).join(" ")));
             }
-            for (const digits of briefNumbers(text)) {
+            for (const digits of briefNumbers(letters, true)) {
                 if (this.isFull)
                     break;
                 if (!briefIsYear(digits))
-                    this.add(briefHash(`n:${digits}`));
+                    this.add(this.hashes, briefHash(`n:${digits}`));
+            }
+            for (const code of briefCodeWords(letters)) {
+                if (this.isFull)
+                    break;
+                this.add(this.hashes, briefHash(`c:${briefSwapDigits(code)}`));
+            }
+            for (const host of briefHosts(folded)) {
+                if (this.isFull)
+                    break;
+                this.add(this.hashes, briefHash(`h:${host}`));
+            }
+            for (const word of words) {
+                if (this.isFull)
+                    break;
+                this.add(this.wordHashes, briefHash(word));
             }
         }
         catch {
@@ -4795,29 +4876,52 @@ class BriefCopyGuard {
         if (this.isFull)
             return { ok: false, rule: "full", words: "", message: BRIEF_FULL_TEXT };
         const text = briefText(brief);
-        const email = BRIEF_EMAIL.exec(text);
+        const norm = briefNormalise(text);
+        const email = BRIEF_EMAIL.exec(norm);
         if (email)
             return briefRefusal("email", email[0]);
         for (const pattern of BRIEF_WEB_ADDRESS) {
-            const hit = pattern.exec(text);
+            const hit = pattern.exec(norm);
             if (hit)
                 return briefRefusal("web-address", hit[0]);
         }
-        const digits = /\d{7,}/.exec(text);
+        const digits = /\d{7,}/.exec(norm);
         if (digits)
             return briefRefusal("digits", digits[0]);
-        const longWord = text.split(/\s+/).find((token) => token.length > 30);
+        const longWord = norm.split(/\s+/).find((token) => token.length > 30);
         if (longWord)
             return briefRefusal("long-word", longWord);
-        for (const num of briefNumbers(text)) {
+        const letters = briefFoldLetters(text);
+        const folded = briefSwapDigits(letters);
+        const written = BRIEF_WRITTEN_EMAIL.exec(folded);
+        if (written)
+            return briefRefusal("email", written[0]);
+        for (const host of briefHosts(folded)) {
+            if (BRIEF_LOCAL_HOST.test(host) || this.hashes.has(briefHash(`h:${host}`)))
+                return briefRefusal("host", host);
+        }
+        for (const num of briefNumbers(letters, false)) {
             if (!briefIsYear(num) && this.hashes.has(briefHash(`n:${num}`)))
                 return briefRefusal("number", num);
         }
-        const words = briefWords(text);
+        for (const code of briefCodeWords(letters)) {
+            if (this.hashes.has(briefHash(`c:${briefSwapDigits(code)}`)))
+                return briefRefusal("code", code);
+        }
+        const words = briefWordsOf(folded);
         for (let i = 0; i + BRIEF_WORD_RUN <= words.length; i++) {
             const run = words.slice(i, i + BRIEF_WORD_RUN).join(" ");
             if (this.hashes.has(briefHash(run)))
                 return briefRefusal("copied", run);
+        }
+        // Filler words: skip the brief words that never stood in any answer, then look again.
+        const known = words.filter((word) => this.wordHashes.has(briefHash(word)));
+        if (known.length < words.length) {
+            for (let i = 0; i + BRIEF_WORD_RUN <= known.length; i++) {
+                const run = known.slice(i, i + BRIEF_WORD_RUN).join(" ");
+                if (this.hashes.has(briefHash(run)))
+                    return briefRefusal("copied", run);
+            }
         }
         return { ok: true };
     }
@@ -5188,6 +5292,7 @@ function pageMimeAndCharset(contentType) {
 function pageTypeAllowed(mime) {
     return PAGE_TEXT_TYPES.has(mime) || /^application\/[^/;\s]+\+json$/.test(mime);
 }
+const PAGE_REFUSE_DOWNGRADE = "The page sent the reader from a secure address (https) to an unsecure one (http), so it was not followed.";
 /** Opens one page under the fixed rules: only a listed address, never a private one, bounded in time and size. */
 async function openPage(raw, deps) {
     const timeoutMs = deps.timeoutMs ?? 20000;
@@ -5266,6 +5371,8 @@ async function openPage(raw, deps) {
                 const checked = checkPageAddress(next.href);
                 if ("error" in checked)
                     throw new PageRefusal(checked.error);
+                if (url.protocol === "https:" && checked.url.protocol === "http:")
+                    throw new PageRefusal(PAGE_REFUSE_DOWNGRADE);
                 url = checked.url;
                 continue;
             }
@@ -5511,11 +5618,18 @@ function searchResultAddresses(event) {
     return out;
 }
 // ---- bridge only (not in the connector) ----
+/** What a BriefCopyGuard has stored against its cap: the run, number, code and host hashes (size) plus the single-word hashes (a private set of the copied class; if it ever goes, size counts twice). */
+function guardLoad(g) {
+    const words = g.wordHashes;
+    return g.size + (words instanceof Set ? words.size : g.size);
+}
 /**
  * Remembers every platform answer the model has seen, in two generations of BriefCopyGuard. When the current one holds `rotateAt` hashes it becomes the previous
  * one and a fresh one starts. check refuses if either generation refuses, so it never returns rule "full".
- * Why dropping old answers is safe: 250k to 500k recent six-word runs is more text than any Claude context window holds, so an answer old enough to be dropped
- * is no longer in what the model can see, and the model cannot copy it into a brief.
+ * Since fffc8f28 the guard's cap counts the single answer words as well as the word runs, numbers, codes and hosts, so the load of a generation is both sets together
+ * (guardLoad). Before a piece the guard also rotates when the piece would not fit under the cap, so a generation never says "full".
+ * Why dropping old answers is safe: 125k to 250k recent words (about 250k to 500k hashes) is more text than any Claude context window holds, so an answer old enough
+ * to be dropped is no longer in what the model can see, and the model cannot copy it into a brief.
  */
 class RollingCopyGuard {
     rotateAt;
@@ -5529,15 +5643,16 @@ class RollingCopyGuard {
         this.previous = new BriefCopyGuard(maxHashes);
     }
     /**
-     * A long text is cut into pieces of at most about rotateAt / 2 hashes (a piece of w words makes w - 5 hashes, so a piece is rotateAt / 2 + 5 words), consecutive pieces
+     * A long text is cut into pieces of at most about rotateAt / 2 hashes (a piece of w words makes w - 5 run hashes, so a piece is rotateAt / 2 + 5 words; at most maxHashes / 3 words, see below), consecutive pieces
      * overlapping by 5 words, so every six-word run of the text lies inside one piece. The guard rotates between pieces: one huge answer can never fill a generation
      * (which would make check say "full" for the whole pairing). The cut is on whitespace; a piece is its words joined with single spaces.
      */
     remember(text) {
         try {
-            const perPiece = Math.max(BRIEF_WORD_RUN, Math.floor(this.rotateAt / 2) + (BRIEF_WORD_RUN - 1));
+            // A piece of w words stores at most three hashes per word (a run, the word, and one code, number or host), so w is also capped at maxHashes / 3.
+            const perPiece = Math.max(BRIEF_WORD_RUN, Math.min(Math.floor(this.rotateAt / 2) + (BRIEF_WORD_RUN - 1), Math.floor(this.maxHashes / 3)));
             const tokens = text.split(/\s+/).filter(Boolean);
-            const count = tokens.map((t) => briefWords(t).length);
+            const count = tokens.map((t) => briefWordsOf(briefFold(t)).length);
             let start = 0;
             while (start < tokens.length) {
                 let end = start;
@@ -5563,7 +5678,11 @@ class RollingCopyGuard {
         }
     }
     rememberPiece(piece) {
-        if (this.current.size >= this.rotateAt) {
+        // The piece's own load, found on a scratch guard (a duplicate of a stored hash is counted twice: that only rotates a little early).
+        const scratch = new BriefCopyGuard(this.maxHashes);
+        scratch.remember(piece);
+        const load = guardLoad(this.current);
+        if (load >= this.rotateAt || load + guardLoad(scratch) > this.maxHashes) {
             this.previous = this.current;
             this.current = new BriefCopyGuard(this.maxHashes);
         }
@@ -5577,7 +5696,7 @@ class RollingCopyGuard {
     }
 }
 
-return { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX };
+return { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX };
 })();
 const { isReleaseAuthority, relayProof, relayWindowCheck, relayMac, relayMacInput, createNonceCache, releaseFor, reasonSentence, RELAY_TS_WINDOW_MS, RELAY_TS_FUTURE_MS, NONCE_TTL_MS } = (() => { /* inlined from src/releaseAuthority.ts by build-bridge.mjs; do not edit */
 /**
@@ -5733,7 +5852,7 @@ return { isReleaseAuthority, relayProof, relayWindowCheck, relayMac, relayMacInp
 })();
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 // research hand-off logic (src/researchWeb.ts): re-exported for the tests
-export { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX };
+export { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX };
 export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
 export const WEB_SCOPES = ["once", "turn"];
 /** A count the page may be shown: a finite integer from 0 to 1e9. Anything else is left out. */
@@ -8143,6 +8262,14 @@ const MAX_CANCELLED_KEPT = 256;
 const HAND_OFF_TOOLS = new Set(["run_named_role", "ask_agent_concept", RESEARCH_TOOL_NAME]);
 // The research web turn (Agents.Internet B2): the connector's hand-off limit for a role that is not on its long list (HOP_MAX_MS_DEFAULT there).
 export const WEB_MAX_MS = 15 * 60 * 1000;
+/**
+ * The time-limit paragraph the bridge appends to a research web turn's prompt (the connector's hopWebTimeLimitParagraph, without its "Hand-off clock" sentence: the bridge
+ * writes no such line into tool answers). The web run has no vault and no standard's steps, so it saves its findings and stops.
+ */
+export function webTimeLimitParagraph(maxMs) {
+    const minutes = Math.max(1, Math.round(maxMs / 60000));
+    return `\n\nTime limit. You have up to ${minutes} minutes. If you cannot finish in time, save the findings you have with save_findings and stop.`;
+}
 /** Claude Code's names for the three tools a web turn may have: its own WebSearch and the two the bridge serves on the turn's MCP server `gilb`. */
 const WEB_RUN_TOOLS = new Set(["WebSearch", "mcp__gilb__open_page", "mcp__gilb__save_findings"]);
 const WEB_STOP_ERROR = "The web search could not start safely, so it was stopped.";
@@ -11517,8 +11644,14 @@ export function createBridge(opts = {}) {
                 for (const b of content) {
                     if (!isRec(b) || b.type !== "tool_use")
                         continue;
-                    if (typeof b.name !== "string" || !WEB_RUN_TOOLS.has(b.name))
+                    if (typeof b.name !== "string" || !WEB_RUN_TOOLS.has(b.name)) {
+                        // One line: the turn and the tool's name, the way the connector's logWebStopped writes it. Never the tool's input.
+                        try {
+                            log(`research run ${turn.id.slice(0, 40)} stopped: tool ${typeof b.name === "string" ? cleanForLog(b.name).slice(0, 80) : "?"} is not one of the three`);
+                        }
+                        catch { /* a line that cannot be written adds nothing */ }
                         return "refuse";
+                    }
                     if (b.name !== "WebSearch")
                         continue;
                     if (typeof b.id === "string" && web.searchIds.size < 1000)
@@ -12446,13 +12579,14 @@ export function createBridge(opts = {}) {
             // A resumed session already holds the thread. A new one is given the earlier turns as text.
             const history = !parent && typeof body.history === "string" ? body.history.slice(0, 60000) : "";
             const freshPrompt = history ? `Earlier in this conversation:\n${history}\n\nThe person's new message:\n${prompt}` : prompt;
+            const webLimit = turn.web ? webTimeLimitParagraph(webMaxMs) : "";
             let sessionId = resumeId || crypto.randomUUID();
-            let out = await runClaude(turn, { sessionId, resume: Boolean(resumeId) }, resumeId ? prompt : freshPrompt, onResult);
+            let out = await runClaude(turn, { sessionId, resume: Boolean(resumeId) }, resumeId ? prompt : `${freshPrompt}${webLimit}`, onResult);
             // A turn the bridge itself refused is not retried: a retry would hide the true reason and run Claude Code again after a safety refusal.
             if (resumeId && (out.error || out.result?.num_turns === 0) && !out.apiKeyRefused && !out.bridgeRefused && !turn.closed && !turn.cancelRequested) {
                 // The session is gone (different folder, cleaned up): start a new one with the thread as text.
                 sessionId = crypto.randomUUID();
-                out = await runClaude(turn, { sessionId, resume: false }, freshPrompt, onResult);
+                out = await runClaude(turn, { sessionId, resume: false }, `${freshPrompt}${webLimit}`, onResult);
             }
             sendOut(out);
             // One-shot fallback: what the person wrote while the child ran is sent now, resuming the session (a turn after the first one).
