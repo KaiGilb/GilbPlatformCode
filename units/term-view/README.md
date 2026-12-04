@@ -75,15 +75,17 @@ Alternate labels keep every non-blank string, trimmed.
 
 ### Value plane
 
-Null unless at least one of these is present: scale text, scale ref, an inline scale object, scale anchors, meter text, a meter list, unit, scale best, scale worst, measures, value-of, endpoint subject, valued-by iris, valued-by text, or qualifier aspect.
+Null unless at least one of these is present: scale text, scale ref, an inline scale object, scale anchors, meter text, a meter list, unit, context, better (direction), scale best, scale worst, measures, value-of, endpoint subject, valued-by iris, valued-by text, or qualifier aspect.
 
 These do not, by themselves, make a view: rate, endpoint reference, same-as, confidence, qualifier reference, premoderation verdict, justified-by. They are returned when something else opened the view. Rate alone returns null. Do not show a rate block for a term whose only filled field is the rate.
+
+Scale is four top-level fields: `unit`, `rate`, `context` (`a:scaleContext`) and `direction` (`a:scaleDirection`, one of lower, higher, target; shown as "Better"). Each is read from the top level first, then from an inline `a:scale` object, then from the old scale text lines ("Unit:", "Rate:", "Context:", "Better:"). The top level wins field by field.
 
 Scale:
 
 - A string is the scale text. If that string starts with `http`, it is also the scale ref.
 - An object with `@id` is a ref, not an inline scale. The scale text then falls back to the anchors.
-- An object without `@id` is inline. Its `a:does` / `does`, when non-blank, replaces the scale text. Its unit, rate, best, and worst replace the outer ones only when the inline value trims to something. A blank inline unit does not wipe the outer unit.
+- An object without `@id` is inline. Its `a:does` / `does`, when non-blank, replaces the scale text. Its best and worst replace the outer ones only when the inline value trims to something. Its unit, rate, context and direction are used only when the top-level field is empty.
 
 `scale` on the result is the scale text, or the anchors when the text is empty. Both can be set. They are not joined.
 

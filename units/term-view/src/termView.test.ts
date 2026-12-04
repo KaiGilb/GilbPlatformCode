@@ -88,6 +88,58 @@ describe("valuePlanguageFromRaw", () => {
     expect(view?.rate).toBe("per task");
   });
 
+  it("reads the Scale as four top-level fields", () => {
+    const view = valuePlanguageFromRaw({
+      "a:unit": "percent",
+      "a:rate": "per week",
+      "a:scaleContext": " adult users ",
+      "a:scaleDirection": "Higher",
+    });
+    expect(view?.unit).toBe("percent");
+    expect(view?.rate).toBe("per week");
+    expect(view?.context).toBe("adult users");
+    expect(view?.direction).toBe("higher");
+    expect(valuePlanguageFromRaw({ scaleDirection: "target" })?.direction).toBe("target");
+    expect(valuePlanguageFromRaw({ scaleDirection: "sideways", unit: "x" })?.direction).toBe("");
+  });
+
+  it("falls back to the inline a:scale object when the four fields are absent", () => {
+    const view = valuePlanguageFromRaw({
+      "a:scale": { "a:unit": "days", "a:rate": "per task", "a:scaleContext": "in the pilot", "a:scaleDirection": "lower" },
+    });
+    expect(view?.unit).toBe("days");
+    expect(view?.rate).toBe("per task");
+    expect(view?.context).toBe("in the pilot");
+    expect(view?.direction).toBe("lower");
+  });
+
+  it("falls back to the old Scale text lines last", () => {
+    const view = valuePlanguageFromRaw({
+      "a:scale": "Unit: hours\nRate: per shift\nContext: night staff\nBetter: lower is better\nNote: ignored",
+    });
+    expect(view?.unit).toBe("hours");
+    expect(view?.rate).toBe("per shift");
+    expect(view?.context).toBe("night staff");
+    expect(view?.direction).toBe("lower");
+  });
+
+  it("the top-level fields win over the a:scale object, field by field", () => {
+    const view = valuePlanguageFromRaw({
+      "a:unit": "top unit",
+      "a:scaleDirection": "higher",
+      "a:scale": { "a:unit": "old unit", "a:rate": "old rate", "a:scaleContext": "old context", "a:scaleDirection": "lower" },
+    });
+    expect(view?.unit).toBe("top unit");
+    expect(view?.direction).toBe("higher");
+    expect(view?.rate).toBe("old rate");
+    expect(view?.context).toBe("old context");
+  });
+
+  it("a Context or Better alone opens the view", () => {
+    expect(valuePlanguageFromRaw({ "a:scaleContext": "c" })?.context).toBe("c");
+    expect(valuePlanguageFromRaw({ "a:scaleDirection": "lower" })?.direction).toBe("lower");
+  });
+
   it("a valuedBy string stays text, even when it starts with http", () => {
     const view = valuePlanguageFromRaw({
       scale: "x",
