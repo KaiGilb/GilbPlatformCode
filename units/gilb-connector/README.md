@@ -161,6 +161,10 @@ The nested Codex gets no shell, no other agents and no web search. `OPENAI_*`, `
 
 Claudian runs Claude Code. It reads the same Claude Code MCP configuration, so the `claude mcp add` line above is the Claudian install too. There is nothing else to add inside Obsidian. Open a Claudian chat and use `/mcp__GilbPlatform__agent` the same way.
 
+## Looking things up on the web (ask_agent_research)
+
+`ask_agent_research` lets the AI look something up on the web and get back findings it can check. It shows only when the platform offers it, and only when Claude Code runs the hand-offs. The run sees only the brief it is given. It has WebSearch, `open_page` and `save_findings` and nothing else, and `open_page` opens only addresses its own search returned. Each finding comes back with its address, a quote from the page and the date it was read. `--no-web` or `GILB_NO_WEB=1` turns it off.
+
 ## What it can do
 
 - Work a Kai-Zen Planguage plan, or hand that work to Jackfruit or another listed agent, in the vaults you named and granted to the AI vault.
@@ -229,6 +233,7 @@ After a real publish: if the site declared something and the platform's answer h
 | `--codex` | `codex` | Codex CLI used for a hand-off |
 | `--upload-root` | the folder the connector runs in | Another folder `gilbplatform_upload_file` may read from. Repeat the flag for more than one. |
 | `--hop-model` | none | Model name for a hand-off's Claude Code, passed as `--model` (for example a faster one). 1 to 64 letters, digits, dots or dashes, starting with a letter or digit; anything else is refused at start. Unset: Claude Code's own default. Also `GILB_CONNECTOR_HOP_MODEL`. |
+| `--no-web` | off | Do not offer `ask_agent_research`, the tool that looks things up on the web. Also `GILB_NO_WEB=1`. |
 
 The same settings can be given as `GILB_CONNECTOR_AS`, `GILB_CONNECTOR_NAME`, `GILB_CONNECTOR_AGENT`, `GILB_CONNECTOR_ORIGIN`, `GILB_CONNECTOR_VAULT` (comma-separated), `GILB_CONNECTOR_PROFILE`, `GILB_CONNECTOR_CLAUDE`, `GILB_CONNECTOR_HOP_CLI`, and `GILB_CONNECTOR_CODEX`.
 
