@@ -466,19 +466,29 @@ const BRIEF_LOOKALIKES: Readonly<Record<string, string>> = {
   "\u0131": "i",
 };
 const BRIEF_LOOKALIKE_RE = new RegExp(`[${Object.keys(BRIEF_LOOKALIKES).join("")}]`, "gu");
+/** Single letters that do not decompose, written as the letters they stand for. Used for matching only: the script rule reads the unfolded word. */
+const BRIEF_LETTER_FOLDS: Readonly<Record<string, string>> = {
+  "\u00f8": "o", "\u00d8": "O", "\u0142": "l", "\u0141": "L", "\u0111": "d", "\u0110": "D", "\u0127": "h", "\u0126": "H", "\u0167": "t", "\u0166": "T",
+  "\u0180": "b", "\u0268": "i", "\u0289": "u", "\u00e6": "ae", "\u0153": "oe", "\u00df": "ss", "\u00fe": "th", "\u00f0": "d",
+};
+const BRIEF_LETTER_FOLD_RE = new RegExp(`[${Object.keys(BRIEF_LETTER_FOLDS).join("")}]`, "gu");
+/** Every dash character, the minus sign and the soft hyphen, written as the ASCII hyphen. */
+const BRIEF_DASHES = /[\p{Pd}\u2212\u00ad]/gu;
 const BRIEF_ZERO_WIDTH = /[\u200B-\u200D\u2060\uFEFF]/gu;
 /** A digit or a sign that is often written in place of a letter. */
 const BRIEF_DIGIT_LETTERS: Readonly<Record<string, string>> = { "0": "o", "1": "l", "2": "z", "3": "e", "4": "a", "5": "s", "6": "b", "7": "t", "8": "b", "9": "g", "@": "a", $: "s", "|": "l", "!": "i" };
 /** Full stops of other scripts, written as the ASCII dot so a host cannot be spelled with them. NFKC already folds some of them. */
 const BRIEF_FULL_STOPS = /[\u3002\uff0e\uff61\u2024\ufe52\u0701\u06d4]/gu;
 
-/** NFKC, then no combining marks and no zero-width characters. Case is kept. */
+/** NFKC, then no combining marks and no zero-width characters, full stops and dashes as ASCII. Case is kept. */
 function briefNormalise(text: string): string {
-  return text.normalize("NFKC").normalize("NFD").replace(/\p{M}/gu, "").replace(BRIEF_ZERO_WIDTH, "").replace(BRIEF_FULL_STOPS, ".");
+  return text.normalize("NFKC").normalize("NFD").replace(/\p{M}/gu, "").replace(BRIEF_ZERO_WIDTH, "").replace(BRIEF_FULL_STOPS, ".").replace(BRIEF_DASHES, "-");
 }
 /** The look-alike letters of Cyrillic and Greek written as Latin ones. Digits are not touched. */
 function briefFoldLetters(text: string): string {
-  return briefNormalise(text).replace(BRIEF_LOOKALIKE_RE, (ch) => BRIEF_LOOKALIKES[ch] ?? ch);
+  return briefNormalise(text)
+    .replace(BRIEF_LOOKALIKE_RE, (ch) => BRIEF_LOOKALIKES[ch] ?? ch)
+    .replace(BRIEF_LETTER_FOLD_RE, (ch) => BRIEF_LETTER_FOLDS[ch] ?? ch);
 }
 /**
  * Digit-for-letter swaps, only inside a word that holds at least one letter. A word of digits only stays. A "!" is swapped only inside
@@ -530,6 +540,25 @@ function briefNumbers(letters: string, fromAnswer: boolean): string[] {
       if (BRIEF_DATE.test(chain)) continue;
       const digits = chain.replace(/\D/g, "");
       if (digits.length >= 4) out.push(digits);
+    }
+  }
+  return out;
+}
+/** Numbers of this many digits or more are also kept and checked across any separator. */
+const BRIEF_LONG = 7;
+/** A chain of digit groups with at most 3 characters between them, none a letter, a digit or a line break: spaces, punctuation, dashes. */
+const BRIEF_CHAIN = /\d+(?:[^\p{L}\p{N}\r\n]{1,3}\d+)*/gu;
+/** Every contiguous run of groups in every chain of the brief whose joined digits number BRIEF_LONG or more. */
+function briefLongRuns(letters: string): string[] {
+  const out: string[] = [];
+  for (const chain of letters.match(BRIEF_CHAIN) ?? []) {
+    const groups = chain.match(/\d+/g) ?? [];
+    for (let i = 0; i < groups.length; i++) {
+      let joined = "";
+      for (let j = i; j < groups.length; j++) {
+        joined += groups[j];
+        if (joined.length >= BRIEF_LONG) out.push(joined);
+      }
     }
   }
   return out;
@@ -656,6 +685,7 @@ export class BriefCopyGuard {
       for (const digits of briefNumbers(letters, true)) {
         if (this.isFull) break;
         if (!briefIsFree(digits)) this.add(this.hashes, briefHash(`n:${digits}`));
+        if (digits.length >= BRIEF_LONG && !briefIsFree(digits)) this.add(this.hashes, briefHash(`L:${digits}`));
       }
       for (const code of briefCodeWords(letters)) {
         if (this.isFull) break;
@@ -705,6 +735,9 @@ export class BriefCopyGuard {
     }
     for (const num of briefNumbers(letters, false)) {
       if (!briefIsFree(num) && this.hashes.has(briefHash(`n:${num}`))) return briefRefusal("number", num);
+    }
+    for (const run of briefLongRuns(letters)) {
+      if (!briefIsFree(run) && this.hashes.has(briefHash(`L:${run}`))) return briefRefusal("number", run);
     }
     for (const code of briefCodeWords(letters)) {
       if (this.hashes.has(briefHash(`c:${briefSwapDigits(code)}`))) return briefRefusal("code", code);
