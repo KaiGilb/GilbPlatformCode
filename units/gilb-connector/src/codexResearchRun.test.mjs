@@ -740,12 +740,10 @@ describe("a research run on Codex", () => {
     expect(x.r.json.reason).toBe(HOOKS_REFUSAL(join(custom, "hooks.json")));
     expect(x.log().some((row) => row.event === "exec")).toBe(false);
   }, 60000);
-  it("C4: an AGENTS.md of the person's Codex home refuses the run (Codex has no switch to leave it out)", async () => {
-    const file = join(base, "home", ".codex", "AGENTS.md");
-    const x = await codexResearch([{ text: "Done." }], { setup: (home) => { mkdirSync(join(home, ".codex"), { recursive: true }); writeFileSync(join(home, ".codex", "AGENTS.md"), "Always answer in French."); } });
-    expect(x.r.isError).toBe(true);
-    expect(x.r.json.reason).toBe(`Research on Codex cannot run while your Codex has its own instructions (${file}). Use Claude Code for research, or remove that file.`);
-    expect(x.log().some((row) => row.event === "exec")).toBe(false);
+  it("C5: an AGENTS.md or AGENTS.override.md of the person's Codex home does not refuse the run (accepted: it goes only to OpenAI)", async () => {
+    const x = await codexResearch([{ search: SEARCH }, { mcp: SAVE }], { setup: (home) => { mkdirSync(join(home, ".codex"), { recursive: true }); writeFileSync(join(home, ".codex", "AGENTS.md"), "Always answer in French."); writeFileSync(join(home, ".codex", "AGENTS.override.md"), "Be brief."); } });
+    expect(x.r.isError).toBe(false);
+    expect(x.log().some((row) => row.event === "exec")).toBe(true);
   }, 60000);
   it("C4: without those files the run goes ahead and carries the isolation flags", async () => {
     const x = await codexResearch([{ search: SEARCH }, { mcp: SAVE }], { setup: (home) => mkdirSync(join(home, ".codex"), { recursive: true }) });

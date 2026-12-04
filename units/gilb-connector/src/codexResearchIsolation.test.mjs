@@ -85,14 +85,17 @@ describe("codexResearchOwnSetupRefusal: the sentence", () => {
       `Research on Codex cannot run while your Codex has its own hooks (${f}). Use Claude Code for research, or remove those hooks.`,
     );
   });
-  it("instructions: refused with its own sentence; hooks come first when both exist", () => {
+  it("C5: a non-empty AGENTS.md or AGENTS.override.md does not refuse (only hooks do); hooks.json still does", () => {
     const dir = join(root, "h", ".codex");
-    const a = put(dir, "AGENTS.md", "x");
-    expect(codexResearchOwnSetupRefusal({ HOME: join(root, "h") }, "linux", NO_SYSTEM)).toBe(
-      `Research on Codex cannot run while your Codex has its own instructions (${a}). Use Claude Code for research, or remove that file.`,
-    );
+    put(dir, "AGENTS.md", "x");
+    put(dir, "AGENTS.override.md", "y");
+    expect(codexResearchOwnSetupRefusal({ HOME: join(root, "h") }, "linux", NO_SYSTEM)).toBeUndefined();
     const f = put(dir, "hooks.json");
     expect(codexResearchOwnSetupRefusal({ HOME: join(root, "h") }, "linux", NO_SYSTEM)).toContain(`its own hooks (${f})`);
+  });
+  it("C5: the system folder's hooks.json refuses too", () => {
+    const probe = (p) => (p === "/etc/codex/hooks.json" ? { file: true, size: 2 } : undefined);
+    expect(codexResearchOwnSetupRefusal({ HOME: "/h" }, "linux", probe)).toContain("its own hooks (/etc/codex/hooks.json)");
   });
   it("nothing found: undefined", () => {
     expect(codexResearchOwnSetupRefusal({ HOME: join(root, "h") }, "linux", NO_SYSTEM)).toBeUndefined();

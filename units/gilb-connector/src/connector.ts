@@ -4104,15 +4104,17 @@ export function codexOwnSetupFiles(env: NodeJS.ProcessEnv, platform: string = pr
   return { hooks, instructions };
 }
 
-/** The sentence that refuses a research run on Codex when the person's own hooks or instructions would load, or undefined when none would. */
+/**
+ * The sentence that refuses a research run on Codex when the person's own hooks would load, or undefined when none would.
+ * Global instructions (AGENTS.md, AGENTS.override.md) deliberately do NOT refuse (Kai-Zen decision, release C batch C5): the file goes only to
+ * OpenAI, which already gets it in every Codex use; the run has no way to send it to anyone else (search is OpenAI's stored index, open_page only
+ * opens addresses the search returned); refusing would block most Codex users. Accepted limit, recorded in the vault decision.
+ */
 export function codexResearchOwnSetupRefusal(env: NodeJS.ProcessEnv, platform: string = process.platform, probe: CodexProbe = probeByStat): string | undefined {
   const found = codexOwnSetupFiles(env, platform, probe);
   const one = (file: string): string => file.replace(/[\r\n]+/g, " ").slice(0, 200);
   if (found.hooks.length > 0) {
     return `Research on Codex cannot run while your Codex has its own hooks (${one(found.hooks[0] as string)}). Use Claude Code for research, or remove those hooks.`;
-  }
-  if (found.instructions.length > 0) {
-    return `Research on Codex cannot run while your Codex has its own instructions (${one(found.instructions[0] as string)}). Use Claude Code for research, or remove that file.`;
   }
   return undefined;
 }
@@ -5420,7 +5422,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
         }
         // The guard's log exists, empty and private, before Codex starts.
         writeFileSync(hookLog, "", { mode: 0o600 });
-        // Nothing of the person's own Codex setup may load into this run; Codex has no switch for hooks.json or the global AGENTS.md.
+        // Nothing of the person's own Codex setup may load into this run; Codex has no switch for hooks.json (a global AGENTS.md is allowed, see codexResearchOwnSetupRefusal).
         const ownSetup = codexResearchOwnSetupRefusal(env);
         if (ownSetup !== undefined) throw new Error(ownSetup);
         const { spawnCmd, cenv, version, names } = await codexPreflight({ codexBin, env, features: readCodexFeatures, signal, testedPrefix: CODEX_WEB_VERSION_PREFIX });
