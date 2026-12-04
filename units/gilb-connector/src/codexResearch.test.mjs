@@ -274,6 +274,14 @@ describe("codexWebExecArgs", () => {
       "features.multi_agent_v2.disable_native_tools=true",
       "-c",
       'hooks.PreToolUse=[{hooks=[{type="command",command="node /tmp/c.mjs --codex-web-hook /tmp/run/hook.log",onFailure="block"}]}]',
+      "-c",
+      "skills.include_instructions=false",
+      "-c",
+      "skills.bundled.enabled=false",
+      "-c",
+      "project_doc_max_bytes=0",
+      "-c",
+      "project_root_markers=[]",
       "-",
     ]);
   });

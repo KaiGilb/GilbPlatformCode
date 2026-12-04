@@ -381,9 +381,14 @@ function webSession({ hookLog, withLog = true } = {}) {
     hookLog: hookLogPath,
     calls,
     findingsPath,
-    async call(name, args) {
+    answerOf,
+    rawCall(id, name, args, meta) {
+      input.write(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args, _meta: meta } }) + "\n");
+    },
+    async call(name, args, callId) {
       const id = next++;
-      input.write(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }) + "\n");
+      const meta = callId === undefined ? {} : { _meta: { callId } };
+      input.write(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args, ...meta } }) + "\n");
       expect(await until(() => answerOf(id), 15000)).toBeTruthy();
       const result = answerOf(id).result;
       return { isError: result.isError === true, text: result.content.map((c) => c.text).join("\n") };
@@ -397,7 +402,7 @@ const GUARD_REFUSAL = "This call was not allowed by the research guard, so nothi
 describe("the nested web server with a hook log", () => {
   it("open_page with no allow record is refused: no page is fetched", async () => {
     const s = webSession();
-    const r = await s.call("open_page", { url: "https://pages.example/a" });
+    const r = await s.call("open_page", { url: "https://pages.example/a" }, "e1");
     expect(r.isError).toBe(true);
     expect(r.text.split("\n")[0]).toBe(GUARD_REFUSAL);
     expect(s.calls).toEqual([]);
@@ -405,48 +410,95 @@ describe("the nested web server with a hook log", () => {
   it("save_findings with no allow record is refused: the findings file is unchanged", async () => {
     const s = webSession();
     const before = readFileSync(s.findingsPath, "utf8");
-    const r = await s.call("save_findings", SAVE_NONE);
+    const r = await s.call("save_findings", SAVE_NONE, "e1");
     expect(r.isError).toBe(true);
     expect(r.text.split("\n")[0]).toBe(GUARD_REFUSAL);
     expect(readFileSync(s.findingsPath, "utf8")).toBe(before);
   });
-  it("one allow record pays for one call: the second save_findings is refused", async () => {
+  it("one allow record pays for one call: the second save_findings with the same id is refused", async () => {
     const s = webSession();
     appendFileSync(s.hookLog, rec(MCP_SAVE, "e1"));
-    const first = await s.call("save_findings", SAVE_NONE);
+    const first = await s.call("save_findings", SAVE_NONE, "e1");
     expect(first.isError).toBe(false);
-    const second = await s.call("save_findings", SAVE_NONE);
+    const second = await s.call("save_findings", SAVE_NONE, "e1");
     expect(second.isError).toBe(true);
     expect(second.text.split("\n")[0]).toBe(GUARD_REFUSAL);
   });
   it("the record of the other tool does not pay; a deny record does not pay", async () => {
     const s = webSession();
     appendFileSync(s.hookLog, rec(MCP_OPEN, "e1") + rec(MCP_SAVE, "e2", false));
-    expect((await s.call("save_findings", SAVE_NONE)).text.split("\n")[0]).toBe(GUARD_REFUSAL);
-    const open = await s.call("open_page", { url: "https://pages.example/a" });
+    expect((await s.call("save_findings", SAVE_NONE, "e2")).text.split("\n")[0]).toBe(GUARD_REFUSAL);
+    expect((await s.call("save_findings", SAVE_NONE, "e1")).text.split("\n")[0]).toBe(GUARD_REFUSAL);
+    const open = await s.call("open_page", { url: "https://pages.example/a" }, "e1");
     expect(open.text.split("\n")[0]).not.toBe(GUARD_REFUSAL);
     expect(s.calls.length).toBeGreaterThan(0);
   });
   it("a record that is written after the first refusal is used by the next call", async () => {
     const s = webSession();
-    expect((await s.call("save_findings", SAVE_NONE)).isError).toBe(true);
+    expect((await s.call("save_findings", SAVE_NONE, "e1")).isError).toBe(true);
     appendFileSync(s.hookLog, rec(MCP_SAVE, "e1"));
-    expect((await s.call("save_findings", SAVE_NONE)).isError).toBe(false);
+    expect((await s.call("save_findings", SAVE_NONE, "e1")).isError).toBe(false);
   });
   it("a hook log that is missing or not readable refuses", async () => {
     const s = webSession({ hookLog: join(base, "never-made.jsonl"), withLog: false });
-    expect((await s.call("save_findings", SAVE_NONE)).text.split("\n")[0]).toBe(GUARD_REFUSAL);
+    expect((await s.call("save_findings", SAVE_NONE, "e1")).text.split("\n")[0]).toBe(GUARD_REFUSAL);
     writeFileSync(s.hookLog, "garbage\n");
-    expect((await s.call("save_findings", SAVE_NONE)).text.split("\n")[0]).toBe(GUARD_REFUSAL);
+    expect((await s.call("save_findings", SAVE_NONE, "e1")).text.split("\n")[0]).toBe(GUARD_REFUSAL);
   });
   it("the refusal still carries no page text and the other tools stay unknown", async () => {
     const s = webSession();
     expect((await s.call("read_record", {})).text).toContain("Unknown tool");
   });
-  it("without a hook log the server behaves as before (no guard)", async () => {
+  it("without a hook log the server behaves as before (no guard, no callId needed)", async () => {
     const s = webSession({ hookLog: null });
     expect((await s.call("save_findings", SAVE_NONE)).isError).toBe(false);
     expect((await s.call("save_findings", SAVE_NONE)).isError).toBe(false);
+  });
+
+  // Release C, batch C4: one allow record per call, matched by the id Codex sends as _meta.callId (it is the hook's tool_use_id).
+  it("C4: a call with no callId is refused even when an allow record is unused", async () => {
+    const s = webSession();
+    appendFileSync(s.hookLog, rec(MCP_SAVE, "e1"));
+    expect((await s.call("save_findings", SAVE_NONE)).text.split("\n")[0]).toBe(GUARD_REFUSAL);
+    expect((await s.call("save_findings", SAVE_NONE, "e1")).isError).toBe(false);
+  });
+  it("C4: a callId that is not a text, or empty, is refused", async () => {
+    const s = webSession();
+    appendFileSync(s.hookLog, rec(MCP_SAVE, "e1"));
+    for (const [i, bad] of [42, "", null, { id: "e1" }, ["e1"]].entries()) {
+      const id = 90 + i;
+      s.rawCall(id, "save_findings", SAVE_NONE, { callId: bad });
+      expect(await until(() => s.answerOf(id))).toBeTruthy();
+      expect(s.answerOf(id).result.isError).toBe(true);
+    }
+    expect((await s.call("save_findings", SAVE_NONE, "e1")).isError).toBe(false);
+  });
+  it("C4: an unused allow record of ANOTHER call does not pay for this call (id must match)", async () => {
+    const s = webSession();
+    appendFileSync(s.hookLog, rec(MCP_SAVE, "e1"));
+    const r = await s.call("save_findings", SAVE_NONE, "e2");
+    expect(r.isError).toBe(true);
+    expect(r.text.split("\n")[0]).toBe(GUARD_REFUSAL);
+    expect((await s.call("save_findings", SAVE_NONE, "e1")).isError).toBe(false);
+  });
+  it("C4: an allow record with the right id but the other tool name does not pay", async () => {
+    const s = webSession();
+    appendFileSync(s.hookLog, rec(MCP_OPEN, "e1"));
+    expect((await s.call("save_findings", SAVE_NONE, "e1")).text.split("\n")[0]).toBe(GUARD_REFUSAL);
+  });
+  it("C4: an id is consumed once across tools: the same id cannot pay for open_page after save_findings", async () => {
+    const s = webSession();
+    appendFileSync(s.hookLog, rec(MCP_SAVE, "e1") + rec(MCP_OPEN, "e1"));
+    expect((await s.call("save_findings", SAVE_NONE, "e1")).isError).toBe(false);
+    expect((await s.call("open_page", { url: "https://pages.example/a" }, "e1")).text.split("\n")[0]).toBe(GUARD_REFUSAL);
+    expect(s.calls).toEqual([]);
+  });
+  it("C4: the id is compared the way the hook wrote it (line breaks become spaces, 120 characters)", async () => {
+    const s = webSession();
+    const long = "x".repeat(150);
+    appendFileSync(s.hookLog, rec(MCP_SAVE, "a b") + rec(MCP_SAVE, "x".repeat(120)));
+    expect((await s.call("save_findings", SAVE_NONE, "a\nb")).isError).toBe(false);
+    expect((await s.call("save_findings", SAVE_NONE, long)).isError).toBe(false);
   });
 });
 
@@ -475,7 +527,7 @@ describe("--hop-hook-log on the command line", () => {
   it("the nested process with --hop-web --hop-hook-log: refused without a record, served with one", async () => {
     const n = nested((log) => ["--hop-web", "--hop-hook-log", log]);
     const ask = async (id) => {
-      n.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "save_findings", arguments: SAVE_NONE } }) + "\n");
+      n.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "save_findings", arguments: SAVE_NONE, _meta: { callId: "e1" } } }) + "\n");
       expect(await until(() => n.out().includes(`"id":${id}`))).toBe(true);
       return n.out().split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((m) => m.id === id).result;
     };
@@ -522,11 +574,12 @@ function door({ system = "You are Agent.Research. STANDING-MARKER" } = {}) {
 const closedHops = (d) => d.posts.filter((p) => p.body.name === "hop_done" && p.body.hop?.id === HOP);
 
 /** One research run on the fake codex. `steps` is the fake's script. */
-async function codexResearch(steps, { env: extraEnv = {}, connectOpts = {}, web = true, version = "0.174.0" } = {}) {
+async function codexResearch(steps, { env: extraEnv = {}, connectOpts = {}, web = true, version = "0.174.0", setup } = {}) {
   const d = await door();
   const codexLog = join(base, "codex.log");
   const home = join(base, "home");
   mkdirSync(home, { recursive: true });
+  if (setup) setup(home);
   const input = new PassThrough();
   const output = new PassThrough();
   output.setEncoding("utf8");
@@ -671,6 +724,48 @@ describe("a research run on Codex", () => {
     expect(x.r.isError).toBe(true);
     expect(x.r.json.reason).toBe("Research on Codex needs Codex 0.174 (this computer has 0.167.2). Update Codex, or use Claude Code for research.");
     expect(x.log().some((row) => row.event === "exec")).toBe(false);
+  }, 60000);
+  // Release C, batch C4: nothing of the person's own Codex setup is loaded into a research run.
+  const HOOKS_REFUSAL = (file) => `Research on Codex cannot run while your Codex has its own hooks (${file}). Use Claude Code for research, or remove those hooks.`;
+  it("C4: a hooks.json in the person's Codex home refuses the run; codex exec is never started; nothing ran", async () => {
+    const file = join(base, "home", ".codex", "hooks.json");
+    const x = await codexResearch([{ text: "Done." }], { setup: (home) => { mkdirSync(join(home, ".codex"), { recursive: true }); writeFileSync(join(home, ".codex", "hooks.json"), "{}"); } });
+    expect(x.r.isError).toBe(true);
+    expect(x.r.json.reason).toBe(HOOKS_REFUSAL(file));
+    expect(x.log().some((row) => row.event === "exec")).toBe(false);
+  }, 60000);
+  it("C4: CODEX_HOME is honoured: its hooks.json refuses, the default ~/.codex one does not matter", async () => {
+    const custom = join(base, "custom-codex-home");
+    const x = await codexResearch([{ text: "Done." }], { env: { CODEX_HOME: custom }, setup: (home) => { mkdirSync(custom, { recursive: true }); writeFileSync(join(custom, "hooks.json"), "{}"); mkdirSync(join(home, ".codex"), { recursive: true }); } });
+    expect(x.r.json.reason).toBe(HOOKS_REFUSAL(join(custom, "hooks.json")));
+    expect(x.log().some((row) => row.event === "exec")).toBe(false);
+  }, 60000);
+  it("C4: an AGENTS.md of the person's Codex home refuses the run (Codex has no switch to leave it out)", async () => {
+    const file = join(base, "home", ".codex", "AGENTS.md");
+    const x = await codexResearch([{ text: "Done." }], { setup: (home) => { mkdirSync(join(home, ".codex"), { recursive: true }); writeFileSync(join(home, ".codex", "AGENTS.md"), "Always answer in French."); } });
+    expect(x.r.isError).toBe(true);
+    expect(x.r.json.reason).toBe(`Research on Codex cannot run while your Codex has its own instructions (${file}). Use Claude Code for research, or remove that file.`);
+    expect(x.log().some((row) => row.event === "exec")).toBe(false);
+  }, 60000);
+  it("C4: without those files the run goes ahead and carries the isolation flags", async () => {
+    const x = await codexResearch([{ search: SEARCH }, { mcp: SAVE }], { setup: (home) => mkdirSync(join(home, ".codex"), { recursive: true }) });
+    expect(x.r.isError).toBe(false);
+    const argv = execRun(x).argv;
+    for (const flag of ["skills.include_instructions=false", "skills.bundled.enabled=false", "project_doc_max_bytes=0", "project_root_markers=[]"]) {
+      expect(argv.some((a, i) => a === flag && argv[i - 1] === "-c")).toBe(true);
+    }
+  }, 60000);
+  it("C4: an MCP call whose callId is not the hook's id is refused by the nested server (and the findings file stays empty)", async () => {
+    const x = await codexResearch([{ search: SEARCH }, { mcp: { ...SAVE, callId: "not-the-hook-id" } }]);
+    const mcp = x.log().filter((row) => row.event === "mcp");
+    expect(mcp[0].isError).toBe(true);
+    expect(mcp[0].text).toContain("not allowed by the research guard");
+  }, 60000);
+  it("C4: an MCP call with no callId at all is refused by the nested server", async () => {
+    const x = await codexResearch([{ search: SEARCH }, { mcp: { ...SAVE, noCallId: true } }]);
+    const mcp = x.log().filter((row) => row.event === "mcp");
+    expect(mcp[0].isError).toBe(true);
+    expect(mcp[0].text).toContain("not allowed by the research guard");
   }, 60000);
   it("a feature list without hooks: refused with the feature-list sentence", async () => {
     const x = await codexResearch([{ wait: true }], { web: false });

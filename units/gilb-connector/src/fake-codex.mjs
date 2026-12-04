@@ -264,7 +264,9 @@ async function runWebflow(steps, command, args) {
       const item = { id: itemId, type: "mcp_tool_call", server: "GilbPlatform", tool: step.mcp.tool, arguments: step.mcp.args };
       out({ type: "item.started", item: { ...item, result: null, error: null, status: "in_progress" } });
       mcp ??= await openMcp({ command, args: args ?? [] });
-      const answer = await mcp.rpc("tools/call", { name: step.mcp.tool, arguments: step.mcp.args });
+      // Codex 0.174 sends the hook's tool_use_id as params._meta.callId (trial P2); step.mcp.callId overrides it, step.mcp.noCallId leaves it out.
+      const meta = step.mcp.noCallId ? {} : { _meta: { callId: step.mcp.callId ?? execId } };
+      const answer = await mcp.rpc("tools/call", { name: step.mcp.tool, arguments: step.mcp.args, ...meta });
       const result = answer.result ?? { content: [{ type: "text", text: String(answer.error?.message ?? "error") }] };
       log({ event: "mcp", tool: step.mcp.tool, isError: result.isError === true, text: result.content.map((c) => c.text).join("\n").slice(0, 300) });
       out({ type: "item.completed", item: { ...item, result: { content: result.content, structured_content: null }, error: null, status: "completed" } });

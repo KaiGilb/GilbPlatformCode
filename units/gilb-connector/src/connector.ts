@@ -1585,21 +1585,30 @@ export function startWebHop(opts: WebHopOptions): { done: Promise<void>; close()
   const withClock = (result: ToolResult): ToolResult =>
     opts.deadline === undefined ? result : { ...result, content: [...result.content, { type: "text", text: hopClockLine(started, opts.deadline, Date.now()) }] };
 
-  /** With a hook log: one unconsumed allow record named for this tool, or the call is refused before anything is opened or saved. */
-  const guardUsed = new Map<string, number>();
-  const guardRefusal = (tool: "open_page" | "save_findings"): ToolResult | undefined => {
+  /**
+   * With a hook log: the call must carry the id Codex gives it (params._meta.callId, which is the hook's tool_use_id: trial P2, R8), and the log
+   * must hold an allow record with exactly that id and this tool's name. Each id pays once, for either tool. No id, another id, a deny record,
+   * the other tool's record, an unreadable log: the call is refused before anything is opened or saved.
+   */
+  const guardUsed = new Set<string>();
+  const guardRefusal = (tool: "open_page" | "save_findings", params: unknown): ToolResult | undefined => {
     if (opts.hookLogPath === undefined) return undefined;
+    const refuse = (): ToolResult => toolResult("This call was not allowed by the research guard, so nothing was done.", true);
+    const meta = isRecord(params) && isRecord(params._meta) ? params._meta : undefined;
+    const raw = meta?.callId;
+    if (typeof raw !== "string" || raw === "") return refuse();
+    // The hook wrote the id with line breaks as spaces, cut to 120 characters (codexWebHookDecision).
+    const id = raw.replace(/[\r\n]/g, " ").slice(0, 120);
+    if (guardUsed.has(id)) return refuse();
     const name = `mcp__GilbPlatform__${tool}`;
     const log = readHookLog(opts.hookLogPath);
-    const allowed = log === null ? 0 : log.filter((row) => row.allow && row.name === name).length;
-    const used = guardUsed.get(name) ?? 0;
-    if (allowed <= used) return toolResult("This call was not allowed by the research guard, so nothing was done.", true);
-    guardUsed.set(name, used + 1);
+    if (log === null || !log.some((row) => row.allow && row.name === name && row.id === id)) return refuse();
+    guardUsed.add(id);
     return undefined;
   };
 
-  async function onOpenPage(args: unknown): Promise<ToolResult> {
-    const refused = guardRefusal("open_page");
+  async function onOpenPage(args: unknown, params: unknown): Promise<ToolResult> {
+    const refused = guardRefusal("open_page", params);
     if (refused) return refused;
     if (!isPlainObject(args) || Object.keys(args).some((key) => key !== "url") || typeof args.url !== "string") {
       return toolResult("open_page takes only url.", true);
@@ -1610,8 +1619,8 @@ export function startWebHop(opts: WebHopOptions): { done: Promise<void>; close()
     return toolResult([page.address, `Date read: ${page.dateRead}`, ...(page.truncated ? ["(truncated)"] : []), "", page.text].join("\n"), false);
   }
 
-  function onSaveFindings(args: unknown): ToolResult {
-    const refused = guardRefusal("save_findings");
+  function onSaveFindings(args: unknown, params: unknown): ToolResult {
+    const refused = guardRefusal("save_findings", params);
     if (refused) return refused;
     const checked = checkFindings(args, store);
     if ("error" in checked) return toolResult(checked.error, true);
@@ -1633,8 +1642,8 @@ export function startWebHop(opts: WebHopOptions): { done: Promise<void>; close()
       const name = params && typeof params === "object" ? (params as { name?: unknown }).name : undefined;
       const args = params && typeof params === "object" ? (params as { arguments?: unknown }).arguments : undefined;
       if (typeof name !== "string" || name === "") return withClock(toolResult("Tool name is missing.", true));
-      if (name === "open_page") return withClock(await onOpenPage(args));
-      if (name === "save_findings") return withClock(onSaveFindings(args));
+      if (name === "open_page") return withClock(await onOpenPage(args, params));
+      if (name === "save_findings") return withClock(onSaveFindings(args, params));
       return withClock(toolResult(`Unknown tool ${name}`, true));
     }
     throw new PlatformError(-32601, `Method not found: ${method}`);
@@ -3993,6 +4002,42 @@ async function codexWebHookMain(logPath: string | undefined): Promise<void> {
   process.exit(2);
 }
 
+/**
+ * What `--ignore-user-config` does NOT keep out of a Codex 0.174 run, and what closes each one. Read in rust-v0.174.0:
+ *
+ * 1. Skills catalog (names, descriptions and the home path of every skill under ~/.agents/skills, $CODEX_HOME/skills and a git ancestor's .agents/skills).
+ *    codex-rs/ext/skills/src/extension.rs contribute*(): the catalog is added only when `config.include_instructions` is true, and
+ *    codex-rs/config/src/skills_config.rs: `[skills] include_instructions` (bool) turns it off; `[skills.bundled] enabled` turns the bundled ones off.
+ *    There is NO feature named `skills` (`codex features list`; `--disable skills` stops with "Unknown feature flag: skills"). Closed by -c flags.
+ * 2. AGENTS.md of the repository around the run's folder: codex-rs/core/src/agents_md.rs load_project_instructions() walks from the folder up to the
+ *    first `project_root_markers` entry (default `.git`) and returns at once when `project_doc_max_bytes == 0`. Closed by
+ *    `project_doc_max_bytes=0`, and `project_root_markers=[]` (an empty list disables the walk upwards) as a second lock.
+ * 3. $CODEX_HOME/AGENTS.override.md or AGENTS.md: codex-rs/codex-home/src/instructions/mod.rs CodexHomeUserInstructionsProvider, which the CLI
+ *    (codex-rs/cli/src/main.rs) always installs on the home it resolved. codex-rs/core/src/agents_md_manager.rs refresh() adds its text through
+ *    `with_instructions()` whatever `project_doc_max_bytes` is. No config key, feature or flag turns it off, and CODEX_HOME may not be changed
+ *    (it holds the sign-in). Closed by refusing the run (codexOwnSetupFiles).
+ * 4. Hooks: codex-rs/hooks/src/engine/discovery.rs discover_handlers() loads, for EVERY config layer, `hooks.json` from layer.hooks_config_folder()
+ *    (codex-rs/config/src/state.rs: the folder of the layer's config file) and the `[hooks]` of its config.toml. `--ignore-user-config`
+ *    (codex-rs/config/src/loader/mod.rs load_user_config_layer) only empties the user layer's TOML: its folder, $CODEX_HOME, still gives hooks.json.
+ *    The layers are: packaged defaults, MDM, system (/etc/codex), cloud, user ($CODEX_HOME), project (.codex folders: loaded only when the project is trusted),
+ *    session flags (ours); plus admin requirements (managed hooks: requirements.toml, MDM, cloud) and plugin hooks (core/src/session/plugin_selection.rs;
+ *    off with the `plugins` feature, which CODEX_DISABLE_FEATURES turns off). `allow_managed_hooks_only` is a requirement an administrator sets;
+ *    no -c key sets it, and `hooks.state` switches single hooks by their hash, which cannot be known ahead.
+ *    `--dangerously-bypass-hook-trust` (needed for OUR hook) trusts all of them. So no switch removes the person's hooks. Closed by refusing the run
+ *    when $CODEX_HOME/hooks.json or the system hooks.json is a file. Left open on purpose: hooks an administrator enforces (requirements.toml, MDM,
+ *    /etc/codex/config.toml [hooks]) are the machine's policy, not the person's; they cannot be seen without reading those files.
+ */
+const CODEX_WEB_ISOLATION_ARGS: readonly string[] = [
+  "-c",
+  "skills.include_instructions=false",
+  "-c",
+  "skills.bundled.enabled=false",
+  "-c",
+  "project_doc_max_bytes=0",
+  "-c",
+  "project_root_markers=[]",
+];
+
 /** The research argv from a plain hand-off argv: only the web changes. Throws when the plain argv no longer carries web_search="disabled". */
 export function codexWebArgsFrom(plain: readonly string[], input: { hookCommand: string }): string[] {
   const at = plain.indexOf('web_search="disabled"');
@@ -4009,6 +4054,7 @@ export function codexWebArgsFrom(plain: readonly string[], input: { hookCommand:
     "features.multi_agent_v2.disable_native_tools=true",
     "-c",
     `hooks.PreToolUse=[{hooks=[{type="command",command=${tomlString(input.hookCommand)},onFailure="block"}]}]`,
+    ...CODEX_WEB_ISOLATION_ARGS,
     "-",
   );
   return args;
@@ -4026,6 +4072,49 @@ export function codexWebExecArgs(input: {
 }): string[] {
   const disable = input.disable.filter((name) => name !== "hooks" && name !== "multi_agent_v2");
   return codexWebArgsFrom(codexExecArgs({ ...input, disable }), input);
+}
+
+/** What a stat said about a path: a file (and how long), or nothing. The only thing the refusal below ever learns about a file of the person's. */
+export type CodexProbe = (path: string) => { file: boolean; size: number } | undefined;
+
+const probeByStat: CodexProbe = (path) => {
+  try {
+    const info = statSync(path);
+    return { file: info.isFile(), size: info.size };
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * The files of the person's own Codex setup that a research run would load (see the comment at CODEX_WEB_ISOLATION_ARGS): hook files (the home's
+ * hooks.json, the system hooks.json) and global instructions (the home's AGENTS.override.md and AGENTS.md, when they hold something).
+ * The home is resolved as Codex does: CODEX_HOME when it is set and not empty, else ~/.codex. Only a stat is made, never a read.
+ */
+export function codexOwnSetupFiles(env: NodeJS.ProcessEnv, platform: string = process.platform, probe: CodexProbe = probeByStat): { hooks: string[]; instructions: string[] } {
+  const path = platform === "win32" ? win32Path : posixPath;
+  const home = env.CODEX_HOME !== undefined && env.CODEX_HOME !== "" ? env.CODEX_HOME : path.join((platform === "win32" ? env.USERPROFILE : env.HOME) || homedir(), ".codex");
+  const systemDir = platform === "win32" ? path.join(env.ProgramData || env.PROGRAMDATA || "C:\\ProgramData", "OpenAI", "Codex") : "/etc/codex";
+  const isFile = (file: string, needContent: boolean): boolean => {
+    const found = probe(file);
+    return found !== undefined && found.file && (!needContent || found.size > 0);
+  };
+  const hooks = [path.join(home, "hooks.json"), path.join(systemDir, "hooks.json")].filter((file) => isFile(file, false));
+  const instructions = [path.join(home, "AGENTS.override.md"), path.join(home, "AGENTS.md")].filter((file) => isFile(file, true));
+  return { hooks, instructions };
+}
+
+/** The sentence that refuses a research run on Codex when the person's own hooks or instructions would load, or undefined when none would. */
+export function codexResearchOwnSetupRefusal(env: NodeJS.ProcessEnv, platform: string = process.platform, probe: CodexProbe = probeByStat): string | undefined {
+  const found = codexOwnSetupFiles(env, platform, probe);
+  const one = (file: string): string => file.replace(/[\r\n]+/g, " ").slice(0, 200);
+  if (found.hooks.length > 0) {
+    return `Research on Codex cannot run while your Codex has its own hooks (${one(found.hooks[0] as string)}). Use Claude Code for research, or remove those hooks.`;
+  }
+  if (found.instructions.length > 0) {
+    return `Research on Codex cannot run while your Codex has its own instructions (${one(found.instructions[0] as string)}). Use Claude Code for research, or remove that file.`;
+  }
+  return undefined;
 }
 
 /** One line of the guard's log, as the hook writes it. */
@@ -5331,6 +5420,9 @@ export function startConnector(opts: StartOptions): ConnectorSession {
         }
         // The guard's log exists, empty and private, before Codex starts.
         writeFileSync(hookLog, "", { mode: 0o600 });
+        // Nothing of the person's own Codex setup may load into this run; Codex has no switch for hooks.json or the global AGENTS.md.
+        const ownSetup = codexResearchOwnSetupRefusal(env);
+        if (ownSetup !== undefined) throw new Error(ownSetup);
         const { spawnCmd, cenv, version, names } = await codexPreflight({ codexBin, env, features: readCodexFeatures, signal, testedPrefix: CODEX_WEB_VERSION_PREFIX });
         if (!codexWebVersionOk(version)) {
           const has = typeof version === "string" && version !== "" ? version.slice(0, 40).replace(/[\r\n]/g, " ") : "an unknown version";
