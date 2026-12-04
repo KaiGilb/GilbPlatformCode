@@ -416,6 +416,11 @@ const BRIEF_LOOKALIKE_RE = new RegExp(`[${Object.keys(BRIEF_LOOKALIKES).join("")
 const BRIEF_LETTER_FOLDS = {
     "\u00f8": "o", "\u00d8": "O", "\u0142": "l", "\u0141": "L", "\u0111": "d", "\u0110": "D", "\u0127": "h", "\u0126": "H", "\u0167": "t", "\u0166": "T",
     "\u0180": "b", "\u0268": "i", "\u0289": "u", "\u00e6": "ae", "\u0153": "oe", "\u00df": "ss", "\u00fe": "th", "\u00f0": "d",
+    // Small capitals, written as the lower-case Latin letter
+    "\u1d00": "a", "\u1d01": "ae", "\u1d03": "b", "\u1d04": "c", "\u1d05": "d", "\u1d06": "d", "\u1d07": "e", "\u1d0a": "j", "\u1d0b": "k", "\u1d0c": "l",
+    "\u1d0d": "m", "\u1d0e": "n", "\u1d0f": "o", "\u1d10": "o", "\u1d15": "ou", "\u1d18": "p", "\u1d19": "r", "\u1d1a": "r", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u1d22": "z",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i", "\u029f": "l", "\u0274": "n", "\u0280": "r", "\u028f": "y", "\u0299": "b", "\ua731": "s", "\ua730": "f", "\ua7af": "q",
 };
 const BRIEF_LETTER_FOLD_RE = new RegExp(`[${Object.keys(BRIEF_LETTER_FOLDS).join("")}]`, "gu");
 /** Every dash character, the minus sign and the soft hyphen, written as the ASCII hyphen. */

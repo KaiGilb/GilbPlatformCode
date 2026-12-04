@@ -753,3 +753,26 @@ describe("Brief.R7", () => {
     }
   });
 });
+
+describe("Brief.R8", () => {
+  const ANSWER = "the cobalt heron ledger shows seventeen amber lanterns";
+  const SMALL = "ᴛʜᴇ ᴄᴏʙᴀʟᴛ ʜᴇʀᴏɴ ʟᴇᴅɢᴇʀ ꜱʜᴏᴡꜱ ꜱᴇᴠᴇɴᴛᴇᴇɴ ᴀᴍʙᴇʀ ʟᴀɴᴛᴇʀɴꜱ";
+  const guardWith = (...texts) => {
+    const g = new BriefCopyGuard();
+    for (const t of texts) g.remember(t);
+    return g;
+  };
+  describe("R8-1 small capitals fold to Latin", () => {
+    it("a sentence written in small capitals is refused as copied", () => {
+      const v = guardWith(ANSWER).check(ok(good(`Is it true that ${SMALL}?`)));
+      expect(v.ok).toBe(false);
+      expect(v.rule).toBe("copied");
+      expect(v.message).toBe(REFUSAL("copied", v.words));
+    });
+    it("an ordinary brief with no small capitals is unchanged", () => {
+      const q = "What do coupon apps for car washes usually charge per month?";
+      expect(connector.briefFold(q)).toBe(q);
+      expect(guardWith(ANSWER).check(ok(good(q)))).toEqual({ ok: true });
+    });
+  });
+});
