@@ -10,7 +10,7 @@
 //   F8  the real git.exe is "inside the project" by what the paths really are, not by their text.
 //   F6  the refusal for a hard link in an undeletable leftover names the file and the way out.
 // Each attack test below fails on 90fc6e5a; the tests named "guard" pass on it and after. No test binds a port: the save is called directly.
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -37,10 +37,22 @@ const skipSymlink = (() => {
   }
 })();
 
-const temps = [];
-afterEach(() => {
-  for (const t of temps.splice(0)) fs.rmSync(t, { recursive: true, force: true });
+/** Folders stay until the last test: the bridge remembers a git that may still run by device and inode, and ext4 gives a freed inode to the next new .git (tmpfs does not), which that memory would refuse. */
+const kept = [];
+afterAll(() => {
+  for (const k of kept) fs.rmSync(k, { recursive: true, force: true });
 });
+
+const seenGitDirs = new Map();
+/** Throws when a new folder's .git has the device and inode of an earlier folder's: the test would fail on a refusal that has nothing to do with what it checks. */
+function guardFreshGit(gitPath) {
+  const s = fs.statSync(gitPath, { bigint: true });
+  const key = `${s.dev}:${s.ino}`;
+  const earlier = seenGitDirs.get(key);
+  if (earlier !== undefined)
+    throw new Error(`The file system gave a freed inode (${key}) to a new folder: ${gitPath} has the inode of ${earlier}, so the bridge's "may still be running" memory would refuse it.`);
+  seenGitDirs.set(key, gitPath);
+}
 
 const gitEnv = (extra = {}) => ({ PATH: process.env.PATH, HOME: os.tmpdir(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", LC_ALL: "C", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t.invalid", ...extra });
 const gitIn = (cwd, args, input, extraEnv) =>
@@ -49,13 +61,14 @@ const gitIn = (cwd, args, input, extraEnv) =>
 /** A project folder with one saved commit (a.txt), and the folder the bridge keeps its own state in. */
 async function project(extra = {}) {
   const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-a90-")));
-  temps.push(d);
+  kept.push(d);
   const t = { d, proj: path.join(d, "proj"), priv: path.join(d, "priv"), n: 0 };
   fs.mkdirSync(t.proj);
   fs.writeFileSync(path.join(t.proj, "a.txt"), "alpha\n");
   t.save = (o = {}) => bridge.saveTurnToGit({ folder: t.proj, summary: "s", turnId: `t${++t.n}`, env: process.env, privateDir: t.priv, ...extra, ...o });
   const r = await t.save();
   expect(r.ok && r.commit).toBeTruthy();
+  guardFreshGit(path.join(t.proj, ".git"));
   t.write = (name, text) => fs.writeFileSync(path.join(t.proj, name), text);
   t.git = (args, input, env) => gitIn(t.proj, args, input, env);
   t.history = (needle) => {
@@ -244,7 +257,7 @@ describe("F1: the scan takes sizes and types from git, never from the work tree"
 describe("F4: the quarantine is walked before its objects are adopted", () => {
   const quarantine = () => {
     const q = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-a90-q-"));
-    temps.push(q);
+    kept.push(q);
     fs.mkdirSync(path.join(q, "ab"));
     fs.writeFileSync(path.join(q, "ab", "cdef"), "x");
     fs.mkdirSync(path.join(q, "pack"));
@@ -272,7 +285,7 @@ describe("F4: the quarantine is walked before its objects are adopted", () => {
   it.skipIf(skipSymlink)("a link at an xx folder refuses", () => {
     const q = quarantine();
     const out = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-a90-out-"));
-    temps.push(out);
+    kept.push(out);
     fs.symlinkSync(out, path.join(q, "cd"), "dir");
     expect(() => bridge.walkQuarantine(q)).toThrow(/link \(cd\)/);
   });
@@ -281,7 +294,7 @@ describe("F4: the quarantine is walked before its objects are adopted", () => {
     const q = quarantine();
     fs.writeFileSync(path.join(q, "ab", "cd11"), "late");
     const objects = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-a90-objects-"));
-    temps.push(objects);
+    kept.push(objects);
     const listed = new Set(["ab/cdef"]);
     bridge.adoptQuarantineObjects(q, objects, new Set(["abcdef", "abcd11"]), listed);
     expect(fs.readdirSync(path.join(objects, "ab"))).toEqual(["cdef"]);
@@ -400,12 +413,6 @@ describe("F11: a .git that is not a real folder is refused before any git call",
 // Second round
 
 const empty = Buffer.alloc(0);
-/** Folders that must outlive their test: the memory of a git that is never proven gone is keyed by device and inode, and a later temp folder could be given a freed inode again. Removed after the last test of this file. */
-const kept = [];
-afterAll(() => {
-  for (const k of kept) fs.rmSync(k, { recursive: true, force: true });
-});
-
 /** A git that is still running as far as the bridge can see: it never exits until `finish()`. Stands for a Windows git that taskkill could not end. */
 let nextPid = 700_000;
 function hungGit() {
@@ -533,7 +540,6 @@ describe("F2: the config files are looked at before any git call", () => {
 
   it("a git whose output Node cut can never be proven gone: this and every later save say to restart the bridge, an ordinary one keeps its words", async () => {
     const t = await project();
-    kept.push(t.d);
     t.write("b.txt", "b\n");
     let child;
     const cut = {
@@ -617,7 +623,7 @@ describe("F3: the memory of a git that may still run is keyed by the git dir's i
 
   it("a first save: the git dir does not exist when the memory is first keyed, and a hung add is still caught by the inode after a rename", async () => {
     const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-a90-first-")));
-    temps.push(d);
+    kept.push(d);
     const proj = path.join(d, "proj");
     fs.mkdirSync(proj);
     fs.writeFileSync(path.join(proj, "a.txt"), "a\n");
@@ -625,6 +631,7 @@ describe("F3: the memory of a git that may still run is keyed by the git dir's i
     t.save = (o = {}) => bridge.saveTurnToGit({ folder: t.proj, summary: "s", turnId: `f${++t.n}`, env: process.env, privateDir: t.priv, ...o });
     const h = await hungSave(t);
     expect(h.r.ok).toBe(false);
+    if (fs.existsSync(path.join(proj, ".git"))) guardFreshGit(path.join(proj, ".git"));
     const before = leftovers(proj);
     expect(before.length).toBeGreaterThan(0);
     const moved = path.join(d, "moved");

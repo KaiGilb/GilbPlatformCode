@@ -10,7 +10,7 @@
 // taskkill, and that a git that outlives a starter kill keeps its pipes open (so execFile's callback never comes). Every fake below that
 // stands for one of these says so. Nothing here starts a real Windows tool: git is the real git of this machine, started with
 // platform:"win32" so the Windows branches run; only the git that must hang, and taskkill, are fakes.
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,26 +19,50 @@ import { EventEmitter } from "node:events";
 import { execFile as realExecFile, spawn as realSpawn, spawnSync } from "node:child_process";
 import * as B from "../bridge/bridge.mjs";
 
-const temps = [];
+/** Folders stay until the last test: the bridge remembers a git that may still run by device and inode, and ext4 gives a freed inode to the next new .git (tmpfs does not), which that memory would refuse. */
+const kept = [];
 afterEach(() => {
   vi.restoreAllMocks();
-  for (const t of temps.splice(0)) fs.rmSync(t, { recursive: true, force: true });
 });
+afterAll(() => {
+  for (const t of kept) fs.rmSync(t, { recursive: true, force: true });
+});
+
+const seenGitDirs = new Map();
+/** Throws when a new folder's .git has the device and inode of an earlier folder's: the test would fail on a refusal that has nothing to do with what it checks. */
+function guardFreshGit(gitPath) {
+  const s = fs.statSync(gitPath, { bigint: true });
+  const key = `${s.dev}:${s.ino}`;
+  const earlier = seenGitDirs.get(key);
+  if (earlier !== undefined)
+    throw new Error(`The file system gave a freed inode (${key}) to a new folder: ${gitPath} has the inode of ${earlier}, so the bridge's "may still be running" memory would refuse it.`);
+  seenGitDirs.set(key, gitPath);
+}
 
 let turn = 0;
 function sandbox() {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-endgit-")));
-  temps.push(dir);
+  kept.push(dir);
   const folder = path.join(dir, "proj");
   const priv = path.join(dir, "priv");
   fs.mkdirSync(folder);
+  let noted = false;
   return {
     dir,
     folder,
     priv,
     git: path.join(folder, ".git"),
     w: (name, text) => fs.writeFileSync(path.join(folder, name), text),
-    save: (o = {}) => B.saveTurnToGit({ folder, summary: "s", turnId: `t${++turn}`, env: process.env, privateDir: priv, ...o }),
+    save: async (o = {}) => {
+      try {
+        return await B.saveTurnToGit({ folder, summary: "s", turnId: `t${++turn}`, env: process.env, privateDir: priv, ...o });
+      } finally {
+        if (!noted && fs.existsSync(path.join(folder, ".git"))) {
+          noted = true;
+          guardFreshGit(path.join(folder, ".git"));
+        }
+      }
+    },
   };
 }
 
