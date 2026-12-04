@@ -9,6 +9,7 @@ export {
   kindSpecificTitle,
   languageDisplayName,
   multilangFromRaw,
+  parseScaleLines,
   poleFromChain,
   provenanceFromRaw,
   providesFunctionIrisFromRaw,
