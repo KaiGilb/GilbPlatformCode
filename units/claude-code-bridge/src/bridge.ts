@@ -6674,16 +6674,46 @@ export function pushRemoteUrl(fullName: string, base: string = PUSH_REMOTE_BASE)
   return `${base.replace(/\/+$/, "")}/${fullName}.git`;
 }
 
-/** What the push child keeps of the bridge's environment, and nothing else (so no GIT_TRACE*, GIT_CURL_VERBOSE, GIT_SSH*, proxy or secret of the parent reaches it). */
-const PUSH_ENV_KEEP = ["PATH", "HOME", "USERPROFILE", "LANG"];
-/** Windows only, compared in upper case. LEAD, not measured on a live Windows: what git.exe and its https helper need to load their DLLs, find the profile and open a socket. */
-const PUSH_ENV_KEEP_WIN = ["SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA"];
+/**
+ * What the push child keeps of the bridge's environment, and nothing else (so no GIT_TRACE*, GIT_CURL_VERBOSE, GIT_SSH*, SSH_AUTH_SOCK, askpass, proxy or secret of the parent reaches it).
+ * WHY no HOME and no USERPROFILE here (PR4a kept both): they name the person's home, and git's https helper (curl) reads `.netrc` from there, so a login the person keeps for
+ * another tool could be sent in place of the token. They are SET, to an empty folder of the bridge's own (see pushChildEnv), never left out: with HOME unset curl finds the real home by itself.
+ */
+const PUSH_ENV_KEEP = ["PATH", "LANG"];
+/**
+ * Windows only, compared in upper case. LEAD, not measured on a live Windows: what git.exe and its https helper need to load their DLLs and open a socket.
+ * HOMEDRIVE and HOMEPATH (PR4a kept them) are gone: they name the real profile, and Git for Windows reads them only when HOME is unset, which it never is here.
+ */
+const PUSH_ENV_KEEP_WIN = ["SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA"];
+/** The only proxy settings a push child may get. Not HTTP_PROXY (the push is https only) and not ALL_PROXY (held until the real GitHub run, with a CA for a proxy that opens TLS). */
+export const PUSH_PROXY_NAMES: readonly string[] = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"];
+/**
+ * The proxy settings of `env` a push child may get: the four names of PUSH_PROXY_NAMES, each only when it holds a usable value. A new, frozen object.
+ * WHY its own step: the bridge calls this ONCE, when it starts, on its own environment, and every push gets that answer. A request, a project file or git's config never reaches it,
+ * so nothing a code turn or a page can write decides which machine the person's code and token travel through. The values are never logged (a proxy URL can hold a password).
+ *
+ * @param {NodeJS.ProcessEnv} env - The bridge's own environment, as it was at start
+ * @returns {Readonly<Record<string, string>>} At most the four proxy names, with their values
+ */
+export function pushProxyEnv(env: NodeJS.ProcessEnv): Readonly<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const name of PUSH_PROXY_NAMES) {
+    const v = env[name];
+    // A value with a line break or a NUL is not a proxy address; an empty one says nothing.
+    if (typeof v === "string" && v !== "" && !/[\0\r\n]/.test(v)) out[name] = v;
+  }
+  return Object.freeze(out);
+}
 export interface PushChildEnvOptions {
   token: string;
   /** From pushRemoteUrl. Its scheme (https, or file for a test's base) is the only protocol git may use. */
   remoteUrl: string;
   /** The bridge's environment, its PATH already the kept-out one (see findGitByName). */
   parentEnv: NodeJS.ProcessEnv;
+  /** An empty folder of the bridge's own (pushHomeDir): what the child gets as HOME, USERPROFILE and XDG_CONFIG_HOME, so nothing of the person's home (.netrc, .gitconfig, .config/git) is found. */
+  home: string;
+  /** From pushProxyEnv, read once when the bridge started. Only the names of PUSH_PROXY_NAMES are taken from it; without it the child gets no proxy setting. */
+  proxy?: Readonly<Record<string, string>> | undefined;
   /** The git dir git is started in: the private one pushOnce makes, never the project's .git (its config is not read). */
   gitDir: string;
   workTree: string;
@@ -6717,6 +6747,11 @@ export function pushChildConfig(o: { token: string; remoteUrl: string; hooksPath
 /**
  * The environment of the push child: a NEW one from an allowlist, never the bridge's with things taken out (a name nobody thought of then stays out by default).
  * Throws when it is given nothing usable. The token is in exactly one value (GIT_CONFIG_VALUE_0).
+ * HOME, USERPROFILE and XDG_CONFIG_HOME are the bridge's empty folder; the system and global git config are off (GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL = the null device, which
+ * on Windows is the bridge's own empty file because Git for Windows cannot open `\\.\nul`); TLS checking is never switched off (no GIT_SSL_* and no SSL_CERT_* is passed or set).
+ *
+ * @param {PushChildEnvOptions} o - The token, the URL, the bridge's environment, the empty home folder and the proxy settings read at start
+ * @returns {NodeJS.ProcessEnv} The whole environment of the git child
  */
 export function pushChildEnv(o: PushChildEnvOptions): NodeJS.ProcessEnv {
   const win = (o.platform ?? process.platform) === "win32";
@@ -6724,6 +6759,8 @@ export function pushChildEnv(o: PushChildEnvOptions): NodeJS.ProcessEnv {
   const hooksPath = o.hooksPath ?? (win ? undefined : "/dev/null");
   if (nul === undefined || hooksPath === undefined) throw new Error("On Windows the push needs the bridge's own empty file and empty hooks folder.");
   if (typeof o.token !== "string" || o.token === "" || /[\0\r\n]/.test(o.token)) throw new Error("There is no usable token for this push.");
+  // Judged by the rules of the platform the child runs on (a test names win32 on another system).
+  if (typeof o.home !== "string" || !(win ? path.win32 : path.posix).isAbsolute(o.home) || o.home.includes("\0")) throw new Error("The push needs the bridge's own empty home folder.");
   const out: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(o.parentEnv)) {
     if (v === undefined) continue;
@@ -6731,8 +6768,17 @@ export function pushChildEnv(o: PushChildEnvOptions): NodeJS.ProcessEnv {
     const name = win ? k.toUpperCase() : k;
     if (PUSH_ENV_KEEP.includes(name) || (win && PUSH_ENV_KEEP_WIN.includes(name))) out[k] = v;
   }
+  // Name by name from the answer of pushProxyEnv, never a spread: an object with more in it still gives the child these four at most.
+  for (const name of PUSH_PROXY_NAMES) {
+    const v = o.proxy?.[name];
+    if (typeof v === "string" && v !== "") out[name] = v;
+  }
   const config = pushChildConfig({ token: o.token, remoteUrl: o.remoteUrl, hooksPath });
   Object.assign(out, {
+    // Every place git and curl look for the person's own settings and logins now leads to the bridge's empty folder.
+    HOME: o.home,
+    USERPROFILE: o.home,
+    XDG_CONFIG_HOME: o.home,
     // The same switches as the save's own git (gitHardenedEnv), minus the identity (a push writes no commit).
     GIT_TERMINAL_PROMPT: "0",
     GIT_ASKPASS: "",
@@ -6925,6 +6971,8 @@ export interface PushOnceOptions {
   run?: PushRun | undefined;
   /** The bridge's environment (default: its own). Only the allowlist of pushChildEnv is passed on. */
   env?: NodeJS.ProcessEnv | undefined;
+  /** The proxy settings the bridge read ONCE when it started (pushProxyEnv). Never read from `env` at push time; without it the child gets no proxy setting. */
+  proxy?: Readonly<Record<string, string>> | undefined;
   gitBin?: string | undefined;
   /** As in a save: folders the git is never taken from. */
   keepOutOfPath?: readonly string[] | undefined;
@@ -6944,7 +6992,9 @@ export type PushResult =
  * When main on GitHub holds other history (non-fast-forward), the same commit goes to `gilb/sync-<UTC date>` instead, and main is left as it is; when that branch holds other
  * history too, to `-2`, `-3` … `-9`. A later commit of the same day is refused by main again and then fast-forwards the same sync branch, so the day's work stays on one branch.
  * Nothing is fetched and nothing is written into the project's .git: git runs in a private git dir made for this push and removed after it.
+ * The child's home is the empty folder `home` in the project's push folder (pushHomeDir), made here if needed and left in place; a push with something in it does not run.
  * This function reads and writes no queue file; the caller (not built yet) owns the queue and the log.
+ * Time: each git gets PUSH_TIMEOUT_MS (2 minutes). The call as a whole has no limit of its own: it runs one git per branch it tries (main, then up to nine sync branches).
  */
 export async function pushOnce(o: PushOnceOptions): Promise<PushResult> {
   const now = o.now ?? Date.now;
@@ -6987,13 +7037,16 @@ export async function pushOnce(o: PushOnceOptions): Promise<PushResult> {
     const nul = gitEmptyFile(o.privateDir, platform);
     const hooks = gitNoHooksPath(o.privateDir, platform);
     if (hooks.notEmpty) return fail("unknown", "The bridge's empty hooks folder is not empty, so nothing was pushed.");
+    // The child's HOME. Checked on every push: a `.netrc` or a `.gitconfig` put there since the last one would be read by curl or git as the person's own.
+    const home = pushHomeDir(pushStateDir(o.privateDir, gitDir));
+    if (home.notEmpty) return fail("unknown", "The bridge's empty home folder is not empty, so nothing was pushed.");
     // A private git dir an earlier push of this process left (its removal was refused): the save's own sweep, by this push's names.
     removeOwnLeftovers(o.privateDir, (n) => Number(/^pushgit-(\d+)-/.exec(n)?.[1]), (n) => (/^pushgit-\d+-[0-9a-f]{12}$/.test(n) ? "directory" : null), o.log);
     pushDir = path.join(o.privateDir, `pushgit-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
     liveTemps.add(pushDir);
     // The git dir of this push: a config the bridge wrote (no remote, no url.insteadOf, no hook, no helper) and the project's objects, lent read-only by GIT_OBJECT_DIRECTORY.
     makePrivateAddGitDir(pushDir, gitDir, "sha1", "ref: refs/heads/main", []);
-    const env = pushChildEnv({ token: o.token, remoteUrl: url, parentEnv: byName ? withGitPath(env0, byName, process.platform) : env0, gitDir: pushDir, workTree: folder, objectDir: path.join(gitDir, "objects"), platform, nul, hooksPath: hooks.path });
+    const env = pushChildEnv({ token: o.token, remoteUrl: url, parentEnv: byName ? withGitPath(env0, byName, process.platform) : env0, home: home.path, proxy: o.proxy, gitDir: pushDir, workTree: folder, objectDir: path.join(gitDir, "objects"), platform, nul, hooksPath: hooks.path });
     const hard = gitHardenedArgs(hooks.path, nul, nul);
     const run = o.run ?? runPushGit;
     const day = new Date(now()).toISOString().slice(0, 10);
@@ -7069,6 +7122,22 @@ const PUSH_BRANCH = /^(?:main|gilb\/sync-\d{4}-\d{2}-\d{2}(?:-[2-9])?)$/;
  */
 export function pushStateDir(privateDir: string, gitDir: string): string {
   return path.join(privateDir, "push", crypto.createHash("sha256").update(gitDir).digest("hex").slice(0, 32));
+}
+/**
+ * The home folder of a project's push child: `<the project's push folder>/home`, made if needed (0700), with whether something is in it.
+ * WHY a folder and not "no HOME": with HOME unset, curl asks the system for the person's real home and reads `.netrc` there. An empty folder of the bridge's own gives it,
+ * and git, a home with nothing in it. Throws when something else stands in its place (a link would lead back to a real home).
+ *
+ * @param {string} stateDir - The project's push folder (pushStateDir)
+ * @returns {{ path: string; notEmpty: boolean }} The folder, and true when it holds anything (the caller then runs no git)
+ */
+export function pushHomeDir(stateDir: string): { path: string; notEmpty: boolean } {
+  pushDirReady(stateDir);
+  const dir = path.join(stateDir, "home");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // lstat: a link to a folder is not a folder here.
+  if (!fs.lstatSync(dir).isDirectory()) throw new Error("The bridge's empty home folder is not a folder.");
+  return { path: dir, notEmpty: fs.readdirSync(dir).length > 0 };
 }
 /** The entry, when `j` is exactly one: every field of the right kind and no other field. */
 function pushQueueEntryOf(j: unknown): PushQueueEntry | null {
