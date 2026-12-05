@@ -10,6 +10,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { BRIDGE_BUILD, buildPlist, createBridge, isSupervised, updateSignedText } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 vi.setConfig({ testTimeout: 30000, hookTimeout: 30000 });
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -288,7 +289,7 @@ describe("SU-5a: no turn during an update, and a clean exit", () => {
     return { res, ctl };
   };
   const turnCount = async (secret) => (await (await fetch(`${base}/v1/turns`, { method: "POST", headers: { "x-bridge-secret": secret } })).json()).turns.length;
-  const logRows = (file, event) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+  const logRows = (file, event) => (readJsonLines(file).filter((r) => r.event === event));
 
   it("M1a a turn is refused (409 UpdateRunning) while an update runs, and no claude child is started", async () => {
     let release;

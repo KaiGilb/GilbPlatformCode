@@ -2,6 +2,7 @@
 // Bridge 0.3.6: pictures in a turn. Hermetic: a stand-in `claude` (fake-claude.mjs) records its argv and its raw stdin.
 // The real CLI's behaviour with `--input-format stream-json` was proven by hand against Claude Code 2.1.325 (see the PR).
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 vi.setConfig({ testTimeout: 60000, hookTimeout: 30000 });
 import fs from "node:fs";
@@ -43,7 +44,7 @@ afterEach(async () => {
   if (dir) await removeTestDir(dir);
 });
 
-const runs = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === "run") : []);
+const runs = () => (readJsonLines(logFile).filter((r) => r.event === "run"));
 
 async function turn(extra, hdr = {}) {
   const res = await fetch(`${base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret, ...hdr }, body: JSON.stringify({ system: "You are the agent.", prompt: "what is in the picture?", ...extra }) });

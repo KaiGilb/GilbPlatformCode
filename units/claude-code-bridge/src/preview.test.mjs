@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { createBridge, snapshotBuild, computerSandboxSettings, protectedPlaces } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -287,7 +288,7 @@ describe("preview sentence in the code-turn prompt", () => {
     mkApp("app", await freePort());
     const res = await fetch(`${base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", origin: APP, "x-bridge-secret": secret }, body: JSON.stringify({ system: "You are the agent.", prompt: "hello", mode: "code", project: "app", ...(client ? { client } : {}) }) });
     await res.text();
-    const row = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.event === "run");
+    const row = readJsonLines(logFile, { mustExist: true }).find((r) => r.event === "run");
     const i = row.argv.indexOf("--append-system-prompt");
     return row.argv[i + 1];
   };
@@ -556,7 +557,7 @@ describe("snapshot: where it lives and when it goes", () => {
     const state = fs.realpathSync.native(path.join(dir, "state"));
     // Folder mode: the settings a real code turn is started with (argv of the fake claude).
     await fetch(`${base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", origin: APP, "x-bridge-secret": secret }, body: JSON.stringify({ system: "s", prompt: "p", mode: "code", project: "app" }) }).then((r) => r.text());
-    const row = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.event === "run");
+    const row = readJsonLines(logFile, { mustExist: true }).find((r) => r.event === "run");
     const folder = JSON.parse(row.argv[row.argv.indexOf("--settings") + 1]);
     expect(folder.sandbox.enabled).toBe(true);
     expect(folder.sandbox.filesystem.denyRead).toContain(state);

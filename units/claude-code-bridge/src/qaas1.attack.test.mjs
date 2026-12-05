@@ -3,6 +3,7 @@
 // here every one asserts the FIXED behavior (they fail on 0eb0c57 and pass after), plus a test for each fix. No real dialog is ever shown:
 // the dialog is injected, or the program runner under it is (`accessRun`), or the command is only looked at.
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 vi.setConfig({ testTimeout: 40000, hookTimeout: 30000 });
 import fs from "node:fs";
@@ -73,7 +74,7 @@ const accessReq = async (secret, body, headers = {}) => {
   return { status: res.status, json: await res.json().catch(() => null) };
 };
 const helloFor = async (secret) => (await fetch(`${base}/v1/hello`, { headers: { origin: APP, ...(secret ? { "x-bridge-secret": secret } : {}) } })).json();
-const rows = (event) => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const rows = (event) => (readJsonLines(logFile).filter((r) => r.event === event));
 const until = async (fn, ms = 15000) => {
   for (let i = 0; i < ms / 25; i++) {
     const v = await fn();

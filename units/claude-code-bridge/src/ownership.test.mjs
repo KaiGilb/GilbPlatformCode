@@ -5,6 +5,7 @@
 // Hermetic: a stand-in `claude` (fake-claude.mjs). Prompt words: WAITFOREVER / HOLDAFTER keep the child running.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 vi.setConfig({ testTimeout: 30000, hookTimeout: 30000 }); // a loaded machine runs the whole suite at once; every wait below is bounded anyway
 import fs from "node:fs";
@@ -51,7 +52,7 @@ afterEach(async () => {
   if (dir) await removeTestDir(dir);
 });
 
-const logRows = (event) => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const logRows = (event) => (readJsonLines(logFile).filter((r) => r.event === event));
 // "claude was stopped": off Windows the stand-in logs the SIGTERM it was sent; Windows has none to catch (the bridge ends the tree
 // with taskkill /F), so there it is the stand-in process being gone (only runs that wait forever count).
 const isWin = process.platform === "win32";

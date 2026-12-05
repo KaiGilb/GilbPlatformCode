@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { readJsonLines } from "./testJsonLines.mjs";
 // A namespace import: a helper that does not exist yet is then a failing test, not a failed import of the whole file.
 import * as B from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
@@ -40,7 +41,7 @@ const until = async (f, ms = 12000) => {
 /** The pids of the stand-in claude's runs (it logs one row per start). */
 const runPids = (bb) => {
   const f = path.join(bb.dir, "claude.log");
-  return fs.existsSync(f) ? fs.readFileSync(f, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === "run").map((r) => r.pid) : [];
+  return readJsonLines(f).filter((r) => r.event === "run").map((r) => r.pid);
 };
 
 describe("F1 / spec 1: a turn in a folder and a turn inside it hold each other", () => {
@@ -100,7 +101,7 @@ describe("F1 / spec 2: a process the turn left behind stops the save", () => {
     let logFile = "";
     const claudePid = () => {
       try {
-        return fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === "run").map((r) => r.pid).pop();
+        return readJsonLines(logFile, { mustExist: true }).filter((r) => r.event === "run").map((r) => r.pid).pop();
       } catch {
         return undefined;
       }

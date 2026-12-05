@@ -10,6 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createBridge, validApproval, writeBlock, writableAreas, protectedPlaces } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -42,7 +43,7 @@ afterEach(async () => {
   if (dir) await removeTestDir(dir);
   dir = undefined;
 });
-const rows = (event) => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const rows = (event) => (readJsonLines(logFile).filter((r) => r.event === event));
 /** One turn, read to its end; every question the page gets is answered with `answer` (null = never answered). */
 async function turn(b, extra = {}, answer = false) {
   const res = await fetch(`${b.base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": b.secret }, body: JSON.stringify({ system: "You are the agent.", prompt: "hello", mode: "code", project: "p1", ...extra }) });

@@ -11,6 +11,7 @@ import * as SRC from "./settingGrants.ts";
 import * as BUILT from "../bridge/bridge.mjs";
 import { createBridge, codeTurnSettings, computerSandboxSettings, protectedPlaces, requestSettingSchema } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -341,7 +342,7 @@ afterEach(async () => {
   if (dir) await removeTestDir(dir);
   dir = undefined;
 });
-const rows = (event) => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const rows = (event) => (readJsonLines(logFile).filter((r) => r.event === event));
 async function post(b, route, body = {}, secret = b.secret) {
   const res = await fetch(`${b.base}${route}`, { method: "POST", headers: { "content-type": "application/json", ...(secret ? { "x-bridge-secret": secret } : {}) }, body: JSON.stringify(body) });
   return { status: res.status, json: await res.json().catch(() => null) };

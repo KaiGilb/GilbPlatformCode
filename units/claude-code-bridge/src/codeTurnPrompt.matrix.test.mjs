@@ -1,6 +1,7 @@
 // @vitest-environment node
 // QA round 25 attack file (untracked): coding-standards sentence presence matrix.
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readJsonLines } from "./testJsonLines.mjs";
 vi.setConfig({ testTimeout: 120000, hookTimeout: 30000 });
 import fs from "node:fs";
 import os from "node:os";
@@ -25,7 +26,7 @@ async function start(access) {
   secret = (await res.json()).secret;
 }
 afterEach(async () => { await bridge?.close(); bridge = undefined; if (dir) await removeTestDir(dir); });
-const runs = () => fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === "run");
+const runs = () => readJsonLines(logFile, { mustExist: true }).filter((r) => r.event === "run");
 const post = async (route, o) => { const r = await fetch(`${base}${route}`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify(o) }); return { status: r.status, text: await r.text() }; };
 const after = (argv, f) => argv[argv.indexOf(f) + 1];
 const sys = (argv) => { const i = argv.indexOf("--append-system-prompt"); return i < 0 ? "" : argv[i + 1]; };

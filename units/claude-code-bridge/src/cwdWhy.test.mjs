@@ -13,6 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createBridge } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -106,7 +107,7 @@ async function turn(b, extra = {}, secret = b.secret) {
 }
 const ev = (r, name) => r.events.filter((e) => e[0] === name).map((e) => e[1]);
 /** One line per stand-in start (the fake appends event "run" to FAKE_CLAUDE_LOG). */
-const runs = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === "run") : []);
+const runs = () => (readJsonLines(logFile).filter((r) => r.event === "run"));
 const RESUME_KEPT = "11111111-1111-4111-8111-111111111111";
 const RESUME_LOST = "00000000-0000-4000-8000-000000000000";
 

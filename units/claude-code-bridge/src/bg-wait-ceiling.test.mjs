@@ -16,6 +16,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { BG_WAIT_CEILING_MS, createBridge } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -49,7 +50,7 @@ const alive = (pid) => {
     return false;
   }
 };
-const rows = (event) => (fs.existsSync(f.log) ? fs.readFileSync(f.log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const rows = (event) => (readJsonLines(f.log).filter((r) => r.event === event));
 const stops = (reason) => lines.filter((l) => l.startsWith("turn-stop ") && (reason === undefined || l.includes(`reason=${reason} `)));
 /** Moves both clocks: the stand-in's (how long since its last reply) and the bridge's own. */
 const advance = (ms) => {

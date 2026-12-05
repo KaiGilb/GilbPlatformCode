@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as BRIDGE from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const { createBridge, initFolderDecision, BRIDGE_BUILD } = BRIDGE;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -454,7 +455,7 @@ describe("what a caller is told (S7, S8)", () => {
 describe("fix round 1 (D3, D4, D5, D6, D8)", () => {
   const until = async (f, ms = 12000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await f()) return true; await new Promise((r) => setTimeout(r, 50)); } return false; };
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  const runPids = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === "run").map((r) => r.pid) : []);
+  const runPids = () => (readJsonLines(logFile).filter((r) => r.event === "run").map((r) => r.pid));
 
   // Windows stops a child's whole tree at once and has no "ignore the first stop signal", so a child that outlives its refusal cannot be made there.
   it.skipIf(process.platform === "win32")("D3: a refused child that has not exited keeps code mode off, even after its page hangs up", async () => {
@@ -543,7 +544,7 @@ describe("fix round 1 (D3, D4, D5, D6, D8)", () => {
 describe("fix round 2 (R1 to R4)", () => {
   const until = async (f, ms = 15000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await f()) return true; await new Promise((r) => setTimeout(r, 50)); } return false; };
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  const pids = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === "run").map((r) => r.pid) : []);
+  const pids = () => (readJsonLines(logFile).filter((r) => r.event === "run").map((r) => r.pid));
   const noWin = it.skipIf(process.platform === "win32"); // Windows stops a child's whole tree at once and cannot ignore a stop: not testable there
   /** A refused code turn whose child outlives the refusal, its page gone. Returns the bridge and the child's pid. */
   async function refusedAlive(name, extra = {}, prompt = "INITTWICECWD HOLDOPEN IGNORETERM") {
@@ -697,7 +698,7 @@ describe("fix round 2 (R1 to R4)", () => {
 describe("fix round 3 (R3, H1)", () => {
   const until = async (f, ms = 15000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await f()) return true; await new Promise((r) => setTimeout(r, 50)); } return false; };
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  const pids = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === "run").map((r) => r.pid) : []);
+  const pids = () => (readJsonLines(logFile).filter((r) => r.event === "run").map((r) => r.pid));
   // Both tests need a child that outlives its stop signal, which Windows cannot make (it stops a whole tree at once).
   const noWin = it.skipIf(process.platform === "win32");
 
@@ -779,7 +780,7 @@ describe("fix round 3 (R3, H1)", () => {
 describe("fix round 4 (T4-1): the one-turn guard holds a folder by device:inode OR by real path", () => {
   const until = async (f, ms = 4000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await f()) return true; await new Promise((r) => setTimeout(r, 25)); } return false; };
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  const pids = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === "run").map((r) => r.pid) : []);
+  const pids = () => (readJsonLines(logFile).filter((r) => r.event === "run").map((r) => r.pid));
   const aliveCount = () => pids().filter(alive).length;
   const turnsListed = async (b) => (await call(b, "/v1/turns")).json.turns.length;
   // Windows cannot delete or rename a folder a live process works in, and cannot make a child that outlives its stop signal; d is the H1 case,

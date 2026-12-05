@@ -2,6 +2,7 @@
 // Bridge 0.3.19: the access switch. POST /v1/access, access.json, the per-turn snapshot, the dialog commands, the command-line precedence.
 // The dialog is ALWAYS injected (or its command runner is): no real window opens in this file. The real macOS dialog was run by hand once.
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 vi.setConfig({ testTimeout: 30000, hookTimeout: 30000 });
 import crypto from "node:crypto";
@@ -77,7 +78,7 @@ const accessReq = async (secret, body, headers = {}) => {
 };
 const hello = async (secret = lastSecret) => (await fetch(`${base}/v1/hello`, { headers: { origin: APP, ...(secret ? { "x-bridge-secret": secret } : {}) } })).json();
 const saved = () => JSON.parse(fs.readFileSync(accessFile, "utf8"));
-const rows = (event) => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const rows = (event) => (readJsonLines(logFile).filter((r) => r.event === event));
 const until = async (fn, ms = 15000) => {
   for (let i = 0; i < ms / 25; i++) {
     const v = await fn();

@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createBridge, GITHUB_ARCHIVE_SENTENCE, PLAIN_COMMANDS_SENTENCE, NPMRC_SENTENCE, PROJECT_NPMRC_TEXT } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -28,7 +29,7 @@ async function start(access, extra = {}) {
   secret = (await res.json()).secret;
 }
 afterEach(async () => { await bridge?.close(); bridge = undefined; if (dir) await removeTestDir(dir); });
-const runs = () => fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === "run");
+const runs = () => readJsonLines(logFile, { mustExist: true }).filter((r) => r.event === "run");
 const post = async (route, o) => { const r = await fetch(`${base}${route}`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify(o) }); return { status: r.status, text: await r.text() }; };
 const sys = (argv) => { const i = argv.indexOf("--append-system-prompt"); return i < 0 ? "" : argv[i + 1]; };
 const once = (s) => expect(s.split(TRIPLE).length - 1).toBe(1);

@@ -12,6 +12,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBridge, bridgeLogPlaces, fileToolDenyRules, DEFAULT_LABEL } from "../bridge/bridge.mjs";
 import { makeOpenSshKey } from "./shipKeyFixture.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BUILT = path.join(HERE, "..", "bridge", "bridge.mjs");
@@ -142,7 +143,7 @@ async function pairWith(a, headers) {
   return { status: res.status, secret: j.secret, headers, base: a.base };
 }
 const call = (c, route, body = {}) => fetch(`${c.base}${route}`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": c.secret, ...c.headers }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }));
-const rowsOf = (a, ev) => (fs.existsSync(a.logFile) ? fs.readFileSync(a.logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === ev) : []);
+const rowsOf = (a, ev) => (readJsonLines(a.logFile).filter((r) => r.event === ev));
 const wait = async (fn) => until(async () => fn());
 async function askCard(a, c) {
   const n = rowsOf(a, "reqact").length;
