@@ -1,6 +1,8 @@
 // @vitest-environment node
 // QA R2-4, R2-5, R2-6 (Agent.Tester, 2026-11-30): the same catches as BASE (4ccd2960), the intended answer for the Step 2 patterns, the redaction, the known loss.
 // NEW = the built bridge in this tree (../bridge/bridge.mjs). BASE = the committed bridge.mjs of 4ccd2960, read with `git show` into a temp folder (or QA_BASE_BRIDGE=<path to a bridge.mjs>).
+// BASE source: live when QA_BASE_BRIDGE is set or 4ccd2960 is reachable (`git cat-file -e`); otherwise (CI: the commit was never pushed, shallow checkout) the answers recorded
+// from 4ccd2960 in safeHistory.base4ccd.fixtures.mjs (re-record with safeHistory.recordBase.mjs). The first line logged says which: "BASE: live 4ccd2960" or "BASE: recorded answers".
 // BASE has no secret-value and no password content pattern (they are new in Step 2): for those rows the check is NEW against the INTENDED answer, and BASE is printed beside it.
 // The declared difference from BASE-like behaviour is the 64-character loss only (D-S2-4).
 import { afterAll, describe, expect, it } from "vitest";
@@ -11,9 +13,21 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as NEW from "../bridge/bridge.mjs";
 import { NEAR_MISSES, WIDER13 } from "./safeHistory.fixtures.mjs";
+import { CATCH, NOT_CATCH, LOSS, JUST_INSIDE, KNOWN_PEM, KNOWN_PROSE } from "./safeHistory.parityRows.mjs";
+import { BASE_ANSWERS } from "./safeHistory.base4ccd.fixtures.mjs";
+import { baseKey } from "./safeHistory.baseKey.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
+function baseReachable() {
+  if (process.env.QA_BASE_BRIDGE) return true;
+  try {
+    execFileSync("git", ["-C", here, "cat-file", "-e", "4ccd2960^{commit}"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
 function loadBaseUrl() {
   if (process.env.QA_BASE_BRIDGE) return pathToFileURL(path.resolve(process.env.QA_BASE_BRIDGE)).href;
   const top = execFileSync("git", ["-C", here, "rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
@@ -22,42 +36,19 @@ function loadBaseUrl() {
   fs.writeFileSync(file, execFileSync("git", ["-C", top, "show", "4ccd2960:units/claude-code-bridge/bridge/bridge.mjs"], { maxBuffer: 64 * 1024 * 1024 }));
   return pathToFileURL(file).href;
 }
-const BASE = await import(loadBaseUrl());
+const LIVE = baseReachable();
+const BASE = LIVE ? await import(loadBaseUrl()) : null;
+const RECORDED = new Map(BASE_ANSWERS.map(([, key, answer]) => [key, answer]));
+console.log(LIVE ? "BASE: live 4ccd2960" : "BASE: recorded answers");
 
-// Built from parts so this file holds no key-like literal.
-const AWS_VALUE = "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY";
 const scan = (m, name, text) => m.scanForSecret(name, Buffer.isBuffer(text) ? text : Buffer.from(text));
-
-/**
- * [id, text, value (what must not survive redaction), prefix (the name before the keyword that stays), "step1" when BASE has the pattern, file name the scan is given (default x.txt)]
- * A config-file-only password (c7, D-S3-3) is scanned under a config file name: under x.txt it is not flagged, by design.
- * `step1` rows: NEW must equal BASE. Others: NEW must equal the intended answer; BASE is shown.
- */
-const CATCH = [
-  ["c1", 'const JWT_SECRET = "abcd1234efgh5678ijkl";', "abcd1234efgh5678ijkl", "const JWT_"],
-  ["c2", "MY_APP_JWT_SECRET=abcd1234efgh5678ijkl", "abcd1234efgh5678ijkl", "MY_APP_JWT_"],
-  ["c3", "jwt-secret: 'abcd1234efgh5678ijkl'", "abcd1234efgh5678ijkl", "jwt-"],
-  ["c4", 'CLIENT_SECRET="  abcd1234efgh5678ijkl  "', "abcd1234efgh5678ijkl", "CLIENT_"],
-  ["c5", "DB_PASSWORD=hunter2hunter2", "hunter2hunter2", "DB_"],
-  ["c6", 'db.password = "Tr0ub4dor&3"', "Tr0ub4dor&3", "db."],
-  ["c7", "spring.datasource.password: Tr0ub4dor3", "Tr0ub4dor3", "spring.datasource.", undefined, "application.yml"],
-  ["c8", `aws_secret_access_key = ${AWS_VALUE}`, AWS_VALUE, "", "step1"],
-  ["c8b", `aws_secret_access_key="${AWS_VALUE}"`, AWS_VALUE, "", "step1"],
-  ["c8c", `aws_secret_access_key=    "${AWS_VALUE}"`, AWS_VALUE, "", "step1"],
-  ["c9", `AWS_SECRET_ACCESS_KEY:${AWS_VALUE}`, AWS_VALUE, "", "step1"],
-];
-const NOT_CATCH = [
-  ["n1", "JWT_SECRET=changeme"],
-  ["n2", 'JWT_SECRET =   "changeme"'],
-  ["n3", 'JWT_SECRET = " changeme"'],
-  ["n4", 'JWT_SECRET="<your-secret>"'],
-  ["n5", "JWT_SECRET=${JWT_SECRET}"],
-  ["n6", "password: process.env.PASSWORD"],
-  ["n7", 'JWT_SECRET = "xxxxxxxx"'],
-];
-/** The declared loss (D-S2-4): a bare, unquoted value whose first digit comes after 64 characters. */
-const LOSS = "JWT_SECRET=" + "a".repeat(65) + "1";
-const JUST_INSIDE = "JWT_SECRET=" + "a".repeat(64) + "1";
+/** BASE's answer: from the live 4ccd2960 module, else the recorded one (src/safeHistory.base4ccd.fixtures.mjs). A row missing from the record fails loudly. */
+const baseScan = (name, text) => {
+  if (LIVE) return scan(BASE, name, text);
+  const key = baseKey(name, Buffer.isBuffer(text) ? text : Buffer.from(text));
+  if (!RECORDED.has(key)) throw new Error(`no recorded BASE answer for ${name} (re-record with safeHistory.recordBase.mjs)`);
+  return RECORDED.get(key);
+};
 
 const diffs = [];
 afterAll(() => {
@@ -69,17 +60,17 @@ const seen = (r) => (r === null ? "null" : r);
 describe("R2-4: NEW against BASE and against the intended answer (QA)", () => {
   // Spec: Kai-Zen.EvidenceRules.KnownAnswer - the meter first on a case whose answer is known: a private key header is flagged by BASE and NEW, a plain sentence by neither.
   it("known answer: both heads flag a PEM header and neither flags plain prose", () => {
-    const pem = "-----BEGIN " + "RSA PRIVATE" + " KEY-----\nAAAA\n";
-    expect(scan(BASE, "k.txt", pem)).not.toBeNull();
+    const pem = KNOWN_PEM;
+    expect(baseScan("k.txt", pem)).not.toBeNull();
     expect(scan(NEW, "k.txt", pem)).not.toBeNull();
-    expect(scan(BASE, "k.txt", "just a sentence")).toBeNull();
-    expect(scan(NEW, "k.txt", "just a sentence")).toBeNull();
+    expect(baseScan("k.txt", KNOWN_PROSE)).toBeNull();
+    expect(scan(NEW, "k.txt", KNOWN_PROSE)).toBeNull();
   });
 
   // Spec: S.SecretScan / QA r2 R2-4 - every must-catch input is flagged by NEW; the Step 1 shapes give the same answer as BASE.
   it.each(CATCH)("must catch %s: %s", (id, text, _value, _prefix, step1, file = "x.txt") => {
     const n = scan(NEW, file, text);
-    const b = scan(BASE, file, text);
+    const b = baseScan(file, text);
     diffs.push(`| ${id} | ${short(text)} | catch | ${seen(n)} | ${seen(b)} |`);
     expect(n, `NEW on ${id}`).not.toBeNull();
     if (step1) expect(n === null, "NEW vs BASE caught/not").toBe(b === null);
@@ -88,7 +79,7 @@ describe("R2-4: NEW against BASE and against the intended answer (QA)", () => {
   // Spec: S.SecretScan / QA r2 R2-4 - every must-not-catch input passes on NEW and on BASE (a flag keeps a whole file out of history).
   it.each(NOT_CATCH)("must not catch %s: %s", (id, text) => {
     const n = scan(NEW, "x.txt", text);
-    const b = scan(BASE, "x.txt", text);
+    const b = baseScan("x.txt", text);
     diffs.push(`| ${id} | ${short(text)} | pass | ${seen(n)} | ${seen(b)} |`);
     expect(n, `NEW on ${id}`).toBeNull();
     expect(b, `BASE on ${id}`).toBeNull();
@@ -98,7 +89,7 @@ describe("R2-4: NEW against BASE and against the intended answer (QA)", () => {
   it.each(WIDER13.map((r) => [r[0], r[1], r]))("fixture %s (%s): NEW flags it; BASE equal unless a Step 2 gap", (id, _file, r) => {
     const [, file, content, , known] = r;
     const n = scan(NEW, file, content);
-    const b = scan(BASE, file, content);
+    const b = baseScan(file, content);
     diffs.push(`| ${id} | ${file} | catch | ${seen(n)} | ${seen(b)} |`);
     expect(n, `NEW on ${id}`).not.toBeNull();
     if (known === "miss") expect(b, `BASE on ${id} (a Step 2 gap)`).toBeNull();
@@ -106,7 +97,7 @@ describe("R2-4: NEW against BASE and against the intended answer (QA)", () => {
   });
   it.each(NEAR_MISSES)("near-miss %s: NEW and BASE both pass it", (name, text) => {
     const n = scan(NEW, "x.txt", text);
-    const b = scan(BASE, "x.txt", text);
+    const b = baseScan("x.txt", text);
     diffs.push(`| nm | ${short(name)} | pass | ${seen(n)} | ${seen(b)} |`);
     expect(n).toBeNull();
     expect(b).toBeNull();
@@ -147,8 +138,8 @@ describe("R2-6: the known loss, D-S2-4 (QA)", () => {
   // Spec: D-S2-4 - known loss: a bare, unquoted value whose first digit comes after 64 characters is NOT caught (QA r2 R2-6). BASE has no such pattern, so it misses it too.
   it("known loss, D-S2-4: a bare value with its first digit after 65 characters is NOT caught", () => {
     expect(scan(NEW, "x.txt", LOSS)).toBeNull();
-    expect(scan(BASE, "x.txt", LOSS)).toBeNull();
-    diffs.push(`| loss | JWT_SECRET= + 65 a + 1 | (intended catch, declared loss) | ${seen(scan(NEW, "x.txt", LOSS))} | ${seen(scan(BASE, "x.txt", LOSS))} |`);
+    expect(baseScan("x.txt", LOSS)).toBeNull();
+    diffs.push(`| loss | JWT_SECRET= + 65 a + 1 | (intended catch, declared loss) | ${seen(scan(NEW, "x.txt", LOSS))} | ${seen(baseScan("x.txt", LOSS))} |`);
   });
   // Spec: D-S2-4 - the edge: a digit as the 65th character is still caught, so the loss starts exactly after 64 non-digit characters.
   it("known loss, D-S2-4: the same value with its first digit after 64 characters IS caught", () => {
