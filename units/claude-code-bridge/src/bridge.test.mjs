@@ -654,10 +654,10 @@ describe("a turn", () => {
     const after = (flag) => argv[argv.indexOf(flag) + 1];
     expect(argv).toContain("-p");
     expect(after("--output-format")).toBe("stream-json");
-    expect(after("--tools")).toBe(""); // built-in tools: none
+    expect(after("--tools")).toBe("WebSearch,WebFetch"); // built-in tools: only the two web tools (0.5.8; no shell, no files)
     expect(argv).toContain("--strict-mcp-config");
     expect(after("--allowedTools")).toBe("mcp__gilb");
-    expect(after("--permission-mode")).toBe("dontAsk");
+    expect(after("--permission-mode")).toBe("manual"); // 0.5.8: the bridge's approval tool answers (WebFetch is asked of the person)
     expect(argv).toContain("--restricted");
     expect(after("--system-prompt")).toBe("You are the GilbPlatform agent.");
     expect(argv).toContain("--session-id");

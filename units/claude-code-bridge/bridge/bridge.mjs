@@ -9758,6 +9758,8 @@ export function createBridge(opts = {}) {
     const filesOnlyFor = (m) => codePlatform === "win32" && m !== "computer";
     const sandboxTmpDirs = () => [...new Set([os.tmpdir(), envGet(env, "TMPDIR") ?? ""].filter((x) => x && path.isAbsolute(x)))];
     /** 0.3.13: computer mode on macOS and Linux runs inside Claude Code's OS sandbox (Windows has none, so every call is asked there). Decided by the turn's own copy of the mode. */
+    /** 0.5.8: a plan turn is a top-level pane turn (not code, not a hand-off, not a research web run): it may search the web freely and read a page when the person says yes. */
+    const planWebTurn = (t) => !t.code && !t.web && !t.parent;
     const sandboxedTurn = (t) => t.computer && codePlatform !== "win32" && t.code && t.approval === "session";
     // --- Setting grants (0.4.1) ---
     // Needs the bridge's own state folder: the grants are kept there, where a code turn can neither read nor write (denyRead, denyWrite).
@@ -10856,7 +10858,7 @@ export function createBridge(opts = {}) {
             return webToolCall(turn, turn.web, webName, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
         }
         // Every code turn has the bridge's approval tool: a folder turn's WebFetch is asked in both approval settings, Windows files-only too (0.5.5).
-        const askingTurn = turn.code;
+        const askingTurn = turn.code || planWebTurn(turn);
         if (method === "tools/list") {
             return ok({
                 tools: [
@@ -11445,6 +11447,9 @@ export function createBridge(opts = {}) {
         const keyProblem = inputKeyProblem(input);
         if (keyProblem.deny)
             return deny(keyProblem.deny);
+        // 0.5.8: a plan turn has the two web tools and nothing else; whatever else Claude Code asks about is refused, never put to the person.
+        if (!turn.code && tool !== "WebSearch" && tool !== "WebFetch")
+            return deny("Only web search and reading pages are allowed in this turn.");
         // Starting the sonnet-coder subagent changes nothing by itself; each write and command it then makes is asked like any other. No other subagent type may start.
         if (turn.delegate && SUBAGENT_TOOL_NAMES.includes(tool))
             return input.subagent_type === "sonnet-coder" ? { behavior: "allow", updatedInput: input } : deny(ONLY_CODER_MSG);
@@ -11925,14 +11930,17 @@ export function createBridge(opts = {}) {
             "-p",
             "--output-format", "stream-json",
             "--verbose",
-            // Claude Code's own tools (shell, files, web) are OFF: a pane turn cannot touch this computer.
-            // A research web turn (and only it) has exactly one: WebSearch (the connector's webClaudeArgs changes these two values and nothing else).
-            "--tools", turn.web ? "WebSearch" : "",
+            // Claude Code's own tools (shell, files) are OFF: a pane turn cannot touch this computer.
+            // A research web turn has exactly one: WebSearch (the connector's webClaudeArgs changes these two values and nothing else).
+            // 0.5.8: a plan turn (a top-level pane turn, not a hand-off, not a research run) has exactly two, WebSearch and WebFetch, with the code-turn rule: WebSearch runs freely, every WebFetch is asked of the person (once, or for the rest of the turn) through the bridge's approval tool.
+            "--tools", turn.web ? "WebSearch" : planWebTurn(turn) ? WEB_TOOLS.join(",") : "",
             // Only the GilbPlatform tools this turn was given, and nothing else is allowed to prompt.
             "--strict-mcp-config",
             "--mcp-config", JSON.stringify(mcp),
-            "--allowedTools", turn.web ? "mcp__gilb,WebSearch" : "mcp__gilb",
-            "--permission-mode", "dontAsk",
+            "--allowedTools", turn.web ? "mcp__gilb,WebSearch" : "mcp__gilb", // a plan turn lists no web tool here: its WebSearch and WebFetch both go through the approval tool
+            // A plan web turn asks (`manual`) and the bridge's approval tool answers; every other pane turn cannot be asked anything (dontAsk).
+            "--permission-mode", planWebTurn(turn) ? "manual" : "dontAsk",
+            ...(planWebTurn(turn) ? ["--permission-prompts", "host", "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`] : []),
             "--disable-slash-commands",
             // Restricted mode ignores the person's user/project/local settings files: their hooks (shell commands),
             // permission rules and any apiKeyHelper do not apply to a pane turn. It also removes code-running tools.
