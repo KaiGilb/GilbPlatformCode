@@ -171,8 +171,12 @@ export interface ClaudeCodeReply {
   project?: string;
   /** The effort the turn ran with, when one was asked for (bridge 0.3.5). */
   effort?: Effort;
-  /** Code turn only (bridge 0.3.5): whether the turn was set to hand coding jobs to the sonnet-coder subagent. */
+  /** Code turn only (bridge 0.3.5): whether the turn was set to hand coding jobs to a coder subagent (bridge 0.5.9: true when the turn had a coding helper). */
   delegateCoding?: boolean;
+  /** The models this turn's helpers ran on (bridge 0.5.9): one entry per job kind the person gave a model. Absent when the turn had none, and on an older bridge. */
+  helpers?: HelperMap;
+  /** How many times each helper agent ran in this reply (bridge 0.5.9): `coder`, `writer`, `reader`, whole numbers of 1 or more. Absent when none ran, and on an older bridge. */
+  helpersRan?: Partial<Record<HelperAgent, number>>;
   /** Token use for this turn (bridge 0.3.7). Absent on an older bridge, or when the bridge sent no valid context window. */
   usage?: TurnUsage;
   /** The "Last reply" figures of this reply (U1): only valid fields, no id. Absent on an older bridge, on a hand-off, or when nothing valid came. */
@@ -329,11 +333,55 @@ export const MODEL_ALIASES = ["opus", "sonnet", "haiku", "fable"] as const;
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type Effort = (typeof EFFORTS)[number];
 const FULL_MODEL = /^claude-[a-z0-9][a-z0-9.-]{0,62}$/;
+/** The job kinds a person can give a model to (bridge 0.5.9): the AI hands each kind of job to a helper on that model. `coding` is for code turns only. */
+export const HELPER_KINDS = ["coding", "writing", "reading"] as const;
+export type HelperKind = (typeof HELPER_KINDS)[number];
+/** The model the person chose for each kind of job; a kind left out has no helper. */
+export type HelperMap = Partial<Record<HelperKind, string>>;
+/** The helper agents' names in a reply's `helpersRan`: coding runs as `coder`, writing as `writer`, reading as `reader`. */
+export const HELPER_AGENTS = ["coder", "writer", "reader"] as const;
+export type HelperAgent = (typeof HELPER_AGENTS)[number];
+const modelOk = (m: unknown): m is string => typeof m === "string" && ((MODEL_ALIASES as readonly string[]).includes(m) || FULL_MODEL.test(m));
+/** The bridge's checks on a `helpers` value, again (the bridge also checks): the same sentences. `mode` is the turn's mode. Returns the map in the kinds' order. */
+function checkHelpers(raw: unknown, mode: string | undefined): HelperMap {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw) || Object.keys(raw).some((k) => !(HELPER_KINDS as readonly string[]).includes(k))) throw new ClaudeCodeBridgeError(400, "helpers must be an object with coding, writing and reading.");
+  const out: HelperMap = {};
+  for (const k of HELPER_KINDS) {
+    const v = (raw as Record<string, unknown>)[k];
+    if (v === undefined) continue;
+    if (!modelOk(v)) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
+    if (k === "coding" && mode !== "code") throw new ClaudeCodeBridgeError(400, "helpers.coding is only for code turns.");
+    out[k] = v;
+  }
+  return out;
+}
+/** A reply's `helpers`, rebuilt from what checks out: only the three kinds, only allowed models. Nothing valid gives undefined. */
+function readHelpers(raw: unknown): HelperMap | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const out: HelperMap = {};
+  for (const k of HELPER_KINDS) {
+    const v = Object.prototype.hasOwnProperty.call(raw, k) ? (raw as Record<string, unknown>)[k] : undefined;
+    if (modelOk(v)) out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+/** A reply's `helpersRan`: only coder, writer, reader, each a whole number of 1 or more. Nothing valid gives undefined. */
+function readHelpersRan(raw: unknown): Partial<Record<HelperAgent, number>> | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const out: Partial<Record<HelperAgent, number>> = {};
+  for (const a of HELPER_AGENTS) {
+    const v = Object.prototype.hasOwnProperty.call(raw, a) ? (raw as Record<string, unknown>)[a] : undefined;
+    if (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 1e9) out[a] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 /** What the bridge's `/v1/hello` says the page may choose from (bridge 0.3.5). Absent on an older bridge. */
 export interface BridgeOptions {
   models: string[];
   efforts: string[];
   delegateCoding: boolean;
+  /** The models the page may name for each kind of job (bridge 0.5.9), kept only when the hello has all three lists (each cut to the models `sendTurn` would send). Absent on an older bridge: do not send `helpers` to it. */
+  helpers?: Record<HelperKind, string[]>;
   /** Pictures a turn may carry (bridge 0.3.6). Absent on an older bridge. */
   images?: { maxCount: number; maxBytes: number; types: string[] };
   /** The web the agent may use in a code turn (bridge 0.3.12): `search` on or off; `fetch` "ask" (each page is asked about) or "off". Absent on an older bridge. */
@@ -629,6 +677,14 @@ export interface SendClaudeCodeOpts {
    * (400, "delegateCoding is only for code turns.") before any request.
    */
   delegateCoding?: boolean;
+  /**
+   * A model for each kind of job (bridge 0.5.9): `{ coding?, writing?, reading? }`, each an alias or a full name like `model`. The AI hands each kind of job to a helper agent
+   * on that model: `coding` (code turns only) to a coder, `writing` to a writer of text, `reading` to a reader of the web and of files (code and chat turns). Anything else throws
+   * a ClaudeCodeBridgeError (400) before any request: "helpers must be an object with coding, writing and reading.", "That model is not allowed.", "helpers.coding is only for code turns.".
+   * When the bridge's hello does not list `options.helpers` (an older bridge) the turn is refused too (400, "This bridge is too old for helpers. Update the bridge."), because an old bridge would drop them silently.
+   * `delegateCoding: true` is the same as `helpers: { coding: "sonnet" }`; when both are given, `helpers.coding` wins. A hand-off's nested turn never carries helpers.
+   */
+  helpers?: HelperMap;
   /**
    * Code turns only: a LIVE turn. The bridge keeps the turn running when this page closes, numbers every event, and takes the person's next messages into
    * the running session. `sendTurn` then resolves at the FIRST reply (it carries `turnId` and `live: true`) while background work may still run; every later
@@ -963,6 +1019,8 @@ interface BridgeTurnOut {
   project?: string;
   effort?: Effort;
   delegateCoding?: boolean;
+  helpers?: HelperMap;
+  helpersRan?: Partial<Record<HelperAgent, number>>;
   usage?: TurnUsage;
   replyStats?: ReplyStats;
   turnId?: string;
@@ -1801,6 +1859,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         ...(typeof data.project === "string" && data.project ? { project: data.project } : {}),
         ...(typeof data.effort === "string" && (EFFORTS as readonly string[]).includes(data.effort) ? { effort: data.effort as Effort } : {}),
         ...(typeof data.delegateCoding === "boolean" ? { delegateCoding: data.delegateCoding } : {}),
+        ...(readHelpers(data.helpers) ? { helpers: readHelpers(data.helpers)! } : {}),
+        ...(readHelpersRan(data.helpersRan) ? { helpersRan: readHelpersRan(data.helpersRan)! } : {}),
         ...(usage ? { usage } : {}),
         ...(replyStats ? { replyStats } : {}),
       };
@@ -2439,9 +2499,16 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     if (opts.effort !== undefined && !(typeof opts.effort === "string" && (EFFORTS as readonly string[]).includes(opts.effort))) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");
     if (opts.delegateCoding !== undefined && typeof opts.delegateCoding !== "boolean") throw new ClaudeCodeBridgeError(400, "delegateCoding must be true or false.");
     if (opts.delegateCoding === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "delegateCoding is only for code turns.");
+    const helpers = opts.helpers !== undefined ? checkHelpers(opts.helpers, opts.mode) : undefined;
     if (opts.live !== undefined && typeof opts.live !== "boolean") throw new ClaudeCodeBridgeError(400, "live must be true or false.");
     if (opts.live === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "live is only for code turns.");
     checkImages(opts.images);
+    // Helpers are sent only to a bridge that lists them in its hello (an older bridge ignores unknown fields, so the person's choice would be dropped without a word). A hello that fails is not
+    // "too old": the turn's own POST then reports the real problem.
+    if (helpers && Object.keys(helpers).length > 0) {
+      const info = await client.bridgeInfo();
+      if (info.reachable && !info.options?.helpers) throw new ClaudeCodeBridgeError(400, "This bridge is too old for helpers. Update the bridge.");
+    }
     const conn = client.load();
     if (!conn) throw new ClaudeCodeBridgeError(401, "Claude Code is not connected. Press Connect.");
 
@@ -2511,6 +2578,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
         ...(opts.images && opts.images.length > 0 ? { images: opts.images.map((im) => ({ mediaType: im.mediaType, data: im.data })) } : {}),
         ...(codeMode && opts.delegateCoding !== undefined ? { delegateCoding: opts.delegateCoding } : {}),
+        ...(helpers && Object.keys(helpers).length > 0 ? { helpers } : {}),
         // Built field by field, never spread from opts.client: a page cannot add keys the bridge did not ask for.
         ...(opts.client?.preview === true ? { client: { preview: true } } : {}),
         // Only the person's own code turn is live: a hand-off's nested body (above, in runHop) never carries it.
@@ -2550,6 +2618,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       ...(out.project ? { project: out.project } : {}),
       ...(out.effort ? { effort: out.effort } : {}),
       ...(out.delegateCoding !== undefined ? { delegateCoding: out.delegateCoding } : {}),
+      ...(out.helpers ? { helpers: out.helpers } : {}),
+      ...(out.helpersRan ? { helpersRan: out.helpersRan } : {}),
       ...(out.usage ? { usage: out.usage } : {}),
       ...(out.replyStats ? { replyStats: out.replyStats } : {}),
       ...(out.live && out.turnId ? { turnId: out.turnId, live: true as const } : {}),
@@ -2581,7 +2651,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         // Self-update (bridge 0.3.16): four booleans, or absent (an older bridge).
         const up = body.update && typeof body.update === "object" ? (body.update as Record<string, unknown>) : null;
         const update = up && typeof up.supported === "boolean" && typeof up.supervised === "boolean" && typeof up.canWrite === "boolean" && typeof up.busy === "boolean" ? { supported: up.supported, supervised: up.supervised, canWrite: up.canWrite, busy: up.busy } : null;
-        const o = body.options as { models?: unknown; efforts?: unknown; delegateCoding?: unknown; images?: unknown; web?: unknown; approvals?: unknown } | null | undefined;
+        const o = body.options as { models?: unknown; efforts?: unknown; delegateCoding?: unknown; helpers?: unknown; images?: unknown; web?: unknown; approvals?: unknown } | null | undefined;
         // Pictures (bridge 0.3.6): a count and a size that are whole positive numbers, and only the known types.
         const im = o && typeof o === "object" && o.images && typeof o.images === "object" ? (o.images as { maxCount?: unknown; maxBytes?: unknown; types?: unknown }) : null;
         const num = (v: unknown) => (typeof v === "number" && Number.isInteger(v) && v > 0 ? v : null);
@@ -2597,6 +2667,10 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         const keep = (v: unknown, ok: (x: string) => boolean) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && ok(x)) : null);
         const models = o && typeof o === "object" ? keep(o.models, (x) => (MODEL_ALIASES as readonly string[]).includes(x) || FULL_MODEL.test(x)) : null;
         const efforts = o && typeof o === "object" ? keep(o.efforts, (x) => (EFFORTS as readonly string[]).includes(x)) : null;
+        // Helpers (bridge 0.5.9): kept only when all three kinds list their models; each list is cut to the models `sendTurn` would send.
+        const hp = o && typeof o === "object" && o.helpers && typeof o.helpers === "object" && !Array.isArray(o.helpers) ? (o.helpers as Record<string, unknown>) : null;
+        const hpLists = hp ? HELPER_KINDS.map((k) => keep(hp[k], modelOk)) : [];
+        const helpersOpt = hp && hpLists.every((l) => l !== null) ? (Object.fromEntries(HELPER_KINDS.map((k, i) => [k, hpLists[i]!])) as Record<HelperKind, string[]>) : null;
         return {
           reachable: body.bridge === BRIDGE_NAME,
           build: typeof body.build === "string" ? body.build : null,
@@ -2624,7 +2698,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           // Present only when the bridge (0.3.5 and later) says what the page may choose.
           // `options` is also returned when the hello has only `web` or `approvals`: models and efforts are then empty.
           ...((models && efforts) || web || approvals
-            ? { options: { models: models ?? [], efforts: efforts ?? [], delegateCoding: o!.delegateCoding === true, ...(images ? { images } : {}), ...(web ? { web } : {}), ...(approvals ? { approvals } : {}) } }
+            ? { options: { models: models ?? [], efforts: efforts ?? [], delegateCoding: o!.delegateCoding === true, ...(helpersOpt ? { helpers: helpersOpt } : {}), ...(images ? { images } : {}), ...(web ? { web } : {}), ...(approvals ? { approvals } : {}) } }
             : {}),
         };
       } catch {

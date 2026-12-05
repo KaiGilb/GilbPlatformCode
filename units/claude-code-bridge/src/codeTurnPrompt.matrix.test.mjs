@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBridge, CODER_STANDARDS_SENTENCE, DELEGATE_SENTENCE } from "../bridge/bridge.mjs";
+import { createBridge, CODER_STANDARDS_SENTENCE, HELPERS } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 import * as SRC from "node:fs";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -28,6 +28,7 @@ afterEach(async () => { await bridge?.close(); bridge = undefined; if (dir) awai
 const runs = () => fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === "run");
 const post = async (route, o) => { const r = await fetch(`${base}${route}`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify(o) }); return { status: r.status, text: await r.text() }; };
 const after = (argv, f) => argv[argv.indexOf(f) + 1];
+const DELEGATE_SENTENCE = HELPERS.coding.sentence;
 const sys = (argv) => { const i = argv.indexOf("--append-system-prompt"); return i < 0 ? "" : argv[i + 1]; };
 describe("code turn prompt matrix: mode x project x delegate", () => {
   for (const access of ["folder", "files-only", "computer"])
@@ -65,14 +66,15 @@ describe("code turn prompt strings", () => {
   it("three strings equal src/bridge.ts literals; CODER_PROMPT is what --agents carries", async () => {
     const src = fs.readFileSync(path.join(HERE, "bridge.ts"), "utf8");
     const lit = (name) => { const m = src.match(new RegExp(`(?:export )?const ${name} = (".*");\\n`)); return JSON.parse(m[1]); };
-    expect(lit("DELEGATE_SENTENCE")).toBe(DELEGATE_SENTENCE);
+    expect(src.includes(JSON.stringify(DELEGATE_SENTENCE))).toBe(true);
     expect(lit("CODER_STANDARDS_SENTENCE")).toBe(CODER_STANDARDS_SENTENCE);
     const built = fs.readFileSync(path.join(HERE, "..", "bridge", "bridge.mjs"), "utf8");
-    expect(built.includes(JSON.stringify(lit("CODER_PROMPT")))).toBe(true);
+    expect(src.includes(JSON.stringify(HELPERS.coding.prompt))).toBe(true);
+    expect(built.includes(JSON.stringify(HELPERS.coding.prompt))).toBe(true);
     await start("folder");
     await post("/v1/turn", { system: "S", prompt: "hi", mode: "code", delegateCoding: true });
     const a = JSON.parse(after(runs()[0].argv, "--agents"));
-    expect(a["sonnet-coder"].prompt).toBe(lit("CODER_PROMPT"));
-    console.log("CODER_PROMPT matches; tools:", a["sonnet-coder"].tools);
+    expect(a.coder.prompt).toBe(HELPERS.coding.prompt);
+    console.log("CODER_PROMPT matches; tools:", a.coder.tools);
   });
 });
