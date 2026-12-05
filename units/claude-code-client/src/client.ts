@@ -394,6 +394,9 @@ export type ClaudeCodeStreamEvent =
   // The first event of every turn (bridge 0.3.2; an older bridge sends none).
   | { event: "turn_started"; data: { turnId: string; startedAt: string; mode: "code" | "chat"; project: string | null } }
   | { event: "start"; data: { ok: true } }
+  // The turn is waiting for a place (bridge 0.6.1, client 0.5.1): more turns run on this Mac than the bridge runs at once. It starts by itself, first come first served;
+  // `position` is its place in line (1 = next), `message` the line to show under the reply. A later `turn_started` ends the waiting. Only the person's own turn passes it on.
+  | { event: "turn_queued"; data: { position: number; waiting: number; running: number; limit: number; message: string } }
   // One per keepalive the bridge sends while the turn is open (client 0.3.2).
   | { event: "heartbeat"; data: { at: string } }
   // `hop: true` marks activity that belongs to a hand-off's nested turn (client 0.3.2).
@@ -1852,6 +1855,12 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         if (announceStart && isStr(data.turnId) && isStr(data.startedAt) && (data.mode === "code" || data.mode === "chat") && (data.project === null || isStr(data.project))) {
           opts.onEvent?.({ event: "turn_started", data: { turnId: data.turnId, startedAt: data.startedAt, mode: data.mode, project: data.project } });
         }
+      } else if (ev.event === "turn_queued") {
+        const n = (v: unknown) => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null);
+        const position = n(data.position), waiting = n(data.waiting), running = n(data.running), limit = n(data.limit);
+        if (announceStart && position !== null && waiting !== null && running !== null && limit !== null && isStr(data.message) && data.message !== "") {
+          opts.onEvent?.({ event: "turn_queued", data: { position, waiting, running, limit, message: data.message.slice(0, 300) } });
+        }
       } else if (ev.event === "start") {
         if (typeof data.turnId === "string" && (data.turnId !== "" || !live)) turnId = data.turnId;
         else if (!live) turnId = "";
@@ -1947,7 +1956,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         try {
           for await (const ev of readBridgeSse(res, stop.signal)) {
             session.onFrame?.(); // the link works, even when the frame is one this page already has
-            if (ev.event !== KEEPALIVE && ev.event !== "gap" && ev.event !== "tool_principal") {
+            if (ev.event !== KEEPALIVE && ev.event !== "gap" && ev.event !== "tool_principal" && ev.event !== "turn_queued") {
               if (ev.seq !== undefined) sawSeq = true;
               else sawUnnumbered = true;
             }

@@ -42,6 +42,20 @@ describe("new stream events", () => {
     expect(events[0]).toEqual({ event: "turn_started", data: STARTED });
   });
 
+  it("turn_queued (bridge 0.6.1) is passed on before turn_started, once per place in line; a malformed one is dropped", async () => {
+    const q = { position: 2, waiting: 2, running: 12, limit: 12, message: "Waiting: 12 turns are running on this Mac. It starts by itself when one ends." };
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === CONTEXT_URL) return json(200, CONTEXT);
+      return sse([["turn_queued", q], ["turn_queued", { ...q, position: 1 }], ["turn_queued", { position: "x" }], ["turn_started", STARTED], ["start", { ok: true, turnId: "t1" }], ANSWER]);
+    });
+    const events: ClaudeCodeStreamEvent[] = [];
+    const out = await client.sendTurn(MSGS, { thread: "T", onEvent: (e) => events.push(e) });
+    expect(events.map((e) => e.event)).toEqual(["turn_queued", "turn_queued", "turn_started", "start"]);
+    expect(events[0]).toEqual({ event: "turn_queued", data: q });
+    expect((events[1] as { data: { position: number } }).data.position).toBe(1);
+    expect(out.content).toBe("done");
+  });
+
   it("a heartbeat comes for each bridge keepalive, with an ISO time", async () => {
     fetchMock.mockImplementation(async (url: string) => {
       if (url === CONTEXT_URL) return json(200, CONTEXT);
