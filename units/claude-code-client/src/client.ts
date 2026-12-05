@@ -632,6 +632,8 @@ export interface AttachTurnOpts {
   onApproval?: SendClaudeCodeOpts["onApproval"];
   /** The thread the turn belongs to (the app's own key for it; the bridge needs none to re-attach). */
   thread: string;
+  /** The same map as sendTurn's `roleModels` (agent role tag -> model), checked the same way: a reload must not change which model a hand-off of this turn runs on. */
+  roleModels?: RoleModels;
   /** Aborting only detaches this reader: the turn runs on on the bridge. Stop is cancelTurn. */
   signal?: AbortSignal;
 }
@@ -3120,6 +3122,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       if (!conn) throw new ClaudeCodeBridgeError(401, "Connect to Claude Code first.");
       if (typeof turnId !== "string" || turnId === "") throw new ClaudeCodeBridgeError(400, "turnId is required.");
       if (opts.after !== undefined && !(Number.isInteger(opts.after) && opts.after >= 0)) throw new ClaudeCodeBridgeError(400, "after must be a whole number from 0.");
+      const roleModels = opts.roleModels !== undefined ? checkRoleModels(opts.roleModels) : undefined;
       // Aborting (the app's signal, or Disconnect) only detaches: the turn runs on on the bridge. Stop is cancelTurn.
       const ctl = new AbortController();
       inflight.add(ctl);
@@ -3128,7 +3131,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       if (outer?.aborted) ctl.abort();
       else outer?.addEventListener("abort", onOuter, { once: true });
       // The same tool runner as sendTurn's: this page claims a call (the bridge holds the job's context, D1) and runs it as the person.
-      const rt = makeTurnRuntime(conn, { onEvent: opts.onEvent, ...(opts.onApproval ? { onApproval: opts.onApproval } : {}) }, ctl.signal, () => undefined);
+      const rt = makeTurnRuntime(conn, { onEvent: opts.onEvent, ...(opts.onApproval ? { onApproval: opts.onApproval } : {}), ...(roleModels ? { roleModels } : {}) }, ctl.signal, () => undefined);
       const session = makeTurnSession({
         secret: conn.secret, turnSignal: ctl.signal, announceStart: true, live: true, turnId,
         onEvent: opts.onEvent, ...(opts.onApproval ? { onApproval: opts.onApproval } : {}),
