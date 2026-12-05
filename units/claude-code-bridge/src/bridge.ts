@@ -3049,6 +3049,17 @@ export function gitEmptyFile(privateDir: string, platform: NodeJS.Platform = pro
   return f;
 }
 
+/**
+ * A hooks path that cannot hold a hook, for core.hooksPath of every bridge git call (the save and the push: one helper, so both mean the same place).
+ * POSIX: /dev/null. Windows: an empty folder of the bridge's own; `notEmpty` says something was put in it, and the caller then runs no git.
+ */
+function gitNoHooksPath(privateDir: string, platform: NodeJS.Platform = process.platform): { path: string; notEmpty: boolean } {
+  if (platform !== "win32") return { path: "/dev/null", notEmpty: false };
+  const dir = path.join(privateDir, "no-hooks");
+  fs.mkdirSync(dir, { recursive: true });
+  return { path: dir, notEmpty: fs.readdirSync(dir).length > 0 };
+}
+
 /** The environment of every bridge git call: the bridge's own minus every GIT_*, plus the hardening and the identity. */
 export function gitHardenedEnv(env: NodeJS.ProcessEnv, identity: GitIdentity, nul = "/dev/null"): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
@@ -5041,12 +5052,9 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     live(excludes);
     fs.writeFileSync(excludes, [...DEFAULT_GITIGNORE, ...exclude.map((e) => `/${e.replace(/([\\*?[\]!#])/g, "\\$1")}/`)].join("\n") + "\n", { mode: 0o600, flag: "wx" });
     // Hooks: a place that cannot hold any. On Windows, an empty folder of the bridge's own, checked empty before each save.
-    let hooksPath = "/dev/null";
-    if (platform === "win32") {
-      hooksPath = path.join(o.privateDir, "no-hooks");
-      fs.mkdirSync(hooksPath, { recursive: true });
-      if (fs.readdirSync(hooksPath).length > 0) return { ok: false, reason: `The bridge's empty hooks folder is not empty (${hooksPath}), so nothing was saved.` };
-    }
+    const hooks = gitNoHooksPath(o.privateDir, platform);
+    const hooksPath = hooks.path;
+    if (hooks.notEmpty) return { ok: false, reason: `The bridge's empty hooks folder is not empty (${hooksPath}), so nothing was saved.` };
     const hard = gitHardenedArgs(hooksPath, excludes, nul);
 
     let gitDir = gitDirOf(folder);
@@ -6629,6 +6637,592 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     // When a git of this save is not proven gone the names stay (and stay in liveTemps): later saves of this process skip them (removeOwnLeftovers, the scan, the lock list), do not remove them, and run as usual; the next start of the bridge removes the folder and the index copy by the old pid (a git of the old bridge may still hold them, so that is one try), and a lock a still-running git leaves is reported as busy, or as stale after 10 minutes, and never removed on the pid of a starter.
     const mine = [excludes, addDir, qDir, qIndex, qIndex ? `${qIndex}.lock` : ""].filter((p) => p !== "");
     if (await removeTemps(mine, endOwnGit, o, cleanupWaitMs)) for (const p of mine) liveTemps.delete(p);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// GitHubSync Step 3 (Step.PushGitHub): the push core. NOT wired yet: nothing in a turn calls it, and git_saved.pushed stays "no-link".
+// WHY it stands here, next to the save: it runs git through the save's own hardening (gitHardenedArgs, gitEmptyFile, gitNoHooksPath, findGitByName and
+// withGitPath for the kept-out PATH, makePrivateAddGitDir, endGitTree, redactSecrets, withoutAbsolutePaths); a module of its own would have to import them back
+// from this file (an import cycle the one-file build cannot inline).
+// The three rules everything below serves: (1) the token lives in ONE environment value of the git child and nowhere else (not argv, not the URL, not a
+// file, not a log, not a result); (2) the push goes where pushRemoteUrl says and nowhere else, whatever the project's own .git/config holds, because git is
+// started in a private git dir whose config the bridge wrote (the project's config, hooks, remotes and url.insteadOf are never read) with only the project's
+// objects lent to it; (3) history on GitHub is only ever added to: no force, no `+`, no delete, no fetch.
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+/** The one place the bridge pushes to. Never taken from a request or a queue file; only a test passes another base (a file: URL of a local bare repo). */
+export const PUSH_REMOTE_BASE = "https://github.com";
+/** GitHub's own limits for owner/name (39 and 100 characters). No `$` trick: a JS `$` without the m flag does not match before a final newline. */
+const PUSH_FULL_NAME = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
+const PUSH_SHA = /^[0-9a-f]{40}$/;
+/** One git push may take this long (a first push of a large project is slow; the usual one is seconds). Past it the whole process tree is ended and the push counts as a network failure. */
+export const PUSH_TIMEOUT_MS = 120_000;
+/** main, the day's sync branch, then -2 … -9. */
+const PUSH_SYNC_BRANCH_CAP = 9;
+
+/**
+ * The URL of a push: `<base>/<owner>/<name>.git`, from the full name GitHub itself gave (through the token reply). Throws for anything else.
+ * WHY so strict: this string decides where the person's code goes. A name of `.` or `..` would climb out of the owner; a name that already ends in `.git` is refused
+ * because GitHub has no such repository and `x.git.git` and `x.git` could be read as two spellings of one place.
+ */
+export function pushRemoteUrl(fullName: string, base: string = PUSH_REMOTE_BASE): string {
+  if (typeof fullName !== "string" || !PUSH_FULL_NAME.test(fullName)) throw new Error("The repository name is not an owner/name the bridge pushes to.");
+  const repo = fullName.slice(fullName.indexOf("/") + 1);
+  if (repo === "." || repo === ".." || /\.git$/i.test(repo)) throw new Error("The repository name is not an owner/name the bridge pushes to.");
+  if (base !== PUSH_REMOTE_BASE && !/^file:\/\/\/[^?#\s]*$/.test(base)) throw new Error("The push base is neither GitHub nor a local test folder.");
+  return `${base.replace(/\/+$/, "")}/${fullName}.git`;
+}
+
+/** What the push child keeps of the bridge's environment, and nothing else (so no GIT_TRACE*, GIT_CURL_VERBOSE, GIT_SSH*, proxy or secret of the parent reaches it). */
+const PUSH_ENV_KEEP = ["PATH", "HOME", "USERPROFILE", "LANG"];
+/** Windows only, compared in upper case. LEAD, not measured on a live Windows: what git.exe and its https helper need to load their DLLs, find the profile and open a socket. */
+const PUSH_ENV_KEEP_WIN = ["SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA"];
+export interface PushChildEnvOptions {
+  token: string;
+  /** From pushRemoteUrl. Its scheme (https, or file for a test's base) is the only protocol git may use. */
+  remoteUrl: string;
+  /** The bridge's environment, its PATH already the kept-out one (see findGitByName). */
+  parentEnv: NodeJS.ProcessEnv;
+  /** The git dir git is started in: the private one pushOnce makes, never the project's .git (its config is not read). */
+  gitDir: string;
+  workTree: string;
+  /** The project's own objects folder, lent to the private git dir. */
+  objectDir?: string | undefined;
+  platform?: NodeJS.Platform | undefined;
+  /** What git reads as an empty file (gitEmptyFile). Needed on win32, where there is no /dev/null git can open. */
+  nul?: string | undefined;
+  /** A place that holds no hook (gitNoHooksPath). Needed on win32. */
+  hooksPath?: string | undefined;
+}
+/** The config the push child gets through GIT_CONFIG_COUNT, in order. The first entry is the only place the token is. */
+export function pushChildConfig(o: { token: string; remoteUrl: string; hooksPath: string }): [string, string][] {
+  const scheme = /^(https|file):\/\//.exec(o.remoteUrl)?.[1];
+  if (!scheme) throw new Error("The push URL is neither https nor a local test folder.");
+  return [
+    // Bound to this one URL: git sends the header only to requests under it, so no other host ever sees it. Basic with the user x-access-token is how GitHub takes an installation token over git's https.
+    [`http.${o.remoteUrl}.extraHeader`, `Authorization: Basic ${Buffer.from(`x-access-token:${o.token}`, "utf8").toString("base64")}`],
+    // No helper is asked and none can store the token (the person's keychain stays as it was).
+    ["credential.helper", ""],
+    // An empty GIT_ASKPASS is not passed on by every Windows; this says the same from the config, which outranks SSH_ASKPASS too.
+    ["core.askPass", ""],
+    ["core.hooksPath", o.hooksPath],
+    // A redirect would carry the push (and, to the same host, the header) somewhere the URL rule never checked.
+    ["http.followRedirects", "false"],
+    ["protocol.allow", "never"],
+    [`protocol.${scheme}.allow`, "always"],
+    ["push.recurseSubmodules", "no"],
+  ];
+}
+/**
+ * The environment of the push child: a NEW one from an allowlist, never the bridge's with things taken out (a name nobody thought of then stays out by default).
+ * Throws when it is given nothing usable. The token is in exactly one value (GIT_CONFIG_VALUE_0).
+ */
+export function pushChildEnv(o: PushChildEnvOptions): NodeJS.ProcessEnv {
+  const win = (o.platform ?? process.platform) === "win32";
+  const nul = o.nul ?? (win ? undefined : "/dev/null");
+  const hooksPath = o.hooksPath ?? (win ? undefined : "/dev/null");
+  if (nul === undefined || hooksPath === undefined) throw new Error("On Windows the push needs the bridge's own empty file and empty hooks folder.");
+  if (typeof o.token !== "string" || o.token === "" || /[\0\r\n]/.test(o.token)) throw new Error("There is no usable token for this push.");
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(o.parentEnv)) {
+    if (v === undefined) continue;
+    // Windows names its variables in any letter case (Path, SystemRoot).
+    const name = win ? k.toUpperCase() : k;
+    if (PUSH_ENV_KEEP.includes(name) || (win && PUSH_ENV_KEEP_WIN.includes(name))) out[k] = v;
+  }
+  const config = pushChildConfig({ token: o.token, remoteUrl: o.remoteUrl, hooksPath });
+  Object.assign(out, {
+    // The same switches as the save's own git (gitHardenedEnv), minus the identity (a push writes no commit).
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_ASKPASS: "",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: nul,
+    GIT_ATTR_NOSYSTEM: "1",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_NO_REPLACE_OBJECTS: "1",
+    // git's own English words: the classifier below reads them.
+    LC_ALL: "C",
+    GIT_DIR: o.gitDir,
+    GIT_WORK_TREE: o.workTree,
+    ...(o.objectDir !== undefined ? { GIT_OBJECT_DIRECTORY: o.objectDir } : {}),
+    GIT_CONFIG_COUNT: String(config.length),
+  });
+  config.forEach(([key, value], i) => {
+    out[`GIT_CONFIG_KEY_${i}`] = key;
+    out[`GIT_CONFIG_VALUE_${i}`] = value;
+  });
+  return out;
+}
+
+export interface PushGitCall {
+  bin: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  cwd: string;
+  timeoutMs: number;
+  /** Every git this starts is added while it runs (the bridge's close() ends them), as the save does. */
+  children?: Set<ChildProcess> | undefined;
+}
+export interface PushGitEnd {
+  /** git's exit code; null when it was ended by a signal or never started. */
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  /** The error code when git could not be started (ENOENT, EACCES). */
+  error?: string | undefined;
+}
+export type PushRun = (call: PushGitCall) => Promise<PushGitEnd>;
+/** What is kept of each output stream; the rest is read and dropped (the classifier needs the first lines, and a remote must not fill the bridge's memory). */
+const PUSH_OUTPUT_MAX = 256 * 1024;
+/**
+ * Runs one git push with a time limit. Never rejects.
+ * WHY not the save's `run`: that one is a closure over one save (its quarantine, call record and lock watch). This one shares the save's ending (endGitTree: on win32 taskkill of the
+ * whole tree) and adds what a push needs and a save does not: git push over https works through a child of its own (git-remote-https), so off win32 the git is started as the leader
+ * of a process group and the limit ends the whole group, not only git.
+ */
+export const runPushGit: PushRun = (c) =>
+  new Promise((resolve) => {
+    const win = process.platform === "win32";
+    const out = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
+    const kept = { stdout: 0, stderr: 0 };
+    let timedOut = false;
+    let done = false;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (code: number | null, error?: string) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      resolve({ code, stdout: Buffer.concat(out.stdout).toString("utf8"), stderr: Buffer.concat(out.stderr).toString("utf8"), timedOut, ...(error !== undefined ? { error } : {}) });
+    };
+    let child: ChildProcess;
+    try {
+      child = spawn(c.bin, c.args, { cwd: c.cwd, env: c.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], detached: !win });
+    } catch (e) {
+      return finish(null, String((e as ErrLike)?.code ?? "error"));
+    }
+    c.children?.add(child);
+    for (const name of ["stdout", "stderr"] as const) {
+      child[name]?.on("data", (d: Buffer) => {
+        const room = PUSH_OUTPUT_MAX - kept[name];
+        if (room <= 0) return;
+        out[name].push(d.subarray(0, room));
+        kept[name] += Math.min(room, d.length);
+      });
+    }
+    const group = (signal: NodeJS.Signals) => {
+      try {
+        if (!win && child.pid !== undefined) process.kill(-child.pid, signal);
+      } catch {
+        /* the group is gone */
+      }
+    };
+    child.once("error", (e) => {
+      c.children?.delete(child);
+      finish(null, String((e as ErrLike)?.code ?? "error"));
+    });
+    child.once("close", (code) => {
+      c.children?.delete(child);
+      finish(code);
+    });
+    timer = setTimeout(() => {
+      timedOut = true;
+      group("SIGTERM");
+      void endGitTree(child).then(() => {
+        // What ignored the polite end, and anything git had started that still holds the pipes.
+        group("SIGKILL");
+        // No close comes while some process still holds a pipe (a starter's child on Windows): the answer does not wait for it for ever.
+        const late = setTimeout(() => {
+          c.children?.delete(child);
+          finish(null);
+        }, 2000);
+        late.unref();
+      });
+    }, c.timeoutMs);
+  });
+
+export type PushCode = "auth" | "link-broken" | "network" | "rate-limited" | "too-large" | "rejected" | "unknown";
+export type PushClass = { kind: "pushed" } | { kind: "non-ff" } | { kind: "error"; code: PushCode; retry: boolean };
+/**
+ * The words of git (and of GitHub, passed on by git as `remote:` lines) that each outcome class is read from. The first row that matches wins, so the order is part of the rule:
+ * a file-size or secret refusal also says "pre-receive hook declined", a rate limit can come as a 403, and "The remote end hung up" follows many other failures.
+ * `where`: "out" is --porcelain's stdout (one line per ref, tab-separated, written by the pushing git itself), "any" is stdout and stderr together.
+ * `proof`: REAL = these exact words were produced by a real git in src/gitPush.test.mjs (git 2.50.1, Apple Git-155, a local bare repo over file:, 2026-12-05).
+ *          LEAD = written from memory of git's https transport and of GitHub's messages; NOT proven. Each LEAD row is to be checked against the recorded real push run
+ *          (brief section 7) and its `sample` replaced by the recorded words.
+ */
+export const PUSH_CLASSIFIERS: readonly { cls: PushCode | "non-ff"; retry: boolean; where: "out" | "any"; match: RegExp; proof: "REAL" | "LEAD"; sample: string }[] = [
+  { cls: "non-ff", retry: false, where: "out", match: /^!\t[^\t\n]*\t\[rejected\] \((?:non-fast-forward|fetch first)\)/m, proof: "REAL", sample: "!\t<sha>:refs/heads/main\t[rejected] (fetch first)" }, // also REAL: "[rejected] (non-fast-forward)", when the pushed commit is an ancestor of the remote's
+  { cls: "non-ff", retry: false, where: "out", match: /^!\t[^\t\n]*\t\[remote rejected\] \((?:non-fast-forward|fetch first)\)/m, proof: "LEAD", sample: "!\t<sha>:refs/heads/main\t[remote rejected] (non-fast-forward)" },
+  { cls: "too-large", retry: false, where: "any", match: /\bGH001\b|exceeds GitHub's file size limit|file too large/i, proof: "LEAD", sample: "remote: error: GH001: Large files detected. You may want to try Git Large File Storage" },
+  { cls: "rejected", retry: false, where: "any", match: /\bGH013\b|GITHUB PUSH PROTECTION|Push cannot contain secrets/i, proof: "LEAD", sample: "remote: error: GH013: Repository rule violations found for refs/heads/main." },
+  { cls: "rate-limited", retry: true, where: "any", match: /returned error: 429|secondary rate limit|rate limit exceeded|too many requests/i, proof: "LEAD", sample: "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 429" },
+  { cls: "auth", retry: false, where: "any", match: /Authentication failed|could not read Username|could not read Password|terminal prompts disabled|returned error: 40[13]|Invalid username or (?:password|token)|Permission to \S+ denied/i, proof: "LEAD", sample: "fatal: Authentication failed for 'https://github.com/o/r.git/'" },
+  { cls: "link-broken", retry: false, where: "any", match: /does not appear to be a git repository/i, proof: "REAL", sample: "fatal: '<path>' does not appear to be a git repository" },
+  { cls: "link-broken", retry: false, where: "any", match: /Repository not found|repository '[^'\n]*' not found|returned error: 404/i, proof: "LEAD", sample: "remote: Repository not found.\nfatal: repository 'https://github.com/o/r.git/' not found" },
+  { cls: "network", retry: true, where: "any", match: /Could not resolve host|Failed to connect to|Couldn't connect to server|Connection refused|Connection timed out|Operation timed out|Connection reset|Network is unreachable|returned error: 5\d\d|The remote end hung up unexpectedly|unexpected disconnect|early EOF|SSL_connect|SSL connection/i, proof: "LEAD", sample: "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com" },
+  // Any other refusal by the remote's own checks (a protected branch, a repository rule): GitHub said no, and a retry would get the same answer.
+  { cls: "rejected", retry: false, where: "out", match: /^!\t[^\t\n]*\t\[remote rejected\]/m, proof: "REAL", sample: "!\t<sha>:refs/heads/main\t[remote rejected] (pre-receive hook declined)" },
+];
+/**
+ * What one finished git push was. `pushed` only when git exited 0 and --porcelain lists no refused ref (REAL: "*\t<sha>:refs/heads/main\t[new branch]",
+ * " \t<sha>:refs/heads/main\t<old>..<new>" and "=\t<sha>:refs/heads/main\t[up to date]", each followed by "Done"). A push that was stopped for its time limit
+ * counts as a network failure (to be tried again); a git that could not be started, and words no row knows, are "unknown".
+ */
+export function classifyPush(r: { code: number | null; stdout: string; stderr: string; timedOut?: boolean | undefined; error?: string | undefined }): PushClass {
+  if (r.timedOut) return { kind: "error", code: "network", retry: true };
+  if (r.error !== undefined) return { kind: "error", code: "unknown", retry: false };
+  if (r.code === 0 && !/^!\t/m.test(r.stdout)) return { kind: "pushed" };
+  const any = `${r.stdout}\n${r.stderr}`;
+  for (const row of PUSH_CLASSIFIERS) {
+    if (!row.match.test(row.where === "out" ? r.stdout : any)) continue;
+    return row.cls === "non-ff" ? { kind: "non-ff" } : { kind: "error", code: row.cls, retry: row.retry };
+  }
+  return { kind: "error", code: "unknown", retry: false };
+}
+
+/**
+ * A line of a result that came from git or from the remote: the token (as it is and in both base64 forms it could take) replaced first, then the save's secret scrubber and
+ * path scrubber, then one line of at most 300 characters. WHY all of it: a remote writes `remote:` lines of its own choosing, and git names files by their full path.
+ */
+function pushSafeText(text: string, o: { token: unknown; folder: string; privateDir: string; gitBin?: string | undefined; platform?: string | undefined }): string {
+  let t = text;
+  if (typeof o.token === "string" && o.token !== "") {
+    for (const s of [o.token, Buffer.from(`x-access-token:${o.token}`, "utf8").toString("base64"), Buffer.from(o.token, "utf8").toString("base64")]) t = t.split(s).join("[redacted]");
+  }
+  t = withoutAbsolutePaths(redactSecrets(t), { folder: o.folder, privateDir: o.privateDir, ...(o.gitBin !== undefined ? { gitBin: o.gitBin } : {}), ...(o.platform !== undefined ? { platform: o.platform } : {}) });
+  return messageText(t, true).slice(0, 300);
+}
+/** What git said, without its hints and its progress frame: the lines a person (and the log) can use. */
+function pushDetailOf(r: PushGitEnd): string {
+  if (r.timedOut) return "git push took too long and was stopped.";
+  if (r.error !== undefined) return `git could not be started (${r.error}).`;
+  return `${r.stderr}\n${r.stdout}`
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l !== "" && !/^hint:|^To |^Done$/.test(l))
+    .slice(0, 6)
+    .join(" / ");
+}
+
+export interface PushOnceOptions {
+  /** The project's folder (its .git holds the saved commit). */
+  folder: string;
+  /** The saved commit, 40 hex. */
+  sha: string;
+  /** The repository the TOKEN is for, as GitHub named it in the token reply. The URL is built from this and from nothing else. */
+  repo: { id: number; fullName: string };
+  token: string;
+  /** The bridge's private git folder (the save's): git's working directory, and where the private git dir of this push is made and removed. */
+  privateDir: string;
+  /** The clock: names the day of a sync branch (UTC). */
+  now?: (() => number) | undefined;
+  /** TEST-ONLY: a file: URL of a folder that holds <owner>/<name>.git bare repos. The bridge's own calls never pass it, and nothing in a request reaches it. */
+  remoteBase?: string | undefined;
+  /** TEST-ONLY: stands in for runPushGit (a test records the calls, or answers with recorded words). */
+  run?: PushRun | undefined;
+  /** The bridge's environment (default: its own). Only the allowlist of pushChildEnv is passed on. */
+  env?: NodeJS.ProcessEnv | undefined;
+  gitBin?: string | undefined;
+  /** As in a save: folders the git is never taken from. */
+  keepOutOfPath?: readonly string[] | undefined;
+  platform?: NodeJS.Platform | undefined;
+  /** TEST-ONLY: instead of PUSH_TIMEOUT_MS. */
+  timeoutMs?: number | undefined;
+  children?: Set<ChildProcess> | undefined;
+  log?: ((line: string) => void) | undefined;
+}
+export type PushResult =
+  | { pushed: true; branch: string; ms: number; tries: number }
+  /** `detail` is for the log and a status line: scrubbed, one line, 300 characters at most. `tries`: how many git pushes ran. */
+  | { pushed: false; code: PushCode; retry: boolean; detail: string; ms: number; tries: number };
+
+/**
+ * Pushes one saved commit to the linked repository: `git push --porcelain --no-verify <url> <sha>:refs/heads/main`, never forced. Never throws.
+ * When main on GitHub holds other history (non-fast-forward), the same commit goes to `gilb/sync-<UTC date>` instead, and main is left as it is; when that branch holds other
+ * history too, to `-2`, `-3` … `-9`. A later commit of the same day is refused by main again and then fast-forwards the same sync branch, so the day's work stays on one branch.
+ * Nothing is fetched and nothing is written into the project's .git: git runs in a private git dir made for this push and removed after it.
+ * This function reads and writes no queue file; the caller (not built yet) owns the queue and the log.
+ */
+export async function pushOnce(o: PushOnceOptions): Promise<PushResult> {
+  const now = o.now ?? Date.now;
+  const t0 = Date.now();
+  const platform = o.platform ?? process.platform;
+  let tries = 0;
+  let gitBin = o.gitBin;
+  let pushDir = "";
+  const fail = (code: PushCode, detail: string, retry = false): PushResult => ({
+    pushed: false,
+    code,
+    retry,
+    detail: pushSafeText(detail, { token: o.token, folder: o.folder, privateDir: o.privateDir, gitBin, platform }),
+    ms: Date.now() - t0,
+    tries,
+  });
+  try {
+    if (typeof o.token !== "string" || o.token === "" || o.token.length > 4096 || /[\0\r\n]/.test(o.token)) return fail("auth", "There is no usable token for this push.");
+    if (typeof o.sha !== "string" || !PUSH_SHA.test(o.sha)) return fail("unknown", "The commit to push is not a full commit id.");
+    if (!Number.isSafeInteger(o.repo?.id) || o.repo.id <= 0) return fail("link-broken", "The linked repository has no usable id.");
+    let url: string;
+    try {
+      url = pushRemoteUrl(o.repo.fullName, o.remoteBase);
+    } catch (e) {
+      return fail("link-broken", (e as Error).message);
+    }
+    fs.mkdirSync(o.privateDir, { recursive: true, mode: 0o700 });
+    const folder = fs.realpathSync.native(o.folder);
+    const gitDir = gitDirOf(folder);
+    if (!gitDir) return fail("unknown", "This project has no saved history yet, so there is nothing to push.");
+    if (objectFormatOf(gitDir) !== "sha1") return fail("unknown", "This project's history uses SHA-256 names, which GitHub does not take.");
+    // The git, and the PATH its children get: exactly as a save finds them (an explicit gitBin is a test's own and is left alone).
+    const env0 = o.env ?? process.env;
+    const byName = gitBin === undefined ? findGitByName({ env: env0, platform: process.platform, folder, keepOut: o.keepOutOfPath }) : null;
+    if (byName) {
+      if (byName.bin === null || !byName.value) return fail("unknown", "git is not installed on this computer (or not on the bridge's PATH), so nothing was pushed.");
+      gitBin = byName.bin;
+    }
+    const bin = gitBin ?? "git";
+    const nul = gitEmptyFile(o.privateDir, platform);
+    const hooks = gitNoHooksPath(o.privateDir, platform);
+    if (hooks.notEmpty) return fail("unknown", "The bridge's empty hooks folder is not empty, so nothing was pushed.");
+    // A private git dir an earlier push of this process left (its removal was refused): the save's own sweep, by this push's names.
+    removeOwnLeftovers(o.privateDir, (n) => Number(/^pushgit-(\d+)-/.exec(n)?.[1]), (n) => (/^pushgit-\d+-[0-9a-f]{12}$/.test(n) ? "directory" : null), o.log);
+    pushDir = path.join(o.privateDir, `pushgit-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
+    liveTemps.add(pushDir);
+    // The git dir of this push: a config the bridge wrote (no remote, no url.insteadOf, no hook, no helper) and the project's objects, lent read-only by GIT_OBJECT_DIRECTORY.
+    makePrivateAddGitDir(pushDir, gitDir, "sha1", "ref: refs/heads/main", []);
+    const env = pushChildEnv({ token: o.token, remoteUrl: url, parentEnv: byName ? withGitPath(env0, byName, process.platform) : env0, gitDir: pushDir, workTree: folder, objectDir: path.join(gitDir, "objects"), platform, nul, hooksPath: hooks.path });
+    const hard = gitHardenedArgs(hooks.path, nul, nul);
+    const run = o.run ?? runPushGit;
+    const day = new Date(now()).toISOString().slice(0, 10);
+    const branches = ["main", `gilb/sync-${day}`];
+    for (let n = 2; n <= PUSH_SYNC_BRANCH_CAP; n++) branches.push(`gilb/sync-${day}-${n}`);
+    for (const branch of branches) {
+      tries++;
+      // No `--force`, no `+` before the refspec, and the left side is always a commit id (an empty left side would delete the branch).
+      const r = await run({ bin, args: [...hard, "push", "--porcelain", "--no-verify", url, `${o.sha}:refs/heads/${branch}`], env, cwd: o.privateDir, timeoutMs: o.timeoutMs ?? PUSH_TIMEOUT_MS, children: o.children });
+      const c = classifyPush(r);
+      if (c.kind === "pushed") return { pushed: true, branch, ms: Date.now() - t0, tries };
+      if (c.kind === "non-ff") continue;
+      return fail(c.code, pushDetailOf(r), c.retry);
+    }
+    return fail("unknown", "main and every gilb/sync branch of today hold other history on GitHub, so nothing was pushed.");
+  } catch (e) {
+    return fail("unknown", e instanceof GitRefused ? e.message : `The push failed: ${(e as ErrLike)?.message ?? e}`);
+  } finally {
+    if (pushDir) {
+      try {
+        retryWhileBusy(() => fs.rmSync(pushDir, { recursive: true, force: true }));
+        liveTemps.delete(pushDir);
+      } catch (e) {
+        // It stays in liveTemps, so no later sweep of this process takes it from under a git that may still hold it. It holds no secret: a config, a HEAD and two empty folders.
+        o.log?.(`git push: could not remove ${path.basename(pushDir)} (${String((e as ErrLike)?.code ?? "error")})`);
+      }
+    }
+  }
+}
+
+/** The repository a token is for must be the one the queued commit was saved for; anything else (a link that was changed, a forged token reply) stops the push as a broken link. */
+export function repoGuard(queued: { repoId: number }, tokenRepo: { id: number }): { ok: true } | { ok: false; code: "link-broken" } {
+  return Number.isSafeInteger(tokenRepo?.id) && tokenRepo.id > 0 && tokenRepo.id === queued?.repoId ? { ok: true } : { ok: false, code: "link-broken" };
+}
+
+/**
+ * How long to wait before try number `attempts` + 1: 2, 4, 8 … seconds, at most 300, each moved by up to 20 % either way (`rand` gives 0 to 1) so many bridges do not
+ * return at the same second. A Retry-After the server gave (seconds) wins as it is, capped at one hour.
+ */
+export function pushBackoffMs(attempts: number, rand: () => number = Math.random, retryAfterS?: number): number {
+  if (retryAfterS !== undefined && Number.isFinite(retryAfterS) && retryAfterS >= 0) return Math.round(Math.min(retryAfterS, 3600) * 1000);
+  const n = Number.isFinite(attempts) ? Math.max(1, Math.floor(attempts)) : 1;
+  const base = Math.min(300, 2 ** Math.min(n, 30)) * 1000;
+  const r = Math.min(1, Math.max(0, rand()));
+  return Math.round(base * (0.8 + 0.4 * r));
+}
+
+/** One commit waiting to be pushed. There is no token, header or text of git in it, by its shape: readPushQueue refuses a file with any other field. */
+export interface PushQueueEntry {
+  repoId: number;
+  fullName: string;
+  sha: string;
+  /** ms since 1970. */
+  enqueuedAt: number;
+  attempts: number;
+  /** ms since 1970. */
+  nextAttemptAt: number;
+  lastCode: PushCode | null;
+}
+export const PUSH_QUEUE_FILE = "push-queue.json";
+export const PUSH_LOG_FILE = "push-log.jsonl";
+export const PUSH_QUEUE_MAX_BYTES = 4096;
+/** The log starts again past this size (the old one is kept once, as push-log.1.jsonl): evidence for the meters, not an archive. */
+const PUSH_LOG_MAX_BYTES = 1024 * 1024;
+const PUSH_CODES: readonly PushCode[] = ["auth", "link-broken", "network", "rate-limited", "too-large", "rejected", "unknown"];
+const PUSH_QUEUE_KEYS = ["attempts", "enqueuedAt", "fullName", "lastCode", "nextAttemptAt", "repoId", "sha"];
+const PUSH_QUEUE_TMP = /^push-queue\.json\.tmp-\d+-[0-9a-f]{12}$/;
+const PUSH_BRANCH = /^(?:main|gilb\/sync-\d{4}-\d{2}-\d{2}(?:-[2-9])?)$/;
+
+/**
+ * The folder of one project's push queue and push log: <the bridge's private git folder>/push/<the project's key>. The key is the one the save names a project's own files by
+ * (its call record, its verified tip): the first 32 hex of the SHA-256 of its .git path, so no folder name of the person becomes a path part here.
+ */
+export function pushStateDir(privateDir: string, gitDir: string): string {
+  return path.join(privateDir, "push", crypto.createHash("sha256").update(gitDir).digest("hex").slice(0, 32));
+}
+/** The entry, when `j` is exactly one: every field of the right kind and no other field. */
+function pushQueueEntryOf(j: unknown): PushQueueEntry | null {
+  if (typeof j !== "object" || j === null || Array.isArray(j)) return null;
+  const e = j as Record<string, unknown>;
+  if (Object.keys(e).sort().join(",") !== PUSH_QUEUE_KEYS.join(",")) return null;
+  const time = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  if (!Number.isSafeInteger(e.repoId) || (e.repoId as number) <= 0) return null;
+  if (typeof e.sha !== "string" || !PUSH_SHA.test(e.sha)) return null;
+  if (typeof e.fullName !== "string") return null;
+  try {
+    pushRemoteUrl(e.fullName);
+  } catch {
+    return null;
+  }
+  if (!time(e.enqueuedAt) || !time(e.nextAttemptAt) || !time(e.attempts)) return null;
+  if (e.lastCode !== null && !PUSH_CODES.includes(e.lastCode as PushCode)) return null;
+  return { repoId: e.repoId as number, fullName: e.fullName, sha: e.sha, enqueuedAt: e.enqueuedAt, attempts: e.attempts, nextAttemptAt: e.nextAttemptAt, lastCode: e.lastCode as PushCode | null };
+}
+/**
+ * Reads the queue. A file that is not exactly what the bridge writes (a link, not a plain file, more than 4 KB, not JSON, a field too many or of the wrong kind) is HOSTILE:
+ * the answer is no entry and a `problem` to log (which never quotes the file). WHY: the entry decides which commit goes to which repository, so a file something else wrote is never half-believed.
+ * Never throws.
+ */
+export function readPushQueue(dir: string): { entry: PushQueueEntry | null; problem?: string } {
+  const file = path.join(dir, PUSH_QUEUE_FILE);
+  let fd: number | undefined;
+  try {
+    const dst = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!dst) return { entry: null };
+    if (!dst.isDirectory()) return { entry: null, problem: "the push queue's folder is not a folder" };
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!st) return { entry: null };
+    if (st.isSymbolicLink()) return { entry: null, problem: "the push queue file is a link" };
+    if (!st.isFile()) return { entry: null, problem: "the push queue file is not a plain file" };
+    if (st.size > PUSH_QUEUE_MAX_BYTES) return { entry: null, problem: "the push queue file is larger than 4 KB" };
+    // Opened without following a link and without blocking (a link or a pipe put there after the look above), and judged again by what was opened.
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0));
+    const now = fs.fstatSync(fd);
+    if (!now.isFile() || now.size > PUSH_QUEUE_MAX_BYTES) return { entry: null, problem: "the push queue file is not a plain file of 4 KB or less" };
+    const buf = Buffer.alloc(PUSH_QUEUE_MAX_BYTES + 1);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (n > PUSH_QUEUE_MAX_BYTES) return { entry: null, problem: "the push queue file is larger than 4 KB" };
+    let j: unknown;
+    try {
+      j = JSON.parse(buf.subarray(0, n).toString("utf8"));
+    } catch {
+      return { entry: null, problem: "the push queue file is not JSON" };
+    }
+    const entry = pushQueueEntryOf(j);
+    return entry ? { entry } : { entry: null, problem: "the push queue file does not have the shape the bridge writes" };
+  } catch (e) {
+    return { entry: null, problem: `the push queue file could not be read (${String((e as ErrLike)?.code ?? "error")})` };
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+/** The project's push folder, made if needed; throws when something else stands there (a link would lead the queue out of the bridge's private place). */
+function pushDirReady(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(dir).isDirectory()) throw new Error("The push queue's folder is not a folder.");
+}
+/**
+ * Writes the queue so that a kill at any moment leaves either the old file or the new one, whole: a temp file in the same folder (so the rename stays on one disk), synced, then
+ * renamed over the queue. A temp file a killed write left is never read as the queue (its name is not the queue's) and is removed here. Throws when the disk refuses.
+ * @param beforeRename TEST-ONLY: runs between the sync and the rename, so a test can fail the write exactly there.
+ */
+function writePushQueue(dir: string, entry: PushQueueEntry, beforeRename?: () => void): void {
+  pushDirReady(dir);
+  for (const n of fs.readdirSync(dir)) if (PUSH_QUEUE_TMP.test(n)) fs.rmSync(path.join(dir, n), { force: true, recursive: true });
+  const tmp = path.join(dir, `${PUSH_QUEUE_FILE}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
+  // Field by field, never a spread: nothing a caller's object carries besides these seven reaches the disk.
+  const text = JSON.stringify({ repoId: entry.repoId, fullName: entry.fullName, sha: entry.sha, enqueuedAt: entry.enqueuedAt, attempts: entry.attempts, nextAttemptAt: entry.nextAttemptAt, lastCode: entry.lastCode }) + "\n";
+  try {
+    const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      fs.writeSync(fd, text);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    beforeRename?.();
+    // A rename replaces a link itself and never writes through it.
+    retryWhileBusy(() => fs.renameSync(tmp, path.join(dir, PUSH_QUEUE_FILE)));
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+  // The new name is in the folder: the folder is synced too, where the system lets a folder be opened (not Windows). Without it the entry is still whole, only possibly the older one after a power cut.
+  try {
+    const dfd = fs.openSync(dir, fs.constants.O_RDONLY);
+    try {
+      fs.fsyncSync(dfd);
+    } finally {
+      fs.closeSync(dfd);
+    }
+  } catch {
+    /* see above */
+  }
+}
+/**
+ * Puts a saved commit in the project's queue. One live entry: a newer commit takes the place of the older (it contains it, so one push carries both), with its tries counted from 0
+ * and due at once. The same commit again changes nothing (its count and its wait stay). Throws for a commit id, repository id or name the bridge would not push.
+ */
+export function enqueuePush(dir: string, e: { repoId: number; fullName: string; sha: string }, now: number, beforeRename?: () => void): PushQueueEntry {
+  const fresh = pushQueueEntryOf({ repoId: e.repoId, fullName: e.fullName, sha: e.sha, enqueuedAt: Math.floor(now), attempts: 0, nextAttemptAt: Math.floor(now), lastCode: null });
+  if (!fresh) throw new Error("This is not a commit and repository the bridge can queue for a push.");
+  const old = readPushQueue(dir).entry;
+  if (old && old.sha === fresh.sha && old.repoId === fresh.repoId && old.fullName === fresh.fullName) return old;
+  writePushQueue(dir, fresh, beforeRename);
+  return fresh;
+}
+/** Writes down a try that did not push: one more attempt, its outcome class and when the next try is due. Null (nothing written) when the queue no longer holds that commit: a newer one took its place while the push ran. */
+export function markAttempt(dir: string, a: { sha: string; code: PushCode; nextAttemptAt: number }): PushQueueEntry | null {
+  const old = readPushQueue(dir).entry;
+  if (!old || old.sha !== a.sha) return null;
+  const next = pushQueueEntryOf({ ...old, attempts: old.attempts + 1, lastCode: a.code, nextAttemptAt: Math.floor(a.nextAttemptAt) });
+  if (!next) throw new Error("This is not an attempt the bridge can write down.");
+  writePushQueue(dir, next);
+  return next;
+}
+/** Empties the queue after a push. With `sha`: only when the queue still holds that commit (a newer one that came in while the push ran stays). True when a file was removed. */
+export function clearPushQueue(dir: string, sha?: string): boolean {
+  const file = path.join(dir, PUSH_QUEUE_FILE);
+  if (sha !== undefined) {
+    const r = readPushQueue(dir);
+    // A hostile file is removed whatever it claims: it must not sit there and be reported for ever.
+    if (!r.problem && r.entry?.sha !== sha) return false;
+  }
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return false;
+  fs.rmSync(file, { force: true, recursive: true });
+  return true;
+}
+/**
+ * One line of the push log (push-log.jsonl), for the latency and reliability meters: when, which commit, how it ended ("pushed" or the outcome class), the branch, how long, which try.
+ * Built field by field from checked values, so no token, header or word of git can be in it. Throws for a row that is not one.
+ */
+export function appendPushLog(dir: string, row: { at: number; sha: string; outcome: "pushed" | PushCode; branch?: string | undefined; ms: number; attempts: number }): void {
+  const num = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  if (!num(row.at) || !num(row.ms) || !num(row.attempts) || typeof row.sha !== "string" || !PUSH_SHA.test(row.sha)) throw new Error("This is not a row of the push log.");
+  if (row.outcome !== "pushed" && !PUSH_CODES.includes(row.outcome)) throw new Error("This is not a row of the push log.");
+  if (row.branch !== undefined && (typeof row.branch !== "string" || !PUSH_BRANCH.test(row.branch))) throw new Error("This is not a row of the push log.");
+  pushDirReady(dir);
+  const file = path.join(dir, PUSH_LOG_FILE);
+  const st = fs.lstatSync(file, { throwIfNoEntry: false });
+  // Something else in its place (a link, a folder) is removed, not written through.
+  if (st && !st.isFile()) fs.rmSync(file, { force: true, recursive: true });
+  else if (st && st.size > PUSH_LOG_MAX_BYTES) retryWhileBusy(() => fs.renameSync(file, path.join(dir, "push-log.1.jsonl")));
+  const line = JSON.stringify({ at: new Date(row.at).toISOString(), sha: row.sha, outcome: row.outcome, ...(row.branch !== undefined ? { branch: row.branch } : {}), ms: row.ms, attempts: row.attempts }) + "\n";
+  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+  try {
+    fs.writeSync(fd, line);
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
