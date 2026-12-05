@@ -309,7 +309,7 @@ describe("files-only mode (Windows)", () => {
     const settings = JSON.parse(val("--settings"));
     expect(settings).not.toHaveProperty("sandbox");
     expect({ ...settings.permissions, deny: settings.permissions.deny.filter((r) => !/^(Read|Edit)\(/.test(r)) }).toEqual({ deny: [], disableBypassPermissionsMode: "disable" });
-    expect(settings).toEqual(codeTurnSettings(os.homedir(), "win32", bridgeLogPlaces(os.homedir(), "win32", DEFAULT_LABEL, process.env), "session", process.env.CLAUDE_CONFIG_DIR ?? "")); // the bridge's own log folder is always denied (0.4.2)
+    expect(settings).toEqual(codeTurnSettings(os.homedir(), "win32", bridgeLogPlaces(os.homedir(), "win32", DEFAULT_LABEL, process.env), "session", process.env.CLAUDE_CONFIG_DIR ?? "", false, [], [fs.realpathSync.native(ws)])); // the bridge's own log folder is always denied (0.4.2)
     const sys = val("--append-system-prompt");
     expect(sys).toContain(WEB_SENTENCE);
     expect(sys).toContain("You cannot run commands on this computer: you can only read and write files in this folder. If a step needs a command (install, build, run), tell the person the exact command to run themselves.");

@@ -303,13 +303,18 @@ describe("QA hello shapes, Windows files-only turn, README", () => {
     for (const s of ['scopes: ["once","turn"]', "`approval_done` echoes `{id, allow, scope}`", "options.web", "any other scope value is a 400", "0.3.12:"]) expect(readme).toContain(s);
   });
 
-  it("the README's /v1/hello line lists web and images, and the newest release note (0.5.7) is last, with the 0.5.6 note just before it", () => {
+  it("the README's /v1/hello line lists web and images, and the newest release note (0.6.0) is last, with the 0.5.7, 0.5.6, 0.5.5, 0.5.4, 0.5.3 and 0.5.2 notes just before it", () => {
     const readme = fs.readFileSync(path.join(HERE, "..", "README.md"), "utf8");
     const line = readme.split("\n").find((l) => l.startsWith("- **`GET /v1/hello`** has `options:"));
     expect(line).toContain("{ web,");
     expect(line).toContain("images");
     const notes = readme.split("\n").filter((l) => /^- 0\.\d+\.\d+/.test(l));
-    expect(notes[notes.length - 1].startsWith("- 0.5.7:")).toBe(true);
-    expect(notes[notes.length - 2].startsWith("- 0.5.6")).toBe(true);
+    expect(notes[notes.length - 1].startsWith("- 0.6.0:")).toBe(true);
+    expect(notes[notes.length - 2].startsWith("- 0.5.7:")).toBe(true);
+    expect(notes[notes.length - 3].startsWith("- 0.5.6")).toBe(true);
+    expect(notes[notes.length - 4].startsWith("- 0.5.5")).toBe(true);
+    expect(notes[notes.length - 5].startsWith("- 0.5.4:")).toBe(true);
+    expect(notes[notes.length - 6].startsWith("- 0.5.3")).toBe(true);
+    expect(notes[notes.length - 7].startsWith("- 0.5.2:")).toBe(true);
   });
 });

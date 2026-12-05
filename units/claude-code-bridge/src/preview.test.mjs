@@ -651,3 +651,50 @@ describe("preview: a start in flight when a close comes (F4)", () => {
     }
   }, 180_000);
 });
+
+describe("preview: a workspace switch answers only after its previews are closed (F4)", () => {
+  const post = (route, body = {}) => fetch(`${base}${route}`, { method: "POST", headers: { "x-bridge-secret": secret, origin: APP, "content-type": "application/json" }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }));
+  const SLOW_MS = 500; // longer than the F4 test's settle (150 ms), so no CI load decides the outcome
+  const withOpenPreview = async (bridgeOpts) => {
+    await start({ bridgeOpts });
+    fs.mkdirSync(path.join(dir, "Other"));
+    const port = await freePort();
+    mkApp("app", port);
+    expect((await open("app")).status).toBe(200);
+    expect(await nothingAt(port)).toBe(false);
+    return port;
+  };
+  it("a switch by choose, with a slow close, finds no listener and no snapshot the moment it answers", async () => {
+    // Spec: H1a.F4 — a start that ends after a close never listens (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild): a switch answers only after its previews are closed
+    let slow = false;
+    const port = await withOpenPreview({ chooseFolder: async () => path.join(dir, "Other"), previewCloseHook: async () => { if (slow) await sleep(SLOW_MS); } });
+    slow = true;
+    const r = await post("/v1/workspace/choose");
+    expect(r.status).toBe(200);
+    expect(await nothingAt(port)).toBe(true); // no sleep: the answer itself says the preview is gone
+    expect(snaps()).toEqual([]);
+  });
+  it("a switch by create, with a slow close, finds no listener and no snapshot the moment it answers", async () => {
+    // Spec: H1a.F4 — a start that ends after a close never listens (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild): a switch answers only after its previews are closed
+    let slow = false;
+    const port = await withOpenPreview({ previewCloseHook: async () => { if (slow) await sleep(SLOW_MS); } });
+    slow = true;
+    const r = await post("/v1/workspace/create", { name: "Fresh" });
+    expect(r.status).toBe(200);
+    expect(await nothingAt(port)).toBe(true);
+    expect(snaps()).toEqual([]);
+  });
+  it("a close that throws still gives the switch a clear answer (500, PreviewNotClosed), and the bridge keeps answering", async () => {
+    // Spec: H1a.F4 — a start that ends after a close never listens (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild): a close that fails is answered, never a hang
+    let fail = false;
+    await withOpenPreview({ chooseFolder: async () => path.join(dir, "Other"), previewCloseHook: async () => { if (fail) throw new Error("close failed"); } });
+    fail = true;
+    const r = await Promise.race([post("/v1/workspace/choose"), sleep(5000).then(() => "hang")]);
+    expect(r).not.toBe("hang");
+    expect(r.status).toBe(500);
+    expect(r.json.code).toBe("PreviewNotClosed");
+    expect(typeof r.json.error).toBe("string");
+    fail = false;
+    expect((await post("/v1/workspace/choose")).status).toBe(200); // the bridge still answers once the close works again
+  });
+});

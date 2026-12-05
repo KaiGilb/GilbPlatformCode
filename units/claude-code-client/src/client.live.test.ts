@@ -535,6 +535,51 @@ describe("live turn against a stub bridge", () => {
     expect(delivered).toEqual(["two"]);
   });
 
+  // Spec: Step 1 (automatic local commit) 4(a) + Background job runtime V3 Message.ExactlyOnce — the bridge sends git_saved / git_error BEFORE turn_end, so a page that finishes at turn_end has both.
+  it("L12 git_saved and git_error arrive before turn_end, once each, in the order the bridge sent them", async () => {
+    const C = "a".repeat(40);
+    const frames =
+      fr(1, "turn_started", STARTED) + fr(2, "message", msg("done")) +
+      fr(3, "git_saved", { commit: C, files: ["a.txt"], skipped: [], pushed: "no-link" }) +
+      fr(4, "git_error", { reason: "A stale .git/index.lock stops git; nothing was saved." }) +
+      fr(5, "turn_end", { code: 0, signal: null, reason: "finished" });
+    fetchMock.mockImplementation(async (url: string) => (url.startsWith(`${STUB}/v1/turns/${TID}/events`) ? new Response(frames, { status: 200 }) : (() => { throw new Error(`unexpected ${url}`); })()));
+    const events: ClaudeCodeStreamEvent[] = [];
+    await within(client.attachTurn(TID, { thread: "t", onEvent: (e) => events.push(e) }).done);
+    const names = events.map((e) => e.event).filter((n) => ["reply", "git_saved", "git_error", "turn_end"].includes(n));
+    expect(names).toEqual(["reply", "git_saved", "git_error", "turn_end"]);
+    expect(data(of(events, "git_saved")[0]!)).toEqual({ commit: C, files: ["a.txt"], skipped: [], pushed: "no-link" });
+    expect(of(events, "turn_end")).toHaveLength(1);
+  });
+
+  // Spec: Step 1 4(a) + V3 Message.ExactlyOnce — the stream drops after the message and before the git event; the page attaches again (after = the newest seq it handled) and gets git_saved once
+  // from the bridge's kept log, then turn_end. A bridge that replays from the start (a second tab) does not make it a second git_saved.
+  it("L12b the stream drops before git_saved: the re-attach brings git_saved exactly once, before turn_end, even when the bridge replays from the start", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const C = "b".repeat(40);
+    const urls: string[] = [];
+    const first = fr(1, "turn_started", STARTED) + fr(2, "message", msg("done"));
+    const rest = fr(3, "git_saved", { commit: C, files: ["a.txt"], skipped: [], pushed: "no-link" }) + fr(4, "turn_end", { code: 0, signal: null, reason: "finished" });
+    const attempts: Array<() => Response> = [
+      () => { let n = 0; return new Response(new ReadableStream<Uint8Array>({ pull(c) { if (n++ === 0) c.enqueue(new TextEncoder().encode(first)); else c.error(new TypeError("network lost")); } }), { status: 200 }); },
+      () => new Response(first + rest, { status: 200 }), // replays from the start whatever `after` says
+    ];
+    fetchMock.mockImplementation(async (url: string) => {
+      urls.push(url);
+      const next = attempts.shift();
+      if (!next) throw new Error("no more scripted answers");
+      return next();
+    });
+    const events: ClaudeCodeStreamEvent[] = [];
+    const a = client.attachTurn(TID, { thread: "t", onEvent: (e) => events.push(e) });
+    await vi.advanceTimersByTimeAsync(1000); // the wait before the re-attach
+    await within(a.done);
+    expect(urls[1]).toContain("after=2");
+    expect(of(events, "git_saved")).toHaveLength(1);
+    expect(of(events, "reply")).toHaveLength(1);
+    expect(events.map((e) => e.event).filter((n) => ["git_saved", "turn_end"].includes(n))).toEqual(["git_saved", "turn_end"]);
+  });
+
   // Spec: Background job runtime V3 — a malformed bg_status / bg_died / turn_end is dropped, never thrown, and the turn goes on.
   it("L11 malformed bg_status, bg_died and turn_end frames are dropped, not thrown; the turn goes on to its real end", async () => {
     const tasks = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `a${i}`, description: "d" }));

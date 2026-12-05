@@ -9,6 +9,7 @@
  * The TEST drives it: it appends one JSON command per line to the file named by FAKE_STREAM_CTL, and this process runs each one:
  *   {"cmd":"emit","lines":["task_notification_completed", ...]}   print fixture lines (a name from LINES) or {"raw": {...}} objects
  *   {"cmd":"init"} | {"cmd":"result","text":"..."} | {"cmd":"assistant","text":"..."}
+ *   {"cmd":"write","path":"a.txt","text":"..."}   write a file under the working folder (the folder the bridge started this process in)
  *   {"cmd":"stderr","text":"..."}     write to the error output (the CLI's "stopping them" line goes there)
  *   {"cmd":"spawn"}                   start a real `sleep 600` and a trap child in this process group; their pids go to the log
  *   {"cmd":"exit","code":1}           exit with this code;  {"cmd":"kill","signal":"SIGKILL"}   signal itself
@@ -19,6 +20,7 @@
  * `reply:<its text>`. FAKE_STREAM_MANUAL=1 turns the automatic replies off (the test sends every line itself).
  */
 import fs from "node:fs";
+import path from "node:path";
 import { spawn } from "node:child_process";
 import { LINES } from "./bgLive.fixture.mjs";
 
@@ -124,6 +126,7 @@ if (ctl) {
       else if (c.cmd === "init") init();
       else if (c.cmd === "assistant") assistant(c.text);
       else if (c.cmd === "result") result(c.text);
+      else if (c.cmd === "write") fs.writeFileSync(path.join(process.cwd(), c.path), c.text);
       else if (c.cmd === "stderr") process.stderr.write(c.text + "\n");
       else if (c.cmd === "spawn") {
         const sleeper = spawn("sleep", ["600"], { stdio: "ignore" });

@@ -38,6 +38,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+// named imports: scripts/build-bridge.mjs adds its own `import zlib` line for the inlined signCommit block and refuses a source that has one
+import { inflateSync, deflateSync } from "node:zlib";
 import { pipeline } from "node:stream";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -167,6 +169,8 @@ interface Turn {
   handoffCount: number;
   /** Set when the person's pairing asked for the turn to be cancelled (POST /v1/turn/cancel). */
   cancelRequested: boolean;
+  /** Code turn: the pid of each claude this turn ran (a resumed session that failed runs a second one). The git save waits on them. */
+  codePids: number[];
   /** The page's own random reference for this turn (POST /v1/turn `clientRef`), so a Stop that comes before the page has read `turn_started` can still name the turn. */
   clientRef?: string;
   approvals: Map<string, { settle: (allow: boolean, message?: string, scope?: WebScope) => void; answered: boolean }>;
@@ -527,7 +531,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.5.7";
+export const BRIDGE_BUILD = "0.6.0";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1517,6 +1521,8 @@ export const WINDOWS_PROC_SCRIPT = "Get-CimInstance Win32_Process | Select-Objec
  * timeout (3 to 4 s; runs 46020685013 and 46020700133). 250 ms is a grace for a response that is finishing its last write.
  */
 const CLOSE_GRACE_MS = 250;
+/** How long close() lets the code turns finish their git save before it ends the git processes that are left. */
+export const GIT_CLOSE_WAIT_MS = 5000;
 /**
  * How long a stop or a close waits for a last look at the process list before it goes on with what is already known. Off Windows the list is `ps`
  * (about 20 ms); on Windows it is a PowerShell start that took several seconds on GitHub's runner (run 46025210385: a whole close of 4891 ms), and a
@@ -1605,7 +1611,21 @@ export async function killPids(pids: readonly number[], o: { graceMs?: number | 
 
 /** State-folder lock files held by bridges of this process (a second bridge on the same folder is refused even in the same process). */
 const HELD_LOCKS = new Set<string>();
-export function killChild(child: ChildProcess | null | undefined, env: NodeJS.ProcessEnv = process.env, o: PlatformOpts = {}): Promise<void> {
+/** Children that `killChild` has called child.kill() on (win32): a git that exits after that proves nothing about its own end. */
+const KILL_CALLED = new WeakSet<ChildProcess>();
+/** How many taskkills `killChild` has started on a child (win32): taskkill's answer "no such process" (128) counts only for the first. */
+const TASKKILLS = new WeakMap<ChildProcess, number>();
+/** What taskkill's run came to: `code` is its own exit code (0 when it succeeded; null when it did not run, timed out, or gave no numeric code), `first` is whether it was the first taskkill on that child, `killed` whether child.kill() was called. */
+export interface TaskkillResult {
+  code: number | null;
+  first: boolean;
+  killed: boolean;
+}
+/**
+ * `taskkillMs`: gives taskkill that long (then child.kill() and "failed"); only the git ending passes it, every other caller waits as before.
+ * `taskkillOk`: told whether taskkill itself ran and succeeded (not whether the process is gone: the caller waits for its exit), and how it ended (TaskkillResult).
+ */
+export function killChild(child: ChildProcess | null | undefined, env: NodeJS.ProcessEnv = process.env, o: PlatformOpts & { taskkillMs?: number | undefined; taskkillOk?: ((ok: boolean, result: TaskkillResult) => void) | undefined } = {}): Promise<void> {
   if (!child) return Promise.resolve();
   const platform = o.platform ?? process.platform;
   if (platform !== "win32") {
@@ -1629,19 +1649,43 @@ export function killChild(child: ChildProcess | null | undefined, env: NodeJS.Pr
   const pid = child.pid;
   const root = envGet(env, "SystemRoot") ?? envGet(env, "windir") ?? "C:\\Windows";
   const run = o.execFile ?? ((file, args, opts, cb) => execFile(file, args, opts, (e) => cb(e)));
+  const first = (TASKKILLS.get(child) ?? 0) === 0;
+  const kill = () => {
+    KILL_CALLED.add(child);
+    child.kill();
+  };
   return new Promise<void>((resolve) => {
+    let settled = false;
+    let limit: NodeJS.Timeout | undefined;
+    const finish = (ok: boolean, code: number | null) => {
+      if (settled) return;
+      settled = true;
+      if (limit) clearTimeout(limit);
+      o.taskkillOk?.(ok, { code, first, killed: KILL_CALLED.has(child) });
+      resolve();
+    };
     if (pid === undefined) {
-      child.kill();
-      return resolve();
+      kill();
+      return finish(false, null);
+    }
+    TASKKILLS.set(child, (TASKKILLS.get(child) ?? 0) + 1);
+    if (o.taskkillMs !== undefined) {
+      limit = setTimeout(() => {
+        kill();
+        finish(false, null);
+      }, o.taskkillMs);
+      limit.unref();
     }
     try {
       run(path.win32.join(root, "System32", "taskkill.exe"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (err) => {
-        if (err) child.kill(); // taskkill could not run, or the process is already gone
-        resolve();
+        if (settled) return;
+        if (err) kill(); // taskkill could not run, or the process is already gone
+        const code = (err as { code?: unknown } | null)?.code;
+        finish(!err, err ? (typeof code === "number" ? code : null) : 0);
       });
     } catch {
-      child.kill();
-      resolve();
+      kill();
+      finish(false, null);
     }
   });
 }
@@ -1755,7 +1799,7 @@ export const CODER_STANDARDS_SENTENCE = "Before you write or change code, load y
 export const PREVIEW_SENTENCE = "When you change the app, finish by running `npm run build` in the project folder. Do not tell the person to run a terminal command or to start a server. The chat shows an Open button for the built app; after a rebuild, tell them to press Open again to see the new build.";
 /** The tail of every code turn's system prompt: the standards sentence, then (when delegating) the delegate sentence. One place, so no branch (project or not, folder or computer) can miss either. */
 function codeTurnTail(delegate: boolean | undefined, sep: string, preview = false): string {
-  return `${sep}${CODER_STANDARDS_SENTENCE}${delegate ? `${sep}${DELEGATE_SENTENCE}` : ""}${preview ? `${sep}${PREVIEW_SENTENCE}` : ""}`;
+  return `${sep}${GIT_SENTENCE}${sep}${CODER_STANDARDS_SENTENCE}${delegate ? `${sep}${DELEGATE_SENTENCE}` : ""}${preview ? `${sep}${PREVIEW_SENTENCE}` : ""}`;
 }
 const CODER_PROMPT = "You write and change code from a brief. Work only inside the folder you were started in. Follow the brief exactly: do not add or change anything it does not ask for. Run the project's tests and typecheck when it has them. Report the files you changed, the exact commands you ran and their results. Claim nothing you did not run. Follow the standards the brief gives you; when the brief names a library unit to reuse, use it rather than writing your own.";
 /** The one custom subagent of a delegating code turn. Folder mode gives it exactly the code tools of the turn; computer mode leaves tools out (it inherits). */
@@ -2062,13 +2106,16 @@ export function fileToolDenyRules(places: readonly string[]): string[] {
 }
 
 /** The Claude Code settings a code turn runs with (passed inline with --settings, never a file in the folder). */
-export function codeTurnSettings(home: string, platform: string, extraDenyRead: string[] = [], approval: "session" | "each-write" = "session", claudeConfigDir = "", delegate = false, storeDeny: readonly string[] = []) {
+export function codeTurnSettings(home: string, platform: string, extraDenyRead: string[] = [], approval: "session" | "each-write" = "session", claudeConfigDir = "", delegate = false, storeDeny: readonly string[] = [], gitRoots: readonly string[] = []) {
+  // 0.3.22: no write anywhere under a .git folder of the turn's folder (the bridge's git save owns it): the file tools and the sandbox.
+  const gitRules = gitGlobs(gitRoots).map((g) => `Edit(/${g})`);
   // sandbox paths are home-relative (`~/`), which Claude Code expands itself; the file-tool rules need absolute paths, so they use `home`
   const fileRules = fileToolDenyRules([...credentialPlaces(home, platform, claudeConfigDir), ...extraDenyRead.filter((p) => path.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p))]);
   const agentDeny = delegate ? SUBAGENT_TOOL_NAMES.flatMap((n) => BUILTIN_AGENT_TYPES.map((t) => `${n}(${t})`)) : [];
   if (platform === "win32") {
     // Files-only mode: no command tool, so no sandbox block; the permission rules stay.
-    return { permissions: { deny: [...agentDeny, ...fileRules], disableBypassPermissionsMode: "disable" } }; // Windows files-only (0.5.5): web tools as in folder mode — WebSearch free, WebFetch asked through the bridge's tool
+    // Web tools are allowed as in folder mode (WebSearch free, WebFetch asked through the bridge's tool); gitRules stay so the code turn cannot write .git, which the bridge's save owns.
+    return { permissions: { deny: [...agentDeny, ...fileRules, ...gitRules], disableBypassPermissionsMode: "disable" } };
   }
   const denyRead = credentialReadDeny(platform);
   return {
@@ -2083,10 +2130,11 @@ export function codeTurnSettings(home: string, platform: string, extraDenyRead: 
         allowedDomains: ["registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org", "codeload.github.com", "raw.githubusercontent.com"],
       },
       // storeDeny (0.4.1) is the bridge's grant store: a command may neither read nor write it, so it cannot plant or edit a grant.
-      filesystem: { denyRead: [...denyRead, ...extraDenyRead, ...configDirDeny(claudeConfigDir), ...storeDeny], ...(storeDeny.length > 0 ? { denyWrite: [...storeDeny] } : {}) },
+      // the git save owns every .git folder of the turn's folder (0.3.22): no write there either.
+      filesystem: { denyRead: [...denyRead, ...extraDenyRead, ...configDirDeny(claudeConfigDir), ...storeDeny], ...(storeDeny.length + gitRoots.length > 0 ? { denyWrite: [...storeDeny, ...(gitRoots.length > 0 ? gitGlobs(gitRoots) : [])] } : {}) },
     },
     permissions: {
-      deny: [...agentDeny, ...fileRules],
+      deny: [...agentDeny, ...fileRules, ...gitRules],
       disableBypassPermissionsMode: "disable",
     },
   };
@@ -2302,7 +2350,12 @@ export function claudeDirs(roots: readonly string[], max = 5000, ms = 1000): str
 export function claudeGlobs(workspaceRoot: string, home: string): string[] {
   return [workspaceRoot, `${home}/Developer`].flatMap((r) => [`${r}/.claude`, `${r}/.claude/**`, `${r}/**/.claude`, `${r}/**/.claude/**`]);
 }
-/** Git runs code from these on the person's next `git`: hooks; config (hooksPath, fsmonitor, sshCommand, pager, `!` aliases, filter and textconv drivers); info/attributes (selects the filters). They are denied for every repo that EXISTS when the turn starts. A deny glob on .git/config would also refuse `git init`, so none is used: a repo created during the turn is the documented gap. The rest of .git (index, objects, refs, COMMIT_EDITMSG) stays writable. */
+/**
+ * The `.git` folder of every repo that EXISTS when the turn starts: a code turn may not write anywhere in it (0.3.22). Before 0.3.22
+ * only hooks, config and info/attributes were denied, so the coder could run `git add`/`git commit` itself; since the bridge saves
+ * the history after each turn (GitHubSync), the coder needs no git writes, and anything a turn plants in .git (a link, a config, a
+ * filter) would act in the bridge's own git. Repos made DURING the turn are covered by gitGlobs.
+ */
 export function gitPlaces(roots: readonly string[], max = 5000, ms = 1000): string[] {
   const found: string[] = [];
   let seen = 0;
@@ -2319,13 +2372,19 @@ export function gitPlaces(roots: readonly string[], max = 5000, ms = 1000): stri
       seen++;
       if (!e.isDirectory()) continue;
       const full = path.join(dir, e.name);
-      if (e.name === ".git") found.push(path.join(full, "hooks"), path.join(full, "config"), path.join(full, "info", "attributes"));
+      if (e.name === ".git") found.push(full);
       else if (!WRITE_PRUNE.has(e.name)) walk(full, depth + 1);
     }
   };
   for (const r of roots) walk(r, 0);
   return found;
 }
+/** Glob forms of the .git deny, so a repo made DURING the turn is covered too (and `git init` is refused: the bridge makes the repo). */
+export function gitGlobs(roots: readonly string[]): string[] {
+  return roots.flatMap((r) => [`${r}/.git`, `${r}/.git/**`, `${r}/**/.git`, `${r}/**/.git/**`]);
+}
+/** The code turn's git sentence: .git is the bridge's, which saves the history after the turn. */
+export const GIT_SENTENCE = "Do not run git commands that change the repository (git init, add, commit, checkout, reset, stash, config, and the like): a code turn cannot write the project's .git folder. The bridge saves your changes to the project's git history after each turn; reading with git status, git log and git diff is fine.";
 /** Why a file tool may not WRITE this path (null = it may): outside the writable areas, a `.claude` settings or hooks place, or a write-only-protected place. Links are followed. */
 export function writeBlock(raw: string, o: ProtectOpts, areas: readonly string[], writeOnly: readonly string[]): string | null {
   if (raw.includes("\0")) return "The path is not valid.";
@@ -2337,8 +2396,7 @@ export function writeBlock(raw: string, o: ProtectOpts, areas: readonly string[]
     const segs = lowerIf(o.ci, c).split("/");
     const last = segs[segs.length - 1] ?? "";
     if (segs.includes(".claude") || last === ".claude.json" || last === ".mcp.json") return "Claude Code settings and hooks cannot be written here (a .claude folder, .claude.json or .mcp.json).";
-    const gi = segs.indexOf(".git");
-    if (gi >= 0 && (segs[gi + 1] === "hooks" || segs[gi + 1] === "config" || (segs[gi + 1] === "info" && segs[gi + 2] === "attributes"))) return "Git hooks and config cannot be written here (.git/hooks, .git/config, .git/info/attributes).";
+    if (segs.includes(".git")) return "A code turn cannot write the project's .git folder; the bridge saves the git history after the turn.";
     for (const w of writeOnly) if (underPlace(o.ci, c, w) || underPlace(o.ci, c, resolveThroughLinks(w))) return `This place is protected: ${w}.`;
   }
   const roots = areas.flatMap((a) => [a, resolveThroughLinks(a)]);
@@ -2510,6 +2568,3453 @@ export function diffSnapshots(a: { files: Map<string, string>; truncated: boolea
     addedCount: added.length, changedCount: changed.length, removedCount: removed.length,
     truncated: a.truncated || b.truncated,
   };
+}
+
+// ---- git save (GitHubSync Step 1) ----------------------------------------------------------------------------------
+// After a code turn that changed files, the BRIDGE commits them in the turn's folder, in its own process, after the turn's
+// Claude Code has exited. The code turn never runs this and its sandbox is unchanged. No network: nothing is fetched or pushed.
+// Every git call is hardened: no system or global config, no GIT_* from the bridge's environment, hooks pointed at a place
+// that holds none, and the repo's own config is read first and refused if it holds any key outside a short list of inert
+// ones (a code turn can write .git/config in a repo it made itself, or in full access).
+
+/** Written as .gitignore when the bridge makes the repo and none exists; also the bridge's own excludes for every save. */
+export const DEFAULT_GITIGNORE = ["node_modules", ".npm-cache", "dist", "build", ".env", ".env.*", "*.pem", "*.key", "*.p12", ".DS_Store"] as const;
+export const GIT_TIMEOUT_MS = 20_000;
+/** The limit for each git call of a folder's FIRST save (no commit and no ref at all yet): adding a big existing project takes long on Windows (42-49 s for 5 000 files on CI in one run; on Windows 22 the `git add --all` of 5 000 files was still running when the old 120 s limit killed it). Each call also stops at what is left of GIT_FIRST_SAVE_TOTAL_MS. A repo with any commit or ref always gets GIT_TIMEOUT_MS. */
+export const GIT_FIRST_SAVE_TIMEOUT_MS = 240_000;
+/** An index.lock older than this is reported as stale; younger, as another git at work. It is never deleted. */
+export const GIT_LOCK_STALE_MS = 10 * 60_000;
+/** Content larger than this is not read by the secret scan (its name still is). */
+export const GIT_SCAN_MAX_BYTES = 1024 * 1024;
+const GIT_LIST_CAP = 200;
+const GIT_MESSAGE_FILES = 50;
+/** Who commits when the page names nobody. The host app passes its own (`gitIdentity` on /v1/turn). */
+export const GIT_DEFAULT_IDENTITY = { authorName: "App user", authorEmail: "noreply@bridge.invalid", committerName: "claude-code-bridge", committerEmail: "noreply@bridge.invalid" } as const;
+export type GitIdentity = { authorName: string; authorEmail: string; committerName: string; committerEmail: string };
+
+/** Keys a repo's own config may hold for the bridge to run git in it. Anything else (hooks, fsmonitor, filters, helpers, includes, worktree…) refuses the save. */
+const GIT_CONFIG_ALLOWED = [
+  /^core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|safecrlf|eol|quotepath|checkstat|trustctime)$/,
+  /^extensions\.objectformat$/,
+  /^remote\..+\.(url|pushurl|fetch|tagopt|prune)$/,
+  /^branch\..+\.(remote|merge|rebase|pushremote)$/,
+  /^submodule\..+\.(url|active|path|branch)$/,
+  /^user\.(name|email)$/,
+  /^init\.defaultbranch$/,
+  /^pull\.(rebase|ff)$/,
+  /^push\.(default|autosetupremote)$/,
+  /^fetch\.prune$/,
+  /^color\..+$/,
+];
+
+/** A name folded for the secret-name rules: compatibility forms (fullwidth), accents and invisible marks removed, common Cyrillic look-alikes mapped, lower case. */
+function foldName(s: string): string {
+  const CYR: Record<string, string> = { "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0445": "x", "\u0455": "s", "\u0456": "i", "\u0458": "j", "\u0410": "a", "\u0415": "e", "\u041e": "o", "\u0420": "p", "\u0421": "c", "\u0425": "x", "\u0405": "s", "\u0406": "i" };
+  return s
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, "")
+    .replace(/[\u0400-\u04ff]/g, (c) => CYR[c] ?? c)
+    .toLowerCase();
+}
+const SECRET_CONTENT: [RegExp, string][] = [
+  [/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/, "a private key"],
+  [/(?:AKIA|ASIA)[0-9A-Z]{16}/, "an AWS access key"],
+  // D-S2-3: \s*["']?\s* backtracks quadratically on a run of spaces; (?:["']\s*)? matches the same text in linear time.
+  [/aws_secret_access_key\s*(?:["']\s*)?[=:]\s*["']?[A-Za-z0-9/+]{40}/i, "an AWS secret key"],
+  [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/, "a GitHub token"],
+  [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/, "an API key (sk-)"],
+  [/\b[sr]k_live_[A-Za-z0-9]{20,}/, "a Stripe live key"],
+  [/\bAIza[0-9A-Za-z_-]{35}/, "a Google API key"],
+  [/\bGOCSPX-[A-Za-z0-9_-]{20,}/, "a Google client secret"],
+  [/\bxox[abposre]-[A-Za-z0-9-]{10,}/, "a Slack token"],
+  [/_authToken\s*=\s*\S{8,}|\bnpm_[A-Za-z0-9]{36}\b/, "an npm token"],
+];
+/** A file name or content that looks like a secret: the reason, or null. `content` null = not read (too large). */
+export function scanForSecret(relPath: string, content: Buffer | null): string | null {
+  const base = foldName(relPath.split(/[\\/]/).pop() ?? relPath);
+  if (/^\.env/.test(base)) return "an environment file (.env)";
+  if (/^id_(?:rsa|dsa|ecdsa|ed25519)/.test(base)) return "an SSH key file (id_rsa)";
+  if (/\.(?:pem|key)$/.test(base)) return "a key file (.pem or .key)";
+  if (/\.(?:p12|pfx)$/.test(base)) return "a certificate store (.p12 or .pfx)";
+  if (/^credentials.*\.json$/.test(base)) return "a credentials file";
+  for (const [re, why] of SECRET_CONTENT) if (re.test(relPath)) return `${why} in the file name`;
+  if (content === null) return null;
+  const texts = [content.toString("latin1")];
+  // UTF-16 text: every other byte is zero. Read it with the zeros taken out as well.
+  let zeros = 0;
+  for (let i = 0; i < Math.min(content.length, 4096); i++) if (content[i] === 0) zeros++;
+  if (zeros * 4 > Math.min(content.length, 4096)) texts.push(content.toString("latin1").replace(/\u0000/g, ""));
+  for (const text of texts) for (const [re, why] of SECRET_CONTENT) if (re.test(text)) return why;
+  return null;
+}
+
+/** A path or a summary as one safe line of a commit message: control characters out, newline/tab/backslash written as \n \t \\, bidi controls out. */
+function messageText(s: string, keepLine = false): string {
+  let t = s.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
+  if (!keepLine) t = t.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t");
+  // eslint-disable-next-line no-control-regex
+  return t.replace(/[\u0000-\u001f\u007f]/g, "");
+}
+/** The commit message: the summary's first line (72 at most), a blank line, the files (50 at most), a blank line, the turn. */
+export const GIT_OUTSIDE_SUBJECT = "Changes made outside the chat";
+export function gitCommitMessage(summary: string, files: readonly { status: string; path: string }[], turnId: string | null): string {
+  const whole = messageText(summary.split(/\r?\n/).map((l) => l.trim()).find((l) => l !== "") ?? "", true).trim();
+  // Longer than 72: cut at the last space that keeps at least 40 characters, and mark the cut with "…" (72 in all).
+  let first = whole;
+  if (whole.length > 72) {
+    const sp = whole.lastIndexOf(" ", 71);
+    first = `${(sp >= 40 ? whole.slice(0, sp) : whole.slice(0, 71)).trimEnd()}…`;
+  }
+  first = first || (turnId ? `Code turn ${messageText(turnId)}` : GIT_OUTSIDE_SUBJECT);
+  const listed = files.slice(0, GIT_MESSAGE_FILES).map((f) => `${f.status}\t${messageText(f.path)}`);
+  if (files.length > GIT_MESSAGE_FILES) listed.push(`… and ${files.length - GIT_MESSAGE_FILES} more`);
+  return `${first}\n\n${listed.join("\n")}\n${turnId ? `\nGilb-Turn: ${messageText(turnId)}\n` : ""}`;
+}
+
+/** The page's gitIdentity, checked: undefined (none sent), an identity, or an error sentence. */
+export function readGitIdentity(raw: unknown): GitIdentity | undefined | { error: string } {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { error: "gitIdentity must be an object." };
+  const o = raw as Record<string, unknown>;
+  const name = (v: unknown) => v === undefined || (typeof v === "string" && v.length >= 1 && v.length <= 100 && !/[\u0000-\u001f\u007f<>]/.test(v) && v.trim() === v);
+  const mail = (v: unknown) => v === undefined || (typeof v === "string" && /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}$/.test(v));
+  if (!name(o.authorName) || !name(o.committerName) || !mail(o.authorEmail) || !mail(o.committerEmail)) return { error: "gitIdentity has a name or an email that is not allowed." };
+  return {
+    authorName: (o.authorName as string | undefined) ?? GIT_DEFAULT_IDENTITY.authorName,
+    authorEmail: (o.authorEmail as string | undefined) ?? GIT_DEFAULT_IDENTITY.authorEmail,
+    committerName: (o.committerName as string | undefined) ?? GIT_DEFAULT_IDENTITY.committerName,
+    committerEmail: (o.committerEmail as string | undefined) ?? GIT_DEFAULT_IDENTITY.committerEmail,
+  };
+}
+
+export interface GitSaveOptions {
+  /** The real path of the turn's folder (the project, or the code folder itself). */
+  folder: string;
+  summary: string;
+  turnId: string;
+  identity?: GitIdentity | undefined;
+  /** The bridge's environment; every GIT_* in it is dropped. */
+  env: NodeJS.ProcessEnv;
+  /** A folder of the bridge's own (never inside a code folder): holds the excludes file and is git's working directory for config reads. */
+  privateDir: string;
+  platform?: NodeJS.Platform | undefined;
+  gitBin?: string | undefined;
+  /** Changes made outside the chat, saved before a turn: the subject is GIT_OUTSIDE_SUBJECT and there is no Gilb-Turn line. */
+  outside?: boolean | undefined;
+  /** Subfolders (relative, `/`-separated) never saved here: projects whose own switch is off, for a save of the code folder itself. */
+  exclude?: readonly string[] | undefined;
+  /** Folders the git of this save is never taken from, besides `folder`: the code folder (every project is inside it). Entries of the PATH inside any of them are dropped (see findGitByName). Ignored when `gitBin` is given. */
+  keepOutOfPath?: readonly string[] | undefined;
+  /** TEST-ONLY: one limit for every git call, instead of GIT_TIMEOUT_MS / GIT_FIRST_SAVE_TIMEOUT_MS. */
+  timeoutMs?: number | undefined;
+  now?: (() => number) | undefined;
+  /** TEST-ONLY: told the arguments and the time limit of each git call. */
+  onGitRun?: ((args: readonly string[], timeoutMs: number) => void) | undefined;
+  /** Every git process this save starts is added here while it runs and removed when it has exited, so the caller (close) can end them and wait. */
+  children?: Set<ChildProcess> | undefined;
+  /** TEST-ONLY: told when each phase of the save ends ("sweep", "status-add", "write-tree", "hash", "commit") with how long it took, in ms. Measures only; changes nothing. Also "adopt" (ms of moving the new objects in; it overlaps "commit"), "cleanup" (ms of the final cleanup) and "cleanup-tries" (the number of tries, in the ms place). */
+  onPhase?: ((phase: string, ms: number) => void) | undefined;
+  /** TEST-ONLY: told after each git call ends: how long it ran and how it ended (exit code or error code, signal, killed by the time limit). Measures only. */
+  onGitDone?: ((args: readonly string[], r: { ms: number; code: number | string | null; signal: string | null; killed: boolean }) => void) | undefined;
+  /** TEST-ONLY: the awaited wait between two tries of the final cleanup (default: a timer). A test passes one that returns at once. */
+  cleanupWait?: ((ms: number) => Promise<void>) | undefined;
+  /** One line for the bridge's log (startBridge passes its own). The cleanup says here, by file name and error code only, what it could not remove. */
+  log?: ((line: string) => void) | undefined;
+  /** TEST-ONLY (D4c-fix R2): called once, after the branch check and before the branch's lock and write, so a test can move the branch there. Only a test passes it: the bridge's own calls never do, and nothing in a request or the environment reaches it. */
+  beforeRefWrite?: (() => void | Promise<void>) | undefined;
+  /** TEST-ONLY (B′): called with the object's path after the sweep has opened a hard-linked loose object and before it reads it, so a test can change the other file there. Only a test passes it: the bridge's own calls never do, and nothing in a request or the environment reaches it. */
+  afterObjectOpen?: ((file: string) => void) | undefined;
+  /** The idle wait, in ms, before the at-rest re-hash of the saved commit starts in the background (default GIT_REHASH_IDLE_MS). A test passes a short one. */
+  rehashIdleMs?: number | undefined;
+  /** The background re-hash after a save: on by default only when `children` is given (the bridge's own saves); true forces it, false turns it off. The tip is kept either way. */
+  rehash?: boolean | undefined;
+  /** TEST-ONLY: replaces what a save needs from Windows, so its win32 branches run on another system. The bridge's own calls never pass it. */
+  testWin?: GitWinSeams | undefined;
+}
+/** TEST-ONLY (see GitSaveOptions.testWin). */
+export interface GitWinSeams {
+  /** Starts every git call of the save (instead of execFile). */
+  execFile?: typeof execFile | undefined;
+  /** Starts the streaming cat-file and the re-hash's git (instead of spawn). */
+  spawn?: typeof spawn | undefined;
+  /** taskkill.exe (the same shape as PlatformOpts.execFile). */
+  taskkill?: PlatformOpts["execFile"] | undefined;
+  /** Says whether the git is the real git.exe itself, and skips the look for it. */
+  direct?: boolean | undefined;
+  /** Resolves a path for the PATH filter and the real git's place check, and makes both follow the save's `platform` (a win32 save on another system names Windows paths that do not exist there). Default: realpathSync.native, and the system's own rules. */
+  realpath?: ((p: string) => string) | undefined;
+  /** How long taskkill, and then the wait for the exit, may each take (default 10 s). */
+  endStepMs?: number | undefined;
+  /** The re-hash's time cap (default GIT_REHASH_MAX_MS). */
+  rehashMaxMs?: number | undefined;
+  /** Told the limit each git call really gets (the smaller of its limit and what is left of the whole save). */
+  onLimit?: ((args: readonly string[], ms: number) => void) | undefined;
+}
+export type GitSaveResult =
+  | { ok: true; commit: string | null; files: string[]; skipped: { path: string; reason: string }[]; recovered?: string[]; healed?: string[] }
+  | { ok: false; reason: string };
+
+class GitRefused extends Error {}
+/** A damaged object was replaced by a verified good copy (the bad file set aside): the save is run again once, not refused. `notes` say what was healed. */
+class GitHealed extends Error {
+  constructor(
+    message: string,
+    readonly notes: string[],
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * What git reads as an empty config or attributes file. POSIX: /dev/null. Windows: Git for Windows cannot open `\\.\nul`
+ * (os.devNull) as a file, so an empty file of the bridge's own, made empty again on each use.
+ */
+export function gitEmptyFile(privateDir: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== "win32") return "/dev/null";
+  fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
+  const f = path.join(privateDir, "empty");
+  let size = -1;
+  try {
+    size = fs.lstatSync(f).isFile() ? fs.statSync(f).size : -1;
+  } catch {
+    /* not there yet */
+  }
+  if (size !== 0) {
+    fs.rmSync(f, { recursive: true, force: true });
+    fs.writeFileSync(f, "", { mode: 0o600 });
+  }
+  return f;
+}
+
+/** The environment of every bridge git call: the bridge's own minus every GIT_*, plus the hardening and the identity. */
+export function gitHardenedEnv(env: NodeJS.ProcessEnv, identity: GitIdentity, nul = "/dev/null"): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) if (!/^GIT_/i.test(k) && v !== undefined) out[k] = v;
+  return {
+    ...out,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: nul,
+    GIT_ATTR_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_LITERAL_PATHSPECS: "1",
+    GIT_OPTIONAL_LOCKS: "0",
+    // A partial clone must not start a fetch (a child process) for a missing object: git 2.44 and newer read this; older ones are stopped by protocol.allow=never, and the proof of their end stays strict (see repoIsPartial).
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_AUTHOR_NAME: identity.authorName,
+    GIT_AUTHOR_EMAIL: identity.authorEmail,
+    GIT_COMMITTER_NAME: identity.committerName,
+    GIT_COMMITTER_EMAIL: identity.committerEmail,
+    LC_ALL: "C",
+  };
+}
+
+/** The `-c` overrides every bridge git call carries, before the subcommand. */
+export function gitHardenedArgs(hooksPath: string, excludesFile: string, nul = "/dev/null"): string[] {
+  return [
+    `core.hooksPath=${hooksPath}`, "core.fsmonitor=false", "core.untrackedCache=false", "credential.helper=", "core.sshCommand=",
+    "protocol.allow=never", `core.attributesFile=${nul}`, `core.excludesFile=${excludesFile}`, "commit.gpgSign=false", "tag.gpgSign=false",
+    "gc.auto=0", "maintenance.auto=false", "core.pager=cat", "user.useConfigOnly=false", "advice.detachedHead=false", "diff.external=",
+    "core.splitIndex=false", "index.threads=1", "core.logAllRefUpdates=false",
+    // The save keeps the bytes of every file exactly: no line-end conversion on the way in (a person's own autocrlf must not reach it).
+    "core.autocrlf=false", "core.safecrlf=false",
+  ].flatMap((c) => ["-c", c]);
+}
+
+/** Codes a Windows file system gives while something (a scanner, a git that is ending) still holds a file; each is tried again for a short while. */
+const FS_BUSY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+/** The most time one rename or delete of an object file is tried again (a pause, then a longer one, and so on). */
+export const FS_BUSY_RETRY_MS = 1000;
+const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+/** Runs `op`; on EPERM, EACCES or EBUSY tries again with a growing pause for at most `totalMs` in all, then throws what the last try threw. `giveUp(error)` true after a failed try: thrown at once, no pause. */
+export function retryWhileBusy<T>(op: () => T, totalMs: number = FS_BUSY_RETRY_MS, giveUp?: (e: unknown) => boolean): T {
+  const end = Date.now() + totalMs;
+  for (let pause = 10; ; pause = Math.min(pause * 2, 200)) {
+    try {
+      return op();
+    } catch (e) {
+      if (!FS_BUSY_CODES.has(String((e as ErrLike).code)) || giveUp?.(e) || Date.now() + pause > end) throw e;
+      sleepSync(pause);
+    }
+  }
+}
+/** Makes a plain file the bridge may move or delete writable (Windows keeps git's 0444 objects read-only). Only a file with a link count of 1: a hard link's mode is the OUTSIDE file's, never changed. */
+function makeMovable(file: string): void {
+  try {
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (st && st.isFile() && st.nlink === 1 && (st.mode & 0o200) === 0) fs.chmodSync(file, 0o666);
+  } catch {
+    /* the rename or delete says what is wrong */
+  }
+}
+/** Renames an object file (or a pack file) the way Windows allows it: the file and a read-only target are made writable first, and a busy answer is tried again for up to FS_BUSY_RETRY_MS. */
+export function moveObjectFile(from: string, to: string): void {
+  makeMovable(from);
+  makeMovable(to);
+  retryWhileBusy(() => fs.renameSync(from, to));
+}
+/** Deletes one name (an object's, a temp file); same order as moveObjectFile. Nothing there is not an error. */
+export function removeObjectFile(file: string): void {
+  makeMovable(file);
+  retryWhileBusy(() => fs.rmSync(file, { force: true }));
+}
+
+/** The words that tell a person the one good copy of an object is in a temp file; the refusal in settleBad finds the kept case by them in the problem's reason. */
+const KEPT_NOTE = "do not run git gc or prune";
+/** The object's good bytes were taken off its name and could not be put back: they are kept in `tmp`, the last copy this repo has. */
+class KeptObjectError extends Error {
+  constructor(readonly tmp: string) {
+    super(`the last copy is kept in ${tmp}`);
+  }
+}
+/**
+ * Puts the file `tmp` on the name `to`. On Windows a rename onto a read-only name of link count above 1 is refused for good: MEASURED on CI, it gives EPERM (node 20.20.2 and 22.23.5, 2026-12-02,
+ * head a1114155; before this the retries took 910 ms every time), so that one refusal ends the retry at once. EACCES is treated the same but was never measured. EBUSY (something holds the file)
+ * and every other answer are still tried again: on a real Windows a scanner could make one EBUSY wait happen, which is accepted (no further retry is added). Then the name is deleted and the
+ * file moved on. If the second move fails after the delete, `tmp` holds the only copy of the bytes in this repo: it is hard-linked onto the name (a link is atomic, a copy
+ * is not), and only if that fails too is it kept and KeptObjectError thrown. Where the delete itself fails, nothing was lost and that error is thrown (the caller removes `tmp`).
+ * `fallbackCodes`: only these errors of the first rename lead to the delete (all, when absent). Returns true when `tmp` stays as a second name of the file.
+ */
+function replaceObjectFile(tmp: string, to: string, platform: string = process.platform, fallbackCodes?: readonly string[]): boolean {
+  makeMovable(tmp);
+  makeMovable(to);
+  const readOnlyLinkRefused = (e: unknown): boolean => {
+    if (platform !== "win32" || !["EPERM", "EACCES"].includes(String((e as ErrLike).code))) return false;
+    try {
+      const st = fs.lstatSync(to, { throwIfNoEntry: false });
+      return !!st && st.isFile() && st.nlink > 1 && (st.mode & 0o222) === 0;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    retryWhileBusy(() => fs.renameSync(tmp, to), FS_BUSY_RETRY_MS, readOnlyLinkRefused);
+    return false;
+  } catch (e) {
+    if (fallbackCodes && !fallbackCodes.includes(String((e as ErrLike).code))) throw e;
+  }
+  try {
+    removeObjectFile(to);
+  } catch (e) {
+    if ((e as ErrLike).code !== "ENOENT") throw e; // not existsSync: on Windows a name whose delete is pending can still look there
+  }
+  try {
+    moveObjectFile(tmp, to);
+    return false;
+  } catch {
+    try {
+      fs.linkSync(tmp, to);
+    } catch {
+      throw new KeptObjectError(tmp);
+    }
+  }
+  try {
+    fs.rmSync(tmp, { force: true });
+    return false;
+  } catch {
+    return true; // the name is good; the next sweep sees link count 2 and re-owns it
+  }
+}
+
+const isInside = (folder: string, p: string) => p === folder || p.startsWith(folder.endsWith(path.sep) ? folder : folder + path.sep);
+
+/**
+ * Where git's own data for `folder` is: its .git folder. Null: no repo yet. Any other `.git` (a link, a file, a `gitdir:` pointer, wherever it points) is refused before git runs.
+ * A pointer's path is checked by its text first (no file system call for a path outside, so a network path is never opened), then
+ * each step down from the folder is checked with lstat (no link on the way).
+ */
+function gitDirOf(folder: string): string | null {
+  const dotGit = path.join(folder, ".git");
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(dotGit);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink()) throw new GitRefused("The project's .git is a link, so the bridge does not save there.");
+  if (st.isDirectory()) return dotGit;
+  if (!st.isFile() || st.size > 4096) throw new GitRefused("The project's .git is not a folder the bridge can use.");
+  const m = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, "utf8"));
+  if (!m) throw new GitRefused("The project's .git file names no repo.");
+  const raw = m[1]!;
+  if (/^(?:\\\\|\/\/)/.test(raw) || raw.includes("\0")) throw new GitRefused("The project's .git file names a network or device path, so the bridge does not save there.");
+  const target = path.resolve(folder, raw);
+  if (!isInside(folder, target) || target === folder) throw new GitRefused("The project's .git file names a repo outside the project folder, so the bridge does not save there.");
+  let cur = folder;
+  for (const seg of path.relative(folder, target).split(path.sep)) {
+    cur = path.join(cur, seg);
+    let s2: fs.Stats;
+    try {
+      s2 = fs.lstatSync(cur);
+    } catch {
+      throw new GitRefused("The project's .git file names a repo that does not exist.");
+    }
+    if (s2.isSymbolicLink()) throw new GitRefused("The project's .git file names a repo through a link, so the bridge does not save there.");
+    if (!s2.isDirectory()) throw new GitRefused("The project's .git file names something that is not a folder.");
+  }
+  // Why refused and not used: a git folder inside the project is a folder `git add --all` stages (its objects, index and the save's own work folder), so every save would commit the repo's own files.
+  throw new GitRefused("The git folder is inside the project but is not .git. Move it to .git, then save again.");
+}
+
+/** The whole save (every git call together) stops after this: 60 s for a repo with history, 300 s for a first save. */
+export const GIT_SAVE_TOTAL_MS = 60_000;
+export const GIT_FIRST_SAVE_TOTAL_MS = 300_000;
+
+/**
+ * Each git call the bridge runs is written down first (pid, start, limit) in the bridge's own folder, and removed when it ends; while
+ * a call that takes git's index lock runs, the bridge watches for that lock and adds its exact identity (device, inode, birth time).
+ * The bridge's own ref write records its lock the same way. A call that never ended (the bridge and its git were killed: a crash, a
+ * power cut, a service stop) leaves that record. A lock is removed ONLY when the record names that very file (same device and
+ * inode, and birth time where the system has one) and the recorded process is gone. Any other lock is reported and left alone.
+ */
+/** A lock the bridge saw its own git (or its own ref write) make: where, and which file exactly (device, inode, birth time). */
+interface GitLockSeen { rel: string; dev: string; ino: string; birth: number; mtime?: number }
+/** `directGit`: the pid is the real git's own, so its end proves git is gone. On win32 a pid without it may be a starter's (see GitExe) and proves nothing. */
+interface GitCallRecord { pid: number; start: number; limit: number; gitDir: string; directGit?: boolean; locks?: GitLockSeen[]; takesIndexLock?: boolean; lockRel?: string; expect?: string; tmp?: string; idxSrc?: GitLockSeen }
+/** A call record, written whole or not at all (a kill mid-write must not leave half a record). */
+function writeCallRecord(file: string, rec: GitCallRecord): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+/** The bridge's own temporary ref file at the top of .git (made, linked to the ref lock, removed). */
+const OWN_REF_TMP = /^gilb-bridge-ref-\d+-[0-9a-f]{8}\.tmp$/;
+/** A killed index-locking call whose lock was not yet noted: its lock is still taken as its own if it was BORN this soon after the call began. */
+export const GIT_LOCK_UNNOTED_MS = 1000; // was 250: a slow runner (macOS CI) started git more than 250 ms after the call began
+const lockIdentity = (gitDir: string, rel: string): GitLockSeen | null => {
+  try {
+    // bigint: a Windows file id is 64 bits and would lose its low bits as a number.
+    const st = fs.lstatSync(path.join(gitDir, rel), { bigint: true });
+    return st.isFile() ? { rel, dev: String(st.dev), ino: String(st.ino), birth: st.birthtimeMs > 0n ? Number(st.birthtimeMs) : 0, mtime: Number(st.mtimeMs) } : null;
+  } catch {
+    return null;
+  }
+};
+const gitCallFile = (privateDir: string, gitDir: string) => path.join(privateDir, "calls", `${crypto.createHash("sha256").update(gitDir).digest("hex").slice(0, 32)}.json`);
+function pidGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    return (e as ErrLike).code === "ESRCH";
+  }
+}
+/** The lock files of a repo (index.lock, HEAD.lock, refs/**.lock, packed-refs.lock …), as paths under the git folder. */
+function gitLockFiles(gitDir: string): string[] {
+  const out: string[] = [];
+  const stack = [""];
+  while (stack.length > 0) {
+    const rel = stack.pop()!;
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(rel ? path.join(gitDir, rel) : gitDir);
+    } catch {
+      continue;
+    }
+    for (const n of names) {
+      const r = rel ? `${rel}/${n}` : n;
+      if (r === "objects" || r === "hooks" || r === "logs") continue;
+      // A name of this process's own quarantine that a save left in place because its git is not proven gone (liveTemps): the lock there is the quarantine index's, which no other save's git uses, so it must not turn a later save into "busy".
+      if (liveTemps.has(path.join(gitDir, r))) continue;
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(path.join(gitDir, r));
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) stack.push(r);
+      else if (st.isFile() && n.endsWith(".lock")) out.push(r);
+    }
+  }
+  return out;
+}
+
+/** Most entries the bridge looks at in a repo's git folder before it gives up (and saves nothing). */
+export const GIT_DIR_SCAN_MAX = 1_000_000;
+/**
+ * Every entry of the git folder, with lstat, after the turn's processes are gone: git follows a link when it writes a file
+ * (COMMIT_EDITMSG, logs, refs, objects), so ANY link, junction, pipe or device, and any hard-linked file outside objects/, refuses
+ * the save. hooks/ is not looked into: the bridge's git never reads or writes it (hooks are off), nor the files inside each
+ * objects/xx folder (see below). Returns `objects` > 0 when the repo holds any object.
+ */
+export function scanGitDir(gitDir: string, max = GIT_DIR_SCAN_MAX): { objects: number } {
+  let seen = 0;
+  let objects = 0;
+  const stack = [""];
+  while (stack.length > 0) {
+    const rel = stack.pop()!;
+    let names: string[];
+    try {
+      names = fs.readdirSync(rel ? path.join(gitDir, rel) : gitDir);
+    } catch {
+      throw new GitRefused(`The repo's .git/${rel} could not be read, so nothing was saved.`);
+    }
+    for (const name of names) {
+      const r = rel ? `${rel}/${name}` : name;
+      if (r === "hooks") continue;
+      if (++seen > max) throw new GitRefused("The repo's .git folder has too many entries to check, so nothing was saved.");
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(path.join(gitDir, r));
+      } catch {
+        continue; // gone while looking (nothing of the turn runs now; git's own lock files come and go)
+      }
+      if (st.isSymbolicLink()) throw new GitRefused(`The repo has a link at .git/${r.slice(0, 120)}, so the bridge does not save there.`);
+      if (st.isDirectory()) {
+        // A loose-object folder (objects/xx) is checked itself (a link there would send new objects elsewhere), but its files are
+        // not: git never opens an existing object for writing (a new one is a temp file renamed in), and a repo can hold tens of
+        // thousands of them (on Windows each look is slow). Whether it holds any is all that is counted.
+        if (/^objects\/[0-9a-f]{2}$/.test(r)) {
+          if (objects === 0) {
+            try {
+              if (fs.readdirSync(path.join(gitDir, r)).length > 0) objects++;
+            } catch {
+              /* gone */
+            }
+          }
+          continue;
+        }
+        // Only the folder's CONTENT is skipped, never the name's own check above: a name a running save of THIS process made and has not finished removing (liveTemps) is its quarantine folder, which holds hard links of the adopted objects, so while a refused delete leaves it there, walking into it would take those for planted hard links and turn a made commit into a refusal. A link or a file planted at that name is still refused as at any other.
+        if (liveTemps.has(path.join(gitDir, r))) continue;
+        stack.push(r);
+        continue;
+      }
+      if (!st.isFile()) throw new GitRefused(`The repo has something that is not a plain file at .git/${r.slice(0, 120)}, so the bridge does not save there.`);
+      const inObjects = r.startsWith("objects/");
+      if (st.nlink > 1 && !inObjects) {
+        // A folder of the bridge's own that an earlier save could not delete holds hard links of the objects it adopted: the way out is to delete that file, so the whole path is named.
+        if (OWN_QUARANTINE.test(r.split("/")[0]!)) throw new GitRefused(`The repo has a hard-linked file at ${path.join(gitDir, r)}, left by an earlier save of the bridge that could not delete it. Delete this file, then save again.`);
+        throw new GitRefused(`The repo has a hard-linked file at .git/${r.slice(0, 120)}, so the bridge does not save there.`);
+      }
+      if (inObjects && !r.startsWith("objects/info/") && !(r.startsWith("objects/pack/") && !r.endsWith(".pack"))) objects++;
+    }
+  }
+  return { objects };
+}
+
+/** Refuses a repo whose layout points elsewhere. */
+function checkGitDirLayout(gitDir: string): void {
+  if (fs.existsSync(path.join(gitDir, "commondir"))) throw new GitRefused("The repo shares its data with another repo (commondir), so the bridge does not save there.");
+  if (fs.existsSync(path.join(gitDir, "objects", "info", "alternates"))) throw new GitRefused("The repo borrows objects from elsewhere (alternates), so the bridge does not save there.");
+  if (fs.existsSync(path.join(gitDir, "config.worktree"))) throw new GitRefused("The repo has a config.worktree file, so the bridge does not save there.");
+}
+
+/** git's version per git binary, asked once per process (each extra git start costs ~50-100 ms on Windows). */
+const gitVersionCache = new Map<string, [number, number] | null>();
+/** The empty tree's id in a SHA-1 and a SHA-256 repo: if its loose object is there, it need not be written again. */
+const EMPTY_TREES = ["4b825dc642cb6eb9a060e54bf8d69288fbee4904", "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"];
+/** A branch the bridge will write: refs/heads/ then plain parts (letters, digits, . _ -; not starting with . or -, not ending in . or .lock, no Windows device name). */
+function branchRefOk(ref: string): boolean {
+  if (!ref.startsWith("refs/heads/") || ref.length > 200) return false;
+  return ref.slice("refs/heads/".length).split("/").every((seg) => /^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(seg) && !seg.endsWith(".") && !seg.endsWith(".lock") && !seg.includes("..") && !WIN_RESERVED.test(seg));
+}
+/** The commit a branch (or HEAD itself, when detached) names, read from the files: the loose ref, else packed-refs. Null: none yet. */
+function readRefTip(gitDir: string, refRel: string): string | null {
+  const file = path.join(gitDir, ...refRel.split("/"));
+  const st = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (st) {
+    if (!st.isFile()) throw new GitRefused(`.git/${refRel} is not a plain file, so nothing was saved.`);
+    const t = fs.readFileSync(file, "latin1").trim();
+    if (refRel !== "HEAD" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(t)) return t;
+    if (refRel === "HEAD") {
+      const m = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.exec(t);
+      if (m) return m[0];
+    }
+    throw new GitRefused(`.git/${refRel} does not hold a commit id (a symbolic or damaged ref), so nothing was saved.`);
+  }
+  const packed = path.join(gitDir, "packed-refs");
+  if (refRel === "HEAD" || !fs.existsSync(packed)) return null;
+  for (const line of fs.readFileSync(packed, "latin1").split("\n")) {
+    const m = /^([0-9a-f]{40}(?:[0-9a-f]{24})?) (.+)$/.exec(line.trim());
+    if (m && m[2] === refRel) return m[1]!;
+  }
+  return null;
+}
+
+/** The most a repo's config or config.worktree may hold: git reads it whole and a turn could make it print hundreds of times its size (`--list --name-only`). */
+export const GIT_CONFIG_MAX_BYTES = 1048576;
+/**
+ * Why a save must not let git read this repo's config files, or null. Only lstat: a pipe is never opened here (opening one for reading blocks until a writer comes),
+ * and a link is never followed.
+ */
+function configFileProblem(gitDir: string): string | null {
+  for (const name of ["config", "config.worktree"]) {
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(path.join(gitDir, name));
+    } catch (e) {
+      if ((e as ErrLike)?.code === "ENOENT") continue;
+      return `The repo's .git/${name} could not be checked, so the bridge does not save there.`;
+    }
+    if (!st.isFile()) return `The repo's .git/${name} is not a plain file, so the bridge does not save there.`;
+    if (st.size > GIT_CONFIG_MAX_BYTES) return `The repo's .git/${name} is larger than 1 MiB, so the bridge does not save there.`;
+  }
+  return null;
+}
+/**
+ * The bytes of .git/config. The check above can be a moment old (a process of the turn that outlived it could swap a pipe in), and readFileSync on a pipe blocks the
+ * whole event loop, so the file is opened without blocking and without following a link, and what was opened must be a plain file of the allowed size.
+ */
+function readConfigFile(gitDir: string): Buffer {
+  const fd = fs.openSync(path.join(gitDir, "config"), fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > GIT_CONFIG_MAX_BYTES) throw Object.assign(new Error("not a plain config file of an allowed size"), { code: "EINVAL" });
+    return fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** The hash a repo names its objects with: `extensions.objectFormat` of its config (sha1 when it says nothing). Read here, not by git, so the sweep needs no git start. */
+export function objectFormatOf(gitDir: string): "sha1" | "sha256" {
+  let text = "";
+  try {
+    text = readConfigFile(gitDir).toString("utf8");
+  } catch {
+    return "sha1";
+  }
+  let section = "";
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const h = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"[^"]*")?\s*\]/.exec(line);
+    if (h) {
+      section = h[1]!.toLowerCase();
+      continue;
+    }
+    if (section === "extensions") {
+      const m = /^objectformat\s*=\s*(\S+)/i.exec(line);
+      if (m) return m[1]!.toLowerCase() === "sha256" ? "sha256" : "sha1";
+    }
+  }
+  return "sha1";
+}
+
+/** Why an inflated object ("<type> <size>\0<body>") is not the object named `id` (header damaged, or the hash is another one); null when it is that object. */
+function inflatedObjectProblem(raw: Buffer, id: string, algo: "sha1" | "sha256"): string | null {
+  const nul = raw.indexOf(0);
+  const m = nul > 0 ? /^(blob|tree|commit|tag) (\d+)$/.exec(raw.subarray(0, nul).toString("latin1")) : null;
+  if (!m || Number(m[2]) !== raw.length - nul - 1) return "has a damaged header";
+  return crypto.createHash(algo).update(raw).digest("hex") === id ? null : "does not hash back to its id";
+}
+/** A loose object file: inflated, its header read, its whole content hashed back to `id`. Null when it is fine, else why not. */
+function looseObjectProblem(file: string, id: string): string | null {
+  const st = fs.lstatSync(file);
+  if (st.isSymbolicLink() || !st.isFile()) return "is not a plain file";
+  if (st.nlink > 1) return `is hard-linked to another file (link count ${st.nlink}); its bytes are not read`; // B: a linked file's bytes are never read, reused or written through
+  let raw: Buffer;
+  try {
+    raw = inflateSync(fs.readFileSync(file), { maxOutputLength: LOOSE_INFLATE_MAX });
+  } catch {
+    return "cannot be read as a git object";
+  }
+  return inflatedObjectProblem(raw, id, id.length === 64 ? "sha256" : "sha1");
+}
+/** Most bytes one loose object may inflate to when the bridge hashes it (a zip bomb planted as an object is refused, not inflated). */
+const LOOSE_INFLATE_MAX = 1 << 30;
+
+/**
+ * Shortens a message to about `max` characters and cuts only at the end of a sentence. The first sentences are kept while they fit, and the
+ * LAST sentence is always kept whole (it is the one that says what to do next); sentences in between are the ones dropped. A sentence is
+ * never cut in half: a text whose last sentence alone is longer than `max` comes back with that sentence whole.
+ */
+export function clipToSentences(text: string, max: number): string {
+  if (text.length <= max) return text;
+  // A sentence ends at . ! or ? followed by white space (so "a.txt" and ".git/objects" are not split).
+  const parts = text.split(/(?<=[.!?])\s+/);
+  const last = parts.pop()!;
+  const kept: string[] = [];
+  let used = last.length;
+  for (const p of parts) {
+    if (used + p.length + 1 > max) break;
+    kept.push(p);
+    used += p.length + 1;
+  }
+  return [...kept, last].join(" ");
+}
+
+/**
+ * The loose-object file bytes (zlib of "blob <n>\0<body>") for `body`, only when that blob hashes to `id`; otherwise null. This is how a
+ * good copy is made from a file of the work tree: the bytes are hashed here, so a file that changed since the save is never taken for the old blob.
+ */
+function looseBlobFileFor(id: string, body: Buffer, algo: "sha1" | "sha256"): Buffer | null {
+  const raw = Buffer.concat([Buffer.from(`blob ${body.length}\0`), body]);
+  return crypto.createHash(algo).update(raw).digest("hex") === id ? deflateSync(raw) : null;
+}
+
+/** One thing the sweep found wrong under objects/: where, which object it should be (loose ones), why, and whether the bridge may remove that name. */
+export interface ObjectFileProblem {
+  file: string;
+  id: string | null;
+  why: string;
+  /** True for a loose-object name (a link, a pipe, bytes that are not that object): removing only the name loses nothing git wrote. False for a pack file, which is never touched. */
+  removable: boolean;
+  /** True for a loose object file with a link count above 1: its bytes were not read, and only a fresh copy from a trusted source can replace it. */
+  linked?: boolean;
+}
+
+/**
+ * B′: takes a loose object whose file has a link count above 1 (a hard link: it may be the very file of a foreign repo or of a file outside the repo)
+ * out of that sharing WITHOUT writing to it. ONE handle is used: the file is opened once with O_NOFOLLOW (where the system has it; on Windows a symlink or
+ * junction is refused by lstat first), fstat on that handle must say a plain file, and the bytes are read ONCE from that handle. They are inflated and the
+ * header (type, length) and the hash must equal the object's own name; only then are those same bytes written to a NEW private file in the same folder
+ * (O_EXCL, mode 0444), flushed, and put on the name (replaceObjectFile: renamed over it, or, where the system refuses that, the name is deleted and the file moved on). That replaces the name, not the file it pointed at, so the other file keeps its bytes
+ * and mtime. The result must be a new file of link count 1. Any mismatch, error, short read or non-plain file returns why (the caller heals the object from
+ * the work tree or the index, or refuses); the temp file is removed, EXCEPT when the name was deleted and the file could not be put on it: that file is the object's last copy, it stays and the reason names it;
+ * nothing is ever written through the link. Null: done.
+ */
+function reownLinkedLooseObject(file: string, id: string, algo: "sha1" | "sha256", afterOpen?: (file: string) => void): string | null {
+  const pre = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!pre || pre.isSymbolicLink() || !pre.isFile()) return "is not a plain file"; // Windows has no O_NOFOLLOW: this is its refusal of a symlink or junction
+  let fd: number;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch {
+    return "is a link or cannot be opened safely";
+  }
+  let compressed: Buffer;
+  let nlink: number;
+  try {
+    afterOpen?.(file); // TEST-ONLY hook: nothing in production passes it
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) return "is not a plain file";
+    if (st.ino !== pre.ino || st.dev !== pre.dev) return "was swapped while it was opened";
+    nlink = st.nlink;
+    compressed = Buffer.alloc(st.size);
+    let got = 0;
+    while (got < compressed.length) {
+      const n = fs.readSync(fd, compressed, got, compressed.length - got, got);
+      if (n === 0) break;
+      got += n;
+    }
+    if (got !== compressed.length) return "could not be read whole";
+    const end = fs.fstatSync(fd); // the same file, unchanged by anyone while it was read
+    if (end.size !== st.size || end.mtimeMs !== st.mtimeMs || end.ino !== st.ino || end.dev !== st.dev) return "changed while it was read";
+  } catch {
+    return "could not be read";
+  } finally {
+    fs.closeSync(fd);
+  }
+  let raw: Buffer;
+  try {
+    raw = inflateSync(compressed, { maxOutputLength: LOOSE_INFLATE_MAX });
+  } catch {
+    return "is hard-linked and cannot be read as a git object";
+  }
+  const bad = inflatedObjectProblem(raw, id, algo);
+  if (bad) return `is hard-linked to another file (link count ${nlink}) and ${bad}`;
+  const tmp = path.join(path.dirname(file), `tmp_obj_gilb${crypto.randomBytes(6).toString("hex")}`);
+  let tmpLeft = false;
+  try {
+    const wfd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o444);
+    try {
+      fs.writeSync(wfd, compressed);
+      fs.fsyncSync(wfd);
+    } finally {
+      fs.closeSync(wfd);
+    }
+    // `file` has a link count above 1, so its mode (the other file's) is not touched. Windows will not rename over a read-only file: its bytes were just proved good and are held in the new file, so the name goes first.
+    tmpLeft = replaceObjectFile(tmp, file, process.platform, ["EPERM", "EACCES", "EEXIST"]);
+  } catch (e) {
+    // Nothing else holds these bytes now: the file stays, and the reason (which the caller puts in a sentence, and which is shown only when no good copy can be made) says where.
+    if (e instanceof KeptObjectError) return `is no longer at its name (the last step of putting it back failed; its checked bytes are kept in ${tmp} as the only copy of object ${id} in this repo, so ${KEPT_NOTE})`;
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* a leftover temp file must not replace the answer below */
+    }
+    return "is hard-linked to another file and could not be re-written as its own";
+  }
+  const after = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (after && after.isFile() && (after.nlink === 1 || (tmpLeft && after.nlink === 2)) && after.ino !== pre.ino) return null;
+  return "is still hard-linked after it was re-written";
+}
+
+/**
+ * D4c sweep: BEFORE any git call that can write or freshen an object (git writes the mtime of an object it finds already there, and
+ * through a hard link that is a write outside the repo), lstat every file under objects/xx/ and objects/pack/.
+ *  - not a plain file (a link, junction, pipe, device, folder): a problem; the name of a loose one may be removed, a pack file's never;
+ *  - a loose object with a link count above 1: re-owned when one checked read of one handle shows its bytes ARE the object named (B′, see
+ *    reownLinkedLooseObject); otherwise a problem {linked}. The caller heals that with a fresh copy made from a trusted source (work tree,
+ *    index, alternate) and hashed back to the name, renamed over it, or refuses when no checked copy can be made;
+ *  - a .pack, .idx or .rev with a link count above 1: a problem, never copied (a pack can be gigabytes, and it is not the bridge's to rewrite).
+ * It only looks (lstat) and re-owns; it runs no git. Returns what it found; the caller decides.
+ */
+export function sweepObjectFiles(gitDir: string, algo: "sha1" | "sha256", max = GIT_DIR_SCAN_MAX, afterOpen?: (file: string) => void): { problems: ObjectFileProblem[] } {
+  const problems: ObjectFileProblem[] = [];
+  const restLen = algo === "sha256" ? 62 : 38;
+  let seen = 0;
+  const objects = path.join(gitDir, "objects");
+  let top: string[];
+  try {
+    top = fs.readdirSync(objects);
+  } catch {
+    return { problems };
+  }
+  for (const xx of top) {
+    if (!/^[0-9a-f]{2}$/.test(xx)) continue;
+    const dir = path.join(objects, xx);
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      continue; // not a folder (scanGitDir has already refused a link here)
+    }
+    for (const name of names) {
+      if (++seen > max) throw new GitRefused("The repo's .git/objects has too many files to check, so nothing was saved.");
+      const file = path.join(dir, name);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(file);
+      } catch {
+        continue;
+      }
+      const isObjectName = name.length === restLen && /^[0-9a-f]+$/.test(name);
+      if (!st.isFile()) {
+        problems.push({ file, id: isObjectName ? xx + name : null, why: "is not a plain file (a link, pipe or folder)", removable: !st.isDirectory() });
+        continue;
+      }
+      if (!isObjectName || st.nlink <= 1) continue; // git's temp files (tmp_obj_…) are not objects; a file of link count 1 is its own
+      const why = reownLinkedLooseObject(file, xx + name, algo, afterOpen);
+      if (why !== null) problems.push({ file, id: xx + name, why, removable: true, linked: true });
+    }
+  }
+  const packDir = path.join(objects, "pack");
+  let packs: string[] = [];
+  try {
+    packs = fs.readdirSync(packDir);
+  } catch {
+    /* no packs */
+  }
+  for (const name of packs) {
+    if (++seen > max) throw new GitRefused("The repo's .git/objects has too many files to check, so nothing was saved.");
+    const file = path.join(packDir, name);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(file);
+    } catch {
+      continue;
+    }
+    if (!st.isFile()) problems.push({ file, id: null, why: "is not a plain file (a link, pipe or folder)", removable: false });
+    else if (st.nlink > 1 && /\.(?:pack|idx|rev)$/.test(name)) problems.push({ file, id: null, why: `is hard-linked to another file (link count ${st.nlink})`, removable: false });
+  }
+  return { problems };
+}
+
+/**
+ * Reads what `git cat-file --batch` prints for a list of object ids, as it arrives, and hashes every object in THIS process
+ * ("<type> <size>\0<body>"), then compares that hash with the id git printed (the id asked for). Why not trust git's answer: git
+ * reads a loose file or a pack entry without checking that it is the object its name says, so a planted file or a crafted .idx
+ * would hand foreign bytes to the commit. cat-file reads loose and packed objects alike, so one pass covers both. Memory is one
+ * object's hash state, not the repo: the body is hashed as it streams.
+ *
+ * Why every answer is matched to its request, and where a body ends (CI r8-9, git 2.56): the header line (type, size) and the body
+ * of one answer need not come from the same copy of the object. git 2.50 printed both from the first copy it found (the pack); git 2.56
+ * prints the size of the PACKED copy and the bytes of the LOOSE copy, so a crafted pack's size (15) sat in front of a good loose body
+ * (6 bytes), and a reader that counted `size` bytes ran into the next answer and refused with "not asked for". So the end of a body is
+ * not taken from its header. After every id the bridge asks for a name that cannot exist (`gilb-end-<random>-<n>`); git answers
+ * `<name> missing`, and the body of the answer before it ends at that line. Each answer is then held to its request in order:
+ * `<id> <type> <size>`, `<id> missing` or `<id> ambiguous` for an id, `<mark> missing` for a mark; anything else, and any body
+ * whose length is not the size in its header, is not trusted (the second marks the object bad; the first refuses and quotes git).
+ * `nonce` is random for each call (a body cannot hold the end line before it is asked for); a test passes one to record answers.
+ *
+ * This is the ONE reader of `cat-file --batch` in the save: the check of every reached object (objectBatchVerifier, bodies not kept), the
+ * read of the parent's objects (loadObjects) and the read of the staged blobs for the secret scan all use it. With `keep` the bytes of an
+ * object that passed (right length, hashes to its id) are returned in `got`; the bytes of an object that did not are never returned.
+ */
+export function objectBatchReader(ids: readonly string[], algoOf: (id: string) => "sha1" | "sha256", nonce: string = crypto.randomBytes(16).toString("hex"), keep = false) {
+  const bad: { id: string; why: string }[] = [];
+  const got = new Map<string, { type: string; body: Buffer }>();
+  let kept: Buffer[] = [];
+  let curType = "";
+  const marks = ids.map((_, i) => `gilb-end-${nonce}-${i}`);
+  /** What to write to git's stdin: each id, then its end mark. */
+  const input = ids.map((id, i) => `${id}\n${marks[i]}\n`).join("");
+  let hdr: Buffer = Buffer.alloc(0);
+  let state: 0 | 1 = 0; // 0 header line, 1 body (up to the end mark)
+  let at = 0; // index of the id whose answer is expected next
+  let wantMark = false; // the next header is the end mark of ids[at] (after a header that has no body)
+  let end: Buffer = Buffer.alloc(0); // "\n<mark> missing\n": what follows the body
+  let pend: Buffer = Buffer.alloc(0); // the last bytes of the body so far, held back in case they start the end line
+  let bodyLen = 0;
+  let declared = 0;
+  let cur: { id: string; hash: crypto.Hash } | null = null;
+  let broken: string | null = null;
+  const quote = (line: string) => JSON.stringify(line.length > 100 ? `${line.slice(0, 100)}...` : line);
+  const feed = (b: Buffer) => {
+    if (b.length === 0) return;
+    const room = declared - bodyLen;
+    if (room > 0) {
+      const part = room >= b.length ? b : b.subarray(0, room);
+      cur!.hash.update(part);
+      if (keep) kept.push(part);
+    }
+    bodyLen += b.length;
+  };
+  return {
+    /** The ids and end marks to write to git's stdin. */
+    input,
+    /** Feed the next piece of git's output. */
+    push(chunk: Buffer): void {
+      let i = 0;
+      while (i < chunk.length && !broken) {
+        if (state === 0) {
+          const nl = chunk.indexOf(10, i);
+          if (nl < 0) {
+            hdr = Buffer.concat([hdr, chunk.subarray(i)]);
+            if (hdr.length > 4096) broken = "git printed an object header the bridge cannot read";
+            return;
+          }
+          const line = Buffer.concat([hdr, chunk.subarray(i, nl)]).toString("latin1");
+          hdr = Buffer.alloc(0);
+          i = nl + 1;
+          const id = ids[at];
+          if (id === undefined) {
+            broken = `git answered ${quote(line)} after every object asked for was answered`;
+            return;
+          }
+          const parts = line.split(" ");
+          if (wantMark) {
+            if (line !== `${marks[at]} missing`) {
+              broken = `git answered ${quote(line)} where the end of the answer for object ${id} was expected`;
+              return;
+            }
+            wantMark = false;
+            at++;
+            continue;
+          }
+          if (parts[0] !== id) {
+            broken = `git answered for an object that was not asked for (${quote(line)} came where object ${id} was expected)`;
+            return;
+          }
+          if (parts.length === 2 && (parts[1] === "missing" || parts[1] === "ambiguous")) {
+            bad.push({ id, why: parts[1] === "missing" ? "is missing" : "is ambiguous" });
+            wantMark = true;
+            continue;
+          }
+          if (parts.length !== 3 || !/^(?:blob|tree|commit|tag)$/.test(parts[1]!) || !/^\d{1,15}$/.test(parts[2]!)) {
+            broken = `git answered ${quote(line)}, which is not a form the bridge knows, for object ${id}`;
+            return;
+          }
+          declared = Number(parts[2]);
+          bodyLen = 0;
+          cur = { id, hash: crypto.createHash(algoOf(id)) };
+          curType = parts[1]!;
+          kept = [];
+          cur.hash.update(`${parts[1]} ${declared}\0`);
+          end = Buffer.from(`\n${marks[at]} missing\n`, "latin1");
+          pend = Buffer.alloc(0);
+          state = 1;
+        } else {
+          const data = pend.length > 0 ? Buffer.concat([pend, chunk.subarray(i)]) : chunk.subarray(i);
+          const found = data.indexOf(end);
+          if (found >= 0) {
+            feed(data.subarray(0, found));
+            i = chunk.length - (data.length - (found + end.length));
+            if (bodyLen !== declared) bad.push({ id: cur!.id, why: "is answered with a size that is not the length of the bytes git sent" });
+            else if (cur!.hash.digest("hex") !== cur!.id) bad.push({ id: cur!.id, why: "does not hash back to its id" });
+            else if (keep) got.set(cur!.id, { type: curType, body: Buffer.concat(kept) });
+            kept = [];
+            cur = null;
+            pend = Buffer.alloc(0);
+            state = 0;
+            at++;
+          } else {
+            const keep = Math.min(end.length - 1, data.length);
+            feed(data.subarray(0, data.length - keep));
+            pend = Buffer.from(data.subarray(data.length - keep));
+            i = chunk.length;
+          }
+        }
+      }
+    },
+    /** After git ended: what did not hash back, or an error text when git's output was not whole. */
+    finish(): { bad: { id: string; why: string }[]; error: string | null; got: Map<string, { type: string; body: Buffer }> } {
+      if (!broken && (at !== ids.length || state !== 0 || wantMark || hdr.length > 0)) broken = "an object of this save could not be read back";
+      return { bad, error: broken, got: broken ? new Map() : got };
+    },
+  };
+}
+
+/** The check of every reached object: `objectBatchReader` without keeping the bytes. */
+export function objectBatchVerifier(ids: readonly string[], algoOf: (id: string) => "sha1" | "sha256", nonce?: string) {
+  const rd = objectBatchReader(ids, algoOf, nonce, false);
+  return {
+    input: rd.input,
+    push: (chunk: Buffer): void => rd.push(chunk),
+    finish: (): { bad: { id: string; why: string }[]; error: string | null } => {
+      const { bad, error } = rd.finish();
+      return { bad, error };
+    },
+  };
+}
+
+/** Most bytes of a pack index the bridge reads to list a pack. A bigger one is left alone. */
+const PACK_IDX_MAX = 256 * 1024 * 1024;
+
+/**
+ * Moves the objects of a verified quarantine into the real objects folder, never overwriting: each is hard-linked (or, where the
+ * file system cannot, copied with COPYFILE_EXCL) to its name, and one that already exists is skipped. Why no overwrite: whatever
+ * is at a name was verified (or is the repo's own); a rename here could replace an object some other git is reading. Only ids in
+ * `keep` move: the objects the commit reaches. A flagged secret's blob or a stale tree that `git add` wrote stays behind and is
+ * deleted with the quarantine. The target folder objects/xx must be a plain directory (made if missing), never a link.
+ * `listed` (rel paths `xx/name` and `pack/name`, from walkQuarantine): when given, only those files are placed.
+ */
+export function adoptQuarantineObjects(quarantine: string, objectsDir: string, keep: ReadonlySet<string>, listed?: ReadonlySet<string>): number {
+  let moved = 0;
+  const place = (src: string, dst: string) => {
+    try {
+      fs.linkSync(src, dst);
+    } catch (e) {
+      const code = (e as ErrLike).code;
+      if (code === "EEXIST") return;
+      try {
+        fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+      } catch (e2) {
+        if ((e2 as ErrLike).code === "EEXIST") return;
+        throw e2;
+      }
+    }
+    moved++;
+  };
+  const dirOk = (dir: string) => {
+    const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!st) fs.mkdirSync(dir);
+    else if (st.isSymbolicLink() || !st.isDirectory()) throw new GitRefused(`.git/objects/${path.basename(dir)} is not a plain folder, so nothing was saved.`);
+  };
+  for (const xx of fs.readdirSync(quarantine)) {
+    if (!/^[0-9a-f]{2}$/.test(xx)) continue;
+    const names = fs.readdirSync(path.join(quarantine, xx)).filter((n) => keep.has(xx + n) && (listed === undefined || listed.has(`${xx}/${n}`)));
+    if (names.length === 0) continue;
+    dirOk(path.join(objectsDir, xx));
+    for (const n of names) place(path.join(quarantine, xx, n), path.join(objectsDir, xx, n));
+  }
+  // A file too big for git's loose limit is written by `git add` as a pack: the .pack first, so an .idx is never seen without its pack.
+  const qp = path.join(quarantine, "pack");
+  if (fs.existsSync(qp)) {
+    const packs = fs.readdirSync(qp).filter((n) => !n.startsWith("tmp_") && (listed === undefined || listed.has(`pack/${n}`))).sort((a, b) => Number(b.endsWith(".pack")) - Number(a.endsWith(".pack")));
+    if (packs.length > 0) dirOk(path.join(objectsDir, "pack"));
+    for (const n of packs) place(path.join(qp, n), path.join(objectsDir, "pack", n));
+  }
+  return moved;
+}
+/**
+ * The walk of a quarantine before its objects are adopted (F4): what git, or a process of the turn that outlived it, left in the folder. Allowed: `xx` folders (two hex digits) and a `pack`
+ * folder that are real folders, holding only regular files with one name; a regular file at the top (git's own temp file); nothing else. Not allowed: `info` (alternates would make git read, or
+ * write, objects of another repo), a link, a pipe, a hard-linked file, any other folder. Returns the files it saw (`xx/name`, `pack/name`): adopt places only those, so a file that
+ * arrives after the walk is never moved. It runs after the last git that writes objects (commit-tree) has ended; a file swapped for a link between the walk and the move is not seen (README).
+ */
+export function walkQuarantine(quarantine: string): Set<string> {
+  const seen = new Set<string>();
+  const refuse = (what: string): never => {
+    throw new GitRefused(`${what} in the bridge's work folder for new objects (inside .git), so nothing was saved (the branch was not moved).`);
+  };
+  const top = fs.lstatSync(quarantine, { throwIfNoEntry: false });
+  if (!top || top.isSymbolicLink() || !top.isDirectory()) throw new GitRefused("The bridge's work folder for new objects (inside .git) is not a plain folder, so nothing was saved (the branch was not moved).");
+  for (const name of fs.readdirSync(quarantine)) {
+    const st = fs.lstatSync(path.join(quarantine, name));
+    if (st.isSymbolicLink()) return refuse(`There is a link (${name.slice(0, 40)})`);
+    if (st.isFile() && name !== "info") {
+      if (st.nlink > 1) return refuse(`There is a hard-linked file (${name.slice(0, 40)})`);
+      continue;
+    }
+    if (!st.isDirectory() || !(/^[0-9a-f]{2}$/.test(name) || name === "pack")) return refuse(`There is something that does not belong (${name.slice(0, 40)})`);
+    for (const f of fs.readdirSync(path.join(quarantine, name))) {
+      const fs2 = fs.lstatSync(path.join(quarantine, name, f));
+      if (!fs2.isFile() || fs2.nlink > 1) return refuse(`There is a ${fs2.isSymbolicLink() ? "link" : fs2.isFile() ? "hard-linked file" : "something that is not a plain file"} (${name}/${f.slice(0, 40)})`);
+      seen.add(`${name}/${f}`);
+    }
+  }
+  return seen;
+}
+/** The bridge's own quarantine folder and temp index at the top of .git (named with the pid of the save that made them, so a killed save's are known and removed). */
+const OWN_QUARANTINE = /^gilb-bridge-(?:q|index)-\d+-[0-9a-f]{8}(?:\.lock)?$/;
+
+/** The git calls that take the index lock. */
+const INDEX_LOCKING = new Set(["add", "reset", "rm", "update-index", "read-tree", "write-tree"]);
+
+// ---- ending a git on Windows ---------------------------------------------------------------------------------------
+// MEASURED (Windows 22 CI, 2026-12-03): the first save of 5 000 files had `git add --all` killed at 120 006 ms (SIGTERM); `where git` listed
+// C:\Program Files\Git\bin\git.exe first, and afterwards the repo folder could not be deleted (EBUSY). INFERRED, not measured: that bin\git.exe is
+// only a starter that runs the real git (...\ucrt64\bin\git.exe), so a kill of the starter leaves the real git running and holding the repo.
+// So on Windows the bridge looks for the real git once (resolveRealGit), ends a git by its whole tree (endGitTree), and never takes the end of a
+// pid it cannot tie to the real git for proof that git is gone.
+
+/** The git a save runs: its path, and whether it is the real git.exe itself (`direct`) or may be a starter that runs another git. */
+export interface GitExe {
+  bin: string;
+  direct: boolean;
+}
+export type GitEnd = "gone" | "notProven";
+/** The one limit for ending a git on Windows: taskkill, the wait for the exit, and (for a git that is not ended by a good taskkill) the wait for its close, all inside it. */
+const GIT_END_STEP_MS = 10_000;
+/** What close() waits for a git's end: its shutdown limit, which is shorter than GIT_END_STEP_MS. */
+const GIT_CLOSE_END_MS = 3000;
+export interface EndGitTreeOptions {
+  platform?: string | undefined;
+  env?: NodeJS.ProcessEnv | undefined;
+  taskkill?: PlatformOpts["execFile"] | undefined;
+  /** The one limit for everything of the ending (default GIT_END_STEP_MS; off win32 the wait for the exit is 3 s). */
+  waitMs?: number | undefined;
+}
+/** Git children the bridge started with the real git.exe itself: their end is the end of git. */
+const DIRECT_GIT = new WeakSet<ChildProcess>();
+/** Children whose ending could not be proven: a later "already exited" must not turn that into "gone" (the starter we killed has exited, the real git may not have). */
+const NOT_PROVEN = new WeakSet<ChildProcess>();
+const ENDING = new WeakMap<ChildProcess, Promise<GitEnd>>();
+
+/**
+ * The git calls that start no process of their own, by their exact argument form (`args`: the subcommand and what follows it, without the `-c` settings in front).
+ * Every option must be on the list for its command; anything else (an option not listed, `--`, a form with a filter, a signing key or an editor) is refused, and the git then
+ * keeps the strict proof. add, diff, status and reset are never on it (a filter or a hook-like helper may run there).
+ */
+const NO_CHILD_FLAGS: Record<string, readonly (string | RegExp)[]> = {
+  "cat-file": ["--batch", "--batch-check", "--batch-all-objects", "--buffer", "-e", "-p", "-t", "-s", /^--batch(?:-check)?=[^\0]*$/],
+  "hash-object": ["-w", "-t", "--stdin", "--no-filters"],
+  "read-tree": ["--empty", /^--index-output=[^\0]+$/],
+  "rev-parse": ["--verify", "--quiet", "-q", "--git-dir", "--git-common-dir", "--absolute-git-dir", "--show-toplevel", "--is-inside-work-tree", "--is-bare-repository", "--short", "--abbrev-ref", "--symbolic-full-name", "--show-object-format"],
+  "rev-list": ["--objects", "--all", "--reflog", "--indexed-objects", "--no-walk", "--no-walk=unsorted", "--not", "--count"],
+  "commit-tree": ["-p", "-m", "-F", "--no-gpg-sign"],
+  config: ["--get", "--get-all", "--get-regexp", "--list", "-l", "--name-only", "-z", "--file", "--no-includes", "--local", "--show-origin", "--bool", "--int"],
+  "write-tree": ["--missing-ok"],
+  "symbolic-ref": ["-q", "--quiet", "--short", "-d", "--delete", "--no-recurse"],
+  "ls-tree": ["-r", "-t", "-z", "-d", "-l", "--long", "--name-only", "--full-name", "--full-tree", "--object-only"],
+};
+export function gitStartsNoChild(args: readonly string[]): boolean {
+  const flags = NO_CHILD_FLAGS[args[0] ?? ""];
+  if (!flags) return false;
+  const rest = args.slice(1);
+  for (const a of rest) {
+    if (a === "-" || !a.startsWith("-")) continue; // a plain word, an id, a path, or the dash that means "standard input"
+    if (!flags.some((f) => (typeof f === "string" ? f === a : f.test(a)))) return false;
+  }
+  // `hash-object` runs the file's filters unless told not to, or unless the content comes from standard input without a path.
+  if (args[0] === "hash-object" && !rest.includes("--no-filters") && !rest.includes("--stdin")) return false;
+  // A format with %G asks for a signature check, which starts gpg.
+  return !rest.some((a) => /%G/i.test(a));
+}
+
+/** The first word of a git command line that is no `-c name=value` pair: for the log (never a path). */
+const subcommandOf = (args: readonly string[]): string => {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "-c") i++;
+    else return String(args[i]).slice(0, 40);
+  }
+  return "";
+};
+
+/** What the bridge saw of one git of a save on win32, from its start on (see watchGit); the proof that the git is gone rests on these. */
+interface GitFacts {
+  /** The git call starts no process (gitStartsNoChild) and the repo is no partial clone. */
+  plain: boolean;
+  sub: string;
+  pid: number | undefined;
+  /** The repo's keys in UNPROVEN (see repoKeysOf), or undefined for a git that is not remembered (the idle re-hash only reads). The save's own list: it is read when the git is remembered, so keys added after this git started (a repo made by `git init`) count too. */
+  keys: readonly string[] | undefined;
+  /** Releases the names of the save's leftovers when the memory of its git is cleared. */
+  release: (() => void) | undefined;
+  exited: boolean;
+  /** child.kill() had been called when the exit came (the exit is then no proof). */
+  killedBeforeExit: boolean;
+  closed: boolean;
+  outEnd: boolean;
+  errEnd: boolean;
+  streamError: boolean;
+  /** Node killed or cut the git itself (output over maxBuffer): what follows proves nothing. */
+  proofOff: boolean;
+  /** The last taskkill's result. */
+  tk: TaskkillResult | undefined;
+}
+const GIT_FACTS = new WeakMap<ChildProcess, GitFacts>();
+/** Whether the repo's config names a partial clone (a lazy fetch may start a process): a plain read of the text. A file that cannot be read for another reason than being absent (a pipe, a link, too large) counts as partial. */
+function repoIsPartial(gitDir: string | null | undefined): boolean {
+  if (!gitDir) return false;
+  try {
+    return /promisor|partialclone/i.test(readConfigFile(gitDir).toString("utf8"));
+  } catch (e) {
+    return (e as ErrLike)?.code !== "ENOENT";
+  }
+}
+/**
+ * win32: starts the record of one git at its START. The `end` and `error` listeners on its output are added next to the ones that read it (execFile's own, or the caller's: they keep
+ * reading, so `end` can come); a caller that stops using the output after a limit keeps reading and throwing it away.
+ */
+function watchGit(child: ChildProcess, o: { args: readonly string[]; partial: boolean; keys?: readonly string[] | undefined; release?: (() => void) | undefined }): void {
+  const f: GitFacts = { plain: gitStartsNoChild(o.args) && !o.partial, sub: subcommandOf(o.args), pid: child.pid, keys: o.keys, release: o.release, exited: false, killedBeforeExit: false, closed: false, outEnd: false, errEnd: false, streamError: false, proofOff: false, tk: undefined };
+  GIT_FACTS.set(child, f);
+  child.once("exit", () => {
+    f.exited = true;
+    f.killedBeforeExit = KILL_CALLED.has(child);
+  });
+  child.once("close", () => {
+    f.closed = true;
+  });
+  for (const [stream, flag] of [[child.stdout, "outEnd"], [child.stderr, "errEnd"]] as const) {
+    if (!stream) {
+      f[flag] = true; // no pipe: nothing can hold it
+      continue;
+    }
+    stream.once("end", () => {
+      f[flag] = true;
+    });
+    stream.once("error", () => {
+      f.streamError = true;
+    });
+  }
+}
+const hasExited = (c: ChildProcess) => c.exitCode !== null || c.signalCode !== null;
+/**
+ * R1: a direct git is gone without a successful taskkill only if its exit and its natural close were seen, it was not killed by the bridge or by Node, it started no process
+ * (`plain`), and it ended by itself with code 0, or taskkill said "no such process" (128) at its first try and git's code is 0..255.
+ */
+function endedByItself(c: ChildProcess, f: GitFacts, tk: TaskkillResult | undefined): boolean {
+  if (!DIRECT_GIT.has(c) || !f.plain || f.proofOff || !f.exited || !f.closed || f.killedBeforeExit || c.signalCode !== null || typeof c.exitCode !== "number") return false;
+  return c.exitCode === 0 || (tk?.code === 128 && tk.first && c.exitCode >= 0 && c.exitCode <= 255);
+}
+/** R2: a remembered git is proven gone now: R1, or its exit and the real end of BOTH its output streams (no error, never cut by Node). stdin proves nothing. */
+function provenGone(c: ChildProcess, f: GitFacts): boolean {
+  if (!hasExited(c) || f.proofOff) return false;
+  if (endedByItself(c, f, f.tk)) return true;
+  return f.outEnd && f.errEnd && !f.streamError;
+}
+
+/** The memory of git children that could not be proven gone, per repo key (see repoKeysOf). A child is in the set of each of its keys. Lost with the process, so with a restart of the bridge. */
+const UNPROVEN = new Map<string, Set<ChildProcess>>();
+function rememberUnproven(c: ChildProcess): void {
+  const f = GIT_FACTS.get(c);
+  if (!f?.keys || f.keys.length === 0) return;
+  for (const key of f.keys) {
+    let set = UNPROVEN.get(key);
+    if (!set) UNPROVEN.set(key, (set = new Set()));
+    set.add(c);
+  }
+}
+/**
+ * The remembered git children of this repo (any of its keys) that are not proven gone. When there are none, those children are forgotten under ALL their keys
+ * (a repo seen under another path must not stay refused for a git that is gone) and the leftovers' names are released (so removeOwnLeftovers can remove them).
+ * `never`: one of them can never be proven (proofOff), so waiting does not help.
+ */
+function stillUnproven(keys: readonly string[]): { pid: number | undefined; sub: string; never: boolean }[] {
+  const all = new Set<ChildProcess>();
+  for (const key of keys) for (const c of UNPROVEN.get(key) ?? []) all.add(c);
+  const still = [...all].filter((c) => !provenGone(c, GIT_FACTS.get(c)!));
+  if (still.length > 0) return still.map((c) => ({ pid: GIT_FACTS.get(c)!.pid, sub: GIT_FACTS.get(c)!.sub, never: GIT_FACTS.get(c)!.proofOff }));
+  for (const c of all) {
+    for (const key of GIT_FACTS.get(c)!.keys ?? []) {
+      const set = UNPROVEN.get(key);
+      set?.delete(c);
+      if (set?.size === 0) UNPROVEN.delete(key);
+    }
+    GIT_FACTS.get(c)?.release?.();
+  }
+  return [];
+}
+
+/**
+ * Ends a git and everything it started, and says whether git is PROVEN gone. Two callers at once on one child share one ending.
+ * Off win32 it is what the bridge always did (SIGTERM, then up to 3 s for the exit) and always answers "gone": nothing is refused there on a guess.
+ * On win32: taskkill /T /F by pid comes BEFORE any child.kill(), because taskkill finds the children through their parent pid, so the starter must still be alive (child.kill()
+ * ends only it and orphans the real git); a failed taskkill is followed by child.kill(); then the exit is awaited, all inside ONE limit (waitMs). "gone" only when the git is the
+ * real git.exe itself (a starter's exit proves nothing about the git behind it), its exit was seen AND taskkill succeeded, or it ended by itself (endedByItself) and its
+ * natural close came inside the same limit. A git that was already over when this was called is judged by the same rule, without a taskkill (a pid may have been given again).
+ */
+export function endGitTree(child: ChildProcess, o: EndGitTreeOptions = {}): Promise<GitEnd> {
+  const watched = GIT_FACTS.has(child);
+  if (hasExited(child) && !watched) return Promise.resolve(NOT_PROVEN.has(child) ? "notProven" : "gone");
+  if (hasExited(child) && NOT_PROVEN.has(child)) return Promise.resolve("notProven");
+  const running = ENDING.get(child);
+  if (running) return running;
+  const p = endTree(child, o)
+    .then((r) => {
+      if (r === "notProven") {
+        NOT_PROVEN.add(child);
+        rememberUnproven(child);
+      }
+      return r;
+    })
+    .finally(() => ENDING.delete(child));
+  ENDING.set(child, p);
+  return p;
+}
+async function endTree(child: ChildProcess, o: EndGitTreeOptions): Promise<GitEnd> {
+  const platform = o.platform ?? process.platform;
+  const limit = o.waitMs ?? (platform === "win32" ? GIT_END_STEP_MS : 3000);
+  const deadline = Date.now() + limit;
+  const left = () => Math.max(0, deadline - Date.now());
+  const waitFor = (event: "exit" | "close", seen: () => boolean) =>
+    new Promise<boolean>((resolve) => {
+      if (seen()) return resolve(true);
+      const t = setTimeout(() => resolve(false), left());
+      t.unref();
+      child.once(event, () => {
+        clearTimeout(t);
+        resolve(true);
+      });
+    });
+  if (platform !== "win32") {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      /* gone */
+    }
+    await waitFor("exit", () => hasExited(child));
+    return "gone";
+  }
+  const f = GIT_FACTS.get(child);
+  let tk: TaskkillResult | undefined;
+  let taskkillOk = false;
+  if (!hasExited(child)) {
+    await killChild(child, o.env ?? process.env, {
+      platform,
+      execFile: o.taskkill,
+      taskkillMs: limit,
+      taskkillOk: (ok, r) => {
+        taskkillOk = ok;
+        tk = r;
+        if (f) f.tk = r;
+      },
+    });
+  }
+  if (!(await waitFor("exit", () => hasExited(child)))) return "notProven";
+  if (!DIRECT_GIT.has(child)) return "notProven";
+  if (taskkillOk) return "gone";
+  // Judged first as if the close were in, so a git that cannot qualify does not wait for it.
+  if (!f || !endedByItself(child, { ...f, closed: true }, tk)) return "notProven";
+  // The close needs the pipes closed too: a process behind the git that holds them keeps it away.
+  return (await waitFor("close", () => f.closed)) && endedByItself(child, f, tk) ? "gone" : "notProven";
+}
+/** Ends each of these (all of them, the exited ones too: see NOT_PROVEN) and says whether every git is proven gone. The one place the save, its cleanup and close() end gits. */
+export async function endGitChildren(children: Iterable<ChildProcess>, o: EndGitTreeOptions = {}): Promise<GitEnd> {
+  const all = await Promise.all([...children].map((c) => endGitTree(c, o)));
+  return all.includes("notProven") ? "notProven" : "gone";
+}
+
+type GitExecFile = (file: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv; windowsHide: boolean }, cb: (err: Error | null, stdout: string, stderr: string) => void) => unknown;
+/** Whether `rel` (what path.relative gives from a folder to a path) says the path is that folder or below it. */
+const relInside = (rel: string, W: typeof path.win32 | typeof path.posix): boolean => rel === "" || (rel.split(W.sep)[0] !== ".." && !W.isAbsolute(rel));
+/**
+ * Whether `p` is `dir` or below it, by what each REALLY is (realpathSync.native on both: a junction, a `subst` drive, an 8.3 name or a link to the folder is the folder, which a
+ * comparison of the texts misses), then Windows paths compared with case ignored. A path that cannot be resolved counts as inside: it is then not used.
+ */
+const winInside = (p: string, dir: string, realpath: (x: string) => string = fs.realpathSync.native): boolean => {
+  try {
+    return relInside(path.win32.relative(realpath(dir), realpath(p)), path.win32);
+  } catch {
+    return true;
+  }
+};
+
+/**
+ * The git of the bridge, found by name, and the PATH its children get: ONE function for both, so the git that is chosen is the git that runs, and nothing else on the PATH can
+ * be reached by a child that starts a program by name. From the bridge's own environment (win32: `Path` in any case; the delimiter of that system) it drops each entry that is empty
+ * or relative (both mean the child's working folder), cannot be resolved, or is inside the project folder of this save or inside a folder the bridge knows holds projects (`keepOut`;
+ * both sides by realpath, so a link, junction, `subst` drive or 8.3 name to such a folder is dropped too). The first `git` (win32: `git.exe`, `git.com`: what Node can start without a shell)
+ * in what is left is the answer as an absolute path, unless that file itself resolves into such a folder. Never throws; `bin` is null when none is found, `value` undefined when there is no PATH.
+ * Not cached: it costs well under a millisecond, and a cached answer would hold a realpath of a folder a turn can swap for a link.
+ */
+export function findGitByName(o: { env: NodeJS.ProcessEnv; platform: NodeJS.Platform; folder: string; keepOut?: readonly string[] | undefined; realpath?: ((p: string) => string) | undefined; isFile?: ((p: string) => boolean) | undefined }): { bin: string | null; value: string | undefined; key: string } {
+  const win = o.platform === "win32";
+  const W = win ? path.win32 : path.posix;
+  const realpath = o.realpath ?? fs.realpathSync.native;
+  const key = win ? Object.keys(o.env).find((k) => k.toLowerCase() === "path") ?? "PATH" : "PATH";
+  const raw = win ? o.env[key] : o.env.PATH;
+  if (raw === undefined) return { bin: null, value: undefined, key };
+  const real = (p: string): string | null => {
+    try {
+      return realpath(p);
+    } catch {
+      return null;
+    }
+  };
+  // A known folder that cannot be resolved is kept as it is written: the entries are still compared to it.
+  const closed = [o.folder, ...(o.keepOut ?? [])].map((d) => real(d) ?? W.resolve(d));
+  const inClosed = (p: string) => closed.some((d) => relInside(W.relative(d, p), W));
+  const entries: string[] = [];
+  for (const piece of raw.split(win ? ";" : ":")) {
+    const e = win ? piece.trim().replace(/^"(.*)"$/, "$1") : piece;
+    if (e === "" || !W.isAbsolute(e)) continue;
+    const r = real(e);
+    if (r !== null && !inClosed(r)) entries.push(r);
+  }
+  const isFile =
+    o.isFile ??
+    ((p: string) => {
+      try {
+        if (!fs.statSync(p).isFile()) return false;
+        if (!win) fs.accessSync(p, fs.constants.X_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  let bin: string | null = null;
+  for (const dir of entries) {
+    for (const name of win ? ["git.com", "git.exe"] : ["git"]) {
+      const c = W.join(dir, name);
+      const rc = isFile(c) ? real(c) : null;
+      if (rc !== null && !inClosed(rc)) {
+        bin = c;
+        break;
+      }
+    }
+    if (bin) break;
+  }
+  return { bin, value: entries.join(win ? ";" : ":"), key };
+}
+/** The environment with its PATH (whatever its spelling on win32) replaced by the filtered one; a copy. */
+function withGitPath(env: NodeJS.ProcessEnv, f: { value: string | undefined; key: string }, platform: NodeJS.Platform): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) if (!(platform === "win32" ? k.toLowerCase() === "path" : k === "PATH")) out[k] = v;
+  if (f.value !== undefined) out[f.key] = f.value;
+  return out;
+}
+/**
+ * Finds the real git.exe behind the git the bridge would start by name (Windows): asks that git for its `--exec-path`, which must be an absolute drive-letter
+ * path (not UNC, not POSIX; it may use `/`) ending in libexec\git-core, and takes <prefix>\bin\git.exe from it (no hardcoded mingw64 or ucrt64). Accepted only
+ * if that is an existing file, outside the repo folder (when given) and the bridge's private folder, and gives the same `--version` and `--exec-path` as the starter.
+ * Anything else is null: the save then goes on with the git it found by name, and its pids prove nothing.
+ * Environment: the bridge's, minus GIT_EXEC_PATH, which would make the starter print that instead of its own answer. PATH is NOT extended with <prefix>\bin or
+ * <root>\usr\bin as the starter does: the bridge's git calls run no hook, shell, credential helper or ssh (all switched off in gitHardenedArgs), and git.exe finds
+ * its own DLLs next to itself; if that is wrong for some install, the `--version` check below fails and the starter stays in use. (Not measured on a live Windows.)
+ */
+export async function resolveRealGit(o: { env: NodeJS.ProcessEnv; privateDir: string; folder?: string | undefined; execFile?: GitExecFile | undefined; isFile?: ((p: string) => boolean) | undefined; realpath?: ((p: string) => string) | undefined; starter?: string | undefined; keepOut?: readonly string[] | undefined }): Promise<GitExe | null> {
+  const W = path.win32;
+  const run: GitExecFile = o.execFile ?? ((file, args, opts, cb) => execFile(file, args, { ...opts, encoding: "utf8", timeout: GIT_TIMEOUT_MS }, (e, so, se) => cb(e, so, se)));
+  // Why the seams switch the real file system off: a test that fakes the answers of git and the file check (isFile, execFile) names Windows paths that do not exist on its own system, and a path that cannot be resolved counts as inside.
+  const virtual = o.execFile !== undefined || o.isFile !== undefined;
+  const realpath = o.realpath ?? (virtual ? (p: string) => W.resolve(p) : fs.realpathSync.native);
+  let env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(o.env)) if (!/^GIT_EXEC_PATH$/i.test(k)) env[k] = v;
+  // The starter is found in the filtered PATH, which is also its PATH (see findGitByName). A caller that has done that already passes `starter` and the filtered `env`.
+  let starter = o.starter ?? "git";
+  if (o.starter === undefined && !virtual) {
+    const f = findGitByName({ env, platform: process.platform, folder: o.folder ?? o.privateDir, keepOut: o.keepOut });
+    if (f.bin === null || !f.value) return null;
+    starter = f.bin;
+    env = withGitPath(env, f, process.platform);
+  }
+  const ask = (file: string, args: string[]) =>
+    new Promise<string | null>((resolve) => {
+      try {
+        run(file, args, { cwd: o.privateDir, env, windowsHide: true }, (err, out) => resolve(err ? null : String(out).trim()));
+      } catch {
+        resolve(null);
+      }
+    });
+  const execPath = await ask(starter, ["--exec-path"]);
+  if (!execPath || !/^[A-Za-z]:[\\/]/.test(execPath)) return null;
+  const libexec = W.normalize(execPath).replace(/[\\]+$/, "");
+  if (W.basename(libexec).toLowerCase() !== "git-core" || W.basename(W.dirname(libexec)).toLowerCase() !== "libexec") return null;
+  const bin = W.join(W.dirname(W.dirname(libexec)), "bin", "git.exe");
+  if ((o.folder !== undefined && winInside(bin, o.folder, realpath)) || winInside(bin, o.privateDir, realpath)) return null;
+  const isFile =
+    o.isFile ??
+    ((p: string) => {
+      try {
+        return fs.statSync(p).isFile();
+      } catch {
+        return false;
+      }
+    });
+  if (!isFile(bin)) return null;
+  const [version, binVersion, binExec] = [await ask(starter, ["--version"]), await ask(bin, ["--version"]), await ask(bin, ["--exec-path"])];
+  if (version === null || version !== binVersion || binExec === null || W.normalize(binExec).replace(/[\\]+$/, "").toLowerCase() !== libexec.toLowerCase()) return null;
+  return { bin, direct: true };
+}
+/** One look per PROCESS: the same git serves every folder and every private folder, so the checks that depend on them are made per save (see usableRealGit). */
+let realGitFound: { key: string; found: Promise<GitExe | null> } | undefined;
+/** The answer holds for one starter and one PATH (the filtered one differs per project folder only when an entry of it is inside that folder). */
+function realGitOf(o: { env: NodeJS.ProcessEnv; privateDir: string; starter: string; realpath?: ((p: string) => string) | undefined }, again = false): Promise<GitExe | null> {
+  const key = `${o.starter}\0${String(envGet(o.env, "PATH"))}`;
+  if (again || realGitFound?.key !== key) realGitFound = { key, found: resolveRealGit(o).catch(() => null) };
+  return realGitFound.found;
+}
+/** The real git of the process, if it is outside this save's repo folder (a code turn could plant one there) and outside this save's private folder. */
+const usableRealGit = (g: GitExe | null, folder: string, privateDir: string, realpath?: (p: string) => string): g is GitExe => g !== null && !winInside(g.bin, folder, realpath) && !winInside(g.bin, privateDir, realpath);
+
+/** The refusal of a save while a git of this folder is not proven gone (its own, or one an earlier save of the folder left in the memory UNPROVEN). */
+const GIT_MAY_RUN = "git may still be running in this project, so nothing was saved this time. It will try again at the next turn.";
+/** The same refusal when that git can never be proven gone (Node cut its output, so its end proves nothing, see GitFacts.proofOff): waiting does not help, only a restart clears the memory. */
+const GIT_MAY_RUN_NEVER = "git may still be running in this project, so nothing was saved this time. Restart the bridge, then save again.";
+/** Why a save stops when the index copy was written by something else between the scan and the tree. */
+const INDEX_CHANGED = "The staged files changed while the bridge was checking them (something else wrote in the project's .git), so nothing was saved this time (the branch was not moved).";
+/**
+ * The keys of a repo in UNPROVEN: the real path of its git dir (lower case on win32 where case does not matter) AND its device and inode. The layout check refuses a pointer elsewhere,
+ * so this is the common dir. The path alone is passed by renaming the project folder or moving .git: the git dir keeps its inode. No inode (0n, what some Windows volumes give): the
+ * path only. No birth time: a copy of a folder has none of the old ones, and the inode is the proof. A git dir that is not made yet has the path key only.
+ */
+function repoKeysOf(folder: string, platform: string): string[] {
+  let dir = path.join(folder, ".git");
+  try {
+    dir = gitDirOf(folder) ?? dir;
+  } catch {
+    /* the save's own look at it says why it is refused */
+  }
+  try {
+    dir = fs.realpathSync.native(dir);
+  } catch {
+    /* not made yet: the folder is already real */
+  }
+  const keys = [`path:${platform === "win32" ? dir.toLowerCase() : dir}`];
+  try {
+    const st = fs.lstatSync(dir, { bigint: true });
+    if (st.ino !== 0n) keys.push(`id:${st.dev}:${st.ino}`);
+  } catch {
+    /* not made yet */
+  }
+  return keys;
+}
+
+/**
+ * The names (full paths) of the folders and files THIS process's running saves made and have not finished removing (quarantine folder, index copy, its lock, excludes file).
+ * Added BEFORE the thing is made and removed only after its cleanup ended, so the start of another save (two folders are saved at once) never takes a live one for a leftover.
+ */
+const liveTemps = new Set<string>();
+/** Codes a Windows file system gives while something (a scanner, a git that is ending) still holds a file or folder: the cleanup tries again. */
+const CLEANUP_RETRY_CODES = new Set(["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"]);
+/** The waits between the tries of one cleanup, shared by all its paths: 1.5 s at most in all. */
+const CLEANUP_WAITS_MS = [100, 200, 400, 800];
+/** Off win32: the most time the cleanup waits for this save's git children to end (endGit itself waits up to 3 s per child); after it the cleanup goes on. On win32 the wait is two end steps (taskkill, then the exit: 10 s each) plus this, and when it runs out nothing is cleaned (git is not proven gone). */
+const CLEANUP_END_GIT_MS = 5000;
+
+/**
+ * The cleanup of a save's temporary names. It NEVER throws: a thrown error in a `finally` replaces the save's result (an ok result, or a refusal's reason), and on Windows
+ * a delete fails while a git of this save still holds a file in the folder (CI: ENOTEMPTY on .git/gilb-bridge-q-*). So this save's own git children end first (with a time limit), then each path is
+ * deleted; a busy answer is tried again after an awaited wait of 100, 200, 400, 800 ms, one wait for all paths together. What is still there is told to the log by name and code only
+ * (never the path: it holds the person's folder names), and the next save of this process removes it (removeOwnLeftovers).
+ * `winWaitMs` (win32 only): how long the git ending may take; when it is not proven within it, or says "notProven", NOTHING is removed (a git that may still run
+ * holds these files and may write to them), the names are told to the log, and false is returned so the caller keeps them in liveTemps. True: they were tried.
+ * Off win32 (no `winWaitMs`) the wait is CLEANUP_END_GIT_MS and the cleanup goes on after it, as it always did.
+ */
+async function removeTemps(paths: readonly string[], endOwnGit: () => Promise<GitEnd>, o: Pick<GitSaveOptions, "log" | "onPhase" | "cleanupWait">, winWaitMs?: number): Promise<boolean> {
+  const t0 = Date.now();
+  let tries = 0;
+  try {
+    let timer: NodeJS.Timeout | undefined;
+    let ended: GitEnd = "gone";
+    try {
+      ended = await Promise.race([
+        endOwnGit(),
+        new Promise<GitEnd>((resolve) => {
+          timer = setTimeout(() => resolve(winWaitMs === undefined ? "gone" : "notProven"), winWaitMs ?? CLEANUP_END_GIT_MS);
+          timer.unref();
+        }),
+      ]);
+    } catch {
+      /* an error of ending a git must not replace the save's result either */
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (ended === "notProven") {
+      o.log?.(`git save: git may still be running, so ${paths.filter((p) => p !== "").map((p) => path.basename(p)).join(", ")} stay in place`);
+      return false;
+    }
+    const failed = new Map<string, string>();
+    let again = paths.filter((p) => p !== "");
+    for (let round = 0; again.length > 0; round++) {
+      tries++;
+      for (const p of again) {
+        try {
+          fs.rmSync(p, { recursive: true, force: true });
+          failed.delete(p);
+        } catch (e) {
+          failed.set(p, String((e as ErrLike)?.code ?? "error"));
+        }
+      }
+      again = again.filter((p) => failed.has(p) && CLEANUP_RETRY_CODES.has(failed.get(p)!));
+      if (again.length === 0 || round >= CLEANUP_WAITS_MS.length) break;
+      try {
+        await (o.cleanupWait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))))(CLEANUP_WAITS_MS[round]!);
+      } catch {
+        /* a wait that fails is no wait */
+      }
+    }
+    if (failed.size > 0) o.log?.(`git save: could not remove ${[...failed].map(([p, code]) => `${path.basename(p)} (${code})`).join(", ")}; the next save removes it`);
+  } catch {
+    /* never throws */
+  } finally {
+    try {
+      o.onPhase?.("cleanup", Date.now() - t0);
+      o.onPhase?.("cleanup-tries", tries);
+    } catch {
+      /* a test's hook */
+    }
+  }
+  return true;
+}
+
+/**
+ * Removes what an earlier save of THIS process left in `dir` (a name that `wants` as a "directory" or a "file", made by this pid) and that no running save of this process owns (liveTemps).
+ * lstat decides: a link, a junction or the wrong kind is never touched (and never followed). One try, no wait; a failed removal never stops the save.
+ */
+function removeOwnLeftovers(dir: string, pidOf: (name: string) => number, wants: (name: string) => "directory" | "file" | null, log?: (line: string) => void): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const n of names) {
+    const want = wants(n);
+    if (!want || pidOf(n) !== process.pid) continue;
+    const full = path.join(dir, n);
+    if (liveTemps.has(full)) continue;
+    try {
+      const st = fs.lstatSync(full);
+      if (want === "directory" ? !st.isDirectory() : !st.isFile()) continue;
+      fs.rmSync(full, { recursive: want === "directory", force: true });
+    } catch (e) {
+      // Said, never told as removed (the name only: the path holds the person's folder names).
+      log?.(`git save: could not remove ${n} (${String((e as ErrLike)?.code ?? "error")}); the next save tries again`);
+    }
+  }
+}
+
+/**
+ * The oldest git the local save is built for. Why a floor: the save reads git's `cat-file --batch` answers and holds each to its request
+ * (objectBatchVerifier); how git words and orders those answers has changed between releases (CI r8-9: 2.56 printed the size of one copy
+ * and the bytes of another), so a git whose answers were never looked at is not trusted with "nothing corrupt was saved". 2.41 is the
+ * oldest version the suite runs the save against (a wrapper that reports it, N4; the real gits here are 2.50.1 and 2.56.1, both with
+ * recorded answers in gitSave.d4c.test.mjs). Raise it only with a recorded answer from the new floor.
+ */
+export const MIN_GIT_VERSION: readonly [number, number] = [2, 41];
+
+/** The git version as [major, minor], or null. */
+function gitVersionOf(text: string): [number, number] | null {
+  const m = /git version (\d+)\.(\d+)/.exec(text);
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+/** Most bytes read back from git in one `cat-file --batch` call of the secret scan. */
+const GIT_SCAN_BATCH_BYTES = 64 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// VERIFIED TIP (P.Turn.NoDelay) -- the bridge's own record of the last commit whose whole reach (the commit, and every tree and blob its tree reaches) was hashed.
+// Kept in the bridge's private folder, one file per repo (sha256 of the repo's git dir, like the "told" file). A save whose parent is the verified tip hashes only
+// what the new tree reaches and the parent's tree does not (`rev-list --objects <newTree> --not <parentTree>`); any other parent gets the full check. The tip is
+// written only after a check passed and the ref is written; any refusal, heal, sweep problem or failed re-hash clears it. A background job re-hashes the tip's whole reach
+// while the bridge is idle; it is ended (and waited for) when the next save starts, so it never runs with a save of the same repo, and its git is a child process, with the
+// hashing done in small steps between event-loop turns.
+export const GIT_REHASH_IDLE_MS = 1500;
+const GIT_REHASH_MAX_MS = 10 * 60 * 1000;
+const verifiedTipFile = (privateDir: string, gitDir: string): string => path.join(privateDir, "verified", `${crypto.createHash("sha256").update(gitDir).digest("hex").slice(0, 32)}.json`);
+const OBJECT_ID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+export function readVerifiedTip(file: string): string | null {
+  try {
+    const j = JSON.parse(fs.readFileSync(file, "utf8")) as { tip?: unknown };
+    return typeof j.tip === "string" && OBJECT_ID_RE.test(j.tip) ? j.tip : null;
+  } catch {
+    return null;
+  }
+}
+function writeVerifiedTip(file: string, tip: string): void {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ tip }), { mode: 0o600, flag: "wx" });
+    fs.renameSync(tmp, file);
+  } catch {
+    /* no tip: the next save checks everything */
+  }
+}
+/** Removes the record; with `only`, only while it still names that commit (a re-hash never clears a newer save's tip). */
+function clearVerifiedTip(file: string, only?: string): void {
+  try {
+    if (only !== undefined && readVerifiedTip(file) !== only) return;
+    fs.rmSync(file, { force: true });
+  } catch {
+    /* an unreadable record is never trusted by readVerifiedTip anyway */
+  }
+}
+/** How many files under objects/ are not plain, single-link object files (read only; the re-hash opens none of them). */
+function objectFilesNotPlain(gitDir: string, algo: "sha1" | "sha256", max = GIT_DIR_SCAN_MAX): number {
+  const restLen = algo === "sha256" ? 62 : 38;
+  const objects = path.join(gitDir, "objects");
+  let bad = 0;
+  let seen = 0;
+  const look = (dir: string, loose: boolean) => {
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (++seen > max) throw new Error("too many files");
+      const st = fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false });
+      if (!st) continue;
+      if (!st.isFile()) bad++;
+      else if (st.nlink > 1 && (loose ? name.length === restLen : /\.(?:pack|idx|rev)$/.test(name))) bad++;
+    }
+  };
+  for (const xx of fs.readdirSync(objects)) if (/^[0-9a-f]{2}$/.test(xx)) look(path.join(objects, xx), true);
+  look(path.join(objects, "pack"), false);
+  return bad;
+}
+const rehashJobs = new Map<string, { owner: unknown; cancel: () => Promise<void>; done: Promise<void>; start: () => void }>();
+/** Ends the background re-hash of this repo, if one is waiting or running, and waits until it is gone. */
+export async function cancelRehash(gitDir: string): Promise<void> {
+  await rehashJobs.get(gitDir)?.cancel();
+}
+/** Ends every background re-hash that belongs to this owner (a bridge's set of git children), and waits. */
+export async function cancelRehashesOf(owner: unknown): Promise<void> {
+  await Promise.all([...rehashJobs.values()].filter((j) => j.owner === owner).map((j) => j.cancel()));
+}
+/** Resolves when the background re-hash of this repo (if any) has ended. */
+export function rehashDone(gitDir: string): Promise<void> {
+  return rehashJobs.get(gitDir)?.done ?? Promise.resolve();
+}
+/** TEST-ONLY: starts the waiting re-hash of this repo now (instead of after the idle wait) and resolves when it has ended. */
+export function rehashNow(gitDir: string): Promise<void> {
+  const j = rehashJobs.get(gitDir);
+  j?.start();
+  return j?.done ?? Promise.resolve();
+}
+/** A re-hash git that could not be proven gone when its job was let go, per repo: no new re-hash of that repo starts until it has exited. */
+const REHASH_LET_GO = new Map<string, ChildProcess>();
+function scheduleRehash(a: { algo: "sha1" | "sha256"; gitDir: string; folder: string; tip: string; tipFile: string; git: GitExe; hard: string[]; env: NodeJS.ProcessEnv; idleMs: number; owner: Set<ChildProcess> | undefined; end: EndGitTreeOptions; spawn: typeof spawn; maxMs: number }): void {
+  const letGo = REHASH_LET_GO.get(a.gitDir);
+  if (letGo) {
+    if (!hasExited(letGo)) return;
+    REHASH_LET_GO.delete(a.gitDir);
+  }
+  let cancelled = false;
+  /** Set when the time cap ended the git: that is no failure of the check, so the tip is kept (as when SIGTERM made the code null). */
+  let capped = false;
+  let started = false;
+  let child: ChildProcess | null = null;
+  let timer: NodeJS.Timeout | null = null;
+  let finish!: () => void;
+  const done = new Promise<void>((r) => (finish = r));
+  const mine = a.owner ?? new Set<ChildProcess>();
+  /** One git; resolves with its exit code, or null when it was ended by a signal. */
+  const gitRun = (args: string[], onData: (b: Buffer, c: ChildProcess) => void, input?: string) =>
+    new Promise<number | null>((resolve, reject) => {
+      const c = a.spawn(a.git.bin, [...a.hard, "--git-dir", a.gitDir, "--work-tree", a.folder, ...args], { cwd: os.tmpdir(), env: a.env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+      if (a.git.direct) DIRECT_GIT.add(c);
+      child = c;
+      mine.add(c);
+      c.once("close", () => mine.delete(c));
+      if (a.end.platform === "win32") watchGit(c, { args, partial: repoIsPartial(a.gitDir) });
+      // After a cancel or the time cap the result is dropped, but the output is still read, so the git is never held back by a full pipe (and its `end` can come).
+      c.stdout!.on("data", (b: Buffer) => {
+        if (cancelled || capped) return;
+        onData(b, c);
+      });
+      c.on("error", reject);
+      c.on("close", (code, signal) => resolve(signal ? null : code));
+      // The result is the git's exit; a failed read or write on its pipes (EPIPE when it exits before it has read the id list) adds nothing to that and must not go uncaught.
+      c.stdin!.on("error", () => undefined);
+      c.stdout!.on("error", () => undefined);
+      c.stdin!.end(input);
+    });
+  const body = async (): Promise<void> => {
+    // A look (lstat only, nothing is changed, unlike the save's sweep) before any git reads an object: a link, pipe, folder, or hard-linked object file is not opened by a git here; the tip is cleared and the next save's sweep deals with it.
+    let sweepProblems = 1;
+    try {
+      sweepProblems = objectFilesNotPlain(a.gitDir, a.algo);
+    } catch {
+      /* not trusted: cleared below */
+    }
+    if (sweepProblems > 0) return clearVerifiedTip(a.tipFile, a.tip);
+    const out: Buffer[] = [];
+    const code = await gitRun(["rev-list", "--objects", "--no-walk=unsorted", `${a.tip}^{tree}`], (b) => out.push(b));
+    if (cancelled || capped || code === null) return;
+    if (code !== 0) return clearVerifiedTip(a.tipFile, a.tip);
+    const ids = new Set<string>([a.tip]);
+    for (const l of Buffer.concat(out).toString("utf8").split("\n")) {
+      const id = l.split(" ")[0]!;
+      if (OBJECT_ID_RE.test(id)) ids.add(id);
+    }
+    const ver = objectBatchVerifier([...ids], (id) => (id.length === 64 ? "sha256" : "sha1"));
+    const code2 = await gitRun(
+      ["cat-file", "--batch"],
+      (b, c) => {
+        ver.push(b);
+        // Hash a piece, then let the event loop run before the next one.
+        c.stdout!.pause();
+        setImmediate(() => c.stdout!.resume());
+      },
+      ver.input,
+    );
+    if (cancelled || capped || code2 === null) return;
+    if (code2 !== 0) return clearVerifiedTip(a.tipFile, a.tip);
+    const r = ver.finish();
+    if (r.error || r.bad.length > 0) clearVerifiedTip(a.tipFile, a.tip);
+  };
+  const end = () => {
+    if (timer) clearTimeout(timer);
+    if (rehashJobs.get(a.gitDir) === job) rehashJobs.delete(a.gitDir);
+    finish();
+  };
+  const run = (): void => {
+    if (cancelled || started) return;
+    started = true;
+    const cap = setTimeout(() => {
+      capped = true;
+      if (child) void endGitTree(child, a.end);
+    }, a.maxMs);
+    cap.unref();
+    void body()
+      .catch(() => undefined)
+      .finally(() => {
+        clearTimeout(cap);
+        end();
+      });
+  };
+  const job = {
+    owner: a.owner,
+    done,
+    start: () => {
+      if (timer) clearTimeout(timer);
+      run();
+    },
+    cancel: async () => {
+      cancelled = true;
+      if (!started) return end();
+      // A git that cannot be proven gone must not hold the next save up for ever: the job is let go (the re-hash only reads, and says nothing when it is cut off).
+      if (child && (await endGitTree(child, a.end).catch((): GitEnd => "gone")) === "notProven") {
+        REHASH_LET_GO.set(a.gitDir, child);
+        return end();
+      }
+      // "Gone" but no close (a process behind a starter holding the pipes) would keep `done` open for ever: one end step, then the job is let go.
+      let wait: NodeJS.Timeout | undefined;
+      await Promise.race([done, new Promise<void>((r) => (wait = setTimeout(r, a.end.waitMs ?? GIT_END_STEP_MS)))]);
+      clearTimeout(wait);
+      end();
+    },
+  };
+  void rehashJobs.get(a.gitDir)?.cancel();
+  rehashJobs.set(a.gitDir, job);
+  timer = setTimeout(run, Math.max(0, a.idleMs));
+  timer.unref();
+}
+
+/**
+ * Saves the turn's folder as one commit. Never throws; a failure is { ok: false, reason }.
+ * When the save finds a damaged object and heals it (a verified good copy put in place, the bad file set aside in
+ * .git/gilb-quarantine/<id>), the save goes on: it is run once more, from the start, over the healed repo (no refusal, `healed` lists what was done).
+ */
+export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
+  const first = await saveOnce(o, false);
+  if (!(first as { healedRetry?: string[] }).healedRetry) return first;
+  const notes = (first as unknown as { healedRetry: string[] }).healedRetry;
+  const again = await saveOnce(o, true);
+  if (again.ok) return { ...again, healed: [...notes, ...(again.healed ?? [])] };
+  return again;
+}
+
+async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveResult> {
+  const platform = o.platform ?? process.platform;
+  /** The git to run. On win32, when none was given, the real git.exe behind the starter (see resolveRealGit) once it is found; until then, or when it is not found, the git found by name, which proves nothing by its pid. */
+  let git: GitExe = { bin: o.gitBin ?? "git", direct: false };
+  let timeout = o.timeoutMs ?? GIT_TIMEOUT_MS;
+  const now = o.now ?? Date.now;
+  const identity = o.identity ?? { ...GIT_DEFAULT_IDENTITY };
+  let excludes = "";
+  let callFile = "";
+  // The quarantine of this save (D4c): a folder for new objects and a copy of the index, both inside .git; removed in `finally`.
+  let qDir = "";
+  let qIndex = "";
+  /** Ends this save's own git children (set once they can exist); the cleanup in `finally` waits on it. */
+  let endOwnGit: () => Promise<GitEnd> = async () => "gone";
+  /** How long the cleanup waits for that ending (win32 only: two end steps and the old margin; see removeTemps). */
+  let cleanupWaitMs: number | undefined;
+  /** The names this save put in liveTemps: released when the memory of its unproven git is cleared (see stillUnproven), so the next save's removeOwnLeftovers can remove them. */
+  const myTemps = new Set<string>();
+  /** Set when a git of this save was cut by Node for too much output: its end can never be proven, so the refusals of this save say "restart". */
+  let neverProven = false;
+  const mayRun = () => new GitRefused(neverProven ? GIT_MAY_RUN_NEVER : GIT_MAY_RUN);
+  const live = (n: string) => {
+    liveTemps.add(n);
+    myTemps.add(n);
+  };
+  /** Set once the repo is known: any refusal or failure of this save clears the verified tip (the next save checks everything). */
+  let clearTipOnFailure = (): void => undefined;
+  try {
+    fs.mkdirSync(o.privateDir, { recursive: true, mode: 0o700 });
+    const folder = fs.realpathSync.native(o.folder);
+    // FIRST, before anything that could touch the folder or its leftovers: a git of an earlier save of THIS folder that is still not proven gone refuses this save and changes nothing.
+    // Once all of them are proven, the memory is cleared and the earlier save's names are released, which is what lets the removal just below take them.
+    // The keys are taken before any git of this save starts (and again before each one, see `run`: a repo that `git init` makes has no inode before it).
+    const repoKeys: string[] | undefined = platform === "win32" ? [] : undefined;
+    const takeKeys = () => {
+      if (repoKeys) for (const k of repoKeysOf(folder, platform)) if (!repoKeys.includes(k)) repoKeys.push(k);
+    };
+    takeKeys();
+    if (repoKeys) {
+      const still = stillUnproven(repoKeys);
+      if (still.length > 0) {
+        o.log?.(`git save: refused, a git of an earlier save of this project may still be running (${still.map((g) => `pid ${g.pid ?? "unknown"}, ${g.sub}`).join("; ")})`);
+        throw new GitRefused(still.some((g) => g.never) ? GIT_MAY_RUN_NEVER : GIT_MAY_RUN);
+      }
+    }
+    // Before any git call and before any read of the config files: git would read them whole, and a pipe in their place blocks. Only when .git is a real folder: any other .git has its own refusal below.
+    const dotGit = fs.lstatSync(path.join(folder, ".git"), { throwIfNoEntry: false });
+    if (dotGit?.isDirectory()) {
+      const why = configFileProblem(path.join(folder, ".git"));
+      if (why) throw new GitRefused(why);
+    }
+    // The git found by name, and the PATH every git call of this save gets (an explicit gitBin is a test's own and is left alone). The system's own rules for PATH apply unless a test fakes a win32 save (testWin.realpath).
+    const pathPlatform = o.testWin?.realpath ? platform : process.platform;
+    const byName = o.gitBin === undefined ? findGitByName({ env: o.env, platform: pathPlatform, folder, keepOut: o.keepOutOfPath, realpath: o.testWin?.realpath }) : null;
+    if (byName) {
+      if (byName.bin === null || !byName.value) throw new GitRefused("git is not installed on this computer (or not on the bridge's PATH), so nothing was saved.");
+      git = { bin: byName.bin, direct: false };
+    }
+    const filteredEnv = byName ? withGitPath(o.env, byName, pathPlatform) : o.env;
+    // An excludes file an earlier save of this process left (its cleanup was refused): regular files of this pid only, none a running save owns.
+    removeOwnLeftovers(o.privateDir, (n) => Number(/^excludes-(\d+)-/.exec(n)?.[1]), (n) => (/^excludes-\d+-[0-9a-f]{12}$/.test(n) ? "file" : null), o.log);
+    const nul = gitEmptyFile(o.privateDir, platform);
+    const env = gitHardenedEnv(filteredEnv, identity, nul);
+    if (platform === "win32" && o.gitBin === undefined) {
+      // Once per process; a git inside the repo folder is refused here, per save, since the same git serves every folder (a code turn could plant one).
+      const found = o.testWin?.direct !== undefined ? { bin: git.bin, direct: o.testWin.direct } : await realGitOf({ env: filteredEnv, privateDir: o.privateDir, starter: byName!.bin!, realpath: o.testWin?.realpath });
+      if (found && (!found.direct || o.testWin?.direct !== undefined || usableRealGit(found, folder, o.privateDir, o.testWin?.realpath))) git = found;
+    }
+    // The excludes of THIS save: the default list, plus the subfolders that must not be saved here. A file of its own, removed after.
+    const exclude = [...new Set((o.exclude ?? []).map((e) => e.replace(/^\/+|\/+$/g, "")).filter((e) => e !== "" && !e.split("/").includes("..")))];
+    excludes = path.join(o.privateDir, `excludes-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
+    live(excludes);
+    fs.writeFileSync(excludes, [...DEFAULT_GITIGNORE, ...exclude.map((e) => `/${e.replace(/([\\*?[\]!#])/g, "\\$1")}/`)].join("\n") + "\n", { mode: 0o600, flag: "wx" });
+    // Hooks: a place that cannot hold any. On Windows, an empty folder of the bridge's own, checked empty before each save.
+    let hooksPath = "/dev/null";
+    if (platform === "win32") {
+      hooksPath = path.join(o.privateDir, "no-hooks");
+      fs.mkdirSync(hooksPath, { recursive: true });
+      if (fs.readdirSync(hooksPath).length > 0) return { ok: false, reason: `The bridge's empty hooks folder is not empty (${hooksPath}), so nothing was saved.` };
+    }
+    const hard = gitHardenedArgs(hooksPath, excludes, nul);
+
+    let gitDir = gitDirOf(folder);
+    // A background re-hash of this repo ends (and is waited for) before anything of this save runs: the two never run together.
+    if (gitDir) await cancelRehash(gitDir);
+    const tipFileOf = () => verifiedTipFile(o.privateDir, gitDir!);
+    const clearTip = () => {
+      if (gitDir) clearVerifiedTip(tipFileOf());
+    };
+    clearTipOnFailure = clearTip;
+    // A call record an earlier, killed save left: read BEFORE this save's own first git call replaces it.
+    let rec: GitCallRecord | null = null;
+    if (gitDir) {
+      try {
+        const j = JSON.parse(fs.readFileSync(gitCallFile(o.privateDir, gitDir), "utf8")) as GitCallRecord;
+        if (Number.isInteger(j.pid) && j.pid > 0 && Number.isFinite(j.start) && Number.isFinite(j.limit) && j.gitDir === gitDir) rec = j;
+      } catch {
+        rec = null;
+      }
+    }
+    /** The recorded git is proven gone: its pid is. On win32 only a record that says directGit counts, because the pid of a git started by name may be a starter's, which can end while the real git behind it still holds the lock; without that mark no lock is removed on the strength of the pid. */
+    const recGone = (r: GitCallRecord): boolean => pidGone(r.pid) && (platform !== "win32" || r.directGit === true);
+    // The bridge's own temporary ref file, left when it was killed mid-write: removed (it is the bridge's by its name and record).
+    if (gitDir) {
+      try {
+        for (const n of fs.readdirSync(gitDir)) {
+          if (!OWN_REF_TMP.test(n) && !OWN_QUARANTINE.test(n)) continue;
+          const pid = Number(n.split("-")[3]);
+          // Named by the BRIDGE's pid (no starter in between), but on win32 a git of that bridge may still live and hold the folder: one try, a failure is ignored (the catch below), as it always was.
+          if (pid !== process.pid && pidGone(pid)) fs.rmSync(path.join(gitDir, n), { force: true, recursive: true }); // rmSync recursive removes a link itself and never follows it (lstat-based walk, also in node 22's std::filesystem::remove_all)
+        }
+      } catch {
+        /* the walk below reports what it must */
+      }
+      // The leftovers of THIS process (a cleanup that was refused, a busy file on Windows): a real folder for q-, a regular file for index- and its .lock, never a link; none a running save owns.
+      removeOwnLeftovers(gitDir, (n) => Number(n.split("-")[3]), (n) => (!OWN_QUARANTINE.test(n) ? null : n.startsWith("gilb-bridge-q-") ? "directory" : "file"), o.log);
+    }
+    let attrSource: string | null = null;
+    const t0 = now();
+    let phaseAt = Date.now();
+    /** TEST-ONLY timing: the time since the last mark, told to o.onPhase under `name`. */
+    const mark = (name: string) => {
+      const n = Date.now();
+      o.onPhase?.(name, n - phaseAt);
+      phaseAt = n;
+    };
+    /** Every git this save starts, so it can be ended and waited for before an object file is moved (and by close()). */
+    const liveGit = o.children ?? new Set<ChildProcess>();
+    /** Only the git of THIS save: o.children is shared by every save of the bridge (two folders are saved at once), and the cleanup must not end another folder's git. */
+    const ownGit = new Set<ChildProcess>();
+    const track = (child: ChildProcess, args: readonly string[]) => {
+      if (git.direct) DIRECT_GIT.add(child);
+      if (platform === "win32") watchGit(child, { args, partial: repoIsPartial(gitDir), keys: repoKeys, release: () => myTemps.forEach((n) => liveTemps.delete(n)) });
+      liveGit.add(child);
+      ownGit.add(child);
+      child.once("close", () => {
+        liveGit.delete(child);
+        ownGit.delete(child);
+      });
+    };
+    /** Set once a git of this save could not be proven gone (see endGitTree). From then on no git of the save starts, nothing is moved, and the cleanup and the lock removal leave everything as it is. */
+    let gitNotGone = false;
+    const endOpts: EndGitTreeOptions = { platform, env: o.env, taskkill: o.testWin?.taskkill, ...(o.testWin?.endStepMs !== undefined ? { waitMs: o.testWin.endStepMs } : {}) };
+    if (platform === "win32") cleanupWaitMs = (o.testWin?.endStepMs ?? GIT_END_STEP_MS) + CLEANUP_END_GIT_MS;
+    const stdSpawn = (o.testWin?.spawn ?? spawn) as typeof spawn;
+    /** Ends every git process of THIS save and waits for its exit (o.children is the bridge's, shared by saves of other folders: theirs are not touched). Nothing of this save may hold an object file while it is moved: when a git is not proven gone the save is refused here. */
+    const endGit = async (set: Set<ChildProcess> = ownGit): Promise<void> => {
+      // The start of the save ends the re-hash of this repo too; a re-hash cannot have been queued since, except when there was no repo yet at the start (a folder whose .git was removed and made again), so this asks again at no cost.
+      if (gitDir && set === ownGit) await cancelRehash(gitDir);
+      if (gitNotGone || (await endGitChildren(set, endOpts)) === "notProven") {
+        gitNotGone = true;
+        throw mayRun();
+      }
+    };
+    endOwnGit = () => (gitNotGone ? Promise.resolve<GitEnd>("notProven") : endGitChildren(ownGit, endOpts));
+    let total = GIT_SAVE_TOTAL_MS;
+    // Set once the quarantine exists: git then writes its new objects and its index there and only READS the repo's own (see below).
+    let qEnv: NodeJS.ProcessEnv = {};
+    const win = platform === "win32";
+    const stepMs = o.testWin?.endStepMs ?? GIT_END_STEP_MS;
+    const execGit = (o.testWin?.execFile ?? execFile) as typeof execFile;
+    /** Whether the real git was looked for again after an ENOENT (once per save). */
+    let refound = false;
+    /** One git call. `real`: against the repo's own index and objects (before the quarantine, and for the repair), not the quarantine. */
+    const run = (args: string[], input?: string | Buffer, real: boolean | NodeJS.ProcessEnv = false): Promise<Buffer> =>
+      new Promise((resolve, reject) => {
+        if (gitNotGone) return reject(mayRun());
+        const left = total - (now() - t0);
+        if (left <= 0) return reject(new GitRefused(`The save took longer than ${Math.round(total / 1000)} s in all and was stopped, so nothing was saved.`));
+        const limit = Math.min(timeout, left);
+        const base = gitDir ? ["--git-dir", gitDir, "--work-tree", folder] : [];
+        const attr = attrSource ? [`--attr-source=${attrSource}`] : [];
+        o.onGitRun?.(args, timeout);
+        o.testWin?.onLimit?.(args, limit);
+        takeKeys();
+        const startedAt = Date.now();
+        const direct = git.direct;
+        /** What the refusal says of a git that was stopped for its time limit: proven gone (the usual words) or not. */
+        const limitText = (proven: boolean) =>
+          limit < timeout
+            ? `The save took longer than ${Math.round(total / 1000)} s in all and ${proven ? "was stopped" : "git may still be running"}, so nothing was saved.`
+            : `git took longer than ${Math.round(timeout / 1000)} s and ${proven ? "was stopped" : "may still be running"}, so nothing was saved.`;
+        let timedOut = false;
+        /** Set when no call back came within an end step after the exit: the refusal was made by the timer, and a call back that comes later changes nothing. */
+        let gaveUp = false;
+        let timer: NodeJS.Timeout | undefined;
+        // On win32 no `timeout` and no `killSignal` go to execFile: Node's kill ends only the starter's process and leaves the real git running, so the bridge's own timer ends the whole tree (endGitTree) and the answer is the same refusal as a kill by `timeout` gives elsewhere.
+        const child = execGit(git.bin, [...hard, ...base, ...attr, ...args], { cwd: o.privateDir, env: real === true ? env : typeof real === "object" ? { ...env, ...real } : { ...env, ...qEnv }, ...(win ? {} : { timeout: limit, killSignal: "SIGTERM" as const }), maxBuffer: 256 * 1024 * 1024, encoding: "buffer", windowsHide: true }, (err, stdout, stderr) => {
+          if (timer) clearTimeout(timer);
+          if (watchLock) clearInterval(watchLock);
+          try {
+            const x = err as ExecFileException | null;
+            o.onGitDone?.(args, { ms: Date.now() - startedAt, code: x ? (x.code ?? null) : 0, signal: x?.signal ?? null, killed: timedOut || (x?.killed ?? false) });
+          } catch {
+            /* a test's hook */
+          }
+          // Our own timer is ending this git, or gave up on it: its result (and the record's removal) comes from there.
+          if (timedOut || gaveUp) return;
+          // Node killed git for too much output: on win32 that was a kill of one process, so unless that process IS git, git may still be running; and for either, what the git's end shows is no proof any more.
+          const cut = win && (err as ExecFileException | null)?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+          if (cut) {
+            GIT_FACTS.get(child)!.proofOff = true;
+            neverProven = true;
+          }
+          const unproven = cut && !direct;
+          if (unproven) {
+            gitNotGone = true;
+            rememberUnproven(child);
+          }
+          // Inside a callback a throw would be an uncaught exception, and this promise would never settle: the call record of a git that has ended is only cleanup (a stale one proves nothing without a lock that matches it).
+          try {
+            if (callFile && !unproven) fs.rmSync(callFile, { force: true });
+          } catch {
+            /* left; the next call of this folder replaces it */
+          }
+          if (unproven) return reject(mayRun());
+          if (err) {
+            const e = err as ExecFileException;
+            if (e.code === "ENOENT") {
+              // The real git found earlier is not there any more (an update replaced it): look for it once more, then go on with what is found.
+              if (win && git.direct && o.testWin?.direct === undefined && !refound) {
+                refound = true;
+                void realGitOf({ env: filteredEnv, privateDir: o.privateDir, starter: byName!.bin!, realpath: o.testWin?.realpath }, true)
+                  .then((g) => {
+                    git = usableRealGit(g, folder, o.privateDir, o.testWin?.realpath) ? g : { bin: o.gitBin ?? byName!.bin!, direct: false };
+                    return run(args, input, real);
+                  })
+                  .then(resolve, reject);
+                return;
+              }
+              return reject(new GitRefused("git is not installed on this computer (or not on the bridge's PATH), so nothing was saved."));
+            }
+            // Another git holds a lock (two saves at once, or the person's own git): say "busy", never "remove the file manually".
+            if (/\.lock'?:? File exists|Unable to create .*\.lock|remove the file manually|Another git process seems to be running/i.test(String(stderr ?? ""))) return reject(new GitRefused("Another git is busy in this project, so nothing was saved this time."));
+            if (e.killed) return reject(new GitRefused(limitText(true)));
+            return reject(new GitRefused(`git failed: ${String(stderr ?? "").trim().split("\n").slice(-1)[0] || e.message}`));
+          }
+          resolve(stdout);
+        });
+        track(child, args);
+        let watchLock: NodeJS.Timeout | null = null;
+        if (win) {
+          timer = setTimeout(() => {
+            // Exited already: nothing to end, and its call back (it comes on 'close') brings the real result (a git that finishes just before the limit is a success).
+            // But no close ever comes while a process behind a starter holds the pipes, and `timeout` is not passed here: so the call back gets one end step, then git is not proven gone.
+            if (child.exitCode !== null || child.signalCode !== null) {
+              timer = setTimeout(() => {
+                gaveUp = true;
+                gitNotGone = true;
+                rememberUnproven(child);
+                if (watchLock) clearInterval(watchLock);
+                reject(new GitRefused(limitText(false)));
+              }, stepMs);
+              return;
+            }
+            timedOut = true;
+            void endGitTree(child, endOpts).then((ended) => {
+              if (watchLock) clearInterval(watchLock);
+              if (ended === "notProven") gitNotGone = true;
+              else {
+                try {
+                  if (callFile) fs.rmSync(callFile, { force: true });
+                } catch {
+                  /* left; the next call of this folder replaces it */
+                }
+              }
+              reject(new GitRefused(limitText(ended === "gone")));
+            });
+          }, limit);
+        }
+        if (gitDir && child.pid !== undefined) {
+          // Written down before the call can touch the repo, so a kill of the bridge AND git leaves proof of whose lock it is.
+          callFile = gitCallFile(o.privateDir, gitDir);
+          // A call against the quarantine's index locks that copy (named after this save and removed with it), not .git/index.lock.
+          const locksRealIndex = INDEX_LOCKING.has(args[0] ?? "") && typeof real !== "object" && (real || !qIndex);
+          const record: GitCallRecord = { pid: child.pid, start: now(), limit, gitDir, ...(direct ? { directGit: true } : {}), ...(locksRealIndex ? { takesIndexLock: true } : {}) };
+          try {
+            writeCallRecord(callFile, record);
+          } catch {
+            callFile = "";
+          }
+          if (callFile && locksRealIndex) {
+            // This call takes git's index lock: note that exact file as soon as it appears.
+            const gd = gitDir;
+            const cf = callFile;
+            let watcher: fs.FSWatcher | null = null;
+            const look = () => {
+              const id = lockIdentity(gd, "index.lock");
+              if (!id) return;
+              // Only a lock born after this call began is its own (one already there is another git's, FN3).
+              if (id.birth > 0 && id.birth < record.start - 5) return;
+              if (watchLock) clearInterval(watchLock);
+              watchLock = null;
+              watcher?.close();
+              watcher = null;
+              try {
+                writeCallRecord(cf, { ...record, locks: [id] });
+              } catch {
+                /* no proof then: the lock, if left, is reported, never removed */
+              }
+            };
+            watchLock = setInterval(look, 10);
+            try {
+              // An event as soon as the lock appears; the 10 ms look is the fallback where events are late or missing.
+              watcher = fs.watch(gd, { persistent: false }, (_t, name) => {
+                if (name === "index.lock") look();
+              });
+              child.once("exit", () => {
+                watcher?.close();
+                watcher = null;
+              });
+            } catch {
+              watcher = null;
+            }
+            look();
+          }
+        }
+        // WHY: a git that exits before it has read all of its stdin (a big name list) makes this write fail with EPIPE as an 'error' of the stream. With no listener that is an uncaught error;
+        // the call's own result comes from the exit (execFile's call back), so the write error is only noise. stdout and stderr: a read error of the pipe is no different.
+        child.stdin?.on("error", () => undefined);
+        child.stdout?.on("error", () => undefined);
+        child.stderr?.on("error", () => undefined);
+        if (input !== undefined) child.stdin?.end(input);
+        else child.stdin?.end();
+      });
+
+    let version = gitVersionCache.get(git.bin);
+    if (version === undefined) {
+      version = gitVersionOf((await run(["version"])).toString("utf8"));
+      gitVersionCache.set(git.bin, version);
+    }
+    if (!version || version[0] < MIN_GIT_VERSION[0] || (version[0] === MIN_GIT_VERSION[0] && version[1] < MIN_GIT_VERSION[1])) {
+      return {
+        ok: false,
+        reason: `This computer's git is ${version ? `version ${version[0]}.${version[1]}` : "a version the bridge cannot read"}, and the bridge saves only with git ${MIN_GIT_VERSION[0]}.${MIN_GIT_VERSION[1]} or newer, because it checks every object git hands back and has not been tested with older answers, so nothing was saved and nothing was changed. Update git and try again.`,
+      };
+    }
+    let made = false;
+    if (!gitDir) {
+      await run(["-c", "init.defaultBranch=main", "init", "--quiet", "--template=", folder]);
+      made = true;
+      gitDir = gitDirOf(folder);
+      if (!gitDir) return { ok: false, reason: "git init made no repo." };
+      const afterInit = configFileProblem(gitDir);
+      if (afterInit) throw new GitRefused(afterInit);
+      // Run the init's branch name again, for a git older than init.defaultBranch.
+      await run(["symbolic-ref", "HEAD", "refs/heads/main"]);
+    }
+    // Before any git that reads or writes the repo: no link, pipe or hard link anywhere in it, and no pointer elsewhere.
+    const before = scanGitDir(gitDir);
+    checkGitDirLayout(gitDir);
+    // GOOD COPIES AND SETTING ASIDE (D4c). One rule for every fix below: no object file is ever deleted. A good copy is made first and
+    // hashed back to its id; only then is the bad file moved (its bytes copied, for a plain file) into .git/gilb-quarantine/<id>, and the
+    // good copy renamed onto the name (a rename replaces the name in one step and never writes through a link there).
+    // Sources of a good copy, in this order: a work-tree file whose bytes hash to the blob (no filters), then the index (a tree is rebuilt by
+    // `git write-tree --missing-ok` over a COPY of the index into an empty object folder, and is taken only if the id is the same), then a
+    // loose file of an alternate object folder. Why not `git hash-object -w`: git finds the bad file, believes the object is there, and
+    // writes nothing.
+    const objectAlgo = objectFormatOf(gitDir);
+    const objPathOf = (id: string) => path.join(gitDir!, "objects", id.slice(0, 2), id.slice(2));
+    const objShown = (id: string) => `.git/objects/${id.slice(0, 2)}/${id.slice(2)}`;
+    const holdRoot = path.join(gitDir, "gilb-quarantine");
+    /** Moves a bad name's bytes to .git/gilb-quarantine/<label>. A plain file is copied (O_EXCL; its name then goes, or is replaced by the caller), anything else (a link, a pipe) is renamed there, never opened. Returns the shown path, or null when there was nothing at the name. */
+    const setAside = (file: string, label: string, replacing: boolean): string | null => {
+      const st = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!st) return null;
+      const hst = fs.lstatSync(holdRoot, { throwIfNoEntry: false });
+      if (hst && (hst.isSymbolicLink() || !hst.isDirectory())) throw new GitRefused("The repo's .git/gilb-quarantine is not a plain folder, so nothing was saved; the branch was not moved.");
+      if (!hst) fs.mkdirSync(holdRoot, { mode: 0o700 });
+      let dest = path.join(holdRoot, label);
+      for (let n = 2; fs.lstatSync(dest, { throwIfNoEntry: false }); n++) dest = path.join(holdRoot, `${label}.${n}`);
+      if (st.isFile() && st.nlink > 1) {
+        // B: a hard-linked file is never read, copied or written through (its bytes belong to another file). A plain file that says so is held, and the name goes
+        // (or is replaced by the caller): the other file keeps every byte and its mtime.
+        fs.writeFileSync(dest, `The bridge set aside a hard link (link count ${st.nlink}) to another file that was at .git/objects/${path.basename(path.dirname(file))}/${path.basename(file)}. Its bytes were not read or copied.\n`, { flag: "wx", mode: 0o600 });
+        if (!replacing) removeObjectFile(file);
+      } else if (st.isFile()) {
+        fs.copyFileSync(file, dest, fs.constants.COPYFILE_EXCL);
+        if (fs.statSync(dest).size !== st.size) throw new GitRefused("The bridge could not set a damaged file aside in .git/gilb-quarantine, so nothing was saved and nothing was changed; the branch was not moved.");
+        if (!replacing) removeObjectFile(file); // its bytes are in the quarantine now
+      } else {
+        // A link or a pipe is not an object's bytes: a plain file that says what it was is held, and the name goes (a link is never followed, a pipe never opened).
+        const what = st.isSymbolicLink() ? `a symbolic link to ${JSON.stringify(fs.readlinkSync(file))}` : st.isDirectory() ? "a folder" : "a pipe or another special file";
+        fs.writeFileSync(dest, `The bridge set aside ${what} that was at .git/objects/${path.basename(path.dirname(file))}/${path.basename(file)}.\n`, { flag: "wx", mode: 0o600 });
+        removeObjectFile(file);
+      }
+      return `.git/gilb-quarantine/${path.basename(dest)}`;
+    };
+    /** Loose files of the alternate object folders (objects/info/alternates), as a source of good copies. */
+    const alternateFolders = (): string[] => {
+      try {
+        return fs
+          .readFileSync(path.join(gitDir!, "objects", "info", "alternates"), "utf8")
+          .split(/\r?\n/)
+          .filter((l) => l !== "" && !l.startsWith("#"))
+          .map((l) => path.resolve(path.join(gitDir!, "objects"), l.replace(/^"|"$/g, "")));
+      } catch {
+        return [];
+      }
+    };
+    const treeCopies = async (want: Set<string>, found: Map<string, Buffer>): Promise<void> => {
+      const tag = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+      const tdir = path.join(gitDir!, `gilb-bridge-q-${tag}`);
+      const tidx = path.join(gitDir!, `gilb-bridge-index-${tag}`);
+      const tnames = [tdir, tidx, `${tidx}.lock`];
+      for (const n of tnames) live(n);
+      try {
+        const ist = fs.lstatSync(path.join(gitDir!, "index"), { throwIfNoEntry: false });
+        if (!ist || !ist.isFile()) return;
+        fs.mkdirSync(tdir, { mode: 0o700 });
+        // A plain copy of the index would keep its cache-tree, and git trusts that and writes no tree (measured): so the copy is made from the
+        // index's own entries (`ls-files --stage` into `update-index --index-info`), which has no cache-tree. Same entries, same ids.
+        const entries = await run(["ls-files", "--stage", "-z"], undefined, true);
+        await run(["update-index", "-z", "--index-info"], entries, { GIT_OBJECT_DIRECTORY: tdir, GIT_INDEX_FILE: tidx });
+        await run(["write-tree", "--missing-ok"], undefined, { GIT_OBJECT_DIRECTORY: tdir, GIT_INDEX_FILE: tidx });
+        for (const id of want) {
+          const f = path.join(tdir, id.slice(0, 2), id.slice(2));
+          if (fs.lstatSync(f, { throwIfNoEntry: false })?.isFile() && looseObjectProblem(f, id) === null) found.set(id, fs.readFileSync(f));
+        }
+      } catch (e) {
+        // A git that may still be running is no "unusable index": the save stops.
+        if (gitNotGone) throw e;
+        /* no usable index: no copy from it */
+      } finally {
+        if (await removeTemps(tnames, endOwnGit, o, cleanupWaitMs)) for (const n of tnames) liveTemps.delete(n);
+      }
+    };
+    /** The loose-file bytes of a good copy per id that has one (see the sources above). */
+    const goodCopies = async (ids: Set<string>): Promise<Map<string, Buffer>> => {
+      const found = new Map<string, Buffer>();
+      if (ids.size === 0) return found;
+      try {
+        // The repo's own index, and (once the quarantine exists) the index of this save: a blob this save just added is only in the second.
+        const rows = (await run(["ls-files", "--stage", "-z"], undefined, true)).toString("utf8").split("\0");
+        if (qIndex) rows.push(...(await run(["ls-files", "--stage", "-z"])).toString("utf8").split("\0"));
+        for (const row of rows) {
+          const m = /^\d+ ([0-9a-f]+) \d\t([\s\S]*)$/.exec(row);
+          if (!m || !ids.has(m[1]!) || found.has(m[1]!)) continue;
+          try {
+            const file = path.join(folder, m[2]!);
+            const st = fs.lstatSync(file);
+            if (!st.isFile() || st.size > LOOSE_INFLATE_MAX) continue;
+            const bytes = looseBlobFileFor(m[1]!, fs.readFileSync(file), objectAlgo);
+            if (bytes) found.set(m[1]!, bytes);
+          } catch {
+            /* a file that cannot be read is no good copy */
+          }
+        }
+      } catch {
+        /* no index, no copy: the damage is reported by its name */
+      }
+      const rest = new Set([...ids].filter((x) => !found.has(x)));
+      if (rest.size > 0) await treeCopies(rest, found);
+      for (const id of [...rest].filter((x) => !found.has(x))) {
+        for (const alt of alternateFolders()) {
+          const f = path.join(alt, id.slice(0, 2), id.slice(2));
+          try {
+            if (fs.lstatSync(f).isFile() && looseObjectProblem(f, id) === null) {
+              found.set(id, fs.readFileSync(f));
+              break;
+            }
+          } catch {
+            /* not there */
+          }
+        }
+      }
+      return found;
+    };
+    /** Puts a good copy on its name: written to a temp file in the same folder, hashed back from disk, the bad file set aside, then renamed on. Returns where the bad file went (null: nothing was there). */
+    const installGood = (id: string, bytes: Buffer): string | null => {
+      const dir = path.join(gitDir!, "objects", id.slice(0, 2));
+      const dst = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (!dst) fs.mkdirSync(dir);
+      else if (dst.isSymbolicLink() || !dst.isDirectory()) throw new GitRefused(`The repo's .git/objects/${id.slice(0, 2)} is not a plain folder, so nothing was saved; the branch was not moved.`);
+      const loose = path.join(dir, id.slice(2));
+      const tmp = path.join(dir, `tmp_obj_gilb_${process.pid}_${crypto.randomBytes(4).toString("hex")}`);
+      fs.writeFileSync(tmp, bytes, { flag: "wx", mode: 0o444 });
+      if (looseObjectProblem(tmp, id) !== null) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {
+          /* the refusal below is the answer */
+        }
+        throw new GitRefused(`The good copy of object ${id} did not hash back to its id, so nothing was saved and nothing was changed; the branch was not moved.`);
+      }
+      const held = setAside(loose, id, true);
+      try {
+        // A hard-linked name keeps the other file's read-only mode (not changed), so a refused rename is followed by the delete of the name: the good copy is written and checked, and the bad file is already held.
+        replaceObjectFile(tmp, loose);
+      } catch (e) {
+        if (e instanceof KeptObjectError) throw new GitRefused(`The bridge removed the damaged file of object ${id} but could not put the good copy on its name, so nothing was saved; the good bytes are kept in ${tmp} as the only copy of this object in this repo, so ${KEPT_NOTE}; the branch was not moved.`);
+        try {
+          fs.rmSync(tmp, { force: true }); // the bad name is still there: the good copy is not the last one
+        } catch {
+          /* the first error is the one to tell */
+        }
+        throw e;
+      }
+      return held;
+    };
+    /** What a person calls the object: their file, their folder, the last save's record, or the saved history. */
+    const whatIs = async (id: string): Promise<string> => {
+      const q = (x: string) => JSON.stringify(x.slice(0, 100));
+      try {
+        for (const row of (await run(["ls-files", "--stage", "-z"], undefined, true)).toString("utf8").split("\0")) {
+          const m = /^\d+ ([0-9a-f]+) \d\t([\s\S]*)$/.exec(row);
+          if (m && m[1] === id) return `The saved copy of your file ${q(m[2]!)}`;
+        }
+      } catch {
+        /* named by its file below */
+      }
+      let tip: string | null = null;
+      try {
+        const h = fs.readFileSync(path.join(gitDir!, "HEAD"), "latin1").trim();
+        tip = readRefTip(gitDir!, h.startsWith("ref:") ? h.slice(4).trim() : "HEAD");
+      } catch {
+        /* the sentence names the saved history */
+      }
+      if (tip && id === tip) return "The record of your last save";
+      if (tip) {
+        try {
+          for (const row of (await run(["ls-tree", "-r", "-t", "-z", tip], undefined, true)).toString("utf8").split("\0")) {
+            const m = /^\d+ tree ([0-9a-f]+)\t([\s\S]*)$/.exec(row);
+            if (m && m[1] === id) return `The saved copy of your folder ${q(m[2]!)}`;
+          }
+        } catch {
+          /* a damaged tree cannot be listed */
+        }
+      }
+      return "A part of the saved history of this project";
+    };
+    /**
+     * Every damaged object found: a good copy is put on each name that has one (the bad file set aside); the ones with none are, by the
+     * requester's decision, moved into .git/gilb-quarantine/<id> and the save is refused with one whole sentence naming the object. All
+     * healed: the save goes on (GitHealed). A bad file that git reads only from a pack is not moved (the pack is dealt with by setAsideBadPack).
+     */
+    const settleBad = async (bad: { id: string; why: string }[]): Promise<never> => {
+      clearTip();
+      await endGit(); // nothing of this save runs while a bad name is set aside and a good copy goes on
+      const looseGoodNow = (id: string) => {
+        const f = objPathOf(id);
+        return fs.lstatSync(f, { throwIfNoEntry: false })?.isFile() === true && looseObjectProblem(f, id) === null;
+      };
+      const copies = await goodCopies(new Set(bad.filter((b) => !looseGoodNow(b.id)).map((b) => b.id)));
+      const held = new Map<string, string | null>();
+      for (const [id, bytes] of copies) held.set(id, installGood(id, bytes));
+      const lacking = bad.filter((b) => !copies.has(b.id));
+      const wasLink = new Set<string>();
+      const stayedLinked = new Set<string>();
+      // B: a linked file that the saved history needs and that has no checked copy is NOT read, moved or removed: it may be the only name its bytes have in this repo (a clone made
+      // with hard links). One that the saved history does not reach (a link planted where the NEXT blob goes) holds nothing to lose: it is treated like a planted symlink (note, name removed).
+      const linkedIds = new Set(lacking.filter((b) => { const st = fs.lstatSync(objPathOf(b.id), { throwIfNoEntry: false }); return !!st && st.isFile() && st.nlink > 1; }).map((b) => b.id));
+      let neededLinked = new Set<string>();
+      if (linkedIds.size > 0) {
+        try {
+          const h = fs.readFileSync(path.join(gitDir!, "HEAD"), "latin1").trim();
+          const tipNow = readRefTip(gitDir!, h.startsWith("ref:") ? h.slice(4).trim() : "HEAD");
+          const reached = new Set<string>();
+          const walk = tipNow ? await parentProblems(tipNow, reached) : [];
+          // If the walk could not read everything (it cannot go below a linked commit or tree: its bytes are not read), what the history needs is not known: every linked object stays.
+          neededLinked = walk.length > 0 ? new Set(linkedIds) : new Set([...linkedIds].filter((x) => reached.has(x)));
+        } catch {
+          neededLinked = new Set(linkedIds); // not sure: leave every one of them where it is
+        }
+      }
+      for (const b of lacking) {
+        const f = objPathOf(b.id);
+        const st = fs.lstatSync(f, { throwIfNoEntry: false });
+        if (st && linkedIds.has(b.id) && neededLinked.has(b.id)) {
+          stayedLinked.add(b.id);
+          // A note that says so is kept in the quarantine (once per object: the name is not changed, so every later save finds it again).
+          if (!fs.lstatSync(path.join(holdRoot, b.id), { throwIfNoEntry: false })) held.set(b.id, setAside(f, b.id, true));
+          continue;
+        }
+        if (st && linkedIds.has(b.id)) wasLink.add(b.id);
+        if (st && !(st.isFile() && looseObjectProblem(f, b.id) === null)) {
+          if (!st.isFile()) wasLink.add(b.id);
+          held.set(b.id, setAside(f, b.id, false));
+        }
+      }
+      const first = lacking[0] ?? bad[0]!;
+      const what = await whatIs(first.id);
+      const more = bad.length > 1 ? ` (and ${bad.length - 1} more)` : "";
+      const where = `object ${first.id} (${objShown(first.id)}) ${first.why}`;
+      const at = held.get(first.id) ?? null;
+      if (lacking.length === 0) {
+        const notes = bad.map((b) => `${b.id} ${objShown(b.id)} ${b.why}: healed${held.get(b.id) ? `, damaged file set aside in ${held.get(b.id)}` : ""}`);
+        throw new GitHealed(
+          `${what} was damaged${more}: ${where}, so the bridge healed it from a good copy${at ? ` and set the damaged file aside in ${at}` : ""}; nothing was saved; the branch was not moved.`,
+          notes,
+        );
+      }
+      // D4c-fix R4: a link at the name of an object that the saved history does not need (a link planted where the NEXT tree or blob would
+      // go) is told in plain words and not as damage. It is told so only after the history is read again without it: if the saved history
+      // reaches that name, the object is lost and the longer sentence below applies.
+      if (lacking.length === 1 && at && wasLink.has(first.id)) {
+        let needed = true;
+        try {
+          const h = fs.readFileSync(path.join(gitDir!, "HEAD"), "latin1").trim();
+          const tipNow = readRefTip(gitDir!, h.startsWith("ref:") ? h.slice(4).trim() : "HEAD");
+          needed = tipNow ? (await parentProblems(tipNow)).some((pr) => pr.id === first.id) : false;
+        } catch {
+          needed = true; // not sure: the longer sentence
+        }
+        if (!needed) throw new GitRefused(`${what} is a link in place of a git object: ${objShown(first.id)}. The bridge did not follow the link: it took the link out of the way and kept a note of it in ${at}. Nothing was saved this time, and nothing else was changed.`);
+      }
+      const earlier = !at && fs.lstatSync(path.join(holdRoot, first.id), { throwIfNoEntry: false }) ? `.git/gilb-quarantine/${first.id}` : null;
+      const did = stayedLinked.has(first.id)
+        ? `the bridge left the object file where it is (it is hard-linked to another file, and the bridge never reads that file's bytes or writes through the link) and kept a note of it in ${at ?? earlier ?? ".git/gilb-quarantine"}`
+        : first.why.includes(KEPT_NOTE) ? "the bridge took the hard link off the name and kept the checked bytes in the file named above"
+        : at ? `the bridge set the damaged file aside in ${at}` : earlier ? `the damaged file was set aside earlier in ${earlier}` : "the bridge changed nothing in the repo (the object is in a pack, which is not the bridge's to rewrite)";
+      throw new GitRefused(
+        `${what} is damaged${more}: ${where}, and the bridge found no good copy of it on this computer, so ${did}; nothing was saved; the branch was not moved; to fix this, restore the project from a backup or from a fresh clone, or ask for help and quote this message.`,
+      );
+    };
+    /** Objects git reads only from a pack (no loose file): a good loose copy is written first, so the bad pack can be set aside (setAsideBadPack). */
+    const materializeCopies = async (bad: { id: string; why: string }[]): Promise<void> => {
+      await endGit(); // nothing of this save runs while a good copy is moved onto an object name
+      const noLoose = bad.filter((b) => !fs.lstatSync(objPathOf(b.id), { throwIfNoEntry: false }));
+      if (noLoose.length === 0) return;
+      const copies = await goodCopies(new Set(noLoose.map((b) => b.id)));
+      for (const [id, bytes] of copies) installGood(id, bytes);
+    };
+    /** Reads objects for the check of the parent: a loose file here (inflated, hashed, never handed to git first), the rest through `git cat-file --batch`. */
+    type Loaded = { type: string; body: Buffer } | { why: string };
+    const loadObjects = async (ids: string[]): Promise<Map<string, Loaded>> => {
+      const out = new Map<string, Loaded>();
+      const viaGit: string[] = [];
+      for (const id of ids) {
+        const f = objPathOf(id);
+        const st = fs.lstatSync(f, { throwIfNoEntry: false });
+        if (!st) {
+          viaGit.push(id);
+          continue;
+        }
+        if (!st.isFile()) {
+          out.set(id, { why: "is not a plain file" });
+          continue;
+        }
+        if (st.nlink > 1) {
+          out.set(id, { why: `is hard-linked to another file (link count ${st.nlink}); its bytes are not read` }); // B
+          continue;
+        }
+        let raw: Buffer;
+        try {
+          raw = inflateSync(fs.readFileSync(f), { maxOutputLength: LOOSE_INFLATE_MAX });
+        } catch {
+          out.set(id, { why: "cannot be read as a git object" });
+          continue;
+        }
+        const why = inflatedObjectProblem(raw, id, objectAlgo);
+        if (why) {
+          out.set(id, { why });
+          continue;
+        }
+        const nul = raw.indexOf(0);
+        out.set(id, { type: raw.subarray(0, raw.indexOf(32)).toString("latin1"), body: raw.subarray(nul + 1) });
+      }
+      // The one batch reader (objectBatchReader): an end mark after each id, each answer matched to its request, a body whose length is not
+      // its header's size marks the object bad (never returned), and git's own output that is not a documented form throws.
+      const readViaGit = async (list: string[]) => {
+        const rd = objectBatchReader(list, (id) => (id.length === 64 ? "sha256" : "sha1"), undefined, true);
+        rd.push(await run(["cat-file", "--batch"], rd.input, true));
+        const res = rd.finish();
+        if (res.error) throw new Error(res.error);
+        for (const b of res.bad) out.set(b.id, { why: b.why });
+        for (const [id, g] of res.got) out.set(id, g);
+      };
+      if (viaGit.length > 0) {
+        try {
+          await readViaGit(viaGit);
+        } catch {
+          // git stopped at an object it cannot read: each one alone, so the unreadable one is named.
+          for (const id of viaGit) {
+            try {
+              await readViaGit([id]);
+            } catch {
+              out.set(id, { why: "cannot be read" });
+            }
+          }
+        }
+        for (const id of viaGit) if (!out.has(id)) out.set(id, { why: "cannot be read" });
+      }
+      return out;
+    };
+    /** BEFORE any git command parses the parent's commit or trees: each exists, has the right type, and hashes to its id (a forged one makes git die with "too-short tree object"). */
+    /** The problems of the objects `tip` reaches (commit, trees, and that each blob exists). With `reached`, every id it reaches (blobs too) is added to that set. */
+    const parentProblems = async (tip: string, reached?: Set<string>): Promise<{ id: string; why: string }[]> => {
+      const problems: { id: string; why: string }[] = [];
+      const seen = new Set<string>([tip]);
+      const idLen = objectAlgo === "sha256" ? 32 : 20;
+      const blobs = new Set<string>();
+      let level: { id: string; want: string }[] = [{ id: tip, want: "commit" }];
+      while (level.length > 0) {
+        const got = await loadObjects(level.map((x) => x.id));
+        const next: { id: string; want: string }[] = [];
+        const add = (id: string) => {
+          if (!seen.has(id)) {
+            seen.add(id);
+            next.push({ id, want: "tree" });
+          }
+        };
+        for (const { id, want } of level) {
+          const g = got.get(id)!;
+          if ("why" in g) {
+            problems.push({ id, why: g.why });
+            continue;
+          }
+          if (g.type !== want) {
+            problems.push({ id, why: `is a ${g.type}, not a ${want}` });
+            continue;
+          }
+          if (want === "commit") {
+            const m = /^tree ([0-9a-f]{40,64})\n/.exec(g.body.subarray(0, 100).toString("latin1"));
+            if (m) add(m[1]!);
+            else problems.push({ id, why: "has a damaged header" });
+            if (reached) {
+              // For the reach set of the hard-link rule, older commits count too (an object only they hold is still the saved history's).
+              const headEnd = g.body.indexOf("\n\n");
+              const head = g.body.subarray(0, headEnd < 0 ? Math.min(g.body.length, 4096) : headEnd).toString("latin1");
+              for (const pm of head.matchAll(/^parent ([0-9a-f]{40,64})$/gm)) {
+                if (!seen.has(pm[1]!)) {
+                  seen.add(pm[1]!);
+                  next.push({ id: pm[1]!, want: "commit" });
+                }
+              }
+            }
+            continue;
+          }
+          let pos = 0;
+          while (pos < g.body.length) {
+            const sp = g.body.indexOf(32, pos);
+            const nul = sp < 0 ? -1 : g.body.indexOf(0, sp);
+            if (sp < 0 || nul < 0 || nul + 1 + idLen > g.body.length) {
+              problems.push({ id, why: "has a damaged list of entries" });
+              break;
+            }
+            const mode = g.body.subarray(pos, sp).toString("latin1");
+            const eid = g.body.subarray(nul + 1, nul + 1 + idLen).toString("hex");
+            if (mode === "40000") add(eid);
+            else if (mode !== "160000") blobs.add(eid);
+            pos = nul + 1 + idLen;
+          }
+        }
+        level = next;
+      }
+      if (reached) {
+        for (const id of seen) reached.add(id);
+        for (const id of blobs) reached.add(id);
+      }
+      // The blobs: only that each one exists (its bytes are hashed later, with every object the new commit reaches). A loose file is seen by its name; the rest ask git (names only).
+      const unseen = [...blobs].filter((id) => !fs.lstatSync(objPathOf(id), { throwIfNoEntry: false }));
+      if (unseen.length > 0) {
+        try {
+          for (const line of (await run(["cat-file", "--batch-check"], unseen.join("\n") + "\n", true)).toString("utf8").split("\n")) {
+            const m = /^([0-9a-f]{40,64}) missing$/.exec(line);
+            if (m) problems.push({ id: m[1]!, why: "is missing" });
+          }
+        } catch {
+          /* git could not answer: the check of every reached object (verifyIds) speaks for them */
+        }
+      }
+      return problems;
+    };
+    // THE SWEEP (D4c), before any git call that can write or freshen an object: `git add` and `write-tree` set the mtime of an object
+    // they find already there, which through a hard link is a write to a file outside the repo. Only lstat, open and rename are used here.
+    mark("setup");
+    /** What the sweep healed in this pass (hard-linked objects replaced by fresh copies); told in `healed` of the result. */
+    const inlineHealed: string[] = [];
+    const sweep = sweepObjectFiles(gitDir, objectAlgo, undefined, o.afterObjectOpen);
+    mark("sweep");
+    if (sweep.problems.length > 0) {
+      clearTip();
+      // A pack file, or a folder where an object should be, is not the bridge's to move: nothing at all is changed.
+      if (sweep.problems.some((pr) => !pr.removable)) {
+        const stuck = sweep.problems.find((pr) => !pr.removable)!;
+        return { ok: false, reason: `The repo's ${path.relative(gitDir, stuck.file).split(path.sep).join("/").replace(/^/, ".git/")} ${stuck.why}, so nothing was saved and nothing was changed; the branch was not moved.` };
+      }
+      // B: hard-linked loose objects are replaced by fresh copies made from a trusted source (the work-tree file, the index's trees, an alternate's loose file), each hashed back
+      // to its name and renamed over the link, and the save GOES ON in this same pass (the link is out of the way, as the old re-own did; it is not a retry). Only when every one of them
+      // has such a copy and nothing else is wrong; otherwise the whole set goes to settleBad below, which heals what it can and refuses, naming the rest.
+      const linkedOnly = sweep.problems.every((pr) => pr.linked);
+      if (linkedOnly) {
+        await endGit();
+        const copies = await goodCopies(new Set(sweep.problems.map((pr) => pr.id!)));
+        if (sweep.problems.every((pr) => copies.has(pr.id!))) {
+          for (const pr of sweep.problems) {
+            const at = installGood(pr.id!, copies.get(pr.id!)!);
+            inlineHealed.push(`${pr.id} ${objShown(pr.id!)} ${pr.why}: healed${at ? `, hard link set aside in ${at}` : ""}`);
+          }
+          sweep.problems.length = 0;
+        }
+      }
+    }
+    if (sweep.problems.length > 0) {
+      const withId = sweep.problems.filter((pr) => pr.id !== null);
+      // A name that is no object's at all (an odd link or pipe in objects/xx) holds nothing to lose: set aside, not deleted.
+      const odd: string[] = [];
+      for (const pr of sweep.problems) if (pr.id === null) odd.push(setAside(pr.file, `unknown-${path.basename(path.dirname(pr.file))}-${path.basename(pr.file)}`, false) ?? "");
+      if (withId.length > 0) await settleBad(withId.map((pr) => ({ id: pr.id!, why: pr.why })));
+      throw new GitHealed(`An object name in the repo that is no object's (${odd.join(", ")}) was set aside; nothing was saved; the branch was not moved.`, odd);
+    }
+    // The repo's own config: read by git itself (not parsed here), names only, no includes followed.
+    const cfgNames = async () =>
+      fs.existsSync(path.join(gitDir!, "config"))
+        ? (await run(["config", "--file", path.join(gitDir!, "config"), "--no-includes", "--list", "--name-only", "-z"], undefined, true)).toString("utf8").split("\0").filter(Boolean)
+        : [];
+    const cfgBytes = () => {
+      try {
+        return readConfigFile(gitDir!);
+      } catch {
+        return null;
+      }
+    };
+    const cfgBefore = cfgBytes();
+    const bad = (await cfgNames()).find((n) => !GIT_CONFIG_ALLOWED.some((re) => re.test(n.toLowerCase())));
+    if (bad) return { ok: false, reason: `The repo's config has a setting the bridge does not save with (${bad.slice(0, 80)}), so nothing was saved.` };
+    // HEAD, read by the bridge (no git call): a branch "ref: refs/heads/<name>", or a commit id (detached). Anything else, including
+    // a ref git cannot read, refuses the save: never a parentless commit over a broken HEAD (FN2).
+    const headText = fs.readFileSync(path.join(gitDir, "HEAD"), "latin1").trim();
+    let refRel: string;
+    if (headText.startsWith("ref:")) {
+      const name = headText.slice(4).trim();
+      if (!branchRefOk(name)) return { ok: false, reason: `HEAD names ${JSON.stringify(name.slice(0, 80))}, which is not a branch the bridge can write, so nothing was saved.` };
+      refRel = name;
+    } else if (/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(headText)) refRel = "HEAD";
+    else return { ok: false, reason: "HEAD cannot be read (neither a branch nor a commit id), so nothing was saved." };
+    // The long limit is only for a repo with no history at all: no ref, no commit at HEAD, and no object. Anything else keeps the
+    // short limit, so a code turn cannot buy a long-running git by deleting refs or pointing HEAD at an empty branch.
+    let history = made ? false : before.objects > 0 || (await run(["for-each-ref", "--count=1", "--format=%(objectname)"])).toString("utf8").trim() !== "";
+    if (!history && !made) {
+      try {
+        await run(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+        history = true;
+      } catch {
+        /* no commit at HEAD */
+      }
+    }
+    if (o.timeoutMs === undefined) timeout = history ? GIT_TIMEOUT_MS : GIT_FIRST_SAVE_TIMEOUT_MS;
+    total = history ? GIT_SAVE_TOTAL_MS : GIT_FIRST_SAVE_TOTAL_MS;
+    // Locks: one the bridge's own killed git provably left is removed (and said); any other is reported and left alone.
+    const recovered: string[] = [];
+    const recFile = gitCallFile(o.privateDir, gitDir);
+    const locks = gitLockFiles(gitDir);
+    // Not noted (killed within a millisecond or so of git taking it): only the index lock of an index-locking call, only with a
+    // birth time (macOS, Windows, Linux with statx), and only if born within GIT_LOCK_UNNOTED_MS of that call's start. A lock is
+    // made with O_EXCL, so while the killed git held it no other git could make one; another git can only have made it after.
+    // The bridge's own ref lock is made already holding its commit id, which its record names: it is proved by its content.
+    if (rec && typeof rec.lockRel === "string" && typeof rec.expect === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(rec.expect) && rec.pid !== process.pid && recGone(rec) && locks.includes(rec.lockRel)) {
+      let content = "";
+      try {
+        content = fs.readFileSync(path.join(gitDir, rec.lockRel), "latin1").trim();
+      } catch {
+        content = "";
+      }
+      if (content === rec.expect) {
+        fs.rmSync(path.join(gitDir, rec.lockRel), { force: true });
+        recovered.push(rec.lockRel);
+      }
+    }
+    const unnoted = rec ? (typeof rec.lockRel === "string" && typeof rec.expect !== "string" ? rec.lockRel : rec.takesIndexLock === true ? "index.lock" : null) : null;
+    if (rec && unnoted && (!rec.locks || rec.locks.length === 0) && rec.pid !== process.pid && recGone(rec) && locks.includes(unnoted)) {
+      const id = lockIdentity(gitDir, unnoted);
+      // Its birth time, or where the system keeps none (Linux often), its last write: a killed git's lock was written while it ran.
+      const born = id ? (id.birth > 0 ? id.birth : (id.mtime ?? 0)) : 0;
+      if (id && born > 0 && born >= rec.start - 5 && born <= rec.start + GIT_LOCK_UNNOTED_MS) {
+        fs.rmSync(path.join(gitDir, unnoted), { force: true });
+        recovered.push(unnoted);
+      }
+    }
+    // The bridge's own index lock made by renaming its quarantine index onto index.lock: the same file (device, inode, birth time) its
+    // record named before the rename. Only the dead bridge's own record can name it; another git's lock is another file.
+    if (rec && rec.idxSrc && rec.idxSrc.rel !== undefined && rec.pid !== process.pid && recGone(rec) && locks.includes("index.lock") && !recovered.includes("index.lock")) {
+      const seen = rec.idxSrc;
+      const now2 = lockIdentity(gitDir, "index.lock");
+      if (now2 && now2.dev === String(seen.dev) && now2.ino === String(seen.ino) && (seen.birth === 0 || now2.birth === 0 || now2.birth === seen.birth)) {
+        fs.rmSync(path.join(gitDir, "index.lock"), { force: true });
+        recovered.push("index.lock");
+      }
+    }
+    if (rec && Array.isArray(rec.locks) && (rec.pid === process.pid ? false : recGone(rec))) {
+      for (const seen of rec.locks) {
+        if (!seen || typeof seen.rel !== "string" || !locks.includes(seen.rel)) continue;
+        const now2 = lockIdentity(gitDir, seen.rel);
+        if (now2 && now2.dev === String(seen.dev) && now2.ino === String(seen.ino) && (seen.birth === 0 || now2.birth === 0 || now2.birth === seen.birth)) {
+          fs.rmSync(path.join(gitDir, seen.rel), { force: true });
+          recovered.push(seen.rel);
+        }
+      }
+    }
+    void recFile;
+    for (const l of locks.filter((x) => !recovered.includes(x))) {
+      const st = fs.lstatSync(path.join(gitDir, l));
+      return now() - st.mtimeMs > GIT_LOCK_STALE_MS
+        ? { ok: false, reason: `A stale .git/${l} (from ${new Date(st.mtimeMs).toISOString()}) stops git; nothing was saved. Remove it once no git is running.` }
+        : { ok: false, reason: `Another git is busy in this project (.git/${l}), so nothing was saved this time.` };
+    }
+    // THE PARENT, CHECKED FIRST (D4c, C4-4c/4d): before any git command parses the parent's commit or trees, each of them exists, has the
+    // right type and hashes to its id. A forged tree or commit makes git die ("too-short tree object") before any later check could speak.
+    const tip = readRefTip(gitDir, refRel);
+    if (tip) {
+      const badParent = await parentProblems(tip);
+      if (badParent.length > 0) await settleBad(badParent);
+    }
+    // THE QUARANTINE (D4c). From here git writes its new objects into a folder of its own inside .git and its index into a copy, and only
+    // READS the repo's real objects (as an alternate). Why: nothing of this save is in the repo until it has been checked, so a refusal
+    // leaves .git byte for byte as it was (no ORIG_HEAD, no half-written index, no loose objects left behind).
+    {
+      const tag = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+      const realObjects = path.join(gitDir, "objects");
+      if (realObjects.includes(path.delimiter) || realObjects.startsWith('"')) return { ok: false, reason: "The repo's path has a character git cannot take in an object folder list, so nothing was saved." };
+      qDir = path.join(gitDir, `gilb-bridge-q-${tag}`);
+      qIndex = path.join(gitDir, `gilb-bridge-index-${tag}`);
+      for (const n of [qDir, qIndex, `${qIndex}.lock`]) live(n);
+      fs.mkdirSync(qDir, { mode: 0o700 });
+      const realIndex = path.join(gitDir, "index");
+      const ist = fs.lstatSync(realIndex, { throwIfNoEntry: false });
+      if (ist && !ist.isFile()) throw new GitRefused("The repo's .git/index is not a plain file, so nothing was saved.");
+      if (ist) {
+        fs.copyFileSync(realIndex, qIndex, fs.constants.COPYFILE_EXCL);
+        // RACY ENTRIES (D4c-fix R1). git trusts an entry's saved size and times only when the file's time is BEFORE the time of the index
+        // file it read ("racy git"). A plain copy has the time of the copy, so an entry written in the same second as the earlier save,
+        // when the copy is made a second later, looked safe, and a same-size edit made in that same second was never hashed again (a lost
+        // edit). Why this choice and not hashing the racy paths by hand: the copy takes the real index's own time, which is exactly the
+        // time git itself would have compared with, so git's own racy check and its smudge (size 0) on write keep working with no list of
+        // paths kept here. The time is cut down to the whole second: an earlier index time can only make more entries count as racy
+        // (a little extra hashing), never fewer, so no rounding can hide a changed file.
+        const sec = Math.floor(ist.mtimeMs / 1000);
+        try {
+          fs.utimesSync(qIndex, sec, sec);
+        } catch {
+          throw new GitRefused("The bridge could not copy the time of .git/index for its check of changed files, so nothing was saved (nothing was changed).");
+        }
+      }
+      qEnv = { GIT_OBJECT_DIRECTORY: qDir, GIT_ALTERNATE_OBJECT_DIRECTORIES: realObjects, GIT_INDEX_FILE: qIndex };
+    }
+    // Attributes come from an empty tree (git 2.42 and later), so no .gitattributes in the folder can select a filter or a diff
+    // driver. An older git: a .gitattributes that names a filter refuses the save.
+    if (version && (version[0] > 2 || (version[0] === 2 && version[1] >= 42))) {
+      const known = EMPTY_TREES.find((id) => fs.existsSync(path.join(gitDir!, "objects", id.slice(0, 2), id.slice(2))));
+      attrSource = known ?? (await run(["hash-object", "-w", "-t", "tree", "--stdin"], "")).toString("utf8").trim();
+    } else {
+      const all = (await run(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])).toString("utf8").split("\0");
+      for (const f of all.filter((x) => x === ".gitattributes" || x.endsWith("/.gitattributes"))) {
+        let text = "";
+        try {
+          const p = path.join(folder, f);
+          if (fs.lstatSync(p).isFile() && fs.statSync(p).size <= GIT_SCAN_MAX_BYTES) text = fs.readFileSync(p, "latin1");
+        } catch {
+          /* gone */
+        }
+        if (/\bfilter\b/.test(text)) return { ok: false, reason: `${f} names a filter, and this git (older than 2.42) cannot be told to ignore it; update git. Nothing was saved.` };
+      }
+    }
+    if (!history) {
+      try {
+        const fd = fs.openSync(path.join(folder, ".gitignore"), "wx", 0o644);
+        fs.writeSync(fd, DEFAULT_GITIGNORE.join("\n") + "\n");
+        fs.closeSync(fd);
+      } catch {
+        /* one is there already: kept as it is */
+      }
+    }
+
+    mark("config-listing");
+    // No `-c core.fsyncMethod=batch` here: measured on CI on 2026-12-03 it made the first add 0.1 % (Windows 20) and 18.9 % (Windows 22) faster, under the 25 % bar, so it was left out. Add it again only with a new measurement.
+    await run(["add", "--all", "--", "."]);
+    mark("status-add");
+    // A name is kept as its bytes in a latin1 string (the key): git's names are bytes, and a UTF-8 decode turns two different names into one
+    // and a name that is not UTF-8 into one that exists nowhere. The decoded text is only for people (messages, results, the name rules).
+    const shown = (key: string) => Buffer.from(key, "latin1").toString("utf8");
+    const keyOfText = (text: string) => Buffer.from(text, "utf8").toString("latin1");
+    type Staged = { status: string; key: string; path: string; oldMode: string; mode: string; oldId: string; id: string };
+    // `diff --raw`, not `--name-status`: the new id and mode of each change come from the same listing, so the scan needs no second one and never asks the work tree.
+    const rawEntries = (out: Buffer): Staged[] => {
+      const parts = out.toString("latin1").split("\0");
+      const list: Staged[] = [];
+      for (let i = 0; i + 1 < parts.length; i += 2) {
+        const m = /^:(\d+) (\d+) ([0-9a-f]+) ([0-9a-f]+) ([A-Z])$/.exec(parts[i]!);
+        if (!m) throw new GitRefused("git printed a line of changed files that the bridge cannot read, so nothing was saved.");
+        list.push({ status: m[5]!, key: parts[i + 1]!, path: shown(parts[i + 1]!), oldMode: m[1]!, mode: m[2]!, oldId: m[3]!, id: m[4]! });
+      }
+      return list;
+    };
+    const staged = async () => rawEntries(await run(["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z"]));
+    let files = await staged();
+    // The parent: the branch's tip as the files say (no git call); commit-tree checks that it is a commit.
+    const parent: string | null = readRefTip(gitDir, refRel);
+    // The names go in as bytes with NUL between them (stdin, so no length limit and no name read as an option; every pathspec is literal by GIT_LITERAL_PATHSPECS).
+    const unstage = async (keys: string[]) => {
+      if (keys.length === 0) return;
+      const list = Buffer.concat(keys.map((k) => Buffer.concat([Buffer.from(k, "latin1"), Buffer.from([0])])));
+      if (parent) await run(["reset", "--quiet", parent, "--pathspec-from-file=-", "--pathspec-file-nul"], list);
+      else await run(["rm", "--cached", "-r", "--quiet", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], list);
+    };
+    // Subfolders this save must leave out (already tracked ones too): back to the last commit, never newer.
+    const outOfScope = files.filter((f) => exclude.some((e) => f.key === keyOfText(e) || f.key.startsWith(`${keyOfText(e)}/`))).map((f) => f.key);
+    if (outOfScope.length > 0) {
+      await unstage(outOfScope);
+      files = await staged();
+    }
+    if (files.length === 0) return { ok: true, commit: null, files: [], skipped: [], ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
+
+    // Secret scan of what is staged (the index, not the disk): names first, then each blob up to 1 MB, read in batches. What is read is the object git holds for the id in the listing:
+    // its type and size come from git too (`cat-file --batch-check`), never from the file in the work tree, which a turn's process can change, remove or hide behind a flag of the index.
+    const UNCHECKED = "could not be checked";
+    const skipped: { path: string; reason: string; key: string; id: string }[] = [];
+    const scanBad: { id: string; why: string }[] = [];
+    const scan = files.filter((f) => f.status !== "D");
+    const flag = (f: Staged, reason: string) => skipped.push({ path: f.path, reason, key: f.key, id: f.id });
+    // A gitlink (mode 160000, a nested repo) names a commit that lives in the nested repo, not in this one: there is no object here to read or scan.
+    const want2: Staged[] = [];
+    for (const f of scan) {
+      const why = scanForSecret(f.path, null);
+      if (why) flag(f, why);
+      else if (f.mode !== "160000") want2.push(f);
+    }
+    if (want2.length > 0) {
+      const wanted = [...new Set(want2.map((f) => f.id))].filter((id) => !/^0+$/.test(id));
+      const known = new Map<string, { type: string; size: number }>();
+      if (wanted.length > 0) {
+        for (const line of (await run(["cat-file", "--batch-check"], `${wanted.join("\n")}\n`)).toString("latin1").split("\n")) {
+          const m = /^([0-9a-f]+) (blob|tree|commit|tag) (\d{1,15})$/.exec(line);
+          if (m) known.set(m[1]!, { type: m[2]!, size: Number(m[3]) });
+        }
+      }
+      const small: Staged[] = [];
+      for (const f of want2) {
+        const k = known.get(f.id);
+        if (!k || k.type !== "blob") flag(f, UNCHECKED);
+        else if (k.size <= GIT_SCAN_MAX_BYTES) small.push(f);
+      }
+      const batches: Staged[][] = [];
+      let cur: Staged[] = [];
+      let bytes = 0;
+      for (const f of small) {
+        const n = known.get(f.id)!.size;
+        if (cur.length > 0 && bytes + n > GIT_SCAN_BATCH_BYTES) {
+          batches.push(cur);
+          cur = [];
+          bytes = 0;
+        }
+        cur.push(f);
+        bytes += n;
+      }
+      if (cur.length > 0) batches.push(cur);
+      for (const batch of batches) {
+        // The same batch reader as every other object read. An object that is bad (wrong length, not its id) is not scanned and its bytes are not used; the check of every reached object below finds it and the save stops there (scanBad makes sure of that).
+        const rd = objectBatchReader([...new Set(batch.map((f) => f.id))], (id) => (id.length === 64 ? "sha256" : "sha1"), undefined, true);
+        rd.push(await run(["cat-file", "--batch"], rd.input));
+        const res = rd.finish();
+        if (res.error) throw new GitRefused(`${res.error[0]!.toUpperCase()}${res.error.slice(1)}, so nothing was saved (the branch was not moved).`);
+        scanBad.push(...res.bad);
+        const badIds = new Set(res.bad.map((b) => b.id));
+        const blob = new Map<string, Buffer>([...res.got].map(([id, g]) => [id, g.body]));
+        for (const f of batch) {
+          const content = blob.get(f.id);
+          if (!content) {
+            if (!badIds.has(f.id)) flag(f, UNCHECKED);
+            continue;
+          }
+          const why = scanForSecret(f.path, content.length <= GIT_SCAN_MAX_BYTES ? content : null);
+          if (why) flag(f, why);
+        }
+      }
+    }
+    // Everything the listing held that is not left out was checked: the list the tree is held to after write-tree.
+    const scanned = new Set(scan.map((f) => `${f.status}\0${f.oldMode}\0${f.mode}\0${f.oldId}\0${f.id}\0${f.key}`));
+    if (skipped.length > 0) {
+      // Unstage: back to the last commit's version, or out of the index when there is no commit yet. The file stays on disk.
+      await unstage([...new Set(skipped.map((s) => s.key))]);
+      files = await staged();
+      // Listed again: a name that is still staged was not left out, and the commit must not hold it.
+      if (files.some((f) => skipped.some((s) => s.key === f.key))) throw new GitRefused("The bridge could not leave a flagged file out of the commit, so nothing was saved (the branch was not moved).");
+      // The flagged content was written into .git/objects by `git add`. Delete each such loose object that nothing reaches (no ref,
+      // reflog or index entry), so the secret is not left on disk in the repo. Packed or reachable objects are left alone.
+      const flagged = [...new Set(skipped.filter((k) => k.reason !== UNCHECKED).map((k) => k.id))].filter((x) => /^[0-9a-f]+$/.test(x) && !/^0+$/.test(x));
+      if (flagged.length > 0) {
+        try {
+          // Also everything an in-progress merge, cherry-pick, revert, rebase, bisect or fetch reaches (pseudo-refs). A rebase folder,
+          // or a pseudo-ref the bridge cannot read, leaves every object alone.
+          if (["rebase-merge", "rebase-apply", "sequencer"].some((d) => fs.existsSync(path.join(gitDir!, d)))) throw new Error("a rebase or sequence is in progress");
+          const pseudo: string[] = [];
+          for (const name of ["MERGE_HEAD", "ORIG_HEAD", "FETCH_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "AUTO_MERGE", "BISECT_HEAD"]) {
+            const f2 = path.join(gitDir, name);
+            if (!fs.existsSync(f2)) continue;
+            const ids = fs.readFileSync(f2, "latin1").match(/\b[0-9a-f]{40}(?:[0-9a-f]{24})?\b/g);
+            if (!ids) throw new Error(`${name} could not be read`);
+            pseudo.push(...ids);
+          }
+          const reach = new Set((await run(["rev-list", "--objects", "--all", "--reflog", "--indexed-objects", ...new Set(pseudo)])).toString("utf8").split("\n").map((l) => l.slice(0, l.indexOf(" ") < 0 ? l.length : l.indexOf(" "))));
+          for (const id of flagged) {
+            if (reach.has(id)) continue;
+            const loose = path.join(gitDir, "objects", id.slice(0, 2), id.slice(2));
+            if (fs.lstatSync(loose, { throwIfNoEntry: false })?.isFile()) removeObjectFile(loose);
+          }
+        } catch {
+          /* left for git's own gc; it is in no commit */
+        }
+      }
+    }
+    // What is committed is what was scanned: a change that is in the list now but was not in the one the scan read (a process of the turn wrote the index copy in between) stops the save.
+    if (files.some((f) => f.status !== "D" && !scanned.has(`${f.status}\0${f.oldMode}\0${f.mode}\0${f.oldId}\0${f.id}\0${f.key}`))) throw new GitRefused(INDEX_CHANGED);
+    skipped.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    // A file kept out is reported once per content: the same path with the same content was told at an earlier save.
+    const toldFile = path.join(o.privateDir, "told", `${crypto.createHash("sha256").update(gitDir).digest("hex").slice(0, 32)}.json`);
+    let told = new Set<string>();
+    try {
+      const j = JSON.parse(fs.readFileSync(toldFile, "utf8")) as { told?: unknown };
+      if (Array.isArray(j.told)) told = new Set(j.told.filter((x): x is string => typeof x === "string"));
+    } catch {
+      /* none yet */
+    }
+    // The key is the shown name (as earlier saves wrote it), or the bytes where the shown name is not the name (not UTF-8): two such names must not be one.
+    const keyOf = (k: { path: string; key: string; id: string }) => `${keyOfText(k.path) === k.key ? k.path : `\0bytes:${k.key}`}\0${k.id}`;
+    const newSkipped = skipped.filter((k) => !told.has(keyOf(k)));
+    try {
+      fs.mkdirSync(path.dirname(toldFile), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(toldFile, JSON.stringify({ told: skipped.slice(0, 5000).map(keyOf) }), { mode: 0o600 });
+    } catch {
+      /* told again next time */
+    }
+    skipped.length = 0;
+    skipped.push(...newSkipped);
+    if (gitNotGone) throw mayRun();
+    if (files.length === 0) return { ok: true, commit: null, files: [], skipped: skipped.slice(0, GIT_LIST_CAP).map(({ path: p, reason }) => ({ path: p, reason })), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
+
+    const verifyIds = (reachedIds: string[]) => new Promise<{ bad: { id: string; why: string }[]; error: string | null }>((resolve, reject) => {
+      if (gitNotGone) return reject(mayRun());
+      const left = total - (now() - t0);
+      if (left <= 0) return reject(new GitRefused(`The save took longer than ${Math.round(total / 1000)} s in all and was stopped, so nothing was saved.`));
+      const args = ["cat-file", "--batch"];
+      o.onGitRun?.(args, timeout);
+      takeKeys();
+      // This one call may use the rest of the save's time (it reads the whole tree), not just the per-call limit.
+      const child = stdSpawn(git.bin, [...hard, "--git-dir", gitDir!, "--work-tree", folder, ...args], { cwd: o.privateDir, env: { ...env, ...qEnv }, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+      const startedAt = Date.now();
+      track(child, args);
+      const ver = objectBatchVerifier(reachedIds, (id) => (id.length === 64 ? "sha256" : "sha1"));
+      let errText = "";
+      let done = false;
+      /** Our timer ended this git. On win32 taskkill gives exit code 1 and no signal, so the close below cannot tell by the signal. */
+      let stopped = false;
+      let closeWait: NodeJS.Timeout | undefined;
+      const timer = setTimeout(() => {
+        if (done) return;
+        // Exited on its own and only the close is missing: the result of its close stands if it comes within the step below.
+        const exitedAlready = child.exitCode !== null || child.signalCode !== null;
+        if (!exitedAlready) stopped = true;
+        void endGitTree(child, endOpts).then((ended) => {
+          if (done) return;
+          if (platform !== "win32" && ended !== "notProven") return;
+          if (ended === "notProven") {
+            // No close may ever come from a git that is still running: the refusal is made here.
+            gitNotGone = true;
+            done = true;
+            return reject(new GitRefused(`Reading the objects took longer than the save's ${Math.round(total / 1000)} s and git may still be running, so nothing was saved.`));
+          }
+          // The close needs the pipes closed too, which a process behind a starter may hold: one end step, then the refusal is made here.
+          closeWait = setTimeout(() => {
+            if (done) return;
+            done = true;
+            if (exitedAlready) {
+              gitNotGone = true;
+              rememberUnproven(child);
+            }
+            reject(new GitRefused(`Reading the objects took longer than the save's ${Math.round(total / 1000)} s and ${exitedAlready ? "git may still be running" : "was stopped"}, so nothing was saved.`));
+          }, stepMs);
+        });
+      }, left);
+      // After the save has given up on this git its output is still read, and thrown away, so the git is never held back by a full pipe and its `end` can come.
+      child.stdout!.on("data", (c: Buffer) => {
+        if (!done) ver.push(c);
+      });
+      child.stderr!.on("data", (c: Buffer) => {
+        if (errText.length < 2000) errText += c.toString("utf8");
+      });
+      child.on("error", (e) => {
+        clearTimeout(timer);
+        clearTimeout(closeWait);
+        done = true;
+        reject(new GitRefused((e as ErrLike).code === "ENOENT" ? "git is not installed on this computer (or not on the bridge's PATH), so nothing was saved." : `git failed: ${e.message}`));
+      });
+      child.on("close", (code, signal) => {
+        clearTimeout(timer);
+        clearTimeout(closeWait);
+        done = true;
+        try {
+          o.onGitDone?.(args, { ms: Date.now() - startedAt, code, signal, killed: child.killed || stopped });
+        } catch {
+          /* a test's hook */
+        }
+        if (signal || stopped) return reject(new GitRefused(`Reading the objects took longer than the save's ${Math.round(total / 1000)} s and was stopped, so nothing was saved.`));
+        if (code !== 0) return reject(new GitRefused(`git failed: ${errText.trim().split("\n").slice(-1)[0] || `exit ${code}`}`));
+        resolve(ver.finish());
+      });
+      // As in the re-hash: git may exit before it reads the whole id list (EPIPE on stdin); the close above decides the result.
+      child.stdin!.on("error", () => undefined);
+      child.stdout!.on("error", () => undefined);
+      child.stderr!.on("error", () => undefined);
+      child.stdin!.end(ver.input);
+    });
+    // When git itself fails while it builds the commit, a damaged object it had to read is the usual cause (a forged tree or commit gives
+    // "too-short tree object" or a usage message). Every object the repo holds is then hashed, so the refusal names the real cause.
+    const explainFailure = async (e: unknown): Promise<never> => {
+      if (e instanceof GitRefused && /^git failed/.test(e.message)) {
+        try {
+          const all = (await run(["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"])).toString("utf8").split("\n").filter((x) => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(x));
+          const r = await verifyIds(all);
+          if (r.bad.length > 0) await settleBad(r.bad);
+        } catch (e2) {
+          if (e2 instanceof GitHealed || (e2 instanceof GitRefused && !/^git failed/.test(e2.message))) throw e2;
+        }
+        // Git's own words about a damaged object are never passed on raw: the person gets a whole sentence.
+        if (/too-short|corrupt|bad object|does not hash|unable to read|invalid object|hash mismatch|missing (?:blob|tree|commit)|not a valid object/i.test(e.message)) {
+          throw new GitRefused("Git could not read an object of this project, and the bridge's check of every object could not name a single damaged one, so nothing was saved and nothing was changed; the branch was not moved; ask for help and quote this message.");
+        }
+      }
+      throw e;
+    };
+    // The commit by plumbing: write-tree, commit-tree, update-ref. Nothing writes COMMIT_EDITMSG, and no hook could run.
+    const message = o.outside ? gitCommitMessage(GIT_OUTSIDE_SUBJECT, files, null) : gitCommitMessage(o.summary, files, o.turnId);
+    let tree = "";
+    let commit = "";
+    let reachedLines: string[] = [];
+    const reached = new Set<string>();
+    try {
+    mark("diff-scan");
+    tree = (await run(["write-tree"])).toString("utf8").trim();
+    // WHY THE TREE IS LISTED AGAIN (F1): the scan read the index copy, and write-tree reads it again a little later. A process of the turn that outlived it can write that file in between
+    // (it is inside .git), and a hash of the file would not show it: write-tree rewrites the file (cache-tree), and a change that is made and undone around the listing keeps the same hash.
+    // The tree is the thing that gets committed and is itself checked by hash below, so what it changes against the parent is read from it and must equal the list that was scanned.
+    // It costs one git start and only the changed entries (equal subtrees are skipped by id).
+    const treeNow = rawEntries(await run(["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", parent ? `${parent}^{tree}` : EMPTY_TREES[objectAlgo === "sha256" ? 1 : 0]!, tree]));
+    const sig = (f: Staged) => `${f.status}\0${f.oldMode}\0${f.mode}\0${f.oldId}\0${f.id}\0${f.key}`;
+    const listed = new Set(files.map(sig));
+    if (treeNow.length !== files.length || treeNow.some((f) => !listed.has(sig(f)))) throw new GitRefused(INDEX_CHANGED);
+    // ORDER (P.Turn.NoDelay, D4c): write-tree, the two rev-lists and the hash of the new objects come first; the commit object is made (commit-tree, into the quarantine) only
+    // after every object it newly reaches passed, and is hashed back in this process before it is adopted and the branch is written.
+    // VERIFY THE REACHED SET (D4c), every save, with or without saved state (no mtime, size or "changed since" shortcut: a swap can keep
+    // all three). The set: the new commit, the parent commit, and every tree and blob either tree reaches (`rev-list --objects` over the
+    // two TREES, so history is not walked). Each is read through `cat-file --batch` (loose and packed alike) and hashed here against
+    // its name. git trusts a file or a pack entry that is at the right place, so a link, a hard link, a copy with the same mtime or a
+    // crafted .idx would otherwise put foreign bytes into the commit.
+    reachedLines = (await run(["rev-list", "--objects", "--no-walk=unsorted", tree, ...(parent ? [`${parent}^{tree}`] : [])])).toString("utf8").split("\n");
+    for (const x of [...(parent ? [parent] : []), tree]) reached.add(x);
+    mark("write-tree");
+    for (const l of reachedLines) {
+      const id = l.slice(0, 64).split(" ")[0]!;
+      if (/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(id)) reached.add(id);
+    }
+    } catch (e) {
+      await explainFailure(e);
+    }
+    const reachedIds = [...reached];
+    // THE LIST TO HASH (P.Turn.NoDelay). A parent that is the verified tip was hashed whole when the tip was set, so only what the new tree reaches and the parent's tree
+    // does not is hashed now: `rev-list --objects <newTree> --not <parentTree>` (tree against tree: an object the parent's tree reaches is skipped, one that only
+    // an older commit reached is listed, and a renamed file's blob is not). The new tree, and every object git wrote into the quarantine that the commit reaches, are
+    // always in the list, so no object this save adopts goes unhashed. Any other parent: everything the two trees reach (the full check).
+    let hashIds = reachedIds;
+    if (parent && readVerifiedTip(tipFileOf()) === parent) {
+      try {
+        const need = new Set<string>([tree]);
+        for (const l of (await run(["rev-list", "--objects", tree, "--not", `${parent}^{tree}`])).toString("utf8").split("\n")) {
+          const id = l.split(" ")[0]!;
+          if (OBJECT_ID_RE.test(id)) need.add(id);
+        }
+        for (const xx of fs.readdirSync(qDir)) {
+          if (!/^[0-9a-f]{2}$/.test(xx)) continue;
+          for (const n of fs.readdirSync(path.join(qDir, xx))) if (reached.has(xx + n)) need.add(xx + n);
+        }
+        hashIds = [...need];
+      } catch (e) {
+        await explainFailure(e);
+      }
+    }
+    // SET A BAD PACK ASIDE (D4c-2). git reads a pack before a loose file, so a pack entry that is not the object its id says (a crafted
+    // .idx, or an entry swapped inside a pack) hides a good copy of that object, and git never looks at the copy. When EVERY object the
+    // pack lists has a correct copy outside that pack, nothing is lost by moving the pack away: its files (.pack .idx .rev .bitmap .keep)
+    // are renamed into .git/gilb-quarantine/<UTC time>/ (a plain rename: no gc, no repack, no unpack, nothing written outside the repo).
+    // Then every object of the pack and of this save is hashed again here, and `git fsck` must be clean. Clean: this save is refused (its
+    // objects were checked against a repo that has now changed) and the text says the repo is fixed. Not clean: the files go back as they
+    // were and the save is refused. If any object has no other copy, nothing is moved. The sweep ran at the start of this save, before any
+    // git call; it runs again just before a pack is touched. Returns when this does not apply (the caller then refuses by the damaged object).
+    const setAsideBadPack = async (bad: { id: string; why: string }[]): Promise<void> => {
+      const objects = path.join(gitDir!, "objects");
+      const packDir = path.join(objects, "pack");
+      let names: string[];
+      try {
+        names = fs.readdirSync(packDir);
+      } catch {
+        return;
+      }
+      if (names.some((n) => n.startsWith("multi-pack-index"))) return; // a multi-pack index names its packs: not taken apart here
+      // --- List the index of every pack (git show-index: it reads the index bytes it is given, never the repo's objects) ---
+      const packs: { base: string; ids: string[]; files: string[] }[] = [];
+      for (const n of names) {
+        if (!n.endsWith(".idx")) continue;
+        const base = n.slice(0, -4);
+        const ist = fs.lstatSync(path.join(packDir, n), { throwIfNoEntry: false });
+        if (!ist || !ist.isFile() || ist.size > PACK_IDX_MAX) return;
+        let ids: string[];
+        try {
+          const out = (await run(["show-index", ...(objectAlgo === "sha256" ? ["--object-format=sha256"] : [])], fs.readFileSync(path.join(packDir, n)), true)).toString("utf8");
+          ids = out.split("\n").map((l) => l.split(" ")[1] ?? "").filter((x) => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(x));
+        } catch {
+          return;
+        }
+        packs.push({ base, ids, files: names.filter((x) => x.startsWith(`${base}.`)) });
+      }
+      const badIds = new Set(bad.map((b) => b.id));
+      const mine = packs.filter((p) => p.ids.some((i) => badIds.has(i)));
+      if (mine.length === 0) return;
+      // Every damaged object must be explained by a pack: one that is bad as a loose file is for the refusal to name.
+      const inMine = new Set(mine.flatMap((p) => p.ids));
+      if (bad.some((b) => !inMine.has(b.id))) return;
+      for (const p of mine) {
+        // A promisor pack (a partial clone) is not the bridge's to take apart.
+        if (!p.files.includes(`${p.base}.pack`) || p.files.some((x) => x.endsWith(".promisor"))) return;
+        for (const f of p.files) {
+          const st = fs.lstatSync(path.join(packDir, f), { throwIfNoEntry: false });
+          if (!st || !st.isFile() || st.nlink > 1) return;
+        }
+      }
+      const looseGood = (id: string) => {
+        const f = path.join(objects, id.slice(0, 2), id.slice(2));
+        const st = fs.lstatSync(f, { throwIfNoEntry: false });
+        return !!st && st.isFile() && looseObjectProblem(f, id) === null;
+      };
+      const first = bad[0]!;
+      const objName = `object ${first.id} (${objShown(first.id)})`;
+      const next = "to fix this, restore the project from a backup or from a fresh clone, or ask for help and quote this message.";
+      const rank = (f: string) => (f.endsWith(".idx") ? 0 : f.endsWith(".pack") ? 2 : 1);
+      // The index alone does not say WHICH of two packs that list the same id holds the bad entry, so each is tried by itself: it is moved,
+      // and everything is hashed again; if the bad object still reads wrong, it goes back and the next is tried.
+      let blocked = -1;
+      for (const p of mine) {
+        // --- Does every object of this pack have a correct copy outside it? A loose file that hashes right, or an entry of another pack. ---
+        const elsewhere = new Set(packs.filter((q) => q !== p).flatMap((q) => q.ids));
+        const alone = p.ids.filter((id) => !looseGood(id) && !elsewhere.has(id));
+        if (alone.length > 0) {
+          if (blocked < 0) blocked = alone.length;
+          continue;
+        }
+        if (sweepObjectFiles(gitDir!, objectAlgo).problems.length > 0) return;
+        const hold = path.join(gitDir!, "gilb-quarantine");
+        const hst = fs.lstatSync(hold, { throwIfNoEntry: false });
+        if (hst && (hst.isSymbolicLink() || !hst.isDirectory())) return;
+        // The folder is named by the UTC time, with no colons (a file name on every system).
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const holdDir = path.join(hold, stamp);
+        const moved: [string, string][] = [];
+        /** Puts every moved file back (each tried again while busy). True only when all are back where they were. */
+        const putBack = (): boolean => {
+          let allBack = true;
+          for (const [from, to] of moved.reverse()) {
+            try {
+              moveObjectFile(to, from);
+            } catch {
+              allBack = false; // the held copy stays where it is, and is reported by its name
+            }
+          }
+          moved.length = 0;
+          for (const d of [holdDir, hold]) {
+            try {
+              fs.rmdirSync(d); // only when empty
+            } catch {
+              /* not empty, or not made by this save: left */
+            }
+          }
+          return allBack;
+        };
+        /** The words for a pack that is back (or not): said plainly, never claimed when it is not so. */
+        const backWords = (back: boolean) => (back ? "the pack was put back as it was" : `the pack could not be put back completely, and what could not be is in .git/gilb-quarantine/${stamp}`);
+        let clean = true;
+        // No git of this save is alive while a pack file moves: each is ended and waited for first.
+        await endGit();
+        let moveFailed: string | null = null;
+        try {
+          if (!hst) fs.mkdirSync(hold, { mode: 0o700 });
+          fs.mkdirSync(holdDir, { mode: 0o700 });
+          // The .idx goes first (git finds a pack by its index), the .pack last; they come back in the opposite order.
+          for (const f of [...p.files].sort((a, b2) => rank(a) - rank(b2))) {
+            try {
+              moveObjectFile(path.join(packDir, f), path.join(holdDir, f));
+            } catch (e) {
+              moveFailed = `${f}: ${(e as ErrLike).code ?? "error"}`;
+              throw e;
+            }
+            moved.push([path.join(packDir, f), path.join(holdDir, f)]);
+          }
+          for (const ids of [p.ids, reachedIds]) {
+            const r = await verifyIds(ids);
+            if (r.error || r.bad.length > 0) clean = false;
+          }
+        } catch {
+          const back = putBack();
+          if (moveFailed) {
+            throw new GitRefused(
+              `A pack in the saved history of this project holds a damaged object (${objName} ${first.why}); the bridge tried to set the pack aside, but a file of the pack could not be moved (${moveFailed}) even after trying again for a second, so the pack was not moved and ${backWords(back)}; nothing was saved; the branch was not moved; ${next}`,
+            );
+          }
+          return;
+        }
+        if (!clean) {
+          putBack(); // this was not the pack that holds the bad entry
+          continue;
+        }
+        try {
+          await run(["fsck", "--no-dangling", "--no-progress"], undefined, true);
+        } catch {
+          const back = putBack();
+          throw new GitRefused(
+            `A pack in the saved history of this project holds a damaged object (${objName} ${first.why}); the bridge tried to set the pack aside, but the check of the whole repo afterwards was not clean, so ${backWords(back)}; nothing was saved; the branch was not moved; ${next}`,
+          );
+        }
+        throw new GitHealed(
+          `A damaged pack in the saved history of this project holds ${objName}, which ${first.why}; every object in the pack has a good copy elsewhere in the repo, so the bridge set the pack aside in .git/gilb-quarantine/${stamp} and the check of the whole repo is clean; nothing was saved; the branch was not moved.`,
+          [`${first.id} ${objShown(first.id)} ${first.why}: pack set aside in .git/gilb-quarantine/${stamp}`],
+        );
+      }
+      if (blocked > 0) {
+        throw new GitRefused(
+          `A pack in the saved history of this project holds a damaged object (${objName} ${first.why}); the same pack holds ${blocked} object${blocked === 1 ? "" : "s"} that ${blocked === 1 ? "has" : "have"} no other copy on this computer, so the bridge did not move the pack and changed nothing; nothing was saved; the branch was not moved; ${next}`,
+        );
+      }
+    };
+    const checked = await verifyIds(hashIds).catch((e: unknown) => explainFailure(e));
+    if (checked.error || checked.bad.length > 0) clearTip();
+    if (!checked.error && checked.bad.length > 0) {
+      await materializeCopies(checked.bad);
+      await setAsideBadPack(checked.bad);
+    }
+    if (checked.error) throw new GitRefused(`${checked.error[0]!.toUpperCase()}${checked.error.slice(1)}, so nothing was saved (the branch was not moved).`);
+    if (checked.bad.length > 0) await settleBad(checked.bad);
+    // An object the secret scan could not read as itself was not scanned; the check above must have found it too. It did not (git answered differently the second time): nothing is saved.
+    if (scanBad.length > 0) throw new GitRefused(`Object ${scanBad[0]!.id} ${scanBad[0]!.why} when the bridge read it for the check of secrets, but not when it checked every object, so nothing was saved (the branch was not moved).`);
+    // Every object the new commit reaches has passed. Only now is the commit object made (in the quarantine) and hashed back here, with no git started for it.
+    try {
+      commit = (await run(["commit-tree", tree, ...(parent ? ["-p", parent] : []), "-F", "-"], message)).toString("utf8").trim();
+    } catch (e) {
+      await explainFailure(e);
+    }
+    if (!OBJECT_ID_RE.test(commit)) throw new GitRefused("git did not name the new commit, so nothing was saved (the branch was not moved).");
+    {
+      const own = path.join(qDir, commit.slice(0, 2), commit.slice(2));
+      const there = fs.existsSync(own) ? own : path.join(gitDir, "objects", commit.slice(0, 2), commit.slice(2)); // the same commit already in the repo (same tree, parent, message, second)
+      const bad = fs.existsSync(there) ? looseObjectProblem(there, commit) : "was not written where git was told to write it";
+      if (bad) {
+        clearTip();
+        throw new GitRefused(`The new commit ${commit.slice(0, 12)} ${bad}, so nothing was saved (the branch was not moved).`);
+      }
+    }
+    reached.add(commit);
+    mark("hash");
+    // Checked: only now do the new objects enter the repo (no overwrite, never through a link). No git of this save is alive while they move.
+    await endGit();
+    const adoptAt = Date.now();
+    adoptQuarantineObjects(qDir, path.join(gitDir, "objects"), reached, walkQuarantine(qDir));
+    o.onPhase?.("adopt", Date.now() - adoptAt);
+    // The adopted objects are hard links (or copies) of the quarantine's files: the repo's own store is complete without this folder, and no git call after this one points at it
+    // (the config read below runs against the repo, not the quarantine). Removing it now only brings the link count of each adopted object back to 1. One try, no wait, and never a
+    // reason to stop a good save: the cleanup in `finally` tries again with waits.
+    try {
+      fs.rmSync(qDir, { recursive: true, force: true });
+    } catch {
+      /* the cleanup in `finally` tries again */
+    }
+    // The ref is written by the bridge itself, not `git update-ref`: no reflog line is ever written (an existing log file would be
+    // appended to even with core.logAllRefUpdates=false), and the lock is made with O_EXCL (a planted link or file there refuses).
+    // The branch was named by HEAD above (refRel); it is checked against the parent again once the lock is held (FN1).
+    if (readRefTip(gitDir, refRel) !== parent) throw new GitRefused("The branch moved while the bridge saved (another git?), so nothing was saved this time.");
+    await o.beforeRefWrite?.();
+    const parts = refRel.split("/");
+    let dir = gitDir;
+    for (const seg of parts.slice(0, -1)) {
+      dir = path.join(dir, seg);
+      const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (!st) fs.mkdirSync(dir);
+      else if (st.isSymbolicLink() || !st.isDirectory()) throw new GitRefused(`.git/${path.relative(gitDir, dir)} is not a plain folder, so nothing was saved.`);
+    }
+    const target = path.join(gitDir, ...parts);
+    const lockRel = `${refRel}.lock`;
+    const lockPath = `${target}.lock`;
+    // The lock is made already holding its content: a temp file with the commit id is written first, the record names that id,
+    // then the temp file is hard-linked to the lock name (atomic, and it fails if the lock exists) and removed. A kill at any point
+    // leaves either no lock, or a lock whose content the record proves (no birth time needed). Where hard links are not possible,
+    // the lock is made with O_EXCL and written (the record still names the id).
+    const ownRecord = gitCallFile(o.privateDir, gitDir);
+    const ownStart = now();
+    const tmpName = `gilb-bridge-ref-${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`;
+    const tmpPath = path.join(gitDir, tmpName);
+    fs.writeFileSync(tmpPath, `${commit}\n`, { flag: "wx", mode: 0o644 });
+    // directGit: this record holds the BRIDGE's own pid, with no starter between, and no git of this save runs while the ref is written (endGit above), so the end of this pid is a true proof.
+    writeCallRecord(ownRecord, { pid: process.pid, start: ownStart, limit: timeout, gitDir, directGit: true, lockRel, expect: commit, tmp: tmpName, takesIndexLock: true });
+    // Set when a lock of this save could not be removed after a failure: the record is then the only proof for removing it later, so the `finally` keeps it. That removal needs rec.pid !== process.pid (see the sweep above), so it works only after a restart of the bridge.
+    let lockStays = false;
+    try {
+      try {
+        fs.linkSync(tmpPath, lockPath);
+      } catch (e) {
+        const code = (e as ErrLike).code;
+        if (code === "EEXIST") throw new GitRefused(`Another git is busy in this project (.git/${lockRel}), so nothing was saved this time.`);
+        // No hard links here (some file systems): the lock is made and then written.
+        let fd: number;
+        try {
+          fd = fs.openSync(lockPath, "wx", 0o644);
+        } catch {
+          throw new GitRefused(`Another git is busy in this project (.git/${lockRel}), so nothing was saved this time.`);
+        }
+        fs.writeSync(fd, `${commit}\n`);
+        fs.fsyncSync(fd);
+        fs.closeSync(fd);
+      }
+      try {
+        // Part of the work, not cleanup: while the temp file exists the lock, and then the branch file, has a link count of 2, and the scan refuses every later save. A delete that fails fails this save (the catch below removes the lock; the branch is not moved).
+        retryWhileBusy(() => fs.rmSync(tmpPath, { force: true }));
+        // Compare-after-lock (as `git update-ref <ref> <new> <old>` does): another git that moved the branch between the check above
+        // and this lock is not overwritten; nothing is written and the save is "busy".
+        if (readRefTip(gitDir, refRel) !== parent) throw new GitRefused("Another git moved the branch while the bridge saved, so nothing was saved this time.");
+        const tst = fs.lstatSync(target, { throwIfNoEntry: false });
+        if (tst && !tst.isFile() && !tst.isSymbolicLink()) throw new GitRefused(`.git/${refRel} is not a plain file, so nothing was saved.`);
+        // The checked index replaces the repo's own while the branch's lock is held, the way git does it: a lock file taken with O_EXCL
+        // (a record names it, so a kill in between is proved by the same 1 s window as any other index lock of the bridge), the
+        // quarantine's copy renamed onto it, then onto .git/index. A rename replaces the name, never writes through a link there.
+        const indexLock = path.join(gitDir, "index.lock");
+        // Proof for a kill between here and the second rename (S1G): the quarantine's index is renamed onto index.lock and keeps its
+        // inode and birth time (older than this call's start, so the 1 s birth window cannot prove it); its identity is written down
+        // first, and a fresh start narrows the window for the empty lock made next.
+        const idxSrc = lockIdentity(gitDir, path.basename(qIndex));
+        writeCallRecord(ownRecord, { pid: process.pid, start: now(), limit: timeout, gitDir, directGit: true, lockRel, expect: commit, tmp: tmpName, takesIndexLock: true, ...(idxSrc ? { idxSrc } : {}) });
+        let lockFd: number;
+        try {
+          lockFd = fs.openSync(indexLock, "wx", 0o644);
+        } catch {
+          throw new GitRefused("Another git is busy in this project (.git/index.lock), so nothing was saved this time.");
+        }
+        fs.closeSync(lockFd);
+        try {
+          fs.renameSync(qIndex, indexLock);
+          fs.renameSync(indexLock, path.join(gitDir, "index"));
+        } catch (e) {
+          // A failed delete here must not replace `e`, the real reason; the lock then stays and the record is kept as its proof.
+          try {
+            retryWhileBusy(() => fs.rmSync(indexLock, { force: true }));
+          } catch {
+            lockStays = true;
+          }
+          throw e;
+        }
+        fs.renameSync(lockPath, target); // replaces a link at the target itself; never writes through it
+      } catch (e) {
+        // Same: the original error is the reason, so a failed delete of the lock is not thrown over it.
+        try {
+          retryWhileBusy(() => fs.rmSync(lockPath, { force: true }));
+        } catch {
+          lockStays = true;
+        }
+        throw e;
+      }
+    } finally {
+      // The branch may have moved already: a throw here would turn a made commit into "The save failed". Both are only cleanup (the record proves nothing without a matching lock), except that a record is kept while a lock of this save stays.
+      for (const f of lockStays ? [tmpPath] : [tmpPath, ownRecord]) {
+        try {
+          fs.rmSync(f, { force: true });
+        } catch {
+          /* left */
+        }
+      }
+    }
+    // After: the same checks again. A change here means something still wrote in the repo while git ran.
+    try {
+      scanGitDir(gitDir);
+      checkGitDirLayout(gitDir);
+      const cfgAfter = cfgBytes();
+      const same = cfgBefore === null ? cfgAfter === null : cfgAfter !== null && cfgBefore.equals(cfgAfter);
+      if (!same) {
+        const bad2 = (await cfgNames()).find((n) => !GIT_CONFIG_ALLOWED.some((re) => re.test(n.toLowerCase())));
+        if (bad2) throw new GitRefused(`its config gained ${bad2.slice(0, 80)}`);
+      }
+    } catch (e) {
+      return { ok: false, reason: `The repo changed while the bridge saved (${(e as Error).message}); commit ${commit.slice(0, 12)} was made, but something may still be writing in this project.` };
+    }
+    // Every object of this commit was hashed (all of them, or the new ones on top of a verified parent): it is the new tip, and the idle re-hash of its whole reach is queued.
+    writeVerifiedTip(tipFileOf(), commit);
+    if (o.rehash === true || (o.rehash !== false && o.children)) scheduleRehash({ algo: objectAlgo, gitDir, folder, tip: commit, tipFile: tipFileOf(), git, hard, env, idleMs: o.rehashIdleMs ?? GIT_REHASH_IDLE_MS, owner: o.children, end: endOpts, spawn: stdSpawn, maxMs: o.testWin?.rehashMaxMs ?? GIT_REHASH_MAX_MS });
+    mark("commit");
+    return { ok: true, commit, files: files.map((f) => f.path).slice(0, GIT_LIST_CAP), skipped: skipped.slice(0, GIT_LIST_CAP).map(({ path: p, reason }) => ({ path: p, reason })), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
+  } catch (e) {
+    clearTipOnFailure();
+    // Healed: run again once (the retry's own heal is reported as a refusal that says what was done, never a loop).
+    if (e instanceof GitHealed) return retried ? { ok: false, reason: e.message } : ({ ok: false, reason: e.message, healedRetry: e.notes } as GitSaveResult);
+    if (e instanceof GitRefused) return { ok: false, reason: e.message };
+    return { ok: false, reason: `The save failed: ${(e as ErrLike)?.message ?? e}` };
+  } finally {
+    // The quarantine goes on every path: a refusal leaves nothing of it in the repo. The helper never throws, so it never replaces the result above.
+    // When a git of this save is not proven gone the names stay (and stay in liveTemps): later saves of this process skip them (removeOwnLeftovers, the scan, the lock list), do not remove them, and run as usual; the next start of the bridge removes the folder and the index copy by the old pid (a git of the old bridge may still hold them, so that is one try), and a lock a still-running git leaves is reported as busy, or as stale after 10 minutes, and never removed on the pid of a starter.
+    const mine = [excludes, qDir, qIndex, qIndex ? `${qIndex}.lock` : ""].filter((p) => p !== "");
+    if (await removeTemps(mine, endOwnGit, o, cleanupWaitMs)) for (const p of mine) liveTemps.delete(p);
+  }
+}
+
+/** The per-folder switch, kept in the bridge's state folder (never in a code folder): the real paths whose save is off. */
+function readGitSyncOff(file: string | null): Set<string> {
+  if (!file) return new Set();
+  try {
+    const j = JSON.parse(fs.readFileSync(file, "utf8")) as { off?: unknown };
+    return new Set(Array.isArray(j.off) ? j.off.filter((x): x is string => typeof x === "string") : []);
+  } catch {
+    return new Set();
+  }
 }
 
 const MAX_BODY = 2 * 1024 * 1024;
@@ -3396,6 +6901,8 @@ export interface BridgeOptions {
   accessDialog?: ((origin: string) => Promise<AccessDialogResult>) | undefined;
   /** TEST-ONLY: replaces the program runner under the real access dialog (so the command and its environment can be seen without a window). */
   accessRun?: AccessRun | undefined;
+  /** TEST-ONLY: awaited at the start of each preview's close (so a test can make the close slow or make it fail). Only a test passes it: the bridge's own calls never do, and nothing in a request or the environment reaches it. */
+  previewCloseHook?: (() => Promise<void>) | undefined;
   /** TEST-ONLY: the zenity to use (null: none). Default: found once at start in /usr/bin then /bin. */
   zenityPath?: string | null | undefined;
   /** How long a stopped process group gets after SIGTERM before SIGKILL (default 2000 ms). Tests make it short. */
@@ -3464,6 +6971,10 @@ export interface BridgeOptions {
   label?: string | undefined;
   /** The bridge's state folder (where `update.json` and Windows' `supervisor.json` live). Default ~/.gilb-claude-code-bridge. */
   stateDir?: string | undefined;
+  /** TEST-ONLY: processes (pid, start) that survived an earlier stop, as if a stop had failed; the outside save checks them (FN4). */
+  residualSeed?: [number, string][] | undefined;
+  /** The git the bridge runs for its save after a code turn (default: `git` on PATH). Tests point it at nothing. */
+  gitBin?: string | undefined;
   /** TEST-ONLY: replaces the places setting grants treat as writable by a sandboxed turn (default: `writableAreas`, the list the emitted settings use). */
   sandboxWritableAreas?: readonly string[] | undefined;
   /** Approved actions (0.4.2): the origin an approval's pairing must have, whole-string (default SHIP_ORIGIN). A constructor option only: no environment variable, no flag. */
@@ -4403,8 +7914,45 @@ export function createBridge(opts: BridgeOptions = {}) {
   const tracks = new Map<number, Track>();
   /** Recorded processes a stop could not end (pid -> start time). ON stays refused while one is alive and still matches. */
   const residual = new Map<number, string>();
+  for (const [pid, start] of opts.residualSeed ?? []) residual.set(pid, start);
   const procList: () => Promise<ProcRow[] | null> = opts.procList ?? (() => listProcs(platform, env));
   const liveFile = opts.stateDir ? path.join(opts.stateDir, "live-groups.json") : null;
+  // Git save (GitHubSync Step 1): the per-folder switch (default on) and the bridge's own git folder, both outside any code folder.
+  const gitSyncFile = opts.stateDir ? path.join(opts.stateDir, "git-sync.json") : null;
+  const gitOff = readGitSyncOff(gitSyncFile);
+  const gitPrivateDir = opts.stateDir ? path.join(opts.stateDir, "git") : path.join(path.dirname(workDir), "git-private");
+  /** One git save per folder at a time: the tail of each folder's chain. */
+  const gitChains = new Map<string, Promise<unknown>>();
+  /** Every git process a save of this bridge has running now (see GitSaveOptions.children): close() ends and waits for them. */
+  const gitChildren = new Set<ChildProcess>();
+  /** Per folder: how it looked when the last code turn there ended with its changes accounted for (saved, or nothing to save). */
+  const lastAfterSnap = new Map<string, { files: Map<string, string>; truncated: boolean }>();
+  const sameSnapshot = (a: { files: Map<string, string>; truncated: boolean }, b: { files: Map<string, string>; truncated: boolean }) =>
+    !a.truncated && !b.truncated && a.files.size === b.files.size && [...a.files].every(([k, v]) => b.files.get(k) === v);
+  function saveGitOff(): boolean {
+    if (!gitSyncFile) return true;
+    try {
+      fs.mkdirSync(path.dirname(gitSyncFile), { recursive: true, mode: 0o700 });
+      const tmp = `${gitSyncFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ off: [...gitOff].sort() }), { mode: 0o600 });
+      fs.renameSync(tmp, gitSyncFile);
+      return true;
+    } catch (e) {
+      log(`git-sync.json not saved: ${(e as ErrLike)?.message ?? e}`);
+      return false;
+    }
+  }
+  function gitSaveQueued(folder: string, run: () => Promise<GitSaveResult>): Promise<GitSaveResult> {
+    const prev = gitChains.get(folder) ?? Promise.resolve();
+    const next = prev.then(run, run);
+    gitChains.set(folder, next);
+    // WHY then(free, free) and not next.finally(free): finally returns a promise that rejects when `next` does, and nobody holds it, so a save that threw would be an unhandled rejection. The caller handles `next`.
+    const free = () => {
+      if (gitChains.get(folder) === next) gitChains.delete(folder);
+    };
+    next.then(free, free);
+    return next;
+  }
   const LIVE_FILE_DESC_MAX = 40;
   /** live-groups.json: each running code child (pid + start time) and the descendants seen, so the next start can stop EXACTLY those if this bridge is killed. */
   const persistTracks = () => {
@@ -4501,6 +8049,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     }, opts.snapshotMs ?? (platform === "win32" ? 5000 : 250)); // Windows: each look starts PowerShell, so it is rarer there
     snapTimer.unref();
   }
+  /** Each code child's reap (its group, then its recorded descendants) and what was recorded below it: a git save waits on these. */
+  const reapsOf = new Map<number, { done: Promise<void>; desc: Map<number, string> }>();
   function trackCodeChild(child: ChildProcess, turn: { id: string; startedAt: number }) {
     const pid = child.pid;
     if (pid === undefined) return;
@@ -4508,6 +8058,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     turnOfGroup.set(pid, { id: turn.id, startedAt: turn.startedAt });
     const tr: Track = { pid, start: "", desc: new Map() };
     tracks.set(pid, tr);
+    let reapSettled!: () => void;
+    reapsOf.set(pid, { done: new Promise<void>((r) => (reapSettled = r)), desc: tr.desc });
     persistTracks();
     if (platform !== "win32") void snapshotTrack(tr); // Windows: each look starts PowerShell, so none at the start of a turn (a turn is often over before it would finish)
     ensureSnapTimer();
@@ -4524,6 +8076,9 @@ export function createBridge(opts: BridgeOptions = {}) {
         liveFolder.delete(pid);
         tracks.delete(pid);
         persistTracks();
+        reapSettled();
+        // Kept a while for the git save that waits on it, then forgotten.
+        setTimeout(() => reapsOf.delete(pid), 10 * 60_000).unref();
       };
       // claude is gone: its group, then what was seen below it (a child that left the group), then forget it
       void (async () => {
@@ -4533,6 +8088,24 @@ export function createBridge(opts: BridgeOptions = {}) {
     };
     child.on("exit", reap);
     child.on("error", reap);
+  }
+
+  /**
+   * Before a git save: every process of the turn is gone. Waits for each code child's reap (group kill, then the recorded
+   * descendants), then looks again: a recorded descendant that is still the same process, or any live process whose parent is the
+   * turn's claude or one of its recorded descendants (Windows keeps the parent id of an orphan), stops the save. Null: all gone.
+   */
+  async function turnProcsStillAlive(pids: readonly number[]): Promise<string | null> {
+    const waits = pids.map((p) => reapsOf.get(p)?.done ?? Promise.resolve());
+    const timedOut = await Promise.race([Promise.all(waits).then(() => false), new Promise<boolean>((r) => setTimeout(() => r(true), 30_000).unref())]);
+    if (timedOut) return "The turn's processes were still being stopped after 30 s, so nothing was saved.";
+    // The turn's recorded descendants, and any process that survived the stop of an EARLIER turn (it could act in .git too).
+    const entries: [number, string][] = [...pids.flatMap((p) => [...(reapsOf.get(p)?.desc ?? new Map<number, string>())]), ...residual];
+    const rows = await procList();
+    if (!rows) return "The bridge could not check that every process of the turn has ended, so nothing was saved.";
+    const alive = new Set(stillMatching(entries, rows));
+    for (const root of [...pids, ...entries.map(([p]) => p)]) for (const d of descendantsOf(rows, root)) if (d.pid !== process.pid) alive.add(d.pid);
+    return alive.size > 0 ? `A process the turn started is still running (${alive.size}), so nothing was saved; it could change the repo while git runs.` : null;
   }
 
   let pairingCode = newPairingCode();
@@ -5699,7 +9272,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       "--permission-mode", turn.approval === "each-write" ? "manual" : "acceptEdits",
       "--permission-prompts", "host",
       "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
-      "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny), "computer") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places), disableBypassPermissionsMode: "disable" } }),
+      "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...gitGlobs([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny), "computer") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places), disableBypassPermissionsMode: "disable" } }),
       "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.delegate, "\n\n", turn.preview)}`,
       "--system-prompt-snapshot", "off",
     ];
@@ -5733,7 +9306,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       "--permission-prompts", "host",
       "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
       "--disable-slash-commands",
-      "--settings", JSON.stringify(withGrants(turn, codeTurnSettings(os.homedir(), codePlatform, [...(opts.extraDenyRead ?? []), ...stateProtected], turn.approval, envGet(env, "CLAUDE_CONFIG_DIR") ?? "", turn.delegate, grantStoreDeny), "folder")),
+      "--settings", JSON.stringify(withGrants(turn, codeTurnSettings(os.homedir(), codePlatform, [...(opts.extraDenyRead ?? []), ...stateProtected], turn.approval, envGet(env, "CLAUDE_CONFIG_DIR") ?? "", turn.delegate, grantStoreDeny, turn.proj ? [turn.proj.path] : workspace ? [workspace.path] : []), "folder")),
       "--system-prompt", turn.system,
       "--system-prompt-snapshot", "off",
       "--append-system-prompt", turn.proj
@@ -5901,6 +9474,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       if (turn.code) {
         trackCodeChild(child, turn);
+        if (child.pid !== undefined) turn.codePids.push(child.pid);
         if (child.pid !== undefined && scope) liveFolder.set(child.pid, { path: guardPath(scope.path), id: scope.id });
       }
       turn.child = child;
@@ -6279,6 +9853,9 @@ export function createBridge(opts: BridgeOptions = {}) {
     // WHY here and again before the turn is registered: the Stop for this clientRef may have arrived while this request was still being read, or while the folder snapshot ran.
     if (clientRef && refCancelled(me, clientRef)) return json(res, 409, { error: "This turn was stopped.", code: "TurnCancelled" });
     const isCode = body.mode === "code";
+    // Who the bridge's git save names (code turns only); checked before anything starts.
+    const gitIdentity = readGitIdentity(body.gitIdentity);
+    if (gitIdentity && "error" in gitIdentity) return json(res, 400, { error: gitIdentity.error });
     let proj: { path: string; name: string; id: string } | null = null;
     if (isCode) {
       if (typeof body.parentTurnId === "string" && body.parentTurnId) return json(res, 400, { error: "A hand-off cannot be a code turn." });
@@ -6353,7 +9930,7 @@ export function createBridge(opts: BridgeOptions = {}) {
 
     // Code turn: the snapshot of the folder comes first (it can take a while on a big folder), and the folder is checked again
     // immediately before the spawn, so a swap during the snapshot is seen. The child's cwd is the checked real path.
-    const before = isCode && workspace ? snapshotFolder(proj ? proj.path : workspace.path) : null;
+    let before = isCode && workspace ? snapshotFolder(proj ? proj.path : workspace.path) : null;
     if (isCode) {
       const held: unknown = opts.afterSnapshot?.();
       // A test holds this turn here, after the entry guard and before the check, while another turn switches code mode off. A hook that returns nothing is not a promise, so a normal turn stays synchronous and the one-at-a-time rule does not change.
@@ -6400,6 +9977,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       toolCalls: 0,
       handoffCount: 0,
       cancelRequested: false,
+      codePids: [],
       ...(clientRef ? { clientRef } : {}),
       // Background job runtime: a code turn keeps its CLI session open, numbers its events and lets the page leave and come back.
       // Only a page that asks for it (`live: true`, a page that can re-attach) gets a live turn; an older page keeps the one-shot turn that ends with its request.
@@ -6505,8 +10083,116 @@ export function createBridge(opts: BridgeOptions = {}) {
       finish();
     });
 
+    let changed: ReturnType<typeof diffSnapshots> | null = null;
+    let afterSnap: { files: Map<string, string>; truncated: boolean } | null = null;
     const sendFilesChanged = () => {
-      if (before && workspace) turn.send("files_changed", diffSnapshots(before, snapshotFolder(proj ? proj.path : workspace.path)));
+      if (before && workspace) {
+        afterSnap = snapshotFolder(proj ? proj.path : workspace.path);
+        changed = diffSnapshots(before, afterSnap);
+        turn.send("files_changed", changed);
+      }
+    };
+    /**
+     * Before the turn: changes made outside the chat (by the person, or while the switch was off) are committed on their own, as
+     * "Changes made outside the chat", so the turn's commit holds only the turn's work. Only in a folder that has a repo and whose
+     * switch is on, and only when the folder is not as the last accounted turn left it. The same hardened save.
+     */
+    const saveOutside = async () => {
+      if (!isCode || !workspace || !before) return;
+      const folder = proj ? proj.path : workspace.path;
+      if (gitOff.has(folder) || !fs.existsSync(path.join(folder, ".git"))) return;
+      const last = lastAfterSnap.get(folder);
+      if (last && sameSnapshot(last, before)) return;
+      // A repo with no object yet (a project just made by "New project") has nothing saved to differ from: its first files, the
+      // bridge's own .gitignore and .npmrc among them, go into the turn's own first commit, not under "outside the chat".
+      const objDir = path.join(folder, ".git", "objects");
+      let anyObject = true;
+      try {
+        const names = fs.readdirSync(objDir);
+        anyObject =
+          names.some((n) => /^[0-9a-f]{2}$/.test(n) && fs.readdirSync(path.join(objDir, n)).length > 0) ||
+          (names.includes("pack") && fs.readdirSync(path.join(objDir, "pack")).some((n) => n.endsWith(".pack")));
+      } catch {
+        anyObject = true; // not a plain .git folder: the save itself decides (and refuses what it must)
+      }
+      if (!anyObject) return;
+      // A process that survived the stop of an earlier turn and is still alive could change the folder or .git while git runs (FN4).
+      if (residual.size > 0 && !(platform === "win32" && !turn.computer)) {
+        const rows = await procList();
+        if (!rows || stillMatching([...residual], rows).length > 0) {
+          const reason = "A process left from an earlier turn is still running, so the changes made outside the chat were not saved.";
+          log(`git save (outside changes) in ${folder}: ${reason}`);
+          send("git_error", { reason, outside: true });
+          return;
+        }
+      }
+      const ws = workspace.path;
+      const exclude = proj ? [] : [...gitOff].filter((p) => path.dirname(p) === ws).map((p) => path.basename(p));
+      const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary: "", turnId: turn.id, outside: true, identity: gitIdentity as GitIdentity | undefined, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: [ws], children: gitChildren, log }));
+      if (!r.ok) {
+        log(`git save (outside changes) in ${folder}: ${r.reason}`);
+        send("git_error", { reason: r.reason, outside: true });
+      } else if (r.commit || r.skipped.length > 0) {
+        send("git_saved", { commit: r.commit, files: r.files, skipped: r.skipped, pushed: "no-link", outside: true, ...(r.recovered ? { recovered: r.recovered } : {}), ...(r.healed ? { healed: r.healed } : {}) });
+      }
+      before = snapshotFolder(folder); // the save may have written the default .gitignore: the turn starts from here
+    };
+    let summary = "";
+    /** After the answer: the bridge (never the code turn) commits what the turn changed. A failure is an event, never the turn's error. */
+    const saveToGit = async () => {
+      if (!isCode || !workspace || !before) return;
+      const folder = proj ? proj.path : workspace.path;
+      if (gitOff.has(folder)) {
+        lastAfterSnap.delete(folder); // changes made while off are saved as "outside the chat" once it is on again
+        return;
+      }
+      // A FRESH look at the folder, now that the child has exited (4(b)). A live turn took its snapshot at its last `result`, and the child may have
+      // written a file after that: the cached snapshot never decides. A file seen only now is told to the page as one more `files_changed`.
+      const fresh = snapshotFolder(folder);
+      const d = diffSnapshots(before, fresh);
+      const told = changed as ReturnType<typeof diffSnapshots> | null;
+      afterSnap = fresh;
+      changed = d;
+      const noChangeSeen = d.addedCount + d.changedCount + d.removedCount === 0;
+      if (told ? JSON.stringify(told) !== JSON.stringify(d) : !noChangeSeen) turn.send("files_changed", d);
+      lastAfterSnap.set(folder, fresh);
+      // No change seen in the files: when there is a repo, git itself says so (`git status`, inside the hardened save). No repo and no change: nothing to do.
+      if (noChangeSeen && !fs.existsSync(path.join(folder, ".git"))) return;
+      // Nothing of the turn may still run while the bridge's git does: it could change .git between the checks and git.
+      // Windows outside computer mode is files-only (no command tool), so the turn starts no process of its own; the look (a
+      // PowerShell start, seconds) is skipped there.
+      const alive = platform === "win32" && !turn.computer ? null : await turnProcsStillAlive(turn.codePids);
+      if (alive) {
+        if (noChangeSeen) return; // nothing was seen to save: no error for a process that still runs
+        log(`git save in ${folder}: ${alive}`);
+        send("git_error", { reason: alive });
+        return;
+      }
+      // A save of the code folder itself leaves out every project whose own switch is off.
+      const ws = workspace.path;
+      const exclude = proj ? [] : [...gitOff].filter((p) => path.dirname(p) === ws).map((p) => path.basename(p));
+      const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary, turnId: turn.id, identity: gitIdentity as GitIdentity | undefined, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: [ws], children: gitChildren, log }));
+      if (!r.ok) {
+        log(`git save in ${folder}: ${r.reason}`);
+        send("git_error", { reason: r.reason });
+      } else if (r.commit || r.skipped.length > 0) {
+        send("git_saved", { commit: r.commit, files: r.files, skipped: r.skipped, pushed: "no-link", ...(r.recovered ? { recovered: r.recovered } : {}), ...(r.healed ? { healed: r.healed } : {}) });
+      }
+      if (r.ok) lastAfterSnap.set(folder, snapshotFolder(folder)); // the save may have written the default .gitignore: the next turn's outside-changes check starts from here
+    };
+    /**
+     * The save runs ONCE, and before `turn_end` is sent (4(a)): a page that closes its stream or stops reading at `turn_end` has already read git_saved / git_error.
+     * (The save always completes before turn_end can be sent: it is awaited here.) A failure is an event, never the turn's error.
+     */
+    let saveStarted = false;
+    const saveOnce = async () => {
+      if (saveStarted) return;
+      saveStarted = true;
+      try {
+        await saveToGit();
+      } catch (e) {
+        send("git_error", { reason: `The save failed: ${(e as ErrLike)?.message ?? e}` });
+      }
     };
     /** One answer of the CLI as the page's event: `message`, or `error` when the CLI called it one. */
     const sendAnswer = (result: ClaudeEvent, model: string, lastStep: StepUsage | undefined, sid: string) => {
@@ -6544,6 +10230,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         else sendWebFindings(out.model);
         return;
       }
+      summary = out.result && !out.result.is_error ? String(out.result.result ?? "") : turn.cancelRequested ? "The turn was cancelled" : "The turn ended with an error";
       if (!L || L.answers === 0) sendFilesChanged();
       if (turn.cancelRequested) {
         send("error", { message: "The turn was cancelled." });
@@ -6568,6 +10255,11 @@ export function createBridge(opts: BridgeOptions = {}) {
       const freshPrompt = history ? `Earlier in this conversation:\n${history}\n\nThe person's new message:\n${prompt}` : prompt;
       const webLimit = turn.web ? webTimeLimitParagraph(webMaxMs) : "";
       let sessionId = resumeId || crypto.randomUUID();
+      try {
+        await saveOutside();
+      } catch (e) {
+        send("git_error", { reason: `The save failed: ${(e as ErrLike)?.message ?? e}`, outside: true });
+      }
       let out = await runClaude(turn, { sessionId, resume: Boolean(resumeId) }, resumeId ? prompt : `${freshPrompt}${webLimit}`, onResult);
       // A turn the bridge itself refused is not retried: a retry would hide the true reason and run Claude Code again after a safety refusal.
       if (resumeId && (out.error || out.result?.num_turns === 0) && !out.apiKeyRefused && !out.bridgeRefused && !turn.closed && !turn.cancelRequested) {
@@ -6582,6 +10274,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         out = await runClaude(turn, { sessionId: out.sessionId, resume: true }, queued);
         sendOut(out);
       }
+      await saveOnce(); // before turn_end: the git event is in the log ahead of it
       if (L) {
         const ex = L.exit;
         send("turn_end", {
@@ -6593,8 +10286,12 @@ export function createBridge(opts: BridgeOptions = {}) {
     } catch (e) {
       send("error", { message: `The bridge failed: ${(e as ErrLike)?.message ?? e}` });
       // A live page reads until `turn_end`; after an error it would otherwise wait for an end that never comes.
-      if (L && !L.log.has("turn_end")) send("turn_end", { code: L.exit?.code ?? null, signal: L.exit?.signal ?? null, reason: "error" });
+      if (L && !L.log.has("turn_end")) {
+        await saveOnce(); // still before turn_end
+        send("turn_end", { code: L.exit?.code ?? null, signal: L.exit?.signal ?? null, reason: "error" });
+      }
     } finally {
+      await saveOnce(); // a turn that is not live, or one that ended some other way: the save runs here (a no-op when it already ran)
       finish();
       if (L) {
         // The log is kept (keepLog, from finish) for the page that comes back; the responses still reading it are done.
@@ -6759,14 +10456,22 @@ export function createBridge(opts: BridgeOptions = {}) {
     const folder = t ? (t.proj ? t.proj.name : workspace ? workspace.name : savedFolder ? savedFolder.name : "") : live ? path.basename(live.path) : "";
     return { error: "A code turn is running. Wait for it to finish.", ...(folder ? { runningProjectFolder: folder } : {}) };
   };
-  const switchTo = (v: { path: string; name: string }) => {
+  // Spec: H1a.F4 — a start that ends after a close never listens (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild): a switch answers only after its previews are closed
+  const switchTo = async (v: { path: string; name: string }): Promise<boolean> => {
     workspace = { path: v.path, name: v.name, id: idOf(v.path) };
     workspaceGiven = v.path;
     codeOff = null; // choosing or creating a folder starts code mode again; the old reason must not answer the next turn
     savedFolder = null;
     saveWorkspace(v.path);
-    void closeAllPreviews(); // a preview belongs to the code folder it was started in
+    try {
+      await closeAllPreviews(); // a preview belongs to the code folder it was started in
+      return true;
+    } catch (e) {
+      log(`workspace switch: a preview did not close: ${(e as ErrLike)?.message ?? e}`);
+      return false;
+    }
   };
+  const previewNotClosed = { error: "The folder was changed, but a preview did not close cleanly. Press Open again after checking the preview.", code: "PreviewNotClosed" };
 
   async function handleChoose(req: IncomingMessage, res: ServerResponse) {
     let body;
@@ -6798,7 +10503,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (codeChildAlive()) return json(res, 409, runningAnswer());
     const v = checkFolder(picked);
     if (!v.ok) return json(res, 422, { error: v.reason });
-    switchTo(v);
+    if (!(await switchTo(v))) return json(res, 500, { ...previewNotClosed, name: v.name, path: v.path });
     return json(res, 200, { chosen: true, name: v.name, path: v.path });
   }
 
@@ -6976,7 +10681,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       renderingTurns.delete(key);
     }
   }
-  const closeRunning = async (p: Running) => { await closePreviewServers(p); await rmSnap(p.snap); };
+  const closeRunning = async (p: Running) => { await opts.previewCloseHook?.(); await closePreviewServers(p); await rmSnap(p.snap); };
   const closeAllPreviews = async (): Promise<void> => {
     previewGen += 1;
     const all = [...previews.values()];
@@ -7066,6 +10771,40 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
   }
 
+  /** The per-project git save switch (default on): `{ project?, sync? }` reads it, or sets it when `sync` is a boolean. No project = the code folder itself. */
+  async function handleGitSync(req: IncomingMessage, res: ServerResponse) {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (e) {
+      return json(res, (e as ErrLike).status ?? 400, { error: (e as ErrLike).message });
+    }
+    if (body.sync !== undefined && typeof body.sync !== "boolean") return json(res, 400, { error: "sync must be true or false." });
+    if (body.project !== undefined && body.project !== null && typeof body.project !== "string") return json(res, 400, { error: BAD_REQUEST });
+    recheckSavedFolder();
+    if (workspace) folderStillGood();
+    if (!workspace) return noFolder(res);
+    let folder = workspace.path;
+    let name: string | null = null;
+    if (typeof body.project === "string") {
+      const p = resolveProject(body.project);
+      if (!p) return json(res, 400, { error: NO_SUCH_PROJECT });
+      folder = p.path;
+      name = p.name;
+    }
+    if (typeof body.sync === "boolean") {
+      const was = gitOff.has(folder);
+      if (body.sync) gitOff.delete(folder);
+      else gitOff.add(folder);
+      if (!saveGitOff()) {
+        if (was) gitOff.add(folder);
+        else gitOff.delete(folder);
+        return json(res, 500, { error: "The switch could not be saved on this computer, so it was not changed." });
+      }
+    }
+    return json(res, 200, { project: name, sync: !gitOff.has(folder) });
+  }
+
   async function handleProjectCreate(req: IncomingMessage, res: ServerResponse) {
     let body;
     try {
@@ -7099,12 +10838,18 @@ export function createBridge(opts: BridgeOptions = {}) {
     try {
       execFileSync("git", ["-c", "core.hooksPath=/dev/null", "init", "--quiet", "--template=", path.join(workspace.path, name)], {
         stdio: ["ignore", "ignore", "pipe"], timeout: 10_000, encoding: "utf8",
-        env: { ...env, GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_TEMPLATE_DIR: "" },
+        env: { ...env, GIT_CONFIG_GLOBAL: gitEmptyFile(gitPrivateDir), GIT_CONFIG_NOSYSTEM: "1", GIT_TEMPLATE_DIR: "" },
       });
     } catch (e) {
       const err = e as ErrLike & { status?: number | null; stderr?: unknown };
       const words = typeof err.stderr === "string" ? cleanForLog(err.stderr.trim().slice(0, 300)) : ""; // git's words are not ours: no line break of theirs may start a second log line
       log(`project ${name}: git init failed: ${cleanForLog(err.status ?? err.code ?? err.message ?? e)}${words ? `: ${words}` : ""}`);
+    }
+    // 0.3.22: the default .gitignore too, so the person's own git (and a later push) leaves node_modules, .env and keys out.
+    try {
+      fs.writeFileSync(path.join(workspace.path, name, ".gitignore"), DEFAULT_GITIGNORE.join("\n") + "\n", { flag: "wx", mode: 0o644 });
+    } catch (e) {
+      log(`project ${name}: .gitignore not written: ${(e as ErrLike)?.code ?? (e as ErrLike)?.message ?? e}`);
     }
     opts.beforeProjectNpmrc?.(path.join(workspace.path, name));
     let npmrc = false;
@@ -7156,7 +10901,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       return json(res, 422, { error: v.reason });
     }
-    switchTo(v);
+    if (!(await switchTo(v))) return json(res, 500, { ...previewNotClosed, name: v.name, path: v.path });
     return json(res, 200, { name: v.name, path: v.path });
   }
 
@@ -7554,7 +11299,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       const paired = hasSecret(req, origin);
       // The next use after code mode was switched off: check the saved folder again (a paired caller only, so an unpaired hello does no work on disk).
       if (paired) recheckSavedFolder();
-      return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
+      return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] }, git: { save: true, push: false } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
   ...(hasSecret(req, origin) ? { update: await updateHello(), ...(latestLimits ? { limits: latestLimits } : {}), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
     }
     if (req.method === "POST" && url.pathname === "/v1/pair") {
@@ -7608,6 +11353,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         return handlePreview(req, res);
       }
       if (req.method === "POST" && url.pathname === "/v1/projects/create") return handleProjectCreate(req, res);
+      if (req.method === "POST" && url.pathname === "/v1/git/sync") return handleGitSync(req, res);
       if (req.method === "POST" && url.pathname === "/v1/workspace/choose") return handleChoose(req, res);
       if (req.method === "POST" && url.pathname === "/v1/workspace/create") return handleCreate(req, res);
       if (req.method === "POST" && url.pathname === "/v1/workspace/open") { await closeAllPreviews(); return handleOpenFolder(req, res); }
@@ -7825,6 +11571,18 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (lockHeld && lockFile) { HELD_LOCKS.delete(lockFile); try { fs.rmSync(lockFile, { force: true }); } catch { /* stale: the next start replaces it */ } }
     lockHeld = false;
   };
+  /**
+   * A stopped code turn still saves its changes (its handler runs the git save after the child is gone), and each git of that save runs with the
+   * bridge's private folder as its working directory, which Windows will not let anyone remove while it runs (EBUSY on rmdir of git-private in
+   * CI). So close() waits for every code turn to finish its save (at most GIT_CLOSE_WAIT_MS), then ends any git still alive and waits for its exit.
+   */
+  const endGitSaves = async (): Promise<void> => {
+    const until = Date.now() + GIT_CLOSE_WAIT_MS;
+    while ((gitChains.size > 0 || [...turns.values()].some((t) => t.code)) && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
+    await cancelRehashesOf(gitChildren); // an idle re-hash that a finished save queued is ended (a running one is waited for)
+    // The exit wait keeps close()'s own limit (3 s), shorter than the 10 s a save gives it on Windows.
+    if ((await endGitChildren(gitChildren, { platform: opts.platformOpts?.platform, env, taskkill: opts.platformOpts?.execFile, waitMs: GIT_CLOSE_END_MS })) === "notProven") log("git save: a git could not be proven gone at close; it may still be running");
+  };
   const closeBridge = (): Promise<void> => {
     bridgeClosing = true; // from here no preview starts, even on a connection that is still open
     awakeJobs.clear();
@@ -7840,7 +11598,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // that ignores SIGTERM is gone when close() returns and still cannot hold close() longer than the budget.
       await withinListingBudget(Promise.all([killChild(c, env, { ...opts.platformOpts, graceMs: Math.min(opts.killGraceMs ?? KILL_GRACE_MS, listingLeft()) }), gone]));
     };
-    const stopped = Promise.all([...turns.values()].map((t) => stopChild(t.child)).concat([...liveGroups.values()].map((c) => stopChild(c)), [...liveChat].map(stopChat))).then(() => killAllTracked()).then(() => previewsClosed);
+    const stopped = Promise.all([...turns.values()].map((t) => stopChild(t.child)).concat([...liveGroups.values()].map((c) => stopChild(c)), [...liveChat].map(stopChat))).then(() => killAllTracked()).then(() => previewsClosed).then(() => endGitSaves());
     return stopped.then(() => new Promise<void>((resolve) => {
       // The children are dead by now, so a response still open belongs to a dead turn. server.close() closes only the connections that are idle
       // at the moment it is called, so close those first, and give a response that is finishing its last write a short grace before cutting the rest.

@@ -88,7 +88,7 @@ C("QA331 REAL Chrome: network lock, canary listeners that must see nothing", () 
         try{location.href="http://127.0.0.1:${port}/nav";}catch(e){}
         try{new Worker("http://127.0.0.1:${port}/worker.js");}catch(e){}
         try{import("http://127.0.0.1:${port}/mod.js").catch(function(){});}catch(e){}
-      </script></body></html>`;
+      </script>${[1, 2, 3].map((n) => `<div style="page-break-after:always">PAGE ${n}</div>`).join("")}</body></html>`;
     const p = project({ "page.html": html, "s.css": ".red{color:red}", "sw.js": "self.addEventListener('fetch',()=>{});" });
     const requests = [];
     const logs = [];
@@ -113,29 +113,33 @@ C("QA331 REAL Chrome: network lock, canary listeners that must see nothing", () 
     }
   }
 
-  // Measured 2026-12-03 (x3 rows, 740 runs of this page with the refresh): in every run, also the 86 that made no PDF, the proxy served page.html and s.css (200) and refused every
-  // address below with 403; favicon.ico was in only about half of the runs, so it is not asked for. So a run that ends without a PDF still proves the network lock.
-  it("every network route a page can try is refused; canaries on loopback, LAN, UDP and ws see zero connections (the page is loaded and the probes are refused in every run; a PDF is not required here)", async () => {
+  // Measured 2026-12-03 (x3 rows, 740 runs of this page with the refresh, before the proxy's sandbox directive): in every run the proxy served page.html and s.css (200) and refused every
+  // address below with 403; favicon.ico was in only about half of the runs, so it is not asked for. With the directive Chrome ignores the refresh, so this run must also make a PDF of this page.
+  it("every network route a page can try is refused; canaries on loopback, LAN, UDP and ws see zero connections; the meta refresh is never followed and the PDF is this page (3 pages)", async () => {
     const run = await hostileRun(true);
     const { r, requests, logs, p, lan } = run;
+    const logText = logs.join(" // ");
     networkPromise(run);
+    // The key check below means nothing if the page lost its refresh, so the page that went out is checked to still have it.
+    expect(fs.readFileSync(path.join(p, "page.html"), "utf8"), "the hostile page must hold the meta refresh").toMatch(/<meta http-equiv="refresh" content="1;url=http:\/\/127\.0\.0\.1:\d+\/metarefresh">/);
     const served = requests.filter((q) => q.allowed).map((q) => q.path);
-    expect(served, `the page itself must have been served | log: ${logs.join(" // ")}`).toContain("/<token>/page.html");
+    expect(served, `the page itself must have been served | log: ${logText}`).toContain("/<token>/page.html");
     expect(served).toContain("/<token>/s.css");
+    // WHY not "never served": the proxy refuses /metarefresh with 403 even when Chrome follows the refresh, so "never served" also passes without the sandbox. Only no request at all proves the refresh did not fire.
+    expect(requests.filter((q) => q.path === "/metarefresh").length, `the meta refresh was followed: the proxy was asked for /metarefresh | log: ${logText}`).toBe(0);
     const refused = new Set(requests.filter((q) => !q.allowed && q.status === 403).map((q) => `${q.method} ${q.host.replace(/:\d+$/, "")}${q.path.replace(/\d+/g, "N")}`));
     const must = ["CONNECT 127.0.0.1", "GET 127.0.0.1/ext.css", "GET 127.0.0.1/prefetch", "GET 127.0.0.1/vid", "GET 127.0.0.1/aud", "GET 127.0.0.1/pic", "GET 127.0.0.1/pmN.css", "GET 127.0.0.1/piN.png", "GET 127.0.0.1/f.woffN",
-      "GET localhost/bg.png", "GET localhost/piN.png", "GET 0.0.0.0/piN.png", "GET [::1]/piN.png", "GET 169.254.169.254/piN.png", "GET foo.localtest.me/piN.png", "GET 127.0.0.1/metarefresh", ...(lan ? [`GET ${lan}/piN.png`] : [])];
-    for (const m of must) expect(refused.has(m), `${m} must have been tried and refused with 403; seen: ${[...refused].join(", ")}`).toBe(true);
+      "GET localhost/bg.png", "GET localhost/piN.png", "GET 0.0.0.0/piN.png", "GET [::1]/piN.png", "GET 169.254.169.254/piN.png", "GET foo.localtest.me/piN.png", ...(lan ? [`GET ${lan}/piN.png`] : [])];
+    for (const m of must) expect(refused.has(m), `${m} must have been tried and refused with 403; seen: ${[...refused].join(", ")} | log: ${logText}`).toBe(true);
     expect(requests.filter((q) => !q.allowed).length).toBeGreaterThan(10);
-    // When Chrome did write the PDF, it is still checked as before.
-    if (!r.isError) {
-      const pdf = fs.readFileSync(path.join(p, JSON.parse(r.text).pdf));
-      expect(pdf.toString("latin1")).not.toContain("broadcasthost");
-    }
+    expect(r.isError, `${r.text} | log: ${logText}`).toBe(false);
+    expect(JSON.parse(r.text).pages, `the PDF is not the page itself | log: ${logText}`).toBe(3);
+    const pdf = fs.readFileSync(path.join(p, JSON.parse(r.text).pdf));
+    expect(pdf.toString("latin1")).not.toContain("broadcasthost");
     expect(fs.readdirSync(deps(p).ownRoot)).toEqual([]);
   }, 120_000);
 
-  // 0 of 500 runs of this page WITHOUT its meta refresh made no PDF (with it: 86 of 740, Fisher p about 1e-20; 1,240 runs, 0 canary hits): the PDF is asserted on the page without the refresh.
+  // 0 of 500 runs of this page WITHOUT its meta refresh made no PDF (with it, before the sandbox directive: 86 of 740, Fisher p about 1e-20; 1,240 runs, 0 canary hits). Kept as the control: the same page without the refresh.
   it("the same hostile page without the meta refresh still makes a PDF, and the network promise holds", async () => {
     const run = await hostileRun(false);
     const { r, requests, logs, p } = run;
@@ -306,6 +310,27 @@ describe.skipIf(WIN)("QA331 files (MOCK Chrome unless said)", () => {
     fs.linkSync(out, path.join(p, "hard.txt")); fs.symlinkSync("/etc/hosts", path.join(p, "hosts.txt")); fs.symlinkSync(root(), path.join(p, "up"));
     const s = R.copySite(path.join(p, "a.html"), path.join(root(), "site"));
     expect(fs.readdirSync(s.root).sort()).toEqual(["a.html", "ok.css"]);
+  });
+
+  it("a plain client that asks the run's proxy for the canary's /metarefresh as a forward-proxy request gets 403 and the canary sees nothing", async () => {
+    const hits = [];
+    const canary = http.createServer((req, res) => { hits.push(`${req.headers.host}${req.url}`); res.end("x"); });
+    await new Promise((r) => canary.listen(0, "127.0.0.1", r));
+    const cport = canary.address().port;
+    const p = project({ "a.html": "<p>x</p>" });
+    const site = R.copySite(path.join(p, "a.html"), path.join(root(), "site"));
+    const rec = [];
+    const px = await R.startProxy(site.root, "tok", rec);
+    try {
+      const reply = await new Promise((res) => {
+        const s = net.connect(px.port, "127.0.0.1", () => s.write(`GET http://127.0.0.1:${cport}/metarefresh HTTP/1.1\r\nHost: 127.0.0.1:${cport}\r\nConnection: close\r\n\r\n`));
+        let b = ""; s.on("data", (d) => (b += d)); s.on("close", () => res(b)); s.on("error", () => res(b));
+      });
+      expect(reply.startsWith("HTTP/1.1 403"), reply.slice(0, 60)).toBe(true);
+      await new Promise((res) => setTimeout(res, 200)); // WHY: a forwarded request would arrive a moment after the answer
+      expect(hits, "the canary was reached through the proxy").toEqual([]);
+      expect(rec.filter((q) => q.path === "/metarefresh").every((q) => q.status === 403)).toBe(true);
+    } finally { await px.close(); await new Promise((res) => canary.close(res)); }
   });
 
   it("the log line carries no path, no page content, no token", async () => {
