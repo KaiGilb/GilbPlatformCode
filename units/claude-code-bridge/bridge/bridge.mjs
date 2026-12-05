@@ -13114,7 +13114,8 @@ export const PUSH_QUEUE_MAX_BYTES = 4096;
 const PUSH_LOG_MAX_BYTES = 1024 * 1024;
 const PUSH_CODES = ["auth", "link-broken", "network", "rate-limited", "too-large", "rejected", "unknown"];
 const PUSH_QUEUE_KEYS = ["attempts", "enqueuedAt", "fullName", "lastCode", "nextAttemptAt", "repoId", "sha"];
-const PUSH_QUEUE_TMP = /^push-queue\.json\.tmp-\d+-[0-9a-f]{12}$/;
+/** The end of a temp file's name, after the name of the file it is written for (writePushFile). */
+const PUSH_TMP_TAIL = /^\.tmp-\d+-[0-9a-f]{12}$/;
 const PUSH_BRANCH = /^(?:main|gilb\/sync-\d{4}-\d{2}-\d{2}(?:-[2-9])?)$/;
 /**
  * The folder of one project's push queue and push log: <the bridge's private git folder>/push/<the project's key>. The key is the one the save names a project's own files by
@@ -13167,54 +13168,67 @@ function pushQueueEntryOf(j) {
     return { repoId: e.repoId, fullName: e.fullName, sha: e.sha, enqueuedAt: e.enqueuedAt, attempts: e.attempts, nextAttemptAt: e.nextAttemptAt, lastCode: e.lastCode };
 }
 /**
- * Reads the queue. A file that is not exactly what the bridge writes (a link, not a plain file, more than 4 KB, not JSON, a field too many or of the wrong kind) is HOSTILE:
- * the answer is no entry and a `problem` to log (which never quotes the file). WHY: the entry decides which commit goes to which repository, so a file something else wrote is never half-believed.
- * Never throws.
+ * Reads one small file of a project's push folder (the queue, the link) the careful way, and gives its text. `what` names the file in a `problem` ("push queue").
+ * A link, anything that is not a plain file, and more than 4 KB are a `problem` to log (which never quotes the file); a file that is not there is `absent`. Never throws.
+ * WHY one reader for both files: each decides where the person's code goes, so each gets the same distrust of a file something else may have put there.
  */
-export function readPushQueue(dir) {
-    const file = path.join(dir, PUSH_QUEUE_FILE);
+function readPushFile(dir, name, what) {
+    const file = path.join(dir, name);
     let fd;
     try {
         const dst = fs.lstatSync(dir, { throwIfNoEntry: false });
         if (!dst)
-            return { entry: null };
+            return { absent: true };
         if (!dst.isDirectory())
-            return { entry: null, problem: "the push queue's folder is not a folder" };
+            return { problem: `the ${what}'s folder is not a folder` };
         const st = fs.lstatSync(file, { throwIfNoEntry: false });
         if (!st)
-            return { entry: null };
+            return { absent: true };
         if (st.isSymbolicLink())
-            return { entry: null, problem: "the push queue file is a link" };
+            return { problem: `the ${what} file is a link` };
         if (!st.isFile())
-            return { entry: null, problem: "the push queue file is not a plain file" };
+            return { problem: `the ${what} file is not a plain file` };
         if (st.size > PUSH_QUEUE_MAX_BYTES)
-            return { entry: null, problem: "the push queue file is larger than 4 KB" };
+            return { problem: `the ${what} file is larger than 4 KB` };
         // Opened without following a link and without blocking (a link or a pipe put there after the look above), and judged again by what was opened.
         fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0));
         const now = fs.fstatSync(fd);
         if (!now.isFile() || now.size > PUSH_QUEUE_MAX_BYTES)
-            return { entry: null, problem: "the push queue file is not a plain file of 4 KB or less" };
+            return { problem: `the ${what} file is not a plain file of 4 KB or less` };
         const buf = Buffer.alloc(PUSH_QUEUE_MAX_BYTES + 1);
         const n = fs.readSync(fd, buf, 0, buf.length, 0);
         if (n > PUSH_QUEUE_MAX_BYTES)
-            return { entry: null, problem: "the push queue file is larger than 4 KB" };
-        let j;
-        try {
-            j = JSON.parse(buf.subarray(0, n).toString("utf8"));
-        }
-        catch {
-            return { entry: null, problem: "the push queue file is not JSON" };
-        }
-        const entry = pushQueueEntryOf(j);
-        return entry ? { entry } : { entry: null, problem: "the push queue file does not have the shape the bridge writes" };
+            return { problem: `the ${what} file is larger than 4 KB` };
+        return { text: buf.subarray(0, n).toString("utf8") };
     }
     catch (e) {
-        return { entry: null, problem: `the push queue file could not be read (${String(e?.code ?? "error")})` };
+        return { problem: `the ${what} file could not be read (${String(e?.code ?? "error")})` };
     }
     finally {
         if (fd !== undefined)
             fs.closeSync(fd);
     }
+}
+/**
+ * Reads the queue. A file that is not exactly what the bridge writes (a link, not a plain file, more than 4 KB, not JSON, a field too many or of the wrong kind) is HOSTILE:
+ * the answer is no entry and a `problem` to log (which never quotes the file). WHY: the entry decides which commit goes to which repository, so a file something else wrote is never half-believed.
+ * Never throws.
+ */
+export function readPushQueue(dir) {
+    const r = readPushFile(dir, PUSH_QUEUE_FILE, "push queue");
+    if ("absent" in r)
+        return { entry: null };
+    if ("problem" in r)
+        return { entry: null, problem: r.problem };
+    let j;
+    try {
+        j = JSON.parse(r.text);
+    }
+    catch {
+        return { entry: null, problem: "the push queue file is not JSON" };
+    }
+    const entry = pushQueueEntryOf(j);
+    return entry ? { entry } : { entry: null, problem: "the push queue file does not have the shape the bridge writes" };
 }
 /** The project's push folder, made if needed; throws when something else stands there (a link would lead the queue out of the bridge's private place). */
 function pushDirReady(dir) {
@@ -13223,18 +13237,19 @@ function pushDirReady(dir) {
         throw new Error("The push queue's folder is not a folder.");
 }
 /**
- * Writes the queue so that a kill at any moment leaves either the old file or the new one, whole: a temp file in the same folder (so the rename stays on one disk), synced, then
- * renamed over the queue. A temp file a killed write left is never read as the queue (its name is not the queue's) and is removed here. Throws when the disk refuses.
+ * Writes one file of a project's push folder so that a kill at any moment leaves either the old file or the new one, whole: a temp file in the same folder (so the rename stays on
+ * one disk), synced, then renamed over the file. A temp file a killed write left is never read as the file (its name is not the file's) and is removed here. Throws when the disk refuses.
+ * The queue and the link are both written by this, and by nothing else.
  * @param beforeRename TEST-ONLY: runs between the sync and the rename, so a test can fail the write exactly there.
  */
-function writePushQueue(dir, entry, beforeRename) {
+function writePushFile(dir, name, text, beforeRename) {
     pushDirReady(dir);
+    // `<name>.tmp-<pid>-<12 hex>`: the names this function itself gives, and no other file of the folder.
+    const mine = (n) => n.startsWith(`${name}.tmp-`) && PUSH_TMP_TAIL.test(n.slice(name.length));
     for (const n of fs.readdirSync(dir))
-        if (PUSH_QUEUE_TMP.test(n))
+        if (mine(n))
             fs.rmSync(path.join(dir, n), { force: true, recursive: true });
-    const tmp = path.join(dir, `${PUSH_QUEUE_FILE}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
-    // Field by field, never a spread: nothing a caller's object carries besides these seven reaches the disk.
-    const text = JSON.stringify({ repoId: entry.repoId, fullName: entry.fullName, sha: entry.sha, enqueuedAt: entry.enqueuedAt, attempts: entry.attempts, nextAttemptAt: entry.nextAttemptAt, lastCode: entry.lastCode }) + "\n";
+    const tmp = path.join(dir, `${name}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
     try {
         const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
         try {
@@ -13246,13 +13261,13 @@ function writePushQueue(dir, entry, beforeRename) {
         }
         beforeRename?.();
         // A rename replaces a link itself and never writes through it.
-        retryWhileBusy(() => fs.renameSync(tmp, path.join(dir, PUSH_QUEUE_FILE)));
+        retryWhileBusy(() => fs.renameSync(tmp, path.join(dir, name)));
     }
     catch (e) {
         fs.rmSync(tmp, { force: true });
         throw e;
     }
-    // The new name is in the folder: the folder is synced too, where the system lets a folder be opened (not Windows). Without it the entry is still whole, only possibly the older one after a power cut.
+    // The new name is in the folder: the folder is synced too, where the system lets a folder be opened (not Windows). Without it the file is still whole, only possibly the older one after a power cut.
     try {
         const dfd = fs.openSync(dir, fs.constants.O_RDONLY);
         try {
@@ -13265,6 +13280,12 @@ function writePushQueue(dir, entry, beforeRename) {
     catch {
         /* see above */
     }
+}
+/** Writes the queue (see writePushFile for how). */
+function writePushQueue(dir, entry, beforeRename) {
+    // Field by field, never a spread: nothing a caller's object carries besides these seven reaches the disk.
+    const text = JSON.stringify({ repoId: entry.repoId, fullName: entry.fullName, sha: entry.sha, enqueuedAt: entry.enqueuedAt, attempts: entry.attempts, nextAttemptAt: entry.nextAttemptAt, lastCode: entry.lastCode }) + "\n";
+    writePushFile(dir, PUSH_QUEUE_FILE, text, beforeRename);
 }
 /**
  * Puts a saved commit in the project's queue. One live entry: a newer commit takes the place of the older (it contains it, so one push carries both), with its tries counted from 0
@@ -13333,6 +13354,299 @@ export function appendPushLog(dir, row) {
     finally {
         fs.closeSync(fd);
     }
+}
+export const PUSH_LINK_FILE = "link.json";
+/** The link, when `j` is exactly one: every field of the right kind, no other field, and a `reason` only on a broken one. */
+function pushLinkOf(j) {
+    if (typeof j !== "object" || j === null || Array.isArray(j))
+        return null;
+    const e = j;
+    const keys = Object.keys(e).sort().join(",");
+    if (keys !== "at,fullName,repoId,state" && keys !== "at,fullName,reason,repoId,state")
+        return null;
+    if (!Number.isSafeInteger(e.repoId) || e.repoId <= 0)
+        return null;
+    if (typeof e.fullName !== "string")
+        return null;
+    try {
+        pushRemoteUrl(e.fullName);
+    }
+    catch {
+        return null;
+    }
+    if (typeof e.at !== "number" || !Number.isSafeInteger(e.at) || e.at < 0)
+        return null;
+    if (e.state !== "linked" && e.state !== "broken")
+        return null;
+    if (e.reason !== undefined && (e.state !== "broken" || !PUSH_CODES.includes(e.reason)))
+        return null;
+    return { repoId: e.repoId, fullName: e.fullName, state: e.state, ...(e.reason !== undefined ? { reason: e.reason } : {}), at: e.at };
+}
+/**
+ * Reads a project's link. No file: no link. A file that is not exactly what the bridge writes is treated like the queue's (readPushQueue): no link, and a `problem` to log
+ * that never quotes the file. Never throws.
+ *
+ * @param {string} dir - The project's push folder (pushStateDir)
+ * @returns {{ link: PushLink | null; problem?: string }} The link, or null with the reason a file was not believed
+ */
+export function readPushLink(dir) {
+    const r = readPushFile(dir, PUSH_LINK_FILE, "push link");
+    if ("absent" in r)
+        return { link: null };
+    if ("problem" in r)
+        return { link: null, problem: r.problem };
+    let j;
+    try {
+        j = JSON.parse(r.text);
+    }
+    catch {
+        return { link: null, problem: "the push link file is not JSON" };
+    }
+    const link = pushLinkOf(j);
+    return link ? { link } : { link: null, problem: "the push link file does not have the shape the bridge writes" };
+}
+/**
+ * Writes a project's link, with the queue's own atomic writer (writePushFile). Throws for a link the bridge would not push to, and when the disk refuses.
+ *
+ * @param {string} dir - The project's push folder (pushStateDir)
+ * @param {PushLink} link - The link to keep; any other field of the object is left out
+ * @returns {PushLink} What was written
+ */
+export function writePushLink(dir, link) {
+    // Field by field, never a spread: a token (or anything else) a caller's object carries cannot reach the disk.
+    const checked = pushLinkOf({ repoId: link.repoId, fullName: link.fullName, state: link.state, ...(link.reason !== undefined ? { reason: link.reason } : {}), at: Math.floor(link.at) });
+    if (!checked)
+        throw new Error("This is not a link the bridge can keep.");
+    writePushFile(dir, PUSH_LINK_FILE, JSON.stringify({ repoId: checked.repoId, fullName: checked.fullName, state: checked.state, ...(checked.reason !== undefined ? { reason: checked.reason } : {}), at: checked.at }) + "\n");
+    return checked;
+}
+/** A token is dropped this long before it expires, and one with less life left than this is not taken: one git push (PUSH_TIMEOUT_MS, 2 minutes) that starts with a held token ends while GitHub still accepts it. */
+export const PUSH_TOKEN_EARLY_MS = 5 * 60_000;
+/** The longest life a token may claim: P.Sec.TokenLife 60 minutes, plus 10 for a clock that differs from the server's. */
+export const PUSH_TOKEN_MAX_LIFE_MS = 70 * 60_000;
+/**
+ * The tokens the bridge holds, by project: a Map in memory and nothing else. Each token has one timer that deletes it 5 minutes before it expires.
+ * WHY a timer AND a check on every read: the timer makes the token leave memory without anyone asking; the check covers a timer that fired late (a computer that slept
+ * does not count that time for a timer, but the token's life went on).
+ * The timers are unref'd (they never keep the bridge's process alive) and cleared by close().
+ *
+ * @param {{ now?: () => number }} [o] - The clock in ms (a test's)
+ * @returns {PushTokenStore} The store
+ */
+export function createPushTokenStore(o = {}) {
+    const now = o.now ?? Date.now;
+    const byProject = new Map();
+    let closed = false;
+    const drop = (project) => {
+        const e = byProject.get(project);
+        if (!e)
+            return false;
+        clearTimeout(e.timer);
+        return byProject.delete(project);
+    };
+    const get = (project) => {
+        const e = byProject.get(project);
+        if (!e)
+            return null;
+        if (now() >= e.t.expiresAtMs - PUSH_TOKEN_EARLY_MS) {
+            drop(project);
+            return null;
+        }
+        return e.t;
+    };
+    return {
+        put(project, t) {
+            drop(project);
+            const left = t.expiresAtMs - PUSH_TOKEN_EARLY_MS - now();
+            if (closed || !(left > 0))
+                return;
+            // `e` is compared so that a timer of an older token can never delete the one that took its place.
+            const e = { t: { token: t.token, expiresAtMs: t.expiresAtMs, repoId: t.repoId }, timer: setTimeout(() => { if (byProject.get(project) === e)
+                    byProject.delete(project); }, left) };
+            e.timer.unref();
+            byProject.set(project, e);
+        },
+        get,
+        held: (project) => get(project) !== null,
+        drop,
+        size: () => byProject.size,
+        close() {
+            closed = true;
+            for (const project of [...byProject.keys()])
+                drop(project);
+        },
+    };
+}
+/** The body of `POST /v1/git/push/token` may be this long, in bytes; one byte more is answered 413 and the rest is not read. A token (2048 at most) and its few fields fit several times. */
+export const PUSH_TOKEN_BODY_MAX = 4096;
+/** A token as GitHub issues them is letters, digits, `_`; a JWT adds `.` and `-`. Nothing that could break out of a header line or of JSON. */
+const PUSH_TOKEN_TEXT = /^[A-Za-z0-9_.\-]+$/;
+/** `2026-12-06T12:00:00Z`, with or without parts of a second, with Z or an offset. Only this form: Date.parse alone also reads "December 6" and local times. */
+const PUSH_ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+/**
+ * Reads the page's `git_push_token` message: exactly `{ project, token, expiresAt, repo: { id, fullName } }`, each field of its kind, and no other key at either level.
+ * Checks the SHAPE only: whether the project exists, the token's time and the repository are judged by acceptPushToken.
+ *
+ * @param {unknown} j - The parsed JSON body
+ * @returns {{ ok: true; body: PushTokenBody } | { ok: false; error: PushTokenRefusal }} The checked message, or which part was wrong
+ */
+export function pushTokenBodyOf(j) {
+    const bad = (error) => ({ ok: false, error });
+    const plain = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+    if (!plain(j) || Object.keys(j).sort().join(",") !== "expiresAt,project,repo,token")
+        return bad("bad-shape");
+    if (!plain(j.repo) || Object.keys(j.repo).sort().join(",") !== "fullName,id")
+        return bad("bad-shape");
+    // The same limits as a project name anywhere in the bridge are applied by the resolver; here only: it is a name, not a list or a number.
+    if (typeof j.project !== "string" || j.project === "" || j.project.length > 255)
+        return bad("bad-project");
+    if (typeof j.token !== "string" || j.token.length < 20 || j.token.length > 2048 || !PUSH_TOKEN_TEXT.test(j.token))
+        return bad("bad-token");
+    if (typeof j.expiresAt !== "string" || j.expiresAt.length > 40 || !PUSH_ISO_TIME.test(j.expiresAt))
+        return bad("bad-expires-at");
+    const expiresAtMs = Date.parse(j.expiresAt);
+    if (!Number.isSafeInteger(expiresAtMs))
+        return bad("bad-expires-at");
+    const id = j.repo.id;
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0)
+        return bad("bad-repo-id");
+    const fullName = j.repo.fullName;
+    if (typeof fullName !== "string")
+        return bad("bad-repo-name");
+    try {
+        // The one rule for a name the bridge pushes to (owner/name, GitHub's lengths, no `.`, `..` or `.git` ending): a name it could never push is not accepted as a link.
+        pushRemoteUrl(fullName);
+    }
+    catch {
+        return bad("bad-repo-name");
+    }
+    return { ok: true, body: { project: j.project, token: j.token, expiresAtMs, repo: { id, fullName } } };
+}
+/**
+ * THE one way a token gets into the bridge. In this order: the shape of the message, the project (known to the bridge), the token's time (more than 5 minutes left, at most 70),
+ * the repository (repoGuard against the link), and only then the link file and the store.
+ *   - no link yet: the link is written as linked. The first token pins the repository.
+ *   - the link's repository (same id): accepted; a new name is written down (a rename keeps the id); a broken link is linked again.
+ *   - another repository: refused as `repo-changed`. The link and a token already held stay as they are.
+ * Never throws, and nothing it returns or logs holds the token or any other value of the message.
+ *
+ * @param {unknown} j - The parsed JSON body of the request
+ * @param {AcceptPushTokenDeps} d - The project resolver, the token store, the clock and the log
+ * @returns {PushTokenAnswer} 204 with what happened to the link, or the status and the word of the refusal
+ */
+export function acceptPushToken(j, d) {
+    // --- Shape ---
+    const m = pushTokenBodyOf(j);
+    if (!m.ok)
+        return { status: 400, error: m.error };
+    const b = m.body;
+    // --- Project known ---
+    const dir = d.dirOf(b.project);
+    if (dir === null)
+        return { status: 404, error: "unknown-project" };
+    // --- Expiry window ---
+    const t = d.now();
+    if (b.expiresAtMs <= t + PUSH_TOKEN_EARLY_MS)
+        return { status: 422, error: "expired" };
+    if (b.expiresAtMs > t + PUSH_TOKEN_MAX_LIFE_MS)
+        return { status: 422, error: "too-long" };
+    // --- Repository: the link's, or the first ---
+    const read = readPushLink(dir);
+    // A link file the bridge did not write is not believed (as with the queue): it is said in the log and this token pins the repository anew.
+    if (read.problem)
+        d.log?.(`git push link: ${read.problem}; it is not used`);
+    const link = read.link;
+    // repoGuard is the only compare of two repositories in the bridge (the worker uses the same one before each push).
+    if (link && !repoGuard({ repoId: link.repoId }, { id: b.repo.id }).ok)
+        return { status: 409, error: "repo-changed" };
+    const change = !link ? "created" : link.state !== "linked" ? "relinked" : link.fullName !== b.repo.fullName ? "renamed" : "same";
+    // --- Store: the link first, so a token is never held for a link that is not on disk ---
+    if (change !== "same") {
+        try {
+            writePushLink(dir, { repoId: b.repo.id, fullName: b.repo.fullName, state: "linked", at: t });
+        }
+        catch (e) {
+            d.log?.(`git push link: could not be written (${String(e?.code ?? "error")})`);
+            return { status: 500, error: "not-saved" };
+        }
+    }
+    d.tokens.put(dir, { token: b.token, expiresAtMs: b.expiresAtMs, repoId: b.repo.id });
+    return { status: 204, change };
+}
+/** The last moment a JS Date can name. A queue entry may hold any whole number; past this one toISOString throws. */
+const PUSH_LAST_DATE_MS = 8.64e15;
+/** How much of the end of the push log the status read looks at: hundreds of rows, read in one go. */
+const PUSH_LOG_TAIL_BYTES = 64 * 1024;
+/**
+ * The newest rows of the push log (push-log.jsonl): the last push that went through, and when the last try of `sha` failed. Reads the end of the file only.
+ * A line that is not exactly a row appendPushLog writes is passed over; a log that is a link or not a plain file is not read. Never throws.
+ */
+function lastPushLogRows(dir, sha) {
+    const out = { pushed: null, failedAt: null };
+    let fd;
+    try {
+        const file = path.join(dir, PUSH_LOG_FILE);
+        const st = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (!st || !st.isFile())
+            return out;
+        fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0));
+        const size = fs.fstatSync(fd).size;
+        const from = Math.max(0, size - PUSH_LOG_TAIL_BYTES);
+        const buf = Buffer.alloc(size - from);
+        const n = fs.readSync(fd, buf, 0, buf.length, from);
+        const lines = buf.subarray(0, n).toString("utf8").split("\n");
+        // The read began in the middle of the file: its first piece is the end of a row, not a row.
+        if (from > 0)
+            lines.shift();
+        for (let i = lines.length - 1; i >= 0 && !(out.pushed && (sha === null || out.failedAt)); i--) {
+            let r;
+            try {
+                r = JSON.parse(lines[i]);
+            }
+            catch {
+                continue;
+            }
+            if (typeof r !== "object" || r === null || typeof r.sha !== "string" || !PUSH_SHA.test(r.sha) || typeof r.at !== "string" || !PUSH_ISO_TIME.test(r.at))
+                continue;
+            if (r.outcome === "pushed") {
+                if (!out.pushed && typeof r.branch === "string" && PUSH_BRANCH.test(r.branch))
+                    out.pushed = { sha: r.sha, branch: r.branch, at: r.at };
+            }
+            else if (!out.failedAt && sha !== null && r.sha === sha && PUSH_CODES.includes(r.outcome))
+                out.failedAt = r.at;
+        }
+    }
+    catch {
+        /* a log that cannot be read says nothing; the status goes on without it */
+    }
+    finally {
+        if (fd !== undefined)
+            fs.closeSync(fd);
+    }
+    return out;
+}
+/**
+ * What `GET /v1/git/push/status` answers for one project, read from the files the push keeps (the link, the queue, the log) and from what the caller knows (is a token held, the saved head).
+ * It starts nothing and changes nothing. The token store is asked only "held or not"; this function never sees a token.
+ *
+ * @param {{ project: string; dir: string; tokenHeld: boolean; head: string | null }} o - The project's name (the resolver's, not the request's), its push folder, and the two facts of the caller
+ * @returns {PushStatus} The status
+ */
+export function pushStatusOf(o) {
+    const link = readPushLink(o.dir).link;
+    const entry = readPushQueue(o.dir).entry;
+    const log = lastPushLogRows(o.dir, entry && entry.lastCode !== null ? entry.sha : null);
+    return {
+        project: o.project,
+        // A link the bridge itself marked broken is "stopped" (nothing is pushed until a token for the same repository comes). Queued, pushing, pushed and retrying need the worker.
+        state: !link ? "no-link" : link.state === "broken" ? "stopped" : "idle",
+        link: link ? { repoId: link.repoId, fullName: link.fullName } : null,
+        tokenHeld: o.tokenHeld,
+        needsToken: Boolean(link && link.state === "linked" && entry && !o.tokenHeld),
+        head: o.head !== null && PUSH_SHA.test(o.head) ? o.head : null,
+        pushed: log.pushed ? { sha: log.pushed.sha, ref: `refs/heads/${log.pushed.branch}`, at: log.pushed.at, fallback: log.pushed.branch !== "main" } : null,
+        error: entry && entry.lastCode !== null ? { reason: entry.lastCode, at: log.failedAt, attempts: entry.attempts, nextAttemptAt: new Date(Math.min(entry.nextAttemptAt, PUSH_LAST_DATE_MS)).toISOString() } : null,
+    };
 }
 /** The per-folder switch, kept in the bridge's state folder (never in a code folder): the real paths whose save is off. */
 function readGitSyncOff(file) {
@@ -18869,6 +19183,98 @@ export function createBridge(opts = {}) {
             return json(res, 500, { error: "bridge error" });
         }
     }
+    // --- GitHubSync push wire (PR4b-1): the token relay and the status read. Nothing pushes yet; the worker of PR4b-2 uses what is kept here. ---
+    const pushWire = {
+        // Read ONCE, here, when the bridge starts: every push of this bridge gets this answer (pushOnce's `proxy`). Never from a request, a project file or git's config, and never logged.
+        proxy: pushProxyEnv(env),
+        tokens: createPushTokenStore({ now }),
+    };
+    /**
+     * A project's push folder, by the turn's own project resolver (resolveProject): its name as the resolver gives it and its .git path. Null: the bridge knows no such project.
+     * A project with no history yet gets the folder of the `.git` its first save will make, so it can be linked before it is saved. A `.git` the save refuses (a link, a pointer out
+     * of the folder) is a project the bridge never saves, so for a push there is no such project.
+     */
+    function pushProject(name) {
+        // As a code turn does first: a saved folder that failed its check earlier is looked at again.
+        recheckSavedFolder();
+        const p = resolveProject(name);
+        if (!p)
+            return null;
+        try {
+            const gitDir = gitDirOf(p.path) ?? path.join(p.path, ".git");
+            return { name: p.name, dir: pushStateDir(gitPrivateDir, gitDir), gitDir };
+        }
+        catch {
+            return null;
+        }
+    }
+    /** A refusal of the two push routes: `{ error: "<word>" }` and nothing else. The word is from a closed list, so no value of the request is ever sent back. */
+    const pushRefusal = (res, status, error, close = false) => {
+        if (close)
+            res.setHeader("connection", "close");
+        return json(res, status, { error });
+    };
+    /**
+     * Reads the body of the token route: at most PUSH_TOKEN_BODY_MAX bytes, counted while they arrive. One byte more: `too-large`, and the reading stops there.
+     * WHY not readBody: its refusal of a long body ends the connection before the answer is written (a page then sees a reset, not a 413), and it keeps the raw text of every body
+     * for the relay check (rawBodies), which for this route would be the token. This one keeps the bytes only until they are parsed.
+     */
+    function readPushTokenBody(req) {
+        return new Promise((resolve) => {
+            // A length the request itself declares as too long is refused before a byte of the body is read.
+            const declared = Number(req.headers["content-length"]);
+            if (Number.isFinite(declared) && declared > PUSH_TOKEN_BODY_MAX)
+                return resolve({ refused: "too-large" });
+            let size = 0;
+            const chunks = [];
+            const onData = (c) => {
+                size += c.length;
+                if (size <= PUSH_TOKEN_BODY_MAX)
+                    return void chunks.push(c);
+                req.off("data", onData);
+                req.pause();
+                chunks.length = 0;
+                resolve({ refused: "too-large" });
+            };
+            req.on("data", onData);
+            req.once("end", () => {
+                try {
+                    resolve({ json: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+                }
+                catch {
+                    resolve({ refused: "not-json" });
+                }
+            });
+            req.once("error", () => resolve({ refused: "not-json" }));
+        });
+    }
+    /**
+     * `POST /v1/git/push/token`: the page hands the bridge a token for one project's repository (its answer to `git_push_token_request`). 204 and no body when it is accepted.
+     * The caller is already checked like a turn's (paired, from its own origin). Every refusal is a word; the token is kept in memory only and is in no answer and no log line.
+     */
+    async function handlePushToken(req, res) {
+        // --- Content-Type: nothing of a body that does not say it is JSON is read ---
+        if (String(req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase() !== "application/json")
+            return pushRefusal(res, 415, "unsupported-type", true);
+        // --- Body: 4096 bytes at most ---
+        const body = await readPushTokenBody(req);
+        if ("refused" in body)
+            return pushRefusal(res, body.refused === "too-large" ? 413 : 400, body.refused, body.refused === "too-large");
+        // --- The one accept function: shape, project, time, repository, store ---
+        const a = acceptPushToken(body.json, { dirOf: (project) => pushProject(project)?.dir ?? null, tokens: pushWire.tokens, now, log });
+        if (a.status !== 204)
+            return pushRefusal(res, a.status, a.error);
+        res.writeHead(204, { "cache-control": "no-store" });
+        return res.end();
+    }
+    /** `GET /v1/git/push/status?project=`: where one project's push stands. Read from the push's own files; it starts nothing. Never the token and never its expiry time. */
+    function handlePushStatus(res, url) {
+        const p = pushProject(url.searchParams.get("project"));
+        if (!p)
+            return pushRefusal(res, 404, "unknown-project");
+        // The head is the bridge's own record of the last commit its save wrote (the verified tip): the project's .git is not opened for a status read.
+        return json(res, 200, pushStatusOf({ project: p.name, dir: p.dir, tokenHeld: pushWire.tokens.held(p.dir), head: readVerifiedTip(verifiedTipFile(gitPrivateDir, p.gitDir)) }));
+    }
     /** The per-project git save switch (default on): `{ project?, sync? }` reads it, or sets it when `sync` is a boolean. No project = the code folder itself. */
     async function handleGitSync(req, res) {
         let body;
@@ -19584,6 +19990,21 @@ export function createBridge(opts = {}) {
                 return handleProjectCreate(req, res);
             if (req.method === "POST" && url.pathname === "/v1/git/sync")
                 return handleGitSync(req, res);
+            // GitHubSync push wire: behind the same pairing and origin check as /v1/turn (the line above this block), with its refusal when unpaired.
+            if (url.pathname === "/v1/git/push/token") {
+                if (req.method !== "POST") {
+                    res.setHeader("allow", "POST");
+                    return json(res, 405, { error: "Use POST." });
+                }
+                return handlePushToken(req, res);
+            }
+            if (url.pathname === "/v1/git/push/status") {
+                if (req.method !== "GET") {
+                    res.setHeader("allow", "GET");
+                    return json(res, 405, { error: "Use GET." });
+                }
+                return handlePushStatus(res, url);
+            }
             if (req.method === "POST" && url.pathname === "/v1/workspace/choose")
                 return handleChoose(req, res);
             if (req.method === "POST" && url.pathname === "/v1/workspace/create")
@@ -19898,6 +20319,7 @@ export function createBridge(opts = {}) {
         awakeJobs.clear();
         stopAwake(); // the jobs are about to be stopped: the Mac may sleep again
         renderAbort.abort(); // a Chrome of render_pdf still running is killed
+        pushWire.tokens.close(); // every push token leaves memory and its timer is cleared
         closeListingDeadline = Date.now() + SNAPSHOT_CAP_MS;
         closeCapLogged = false;
         const previewsClosed = closeAllPreviews();
