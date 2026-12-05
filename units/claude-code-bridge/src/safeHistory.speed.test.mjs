@@ -3,7 +3,16 @@
 // 1 MB file of one letter, and it blocks the event loop, so every chat on the bridge stalls.
 // Every SECRET_CONTENT entry is timed on the BUILT bridge (../bridge/bridge.mjs) against hostile inputs at 128 KB and 2 MB (D-S3-5; the whole scan stays at 1 MB, the largest file it reads).
 // The growth check uses growthGate (./growthGate.mjs): runs of at least 20 ms, the fastest of 7 interleaved rounds, so machine load cannot fake a growth.
-// The ratio counts only when the 2 MB time is at least 5 ms (the floor, see growthGate.mjs); the 50 ms per MB mark counts on every run.
+// The ratio counts only when the 2 MB time is at least 5 ms (the floor, see growthGate.mjs).
+//
+// Two modes (Agent.Coder ruling 2026-12-05; the flag is SAFEHISTORY_STRICT_SPEED=1, NOT process.env.CI):
+//   GUARD mode (the default, every run, on a Mac and in CI): per secret pattern and per timed function, (a) the growth gate (fastest of 7, sizes 16x apart,
+//     fail if the ratio is above 64 when the 2 MB time is at least 5 ms), (b) an absolute cap of 1000 ms per MB (1 s per MB), (c) an explicit vitest timeout of 30 000 ms.
+//     The whole scanForSecret (1 MB) has the same cap of 1000 ms; redactSecrets on 20 000 characters has a cap of 1000 ms per call (1 s per MB would be 19 ms for 20 KB, which is noise, not signal).
+//   STRICT mode (SAFEHISTORY_STRICT_SPEED=1, run by hand on a quiet machine): additionally the 50 ms per MB pattern mark, scan <= 100 ms and redact <= 100 ms. These are separate
+//     tests with it.skipIf(!STRICT), so in guard mode they show as skipped, never as passed. Their marks are unchanged.
+// Why these numbers: the D-S2-2 bug took about 1000 s per MB; a normal pattern takes about 2 ms per MB; the worst value seen on a loaded Mac (load 9 to 14) was 52.5 ms per MB.
+// A cap of 1000 ms per MB sits about 20x above the loaded worst case and 1 000 000x below the bug, so load cannot trip it and a catastrophic pattern cannot hide.
 // Each measurement runs in its own child process with a hard kill, so a slow pattern fails the test and never hangs it.
 // No Math.random: the inputs are the same on every run.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -24,6 +33,12 @@ const SIZES = [128 * KB, 2 * MB];
 const REDACT_CHARS = 20_000;
 /** The hard stop for one child. A timeout is a FAIL. */
 const CHILD_TIMEOUT_MS = 20_000;
+/** Strict mode: the 50 ms per MB marks and the scan/redact marks of 100 ms count too. Off by default (guard mode). Not tied to CI. */
+const STRICT = process.env.SAFEHISTORY_STRICT_SPEED === "1";
+/** Guard mode: the absolute cap, 1 s per MB (D-S2-2 was ~1000 s per MB; normal ~2 ms per MB; loaded worst 52.5 ms per MB). */
+const GUARD_MS_PER_MB = 1000;
+/** Guard mode: the vitest timeout of each timed test. */
+const GUARD_TIMEOUT_MS = 30_000;
 
 // Pass marks. Estimates from P.Turn.NoDelay Tolerable 2 s (assumption A4 of the round-1 report), not measured user needs.
 // 50 ms per 1 MB, kept as a rate: at the 2 MB size a pattern may take 100 ms.
@@ -38,6 +53,8 @@ const MAX_GROWTH = (SIZES[1] / SIZES[0]) ** 1.5;
 const ROUNDS = 5;
 const MAX_SCAN_MS = 100;
 const MAX_REDACT_MS = 100;
+const GUARD_SCAN_MS = GUARD_MS_PER_MB; // the scan input is 1 MB
+const GUARD_REDACT_MS = GUARD_MS_PER_MB; // per call on REDACT_CHARS characters (see the header)
 
 // ---- inputs: built the same way on every run ----
 
@@ -181,18 +198,23 @@ if (job.kind !== "pattern") job.texts.forEach(({ size }, i) => console.log(JSON.
 const MAX_CHILDREN = 3;
 let running = 0;
 const waiting = [];
-const slot = async () => {
-  if (running >= MAX_CHILDREN) await new Promise((go) => waiting.push(go));
+/** Lower priority runs first (the entry index), so entry 0 finishes early and no test waits for the whole queue (each guard test has 30 s). */
+const slot = async (prio) => {
+  if (running >= MAX_CHILDREN) await new Promise((go) => {
+    let i = waiting.length;
+    while (i > 0 && waiting[i - 1].prio > prio) i--;
+    waiting.splice(i, 0, { go, prio });
+  });
   running++;
 };
 const release = () => {
   running--;
-  waiting.shift()?.();
+  waiting.shift()?.go();
 };
 
 /** Runs one job; resolves with the lines the child printed before it ended or was killed. */
-async function runChild(job) {
-  await slot();
+async function runChild(job, prio = 1000) {
+  await slot(prio);
   try {
     return await spawnChild(job);
   } finally {
@@ -244,7 +266,7 @@ async function measure(idx, why) {
   const inputs = inputsFor(why);
   for (const name of Object.keys(inputs)) {
     const texts = SIZES.map((n) => ({ size: n, text: build(`${why}|${name}`, inputs[name], n) }));
-    const { rows: got, timedOut, error } = await runChild({ kind: "pattern", idx, small: SIZES[0], large: SIZES[1], texts });
+    const { rows: got, timedOut, error } = await runChild({ kind: "pattern", idx, small: SIZES[0], large: SIZES[1], texts }, idx);
     for (const mode of ["test", "drain"]) {
       const g = got.find((r) => r.mode === mode);
       const ratioCell = g ? `${g.ratio.toFixed(1)}${g.large < FLOOR_MS ? " ratio skipped (2 MB < 5 ms)" : ""}` : "-";
@@ -296,7 +318,8 @@ describe("D-S2-2: every secret pattern is linear on hostile input", () => {
     const label = (mode) => (mode === "test" ? "test()" : "replace()");
 
     // Spec: D-S2-2 scan speed — each pattern ≤ 50 ms per 1 MB (100 ms at the 2 MB size), as scanForSecret runs it (test) and as redactSecrets runs it (global replace) (meter: growthGate, fastest per-call time of 7 interleaved rounds of runs of at least 20 ms, after 3 warm-ups, scaled to 1 MB)
-    it(`entry ${idx} "${why}": ≤ ${MAX_PATTERN_MS_PER_MB} ms per 1 MB (${MAX_PATTERN_MS} ms at 2 MB), test() and global replace`, async () => {
+    // Strict mode only (SAFEHISTORY_STRICT_SPEED=1); in guard mode this test is skipped and the 1000 ms per MB cap in the test below applies.
+    it.skipIf(!STRICT)(`entry ${idx} "${why}": ≤ ${MAX_PATTERN_MS_PER_MB} ms per 1 MB (${MAX_PATTERN_MS} ms at 2 MB), test() and global replace [strict]`, async () => {
       const rows = await once(idx, why);
       const bad = failures(rows);
       for (const r of rows) if (r.mode !== "fail" && perMb(r.g) > MAX_PATTERN_MS_PER_MB) bad.push(`"${why}" ${label(r.mode)} on "${r.name}": ${fmt(perMb(r.g))} ms per 1 MB > ${MAX_PATTERN_MS_PER_MB} (${fmt(r.g.large)} ms at 2 MB, fastest of 7 rounds, load ${r.g.load.toFixed(1)})`);
@@ -304,13 +327,18 @@ describe("D-S2-2: every secret pattern is linear on hostile input", () => {
     }, 300_000);
 
     // Spec: D-S2-2 — every secret pattern linear on hostile input (meter: fastest of 7 interleaved rounds, ratio <= 16^1.5 when the 2 MB time >= 5 ms; <= 50 ms per MB always)
-    // The mark is checked in the test above, so this one turns it off (markMsPerMB Infinity) and judges the ratio alone.
-    it(`entry ${idx} "${why}": t(2 MB) / t(128 KB) ≤ ${MAX_GROWTH} when t(2 MB) ≥ ${FLOOR_MS} ms`, async () => {
+    // In guard mode the always-mark is 1000 ms per MB, in strict mode 50 ms per MB (the test above).
+    // Guard mode (runs in both modes): the growth gate unchanged, plus the absolute cap of 1000 ms per MB (judgeGrowth markMsPerMB), plus a 30 000 ms timeout.
+    it(`entry ${idx} "${why}": t(2 MB) / t(128 KB) ≤ ${MAX_GROWTH} when t(2 MB) ≥ ${FLOOR_MS} ms, and ≤ ${GUARD_MS_PER_MB} ms per 1 MB [guard]`, async () => {
       const rows = await once(idx, why);
       const bad = failures(rows);
-      for (const r of rows) if (r.mode !== "fail" && !judgeGrowth({ ...r.g, floorMs: FLOOR_MS, markMsPerMB: Infinity }).ok) bad.push(growthText(why, label(r.mode), r.name, r.g));
+      for (const r of rows) {
+        if (r.mode === "fail") continue;
+        const j = judgeGrowth({ ...r.g, floorMs: FLOOR_MS, markMsPerMB: GUARD_MS_PER_MB });
+        if (!j.ok) bad.push(`${growthText(why, label(r.mode), r.name, r.g)} | ${j.reasons.join("; ")}`);
+      }
       expect(bad).toEqual([]);
-    }, 300_000);
+    }, GUARD_TIMEOUT_MS);
   });
 });
 
@@ -398,39 +426,51 @@ describe("D-S2-2: the whole scan and the redaction stay fast", () => {
   // The third item is the file name the scan is given: D-S3-3 runs only for a config file, so its attack input is scanned as a .yml.
   const all = [...Object.entries(GENERIC).map(([name, f]) => [name, f, "x.txt"]), ...Object.entries(HOSTILE).flatMap(([why, list]) => list.map(([name, f, file]) => [`${why}: ${name}`, f, file ?? "x.txt"]))];
 
-  // Spec: D-S2-2 scan speed — the whole scanForSecret ≤ 100 ms per 1 MB file, on every input (meter: performance.now, fastest of 5 rounds after 1 warm-up)
-  it(`scanForSecret on a 1 MB file ≤ ${MAX_SCAN_MS} ms, on every input`, async () => {
+  // One measurement per function, shared by its guard test and its strict test. All inputs start at once; runChild lets MAX_CHILDREN of them run.
+  const measureAll = (kind) => {
+    const results = all.map(async ([name, f, file]) => {
+      const n = kind === "scan" ? 1024 * KB : REDACT_CHARS;
+      const text = kind === "scan" ? build(`all|${name}`, f, n) : build(`all|${name}`, f, 256 * KB).slice(0, REDACT_CHARS);
+      const { rows, timedOut, error } = await runChild(kind === "scan" ? { kind, file, texts: [{ size: n, text }] } : { kind, texts: [{ size: n, text }] });
+      const t = rows[0]?.[kind];
+      table.push(kind === "scan" ? `| scanForSecret | (all entries) | ${name} | - | ${fmt(t)} | - | - |` : `| redactSecrets | (all entries) | ${name} | ${fmt(t)} | - | - | - |`);
+      return { name, t, timedOut, error };
+    });
+    return Promise.all(results);
+  };
+  const memo = {};
+  const measured = (kind) => (memo[kind] ??= measureAll(kind));
+  /** The problems of one measurement list against a mark in ms. */
+  const problems = (kind, list, markMs) => {
+    const what = kind === "scan" ? `scanForSecret on input "%" at 1024 KB` : `redactSecrets on input "%" at ${REDACT_CHARS} characters`;
     const bad = [];
-    for (const [name, f, file] of all) {
-      const n = 1024 * KB;
-      const { rows, timedOut, error } = await runChild({ kind: "scan", file, texts: [{ size: n, text: build(`all|${name}`, f, n) }] });
-      const t = rows[0]?.scan;
-      table.push(`| scanForSecret | (all entries) | ${name} | - | ${fmt(t)} | - | - |`);
-      if (timedOut) {
-        bad.push(`TIMEOUT (> ${CHILD_TIMEOUT_MS} ms): scanForSecret on input "${name}" at 1024 KB`);
-        break; // one timeout is a FAIL; going on would only cost 20 s for each further input
-      }
-      if (error) bad.push(`child failed on scanForSecret, input "${name}": ${error}`);
-      else if (t > MAX_SCAN_MS) bad.push(`scanForSecret on "${name}": ${fmt(t)} ms > ${MAX_SCAN_MS}`);
+    for (const { name, t, timedOut, error } of list) {
+      if (timedOut) bad.push(`TIMEOUT (> ${CHILD_TIMEOUT_MS} ms): ${what.replace("%", name)}`);
+      else if (error) bad.push(`child failed on ${what.replace("%", name)}: ${error}`);
+      else if (t > markMs) bad.push(`${kind === "scan" ? "scanForSecret" : "redactSecrets"} on "${name}": ${fmt(t)} ms > ${markMs}`);
     }
-    expect(bad).toEqual([]);
+    return bad;
+  };
+
+  // Spec: D-S2-2 scan speed — the whole scanForSecret ≤ 100 ms per 1 MB file, on every input (meter: performance.now, fastest of 5 rounds after 1 warm-up)
+  // Strict mode only (SAFEHISTORY_STRICT_SPEED=1); the guard test below has the 1000 ms cap.
+  it.skipIf(!STRICT)(`scanForSecret on a 1 MB file ≤ ${MAX_SCAN_MS} ms, on every input [strict]`, async () => {
+    expect(problems("scan", await measured("scan"), MAX_SCAN_MS)).toEqual([]);
   }, 600_000);
 
+  // Spec: D-S2-2 scan speed — the whole scanForSecret stays under the guard cap on every input (guard mode, both modes run it): ≤ 1000 ms per 1 MB file (meter: performance.now, fastest of 5 rounds after 1 warm-up)
+  it(`scanForSecret on a 1 MB file ≤ ${GUARD_SCAN_MS} ms, on every input [guard]`, async () => {
+    expect(problems("scan", await measured("scan"), GUARD_SCAN_MS)).toEqual([]);
+  }, GUARD_TIMEOUT_MS);
+
   // Spec: D-S2-2 scan speed — redactSecrets on 20 000 characters ≤ 100 ms, on every input (meter: performance.now, fastest of 5 rounds after 1 warm-up)
-  it(`redactSecrets on ${REDACT_CHARS} characters ≤ ${MAX_REDACT_MS} ms, on every input`, async () => {
-    const bad = [];
-    for (const [name, f] of all) {
-      const text = build(`all|${name}`, f, 256 * KB).slice(0, REDACT_CHARS);
-      const { rows, timedOut, error } = await runChild({ kind: "redact", texts: [{ size: REDACT_CHARS, text }] });
-      const t = rows[0]?.redact;
-      table.push(`| redactSecrets | (all entries) | ${name} | ${fmt(t)} | - | - | - |`);
-      if (timedOut) {
-        bad.push(`TIMEOUT (> ${CHILD_TIMEOUT_MS} ms): redactSecrets on input "${name}" at ${REDACT_CHARS} characters`);
-        break;
-      }
-      if (error) bad.push(`child failed on redactSecrets, input "${name}": ${error}`);
-      else if (t > MAX_REDACT_MS) bad.push(`redactSecrets on "${name}": ${fmt(t)} ms > ${MAX_REDACT_MS}`);
-    }
-    expect(bad).toEqual([]);
+  // Strict mode only (SAFEHISTORY_STRICT_SPEED=1); the guard test below has the 1000 ms cap.
+  it.skipIf(!STRICT)(`redactSecrets on ${REDACT_CHARS} characters ≤ ${MAX_REDACT_MS} ms, on every input [strict]`, async () => {
+    expect(problems("redact", await measured("redact"), MAX_REDACT_MS)).toEqual([]);
   }, 600_000);
+
+  // Spec: D-S2-2 scan speed — redactSecrets on 20 000 characters stays under the guard cap on every input (guard mode, both modes run it): ≤ 1000 ms per call (meter: performance.now, fastest of 5 rounds after 1 warm-up)
+  it(`redactSecrets on ${REDACT_CHARS} characters ≤ ${GUARD_REDACT_MS} ms, on every input [guard]`, async () => {
+    expect(problems("redact", await measured("redact"), GUARD_REDACT_MS)).toEqual([]);
+  }, GUARD_TIMEOUT_MS);
 });

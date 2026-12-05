@@ -4,6 +4,16 @@
 // Inputs per pattern (the r2 table): (a) its key repeated; (b) key + spaces; (c) key + `"` + spaces; (d) key + `a` only, no digit;
 // (e) `_-` and word characters only; (f) `"'` repeated.
 // Marks: each pattern <= 50 ms per 1 MB (test() and the global replace redactSecrets runs); t(1 MB)/max(t(256 KB),1 ms) <= 5; whole scanForSecret <= 100 ms per 1 MB; no kill.
+//
+// Two modes (Agent.Coder ruling 2026-12-05; the flag is SAFEHISTORY_STRICT_SPEED=1, NOT process.env.CI):
+//   GUARD mode (the default, every run, on a Mac and in CI): per secret pattern and per timed function, (a) the growth gate (growthGate: fastest of 7, sizes 16x apart,
+//     fail if the ratio is above 64 when the 2 MB time is at least 5 ms) where this file already uses it (entry 12 on b and c, the PEM rows, the personWords blank-line row),
+//     (b) an absolute cap of 1000 ms per MB (1 s per MB) on every test(), global replace and whole scanForSecret at 1 MB, and no kill (20 s SIGKILL),
+//     (c) an explicit vitest timeout of 30 000 ms on each of these tests.
+//   STRICT mode (SAFEHISTORY_STRICT_SPEED=1, run by hand on a quiet machine): additionally the 50 ms per MB marks, the 1 MB-at-4x ratio check (ratio <= 5) and scan <= 100 ms.
+//     These are separate tests named "[strict]" with it.skipIf(!STRICT), so in guard mode they show as skipped, never as passed. Their marks are unchanged.
+// Why these numbers: the D-S2-2 bug took about 1000 s per MB; a normal pattern takes about 2 ms per MB; the worst value seen on a loaded Mac (load 9 to 14) was 52.5 ms per MB.
+// A cap of 1000 ms per MB sits about 20x above the loaded worst case and 1 000 000x below the bug, so load cannot trip it and a catastrophic pattern cannot hide.
 import { describe, expect, it } from "vitest";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -19,6 +29,12 @@ const KILL_MS = 20_000;
 const MAX_PATTERN_MS = 50;
 const MAX_RATIO = 5;
 const MAX_SCAN_MS = 100;
+/** Strict mode: the 50 ms per MB marks, the 4x ratio check and the scan mark count too. Off by default (guard mode). Not tied to CI. */
+const STRICT = process.env.SAFEHISTORY_STRICT_SPEED === "1";
+/** Guard mode: the absolute cap, 1 s per MB; all sizes used for it here are 1 MB (SIZES[1]). */
+const GUARD_MS_PER_MB = 1000;
+/** Guard mode: the vitest timeout of each timed test. */
+const GUARD_TIMEOUT_MS = 30_000;
 // Gates that a busy machine made flaky (a median of 3 at 4x sizes): they use growthGate instead (fastest of 7 rounds, 16x sizes 128 KB -> 2 MB, ratio <= 64 only when the
 // 2 MB time is >= 5 ms, 50 ms per MB always). The marks are the same; only the meter is steadier. See judgeGrowth.
 const GATE_URL = pathToFileURL(path.join(here, "growthGate.mjs")).href;
@@ -131,39 +147,52 @@ function runGateChild(job) {
     child.stdin.end(JSON.stringify({ ...job, sizes: GATE_SIZES }));
   });
 }
-/** Problems found by growthGate for one job (empty = within the marks). */
+/**
+ * Problems found by growthGate for one job: `guard` (empty = within the guard marks: ratio <= 64 at the floor, 1000 ms per MB) and `strict`
+ * (the 50 ms per MB mark, judged on the same measurement; only the strict tests look at it).
+ */
 async function gateProblems(label, job, make) {
   const texts = GATE_SIZES.map((n) => ({ size: n, text: make(n).slice(0, n) }));
   const { result, killed, error } = await runGateChild({ ...job, texts });
-  if (killed) return [`KILLED: ${label}`];
-  if (error) return [`child failed: ${label}: ${error}`];
-  return judgeGrowth(result).reasons.map((r) => `${label}: ${r}`);
+  if (killed) return { guard: [`KILLED: ${label}`], strict: [] };
+  if (error) return { guard: [`child failed: ${label}: ${error}`], strict: [] };
+  const guard = judgeGrowth({ ...result, markMsPerMB: GUARD_MS_PER_MB }).reasons.map((r) => `${label}: ${r}`);
+  const strict = judgeGrowth({ ...result, floorMs: Infinity }).reasons.map((r) => `${label}: ${r}`); // the 50 ms per MB mark alone (ratio is in guard)
+  return { guard, strict };
 }
 const fmt = (ms) => (ms === undefined ? "-" : ms < 10 ? ms.toFixed(2) : ms.toFixed(0));
 const table = [];
 
 /** One child, both sizes. Returns the problems found (empty = within the marks) and logs one table row per measurement. */
 async function attack(idx, why, inputName, make, gated = false) {
+  const guard = [];
+  const strict = [];
   const texts = SIZES.map((n) => ({ size: n, text: make(KEYS[why], n).slice(0, n) }));
   const { rows, killed, error } = await runChild({ idx, texts });
-  const bad = [];
-  if (killed) bad.push(`KILLED after ${KILL_MS} ms: "${why}" on "${inputName}" (got ${rows.length} of ${SIZES.length} sizes)`);
-  if (error) bad.push(`child failed: "${why}" on "${inputName}": ${error}`);
+  if (killed) guard.push(`KILLED after ${KILL_MS} ms: "${why}" on "${inputName}" (got ${rows.length} of ${SIZES.length} sizes)`);
+  if (error) guard.push(`child failed: "${why}" on "${inputName}": ${error}`);
   for (const mode of ["test", "drain", "scan"]) {
     const a = rows.find((r) => r.size === SIZES[0])?.[mode];
     const b = rows.find((r) => r.size === SIZES[1])?.[mode];
     const ratio = a !== undefined && b !== undefined ? b / Math.max(a, 1) : undefined;
     table.push(`| ${mode} | ${why} | ${inputName} | ${fmt(a)} | ${fmt(b)} | ${ratio === undefined ? "-" : ratio.toFixed(1)} |`);
-    if (gated && mode !== "scan") continue; // test and drain are judged by growthGate below
+    // Guard: the cap of 1000 ms per MB (SIZES[1] is 1 MB), for every mode, gated or not.
+    if (b > GUARD_MS_PER_MB) guard.push(`"${why}" ${mode} "${inputName}": ${fmt(b)} ms at 1 MB > guard cap ${GUARD_MS_PER_MB}`);
+    if (gated && mode !== "scan") continue; // test and drain: the strict marks are replaced by growthGate below
     if (mode === "scan") {
-      if (b > MAX_SCAN_MS) bad.push(`scanForSecret "${inputName}" (key of "${why}"): ${fmt(b)} ms at 1 MB > ${MAX_SCAN_MS}`);
+      if (b > MAX_SCAN_MS) strict.push(`scanForSecret "${inputName}" (key of "${why}"): ${fmt(b)} ms at 1 MB > ${MAX_SCAN_MS}`);
     } else {
-      if (b > MAX_PATTERN_MS) bad.push(`"${why}" ${mode} "${inputName}": ${fmt(b)} ms at 1 MB > ${MAX_PATTERN_MS}`);
-      if (ratio > MAX_RATIO) bad.push(`"${why}" ${mode} "${inputName}": ratio ${ratio.toFixed(1)} > ${MAX_RATIO} (${fmt(a)} -> ${fmt(b)} ms)`);
+      if (b > MAX_PATTERN_MS) strict.push(`"${why}" ${mode} "${inputName}": ${fmt(b)} ms at 1 MB > ${MAX_PATTERN_MS}`);
+      if (ratio > MAX_RATIO) strict.push(`"${why}" ${mode} "${inputName}": ratio ${ratio.toFixed(1)} > ${MAX_RATIO} (${fmt(a)} -> ${fmt(b)} ms)`);
     }
   }
-  if (gated) for (const mode of ["test", "drain"]) bad.push(...(await gateProblems(`"${why}" ${mode} "${inputName}"`, { idx, mode }, (n) => make(KEYS[why], n))));
-  return bad;
+  // A kill or a failed child is already a guard FAIL; the growth gates would only add up to 100 s each (the test has 30 s).
+  if (gated && !killed && !error) for (const mode of ["test", "drain"]) {
+    const g = await gateProblems(`"${why}" ${mode} "${inputName}"`, { idx, mode }, (n) => make(KEYS[why], n));
+    guard.push(...g.guard);
+    strict.push(...g.strict);
+  }
+  return { guard, strict };
 }
 
 describe("R2-2: ReDoS attack on every SECRET_CONTENT entry (QA)", () => {
@@ -187,11 +216,16 @@ describe("R2-2: ReDoS attack on every SECRET_CONTENT entry (QA)", () => {
   SECRET_CONTENT.forEach(([, why], idx) => {
     for (const [inputName, make] of Object.entries(INPUTS)) {
       // Spec: QA r2 R2-2 / D-S2-2 - <= 50 ms per pattern per 1 MB, ratio <= 5, whole scan <= 100 ms per 1 MB, no kill (20 s SIGKILL) (meter: performance.now in a child, median of 3 after 1 warm-up)
-      it(`entry ${idx} "${why}", input ${inputName}`, async () => {
-        // Entry 12 on "b" and "c" (a key and a run of spaces) was flaky on its ratio and its 1 MB time.
-        const bad = await attack(idx, why, inputName, make, why.startsWith("a secret value") && /^[bc] /.test(inputName));
-        expect(bad).toEqual([]);
+      // Strict mode only (SAFEHISTORY_STRICT_SPEED=1): the 50 ms marks and the 1 MB-at-4x ratio check. Guard mode skips this test.
+      const gated = why.startsWith("a secret value") && /^[bc] /.test(inputName);
+      // Entry 12 on "b" and "c" (a key and a run of spaces) was flaky on its ratio and its 1 MB time.
+      it.skipIf(!STRICT)(`entry ${idx} "${why}", input ${inputName} [strict]`, async () => {
+        expect((await attack(idx, why, inputName, make, gated)).strict).toEqual([]);
       }, 60_000);
+      // Spec: QA r2 R2-2 / D-S2-2 - guard mode (both modes run it): no kill (20 s SIGKILL), each test(), global replace and whole scan <= 1000 ms at 1 MB, and the growth gate where this file has it (meter: performance.now in a child, median of 3 after 1 warm-up)
+      it(`entry ${idx} "${why}", input ${inputName} [guard]`, async () => {
+        expect((await attack(idx, why, inputName, make, gated)).guard).toEqual([]);
+      }, GUARD_TIMEOUT_MS);
     }
   });
 
@@ -270,26 +304,34 @@ describe("R2-1/R2-2 extension: the other regexes (redactSecrets PEM, firstSenten
     console.log(`KNOWN-ANSWER meter 2: quad ${fmt(a)} ms at 8 KB, ${fmt(b)} ms at 32 KB, killed=${killed}`);
     expect(killed || b / Math.max(a, 1) > MAX_RATIO).toBe(true);
   }, 120_000);
+  /** One function on one input. `guard` and `strict` are the problem lists of the two modes (see the header). */
+  async function other(fn, name, make) {
+    // The personWords blank-line row and the redactSecrets PEM rows were flaky on their ratio and their 1 MB time: growthGate judges them.
+    if (GATED_OTHER(fn, name)) return gateProblems(`${fn} "${name}"`, { fn }, make);
+    const texts = SIZES.map((n) => ({ size: n, text: make(n).slice(0, n) }));
+    const { rows, killed, error } = await runChild2({ fn, texts });
+    const [a, b] = [rows.find((r) => r.size === SIZES[0])?.t, rows.find((r) => r.size === SIZES[1])?.t];
+    const ratio = a !== undefined && b !== undefined ? b / Math.max(a, 1) : undefined;
+    rows2.push(`| ${fn} | ${name} | ${fmt(a)} | ${fmt(b)} | ${ratio === undefined ? "-" : ratio.toFixed(1)} |`);
+    const guard = [];
+    const strict = [];
+    if (killed) guard.push(`KILLED after ${KILL_MS} ms: ${fn} "${name}"`);
+    if (error) guard.push(`child failed: ${fn} "${name}": ${error}`);
+    if (b > GUARD_MS_PER_MB) guard.push(`${fn} "${name}": ${fmt(b)} ms at 1 MB > guard cap ${GUARD_MS_PER_MB}`);
+    if (b > MAX_PATTERN_MS) strict.push(`${fn} "${name}": ${fmt(b)} ms at 1 MB > ${MAX_PATTERN_MS}`);
+    if (ratio > MAX_RATIO) strict.push(`${fn} "${name}": ratio ${ratio.toFixed(1)} > ${MAX_RATIO} (${fmt(a)} -> ${fmt(b)} ms)`);
+    return { guard, strict };
+  }
   OTHER.forEach(([fn, name, make]) => {
     // Spec: QA r2 R2-2 / D-S2-2 - <= 50 ms per 1 MB, ratio <= 5, no kill (20 s SIGKILL) for the non-SECRET_CONTENT regexes, through the exported function (meter: performance.now in a child, median of 3 after 1 warm-up)
-    it(`${fn}: ${name}`, async () => {
-      // The personWords blank-line row and the redactSecrets PEM rows were flaky on their ratio and their 1 MB time: growthGate judges them.
-      if (GATED_OTHER(fn, name)) {
-        expect(await gateProblems(`${fn} "${name}"`, { fn }, make)).toEqual([]);
-        return;
-      }
-      const texts = SIZES.map((n) => ({ size: n, text: make(n).slice(0, n) }));
-      const { rows, killed, error } = await runChild2({ fn, texts });
-      const [a, b] = [rows.find((r) => r.size === SIZES[0])?.t, rows.find((r) => r.size === SIZES[1])?.t];
-      const ratio = a !== undefined && b !== undefined ? b / Math.max(a, 1) : undefined;
-      rows2.push(`| ${fn} | ${name} | ${fmt(a)} | ${fmt(b)} | ${ratio === undefined ? "-" : ratio.toFixed(1)} |`);
-      const bad = [];
-      if (killed) bad.push(`KILLED after ${KILL_MS} ms: ${fn} "${name}"`);
-      if (error) bad.push(`child failed: ${fn} "${name}": ${error}`);
-      if (b > MAX_PATTERN_MS) bad.push(`${fn} "${name}": ${fmt(b)} ms at 1 MB > ${MAX_PATTERN_MS}`);
-      if (ratio > MAX_RATIO) bad.push(`${fn} "${name}": ratio ${ratio.toFixed(1)} > ${MAX_RATIO} (${fmt(a)} -> ${fmt(b)} ms)`);
-      expect(bad).toEqual([]);
+    // Strict mode only (SAFEHISTORY_STRICT_SPEED=1): the 50 ms marks and the 1 MB-at-4x ratio check. Guard mode skips this test.
+    it.skipIf(!STRICT)(`${fn}: ${name} [strict]`, async () => {
+      expect((await other(fn, name, make)).strict).toEqual([]);
     }, 60_000);
+    // Spec: QA r2 R2-2 / D-S2-2 - guard mode (both modes run it): no kill (20 s SIGKILL), <= 1000 ms at 1 MB, and the growth gate for the gated rows (meter: performance.now in a child, median of 3 after 1 warm-up)
+    it(`${fn}: ${name} [guard]`, async () => {
+      expect((await other(fn, name, make)).guard).toEqual([]);
+    }, GUARD_TIMEOUT_MS);
   });
   it("prints the table", () => {
     console.log(["| fn | input | t(256 KB) ms | t(1 MB) ms | ratio |", "|---|---|---|---|---|", ...rows2].join("\n"));
