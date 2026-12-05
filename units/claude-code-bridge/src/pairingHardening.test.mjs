@@ -410,7 +410,8 @@ describe("1a the log line, 1b the log files are denied to a sandboxed turn", () 
     for (const place of bridgeLogPlaces(a.home, "darwin", DEFAULT_LABEL, {})) {
       expect(s.sandbox.filesystem.denyRead, place).toContain(place);
       if (full) expect(s.sandbox.filesystem.denyWrite, place).toContain(place); // folder mode writes only inside the project already
-      expect(s.permissions.deny, place).toContain(`Read(/${place})`);
+      // A darwin target: the rule is `//` + the place, or `/` + it when it starts with `/`; the same string-to-rule step on every host (the home of this test is a folder of the host).
+      expect(s.permissions.deny, place).toContain(`Read(${place.startsWith("/") ? "/" : "//"}${place})`);
     }
   });
 });

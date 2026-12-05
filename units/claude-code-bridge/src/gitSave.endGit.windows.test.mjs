@@ -57,7 +57,9 @@ function winSandbox() {
   temps.push(dir);
   const marker = `endgit${crypto.randomBytes(5).toString("hex")}`;
   const folder = path.join(dir, `proj-${marker}`);
-  const priv = path.join(dir, "priv");
+  // The bridge's private folder carries the marker too: since a7649bea the save's `add` and its other private calls get GIT_DIR and GIT_WORK_TREE from the environment and no `--git-dir` / `--work-tree` on the command line,
+  // so the marker is in their command line only through the paths of the hardening (`core.hooksPath` and `core.excludesFile` are inside the private folder).
+  const priv = path.join(dir, `priv-${marker}`);
   fs.mkdirSync(folder);
   fs.mkdirSync(priv);
   return { dir, folder, priv, marker, gitDir: path.join(folder, ".git") };

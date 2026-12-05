@@ -980,7 +980,8 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
         reasons.push(r.reason);
       }
       expect(reasons[1], "the next save is refused the same way").toBe(reasons[0]);
-      expect(reasons[0]).toMatch(/bad tree object/);
+      // 67868329: the save now reads the parent's tree with `ls-tree` (to find its gitlinks) before any other git call, and git words the same damage "not a tree object" there; it was "bad tree object" from `add`. Same refusal, still git's own text for the tree the pack lied about.
+      expect(reasons[0]).toMatch(/bad tree object|not a tree object/);
     }
   });
 
@@ -1748,7 +1749,9 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
     const tmp = path.join(path.dirname(t.Ap), tmps[0]);
     expect(hashesTo(tmp, t.A)).toBe(true);
     expect(r.reason).toContain(t.A);
-    expect(r.reason).toContain(tmp);
+    // the temp file is named relative to the project (a refusal carries no absolute path)
+    expect(r.reason).toContain(path.relative(t.proj, tmp).split(path.sep).join("/"));
+    expect(r.reason).not.toContain(t.d);
     expect(r.reason).toContain("nothing was saved");
     expect(r.reason).toContain("the branch was not moved");
     expect(r.reason.trim()).toMatch(/\.$/);
@@ -1812,7 +1815,9 @@ describe("D4c Windows: a read-only hard-linked object name (mocks; the real Wind
     const tmp = path.join(path.dirname(t.Ap), tmps[0]);
     expect(hashesTo(tmp, t.A)).toBe(true);
     expect(r.reason).toContain(t.A);
-    expect(r.reason).toContain(tmp);
+    // the temp file is named relative to the project (a refusal carries no absolute path)
+    expect(r.reason).toContain(path.relative(t.proj, tmp).split(path.sep).join("/"));
+    expect(r.reason).not.toContain(t.d);
     expect(r.reason).toContain("do not run git gc or prune");
     expect(r.reason).not.toContain("in a pack");
     expect(r.reason.trim()).toMatch(/\.$/);

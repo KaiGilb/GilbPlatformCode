@@ -21,6 +21,12 @@ let base;
 let logFile;
 let ws;
 
+/** The Read rule Claude Code gets for an absolute place, by the TARGET platform and not by the host: a Windows target gets the `//c/Users/a` form (Claude Code normalises `C:\\Users\\a` to `/c/Users/a` before it matches; a place with no drive keeps its names with `/`), any other target `//` + the POSIX path. */
+const readRule = (platform, p) => {
+  if (platform !== "win32") return `Read(${p.startsWith("/") ? "/" : "//"}${p})`;
+  const m = /^([A-Za-z]):[\\/]*(.*)$/.exec(p);
+  return `Read(/${(m ? `/${m[1].toLowerCase()}/${m[2]}` : p).replace(/\\/g, "/")})`;
+};
 async function start({ fullAccess = true, platform = "darwin", bridgeOpts = {}, extraFake = false } = {}) {
   dir = fs.realpathSync.native(fs.mkdtempSync(path.join(HERE, "..", ".tmp-sbx-"))); // NOT under the temp folder (that is writable)
   logFile = path.join(dir, "claude.log");
@@ -155,7 +161,7 @@ S("the settings of a sandboxed computer turn", () => {
     const wst = JSON.parse(run.argv[run.argv.indexOf("--settings") + 1]);
     expect(wst.sandbox).toBeUndefined();
     expect(wst.permissions.disableBypassPermissionsMode).toBe("disable");
-    expect(wst.permissions.deny).toContain(`Read(/${path.join(dir, ".ssh")})`); // 0.3.17: the file tools are denied the protected and credential places
+    expect(wst.permissions.deny).toContain(readRule("darwin", path.join(dir, ".ssh"))); // 0.3.17: the file tools are denied the protected and credential places
     await bridge.close();
     await removeTestDir(dir);
     secret = await start({ platform: "win32" });
@@ -164,7 +170,7 @@ S("the settings of a sandboxed computer turn", () => {
     const wst2 = JSON.parse(run.argv[run.argv.indexOf("--settings") + 1]);
     expect(wst2.sandbox).toBeUndefined();
     expect(wst2.permissions.disableBypassPermissionsMode).toBe("disable");
-    expect(wst2.permissions.deny).toContain(`Read(/${path.join(dir, ".ssh")})`); // 0.3.17: the file tools are denied the protected and credential places
+    expect(wst2.permissions.deny).toContain(readRule("win32", path.join(dir, ".ssh"))); // 0.3.17: the file tools are denied the protected and credential places
   });
 
   it("folder mode is unchanged: the folder sandbox with the allow-listed hosts", async () => {
@@ -492,7 +498,7 @@ describe("without the sandbox: each-write, and Windows computer mode", () => {
     const wst = JSON.parse(run.argv[run.argv.indexOf("--settings") + 1]);
     expect(wst.sandbox).toBeUndefined();
     expect(wst.permissions.disableBypassPermissionsMode).toBe("disable");
-    expect(wst.permissions.deny).toContain(`Read(/${path.join(dir, ".ssh")})`); // 0.3.17: the file tools are denied the protected and credential places
+    expect(wst.permissions.deny).toContain(readRule("win32", path.join(dir, ".ssh"))); // 0.3.17: the file tools are denied the protected and credential places
   });
 
   it("askedCommand is command-position text matching only", () => {
