@@ -1723,3 +1723,18 @@ describe("I0 through the bridge", () => {
     expect((await post(b, "/v1/settings/grants", { project: "p1" })).status).toBe(409);
   });
 });
+
+describe("a granted setting keeps the helper rules (0.5.9)", () => {
+  for (const full of [false, true]) {
+    it(`${full ? "computer sandboxed" : "folder"}: after a grant is merged, the settings still carry the ask and the built-in deny`, async () => {
+      const b = await start({ full });
+      const r = await pend(b);
+      await post(b, "/v1/settings/grant", { requestId: r.requestId, nonce: r.nonce, hash: r.hash });
+      await turn(b, { prompt: "hello", helpers: { writing: "opus" } });
+      const s = lastSettings();
+      if (!full) expect(s.sandbox.network.allowedDomains).toContain("github.com"); // the grant was merged (computer mode already allows every domain)
+      expect(s.permissions.ask).toEqual(expect.arrayContaining(["Agent", "Task"]));
+      expect(s.permissions.deny).toEqual(expect.arrayContaining(["Agent(general-purpose)", "Task(general-purpose)", "Agent(claude-code-guide)"]));
+    });
+  }
+});

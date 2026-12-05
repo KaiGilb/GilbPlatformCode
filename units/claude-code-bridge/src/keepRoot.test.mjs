@@ -393,7 +393,7 @@ describe("what a caller is told (S7, S8)", () => {
     // Spec: S7, the unpaired hello is the 0.3.22 answer.
     const ws = mk("Unpaired");
     const b = await start({ workspace: ws });
-    const expected = (workspace) => JSON.stringify({ bridge: "gilb-claude-code-bridge", version: "1", build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, openFolder: true, workspace, codeMode: workspace ? "full" : null, access: workspace ? "folder" : null, options: { ...(workspace ? { web: { search: true, fetch: "ask" } } : {}), models: ["opus", "sonnet", "haiku", "fable"], efforts: ["low", "medium", "high", "xhigh", "max"], delegateCoding: true, images: { maxCount: 4, maxBytes: 5242880, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] } } });
+    const expected = (workspace) => JSON.stringify({ bridge: "gilb-claude-code-bridge", version: "1", build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, openFolder: true, workspace, codeMode: workspace ? "full" : null, access: workspace ? "folder" : null, options: { ...(workspace ? { web: { search: true, fetch: "ask" } } : {}), models: ["opus", "sonnet", "haiku", "fable"], efforts: ["low", "medium", "high", "xhigh", "max"], delegateCoding: true, helpers: { coding: ["opus", "sonnet", "haiku", "fable"], writing: ["opus", "sonnet", "haiku", "fable"], reading: ["opus", "sonnet", "haiku", "fable"] }, images: { maxCount: 4, maxBytes: 5242880, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] } } });
     const before = await helloUnpaired(b);
     expect(before).toBe(expected(true));
     await turn(b, code("INITTWICECWD"));

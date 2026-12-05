@@ -432,6 +432,9 @@ process.stdin.on("end", async () => {
       "bad model!": { inputTokens: 1, outputTokens: 99999 },
     };
   }
+  // FAKEHELPERSRAN:<json> (one line of the prompt): the result's subagent_stats, whole (0.5.9: which helper agent types ran, `by_type`).
+  const helpersRanLine = /FAKEHELPERSRAN:(.*)/.exec(prompt);
+  if (helpersRanLine) result.subagent_stats = JSON.parse(helpersRanLine[1]);
   out(result);
   // BGWAIT: the real CLI's print mode after its last reply while a background agent still runs. Measured on the real CLI (v2.1.332, repro-stream.log,
   // 2026-11-30 22:36:57 UTC): it waits for background tasks, and when CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS has passed since the last turn (default 600000
