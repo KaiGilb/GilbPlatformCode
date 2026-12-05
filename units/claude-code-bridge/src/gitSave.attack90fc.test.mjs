@@ -206,9 +206,9 @@ describe("F1: the scan takes sizes and types from git, never from the work tree"
     expect(t.git(["rev-list", "--count", "HEAD"])).toBe("1");
   });
 
-  it("guard: a submodule entry (mode 160000) is saved as it is", async () => {
+  it("guard: a nested repo (it would be a mode 160000 entry) is left out and listed in skipped; the other files are saved", async () => {
     const t = await project();
-    // A nested repo with a commit: `add --all` stages it as a gitlink, whose commit lives in the nested repo and not in this one.
+    // A nested repo with a commit: since 67868329 no git of the save runs in it, so it is not staged as a gitlink; it is named in `skipped`.
     const sub = path.join(t.proj, "sub");
     fs.mkdirSync(sub);
     gitIn(sub, ["init", "-q"]);
@@ -218,9 +218,10 @@ describe("F1: the scan takes sizes and types from git, never from the work tree"
     t.write("b.txt", "b\n");
     const r = await t.save();
     expect(r.ok).toBe(true);
-    expect(r.skipped).toEqual([]);
-    expect(r.files).toEqual(["b.txt", "sub"]);
-    expect(t.git(["ls-tree", "HEAD", "sub"])).toMatch(/^160000 commit /);
+    expect(r.skipped).toEqual([{ path: "sub/", reason: "has its own git folder; its changes were not saved." }]);
+    expect(r.files).toEqual(["b.txt"]);
+    expect(t.git(["ls-tree", "HEAD", "sub"])).toBe("");
+    expect(t.git(["ls-tree", "-r", "--name-only", "HEAD"])).toBe(".gitignore\na.txt\nb.txt"); // .gitignore is the bridge's own; nothing of sub/
   });
 
   it("guard: blåbær.env holding a key is left out by its content, a clean file next to it is saved, and the result names the file as text", async () => {
@@ -647,7 +648,7 @@ describe("F3: the memory of a git that may still run is keyed by the git dir's i
 
 describe("F6: the refusal for a hard link in an undeletable leftover names the file and the way out", () => {
   const dead = spawnSync(process.execPath, ["-e", ""]).pid; // a pid of a process that has ended
-  it.skipIf(!posix || process.getuid?.() === 0)("names the whole path and says to delete the file", async () => {
+  it.skipIf(!posix || process.getuid?.() === 0)("names the path (relative to the project) and says to delete the file", async () => {
     const t = await project();
     const q = path.join(t.proj, ".git", `gilb-bridge-q-${dead}-deadbeef`);
     const xx = path.join(q, "ab");
@@ -659,7 +660,9 @@ describe("F6: the refusal for a hard link in an undeletable leftover names the f
       t.write("b.txt", "b\n");
       const r = await t.save();
       expect(r.ok).toBe(false);
-      expect(r.reason).toContain(path.join(xx, "cdef"));
+      // relative to the project: a refusal carries no absolute path
+      expect(r.reason).toContain(path.relative(t.proj, path.join(xx, "cdef")).split(path.sep).join("/"));
+      expect(r.reason).not.toContain(t.d);
       expect(r.reason).toContain("Delete this file, then save again.");
     } finally {
       fs.chmodSync(xx, 0o700);

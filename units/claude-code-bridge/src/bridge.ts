@@ -2091,26 +2091,73 @@ export function credentialReadDeny(platform: string): string[] {
 
 /** The credential list as absolute paths for this home (`~` expanded), plus a CLAUDE_CONFIG_DIR the person set. One source for the sandbox, the permission rules and the approval check. */
 export function credentialPlaces(home: string, platform: string, claudeConfigDir = ""): string[] {
-  const absHome = (p: string) => (p.startsWith("~/") ? path.join(home, p.slice(2)) : p.startsWith("~") ? path.join(home, p.slice(1)) : p);
+  // The target's own path rules: a darwin or linux place is a POSIX path on any host (a Windows host running a test must not turn it into a backslash path); a Windows target is joined by the host, which is Windows.
+  const J = platform === "win32" ? path.join : path.posix.join;
+  const absHome = (p: string) => (p.startsWith("~/") ? J(home, p.slice(2)) : p.startsWith("~") ? J(home, p.slice(1)) : p);
   return [...new Set([...credentialReadDeny(platform), ...configDirDeny(claudeConfigDir)].map(absHome))];
 }
 
 /** Each place and its real-path spelling. */
 function withRealPaths(list: readonly string[]): string[] {
-  return [...new Set(list.flatMap((p) => [p, resolveThroughLinks(p)]))];
+  // A drive path is read as a Windows path and a `/` path as a POSIX one wherever the bridge runs (read the other way a drive path would come back as `/C:\...`, a POSIX one with backslashes).
+  return [...new Set(list.flatMap((p) => [p, resolveThroughLinks(p, /^[A-Za-z]:/.test(p) ? path.win32 : p.startsWith("/") ? path.posix : path)]))];
 }
 
+/**
+ * The POSIX spelling of a Windows drive path (`C:\Users\k\proj` -> `/c/Users/k/proj`), or null for any other path. Claude Code may match a Windows path in either form,
+ * and a deny rule written in only one of them would never match the other (review of #301, F1). Source: https://code.claude.com/docs/en/permissions (fetched 2026-12-04):
+ * "On Windows, paths are normalized to POSIX form before matching", "`C:\Users\alice` becomes `/c/Users/alice`, so use `//c/**\/.env`"; the docs do not say whether the match
+ * ignores letter case, so the rules for .git name both cases of the drive letter and of `.git` (see gitRuleNames).
+ */
+export function winPosixForm(p: string): string | null {
+  const m = /^([A-Za-z]):(?:[\\/]+(.*))?$/.exec(p);
+  if (!m) return null;
+  const rest = (m[2] ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+  return `/${m[1]!.toLowerCase()}${rest ? `/${rest}` : ""}`;
+}
+/**
+ * Each path as written for a darwin or linux target (nothing is converted: a backslash is a name character there, whatever the host). For a Windows target (`platform` "win32"), a drive path is given in its
+ * POSIX spelling only (see winPosixForm), with the drive letter in both cases when `bothCases`, and any other path with its backslashes as slashes (`\no\such\home` -> `/no/such/home`, the form Claude Code
+ * matches a path with no drive in).
+ * WHY not the backslash form too: Claude Code normalises a Windows path to `/c/...` before it matches (https://code.claude.com/docs/en/permissions), so a rule written with `C:\` can never match.
+ * WHY by the target and not by the host: the rule set of a darwin or linux code turn must be the same whichever system the bridge (or a test) runs on.
+ */
+function withPosixForms(list: readonly string[], platform: string, bothCases = false): string[] {
+  if (platform !== "win32") return [...new Set(list)];
+  return [...new Set(list.flatMap((p) => {
+    const f = winPosixForm(p);
+    if (!f) return [p.replace(/\\/g, "/")];
+    return bothCases ? [f, `/${f[1]!.toUpperCase()}${f.slice(2)}`] : [f];
+  }))];
+}
+/**
+ * One file-tool permission rule for an absolute path. Claude Code reads `//path` as an absolute path and `/path` as relative to the settings source ("A pattern like
+ * `/Users/alice/file` isn't an absolute path"), so a path that already starts with `/` (POSIX, or the `/c/...` form) gets one more slash and a Windows drive path gets two.
+ */
+const absRule = (tool: string, p: string, tail = ""): string => `${tool}(${p.startsWith("/") ? "/" : "//"}${p}${tail})`;
+
 /** Permission rules (0.3.17) that keep Claude Code's own file tools out of these absolute places: Read and Edit (Edit covers Write), the place and everything under it. */
-export function fileToolDenyRules(places: readonly string[]): string[] {
-  return withRealPaths(places).flatMap((p) => ["Read", "Edit"].flatMap((t) => [`${t}(/${p})`, `${t}(/${p}/**)`]));
+export function fileToolDenyRules(places: readonly string[], platform: string = process.platform): string[] {
+  return withPosixForms(withRealPaths(places), platform).flatMap((p) => ["Read", "Edit"].flatMap((t) => [absRule(t, p), absRule(t, p, "/**")]));
+}
+/**
+ * `.git` as a rule names it. Folders named by a Windows drive path also get `.[gG][iI][tT]` (gitignore syntax, which Claude Code's patterns use, takes a range in brackets): a
+ * Windows disk ignores letter case, and the docs do not say the rule match does, so `.GIT` could otherwise be written where only `.git` is denied. POSIX folders keep `.git` alone.
+ */
+const gitRuleNames = (platform: string): string[] => (platform === "win32" ? [".git", ".[gG][iI][tT]"] : [".git"]);
+/** The `Edit` rules that keep Claude Code's file tools out of every `.git` of these folders (see gitGlobs). */
+function gitFileRules(roots: readonly string[], platform: string): string[] {
+  const rooted = roots.flatMap((root) => withPosixForms([root], platform, true).flatMap((r) => gitRuleNames(platform).flatMap((name) => [`${r}/${name}`, `${r}/${name}/**`, `${r}/**/${name}`, `${r}/**/${name}/**`].map((g) => absRule("Edit", g)))));
+  // WHY a rule with no root: the rules above name each root by one spelling of its path, and a path Claude Code spells another way (a link, a short name) would miss them; this one matches a `.git` folder wherever it is, in any letter case.
+  return roots.length > 0 ? [...rooted, "Edit(**/.[gG][iI][tT]/**)"] : rooted;
 }
 
 /** The Claude Code settings a code turn runs with (passed inline with --settings, never a file in the folder). */
 export function codeTurnSettings(home: string, platform: string, extraDenyRead: string[] = [], approval: "session" | "each-write" = "session", claudeConfigDir = "", delegate = false, storeDeny: readonly string[] = [], gitRoots: readonly string[] = []) {
   // 0.3.22: no write anywhere under a .git folder of the turn's folder (the bridge's git save owns it): the file tools and the sandbox.
-  const gitRules = gitGlobs(gitRoots).map((g) => `Edit(/${g})`);
+  const gitRules = gitFileRules(gitRoots, platform);
   // sandbox paths are home-relative (`~/`), which Claude Code expands itself; the file-tool rules need absolute paths, so they use `home`
-  const fileRules = fileToolDenyRules([...credentialPlaces(home, platform, claudeConfigDir), ...extraDenyRead.filter((p) => path.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p))]);
+  const fileRules = fileToolDenyRules([...credentialPlaces(home, platform, claudeConfigDir), ...extraDenyRead.filter((p) => path.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p))], platform);
   const agentDeny = delegate ? SUBAGENT_TOOL_NAMES.flatMap((n) => BUILTIN_AGENT_TYPES.map((t) => `${n}(${t})`)) : [];
   if (platform === "win32") {
     // Files-only mode: no command tool, so no sandbox block; the permission rules stay.
@@ -2321,6 +2368,14 @@ export function writeOnlyPlaces(home: string): string[] {
 export function writableAreas(home: string, workspaceRoot: string, tmpDirs: readonly string[] = []): string[] {
   return [workspaceRoot, path.join(home, "Developer"), "/tmp", ...tmpDirs];
 }
+/**
+ * Folders the bridge's git (and the PATH its children get) is never taken from: every place a turn may write (the code folder, ~/Developer, /tmp and the temp folders),
+ * so a `git` a sandboxed turn leaves in a folder of the PATH is not started (review of #301, F2). Folder mode writes less than computer mode does; the larger list is
+ * used for both, because a PATH entry that is dropped for nothing costs nothing and one that is kept by mistake runs the turn's program.
+ */
+export function gitKeepOutOfPath(home: string, workspaceRoot: string, tmpDirs: readonly string[] = []): string[] {
+  return [...new Set([...writableAreas(home, workspaceRoot, tmpDirs), path.join(home, "Developer"), os.tmpdir(), ...tmpDirs].filter((x) => x !== ""))];
+}
 const WRITE_PRUNE = new Set(["node_modules", ".git", ".npm-cache", "Library", ".Trash"]);
 /** Every existing `.claude` folder under these roots (settings and hooks that Claude Code would run outside the sandbox). Bounded: depth 6, 5000 entries, one second. */
 export function claudeDirs(roots: readonly string[], max = 5000, ms = 1000): string[] {
@@ -2393,10 +2448,12 @@ export function writeBlock(raw: string, o: ProtectOpts, areas: readonly string[]
   const real = resolveThroughLinks(abs);
   const lex = resolveThroughLinks(path.resolve(abs));
   for (const c of [real, lex]) {
-    const segs = lowerIf(o.ci, c).split("/");
+    // On Windows both `\` and `/` separate (the path comes back from resolveThroughLinks with backslashes), so `P\.git\config` has a `.git` name; elsewhere only `/` does.
+    const segs = lowerIf(o.ci, c).split(path.sep === "\\" ? /[\\/]+/ : "/");
     const last = segs[segs.length - 1] ?? "";
     if (segs.includes(".claude") || last === ".claude.json" || last === ".mcp.json") return "Claude Code settings and hooks cannot be written here (a .claude folder, .claude.json or .mcp.json).";
-    if (segs.includes(".git")) return "A code turn cannot write the project's .git folder; the bridge saves the git history after the turn.";
+    // Any case, also where names are case-sensitive: `.GIT` there is only a folder that no git reads, so blocking it costs nothing, and a disk that ignores case may be mounted anywhere.
+    if (segs.some((g) => g.toLowerCase() === ".git")) return "A code turn cannot write the project's .git folder; the bridge saves the git history after the turn.";
     for (const w of writeOnly) if (underPlace(o.ci, c, w) || underPlace(o.ci, c, resolveThroughLinks(w))) return `This place is protected: ${w}.`;
   }
   const roots = areas.flatMap((a) => [a, resolveThroughLinks(a)]);
@@ -2406,7 +2463,7 @@ export function writeBlock(raw: string, o: ProtectOpts, areas: readonly string[]
 
 /**
  * Computer mode with the OS sandbox (0.3.13). Commands run with no question inside Claude Code's own sandbox (Seatbelt on macOS, bubblewrap
- * on Linux): they may write the home folder, the temp folders and the code folder, reach any host, and can neither read nor write the
+ * on Linux): they may write the code folder, ~/Developer, /tmp and the temp folders (writableAreas; the home folder itself is not in the list), reach any host, and can neither read nor write the
  * protected places, however the command is written. The permission rules are the second line for Claude Code's own file tools and for
  * Glob and Grep; the short `ask` list sends sudo, security, launchctl, osascript and GilbServerOps ship/server commands to the person.
  */
@@ -2417,7 +2474,7 @@ export function computerSandboxSettings(home: string, folder: string, places: re
   // Full access never reads less-protected than folder mode (0.3.17): the folder-mode credential list and the CLAUDE_CONFIG_DIR are denied for reading too.
   // extraReadDeny (0.4.2): the grant store and the ship folder (the key). A command may not read them in this mode either; before 0.4.2 only folder mode did.
   const denyReadAll = withReal([...places, ...credentialPlaces(home, platform, claudeConfigDir), ...extraReadDeny]);
-  const ruleDeny = fileToolDenyRules(denyReadAll); // Claude Code's own Read and Edit tools: the same places as the sandbox's denyRead
+  const ruleDeny = fileToolDenyRules(denyReadAll, platform); // Claude Code's own Read and Edit tools: the same places as the sandbox's denyRead
   return {
     sandbox: {
       enabled: true,
@@ -2436,7 +2493,7 @@ export function computerSandboxSettings(home: string, folder: string, places: re
       },
     },
     permissions: {
-      deny: [...ruleDeny, ...withReal(writeOnlyPlaces(home)).flatMap((p) => [`Edit(/${p})`, `Edit(/${p}/**)`])],
+      deny: [...ruleDeny, ...withPosixForms(withReal(writeOnlyPlaces(home)), platform).flatMap((p) => [absRule("Edit", p), absRule("Edit", p, "/**")])],
       ask: [...ASKED_COMMAND_RULES],
       disableBypassPermissionsMode: "disable",
     },
@@ -2606,6 +2663,19 @@ const GIT_CONFIG_ALLOWED = [
   /^fetch\.prune$/,
   /^color\..+$/,
 ];
+
+/** Config names (lower case) that make git start a program of the repo's own: a filter, a diff driver's command or textconv, a hooks folder, a file system monitor. Refused with GIT_PROGRAM_REASON. */
+const GIT_PROGRAM_KEY = /^(?:filter\..+\.(?:clean|smudge|process)|diff\..+\.(?:command|textconv)|core\.(?:fsmonitor|hookspath))$/;
+/** Why a save stops when the repo's config names a program (a filter, a diff command, a hooks folder or a file system monitor). */
+const GIT_PROGRAM_REASON = "The project's .git/config asks git to run a program (a filter, a diff command, a hooks folder or a file system monitor), so nothing was saved. Remove it, then save again.";
+/**
+ * The only settings of the repo's own config that `git add` is given: data that changes how a file is read, never a program. `git add` runs in a private git dir (see makePrivateAddGitDir),
+ * so a filter or an attributes file planted in the real .git after the bridge looked cannot be read by it. Anything with a name outside this list, includes and filters first, is never copied.
+ * No line-end key (core.autocrlf, core.eol): every call says `-c core.autocrlf=false` itself (see gitHardenedArgs), so a copy would only be a second place that decides what the commit holds.
+ */
+const GIT_ADD_CONFIG_KEYS = new Set(["core.ignorecase", "core.precomposeunicode", "core.filemode", "core.symlinks"]);
+/** What a copied value may look like: all of them are words or booleans, so nothing needs quoting and nothing can start a second line. */
+const GIT_ADD_CONFIG_VALUE = /^[A-Za-z0-9._-]{1,32}$/;
 
 /** A name folded for the secret-name rules: compatibility forms (fullwidth), accents and invisible marks removed, common Cyrillic look-alikes mapped, lower case. */
 function foldName(s: string): string {
@@ -2801,6 +2871,8 @@ export function gitHardenedEnv(env: NodeJS.ProcessEnv, identity: GitIdentity, nu
     GIT_OPTIONAL_LOCKS: "0",
     // A partial clone must not start a fetch (a child process) for a missing object: git 2.44 and newer read this; older ones are stopped by protocol.allow=never, and the proof of their end stays strict (see repoIsPartial).
     GIT_NO_LAZY_FETCH: "1",
+    // A ref under refs/replace/ made by a turn would swap one object for another in every read of git (the bridge's scans included); no git call of the bridge honours one.
+    GIT_NO_REPLACE_OBJECTS: "1",
     GIT_AUTHOR_NAME: identity.authorName,
     GIT_AUTHOR_EMAIL: identity.authorEmail,
     GIT_COMMITTER_NAME: identity.committerName,
@@ -3162,6 +3234,223 @@ function readConfigFile(gitDir: string): Buffer {
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size > GIT_CONFIG_MAX_BYTES) throw Object.assign(new Error("not a plain config file of an allowed size"), { code: "EINVAL" });
     return fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** The most directory entries the bridge looks at while it searches the work tree for nested repos; more than this refuses the save (fails closed) rather than guess. */
+const NESTED_WALK_MAX_ENTRIES = 5_000_000;
+/** Why a nested repo's changes are not in the save. */
+const NESTED_OWN_GIT = "has its own git folder; its changes were not saved.";
+const NESTED_WAS_LINK = "was saved as a nested repository before; its changes were not saved.";
+
+/**
+ * Whether a directory entry's name is the name of a git folder as the disk reads it: `.git` in any letter case; on darwin and win32 also with the marks git's HFS and NTFS rules
+ * ignore (see foldName); on win32 also with trailing dots and spaces and as the short name `git~1`. `key` is the name's bytes as a latin1 string.
+ */
+function isDotGitName(key: string, platform: string): boolean {
+  const name = Buffer.from(key, "latin1").toString("utf8");
+  let n = platform === "darwin" || platform === "win32" ? foldName(name) : name.toLowerCase();
+  if (platform === "win32") {
+    n = n.replace(/[. ]+$/, "");
+    if (n === "git~1") return true;
+  }
+  return n === ".git";
+}
+
+/** The bytes of a "/"-joined latin1 key as a path the file system takes (a Buffer: a name that is not UTF-8 stays itself). */
+function keyPath(folder: string, key: string): Buffer {
+  const b = Buffer.from(key, "latin1");
+  if (path.sep !== "/") for (let i = 0; i < b.length; i++) if (b[i] === 0x2f) b[i] = path.sep.charCodeAt(0);
+  return key === "" ? Buffer.from(folder) : Buffer.concat([Buffer.from(folder), Buffer.from(path.sep), b]);
+}
+
+type DirNames = { name: string; kind: "dir" | "plain" | "special" }[];
+/** The entries of one folder of the work tree (lstat only: a link is a link, never followed), or an empty list when it cannot be read: git cannot read it either. */
+async function readWorkDir(folder: string, key: string): Promise<DirNames> {
+  try {
+    const entries = (await fs.promises.readdir(keyPath(folder, key), { withFileTypes: true, encoding: "buffer" } as never)) as unknown as { name: Buffer; isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean }[];
+    return entries.map((e) => ({ name: e.name.toString("latin1"), kind: e.isDirectory() ? ("dir" as const) : e.isFile() || e.isSymbolicLink() ? ("plain" as const) : ("special" as const) }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Every nested repo of the work tree, as "/"-joined latin1 names: a folder below the top that holds an entry named `.git` (a folder, a file or a link; see isDotGitName), and a
+ * top-level entry named so other than `.git` itself. Nothing under such a folder is read: its own files are never looked at. The walk is the bridge's own (lstat only, no link followed,
+ * every folder looked into, node_modules and ignored folders too), never a git command: git compares the work tree with the index and starts a process inside a nested repo to do it.
+ * More than NESTED_WALK_MAX_ENTRIES entries, or no time left, refuses the save.
+ */
+async function findNestedRepos(folder: string, platform: string, timeLeft: () => number): Promise<Set<string>> {
+  const found = new Set<string>();
+  const stack = [""];
+  let seen = 0;
+  while (stack.length > 0) {
+    const rel = stack.pop()!;
+    const entries = await readWorkDir(folder, rel);
+    seen += entries.length;
+    if (seen > NESTED_WALK_MAX_ENTRIES) throw new GitRefused("The project has too many files for the bridge to look for nested git repos in, so nothing was saved.");
+    if (timeLeft() <= 0) throw new GitRefused("The save ran out of time while it looked for nested git repos, so nothing was saved.");
+    const gitNamed = entries.filter((e) => isDotGitName(e.name, platform) && !(rel === "" && e.name === ".git"));
+    if (rel === "") for (const e of gitNamed) found.add(e.name);
+    else if (gitNamed.length > 0) {
+      found.add(rel);
+      continue;
+    }
+    for (const e of entries) if (e.kind === "dir" && !isDotGitName(e.name, platform)) stack.push(rel === "" ? e.name : `${rel}/${e.name}`);
+  }
+  return found;
+}
+
+/** One git call of the save (see saveOnce's `run`). */
+type GitRun = (args: string[], input?: string | Buffer, real?: boolean | "private" | NodeJS.ProcessEnv, okCodes?: readonly number[], withoutEnv?: readonly string[]) => Promise<Buffer>;
+
+/**
+ * What the save does about nested repos (a gitlink in the last commit or in the index, or a folder with its own `.git`): it leaves them out, and says so. `list` is what `git add` is
+ * given instead of `.` (NUL-separated names, relative, "/"-joined, latin1 keys), or null when there is no nested repo and `add --all -- .` is as it was.
+ * WHY a list and not `.`: `git add --all` compares every gitlink of the index with its folder, and that starts `git status` inside the nested repo, which reads that repo's own config
+ * and info/attributes and runs a filter named there (a turn with full access can write them). A name that is not on the list is never looked at.
+ * The list starts from the top-level names (work tree and index), takes a folder whole when nothing nested is under it, and goes down into it when something is. A name that the ignore
+ * rules cover (`.gitignore`, info/exclude and the folders this save leaves out) is not in the list `add --all` is given: it refuses a listed name that is ignored. A tracked one among them has its
+ * changes and removals saved by a second call, `add --update`, as `add --all -- .` saves them.
+ * Existing gitlinks keep the commit HEAD has for them (`update-index --index-info`, no look at the nested repo); one whose folder is gone is removed from the index.
+ */
+async function planNestedRepos(a: { folder: string; platform: string; run: GitRun; tip: string | null; timeLeft: () => number }): Promise<{ list: Buffer[] | null; update: Buffer[]; notes: { key: string; reason: string }[] }> {
+  const { folder, run } = a;
+  const indexRows = (await run(["ls-files", "--stage", "-z"])).toString("latin1").split("\0");
+  const indexPaths: string[] = [];
+  const links = new Map<string, string>();
+  const inIndex = new Set<string>();
+  for (const row of indexRows) {
+    const m = /^(\d+) ([0-9a-f]+) \d\t([\s\S]*)$/.exec(row);
+    if (!m) continue;
+    indexPaths.push(m[3]!);
+    if (m[1] === "160000") {
+      links.set(m[3]!, m[2]!);
+      inIndex.add(m[3]!);
+    }
+  }
+  const headLinks = new Map<string, string>();
+  if (a.tip) {
+    for (const row of (await run(["ls-tree", "-r", "-z", a.tip])).toString("latin1").split("\0")) {
+      const m = /^160000 commit ([0-9a-f]+)\t([\s\S]*)$/.exec(row);
+      if (m) headLinks.set(m[2]!, m[1]!);
+    }
+  }
+  const found = await findNestedRepos(folder, a.platform, a.timeLeft);
+  const nested = new Set<string>([...found, ...links.keys(), ...headLinks.keys()]);
+  if (nested.size === 0) return { list: null, update: [], notes: [] };
+
+  // Existing gitlinks: HEAD's commit stays; a folder that is gone is a removal.
+  const restore: Buffer[] = [];
+  const gone: Buffer[] = [];
+  for (const l of new Set([...links.keys(), ...headLinks.keys()])) {
+    const there = await fs.promises.lstat(keyPath(folder, l)).then(() => true, () => false);
+    const sha = headLinks.get(l);
+    if (!there) {
+      if (inIndex.has(l)) gone.push(Buffer.concat([Buffer.from(l, "latin1"), Buffer.from([0])]));
+    } else if (sha) restore.push(Buffer.concat([Buffer.from(`160000 ${sha}\t${l}`, "latin1"), Buffer.from([0])]));
+  }
+  if (restore.length > 0) await run(["update-index", "-z", "--index-info"], Buffer.concat(restore), "private");
+  if (gone.length > 0) await run(["rm", "--cached", "--quiet", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], Buffer.concat(gone), "private");
+
+  // The names of each folder the list goes down into: the top, and every folder above a nested path.
+  const above = new Set<string>([""]);
+  for (const n of nested) for (let i = n.lastIndexOf("/"); i > 0; i = n.lastIndexOf("/", i - 1)) above.add(n.slice(0, i));
+  const kids = new Map<string, Set<string>>();
+  for (const p of indexPaths) {
+    let dir = "";
+    for (const name of p.split("/")) {
+      if (!above.has(dir)) break;
+      let k = kids.get(dir);
+      if (!k) kids.set(dir, (k = new Set()));
+      k.add(name);
+      dir = dir === "" ? name : `${dir}/${name}`;
+    }
+  }
+  const dirOf = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+  const baseOf = (p: string) => p.slice(p.lastIndexOf("/") + 1);
+  const names: string[] = [];
+  const walk = async (dir: string): Promise<void> => {
+    const tracked = kids.get(dir) ?? new Set<string>();
+    const disk = new Map((await readWorkDir(folder, dir)).map((e) => [e.name, e.kind] as const));
+    for (const name of new Set([...disk.keys(), ...tracked])) {
+      const p = dir === "" ? name : `${dir}/${name}`;
+      if (dir === "" && name === ".git") continue;
+      if (nested.has(p)) continue;
+      if (above.has(p)) {
+        await walk(p);
+        continue;
+      }
+      // A socket or a pipe that is not tracked: `add --all -- .` skips it without a word, and a listed one is an error.
+      if (disk.get(name) === "special" && !tracked.has(name)) continue;
+      names.push(p);
+    }
+  };
+  await walk("");
+  const toldIgnored = [...names, ...[...found].filter((f) => !links.has(f) && !headLinks.has(f))];
+  const ignored = new Set<string>();
+  if (toldIgnored.length > 0) {
+    // --no-index: without it a folder that holds tracked files is never reported, and `add` still refuses it by name. check-ignore takes no `literal` pathspec magic (GIT_LITERAL_PATHSPECS makes it die), so the variable is left out of this one call and a name that starts with `:` (a magic prefix) goes in as `./<name>`.
+    const given = (n: string) => (n.startsWith(":") ? `./${n}` : n);
+    const out = await run(["check-ignore", "-z", "--stdin", "--no-index"], Buffer.concat(toldIgnored.map((n) => Buffer.concat([Buffer.from(given(n), "latin1"), Buffer.from([0])]))), "private", [1], ["GIT_LITERAL_PATHSPECS"]);
+    const back = new Map(toldIgnored.map((n) => [given(n), n] as const));
+    for (const x of out.toString("latin1").split("\0")) if (x) ignored.add(back.get(x) ?? x);
+  }
+  const nul = (n: string) => Buffer.concat([Buffer.from(n, "latin1"), Buffer.from([0])]);
+  // A tracked name the rules cover: `add --all` refuses it by name (a file inside a covered folder too), so its changes and removals are staged by `add --update`, which looks at tracked files only.
+  const list: Buffer[] = [];
+  const update: Buffer[] = [];
+  for (const n of names) {
+    if (!ignored.has(n)) list.push(nul(n));
+    else if (kids.get(dirOf(n))?.has(baseOf(n))) update.push(nul(n));
+  }
+  const notes: { key: string; reason: string }[] = [];
+  for (const n of nested) {
+    if (ignored.has(n)) continue;
+    if (!found.has(n) && !(await fs.promises.lstat(keyPath(folder, n)).then(() => true, () => false))) continue;
+    notes.push({ key: n, reason: found.has(n) ? NESTED_OWN_GIT : NESTED_WAS_LINK });
+  }
+  return { list, update, notes: notes.sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0)) };
+}
+
+/**
+ * Makes the private git dir `git add` runs in (the folder `dir` must not exist yet): a `config` built from scratch, the repo's HEAD, its info/exclude, and the empty `objects` and `refs`
+ * folders git wants to see in a git dir. WHY: git reads the config and info/attributes of the git dir it is started with, at its start, and anything that can write the real .git (a
+ * second process, a turn that is not over) can put a filter there after the bridge looked and before git reads it. Here the bridge writes every file git will read: no `info/attributes`, and
+ * a config of data-only keys (GIT_ADD_CONFIG_KEYS, with the object format the real repo has, so a SHA-256 index is read as one). The objects and the index come from the quarantine (the
+ * caller's GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES and GIT_INDEX_FILE).
+ * @param head The text of HEAD, already checked: `ref: refs/heads/<branch>` or a commit id.
+ * @param listed The names and values of the real config, from `git config --list`, already held to the allowlist of the repo's own keys.
+ */
+function makePrivateAddGitDir(dir: string, gitDir: string, algo: "sha1" | "sha256", head: string, listed: readonly { name: string; value: string | null }[]): void {
+  const lines = ["[core]", `\trepositoryformatversion = ${algo === "sha256" ? 1 : 0}`];
+  for (const e of listed) {
+    const name = e.name.toLowerCase();
+    if (!GIT_ADD_CONFIG_KEYS.has(name)) continue;
+    if (e.value !== null && !GIT_ADD_CONFIG_VALUE.test(e.value)) throw new GitRefused(`The repo's config has a value for ${name} that the bridge cannot pass on to git, so nothing was saved.`);
+    lines.push(e.value === null ? `\t${name.slice("core.".length)}` : `\t${name.slice("core.".length)} = ${e.value}`);
+  }
+  if (algo === "sha256") lines.push("[extensions]", "\tobjectformat = sha256");
+  fs.mkdirSync(dir, { mode: 0o700 });
+  fs.mkdirSync(path.join(dir, "objects"), { mode: 0o700 });
+  fs.mkdirSync(path.join(dir, "refs"), { mode: 0o700 });
+  fs.writeFileSync(path.join(dir, "config"), lines.join("\n") + "\n", { mode: 0o600, flag: "wx" });
+  fs.writeFileSync(path.join(dir, "HEAD"), head + "\n", { mode: 0o600, flag: "wx" });
+  // The one file of info/ that is copied: patterns of files the person keeps out of git. Opened without blocking and without following a link, and it must be a plain file.
+  const exclude = path.join(gitDir, "info", "exclude");
+  const st = fs.lstatSync(exclude, { throwIfNoEntry: false });
+  if (!st) return;
+  const refuse = () => new GitRefused("The repo's .git/info/exclude is not a plain file of 1 MiB or less, so nothing was saved.");
+  if (!st.isFile() || st.size > GIT_CONFIG_MAX_BYTES) throw refuse();
+  const fd = fs.openSync(exclude, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const now = fs.fstatSync(fd);
+    if (!now.isFile() || now.size > GIT_CONFIG_MAX_BYTES) throw refuse();
+    fs.mkdirSync(path.join(dir, "info"), { mode: 0o700 });
+    fs.writeFileSync(path.join(dir, "info", "exclude"), fs.readFileSync(fd), { mode: 0o600, flag: "wx" });
   } finally {
     fs.closeSync(fd);
   }
@@ -3893,6 +4182,35 @@ export async function endGitChildren(children: Iterable<ChildProcess>, o: EndGit
 type GitExecFile = (file: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv; windowsHide: boolean }, cb: (err: Error | null, stdout: string, stderr: string) => void) => unknown;
 /** Whether `rel` (what path.relative gives from a folder to a path) says the path is that folder or below it. */
 const relInside = (rel: string, W: typeof path.win32 | typeof path.posix): boolean => rel === "" || (rel.split(W.sep)[0] !== ".." && !W.isAbsolute(rel));
+/** Are these two (real) paths the same folder, or is one inside the other? Letter case is ignored where the disk ignores it (win32, darwin). */
+export function foldersOverlap(a: string, b: string, platform: string = process.platform): boolean {
+  const W = platform === "win32" ? path.win32 : path.posix;
+  const f = (p: string) => (platform === "win32" || platform === "darwin" ? p.toLowerCase() : p);
+  return relInside(W.relative(f(a), f(b)), W) || relInside(W.relative(f(b), f(a)), W);
+}
+/**
+ * One git save at a time per folder, where a folder and every folder inside it or around it count as one (the code folder and a project of it share files, and a save of the
+ * one can plant what the other's `git add` reads): a save waits for every save that is pending for an overlapping folder, and for no other. `realOf` gives the folder's real path.
+ * A save that failed or threw does not stop the next one. `size` is the number of saves not yet finished.
+ */
+export function createSaveQueue(realOf: (folder: string) => string, platform: string = process.platform) {
+  const pending = new Set<{ folder: string; done: Promise<void> }>();
+  return {
+    run<T>(folder: string, job: () => Promise<T>): Promise<T> {
+      const key = realOf(folder);
+      const before = [...pending].filter((p) => foldersOverlap(p.folder, key, platform)).map((p) => p.done);
+      const result = Promise.allSettled(before).then(job);
+      const entry = { folder: key, done: result.then(() => undefined, () => undefined) };
+      pending.add(entry);
+      // WHY then(free, free) through `done`: `result` rejects when the job throws, and nobody holds a promise made from it by `finally`, which would be an unhandled rejection. The caller handles `result`.
+      void entry.done.then(() => pending.delete(entry));
+      return result;
+    },
+    get size(): number {
+      return pending.size;
+    },
+  };
+}
 /**
  * Whether `p` is `dir` or below it, by what each REALLY is (realpathSync.native on both: a junction, a `subst` drive, an 8.3 name or a link to the folder is the folder, which a
  * comparison of the texts misses), then Windows paths compared with case ignored. A path that cannot be resolved counts as inside: it is then not used.
@@ -4391,11 +4709,59 @@ function scheduleRehash(a: { algo: "sha1" | "sha256"; gitDir: string; folder: st
 }
 
 /**
+ * The text with the bridge's absolute paths made relative: the project folder and what is under it (`/w/proj/.git/config` -> `.git/config`, the folder itself -> `.`), the bridge's
+ * private folder (-> `a private git folder the bridge keeps`, with nothing of its place or of what is under it), and git's own program path in `Command failed: <program> <args>`
+ * (-> the program's file name); `\` after the folder becomes `/`. A path of anything else, and a sibling whose name only starts like the folder's, is left as it is.
+ * Letter case is matched loosely where the file system ignores it (darwin and win32; `o.platform` is for tests).
+ * WHY: a refusal is shown to the person and logged, git's own words in it (a config error names its file) and a file system error carry the full path, and a path holds the person's
+ * folder names and the place of the bridge's state. Node words a git that failed with no message of its own as `Command failed: <path of git> <args>`.
+ */
+export function withoutAbsolutePaths(text: string, o: { folder: string; privateDir: string; gitBin?: string; platform?: string }): string {
+  const esc = (p: string) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const platform = o.platform ?? process.platform;
+  const loose = platform === "darwin" || platform === "win32";
+  const forms = (p: string) => [...new Set([p.replace(/[\\/]+$/, ""), p.replace(/[\\/]+$/, "").replace(/\\/g, "/")])].filter((x) => x !== "");
+  const swap = (t: string, dir: string, whole: string, under: (rest: string) => string) => {
+    for (const f of forms(dir)) t = t.replace(new RegExp(`${esc(f)}(?:[\\\\/]([^\\s'"]*))?(?![A-Za-z0-9._-])`, loose || /^[A-Za-z]:/.test(f) ? "gi" : "g"), (_m, rest: string | undefined) => (rest === undefined ? whole : under(rest.replace(/\\/g, "/"))));
+    return t;
+  };
+  const realOf = (p: string) => {
+    try {
+      return fs.realpathSync.native(p);
+    } catch {
+      return p;
+    }
+  };
+  let t = text;
+  // First, before any folder is made relative: the program may stand inside one of them. A program path can hold spaces (`C:\Program Files\Git\cmd\git.exe`), so the generic form runs to the first separator-then-`git` followed by a space.
+  if (o.gitBin && /[\\/]/.test(o.gitBin)) t = t.replace(new RegExp(esc(o.gitBin), loose ? "gi" : "g"), () => path.basename(o.gitBin!.replace(/\\/g, "/")));
+  t = t.replace(/(Command failed: )[^\n]*?[\\/](git(?:\.exe)?)(?= |$)/gi, "$1$2");
+  const mine = "a private git folder the bridge keeps";
+  // What follows the path in the text is kept when it is closing punctuation (`(/s/git/no-hooks)`), not part of a name.
+  const tail = (rest: string) => `${mine}${/[)\]}>,;:]+$/.exec(rest)?.[0] ?? ""}`;
+  // The longest path first: the bridge's folder may be inside the project's, or the project's inside the bridge's, and the shorter one would take the prefix of the longer.
+  const places: [string, string, (rest: string) => string][] = [
+    [o.privateDir, mine, tail],
+    [realOf(o.privateDir), mine, tail],
+    [realOf(o.folder), ".", (r) => r],
+    [o.folder, ".", (r) => r],
+  ];
+  for (const [dir, whole, under] of places.sort((a, b) => b[0].length - a[0].length)) t = swap(t, dir, whole, under);
+  return t;
+}
+
+/**
  * Saves the turn's folder as one commit. Never throws; a failure is { ok: false, reason }.
  * When the save finds a damaged object and heals it (a verified good copy put in place, the bad file set aside in
  * .git/gilb-quarantine/<id>), the save goes on: it is run once more, from the start, over the healed repo (no refusal, `healed` lists what was done).
+ * A refusal never carries an absolute path (see withoutAbsolutePaths).
  */
 export async function saveTurnToGit(o: GitSaveOptions): Promise<GitSaveResult> {
+  const r = await saveWithHealing(o);
+  return r.ok ? r : { ...r, reason: withoutAbsolutePaths(r.reason, { folder: o.folder, privateDir: o.privateDir, ...(o.gitBin !== undefined ? { gitBin: o.gitBin } : {}), ...(o.platform !== undefined ? { platform: o.platform } : {}) }) };
+}
+
+async function saveWithHealing(o: GitSaveOptions): Promise<GitSaveResult> {
   const first = await saveOnce(o, false);
   if (!(first as { healedRetry?: string[] }).healedRetry) return first;
   const notes = (first as unknown as { healedRetry: string[] }).healedRetry;
@@ -4416,6 +4782,10 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
   // The quarantine of this save (D4c): a folder for new objects and a copy of the index, both inside .git; removed in `finally`.
   let qDir = "";
   let qIndex = "";
+  /** The private git dir of this save's `git add` (see makePrivateAddGitDir); removed in `finally`. */
+  let addDir = "";
+  /** The nested repos this save left out (see planNestedRepos), as the result lists them: every save says so, whether or not it told before. */
+  let leftOut: { path: string; reason: string }[] = [];
   /** Ends this save's own git children (set once they can exist); the cleanup in `finally` waits on it. */
   let endOwnGit: () => Promise<GitEnd> = async () => "gone";
   /** How long the cleanup waits for that ending (win32 only: two end steps and the old margin; see removeTemps). */
@@ -4465,6 +4835,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     const filteredEnv = byName ? withGitPath(o.env, byName, pathPlatform) : o.env;
     // An excludes file an earlier save of this process left (its cleanup was refused): regular files of this pid only, none a running save owns.
     removeOwnLeftovers(o.privateDir, (n) => Number(/^excludes-(\d+)-/.exec(n)?.[1]), (n) => (/^excludes-\d+-[0-9a-f]{12}$/.test(n) ? "file" : null), o.log);
+    removeOwnLeftovers(o.privateDir, (n) => Number(/^addgit-(\d+)-/.exec(n)?.[1]), (n) => (/^addgit-\d+-[0-9a-f]{12}$/.test(n) ? "directory" : null), o.log);
     const nul = gitEmptyFile(o.privateDir, platform);
     const env = gitHardenedEnv(filteredEnv, identity, nul);
     if (platform === "win32" && o.gitBin === undefined) {
@@ -4567,14 +4938,21 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     const execGit = (o.testWin?.execFile ?? execFile) as typeof execFile;
     /** Whether the real git was looked for again after an ENOENT (once per save). */
     let refound = false;
-    /** One git call. `real`: against the repo's own index and objects (before the quarantine, and for the repair), not the quarantine. */
-    const run = (args: string[], input?: string | Buffer, real: boolean | NodeJS.ProcessEnv = false): Promise<Buffer> =>
+    /** The private git dir of `git add` and what runs in it (see makePrivateAddGitDir); set just before the first call that reads or writes the work tree. */
+    let privEnv: NodeJS.ProcessEnv | null = null;
+    /**
+     * One git call. `real`: against the repo's own index and objects (before the quarantine, and for the repair), not the quarantine. "private": the call reads the work tree (`add`, and the
+     * `reset` and `rm --cached` that undo part of it), so it runs in the private git dir with the quarantine's objects and index copy; the real .git/config, info/attributes and hooks are not read.
+     */
+    const run: GitRun = (args, input, real = false, okCodes, withoutEnv) =>
       new Promise((resolve, reject) => {
         if (gitNotGone) return reject(mayRun());
         const left = total - (now() - t0);
         if (left <= 0) return reject(new GitRefused(`The save took longer than ${Math.round(total / 1000)} s in all and was stopped, so nothing was saved.`));
         const limit = Math.min(timeout, left);
-        const base = gitDir ? ["--git-dir", gitDir, "--work-tree", folder] : [];
+        // WHY no --git-dir for a private call: a command-line --git-dir beats GIT_DIR, and it would send the call back to the real .git.
+        if (real === "private" && !privEnv) return reject(new GitRefused("The bridge's private git folder is not ready, so nothing was saved."));
+        const base = real === "private" ? [] : gitDir ? ["--git-dir", gitDir, "--work-tree", folder] : [];
         const attr = attrSource ? [`--attr-source=${attrSource}`] : [];
         o.onGitRun?.(args, timeout);
         o.testWin?.onLimit?.(args, limit);
@@ -4591,7 +4969,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
         let gaveUp = false;
         let timer: NodeJS.Timeout | undefined;
         // On win32 no `timeout` and no `killSignal` go to execFile: Node's kill ends only the starter's process and leaves the real git running, so the bridge's own timer ends the whole tree (endGitTree) and the answer is the same refusal as a kill by `timeout` gives elsewhere.
-        const child = execGit(git.bin, [...hard, ...base, ...attr, ...args], { cwd: o.privateDir, env: real === true ? env : typeof real === "object" ? { ...env, ...real } : { ...env, ...qEnv }, ...(win ? {} : { timeout: limit, killSignal: "SIGTERM" as const }), maxBuffer: 256 * 1024 * 1024, encoding: "buffer", windowsHide: true }, (err, stdout, stderr) => {
+        const child = execGit(git.bin, [...hard, ...base, ...attr, ...args], { cwd: o.privateDir, env: real === "private" ? (withoutEnv ? Object.fromEntries(Object.entries(privEnv!).filter(([k]) => !withoutEnv.includes(k))) : privEnv!) : real === true ? env : typeof real === "object" ? { ...env, ...real } : { ...env, ...qEnv }, ...(win ? {} : { timeout: limit, killSignal: "SIGTERM" as const }), maxBuffer: 256 * 1024 * 1024, encoding: "buffer", windowsHide: true }, (err, stdout, stderr) => {
           if (timer) clearTimeout(timer);
           if (watchLock) clearInterval(watchLock);
           try {
@@ -4622,6 +5000,8 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
           if (unproven) return reject(mayRun());
           if (err) {
             const e = err as ExecFileException;
+            // An exit code that is an answer (`check-ignore` exits 1 when nothing it was given is ignored).
+            if (typeof e.code === "number" && okCodes?.includes(e.code)) return resolve(stdout);
             if (e.code === "ENOENT") {
               // The real git found earlier is not there any more (an update replaced it): look for it once more, then go on with what is found.
               if (win && git.direct && o.testWin?.direct === undefined && !refound) {
@@ -4678,7 +5058,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
           // Written down before the call can touch the repo, so a kill of the bridge AND git leaves proof of whose lock it is.
           callFile = gitCallFile(o.privateDir, gitDir);
           // A call against the quarantine's index locks that copy (named after this save and removed with it), not .git/index.lock.
-          const locksRealIndex = INDEX_LOCKING.has(args[0] ?? "") && typeof real !== "object" && (real || !qIndex);
+          const locksRealIndex = INDEX_LOCKING.has(args[0] ?? "") && (real === true || (real === false && !qIndex));
           const record: GitCallRecord = { pid: child.pid, start: now(), limit, gitDir, ...(direct ? { directGit: true } : {}), ...(locksRealIndex ? { takesIndexLock: true } : {}) };
           try {
             writeCallRecord(callFile, record);
@@ -5206,10 +5586,18 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
       if (withId.length > 0) await settleBad(withId.map((pr) => ({ id: pr.id!, why: pr.why })));
       throw new GitHealed(`An object name in the repo that is no object's (${odd.join(", ")}) was set aside; nothing was saved; the branch was not moved.`, odd);
     }
-    // The repo's own config: read by git itself (not parsed here), names only, no includes followed.
-    const cfgNames = async () =>
+    // The repo's own config: read by git itself (not parsed here), no includes followed. Names and values: the names are held to the allowlist, and the values of the few that `git add` is given are copied.
+    const cfgList = async (): Promise<{ name: string; value: string | null }[]> =>
       fs.existsSync(path.join(gitDir!, "config"))
-        ? (await run(["config", "--file", path.join(gitDir!, "config"), "--no-includes", "--list", "--name-only", "-z"], undefined, true)).toString("utf8").split("\0").filter(Boolean)
+        ? (await run(["config", "--file", path.join(gitDir!, "config"), "--no-includes", "--list", "-z"], undefined, true))
+            .toString("utf8")
+            .split("\0")
+            .filter(Boolean)
+            .map((rec) => {
+              // `name\nvalue`, or just `name` for a key written with no value (true)
+              const nl = rec.indexOf("\n");
+              return nl < 0 ? { name: rec, value: null } : { name: rec.slice(0, nl), value: rec.slice(nl + 1) };
+            })
         : [];
     const cfgBytes = () => {
       try {
@@ -5219,8 +5607,26 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
       }
     };
     const cfgBefore = cfgBytes();
-    const bad = (await cfgNames()).find((n) => !GIT_CONFIG_ALLOWED.some((re) => re.test(n.toLowerCase())));
-    if (bad) return { ok: false, reason: `The repo's config has a setting the bridge does not save with (${bad.slice(0, 80)}), so nothing was saved.` };
+    const notAllowed = (list: { name: string }[]) => list.find((n) => !GIT_CONFIG_ALLOWED.some((re) => re.test(n.name.toLowerCase())))?.name;
+    const configNotAllowed = async () => notAllowed(await cfgList());
+    const configReason = (name: string) => (GIT_PROGRAM_KEY.test(name.toLowerCase()) ? GIT_PROGRAM_REASON : `The repo's config has a setting the bridge does not save with (${name.slice(0, 80)}), so nothing was saved.`);
+    const configSeen = await cfgList();
+    const bad = notAllowed(configSeen);
+    if (bad) return { ok: false, reason: configReason(bad) };
+    // Looked at again right after `git add`, as a second wall: `add` itself no longer reads this file (it runs in a private git dir), but the git calls after it still do.
+    const configChanged = (): boolean => {
+      const now2 = cfgBytes();
+      return cfgBefore === null ? now2 !== null : now2 === null || !cfgBefore.equals(now2);
+    };
+    // A `commondir` file (or alternates) written during the save would make the later git calls read another folder's config, where no look above would see a filter.
+    const layoutProblem = (): string | null => {
+      try {
+        checkGitDirLayout(gitDir!);
+        return null;
+      } catch (e) {
+        return (e as Error).message;
+      }
+    };
     // HEAD, read by the bridge (no git call): a branch "ref: refs/heads/<name>", or a commit id (detached). Anything else, including
     // a ref git cannot read, refuses the save: never a parentless commit over a broken HEAD (FN2).
     const headText = fs.readFileSync(path.join(gitDir, "HEAD"), "latin1").trim();
@@ -5370,8 +5776,33 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
 
     mark("config-listing");
     // No `-c core.fsyncMethod=batch` here: measured on CI on 2026-12-03 it made the first add 0.1 % (Windows 20) and 18.9 % (Windows 22) faster, under the 25 % bar, so it was left out. Add it again only with a new measurement.
-    await run(["add", "--all", "--", "."]);
+    // The private git dir is made as late as it can be, after every check of the real repo: from here the real .git/config and info/attributes are not what `add` reads.
+    addDir = path.join(o.privateDir, `addgit-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
+    live(addDir);
+    makePrivateAddGitDir(addDir, gitDir, objectAlgo, refRel === "HEAD" ? headText : `ref: ${refRel}`, configSeen);
+    privEnv = { ...env, ...qEnv, GIT_DIR: addDir, GIT_WORK_TREE: folder };
+    const nested = await planNestedRepos({ folder, platform, run, tip, timeLeft: () => total - (now() - t0) });
+    if (nested.list === null) await run(["add", "--all", "--", "."], undefined, "private");
+    else if (nested.list.length > 0) {
+      // A private file of the bridge's own, in the private git dir: named on the command line so the list has no length limit and nothing of it is read from the work tree.
+      const listFile = path.join(addDir, "add-list");
+      fs.writeFileSync(listFile, Buffer.concat(nested.list), { mode: 0o600, flag: "wx" });
+      await run(["add", "--all", `--pathspec-from-file=${listFile}`, "--pathspec-file-nul"], undefined, "private");
+    }
+    if (nested.update.length > 0) {
+      const updateFile = path.join(addDir, "update-list");
+      fs.writeFileSync(updateFile, Buffer.concat(nested.update), { mode: 0o600, flag: "wx" });
+      await run(["add", "--update", `--pathspec-from-file=${updateFile}`, "--pathspec-file-nul"], undefined, "private");
+    }
+    leftOut = nested.notes.map((n) => ({ path: `${Buffer.from(n.key, "latin1").toString("utf8")}/`, reason: n.reason }));
     mark("status-add");
+    // Second wall: `add` reads none of the real .git's config, attributes or hooks, but a change of the config or the layout while it ran is not something to commit over.
+    const moved = layoutProblem();
+    if (moved) return { ok: false, reason: moved };
+    if (configChanged()) {
+      const gained = await configNotAllowed();
+      if (gained) return { ok: false, reason: configReason(gained) };
+    }
     // A name is kept as its bytes in a latin1 string (the key): git's names are bytes, and a UTF-8 decode turns two different names into one
     // and a name that is not UTF-8 into one that exists nowhere. The decoded text is only for people (messages, results, the name rules).
     const shown = (key: string) => Buffer.from(key, "latin1").toString("utf8");
@@ -5396,8 +5827,9 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     const unstage = async (keys: string[]) => {
       if (keys.length === 0) return;
       const list = Buffer.concat(keys.map((k) => Buffer.concat([Buffer.from(k, "latin1"), Buffer.from([0])])));
-      if (parent) await run(["reset", "--quiet", parent, "--pathspec-from-file=-", "--pathspec-file-nul"], list);
-      else await run(["rm", "--cached", "-r", "--quiet", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], list);
+      // Both look at the work tree, so they run where `add` runs. `--no-refresh`: a mixed `reset` otherwise compares every entry of the index with the work tree, a gitlink's too, which reads the nested repo.
+      if (parent) await run(["reset", "--quiet", "--no-refresh", parent, "--pathspec-from-file=-", "--pathspec-file-nul"], list, "private");
+      else await run(["rm", "--cached", "-r", "--quiet", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], list, "private");
     };
     // Subfolders this save must leave out (already tracked ones too): back to the last commit, never newer.
     const outOfScope = files.filter((f) => exclude.some((e) => f.key === keyOfText(e) || f.key.startsWith(`${keyOfText(e)}/`))).map((f) => f.key);
@@ -5405,7 +5837,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
       await unstage(outOfScope);
       files = await staged();
     }
-    if (files.length === 0) return { ok: true, commit: null, files: [], skipped: [], ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
+    if (files.length === 0) return { ok: true, commit: null, files: [], skipped: leftOut.slice(0, GIT_LIST_CAP), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
 
     // Secret scan of what is staged (the index, not the disk): names first, then each blob up to 1 MB, read in batches. What is read is the object git holds for the id in the listing:
     // its type and size come from git too (`cat-file --batch-check`), never from the file in the work tree, which a turn's process can change, remove or hide behind a flag of the index.
@@ -5529,7 +5961,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     skipped.length = 0;
     skipped.push(...newSkipped);
     if (gitNotGone) throw mayRun();
-    if (files.length === 0) return { ok: true, commit: null, files: [], skipped: skipped.slice(0, GIT_LIST_CAP).map(({ path: p, reason }) => ({ path: p, reason })), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
+    if (files.length === 0) return { ok: true, commit: null, files: [], skipped: [...leftOut, ...skipped].slice(0, GIT_LIST_CAP).map(({ path: p, reason }) => ({ path: p, reason })), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
 
     const verifyIds = (reachedIds: string[]) => new Promise<{ bad: { id: string; why: string }[]; error: string | null }>((resolve, reject) => {
       if (gitNotGone) return reject(mayRun());
@@ -5981,7 +6413,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
       const cfgAfter = cfgBytes();
       const same = cfgBefore === null ? cfgAfter === null : cfgAfter !== null && cfgBefore.equals(cfgAfter);
       if (!same) {
-        const bad2 = (await cfgNames()).find((n) => !GIT_CONFIG_ALLOWED.some((re) => re.test(n.toLowerCase())));
+        const bad2 = await configNotAllowed();
         if (bad2) throw new GitRefused(`its config gained ${bad2.slice(0, 80)}`);
       }
     } catch (e) {
@@ -5991,7 +6423,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     writeVerifiedTip(tipFileOf(), commit);
     if (o.rehash === true || (o.rehash !== false && o.children)) scheduleRehash({ algo: objectAlgo, gitDir, folder, tip: commit, tipFile: tipFileOf(), git, hard, env, idleMs: o.rehashIdleMs ?? GIT_REHASH_IDLE_MS, owner: o.children, end: endOpts, spawn: stdSpawn, maxMs: o.testWin?.rehashMaxMs ?? GIT_REHASH_MAX_MS });
     mark("commit");
-    return { ok: true, commit, files: files.map((f) => f.path).slice(0, GIT_LIST_CAP), skipped: skipped.slice(0, GIT_LIST_CAP).map(({ path: p, reason }) => ({ path: p, reason })), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
+    return { ok: true, commit, files: files.map((f) => f.path).slice(0, GIT_LIST_CAP), skipped: [...leftOut, ...skipped].slice(0, GIT_LIST_CAP).map(({ path: p, reason }) => ({ path: p, reason })), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
   } catch (e) {
     clearTipOnFailure();
     // Healed: run again once (the retry's own heal is reported as a refusal that says what was done, never a loop).
@@ -6001,7 +6433,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
   } finally {
     // The quarantine goes on every path: a refusal leaves nothing of it in the repo. The helper never throws, so it never replaces the result above.
     // When a git of this save is not proven gone the names stay (and stay in liveTemps): later saves of this process skip them (removeOwnLeftovers, the scan, the lock list), do not remove them, and run as usual; the next start of the bridge removes the folder and the index copy by the old pid (a git of the old bridge may still hold them, so that is one try), and a lock a still-running git leaves is reported as busy, or as stale after 10 minutes, and never removed on the pid of a starter.
-    const mine = [excludes, qDir, qIndex, qIndex ? `${qIndex}.lock` : ""].filter((p) => p !== "");
+    const mine = [excludes, addDir, qDir, qIndex, qIndex ? `${qIndex}.lock` : ""].filter((p) => p !== "");
     if (await removeTemps(mine, endOwnGit, o, cleanupWaitMs)) for (const p of mine) liveTemps.delete(p);
   }
 }
@@ -7436,6 +7868,8 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** Windows folder mode is files only; computer mode never is. */
   const filesOnlyFor = (m: AccessMode) => codePlatform === "win32" && m !== "computer";
   const sandboxTmpDirs = () => [...new Set([os.tmpdir(), envGet(env, "TMPDIR") ?? ""].filter((x) => x && path.isAbsolute(x)))];
+  /** The folders the git of a save is never taken from (see gitKeepOutOfPath); TMP and TEMP are what a Windows turn writes its temp files to. */
+  const gitKeepOut = (workspaceRoot: string) => gitKeepOutOfPath(home, workspaceRoot, [...sandboxTmpDirs(), ...[envGet(env, "TMP"), envGet(env, "TEMP")].filter((x): x is string => !!x && path.isAbsolute(x))]);
   /** 0.3.13: computer mode on macOS and Linux runs inside Claude Code's OS sandbox (Windows has none, so every call is asked there). Decided by the turn's own copy of the mode. */
   const sandboxedTurn = (t: Turn) => t.computer && codePlatform !== "win32" && t.code && t.approval === "session";
   // --- Setting grants (0.4.1) ---
@@ -7927,8 +8361,8 @@ export function createBridge(opts: BridgeOptions = {}) {
   const gitSyncFile = opts.stateDir ? path.join(opts.stateDir, "git-sync.json") : null;
   const gitOff = readGitSyncOff(gitSyncFile);
   const gitPrivateDir = opts.stateDir ? path.join(opts.stateDir, "git") : path.join(path.dirname(workDir), "git-private");
-  /** One git save per folder at a time: the tail of each folder's chain. */
-  const gitChains = new Map<string, Promise<unknown>>();
+  /** One git save at a time per folder, and per folder that overlaps it (see createSaveQueue). */
+  const gitQueue = createSaveQueue((f) => guardPath(f), platform);
   /** Every git process a save of this bridge has running now (see GitSaveOptions.children): close() ends and waits for them. */
   const gitChildren = new Set<ChildProcess>();
   /** Per folder: how it looked when the last code turn there ended with its changes accounted for (saved, or nothing to save). */
@@ -7948,17 +8382,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       return false;
     }
   }
-  function gitSaveQueued(folder: string, run: () => Promise<GitSaveResult>): Promise<GitSaveResult> {
-    const prev = gitChains.get(folder) ?? Promise.resolve();
-    const next = prev.then(run, run);
-    gitChains.set(folder, next);
-    // WHY then(free, free) and not next.finally(free): finally returns a promise that rejects when `next` does, and nobody holds it, so a save that threw would be an unhandled rejection. The caller handles `next`.
-    const free = () => {
-      if (gitChains.get(folder) === next) gitChains.delete(folder);
-    };
-    next.then(free, free);
-    return next;
-  }
+  const gitSaveQueued = (folder: string, run: () => Promise<GitSaveResult>): Promise<GitSaveResult> => gitQueue.run(folder, run);
   const LIVE_FILE_DESC_MAX = 40;
   /** live-groups.json: each running code child (pid + start time) and the descendants seen, so the next start can stop EXACTLY those if this bridge is killed. */
   const persistTracks = () => {
@@ -8190,6 +8614,12 @@ export function createBridge(opts: BridgeOptions = {}) {
   loadPairings();
   /** @type {Map<string, any>} */
   const turns = new Map<string, Turn>();
+  /**
+   * The folder of each code turn that may still save, by turn id, kept until its git save has finished. WHY not the `turns` table: a page that goes away ends a non-live turn at
+   * once (finish() takes it out of `turns`) while its save still runs from `finally`, and a second turn in that folder, or in a project of it, would then start next to the save;
+   * and `turns` also feeds the turn list, the limit on turns and the update check, which must not see a turn that has ended.
+   */
+  const saveHolds = new Map<string, { path: string; id: string }>();
   /**
    * The event logs of live turns that have ended, kept for the page that comes back (A5): until a GET reaches the last seq (the page has everything), or
    * TURN_LOG_KEEP_MS, and at most TURN_LOGS_KEPT of them (the oldest finished go first). Insertion order is the order they finished in.
@@ -9333,7 +9763,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       "--permission-mode", turn.approval === "each-write" ? "manual" : "acceptEdits",
       "--permission-prompts", "host",
       "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
-      "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...gitGlobs([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny), "computer") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places), disableBypassPermissionsMode: "disable" } }),
+      "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...gitGlobs([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny), "computer") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places, process.platform), disableBypassPermissionsMode: "disable" } }),
       "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.delegate, "\n\n", turn.preview)}`,
       "--system-prompt-snapshot", "off",
     ];
@@ -10086,6 +10516,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       parent.handoffCount += 1;
     }
     turns.set(turn.id, turn);
+    // Taken in the same step as the table entry (no await between), so no turn can slip in between the two. Let go in `finally`, after the turn's save.
+    if (isCode && workspace) saveHolds.set(turn.id, { path: guardPath((proj ?? workspace).path), id: (proj ?? workspace).id });
     freeSlot(); // the place a queued turn held is now the turn's own
     if (turn.live) awakeAcquire(turn.id);
     if (!res.headersSent) {
@@ -10221,16 +10653,16 @@ export function createBridge(opts: BridgeOptions = {}) {
         const rows = await procList();
         if (!rows || stillMatching([...residual], rows).length > 0) {
           const reason = "A process left from an earlier turn is still running, so the changes made outside the chat were not saved.";
-          log(`git save (outside changes) in ${folder}: ${reason}`);
+          log(`git save (outside changes) in ${cleanForLog(path.basename(folder))}: ${cleanForLog(reason)}`);
           send("git_error", { reason, outside: true });
           return;
         }
       }
       const ws = workspace.path;
       const exclude = proj ? [] : [...gitOff].filter((p) => path.dirname(p) === ws).map((p) => path.basename(p));
-      const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary: "", turnId: turn.id, outside: true, identity: gitIdentity as GitIdentity | undefined, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: [ws], children: gitChildren, log }));
+      const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary: "", turnId: turn.id, outside: true, identity: gitIdentity as GitIdentity | undefined, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: gitKeepOut(ws), children: gitChildren, log }));
       if (!r.ok) {
-        log(`git save (outside changes) in ${folder}: ${r.reason}`);
+        log(`git save (outside changes) in ${cleanForLog(path.basename(folder))}: ${cleanForLog(r.reason)}`);
         send("git_error", { reason: r.reason, outside: true });
       } else if (r.commit || r.skipped.length > 0) {
         send("git_saved", { commit: r.commit, files: r.files, skipped: r.skipped, pushed: "no-link", outside: true, ...(r.recovered ? { recovered: r.recovered } : {}), ...(r.healed ? { healed: r.healed } : {}) });
@@ -10259,21 +10691,21 @@ export function createBridge(opts: BridgeOptions = {}) {
       // No change seen in the files: when there is a repo, git itself says so (`git status`, inside the hardened save). No repo and no change: nothing to do.
       if (noChangeSeen && !fs.existsSync(path.join(folder, ".git"))) return;
       // Nothing of the turn may still run while the bridge's git does: it could change .git between the checks and git.
-      // Windows outside computer mode is files-only (no command tool), so the turn starts no process of its own; the look (a
-      // PowerShell start, seconds) is skipped there.
+      // This looks only at THIS turn's own processes. What stops a second writer in the same .git is not this check: the busy guard (held until the save has finished) and the private
+      // git dir `git add` runs in. Windows outside computer mode is files-only (no command tool), so the turn starts no process of its own; the look (a PowerShell start, seconds) is skipped there.
       const alive = platform === "win32" && !turn.computer ? null : await turnProcsStillAlive(turn.codePids);
       if (alive) {
         if (noChangeSeen) return; // nothing was seen to save: no error for a process that still runs
-        log(`git save in ${folder}: ${alive}`);
+        log(`git save in ${cleanForLog(path.basename(folder))}: ${cleanForLog(alive)}`);
         send("git_error", { reason: alive });
         return;
       }
       // A save of the code folder itself leaves out every project whose own switch is off.
       const ws = workspace.path;
       const exclude = proj ? [] : [...gitOff].filter((p) => path.dirname(p) === ws).map((p) => path.basename(p));
-      const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary, turnId: turn.id, identity: gitIdentity as GitIdentity | undefined, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: [ws], children: gitChildren, log }));
+      const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary, turnId: turn.id, identity: gitIdentity as GitIdentity | undefined, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: gitKeepOut(ws), children: gitChildren, log }));
       if (!r.ok) {
-        log(`git save in ${folder}: ${r.reason}`);
+        log(`git save in ${cleanForLog(path.basename(folder))}: ${cleanForLog(r.reason)}`);
         send("git_error", { reason: r.reason });
       } else if (r.commit || r.skipped.length > 0) {
         send("git_saved", { commit: r.commit, files: r.files, skipped: r.skipped, pushed: "no-link", ...(r.recovered ? { recovered: r.recovered } : {}), ...(r.healed ? { healed: r.healed } : {}) });
@@ -10291,7 +10723,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       try {
         await saveToGit();
       } catch (e) {
-        send("git_error", { reason: `The save failed: ${(e as ErrLike)?.message ?? e}` });
+        send("git_error", { reason: withoutAbsolutePaths(`The save failed: ${(e as ErrLike)?.message ?? e}`, { folder: (proj ?? workspace)?.path ?? "", privateDir: gitPrivateDir }) });
       }
     };
     /** One answer of the CLI as the page's event: `message`, or `error` when the CLI called it one. */
@@ -10358,7 +10790,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       try {
         await saveOutside();
       } catch (e) {
-        send("git_error", { reason: `The save failed: ${(e as ErrLike)?.message ?? e}`, outside: true });
+        send("git_error", { reason: withoutAbsolutePaths(`The save failed: ${(e as ErrLike)?.message ?? e}`, { folder: (proj ?? workspace)?.path ?? "", privateDir: gitPrivateDir }), outside: true });
       }
       let out = await runClaude(turn, { sessionId, resume: Boolean(resumeId) }, resumeId ? prompt : `${freshPrompt}${webLimit}`, onResult);
       // A turn the bridge itself refused is not retried: a retry would hide the true reason and run Claude Code again after a safety refusal.
@@ -10391,8 +10823,13 @@ export function createBridge(opts: BridgeOptions = {}) {
         send("turn_end", { code: L.exit?.code ?? null, signal: L.exit?.signal ?? null, reason: "error" });
       }
     } finally {
-      await saveOnce(); // a turn that is not live, or one that ended some other way: the save runs here (a no-op when it already ran)
-      finish();
+      // Its own `finally`: the save's error handling can throw too (a message that cannot be read), and the hold and the turn's table entry must go whatever happens, or this folder answers 429 until the bridge restarts.
+      try {
+        await saveOnce(); // a turn that is not live, or one that ended some other way: the save runs here (a no-op when it already ran)
+      } finally {
+        saveHolds.delete(turn.id);
+        finish();
+      }
       if (L) {
         // The log is kept (keepLog, from finish) for the page that comes back; the responses still reading it are done.
         for (const r of [...L.attached]) { L.attached.delete(r); if (!r.writableEnded) r.end(); }
@@ -10527,7 +10964,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     while (m.size > CANCELLED_REF_MAX) m.delete(m.keys().next().value as string);
   };
   const codeChildAlive = (folder?: { path: string; id: string }): Turn | true | null => {
-    if (folder === undefined) return [...turns.values()].find((t) => t.code) ?? (liveGroups.size > 0 ? true : null);
+    // A save that is still running (its page left, so its turn is gone from the table) holds the folder choice and the new-project route too, as it holds the folder itself below.
+    if (folder === undefined) return [...turns.values()].find((t) => t.code) ?? (liveGroups.size > 0 || saveHolds.size > 0 ? true : null);
     // Decision: both keys, because each one alone lets a second child into the files the first child works in.
     // - device:inode: a folder renamed while its child lives keeps its inode, and a code turn under the new name is the same folder (H1).
     // - real path: a folder deleted or moved away and made again at the same path has a new inode, but the child was given that path,
@@ -10536,14 +10974,16 @@ export function createBridge(opts: BridgeOptions = {}) {
     // safe side (a 429), so it is left as it is. An empty id (a folder that cannot be read) matches nothing by id.
     const real = guardPath(folder.path);
     const id = idOf(real);
-    const held = (k: { path: string; id: string }) => k.path === real || (id !== "" && k.id === id);
+    // - inside: the code folder holds every project, and a turn in the folder and a turn in a project of it work on the same files and the same .git (a second turn
+    //   could plant a git filter between the first one's save checks and its `git add`), so a folder and anything inside it, either way round, are one key (review of #301, F1).
+    const held = (k: { path: string; id: string }) => k.path === real || (id !== "" && k.id === id) || foldersOverlap(k.path, real, platform);
     // A turn's project (and the code folder) keep the real path and id taken at their check; they are compared as stored.
     const inTable = [...turns.values()].find((t) => {
       const scope = t.proj ?? workspace;
       return t.code && scope !== null && held(scope);
     });
     if (inTable) return inTable;
-    return [...liveFolder.values()].some(held) ? true : null;
+    return [...liveFolder.values(), ...saveHolds.values()].some(held) ? true : null;
   };
   /**
    * The 409 answer for "a code turn is running" on Change (both places) and New. Open never refuses while a code turn runs. Only a paired caller reaches these routes, so it also names the
@@ -10935,10 +11375,17 @@ export function createBridge(opts: BridgeOptions = {}) {
     // or any other setting must not shape this repo). On Windows that place is "NUL", not os.devNull: os.devNull there is `\\.\nul`, and
     // Git for Windows 2.56.1 cannot open it ("fatal: unable to access '\\.\nul': Invalid argument", measured on GitHub's Windows runner,
     // run 46016776658), so git init failed and no repo was made. Git's own words go into the log line below.
+    // The same git and the same environment as a save: found by name outside every place a turn may write (a planted `git` there would run in the bridge's own name), and
+    // with every GIT_* of the bridge's environment dropped (a GIT_DIR, GIT_CONFIG_PARAMETERS or GIT_EXEC_PATH would steer this init; review of #301, F2).
     try {
-      execFileSync("git", ["-c", "core.hooksPath=/dev/null", "init", "--quiet", "--template=", path.join(workspace.path, name)], {
+      const projectDir = path.join(workspace.path, name);
+      // Also with a git given by a test (opts.gitBin): the PATH its children get is the filtered one either way (a planted `git` in a folder of the PATH would be found by a program that git starts by name); only the choice of the git itself is the test's.
+      const found = findGitByName({ env, platform: process.platform, folder: projectDir, keepOut: gitKeepOut(workspace.path) });
+      if (opts.gitBin === undefined && (found.bin === null || !found.value)) throw new Error("git is not installed on this computer (or not on the bridge's PATH)");
+      const nul = gitEmptyFile(gitPrivateDir);
+      execFileSync(opts.gitBin ?? found.bin!, ["-c", "core.hooksPath=/dev/null", "init", "--quiet", "--template=", projectDir], {
         stdio: ["ignore", "ignore", "pipe"], timeout: 10_000, encoding: "utf8",
-        env: { ...env, GIT_CONFIG_GLOBAL: gitEmptyFile(gitPrivateDir), GIT_CONFIG_NOSYSTEM: "1", GIT_TEMPLATE_DIR: "" },
+        env: { ...gitHardenedEnv(withGitPath(env, found, process.platform), GIT_DEFAULT_IDENTITY, nul), GIT_TEMPLATE_DIR: "" },
       });
     } catch (e) {
       const err = e as ErrLike & { status?: number | null; stderr?: unknown };
@@ -11684,7 +12131,7 @@ export function createBridge(opts: BridgeOptions = {}) {
    */
   const endGitSaves = async (): Promise<void> => {
     const until = Date.now() + GIT_CLOSE_WAIT_MS;
-    while ((gitChains.size > 0 || [...turns.values()].some((t) => t.code)) && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
+    while ((gitQueue.size > 0 || [...turns.values()].some((t) => t.code)) && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
     await cancelRehashesOf(gitChildren); // an idle re-hash that a finished save queued is ended (a running one is waited for)
     // The exit wait keeps close()'s own limit (3 s), shorter than the 10 s a save gives it on Windows.
     if ((await endGitChildren(gitChildren, { platform: opts.platformOpts?.platform, env, taskkill: opts.platformOpts?.execFile, waitMs: GIT_CLOSE_END_MS })) === "notProven") log("git save: a git could not be proven gone at close; it may still be running");

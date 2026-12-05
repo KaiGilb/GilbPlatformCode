@@ -268,7 +268,7 @@ describe("one code turn per project", () => {
     await reader.read(); // the start event
     return { res, ctl };
   }
-  it("two projects run at once; the same project twice is 429; the code folder itself is its own key", async () => {
+  it("two projects run at once; the same project twice is 429; the code folder and a project in it hold each other", async () => {
     await start();
     mk("alpha");
     mk("beta");
@@ -276,10 +276,9 @@ describe("one code turn per project", () => {
     const b = await begin(slow({ project: "beta" }));
     expect(b.res.status).toBe(200);
     expect(await api("/v1/turn", T({ project: "alpha" }))).toMatchObject({ status: 429, json: { error: "A code turn is already running in alpha." } });
-    const root = await begin(slow());
-    expect(root.res.status).toBe(200);
+    // The code folder holds every project (review of #301, F1): a turn in the folder itself waits for the turns inside it (the other way round is in gitSave.review301.test.mjs).
     expect((await api("/v1/turn", T())).status).toBe(429);
-    for (const x of [a, b, root]) x.ctl.abort();
+    for (const x of [a, b]) x.ctl.abort();
     await new Promise((r) => setTimeout(r, 300));
   });
 });
@@ -350,7 +349,8 @@ describe("POST /v1/projects/create makes a git repo (friction 47)", () => {
     const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH";
     env[pathKey] = `${bin}${path.delimiter}${process.env[pathKey] ?? ""}`;
     try {
-      await start({ env, bridgeOpts: { log: (l) => logs.push(l) } });
+      // The fake git is given by path: a git found on the PATH inside a place a turn can write (the temp folder is one) is no longer started (review of #301, F2).
+      await start({ env, bridgeOpts: { log: (l) => logs.push(l), gitBin: path.join(bin, isWin ? "git.exe" : "git") } });
       const r = await api("/v1/projects/create", { name: "alpha" });
       expect(r.status).toBe(200);
       expect(r.json).toEqual({ name: "alpha", npmrc: true });
