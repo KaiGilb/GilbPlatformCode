@@ -147,7 +147,9 @@ describe("F1: the scan takes sizes and types from git, never from the work tree"
       const r = await t.save();
       fs.writeFileSync(stop, "");
       await gone;
-      expect(r.ok).toBe(true);
+      // Item C (seen on windows (22), PR #353, and about 1 in 10 on a Mac before #348): the save sometimes answers ok:false here. The cause is not known yet,
+      // so a failure prints the whole answer and the round it happened in. The check itself is unchanged.
+      expect(r.ok, `round ${i}: ${JSON.stringify(r)}`).toBe(true);
       if (t.history(KEY)) leaked++;
     }
     expect(leaked).toBe(0);
