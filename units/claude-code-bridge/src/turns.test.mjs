@@ -163,15 +163,16 @@ describe("429 bodies", () => {
     expect(fourth.json).toMatchObject({ error: "A code turn is already running in MyCode. Wait for it to finish.", code: "CodeTurnRunning", project: null, ownTurn: true, turnId: third.turnId });
   });
 
-  it("too many turns: the same text, code TooManyTurns", async () => {
+  it("too many turns: 12 run, the 13th waits (queued, not refused); more than 24 waiting is code TooManyTurns (see turnQueue.test.mjs for the queue)", async () => {
     const [a] = await start();
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 12; i++) {
       const t = await openTurn(a, { prompt: "WAITFOREVER" });
       await until(() => t.turnId);
     }
-    const fifth = await openTurn(a, { prompt: "WAITFOREVER" });
-    expect(fifth.status).toBe(429);
-    expect(fifth.json).toEqual({ error: "Too many turns at once.", code: "TooManyTurns" });
+    const thirteenth = await openTurn(a, { prompt: "WAITFOREVER" });
+    expect(thirteenth.status).toBe(200);
+    await until(() => names(thirteenth).includes("turn_queued"));
+    expect(names(thirteenth)).not.toContain("turn_started");
   });
 });
 
