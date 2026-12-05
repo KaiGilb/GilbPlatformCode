@@ -6208,7 +6208,7 @@ export function replyStats(result) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.5.7";
+export const BRIDGE_BUILD = "0.5.8";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -8437,7 +8437,13 @@ const TOOL_CONTEXT_MAX = 64 * 1024;
 const TEXTS_KEEP = 24_000;
 /** What the CLI is told when the page that claimed its call has gone and not come back. */
 export const PAGE_GONE_SENTENCE = "The page that ran this call is gone. The call may or may not have run. Check the result on the platform before you repeat it.";
-const MAX_TURNS_AT_ONCE = 4;
+/**
+ * How many top-level turns run at once on this bridge. WHY 12: one bridge serves every browser on the Mac (Kai, 2026-12-05: four projects across three
+ * browsers, each with a main turn, sometimes a coder turn, and a long test turn). A turn beyond it WAITS (see the turn queue); it is not refused.
+ */
+export const MAX_TURNS_AT_ONCE = 12;
+/** How many turns may wait for a place at once; one more is refused with the old 429 TooManyTurns. */
+export const MAX_QUEUED_TURNS = 24;
 /** How many nested hand-offs one turn may have running at once. */
 export const MAX_HANDOFFS_AT_ONCE = 4;
 /** `parentCallId` on a nested turn: the bridge's own id for the relayed call that asked. */
@@ -9752,6 +9758,8 @@ export function createBridge(opts = {}) {
     const filesOnlyFor = (m) => codePlatform === "win32" && m !== "computer";
     const sandboxTmpDirs = () => [...new Set([os.tmpdir(), envGet(env, "TMPDIR") ?? ""].filter((x) => x && path.isAbsolute(x)))];
     /** 0.3.13: computer mode on macOS and Linux runs inside Claude Code's OS sandbox (Windows has none, so every call is asked there). Decided by the turn's own copy of the mode. */
+    /** 0.5.8: a plan turn is a top-level pane turn (not code, not a hand-off, not a research web run): it may search the web freely and read a page when the person says yes. */
+    const planWebTurn = (t) => !t.code && !t.web && !t.parent;
     const sandboxedTurn = (t) => t.computer && codePlatform !== "win32" && t.code && t.approval === "session";
     // --- Setting grants (0.4.1) ---
     // Needs the bridge's own state folder: the grants are kept there, where a code turn can neither read nor write (denyRead, denyWrite).
@@ -10568,6 +10576,61 @@ export function createBridge(opts = {}) {
      * TURN_LOG_KEEP_MS, and at most TURN_LOGS_KEPT of them (the oldest finished go first). Insertion order is the order they finished in.
      */
     const finishedLogs = new Map();
+    const turnQueue = [];
+    let slotsReserved = 0;
+    const runningTops = () => {
+        let n = 0;
+        for (const t of turns.values())
+            if (!t.parent && !t.closed)
+                n++;
+        return n;
+    };
+    const tellTurnQueue = () => {
+        const running = runningTops() + slotsReserved;
+        turnQueue.forEach((q, i) => {
+            if (q.told === i + 1 || q.res.writableEnded || q.res.destroyed)
+                return;
+            q.told = i + 1;
+            q.res.write(`event: turn_queued\ndata: ${JSON.stringify({ position: i + 1, waiting: turnQueue.length, running, limit: MAX_TURNS_AT_ONCE, message: `Waiting: ${running} turns are running on this Mac. It starts by itself when one ends.` })}\n\n`);
+        });
+    };
+    const leaveTurnQueue = (q, go, why) => {
+        const i = turnQueue.indexOf(q);
+        if (i >= 0)
+            turnQueue.splice(i, 1);
+        if (!go && !q.res.writableEnded && !q.res.destroyed) {
+            if (why)
+                q.res.write(`event: error\ndata: ${JSON.stringify(why)}\n\n`);
+            q.res.end();
+        }
+        q.settle(go);
+        tellTurnQueue(); // those behind it move up
+    };
+    const drainTurnQueue = () => {
+        if (bridgeClosing || updating()) {
+            // No queued turn starts while the bridge closes or updates: each is told and ended.
+            for (const q of [...turnQueue])
+                leaveTurnQueue(q, false, bridgeClosing ? undefined : { message: UPDATING.error, code: UPDATING.code });
+            return;
+        }
+        while (turnQueue.length > 0 && runningTops() + slotsReserved < MAX_TURNS_AT_ONCE) {
+            const q = turnQueue.shift();
+            slotsReserved++;
+            q.settle(true);
+        }
+        tellTurnQueue();
+    };
+    /** Opens the queued turn's response and waits. Resolves true when the turn has been given its place (slotsReserved was raised for it), false when it left. */
+    const joinTurnQueue = (res, who) => new Promise((resolve) => {
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+        const beat = setInterval(() => { if (!res.writableEnded && !res.destroyed)
+            res.write(": keepalive\n\n"); }, 10000);
+        const q = { ...who, res, told: 0, settle: (go) => { clearInterval(beat); resolve(go); } };
+        res.on("close", () => { if (turnQueue.includes(q))
+            leaveTurnQueue(q, false); });
+        turnQueue.push(q);
+        tellTurnQueue();
+    });
     let logSweep;
     function gcLogs() {
         const t = now();
@@ -10795,7 +10858,7 @@ export function createBridge(opts = {}) {
             return webToolCall(turn, turn.web, webName, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
         }
         // Every code turn has the bridge's approval tool: a folder turn's WebFetch is asked in both approval settings, Windows files-only too (0.5.5).
-        const askingTurn = turn.code;
+        const askingTurn = turn.code || planWebTurn(turn);
         if (method === "tools/list") {
             return ok({
                 tools: [
@@ -11384,6 +11447,9 @@ export function createBridge(opts = {}) {
         const keyProblem = inputKeyProblem(input);
         if (keyProblem.deny)
             return deny(keyProblem.deny);
+        // 0.5.8: a plan turn has the two web tools and nothing else; whatever else Claude Code asks about is refused, never put to the person.
+        if (!turn.code && tool !== "WebSearch" && tool !== "WebFetch")
+            return deny("Only web search and reading pages are allowed in this turn.");
         // Starting the sonnet-coder subagent changes nothing by itself; each write and command it then makes is asked like any other. No other subagent type may start.
         if (turn.delegate && SUBAGENT_TOOL_NAMES.includes(tool))
             return input.subagent_type === "sonnet-coder" ? { behavior: "allow", updatedInput: input } : deny(ONLY_CODER_MSG);
@@ -11864,14 +11930,17 @@ export function createBridge(opts = {}) {
             "-p",
             "--output-format", "stream-json",
             "--verbose",
-            // Claude Code's own tools (shell, files, web) are OFF: a pane turn cannot touch this computer.
-            // A research web turn (and only it) has exactly one: WebSearch (the connector's webClaudeArgs changes these two values and nothing else).
-            "--tools", turn.web ? "WebSearch" : "",
+            // Claude Code's own tools (shell, files) are OFF: a pane turn cannot touch this computer.
+            // A research web turn has exactly one: WebSearch (the connector's webClaudeArgs changes these two values and nothing else).
+            // 0.5.8: a plan turn (a top-level pane turn, not a hand-off, not a research run) has exactly two, WebSearch and WebFetch, with the code-turn rule: WebSearch runs freely, every WebFetch is asked of the person (once, or for the rest of the turn) through the bridge's approval tool.
+            "--tools", turn.web ? "WebSearch" : planWebTurn(turn) ? WEB_TOOLS.join(",") : "",
             // Only the GilbPlatform tools this turn was given, and nothing else is allowed to prompt.
             "--strict-mcp-config",
             "--mcp-config", JSON.stringify(mcp),
-            "--allowedTools", turn.web ? "mcp__gilb,WebSearch" : "mcp__gilb",
-            "--permission-mode", "dontAsk",
+            "--allowedTools", turn.web ? "mcp__gilb,WebSearch" : "mcp__gilb", // a plan turn lists no web tool here: its WebSearch and WebFetch both go through the approval tool
+            // A plan web turn asks (`manual`) and the bridge's approval tool answers; every other pane turn cannot be asked anything (dontAsk).
+            "--permission-mode", planWebTurn(turn) ? "manual" : "dontAsk",
+            ...(planWebTurn(turn) ? ["--permission-prompts", "host", "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`] : []),
             "--disable-slash-commands",
             // Restricted mode ignores the person's user/project/local settings files: their hooks (shell commands),
             // permission rules and any apiKeyHelper do not apply to a pane turn. It also removes code-running tools.
@@ -12130,7 +12199,11 @@ export function createBridge(opts = {}) {
                 diedTimer = undefined;
                 for (const d of diedQueue.splice(0)) {
                     const { status, reason, ...rest } = d;
-                    turn.send("bg_died", { ...rest, reason: reason ?? (L.cliStopLine || `The background task ended with status "${status}".`) });
+                    // "stopped" is not "died": a task that something stopped (the agent, or the CLI's own time limit) did not crash. `stopped: true` lets the page say so; the other statuses are unchanged.
+                    if (status === "stopped")
+                        turn.send("bg_died", { ...rest, stopped: true, reason: reason ?? (L.cliStopLine || "The background task was stopped.") });
+                    else
+                        turn.send("bg_died", { ...rest, reason: reason ?? (L.cliStopLine || `The background task ended with status "${status}".`) });
                 }
             };
             const pendingInputs = () => L ? L.pending.filter((at) => now() - at < liveInputStaleMs).length : 0;
@@ -12587,14 +12660,54 @@ export function createBridge(opts = {}) {
                 return json(res, 429, { error: `Too many hand-offs are running for this turn at once (${MAX_HANDOFFS_AT_ONCE}). Wait for one to answer.` });
             }
         }
-        else if ([...turns.values()].filter((t) => !t.parent).length >= MAX_TURNS_AT_ONCE) {
-            return json(res, 429, { error: "Too many turns at once.", code: "TooManyTurns" });
-        }
         const prompt = typeof body.prompt === "string" ? body.prompt : "";
         const system = typeof body.system === "string" ? body.system : "";
         const tools = Array.isArray(body.tools) ? body.tools.filter((t) => t && typeof t.name === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(t.name)) : [];
         if ((!prompt.trim() && imgCheck.images.length === 0) || !system.trim())
             return json(res, 400, { error: "prompt and system are required." });
+        // A top-level turn beyond the limit waits for a place (the turn queue); nothing is refused but a queue that is full. `refuse` is the one answer after
+        // the wait: the response is already open, so a refusal is an `error` event; before the wait it is the plain JSON answer.
+        let queuedOpen = false;
+        let slotHeld = false;
+        const freeSlot = () => {
+            if (!slotHeld)
+                return;
+            slotHeld = false;
+            slotsReserved--;
+            drainTurnQueue();
+        };
+        const refuse = (status, b) => {
+            freeSlot();
+            if (!queuedOpen)
+                return json(res, status, b);
+            if (!res.writableEnded && !res.destroyed) {
+                res.write(`event: error\ndata: ${JSON.stringify({ message: b.error, ...(b.code ? { code: b.code } : {}) })}\n\n`);
+                res.end();
+            }
+        };
+        if (!parent && (turnQueue.length > 0 || runningTops() + slotsReserved >= MAX_TURNS_AT_ONCE)) {
+            if (turnQueue.length >= MAX_QUEUED_TURNS)
+                return json(res, 429, { error: "Too many turns at once.", code: "TooManyTurns" });
+            const folderKey = isCode ? (proj ?? workspace)?.path ?? "" : "";
+            // Two code turns for one folder never wait side by side: the second would start in the folder the first works in.
+            if (folderKey && turnQueue.some((q) => q.folderKey === folderKey)) {
+                return json(res, 429, { error: proj ? `A code turn is already running in ${proj.name}.` : `A code turn is already running in ${workspace?.name ?? "the code folder"}. Wait for it to finish.`, code: "CodeTurnRunning", project: proj ? proj.name : null, ownTurn: false });
+            }
+            queuedOpen = true;
+            const go = await joinTurnQueue(res, { owner: me, clientRef, folderKey });
+            if (!go)
+                return;
+            slotHeld = true;
+            res.on("close", freeSlot); // whatever happens next, the place is given back when this response is over
+            if (res.destroyed || res.writableEnded)
+                return freeSlot();
+            if (updating())
+                return refuse(409, UPDATING);
+            // The folder may have been taken while this turn waited.
+            if (isCode && (proj ?? workspace) && codeChildAlive((proj ?? workspace))) {
+                return refuse(429, { error: proj ? `A code turn is already running in ${proj.name}.` : `A code turn is already running in ${workspace?.name ?? "the code folder"}. Wait for it to finish.`, code: "CodeTurnRunning" });
+            }
+        }
         // A hand-off carries its own model and effort when it names them, otherwise it inherits its parent's.
         const model = typeof body.model === "string" ? body.model : parent ? parent.model : "";
         const effort = typeof body.effort === "string" ? body.effort : parent ? parent.effort : "";
@@ -12612,16 +12725,16 @@ export function createBridge(opts = {}) {
                 await held;
             // The folder may have been given up while this turn waited. That is not a new change on disk.
             if (!workspace)
-                return json(res, 409, offBody());
+                return refuse(409, offBody());
             if (!folderStillGood())
-                return json(res, 409, { error: CODE_FOLDER_CHANGED });
+                return refuse(409, { error: CODE_FOLDER_CHANGED });
             if (proj && !projectStillGood(proj))
-                return json(res, 409, { error: PROJECT_CHANGED });
+                return refuse(409, { error: PROJECT_CHANGED });
         }
         if (updating())
-            return json(res, 409, UPDATING); // an update began while this request was read; no await from here to the turn being registered
+            return refuse(409, UPDATING); // an update began while this request was read; no await from here to the turn being registered
         if (clientRef && refCancelled(me, clientRef))
-            return json(res, 409, { error: "This turn was stopped.", code: "TurnCancelled" });
+            return refuse(409, { error: "This turn was stopped.", code: "TurnCancelled" });
         const turn = {
             id: crypto.randomBytes(8).toString("hex"),
             images: imgCheck.images,
@@ -12669,14 +12782,17 @@ export function createBridge(opts = {}) {
             parent.handoffCount += 1;
         }
         turns.set(turn.id, turn);
+        freeSlot(); // the place a queued turn held is now the turn's own
         if (turn.live)
             awakeAcquire(turn.id);
-        res.writeHead(200, {
-            "content-type": "text/event-stream",
-            "cache-control": "no-store",
-            connection: "keep-alive",
-            "x-accel-buffering": "no",
-        });
+        if (!res.headersSent) {
+            res.writeHead(200, {
+                "content-type": "text/event-stream",
+                "cache-control": "no-store",
+                connection: "keep-alive",
+                "x-accel-buffering": "no",
+            });
+        }
         const L = turn.live;
         // A live turn writes each event into its numbered log, and from there to every response that reads it now (the one that started it and any re-attached).
         const send = L
@@ -12759,6 +12875,8 @@ export function createBridge(opts = {}) {
             signBook?.endTurn(turn.id);
             grantBook?.endTurn(turn.id); // its request_setting count is dropped; a request it made says "turn ended"
             turns.delete(turn.id);
+            if (!parent)
+                drainTurnQueue(); // a place is free: the first queued turn starts
             if (L)
                 awakeRelease(turn.id);
             if (L) {
@@ -14171,6 +14289,12 @@ export function createBridge(opts = {}) {
                 if (byRef && !CLIENT_REF.test(ref))
                     return json(res, 400, { error: "clientRef is not valid." });
                 const mine = callerKey(req);
+                // A turn still waiting in the queue is stopped by its clientRef: it leaves the queue and never starts.
+                const waiting = byRef ? turnQueue.find((x) => x.clientRef === ref && x.owner === mine) : undefined;
+                if (waiting) {
+                    leaveTurnQueue(waiting, false, { message: "This turn was stopped.", code: "TurnCancelled" });
+                    return json(res, 200, { cancelled: true });
+                }
                 const t = byRef ? [...turns.values()].find((x) => x.clientRef === ref && x.owner === mine && !x.parent && !x.closed) : turns.get(body.turnId);
                 // Only the pairing that started the turn may cancel it; any other gets the same answer as an unknown turn.
                 if (!t || t.parent || t.closed || t.owner !== mine) {
@@ -14399,6 +14523,7 @@ export function createBridge(opts = {}) {
     };
     const closeBridge = () => {
         bridgeClosing = true; // from here no preview starts, even on a connection that is still open
+        drainTurnQueue(); // every queued turn is ended; none starts while the bridge closes
         awakeJobs.clear();
         stopAwake(); // the jobs are about to be stopped: the Mac may sleep again
         renderAbort.abort(); // a Chrome of render_pdf still running is killed

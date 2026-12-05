@@ -392,6 +392,9 @@ export type ClaudeCodeStreamEvent =
   // The first event of every turn (bridge 0.3.2; an older bridge sends none).
   | { event: "turn_started"; data: { turnId: string; startedAt: string; mode: "code" | "chat"; project: string | null } }
   | { event: "start"; data: { ok: true } }
+  // The turn is waiting for a place (bridge 0.5.8, client 0.4.9): more turns run on this Mac than the bridge runs at once. It starts by itself, first come first served;
+  // `position` is its place in line (1 = next), `message` the line to show under the reply. A later `turn_started` ends the waiting. Only the person's own turn passes it on.
+  | { event: "turn_queued"; data: { position: number; waiting: number; running: number; limit: number; message: string } }
   // One per keepalive the bridge sends while the turn is open (client 0.3.2).
   | { event: "heartbeat"; data: { at: string } }
   // `hop: true` marks activity that belongs to a hand-off's nested turn (client 0.3.2).
@@ -420,7 +423,7 @@ export type ClaudeCodeStreamEvent =
   // What the CLI says it runs in the background: at most 50 tasks, each description at most 400 characters.
   | { event: "bg_status"; data: { turnId: string; running: number; tasks: { id: string; description: string }[] } }
   // A background task died by itself: `reason` is the bridge's own sentence (1 to 400 characters).
-  | { event: "bg_died"; data: { turnId: string; taskId?: string; description?: string; reason: string } }
+  | { event: "bg_died"; data: { turnId: string; taskId?: string; description?: string; reason: string; stopped?: true } }
   // The turn is over: `code` / `signal` are the CLI's exit, `reason` says why in words ("finished", "stopped", "killed by signal X", "exited with code N").
   | { event: "turn_end"; data: { turnId: string; code: number | null; signal: string | null; reason: string } }
   // The bridge dropped `dropped` older events (its log is bounded) before this page could read them.
@@ -1814,6 +1817,12 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         if (announceStart && isStr(data.turnId) && isStr(data.startedAt) && (data.mode === "code" || data.mode === "chat") && (data.project === null || isStr(data.project))) {
           opts.onEvent?.({ event: "turn_started", data: { turnId: data.turnId, startedAt: data.startedAt, mode: data.mode, project: data.project } });
         }
+      } else if (ev.event === "turn_queued") {
+        const n = (v: unknown) => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null);
+        const position = n(data.position), waiting = n(data.waiting), running = n(data.running), limit = n(data.limit);
+        if (announceStart && position !== null && waiting !== null && running !== null && limit !== null && isStr(data.message) && data.message !== "") {
+          opts.onEvent?.({ event: "turn_queued", data: { position, waiting, running, limit, message: data.message.slice(0, 300) } });
+        }
       } else if (ev.event === "start") {
         if (typeof data.turnId === "string" && (data.turnId !== "" || !live)) turnId = data.turnId;
         else if (!live) turnId = "";
@@ -1875,7 +1884,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         }
       } else if (announceStart && ev.event === "bg_died") {
         if (isStr(data.reason) && data.reason !== "" && data.reason.length <= BG_TEXT_MAX && (data.taskId === undefined || isStr(data.taskId)) && (data.description === undefined || isStr(data.description))) {
-          opts.onEvent?.({ event: "bg_died", data: { turnId, ...(isStr(data.taskId) ? { taskId: data.taskId } : {}), ...(isStr(data.description) ? { description: data.description } : {}), reason: data.reason } });
+          opts.onEvent?.({ event: "bg_died", data: { turnId, ...(isStr(data.taskId) ? { taskId: data.taskId } : {}), ...(isStr(data.description) ? { description: data.description } : {}), reason: data.reason, ...(data.stopped === true ? { stopped: true as const } : {}) } });
         }
       } else if (announceStart && ev.event === "turn_end") {
         if ((data.code === null || (typeof data.code === "number" && Number.isInteger(data.code))) && (data.signal === null || isStr(data.signal)) && isStr(data.reason)) {
@@ -1909,7 +1918,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         try {
           for await (const ev of readBridgeSse(res, stop.signal)) {
             session.onFrame?.(); // the link works, even when the frame is one this page already has
-            if (ev.event !== KEEPALIVE && ev.event !== "gap" && ev.event !== "tool_principal") {
+            if (ev.event !== KEEPALIVE && ev.event !== "gap" && ev.event !== "tool_principal" && ev.event !== "turn_queued") {
               if (ev.seq !== undefined) sawSeq = true;
               else sawUnnumbered = true;
             }

@@ -106,7 +106,7 @@ async function approvingTurn(secret, body, decide) {
 }
 
 describe("claude arguments", () => {
-  it("a chat turn gets exactly today's arguments", async () => {
+  it("a chat (plan) turn gets exactly these arguments: today's, plus WebSearch and WebFetch and the approval tool (0.5.8)", async () => {
     const secret = await start();
     const r = await post(secret, T());
     expect(ev(r, "message")[0]).not.toHaveProperty("mode");
@@ -115,10 +115,11 @@ describe("claude arguments", () => {
     expect(JSON.parse(mcpArg).mcpServers.gilb.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp\/[0-9a-f]+\/[0-9a-f]+$/);
     expect(run.argv).toEqual([
       "-p", "--output-format", "stream-json", "--verbose",
-      "--tools", "",
+      "--tools", "WebSearch,WebFetch",
       "--strict-mcp-config", "--mcp-config", mcpArg,
       "--allowedTools", "mcp__gilb",
-      "--permission-mode", "dontAsk",
+      "--permission-mode", "manual",
+      "--permission-prompts", "host", "--permission-prompt-tool", "mcp__gilb__bridge_approve",
       "--disable-slash-commands",
       "--restricted",
       "--system-prompt", "You are the agent.",
@@ -589,14 +590,14 @@ describe("approval: each-write", () => {
     expect(r.json.error).toBe('approval must be "session" or "each-write"');
   });
 
-  it("bridge_approve is listed in every code turn (0.3.12: a WebFetch is asked in both settings), never in a chat turn", async () => {
+  it("bridge_approve is listed in every code turn (0.3.12: a WebFetch is asked in both settings), and (0.5.8) in a plan chat turn too", async () => {
     const secret = await start();
     await post(secret, T({ mode: "code", prompt: "LISTTOOLS" }));
     await post(secret, T({ prompt: "LISTTOOLS" }));
     await post(secret, T({ mode: "code", approval: "each-write", prompt: "LISTTOOLS" }));
     const [sess, chat, each] = logRows("mcpTools").map((r) => r.names);
     expect(sess).toEqual(["bridge_approve"]);
-    expect(chat).not.toContain("bridge_approve");
+    expect(chat).toContain("bridge_approve"); // 0.5.8: a plan turn asks before it reads a page
     expect(each).toEqual(["bridge_approve"]);
   });
 
