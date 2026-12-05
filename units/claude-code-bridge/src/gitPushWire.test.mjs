@@ -39,9 +39,14 @@ afterEach(async () => {
   g = undefined;
 });
 
-/** A paired bridge with one project ("app"), a state folder, the test's clock and its log lines kept. */
-async function start() {
-  clock = { t: NOON };
+/**
+ * A paired bridge with one project ("app"), a state folder, the test's clock and its log lines kept.
+ * `ticking`: for a test that runs a code turn. The clock then starts at NOON and moves with real time, because a turn waits on the bridge's clock in places
+ * (a clock that stands still could make such a wait endless on a system this test was not run on). The other tests keep a clock that only the test moves.
+ */
+async function start({ ticking = false } = {}) {
+  const t0 = Date.now();
+  clock = ticking ? { get t() { return NOON + (Date.now() - t0); } } : { t: NOON };
   logs = [];
   // Off Windows the bridge gets a stand-in process list (empty), as closeGitSave.test.mjs does: the tests that run a code turn then need no `ps` (a sandbox may refuse to start it).
   // On Windows the real listing stays, exactly as the git save tests run there.
@@ -520,7 +525,7 @@ describe("GET /v1/git/push/status", () => {
   // Spec: Step.PushGitHub PR4b-1 ("git_saved and /v1/hello stay as they are") — with a link and a held token a save still says pushed: "no-link", the hello still says push: false,
   // nothing is queued and nothing is pushed. The status' head is the commit the bridge's own save wrote.
   it("a save in a linked project still says no-link and queues nothing; head is the saved commit", async () => {
-    await start();
+    await start({ ticking: true });
     expect((await g.postToken()).status).toBe(204);
     const r = await g.turn([writes([{ p: "a.txt", c: "a" }]), "Wrote a"]);
     const saved = ev(r, "git_saved");
@@ -572,7 +577,7 @@ describe("the canary: the token is in memory and nowhere else", () => {
   // Spec: P.Sec.CredentialIsolation (PR4b-1 B3, test 6) — the token is in no file, log line, event or HTTP answer, on the accept path and on every refuse path.
   // MOCK: the fake page of this file (a guess, see its head). argv is not searched here because PR4b-1 starts no process with the token (the push child's argv is searched in gitPush.test.mjs).
   it("after accept and after every kind of refusal, the canary is in no HTTP answer, no log line, no event and no file", async () => {
-    await start();
+    await start({ ticking: true });
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     const CANARY = "gh" + "s_CANARY4B" + Array.from(crypto.randomBytes(24), (b) => alphabet[b % alphabet.length]).join("");
     expect(CANARY).toMatch(/^ghs_CANARY4B[A-Za-z0-9]{24}$/);

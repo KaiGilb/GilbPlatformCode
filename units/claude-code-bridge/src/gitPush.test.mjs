@@ -803,8 +803,10 @@ describe("pushOnce with real git and a local bare repo as the remote", () => {
     expect(listings[0].includes("store-OF-THE-PERSON")).toBe(false);
     expect(/insteadof/i.test(listings[0])).toBe(false);
     // Every setting comes from the bridge: the config values it passed, or the config file of the private git dir it wrote. No system file, no global file.
+    // Not asserted on Windows, and so UNPROVEN there: whether Git for Windows reads a machine-wide file of its own (under ProgramData) with the system config off was never
+    // measured, and this test must not fail on a file that is not the person's. The three checks above (nothing of the person's home) hold on every system.
     const origins = [...new Set(lines.map((l) => l.split("\t")[0]))];
-    expect(origins.every((o) => o === "command line:" || (o.startsWith("file:") && norm(o.slice(5)).startsWith(norm(fx.priv)))), JSON.stringify(origins.map((o) => o.slice(0, 5)))).toBe(true);
+    if (!win) expect(origins.every((o) => o === "command line:" || (o.startsWith("file:") && norm(o.slice(5)).startsWith(norm(fx.priv)))), JSON.stringify(origins.map((o) => o.slice(0, 5)))).toBe(true);
 
     // The child's home: <the project's push folder>/home, the bridge's own, empty before and after the push.
     const env = fx.calls[0].env;
