@@ -5,6 +5,7 @@
 // Hermetic: a stand-in `claude` (fake-claude.mjs). The real CLI's flags were checked by hand against Claude Code 2.1.325.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 vi.setConfig({ testTimeout: 30000, hookTimeout: 30000 });
 import fs from "node:fs";
@@ -54,8 +55,8 @@ afterEach(async () => {
   if (dir) await removeTestDir(dir);
 });
 
-const runs = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === "run") : []);
-const logRows = (event) => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const runs = () => (readJsonLines(logFile).filter((r) => r.event === "run"));
+const logRows = (event) => (readJsonLines(logFile).filter((r) => r.event === event));
 const until = async (fn, ms = 15000) => {
   for (let i = 0; i < ms / 25; i++) {
     const v = await fn();

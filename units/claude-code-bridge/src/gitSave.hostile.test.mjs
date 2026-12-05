@@ -9,6 +9,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { saveTurnToGit } from "../bridge/bridge.mjs";
 import { commitCount, committedFiles, ev, fsckOk, plainGit, startGitBridge, writes } from "./gitTestKit.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const posix = process.platform !== "win32";
 let b;
@@ -198,7 +199,7 @@ describe.skipIf(!posix)("no save while a process of the turn may still run (F4)"
     // The process list the bridge reads: a made-up child of the turn's claude that is still alive.
     const claudePid = () => {
       try {
-        return fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === "run").map((r) => r.pid).pop();
+        return readJsonLines(logFile, { mustExist: true }).filter((r) => r.event === "run").map((r) => r.pid).pop();
       } catch {
         return undefined;
       }

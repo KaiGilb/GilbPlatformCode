@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createBridge } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const STREAM = path.join(HERE, "fake-claude-stream.mjs");
@@ -59,7 +60,7 @@ const alive = (pid) => {
     return false;
   }
 };
-const rows = (event) => (fs.existsSync(f.log) ? fs.readFileSync(f.log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const rows = (event) => (readJsonLines(f.log).filter((r) => r.event === event));
 const ctl = (cmd) => fs.appendFileSync(f.ctl, JSON.stringify(cmd) + "\n");
 const headers = (s = secret) => ({ "content-type": "application/json", "x-bridge-secret": s });
 const post = (p, body, s = secret) => fetch(`${base}${p}`, { method: "POST", headers: headers(s), body: JSON.stringify(body) });

@@ -13,6 +13,7 @@ import { createBridge, verifyUpdateManifest } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 import { makeOpenSshKey } from "./shipKeyFixture.mjs";
 import { makeWorld, injectOf, expectedBytes, liveFetch, sha256Hex } from "./signFixture.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -75,7 +76,7 @@ async function pairAt(b, origin) {
 afterEach(async () => { for (const b of bridges.splice(0)) await b.close(); if (dir) await removeTestDir(dir); dir = undefined; });
 const hdr = (c) => ({ "content-type": "application/json", ...(c.secret ? { "x-bridge-secret": c.secret } : {}), ...(c.origin ? { origin: c.origin } : {}) });
 async function post(c, route, body = {}) { const res = await fetch(`${c.base}${route}`, { method: "POST", headers: hdr(c), body: JSON.stringify(body) }); return { status: res.status, json: await res.json().catch(() => null) }; }
-const rows = (event) => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const rows = (event) => (readJsonLines(logFile).filter((r) => r.event === event));
 async function turn(c, prompt, project = "p1") {
   const res = await fetch(`${c.base}/v1/turn`, { method: "POST", headers: hdr(c), body: JSON.stringify({ system: "You are the agent.", prompt, mode: "code", project }) });
   return { status: res.status, text: await res.text() };

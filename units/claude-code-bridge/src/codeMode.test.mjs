@@ -12,6 +12,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { bridgeLogPlaces, DEFAULT_LABEL, codeTurnSettings, computerSandboxSettings, createBridge, parseCli, resolveThroughLinks, validateWorkspace, CODE_TOOLS, WEB_TOOLS } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -51,8 +52,8 @@ afterEach(async () => {
   if (dir) await removeTestDir(dir);
 });
 
-const logRows = (event) => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
-const runs = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === "run") : []);
+const logRows = (event) => (readJsonLines(logFile).filter((r) => r.event === event));
+const runs = () => (readJsonLines(logFile).filter((r) => r.event === "run"));
 
 async function post(secret, body, route = "/v1/turn") {
   const res = await fetch(`${base}${route}`, {
@@ -701,15 +702,16 @@ function withoutLocalBind(sandbox) {
 }
 /** `withRealPaths`: the written path and the path `resolveThroughLinks` walks, deduped in that order. */
 function withReal(list) {
-  return [...new Set(list.flatMap((p) => [p, resolveThroughLinks(p)]))];
+  // The same choice of path module as the bridge: a drive path is a Windows path and a `/` path a POSIX one on any host (on a Windows host `/no/such/...` stays `/no/such/...`).
+  return [...new Set(list.flatMap((p) => [p, resolveThroughLinks(p, /^[A-Za-z]:/.test(p) ? path.win32 : p.startsWith("/") ? path.posix : path)]))];
 }
 /**
- * Computer-mode filesystem for these inputs, from the same host calls as `computerSandboxSettings`
- * (`path.join`, `resolveThroughLinks`). `platform` picks credential names; the spellings come from the host.
+ * Computer-mode filesystem for these inputs, from the same calls as `computerSandboxSettings`: the credential places of a darwin or linux
+ * target are joined the POSIX way on any host (`path.posix.join`); the work areas and the write-only place are joined by the host (`path.join`).
  */
 function computerFilesystemMain() {
   const places = [`${BIND_HOME}/.ssh`];
-  const absHome = (p) => (p.startsWith("~/") ? path.join(BIND_HOME, p.slice(2)) : p);
+  const absHome = (p) => (p.startsWith("~/") ? path.posix.join(BIND_HOME, p.slice(2)) : p);
   return {
     allowWrite: withReal([BIND_FOLDER, path.join(BIND_HOME, "Developer"), "/tmp"]),
     denyWrite: [...withReal(places), ...withReal([path.join(BIND_HOME, "Developer", "GilbServerOps")])],

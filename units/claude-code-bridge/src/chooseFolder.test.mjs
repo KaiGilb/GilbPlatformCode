@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { bridgeLogPlaces, DEFAULT_LABEL, codeTurnSettings, createBridge, FILES_ONLY_TOOLS, WEB_TOOLS, WEB_SENTENCE } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -65,7 +66,7 @@ const call = async (secret, route, body = {}) => {
   return { status: res.status, json: await res.json().catch(() => null) };
 };
 const hello = async () => (await fetch(`${base}/v1/hello`)).json();
-const runs = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === "run") : []);
+const runs = () => (readJsonLines(logFile).filter((r) => r.event === "run"));
 async function turn(secret, extra = {}) {
   const res = await fetch(`${base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify({ system: "You are the agent.", prompt: "hello", ...extra }) });
   if (res.status !== 200) return { status: res.status, json: await res.json(), events: [] };

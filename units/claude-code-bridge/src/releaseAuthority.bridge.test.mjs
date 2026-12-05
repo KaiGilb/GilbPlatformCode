@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createBridge } from "../bridge/bridge.mjs";
 import { makeOpenSshKey } from "./shipKeyFixture.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -79,7 +80,7 @@ async function start({ opts = {} } = {}) {
 }
 afterEach(async () => { for (const b of bridges.splice(0)) await b.close(); logged.length = 0; if (dir) await removeTestDir(dir); dir = undefined; });
 
-const rows = (event) => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const rows = (event) => (readJsonLines(logFile).filter((r) => r.event === event));
 const replyOf = (r) => r.reply?.content?.[0]?.text ?? JSON.stringify(r.reply);
 const wait = async (fn, ms = 6000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { const v = await fn(); if (v) return v; await new Promise((r) => setTimeout(r, 25)); } throw new Error("timed out"); };
 const sha256hex = (s) => crypto.createHash("sha256").update(s, "utf8").digest("hex");

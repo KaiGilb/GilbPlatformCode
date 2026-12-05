@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { bridgeLogPlaces, DEFAULT_LABEL, createBridge, codeChildEnv, codeTurnSettings, CODE_ENV_ALLOW, childEnv } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
@@ -51,7 +52,7 @@ const call = async (b, route, body = {}, secret = b.secret, origin = APP) => {
   return { status: res.status, json: await res.json().catch(() => null) };
 };
 const hello = async (b) => (await fetch(`${b.base}/v1/hello`, { headers: { origin: APP } })).json();
-const rows = (event) => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const rows = (event) => (readJsonLines(logFile).filter((r) => r.event === event));
 /** A turn read to its end; `decide(request, turnId)` answers each approval_request (undefined: leave it to time out). */
 async function turn(b, extra = {}, decide, secret = b.secret) {
   const res = await fetch(`${b.base}/v1/turn`, { method: "POST", headers: hdr(secret), body: JSON.stringify({ system: "You are the agent.", prompt: "hello", ...extra }) });

@@ -3,6 +3,7 @@
 // behavior (they fail on b68ca8d and pass after), plus a test per fix. No real dialog: the dialog is injected, nothing here can run a system dialog
 // program. The only system program that runs is `ps` (a read-only process list) under the processes of the test's own fake claude.
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 vi.setConfig({ testTimeout: 60000, hookTimeout: 30000 });
 import fs from "node:fs";
@@ -70,7 +71,7 @@ const accessReq = async (secret, body, headers = {}, b = base) => {
   return { status: res.status, json: await res.json().catch(() => null) };
 };
 const helloFor = async (secret, b = base) => (await fetch(`${b}/v1/hello`, { headers: { origin: APP, "x-bridge-secret": secret } })).json();
-const rows = (event) => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const rows = (event) => (readJsonLines(logFile).filter((r) => r.event === event));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (fn, ms = 15000) => { for (let i = 0; i < ms / 25; i++) { const v = await fn(); if (v) return v; await sleep(25); } throw new Error("timed out"); };
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };

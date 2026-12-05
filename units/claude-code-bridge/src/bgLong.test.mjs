@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBridge, errorForLog, isSurvivableSocketError, installCrashNet } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 // WHY: a stand-in that starts slowly on a loaded machine (other suites run beside this one) took B3 past vitest's 5 s; the waits below have their own, shorter limits.
 vi.setConfig({ testTimeout: 30_000 });
@@ -78,7 +79,7 @@ let dir, bridge, base, secret, f, lines;
 const opened = [];
 const headers = (s = secret) => ({ "content-type": "application/json", "x-bridge-secret": s });
 const post = (p, body, s = secret) => fetch(`${base}${p}`, { method: "POST", headers: headers(s), body: JSON.stringify(body) });
-const rows = (event) => (fs.existsSync(f.log) ? fs.readFileSync(f.log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const rows = (event) => (readJsonLines(f.log).filter((r) => r.event === event));
 const ctl = (cmd) => fs.appendFileSync(f.ctl, JSON.stringify(cmd) + "\n");
 async function start(extra = {}) {
   dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-long-")));
@@ -622,7 +623,7 @@ describe.skipIf(WIN)("the crash net of a bridge started as a program (REAL child
     if (pdir) await removeTestDir(pdir);
     pdir = undefined;
   });
-  const prows = (event) => (fs.existsSync(plog) ? fs.readFileSync(plog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+  const prows = (event) => (readJsonLines(plog).filter((r) => r.event === event));
   const fault = (row) => fs.appendFileSync(trigger, `${row}\n`);
   const all = () => out + err;
   /** Starts the built bridge and a live job with a puppet CLI that keeps a background task open (the job keeps running). */

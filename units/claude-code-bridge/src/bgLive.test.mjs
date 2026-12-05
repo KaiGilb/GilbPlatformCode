@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { createBridge } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 import { AGENT_DESCRIPTION, AGENT_ID, LINES, STOPPING_LINE } from "./bgLive.fixture.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const STREAM = path.join(HERE, "fake-claude-stream.mjs");
@@ -53,7 +54,7 @@ const alive = (pid) => {
     return false;
   }
 };
-const rows = (event) => (fs.existsSync(f.log) ? fs.readFileSync(f.log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+const rows = (event) => (readJsonLines(f.log).filter((r) => r.event === event));
 const stops = (reason) => lines.filter((l) => l.startsWith("turn-stop ") && (reason === undefined || l.includes(`reason=${reason} `)));
 const ctl = (cmd) => fs.appendFileSync(f.ctl, JSON.stringify(cmd) + "\n");
 const headers = (s = secret) => ({ "content-type": "application/json", "x-bridge-secret": s });

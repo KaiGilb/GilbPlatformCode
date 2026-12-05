@@ -10,8 +10,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createBridge, bridgeLogPlaces, DEFAULT_LABEL } from "../bridge/bridge.mjs";
+import { createBridge, bridgeLogPlaces, fileToolDenyRules, DEFAULT_LABEL } from "../bridge/bridge.mjs";
 import { makeOpenSshKey } from "./shipKeyFixture.mjs";
+import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BUILT = path.join(HERE, "..", "bridge", "bridge.mjs");
@@ -142,7 +143,7 @@ async function pairWith(a, headers) {
   return { status: res.status, secret: j.secret, headers, base: a.base };
 }
 const call = (c, route, body = {}) => fetch(`${c.base}${route}`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": c.secret, ...c.headers }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }));
-const rowsOf = (a, ev) => (fs.existsSync(a.logFile) ? fs.readFileSync(a.logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === ev) : []);
+const rowsOf = (a, ev) => (readJsonLines(a.logFile).filter((r) => r.event === ev));
 const wait = async (fn) => until(async () => fn());
 async function askCard(a, c) {
   const n = rowsOf(a, "reqact").length;
@@ -410,8 +411,9 @@ describe("1a the log line, 1b the log files are denied to a sandboxed turn", () 
     for (const place of bridgeLogPlaces(a.home, "darwin", DEFAULT_LABEL, {})) {
       expect(s.sandbox.filesystem.denyRead, place).toContain(place);
       if (full) expect(s.sandbox.filesystem.denyWrite, place).toContain(place); // folder mode writes only inside the project already
-      // A darwin target: the rule is `//` + the place, or `/` + it when it starts with `/`; the same string-to-rule step on every host (the home of this test is a folder of the host).
-      expect(s.permissions.deny, place).toContain(`Read(${place.startsWith("/") ? "/" : "//"}${place})`);
+      // The rule form follows the platform the bridge builds the rules for: the host in computer mode (computerArgs), the code platform (darwin here) in folder mode. On a POSIX host both give `//` + the place, or `/` + it when it starts with `/`.
+      const want = fileToolDenyRules([place], full ? process.platform : "darwin"); // Read and Edit, the place and place/**
+      for (const rule of want) expect(s.permissions.deny, rule).toContain(rule);
     }
   });
 });
