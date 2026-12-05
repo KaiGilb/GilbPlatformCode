@@ -375,7 +375,8 @@ describe.skipIf(!posix)("F3 the pre-turn commit ('Changes made outside the chat'
     const turnSaved = ev(r, "git_saved").filter((x) => !x.outside);
     expect(outsideEv(r, "git_saved")[0].files).toEqual(["mine.txt"]);
     expect(turnSaved[0].files).toEqual(["turn.txt"]);
-    expect(lastMessage(b.projPath).split("\n")[0]).toBe("echo: second");
+    // Spec: S.CommitMessage.FromTurn - "<prompt, 28 at most> - <summary>"; the stand-in's prompt starts with its WRITEFILES line, cut hard at 27 characters and "…".
+    expect(lastMessage(b.projPath).split("\n")[0]).toMatch(/^WRITEFILES:[A-Za-z0-9+/=]{16}… - echo: second$/);
   });
 
   it("the turn's own previous save was refused (a lock): its changes go into the NEXT turn's commit, not an outside commit (records)", async () => {

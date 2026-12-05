@@ -2687,7 +2687,66 @@ function foldName(s: string): string {
     .replace(/[\u0400-\u04ff]/g, (c) => CYR[c] ?? c)
     .toLowerCase();
 }
-const SECRET_CONTENT: [RegExp, string][] = [
+/**
+ * D-S3-4: the one value filter for the two unquoted password entries (D-S3-2 `.env` lines, D-S3-3 config files). It runs in code AFTER the match, never in
+ * the regex, so the patterns stay linear (D-S2-2).
+ * Why so strict (Kai's Q1, 2026-11-30): a flag keeps the WHOLE FILE out of history, with no chat message and no click. A false positive therefore drops a
+ * file quietly, which costs more than a missed password the person can still see in their own file. So any value that reads like a reference, a placeholder
+ * or plain prose is let through.
+ * Declared gap G-3: a value under 16 characters with no digit and no symbol (`hunter`, `Required`) is let through, to keep i18n values such as
+ * `password: Password` out. A real password of that shape is not caught.
+ * The words: the placeholder words the quoted entries already skip (your, example, placeholder, dummy, redacted, todo, xxxx, a leading *) and the words a
+ * password line carries as a label (changeme, change_me, change-me, password, xxx, ***). "change" alone is not used: it would also reject "exchange".
+ * They match anywhere in the value, not only at its start as in the quoted entries, so the filter is stricter than they are.
+ */
+const SECRET_VALUE_PLACEHOLDERS = ["changeme", "change_me", "change-me", "password", "example", "placeholder", "your", "xxx", "***", "redacted", "dummy", "todo"];
+function isRealSecretValue(v: string): boolean {
+  if (/^[$<{%(\[!/~]/.test(v)) return false; // a reference, a tag, a template, a vault tag, a path
+  if (v.includes("(") || v.includes("${") || v.includes("{{") || v.startsWith("ENC(")) return false; // a call, a template, an encrypted-config wrapper
+  const low = v.toLowerCase();
+  if (SECRET_VALUE_PLACEHOLDERS.some((w) => low.includes(w))) return false;
+  if (low === "null" || low === "true" || low === "false") return false;
+  if (v.length < 16 && !/[0-9]/.test(v) && !/[^A-Za-z0-9]/.test(v)) return false; // G-3
+  return true;
+}
+/** A rule for an entry whose regex has the value in group 1: the match counts only when `isValue(group 1)` is true. `configOnly`: the entry runs only for a config file (D-S3-3). */
+type SecretRule = { isValue: (v: string) => boolean; configOnly?: boolean };
+/** D-S3-3: a config file by name (a folded base name): the one place an UNQUOTED `password: value` is read as a password. */
+function isConfigFileName(base: string): boolean {
+  return /\.(?:ya?ml|properties|ini|conf|cfg|toml)$/.test(base) || /^\.env(?:\..*)?$/.test(base);
+}
+/** The folded base name of a path: the one place scanForSecret and redactSecrets read a file name. */
+function foldedBase(relPath: string): string {
+  return foldName(relPath.split(/[\\/]/).pop() ?? relPath);
+}
+const globalCopies = new Map<RegExp, RegExp>();
+/** The entry's global copy with the `d` flag (match indices), made once. */
+function globalCopy(re: RegExp): RegExp {
+  let g = globalCopies.get(re);
+  if (!g) {
+    g = new RegExp(re.source, `${re.flags.replace(/[gd]/g, "")}gd`);
+    globalCopies.set(re, g);
+  }
+  return g;
+}
+/** Does this entry flag `text`? `inConfig`: the text is a config file's (or has no name, for redaction). A ruled entry checks every match, because a placeholder line may come before a real one. */
+function entryFlags(re: RegExp, rule: SecretRule | undefined, text: string, inConfig: boolean): boolean {
+  if (!rule) return re.test(text);
+  if (rule.configOnly && !inConfig) return false;
+  for (const m of text.matchAll(globalCopy(re))) if (rule.isValue(m[1] ?? "")) return true;
+  return false;
+}
+
+/**
+ * Gotcha (D-S2-2): this list runs on every file of up to 1 MiB and on the prompt and summary, on the event loop, so one slow pattern stalls every chat on the bridge.
+ * A pattern is slow when the engine re-reads the same text from many start positions: an unlimited quantifier BEFORE a literal (`[\w-]*secret`), an unlimited
+ * lookahead (`(?=[a-z]*\d)`), two quantifiers that can take the same characters (`\s*["']?\s*`), or an unlimited quantifier in a lookahead that backtracking re-runs.
+ * Keep every pattern starting on a literal, every lookahead and look-back limited, and every pair of neighbouring quantifiers unable to match the same character.
+ * The one exception: the two unquoted-password entries (D-S3-2, D-S3-3) start on `^` with the `m` flag, so a long name is read from the start of its own line only,
+ * never from every position. They are timed in safeHistory.speed.test.mjs like the rest.
+ * safeHistory.speed.test.mjs times every entry of this list against hostile input, so a new entry that is slow fails there.
+ */
+export const SECRET_CONTENT: [RegExp, string, SecretRule?][] = [
   [/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/, "a private key"],
   [/(?:AKIA|ASIA)[0-9A-Z]{16}/, "an AWS access key"],
   // D-S2-3: \s*["']?\s* backtracks quadratically on a run of spaces; (?:["']\s*)? matches the same text in linear time.
@@ -2699,23 +2758,57 @@ const SECRET_CONTENT: [RegExp, string][] = [
   [/\bGOCSPX-[A-Za-z0-9_-]{20,}/, "a Google client secret"],
   [/\bxox[abposre]-[A-Za-z0-9-]{10,}/, "a Slack token"],
   [/_authToken\s*=\s*\S{8,}|\bnpm_[A-Za-z0-9]{36}\b/, "an npm token"],
+  // Step 2 (S.SecretScan gap). Each needs a literal value and skips placeholders, because a flag keeps a whole file out of history.
+  // A password as a quoted literal of 8+ characters: JSON, YAML, ini or code. `password = req.body.password` has no quote and passes.
+  // No `[\w.-]{0,40}` before the keyword (D-S2-2): it cost 40 steps at every character of any long word (76 ms per 1 MB). The match now starts at "password", so a
+  // name before it (db_password) stays in redacted text; that is the name, not the value. No catch is lost: the same text is flagged.
+  [/(?:password|passwd)["']?\s*[:=]\s*["'](?!\s*(?:\$|<|\{|%|\[|\*|x{4}|(?:your|change|example|placeholder|dummy|redacted|todo)))[^"'\s]{8,}["']/i, "a password"],
+  // A Slack incoming-webhook URL: the URL itself is the credential.
+  [/https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}/, "a Slack webhook URL"],
+  // JWT_SECRET=, SESSION_SECRET=, client_secret:, X_API_KEY= and the like with a literal value of 16+ characters. Unquoted values must
+  // hold a digit, so `secret: someIdentifierName` and `process.env.X` (a dot ends the value early) pass.
+  // D-S2-2 (this one took 17 minutes on a 1 MB file of one letter). Three limits, each with its cost in catches:
+  //  1. No `[\w-]*` before the keyword. It re-read the whole word from every start position (quadratic). The same files are flagged; the match starts at
+  //     the keyword, so redacted text keeps the name before it (JWT_[redacted]). No fixture or test needs the name in the match.
+  // D-S2-4: knowingly NOT caught: a bare (unquoted) value whose first digit comes after 64 characters, e.g. `JWT_SECRET=` + 65 letters + `1`. Why: the digit lookahead
+  //     `(?=[...]{0,64}\d)` is limited, because an unlimited one is slow (D-S2-2, point 2 below). A quoted value has no such limit and is caught. Proof, in both directions:
+  //     the "known loss, D-S2-4" cases in src/safeHistory.parity.qa.test.mjs (65 letters then a digit: not caught; the digit as the 65th character, and a quoted value: caught).
+  //  2. The digit lookahead reads at most 64 characters: `(?=[...]{0,64}\d)`. Lost: a bare, unquoted value whose first digit comes after 64 characters (a quoted
+  //     value has no such limit). No fixture has one; a random 64-character secret has no digit with probability ~1e-6. Why 64 and not 256: on `secret=` repeated
+  //     ("=" is in the value class) every keyword reads the whole limit, and the cost is the limit times the keywords: 256 measured 65 ms per 1 MB (mark: 50), 128 33 ms, 64 17 ms.
+  //  3. The placeholder check is moved in front of the spaces and takes them with `\s*(?:["']\s*)?`. It was `\s*` followed by `(?!["']?\s*...)`, and on `secret=` + a long run of
+  //     spaces backtracking re-ran that lookahead from every space (quadratic). Same text matched, no catch lost.
+  [/(?:secret|private_key|api_key|access_key|auth_key|encryption_key|signing_key)["']?\s*[:=](?!\s*(?:["']\s*)?(?:\$|<|\{|%|\[|\*|x{4}|(?:your|change|example|placeholder|dummy|redacted|todo)))\s*(?:"[ \t]*[^"\s]{16,}[ \t]*"|'[ \t]*[^'\s]{16,}[ \t]*'|(?=[A-Za-z0-9+/_=-]{0,64}\d)[A-Za-z0-9+/_=-]{16,})/i, "a secret value (JWT_SECRET and the like)"],
+  // D-S3-1 (gap G-1): a QUOTED value padded with spaces or tabs inside the quotes (`CLIENT_SECRET="  abcd1234efgh5678ijkl  "`) is caught: the optional `[ \t]*` on each side.
+  // Gap G-1: spaces INSIDE the value (`"abcd efgh ijkl mnop"`) are still not caught, because such a value reads like prose. Linear: `[ \t]` and `[^"\s]` share no character,
+  // so each space is taken one way only.
+  // D-S3-2: an unquoted `.env`-style line, `DB_PASSWORD=hunter2hunter2`, `export DB_PASSWORD=...`, `ENV DB_PASSWORD=...`.
+  // No spaces around `=` (a `.env` file never has them), so `password = req.body.password` and lowercase keys cannot match. `_PWD`, not `PWD`: `OLDPWD=/Users/x` passes.
+  // The key must END in the password word, so `DB_PASSWORD_FILE=/run/secrets/db` passes. The value goes through isRealSecretValue (D-S3-4, in code, so the regex stays linear).
+  [/^(?:export[ \t]+|ENV[ \t]+)?[A-Z][A-Z0-9_]*(?:PASSWORD|PASSWD|_PWD|_PASS)=(\S{8,})[ \t]*$/m, "a password", { isValue: isRealSecretValue }],
+  // D-S3-3 (gap G-2): an UNQUOTED `password: value` or `password=value`, in a config file only (.yml .yaml .properties .ini .conf .cfg .toml, .env and .env.*; see isConfigFileName).
+  // Gap G-2: in any other file (.ts, .js, .py...) this entry does not run, so `password: process.env.PASSWORD` there is not read as a password. In code, an unquoted
+  // value after `password:` is usually a type, a call or a reference, and a flag would drop the whole file (Q1). Same value filter as D-S3-2 (D-S3-4).
+  [/^[ \t]*[\w.-]*pass(?:word|wd)[ \t]*[:=][ \t]*([^\s"'#]\S{7,})[ \t]*(?:#.*)?$/im, "a password", { isValue: isRealSecretValue, configOnly: true }],
 ];
 /** A file name or content that looks like a secret: the reason, or null. `content` null = not read (too large). */
 export function scanForSecret(relPath: string, content: Buffer | null): string | null {
-  const base = foldName(relPath.split(/[\\/]/).pop() ?? relPath);
+  const base = foldedBase(relPath);
   if (/^\.env/.test(base)) return "an environment file (.env)";
   if (/^id_(?:rsa|dsa|ecdsa|ed25519)/.test(base)) return "an SSH key file (id_rsa)";
   if (/\.(?:pem|key)$/.test(base)) return "a key file (.pem or .key)";
   if (/\.(?:p12|pfx)$/.test(base)) return "a certificate store (.p12 or .pfx)";
   if (/^credentials.*\.json$/.test(base)) return "a credentials file";
-  for (const [re, why] of SECRET_CONTENT) if (re.test(relPath)) return `${why} in the file name`;
+  // A ruled entry reads a VALUE after a key (a line, a config file); in a file name it would only add odd matches, so the name check skips it.
+  for (const [re, why, rule] of SECRET_CONTENT) if (!rule && re.test(relPath)) return `${why} in the file name`;
   if (content === null) return null;
+  const inConfig = isConfigFileName(base);
   const texts = [content.toString("latin1")];
   // UTF-16 text: every other byte is zero. Read it with the zeros taken out as well.
   let zeros = 0;
   for (let i = 0; i < Math.min(content.length, 4096); i++) if (content[i] === 0) zeros++;
   if (zeros * 4 > Math.min(content.length, 4096)) texts.push(content.toString("latin1").replace(/\u0000/g, ""));
-  for (const text of texts) for (const [re, why] of SECRET_CONTENT) if (re.test(text)) return why;
+  for (const text of texts) for (const [re, why, rule] of SECRET_CONTENT) if (entryFlags(re, rule, text, inConfig)) return why;
   return null;
 }
 
@@ -2726,20 +2819,117 @@ function messageText(s: string, keepLine = false): string {
   // eslint-disable-next-line no-control-regex
   return t.replace(/[\u0000-\u001f\u007f]/g, "");
 }
-/** The commit message: the summary's first line (72 at most), a blank line, the files (50 at most), a blank line, the turn. */
-export const GIT_OUTSIDE_SUBJECT = "Changes made outside the chat";
-export function gitCommitMessage(summary: string, files: readonly { status: string; path: string }[], turnId: string | null): string {
-  const whole = messageText(summary.split(/\r?\n/).map((l) => l.trim()).find((l) => l !== "") ?? "", true).trim();
-  // Longer than 72: cut at the last space that keeps at least 40 characters, and mark the cut with "…" (72 in all).
-  let first = whole;
-  if (whole.length > 72) {
-    const sp = whole.lastIndexOf(" ", 71);
-    first = `${(sp >= 40 ? whole.slice(0, sp) : whole.slice(0, 71)).trimEnd()}…`;
+/**
+ * Every span of `text` that the content scanner would flag, replaced by [redacted]. A PEM key goes through its END line (or the end of the text).
+ * `relPath`: the file the text came from, when it is a file's content. Then a config-only entry runs only for a config file name, as in scanForSecret.
+ * Without it (a commit message, a prompt, a summary) every entry runs.
+ */
+export function redactSecrets(text: string, relPath?: string): string {
+  const inConfig = relPath === undefined ? true : isConfigFileName(foldedBase(relPath));
+  let t = text.replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)/g, "[redacted]");
+  // The same list as the file scan, as global copies: there is one scanner, not two.
+  for (const [re, , rule] of SECRET_CONTENT) {
+    if (!rule) {
+      t = t.replace(new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`), "[redacted]");
+      continue;
+    }
+    // A ruled entry replaces only the value (group 1), so the key stays (`DB_PASSWORD=[redacted]`) and a placeholder line is left as it is.
+    // Decision (F1): with no file name, a config-only entry runs too. Text with no file name may hold a password the person typed; over-redacting a commit message
+    // costs nothing, while leaking one is permanent once pushed. With a file name, the entry follows the scan, so the two agree.
+    if (rule.configOnly && !inConfig) continue;
+    let out = "";
+    let at = 0;
+    for (const m of t.matchAll(globalCopy(re))) {
+      const span = m.indices?.[1];
+      if (!span || !rule.isValue(m[1] ?? "")) continue;
+      out += t.slice(at, span[0]) + "[redacted]";
+      at = span[1];
+    }
+    t = out + t.slice(at);
   }
-  first = first || (turnId ? `Code turn ${messageText(turnId)}` : GIT_OUTSIDE_SUBJECT);
-  const listed = files.slice(0, GIT_MESSAGE_FILES).map((f) => `${f.status}\t${messageText(f.path)}`);
-  if (files.length > GIT_MESSAGE_FILES) listed.push(`… and ${files.length - GIT_MESSAGE_FILES} more`);
-  return `${first}\n\n${listed.join("\n")}\n${turnId ? `\nGilb-Turn: ${messageText(turnId)}\n` : ""}`;
+  return t;
+}
+/** Cut at a word within `max` characters and mark the cut with "…" (`max` in all). A word longer than the room is cut hard. Never splits a surrogate pair. */
+function cutOnWord(t: string, max: number): string {
+  if (t.length <= max) return t;
+  const sp = t.lastIndexOf(" ", max - 1);
+  let cut = sp >= Math.floor(max * 0.56) ? t.slice(0, sp) : t.slice(0, max - 1);
+  if (/[\ud800-\udbff]$/.test(cut)) cut = cut.slice(0, -1);
+  return `${cut.trimEnd()}…`;
+}
+/**
+ * Words after which a full stop never ends a sentence (e.g., i.e., etc., vs., cf.), in any case. N-S2-1.
+ * Matched against the text before the stop, as a whole word (a letter or digit before it does not count).
+ */
+const NOT_A_SENTENCE_END = /(?:^|[^\p{L}\p{N}.])(?:e\.g|i\.e|etc|vs|cf)$/iu;
+/** The first sentence of the first paragraph as one line: secrets out, whitespace squashed, control and bidi characters out, bullets and a trailing full stop dropped. A sentence ends at . ! or ? followed by a space and then an upper-case letter or a digit, or at the end of the text (N-S2-1: "e.g. a map" stays whole). */
+function firstSentence(raw: string): string {
+  const para = redactSecrets(raw.slice(0, 20_000)).split(/\r?\n[ \t]*\r?\n/).find((p) => p.trim() !== "") ?? "";
+  const one = messageText(para.replace(/[\t\n\r\v\f]+/g, " "), true).replace(/\s+/g, " ").trim().replace(/^(?:[-*#>]+ )+/, "");
+  const re = /[.!?](?=\s|$)/g;
+  for (let m = re.exec(one); m; m = re.exec(one)) {
+    if (one[m.index] === "." && NOT_A_SENTENCE_END.test(one.slice(0, m.index))) continue;
+    const next = one.slice(m.index + 1).trimStart();
+    if (next !== "" && !/^[\p{Lu}\p{Nd}]/u.test(next)) continue;
+    return one.slice(0, m.index + (one[m.index] === "." ? 0 : 1)).trim();
+  }
+  return one;
+}
+// The lines GilbApp writes in front of the person's words (D-S2-1). Each form is copied from GilbApp src, which this unit never imports.
+/** The project line. GilbApp src/components/agent/AgentChat.tsx:624 (projectContextLine: `[This chat's project: vault "…"` then optional ` · folder "…"`, ` · app folder "…"`, ` · turn: …`, ` · name "…"`, then `]`); a test line is AgentChat.timeLineAsk.test.tsx:99 and AgentChat.guardHold.test.tsx:163. One line, no inner "]" (GilbApp removes brackets from every field). */
+const APP_PROJECT_LINE = /^\[This chat's project: vault "[^"\n]*"(?: · [^\n]*)?\]$/;
+/** The Time line ask. GilbApp src/lib/timeLeft/timeLineAsk.ts:13-16 (TIME_LINE_ASK), with TIME_LINE_HEAD from src/lib/timeLeft/timeLine.ts:29 and TIME_VALUES from timeLine.ts:14, written out. */
+const APP_TIME_LINE_ASK =
+  "[Time line: while you work without needing me, put the line `[Time until I need you: <value>]` alone as the first line of your first message, " +
+  "with <value> one of 1 min, 5 min, 10 min, 30 min, 1 hour, 3 hours, 5 hours +, your estimate for the whole run. Write it again when your estimate changes. " +
+  "Leave it out of a message that asks me a question or ends the work. The app hides it and shows a bar (Kai-Zen.AskRules.TimeLeft).]";
+/** The Focus line (Kai-Zen.FocusRules.Line). GilbApp src/lib/chatFocus/focusLine.ts:19-20 (KINDS) and :121 (LINE_RE), written by focusLine at :99. */
+const APP_FOCUS_LINE = /^\[Focus: (?:Stakeholder|Business Value|Stakeholder Value|Product Value|Product Function|Solution|Other idea) "[^"\r\n]+"(?: · [^\s"[\]]+)?\]$/;
+/**
+ * The chat key line head. GilbApp src/lib/chatFocus/chatKeyLine.ts:11 (CHAT_KEY_LINE_HEAD); it must stay the same as that file. The line is `[This chat's key: <agent>|<chat id>]`.
+ * This is a second reader of that line format (OneWay leftover); it moves to a shared unit later.
+ */
+const APP_CHAT_KEY_LINE_HEAD = "[This chat's key: ";
+/**
+ * The prompt without the lines GilbApp writes at its top: the project line, the Time line ask, the Focus line and the chat key line (in any order), and
+ * the blank lines between and after them. A key line is any line that starts with the head and ends with "]", even when GilbApp would reject the key as malformed. It stops at the first line that is none of these; every line from there on stays. Any other
+ * line in [...] is the person's own text and stays. With no app-written line at the top the prompt comes back unchanged.
+ */
+export function personWords(prompt: string): string {
+  const lines = prompt.split("\n");
+  let at = 0;
+  let seen = false;
+  while (at < lines.length) {
+    const line = (lines[at] ?? "").replace(/\r$/, "");
+    if (APP_PROJECT_LINE.test(line) || line === APP_TIME_LINE_ASK || APP_FOCUS_LINE.test(line) || (line.startsWith(APP_CHAT_KEY_LINE_HEAD) && line.endsWith("]"))) seen = true;
+    else if (!(seen && line.trim() === "")) break;
+    at += 1;
+  }
+  return seen ? lines.slice(at).join("\n") : prompt;
+}
+/** The subject of the save that runs before a turn, for changes made outside the chat. */
+export const GIT_OUTSIDE_SUBJECT = "Changes made outside the chat";
+/**
+ * The commit message, built in code only (no AI call): a subject from the person's prompt and Claude's summary, a blank line, the
+ * changed files (50 at most, then "+N more"), a blank line, and "Turn: <id>". The prompt part gets at most 28 characters when both
+ * are there, so the summary (which says what changed) keeps the rest of the 72. With neither, the subject names the file count.
+ * Secrets in the prompt, the summary or a path are replaced by [redacted] before anything is cut. The caller passes the message to
+ * git on stdin (`commit-tree -F -`), never as an argument or a shell string.
+ */
+export function gitCommitMessage(summary: string, files: readonly { status: string; path: string }[], turnId: string | null, prompt = ""): string {
+  const p = firstSentence(personWords(prompt));
+  const s = firstSentence(summary);
+  let subject: string;
+  if (p && s) {
+    const room = 72 - 3;
+    const pp = cutOnWord(p, Math.min(p.length, 28));
+    subject = cutOnWord(`${pp} - ${cutOnWord(s, Math.max(room - pp.length, 20))}`, 72);
+  } else subject = cutOnWord(p || s, 72);
+  subject = subject || `Update ${files.length} file${files.length === 1 ? "" : "s"}`;
+  const listed = files.slice(0, GIT_MESSAGE_FILES).map((f) => `${f.status}\t${messageText(redactSecrets(f.path))}`);
+  if (files.length > GIT_MESSAGE_FILES) listed.push(`+${files.length - GIT_MESSAGE_FILES} more`);
+  const parts = [subject, ...(listed.length ? [listed.join("\n")] : []), ...(turnId ? [`Turn: ${messageText(turnId)}`] : [])];
+  return `${parts.join("\n\n")}\n`;
 }
 
 /** The page's gitIdentity, checked: undefined (none sent), an identity, or an error sentence. */
@@ -2762,6 +2952,8 @@ export interface GitSaveOptions {
   /** The real path of the turn's folder (the project, or the code folder itself). */
   folder: string;
   summary: string;
+  /** The person's own prompt for the turn (not the history preamble); the subject's first part. Unset: the subject comes from the summary alone. */
+  prompt?: string | undefined;
   turnId: string;
   identity?: GitIdentity | undefined;
   /** The bridge's environment; every GIT_* in it is dropped. */
@@ -2770,7 +2962,7 @@ export interface GitSaveOptions {
   privateDir: string;
   platform?: NodeJS.Platform | undefined;
   gitBin?: string | undefined;
-  /** Changes made outside the chat, saved before a turn: the subject is GIT_OUTSIDE_SUBJECT and there is no Gilb-Turn line. */
+  /** Changes made outside the chat, saved before a turn: the subject is GIT_OUTSIDE_SUBJECT and there is no Turn line. */
   outside?: boolean | undefined;
   /** Subfolders (relative, `/`-separated) never saved here: projects whose own switch is off, for a save of the code folder itself. */
   exclude?: readonly string[] | undefined;
@@ -2789,7 +2981,7 @@ export interface GitSaveOptions {
   onGitDone?: ((args: readonly string[], r: { ms: number; code: number | string | null; signal: string | null; killed: boolean }) => void) | undefined;
   /** TEST-ONLY: the awaited wait between two tries of the final cleanup (default: a timer). A test passes one that returns at once. */
   cleanupWait?: ((ms: number) => Promise<void>) | undefined;
-  /** One line for the bridge's log (startBridge passes its own). The cleanup says here, by file name and error code only, what it could not remove. */
+  /** One line for the bridge's log (startBridge passes its own). The cleanup says here, by file name and error code only, what it could not remove. Q1: also one line for each file the secret scan left out (the path and the entry's reason, never the matched text); the save goes on, it is no chat message. */
   log?: ((line: string) => void) | undefined;
   /** TEST-ONLY (D4c-fix R2): called once, after the branch check and before the branch's lock and write, so a test can move the branch there. Only a test passes it: the bridge's own calls never do, and nothing in a request or the environment reaches it. */
   beforeRefWrite?: (() => void | Promise<void>) | undefined;
@@ -5961,6 +6153,8 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     skipped.length = 0;
     skipped.push(...newSkipped);
     if (gitNotGone) throw mayRun();
+    // Q1: the log is the quiet report next to the git_saved event. JSON.stringify keeps a path with a newline on one line; the matched text is never in `reason`.
+    for (const k of skipped) o.log?.(`secret scan left out ${JSON.stringify(k.path)}: ${k.reason}`);
     if (files.length === 0) return { ok: true, commit: null, files: [], skipped: [...leftOut, ...skipped].slice(0, GIT_LIST_CAP).map(({ path: p, reason }) => ({ path: p, reason })), ...(recovered.length ? { recovered } : {}), ...(inlineHealed.length ? { healed: inlineHealed } : {}) };
 
     const verifyIds = (reachedIds: string[]) => new Promise<{ bad: { id: string; why: string }[]; error: string | null }>((resolve, reject) => {
@@ -6057,7 +6251,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
       throw e;
     };
     // The commit by plumbing: write-tree, commit-tree, update-ref. Nothing writes COMMIT_EDITMSG, and no hook could run.
-    const message = o.outside ? gitCommitMessage(GIT_OUTSIDE_SUBJECT, files, null) : gitCommitMessage(o.summary, files, o.turnId);
+    const message = o.outside ? gitCommitMessage(GIT_OUTSIDE_SUBJECT, files, null) : gitCommitMessage(o.summary, files, o.turnId, o.prompt ?? "");
     let tree = "";
     let commit = "";
     let reachedLines: string[] = [];
@@ -10703,7 +10897,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // A save of the code folder itself leaves out every project whose own switch is off.
       const ws = workspace.path;
       const exclude = proj ? [] : [...gitOff].filter((p) => path.dirname(p) === ws).map((p) => path.basename(p));
-      const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary, turnId: turn.id, identity: gitIdentity as GitIdentity | undefined, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: gitKeepOut(ws), children: gitChildren, log }));
+      const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary, prompt, turnId: turn.id, identity: gitIdentity as GitIdentity | undefined, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: gitKeepOut(ws), children: gitChildren, log }));
       if (!r.ok) {
         log(`git save in ${cleanForLog(path.basename(folder))}: ${cleanForLog(r.reason)}`);
         send("git_error", { reason: r.reason });
