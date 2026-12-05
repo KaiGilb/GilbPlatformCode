@@ -355,6 +355,23 @@ function checkHelpers(raw: unknown, mode: string | undefined): HelperMap {
   }
   return out;
 }
+/** The role map of a turn (client 0.4.10): agent role tag -> model. The page gives it; this client holds no list of role names. */
+export type RoleModels = Record<string, string>;
+const ROLE_KEY = /^[A-Za-z][A-Za-z0-9._-]*$/;
+/** The checks on `roleModels`, with plain sentences. Returns an own-entries copy, so a later lookup never meets an inherited key. */
+function checkRoleModels(raw: unknown): RoleModels {
+  const proto = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? Object.getPrototypeOf(raw) : 0;
+  if (proto !== Object.prototype && proto !== null) throw new ClaudeCodeBridgeError(400, "roleModels must be an object of role names and models.");
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > 32) throw new ClaudeCodeBridgeError(400, "roleModels has too many entries (at most 32).");
+  const out: RoleModels = {};
+  for (const [k, v] of entries) {
+    if (k.length === 0 || k.length > 80 || !ROLE_KEY.test(k)) throw new ClaudeCodeBridgeError(400, "A role name in roleModels is not valid.");
+    if (!modelOk(v)) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
+    out[k] = v;
+  }
+  return out;
+}
 /** A reply's `helpers`, rebuilt from what checks out: only the three kinds, only allowed models. Nothing valid gives undefined. */
 function readHelpers(raw: unknown): HelperMap | undefined {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
@@ -685,6 +702,14 @@ export interface SendClaudeCodeOpts {
    * `delegateCoding: true` is the same as `helpers: { coding: "sonnet" }`; when both are given, `helpers.coding` wins. A hand-off's nested turn never carries helpers.
    */
   helpers?: HelperMap;
+  /**
+   * A model per hand-off role (client 0.4.10): `{ "Agent.Writing": "fable" }` = agent role tag -> model (an alias or a full `claude-...` name, like `model`). A hand-off to a
+   * platform agent whose role is an OWN key of this map (exact match, case counts) runs on that model; any other hand-off inherits the turn's model as before. The research hand-off too.
+   * The client holds no list of roles: the page gives the map. At most 32 entries; a key starts with a letter and uses letters, digits, `.`, `_`, `-` (80 characters at most).
+   * Anything else throws a ClaudeCodeBridgeError (400) before any request: "roleModels must be an object of role names and models.", "roleModels has too many entries (at most 32).",
+   * "A role name in roleModels is not valid.", "That model is not allowed.". A hand-off cannot hand off again, so there is no deeper level.
+   */
+  roleModels?: RoleModels;
   /**
    * Code turns only: a LIVE turn. The bridge keeps the turn running when this page closes, numbers every event, and takes the person's next messages into
    * the running session. `sendTurn` then resolves at the FIRST reply (it carries `turnId` and `live: true`) while background work may still run; every later
@@ -2185,7 +2210,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
   };
 
   /** What a turn's runtime reads from the app: its events, its questions, the texts a tool answer slips in, and the bridge's status. */
-  type RuntimeOpts = Pick<SendClaudeCodeOpts, "onEvent" | "onApproval" | "takeSlipped" | "onBridgeStatus">;
+  type RuntimeOpts = Pick<SendClaudeCodeOpts, "onEvent" | "onApproval" | "takeSlipped" | "onBridgeStatus"> & { roleModels?: RoleModels };
   /**
    * The ONE tool runner of a turn: it reads a turn from the bridge (streamBridgeTurn, for the person's turn and for a hand-off's nested turn) and runs a tool call
    * on GilbPlatform as the person (callTool, runHop). sendTurn and attachTurn both build one, so a page that re-attached after a reload runs a call exactly as the page
@@ -2459,6 +2484,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         const nestedBody: Record<string, unknown> = { prompt: hop.task, system: hop.system, tools: hop.tools, parentTurnId };
         if (typeof callId === "string" && callId !== "") nestedBody.parentCallId = callId;
         if (research) nestedBody.web = 1;
+        // A role the page named runs on the page's model for it (an OWN key, exact match); every other hand-off carries no model and inherits its parent's.
+        if (opts.roleModels && typeof hop.role === "string" && Object.prototype.hasOwnProperty.call(opts.roleModels, hop.role)) nestedBody.model = opts.roleModels[hop.role];
         const done = await streamBridgeTurn(
           nestedBody,
           (name, args, _turn, toolSig, nestedCallId) => callTool(fields, name, args, hop.id, "", toolSig, nestedCallId, hop.role, liveJob),
@@ -2500,6 +2527,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     if (opts.delegateCoding !== undefined && typeof opts.delegateCoding !== "boolean") throw new ClaudeCodeBridgeError(400, "delegateCoding must be true or false.");
     if (opts.delegateCoding === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "delegateCoding is only for code turns.");
     const helpers = opts.helpers !== undefined ? checkHelpers(opts.helpers, opts.mode) : undefined;
+    const roleModels = opts.roleModels !== undefined ? checkRoleModels(opts.roleModels) : undefined;
     if (opts.live !== undefined && typeof opts.live !== "boolean") throw new ClaudeCodeBridgeError(400, "live must be true or false.");
     if (opts.live === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "live is only for code turns.");
     checkImages(opts.images);
@@ -2518,7 +2546,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     const agentEntry = opts.agentEntry?.trim();
     if (agentEntry) turnFields.agentEntry = agentEntry;
     else if (opts.agent?.trim()) turnFields.agent = opts.agent.trim();
-    const rt = makeTurnRuntime(conn, opts, signal, keepOpen);
+    const rt = makeTurnRuntime(conn, roleModels ? { ...opts, roleModels } : opts, signal, keepOpen);
 
     // 1. What makes this the platform's agent: the composed prompt and the tools.
     const ctxRes = await postPlatform(contextUrl, turnFields, signal);

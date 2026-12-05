@@ -7496,7 +7496,7 @@ export const HELPERS = {
         description: "Writes text for people from a brief: copy, letters, web pages, descriptions.",
         prompt: "You write text for people from a brief. The brief gives the audience, the purpose, the voice, the facts and the length. Use only the facts in the brief: never invent a fact, a number, a name or a quote. If the brief lacks something you need, say what is missing instead of guessing. Reply with the text only, then one line listing anything you were unsure about.",
         tools: () => [],
-        sentence: "Hand each text written for people (copy, a letter, a web page, a description) to the writer agent, with a brief that gives the audience, the purpose, the voice, the facts to use and the length. It knows only your brief. Check its text against the facts yourself before you show it. Write short chat answers yourself.",
+        sentence: "When your instructions do not hand a text to a named agent, hand each text written for people (copy, a letter, a web page, a description) to the writer agent, with a brief that gives the audience, the purpose, the voice, the facts to use and the length. It knows only your brief. Check its text against the facts yourself before you show it. Write short chat answers yourself.",
     },
     reading: {
         agent: "reader",
@@ -7504,7 +7504,7 @@ export const HELPERS = {
         prompt: "You find and read, from a brief that says what to find and what to report. Report only what you read: give the source (page address or file path) of each fact, quote exact figures, and say plainly what you could not find or could not open. Do not write or change any file. Keep the report short: findings first, then the sources.",
         // Never Bash, Edit or Write.
         tools: (t) => (t === "plan" ? [...WEB_TOOLS] : ["Read", "Glob", "Grep", ...WEB_TOOLS]),
-        sentence: "Hand web research and the reading of many pages or files to the reader agent, with a brief that says what to find and what to report. It knows only your brief. Check what it reports before you rely on it: each fact must name its source.",
+        sentence: "When your instructions do not hand the research to a named agent, hand web research and the reading of many pages or files to the reader agent, with a brief that says what to find and what to report. It knows only your brief. Check what it reports before you rely on it: each fact must name its source.",
     },
 };
 /** Added once to the main model's prompt whenever at least one helper is on. */
