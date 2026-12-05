@@ -48,7 +48,7 @@ export function parseProcList(text) {
     }));
 }
 
-/** The git.exe processes whose command line holds the marker (a unique folder name of the test's repo; the save passes --git-dir and --work-tree with it). Names and paths: case does not matter on Windows. */
+/** The git.exe processes whose command line holds the marker (a unique folder name of the test's repo and of the bridge's private folder: the save passes --git-dir and --work-tree with it for its streaming cat-file, and its private calls, `add` among them, carry it in the hardening's paths inside the private folder). Names and paths: case does not matter on Windows. */
 export function markedGits(procs, marker) {
   const m = marker.toLowerCase();
   return procs.filter((p) => p.name.toLowerCase() === "git.exe" && p.cmd.toLowerCase().includes(m));

@@ -60,7 +60,8 @@ describe("0.3.17 lock ~/.base-deploy and the shared credential list", () => {
 // 0.3.17 part 2: Claude Code's own file tools (Read, Edit/Write) are denied the same places by permission rules, in both modes.
 describe("0.3.17 permission rules for the file tools", () => {
   const need = [".base-deploy", ".npmrc", ".config", ".claude", "Library/Application Support/Google/Chrome"];
-  const has = (deny, tool, p) => deny.includes(`${tool}(/${path.join(HOME, p)})`) && deny.includes(`${tool}(/${path.join(HOME, p)}/**)`);
+  // HOME is a POSIX path and the targets are darwin, linux and win32: the rule is `//` + the POSIX path on every host (a Windows host joins the Windows target's places with backslashes, which become `/` in the rule).
+  const has = (deny, tool, p) => deny.includes(`${tool}(/${path.posix.join(HOME, p)})`) && deny.includes(`${tool}(/${path.posix.join(HOME, p)}/**)`);
 
   it("full access: Read and Edit rules cover the credential list", () => {
     const deny = computerSandboxSettings(HOME, WS, protectedPlaces(HOME, [], () => []), [], [], "~/.cfg-x", "darwin").permissions.deny;
@@ -73,7 +74,9 @@ describe("0.3.17 permission rules for the file tools", () => {
       for (const t of ["Read", "Edit"]) for (const p of [...need, ".cfg-x"]) expect(has(deny, t, p), `${platform} ${t} ${p}`).toBe(true);
     }
     const win = codeTurnSettings(HOME, "win32").permissions.deny;
-    expect(win).toContain(`Read(/${path.join(HOME, ".base-deploy")})`);
+    expect(win).toContain(`Read(/${path.posix.join(HOME, ".base-deploy")})`);
+    expect(win).toContain(`Read(/${path.posix.join(HOME, ".base-deploy")}/**)`);
+    expect(win).toContain(`Edit(/${path.posix.join(HOME, ".base-deploy")})`);
     expect(win).not.toContain("WebFetch"); // 0.5.5: Windows files-only has the web tools like folder mode
   });
 

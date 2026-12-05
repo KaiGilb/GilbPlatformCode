@@ -2091,14 +2091,16 @@ export function credentialReadDeny(platform: string): string[] {
 
 /** The credential list as absolute paths for this home (`~` expanded), plus a CLAUDE_CONFIG_DIR the person set. One source for the sandbox, the permission rules and the approval check. */
 export function credentialPlaces(home: string, platform: string, claudeConfigDir = ""): string[] {
-  const absHome = (p: string) => (p.startsWith("~/") ? path.join(home, p.slice(2)) : p.startsWith("~") ? path.join(home, p.slice(1)) : p);
+  // The target's own path rules: a darwin or linux place is a POSIX path on any host (a Windows host running a test must not turn it into a backslash path); a Windows target is joined by the host, which is Windows.
+  const J = platform === "win32" ? path.join : path.posix.join;
+  const absHome = (p: string) => (p.startsWith("~/") ? J(home, p.slice(2)) : p.startsWith("~") ? J(home, p.slice(1)) : p);
   return [...new Set([...credentialReadDeny(platform), ...configDirDeny(claudeConfigDir)].map(absHome))];
 }
 
 /** Each place and its real-path spelling. */
 function withRealPaths(list: readonly string[]): string[] {
-  // A drive path is read as a Windows path wherever the bridge runs (on a Windows host that is `path` itself); read as a POSIX one it would come back as `/C:\...`.
-  return [...new Set(list.flatMap((p) => [p, resolveThroughLinks(p, /^[A-Za-z]:/.test(p) ? path.win32 : path)]))];
+  // A drive path is read as a Windows path and a `/` path as a POSIX one wherever the bridge runs (read the other way a drive path would come back as `/C:\...`, a POSIX one with backslashes).
+  return [...new Set(list.flatMap((p) => [p, resolveThroughLinks(p, /^[A-Za-z]:/.test(p) ? path.win32 : p.startsWith("/") ? path.posix : path)]))];
 }
 
 /**
@@ -2114,13 +2116,17 @@ export function winPosixForm(p: string): string | null {
   return `/${m[1]!.toLowerCase()}${rest ? `/${rest}` : ""}`;
 }
 /**
- * Each path as written, except a Windows drive path, which is given in its POSIX spelling only (see winPosixForm), with the drive letter in both cases when `bothCases`.
+ * Each path as written for a darwin or linux target (nothing is converted: a backslash is a name character there, whatever the host). For a Windows target (`platform` "win32"), a drive path is given in its
+ * POSIX spelling only (see winPosixForm), with the drive letter in both cases when `bothCases`, and any other path with its backslashes as slashes (`\no\such\home` -> `/no/such/home`, the form Claude Code
+ * matches a path with no drive in).
  * WHY not the backslash form too: Claude Code normalises a Windows path to `/c/...` before it matches (https://code.claude.com/docs/en/permissions), so a rule written with `C:\` can never match.
+ * WHY by the target and not by the host: the rule set of a darwin or linux code turn must be the same whichever system the bridge (or a test) runs on.
  */
-function withPosixForms(list: readonly string[], bothCases = false): string[] {
+function withPosixForms(list: readonly string[], platform: string, bothCases = false): string[] {
+  if (platform !== "win32") return [...new Set(list)];
   return [...new Set(list.flatMap((p) => {
     const f = winPosixForm(p);
-    if (!f) return [p];
+    if (!f) return [p.replace(/\\/g, "/")];
     return bothCases ? [f, `/${f[1]!.toUpperCase()}${f.slice(2)}`] : [f];
   }))];
 }
@@ -2131,17 +2137,17 @@ function withPosixForms(list: readonly string[], bothCases = false): string[] {
 const absRule = (tool: string, p: string, tail = ""): string => `${tool}(${p.startsWith("/") ? "/" : "//"}${p}${tail})`;
 
 /** Permission rules (0.3.17) that keep Claude Code's own file tools out of these absolute places: Read and Edit (Edit covers Write), the place and everything under it. */
-export function fileToolDenyRules(places: readonly string[]): string[] {
-  return withPosixForms(withRealPaths(places)).flatMap((p) => ["Read", "Edit"].flatMap((t) => [absRule(t, p), absRule(t, p, "/**")]));
+export function fileToolDenyRules(places: readonly string[], platform: string = process.platform): string[] {
+  return withPosixForms(withRealPaths(places), platform).flatMap((p) => ["Read", "Edit"].flatMap((t) => [absRule(t, p), absRule(t, p, "/**")]));
 }
 /**
  * `.git` as a rule names it. Folders named by a Windows drive path also get `.[gG][iI][tT]` (gitignore syntax, which Claude Code's patterns use, takes a range in brackets): a
  * Windows disk ignores letter case, and the docs do not say the rule match does, so `.GIT` could otherwise be written where only `.git` is denied. POSIX folders keep `.git` alone.
  */
-const gitRuleNames = (root: string): string[] => (winPosixForm(root) ? [".git", ".[gG][iI][tT]"] : [".git"]);
+const gitRuleNames = (platform: string): string[] => (platform === "win32" ? [".git", ".[gG][iI][tT]"] : [".git"]);
 /** The `Edit` rules that keep Claude Code's file tools out of every `.git` of these folders (see gitGlobs). */
-function gitFileRules(roots: readonly string[]): string[] {
-  const rooted = roots.flatMap((root) => withPosixForms([root], true).flatMap((r) => gitRuleNames(root).flatMap((name) => [`${r}/${name}`, `${r}/${name}/**`, `${r}/**/${name}`, `${r}/**/${name}/**`].map((g) => absRule("Edit", g)))));
+function gitFileRules(roots: readonly string[], platform: string): string[] {
+  const rooted = roots.flatMap((root) => withPosixForms([root], platform, true).flatMap((r) => gitRuleNames(platform).flatMap((name) => [`${r}/${name}`, `${r}/${name}/**`, `${r}/**/${name}`, `${r}/**/${name}/**`].map((g) => absRule("Edit", g)))));
   // WHY a rule with no root: the rules above name each root by one spelling of its path, and a path Claude Code spells another way (a link, a short name) would miss them; this one matches a `.git` folder wherever it is, in any letter case.
   return roots.length > 0 ? [...rooted, "Edit(**/.[gG][iI][tT]/**)"] : rooted;
 }
@@ -2149,9 +2155,9 @@ function gitFileRules(roots: readonly string[]): string[] {
 /** The Claude Code settings a code turn runs with (passed inline with --settings, never a file in the folder). */
 export function codeTurnSettings(home: string, platform: string, extraDenyRead: string[] = [], approval: "session" | "each-write" = "session", claudeConfigDir = "", delegate = false, storeDeny: readonly string[] = [], gitRoots: readonly string[] = []) {
   // 0.3.22: no write anywhere under a .git folder of the turn's folder (the bridge's git save owns it): the file tools and the sandbox.
-  const gitRules = gitFileRules(gitRoots);
+  const gitRules = gitFileRules(gitRoots, platform);
   // sandbox paths are home-relative (`~/`), which Claude Code expands itself; the file-tool rules need absolute paths, so they use `home`
-  const fileRules = fileToolDenyRules([...credentialPlaces(home, platform, claudeConfigDir), ...extraDenyRead.filter((p) => path.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p))]);
+  const fileRules = fileToolDenyRules([...credentialPlaces(home, platform, claudeConfigDir), ...extraDenyRead.filter((p) => path.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p))], platform);
   const agentDeny = delegate ? SUBAGENT_TOOL_NAMES.flatMap((n) => BUILTIN_AGENT_TYPES.map((t) => `${n}(${t})`)) : [];
   if (platform === "win32") {
     // Files-only mode: no command tool, so no sandbox block; the permission rules stay.
@@ -2442,7 +2448,8 @@ export function writeBlock(raw: string, o: ProtectOpts, areas: readonly string[]
   const real = resolveThroughLinks(abs);
   const lex = resolveThroughLinks(path.resolve(abs));
   for (const c of [real, lex]) {
-    const segs = lowerIf(o.ci, c).split("/");
+    // On Windows both `\` and `/` separate (the path comes back from resolveThroughLinks with backslashes), so `P\.git\config` has a `.git` name; elsewhere only `/` does.
+    const segs = lowerIf(o.ci, c).split(path.sep === "\\" ? /[\\/]+/ : "/");
     const last = segs[segs.length - 1] ?? "";
     if (segs.includes(".claude") || last === ".claude.json" || last === ".mcp.json") return "Claude Code settings and hooks cannot be written here (a .claude folder, .claude.json or .mcp.json).";
     // Any case, also where names are case-sensitive: `.GIT` there is only a folder that no git reads, so blocking it costs nothing, and a disk that ignores case may be mounted anywhere.
@@ -2467,7 +2474,7 @@ export function computerSandboxSettings(home: string, folder: string, places: re
   // Full access never reads less-protected than folder mode (0.3.17): the folder-mode credential list and the CLAUDE_CONFIG_DIR are denied for reading too.
   // extraReadDeny (0.4.2): the grant store and the ship folder (the key). A command may not read them in this mode either; before 0.4.2 only folder mode did.
   const denyReadAll = withReal([...places, ...credentialPlaces(home, platform, claudeConfigDir), ...extraReadDeny]);
-  const ruleDeny = fileToolDenyRules(denyReadAll); // Claude Code's own Read and Edit tools: the same places as the sandbox's denyRead
+  const ruleDeny = fileToolDenyRules(denyReadAll, platform); // Claude Code's own Read and Edit tools: the same places as the sandbox's denyRead
   return {
     sandbox: {
       enabled: true,
@@ -2486,7 +2493,7 @@ export function computerSandboxSettings(home: string, folder: string, places: re
       },
     },
     permissions: {
-      deny: [...ruleDeny, ...withReal(writeOnlyPlaces(home)).flatMap((p) => [absRule("Edit", p), absRule("Edit", p, "/**")])],
+      deny: [...ruleDeny, ...withPosixForms(withReal(writeOnlyPlaces(home)), platform).flatMap((p) => [absRule("Edit", p), absRule("Edit", p, "/**")])],
       ask: [...ASKED_COMMAND_RULES],
       disableBypassPermissionsMode: "disable",
     },
@@ -9695,7 +9702,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       "--permission-mode", turn.approval === "each-write" ? "manual" : "acceptEdits",
       "--permission-prompts", "host",
       "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
-      "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...gitGlobs([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny), "computer") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places), disableBypassPermissionsMode: "disable" } }),
+      "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...gitGlobs([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny), "computer") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places, process.platform), disableBypassPermissionsMode: "disable" } }),
       "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.delegate, "\n\n", turn.preview)}`,
       "--system-prompt-snapshot", "off",
     ];

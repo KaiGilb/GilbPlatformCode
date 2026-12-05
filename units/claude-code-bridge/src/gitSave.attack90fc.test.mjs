@@ -206,9 +206,9 @@ describe("F1: the scan takes sizes and types from git, never from the work tree"
     expect(t.git(["rev-list", "--count", "HEAD"])).toBe("1");
   });
 
-  it("guard: a submodule entry (mode 160000) is saved as it is", async () => {
+  it("guard: a nested repo (it would be a mode 160000 entry) is left out and listed in skipped; the other files are saved", async () => {
     const t = await project();
-    // A nested repo with a commit: `add --all` stages it as a gitlink, whose commit lives in the nested repo and not in this one.
+    // A nested repo with a commit: since 67868329 no git of the save runs in it, so it is not staged as a gitlink; it is named in `skipped`.
     const sub = path.join(t.proj, "sub");
     fs.mkdirSync(sub);
     gitIn(sub, ["init", "-q"]);
@@ -218,9 +218,10 @@ describe("F1: the scan takes sizes and types from git, never from the work tree"
     t.write("b.txt", "b\n");
     const r = await t.save();
     expect(r.ok).toBe(true);
-    expect(r.skipped).toEqual([]);
-    expect(r.files).toEqual(["b.txt", "sub"]);
-    expect(t.git(["ls-tree", "HEAD", "sub"])).toMatch(/^160000 commit /);
+    expect(r.skipped).toEqual([{ path: "sub/", reason: "has its own git folder; its changes were not saved." }]);
+    expect(r.files).toEqual(["b.txt"]);
+    expect(t.git(["ls-tree", "HEAD", "sub"])).toBe("");
+    expect(t.git(["ls-tree", "-r", "--name-only", "HEAD"])).toBe(".gitignore\na.txt\nb.txt"); // .gitignore is the bridge's own; nothing of sub/
   });
 
   it("guard: blåbær.env holding a key is left out by its content, a clean file next to it is saved, and the result names the file as text", async () => {

@@ -61,24 +61,35 @@ describe("~/.base-deploy is closed to every code turn", () => {
   // Spec: S6 — folder mode and full-access mode, sandbox denyRead and the file tools' Read/Edit rules, the folder and everything in it
   it.each(["darwin", "linux", "win32"])("the credential list names it (%s)", (platform) => {
     expect(credentialReadDeny(platform)).toContain("~/.base-deploy");
-    expect(places(platform)).toContain(path.join(HOME, ".base-deploy"));
+    // a darwin or linux place is a POSIX path on any host; a Windows target's is joined by the host (Windows)
+    expect(places(platform)).toContain((platform === "win32" ? path.join : path.posix.join)(HOME, ".base-deploy"));
   });
   it.each(["darwin", "linux"])("folder mode (%s): the sandbox denyRead and the Read and Edit rules (the folder and below it)", (platform) => {
     const s = codeTurnSettings(HOME, platform);
     expect(s.sandbox.filesystem.denyRead).toContain("~/.base-deploy");
     const deny = s.permissions.deny;
-    const dir = path.join(HOME, ".base-deploy");
+    const dir = path.posix.join(HOME, ".base-deploy"); // darwin and linux: a POSIX path on every host
     for (const rule of [`Read(/${dir})`, `Read(/${dir}/**)`, `Edit(/${dir})`, `Edit(/${dir}/**)`]) expect(deny, rule).toContain(rule);
   });
   it.each(["darwin", "linux"])("full-access mode (%s): the sandbox denyRead and the Read and Edit rules", (platform) => {
     const s = computerSandboxSettings(HOME, `${HOME}/Code`, [`${HOME}/.ssh`], [], [], "", platform);
-    const dir = path.join(HOME, ".base-deploy");
+    const dir = path.posix.join(HOME, ".base-deploy");
     expect(s.sandbox.filesystem.denyRead).toContain(dir);
     for (const rule of [`Read(/${dir})`, `Read(/${dir}/**)`, `Edit(/${dir})`, `Edit(/${dir}/**)`]) expect(s.permissions.deny, rule).toContain(rule);
   });
   it("the rule helper writes both the folder and what is in it, for Read and for Edit", () => {
-    // The bridge writes `/` + the host's own path (path.join), as every other Read rule does (lockKeys.test.mjs); a literal "/" in the expectation broke on Windows.
-    const dir0 = path.join(HOME, ".base-deploy");
-    expect(fileToolDenyRules([path.join(HOME, ".base-deploy")]).slice(0, 4)).toEqual([`Read(/${dir0})`, `Read(/${dir0}/**)`, `Edit(/${dir0})`, `Edit(/${dir0}/**)`]);
+    // `/` + the POSIX path (two slashes in all) for a darwin or linux target, on every host.
+    const dir0 = path.posix.join(HOME, ".base-deploy");
+    for (const platform of ["darwin", "linux"]) expect(fileToolDenyRules([dir0], platform).slice(0, 4), platform).toEqual([`Read(/${dir0})`, `Read(/${dir0}/**)`, `Edit(/${dir0})`, `Edit(/${dir0}/**)`]);
+  });
+  // Claude Code normalises a Windows path (`C:\\Users\\a` -> `/c/Users/a`) before it matches, so a Windows target's rules are in that form: with a drive as `//c/...`, and a path with no drive with its backslashes as slashes.
+  it("the rule helper for a Windows target: `//c/Users/a/.base-deploy` for a drive path, `//no/such/home/.base-deploy` for one with no drive; Read and Edit, the folder and below it", () => {
+    for (const [place, form] of [["C:\\Users\\a\\.base-deploy", "//c/Users/a/.base-deploy"], ["\\no\\such\\home\\.base-deploy", "//no/such/home/.base-deploy"]]) {
+      expect(fileToolDenyRules([place], "win32").slice(0, 4), place).toEqual([`Read(${form})`, `Read(${form}/**)`, `Edit(${form})`, `Edit(${form}/**)`]);
+    }
+  });
+  // The same place gives the same rules whatever the host: a drive-like or backslash path is not converted for a darwin or linux target.
+  it("the rule helper for a darwin target does not convert a Windows-looking path (a backslash is a name character there)", () => {
+    expect(fileToolDenyRules(["/h/.x\\y"], "darwin").slice(0, 2)).toEqual(["Read(//h/.x\\y)", "Read(//h/.x\\y/**)"]);
   });
 });

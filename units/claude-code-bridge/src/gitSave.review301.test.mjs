@@ -95,7 +95,8 @@ describe("F1 / spec 2: a process the turn left behind stops the save", () => {
   // What this proves: while a process of the turn is still running, the save is refused. The bridge checks only THIS turn's own processes; what stops a second writer in
   // the same .git is the busy guard (spec 1 and open 1 below) and the private git dir of `add` (open 2 below). On Windows outside computer mode the check is skipped on purpose
   // (files-only: the turn starts no process), which a POSIX run cannot reach (a Windows bridge cannot be made to run on POSIX paths here).
-  it("a process the turn left behind stops the save (POSIX)", async () => {
+  // POSIX only: on Windows (files-only, the turn starts no process) the check is skipped on purpose, so a save there is not refused (it is the one the CI saw). No Windows counterpart exists: a Windows bridge cannot be made to run on POSIX paths here.
+  it.skipIf(!posix)("a process the turn left behind stops the save (POSIX)", async () => {
     let logFile = "";
     const claudePid = () => {
       try {
@@ -162,8 +163,8 @@ describe("F1 / spec 3: the deny rules name a Windows folder in both spellings", 
   it("the credential rules (the older ones through the same helper) get both spellings too", () => {
     const deny = settings().permissions.deny;
     for (const rule of ["Read(//c/Users/k/.ssh)", "Edit(//c/Users/k/.ssh/**)"]) expect(deny).toContain(rule);
-    expect(B.fileToolDenyRules(["C:\\Users\\k\\.aws"])).toEqual(expect.arrayContaining(["Read(//c/Users/k/.aws)", "Edit(//c/Users/k/.aws/**)"]));
-    expect(B.fileToolDenyRules(["C:\\Users\\k\\.aws"])).not.toContain("Read(//C:\\Users\\k\\.aws)");
+    expect(B.fileToolDenyRules(["C:\\Users\\k\\.aws"], "win32")).toEqual(expect.arrayContaining(["Read(//c/Users/k/.aws)", "Edit(//c/Users/k/.aws/**)"]));
+    expect(B.fileToolDenyRules(["C:\\Users\\k\\.aws"], "win32")).not.toContain("Read(//C:\\Users\\k\\.aws)");
   });
 
   it("a POSIX folder gets no extra rule", () => {
@@ -861,13 +862,19 @@ describe.skipIf(!posix)("F4 / spec 7: the log lines of a refused save", () => {
 describe("F6 / spec 8: .GIT is .git", () => {
   // Item 4's check of .git/info/attributes and of the config (read by git itself, so a disk that ignores case reads the same file) covers the save; the
   // deny rules were left in one spelling: a case-folded variant of every rule would double the list for a spelling only a case-blind disk accepts.
-  const po = (ci) => ({ home: "/h", places: [], base: "/h/Code", ci });
+  // The host's own paths (a real folder, joined by the host): a literal "/h/Code/..." is not an absolute path of a Windows host, where writeBlock splits a path at both `\` and `/`.
+  const home = fs.realpathSync.native(os.tmpdir());
+  const code = path.join(home, "Code");
+  const po = (ci) => ({ home, places: [], base: code, ci });
   it.each([[".GIT", true], [".Git", true], [".GIT", false], [".git", false]])("writeBlock refuses P/%s/config (case-blind disk: %s)", (name, ci) => {
-    expect(B.writeBlock(`/h/Code/P/${name}/config`, po(ci), ["/h/Code"], [])).toMatch(/\.git folder/);
+    expect(B.writeBlock(path.join(code, "P", name, "config"), po(ci), [code], [])).toMatch(/\.git folder/);
   });
   it("a name that only starts like .git is not blocked", () => {
-    expect(B.writeBlock("/h/Code/P/.gitignore", po(true), ["/h/Code"], [])).toBe(null);
-    expect(B.writeBlock("/h/Code/P/.github/x.yml", po(true), ["/h/Code"], [])).toBe(null);
+    expect(B.writeBlock(path.join(code, "P", ".gitignore"), po(true), [code], [])).toBe(null);
+    expect(B.writeBlock(path.join(code, "P", ".github", "x.yml"), po(true), [code], [])).toBe(null);
+  });
+  it("a .claude folder is refused with the same path forms (a Windows path has backslashes)", () => {
+    expect(B.writeBlock(path.join(code, "P", ".claude", "settings.json"), po(true), [code], [])).toMatch(/Claude Code settings/);
   });
 });
 
@@ -1251,6 +1258,6 @@ describe("round 3 F6: the .git deny rules", () => {
   it("no rule for a Windows drive path keeps the backslash form (Claude Code matches the /c/... form only)", () => {
     const deny = B.codeTurnSettings("C:\\Users\\k", "win32", ["D:\\Secrets"], "session", "", false, [], ["C:\\Users\\k\\proj"]).permissions.deny;
     expect(deny.filter((r) => r.includes("\\")), "a rule with a backslash").toEqual([]);
-    expect(B.fileToolDenyRules(["C:\\Users\\k\\.aws"]).filter((r) => r.includes("\\"))).toEqual([]);
+    expect(B.fileToolDenyRules(["C:\\Users\\k\\.aws"], "win32").filter((r) => r.includes("\\"))).toEqual([]);
   });
 });

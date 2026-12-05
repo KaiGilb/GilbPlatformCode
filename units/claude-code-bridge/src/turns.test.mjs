@@ -154,7 +154,9 @@ describe("429 bodies", () => {
     await first.done;
     await until(async () => (await api(a, "/v1/turns")).json.turns.length === 0);
     // the code folder itself: project null
-    const third = await openTurn(a, { mode: "code", prompt: "WAITFOREVER" });
+    // The code folder itself (project null). Since d51fba39 a turn in the code folder and a turn in a project of it hold each other off, and the stopped turn's child keeps its hold until it is reaped, a moment after the turn has left the table: so the new turn is asked again until it is accepted (a 429 here is the hold, the same answer a second turn in alpha would get).
+    let third;
+    await until(async () => { third = await openTurn(a, { mode: "code", prompt: "WAITFOREVER" }); return third.status === 200; });
     await until(() => third.turnId);
     const fourth = await openTurn(a, { mode: "code" });
     expect(fourth.status).toBe(429);

@@ -980,7 +980,8 @@ describe("D4c-2: a bad pack entry hides a good copy; the pack is set aside by a 
         reasons.push(r.reason);
       }
       expect(reasons[1], "the next save is refused the same way").toBe(reasons[0]);
-      expect(reasons[0]).toMatch(/bad tree object/);
+      // 67868329: the save now reads the parent's tree with `ls-tree` (to find its gitlinks) before any other git call, and git words the same damage "not a tree object" there; it was "bad tree object" from `add`. Same refusal, still git's own text for the tree the pack lied about.
+      expect(reasons[0]).toMatch(/bad tree object|not a tree object/);
     }
   });
 

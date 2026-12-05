@@ -291,7 +291,7 @@ describe.skipIf(!posix)("R3 nested repos", () => {
     return d;
   }
 
-  it("a nested repo with an evil config, attributes and hooks: none runs, it is saved as a gitlink only", async () => {
+  it("a nested repo with an evil config, attributes and hooks: none runs, it is left out of the save and listed in skipped", async () => {
     const s = await primed();
     const d = nested(s);
     fs.mkdirSync(path.join(d, ".git", "hooks"), { recursive: true });
@@ -304,8 +304,11 @@ describe.skipIf(!posix)("R3 nested repos", () => {
     const r = await s.save();
     expect(r.ok).toBe(true);
     expect(ran(s)).toBe(false);
-    const ls = plainGit(s.folder, ["ls-tree", "HEAD", "sub"]);
-    expect(ls.startsWith("160000 commit")).toBe(true);
+    // 67868329: a nested repo is left out of the save (listed in skipped), not saved as a gitlink; git never ran in it.
+    expect(r.skipped).toEqual([{ path: "sub/", reason: "has its own git folder; its changes were not saved." }]);
+    expect(r.files).toEqual([]);
+    expect(plainGit(s.folder, ["ls-tree", "HEAD", "sub"])).toBe("");
+    expect(plainGit(s.folder, ["ls-tree", "-r", "--name-only", "HEAD"]).trim()).toBe(".gitignore\na.txt"); // .gitignore is the bridge's own; nothing of sub/
   });
 
   it("a nested repo whose .git is a gitdir: file to a repo outside: outside repo unchanged", async () => {
