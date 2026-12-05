@@ -18,7 +18,7 @@ import { removeTestDir } from "./testTeardown.mjs";
 
 const posix = process.platform !== "win32";
 // The test sandbox refuses to start `ps` (spawn EPERM), so the check "no process of the turn is left" cannot run and the save is refused; an empty list is the answer for "none left".
-// Production still refuses a save when the list cannot be read: only these two tests take the list from here.
+// Production still refuses a save when the list cannot be read: only these three tests take the list from here.
 const noProcs = { procList: async () => [], procListSync: () => [] };
 const markerScript = (marker) => `#!/bin/sh\necho ran >> '${marker}'\ncat\n`;
 const cfg = (extra = "") => `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n${extra}`;

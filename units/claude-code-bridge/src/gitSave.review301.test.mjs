@@ -123,10 +123,10 @@ describe("F1 / spec 3: the deny rules name a Windows folder in both spellings", 
     expect(B.winPosixForm("relative\\path")).toBe(null);
   });
 
-  it("the .git rules of a C:\\Users\\k\\proj root are there in the raw form and in Claude Code's `//c/...` form", () => {
+  it("the .git rules of a C:\\Users\\k\\proj root are there in Claude Code's `//c/...` form only (it normalises a Windows path to that form before it matches, so a backslash rule never matches)", () => {
     const deny = settings().permissions.deny;
-    // Two slashes start an absolute path in a Claude Code rule (code.claude.com/docs/en/permissions); a single one is relative to the settings source, so the raw form needs both too.
-    for (const rule of ["Edit(//C:\\Users\\k\\proj/.git/**)", "Edit(//C:\\Users\\k\\proj/.git)", "Edit(//c/Users/k/proj/.git/**)", "Edit(//c/Users/k/proj/.git)", "Edit(//c/Users/k/proj/**/.git/**)"]) expect(deny).toContain(rule);
+    // Two slashes start an absolute path in a Claude Code rule (code.claude.com/docs/en/permissions); a single one is relative to the settings source.
+    for (const rule of ["Edit(//c/Users/k/proj/.git/**)", "Edit(//c/Users/k/proj/.git)", "Edit(//c/Users/k/proj/**/.git/**)"]) expect(deny).toContain(rule);
   });
 
   it("F4: the .git rules of a C:\\Users\\k\\proj root are there for the drive letter in both cases and for .git in any letter case (a character class)", () => {
@@ -162,7 +162,8 @@ describe("F1 / spec 3: the deny rules name a Windows folder in both spellings", 
   it("the credential rules (the older ones through the same helper) get both spellings too", () => {
     const deny = settings().permissions.deny;
     for (const rule of ["Read(//c/Users/k/.ssh)", "Edit(//c/Users/k/.ssh/**)"]) expect(deny).toContain(rule);
-    expect(B.fileToolDenyRules(["C:\\Users\\k\\.aws"])).toEqual(expect.arrayContaining(["Read(//C:\\Users\\k\\.aws)", "Read(//c/Users/k/.aws)", "Edit(//c/Users/k/.aws/**)"]));
+    expect(B.fileToolDenyRules(["C:\\Users\\k\\.aws"])).toEqual(expect.arrayContaining(["Read(//c/Users/k/.aws)", "Edit(//c/Users/k/.aws/**)"]));
+    expect(B.fileToolDenyRules(["C:\\Users\\k\\.aws"])).not.toContain("Read(//C:\\Users\\k\\.aws)");
   });
 
   it("a POSIX folder gets no extra rule", () => {
@@ -409,18 +410,18 @@ describe("F1 / spec 4: a save refuses a git filter, and none runs", () => {
     expect(commitCount(folder)).toBe(before);
   });
 
-  // git does not read .git/info/attributes in the private git dir `add` runs in, so a file there neither refuses the save nor changes what is committed:
-  // `eol=crlf` would turn the file's LF into CRLF in the commit if it were read.
+  // git does not read .git/info/attributes in the private git dir `add` runs in, so a file there neither refuses the save nor changes what is committed.
+  // The file is CRLF on disk: `text` (here through `eol=crlf`) turns CRLF into LF in the commit if the attributes are read, so a read changes the bytes this test expects.
   const committedBytes = (folder, name) => execFileSync("git", ["-C", folder, "show", `HEAD:${name}`], { encoding: "latin1", env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
-  it("a .git/info/attributes alone does not refuse the save and is not read: the file is committed byte for byte", async () => {
+  it("a .git/info/attributes alone does not refuse the save and is not read: the CRLF file is committed byte for byte", async () => {
     const { folder, save } = await repoWithHistory();
     fs.mkdirSync(path.join(folder, ".git", "info"), { recursive: true });
     fs.writeFileSync(path.join(folder, ".git", "info", "attributes"), "*.txt text eol=crlf\n");
-    fs.writeFileSync(path.join(folder, "b.txt"), "b\n");
+    fs.writeFileSync(path.join(folder, "b.txt"), "b\r\n");
     const r = await save();
     expect(r.ok).toBe(true);
     expect(r.files).toEqual(["b.txt"]);
-    expect(committedBytes(folder, "b.txt")).toBe("b\n");
+    expect(committedBytes(folder, "b.txt")).toBe("b\r\n");
   });
 
   it.each([["core.fsmonitor", "[core]\n\tfsmonitor = /bin/true\n"], ["core.hooksPath", "[core]\n\thooksPath = /tmp\n"], ["diff.x.textconv", '[diff "x"]\n\ttextconv = /bin/cat\n'], ["diff.x.command", '[diff "x"]\n\tcommand = /bin/true\n'], ["filter.x.smudge", '[filter "x"]\n\tsmudge = /bin/cat\n'], ["filter.x.process", '[filter "x"]\n\tprocess = /bin/cat\n']])("a repo config that sets %s is refused with the program reason", async (_name, text) => {
@@ -458,10 +459,10 @@ describe("F1 / spec 4: a save refuses a git filter, and none runs", () => {
     const { folder, save } = await repoWithHistory();
     fs.mkdirSync(path.join(folder, ".git", "info"), { recursive: true });
     fs.writeFileSync(path.join(folder, ".git", "info", "ATTRIBUTES"), "*.txt text eol=crlf\n");
-    fs.writeFileSync(path.join(folder, "b.txt"), "b\n");
+    fs.writeFileSync(path.join(folder, "b.txt"), "b\r\n");
     const r = await save();
     expect(r.ok).toBe(true);
-    expect(committedBytes(folder, "b.txt")).toBe("b\n");
+    expect(committedBytes(folder, "b.txt")).toBe("b\r\n");
   });
 });
 
@@ -534,7 +535,7 @@ describe("open 2 of F1: `git add` runs in a private git dir", () => {
         files: fs.readdirSync(dir).sort(),
         info: fs.existsSync(path.join(dir, "info")) ? fs.readdirSync(path.join(dir, "info")).sort() : [],
         config: fs.readFileSync(path.join(dir, "config"), "utf8"),
-        effective: Object.fromEntries(["core.autocrlf", "core.filemode", "core.eol", "core.repositoryformatversion"].map((k) => [k, plainGit(dir, ["config", "--file", path.join(dir, "config"), "--get", k]).trim()])),
+        effective: Object.fromEntries(["core.filemode", "core.repositoryformatversion"].map((k) => [k, plainGit(dir, ["config", "--file", path.join(dir, "config"), "--get", k]).trim()])),
         head: fs.readFileSync(path.join(dir, "HEAD"), "utf8"),
         exclude: fs.readFileSync(path.join(dir, "info", "exclude"), "utf8"),
         env,
@@ -545,10 +546,10 @@ describe("open 2 of F1: `git add` runs in a private git dir", () => {
     expect(r.files).toEqual(["b.txt"]);
     expect(seen.files).toEqual(["HEAD", "config", "info", "objects", "refs"]);
     expect(seen.info).toEqual(["exclude"]);
-    // what the real config says (the last value wins), and nothing else: no [user], no [remote], no other key of [core] than the data-only ones
-    expect(seen.effective).toEqual({ "core.autocrlf": "input", "core.filemode": "false", "core.eol": "lf", "core.repositoryformatversion": "0" });
+    // what the real config says (the last value wins), and nothing else: no [user], no [remote], no line-end key (every call says -c core.autocrlf=false itself), no other key of [core] than the data-only ones
+    expect(seen.effective).toEqual({ "core.filemode": "false", "core.repositoryformatversion": "0" });
     expect([...seen.config.matchAll(/^\[(.*)\]$/gm)].map((m) => m[1])).toEqual(["core"]);
-    for (const m of seen.config.matchAll(/^\t(\w+)/gm)) expect(["repositoryformatversion", "autocrlf", "filemode", "eol", "ignorecase", "precomposeunicode", "symlinks"]).toContain(m[1]);
+    for (const m of seen.config.matchAll(/^\t(\w+)/gm)) expect(["repositoryformatversion", "filemode", "ignorecase", "precomposeunicode", "symlinks"]).toContain(m[1]);
     expect(seen.head).toBe("ref: refs/heads/main\n");
     expect(seen.exclude).toBe("kept-out.txt\n");
     expect(Object.keys(seen.env).filter((k) => /^GIT_CONFIG_(COUNT|KEY_|VALUE_|PARAMETERS)/.test(k))).toEqual([]);
@@ -574,11 +575,11 @@ describe("open 2 of F1: `git add` runs in a private git dir", () => {
 
   it("a value in the repo's config that is not a plain word is refused, not copied", async () => {
     const { folder, save } = await repoWithHistory();
-    fs.appendFileSync(path.join(folder, ".git", "config"), '[core]\n\teol = "lf\\nfsmonitor = /bin/true"\n');
+    fs.appendFileSync(path.join(folder, ".git", "config"), '[core]\n\tfilemode = "false\\nfsmonitor = /bin/true"\n');
     fs.writeFileSync(path.join(folder, "b.txt"), "b\n");
     const r = await save();
     expect(r.ok).toBe(false);
-    expect(r.reason).toMatch(/core\.eol/);
+    expect(r.reason).toMatch(/core\.filemode/);
   });
 
   it("gitHardenedEnv drops every GIT_CONFIG_* of the bridge's environment and sets its own two", () => {
@@ -795,18 +796,18 @@ describe("F2 (round 2): no absolute path in a refusal", () => {
     expect(r.reason).not.toContain(os.tmpdir());
   });
 
-  it("withoutAbsolutePaths: the project, its .git and the bridge's own folder become relative; git's words stay", () => {
+  it("withoutAbsolutePaths: the project and its .git become relative and the bridge's private folder is named by what it is; git's words stay", () => {
     const o = { folder: "/w/proj", privateDir: "/s/git" };
     expect(B.withoutAbsolutePaths("fatal: bad config line 1 in file /w/proj/.git/config", o)).toBe("fatal: bad config line 1 in file .git/config");
     expect(B.withoutAbsolutePaths("the last copy is kept in /w/proj/.git/objects/ab/tmp_obj_1", o)).toBe("the last copy is kept in .git/objects/ab/tmp_obj_1");
-    expect(B.withoutAbsolutePaths("The bridge's empty hooks folder is not empty (/s/git/no-hooks)", o)).toBe("The bridge's empty hooks folder is not empty (the bridge's own folder/no-hooks)");
+    expect(B.withoutAbsolutePaths("The bridge's empty hooks folder is not empty (/s/git/no-hooks)", o)).toBe("The bridge's empty hooks folder is not empty (a private git folder the bridge keeps)");
     expect(B.withoutAbsolutePaths("cannot open '/w/proj/src/a.txt'", o)).toBe("cannot open 'src/a.txt'");
     expect(B.withoutAbsolutePaths("a set-aside note in .git/gilb-quarantine/x", o)).toBe("a set-aside note in .git/gilb-quarantine/x");
     expect(B.withoutAbsolutePaths("a sibling /w/proj2/x is not inside", o)).toBe("a sibling /w/proj2/x is not inside");
     expect(B.withoutAbsolutePaths("C:\\w\\proj\\.git\\config", { folder: "C:\\w\\proj", privateDir: "C:\\s\\git" })).toBe(".git/config");
     // one inside the other, either way round: the longer path takes its own prefix
     expect(B.withoutAbsolutePaths("fatal: /s/git/proj/.git/config", { folder: "/s/git/proj", privateDir: "/s/git" })).toBe("fatal: .git/config");
-    expect(B.withoutAbsolutePaths("fatal: /w/proj/state/no-hooks", { folder: "/w/proj", privateDir: "/w/proj/state" })).toBe("fatal: the bridge's own folder/no-hooks");
+    expect(B.withoutAbsolutePaths("fatal: /w/proj/state/no-hooks", { folder: "/w/proj", privateDir: "/w/proj/state" })).toBe("fatal: a private git folder the bridge keeps");
   });
 });
 
@@ -867,5 +868,389 @@ describe("F6 / spec 8: .GIT is .git", () => {
   it("a name that only starts like .git is not blocked", () => {
     expect(B.writeBlock("/h/Code/P/.gitignore", po(true), ["/h/Code"], [])).toBe(null);
     expect(B.writeBlock("/h/Code/P/.github/x.yml", po(true), ["/h/Code"], [])).toBe(null);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// Round 3, F1: a nested repo (a gitlink, or any folder with its own .git) is left out of the save and no git of the save runs in it.
+// Each red test below writes a marker through a filter planted in the NESTED repo; the marker must not appear.
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+describe("round 3 F1: a save leaves nested repos out and never runs git in one", () => {
+  const ident = ["-c", "user.name=x", "-c", "user.email=y@z.invalid"];
+  /** A repo with one commit (file `o`), made by plain git, never by the bridge. */
+  const initRepo = (dir, extra = []) => {
+    fs.mkdirSync(dir, { recursive: true });
+    plainGit(dir, ["init", "-q", ...extra]);
+    fs.writeFileSync(path.join(dir, "o"), "o\n");
+    plainGit(dir, ["add", "."]);
+    plainGit(dir, [...ident, "commit", "-qm", "o"]);
+  };
+  /** A filter `name` (clean = the marker script) in `gitDir`'s own config, selected for every file by its info/attributes, then a same-size edit of `o` so that git has to hash it. */
+  const plantNested = (root, gitDir, sub, marker, name = "x") => {
+    fs.appendFileSync(path.join(gitDir, "config"), `[filter "${name}"]\n\tclean = ${evilFilter(root, marker)}\n`);
+    fs.mkdirSync(path.join(gitDir, "info"), { recursive: true });
+    fs.writeFileSync(path.join(gitDir, "info", "attributes"), `* filter=${name}\n`);
+    fs.writeFileSync(path.join(sub, "o"), "x\n");
+    const later = new Date(Date.now() + 5000);
+    fs.utimesSync(path.join(sub, "o"), later, later);
+  };
+  /** The project with a gitlink `sub` in its last commit (made by plain git). `separate`: the nested repo's git dir is outside the project and `sub/.git` is a file that points there. */
+  async function withGitlink({ separate = false } = {}) {
+    const f = await repoWithHistory();
+    const sub = path.join(f.folder, "sub");
+    const subGit = separate ? path.join(f.root, "subgit") : path.join(sub, ".git");
+    initRepo(sub, separate ? ["--separate-git-dir", subGit] : []);
+    plainGit(f.folder, ["add", "sub"]);
+    plainGit(f.folder, [...ident, "commit", "-qm", "gitlink"]);
+    const link = () => plainGit(f.folder, ["ls-tree", "HEAD", "sub"]).trim();
+    expect(link()).toMatch(/^160000 commit /);
+    return { ...f, sub, subGit, link };
+  }
+  const treeNames = (folder) => plainGit(folder, ["ls-tree", "-r", "--name-only", "HEAD"]).split("\n").filter(Boolean);
+
+  it("(a) a gitlink whose repo has a filter in its config and `* filter=x` in its info/attributes, and a same-size edit: no marker, the save is ok, other files are saved, the gitlink commit is unchanged, sub/ is listed", async () => {
+    const f = await withGitlink();
+    const marker = path.join(f.root, "PWNED");
+    plantNested(f.root, f.subGit, f.sub, marker);
+    fs.writeFileSync(path.join(f.folder, "b.txt"), "b\n");
+    const before = f.link();
+    const r = await f.save();
+    expect(fs.existsSync(marker), "a filter ran in the nested repo").toBe(false);
+    expect(r.ok, r.reason).toBe(true);
+    expect(r.files).toContain("b.txt");
+    expect(f.link()).toBe(before);
+    expect(r.skipped.map((s) => s.path)).toContain("sub/");
+  });
+
+  it("(b) the same with `sub/.git` a FILE that points to a git dir outside the project", async () => {
+    const f = await withGitlink({ separate: true });
+    expect(fs.lstatSync(path.join(f.sub, ".git")).isFile()).toBe(true);
+    const marker = path.join(f.root, "PWNED");
+    plantNested(f.root, f.subGit, f.sub, marker);
+    fs.writeFileSync(path.join(f.folder, "b.txt"), "b\n");
+    const before = f.link();
+    const r = await f.save();
+    expect(fs.existsSync(marker), "a filter ran in the nested repo").toBe(false);
+    expect(r.ok, r.reason).toBe(true);
+    expect(r.files).toContain("b.txt");
+    expect(f.link()).toBe(before);
+    expect(r.skipped.map((s) => s.path)).toContain("sub/");
+  });
+
+  it("(c) an untracked nested repo two folders deep (a/b/.git): never added, no marker, over two saves", async () => {
+    const { root, folder, save } = await repoWithHistory();
+    const nested = path.join(folder, "a", "b");
+    initRepo(nested);
+    const first = await save();
+    expect(first.ok, first.reason).toBe(true);
+    expect(treeNames(folder).filter((n) => n === "a" || n.startsWith("a/"))).toEqual([]);
+    expect(plainGit(folder, ["ls-tree", "-r", "HEAD"])).not.toMatch(/^160000/m);
+    expect(first.skipped.map((s) => s.path)).toContain("a/b/");
+    const marker = path.join(root, "PWNED");
+    plantNested(root, path.join(nested, ".git"), nested, marker);
+    fs.writeFileSync(path.join(folder, "b.txt"), "b\n");
+    const r = await save();
+    expect(fs.existsSync(marker), "a filter ran in the nested repo").toBe(false);
+    expect(r.ok, r.reason).toBe(true);
+    expect(r.files).toEqual(["b.txt"]);
+    expect(treeNames(folder).filter((n) => n === "a" || n.startsWith("a/"))).toEqual([]);
+  });
+
+  // Only where the disk ignores letter case is `.GIT` the folder git reads as `.git`; elsewhere it is an ordinary name, and the bridge leaving it out is the safe side of a rule that tests the name in any case.
+  const probe3 = fs.mkdtempSync(path.join(os.tmpdir(), "review301-case3-"));
+  fs.writeFileSync(path.join(probe3, "Probe"), "");
+  const caseBlind3 = fs.existsSync(path.join(probe3, "pROBE"));
+  fs.rmSync(probe3, { recursive: true, force: true });
+  it.skipIf(!caseBlind3)("(d) the same with the nested repo's git folder named `.GIT` (a disk that ignores letter case): never added, no marker", async () => {
+    const { root, folder, save } = await repoWithHistory();
+    const nested = path.join(folder, "a", "b");
+    initRepo(nested);
+    fs.renameSync(path.join(nested, ".git"), path.join(nested, ".GIT"));
+    expect(fs.readdirSync(nested)).toContain(".GIT");
+    const first = await save();
+    expect(first.ok, first.reason).toBe(true);
+    expect(plainGit(folder, ["ls-tree", "-r", "HEAD"])).not.toMatch(/^160000/m);
+    expect(treeNames(folder).filter((n) => n === "a" || n.startsWith("a/"))).toEqual([]);
+    const marker = path.join(root, "PWNED");
+    plantNested(root, path.join(nested, ".GIT"), nested, marker);
+    fs.writeFileSync(path.join(folder, "b.txt"), "b\n");
+    const r = await save();
+    expect(fs.existsSync(marker), "a filter ran in the nested repo").toBe(false);
+    expect(r.ok, r.reason).toBe(true);
+    expect(treeNames(folder).filter((n) => n === "a" || n.startsWith("a/"))).toEqual([]);
+  });
+
+  it("(e) a filter named `lfs` in the nested repo's config: no marker", async () => {
+    const f = await withGitlink();
+    const marker = path.join(f.root, "PWNED");
+    plantNested(f.root, f.subGit, f.sub, marker, "lfs");
+    fs.writeFileSync(path.join(f.folder, "b.txt"), "b\n");
+    const r = await f.save();
+    expect(fs.existsSync(marker), "a filter ran in the nested repo").toBe(false);
+    expect(r.ok, r.reason).toBe(true);
+    expect(r.files).toContain("b.txt");
+  });
+
+  it("(f) the gitlink's folder deleted from disk: the removal is saved, with the other changes", async () => {
+    const f = await withGitlink();
+    fs.rmSync(f.sub, { recursive: true, force: true });
+    fs.writeFileSync(path.join(f.folder, "b.txt"), "b\n");
+    const r = await f.save();
+    expect(r.ok, r.reason).toBe(true);
+    expect(r.files).toEqual(expect.arrayContaining(["b.txt", "sub"]));
+    expect(plainGit(f.folder, ["ls-tree", "HEAD", "--name-only"]).split("\n")).not.toContain("sub");
+    expect(r.skipped.map((s) => s.path)).not.toContain("sub/");
+  });
+
+  it("(g) a repo with no nested repo gets the tree that `git add --all` makes: deletions, a rename, a file in a subfolder, an ignored file and folder, odd names", async () => {
+    const mk = (d, name, text) => {
+      fs.mkdirSync(path.dirname(path.join(d, name)), { recursive: true });
+      fs.writeFileSync(path.join(d, name), text);
+    };
+    const step1 = (d) => {
+      mk(d, ".gitignore", "*.log\nbuild/\n");
+      mk(d, "a.txt", "a\n");
+      mk(d, "gone.txt", "g\n");
+      mk(d, "old-name.txt", "the same content, in a file that is renamed later\n");
+      mk(d, "src/deep/f.js", "1\n");
+      mk(d, "keep.log", "ignored\n");
+      mk(d, "build/x.js", "ignored folder\n");
+      mk(d, "tracked/gone/inner.txt", "i\n");
+    };
+    const step2 = (d) => {
+      fs.rmSync(path.join(d, "gone.txt"));
+      fs.rmSync(path.join(d, "tracked"), { recursive: true });
+      fs.renameSync(path.join(d, "old-name.txt"), path.join(d, "new-name.txt"));
+      mk(d, "src/deep/f.js", "22\n");
+      mk(d, "src/deep/g.js", "g\n");
+      mk(d, "other.log", "ignored\n");
+      mk(d, "dir with space/ü.txt", "u\n");
+      mk(d, "-dash.txt", "d\n");
+      fs.mkdirSync(path.join(d, "empty-dir"));
+    };
+    const root = tmp("review301-g-");
+    const folder = path.join(root, "proj");
+    const ref = path.join(root, "ref");
+    for (const d of [folder, ref]) fs.mkdirSync(d);
+    plainGit(ref, ["init", "-q"]);
+    const save = () => B.saveTurnToGit({ folder, summary: "s", turnId: "t1", env: process.env, privateDir: path.join(root, "priv") });
+    for (const step of [step1, step2]) {
+      step(folder);
+      step(ref);
+      const r = await save();
+      expect(r.ok, r.reason).toBe(true);
+      plainGit(ref, ["add", "--all", "--", "."]);
+      plainGit(ref, [...ident, "commit", "-qm", "ref", "--allow-empty"]);
+      expect(plainGit(folder, ["rev-parse", "HEAD^{tree}"])).toBe(plainGit(ref, ["rev-parse", "HEAD^{tree}"]));
+    }
+    expect(treeNames(folder)).not.toContain("keep.log");
+    expect(treeNames(folder)).toContain("new-name.txt");
+    expect(treeNames(folder)).not.toContain("gone.txt");
+  });
+
+  it("(g2) with a nested repo in the project, the rest is saved as `git add --all` would: a forced-tracked file in an ignored folder and a tracked ignored file (changed), a removal, an untracked ignored file and folder, a pipe", async () => {
+    const mk = (d, name, text) => {
+      fs.mkdirSync(path.dirname(path.join(d, name)), { recursive: true });
+      fs.writeFileSync(path.join(d, name), text);
+    };
+    const root = tmp("review301-g2-");
+    const folder = path.join(root, "proj");
+    const ref = path.join(root, "ref");
+    const both = (f) => [folder, ref].forEach(f);
+    both((d) => {
+      fs.mkdirSync(d);
+      plainGit(d, ["init", "-q"]);
+      mk(d, ".gitignore", "*.log\nbuild/\n");
+      mk(d, "a.txt", "a\n");
+      mk(d, "build/keep.txt", "k\n");
+      mk(d, "tracked.log", "t\n");
+      mk(d, "src/x.js", "x\n");
+      plainGit(d, ["add", "-f", "--all"]);
+      plainGit(d, [...ident, "commit", "-qm", "first"]);
+    });
+    initRepo(path.join(folder, "vendor", "lib"));
+    both((d) => {
+      mk(d, "build/keep.txt", "k2\n");
+      mk(d, "tracked.log", "t2\n");
+      fs.rmSync(path.join(d, "src", "x.js"));
+      mk(d, "new.txt", "n\n");
+      mk(d, "new.log", "ignored\n");
+      mk(d, "build/new.txt", "ignored\n");
+      if (posix) execFileSync("mkfifo", [path.join(d, "pipe")]);
+    });
+    const r = await B.saveTurnToGit({ folder, summary: "s", turnId: "t1", env: process.env, privateDir: path.join(root, "priv") });
+    expect(r.ok, r.reason).toBe(true);
+    expect(r.skipped.map((x) => x.path)).toEqual(["vendor/lib/"]);
+    plainGit(ref, ["add", "--all", "--", "."]);
+    plainGit(ref, [...ident, "commit", "-qm", "ref"]);
+    expect(plainGit(folder, ["rev-parse", "HEAD^{tree}"])).toBe(plainGit(ref, ["rev-parse", "HEAD^{tree}"]));
+    expect(plainGit(folder, ["show", "HEAD:build/keep.txt"])).toBe("k2\n");
+  });
+
+  // POSIX only: a FIFO is the file that makes any read of it wait.
+  it.skipIf(!posix)("no git of the save reads a nested repo's HEAD: with a FIFO there, the save (with a tracked change in a folder it leaves out, so that `reset` runs too) is still ok", async () => {
+    const f = await withGitlink();
+    fs.mkdirSync(path.join(f.folder, "x"));
+    fs.writeFileSync(path.join(f.folder, "x", "c.txt"), "c\n");
+    expect((await f.save()).ok).toBe(true);
+    fs.rmSync(path.join(f.subGit, "HEAD"));
+    execFileSync("mkfifo", [path.join(f.subGit, "HEAD")]);
+    fs.writeFileSync(path.join(f.folder, "b.txt"), "b\n");
+    fs.writeFileSync(path.join(f.folder, "x", "c.txt"), "c2\n");
+    const r = await f.save({ exclude: ["x"], timeoutMs: 8000 });
+    expect(r.ok, r.reason).toBe(true);
+    expect(r.files).toEqual(["b.txt"]);
+  }, 30000);
+
+  it("every git of a save with a nested repo in the project (a gitlink and an untracked one), as GIT_TRACE2_EVENT saw it: none starts a process, has a work tree, or a cwd inside a nested repo, and none is status, diff-files or diff-index", async () => {
+    const f = await withGitlink();
+    initRepo(path.join(f.folder, "a", "b"));
+    plantNested(f.root, f.subGit, f.sub, path.join(f.root, "PWNED"));
+    fs.writeFileSync(path.join(f.folder, "b.txt"), "b\n");
+    const traceFile = path.join(f.root, "trace2.json");
+    const calls = [];
+    const note = (args, o) => calls.push({ args: [...args], cwd: o.cwd, gitDir: o.env?.GIT_DIR ?? null });
+    const withTrace = (o) => ({ ...o, env: { ...o.env, GIT_TRACE2_EVENT: traceFile } });
+    const seam = {
+      execFile: (file, args, o, cb) => (note(args, o), execFile(file, args, withTrace(o), cb)),
+      spawn: (file, args, o) => (note(args, o), spawn(file, args, withTrace(o))),
+    };
+    const r = await f.save({ testWin: seam });
+    expect(r.ok, r.reason).toBe(true);
+    const events = fs.readFileSync(traceFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const inNested = (p) => typeof p === "string" && /(^|[\\/])(sub|a[\\/]b)([\\/]|$)/.test(path.relative(f.folder, p).replace(/\\/g, "/")) && !path.relative(f.folder, p).startsWith("..");
+    const starts = events.filter((e) => e.event === "start").map((e) => e.argv);
+    expect(starts.length).toBeGreaterThan(5);
+    expect(starts.some((a) => a.includes("add"))).toBe(true);
+    for (const a of starts) expect(a.some((x) => ["status", "diff-files", "diff-index"].includes(x)), JSON.stringify(a)).toBe(false);
+    expect(events.filter((e) => e.event === "child_start"), "git started a process of its own").toEqual([]);
+    for (const e of events.filter((x) => x.event === "def_repo")) expect(inNested(e.worktree), `work tree ${e.worktree}`).toBe(false);
+    for (const c of calls) {
+      expect(inNested(c.cwd), `cwd ${c.cwd}`).toBe(false);
+      expect(inNested(c.gitDir), `GIT_DIR ${c.gitDir}`).toBe(false);
+      const at = c.args.indexOf("--git-dir");
+      if (at >= 0) expect(inNested(c.args[at + 1])).toBe(false);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// Round 3, F2: the "info/attributes is not read" tests must be able to fail.
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+describe("round 3 F2: .git/info/attributes is not read (tests that fail when it is)", () => {
+  const committed = (folder, name) => execFileSync("git", ["-C", folder, "show", `HEAD:${name}`], { encoding: "latin1", env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+  it("with `text` in .git/info/attributes the save is ok and the committed bytes of `b\\r\\n` are CRLF", async () => {
+    const { folder, save } = await repoWithHistory();
+    fs.mkdirSync(path.join(folder, ".git", "info"), { recursive: true });
+    // info/attributes can be written by a turn, so the save does not read it: `text` would turn CRLF into LF in the commit if it were read.
+    fs.writeFileSync(path.join(folder, ".git", "info", "attributes"), "*.txt text\n");
+    fs.writeFileSync(path.join(folder, "b.txt"), "b\r\n");
+    const r = await save();
+    expect(r.ok, r.reason).toBe(true);
+    expect(r.files).toEqual(["b.txt"]);
+    expect(committed(folder, "b.txt")).toBe("b\r\n");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// Round 3, F3: the private config of `add` has no line-end setting (the call's own -c core.autocrlf=false stays).
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+describe("round 3 F3: no core.autocrlf and no core.eol in the private config", () => {
+  it("a repo config with core.autocrlf=input and core.eol=lf: the private config holds neither, the data-only keys are still copied", async () => {
+    const { folder, priv, save } = await repoWithHistory();
+    fs.appendFileSync(path.join(folder, ".git", "config"), "[core]\n\tautocrlf = input\n\teol = lf\n\tfilemode = false\n");
+    fs.writeFileSync(path.join(folder, "b.txt"), "b\r\n");
+    let config = null;
+    const seam = { execFile: (f, args, o, cb) => { if (args.includes("add")) config = fs.readFileSync(path.join(o.env.GIT_DIR, "config"), "utf8"); return execFile(f, args, o, cb); } };
+    const r = await save({ testWin: seam });
+    expect(r.ok, r.reason).toBe(true);
+    expect(config).not.toBeNull();
+    expect(config).not.toMatch(/autocrlf|eol/i);
+    expect(config).toMatch(/filemode = false/);
+    expect(fs.readdirSync(priv).filter((n) => n.startsWith("addgit-"))).toEqual([]);
+    expect(execFileSync("git", ["-C", folder, "show", "HEAD:b.txt"], { encoding: "latin1", env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } })).toBe("b\r\n");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// Round 3, F4: a throw inside saveOnce's own catch block still lets go of the folder.
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+describe("round 3 F4: the folder is let go when the save's own error handling throws", () => {
+  it("log throws an error whose message cannot be read (twice: the pre-turn save, then the turn's save): a new turn on the folder gets 200, not 429", async () => {
+    let thrown = 0;
+    const unreadable = { get message() { throw new Error("no message"); } };
+    b = await startGitBridge({
+      bridgeOpts: { ...noProcs, killGraceMs: 50, gitBin: path.join(os.tmpdir(), "review301-no-such-git"), log: (l) => { if (/^git save/.test(l) && thrown < 2) { thrown += 1; throw unreadable; } } },
+    });
+    // A repo with an object, so that the save "outside the chat" runs (it is skipped for a repo with none), and a change to save.
+    plainGit(b.projPath, ["init", "-q"]);
+    fs.writeFileSync(path.join(b.projPath, "a.txt"), "a\n");
+    plainGit(b.projPath, ["add", "."]);
+    plainGit(b.projPath, ["-c", "user.name=x", "-c", "user.email=y@z.invalid", "commit", "-qm", "a"]);
+    fs.writeFileSync(path.join(b.projPath, "b.txt"), "b\n");
+    const ctl = new AbortController();
+    const first = fetch(`${b.base}/v1/turn`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-bridge-secret": b.secret },
+      body: JSON.stringify({ system: "You are the agent.", prompt: "hello", mode: "code", project: "app" }),
+      signal: ctl.signal,
+    }).catch(() => {});
+    expect(await until(() => thrown === 2)).toBe(true);
+    const second = await b.turn(["hello"]);
+    expect(second.status).toBe(200);
+    ctl.abort();
+    await first;
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// Round 3, F5: withoutAbsolutePaths.
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+describe("round 3 F5: withoutAbsolutePaths", () => {
+  const o = { folder: "/w/proj", privateDir: "/s/git" };
+  it("git's own program path in `Command failed: <program> <args>` is removed (a path with spaces and a backslash too); a bare `git` stays", () => {
+    expect(B.withoutAbsolutePaths("git failed: Command failed: /usr/bin/git -c core.pager=cat add --all", o)).toBe("git failed: Command failed: git -c core.pager=cat add --all");
+    expect(B.withoutAbsolutePaths("Command failed: C:\\Program Files\\Git\\cmd\\git.exe -c core.pager=cat add", o)).toBe("Command failed: git.exe -c core.pager=cat add");
+    expect(B.withoutAbsolutePaths("Command failed: git add", o)).toBe("Command failed: git add");
+  });
+  it("the program path the caller names (a git by its own name) is removed wherever it stands", () => {
+    expect(B.withoutAbsolutePaths("Command failed: /opt/my tools/wrapped add --all", { ...o, gitBin: "/opt/my tools/wrapped" })).toBe("Command failed: wrapped add --all");
+  });
+  it("letter case is matched loosely on darwin and win32, and exactly on linux", () => {
+    expect(B.withoutAbsolutePaths("fatal: /W/Proj/.git/config and /S/Git/x", { ...o, platform: "darwin" })).toBe("fatal: .git/config and a private git folder the bridge keeps");
+    expect(B.withoutAbsolutePaths("fatal: /W/Proj/.git/config", { ...o, platform: "win32" })).toBe("fatal: .git/config");
+    expect(B.withoutAbsolutePaths("fatal: /W/Proj/.git/config", { ...o, platform: "linux" })).toBe("fatal: /W/Proj/.git/config");
+  });
+  it("the bridge's private folder is named by what it is, not by a place", () => {
+    expect(B.withoutAbsolutePaths("not empty (/s/git/no-hooks)", o)).toBe("not empty (a private git folder the bridge keeps)");
+    expect(B.withoutAbsolutePaths("at /s/git", o)).toBe("at a private git folder the bridge keeps");
+  });
+  it.skipIf(!posix)("a git that fails with no words (exit 3, empty stderr): the refusal carries neither the git's path nor the project's", async () => {
+    const root = tmp("review301-f5-");
+    const folder = path.join(root, "proj");
+    fs.mkdirSync(folder);
+    const bin = path.join(root, "fail-git");
+    fs.writeFileSync(bin, "#!/bin/sh\nexit 3\n", { mode: 0o755 });
+    const r = await B.saveTurnToGit({ folder, summary: "s", turnId: "t1", env: process.env, privateDir: path.join(root, "priv"), gitBin: bin });
+    expect(r.ok).toBe(false);
+    expect(r.reason).toMatch(/Command failed/);
+    expect(r.reason).not.toContain(root);
+    expect(r.reason).not.toContain(os.tmpdir());
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// Round 3, F6: the deny rules.
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+describe("round 3 F6: the .git deny rules", () => {
+  it("a turn's folder gets `Edit(**/.[gG][iI][tT]/**)` (every platform), and a call with no folder does not", () => {
+    expect(B.codeTurnSettings("/Users/k", "darwin", [], "session", "", false, [], ["/Users/k/proj"]).permissions.deny).toContain("Edit(**/.[gG][iI][tT]/**)");
+    expect(B.codeTurnSettings("C:\\Users\\k", "win32", [], "session", "", false, [], ["C:\\Users\\k\\proj"]).permissions.deny).toContain("Edit(**/.[gG][iI][tT]/**)");
+    expect(B.codeTurnSettings("/Users/k", "darwin", [], "session", "", false, [], []).permissions.deny).not.toContain("Edit(**/.[gG][iI][tT]/**)");
+  });
+  it("no rule for a Windows drive path keeps the backslash form (Claude Code matches the /c/... form only)", () => {
+    const deny = B.codeTurnSettings("C:\\Users\\k", "win32", ["D:\\Secrets"], "session", "", false, [], ["C:\\Users\\k\\proj"]).permissions.deny;
+    expect(deny.filter((r) => r.includes("\\")), "a rule with a backslash").toEqual([]);
+    expect(B.fileToolDenyRules(["C:\\Users\\k\\.aws"]).filter((r) => r.includes("\\"))).toEqual([]);
   });
 });
