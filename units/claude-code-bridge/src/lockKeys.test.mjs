@@ -60,31 +60,38 @@ describe("0.3.17 lock ~/.base-deploy and the shared credential list", () => {
 // 0.3.17 part 2: Claude Code's own file tools (Read, Edit/Write) are denied the same places by permission rules, in both modes.
 describe("0.3.17 permission rules for the file tools", () => {
   const need = [".base-deploy", ".npmrc", ".config", ".claude", "Library/Application Support/Google/Chrome"];
-  // HOME is a POSIX path and the targets are darwin, linux and win32: the rule is `//` + the POSIX path on every host (a Windows host joins the Windows target's places with backslashes, which become `/` in the rule).
-  const has = (deny, tool, p) => deny.includes(`${tool}(/${path.posix.join(HOME, p)})`) && deny.includes(`${tool}(/${path.posix.join(HOME, p)}/**)`);
+  // A darwin or linux target has a POSIX home on any host (HOME above is the host's own spelling, which on Windows is `C:\\fake\\home\\kai`, not a home of those targets): its rule is `/` + the POSIX path.
+  // A win32 target has a Windows home: its rule is the `//c/...` form (lower-case drive, forward slashes).
+  const PHOME = "/fake/home/kai";
+  const WHOME = "C:\\fake\\home\\kai";
+  const has = (deny, tool, p) => deny.includes(`${tool}(/${path.posix.join(PHOME, p)})`) && deny.includes(`${tool}(/${path.posix.join(PHOME, p)}/**)`);
 
   it("full access: Read and Edit rules cover the credential list", () => {
-    const deny = computerSandboxSettings(HOME, WS, protectedPlaces(HOME, [], () => []), [], [], "~/.cfg-x", "darwin").permissions.deny;
+    const deny = computerSandboxSettings(PHOME, WS, protectedPlaces(PHOME, [], () => []), [], [], "~/.cfg-x", "darwin").permissions.deny;
     for (const t of ["Read", "Edit"]) for (const p of [...need, ".cfg-x", "Developer/.base-deploy"]) expect(has(deny, t, p), `${t} ${p}`).toBe(true);
   });
 
   it("folder mode: Read and Edit rules cover the same list, and Windows folder mode too", () => {
     for (const platform of ["darwin", "linux"]) {
-      const deny = codeTurnSettings(HOME, platform, [], "session", "~/.cfg-x").permissions.deny;
+      const deny = codeTurnSettings(PHOME, platform, [], "session", "~/.cfg-x").permissions.deny;
       for (const t of ["Read", "Edit"]) for (const p of [...need, ".cfg-x"]) expect(has(deny, t, p), `${platform} ${t} ${p}`).toBe(true);
     }
-    const win = codeTurnSettings(HOME, "win32").permissions.deny;
-    expect(win).toContain(`Read(/${path.posix.join(HOME, ".base-deploy")})`);
-    expect(win).toContain(`Read(/${path.posix.join(HOME, ".base-deploy")}/**)`);
-    expect(win).toContain(`Edit(/${path.posix.join(HOME, ".base-deploy")})`);
+    const win = codeTurnSettings(WHOME, "win32").permissions.deny;
+    expect(win).toContain("Read(//c/fake/home/kai/.base-deploy)");
+    expect(win).toContain("Read(//c/fake/home/kai/.base-deploy/**)");
+    expect(win).toContain("Edit(//c/fake/home/kai/.base-deploy)");
     expect(win).not.toContain("WebFetch"); // 0.5.5: Windows files-only has the web tools like folder mode
   });
 
   it("both modes take their places from the same helper", () => {
-    const rules = new Set(fileToolDenyRules(credentialPlaces(HOME, "darwin", "")));
-    const full = new Set(computerSandboxSettings(HOME, WS, [], [], [], "", "darwin").permissions.deny);
-    const folder = new Set(codeTurnSettings(HOME, "darwin").permissions.deny);
-    for (const r of rules) { expect(full.has(r)).toBe(true); expect(folder.has(r)).toBe(true); }
+    for (const [platform, home] of [["darwin", PHOME], ["win32", WHOME]]) {
+      const rules = new Set(fileToolDenyRules(credentialPlaces(home, platform, ""), platform));
+      const folder = new Set(codeTurnSettings(home, platform).permissions.deny);
+      for (const r of rules) expect(folder.has(r), `${platform} folder ${r}`).toBe(true);
+      if (platform === "win32") continue; // full access (the sandbox) has no Windows target
+      const full = new Set(computerSandboxSettings(home, WS, [], [], [], "", platform).permissions.deny);
+      for (const r of rules) expect(full.has(r), `${platform} full ${r}`).toBe(true);
+    }
   });
 
   it("the approval check refuses a file read of ~/.base-deploy and ~/.npmrc (Windows spelling of the list included)", () => {

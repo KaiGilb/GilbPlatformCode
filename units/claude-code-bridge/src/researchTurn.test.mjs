@@ -59,8 +59,15 @@ async function pair() {
   const res = await fetch(`${base}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: bridge.pairingCode }) });
   return (await res.json()).secret;
 }
-const runs = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === "run") : []);
-const logRows = (event) => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.event === event) : []);
+// The fake Claude appends one JSON line at a time while a test polls this file from `until`: a read can see an empty file or a half-written last line. Such a line is not a row yet, so it is skipped and the next poll sees it whole.
+const logAll = () => {
+  if (!fs.existsSync(logFile)) return [];
+  return fs.readFileSync(logFile, "utf8").split("\n").flatMap((l) => {
+    try { return l.trim() === "" ? [] : [JSON.parse(l)]; } catch { return []; }
+  });
+};
+const runs = () => logAll().filter((r) => r.event === "run");
+const logRows = (event) => logAll().filter((r) => r.event === event);
 const until = async (fn, what, ms = 4000) => {
   const end = Date.now() + ms;
   while (Date.now() < end) {
