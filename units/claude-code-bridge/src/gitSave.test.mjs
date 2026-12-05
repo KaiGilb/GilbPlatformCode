@@ -122,27 +122,46 @@ describe("a changed code turn leaves one commit (bridge-run)", () => {
 });
 
 describe("the commit message and identity", () => {
-  it("first line of the summary, blank line, changed files, Gilb-Turn trailer", async () => {
+  // Spec: S.CommitMessage.FromTurn - subject = the prompt's first sentence + " - " + the summary's first line; a blank line; the files; a blank line; "Turn: <id>".
+  it("subject from the prompt and the summary, blank line, changed files, Turn trailer", async () => {
     b = await startGitBridge();
-    const r = await b.turn([writes([{ p: "a.txt", c: "a" }, { p: "b/c.txt", c: "c" }]), "Added the two files"]);
+    // A blank line after the first sentence keeps the harness's WRITEFILES line out of the prompt's first paragraph.
+    const r = await b.turn(["Add two files. Keep them tiny.", "", writes([{ p: "a.txt", c: "a" }, { p: "b/c.txt", c: "c" }]), "Added the two files"]);
     const turnId = ev(r, "turn_started")[0].turnId;
-    // git log adds one newline after the stored message.
-    expect(lastMessage(b.projPath)).toBe(`echo: Added the two files\n\nA\t.gitignore\nA\ta.txt\nA\tb/c.txt\n\nGilb-Turn: ${turnId}\n\n`);
+    // git log adds one newline after the stored message (the stored message already ends in one); the same ending as before the change.
+    expect(lastMessage(b.projPath)).toBe(`Add two files - echo: Added the two files\n\nA\t.gitignore\nA\ta.txt\nA\tb/c.txt\n\nTurn: ${turnId}\n\n`);
   });
 
+  // Spec: S.CommitMessage.FromTurn - the first line is 72 at most; the files are 50 at most, then "+N more"; "Turn: <id>" closes the message and is the only trailer.
   it("gitCommitMessage cuts the first line to 72, lists at most 50 files and says how many more", () => {
     const m = gitCommitMessage("x".repeat(100) + "\nsecond line", Array.from({ length: 60 }, (_, i) => ({ status: "M", path: `f${i}` })), "abc");
     const lines = m.split("\n");
     expect(lines[0]).toHaveLength(72);
     expect(lines[1]).toBe("");
     expect(lines.filter((l) => l.startsWith("M\t"))).toHaveLength(50);
-    expect(m).toContain("… and 10 more");
-    expect(m.trimEnd().endsWith("Gilb-Turn: abc")).toBe(true);
+    expect(lines).toContain("+10 more");
+    expect(m).not.toContain("… and");
+    // the "+N more" line follows the 50th file; then a blank line and the Turn line (the final "" is the newline that ends the message)
+    expect(lines.slice(-5)).toEqual(["M\tf49", "+10 more", "", "Turn: abc", ""]);
+    expect(m.match(/^(Gilb-)?Turn: /gm)).toHaveLength(1);
   });
 
-  it("an empty summary still gives a first line; control characters are dropped", () => {
-    expect(gitCommitMessage("", [{ status: "A", path: "a" }], "t1").split("\n")[0]).toBe("Code turn t1");
+  // Spec: S.CommitMessage.FromTurn - "Update N file(s)" when there is neither prompt nor summary; control characters are dropped.
+  it("an empty summary and no prompt give 'Update N file'; control characters are dropped", () => {
+    expect(gitCommitMessage("", [{ status: "A", path: "a" }], "t1").split("\n")[0]).toBe("Update 1 file");
     expect(gitCommitMessage("\u001b[31mred\u0007 text", [{ status: "A", path: "a" }], "t1").split("\n")[0]).toBe("[31mred text");
+  });
+
+  // Spec gap (Kai-Zen.SpecGap): the settled format does not say the subject for an empty summary WITH a prompt, so only what every reading
+  // of it needs is asserted here (a subject, 72 at most, no dangling " - ", one Turn line). The exact subject is reported, not pinned.
+  it("an empty summary WITH a prompt still gives a clean subject (the exact text is a spec gap)", () => {
+    const m = gitCommitMessage("", [{ status: "A", path: "a" }], "t1", "Fix the login bug. It crashes.");
+    const subject = m.split("\n")[0];
+    expect(subject.trim()).not.toBe("");
+    expect(subject.length).toBeLessThanOrEqual(72);
+    expect(subject.endsWith(" -")).toBe(false);
+    expect(subject.endsWith(" - ")).toBe(false);
+    expect(m.match(/^(Gilb-)?Turn: /gm)).toHaveLength(1);
   });
 
   it("author and committer come from the page's gitIdentity; never from the person's git config", async () => {
@@ -547,9 +566,19 @@ describe("changes made outside the chat are saved first, on their own (Kai-Zen d
     const r = await b.turn([writes([{ p: "c.txt", c: "c" }]), "second turn"]);
     expect(outsideEv(r, "git_saved")).toEqual([{ commit: expect.stringMatching(/^[0-9a-f]{40}$/), files: ["mine.txt"], skipped: [], pushed: "no-link", outside: true }]);
     expect(ev(r, "git_saved")[0].files).toEqual(["c.txt"]);
+    // Spec: S.CommitMessage.FromTurn - the turn's subject is "<prompt, 28 at most> - <summary>". The stand-in's prompt starts with its WRITEFILES line
+    // (one long word), so the prompt part is a hard cut: 27 characters ("WRITEFILES:" and 16 more) and "…".
     const log = plainGit(b.projPath, ["log", "--format=%s", "-3"]).trim().split("\n");
-    expect(log).toEqual(["echo: second turn", "Changes made outside the chat", "echo: first turn"]);
-    expect(plainGit(b.projPath, ["log", "-1", "--skip=1", "--format=%B"])).not.toMatch(/Gilb-Turn:/);
+    expect(log).toEqual([
+      expect.stringMatching(/^WRITEFILES:[A-Za-z0-9+/=]{16}… - echo: second turn$/),
+      "Changes made outside the chat",
+      expect.stringMatching(/^WRITEFILES:[A-Za-z0-9+/=]{16}… - echo: first turn$/),
+    ]);
+    // Positive control first: a turn save of this same repository DOES carry a Turn line, so the check below can fail.
+    expect(plainGit(b.projPath, ["log", "-1", "--skip=0", "--format=%B"])).toMatch(/^Turn: /m);
+    expect(plainGit(b.projPath, ["log", "-1", "--skip=2", "--format=%B"])).toMatch(/^Turn: /m);
+    // Spec: S.CommitMessage.FromTurn - a save of changes made outside the chat has no Turn line (new or old spelling).
+    expect(plainGit(b.projPath, ["log", "-1", "--skip=1", "--format=%B"])).not.toMatch(/^(Gilb-)?Turn:/m);
     // The outside save comes before the turn runs (it is in the stream before the answer).
     const names = r.events.map((e) => e[0]);
     expect(names.indexOf("git_saved")).toBeLessThan(names.indexOf("message"));
@@ -659,7 +688,8 @@ describe("final round (Agent.Hacker FN1-FN4, Agent.Tester N4)", () => {
     const files = ev(r, "git_saved")[0].files;
     expect(files).toContain("index.html");
     expect(files).toContain(".gitignore");
-    expect(plainGit(path.join(b.ws, "fresh"), ["log", "--format=%s"]).trim()).toBe("echo: made the page");
+    // Spec: S.CommitMessage.FromTurn - "<prompt, 28 at most> - <summary>"; the stand-in's prompt starts with its WRITEFILES line, cut hard at 27 characters and "…".
+    expect(plainGit(path.join(b.ws, "fresh"), ["log", "--format=%s"]).trim()).toMatch(/^WRITEFILES:[A-Za-z0-9+/=]{16}… - echo: made the page$/);
   });
 
   it("FN2: HEAD naming a ref that is not a writable branch is refused; HEAD and the branch stay as they were", async () => {
@@ -727,5 +757,50 @@ describe("the bridge's own ref lock is proved by its content (no birth time need
       fs.rmSync(f, { recursive: true, force: true });
       fs.rmSync(priv, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Step.SafeHistory: through the bridge (createBridge -> saveTurnToGit)", () => {
+  // Spec: Step.SafeHistory — commit subject is the person's words: the real commit subject of a GilbApp-shaped prompt
+  it("a GilbApp-shaped prompt gives a real commit subject with no app-written line in it", async () => {
+    b = await startGitBridge();
+    const project = `[This chat's project: vault "https://alpha.example/base" · folder "${b.projPath}" · turn: code in "app" · name "app"]`;
+    const ask =
+      "[Time line: while you work without needing me, put the line `[Time until I need you: <value>]` alone as the first line of your first message, " +
+      "with <value> one of 1 min, 5 min, 10 min, 30 min, 1 hour, 3 hours, 5 hours +, your estimate for the whole run. Write it again when your estimate changes. " +
+      "Leave it out of a message that asks me a question or ends the work. The app hides it and shows a bar (Kai-Zen.AskRules.TimeLeft).]";
+    const focus = `[Focus: Product Function "Login › Button" · rec-123]`;
+    const r = await b.turn([project, ask, focus, "", "Fix the login button. It is too small.", writes([{ p: "login.txt", c: "button" }])]);
+    // The first save also commits the .gitignore the bridge writes.
+    expect(ev(r, "git_saved")[0].files).toEqual([".gitignore", "login.txt"]);
+    const subject = plainGit(b.projPath, ["log", "-1", "--format=%s"]).trim();
+    console.log(`[SafeHistory subject] ${subject}`);
+    expect(subject.startsWith("Fix the login button - ")).toBe(true);
+    expect(subject.startsWith("[")).toBe(false);
+    expect(subject).not.toContain('vault "');
+    expect(subject).not.toContain(b.projPath);
+    expect(subject.length).toBeLessThanOrEqual(72);
+  });
+
+  // Spec: S.SecretScan — a fixture with a password is named in git_saved.skipped (path and reason), the clean file is committed, the value is nowhere
+  it("a test fixture with a password is in skipped by path and reason, and its value is in no event, log or commit", async () => {
+    const logs = [];
+    b = await startGitBridge({ bridgeOpts: { log: (l) => logs.push(String(l)) } });
+    const pw = "test" + "pass123";
+    const r = await b.turn(["Add the tests.", writes([{ p: "test/login.test.ts", c: `const cfg = { password: "${pw}" };\n` }, { p: "src/clean.ts", c: "export const ok = 1;\n" }])]);
+    const saved = ev(r, "git_saved")[0];
+    // The first save also commits the .gitignore the bridge writes.
+    expect(saved.files).toEqual([".gitignore", "src/clean.ts"]);
+    expect(saved.skipped).toHaveLength(1);
+    expect(saved.skipped[0].path).toBe("test/login.test.ts");
+    expect(typeof saved.skipped[0].reason).toBe("string");
+    expect(saved.skipped[0].reason.length).toBeGreaterThan(0);
+    const committed = committedFiles(b.projPath);
+    expect(committed).toContain("src/clean.ts");
+    expect(committed).not.toContain("test/login.test.ts");
+    expect(JSON.stringify(r.events)).not.toContain(pw);
+    expect(logs.join("\n")).not.toContain(pw);
+    expect(plainGit(b.projPath, ["log", "-p", "--all", "--format=%B"])).not.toContain(pw);
+    expect(fs.existsSync(path.join(b.projPath, "test/login.test.ts"))).toBe(true);
   });
 });

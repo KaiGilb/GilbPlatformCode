@@ -170,12 +170,15 @@ describe("the limit", () => {
     expect(w.map((t) => queuedEvent(t)[0].position)).toEqual([1, 2, 3]);
     await ts[0].stop();
     await until(() => w[0].turnId);
+    // a child's first log line can come after a later child's; wait for it so the log order is the start order
+    await until(() => runsLogged().some((r) => /w0/.test(r.prompt)));
     expect(started(w[1])).toBe(false);
     expect(started(w[2])).toBe(false);
     await until(() => queuedEvent(w[1]).some((e) => e.position === 1));
     await until(() => queuedEvent(w[2]).some((e) => e.position === 2));
     await ts[1].stop();
     await until(() => w[1].turnId);
+    await until(() => runsLogged().some((r) => /w1/.test(r.prompt)));
     expect(started(w[2])).toBe(false);
     await ts[2].stop();
     await until(() => w[2].turnId);
