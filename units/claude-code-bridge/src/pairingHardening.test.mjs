@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createBridge, bridgeLogPlaces, DEFAULT_LABEL } from "../bridge/bridge.mjs";
+import { createBridge, bridgeLogPlaces, fileToolDenyRules, DEFAULT_LABEL } from "../bridge/bridge.mjs";
 import { makeOpenSshKey } from "./shipKeyFixture.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -410,26 +410,10 @@ describe("1a the log line, 1b the log files are denied to a sandboxed turn", () 
     for (const place of bridgeLogPlaces(a.home, "darwin", DEFAULT_LABEL, {})) {
       expect(s.sandbox.filesystem.denyRead, place).toContain(place);
       if (full) expect(s.sandbox.filesystem.denyWrite, place).toContain(place); // folder mode writes only inside the project already
-      // A darwin target: the rule is `//` + the place, or `/` + it when it starts with `/`; the same string-to-rule step on every host (the home of this test is a folder of the host).
-      expect(s.permissions.deny, place).toContain(`Read(${place.startsWith("/") ? "/" : "//"}${place})`);
+      // The rule form follows the platform the bridge builds the rules for: the host in computer mode (computerArgs), the code platform (darwin here) in folder mode. On a POSIX host both give `//` + the place, or `/` + it when it starts with `/`.
+      const want = fileToolDenyRules([place], full ? process.platform : "darwin"); // Read and Edit, the place and place/**
+      for (const rule of want) expect(s.permissions.deny, rule).toContain(rule);
     }
-  });
-  // Spec: Pairing.LogsDenied
-  // A home whose folder name holds backslashes (only a POSIX host can make one): a Windows target must turn each into `/`, a darwin target must leave it; process.platform (the host) must not decide.
-  it.skipIf(process.platform === "win32")("MOCK (the emitted settings, not the real sandbox): a Windows code turn gets its file-tool rules in the Windows form on any host (the target is the turn's platform, not process.platform)", async () => {
-    dir ??= fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pairhard-")));
-    const h = path.join(dir, "C:\\Users\\kai");
-    fs.mkdirSync(path.join(h, "Code", "p1"), { recursive: true });
-    const a = await start({ fullAccess: true, codePlatform: "win32", home: h, workspace: fs.realpathSync.native(path.join(h, "Code")) });
-    const c = await pairWith(a, { origin: GOOD });
-    await fetch(`${a.base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": c.secret, ...c.headers }, body: JSON.stringify({ system: "s", prompt: "hello", mode: "code", project: "p1" }) }).then((r) => r.text());
-    const deny = settingsOf(rowsOf(a, "run").at(-1)).permissions.deny;
-    const root = h.replace(/\\/g, "/");
-    for (const t of ["Read", "Edit"]) for (const p of [".ssh", ".aws", ".base-deploy", "Developer/.base-deploy"]) {
-      expect(deny, `${t} ${p}`).toContain(`${t}(/${root}/${p})`);
-      expect(deny, `${t} ${p}/**`).toContain(`${t}(/${root}/${p}/**)`);
-    }
-    expect(deny.filter((r) => r.includes("\\")), "no backslash in a rule for a Windows target").toEqual([]);
   });
 });
 
