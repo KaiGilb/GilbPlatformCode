@@ -1807,6 +1807,15 @@ export const HELPERS: Record<HelperKind, HelperSpec> = {
 };
 /** Added once to the main model's prompt whenever at least one helper is on. */
 export const NO_MODEL_SENTENCE = "Never pass a model when you start an agent: the person chose each agent's model.";
+/**
+ * The permission rules every turn with a helper carries in its inline --settings.
+ * ask: without an `ask` rule the CLI starts an agent silently, so `bridge_approve` is never asked, the agent-name check and the `model` strip do not run,
+ * and the `model` the main AI names overrides the person's choice (measured 2026-12-05, Claude Code 2.1.337: the reader ran on haiku, not the chosen sonnet).
+ * With `ask` for the subagent tool names, every start is asked in `manual` and in `acceptEdits` mode, and the strip holds (measured the same day, same version: sonnet ran).
+ * deny: a built-in agent type is refused even after the approval tool says yes (measured the same day, same version).
+ */
+export const HELPER_ASK_RULES: readonly string[] = [...SUBAGENT_TOOL_NAMES];
+export const HELPER_DENY_RULES: readonly string[] = SUBAGENT_TOOL_NAMES.flatMap((n) => BUILTIN_AGENT_TYPES.map((t) => `${n}(${t})`));
 /** The kinds a map has, in the table's order. */
 const helperKindsOf = (h: HelperMap): HelperKind[] => HELPER_KINDS.filter((k) => h[k] !== undefined);
 const hasHelpers = (h: HelperMap): boolean => helperKindsOf(h).length > 0;
@@ -2153,10 +2162,11 @@ export function fileToolDenyRules(places: readonly string[]): string[] {
 export function codeTurnSettings(home: string, platform: string, extraDenyRead: string[] = [], approval: "session" | "each-write" = "session", claudeConfigDir = "", delegate = false, storeDeny: readonly string[] = []) { // delegate: the turn has at least one helper agent
   // sandbox paths are home-relative (`~/`), which Claude Code expands itself; the file-tool rules need absolute paths, so they use `home`
   const fileRules = fileToolDenyRules([...credentialPlaces(home, platform, claudeConfigDir), ...extraDenyRead.filter((p) => path.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p))]);
-  const agentDeny = delegate ? SUBAGENT_TOOL_NAMES.flatMap((n) => BUILTIN_AGENT_TYPES.map((t) => `${n}(${t})`)) : [];
+  const agentDeny = delegate ? HELPER_DENY_RULES : [];
+  const agentAsk = delegate ? { ask: [...HELPER_ASK_RULES] } : {};
   if (platform === "win32") {
     // Files-only mode: no command tool, so no sandbox block; the permission rules stay.
-    return { permissions: { deny: [...agentDeny, ...fileRules], disableBypassPermissionsMode: "disable" } }; // Windows files-only (0.5.5): web tools as in folder mode — WebSearch free, WebFetch asked through the bridge's tool
+    return { permissions: { ...agentAsk, deny: [...agentDeny, ...fileRules], disableBypassPermissionsMode: "disable" } }; // Windows files-only (0.5.5): web tools as in folder mode — WebSearch free, WebFetch asked through the bridge's tool
   }
   const denyRead = credentialReadDeny(platform);
   return {
@@ -2174,6 +2184,7 @@ export function codeTurnSettings(home: string, platform: string, extraDenyRead: 
       filesystem: { denyRead: [...denyRead, ...extraDenyRead, ...configDirDeny(claudeConfigDir), ...storeDeny], ...(storeDeny.length > 0 ? { denyWrite: [...storeDeny] } : {}) },
     },
     permissions: {
+      ...agentAsk,
       deny: [...agentDeny, ...fileRules],
       disableBypassPermissionsMode: "disable",
     },
@@ -2441,7 +2452,7 @@ export function writeBlock(raw: string, o: ProtectOpts, areas: readonly string[]
  * Glob and Grep; the short `ask` list sends sudo, security, launchctl, osascript and GilbServerOps ship/server commands to the person.
  */
 export const ASKED_COMMAND_RULES = ["sudo", "security", "launchctl", "osascript"].flatMap((c) => [`Bash(${c})`, `Bash(${c} *)`, `Bash(*${c} *)`]).concat(["Bash(*GilbServerOps*)"]);
-export function computerSandboxSettings(home: string, folder: string, places: readonly string[], tmpDirs: readonly string[] = [], extraWriteDeny: readonly string[] = [], claudeConfigDir = "", platform: string = process.platform, extraReadDeny: readonly string[] = []) {
+export function computerSandboxSettings(home: string, folder: string, places: readonly string[], tmpDirs: readonly string[] = [], extraWriteDeny: readonly string[] = [], claudeConfigDir = "", platform: string = process.platform, extraReadDeny: readonly string[] = [], helpers = false /* the turn has a helper agent */) {
   const withReal = withRealPaths;
   const deny = withReal(places);
   // Full access never reads less-protected than folder mode (0.3.17): the folder-mode credential list and the CLAUDE_CONFIG_DIR are denied for reading too.
@@ -2466,8 +2477,8 @@ export function computerSandboxSettings(home: string, folder: string, places: re
       },
     },
     permissions: {
-      deny: [...ruleDeny, ...withReal(writeOnlyPlaces(home)).flatMap((p) => [`Edit(/${p})`, `Edit(/${p}/**)`])],
-      ask: [...ASKED_COMMAND_RULES],
+      deny: [...(helpers ? HELPER_DENY_RULES : []), ...ruleDeny, ...withReal(writeOnlyPlaces(home)).flatMap((p) => [`Edit(/${p})`, `Edit(/${p}/**)`])],
+      ask: [...ASKED_COMMAND_RULES, ...(helpers ? HELPER_ASK_RULES : [])],
       disableBypassPermissionsMode: "disable",
     },
   };
@@ -5858,7 +5869,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       "--permission-mode", turn.approval === "each-write" ? "manual" : "acceptEdits",
       "--permission-prompts", "host",
       "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
-      "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny), "computer") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places), disableBypassPermissionsMode: "disable" } }),
+      "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny, hasHelpers(turn.helpers)), "computer") : { permissions: { ...(hasHelpers(turn.helpers) ? { ask: [...HELPER_ASK_RULES] } : {}), deny: [...(hasHelpers(turn.helpers) ? HELPER_DENY_RULES : []), ...fileToolDenyRules(protectOpts(turn).places)], disableBypassPermissionsMode: "disable" } }),
       "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.helpers, "\n\n", turn.preview)}`,
       "--system-prompt-snapshot", "off",
     ];
@@ -5926,6 +5937,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (turn.model) args.push("--model", turn.model);
     if (turn.effort) args.push("--effort", turn.effort);
     if (hasHelpers(turn.helpers)) args.push("--agents", helperAgents(turn.helpers, !turn.code ? "plan" : filesOnly ? "files-only" : "folder"));
+    // A plan turn has no settings of its own; with helpers it gets exactly the ask and the deny (see HELPER_ASK_RULES). A code turn's settings carry them above.
+    if (!turn.code && hasHelpers(turn.helpers)) args.push("--settings", JSON.stringify({ permissions: { ask: [...HELPER_ASK_RULES], deny: [...HELPER_DENY_RULES] } }));
     // Pictures go on stdin as one stream-json line, so they are never in the argument list.
     if (turn.images.length > 0 || turn.live) args.push("--input-format", "stream-json");
     return args;

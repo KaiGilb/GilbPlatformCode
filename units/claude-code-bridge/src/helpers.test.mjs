@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBridge, CODE_TOOLS, FILES_ONLY_TOOLS, WEB_TOOLS, CODER_STANDARDS_SENTENCE } from "../bridge/bridge.mjs";
+import { createBridge, CODE_TOOLS, FILES_ONLY_TOOLS, WEB_TOOLS, CODER_STANDARDS_SENTENCE, BUILTIN_AGENT_TYPES } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -418,6 +418,65 @@ describe("the hello", () => {
       const all = ["opus", "sonnet", "haiku", "fable"];
       expect(body.options.helpers).toEqual({ coding: all, writing: all, reading: all });
       expect(body.options.delegateCoding).toBe(true);
+    }
+  });
+});
+
+describe("the ask rule and the built-in deny (0.5.9, measured on Claude Code 2.1.337)", () => {
+  const ASK = ["Agent", "Task"];
+  const DENY = ["Agent", "Task"].flatMap((n) => BUILTIN_AGENT_TYPES.map((t) => `${n}(${t})`));
+  const settingsOf = (run) => (after(run.argv, "--settings") === undefined ? undefined : JSON.parse(after(run.argv, "--settings")));
+  const KINDS_OF_TURN = [
+    { name: "plan", access: "folder", body: {} },
+    { name: "code folder", access: "folder", body: { mode: "code" } },
+    { name: "code files-only", access: "files-only", body: { mode: "code" } },
+    { name: "code computer sandboxed", access: "computer", body: { mode: "code", approval: "session" } },
+    { name: "code computer each-write", access: "computer", body: { mode: "code", approval: "each-write" } },
+  ];
+  for (const tk of KINDS_OF_TURN) {
+    it(`${tk.name}: with a helper the settings carry the ask and the built-in deny; without one they are today's, byte for byte`, async () => {
+      const secret = await start({ access: tk.access });
+      const helpers = tk.name === "plan" ? { writing: "opus" } : { reading: "haiku" };
+      await turn(secret, { ...tk.body });
+      await turn(secret, { ...tk.body, helpers });
+      const [plain, withH] = runs().map(settingsOf);
+      const has = withH.permissions;
+      for (const r of ASK) expect(has.ask, `${tk.name} ask`).toContain(r);
+      for (const r of DENY) expect(has.deny, `${tk.name} deny`).toContain(r);
+      expect(DENY).toHaveLength(14);
+      if (tk.name === "plan") {
+        expect(plain).toBeUndefined();
+        expect(withH).toEqual({ permissions: { ask: ASK, deny: DENY } });
+      } else {
+        // take the helper entries out and what is left is exactly the settings of a turn with no helper
+        const stripped = structuredClone(withH);
+        stripped.permissions.deny = stripped.permissions.deny.filter((r) => !DENY.includes(r));
+        stripped.permissions.ask = (stripped.permissions.ask ?? []).filter((r) => !ASK.includes(r));
+        if (stripped.permissions.ask.length === 0) delete stripped.permissions.ask;
+        expect(stripped).toEqual(plain);
+        expect(plain.permissions.deny.filter((r) => /^(Agent|Task)\(/.test(r))).toEqual([]);
+        expect(plain.permissions.ask ?? []).not.toContain("Agent");
+        expect(plain.permissions.ask ?? []).not.toContain("Task");
+      }
+    });
+  }
+
+  it("the sandboxed computer turn keeps its asked commands next to the ask rule", async () => {
+    const secret = await start({ access: "computer" });
+    await turn(secret, { mode: "code", approval: "session", helpers: { writing: "opus" } });
+    const ask = settingsOf(runs()[0]).permissions.ask;
+    expect(ask).toContain("Bash(sudo)");
+    expect(ask).toContain("Agent");
+  });
+
+  it("the helper check in decideApproval is reached in all four turn kinds (plan, folder, files-only, computer)", async () => {
+    for (const tk of KINDS_OF_TURN.slice(0, 4)) {
+      const secret = await start({ access: tk.access });
+      await turn(secret, { ...tk.body, helpers: { writing: "haiku" }, prompt: ask({ tool_name: "Agent", input: { subagent_type: "writer", model: "opus", prompt: "x" } }) });
+      expect(logRows("askjson").map((r) => r.decision), tk.name).toEqual([{ behavior: "allow", updatedInput: { subagent_type: "writer", prompt: "x" } }]);
+      await bridge.close();
+      bridge = undefined;
+      await removeTestDir(dir);
     }
   });
 });
