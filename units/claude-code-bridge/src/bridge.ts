@@ -6660,6 +6660,11 @@ const PUSH_SHA = /^[0-9a-f]{40}$/;
 export const PUSH_TIMEOUT_MS = 120_000;
 /** main, the day's sync branch, then -2 … -9. */
 const PUSH_SYNC_BRANCH_CAP = 9;
+/**
+ * With a whole-run limit (PushOnceOptions.deadlineAt), no git is started with less than this left: a push that cannot finish is not begun.
+ * WHY 10 s: the usual push is seconds; a git ended after less would only have opened the connection.
+ */
+export const PUSH_MIN_START_MS = 10_000;
 
 /**
  * The URL of a push: `<base>/<owner>/<name>.git`, from the full name GitHub itself gave (through the token reply). Throws for anything else.
@@ -6979,13 +6984,24 @@ export interface PushOnceOptions {
   platform?: NodeJS.Platform | undefined;
   /** TEST-ONLY: instead of PUSH_TIMEOUT_MS. */
   timeoutMs?: number | undefined;
+  /**
+   * The moment the WHOLE call must be over, in ms of the computer's own clock (Date.now, as the git time limits are; not `now`, which only names the day).
+   * Each git then gets what is left, at most its usual limit, and none is started with less than PUSH_MIN_START_MS left. Without it the call is as it was: no limit of its own.
+   * WHY: the caller holds a token that ends; one call runs up to ten gits (main, then the day's sync branches), and without this it could outlast the token.
+   */
+  deadlineAt?: number | undefined;
+  /** TEST-ONLY: instead of PUSH_MIN_START_MS. */
+  minStartMs?: number | undefined;
   children?: Set<ChildProcess> | undefined;
   log?: ((line: string) => void) | undefined;
 }
 export type PushResult =
   | { pushed: true; branch: string; ms: number; tries: number }
-  /** `detail` is for the log and a status line: scrubbed, one line, 300 characters at most. `tries`: how many git pushes ran. */
-  | { pushed: false; code: PushCode; retry: boolean; detail: string; ms: number; tries: number };
+  /**
+   * `detail` is for the log and a status line: scrubbed, one line, 300 characters at most. `tries`: how many git pushes ran.
+   * `deadline`: the call stopped because its whole-run time (deadlineAt) was up, and nothing was pushed. Always with code "network" and retry true: the same push is tried again later.
+   */
+  | { pushed: false; code: PushCode; retry: boolean; detail: string; ms: number; tries: number; deadline?: true | undefined };
 
 /**
  * Pushes one saved commit to the linked repository: `git push --porcelain --no-verify <url> <sha>:refs/heads/main`, never forced. Never throws.
@@ -6994,7 +7010,8 @@ export type PushResult =
  * Nothing is fetched and nothing is written into the project's .git: git runs in a private git dir made for this push and removed after it.
  * The child's home is the empty folder `home` in the project's push folder (pushHomeDir), made here if needed and left in place; a push with something in it does not run.
  * This function reads and writes no queue file; the caller (not built yet) owns the queue and the log.
- * Time: each git gets PUSH_TIMEOUT_MS (2 minutes). The call as a whole has no limit of its own: it runs one git per branch it tries (main, then up to nine sync branches).
+ * Time: each git gets PUSH_TIMEOUT_MS (2 minutes). The call runs one git per branch it tries (main, then up to nine sync branches); `deadlineAt` bounds them together.
+ * ONE commit goes to ONE branch per call: a call that ends without `pushed` has pushed nothing.
  */
 export async function pushOnce(o: PushOnceOptions): Promise<PushResult> {
   const now = o.now ?? Date.now;
@@ -7052,13 +7069,21 @@ export async function pushOnce(o: PushOnceOptions): Promise<PushResult> {
     const day = new Date(now()).toISOString().slice(0, 10);
     const branches = ["main", `gilb/sync-${day}`];
     for (let n = 2; n <= PUSH_SYNC_BRANCH_CAP; n++) branches.push(`gilb/sync-${day}-${n}`);
+    const perGit = o.timeoutMs ?? PUSH_TIMEOUT_MS;
+    const outOfTime = (): PushResult => ({ pushed: false, code: "network", retry: true, detail: "The push ran out of its time and was stopped; it is tried again later.", ms: Date.now() - t0, tries, deadline: true });
     for (const branch of branches) {
+      // --- The whole-run limit: this git gets what is left of it, and is not started for less than the minimum ---
+      const left = o.deadlineAt === undefined ? Infinity : o.deadlineAt - Date.now();
+      if (left < (o.minStartMs ?? PUSH_MIN_START_MS)) return outOfTime();
+      const limit = Math.min(perGit, left);
       tries++;
       // No `--force`, no `+` before the refspec, and the left side is always a commit id (an empty left side would delete the branch).
-      const r = await run({ bin, args: [...hard, "push", "--porcelain", "--no-verify", url, `${o.sha}:refs/heads/${branch}`], env, cwd: o.privateDir, timeoutMs: o.timeoutMs ?? PUSH_TIMEOUT_MS, children: o.children });
+      const r = await run({ bin, args: [...hard, "push", "--porcelain", "--no-verify", url, `${o.sha}:refs/heads/${branch}`], env, cwd: o.privateDir, timeoutMs: limit, children: o.children });
       const c = classifyPush(r);
       if (c.kind === "pushed") return { pushed: true, branch, ms: Date.now() - t0, tries };
       if (c.kind === "non-ff") continue;
+      // A git that was ended at a limit shorter than its usual one was ended by the whole-run limit: said so, so the caller can tell it from a slow network.
+      if (r.timedOut && limit < perGit) return outOfTime();
       return fail(c.code, pushDetailOf(r), c.retry);
     }
     return fail("unknown", "main and every gilb/sync branch of today hold other history on GitHub, so nothing was pushed.");
