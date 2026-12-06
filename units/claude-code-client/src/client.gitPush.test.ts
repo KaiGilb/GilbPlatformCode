@@ -243,3 +243,22 @@ describe("pushStatus", () => {
     expect(fetchMock.mock.calls.length).toBe(calls);
   });
 });
+
+describe("bridgeInfo options.git.push", () => {
+  const hello = (git: unknown) => fetchMock.mockImplementation(async () => json(200, { bridge: "gilb-claude-code-bridge", build: "0.8.2", options: { models: ["opus"], efforts: ["low"], delegateCoding: true, ...(git === undefined ? {} : { git }) } }));
+  // Spec: Step.PushGitHub.PR5a.14 — the hello of bridge 0.8.2 ({ save: true, push: true }, bridge.ts hello) reads push: true; push false, absent or not the literal true reads false; no save leaves git off.
+  it("reads push true only from the literal true", async () => {
+    hello({ save: true, push: true });
+    expect((await client.bridgeInfo()).options?.git).toEqual({ save: true, push: true });
+    hello({ save: true, push: false });
+    expect((await client.bridgeInfo()).options?.git).toEqual({ save: true, push: false });
+    hello({ save: true });
+    expect((await client.bridgeInfo()).options?.git).toEqual({ save: true, push: false });
+    hello({ save: true, push: "yes" });
+    expect((await client.bridgeInfo()).options?.git).toEqual({ save: true, push: false });
+    hello({ push: true });
+    expect((await client.bridgeInfo()).options).not.toHaveProperty("git");
+    hello(undefined);
+    expect((await client.bridgeInfo()).options).not.toHaveProperty("git");
+  });
+});

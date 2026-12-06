@@ -405,7 +405,7 @@ export interface BridgeOptions {
   web?: { search: boolean; fetch: "ask" | "off" };
   /** How a computer-mode bridge answers the agent's requests (bridge 0.3.13): `{ mode: "sandboxed" }` runs commands without asking inside the OS sandbox. Absent when it is not that (Windows, folder mode, an older bridge). */
   approvals?: { mode: "sandboxed" };
-  /** The bridge saves a code turn's files as a local git commit (bridge 0.3.22); `push` is false until pushing exists. Absent on an older bridge. */
+  /** The bridge saves a code turn's files as a local git commit (bridge 0.3.22); `push` is true only on a bridge that runs the push worker (0.8.2); false on 0.6.0 and later without it. Absent on an older bridge. */
   git?: { save: true; push: boolean };
 }
 
@@ -2826,9 +2826,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         // Approvals (bridge 0.3.13): only { mode: "sandboxed" } is kept; anything else leaves it off.
         const ap = o && typeof o === "object" && o.approvals && typeof o.approvals === "object" ? (o.approvals as { mode?: unknown }) : null;
         const approvals = ap && ap.mode === "sandboxed" ? { mode: "sandboxed" as const } : null;
-        // Git save (bridge 0.3.22): only { save: true, push: boolean }; anything else leaves it off.
+        // Git save (bridge 0.3.22) and push (bridge 0.8.2): { save: true } is needed; push is true only when the bridge says the literal true. A push that is false, absent or any other value is false: an older bridge must never look able to push.
         const gt = o && typeof o === "object" && o.git && typeof o.git === "object" ? (o.git as { save?: unknown; push?: unknown }) : null;
-        const git = gt && gt.save === true && typeof gt.push === "boolean" ? { save: true as const, push: gt.push } : null;
+        const git = gt && gt.save === true ? { save: true as const, push: gt.push === true } : null;
         // Keep only the values runTurn would send: a model that is an alias or a full name, an effort that is one of the five.
         const keep = (v: unknown, ok: (x: string) => boolean) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && ok(x)) : null);
         const models = o && typeof o === "object" ? keep(o.models, (x) => (MODEL_ALIASES as readonly string[]).includes(x) || FULL_MODEL.test(x)) : null;
