@@ -12775,9 +12775,11 @@ export function createBridge(opts: BridgeOptions = {}) {
     authRefused: boolean;
     /** Counts the events of this folder. */
     seq: number;
-    /** When the last token request went out (the bridge's clock), or null. */
+    /** When the last token request went out (the bridge's clock), or null. A request that reached no stream does not set it. */
     askedAt: number | null;
-    /** The repeat of a token request that got no answer. */
+    /** The streams the outstanding token request went to. Empty when none is outstanding: nothing was asked yet, a token came since, or the repeat time is up. */
+    askedTo: Turn[];
+    /** The one wait of this folder for its next token request: the repeat of a request that got no answer, or the end of the 30 s cap. */
     askTimer: NodeJS.Timeout | null;
     /** Stopped for a reason that is not written in the link (the push home holds something). Looked at again on every run. */
     stop: PushStop | null;
@@ -12787,7 +12789,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   const pushRunOf = (dir: string): PushRunState => {
     let st = pushRuns.get(dir);
     if (!st) {
-      st = { running: false, pushing: false, again: false, timer: null, authRefused: false, seq: 0, askedAt: null, askTimer: null, stop: null };
+      st = { running: false, pushing: false, again: false, timer: null, authRefused: false, seq: 0, askedAt: null, askedTo: [], askTimer: null, stop: null };
       pushRuns.set(dir, st);
     }
     return st;
@@ -12818,19 +12820,29 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
   }
   /**
-   * Asks the page for a token: `git_push_token_request {project}` on the project's open turn streams (or on `only`, a stream that just opened).
-   * One request is outstanding for PUSH_ASK_WAIT_MS; within it no other goes out unless `force` says so (a stream that never saw it; the one new token after a refusal).
-   * While the wait for a token goes on, the request is repeated after PUSH_ASK_AGAIN_MS. With no stream open nothing is sent: the queue waits on disk.
+   * Asks the page for a token: `git_push_token_request {project}` on the project's open turn streams. Three rules keep one page from being asked again and again:
+   *   1. One request is outstanding per project. While a stream that got it is still open, no other goes out (that page has it). A stream that opens after the ones that got
+   *      it have closed gets it again: its page never saw it.
+   *   2. At most one request per project per PUSH_ASK_WAIT_MS (30 s), whatever the streams do. A request that the cap holds back is sent when the 30 s are over, if the commit still waits.
+   *   3. With no stream open nothing is sent, and nothing counts as asked: the queue waits on disk.
+   * WHY: a page that opens many streams (a tab that reloads, a script) must not turn each one into a request for a token; each token costs a call to the token server.
+   * An outstanding request is repeated after PUSH_ASK_AGAIN_MS while the wait goes on.
    *
    * @returns {boolean} True when a request was sent
    */
-  function pushAsk(p: PushProject, o: { force?: boolean; only?: Turn } = {}): boolean {
+  function pushAsk(p: PushProject): boolean {
     const st = pushRunOf(p.dir);
-    const to = o.only ? [o.only] : pushStreams(p);
+    const to = pushStreams(p);
     if (to.length === 0) return false;
+    if (st.askedTo.some((t) => !t.closed)) return false;
     const t = now();
-    if (!o.force && st.askedAt !== null && t - st.askedAt < PUSH_ASK_WAIT_MS) return false;
+    if (st.askedAt !== null && t - st.askedAt < PUSH_ASK_WAIT_MS) {
+      // Held back by the cap. The wait is at least a second: a clock that does not move must not make a timer that fires again and again.
+      pushAskTimer(p, st, Math.max(1000, st.askedAt + PUSH_ASK_WAIT_MS - t));
+      return false;
+    }
     st.askedAt = t;
+    st.askedTo = [...to];
     for (const turn of to) {
       try {
         turn.send("git_push_token_request", { project: p.name });
@@ -12838,13 +12850,18 @@ export function createBridge(opts: BridgeOptions = {}) {
         /* a stream that just closed */
       }
     }
+    pushAskTimer(p, st, PUSH_ASK_AGAIN_MS);
+    return true;
+  }
+  /** Sets the one timer of a folder for its next token request (never two). When it fires, nothing is outstanding any more and the worker looks at the commit again. */
+  function pushAskTimer(p: PushProject, st: PushRunState, ms: number): void {
     if (st.askTimer) clearTimeout(st.askTimer);
     st.askTimer = setTimeout(() => {
       st.askTimer = null;
+      st.askedTo = [];
       kickPush(p);
-    }, PUSH_ASK_AGAIN_MS);
+    }, ms);
     st.askTimer.unref();
-    return true;
   }
   /** Sets the one wait of a folder for its next try (never two). Unref'd: it does not keep the bridge's process alive. */
   function pushWait(p: PushProject, st: PushRunState, at: number): void {
@@ -12999,7 +13016,8 @@ export function createBridge(opts: BridgeOptions = {}) {
         // Not a failed try: the count goes back to what it was, and the commit is due at once when the new token comes.
         settleAttempt(p.dir, { sha: entry.sha, code: entry.lastCode, nextAttemptAt: now(), attempts: entry.attempts });
         pushTell(p, "git_push_error", { sha: entry.sha, reason: "auth", retry: true });
-        pushAsk(p, { force: true });
+        // The request goes out when the 30 s cap allows (pushAsk); the earlier request was answered, so it is no longer outstanding.
+        pushAsk(p);
         return;
       }
       settleAttempt(p.dir, { sha: entry.sha, code: "auth", nextAttemptAt: now() });
@@ -13046,6 +13064,8 @@ export function createBridge(opts: BridgeOptions = {}) {
    * before it was linked is pushed, and a stopped one gets its one try); then the worker starts. Never throws.
    */
   function pushTokenAccepted(p: PushProject, change: "created" | "same" | "renamed" | "relinked"): void {
+    // The page answered: the request is no longer outstanding (a later one is held only by the 30 s cap).
+    pushRunOf(p.dir).askedTo = [];
     try {
       if (change === "created" || change === "relinked") {
         const head = pushHeadOf(p);
@@ -13087,12 +13107,12 @@ export function createBridge(opts: BridgeOptions = {}) {
       return linked ? "queued" : "no-link";
     }
   }
-  /** A turn stream of a project just opened: when a commit of that project waits for a token, this stream is asked for one (it never saw an earlier request). Never throws. */
+  /** A turn stream of a project just opened: when a commit of that project waits for a token, the page is asked for one unless a stream that got the request is still open or the 30 s cap holds it (pushAsk). Never throws. */
   function pushStreamOpened(turn: Turn): void {
     try {
       if (!turn.proj) return;
       const p = pushProjectOf(turn.proj);
-      if (p && pushStatusNow(p).needsToken) pushAsk(p, { force: true, only: turn });
+      if (p && pushStatusNow(p).needsToken) pushAsk(p);
     } catch {
       /* the push never stands in a turn's way */
     }

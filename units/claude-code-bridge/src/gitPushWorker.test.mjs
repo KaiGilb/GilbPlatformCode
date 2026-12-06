@@ -352,16 +352,65 @@ describe("no token: the commit waits, the page is asked, and nothing is lost", (
     expect(names.indexOf("git_push_token_request")).toBeLessThan(names.lastIndexOf("git_saved"));
     expect(calls).toEqual([]);
     expect(g.queue()).toMatchObject({ sha: saved.commit, repoId: 4242, attempts: 0 });
-    // A turn stream that opens while the commit waits is asked at once (it never saw the first request), even inside the 30 seconds of that request.
+    // A turn stream that opens inside the 30 seconds of that request is NOT asked again (PR4b-3 point 8: one request per project per 30 s; this test said "asked at once" before).
     const r2 = await g.turn(["Nothing to do"]);
-    expect(evAll(r2, "git_push_token_request")).toEqual([{ project: "app" }]);
-    expect(r2.events.map((e) => e[0]).indexOf("git_push_token_request")).toBe(r2.events.map((e) => e[0]).indexOf("start") + 1);
+    expect(evAll(r2, "git_push_token_request")).toEqual([]);
     // The fake page answers (a GUESS of the real page, see the head of this file).
     expect((await g.postToken()).status).toBe(204);
     await g.until("pushed");
     expect(g.remoteRef("main")).toBe(saved.commit);
     expect(calls).toHaveLength(1);
     expect(g.queue()).toBeNull();
+  });
+
+  // Spec: Step.PushGitHub.4b3.P8 — one outstanding token request per project, at most one per 30 s: 50 streams open one after the other while a commit waits give at most ONE
+  // git_push_token_request in all (the save's own stream got it). Only one code stream of a project can be open at a time (a second is refused 429), so the 50 are in a row.
+  // At the cap: 29.999 s after the request a new stream is not asked; at 30 s it is, once (the stream that got the first request has closed).
+  it("50 streams open while a commit waits: one token request, and the 30 s cap holds to the millisecond", async () => {
+    await start();
+    expect((await g.postToken()).status).toBe(204);
+    // The clock stands still, so the cap is measured exactly (the push's own timers are not read from it).
+    let frozen = clock.t + 56 * MIN;
+    Object.defineProperty(clock, "t", { get: () => frozen });
+    const { r, saved } = await g.save("a.txt");
+    expect(saved.pushed).toBe("queued");
+    const asked = evAll(r, "git_push_token_request").length;
+    expect(asked).toBe(1);
+    const requestAt = frozen;
+    // A stream is opened only when the project takes it (the one before it takes a moment to end), as g.save does.
+    const open = async () => {
+      let t;
+      await vi.waitFor(async () => {
+        t = await openTurn();
+      }, { timeout: 90000, interval: 30 });
+      return t;
+    };
+    let more = 0;
+    for (let i = 1; i <= 50; i++) {
+      const t = await open();
+      more += t.of("git_push_token_request").length;
+      await t.close();
+    }
+    console.log(`[P8] 1 request on the save's stream, ${more} more on 50 streams opened one after the other`);
+    expect(asked + more).toBe(1);
+    expect(calls).toEqual([]);
+    expect(g.queue()).toMatchObject({ sha: saved.commit, attempts: 0 });
+    // One step before the cap: not asked.
+    frozen = requestAt + 29_999;
+    const early = await open();
+    await new Promise((res) => setTimeout(res, 300));
+    expect(early.of("git_push_token_request")).toEqual([]);
+    await early.close();
+    // At the cap: asked, once.
+    frozen = requestAt + 30_000;
+    const onTime = await open();
+    expect(onTime.of("git_push_token_request")).toEqual([{ project: "app" }]);
+    await onTime.close();
+    // And the next stream is held again for 30 s from that request.
+    frozen = requestAt + 30_000 + 29_999;
+    const again = await open();
+    await new Promise((res) => setTimeout(res, 300));
+    expect(again.of("git_push_token_request")).toEqual([]);
   });
 
   // Spec: P.Queue.NoLoss (PR4b-2; test 11) — 50 commits saved with no token are ONE push when the token comes, and the remote then holds all 50.
