@@ -1,6 +1,6 @@
 // @vitest-environment node
 // Bridge 0.3.5: the person chooses the model and the effort (chat and code turns), and may tell the model to hand coding jobs to the
-// `sonnet-coder` subagent (code turns). Also: /v1/tool-result checks the turn's owner (L-D), a hand-off under a parent whose cancel was
+// `coder` subagent (code turns; it was `sonnet-coder` before 0.5.9). Also: /v1/tool-result checks the turn's owner (L-D), a hand-off under a parent whose cancel was
 // asked for is refused like a closed parent (L-E).
 // Hermetic: a stand-in `claude` (fake-claude.mjs). The real CLI's flags were checked by hand against Claude Code 2.1.325.
 
@@ -12,10 +12,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBridge, CODE_TOOLS, FILES_ONLY_TOOLS, WEB_TOOLS, DELEGATE_SENTENCE, CODER_STANDARDS_SENTENCE, BUILTIN_AGENT_TYPES } from "../bridge/bridge.mjs";
+import { createBridge, CODE_TOOLS, FILES_ONLY_TOOLS, WEB_TOOLS, HELPERS, NO_MODEL_SENTENCE, CODER_STANDARDS_SENTENCE, BUILTIN_AGENT_TYPES } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DELEGATE_SENTENCE = HELPERS.coding.sentence; // 0.5.9: the coding sentence; helpers.test.mjs pins its exact words
 const FAKE = path.join(HERE, "fake-claude.mjs");
 const APP = "http://localhost:5197";
 const TOOLS = [{ name: "list_vaults", description: "d", inputSchema: { type: "object", properties: {} } }];
@@ -126,7 +127,7 @@ describe("GET /v1/hello options", () => {
   it("lists the models, the efforts and delegateCoding so the page can feature-detect", async () => {
     await start();
     const body = await (await fetch(`${base}/v1/hello`)).json();
-    expect(body.options).toEqual({ web: { search: true, fetch: "ask" }, models: ["opus", "sonnet", "haiku", "fable"], efforts: ["low", "medium", "high", "xhigh", "max"], delegateCoding: true, images: { maxCount: 4, maxBytes: 5242880, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] }, git: { save: true, push: false } });
+    expect(body.options).toEqual({ web: { search: true, fetch: "ask" }, models: ["opus", "sonnet", "haiku", "fable"], efforts: ["low", "medium", "high", "xhigh", "max"], delegateCoding: true, helpers: { coding: ["opus", "sonnet", "haiku", "fable"], writing: ["opus", "sonnet", "haiku", "fable"], reading: ["opus", "sonnet", "haiku", "fable"] }, images: { maxCount: 4, maxBytes: 5242880, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] }, git: { save: true, push: false } });
   });
 });
 
@@ -254,20 +255,20 @@ describe("delegateCoding", () => {
     model: "sonnet",
   };
 
-  it("folder mode: --agents has the sonnet-coder with exactly the code tools, --tools gains Agent, the system prompt gains the sentence", async () => {
+  it("folder mode: --agents has the coder with exactly the code tools, --tools gains Agent, the system prompt gains the sentence", async () => {
     const secret = await start();
     await turn(secret, { mode: "code", delegateCoding: true });
     const argv = runs()[0].argv;
     const agents = JSON.parse(after(argv, "--agents"));
-    expect(Object.keys(agents)).toEqual(["sonnet-coder"]);
-    expect(agents["sonnet-coder"]).toMatchObject({ ...CODER, tools: CODE_TOOLS });
-    expect(agents["sonnet-coder"].prompt).toMatch(/only inside the folder/);
-    expect(agents["sonnet-coder"].prompt).toMatch(/Claim nothing you did not run/);
+    expect(Object.keys(agents)).toEqual(["coder"]);
+    expect(agents.coder).toMatchObject({ ...CODER, tools: CODE_TOOLS });
+    expect(agents.coder.prompt).toMatch(/only inside the folder/);
+    expect(agents.coder.prompt).toMatch(/Claim nothing you did not run/);
     expect(after(argv, "--tools")).toBe([...CODE_TOOLS, ...WEB_TOOLS, "Agent"].join(","));
-    expect(after(argv, "--append-system-prompt")).toMatch(/When you finish, list the files you changed\. Do not run git commands that change the repository.* Before you write or change code, load your platform.s coding standards.* Hand each coding job to the sonnet-coder agent with a detailed brief/);
-    expect(after(argv, "--append-system-prompt").endsWith(DELEGATE_SENTENCE)).toBe(true);
-    expect(DELEGATE_SENTENCE).toBe("Hand each coding job to the sonnet-coder agent with a detailed brief (files, exact change, checks to run). Then check its work yourself: read the diff and run the checks. Do the planning, reviewing and talking to the person yourself. Put the Agent.Coder rules that apply, and the library units to reuse, into each brief by link and by their text, because the coder cannot read links.");
-    expect(agents["sonnet-coder"].prompt).toMatch(/Follow the standards the brief gives you; when the brief names a library unit to reuse, use it rather than writing your own\.$/);
+    expect(after(argv, "--append-system-prompt")).toMatch(/When you finish, list the files you changed\. Do not run git commands that change the repository.* Before you write or change code, load your platform.s coding standards.* Hand each coding job to the coder agent with a detailed brief/);
+    expect(after(argv, "--append-system-prompt").endsWith(`${DELEGATE_SENTENCE} ${NO_MODEL_SENTENCE}`)).toBe(true);
+    expect(DELEGATE_SENTENCE).toBe("Hand each coding job to the coder agent with a detailed brief (files, exact change, checks to run). Then check its work yourself: read the diff and run the checks. Do the planning, reviewing and talking to the person yourself. Put the Agent.Coder rules that apply, and the library units to reuse, into each brief by link and by their text, because the coder cannot read links.");
+    expect(agents.coder.prompt).toMatch(/Follow the standards the brief gives you; when the brief names a library unit to reuse, use it rather than writing your own\.$/);
     expect(after(argv, "--append-system-prompt")).toContain(`${CODER_STANDARDS_SENTENCE} ${DELEGATE_SENTENCE}`);
     // the sandbox, the restriction and the permission flags are the same as a turn without delegation
     for (const f of ["--restricted", "--strict-mcp-config", "--disable-slash-commands"]) expect(argv).toContain(f);
@@ -278,7 +279,7 @@ describe("delegateCoding", () => {
     const secret = await start({ access: "files-only" });
     await turn(secret, { mode: "code", delegateCoding: true });
     const argv = runs()[0].argv;
-    expect(JSON.parse(after(argv, "--agents"))["sonnet-coder"].tools).toEqual(FILES_ONLY_TOOLS);
+    expect(JSON.parse(after(argv, "--agents")).coder.tools).toEqual(FILES_ONLY_TOOLS);
     expect(after(argv, "--tools")).toBe([...FILES_ONLY_TOOLS, ...WEB_TOOLS, "Agent"].join(","));
   });
 
@@ -286,11 +287,11 @@ describe("delegateCoding", () => {
     const secret = await start({ access: "computer" });
     await turn(secret, { mode: "code", delegateCoding: true });
     const argv = runs()[0].argv;
-    const coder = JSON.parse(after(argv, "--agents"))["sonnet-coder"];
+    const coder = JSON.parse(after(argv, "--agents")).coder;
     expect(coder).toMatchObject(CODER);
     expect(coder).not.toHaveProperty("tools");
     expect(argv).not.toContain("--tools");
-    expect(after(argv, "--append-system-prompt").endsWith(`\n\n${DELEGATE_SENTENCE}`)).toBe(true);
+    expect(after(argv, "--append-system-prompt").endsWith(`\n\n${DELEGATE_SENTENCE}\n\n${NO_MODEL_SENTENCE}`)).toBe(true);
   });
 
   it("without delegateCoding (or with false) there is no --agents, no Agent tool, no sentence", async () => {
@@ -301,7 +302,7 @@ describe("delegateCoding", () => {
       for (const r of runs()) {
         expect(r.argv).not.toContain("--agents");
         expect(after(r.argv, "--tools") ?? "").not.toMatch(/Agent|Task/);
-        expect(after(r.argv, "--append-system-prompt")).not.toContain("sonnet-coder");
+        expect(after(r.argv, "--append-system-prompt")).not.toContain("coder agent");
       }
       await bridge.close();
       bridge = undefined;
@@ -376,24 +377,24 @@ describe("each-write approval for a delegating turn", () => {
   it("starting the subagent is allowed only when delegating; its writes still ask (asking is unchanged)", async () => {
     const secret = await start();
     expect((await decisionOf(secret, {})).behavior).toBe("deny");
-    // ASKTASK starts a Task with no subagent_type: not the sonnet-coder, so it is denied even when delegating (R19-L1)
+    // ASKTASK starts a Task with no subagent_type: not the coder, so it is denied even when delegating (R19-L1)
     expect((await decisionOf(secret, { delegateCoding: true })).behavior).toBe("deny");
   });
 });
 
-describe("R19-L1: only the sonnet-coder subagent may be started", () => {
-  const MSG = "Only the sonnet-coder agent may be started in a code turn.";
+describe("R19-L1: only the turn's own helper agents may be started", () => {
+  const MSG = "Only these agents may be started in this turn: coder.";
   const asks = (name) => [
-    { tool_name: name, input: { subagent_type: "sonnet-coder", prompt: "x" } },
+    { tool_name: name, input: { subagent_type: "coder", prompt: "x" } },
     { tool_name: name, input: { subagent_type: "general-purpose", prompt: "x" } },
     { tool_name: name, input: { prompt: "x" } },
-    { tool_name: name, input: { subagent_type: "Sonnet-coder", prompt: "x" } },
-    { tool_name: name, input: { subagent_type: "sonnet-coder ", prompt: "x" } },
-    { tool_name: name, input: { subagent_type: ["sonnet-coder"], prompt: "x" } },
+    { tool_name: name, input: { subagent_type: "Coder", prompt: "x" } },
+    { tool_name: name, input: { subagent_type: "coder ", prompt: "x" } },
+    { tool_name: name, input: { subagent_type: ["coder"], prompt: "x" } },
   ];
   for (const access of ["folder", "files-only", "computer"]) {
     for (const name of ["Agent", "Task"]) {
-      it(`${access}, ${name}: sonnet-coder allowed, every other input denied with the exact text`, async () => {
+      it(`${access}, ${name}: coder allowed, every other input denied with the exact text`, async () => {
         const secret = await start({ access });
         const res = await fetch(`${base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify({ system: "s", prompt: `ASKJSON:${JSON.stringify(asks(name))}`, mode: "code", approval: "each-write", delegateCoding: true }) });
         await res.text();

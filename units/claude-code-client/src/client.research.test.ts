@@ -419,12 +419,12 @@ describe("against the real bridge build of this branch", () => {
     const c = await boot({ noWeb: true });
     expect((await c.bridgeInfo()).webHop).toBeUndefined();
     await c.sendTurn([{ role: "user", content: "LISTTOOLS" }], { thread: "T", onApproval: (async () => true) as never });
-    expect(rows("mcpTools")[0]?.names).toEqual(["list_vaults"]);
+    expect(rows("mcpTools")[0]?.names).toEqual(["list_vaults", "bridge_approve"]); // bridge 0.5.8: a plan turn has the approval tool (WebFetch asks)
   });
 
   it("with the bridge up and no onApproval: the tool is not listed", async () => {
     const c = await boot();
     await c.sendTurn([{ role: "user", content: "LISTTOOLS" }], { thread: "T" });
-    expect(rows("mcpTools")[0]?.names).toEqual(["list_vaults"]);
+    expect(rows("mcpTools")[0]?.names).toEqual(["list_vaults", "bridge_approve"]);
   });
 });
