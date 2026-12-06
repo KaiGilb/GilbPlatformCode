@@ -555,6 +555,17 @@ export interface PushStatus {
   seq: number;
   error: { reason: PushCode; at: string | null; attempts: number; nextAttemptAt: string } | null;
 }
+/** What `pushToken` sends. The bridge refuses any other key (400 "bad-shape"). */
+export interface PushTokenRequest {
+  project: string;
+  token: string;
+  expiresAt: string;
+  repo: { id: number; fullName: string };
+}
+/** Why the bridge did not accept a token (bridge.ts PushTokenRefusal). */
+export type PushTokenRefusal = "unsupported-type" | "too-large" | "not-json" | "bad-shape" | "bad-project" | "bad-token" | "bad-expires-at" | "bad-repo-id" | "bad-repo-name" | "unknown-project" | "expired" | "too-long" | "repo-changed" | "not-saved" | "relay-not-allowed";
+const PUSH_TOKEN_REFUSALS: readonly string[] = ["unsupported-type", "too-large", "not-json", "bad-shape", "bad-project", "bad-token", "bad-expires-at", "bad-repo-id", "bad-repo-name", "unknown-project", "expired", "too-long", "repo-changed", "not-saved", "relay-not-allowed"];
+export type PushTokenAnswer = { ok: true } | { ok: false; status: number; error: PushTokenRefusal };
 /** Who the bridge's git save names as author and committer (bridge 0.3.22). Each part is optional; the bridge checks them. */
 export interface GitIdentity {
   authorName?: string;
@@ -922,6 +933,17 @@ export interface ClaudeCodeClient {
    * code folder itself. Throws ClaudeCodeBridgeError: 401 not connected, the bridge's own sentence for 400/404/500, 502 for an unexpected answer.
    */
   gitSync(req: { project?: string; sync?: boolean }): Promise<{ project: string | null; sync: boolean }>;
+  /**
+   * Answers the bridge's `git_push_token_request`: hands it a GitHub token for one project's repository (`POST /v1/git/push/token`, bridge 0.8.2).
+   * The bridge reads exactly `{ project, token, expiresAt, repo: { id, fullName } }`; `expiresAt` is an ISO time like "2026-12-06T12:00:00Z".
+   * `{ ok: true }` means accepted (204). A refusal of the bridge is returned, not thrown: `{ ok: false, status, error }`, e.g. 403 "relay-not-allowed".
+   * The token goes DIRECT to the bridge only. While the relay window is open nothing is sent and the answer is that same 403, because the relay would carry the token.
+   * Throws ClaudeCodeBridgeError for: 400 input of the wrong kind (before any request), 401 not connected or not paired, 0 bridge not reachable, 502 an answer this client cannot read.
+   * The token is in no thrown message and no log line.
+   */
+  pushToken(req: PushTokenRequest): Promise<PushTokenAnswer>;
+  /** Where one project's push stands (`GET /v1/git/push/status`, bridge 0.8.2). Reads files; starts nothing. Throws ClaudeCodeBridgeError: 401, 404 (the bridge does not know the project), 0, 502. */
+  pushStatus(req: { project: string }): Promise<PushStatus>;
   /**
    * Asks the bridge (0.3.22, `POST /v1/preview`) to copy the project's built app and serve it read-only on its pinned port. Needs the pairing; goes
    * through the relay when open. Never throws: `{ ok: true, url, project, folder }` or `{ ok: false, code, message?, port? }`. Call it on every press:
@@ -2981,6 +3003,39 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       if (!res.ok) throw new ClaudeCodeBridgeError(res.status, typeof body?.error === "string" && body.error ? body.error : "The bridge could not read the save switch.");
       if (!body || typeof body.sync !== "boolean" || !(body.project === null || typeof body.project === "string")) throw new ClaudeCodeBridgeError(502, "The bridge returned an unexpected answer.");
       return { project: body.project as string | null, sync: body.sync };
+    },
+
+    async pushToken(req) {
+      const conn = client.load();
+      if (!conn) throw new ClaudeCodeBridgeError(401, "Connect to Claude Code first.");
+      // Checked here so a bad call never reaches the network. The messages name no value: the token must not leak into an error.
+      if (!req || !isStr(req.project) || req.project === "" || !isStr(req.token) || req.token === "" || !isStr(req.expiresAt) || !req.repo || !Number.isSafeInteger(req.repo.id) || !isStr(req.repo.fullName)) {
+        throw new ClaudeCodeBridgeError(400, "The push token request is not complete.");
+      }
+      // The relay window keeps what it carries for its own check, and the bridge refuses a relayed token anyway. So the token is never given to it.
+      if (relayStateNow === "open") return { ok: false, status: 403, error: "relay-not-allowed" };
+      // Fields are named one by one so no extra key the caller holds can ride along: the bridge refuses unknown keys.
+      const payload = { project: req.project, token: req.token, expiresAt: req.expiresAt, repo: { id: req.repo.id, fullName: req.repo.fullName } };
+      const res = await bridgeFetch("/v1/git/push/token", { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify(payload) });
+      if (res.status === 204) return { ok: true };
+      const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
+      if (res.status === 401) throw new ClaudeCodeBridgeError(401, "The bridge does not know this pairing. Connect to Claude Code again.");
+      // Only the bridge's closed list of words is passed on; any other text is replaced, so nothing the bridge echoes can reach the page.
+      if (!res.ok && isStr(body?.error) && PUSH_TOKEN_REFUSALS.includes(body.error)) return { ok: false, status: res.status, error: body.error as PushTokenRefusal };
+      throw new ClaudeCodeBridgeError(502, "The bridge returned an unexpected answer.");
+    },
+
+    async pushStatus(req) {
+      const conn = client.load();
+      if (!conn) throw new ClaudeCodeBridgeError(401, "Connect to Claude Code first.");
+      if (!req || !isStr(req.project) || req.project === "") throw new ClaudeCodeBridgeError(400, "The push status needs a project.");
+      const res = await bridgeFetch(`/v1/git/push/status?project=${encodeURIComponent(req.project)}`, { method: "GET", headers: { "x-bridge-secret": conn.secret } });
+      const body = (await res.json().catch(() => null)) as unknown;
+      if (res.status === 401) throw new ClaudeCodeBridgeError(401, "The bridge does not know this pairing. Connect to Claude Code again.");
+      if (res.status === 404) throw new ClaudeCodeBridgeError(404, "The bridge does not know this project.");
+      const status = res.ok ? parsePushStatus(body) : null;
+      if (!status) throw new ClaudeCodeBridgeError(res.ok ? 502 : res.status, "The bridge returned an unexpected answer.");
+      return status;
     },
 
     async preview(project) {

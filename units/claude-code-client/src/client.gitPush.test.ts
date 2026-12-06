@@ -109,3 +109,137 @@ describe("push events", () => {
     expect(pushEvents(evs)).toEqual([{ event: "git_push_queued", data: { project: "app", sha: C, reason: "stopped", seq: 6, status: REAL_STATUS } }]);
   });
 });
+
+// A token as GitHub issues one: only letters, digits and `_`, long enough for the bridge (20 to 2048 chars).
+const TOKEN = "ghs_SECRETtokenValue0123456789abcdef";
+const TOKEN_REQ = { project: "app", token: TOKEN, expiresAt: "2026-12-06T13:00:00Z", repo: { id: 4242, fullName: "octo/demo" } };
+/** Every text a caller could see: the error's own text and the console. */
+function leaks(spies: ReturnType<typeof vi.spyOn>[], err?: unknown): boolean {
+  const seen = [err instanceof Error ? `${err.name} ${err.message} ${String(err.stack ?? "").split("\n")[0]}` : "", ...spies.flatMap((s) => s.mock.calls.map((c) => c.map(String).join(" ")))];
+  return seen.some((t) => t.includes(TOKEN));
+}
+
+describe("pushToken", () => {
+  // Spec: Step.PushGitHub.PR5a.6 — POST /v1/git/push/token with exactly {project, token, expiresAt, repo:{id, fullName}} (the keys bridge.ts pushTokenBodyOf reads, 7747), the pairing secret in the header; 204 is { ok: true }.
+  it("posts exactly the body the bridge reads and answers ok on 204", async () => {
+    client.save("s3cret");
+    fetchMock.mockImplementation(async () => new Response(null, { status: 204 }));
+    // An extra key the caller holds must not reach the bridge, which refuses unknown keys.
+    const res = await client.pushToken({ ...TOKEN_REQ, extra: 1 } as typeof TOKEN_REQ);
+    expect(res).toEqual({ ok: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe(`${BRIDGE}/v1/git/push/token`);
+    expect(init.method).toBe("POST");
+    expect(init.headers).toEqual({ "content-type": "application/json", "x-bridge-secret": "s3cret" });
+    expect(JSON.parse(String(init.body))).toEqual({ project: "app", token: TOKEN, expiresAt: "2026-12-06T13:00:00Z", repo: { id: 4242, fullName: "octo/demo" } });
+  });
+
+  // Spec: Step.PushGitHub.PR5a.7 — the bridge's refusals come back typed: 400 word, 403 relay-not-allowed (the bridge's own answer, gitPushWorker.test.mjs:920), 404 unknown-project, 409 repo-changed, 422 expired.
+  it("returns the bridge's refusals as typed answers", async () => {
+    client.save("s3cret");
+    const cases: [number, string][] = [[400, "bad-token"], [403, "relay-not-allowed"], [404, "unknown-project"], [409, "repo-changed"], [422, "expired"], [413, "too-large"]];
+    for (const [status, error] of cases) {
+      fetchMock.mockImplementationOnce(async () => json(status, { error }));
+      expect(await client.pushToken(TOKEN_REQ)).toEqual({ ok: false, status, error });
+    }
+  });
+
+  // Spec: Step.PushGitHub.PR5a.8 — not connected is 401 with no request; the bridge's 401 throws 401; no answer is status 0; a refusal word this client does not know, or no JSON, is 502.
+  it("throws for no pairing, a 401, no network and an answer it cannot read", async () => {
+    await expect(client.pushToken(TOKEN_REQ)).rejects.toMatchObject({ status: 401 });
+    expect(fetchMock).not.toHaveBeenCalled();
+    client.save("s3cret");
+    fetchMock.mockImplementationOnce(async () => json(401, { error: "Pair first." }));
+    await expect(client.pushToken(TOKEN_REQ)).rejects.toMatchObject({ status: 401 });
+    fetchMock.mockImplementationOnce(async () => { throw new TypeError(`Failed to fetch ${TOKEN}`); });
+    await expect(client.pushToken(TOKEN_REQ)).rejects.toMatchObject({ status: 0 });
+    fetchMock.mockImplementationOnce(async () => json(400, { error: "something new" }));
+    await expect(client.pushToken(TOKEN_REQ)).rejects.toMatchObject({ status: 502 });
+    fetchMock.mockImplementationOnce(async () => new Response("<html>", { status: 500 }));
+    await expect(client.pushToken(TOKEN_REQ)).rejects.toMatchObject({ status: 502 });
+  });
+
+  // Spec: Step.PushGitHub.PR5a.9 — input of the wrong kind throws 400 before any request.
+  it("rejects incomplete input before any request", async () => {
+    client.save("s3cret");
+    for (const bad of [{ ...TOKEN_REQ, token: "" }, { ...TOKEN_REQ, project: "" }, { ...TOKEN_REQ, expiresAt: 5 }, { ...TOKEN_REQ, repo: { id: "4242", fullName: "o/d" } }, { ...TOKEN_REQ, repo: undefined }, null]) {
+      await expect(client.pushToken(bad as never)).rejects.toMatchObject({ status: 400 });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  // Spec: Step.PushGitHub.PR5a.10 — with the relay window open the token is not sent at all; the answer is the bridge's own 403 relay-not-allowed.
+  it("never hands the token to the relay window", async () => {
+    client.save("s3cret");
+    const win = { closed: false, postMessage: vi.fn(), focus: vi.fn(), close: vi.fn() };
+    vi.stubGlobal("open", vi.fn(() => win));
+    (window as unknown as { open: unknown }).open = vi.fn(() => win);
+    const p = client.openRelay();
+    const ev = new Event("message");
+    Object.defineProperties(ev, { data: { value: { type: "gilb-bridge-ready", build: "0.1.7" } }, source: { value: win }, origin: { value: BRIDGE } });
+    window.dispatchEvent(ev);
+    expect(await p).toBe(true);
+    expect(await client.pushToken(TOKEN_REQ)).toEqual({ ok: false, status: 403, error: "relay-not-allowed" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(win.postMessage.mock.calls.some((c) => JSON.stringify(c).includes(TOKEN))).toBe(false);
+  });
+
+  // Spec: Step.PushGitHub.PR5a.11 — the token is in no thrown error text and no console output, also when the bridge or the network echoes it.
+  it("keeps the token out of every error and the console", async () => {
+    client.save("s3cret");
+    const spies = (["log", "info", "warn", "error", "debug"] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => {}));
+    const runs: (() => Promise<unknown>)[] = [
+      async () => { fetchMock.mockImplementationOnce(async () => json(400, { error: TOKEN })); return client.pushToken(TOKEN_REQ); },
+      async () => { fetchMock.mockImplementationOnce(async () => json(401, { error: TOKEN })); return client.pushToken(TOKEN_REQ); },
+      async () => { fetchMock.mockImplementationOnce(async () => { throw new TypeError(`Failed to fetch ${TOKEN}`); }); return client.pushToken(TOKEN_REQ); },
+      async () => { fetchMock.mockImplementationOnce(async () => json(500, { message: TOKEN })); return client.pushToken(TOKEN_REQ); },
+      async () => client.pushToken({ ...TOKEN_REQ, project: "" }),
+    ];
+    let threw = 0;
+    for (const run of runs) {
+      try {
+        await run();
+      } catch (e) {
+        threw++;
+        expect(leaks(spies, e)).toBe(false);
+      }
+    }
+    expect(threw).toBe(5);
+    expect(leaks(spies)).toBe(false);
+    spies.forEach((s) => s.mockRestore());
+  });
+});
+
+describe("pushStatus", () => {
+  // Spec: Step.PushGitHub.PR5a.12 — GET /v1/git/push/status?project=<encoded> with the pairing secret; the status is the bridge's own (made by pushStatusOf) and comes back typed.
+  it("reads the status of one project", async () => {
+    client.save("s3cret");
+    fetchMock.mockImplementation(async () => json(200, REAL_STATUS));
+    expect(await client.pushStatus({ project: "my app" })).toEqual(REAL_STATUS);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe(`${BRIDGE}/v1/git/push/status?project=my%20app`);
+    expect(init.method).toBe("GET");
+    expect(init.headers).toEqual({ "x-bridge-secret": "s3cret" });
+    expect(init.body).toBeUndefined();
+  });
+
+  // Spec: Step.PushGitHub.PR5a.13 — 401 unpaired, 401 from the bridge, 404 unknown project, no network (0), a malformed answer (502) and a missing project (400) all throw.
+  it("throws for 401, 404, no network, a bad answer and bad input", async () => {
+    await expect(client.pushStatus({ project: "app" })).rejects.toMatchObject({ status: 401 });
+    client.save("s3cret");
+    fetchMock.mockImplementationOnce(async () => json(401, { error: "Pair first." }));
+    await expect(client.pushStatus({ project: "app" })).rejects.toMatchObject({ status: 401 });
+    fetchMock.mockImplementationOnce(async () => json(404, { error: "unknown-project" }));
+    await expect(client.pushStatus({ project: "nope" })).rejects.toMatchObject({ status: 404 });
+    fetchMock.mockImplementationOnce(async () => { throw new TypeError("Failed to fetch"); });
+    await expect(client.pushStatus({ project: "app" })).rejects.toMatchObject({ status: 0 });
+    fetchMock.mockImplementationOnce(async () => json(200, { ...REAL_STATUS, state: "weird" }));
+    await expect(client.pushStatus({ project: "app" })).rejects.toMatchObject({ status: 502 });
+    fetchMock.mockImplementationOnce(async () => json(200, { ...REAL_STATUS, seq: "1" }));
+    await expect(client.pushStatus({ project: "app" })).rejects.toMatchObject({ status: 502 });
+    const calls = fetchMock.mock.calls.length;
+    await expect(client.pushStatus({ project: "" })).rejects.toMatchObject({ status: 400 });
+    expect(fetchMock.mock.calls.length).toBe(calls);
+  });
+});
