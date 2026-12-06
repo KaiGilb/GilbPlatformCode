@@ -14,7 +14,7 @@ import { readJsonLines } from "./testJsonLines.mjs";
 // A namespace import: a helper that does not exist yet is then a failing test, not a failed import of the whole file.
 import * as B from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
-import { plainGit } from "./gitTestKit.mjs";
+import { fsckOk, plainGit } from "./gitTestKit.mjs";
 
 const win = process.platform === "win32";
 // No known token shape on purpose: the save's secret scrubber would catch a known shape by itself, and these tests must show the push's own care.
@@ -1018,5 +1018,67 @@ describe("pushOnce with a whole-run limit (deadlineAt)", () => {
     expect(wall).toBeGreaterThanOrEqual(1000);
     expect(wall).toBeLessThan(20_000);
     expect(fx.remoteRefs()).toEqual([]);
+  });
+});
+
+describe("a try that the deadline stopped after the remote took the commit", () => {
+  // Spec: Step.PushGitHub.4b3.P1 — the deadline stops a try after the remote already took the commit (real git, a post-receive hook that outlasts the run): the answer is "deadline",
+  // and the next try reports pushed, to main, and does not fail on "already there".
+  it("the next try after a deadline that came too late reports pushed to main", async () => {
+    const fx = fixture();
+    const a = fx.commit("a.txt");
+    // The ref is updated BEFORE post-receive runs, and the pushing git waits for the hook to end. So the remote has the commit when the run's time is up.
+    fs.writeFileSync(path.join(fx.bare, "hooks", "post-receive"), "#!/bin/sh\nsleep 20\n", { mode: 0o755 });
+    // 3 s of run: the default 5 s test limit allows no more. On a loaded Windows runner (6 to 8 s for an ordinary test) the push may not reach the remote in 3 s: UNPROVEN there.
+    const first = await fx.push(a, { deadlineAt: Date.now() + 3_000, minStartMs: 500 });
+    expect(first).toMatchObject({ pushed: false, code: "network", retry: true, deadline: true, tries: 1 });
+    // The remote took it all the same.
+    expect(fx.remoteRef("main")).toBe(a);
+    // The next try: git says the ref is up to date (REAL words: "=\t<sha>:refs/heads/main\t[up to date]", exit 0), and that is a push that went through, on main.
+    const second = await fx.push(a, {});
+    expect(second).toMatchObject({ pushed: true, branch: "main", tries: 1 });
+    expect(fx.ends.at(-1).stdout).toMatch(/^=\t[0-9a-f]{40}:refs\/heads\/main\t\[up to date\]$/m);
+    expect(fx.remoteRefs()).toEqual(["refs/heads/main"]);
+    expect(fx.remoteRef("main")).toBe(a);
+    expect(fsckOk(fx.bare)).toBe(true);
+  });
+});
+
+describe("the empty config file of a push", () => {
+  // Spec: Step.PushGitHub.4b3.P6 — each push gets its own empty git config file inside its own pushgit-<pid>-<12 hex> folder, and never rewrites the one file the save also uses
+  // (gitEmptyFile's `<private>/empty`, which is a shared file on Windows). `platform: "win32"` makes gitEmptyFile use that shared file, so here the old code would cut a planted one.
+  it("gives the push its own empty file in its own pushgit folder and leaves the shared one as it was", async () => {
+    const fx = fixture();
+    const a = fx.commit("a.txt");
+    fs.mkdirSync(fx.priv, { recursive: true });
+    const shared = path.join(fx.priv, "empty");
+    fs.writeFileSync(shared, "the save's own file, not empty here\n");
+    const before = fs.statSync(shared);
+    const seen = [];
+    const run = async (c) => {
+      const f = c.env.GIT_CONFIG_GLOBAL;
+      seen.push({ file: f, text: fs.readFileSync(f, "utf8"), size: fs.statSync(f).size, args: c.args });
+      return { code: 0, stdout: `*\t${c.args.at(-1)}\t[new branch]\nDone\n`, stderr: "", timedOut: false };
+    };
+    expect(await fx.push(a, { platform: "win32", run })).toMatchObject({ pushed: true, branch: "main" });
+    expect(await fx.push(a, { platform: "win32", run })).toMatchObject({ pushed: true });
+    expect(seen).toHaveLength(2);
+    for (const x of seen) {
+      // Inside a folder of this push, named for this process, one level under the private folder; empty when git reads it.
+      expect(path.basename(x.file)).toBe("empty");
+      expect(path.basename(path.dirname(x.file))).toMatch(new RegExp(`^pushgit-${process.pid}-[0-9a-f]{12}$`));
+      expect(path.dirname(path.dirname(x.file))).toBe(fx.priv);
+      expect(x.size).toBe(0);
+      // The same file is the attributes and the config of every `-c` the hardening passes.
+      expect(x.args.some((arg) => arg.includes(x.file))).toBe(true);
+    }
+    // Two pushes, two files.
+    expect(seen[0].file).not.toBe(seen[1].file);
+    // The shared file was not opened for writing: same content, same file, same time.
+    const after = fs.statSync(shared);
+    expect(fs.readFileSync(shared, "utf8")).toBe("the save's own file, not empty here\n");
+    expect([after.ino, after.mtimeMs, after.size]).toEqual([before.ino, before.mtimeMs, before.size]);
+    // And the push's own folder is gone after the push.
+    expect(fs.readdirSync(fx.priv).filter((n) => n.startsWith("pushgit-"))).toEqual([]);
   });
 });

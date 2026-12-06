@@ -99,6 +99,8 @@ const WORDS = {
   gone404: () => ({ code: 128, stdout: "", stderr: "remote: Repository not found.\nfatal: repository 'https://github.com/octo/demo.git/' not found\n", timedOut: false }),
   down503: () => ({ code: 128, stdout: "", stderr: "fatal: unable to access 'https://github.com/octo/demo.git/': The requested URL returned error: 503\n", timedOut: false }),
   // REAL row: a refusal by the remote's own check.
+  // Words no row of PUSH_CLASSIFIERS knows: the class "unknown".
+  strange: () => ({ code: 1, stdout: "", stderr: "something git never said before\n", timedOut: false }),
   rejected: (c) => ({ code: 1, stdout: `!\t${c.args.at(-1)}\t[remote rejected] (pre-receive hook declined)\nDone\n`, stderr: "error: failed to push some refs\n", timedOut: false }),
 };
 
@@ -106,7 +108,7 @@ const WORDS = {
  * A paired bridge with one project ("app"), a state folder, a clock that moves with real time (and that a test can move ahead with `clock.skew`), its log lines kept,
  * and a local bare repository in place of GitHub. Every git push the worker starts goes through `g.run` (default: the real runner) and is written down in `calls`.
  */
-async function start({ project = "app", token = TOKEN, push = {} } = {}) {
+async function start({ project = "app", token = TOKEN, push = {}, bridgeOpts = {} } = {}) {
   const t0 = Date.now();
   clock = { skew: 0, get t() { return NOON + (Date.now() - t0) + this.skew; } };
   logs = [];
@@ -126,7 +128,7 @@ async function start({ project = "app", token = TOKEN, push = {} } = {}) {
   };
   // Off Windows the bridge gets a stand-in process list (empty), as closeGitSave.test.mjs does: a code turn then needs no `ps` (a sandbox may refuse to start it).
   const noProcs = win ? {} : { procList: async () => [], procListSync: () => [] };
-  g = await startGitBridge({ project, bridgeOpts: { now: () => clock.t, log: (line) => logs.push(line), push: { remoteBase: remote.base, run, rand: () => 0.5, ...push }, ...noProcs } });
+  g = await startGitBridge({ project, bridgeOpts: { now: () => clock.t, log: (line) => logs.push(line), push: { remoteBase: remote.base, run, rand: () => 0.5, ...push }, ...noProcs, ...bridgeOpts } });
   g.remote = remote;
   g.token = token;
   g.run = (c) => B.runPushGit(c);
@@ -350,16 +352,65 @@ describe("no token: the commit waits, the page is asked, and nothing is lost", (
     expect(names.indexOf("git_push_token_request")).toBeLessThan(names.lastIndexOf("git_saved"));
     expect(calls).toEqual([]);
     expect(g.queue()).toMatchObject({ sha: saved.commit, repoId: 4242, attempts: 0 });
-    // A turn stream that opens while the commit waits is asked at once (it never saw the first request), even inside the 30 seconds of that request.
+    // A turn stream that opens inside the 30 seconds of that request is NOT asked again (PR4b-3 point 8: one request per project per 30 s; this test said "asked at once" before).
     const r2 = await g.turn(["Nothing to do"]);
-    expect(evAll(r2, "git_push_token_request")).toEqual([{ project: "app" }]);
-    expect(r2.events.map((e) => e[0]).indexOf("git_push_token_request")).toBe(r2.events.map((e) => e[0]).indexOf("start") + 1);
+    expect(evAll(r2, "git_push_token_request")).toEqual([]);
     // The fake page answers (a GUESS of the real page, see the head of this file).
     expect((await g.postToken()).status).toBe(204);
     await g.until("pushed");
     expect(g.remoteRef("main")).toBe(saved.commit);
     expect(calls).toHaveLength(1);
     expect(g.queue()).toBeNull();
+  });
+
+  // Spec: Step.PushGitHub.4b3.P8 — one outstanding token request per project, at most one per 30 s: 50 streams open one after the other while a commit waits give at most ONE
+  // git_push_token_request in all (the save's own stream got it). Only one code stream of a project can be open at a time (a second is refused 429), so the 50 are in a row.
+  // At the cap: 29.999 s after the request a new stream is not asked; at 30 s it is, once (the stream that got the first request has closed).
+  it("50 streams open while a commit waits: one token request, and the 30 s cap holds to the millisecond", async () => {
+    await start();
+    expect((await g.postToken()).status).toBe(204);
+    // The clock stands still, so the cap is measured exactly (the push's own timers are not read from it).
+    let frozen = clock.t + 56 * MIN;
+    Object.defineProperty(clock, "t", { get: () => frozen });
+    const { r, saved } = await g.save("a.txt");
+    expect(saved.pushed).toBe("queued");
+    const asked = evAll(r, "git_push_token_request").length;
+    expect(asked).toBe(1);
+    const requestAt = frozen;
+    // A stream is opened only when the project takes it (the one before it takes a moment to end), as g.save does.
+    const open = async () => {
+      let t;
+      await vi.waitFor(async () => {
+        t = await openTurn();
+      }, { timeout: 90000, interval: 30 });
+      return t;
+    };
+    let more = 0;
+    for (let i = 1; i <= 50; i++) {
+      const t = await open();
+      more += t.of("git_push_token_request").length;
+      await t.close();
+    }
+    console.log(`[P8] 1 request on the save's stream, ${more} more on 50 streams opened one after the other`);
+    expect(asked + more).toBe(1);
+    expect(calls).toEqual([]);
+    expect(g.queue()).toMatchObject({ sha: saved.commit, attempts: 0 });
+    // One step before the cap: not asked.
+    frozen = requestAt + 29_999;
+    const early = await open();
+    await new Promise((res) => setTimeout(res, 300));
+    expect(early.of("git_push_token_request")).toEqual([]);
+    await early.close();
+    // At the cap: asked, once.
+    frozen = requestAt + 30_000;
+    const onTime = await open();
+    expect(onTime.of("git_push_token_request")).toEqual([{ project: "app" }]);
+    await onTime.close();
+    // And the next stream is held again for 30 s from that request.
+    frozen = requestAt + 30_000 + 29_999;
+    const again = await open();
+    await new Promise((res) => setTimeout(res, 300));
+    expect(again.of("git_push_token_request")).toEqual([]);
   });
 
   // Spec: P.Queue.NoLoss (PR4b-2; test 11) — 50 commits saved with no token are ONE push when the token comes, and the remote then holds all 50.
@@ -461,6 +512,54 @@ describe("what the worker does with each outcome class (stand-in git, LEAD words
     expect(JSON.stringify(t.events)).not.toMatch(/Authentication failed|returned error/);
   });
 
+  // Spec: Step.PushGitHub.4b3.P3 — at most one new token per try: 403, a new token, 403 again gives exactly ONE token request; the second refusal ends it (state "stopped", reason
+  // "auth": the link is marked broken with that class) and nothing is tried again, however long it waits.
+  it("403, a new token, 403 again: exactly one token request, then no further try", async () => {
+    await start();
+    const { saved } = await g.save("a.txt");
+    const t = await openTurn();
+    g.run = () => WORDS.auth403();
+    expect((await g.postToken()).status).toBe(204);
+    await t.until("git_push_error");
+    expect(t.of("git_push_error")[0]).toMatchObject({ reason: "auth", retry: true });
+    await vi.waitFor(() => expect(t.of("git_push_token_request")).toHaveLength(1), { timeout: 30000, interval: 20 });
+    // The page answers with a new token; the remote refuses it too.
+    expect((await g.postToken()).status).toBe(204);
+    await t.until("git_push_error", 2);
+    expect(t.of("git_push_error")[1]).toMatchObject({ reason: "auth", retry: false });
+    expect(await g.status()).toMatchObject({ state: "stopped", reason: "auth", tokenHeld: false, needsToken: false });
+    expect(g.link()).toMatchObject({ state: "broken", reason: "auth" });
+    // Time passes and the worker is kicked: no third try, no second request.
+    clock.skew += 10 * MIN;
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls).toHaveLength(2);
+    expect(t.of("git_push_token_request")).toHaveLength(1);
+    expect(g.queue()).toMatchObject({ sha: saved.commit, attempts: 1, lastCode: "auth" });
+  });
+
+  // Spec: Step.PushGitHub.4b3.P2 — a stop counts like a kill: a bridge that is closed (not killed) in the middle of a try leaves the entry with attempts 1, not 0.
+  it("a bridge closed in the middle of a try leaves the try counted", async () => {
+    await start();
+    let letGo;
+    const gate = new Promise((r) => (letGo = r));
+    g.release = () => letGo();
+    g.run = async (c) => {
+      await gate;
+      return WORDS.pushed(c);
+    };
+    expect((await g.postToken()).status).toBe(204);
+    const a = await g.save("a.txt");
+    await vi.waitFor(() => expect(calls).toHaveLength(1), { timeout: 30000, interval: 20 });
+    expect(await g.status()).toMatchObject({ state: "pushing" });
+    await g.bridge.close();
+    letGo();
+    await new Promise((r) => setTimeout(r, 300));
+    // The push's answer after the close is not used: the commit is still queued, and the try is counted.
+    expect(g.queue()).toMatchObject({ sha: a.saved.commit, attempts: 1 });
+    expect(g.pushLog()).toEqual([]);
+    expect(g.remoteRef("main")).toBeNull();
+  });
+
   // Spec: P.Push.Reliability (PR4b-2 D.6; test 13) — "repository not found" stops at once: link broken, token dropped, no wait, no request; the commit is kept.
   it("404: stops at once with no request and no retry; a new token for the same repository gives one try", async () => {
     await start();
@@ -508,15 +607,103 @@ describe("what the worker does with each outcome class (stand-in git, LEAD words
     expect(await g.status()).toMatchObject({ state: "pushed", error: null });
   });
 
-  // Spec: P.Push.Reliability (PR4b-2 D.6) — a refusal by the remote's own rule (REAL words of a real git) stops the link with its class; nothing retries.
-  it("a refusal by the remote's own check stops with reason rejected", async () => {
+  // Spec: Step.PushGitHub.4b3.P2 — the count is reset by a push that goes through: tries before it are counted (the log row says which try it was), and the next commit starts at 0.
+  it("a push that goes through resets the count: the next commit is tried from 0", async () => {
+    await start();
+    g.run = (c, n) => (n === 1 ? WORDS.down503() : WORDS.pushed(c));
+    expect((await g.postToken()).status).toBe(204);
+    const a = await g.save("a.txt");
+    await g.until("pushed");
+    expect(g.pushLog().map((row) => [row.outcome, row.attempts])).toEqual([["network", 1], ["pushed", 2]]);
+    expect(g.queue()).toBeNull();
+    // The queue holds the next commit with a count of 0 until it is tried, and its first push is try 1.
+    let letGo;
+    const gate = new Promise((r) => (letGo = r));
+    g.release = () => letGo();
+    g.run = async (c) => {
+      await gate;
+      return WORDS.pushed(c);
+    };
+    const b = await g.save("b.txt");
+    expect(b.saved.commit).not.toBe(a.saved.commit);
+    await vi.waitFor(() => expect(calls).toHaveLength(3), { timeout: 30000, interval: 20 });
+    // While the try runs it is already counted.
+    expect(g.queue()).toMatchObject({ sha: b.saved.commit, attempts: 1 });
+    letGo();
+    await vi.waitFor(() => expect(g.pushLog().at(-1)).toMatchObject({ sha: b.saved.commit, outcome: "pushed", attempts: 1 }), { timeout: 30000, interval: 40 });
+    expect(g.queue()).toBeNull();
+  });
+
+  // Spec: P.Push.Reliability (PR4b-2 D.6) — a refusal by the remote's own rule (REAL words of a real git) is not tried again.
+  // Spec: Step.PushGitHub.4b3.P4 — and it does not mark the link broken: the state is "failed" with the raw class, the link stays linked, and a newer commit is tried. (PR4b-3 changed
+  // this test: it said state "stopped" with a broken link before.)
+  it("a refusal by the remote's own check is a failed push with reason rejected: no retry, the link stays good, a newer commit is tried", async () => {
     await start();
     await g.save("a.txt");
     g.run = (c) => WORDS.rejected(c);
     expect((await g.postToken()).status).toBe(204);
-    await g.until("stopped");
-    expect(await g.status()).toMatchObject({ reason: "rejected", needsToken: false, error: { reason: "rejected", attempts: 1 } });
+    await g.until("failed");
+    expect(await g.status()).toMatchObject({ state: "failed", reason: "rejected", needsToken: false, error: { reason: "rejected", attempts: 1 } });
+    expect(g.link()).toMatchObject({ state: "linked" });
     expect(calls).toHaveLength(1);
+    // A newer commit goes through.
+    g.run = (c) => WORDS.pushed(c);
+    const b = await g.save("b.txt");
+    await g.until("pushed");
+    expect(calls).toHaveLength(2);
+    expect(calls[1].args.at(-1)).toBe(`${b.saved.commit}:refs/heads/main`);
+  });
+
+  // Spec: Step.PushGitHub.4b3.P4 — class "unknown" is tried again 3 times after the first try, with the usual backoff (2, 4, 8 s less 20 % here: the test's random part is 0), then the
+  // state is "failed" with the raw class "unknown". It does NOT mark the link broken. At the limit: the 3rd retry is made. One step past: there is no 4th retry.
+  it("unknown: the first try and 3 retries, then failed with reason unknown; the link stays linked", async () => {
+    await start({ push: { rand: () => 0 } });
+    const { saved } = await g.save("a.txt");
+    const t = await openTurn();
+    g.run = () => WORDS.strange();
+    expect((await g.postToken()).status).toBe(204);
+    await vi.waitFor(() => expect(t.of("git_push_error")).toHaveLength(4), { timeout: 60000, interval: 50 });
+    const errs = t.of("git_push_error");
+    // Three retries are announced (with their wait), the fourth answer is the end.
+    expect(errs.slice(0, 3).map((e) => [e.reason, e.retry])).toEqual([["unknown", true], ["unknown", true], ["unknown", true]]);
+    expect(errs.slice(0, 3).map((e) => Date.parse(e.nextAttemptAt) - Date.parse(e.status.error.at ?? e.nextAttemptAt)).every((n) => n >= 0)).toBe(true);
+    expect(errs[3]).toMatchObject({ sha: saved.commit, reason: "unknown", retry: false, status: { state: "failed", reason: "unknown" } });
+    expect(errs[3].nextAttemptAt).toBeUndefined();
+    expect(calls).toHaveLength(4);
+    expect(await g.status()).toMatchObject({ state: "failed", reason: "unknown", needsToken: false, tokenHeld: true, error: { reason: "unknown", attempts: 4 } });
+    expect(g.queue()).toMatchObject({ sha: saved.commit, attempts: 4, lastCode: "unknown" });
+    // The link was never marked broken, and the page was never asked for a token.
+    expect(g.link()).toMatchObject({ state: "linked" });
+    expect(g.link().reason).toBeUndefined();
+    expect(t.of("git_push_token_request")).toEqual([]);
+    expect(g.pushLog().map((row) => [row.outcome, row.attempts])).toEqual([["unknown", 1], ["unknown", 2], ["unknown", 3], ["unknown", 4]]);
+    // Nothing more is tried: a new token (a kick of the worker) and the time that the 5th try would have waited change nothing.
+    clock.skew += 10 * MIN;
+    expect((await g.postToken()).status).toBe(204);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls).toHaveLength(4);
+    expect((await g.status()).state).toBe("failed");
+    // A newer commit is tried at once and goes through.
+    await t.close();
+    g.run = (c) => WORDS.pushed(c);
+    const b = await g.save("b.txt");
+    await g.until("pushed");
+    expect(calls).toHaveLength(5);
+    expect(calls[4].args.at(-1)).toBe(`${b.saved.commit}:refs/heads/main`);
+  });
+
+  // Spec: Step.PushGitHub.4b3.P4 — the 3 retries are counted from the first "unknown", not from the first try of any class: a network failure before it does not use them up.
+  it("unknown after a network failure still gets its 3 retries", async () => {
+    await start({ push: { rand: () => 0 } });
+    await g.save("a.txt");
+    const t = await openTurn();
+    g.run = (c, n) => (n === 1 ? WORDS.down503() : WORDS.strange());
+    expect((await g.postToken()).status).toBe(204);
+    await vi.waitFor(() => expect(t.of("git_push_error")).toHaveLength(5), { timeout: 60000, interval: 50 });
+    expect(t.of("git_push_error").map((e) => [e.reason, e.retry])).toEqual([["network", true], ["unknown", true], ["unknown", true], ["unknown", true], ["unknown", false]]);
+    expect(calls).toHaveLength(5);
+    expect(await g.status()).toMatchObject({ state: "failed", reason: "unknown" });
+    expect(g.link()).toMatchObject({ state: "linked" });
   });
 });
 
@@ -587,6 +774,55 @@ describe("one push at a time, and a push never holds a turn", () => {
     expect(calls.map((x) => x.args.at(-1))).toEqual([`${a.saved.commit}:refs/heads/main`, `${c.saved.commit}:refs/heads/main`]);
     expect(b.saved.commit).not.toBe(c.saved.commit);
     expect(g.queue()).toBeNull();
+  });
+
+  // Spec: Step.PushGitHub.4b3.P6 — a save and a push at the same time both complete, and neither's config file is changed by the other: the push reads its own empty file in its own
+  // pushgit folder (the same inode and time before and after the save ran), and the file the save shares (`<private>/empty`, a Windows file; planted after the save) is not touched by the push.
+  it("a save during a push: both complete, and the push's empty config file and the shared one stay as they were", async () => {
+    await start();
+    fs.mkdirSync(g.privateDir, { recursive: true });
+    const shared = path.join(g.privateDir, "empty");
+    const statOf = (f) => {
+      const st = fs.statSync(f);
+      return [st.ino, st.mtimeMs, st.size];
+    };
+    let letGo;
+    const gate = new Promise((r) => (letGo = r));
+    g.release = () => letGo();
+    const seen = {};
+    g.run = async (c, n) => {
+      if (n > 1) return WORDS.pushed(c);
+      const f = c.env.GIT_CONFIG_GLOBAL;
+      seen.file = f;
+      seen.before = statOf(f);
+      seen.text = fs.readFileSync(f, "utf8");
+      await gate;
+      // The push's own folder is still there, and the save ran in between.
+      seen.after = statOf(f);
+      seen.textAfter = fs.readFileSync(f, "utf8");
+      return WORDS.pushed(c);
+    };
+    expect((await g.postToken()).status).toBe(204);
+    const a = await g.save("a.txt");
+    await vi.waitFor(() => expect(seen.file).toBeDefined(), { timeout: 30000, interval: 20 });
+    // The save of a second commit runs while the first push holds its git.
+    const b = await g.save("b.txt");
+    expect(b.saved.commit).toMatch(/^[0-9a-f]{40}$/);
+    expect(b.saved.commit).not.toBe(a.saved.commit);
+    // On Windows the save empties its own shared file by design (that is how its config stays empty), so the marker goes in only
+    // now, after the save: from here on only the push runs, and it must leave the save's file alone.
+    fs.writeFileSync(shared, "not empty on purpose\n");
+    letGo();
+    await vi.waitFor(() => expect(g.queue()).toBeNull(), { timeout: 30000, interval: 40 });
+    expect(path.basename(path.dirname(seen.file))).toMatch(new RegExp(`^pushgit-${process.pid}-[0-9a-f]{12}$`));
+    expect(path.dirname(path.dirname(seen.file))).toBe(g.privateDir);
+    expect([seen.text, seen.textAfter]).toEqual(["", ""]);
+    expect(seen.after).toEqual(seen.before);
+    expect(fs.readFileSync(shared, "utf8")).toBe("not empty on purpose\n");
+    expect(calls).toHaveLength(2);
+    expect(g.pushLog().map((row) => row.outcome)).toEqual(["pushed", "pushed"]);
+    expect(refOf(g.projPath, "HEAD")).toBe(b.saved.commit);
+    expect(fsckOk(g.projPath)).toBe(true);
   });
 
   // Spec: P.Turn.NoDelay (PR4b-2 D.2; test 14) — no turn waits for a push: 20 saves end while one push hangs the whole time. The two p95 are readings (MOCK), printed.
@@ -749,6 +985,105 @@ describe("the push child's home, the relay, and the canary", () => {
   });
 });
 
+describe("the private git folders of pushes (pushgit-<pid>-...)", () => {
+  const H = 60 * 60_000;
+  /** A folder named like a push's, with a file in it and its time set to `ageMs` before `at`. */
+  const plant = (dir, pid, ageMs, at = Date.now(), tail = "0123456789ab") => {
+    const d = path.join(dir, `pushgit-${pid}-${tail}`);
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, "config"), "[core]\n");
+    // Whole seconds: the same number is read back, so the age is exact.
+    const sec = Math.floor((at - ageMs) / 1000);
+    fs.utimesSync(d, sec, sec);
+    return { d, mtimeMs: fs.statSync(d).mtimeMs };
+  };
+  /** The id of a process that has ended (a child that ran and exited, and was waited for). */
+  const deadPid = async () => {
+    const kid = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    await new Promise((resolve) => kid.once("exit", resolve));
+    return kid.pid;
+  };
+
+  // Spec: Step.PushGitHub.4b3.P12 — at bridge start a pushgit-<pid>-... folder is removed when its pid is dead AND it is older than 1 hour; a live pid's folder stays (even when old),
+  // a dead pid's young folder stays, and a name that is not a push's own stays. Real start of createBridge on a state folder that holds them.
+  it("a bridge start removes the old folder of a dead pid, and leaves a live pid's, a young one and other names", async () => {
+    const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "push-sweep-")));
+    extraDirs.push(dir);
+    const priv = path.join(dir, "state", "git");
+    fs.mkdirSync(priv, { recursive: true });
+    const dead = await deadPid();
+    const oldDead = plant(priv, dead, 2 * H);
+    const oldLive = plant(priv, process.pid, 2 * H);
+    const youngDead = plant(priv, dead, 5 * 60_000, Date.now(), "ba9876543210");
+    const other = path.join(priv, "pushgit-notmine");
+    fs.mkdirSync(other);
+    fs.utimesSync(other, 1, 1);
+    await start({ bridgeOpts: { stateDir: path.join(dir, "state") } });
+    expect(fs.existsSync(oldDead.d)).toBe(false);
+    expect(fs.existsSync(oldLive.d)).toBe(true);
+    expect(fs.existsSync(youngDead.d)).toBe(true);
+    expect(fs.existsSync(other)).toBe(true);
+    expect(logs.filter((l) => l.includes("left by a bridge that is gone"))).toEqual([`git push: removed ${path.basename(oldDead.d)}, left by a bridge that is gone`]);
+  });
+
+  // Spec: Step.PushGitHub.4b3.P12 — the age limit, at the limit and one step past: exactly 1 hour old stays, 1 hour and 1 ms old goes. Both folders have a dead pid.
+  it("sweeps at more than 1 hour, not at exactly 1 hour", () => {
+    expect(B.PUSHGIT_SWEEP_AGE_MS).toBe(H);
+    const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "push-sweep-")));
+    extraDirs.push(dir);
+    const at = Date.now();
+    const a = plant(dir, 99999991, H, at);
+    const b = plant(dir, 99999992, H, at, "ba9876543210");
+    const dead = () => false;
+    // Both are exactly 1 hour old at `now`.
+    expect(B.sweepPushGitDirs(dir, { nowMs: () => a.mtimeMs + H, alive: dead })).toBe(0);
+    expect([fs.existsSync(a.d), fs.existsSync(b.d)]).toEqual([true, true]);
+    // One millisecond more: both go.
+    expect(B.sweepPushGitDirs(dir, { nowMs: () => a.mtimeMs + H + 1, alive: dead })).toBe(2);
+    expect([fs.existsSync(a.d), fs.existsSync(b.d)]).toEqual([false, false]);
+  });
+
+  // Spec: Step.PushGitHub.4b3.P12 — a process of another user (kill says EPERM) is alive: its folder is not removed. A link at the name is not followed or removed.
+  it("keeps the folder of a live pid (EPERM counts as live), and does not touch a link or a file at the name", () => {
+    const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "push-sweep-")));
+    extraDirs.push(dir);
+    const elsewhere = path.join(dir, "elsewhere");
+    fs.mkdirSync(elsewhere);
+    fs.writeFileSync(path.join(elsewhere, "keep.txt"), "keep");
+    const a = plant(dir, 99999993, 3 * H);
+    if (!win) fs.symlinkSync(elsewhere, path.join(dir, "pushgit-99999994-0123456789ab"));
+    fs.writeFileSync(path.join(dir, "pushgit-99999995-0123456789ab"), "a file");
+    // The system's own answers: ESRCH for a pid that is not there is dead; pid 1 is not ours to signal (EPERM) or is signalled (root): alive either way.
+    expect(B.pidAlive(99999996)).toBe(false);
+    if (!win) expect(B.pidAlive(1)).toBe(true);
+    expect(B.sweepPushGitDirs(dir, { alive: () => true })).toBe(0);
+    expect(fs.existsSync(a.d)).toBe(true);
+    expect(B.sweepPushGitDirs(dir, { alive: () => false })).toBe(1);
+    expect(fs.existsSync(a.d)).toBe(false);
+    expect(fs.readFileSync(path.join(elsewhere, "keep.txt"), "utf8")).toBe("keep");
+    expect(fs.existsSync(path.join(dir, "pushgit-99999995-0123456789ab"))).toBe(true);
+    if (!win) expect(fs.lstatSync(path.join(dir, "pushgit-99999994-0123456789ab")).isSymbolicLink()).toBe(true);
+  });
+
+  // Spec: Step.PushGitHub.4b3.P12 — a push's private folder is made with mode 0700. Windows has no such mode on a folder (the mode argument is ignored there), so it is not asserted there.
+  it("makes the push's own folder with mode 0700", async () => {
+    await start();
+    let mode = null;
+    let name = "";
+    g.run = (c) => {
+      const d = path.dirname(c.env.GIT_CONFIG_GLOBAL);
+      name = path.basename(d);
+      mode = fs.statSync(d).mode & 0o777;
+      return WORDS.pushed(c);
+    };
+    expect((await g.postToken()).status).toBe(204);
+    await g.save("a.txt");
+    await g.until("pushed");
+    expect(name).toMatch(/^pushgit-\d+-[0-9a-f]{12}$/);
+    if (!win) expect(mode).toBe(0o700);
+  });
+});
+
 describe("a bridge killed in the middle of a push (a real process)", () => {
   /** Starts gitPushWorker.child.mjs (a bridge as its own process), pairs with it, and keeps what it writes to stdout and stderr. */
   async function startChild(o, output) {
@@ -779,7 +1114,9 @@ describe("a bridge killed in the middle of a push (a real process)", () => {
   const gone = (kid) => new Promise((resolve) => (kid.exitCode !== null || kid.signalCode !== null ? resolve() : kid.once("exit", () => resolve())));
 
   // Spec: P.Queue.NoLoss / P.Rel.NoCorruption (PR4b-2 D.4, D.8; test 10) — the bridge is killed while its git push waits in the remote's check. After a new start the commit
-  // still waits (queued, needs a token); with a token it is pushed once, both repositories pass fsck, and the token is in no file and no output of either process.
+  // still waits (retrying, needs a token); with a token it is pushed once, both repositories pass fsck, and the token is in no file and no output of either process.
+  // Spec: Step.PushGitHub.4b3.P2 — the try is counted before it starts: after a kill in the middle of a try the entry's attempt count is 1, not 0, and the wait of the
+  // first backoff is already written. (PR4b-3 changed two lines of this test: the count after the kill, 0 to 1, and the state of the new start, "queued" to "retrying".)
   it("after a kill mid-push and a new start the commit still waits, and one token later it is on the remote", async () => {
     const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "push-kill-")));
     extraDirs.push(dir);
@@ -839,12 +1176,13 @@ describe("a bridge killed in the middle of a push (a real process)", () => {
     // end a child together with its parent (a LEAD from memory of how Node starts children there, not measured), and then nothing is left to write the mark.
     if (!win) await vi.waitFor(() => expect(fs.existsSync(path.join(gate, "ended"))).toBe(true), { timeout: 60000, interval: 50 });
     expect(refOf(remote.bare, "refs/heads/main")).toBeNull();
-    // The waiting commit is still on disk, untouched by the kill.
-    expect(B.readPushQueue(pushDir).entry).toMatchObject({ sha, attempts: 0 });
+    // The waiting commit is still on disk, and the try the kill ended is counted.
+    expect(B.readPushQueue(pushDir).entry).toMatchObject({ sha, attempts: 1, lastCode: null });
+    expect(B.readPushQueue(pushDir).entry.nextAttemptAt).toBeGreaterThan(Date.now() - 60_000);
 
-    // --- Second process, same state folder: the commit waits and a token is needed ---
+    // --- Second process, same state folder: the commit waits (one try counted) and a token is needed ---
     const two = await startChild(o, output);
-    expect(await two.status()).toMatchObject({ state: "queued", needsToken: true, tokenHeld: false });
+    expect(await two.status()).toMatchObject({ state: "retrying", needsToken: true, tokenHeld: false });
     expect((await two.req("POST", "/v1/git/push/token", token())).status).toBe(204);
     await vi.waitFor(async () => expect((await two.status()).state).toBe("pushed"), { timeout: 60000, interval: 50 });
     expect(refOf(remote.bare, "refs/heads/main")).toBe(sha);
