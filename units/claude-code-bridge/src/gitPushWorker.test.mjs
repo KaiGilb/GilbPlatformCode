@@ -108,7 +108,7 @@ const WORDS = {
  * A paired bridge with one project ("app"), a state folder, a clock that moves with real time (and that a test can move ahead with `clock.skew`), its log lines kept,
  * and a local bare repository in place of GitHub. Every git push the worker starts goes through `g.run` (default: the real runner) and is written down in `calls`.
  */
-async function start({ project = "app", token = TOKEN, push = {} } = {}) {
+async function start({ project = "app", token = TOKEN, push = {}, bridgeOpts = {} } = {}) {
   const t0 = Date.now();
   clock = { skew: 0, get t() { return NOON + (Date.now() - t0) + this.skew; } };
   logs = [];
@@ -128,7 +128,7 @@ async function start({ project = "app", token = TOKEN, push = {} } = {}) {
   };
   // Off Windows the bridge gets a stand-in process list (empty), as closeGitSave.test.mjs does: a code turn then needs no `ps` (a sandbox may refuse to start it).
   const noProcs = win ? {} : { procList: async () => [], procListSync: () => [] };
-  g = await startGitBridge({ project, bridgeOpts: { now: () => clock.t, log: (line) => logs.push(line), push: { remoteBase: remote.base, run, rand: () => 0.5, ...push }, ...noProcs } });
+  g = await startGitBridge({ project, bridgeOpts: { now: () => clock.t, log: (line) => logs.push(line), push: { remoteBase: remote.base, run, rand: () => 0.5, ...push }, ...noProcs, ...bridgeOpts } });
   g.remote = remote;
   g.token = token;
   g.run = (c) => B.runPushGit(c);
@@ -957,6 +957,104 @@ describe("the push child's home, the relay, and the canary", () => {
     // The log did write the refusals down (so "no hit" is not "nothing was logged").
     expect(logs.filter((l) => l.startsWith("git push in app:")).length).toBeGreaterThanOrEqual(3);
     expect(logs.join("\n")).toContain("[redacted]");
+  });
+});
+
+describe("the private git folders of pushes (pushgit-<pid>-...)", () => {
+  const H = 60 * 60_000;
+  /** A folder named like a push's, with a file in it and its time set to `ageMs` before `at`. */
+  const plant = (dir, pid, ageMs, at = Date.now(), tail = "0123456789ab") => {
+    const d = path.join(dir, `pushgit-${pid}-${tail}`);
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, "config"), "[core]\n");
+    // Whole seconds: the same number is read back, so the age is exact.
+    const sec = Math.floor((at - ageMs) / 1000);
+    fs.utimesSync(d, sec, sec);
+    return { d, mtimeMs: fs.statSync(d).mtimeMs };
+  };
+  /** The id of a process that has ended (a child that ran and exited, and was waited for). */
+  const deadPid = async () => {
+    const kid = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    await new Promise((resolve) => kid.once("exit", resolve));
+    return kid.pid;
+  };
+
+  // Spec: Step.PushGitHub.4b3.P12 — at bridge start a pushgit-<pid>-... folder is removed when its pid is dead AND it is older than 1 hour; a live pid's folder stays (even when old),
+  // a dead pid's young folder stays, and a name that is not a push's own stays. Real start of createBridge on a state folder that holds them.
+  it("a bridge start removes the old folder of a dead pid, and leaves a live pid's, a young one and other names", async () => {
+    const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "push-sweep-")));
+    extraDirs.push(dir);
+    const priv = path.join(dir, "state", "git");
+    fs.mkdirSync(priv, { recursive: true });
+    const dead = await deadPid();
+    const oldDead = plant(priv, dead, 2 * H);
+    const oldLive = plant(priv, process.pid, 2 * H);
+    const youngDead = plant(priv, dead, 5 * 60_000, Date.now(), "ba9876543210");
+    const other = path.join(priv, "pushgit-notmine");
+    fs.mkdirSync(other);
+    fs.utimesSync(other, 1, 1);
+    await start({ bridgeOpts: { stateDir: path.join(dir, "state") } });
+    expect(fs.existsSync(oldDead.d)).toBe(false);
+    expect(fs.existsSync(oldLive.d)).toBe(true);
+    expect(fs.existsSync(youngDead.d)).toBe(true);
+    expect(fs.existsSync(other)).toBe(true);
+    expect(logs.filter((l) => l.includes("left by a bridge that is gone"))).toEqual([`git push: removed ${path.basename(oldDead.d)}, left by a bridge that is gone`]);
+  });
+
+  // Spec: Step.PushGitHub.4b3.P12 — the age limit, at the limit and one step past: exactly 1 hour old stays, 1 hour and 1 ms old goes. Both folders have a dead pid.
+  it("sweeps at more than 1 hour, not at exactly 1 hour", () => {
+    expect(B.PUSHGIT_SWEEP_AGE_MS).toBe(H);
+    const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "push-sweep-")));
+    extraDirs.push(dir);
+    const at = Date.now();
+    const a = plant(dir, 99999991, H, at);
+    const b = plant(dir, 99999992, H, at, "ba9876543210");
+    const dead = () => false;
+    // Both are exactly 1 hour old at `now`.
+    expect(B.sweepPushGitDirs(dir, { nowMs: () => a.mtimeMs + H, alive: dead })).toBe(0);
+    expect([fs.existsSync(a.d), fs.existsSync(b.d)]).toEqual([true, true]);
+    // One millisecond more: both go.
+    expect(B.sweepPushGitDirs(dir, { nowMs: () => a.mtimeMs + H + 1, alive: dead })).toBe(2);
+    expect([fs.existsSync(a.d), fs.existsSync(b.d)]).toEqual([false, false]);
+  });
+
+  // Spec: Step.PushGitHub.4b3.P12 — a process of another user (kill says EPERM) is alive: its folder is not removed. A link at the name is not followed or removed.
+  it("keeps the folder of a pid it may not signal, and does not touch a link or a file at the name", () => {
+    const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "push-sweep-")));
+    extraDirs.push(dir);
+    const elsewhere = path.join(dir, "elsewhere");
+    fs.mkdirSync(elsewhere);
+    fs.writeFileSync(path.join(elsewhere, "keep.txt"), "keep");
+    const a = plant(dir, 99999993, 3 * H);
+    if (!win) fs.symlinkSync(elsewhere, path.join(dir, "pushgit-99999994-0123456789ab"));
+    fs.writeFileSync(path.join(dir, "pushgit-99999995-0123456789ab"), "a file");
+    // The system's own answer for a pid that is not there: ESRCH. Alive means kill did not say that.
+    expect(B.pidAlive(99999996)).toBe(false);
+    expect(B.sweepPushGitDirs(dir, { alive: () => true })).toBe(0);
+    expect(fs.existsSync(a.d)).toBe(true);
+    expect(B.sweepPushGitDirs(dir, { alive: () => false })).toBe(1);
+    expect(fs.existsSync(a.d)).toBe(false);
+    expect(fs.readFileSync(path.join(elsewhere, "keep.txt"), "utf8")).toBe("keep");
+    expect(fs.existsSync(path.join(dir, "pushgit-99999995-0123456789ab"))).toBe(true);
+    if (!win) expect(fs.lstatSync(path.join(dir, "pushgit-99999994-0123456789ab")).isSymbolicLink()).toBe(true);
+  });
+
+  // Spec: Step.PushGitHub.4b3.P12 — a push's private folder is made with mode 0700. Windows has no such mode on a folder (the mode argument is ignored there), so it is not asserted there.
+  it("makes the push's own folder with mode 0700", async () => {
+    await start();
+    let mode = null;
+    let name = "";
+    g.run = (c) => {
+      const d = path.dirname(c.env.GIT_CONFIG_GLOBAL);
+      name = path.basename(d);
+      mode = fs.statSync(d).mode & 0o777;
+      return WORDS.pushed(c);
+    };
+    expect((await g.postToken()).status).toBe(204);
+    await g.save("a.txt");
+    await g.until("pushed");
+    expect(name).toMatch(/^pushgit-\d+-[0-9a-f]{12}$/);
+    if (!win) expect(mode).toBe(0o700);
   });
 });
 

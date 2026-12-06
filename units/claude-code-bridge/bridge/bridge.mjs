@@ -13517,6 +13517,57 @@ export function sweepPushHomes(privateDir, log) {
     }
     return swept;
 }
+/** A `pushgit-<pid>-…` folder is swept at bridge start only when it is older than this (its mtime) AND its process is gone. */
+export const PUSHGIT_SWEEP_AGE_MS = 60 * 60_000;
+/**
+ * At bridge start: removes the private git folders of pushes that a killed bridge left (`pushgit-<pid>-<12 hex>` in the bridge's private folder). A folder goes only when BOTH hold:
+ * its pid is dead (process.kill(pid, 0) says ESRCH) and the folder is more than PUSHGIT_SWEEP_AGE_MS old. WHY both: a live pid may still be pushing from it (and pids are reused, so
+ * a young folder of a dead pid may be a new process's), and a push that is hours old is not running. The folder holds a config, a HEAD and empty folders, never the token, but it names
+ * the project's object folder, and nothing of it is needed once its push is over. Only a real folder with exactly that name is looked at; a link or a file is left. Never throws.
+ *
+ * @param {string} privateDir - The bridge's private git folder
+ * @param {{ nowMs?: () => number; alive?: (pid: number) => boolean; log?: (line: string) => void }} [o] - TEST-ONLY clock and process check; the log
+ * @returns {number} How many folders were removed
+ */
+export function sweepPushGitDirs(privateDir, o = {}) {
+    let removed = 0;
+    let names;
+    try {
+        names = fs.readdirSync(privateDir);
+    }
+    catch {
+        return 0;
+    }
+    const nowMs = o.nowMs ?? Date.now;
+    for (const n of names) {
+        const m = /^pushgit-(\d+)-[0-9a-f]{12}$/.exec(n);
+        if (!m)
+            continue;
+        const pid = Number(m[1]);
+        if (!Number.isSafeInteger(pid) || pid <= 0)
+            continue;
+        const full = path.join(privateDir, n);
+        // A folder this process is using (or could not remove and still guards) is never swept.
+        if (liveTemps.has(full))
+            continue;
+        try {
+            const st = fs.lstatSync(full);
+            if (!st.isDirectory())
+                continue;
+            if (nowMs() - st.mtimeMs <= PUSHGIT_SWEEP_AGE_MS)
+                continue;
+            if ((o.alive ?? pidAlive)(pid))
+                continue;
+            retryWhileBusy(() => fs.rmSync(full, { recursive: true, force: true }));
+            removed++;
+            o.log?.(`git push: removed ${n}, left by a bridge that is gone`);
+        }
+        catch (e) {
+            o.log?.(`git push: could not remove ${n} (${String(e?.code ?? "error")})`);
+        }
+    }
+    return removed;
+}
 /** One whole push run (main and every sync branch it tries) gets this long (pushOnce's deadlineAt): well inside the 5 minutes a held token always has left. */
 export const PUSH_RUN_MAX_MS = 240_000;
 /** After a token request went out, no other goes out for this long (one request is outstanding). A token that comes later is still taken. */
@@ -19772,6 +19823,8 @@ export function createBridge(opts = {}) {
     }
     // At start: a push home that holds anything is emptied and named in the log (during a run it stops the push instead).
     sweepPushHomes(gitPrivateDir, log);
+    // At start too: the private git folders of pushes that a killed bridge left (dead pid and more than an hour old).
+    sweepPushGitDirs(gitPrivateDir, { log });
     /** The per-project git save switch (default on): `{ project?, sync? }` reads it, or sets it when `sync` is a boolean. No project = the code folder itself. */
     async function handleGitSync(req, res) {
         let body;
