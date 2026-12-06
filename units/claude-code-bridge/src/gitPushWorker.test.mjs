@@ -99,6 +99,8 @@ const WORDS = {
   gone404: () => ({ code: 128, stdout: "", stderr: "remote: Repository not found.\nfatal: repository 'https://github.com/octo/demo.git/' not found\n", timedOut: false }),
   down503: () => ({ code: 128, stdout: "", stderr: "fatal: unable to access 'https://github.com/octo/demo.git/': The requested URL returned error: 503\n", timedOut: false }),
   // REAL row: a refusal by the remote's own check.
+  // Words no row of PUSH_CLASSIFIERS knows: the class "unknown".
+  strange: () => ({ code: 1, stdout: "", stderr: "something git never said before\n", timedOut: false }),
   rejected: (c) => ({ code: 1, stdout: `!\t${c.args.at(-1)}\t[remote rejected] (pre-receive hook declined)\nDone\n`, stderr: "error: failed to push some refs\n", timedOut: false }),
 };
 
@@ -535,15 +537,76 @@ describe("what the worker does with each outcome class (stand-in git, LEAD words
     expect(g.queue()).toBeNull();
   });
 
-  // Spec: P.Push.Reliability (PR4b-2 D.6) — a refusal by the remote's own rule (REAL words of a real git) stops the link with its class; nothing retries.
-  it("a refusal by the remote's own check stops with reason rejected", async () => {
+  // Spec: P.Push.Reliability (PR4b-2 D.6) — a refusal by the remote's own rule (REAL words of a real git) is not tried again.
+  // Spec: Step.PushGitHub.4b3.P4 — and it does not mark the link broken: the state is "failed" with the raw class, the link stays linked, and a newer commit is tried. (PR4b-3 changed
+  // this test: it said state "stopped" with a broken link before.)
+  it("a refusal by the remote's own check is a failed push with reason rejected: no retry, the link stays good, a newer commit is tried", async () => {
     await start();
     await g.save("a.txt");
     g.run = (c) => WORDS.rejected(c);
     expect((await g.postToken()).status).toBe(204);
-    await g.until("stopped");
-    expect(await g.status()).toMatchObject({ reason: "rejected", needsToken: false, error: { reason: "rejected", attempts: 1 } });
+    await g.until("failed");
+    expect(await g.status()).toMatchObject({ state: "failed", reason: "rejected", needsToken: false, error: { reason: "rejected", attempts: 1 } });
+    expect(g.link()).toMatchObject({ state: "linked" });
     expect(calls).toHaveLength(1);
+    // A newer commit goes through.
+    g.run = (c) => WORDS.pushed(c);
+    const b = await g.save("b.txt");
+    await g.until("pushed");
+    expect(calls).toHaveLength(2);
+    expect(calls[1].args.at(-1)).toBe(`${b.saved.commit}:refs/heads/main`);
+  });
+
+  // Spec: Step.PushGitHub.4b3.P4 — class "unknown" is tried again 3 times after the first try, with the usual backoff (2, 4, 8 s less 20 % here: the test's random part is 0), then the
+  // state is "failed" with the raw class "unknown". It does NOT mark the link broken. At the limit: the 3rd retry is made. One step past: there is no 4th retry.
+  it("unknown: the first try and 3 retries, then failed with reason unknown; the link stays linked", async () => {
+    await start({ push: { rand: () => 0 } });
+    const { saved } = await g.save("a.txt");
+    const t = await openTurn();
+    g.run = () => WORDS.strange();
+    expect((await g.postToken()).status).toBe(204);
+    await vi.waitFor(() => expect(t.of("git_push_error")).toHaveLength(4), { timeout: 60000, interval: 50 });
+    const errs = t.of("git_push_error");
+    // Three retries are announced (with their wait), the fourth answer is the end.
+    expect(errs.slice(0, 3).map((e) => [e.reason, e.retry])).toEqual([["unknown", true], ["unknown", true], ["unknown", true]]);
+    expect(errs.slice(0, 3).map((e) => Date.parse(e.nextAttemptAt) - Date.parse(e.status.error.at ?? e.nextAttemptAt)).every((n) => n >= 0)).toBe(true);
+    expect(errs[3]).toMatchObject({ sha: saved.commit, reason: "unknown", retry: false, status: { state: "failed", reason: "unknown" } });
+    expect(errs[3].nextAttemptAt).toBeUndefined();
+    expect(calls).toHaveLength(4);
+    expect(await g.status()).toMatchObject({ state: "failed", reason: "unknown", needsToken: false, tokenHeld: true, error: { reason: "unknown", attempts: 4 } });
+    expect(g.queue()).toMatchObject({ sha: saved.commit, attempts: 4, lastCode: "unknown" });
+    // The link was never marked broken, and the page was never asked for a token.
+    expect(g.link()).toMatchObject({ state: "linked" });
+    expect(g.link().reason).toBeUndefined();
+    expect(t.of("git_push_token_request")).toEqual([]);
+    expect(g.pushLog().map((row) => [row.outcome, row.attempts])).toEqual([["unknown", 1], ["unknown", 2], ["unknown", 3], ["unknown", 4]]);
+    // Nothing more is tried: a new token (a kick of the worker) and the time that the 5th try would have waited change nothing.
+    clock.skew += 10 * MIN;
+    expect((await g.postToken()).status).toBe(204);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls).toHaveLength(4);
+    expect((await g.status()).state).toBe("failed");
+    // A newer commit is tried at once and goes through.
+    await t.close();
+    g.run = (c) => WORDS.pushed(c);
+    const b = await g.save("b.txt");
+    await g.until("pushed");
+    expect(calls).toHaveLength(5);
+    expect(calls[4].args.at(-1)).toBe(`${b.saved.commit}:refs/heads/main`);
+  });
+
+  // Spec: Step.PushGitHub.4b3.P4 — the 3 retries are counted from the first "unknown", not from the first try of any class: a network failure before it does not use them up.
+  it("unknown after a network failure still gets its 3 retries", async () => {
+    await start({ push: { rand: () => 0 } });
+    await g.save("a.txt");
+    const t = await openTurn();
+    g.run = (c, n) => (n === 1 ? WORDS.down503() : WORDS.strange());
+    expect((await g.postToken()).status).toBe(204);
+    await vi.waitFor(() => expect(t.of("git_push_error")).toHaveLength(5), { timeout: 60000, interval: 50 });
+    expect(t.of("git_push_error").map((e) => [e.reason, e.retry])).toEqual([["network", true], ["unknown", true], ["unknown", true], ["unknown", true], ["unknown", false]]);
+    expect(calls).toHaveLength(5);
+    expect(await g.status()).toMatchObject({ state: "failed", reason: "unknown" });
+    expect(g.link()).toMatchObject({ state: "linked" });
   });
 });
 

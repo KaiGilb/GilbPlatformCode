@@ -7138,6 +7138,21 @@ export const PUSH_QUEUE_MAX_BYTES = 4096;
 const PUSH_LOG_MAX_BYTES = 1024 * 1024;
 const PUSH_CODES: readonly PushCode[] = ["auth", "link-broken", "network", "rate-limited", "too-large", "rejected", "unknown"];
 const PUSH_QUEUE_KEYS = ["attempts", "enqueuedAt", "fullName", "lastCode", "nextAttemptAt", "repoId", "sha"];
+/**
+ * A try that ends in "unknown" (words no row of PUSH_CLASSIFIERS knows, or a push that could not run) is tried again this many times after the first, with the usual backoff.
+ * WHY a limit: nobody knows whether the next try will differ, so one try more is a fair price; but a push that fails the same unknown way for ever must end in a state a page can show.
+ */
+export const PUSH_UNKNOWN_RETRIES = 3;
+/**
+ * True when the waiting commit's push has ended in a failure that is not tried again and does not stop the link: "unknown" after its retries (the count of this run of unknowns
+ * is the entry's `attempts`: the worker starts it again at 1 when the class changes to unknown), and a refusal by the remote's own rule ("rejected", "too-large"), which a retry cannot fix.
+ * Read from the queue file, so it holds after a restart. A newer commit replaces the entry and is tried at once.
+ */
+export function pushFailedOf(e: PushQueueEntry | null): boolean {
+  if (!e) return false;
+  if (e.lastCode === "unknown") return e.attempts > PUSH_UNKNOWN_RETRIES;
+  return e.lastCode === "rejected" || e.lastCode === "too-large";
+}
 /** The end of a temp file's name, after the name of the file it is written for (writePushFile). */
 const PUSH_TMP_TAIL = /^\.tmp-\d+-[0-9a-f]{12}$/;
 const PUSH_BRANCH = /^(?:main|gilb\/sync-\d{4}-\d{2}-\d{2}(?:-[2-9])?)$/;
@@ -7655,12 +7670,13 @@ export function acceptPushToken(j: unknown, d: AcceptPushTokenDeps): PushTokenAn
  *   no-link   no link.
  *   stopped   the link is marked broken, the link file is not believed, or the push cannot run (PushStatus.reason says which). The queue is kept; nothing retries.
  *   pushing   a push is running now.
- *   retrying  a commit waits and its last try failed.
+ *   failed    a commit waits and its push ended in a failure that is not tried again and does not stop the link (pushFailedOf; PushStatus.reason is the class). A newer commit is tried.
+ *   retrying  a commit waits and its last try failed (or was cut short by the bridge ending).
  *   queued    a commit waits and has not been tried (this includes waiting for a token).
  *   pushed    nothing waits and the last push went through.
  *   idle      linked, nothing waits, nothing was pushed yet.
  */
-export type PushState = "no-link" | "idle" | "queued" | "pushing" | "pushed" | "retrying" | "stopped";
+export type PushState = "no-link" | "idle" | "queued" | "pushing" | "pushed" | "retrying" | "failed" | "stopped";
 /** Why a push is stopped without the link being marked broken: the link file is not one the bridge wrote, or the push child's home folder holds something. */
 export type PushStop = "link-not-believed" | "push-home-not-empty";
 /** The answer of `GET /v1/git/push/status`. By its shape there is no token and no expiry time in it. */
@@ -7673,7 +7689,7 @@ export interface PushStatus {
   needsToken: boolean;
   /** The last commit the bridge's own save wrote for this project (40 hex), or null. */
   head: string | null;
-  /** Only with state "stopped": why (the outcome class that broke the link, or a PushStop word). */
+  /** Only with state "stopped" or "failed": why (the outcome class that broke the link, or a PushStop word, or the raw class of a failure). */
   reason: PushCode | PushStop | null;
   /** The last push that went through, from the push log. */
   pushed: null | { sha: string; ref: string; at: string; fallback: boolean };
@@ -7753,15 +7769,16 @@ export function pushStatusOf(o: { project: string; dir: string; tokenHeld: boole
   const notBelieved = !link && read.problem !== undefined;
   const reason: PushCode | PushStop | null = notBelieved ? "link-not-believed" : !link ? null : link.state === "broken" ? link.reason ?? "unknown" : o.stop ?? null;
   // --- The first state that fits, in the order of PushState ---
-  const state: PushState = !link && !notBelieved ? "no-link" : reason !== null ? "stopped" : o.pushing ? "pushing" : entry ? (entry.attempts > 0 ? "retrying" : "queued") : log.pushed ? "pushed" : "idle";
+  const failed = Boolean(link) && reason === null && !o.pushing && pushFailedOf(entry);
+  const state: PushState = !link && !notBelieved ? "no-link" : reason !== null ? "stopped" : o.pushing ? "pushing" : failed ? "failed" : entry ? (entry.attempts > 0 ? "retrying" : "queued") : log.pushed ? "pushed" : "idle";
   return {
     project: o.project,
     state,
     link: link ? { repoId: link.repoId, fullName: link.fullName } : null,
     tokenHeld: o.tokenHeld,
-    needsToken: Boolean(link && reason === null && entry && !o.tokenHeld),
+    needsToken: Boolean(link && reason === null && entry && !o.tokenHeld && !failed),
     head: o.head !== null && PUSH_SHA.test(o.head) ? o.head : null,
-    reason,
+    reason: failed ? entry!.lastCode : reason,
     pushed: log.pushed ? { sha: log.pushed.sha, ref: `refs/heads/${log.pushed.branch}`, at: log.pushed.at, fallback: log.pushed.branch !== "main" } : null,
     pushedHead: log.pushed ? log.pushed.sha : null,
     pushedRef: log.pushed ? `refs/heads/${log.pushed.branch}` : null,
@@ -12887,6 +12904,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (q.problem) log(`git push in ${name}: ${q.problem}; it is not used`);
     const entry = q.entry;
     if (!entry) return;
+    // --- A commit whose push ended in a failure that is not tried again waits for a newer commit; no token is asked for it ---
+    if (pushFailedOf(entry)) return;
     // --- The token: none (or one inside its last 5 minutes, which the store no longer gives) means ask the page and wait ---
     const held = pushWire.tokens.get(p.dir);
     if (!held) {
@@ -12985,6 +13004,21 @@ export function createBridge(opts: BridgeOptions = {}) {
       pushTell(p, "git_push_error", { sha: entry.sha, reason: "auth", retry: false });
       return;
     }
+    // --- Words nobody knows: the same push is tried again up to PUSH_UNKNOWN_RETRIES times, then the state is "failed" with the raw class. The link is NOT marked broken. ---
+    if (r.code === "unknown") {
+      // The count of this run of unknowns: a try after another class starts it at 1 (the queue file has no field of its own for it).
+      const run = entry.lastCode === "unknown" ? attempts : 1;
+      if (run > PUSH_UNKNOWN_RETRIES) {
+        settleAttempt(p.dir, { sha: entry.sha, code: "unknown", nextAttemptAt: now(), attempts: run });
+        pushTell(p, "git_push_error", { sha: entry.sha, reason: "unknown", retry: false });
+        return;
+      }
+      const next = now() + pushBackoffMs(run, opts.push?.rand);
+      settleAttempt(p.dir, { sha: entry.sha, code: "unknown", nextAttemptAt: next, attempts: run });
+      pushWait(p, st, next);
+      pushTell(p, "git_push_error", { sha: entry.sha, reason: "unknown", retry: true, nextAttemptAt: new Date(next).toISOString() });
+      return;
+    }
     // --- The network, a time limit, a busy server: the same push is tried again after a growing wait ---
     if (r.retry) {
       const next = now() + pushBackoffMs(attempts, opts.push?.rand);
@@ -12993,9 +13027,15 @@ export function createBridge(opts: BridgeOptions = {}) {
       pushTell(p, "git_push_error", { sha: entry.sha, reason: r.code, retry: true, nextAttemptAt: new Date(next).toISOString() });
       return;
     }
-    // --- A refusal a retry cannot fix: the link is marked broken with its class. The queue is kept; a token for the same repository links again and gives one try. ---
+    // --- The repository is gone (or the app was removed from it, which GitHub answers the same way): the link is marked broken. The queue is kept; a token for the same repository links again and gives one try. ---
+    if (r.code === "link-broken") {
+      settleAttempt(p.dir, { sha: entry.sha, code: r.code, nextAttemptAt: now() });
+      pushBreakLink(p, link, r.code);
+      pushTell(p, "git_push_error", { sha: entry.sha, reason: r.code, retry: false });
+      return;
+    }
+    // --- GitHub's own rule said no (too large, a secret, a protected branch): a retry would get the same answer, so the state is "failed" with that class. The link stays good; a newer commit is tried. ---
     settleAttempt(p.dir, { sha: entry.sha, code: r.code, nextAttemptAt: now() });
-    pushBreakLink(p, link, r.code);
     pushTell(p, "git_push_error", { sha: entry.sha, reason: r.code, retry: false });
   }
   /**
