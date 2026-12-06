@@ -941,3 +941,82 @@ describe("pushOnce with real git and a local bare repo as the remote", () => {
     expect(B.classifyPush(none)).toEqual({ kind: "error", code: "unknown", retry: false });
   });
 });
+
+describe("pushOnce with a whole-run limit (deadlineAt)", () => {
+  /** A stand-in for git that answers with words a real git gave (REAL rows of classifyPush, see above), after `waitMs`. Every call is written down. */
+  const standIn = (fx, answers, waitMs = 0) => async (c) => {
+    fx.calls.push(c);
+    if (waitMs) await new Promise((r) => setTimeout(r, waitMs));
+    const sha = /([0-9a-f]{40}):refs/.exec(c.args.at(-1))[1];
+    const kind = answers[fx.calls.length - 1] ?? "pushed";
+    return kind === "pushed"
+      ? { code: 0, stdout: `*\t${sha}:${c.args.at(-1).split(":")[1]}\t[new branch]\nDone\n`, stderr: "", timedOut: false }
+      : { code: 1, stdout: `!\t${sha}:${c.args.at(-1).split(":")[1]}\t[rejected] (fetch first)\nDone\n`, stderr: "", timedOut: false };
+  };
+
+  // Spec: P.Sec.TokenLife (Step.PushGitHub, PR4b-2 ruling 1) — without a limit the call is as PR4a left it: each git gets PUSH_TIMEOUT_MS.
+  it("gives each git its usual limit when no deadline is set", async () => {
+    const fx = fixture();
+    const a = fx.commit("a.txt");
+    const r = await fx.push(a, { run: standIn(fx, ["non-ff", "pushed"]) });
+    expect(r).toMatchObject({ pushed: true, branch: `gilb/sync-${new Date(NOON).toISOString().slice(0, 10)}`, tries: 2 });
+    expect(fx.calls.map((c) => c.timeoutMs)).toEqual([B.PUSH_TIMEOUT_MS, B.PUSH_TIMEOUT_MS]);
+  });
+
+  // Spec: P.Sec.TokenLife (PR4b-2 ruling 1) — each git gets what is left of the whole run, never more than its usual limit.
+  it("gives a git only what is left of the whole run", async () => {
+    const fx = fixture();
+    const a = fx.commit("a.txt");
+    expect(B.PUSH_MIN_START_MS).toBe(10_000);
+    const r = await fx.push(a, { run: standIn(fx, ["pushed"]), deadlineAt: Date.now() + 30_000 });
+    expect(r).toMatchObject({ pushed: true, branch: "main", tries: 1 });
+    expect(fx.calls[0].timeoutMs).toBeLessThanOrEqual(30_000);
+    expect(fx.calls[0].timeoutMs).toBeGreaterThan(20_000);
+    // A far deadline changes nothing.
+    await fx.push(a, { run: standIn(fx, ["x", "pushed"]), deadlineAt: Date.now() + 3_600_000 });
+    expect(fx.calls[1].timeoutMs).toBe(B.PUSH_TIMEOUT_MS);
+  });
+
+  // Spec: P.Sec.TokenLife (PR4b-2 ruling 1) — a git is not started with less than 10 s of the run left; the answer says "deadline" and nothing was pushed.
+  it("starts no git with less than the minimum left, and says so", async () => {
+    const fx = fixture();
+    const a = fx.commit("a.txt");
+    for (const leftMs of [9_000, 0, -5_000]) {
+      const r = await fx.push(a, { run: standIn(fx, ["pushed"]), deadlineAt: Date.now() + leftMs });
+      expect(r, String(leftMs)).toMatchObject({ pushed: false, code: "network", retry: true, deadline: true, tries: 0 });
+    }
+    expect(fx.calls).toEqual([]);
+    expect(fx.remoteRefs()).toEqual([]);
+  });
+
+  // Spec: P.Sec.TokenLife (PR4b-2 ruling 1) — main was refused and the time is up: the sync branch is not tried, and the answer is "deadline", not a refusal.
+  it("stops between two branches when the time is up", async () => {
+    const fx = fixture();
+    const a = fx.commit("a.txt");
+    // The stand-in answers "main holds other history" after 300 ms; the run had 400 ms and needs 250 ms to start a git.
+    const r = await fx.push(a, { run: standIn(fx, ["non-ff", "pushed"], 300), deadlineAt: Date.now() + 400, minStartMs: 250 });
+    expect(r).toMatchObject({ pushed: false, code: "network", retry: true, deadline: true, tries: 1 });
+    expect(afterConfig(fx.calls[0].args)[4]).toBe(`${a}:refs/heads/main`);
+    expect(fx.calls).toHaveLength(1);
+  });
+
+  // Spec: P.Sec.TokenLife (PR4b-2 ruling 1) — a git that hangs is ended at the whole-run limit (not after its own 2 minutes), with the wall time to show it.
+  it("ends a hanging git at the deadline: wall time, one try, 'deadline'", async () => {
+    const fx = fixture();
+    const a = fx.commit("a.txt");
+    const t0 = Date.now();
+    // Node stands in for a git that hangs, run by the real runner with the limit pushOnce gave it.
+    const hang = (c) => {
+      fx.calls.push(c);
+      return B.runPushGit({ ...c, bin: process.execPath, args: ["-e", "setInterval(()=>{},1000)"], env: process.env });
+    };
+    const r = await fx.push(a, { run: hang, deadlineAt: Date.now() + 1500, minStartMs: 500 });
+    const wall = Date.now() - t0;
+    console.log(`[deadline] hanging git ended after ${wall} ms (limit 1500 ms), limit given ${fx.calls[0].timeoutMs} ms`);
+    expect(r).toMatchObject({ pushed: false, code: "network", retry: true, deadline: true, tries: 1 });
+    expect(fx.calls[0].timeoutMs).toBeLessThanOrEqual(1500);
+    expect(wall).toBeGreaterThanOrEqual(1000);
+    expect(wall).toBeLessThan(20_000);
+    expect(fx.remoteRefs()).toEqual([]);
+  });
+});
