@@ -1029,6 +1029,7 @@ describe("a try that the deadline stopped after the remote took the commit", () 
     const a = fx.commit("a.txt");
     // The ref is updated BEFORE post-receive runs, and the pushing git waits for the hook to end. So the remote has the commit when the run's time is up.
     fs.writeFileSync(path.join(fx.bare, "hooks", "post-receive"), "#!/bin/sh\nsleep 20\n", { mode: 0o755 });
+    // 3 s of run: the default 5 s test limit allows no more. On a loaded Windows runner (6 to 8 s for an ordinary test) the push may not reach the remote in 3 s: UNPROVEN there.
     const first = await fx.push(a, { deadlineAt: Date.now() + 3_000, minStartMs: 500 });
     expect(first).toMatchObject({ pushed: false, code: "network", retry: true, deadline: true, tries: 1 });
     // The remote took it all the same.

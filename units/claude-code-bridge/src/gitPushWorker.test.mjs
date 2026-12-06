@@ -537,6 +537,29 @@ describe("what the worker does with each outcome class (stand-in git, LEAD words
     expect(g.queue()).toMatchObject({ sha: saved.commit, attempts: 1, lastCode: "auth" });
   });
 
+  // Spec: Step.PushGitHub.4b3.P2 — a stop counts like a kill: a bridge that is closed (not killed) in the middle of a try leaves the entry with attempts 1, not 0.
+  it("a bridge closed in the middle of a try leaves the try counted", async () => {
+    await start();
+    let letGo;
+    const gate = new Promise((r) => (letGo = r));
+    g.release = () => letGo();
+    g.run = async (c) => {
+      await gate;
+      return WORDS.pushed(c);
+    };
+    expect((await g.postToken()).status).toBe(204);
+    const a = await g.save("a.txt");
+    await vi.waitFor(() => expect(calls).toHaveLength(1), { timeout: 30000, interval: 20 });
+    expect(await g.status()).toMatchObject({ state: "pushing" });
+    await g.bridge.close();
+    letGo();
+    await new Promise((r) => setTimeout(r, 300));
+    // The push's answer after the close is not used: the commit is still queued, and the try is counted.
+    expect(g.queue()).toMatchObject({ sha: a.saved.commit, attempts: 1 });
+    expect(g.pushLog()).toEqual([]);
+    expect(g.remoteRef("main")).toBeNull();
+  });
+
   // Spec: P.Push.Reliability (PR4b-2 D.6; test 13) — "repository not found" stops at once: link broken, token dropped, no wait, no request; the commit is kept.
   it("404: stops at once with no request and no retry; a new token for the same repository gives one try", async () => {
     await start();
@@ -1019,7 +1042,7 @@ describe("the private git folders of pushes (pushgit-<pid>-...)", () => {
   });
 
   // Spec: Step.PushGitHub.4b3.P12 — a process of another user (kill says EPERM) is alive: its folder is not removed. A link at the name is not followed or removed.
-  it("keeps the folder of a pid it may not signal, and does not touch a link or a file at the name", () => {
+  it("keeps the folder of a live pid (EPERM counts as live), and does not touch a link or a file at the name", () => {
     const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "push-sweep-")));
     extraDirs.push(dir);
     const elsewhere = path.join(dir, "elsewhere");
@@ -1028,8 +1051,9 @@ describe("the private git folders of pushes (pushgit-<pid>-...)", () => {
     const a = plant(dir, 99999993, 3 * H);
     if (!win) fs.symlinkSync(elsewhere, path.join(dir, "pushgit-99999994-0123456789ab"));
     fs.writeFileSync(path.join(dir, "pushgit-99999995-0123456789ab"), "a file");
-    // The system's own answer for a pid that is not there: ESRCH. Alive means kill did not say that.
+    // The system's own answers: ESRCH for a pid that is not there is dead; pid 1 is not ours to signal (EPERM) or is signalled (root): alive either way.
     expect(B.pidAlive(99999996)).toBe(false);
+    if (!win) expect(B.pidAlive(1)).toBe(true);
     expect(B.sweepPushGitDirs(dir, { alive: () => true })).toBe(0);
     expect(fs.existsSync(a.d)).toBe(true);
     expect(B.sweepPushGitDirs(dir, { alive: () => false })).toBe(1);

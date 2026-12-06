@@ -11,6 +11,7 @@
  */
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 
@@ -32,6 +33,8 @@ export function gitHttpBackendMissing() {
 export async function startMockGitHttpRemote(o) {
   let token = o.token;
   const seen = [];
+  const emptyFile = process.platform === "win32" ? path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mock-git-empty-")), "empty") : "/dev/null";
+  if (process.platform === "win32") fs.writeFileSync(emptyFile, "");
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
@@ -58,7 +61,8 @@ export async function startMockGitHttpRemote(o) {
           PATH: process.env.PATH,
           HOME: o.root,
           GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+          // Git for Windows cannot open the null device as a config file (see gitTestKit.mjs): an empty file of this server's own stands in. UNPROVEN on Windows: not run there.
+          GIT_CONFIG_GLOBAL: emptyFile,
           GIT_PROJECT_ROOT: o.root,
           GIT_HTTP_EXPORT_ALL: "1",
           REQUEST_METHOD: req.method,

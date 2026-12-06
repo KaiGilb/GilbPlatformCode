@@ -13047,11 +13047,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     } finally {
       st.pushing = false;
     }
-    // The bridge is closing and ended the git itself: that is no answer of GitHub, so the try is not counted. The queue is as it was, for the next start.
-    if (pushClosed) {
-      settleAttempt(p.dir, { sha: entry.sha, code: entry.lastCode, nextAttemptAt: entry.nextAttemptAt, attempts: entry.attempts });
-      return;
-    }
+    // The bridge is closing and ended the git itself: that is no answer of GitHub. The try stays counted, as a kill would leave it (the count was written before the try), and the queue is kept for the next start.
+    if (pushClosed) return;
     const logRow = (outcome: "pushed" | PushCode, branch?: string) => {
       try {
         appendPushLog(p.dir, { at: Math.max(0, Math.floor(now())), sha: entry.sha, outcome, ...(branch !== undefined ? { branch } : {}), ms: Math.max(0, Math.floor(r.ms)), attempts });
