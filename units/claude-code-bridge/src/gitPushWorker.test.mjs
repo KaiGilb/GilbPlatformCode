@@ -777,12 +777,11 @@ describe("one push at a time, and a push never holds a turn", () => {
   });
 
   // Spec: Step.PushGitHub.4b3.P6 — a save and a push at the same time both complete, and neither's config file is changed by the other: the push reads its own empty file in its own
-  // pushgit folder (the same inode and time before and after the save ran), and the file the save shares (`<private>/empty`, a Windows file; planted here) is not touched.
+  // pushgit folder (the same inode and time before and after the save ran), and the file the save shares (`<private>/empty`, a Windows file; planted after the save) is not touched by the push.
   it("a save during a push: both complete, and the push's empty config file and the shared one stay as they were", async () => {
     await start();
     fs.mkdirSync(g.privateDir, { recursive: true });
     const shared = path.join(g.privateDir, "empty");
-    fs.writeFileSync(shared, "not empty on purpose\n");
     const statOf = (f) => {
       const st = fs.statSync(f);
       return [st.ino, st.mtimeMs, st.size];
@@ -810,6 +809,9 @@ describe("one push at a time, and a push never holds a turn", () => {
     const b = await g.save("b.txt");
     expect(b.saved.commit).toMatch(/^[0-9a-f]{40}$/);
     expect(b.saved.commit).not.toBe(a.saved.commit);
+    // On Windows the save empties its own shared file by design (that is how its config stays empty), so the marker goes in only
+    // now, after the save: from here on only the push runs, and it must leave the save's file alone.
+    fs.writeFileSync(shared, "not empty on purpose\n");
     letGo();
     await vi.waitFor(() => expect(g.queue()).toBeNull(), { timeout: 30000, interval: 40 });
     expect(path.basename(path.dirname(seen.file))).toMatch(new RegExp(`^pushgit-${process.pid}-[0-9a-f]{12}$`));
