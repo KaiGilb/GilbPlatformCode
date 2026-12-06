@@ -704,6 +704,53 @@ describe("one push at a time, and a push never holds a turn", () => {
     expect(g.queue()).toBeNull();
   });
 
+  // Spec: Step.PushGitHub.4b3.P6 — a save and a push at the same time both complete, and neither's config file is changed by the other: the push reads its own empty file in its own
+  // pushgit folder (the same inode and time before and after the save ran), and the file the save shares (`<private>/empty`, a Windows file; planted here) is not touched.
+  it("a save during a push: both complete, and the push's empty config file and the shared one stay as they were", async () => {
+    await start();
+    fs.mkdirSync(g.privateDir, { recursive: true });
+    const shared = path.join(g.privateDir, "empty");
+    fs.writeFileSync(shared, "not empty on purpose\n");
+    const statOf = (f) => {
+      const st = fs.statSync(f);
+      return [st.ino, st.mtimeMs, st.size];
+    };
+    let letGo;
+    const gate = new Promise((r) => (letGo = r));
+    g.release = () => letGo();
+    const seen = {};
+    g.run = async (c, n) => {
+      if (n > 1) return WORDS.pushed(c);
+      const f = c.env.GIT_CONFIG_GLOBAL;
+      seen.file = f;
+      seen.before = statOf(f);
+      seen.text = fs.readFileSync(f, "utf8");
+      await gate;
+      // The push's own folder is still there, and the save ran in between.
+      seen.after = statOf(f);
+      seen.textAfter = fs.readFileSync(f, "utf8");
+      return WORDS.pushed(c);
+    };
+    expect((await g.postToken()).status).toBe(204);
+    const a = await g.save("a.txt");
+    await vi.waitFor(() => expect(seen.file).toBeDefined(), { timeout: 30000, interval: 20 });
+    // The save of a second commit runs while the first push holds its git.
+    const b = await g.save("b.txt");
+    expect(b.saved.commit).toMatch(/^[0-9a-f]{40}$/);
+    expect(b.saved.commit).not.toBe(a.saved.commit);
+    letGo();
+    await vi.waitFor(() => expect(g.queue()).toBeNull(), { timeout: 30000, interval: 40 });
+    expect(path.basename(path.dirname(seen.file))).toMatch(new RegExp(`^pushgit-${process.pid}-[0-9a-f]{12}$`));
+    expect(path.dirname(path.dirname(seen.file))).toBe(g.privateDir);
+    expect([seen.text, seen.textAfter]).toEqual(["", ""]);
+    expect(seen.after).toEqual(seen.before);
+    expect(fs.readFileSync(shared, "utf8")).toBe("not empty on purpose\n");
+    expect(calls).toHaveLength(2);
+    expect(g.pushLog().map((row) => row.outcome)).toEqual(["pushed", "pushed"]);
+    expect(refOf(g.projPath, "HEAD")).toBe(b.saved.commit);
+    expect(fsckOk(g.projPath)).toBe(true);
+  });
+
   // Spec: P.Turn.NoDelay (PR4b-2 D.2; test 14) — no turn waits for a push: 20 saves end while one push hangs the whole time. The two p95 are readings (MOCK), printed.
   it("20 saves end while a push hangs; the p95 of a save with and without it", { timeout: 600000 }, async () => {
     const p95 = (ms) => [...ms].sort((x, y) => x - y)[Math.ceil(ms.length * 0.95) - 1];

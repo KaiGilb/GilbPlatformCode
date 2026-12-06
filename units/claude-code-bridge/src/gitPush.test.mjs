@@ -1042,3 +1042,42 @@ describe("a try that the deadline stopped after the remote took the commit", () 
     expect(fsckOk(fx.bare)).toBe(true);
   });
 });
+
+describe("the empty config file of a push", () => {
+  // Spec: Step.PushGitHub.4b3.P6 — each push gets its own empty git config file inside its own pushgit-<pid>-<12 hex> folder, and never rewrites the one file the save also uses
+  // (gitEmptyFile's `<private>/empty`, which is a shared file on Windows). `platform: "win32"` makes gitEmptyFile use that shared file, so here the old code would cut a planted one.
+  it("gives the push its own empty file in its own pushgit folder and leaves the shared one as it was", async () => {
+    const fx = fixture();
+    const a = fx.commit("a.txt");
+    fs.mkdirSync(fx.priv, { recursive: true });
+    const shared = path.join(fx.priv, "empty");
+    fs.writeFileSync(shared, "the save's own file, not empty here\n");
+    const before = fs.statSync(shared);
+    const seen = [];
+    const run = async (c) => {
+      const f = c.env.GIT_CONFIG_GLOBAL;
+      seen.push({ file: f, text: fs.readFileSync(f, "utf8"), size: fs.statSync(f).size, args: c.args });
+      return { code: 0, stdout: `*\t${c.args.at(-1)}\t[new branch]\nDone\n`, stderr: "", timedOut: false };
+    };
+    expect(await fx.push(a, { platform: "win32", run })).toMatchObject({ pushed: true, branch: "main" });
+    expect(await fx.push(a, { platform: "win32", run })).toMatchObject({ pushed: true });
+    expect(seen).toHaveLength(2);
+    for (const x of seen) {
+      // Inside a folder of this push, named for this process, one level under the private folder; empty when git reads it.
+      expect(path.basename(x.file)).toBe("empty");
+      expect(path.basename(path.dirname(x.file))).toMatch(new RegExp(`^pushgit-${process.pid}-[0-9a-f]{12}$`));
+      expect(path.dirname(path.dirname(x.file))).toBe(fx.priv);
+      expect(x.size).toBe(0);
+      // The same file is the attributes and the config of every `-c` the hardening passes.
+      expect(x.args.some((arg) => arg.includes(x.file))).toBe(true);
+    }
+    // Two pushes, two files.
+    expect(seen[0].file).not.toBe(seen[1].file);
+    // The shared file was not opened for writing: same content, same file, same time.
+    const after = fs.statSync(shared);
+    expect(fs.readFileSync(shared, "utf8")).toBe("the save's own file, not empty here\n");
+    expect([after.ino, after.mtimeMs, after.size]).toEqual([before.ino, before.mtimeMs, before.size]);
+    // And the push's own folder is gone after the push.
+    expect(fs.readdirSync(fx.priv).filter((n) => n.startsWith("pushgit-"))).toEqual([]);
+  });
+});

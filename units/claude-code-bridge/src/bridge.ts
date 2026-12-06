@@ -7051,7 +7051,6 @@ export async function pushOnce(o: PushOnceOptions): Promise<PushResult> {
       gitBin = byName.bin;
     }
     const bin = gitBin ?? "git";
-    const nul = gitEmptyFile(o.privateDir, platform);
     const hooks = gitNoHooksPath(o.privateDir, platform);
     if (hooks.notEmpty) return fail("unknown", "The bridge's empty hooks folder is not empty, so nothing was pushed.");
     // The child's HOME. Checked on every push: a `.netrc` or a `.gitconfig` put there since the last one would be read by curl or git as the person's own.
@@ -7063,6 +7062,10 @@ export async function pushOnce(o: PushOnceOptions): Promise<PushResult> {
     liveTemps.add(pushDir);
     // The git dir of this push: a config the bridge wrote (no remote, no url.insteadOf, no hook, no helper) and the project's objects, lent read-only by GIT_OBJECT_DIRECTORY.
     makePrivateAddGitDir(pushDir, gitDir, "sha1", "ref: refs/heads/main", []);
+    // The empty file git reads as its global config and attributes: this push's own, inside its own folder. WHY not gitEmptyFile: on Windows that one is a single file of the
+    // bridge's private folder that every call makes empty again, and a save that reads it at the same moment would see it cut. Here nothing else ever opens it.
+    const nul = path.join(pushDir, "empty");
+    fs.writeFileSync(nul, "", { mode: 0o600, flag: "wx" });
     const env = pushChildEnv({ token: o.token, remoteUrl: url, parentEnv: byName ? withGitPath(env0, byName, process.platform) : env0, home: home.path, proxy: o.proxy, gitDir: pushDir, workTree: folder, objectDir: path.join(gitDir, "objects"), platform, nul, hooksPath: hooks.path });
     const hard = gitHardenedArgs(hooks.path, nul, nul);
     const run = o.run ?? runPushGit;
