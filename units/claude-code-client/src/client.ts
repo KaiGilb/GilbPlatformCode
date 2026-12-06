@@ -487,6 +487,12 @@ export type ClaudeCodeStreamEvent =
   // Code mode only (bridge 0.3.22): after the answer, the bridge saved the turn's files as a local git commit, or could not.
   | { event: "git_saved"; data: GitSaved }
   | { event: "git_error"; data: { reason: string; outside?: true } }
+  // GitHubSync push (bridge 0.8.2), code turns only. A chat turn gets none. A malformed one is dropped, never thrown.
+  // The bridge asks for a token for this project: answer with `pushToken`.
+  | { event: "git_push_token_request"; data: { project: string } }
+  | { event: "git_push_queued"; data: { project: string; sha: string; reason: PushQueuedReason; seq: number; status: PushStatus } }
+  | { event: "git_pushed"; data: { project: string; sha: string; ref: string; fallback: boolean; seq: number; status: PushStatus } }
+  | { event: "git_push_error"; data: { project: string; sha: string; reason: PushCode; retry: boolean; nextAttemptAt?: string; seq: number; status: PushStatus } }
   // Live turns only (`live: true`, or attachTurn). Each carries the `turnId`; a malformed one is dropped, never thrown.
   // A reply after the one sendTurn resolved with (every reply during attachTurn): the same fields as sendTurn's reply, plus its `seq` (the bridge's event number).
   | { event: "reply"; data: ClaudeCodeReply & { turnId: string; seq: number } }
@@ -519,6 +525,35 @@ export interface GitSaved {
   recovered?: string[];
   /** True for the save of changes made outside the chat, which the bridge makes before the turn runs (bridge 0.3.22). */
   outside?: true;
+}
+/** Why a push failed (bridge.ts PushCode). */
+export type PushCode = "auth" | "link-broken" | "network" | "rate-limited" | "too-large" | "rejected" | "unknown";
+const PUSH_CODES: readonly string[] = ["auth", "link-broken", "network", "rate-limited", "too-large", "rejected", "unknown"];
+/** Why a push is stopped without a broken link (bridge.ts PushStop). */
+export type PushStop = "link-not-believed" | "push-home-not-empty";
+const PUSH_STOPS: readonly string[] = ["link-not-believed", "push-home-not-empty"];
+/** Where a project's push stands (bridge.ts PushState). */
+export type PushState = "no-link" | "idle" | "queued" | "pushing" | "pushed" | "retrying" | "failed" | "stopped";
+const PUSH_STATES: readonly string[] = ["no-link", "idle", "queued", "pushing", "pushed", "retrying", "failed", "stopped"];
+/** Why a commit waits (the bridge's git_push_queued `reason`). */
+export type PushQueuedReason = "no-token" | "backoff" | "stopped";
+const PUSH_QUEUED_REASONS: readonly string[] = ["no-token", "backoff", "stopped"];
+/** The answer of `GET /v1/git/push/status` and the `status` of every push event (bridge.ts PushStatus). It never holds a token or its expiry. */
+export interface PushStatus {
+  project: string;
+  state: PushState;
+  link: { repoId: number; fullName: string } | null;
+  tokenHeld: boolean;
+  /** A commit waits and the bridge holds no token: send one with `pushToken`. */
+  needsToken: boolean;
+  head: string | null;
+  reason: PushCode | PushStop | null;
+  pushed: { sha: string; ref: string; at: string; fallback: boolean } | null;
+  pushedHead: string | null;
+  pushedRef: string | null;
+  /** Counts the project's push events; of two statuses, the higher `seq` is newer. */
+  seq: number;
+  error: { reason: PushCode; at: string | null; attempts: number; nextAttemptAt: string } | null;
 }
 /** Who the bridge's git save names as author and committer (bridge 0.3.22). Each part is optional; the bridge checks them. */
 export interface GitIdentity {
@@ -575,6 +610,37 @@ function approvalScopes(v: unknown): ApprovalScope[] | null {
   return out.length ? out : null;
 }
 
+const SHA40 = /^[0-9a-f]{40}$/;
+const isRec = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const isNullOr = <T>(v: unknown, ok: (x: unknown) => x is T): v is T | null => v === null || ok(v);
+/** A failure word from the bridge. A word this client does not know reads "unknown" (the bridge's own word for "none of the others"), so a newer bridge's failure is still shown. */
+const pushCodeOf = (v: unknown): PushCode => (isStr(v) && PUSH_CODES.includes(v) ? (v as PushCode) : "unknown");
+
+/** Reads the whole push status of the bridge; null when any part is the wrong kind. Used for the status route and for every push event. */
+function parsePushStatus(v: unknown): PushStatus | null {
+  if (!isRec(v)) return null;
+  const link = v.link === null ? null : isRec(v.link) && Number.isSafeInteger(v.link.repoId) && isStr(v.link.fullName) ? { repoId: v.link.repoId as number, fullName: v.link.fullName } : undefined;
+  const pushed = v.pushed === null ? null : isRec(v.pushed) && isStr(v.pushed.sha) && isStr(v.pushed.ref) && isStr(v.pushed.at) && typeof v.pushed.fallback === "boolean" ? { sha: v.pushed.sha, ref: v.pushed.ref, at: v.pushed.at, fallback: v.pushed.fallback } : undefined;
+  const e = v.error;
+  const error = e === null ? null : isRec(e) && isNullOr(e.at, isStr) && isCount(e.attempts) && isStr(e.nextAttemptAt) ? { reason: pushCodeOf(e.reason), at: e.at as string | null, attempts: e.attempts, nextAttemptAt: e.nextAttemptAt } : undefined;
+  if (!isStr(v.project) || !isStr(v.state) || !PUSH_STATES.includes(v.state) || link === undefined || pushed === undefined || error === undefined) return null;
+  if (typeof v.tokenHeld !== "boolean" || typeof v.needsToken !== "boolean" || !isNullOr(v.head, isStr) || !isNullOr(v.pushedHead, isStr) || !isNullOr(v.pushedRef, isStr) || !isCount(v.seq) || !Number.isInteger(v.seq)) return null;
+  const reason = v.reason === null ? null : isStr(v.reason) && PUSH_STOPS.includes(v.reason) ? (v.reason as PushStop) : pushCodeOf(v.reason);
+  return { project: v.project, state: v.state as PushState, link, tokenHeld: v.tokenHeld, needsToken: v.needsToken, head: v.head as string | null, reason, pushed, pushedHead: v.pushedHead as string | null, pushedRef: v.pushedRef as string | null, seq: v.seq, error };
+}
+
+/** Turns one push event of the bridge into a stream event, or null when its shape is wrong. */
+function pushStreamEvent(name: string, d: Record<string, unknown>): ClaudeCodeStreamEvent | null {
+  if (!isStr(d.project) || d.project === "") return null;
+  if (name === "git_push_token_request") return { event: "git_push_token_request", data: { project: d.project } };
+  const status = parsePushStatus(d.status);
+  if (!status || !isStr(d.sha) || !SHA40.test(d.sha) || !isCount(d.seq) || !Number.isInteger(d.seq)) return null;
+  if (name === "git_push_queued" && isStr(d.reason) && PUSH_QUEUED_REASONS.includes(d.reason)) return { event: "git_push_queued", data: { project: d.project, sha: d.sha, reason: d.reason as PushQueuedReason, seq: d.seq, status } };
+  if (name === "git_pushed" && isStr(d.ref) && typeof d.fallback === "boolean") return { event: "git_pushed", data: { project: d.project, sha: d.sha, ref: d.ref, fallback: d.fallback, seq: d.seq, status } };
+  if (name === "git_push_error" && typeof d.retry === "boolean") return { event: "git_push_error", data: { project: d.project, sha: d.sha, reason: pushCodeOf(d.reason), retry: d.retry, ...(isStr(d.nextAttemptAt) ? { nextAttemptAt: d.nextAttemptAt } : {}), seq: d.seq, status } };
+  return null;
+}
+
 /** Turns one bridge code event into a stream event, or null when its shape is wrong. */
 function codeStreamEvent(name: string, d: Record<string, unknown>): ClaudeCodeStreamEvent | null {
   if (name === "activity" && isStr(d.tool) && isStr(d.summary)) return { event: "code_activity", data: { tool: d.tool, summary: d.summary } };
@@ -588,6 +654,7 @@ function codeStreamEvent(name: string, d: Record<string, unknown>): ClaudeCodeSt
     const pushed: GitSavedPush = isStr(d.pushed) && GIT_SAVED_PUSH.includes(d.pushed) ? (d.pushed as GitSavedPush) : "queued";
     return { event: "git_saved", data: { commit: d.commit as string | null, files: d.files, skipped: (d.skipped as { path: string; reason: string }[]).map((x) => ({ path: x.path, reason: x.reason })), pushed, ...(isStrList(d.recovered) && d.recovered.length > 0 ? { recovered: d.recovered } : {}), ...(d.outside === true ? { outside: true as const } : {}) } };
   }
+  if (name.startsWith("git_push")) return pushStreamEvent(name, d);
   if (name === "git_error" && isStr(d.reason)) return { event: "git_error", data: { reason: d.reason, ...(d.outside === true ? { outside: true as const } : {}) } };
   if (name === "approval_done" && isStr(d.id) && typeof d.allow === "boolean") return { event: "approval_done", data: { id: d.id, allow: d.allow, ...(isStr(d.scope) && APPROVAL_SCOPES.includes(d.scope) ? { scope: d.scope as ApprovalScope } : {}) } };
   return null;
@@ -1125,7 +1192,7 @@ const RETRY_MAX_MS = 2000;
 /** What a page is told when the bridge answers 404 for a live turn without a sentence of its own. */
 const GONE_DEFAULT = "This job ended: the bridge restarted.";
 /** The bridge events only a code turn sends. */
-const CODE_BRIDGE_EVENTS = new Set(["activity", "tool_error", "files_changed", "approval_request", "approval_done", "git_saved", "git_error"]);
+const CODE_BRIDGE_EVENTS = new Set(["activity", "tool_error", "files_changed", "approval_request", "approval_done", "git_saved", "git_error", "git_push_token_request", "git_push_queued", "git_pushed", "git_push_error"]);
 
 /** The name readBridgeSse gives a comment-only block (the bridge's `: keepalive`). */
 const KEEPALIVE = "\0keepalive";

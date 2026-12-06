@@ -57,3 +57,55 @@ describe("git_saved.pushed", () => {
     ]);
   });
 });
+
+// A status as bridge.ts pushStatusOf (7938-7952) returned it: run on the real bridge source for a linked project with one waiting commit and no token (state, needsToken, tokenHeld as in gitPushWorker.test.mjs:350).
+const REAL_STATUS = { project: "app", state: "queued", link: { repoId: 4242, fullName: "octo/demo" }, tokenHeld: false, needsToken: true, head: C, reason: null, pushed: null, pushedHead: null, pushedRef: null, seq: 1, error: null };
+const PUSHED_STATUS = { ...REAL_STATUS, state: "pushed", tokenHeld: true, needsToken: false, pushed: { sha: C, ref: "refs/heads/main", at: "2026-12-06T12:00:00.000Z", fallback: false }, pushedHead: C, pushedRef: "refs/heads/main", seq: 2 };
+const pushEvents = (evs: ClaudeCodeStreamEvent[]) => evs.filter((e) => e.event.startsWith("git_push"));
+
+describe("push events", () => {
+  // Spec: Step.PushGitHub.PR5a.3 — payloads as the bridge sends them (gitPushWorker.test.mjs:347 token request, :350 queued, :458 pushed) reach onEvent typed, so client and bridge shapes are equal. REAL for the status (made by the bridge's own pushStatusOf), MOCK for the stream.
+  it("passes the token request, queued and pushed events typed", async () => {
+    const evs = await runTurn([
+      ["git_push_token_request", { project: "app" }],
+      ["git_push_queued", { project: "app", sha: C, reason: "no-token", seq: 1, status: REAL_STATUS }],
+      ["git_pushed", { project: "app", sha: C, ref: "refs/heads/main", fallback: false, seq: 2, status: PUSHED_STATUS }],
+    ]);
+    expect(pushEvents(evs)).toEqual([
+      { event: "git_push_token_request", data: { project: "app" } },
+      { event: "git_push_queued", data: { project: "app", sha: C, reason: "no-token", seq: 1, status: REAL_STATUS } },
+      { event: "git_pushed", data: { project: "app", sha: C, ref: "refs/heads/main", fallback: false, seq: 2, status: PUSHED_STATUS } },
+    ]);
+  });
+
+  // Spec: Step.PushGitHub.PR5a.4 — git_push_error keeps retry and nextAttemptAt; an unknown failure word reads "unknown", the event is kept.
+  it("passes git_push_error and maps an unknown reason to unknown", async () => {
+    const evs = await runTurn([
+      ["git_push_error", { project: "app", sha: C, reason: "auth", retry: true, seq: 3, status: REAL_STATUS }],
+      ["git_push_error", { project: "app", sha: C, reason: "network", retry: true, nextAttemptAt: "2026-12-06T12:05:00.000Z", seq: 4, status: REAL_STATUS }],
+      ["git_push_error", { project: "app", sha: C, reason: "from-the-future", retry: false, seq: 5, status: REAL_STATUS }],
+    ]);
+    expect(pushEvents(evs).map((e) => (e.event === "git_push_error" ? [e.data.reason, e.data.retry, e.data.nextAttemptAt ?? null, e.data.seq] : null))).toEqual([
+      ["auth", true, null, 3],
+      ["network", true, "2026-12-06T12:05:00.000Z", 4],
+      ["unknown", false, null, 5],
+    ]);
+  });
+
+  // Spec: Step.PushGitHub.PR5a.5 — a malformed push event is dropped without a throw and the turn still ends; a valid one after it is kept.
+  it("drops malformed push events and keeps the valid one", async () => {
+    const evs = await runTurn([
+      ["git_push_token_request", { project: 5 }],
+      ["git_push_token_request", {}],
+      ["git_push_queued", { project: "app", sha: C, reason: "no-token", seq: 1 }],
+      ["git_push_queued", { project: "app", sha: "short", reason: "no-token", seq: 1, status: REAL_STATUS }],
+      ["git_push_queued", { project: "app", sha: C, reason: "other", seq: 1, status: REAL_STATUS }],
+      ["git_push_queued", { project: "app", sha: C, reason: "backoff", seq: -1, status: REAL_STATUS }],
+      ["git_pushed", { project: "app", sha: C, ref: "refs/heads/main", fallback: "no", seq: 2, status: PUSHED_STATUS }],
+      ["git_pushed", { project: "app", sha: C, ref: "refs/heads/main", fallback: false, seq: 2, status: { ...PUSHED_STATUS, state: "weird" } }],
+      ["git_push_error", { project: "app", sha: C, reason: "auth", retry: "yes", seq: 3, status: REAL_STATUS }],
+      ["git_push_queued", { project: "app", sha: C, reason: "stopped", seq: 6, status: REAL_STATUS }],
+    ]);
+    expect(pushEvents(evs)).toEqual([{ event: "git_push_queued", data: { project: "app", sha: C, reason: "stopped", seq: 6, status: REAL_STATUS } }]);
+  });
+});
