@@ -1282,6 +1282,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
   const storageKey = `${ns}.claude-code-bridge.${principal}`;
   const sessionPrefix = `${ns}.claude-code-session.${principal}.`;
 
+  const DROPPED_REQUEST = "The bridge on this computer is running, but it dropped this request. It may have been too large. Try again with less.";
   const notRunning = () => {
     const cmd = typeof config.startCommand === "function" ? config.startCommand() : config.startCommand;
     return cmd
@@ -1498,7 +1499,26 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     } catch (e) {
       if (init.signal?.aborted) throw new ClaudeCodeBridgeError(499, DISCONNECTED);
       if (e instanceof ClaudeCodeBridgeError) throw e;
+      // 0.4.11: the fetch threw. "Not reachable" is only true when the bridge does not answer either: ask it once (the same 1.5 s as directBlocked). If it answers, the bridge is
+      // running and it was this request that was dropped (too large, a reset socket): say so, still with status 0 so callers that test for 0 work. The request itself is NEVER sent
+      // again here: a hand-off start has no dedupe on the bridge, so a second send could run the hand-off twice.
+      if (relayStateNow !== "open" && (await bridgeAnswersHello())) throw new ClaudeCodeBridgeError(0, DROPPED_REQUEST);
       throw new ClaudeCodeBridgeError(0, notRunning());
+    }
+  }
+
+  /** The bridge answered a GET /v1/hello within 1.5 s (any status). A relayed or aborted ask counts as no. */
+  async function bridgeAnswersHello(): Promise<boolean> {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 1500);
+    try {
+      const r = await bridgeRequest("/v1/hello", { method: "GET", signal: ctl.signal });
+      void r.body?.cancel().catch(() => undefined);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(t);
     }
   }
 
@@ -1782,10 +1802,26 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
             const resultBody = JSON.stringify({ turnId: forTurn, id, result: answer.result, isError: answer.isError, ...(a.claim ? { pageId: a.claim.pageId } : {}) });
             // A live turn: the answer is posted until the bridge gives a definite reply (the same bytes each time; the tool is never run again). 404 and 409 mean the call is closed
             // (grace, cancel, or already answered by an earlier try whose reply was lost): dropped quietly, the job goes on. A one-shot turn posts once, as before.
-            const back = a.claim
+            let back = a.claim
               ? await postUntilDefinite("/v1/tool-result", resultBody, secret, ctl.signal)
               : await bridgeFetch("/v1/tool-result", { signal: ctl.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: resultBody });
             if (back === null) return;
+            // 0.4.11: the bridge says the answer is too large (413): the model gets a short tool error for the same call and the turn goes on, instead of a dead hand-off.
+            if (back.status === 413) {
+              const big = (await back.json().catch(() => null)) as { error?: unknown } | null;
+              const mb = typeof big?.error === "string" ? /(\d+) MB/.exec(big.error)?.[1] ?? "16" : "16";
+              const errBody = JSON.stringify({
+                turnId: forTurn,
+                id,
+                result: JSON.stringify({ error: `The tool's answer was larger than the bridge takes (${mb} MB). Ask for less, for example one record or one page at a time.` }),
+                isError: true,
+                ...(a.claim ? { pageId: a.claim.pageId } : {}),
+              });
+              back = a.claim
+                ? await postUntilDefinite("/v1/tool-result", errBody, secret, ctl.signal)
+                : await bridgeFetch("/v1/tool-result", { signal: ctl.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: errBody });
+              if (back === null) return;
+            }
             if (a.claim && (back.status === 404 || back.status === 409)) {
               void back.body?.cancel().catch(() => undefined);
               return;
