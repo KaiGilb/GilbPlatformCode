@@ -13317,12 +13317,30 @@ export function enqueuePush(dir, e, now, beforeRename) {
     writePushQueue(dir, fresh, beforeRename);
     return fresh;
 }
-/** Writes down a try that did not push: one more attempt, its outcome class and when the next try is due. Null (nothing written) when the queue no longer holds that commit: a newer one took its place while the push ran. */
+/**
+ * Writes down a try: one more attempt, the outcome class and when the next try is due. Null (nothing written) when the queue no longer holds that commit: a newer one took its place while the push ran.
+ * The worker calls it BEFORE a try starts (with the entry's own `lastCode`, which is null for a commit not tried yet), so a bridge that dies in the middle of a try has still counted it.
+ * `code` null keeps "no outcome known".
+ */
 export function markAttempt(dir, a) {
     const old = readPushQueue(dir).entry;
     if (!old || old.sha !== a.sha)
         return null;
     const next = pushQueueEntryOf({ ...old, attempts: old.attempts + 1, lastCode: a.code, nextAttemptAt: Math.floor(a.nextAttemptAt) });
+    if (!next)
+        throw new Error("This is not an attempt the bridge can write down.");
+    writePushQueue(dir, next);
+    return next;
+}
+/**
+ * Writes down how a try that markAttempt already counted ended: the outcome class and when the next try is due, with NO new attempt. `attempts` puts the count back to a number
+ * (a refusal that is not a failed try, and a try the bridge itself ended at close). Null (nothing written) when the queue no longer holds that commit.
+ */
+export function settleAttempt(dir, a) {
+    const old = readPushQueue(dir).entry;
+    if (!old || old.sha !== a.sha)
+        return null;
+    const next = pushQueueEntryOf({ ...old, attempts: a.attempts ?? old.attempts, lastCode: a.code, nextAttemptAt: Math.floor(a.nextAttemptAt) });
     if (!next)
         throw new Error("This is not an attempt the bridge can write down.");
     writePushQueue(dir, next);
@@ -19512,7 +19530,7 @@ export function createBridge(opts = {}) {
         }
         // --- The repository: the token's, the link's and the queued commit's must be one (repoGuard is the only compare) ---
         if (!repoGuard({ repoId: link.repoId }, { id: held.repoId }).ok || !repoGuard({ repoId: entry.repoId }, { id: held.repoId }).ok) {
-            markAttempt(p.dir, { sha: entry.sha, code: "link-broken", nextAttemptAt: now() });
+            settleAttempt(p.dir, { sha: entry.sha, code: "link-broken", nextAttemptAt: now(), attempts: entry.attempts + 1 });
             pushBreakLink(p, link, "link-broken");
             log(`git push in ${name}: the token, the link and the waiting commit do not name one repository; nothing was pushed`);
             pushTell(p, "git_push_error", { sha: entry.sha, reason: "link-broken", retry: false });
@@ -19528,6 +19546,15 @@ export function createBridge(opts = {}) {
             return;
         }
         st.stop = null;
+        // --- The try is counted BEFORE it starts. WHY: a bridge that is killed in the middle of a try would otherwise leave the count as it was, and a push that kills its bridge every time would never back off. ---
+        // The wait written now is the one the next try gets if this one never ends; the end of the try writes the real one.
+        const counted = markAttempt(p.dir, { sha: entry.sha, code: entry.lastCode, nextAttemptAt: now() + pushBackoffMs(entry.attempts + 1, opts.push?.rand) });
+        // A newer commit took the queue's place since it was read: that one is pushed by the run that follows.
+        if (!counted) {
+            st.again = true;
+            return;
+        }
+        const attempts = counted.attempts;
         // --- Push. The whole run ends well before the token does: the store gives a token only with 5 minutes left, and the run has PUSH_RUN_MAX_MS. ---
         st.pushing = true;
         let r;
@@ -19547,10 +19574,11 @@ export function createBridge(opts = {}) {
         finally {
             st.pushing = false;
         }
-        // The bridge is closing and ended the git itself: that is no answer of GitHub. The queue stays as it is, for the next start.
-        if (pushClosed)
+        // The bridge is closing and ended the git itself: that is no answer of GitHub, so the try is not counted. The queue is as it was, for the next start.
+        if (pushClosed) {
+            settleAttempt(p.dir, { sha: entry.sha, code: entry.lastCode, nextAttemptAt: entry.nextAttemptAt, attempts: entry.attempts });
             return;
-        const attempts = entry.attempts + 1;
+        }
         const logRow = (outcome, branch) => {
             try {
                 appendPushLog(p.dir, { at: Math.max(0, Math.floor(now())), sha: entry.sha, outcome, ...(branch !== undefined ? { branch } : {}), ms: Math.max(0, Math.floor(r.ms)), attempts });
@@ -19578,11 +19606,13 @@ export function createBridge(opts = {}) {
             pushWire.tokens.drop(p.dir);
             if (!st.authRefused) {
                 st.authRefused = true;
+                // Not a failed try: the count goes back to what it was, and the commit is due at once when the new token comes.
+                settleAttempt(p.dir, { sha: entry.sha, code: entry.lastCode, nextAttemptAt: now(), attempts: entry.attempts });
                 pushTell(p, "git_push_error", { sha: entry.sha, reason: "auth", retry: true });
                 pushAsk(p, { force: true });
                 return;
             }
-            markAttempt(p.dir, { sha: entry.sha, code: "auth", nextAttemptAt: now() });
+            settleAttempt(p.dir, { sha: entry.sha, code: "auth", nextAttemptAt: now() });
             pushBreakLink(p, link, "auth");
             pushTell(p, "git_push_error", { sha: entry.sha, reason: "auth", retry: false });
             return;
@@ -19590,13 +19620,13 @@ export function createBridge(opts = {}) {
         // --- The network, a time limit, a busy server: the same push is tried again after a growing wait ---
         if (r.retry) {
             const next = now() + pushBackoffMs(attempts, opts.push?.rand);
-            markAttempt(p.dir, { sha: entry.sha, code: r.code, nextAttemptAt: next });
+            settleAttempt(p.dir, { sha: entry.sha, code: r.code, nextAttemptAt: next });
             pushWait(p, st, next);
             pushTell(p, "git_push_error", { sha: entry.sha, reason: r.code, retry: true, nextAttemptAt: new Date(next).toISOString() });
             return;
         }
         // --- A refusal a retry cannot fix: the link is marked broken with its class. The queue is kept; a token for the same repository links again and gives one try. ---
-        markAttempt(p.dir, { sha: entry.sha, code: r.code, nextAttemptAt: now() });
+        settleAttempt(p.dir, { sha: entry.sha, code: r.code, nextAttemptAt: now() });
         pushBreakLink(p, link, r.code);
         pushTell(p, "git_push_error", { sha: entry.sha, reason: r.code, retry: false });
     }

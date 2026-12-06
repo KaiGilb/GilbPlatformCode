@@ -508,6 +508,33 @@ describe("what the worker does with each outcome class (stand-in git, LEAD words
     expect(await g.status()).toMatchObject({ state: "pushed", error: null });
   });
 
+  // Spec: Step.PushGitHub.4b3.P2 — the count is reset by a push that goes through: tries before it are counted (the log row says which try it was), and the next commit starts at 0.
+  it("a push that goes through resets the count: the next commit is tried from 0", async () => {
+    await start();
+    g.run = (c, n) => (n === 1 ? WORDS.down503() : WORDS.pushed(c));
+    expect((await g.postToken()).status).toBe(204);
+    const a = await g.save("a.txt");
+    await g.until("pushed");
+    expect(g.pushLog().map((row) => [row.outcome, row.attempts])).toEqual([["network", 1], ["pushed", 2]]);
+    expect(g.queue()).toBeNull();
+    // The queue holds the next commit with a count of 0 until it is tried, and its first push is try 1.
+    let letGo;
+    const gate = new Promise((r) => (letGo = r));
+    g.release = () => letGo();
+    g.run = async (c) => {
+      await gate;
+      return WORDS.pushed(c);
+    };
+    const b = await g.save("b.txt");
+    expect(b.saved.commit).not.toBe(a.saved.commit);
+    await vi.waitFor(() => expect(calls).toHaveLength(3), { timeout: 30000, interval: 20 });
+    // While the try runs it is already counted.
+    expect(g.queue()).toMatchObject({ sha: b.saved.commit, attempts: 1 });
+    letGo();
+    await vi.waitFor(() => expect(g.pushLog().at(-1)).toMatchObject({ sha: b.saved.commit, outcome: "pushed", attempts: 1 }), { timeout: 30000, interval: 40 });
+    expect(g.queue()).toBeNull();
+  });
+
   // Spec: P.Push.Reliability (PR4b-2 D.6) — a refusal by the remote's own rule (REAL words of a real git) stops the link with its class; nothing retries.
   it("a refusal by the remote's own check stops with reason rejected", async () => {
     await start();
@@ -779,7 +806,9 @@ describe("a bridge killed in the middle of a push (a real process)", () => {
   const gone = (kid) => new Promise((resolve) => (kid.exitCode !== null || kid.signalCode !== null ? resolve() : kid.once("exit", () => resolve())));
 
   // Spec: P.Queue.NoLoss / P.Rel.NoCorruption (PR4b-2 D.4, D.8; test 10) — the bridge is killed while its git push waits in the remote's check. After a new start the commit
-  // still waits (queued, needs a token); with a token it is pushed once, both repositories pass fsck, and the token is in no file and no output of either process.
+  // still waits (retrying, needs a token); with a token it is pushed once, both repositories pass fsck, and the token is in no file and no output of either process.
+  // Spec: Step.PushGitHub.4b3.P2 — the try is counted before it starts: after a kill in the middle of a try the entry's attempt count is 1, not 0, and the wait of the
+  // first backoff is already written. (PR4b-3 changed two lines of this test: the count after the kill, 0 to 1, and the state of the new start, "queued" to "retrying".)
   it("after a kill mid-push and a new start the commit still waits, and one token later it is on the remote", async () => {
     const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "push-kill-")));
     extraDirs.push(dir);
@@ -839,12 +868,13 @@ describe("a bridge killed in the middle of a push (a real process)", () => {
     // end a child together with its parent (a LEAD from memory of how Node starts children there, not measured), and then nothing is left to write the mark.
     if (!win) await vi.waitFor(() => expect(fs.existsSync(path.join(gate, "ended"))).toBe(true), { timeout: 60000, interval: 50 });
     expect(refOf(remote.bare, "refs/heads/main")).toBeNull();
-    // The waiting commit is still on disk, untouched by the kill.
-    expect(B.readPushQueue(pushDir).entry).toMatchObject({ sha, attempts: 0 });
+    // The waiting commit is still on disk, and the try the kill ended is counted.
+    expect(B.readPushQueue(pushDir).entry).toMatchObject({ sha, attempts: 1, lastCode: null });
+    expect(B.readPushQueue(pushDir).entry.nextAttemptAt).toBeGreaterThan(Date.now() - 60_000);
 
-    // --- Second process, same state folder: the commit waits and a token is needed ---
+    // --- Second process, same state folder: the commit waits (one try counted) and a token is needed ---
     const two = await startChild(o, output);
-    expect(await two.status()).toMatchObject({ state: "queued", needsToken: true, tokenHeld: false });
+    expect(await two.status()).toMatchObject({ state: "retrying", needsToken: true, tokenHeld: false });
     expect((await two.req("POST", "/v1/git/push/token", token())).status).toBe(204);
     await vi.waitFor(async () => expect((await two.status()).state).toBe("pushed"), { timeout: 60000, interval: 50 });
     expect(refOf(remote.bare, "refs/heads/main")).toBe(sha);
