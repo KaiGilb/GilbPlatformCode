@@ -90,11 +90,19 @@ export const BRAVE_LAST_STEP_ITEM = "Go back to this tab. You can now pair.";
 export const BRAVE_LAST_STEP_CHECK = "Go back to this tab and click Check again.";
 
 const SAFARI_WINDOW_SENTENCE = "In Safari, Claude Code works through a small bridge window that you open in step 3. Keep it open while you chat; you can minimise it.";
-export const RELAY_OFFER =
-  "Safari only reaches the bridge through a small window. Open it, then keep it open while you chat (you can minimise it). If the window says it cannot connect, check the bridge is running: paste the Option Always On command from step 2 again.";
+export const RELAY_STEP_TEXT = "Safari reaches the bridge only through a small window. Press the button, then keep the window open while you chat (you can minimise it).";
+export const RELAY_STEP_CHECK = "If the window says it cannot connect, check the bridge is running: paste the Option Always On command from step 2 again.";
+export const RELAY_OPEN_LINE = "The bridge window is open.";
 export const RELAY_BAR_TEXT = "Safari needs the bridge window for Claude Code.";
 export const RELAY_FAILED =
   "The bridge window did not open. If Safari blocked it, allow pop-ups for this site (Safari › Settings for This Website › Pop-up Windows › Allow) and try again. If it opened but stayed empty, your bridge is older: run the Option Always On command in step 2 again to update it.";
+
+/** The characters a pairing code is made of (the bridge's own alphabet: no 0, 1, I, O). */
+const PAIRING_CODE_ALPHABET = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/;
+/** True when the text is a whole pairing code: 6 characters of the alphabet once spaces and dashes are dropped. */
+export function isPairingCode(text: string): boolean {
+  return PAIRING_CODE_ALPHABET.test(text.toUpperCase().replace(/[\s-]/g, ""));
+}
 
 /** "A", "A and B", "A, B and C". */
 function listWords(words: readonly string[]): string {
@@ -235,11 +243,11 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
   };
 
   const pair = useCallback(async () => {
-    if (pairing || !pairCode.trim()) return;
+    if (pairing || !isPairingCode(pairCode)) return;
     setError(null);
     setPairing(true);
     try {
-      const readback = await client.pair(pairCode);
+      const readback = await client.pair(pairCode.replace(/\s/g, ""));
       setPairCode("");
       setBridgeUp(true);
       onConnected(readback);
@@ -318,19 +326,6 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
           </p>
         ) : null}
         {bridgeUp === false && !isRelay && isBrave ? <BraveSteps last={BRAVE_LAST_STEP_CHECK} /> : null}
-        {bridgeUp === false && isRelay ? (
-          <div className="gcc-note" data-testid="claude-code-relay">
-            <p className="gcc-text">{RELAY_OFFER}</p>
-            <Button type="button" variant="ghost" onClick={openWindow} disabled={relay === "opening"} data-testid="claude-code-relay-open">
-              {relay === "opening" ? "Opening…" : "Open bridge window"}
-            </Button>
-            {relayFailed ? (
-              <p className="gcc-error" role="alert" data-testid="claude-code-relay-failed">
-                {RELAY_FAILED}
-              </p>
-            ) : null}
-          </div>
-        ) : null}
         {/* The field and Pair are always there, whatever the bridge check said: a check can run
             before the bridge is up, and hiding the field then left the person stuck (Kai, 2026-11-04).
             If the bridge really is down, Pair fails with status 0 and the hint comes back. */}
@@ -342,19 +337,22 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
           }}
         >
           <label className="gcc-sr-only" htmlFor={codeId}>
-            Code from the bridge terminal
+            Pairing code
           </label>
           <input
             id={codeId}
-            className="gcc-input"
+            className="gcc-input gcc-input--code"
             value={pairCode}
-            onChange={(e) => setPairCode(e.target.value)}
-            placeholder="Code from the terminal"
-            autoComplete="off"
+            onChange={(e) => setPairCode(e.target.value.toUpperCase())}
+            placeholder="ABC-DEF"
+            maxLength={9}
+            inputMode="text"
+            autoCapitalize="characters"
+            autoComplete="one-time-code"
             spellCheck={false}
             disabled={pairing}
           />
-          <Button type="submit" disabled={pairing || !pairCode.trim()}>
+          <Button type="submit" disabled={pairing || !isPairingCode(pairCode)}>
             Pair
           </Button>
           {bridgeUp === false ? (
@@ -366,26 +364,56 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
       </div>
     );
 
+  const windowStep = section(
+    "window",
+    "3 · Open the bridge window",
+    <div data-testid="claude-code-relay">
+      {relay === "open" ? (
+        <p className="gcc-text" data-testid="claude-code-relay-is-open">
+          {RELAY_OPEN_LINE}
+        </p>
+      ) : (
+        <>
+          <p className="gcc-text">{RELAY_STEP_TEXT}</p>
+          <p className="gcc-text">{RELAY_STEP_CHECK}</p>
+          <Button type="button" onClick={openWindow} disabled={relay === "opening"} data-testid="claude-code-relay-open">
+            {relay === "opening" ? "Opening…" : "Open bridge window"}
+          </Button>
+          {relayFailed ? (
+            <p className="gcc-error" role="alert" data-testid="claude-code-relay-failed">
+              {RELAY_FAILED}
+            </p>
+          ) : null}
+        </>
+      )}
+    </div>,
+  );
+  const codeTitle = `${isRelay ? 4 : 3} · Enter your pairing code`;
+
   const sectionThree =
     system === "linux"
       ? section(
           "code",
-          "3 · Enter your pairing code",
+          codeTitle,
           <>
-            <p className="gcc-text">The code is shown in the terminal window.</p>
+            {stage === "code" ? <p className="gcc-text">The code is shown in the terminal window.</p> : null}
             {codeEntry}
           </>,
         )
       : section(
           "code",
-          "3 · Enter your pairing code",
+          codeTitle,
           <>
-            <p className="gcc-text">Option Always On: get your code by pasting this in {T}.</p>
-            {cmdBox({ text: win ? commands.windows.code : commands.code, testId: "claude-code-code-command", copyLabel: "Copy code command", copiedFlag: copiedCode, onCopied: () => setCopiedCode(true) })}
-            <p className="gcc-note" data-testid="claude-code-node-note">
-              {win ? "Type it exactly, starting with node." : 'Type it exactly, starting with node. Without node your Mac answers "Permission denied".'}
-            </p>
-            <p className="gcc-text">Option One Session: the code is shown in the {T} window.</p>
+            {stage === "code" ? (
+              <>
+                <p className="gcc-text">Option Always On: get your code by pasting this in {T}.</p>
+                {cmdBox({ text: win ? commands.windows.code : commands.code, testId: "claude-code-code-command", copyLabel: "Copy code command", copiedFlag: copiedCode, onCopied: () => setCopiedCode(true) })}
+                <p className="gcc-note" data-testid="claude-code-node-note">
+                  {win ? "Type it exactly, starting with node." : 'Type it exactly, starting with node. Without node your Mac answers "Permission denied".'}
+                </p>
+                <p className="gcc-text">Option One Session: the code is shown in the {T} window.</p>
+              </>
+            ) : null}
             {codeEntry}
           </>,
         );
@@ -531,6 +559,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
     stage === "code" ? (
       <>
         {win ? windowsEarly : null}
+        {isRelay ? windowStep : null}
         {sectionThree}
       </>
     ) : (
@@ -538,6 +567,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
         {win ? windowsEarly : null}
         {sectionOne}
         {system === "linux" ? sectionTwoLinux : sectionTwoMac}
+        {isRelay ? windowStep : null}
         {sectionThree}
       </>
     );
