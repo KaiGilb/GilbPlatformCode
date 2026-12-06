@@ -412,6 +412,54 @@ describe("a job that dies is reported with its reason", () => {
   }, 30000);
 
   // Spec: Background job runtime — A8: only while work was running; a death with nothing running, and a Stop, are not reported as a died agent.
+  // BR3 (0.5.8): "stopped" is not "died". A task that something stopped (the agent, or the CLI's own time limit) did not crash: bg_died says `stopped: true`
+  // and never says "ended with status"; failed and killed are unchanged (no `stopped` field, the old wording).
+  it("T2-9S status stopped gives stopped:true and 'The background task was stopped.'; the CLI's own line still wins; failed is unchanged", async () => {
+    await start({ env: { FAKE_STREAM_FIRST: "bg" } });
+    let t = await startTurn();
+    await until(() => t.of("bg_status").length > 0);
+    ctl({ cmd: "emit", lines: ["task_notification_stopped", "background_tasks_changed_empty"] });
+    await until(() => t.of("bg_died").length === 1);
+    expect(t.of("bg_died")[0].data).toMatchObject({ taskId: AGENT_ID, description: AGENT_DESCRIPTION, stopped: true, reason: "The background task was stopped." });
+    expect(t.of("bg_died")[0].data.reason).not.toMatch(/ended with status|died/i);
+    for (const o of opened.splice(0)) o.abort();
+    await bridge.close();
+    await removeTestDir(dir);
+
+    // with the CLI's own explanation the line is the reason, and it is still a stop
+    await start({ env: { FAKE_STREAM_FIRST: "bg" } });
+    t = await startTurn();
+    await until(() => t.of("bg_status").length > 0);
+    ctl({ cmd: "stderr", text: STOPPING_LINE });
+    ctl({ cmd: "emit", lines: ["task_notification_stopped", "background_tasks_changed_empty"] });
+    await until(() => t.of("bg_died").length === 1);
+    expect(t.of("bg_died")[0].data).toMatchObject({ taskId: AGENT_ID, stopped: true, reason: STOPPING_LINE });
+    for (const o of opened.splice(0)) o.abort();
+    await bridge.close();
+    await removeTestDir(dir);
+
+    // failed: no `stopped` field, the old wording
+    await start({ env: { FAKE_STREAM_FIRST: "bg" } });
+    t = await startTurn();
+    await until(() => t.of("bg_status").length > 0);
+    ctl({ cmd: "emit", lines: ["task_notification_failed", "background_tasks_changed_empty"] });
+    await until(() => t.of("bg_died").length === 1);
+    expect(t.of("bg_died")[0].data.reason).toBe('The background task ended with status "failed".');
+    expect(t.of("bg_died")[0].data).not.toHaveProperty("stopped");
+    for (const o of opened.splice(0)) o.abort();
+    await bridge.close();
+    await removeTestDir(dir);
+
+    // killed: the same
+    await start({ env: { FAKE_STREAM_FIRST: "bg" } });
+    t = await startTurn();
+    await until(() => t.of("bg_status").length > 0);
+    ctl({ cmd: "emit", lines: ["task_notification_killed", "background_tasks_changed_empty"] });
+    await until(() => t.of("bg_died").length === 1);
+    expect(t.of("bg_died")[0].data.reason).toBe('The background task ended with status "killed".');
+    expect(t.of("bg_died")[0].data).not.toHaveProperty("stopped");
+  }, 30000);
+
   it("T2-9 no bg_died when nothing ran in the background, and none after Stop", async () => {
     await start({});
     let t = await startTurn();

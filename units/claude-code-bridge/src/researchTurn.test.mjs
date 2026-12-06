@@ -465,6 +465,24 @@ describe("the web turn's process", () => {
   });
 });
 
+describe("a research turn that names its own model (0.5.9)", () => {
+  it("its own model wins over the parent's (--model haiku under a sonnet parent); a bad model is a 400 and nothing starts", async () => {
+    await start({ env: webEnv });
+    const secret = await pair();
+    const parent = await openParent(secret, { model: "sonnet" });
+    const { reply } = await researchCall(parent, GOOD, true);
+    void reply;
+    await until(() => evs(parent, "tool_request").length > 0, "the call");
+    const callId = evs(parent, "tool_request")[0].id;
+    const bad = await fetch(`${base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify(hopBody(parent, callId, { prompt: flow([]), model: "nope" })) });
+    expect([bad.status, await bad.json()]).toEqual([400, { error: "That model is not allowed." }]);
+    expect(webRuns()).toHaveLength(0);
+    const web = await openTurn(secret, hopBody(parent, callId, { prompt: flow([]), model: "haiku" }));
+    await web.done;
+    expect(flagValue(webRuns()[0].argv, "--model")).toBe("haiku");
+  });
+});
+
 describe("the start check", () => {
   const STOP = "The web search could not start safely, so it was stopped.";
   const cases = [
