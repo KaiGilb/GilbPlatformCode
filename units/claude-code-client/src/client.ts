@@ -505,13 +505,16 @@ export type ClaudeCodeStreamEvent =
 
 /**
  * The bridge's local git save after a code turn that changed files (bridge 0.3.22). `commit` is the 40-hex commit, or null when
- * only flagged files changed. `skipped` are files the secret scan kept out (left on disk). `pushed` is "no-link" (nothing is pushed yet).
+ * only flagged files changed. `skipped` are files the secret scan kept out (left on disk). `pushed` is what the bridge says of the push of this save
+ * (bridge 0.8.2, bridge.ts pushAfterSave): "no-link" (the project is not linked), "queued" (a commit waits), "pushing" (a push runs), "pushed" (nothing waits).
  */
+export type GitSavedPush = "no-link" | "queued" | "pushing" | "pushed";
+const GIT_SAVED_PUSH: readonly string[] = ["no-link", "queued", "pushing", "pushed"];
 export interface GitSaved {
   commit: string | null;
   files: string[];
   skipped: { path: string; reason: string }[];
-  pushed: "no-link";
+  pushed: GitSavedPush;
   /** Lock files the bridge removed before this save because its own record proved its own killed git left them (bridge 0.3.22). */
   recovered?: string[];
   /** True for the save of changes made outside the chat, which the bridge makes before the turn runs (bridge 0.3.22). */
@@ -580,8 +583,10 @@ function codeStreamEvent(name: string, d: Record<string, unknown>): ClaudeCodeSt
     return { event: "files_changed", data: { added: d.added, changed: d.changed, removed: d.removed, addedCount: d.addedCount, changedCount: d.changedCount, removedCount: d.removedCount, truncated: d.truncated } };
   }
   if (name === "approval_request" && isStr(d.id) && d.id !== "" && isStr(d.tool) && TOOL_NAME_OK.test(d.tool) && isStr(d.summary) && d.summary.length <= APPROVAL_SUMMARY_MAX && !(isStr(d.detail) && d.detail.length > APPROVAL_DETAIL_MAX) && !(isStr(d.notice) && d.notice.length > APPROVAL_NOTICE_MAX)) return { event: "approval_request", data: { id: d.id, tool: d.tool, summary: d.summary, ...(isStr(d.detail) && d.detail !== "" ? { detail: d.detail } : {}), ...(isStr(d.notice) && d.notice !== "" ? { notice: d.notice } : {}), ...(approvalScopes(d.scopes) ? { scopes: approvalScopes(d.scopes)! } : {}) } };
-  if (name === "git_saved" && (d.commit === null || (isStr(d.commit) && /^[0-9a-f]{40,64}$/.test(d.commit))) && isStrList(d.files) && Array.isArray(d.skipped) && d.skipped.every((x) => !!x && typeof x === "object" && isStr((x as { path?: unknown }).path) && isStr((x as { reason?: unknown }).reason)) && d.pushed === "no-link") {
-    return { event: "git_saved", data: { commit: d.commit as string | null, files: d.files, skipped: (d.skipped as { path: string; reason: string }[]).map((x) => ({ path: x.path, reason: x.reason })), pushed: "no-link", ...(isStrList(d.recovered) && d.recovered.length > 0 ? { recovered: d.recovered } : {}), ...(d.outside === true ? { outside: true as const } : {}) } };
+  if (name === "git_saved" && (d.commit === null || (isStr(d.commit) && /^[0-9a-f]{40,64}$/.test(d.commit))) && isStrList(d.files) && Array.isArray(d.skipped) && d.skipped.every((x) => !!x && typeof x === "object" && isStr((x as { path?: unknown }).path) && isStr((x as { reason?: unknown }).reason))) {
+    // WHY "queued" for a word this client does not know: it claims nothing is on GitHub, so it can never overstate. "pushed" would, and "no-link" would hide a link.
+    const pushed: GitSavedPush = isStr(d.pushed) && GIT_SAVED_PUSH.includes(d.pushed) ? (d.pushed as GitSavedPush) : "queued";
+    return { event: "git_saved", data: { commit: d.commit as string | null, files: d.files, skipped: (d.skipped as { path: string; reason: string }[]).map((x) => ({ path: x.path, reason: x.reason })), pushed, ...(isStrList(d.recovered) && d.recovered.length > 0 ? { recovered: d.recovered } : {}), ...(d.outside === true ? { outside: true as const } : {}) } };
   }
   if (name === "git_error" && isStr(d.reason)) return { event: "git_error", data: { reason: d.reason, ...(d.outside === true ? { outside: true as const } : {}) } };
   if (name === "approval_done" && isStr(d.id) && typeof d.allow === "boolean") return { event: "approval_done", data: { id: d.id, allow: d.allow, ...(isStr(d.scope) && APPROVAL_SCOPES.includes(d.scope) ? { scope: d.scope as ApprovalScope } : {}) } };
