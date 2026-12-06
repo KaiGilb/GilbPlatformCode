@@ -14,7 +14,7 @@ import { readJsonLines } from "./testJsonLines.mjs";
 // A namespace import: a helper that does not exist yet is then a failing test, not a failed import of the whole file.
 import * as B from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
-import { plainGit } from "./gitTestKit.mjs";
+import { fsckOk, plainGit } from "./gitTestKit.mjs";
 
 const win = process.platform === "win32";
 // No known token shape on purpose: the save's secret scrubber would catch a known shape by itself, and these tests must show the push's own care.
@@ -1018,5 +1018,27 @@ describe("pushOnce with a whole-run limit (deadlineAt)", () => {
     expect(wall).toBeGreaterThanOrEqual(1000);
     expect(wall).toBeLessThan(20_000);
     expect(fx.remoteRefs()).toEqual([]);
+  });
+});
+
+describe("a try that the deadline stopped after the remote took the commit", () => {
+  // Spec: Step.PushGitHub.4b3.P1 — the deadline stops a try after the remote already took the commit (real git, a post-receive hook that outlasts the run): the answer is "deadline",
+  // and the next try reports pushed, to main, and does not fail on "already there".
+  it("the next try after a deadline that came too late reports pushed to main", async () => {
+    const fx = fixture();
+    const a = fx.commit("a.txt");
+    // The ref is updated BEFORE post-receive runs, and the pushing git waits for the hook to end. So the remote has the commit when the run's time is up.
+    fs.writeFileSync(path.join(fx.bare, "hooks", "post-receive"), "#!/bin/sh\nsleep 20\n", { mode: 0o755 });
+    const first = await fx.push(a, { deadlineAt: Date.now() + 3_000, minStartMs: 500 });
+    expect(first).toMatchObject({ pushed: false, code: "network", retry: true, deadline: true, tries: 1 });
+    // The remote took it all the same.
+    expect(fx.remoteRef("main")).toBe(a);
+    // The next try: git says the ref is up to date (REAL words: "=\t<sha>:refs/heads/main\t[up to date]", exit 0), and that is a push that went through, on main.
+    const second = await fx.push(a, {});
+    expect(second).toMatchObject({ pushed: true, branch: "main", tries: 1 });
+    expect(fx.ends.at(-1).stdout).toMatch(/^=\t[0-9a-f]{40}:refs\/heads\/main\t\[up to date\]$/m);
+    expect(fx.remoteRefs()).toEqual(["refs/heads/main"]);
+    expect(fx.remoteRef("main")).toBe(a);
+    expect(fsckOk(fx.bare)).toBe(true);
   });
 });
