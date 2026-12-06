@@ -6679,6 +6679,18 @@ export function pushRemoteUrl(fullName: string, base: string = PUSH_REMOTE_BASE)
   return `${base.replace(/\/+$/, "")}/${fullName}.git`;
 }
 
+/** The only http URL a TEST may push to: this computer's own address, a port, and the repository's path. */
+const PUSH_LOOPBACK_HTTP_URL = /^http:\/\/127\.0\.0\.1:\d{1,5}\/[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}\.git$/;
+/**
+ * TEST-ONLY. The URL of a push to a local http server (a stand-in for GitHub's https, see pushOnce's `remoteHttpBase`): `<base>/<owner>/<name>.git`, where base is `http://127.0.0.1:<port>`.
+ * The name is judged by pushRemoteUrl's own rule. This is not a second way to widen the real address rule: pushRemoteUrl still takes https://github.com and a file: test folder only.
+ */
+export function pushRemoteLoopbackHttpUrl(fullName: string, base: string): string {
+  pushRemoteUrl(fullName);
+  if (typeof base !== "string" || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(base)) throw new Error("The push base is neither GitHub nor a local test folder.");
+  return `${base}/${fullName}.git`;
+}
+
 /**
  * What the push child keeps of the bridge's environment, and nothing else (so no GIT_TRACE*, GIT_CURL_VERBOSE, GIT_SSH*, SSH_AUTH_SOCK, askpass, proxy or secret of the parent reaches it).
  * WHY no HOME and no USERPROFILE here (PR4a kept both): they name the person's home, and git's https helper (curl) reads `.netrc` from there, so a login the person keeps for
@@ -6729,10 +6741,13 @@ export interface PushChildEnvOptions {
   nul?: string | undefined;
   /** A place that holds no hook (gitNoHooksPath). Needed on win32. */
   hooksPath?: string | undefined;
+  /** TEST-ONLY: the URL may be http://127.0.0.1:<port>/... (pushOnce's `remoteHttpBase`). Never set by the bridge's own calls. */
+  allowLoopbackHttp?: boolean | undefined;
 }
 /** The config the push child gets through GIT_CONFIG_COUNT, in order. The first entry is the only place the token is. */
-export function pushChildConfig(o: { token: string; remoteUrl: string; hooksPath: string }): [string, string][] {
-  const scheme = /^(https|file):\/\//.exec(o.remoteUrl)?.[1];
+export function pushChildConfig(o: { token: string; remoteUrl: string; hooksPath: string; allowLoopbackHttp?: boolean | undefined }): [string, string][] {
+  // TEST-ONLY `allowLoopbackHttp`: plain http, and only to this computer's own address and a port (pushOnce's `remoteHttpBase`). Nothing else ever gets http.
+  const scheme = /^(https|file):\/\//.exec(o.remoteUrl)?.[1] ?? (o.allowLoopbackHttp === true && PUSH_LOOPBACK_HTTP_URL.test(o.remoteUrl) ? "http" : undefined);
   if (!scheme) throw new Error("The push URL is neither https nor a local test folder.");
   return [
     // Bound to this one URL: git sends the header only to requests under it, so no other host ever sees it. Basic with the user x-access-token is how GitHub takes an installation token over git's https.
@@ -6778,7 +6793,7 @@ export function pushChildEnv(o: PushChildEnvOptions): NodeJS.ProcessEnv {
     const v = o.proxy?.[name];
     if (typeof v === "string" && v !== "") out[name] = v;
   }
-  const config = pushChildConfig({ token: o.token, remoteUrl: o.remoteUrl, hooksPath });
+  const config = pushChildConfig({ token: o.token, remoteUrl: o.remoteUrl, hooksPath, allowLoopbackHttp: o.allowLoopbackHttp });
   Object.assign(out, {
     // Every place git and curl look for the person's own settings and logins now leads to the bridge's empty folder.
     HOME: o.home,
@@ -6972,6 +6987,8 @@ export interface PushOnceOptions {
   now?: (() => number) | undefined;
   /** TEST-ONLY: a file: URL of a folder that holds <owner>/<name>.git bare repos. The bridge's own calls never pass it, and nothing in a request reaches it. */
   remoteBase?: string | undefined;
+  /** TEST-ONLY: `http://127.0.0.1:<port>`, a local http server that stands in for GitHub's https (it asks for Basic auth like GitHub). Instead of `remoteBase`, never with it. Only a test passes it. */
+  remoteHttpBase?: string | undefined;
   /** TEST-ONLY: stands in for runPushGit (a test records the calls, or answers with recorded words). */
   run?: PushRun | undefined;
   /** The bridge's environment (default: its own). Only the allowlist of pushChildEnv is passed on. */
@@ -7034,7 +7051,8 @@ export async function pushOnce(o: PushOnceOptions): Promise<PushResult> {
     if (!Number.isSafeInteger(o.repo?.id) || o.repo.id <= 0) return fail("link-broken", "The linked repository has no usable id.");
     let url: string;
     try {
-      url = pushRemoteUrl(o.repo.fullName, o.remoteBase);
+      if (o.remoteHttpBase !== undefined && o.remoteBase !== undefined) throw new Error("A push has one test remote, not two.");
+      url = o.remoteHttpBase !== undefined ? pushRemoteLoopbackHttpUrl(o.repo.fullName, o.remoteHttpBase) : pushRemoteUrl(o.repo.fullName, o.remoteBase);
     } catch (e) {
       return fail("link-broken", (e as Error).message);
     }
@@ -7066,7 +7084,7 @@ export async function pushOnce(o: PushOnceOptions): Promise<PushResult> {
     // bridge's private folder that every call makes empty again, and a save that reads it at the same moment would see it cut. Here nothing else ever opens it.
     const nul = path.join(pushDir, "empty");
     fs.writeFileSync(nul, "", { mode: 0o600, flag: "wx" });
-    const env = pushChildEnv({ token: o.token, remoteUrl: url, parentEnv: byName ? withGitPath(env0, byName, process.platform) : env0, home: home.path, proxy: o.proxy, gitDir: pushDir, workTree: folder, objectDir: path.join(gitDir, "objects"), platform, nul, hooksPath: hooks.path });
+    const env = pushChildEnv({ token: o.token, remoteUrl: url, parentEnv: byName ? withGitPath(env0, byName, process.platform) : env0, home: home.path, proxy: o.proxy, gitDir: pushDir, workTree: folder, objectDir: path.join(gitDir, "objects"), platform, nul, hooksPath: hooks.path, allowLoopbackHttp: o.remoteHttpBase !== undefined });
     const hard = gitHardenedArgs(hooks.path, nul, nul);
     const run = o.run ?? runPushGit;
     const day = new Date(now()).toISOString().slice(0, 10);
@@ -8757,10 +8775,11 @@ export interface BridgeOptions {
   liveLog?: { maxEvents?: number; maxBytes?: number } | undefined;
   /**
    * TEST-ONLY: what a test changes of the GitHub push. `remoteBase`: a file: URL of a folder of bare repos, in place of GitHub (pushOnce's own test seam).
+   * `remoteHttpBase`: `http://127.0.0.1:<port>`, a local http server in place of GitHub, so the token travels the way it does to GitHub (a Basic header over http, not a file:).
    * `run`: stands in for the git runner. `rand`: the backoff's random part. `minStartMs`, `runMaxMs`: the whole-run limit's two numbers.
    * Only a test passes it: nothing in a request, the environment or the command line reaches it.
    */
-  push?: { remoteBase?: string | undefined; run?: PushRun | undefined; rand?: (() => number) | undefined; minStartMs?: number | undefined; runMaxMs?: number | undefined } | undefined;
+  push?: { remoteBase?: string | undefined; remoteHttpBase?: string | undefined; run?: PushRun | undefined; rand?: (() => number) | undefined; minStartMs?: number | undefined; runMaxMs?: number | undefined } | undefined;
   /** TEST-ONLY: replaces the process list (default: ps on macOS, /proc on Linux, PowerShell on Windows). */
   procList?: (() => Promise<ProcRow[] | null>) | undefined;
   /** TEST-ONLY: awaited right after the post-Allow scan, where a slow process list would leave a gap (a test switches to folder in it). */
@@ -13022,6 +13041,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         deadlineAt: Date.now() + (opts.push?.runMaxMs ?? PUSH_RUN_MAX_MS),
         ...(opts.push?.minStartMs !== undefined ? { minStartMs: opts.push.minStartMs } : {}),
         ...(opts.push?.remoteBase !== undefined ? { remoteBase: opts.push.remoteBase } : {}),
+        ...(opts.push?.remoteHttpBase !== undefined ? { remoteHttpBase: opts.push.remoteHttpBase } : {}),
         ...(opts.push?.run !== undefined ? { run: opts.push.run } : {}),
       });
     } finally {
