@@ -77,7 +77,7 @@ export function ClaudeCodeRelayButton({ client, Button = PlainButton, onOpened, 
   return (
     <div className="gcc-note" data-testid="claude-code-relay-bar">
       <p className="gcc-text">{RELAY_BAR_TEXT}</p>
-      <Button type="button" variant="ghost" onClick={openWindow} disabled={relay === "opening"} data-testid="claude-code-relay-bar-open">
+      <Button type="button" onClick={openWindow} disabled={relay === "opening"} data-testid="claude-code-relay-bar-open">
         {relay === "opening" ? "Opening…" : "Open bridge window"}
       </Button>
       {failed ? (
