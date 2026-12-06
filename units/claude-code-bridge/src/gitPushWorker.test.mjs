@@ -463,6 +463,31 @@ describe("what the worker does with each outcome class (stand-in git, LEAD words
     expect(JSON.stringify(t.events)).not.toMatch(/Authentication failed|returned error/);
   });
 
+  // Spec: Step.PushGitHub.4b3.P3 — at most one new token per try: 403, a new token, 403 again gives exactly ONE token request; the second refusal ends it (state "stopped", reason
+  // "auth": the link is marked broken with that class) and nothing is tried again, however long it waits.
+  it("403, a new token, 403 again: exactly one token request, then no further try", async () => {
+    await start();
+    const { saved } = await g.save("a.txt");
+    const t = await openTurn();
+    g.run = () => WORDS.auth403();
+    expect((await g.postToken()).status).toBe(204);
+    await t.until("git_push_error");
+    expect(t.of("git_push_error")[0]).toMatchObject({ reason: "auth", retry: true });
+    await vi.waitFor(() => expect(t.of("git_push_token_request")).toHaveLength(1), { timeout: 30000, interval: 20 });
+    // The page answers with a new token; the remote refuses it too.
+    expect((await g.postToken()).status).toBe(204);
+    await t.until("git_push_error", 2);
+    expect(t.of("git_push_error")[1]).toMatchObject({ reason: "auth", retry: false });
+    expect(await g.status()).toMatchObject({ state: "stopped", reason: "auth", tokenHeld: false, needsToken: false });
+    expect(g.link()).toMatchObject({ state: "broken", reason: "auth" });
+    // Time passes and the worker is kicked: no third try, no second request.
+    clock.skew += 10 * MIN;
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls).toHaveLength(2);
+    expect(t.of("git_push_token_request")).toHaveLength(1);
+    expect(g.queue()).toMatchObject({ sha: saved.commit, attempts: 1, lastCode: "auth" });
+  });
+
   // Spec: P.Push.Reliability (PR4b-2 D.6; test 13) — "repository not found" stops at once: link broken, token dropped, no wait, no request; the commit is kept.
   it("404: stops at once with no request and no retry; a new token for the same repository gives one try", async () => {
     await start();
