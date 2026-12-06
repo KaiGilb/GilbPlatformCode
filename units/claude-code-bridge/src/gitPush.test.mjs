@@ -160,20 +160,53 @@ describe("pushRemoteUrl: the only place a push address is made", () => {
 describe("pushChildEnv: a new environment from an allowlist", () => {
   const url = "https://github.com/octo/demo.git";
   const parent = { PATH: "/usr/bin:/bin", HOME: "/home/p", USERPROFILE: "/home/p", LANG: "nb_NO.UTF-8", GIT_TRACE: "1", GIT_TRACE_CURL: "/tmp/t", GIT_CURL_VERBOSE: "1", GIT_SSH_COMMAND: "ssh -i other", GIT_SSH: "/other", GIT_ASKPASS: "/other/askpass", SSH_ASKPASS: "/other/askpass", GIT_CONFIG_PARAMETERS: "'http.proxy=http://other'", GIT_SSL_NO_VERIFY: "1", SECRET_X: "s3cret", https_proxy: "http://other", HTTPS_PROXY: "http://other", ALL_PROXY: "http://other", XDG_CONFIG_HOME: "/other", LANGUAGE: "nb", NODE_OPTIONS: "--require /other.js", SystemRoot: "C:\\Windows" };
-  const make = (extra = {}) => B.pushChildEnv({ token: CANARY, remoteUrl: url, parentEnv: parent, gitDir: "/priv/pushgit-1", workTree: "/w/proj", objectDir: "/w/proj/.git/objects", platform: "linux", ...extra });
+  // PR4b-1: the child's home is the bridge's own empty folder, given by the caller (pushOnce makes it); the parent's HOME is never passed on.
+  const EMPTY_HOME = "/priv/push/k/home";
+  const make = (extra = {}) => B.pushChildEnv({ token: CANARY, remoteUrl: url, parentEnv: parent, home: EMPTY_HOME, gitDir: "/priv/pushgit-1", workTree: "/w/proj", objectDir: "/w/proj/.git/objects", platform: "linux", ...extra });
 
-  // Spec: Step.PushGitHub S.PushEnv — nothing of the parent but PATH, HOME/USERPROFILE and LANG reaches the push child.
-  it("keeps only the allowlist of the parent: tracing, ssh, askpass, proxy and secret variables are absent", () => {
+  // Spec: Step.PushGitHub S.PushEnv, P.Sec.CredentialIsolation — nothing of the parent but PATH and LANG reaches the push child; its home is the bridge's empty folder, not the person's.
+  it("keeps only the allowlist of the parent: tracing, ssh, askpass, proxy and secret variables are absent, and the home is the bridge's own", () => {
     const env = make();
-    for (const gone of ["GIT_TRACE", "GIT_TRACE_CURL", "GIT_CURL_VERBOSE", "GIT_SSH_COMMAND", "GIT_SSH", "SSH_ASKPASS", "GIT_CONFIG_PARAMETERS", "GIT_SSL_NO_VERIFY", "SECRET_X", "https_proxy", "HTTPS_PROXY", "ALL_PROXY", "XDG_CONFIG_HOME", "LANGUAGE", "NODE_OPTIONS", "SystemRoot"]) expect(env, gone).not.toHaveProperty(gone);
+    for (const gone of ["GIT_TRACE", "GIT_TRACE_CURL", "GIT_CURL_VERBOSE", "GIT_SSH_COMMAND", "GIT_SSH", "SSH_ASKPASS", "GIT_CONFIG_PARAMETERS", "GIT_SSL_NO_VERIFY", "SECRET_X", "https_proxy", "HTTPS_PROXY", "ALL_PROXY", "LANGUAGE", "NODE_OPTIONS", "SystemRoot"]) expect(env, gone).not.toHaveProperty(gone);
     expect(env.PATH).toBe("/usr/bin:/bin");
-    expect(env.HOME).toBe("/home/p");
-    expect(env.USERPROFILE).toBe("/home/p");
+    // Set, never left out: with HOME unset curl finds the real home (and its .netrc) by itself.
+    expect(env.HOME).toBe(EMPTY_HOME);
+    expect(env.USERPROFILE).toBe(EMPTY_HOME);
+    expect(env.XDG_CONFIG_HOME).toBe(EMPTY_HOME);
     expect(env.LANG).toBe("nb_NO.UTF-8");
+    // No value of the child names the person's home or a place the parent pointed git at.
+    for (const v of Object.values(env)) for (const bad of ["/home/p", "/other"]) expect(String(v).includes(bad), bad).toBe(false);
     // The whole list of names, so a new one cannot slip in unseen.
     expect(Object.keys(env).filter((k) => !/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(k)).sort()).toEqual(
-      ["GIT_ASKPASS", "GIT_ATTR_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_DIR", "GIT_NO_LAZY_FETCH", "GIT_NO_REPLACE_OBJECTS", "GIT_OBJECT_DIRECTORY", "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT", "GIT_WORK_TREE", "HOME", "LANG", "LC_ALL", "PATH", "USERPROFILE"].sort(),
+      ["GIT_ASKPASS", "GIT_ATTR_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_DIR", "GIT_NO_LAZY_FETCH", "GIT_NO_REPLACE_OBJECTS", "GIT_OBJECT_DIRECTORY", "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT", "GIT_WORK_TREE", "HOME", "LANG", "LC_ALL", "PATH", "USERPROFILE", "XDG_CONFIG_HOME"].sort(),
     );
+  });
+
+  // Spec: Step.PushGitHub S.PushEnv, P.Sec.CredentialIsolation — the four proxy names arrive only from what the bridge read at its start; HTTP_PROXY, ALL_PROXY and anything else do not.
+  it("passes HTTPS_PROXY, https_proxy, NO_PROXY and no_proxy from the start-time reading, and no other proxy name from anywhere", () => {
+    const atStart = { HTTPS_PROXY: "http://proxy.example.test:3128", https_proxy: "http://proxy.example.test:3129", NO_PROXY: "localhost", no_proxy: "127.0.0.1", HTTP_PROXY: "http://plain.example.test", http_proxy: "http://plain.example.test", ALL_PROXY: "socks5://all.example.test", all_proxy: "socks5://all.example.test", GIT_SSL_NO_VERIFY: "1", SSL_CERT_FILE: "/other/ca.pem", SECRET_X: "s3cret" };
+    // pushProxyEnv is the reading: exactly the four names, in a frozen object.
+    const read = B.pushProxyEnv(atStart);
+    expect(read).toEqual({ HTTPS_PROXY: "http://proxy.example.test:3128", https_proxy: "http://proxy.example.test:3129", NO_PROXY: "localhost", no_proxy: "127.0.0.1" });
+    expect(Object.isFrozen(read)).toBe(true);
+    const env = make({ proxy: read });
+    expect(env.HTTPS_PROXY).toBe("http://proxy.example.test:3128");
+    expect(env.https_proxy).toBe("http://proxy.example.test:3129");
+    expect(env.NO_PROXY).toBe("localhost");
+    expect(env.no_proxy).toBe("127.0.0.1");
+    // An object with more in it than pushProxyEnv gives (a caller's mistake) still passes the four names at most.
+    const wide = make({ proxy: atStart });
+    for (const e of [env, wide]) for (const gone of ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "GIT_SSL_NO_VERIFY", "SSL_CERT_FILE", "SECRET_X"]) expect(e, gone).not.toHaveProperty(gone);
+    // The parent's own proxy values (`parent` holds http://other for both spellings) are never the source.
+    expect(Object.values(env).some((v) => String(v).includes("http://other"))).toBe(false);
+    // An empty value and one with a line break are not proxy addresses.
+    expect(B.pushProxyEnv({ HTTPS_PROXY: "", NO_PROXY: "a\nb", https_proxy: "http://p.example.test" })).toEqual({ https_proxy: "http://p.example.test" });
+    expect(B.pushProxyEnv({})).toEqual({});
+  });
+
+  // Spec: Step.PushGitHub S.PushEnv, P.Sec.CredentialIsolation — there is no push child without the empty home: a missing or relative one is refused, never replaced by the parent's.
+  it("refuses to make an environment without an absolute home folder", () => {
+    for (const home of [undefined, null, "", "relative/home", 7, "/priv/ho\0me"]) expect(() => make({ home }), String(home)).toThrow();
   });
 
   // Spec: Step.PushGitHub S.PushEnv — prompts are off, no system or global config is read, and git is started in the given git dir.
@@ -219,15 +252,19 @@ describe("pushChildEnv: a new environment from an allowlist", () => {
 
   // Spec: Step.PushGitHub S.PushEnv — on Windows the names git needs are kept whatever their letter case, and the null device is the bridge's own empty file.
   it("on win32 keeps Path and SystemRoot in any case, and needs the bridge's empty file and hooks folder", () => {
-    const p = { Path: "C:\\Git\\cmd", SystemRoot: "C:\\Windows", windir: "C:\\Windows", UserProfile: "C:\\Users\\p", Temp: "C:\\T", GIT_TRACE: "1", SECRET_X: "s", ComSpec: "C:\\Windows\\cmd.exe" };
-    const env = B.pushChildEnv({ token: CANARY, remoteUrl: url, parentEnv: p, gitDir: "C:\\s\\pushgit-1", workTree: "C:\\w", platform: "win32", nul: "C:\\s\\empty", hooksPath: "C:\\s\\no-hooks" });
+    const p = { Path: "C:\\Git\\cmd", SystemRoot: "C:\\Windows", windir: "C:\\Windows", UserProfile: "C:\\Users\\p", HomeDrive: "C:", HomePath: "\\Users\\p", Temp: "C:\\T", GIT_TRACE: "1", SECRET_X: "s", ComSpec: "C:\\Windows\\cmd.exe" };
+    const env = B.pushChildEnv({ token: CANARY, remoteUrl: url, parentEnv: p, home: "C:\\s\\push\\k\\home", gitDir: "C:\\s\\pushgit-1", workTree: "C:\\w", platform: "win32", nul: "C:\\s\\empty", hooksPath: "C:\\s\\no-hooks" });
     expect(env.Path).toBe("C:\\Git\\cmd");
     expect(env.SystemRoot).toBe("C:\\Windows");
-    expect(env.UserProfile).toBe("C:\\Users\\p");
+    // PR4b-1: the person's profile is not passed on in any letter case, and the names that spell the real home (HomeDrive, HomePath) are gone too.
+    for (const gone of ["UserProfile", "HomeDrive", "HomePath"]) expect(env, gone).not.toHaveProperty(gone);
+    expect(env.USERPROFILE).toBe("C:\\s\\push\\k\\home");
+    expect(env.HOME).toBe("C:\\s\\push\\k\\home");
+    expect(Object.values(env).some((v) => String(v).includes("C:\\Users\\p"))).toBe(false);
     expect(env.Temp).toBe("C:\\T");
     expect(env.GIT_CONFIG_GLOBAL).toBe("C:\\s\\empty");
     for (const gone of ["GIT_TRACE", "SECRET_X", "ComSpec"]) expect(env).not.toHaveProperty(gone);
-    expect(() => B.pushChildEnv({ token: CANARY, remoteUrl: url, parentEnv: p, gitDir: "g", workTree: "w", platform: "win32" })).toThrow();
+    expect(() => B.pushChildEnv({ token: CANARY, remoteUrl: url, parentEnv: p, home: "C:\\s\\push\\k\\home", gitDir: "g", workTree: "w", platform: "win32" })).toThrow();
   });
 
   // Spec: Step.PushGitHub S.PushEnv — no environment is made without a token, or with one that could break out of the header line.
@@ -709,6 +746,112 @@ describe("pushOnce with real git and a local bare repo as the remote", () => {
     expect(decoyRefs()).toEqual(["refs/heads/ctl"]);
     // And the project's config is as it was: the push wrote nothing into it.
     expect(fs.readFileSync(path.join(fx.folder, ".git", "config"), "utf8")).toBe(cfgBefore);
+  });
+
+  // Spec: P.Sec.CredentialIsolation (Step.PushGitHub, PR4b-1 A) — the push child's home is the bridge's own empty folder, so a login in the person's .netrc and the settings in their
+  // .gitconfig (credential.helper, url.insteadOf) are not used; `git config --list --show-origin` under the child's own environment names no file of the person's home.
+  // MOCK: a local bare repo over file:. What this cannot show is curl reading .netrc over https (there is no https remote here, UNPROVEN until the fake HTTP remote of PR4b-2);
+  // it shows the step before: the HOME curl would look in holds no .netrc, while the person's home does.
+  it("a .netrc and a .gitconfig in the person's home are not used: the child's home is the bridge's empty folder, and only the four proxy names arrive", async () => {
+    const fx = fixture();
+    const a = fx.commit("a.txt");
+    const url = `${fx.base}/octo/demo.git`;
+    const decoyRoot = path.join(fx.root, "decoy");
+    const decoy = path.join(decoyRoot, "octo", "demo.git");
+    fs.mkdirSync(path.dirname(decoy), { recursive: true });
+    plainGit(fx.root, ["init", "-q", "--bare", decoy]);
+    const decoyBase = pathToFileURL(decoyRoot).href;
+    const decoyRefs = () => plainGit(decoy, ["for-each-ref", "--format=%(refname)"]).split("\n").filter(Boolean);
+    // The home of the person in this test: what the bridge's own HOME names.
+    const personHome = path.join(fx.root, "person-home");
+    fs.mkdirSync(path.join(personHome, ".config", "git"), { recursive: true });
+    // Both names curl knows (`_netrc` is the Windows one).
+    for (const n of [".netrc", "_netrc"]) fs.writeFileSync(path.join(personHome, n), "machine github.com login person password netrc-PASSWORD-5c1d\n", { mode: 0o600 });
+    for (const file of [path.join(personHome, ".gitconfig"), path.join(personHome, ".config", "git", "config")]) {
+      for (const [k, v] of [["credential.helper", "store-OF-THE-PERSON"], [`url.${decoyBase}/.insteadOf`, `${fx.base}/`], [`url.${decoyBase}/.pushInsteadOf`, `${fx.base}/`]]) plainGit(fx.root, ["config", "--file", file, k, v]);
+    }
+    // The trap is live: a git that has this home sends the same URL to the other repository.
+    personGit(fx.folder, ["-c", "protocol.file.allow=always", "push", "-q", url, `${a}:refs/heads/ctl`], personHome);
+    expect(decoyRefs()).toEqual(["refs/heads/ctl"]);
+    expect(fx.remoteRefs()).toEqual([]);
+
+    const bridgeEnv = {
+      ...process.env, HOME: personHome, USERPROFILE: personHome, XDG_CONFIG_HOME: path.join(personHome, ".config"),
+      HTTPS_PROXY: "http://proxy.example.test:3128", https_proxy: "http://proxy.example.test:3129", NO_PROXY: "localhost", no_proxy: "127.0.0.1",
+      HTTP_PROXY: "http://plain.example.test", http_proxy: "http://plain.example.test", ALL_PROXY: "socks5://all.example.test", all_proxy: "socks5://all.example.test",
+      GIT_ASKPASS: path.join(personHome, "askpass"), SSH_ASKPASS: path.join(personHome, "askpass"), SSH_AUTH_SOCK: path.join(personHome, "agent.sock"), GIT_SSH_COMMAND: "ssh -i other", GIT_SSL_NO_VERIFY: "1", SSL_CERT_FILE: path.join(personHome, "ca.pem"),
+    };
+    // What git ITSELF reads under the child's exact environment, asked while the push's private git dir still exists (it is removed when pushOnce returns).
+    const listings = [];
+    const run = async (c) => {
+      listings.push(execFileSync(c.bin, ["config", "--list", "--show-origin"], { cwd: c.cwd, env: c.env, encoding: "utf8" }));
+      return fx.run(c);
+    };
+    expect(await fx.push(a, { env: bridgeEnv, proxy: B.pushProxyEnv(bridgeEnv), run })).toMatchObject({ pushed: true, branch: "main", tries: 1 });
+
+    // The push went where the URL says, not where the person's insteadOf points.
+    expect(fx.remoteRef("main")).toBe(a);
+    expect(decoyRefs()).toEqual(["refs/heads/ctl"]);
+    // git on Windows prints a path with either slash and in the letter case it was given: compare without both.
+    const norm = (t) => (win ? t.replace(/\\/g, "/").toLowerCase() : t);
+    expect(listings).toHaveLength(1);
+    const lines = listings[0].split("\n").filter(Boolean);
+    // Known answer for the listing itself: it does show the config the bridge gave (so an empty listing cannot pass as a clean one).
+    expect(lines.some((l) => l.startsWith("command line:") && l.includes("credential.helper="))).toBe(true);
+    // Never printed on a failure: the listing holds the token's header.
+    expect(norm(listings[0]).includes(norm(personHome))).toBe(false);
+    expect(listings[0].includes("store-OF-THE-PERSON")).toBe(false);
+    expect(/insteadof/i.test(listings[0])).toBe(false);
+    // Every setting comes from the bridge: the config values it passed, or the config file of the private git dir it wrote. No system file, no global file.
+    // Not asserted on Windows, and so UNPROVEN there: whether Git for Windows reads a machine-wide file of its own (under ProgramData) with the system config off was never
+    // measured, and this test must not fail on a file that is not the person's. The three checks above (nothing of the person's home) hold on every system.
+    const origins = [...new Set(lines.map((l) => l.split("\t")[0]))];
+    if (!win) expect(origins.every((o) => o === "command line:" || (o.startsWith("file:") && norm(o.slice(5)).startsWith(norm(fx.priv)))), JSON.stringify(origins.map((o) => o.slice(0, 5)))).toBe(true);
+
+    // The child's home: <the project's push folder>/home, the bridge's own, empty before and after the push.
+    const env = fx.calls[0].env;
+    const childHome = path.join(B.pushStateDir(fx.priv, path.join(fx.folder, ".git")), "home");
+    expect(env.HOME).toBe(childHome);
+    expect(env.USERPROFILE).toBe(childHome);
+    expect(env.XDG_CONFIG_HOME).toBe(childHome);
+    expect(fs.readdirSync(childHome)).toEqual([]);
+    // The folder's mode is POSIX-only (Windows keeps no such bits).
+    if (!win) expect(fs.statSync(childHome).mode & 0o777).toBe(0o700);
+    for (const n of [".netrc", "_netrc"]) {
+      expect(fs.existsSync(path.join(personHome, n))).toBe(true);
+      expect(fs.existsSync(path.join(childHome, n))).toBe(false);
+    }
+    // No value of the child's environment names the person's home, so nothing in it (askpass, agent socket, CA file) can be found through one.
+    for (const [k, v] of Object.entries(env)) expect(norm(String(v)).includes(norm(personHome)), k).toBe(false);
+    for (const gone of ["SSH_ASKPASS", "SSH_AUTH_SOCK", "GIT_SSH_COMMAND", "GIT_SSL_NO_VERIFY", "SSL_CERT_FILE", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]) expect(env, gone).not.toHaveProperty(gone);
+    // The askpass switch is the bridge's own empty one, never the person's program.
+    expect(env.GIT_ASKPASS).toBe("");
+    expect([env.HTTPS_PROXY, env.https_proxy, env.NO_PROXY, env.no_proxy]).toEqual(["http://proxy.example.test:3128", "http://proxy.example.test:3129", "localhost", "127.0.0.1"]);
+    // Without the start-time reading the child gets no proxy name at all, whatever the bridge's environment holds at push time.
+    const b = fx.commit("b.txt");
+    expect(await fx.push(b, { env: bridgeEnv })).toMatchObject({ pushed: true, branch: "main" });
+    for (const gone of ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "HTTP_PROXY", "ALL_PROXY"]) expect(fx.calls[fx.calls.length - 1].env, gone).not.toHaveProperty(gone);
+  });
+
+  // Spec: P.Sec.CredentialIsolation (Step.PushGitHub, PR4b-1 A) — the child's home stays empty: with a file in it (a .netrc put there since the last push) no git runs at all.
+  it("a home folder with something in it stops the push before any git runs", async () => {
+    const fx = fixture();
+    const a = fx.commit("a.txt");
+    expect(await fx.push(a)).toMatchObject({ pushed: true });
+    const home = B.pushHomeDir(B.pushStateDir(fx.priv, path.join(fx.folder, ".git")));
+    expect(home.notEmpty).toBe(false);
+    fs.writeFileSync(path.join(home.path, ".netrc"), "machine github.com login x password y\n");
+    const b = fx.commit("b.txt");
+    const before = fx.calls.length;
+    const r = await fx.push(b);
+    expect(r).toMatchObject({ pushed: false, code: "unknown", retry: false, tries: 0 });
+    expect(r.detail).toBe("The bridge's empty home folder is not empty, so nothing was pushed.");
+    expect(fx.calls.length).toBe(before);
+    expect(fx.remoteRef("main")).toBe(a);
+    // Emptied again, the same commit goes out.
+    fs.rmSync(path.join(home.path, ".netrc"));
+    expect(await fx.push(b)).toMatchObject({ pushed: true, branch: "main" });
+    expect(fx.remoteRef("main")).toBe(b);
   });
 
   // Spec: Step.PushGitHub S.TokenOnlyInEnv — the canary token is in one environment value of the child and nowhere else: not argv, not a file, not the queue or the log, not a result; on success and on failure.
