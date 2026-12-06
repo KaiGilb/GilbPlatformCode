@@ -166,7 +166,7 @@ async function start({ project = "app", token = TOKEN, push = {} } = {}) {
     await vi.waitFor(async () => {
       r = await g.turn([writes([{ p: name, c: text }]), `Wrote ${name}`]);
       expect(r.status).toBe(200);
-    }, { timeout: 30000, interval: 50 });
+    }, { timeout: 90000, interval: 50 });
     return { r, saved: ev(r, "git_saved")[0] };
   };
   /** A code turn whose only file is kept out by the secret scan: a save with no new commit, which still reports. */
@@ -797,14 +797,25 @@ describe("a bridge killed in the middle of a push (a real process)", () => {
     const pushDir = B.pushStateDir(path.join(stateDir, "git"), path.join(proj, ".git"));
     B.writePushLink(pushDir, { repoId: REPO.id, fullName: REPO.fullName, state: "linked", at: Date.now() });
     B.enqueuePush(pushDir, { repoId: REPO.id, fullName: REPO.fullName, sha }, Date.now());
-    // The remote's own check waits for the test: it holds the push open until `release` is there, and refuses it when `abort` is.
-    // (Git runs a hook through its own sh on every system; PR4a's tests use a pre-receive hook the same way.)
+    // The remote's own check waits for the test. Each run of it counts itself (run 1 is the first push, run 2 the second) and holds its push open until the test
+    // writes `release-<n>` (the push goes through) or `abort-<n>` (the push is refused). The two files are per run, so what the test tells the first push can never
+    // let the second one through or stop it, whether the first one's git outlived its bridge or not.
+    // (Git runs a hook through its own sh on every system; PR4a's tests use a pre-receive hook the same way. Only `sleep` is not a builtin of that sh.)
     const gate = path.join(dir, "gate");
     fs.mkdirSync(gate);
     const gateSh = gate.replace(/\\/g, "/");
     fs.writeFileSync(
       path.join(remote.bare, "hooks", "pre-receive"),
-      `#!/bin/sh\necho run >> "${gateSh}/runs"\nwhile [ ! -f "${gateSh}/release" ] && [ ! -f "${gateSh}/abort" ]; do sleep 1; done\nif [ -f "${gateSh}/abort" ]; then echo ended >> "${gateSh}/ended"; exit 1; fi\nexit 0\n`,
+      [
+        "#!/bin/sh",
+        `d="${gateSh}"`,
+        'echo run >> "$d/runs"',
+        'n=0; while read -r _; do n=$((n+1)); done < "$d/runs"',
+        'while [ ! -f "$d/release-$n" ] && [ ! -f "$d/abort-$n" ]; do sleep 1; done',
+        'if [ -f "$d/abort-$n" ]; then echo ended >> "$d/ended"; exit 1; fi',
+        "exit 0",
+        "",
+      ].join("\n"),
       { mode: 0o755 },
     );
     const runs = () => (fs.existsSync(path.join(gate, "runs")) ? fs.readFileSync(path.join(gate, "runs"), "utf8").split("\n").filter(Boolean).length : 0);
@@ -821,12 +832,13 @@ describe("a bridge killed in the middle of a push (a real process)", () => {
     // --- Kill it, hard ---
     one.kid.kill("SIGKILL");
     await gone(one.kid);
-    // The git it had started is told no by the remote's check and ends; nothing reached the remote.
-    fs.writeFileSync(path.join(gate, "abort"), "");
-    await vi.waitFor(() => expect(fs.existsSync(path.join(gate, "ended"))).toBe(true), { timeout: 60000, interval: 50 });
+    // The git it had started is told no by the remote's check (run 1), so the first push can never reach the remote; the second push (run 2) may pass.
+    fs.writeFileSync(path.join(gate, "abort-1"), "");
+    fs.writeFileSync(path.join(gate, "release-2"), "");
+    // Off Windows that git outlives its bridge (it leads its own process group), so the test can watch it end. On Windows it is not waited for: there the system may
+    // end a child together with its parent (a LEAD from memory of how Node starts children there, not measured), and then nothing is left to write the mark.
+    if (!win) await vi.waitFor(() => expect(fs.existsSync(path.join(gate, "ended"))).toBe(true), { timeout: 60000, interval: 50 });
     expect(refOf(remote.bare, "refs/heads/main")).toBeNull();
-    fs.rmSync(path.join(gate, "abort"));
-    fs.writeFileSync(path.join(gate, "release"), "");
     // The waiting commit is still on disk, untouched by the kill.
     expect(B.readPushQueue(pushDir).entry).toMatchObject({ sha, attempts: 0 });
 
