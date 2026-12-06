@@ -654,10 +654,10 @@ describe("a turn", () => {
     const after = (flag) => argv[argv.indexOf(flag) + 1];
     expect(argv).toContain("-p");
     expect(after("--output-format")).toBe("stream-json");
-    expect(after("--tools")).toBe(""); // built-in tools: none
+    expect(after("--tools")).toBe("WebSearch,WebFetch"); // built-in tools: only the two web tools (0.5.8; no shell, no files)
     expect(argv).toContain("--strict-mcp-config");
     expect(after("--allowedTools")).toBe("mcp__gilb");
-    expect(after("--permission-mode")).toBe("dontAsk");
+    expect(after("--permission-mode")).toBe("manual"); // 0.5.8: the bridge's approval tool answers (WebFetch is asked of the person)
     expect(argv).toContain("--restricted");
     expect(after("--system-prompt")).toBe("You are the GilbPlatform agent.");
     expect(argv).toContain("--session-id");
@@ -1423,7 +1423,7 @@ describe("hello reports the build", () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     delete body.openFolder; // 0.3.18: true or absent depending on this computer; covered in openFolder.test.mjs
-    expect(body).toEqual({ bridge: "gilb-claude-code-bridge", version: "1", build: "0.8.1", billing: "claude-subscription", relay: true, codeTurns: true, workspace: false, codeMode: null, access: null, options: { models: ["opus", "sonnet", "haiku", "fable"], efforts: ["low", "medium", "high", "xhigh", "max"], delegateCoding: true, images: { maxCount: 4, maxBytes: 5242880, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] }, git: { save: true, push: true } } });
+    expect(body).toEqual({ bridge: "gilb-claude-code-bridge", version: "1", build: "0.8.2", billing: "claude-subscription", relay: true, codeTurns: true, workspace: false, codeMode: null, access: null, options: { models: ["opus", "sonnet", "haiku", "fable"], efforts: ["low", "medium", "high", "xhigh", "max"], delegateCoding: true, helpers: { coding: ["opus", "sonnet", "haiku", "fable"], writing: ["opus", "sonnet", "haiku", "fable"], reading: ["opus", "sonnet", "haiku", "fable"] }, images: { maxCount: 4, maxBytes: 5242880, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] }, git: { save: true, push: true } } });
     expect(body.build).toBe(pkg.version);
     expect(body.build).toBe(BRIDGE_BUILD);
   });

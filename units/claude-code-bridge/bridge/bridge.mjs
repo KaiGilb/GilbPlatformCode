@@ -6161,6 +6161,19 @@ const replyMs = (v) => (typeof v === "number" && Number.isInteger(v) && v >= 0 &
  * A model id outside [A-Za-z0-9._-[]]{1,80} drops its entry; so does an entry with no valid count; at most 8 models, the largest
  * output first, then by name. Nothing valid at all gives undefined. No other field is copied (no session id, uuid, agent id, cost per model).
  */
+/** 0.5.9: which helper agents ran this reply, from the result's `subagent_stats.by_type`: only the three agent names, only whole numbers of 1 or more. Nothing else of subagent_stats is passed on. */
+export function helpersRan(result) {
+    const byType = replyObj(replyObj(result.subagent_stats)?.by_type);
+    if (!byType)
+        return undefined;
+    const out = {};
+    for (const k of HELPER_KINDS) {
+        const n = Object.prototype.hasOwnProperty.call(byType, HELPERS[k].agent) ? byType[HELPERS[k].agent] : undefined;
+        if (typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 1e9)
+            out[HELPERS[k].agent] = n;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
 export function replyStats(result) {
     const r = replyObj(result);
     if (!r)
@@ -6212,7 +6225,7 @@ export function replyStats(result) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.8.1";
+export const BRIDGE_BUILD = "0.8.2";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -7499,32 +7512,108 @@ export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const FULL_MODEL = /^claude-[a-z0-9][a-z0-9.-]{0,62}$/;
 const modelAllowed = (m) => typeof m === "string" && (MODEL_ALIASES.includes(m) || FULL_MODEL.test(m));
 const effortAllowed = (e) => typeof e === "string" && EFFORTS.includes(e);
-/** Claude Code's subagent tool. The CLI (2.1.325) accepts `Agent` in --tools and lists it as `Task` in the init event. Present only when delegateCoding is on. */
+/** Claude Code's subagent tool. The CLI (2.1.325) accepts `Agent` in --tools and lists it as `Task` in the init event. Present only when the turn has a helper. */
 export const SUBAGENT_TOOL = "Agent";
 const SUBAGENT_TOOL_NAMES = ["Agent", "Task"];
-/** The built-in subagent types of Claude Code 2.1.325. A delegating folder code turn denies them in its settings, so only sonnet-coder can be started. */
+/** The built-in subagent types of Claude Code 2.1.325. A code turn with a helper denies them in its settings, so only the turn's own helper agents can be started. */
 export const BUILTIN_AGENT_TYPES = ["general-purpose", "Explore", "Plan", "claude", "statusline-setup", "web-fetch", "claude-code-guide"];
-const ONLY_CODER_MSG = "Only the sonnet-coder agent may be started in a code turn.";
-/** Appended to a delegating code turn's system prompt. */
-export const DELEGATE_SENTENCE = "Hand each coding job to the sonnet-coder agent with a detailed brief (files, exact change, checks to run). Then check its work yourself: read the diff and run the checks. Do the planning, reviewing and talking to the person yourself. Put the Agent.Coder rules that apply, and the library units to reuse, into each brief by link and by their text, because the coder cannot read links.";
 export const CODER_STANDARDS_SENTENCE = "Before you write or change code, load your platform's coding standards: hand the job to its coding agent (Agent.Coder) with run_named_role when your standing offers it, otherwise open that agent's standards with the platform tools (find_standard or read_record). Before writing new code, search the platform's shared code library for a unit that already does the job, and name each standard you follow by its link.";
 /** Added to a code turn's prompt only when the page says it shows an Open button (client.preview === true): the agent builds, the bridge serves the build. */
 export const PREVIEW_SENTENCE = "When you change the app, finish by running `npm run build` in the project folder. Do not tell the person to run a terminal command or to start a server. The chat shows an Open button for the built app; after a rebuild, tell them to press Open again to see the new build.";
-/** The tail of every code turn's system prompt: the standards sentence, then (when delegating) the delegate sentence. One place, so no branch (project or not, folder or computer) can miss either. */
-function codeTurnTail(delegate, sep, preview = false) {
-    return `${sep}${GIT_SENTENCE}${sep}${CODER_STANDARDS_SENTENCE}${delegate ? `${sep}${DELEGATE_SENTENCE}` : ""}${preview ? `${sep}${PREVIEW_SENTENCE}` : ""}`;
-}
-const CODER_PROMPT = "You write and change code from a brief. Work only inside the folder you were started in. Follow the brief exactly: do not add or change anything it does not ask for. Run the project's tests and typecheck when it has them. Report the files you changed, the exact commands you ran and their results. Claim nothing you did not run. Follow the standards the brief gives you; when the brief names a library unit to reuse, use it rather than writing your own.";
-/** The one custom subagent of a delegating code turn. Folder mode gives it exactly the code tools of the turn; computer mode leaves tools out (it inherits). */
-export function delegateAgents(filesOnly, computer) {
-    const agent = {
+/** 0.5.9: the job kinds a person can give a model to. */
+export const HELPER_KINDS = ["coding", "writing", "reading"];
+/** The ONE place the helper kinds are listed: agent, description, prompt, tools per turn kind, and the sentence for the main model. */
+export const HELPERS = {
+    coding: {
+        agent: "coder",
         description: "Writes and changes code from a detailed brief, then reports what it changed and the checks it ran.",
-        prompt: CODER_PROMPT,
-        model: "sonnet",
-    };
-    if (!computer)
-        agent.tools = [...(filesOnly ? FILES_ONLY_TOOLS : CODE_TOOLS)];
-    return JSON.stringify({ "sonnet-coder": agent });
+        prompt: "You write and change code from a brief. Work only inside the folder you were started in. Follow the brief exactly: do not add or change anything it does not ask for. Run the project's tests and typecheck when it has them. Report the files you changed, the exact commands you ran and their results. Claim nothing you did not run. Follow the standards the brief gives you; when the brief names a library unit to reuse, use it rather than writing your own.",
+        // Folder mode gives it exactly the code tools of the turn; computer mode leaves tools out (it inherits). A plan turn never has a coder.
+        tools: (t) => (t === "computer" ? undefined : [...(t === "files-only" ? FILES_ONLY_TOOLS : CODE_TOOLS)]),
+        sentence: "Hand each coding job to the coder agent with a detailed brief (files, exact change, checks to run). Then check its work yourself: read the diff and run the checks. Do the planning, reviewing and talking to the person yourself. Put the Agent.Coder rules that apply, and the library units to reuse, into each brief by link and by their text, because the coder cannot read links.",
+    },
+    writing: {
+        agent: "writer",
+        description: "Writes text for people from a brief: copy, letters, web pages, descriptions.",
+        prompt: "You write text for people from a brief. The brief gives the audience, the purpose, the voice, the facts and the length. Use only the facts in the brief: never invent a fact, a number, a name or a quote. If the brief lacks something you need, say what is missing instead of guessing. Reply with the text only, then one line listing anything you were unsure about.",
+        tools: () => [],
+        sentence: "When your instructions do not hand a text to a named agent, hand each text written for people (copy, a letter, a web page, a description) to the writer agent, with a brief that gives the audience, the purpose, the voice, the facts to use and the length. It knows only your brief. Check its text against the facts yourself before you show it. Write short chat answers yourself.",
+    },
+    reading: {
+        agent: "reader",
+        description: "Searches the web and reads pages and files, then reports the findings with their sources.",
+        prompt: "You find and read, from a brief that says what to find and what to report. Report only what you read: give the source (page address or file path) of each fact, quote exact figures, and say plainly what you could not find or could not open. Do not write or change any file. Keep the report short: findings first, then the sources.",
+        // Never Bash, Edit or Write.
+        tools: (t) => (t === "plan" ? [...WEB_TOOLS] : ["Read", "Glob", "Grep", ...WEB_TOOLS]),
+        sentence: "When your instructions do not hand the research to a named agent, hand web research and the reading of many pages or files to the reader agent, with a brief that says what to find and what to report. It knows only your brief. Check what it reports before you rely on it: each fact must name its source.",
+    },
+};
+/** Added once to the main model's prompt whenever at least one helper is on. */
+export const NO_MODEL_SENTENCE = "Never pass a model when you start an agent: the person chose each agent's model.";
+/**
+ * The permission rules every turn with a helper carries in its inline --settings.
+ * ask: without an `ask` rule the CLI starts an agent silently, so `bridge_approve` is never asked, the agent-name check and the `model` strip do not run,
+ * and the `model` the main AI names overrides the person's choice (measured 2026-12-05, Claude Code 2.1.337: the reader ran on haiku, not the chosen sonnet).
+ * With `ask` for the subagent tool names, every start is asked in `manual` and in `acceptEdits` mode, and the strip holds (measured the same day, same version: sonnet ran).
+ * deny: a built-in agent type is refused even after the approval tool says yes (measured the same day, same version).
+ */
+export const HELPER_ASK_RULES = [...SUBAGENT_TOOL_NAMES];
+export const HELPER_DENY_RULES = SUBAGENT_TOOL_NAMES.flatMap((n) => BUILTIN_AGENT_TYPES.map((t) => `${n}(${t})`));
+/** The kinds a map has, in the table's order. */
+const helperKindsOf = (h) => HELPER_KINDS.filter((k) => h[k] !== undefined);
+const hasHelpers = (h) => helperKindsOf(h).length > 0;
+/** The agent names a turn may start, in the table's order. */
+const helperAgentNames = (h) => helperKindsOf(h).map((k) => HELPERS[k].agent);
+/** The sentences the main model gets for a map: one per kind, then the model sentence. Empty when there is no helper. */
+export function helperSentences(h) {
+    const kinds = helperKindsOf(h);
+    return kinds.length ? [...kinds.map((k) => HELPERS[k].sentence), NO_MODEL_SENTENCE] : [];
+}
+/** The tail of every code turn's system prompt: the standards sentence, then the helper sentences. One place, so no branch (project or not, folder or computer) can miss either. */
+function codeTurnTail(helpers, sep, preview = false) {
+    return `${sep}${GIT_SENTENCE}${sep}${CODER_STANDARDS_SENTENCE}${helperSentences(helpers).map((x) => `${sep}${x}`).join("")}${preview ? `${sep}${PREVIEW_SENTENCE}` : ""}`;
+}
+/** `--agents` for a turn: one entry per chosen kind, with the model the person chose for it. */
+export function helperAgents(helpers, turn) {
+    const out = {};
+    for (const k of helperKindsOf(helpers)) {
+        const h = HELPERS[k];
+        const agent = { description: h.description, prompt: h.prompt, model: helpers[k] };
+        const tools = h.tools(turn);
+        if (tools)
+            agent.tools = tools;
+        out[h.agent] = agent;
+    }
+    return JSON.stringify(out);
+}
+/** The hello's `options.helpers`: the models a page may name for each kind. */
+const helperOptions = () => ({ coding: [...MODEL_ALIASES], writing: [...MODEL_ALIASES], reading: [...MODEL_ALIASES] });
+/**
+ * The helpers of a request. `helpers` is an object with only the three kind names, each value a model the bridge allows. An old page's `delegateCoding: true`
+ * means coding with sonnet; `helpers.coding` wins when both are sent. `where` says what kind of turn it is: coding is for code turns, and a hand-off or a research web turn has no helpers.
+ */
+function parseHelpers(body, kind) {
+    const raw = body.helpers;
+    const out = {};
+    if (raw !== undefined) {
+        if (kind === "other")
+            return { error: "Helpers are only for chat and code turns." };
+        if (typeof raw !== "object" || raw === null || Array.isArray(raw) || Object.keys(raw).some((k) => !HELPER_KINDS.includes(k)))
+            return { error: "helpers must be an object with coding, writing and reading." };
+        for (const k of HELPER_KINDS) {
+            const v = raw[k];
+            if (v === undefined)
+                continue;
+            if (!modelAllowed(v))
+                return { error: "That model is not allowed." };
+            if (k === "coding" && kind !== "code")
+                return { error: "helpers.coding is only for code turns." };
+            out[k] = v;
+        }
+    }
+    if (out.coding === undefined && kind === "code" && body.delegateCoding === true)
+        out.coding = "sonnet";
+    return { helpers: out };
 }
 const FOLDER_PROMPT = "Choose the folder where the AI may build your app";
 const FOLDER_SUGGEST = /^[A-Za-z0-9 ._-]{1,64}$/;
@@ -7862,11 +7951,11 @@ export function codeTurnSettings(home, platform, extraDenyRead = [], approval = 
     const gitRules = gitFileRules(gitRoots, platform);
     // sandbox paths are home-relative (`~/`), which Claude Code expands itself; the file-tool rules need absolute paths, so they use `home`
     const fileRules = fileToolDenyRules([...credentialPlaces(home, platform, claudeConfigDir), ...extraDenyRead.filter((p) => path.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p))], platform);
-    const agentDeny = delegate ? SUBAGENT_TOOL_NAMES.flatMap((n) => BUILTIN_AGENT_TYPES.map((t) => `${n}(${t})`)) : [];
+    const agentDeny = delegate ? HELPER_DENY_RULES : [];
+    const agentAsk = delegate ? { ask: [...HELPER_ASK_RULES] } : {};
     if (platform === "win32") {
         // Files-only mode: no command tool, so no sandbox block; the permission rules stay.
-        // Web tools are allowed as in folder mode (WebSearch free, WebFetch asked through the bridge's tool); gitRules stay so the code turn cannot write .git, which the bridge's save owns.
-        return { permissions: { deny: [...agentDeny, ...fileRules, ...gitRules], disableBypassPermissionsMode: "disable" } };
+        return { permissions: { ...agentAsk, deny: [...agentDeny, ...fileRules, ...gitRules], disableBypassPermissionsMode: "disable" } }; // Windows files-only (0.5.5): web tools as in folder mode — WebSearch free, WebFetch asked through the bridge's tool; gitRules stay so the code turn cannot write .git, which the bridge's save owns.
     }
     const denyRead = credentialReadDeny(platform);
     return {
@@ -7885,6 +7974,7 @@ export function codeTurnSettings(home, platform, extraDenyRead = [], approval = 
             filesystem: { denyRead: [...denyRead, ...extraDenyRead, ...configDirDeny(claudeConfigDir), ...storeDeny], ...(storeDeny.length + gitRoots.length > 0 ? { denyWrite: [...storeDeny, ...(gitRoots.length > 0 ? gitGlobs(gitRoots) : [])] } : {}) },
         },
         permissions: {
+            ...agentAsk,
             deny: [...agentDeny, ...fileRules, ...gitRules],
             disableBypassPermissionsMode: "disable",
         },
@@ -8207,7 +8297,7 @@ export function writeBlock(raw, o, areas, writeOnly) {
  * Glob and Grep; the short `ask` list sends sudo, security, launchctl, osascript and GilbServerOps ship/server commands to the person.
  */
 export const ASKED_COMMAND_RULES = ["sudo", "security", "launchctl", "osascript"].flatMap((c) => [`Bash(${c})`, `Bash(${c} *)`, `Bash(*${c} *)`]).concat(["Bash(*GilbServerOps*)"]);
-export function computerSandboxSettings(home, folder, places, tmpDirs = [], extraWriteDeny = [], claudeConfigDir = "", platform = process.platform, extraReadDeny = []) {
+export function computerSandboxSettings(home, folder, places, tmpDirs = [], extraWriteDeny = [], claudeConfigDir = "", platform = process.platform, extraReadDeny = [], helpers = false /* the turn has a helper agent */) {
     const withReal = withRealPaths;
     const deny = withReal(places);
     // Full access never reads less-protected than folder mode (0.3.17): the folder-mode credential list and the CLAUDE_CONFIG_DIR are denied for reading too.
@@ -8232,8 +8322,8 @@ export function computerSandboxSettings(home, folder, places, tmpDirs = [], extr
             },
         },
         permissions: {
-            deny: [...ruleDeny, ...withPosixForms(withReal(writeOnlyPlaces(home)), platform).flatMap((p) => [absRule("Edit", p), absRule("Edit", p, "/**")])],
-            ask: [...ASKED_COMMAND_RULES],
+            deny: [...(helpers ? HELPER_DENY_RULES : []), ...ruleDeny, ...withPosixForms(withReal(writeOnlyPlaces(home)), platform).flatMap((p) => [absRule("Edit", p), absRule("Edit", p, "/**")])],
+            ask: [...ASKED_COMMAND_RULES, ...(helpers ? HELPER_ASK_RULES : [])],
             disableBypassPermissionsMode: "disable",
         },
     };
@@ -8244,7 +8334,7 @@ export function askedCommand(c) {
     return ASKED_WORD.test(c) || (/GilbServerOps/i.test(c) && /ship|server/i.test(c));
 }
 /** Fail closed: a code turn's init event may list only the code tools and this bridge's MCP tools, and no other permission mode. */
-function codeInitOk(ev, approval = "session", filesOnly = false, computer = false, delegate = false) {
+function codeInitOk(ev, approval = "session", filesOnly = false, computer = false, delegate = false /* the turn has at least one helper agent */) {
     if (computer)
         return ev.permissionMode === (approval === "each-write" ? "default" : "acceptEdits"); // no tool-list check: Claude Code has its own tools
     if (!Array.isArray(ev.tools))
@@ -15337,6 +15427,8 @@ export function createBridge(opts = {}) {
     /** The folders the git of a save is never taken from (see gitKeepOutOfPath); TMP and TEMP are what a Windows turn writes its temp files to. */
     const gitKeepOut = (workspaceRoot) => gitKeepOutOfPath(home, workspaceRoot, [...sandboxTmpDirs(), ...[envGet(env, "TMP"), envGet(env, "TEMP")].filter((x) => !!x && path.isAbsolute(x))]);
     /** 0.3.13: computer mode on macOS and Linux runs inside Claude Code's OS sandbox (Windows has none, so every call is asked there). Decided by the turn's own copy of the mode. */
+    /** 0.5.8: a plan turn is a top-level pane turn (not code, not a hand-off, not a research web run): it may search the web freely and read a page when the person says yes. */
+    const planWebTurn = (t) => !t.code && !t.web && !t.parent;
     const sandboxedTurn = (t) => t.computer && codePlatform !== "win32" && t.code && t.approval === "session";
     // --- Setting grants (0.4.1) ---
     // Needs the bridge's own state folder: the grants are kept there, where a code turn can neither read nor write (denyRead, denyWrite).
@@ -16499,7 +16591,7 @@ export function createBridge(opts = {}) {
             return webToolCall(turn, turn.web, webName, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
         }
         // Every code turn has the bridge's approval tool: a folder turn's WebFetch is asked in both approval settings, Windows files-only too (0.5.5).
-        const askingTurn = turn.code;
+        const askingTurn = turn.code || planWebTurn(turn);
         if (method === "tools/list") {
             return ok({
                 tools: [
@@ -17088,9 +17180,18 @@ export function createBridge(opts = {}) {
         const keyProblem = inputKeyProblem(input);
         if (keyProblem.deny)
             return deny(keyProblem.deny);
-        // Starting the sonnet-coder subagent changes nothing by itself; each write and command it then makes is asked like any other. No other subagent type may start.
-        if (turn.delegate && SUBAGENT_TOOL_NAMES.includes(tool))
-            return input.subagent_type === "sonnet-coder" ? { behavior: "allow", updatedInput: input } : deny(ONLY_CODER_MSG);
+        // 0.5.9: starting one of this turn's helper agents (coder, writer, reader) changes nothing by itself; each write, command and page it then asks for is decided like any other
+        // (a plan turn too). No other agent type may start, and the `model` the main model names is dropped: the person's choice, in --agents, is the only one.
+        if (hasHelpers(turn.helpers) && SUBAGENT_TOOL_NAMES.includes(tool)) {
+            const names = helperAgentNames(turn.helpers);
+            if (typeof input.subagent_type !== "string" || !names.includes(input.subagent_type))
+                return deny(`Only these agents may be started in this turn: ${names.join(", ")}.`);
+            const { model: _dropped, ...rest } = input;
+            return { behavior: "allow", updatedInput: rest };
+        }
+        // 0.5.8: a plan turn has the two web tools and nothing else; whatever else Claude Code asks about is refused, never put to the person.
+        if (!turn.code && tool !== "WebSearch" && tool !== "WebFetch")
+            return deny("Only web search and reading pages are allowed in this turn.");
         const sandboxed = sandboxedTurn(turn);
         if (sandboxed && tool !== "WebFetch" && tool !== "WebSearch") {
             const d = sandboxDecision(turn, tool, input);
@@ -17519,8 +17620,8 @@ export function createBridge(opts = {}) {
             "--permission-mode", turn.approval === "each-write" ? "manual" : "acceptEdits",
             "--permission-prompts", "host",
             "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
-            "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...gitGlobs([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny), "computer") : { permissions: { deny: fileToolDenyRules(protectOpts(turn).places, process.platform), disableBypassPermissionsMode: "disable" } }),
-            "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.delegate, "\n\n", turn.preview)}`,
+            "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...gitGlobs([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny, hasHelpers(turn.helpers)), "computer") : { permissions: { ...(hasHelpers(turn.helpers) ? { ask: [...HELPER_ASK_RULES] } : {}), deny: [...(hasHelpers(turn.helpers) ? HELPER_DENY_RULES : []), ...fileToolDenyRules(protectOpts(turn).places, process.platform)], disableBypassPermissionsMode: "disable" } }),
+            "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.helpers, "\n\n", turn.preview)}`,
             "--system-prompt-snapshot", "off",
         ];
         if (mode.resume)
@@ -17531,8 +17632,8 @@ export function createBridge(opts = {}) {
             args.push("--model", turn.model);
         if (turn.effort)
             args.push("--effort", turn.effort);
-        if (turn.delegate)
-            args.push("--agents", delegateAgents(false, true));
+        if (hasHelpers(turn.helpers))
+            args.push("--agents", helperAgents(turn.helpers, "computer"));
         return args;
     }
     function claudeArgs(turn, mode) {
@@ -17548,7 +17649,7 @@ export function createBridge(opts = {}) {
             "-p",
             "--output-format", "stream-json",
             "--verbose",
-            "--tools", [...(filesOnly ? [...FILES_ONLY_TOOLS, ...WEB_TOOLS] : [...CODE_TOOLS, ...WEB_TOOLS]), ...(turn.delegate ? [SUBAGENT_TOOL] : [])].join(","),
+            "--tools", [...(filesOnly ? [...FILES_ONLY_TOOLS, ...WEB_TOOLS] : [...CODE_TOOLS, ...WEB_TOOLS]), ...(hasHelpers(turn.helpers) ? [SUBAGENT_TOOL] : [])].join(","),
             "--restricted",
             "--strict-mcp-config",
             "--mcp-config", JSON.stringify(mcp),
@@ -17558,29 +17659,33 @@ export function createBridge(opts = {}) {
             "--permission-prompts", "host",
             "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
             "--disable-slash-commands",
-            "--settings", JSON.stringify(withGrants(turn, codeTurnSettings(os.homedir(), codePlatform, [...(opts.extraDenyRead ?? []), ...stateProtected], turn.approval, envGet(env, "CLAUDE_CONFIG_DIR") ?? "", turn.delegate, grantStoreDeny, turn.proj ? [turn.proj.path] : workspace ? [workspace.path] : []), "folder")),
+            "--settings", JSON.stringify(withGrants(turn, codeTurnSettings(os.homedir(), codePlatform, [...(opts.extraDenyRead ?? []), ...stateProtected], turn.approval, envGet(env, "CLAUDE_CONFIG_DIR") ?? "", hasHelpers(turn.helpers), grantStoreDeny, turn.proj ? [turn.proj.path] : workspace ? [workspace.path] : []), "folder")),
             "--system-prompt", turn.system,
             "--system-prompt-snapshot", "off",
             "--append-system-prompt", turn.proj
-                ? `You are working in the project folder "${turn.proj.name}" inside the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this project folder." : "Read, write and run commands only inside this project folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${PROJECT_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval)}`} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.delegate, " ", turn.preview)}`
-                : `You are working in the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this folder." : "Read, write and run commands only inside this folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${OWN_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval)}`} ${APP_FOLDER_SENTENCE} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.delegate, " ", turn.preview)}`,
+                ? `You are working in the project folder "${turn.proj.name}" inside the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this project folder." : "Read, write and run commands only inside this project folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${PROJECT_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval)}`} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview)}`
+                : `You are working in the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this folder." : "Read, write and run commands only inside this folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${OWN_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval)}`} ${APP_FOLDER_SENTENCE} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview)}`,
         ] : [
             "-p",
             "--output-format", "stream-json",
             "--verbose",
-            // Claude Code's own tools (shell, files, web) are OFF: a pane turn cannot touch this computer.
-            // A research web turn (and only it) has exactly one: WebSearch (the connector's webClaudeArgs changes these two values and nothing else).
-            "--tools", turn.web ? "WebSearch" : "",
+            // Claude Code's own tools (shell, files) are OFF: a pane turn cannot touch this computer.
+            // A research web turn has exactly one: WebSearch (the connector's webClaudeArgs changes these two values and nothing else).
+            // 0.5.8: a plan turn (a top-level pane turn, not a hand-off, not a research run) has exactly two, WebSearch and WebFetch, with the code-turn rule: WebSearch runs freely, every WebFetch is asked of the person (once, or for the rest of the turn) through the bridge's approval tool.
+            "--tools", turn.web ? "WebSearch" : planWebTurn(turn) ? [...WEB_TOOLS, ...(hasHelpers(turn.helpers) ? [SUBAGENT_TOOL] : [])].join(",") : "",
             // Only the GilbPlatform tools this turn was given, and nothing else is allowed to prompt.
             "--strict-mcp-config",
             "--mcp-config", JSON.stringify(mcp),
-            "--allowedTools", turn.web ? "mcp__gilb,WebSearch" : "mcp__gilb",
-            "--permission-mode", "dontAsk",
+            "--allowedTools", turn.web ? "mcp__gilb,WebSearch" : "mcp__gilb", // a plan turn lists no web tool here: its WebSearch and WebFetch both go through the approval tool
+            // A plan web turn asks (`manual`) and the bridge's approval tool answers; every other pane turn cannot be asked anything (dontAsk).
+            "--permission-mode", planWebTurn(turn) ? "manual" : "dontAsk",
+            ...(planWebTurn(turn) ? ["--permission-prompts", "host", "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`] : []),
             "--disable-slash-commands",
             // Restricted mode ignores the person's user/project/local settings files: their hooks (shell commands),
             // permission rules and any apiKeyHelper do not apply to a pane turn. It also removes code-running tools.
             "--restricted",
-            "--system-prompt", turn.system,
+            // 0.5.9: a plan turn with helpers tells the main model about them after the page's own text; without helpers the text is the page's, untouched.
+            "--system-prompt", [turn.system, ...helperSentences(turn.helpers)].join("\n\n"),
             "--system-prompt-snapshot", "off",
         ];
         if (mode.resume)
@@ -17591,8 +17696,11 @@ export function createBridge(opts = {}) {
             args.push("--model", turn.model);
         if (turn.effort)
             args.push("--effort", turn.effort);
-        if (turn.delegate)
-            args.push("--agents", delegateAgents(filesOnly, false));
+        if (hasHelpers(turn.helpers))
+            args.push("--agents", helperAgents(turn.helpers, !turn.code ? "plan" : filesOnly ? "files-only" : "folder"));
+        // A plan turn has no settings of its own; with helpers it gets exactly the ask and the deny (see HELPER_ASK_RULES). A code turn's settings carry them above.
+        if (!turn.code && hasHelpers(turn.helpers))
+            args.push("--settings", JSON.stringify({ permissions: { ask: [...HELPER_ASK_RULES], deny: [...HELPER_DENY_RULES] } }));
         // Pictures go on stdin as one stream-json line, so they are never in the argument list.
         if (turn.images.length > 0 || turn.live)
             args.push("--input-format", "stream-json");
@@ -17836,7 +17944,11 @@ export function createBridge(opts = {}) {
                 diedTimer = undefined;
                 for (const d of diedQueue.splice(0)) {
                     const { status, reason, ...rest } = d;
-                    turn.send("bg_died", { ...rest, reason: reason ?? (L.cliStopLine || `The background task ended with status "${status}".`) });
+                    // "stopped" is not "died": a task that something stopped (the agent, or the CLI's own time limit) did not crash. `stopped: true` lets the page say so; the other statuses are unchanged.
+                    if (status === "stopped")
+                        turn.send("bg_died", { ...rest, stopped: true, reason: reason ?? (L.cliStopLine || "The background task was stopped.") });
+                    else
+                        turn.send("bg_died", { ...rest, reason: reason ?? (L.cliStopLine || `The background task ended with status "${status}".`) });
                 }
             };
             const pendingInputs = () => L ? L.pending.filter((at) => now() - at < liveInputStaleMs).length : 0;
@@ -18024,7 +18136,7 @@ export function createBridge(opts = {}) {
                             void stopChild(child);
                         }
                         // A code turn must show the folder limits too: only the code tools (and this bridge's MCP tools), and no other permission mode.
-                        if (turn.code && !codeInitOk(ev, turn.approval, filesOnly, computer, turn.delegate)) {
+                        if (turn.code && !codeInitOk(ev, turn.approval, filesOnly, computer, hasHelpers(turn.helpers))) {
                             limitsRefused = true;
                             void stopChild(child);
                         }
@@ -18200,6 +18312,10 @@ export function createBridge(opts = {}) {
             return json(res, 400, { error: "That model is not allowed." });
         if (body.effort !== undefined && !effortAllowed(body.effort))
             return json(res, 400, { error: "That effort is not allowed." });
+        // 0.5.9: a model per job kind. Coding is for code turns; writing and reading for code and plan turns; a hand-off or a research web turn has none.
+        const parsedHelpers = parseHelpers(body, body.mode === "code" ? "code" : isWeb || (typeof body.parentTurnId === "string" && body.parentTurnId) ? "other" : "plan");
+        if ("error" in parsedHelpers)
+            return json(res, 400, { error: parsedHelpers.error });
         if (body.delegateCoding !== undefined && (typeof body.delegateCoding !== "boolean" || (body.mode !== "code" && body.delegateCoding)))
             return json(res, 400, { error: typeof body.delegateCoding === "boolean" ? "delegateCoding is only for code turns." : BAD_REQUEST });
         // A random reference the page makes before it posts, so it can Stop a turn it cannot name yet (it has not read `turn_started`).
@@ -18348,7 +18464,7 @@ export function createBridge(opts = {}) {
         // A hand-off carries its own model and effort when it names them, otherwise it inherits its parent's.
         const model = typeof body.model === "string" ? body.model : parent ? parent.model : "";
         const effort = typeof body.effort === "string" ? body.effort : parent ? parent.effort : "";
-        const delegate = isCode && body.delegateCoding === true;
+        const helpers = parsedHelpers.helpers;
         const client = body.client;
         const preview = isCode && typeof client === "object" && client !== null && client.preview === true;
         const resumeId = !parent && typeof body.sessionId === "string" && UUID.test(body.sessionId) ? body.sessionId : "";
@@ -18380,7 +18496,7 @@ export function createBridge(opts = {}) {
             tools,
             model,
             effort,
-            delegate,
+            helpers,
             preview,
             pending: new Map(),
             closed: false,
@@ -18682,13 +18798,16 @@ export function createBridge(opts = {}) {
             const usage = parent ? undefined : turnUsage(result.modelUsage, model, lastStep, log);
             // U1: the "Last reply" figures, under the same rule. This one function sends every answer of the page, a live turn's each result included.
             const stats = parent ? undefined : replyStats(result);
+            const ran = helpersRan(result);
             send("message", {
                 role: "assistant",
                 content: String(result.result ?? ""),
                 model,
                 ...(turn.effort ? { effort: turn.effort } : {}),
                 ...(turn.images.length > 0 ? { images: turn.images.length } : {}),
-                ...(isCode ? { delegateCoding: turn.delegate } : {}),
+                ...(isCode ? { delegateCoding: turn.helpers.coding !== undefined } : {}),
+                ...(hasHelpers(turn.helpers) ? { helpers: { ...turn.helpers } } : {}),
+                ...(ran ? { helpersRan: ran } : {}),
                 payer: "person-claude-code",
                 ...(isCode ? { mode: "code", ...(turn.filesOnly ? { codeMode: "files-only" } : {}), ...(turn.computer ? { access: "computer" } : {}), ...(proj ? { project: proj.name } : {}) } : {}),
                 sessionId: sid,
@@ -20486,7 +20605,7 @@ export function createBridge(opts = {}) {
             // The next use after code mode was switched off: check the saved folder again (a paired caller only, so an unpaired hello does no work on disk).
             if (paired)
                 recheckSavedFolder();
-            return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] }, git: { save: true, push: true } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
+            return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, helpers: helperOptions(), images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] }, git: { save: true, push: true } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
                 ...(hasSecret(req, origin) ? { update: await updateHello(), ...(latestLimits ? { limits: latestLimits } : {}), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
         }
         if (req.method === "POST" && url.pathname === "/v1/pair") {

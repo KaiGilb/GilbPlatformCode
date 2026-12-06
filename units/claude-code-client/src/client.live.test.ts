@@ -614,6 +614,26 @@ describe("live turn against a stub bridge", () => {
     ]);
   });
 
+  // BR3 (client 0.4.9): a bg_died of a task that was stopped (not crashed) carries stopped: true to the page; anything else on that field is dropped.
+  it("L11S bg_died passes stopped:true on, and only the value true", async () => {
+    const body = [
+      fr(1, "bg_died", { taskId: "a", reason: "The background task was stopped.", stopped: true }),
+      fr(2, "bg_died", { taskId: "b", reason: 'The background task ended with status "failed".' }),
+      fr(3, "bg_died", { taskId: "c", reason: "r", stopped: "yes" }),
+      fr(4, "bg_died", { taskId: "d", reason: "r", stopped: false }),
+      fr(5, "turn_end", { code: null, signal: "SIGKILL", reason: "killed by signal SIGKILL" }),
+    ].join("");
+    fetchMock.mockImplementation(async () => new Response(body, { status: 200 }));
+    const events: ClaudeCodeStreamEvent[] = [];
+    await within(client.attachTurn(TID, { thread: "t", onEvent: (e) => events.push(e) }).done);
+    expect(events.filter((e) => e.event === "bg_died")).toEqual([
+      { event: "bg_died", data: { turnId: TID, taskId: "a", reason: "The background task was stopped.", stopped: true } },
+      { event: "bg_died", data: { turnId: TID, taskId: "b", reason: 'The background task ended with status "failed".' } },
+      { event: "bg_died", data: { turnId: TID, taskId: "c", reason: "r" } },
+      { event: "bg_died", data: { turnId: TID, taskId: "d", reason: "r" } },
+    ]);
+  });
+
   it("L9c sendInput: ending, too many waiting (429 throws), a forgotten pairing (401) and the request itself", async () => {
     const seen: { url: string; body: string }[] = [];
     fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
