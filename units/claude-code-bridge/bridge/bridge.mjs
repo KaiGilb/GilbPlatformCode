@@ -6225,7 +6225,7 @@ export function replyStats(result) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.8.1";
+export const BRIDGE_BUILD = "0.8.2";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -12829,6 +12829,18 @@ export function pushRemoteUrl(fullName, base = PUSH_REMOTE_BASE) {
         throw new Error("The push base is neither GitHub nor a local test folder.");
     return `${base.replace(/\/+$/, "")}/${fullName}.git`;
 }
+/** The only http URL a TEST may push to: this computer's own address, a port, and the repository's path. */
+const PUSH_LOOPBACK_HTTP_URL = /^http:\/\/127\.0\.0\.1:\d{1,5}\/[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}\.git$/;
+/**
+ * TEST-ONLY. The URL of a push to a local http server (a stand-in for GitHub's https, see pushOnce's `remoteHttpBase`): `<base>/<owner>/<name>.git`, where base is `http://127.0.0.1:<port>`.
+ * The name is judged by pushRemoteUrl's own rule. This is not a second way to widen the real address rule: pushRemoteUrl still takes https://github.com and a file: test folder only.
+ */
+export function pushRemoteLoopbackHttpUrl(fullName, base) {
+    pushRemoteUrl(fullName);
+    if (typeof base !== "string" || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(base))
+        throw new Error("The push base is neither GitHub nor a local test folder.");
+    return `${base}/${fullName}.git`;
+}
 /**
  * What the push child keeps of the bridge's environment, and nothing else (so no GIT_TRACE*, GIT_CURL_VERBOSE, GIT_SSH*, SSH_AUTH_SOCK, askpass, proxy or secret of the parent reaches it).
  * WHY no HOME and no USERPROFILE here (PR4a kept both): they name the person's home, and git's https helper (curl) reads `.netrc` from there, so a login the person keeps for
@@ -12862,7 +12874,8 @@ export function pushProxyEnv(env) {
 }
 /** The config the push child gets through GIT_CONFIG_COUNT, in order. The first entry is the only place the token is. */
 export function pushChildConfig(o) {
-    const scheme = /^(https|file):\/\//.exec(o.remoteUrl)?.[1];
+    // TEST-ONLY `allowLoopbackHttp`: plain http, and only to this computer's own address and a port (pushOnce's `remoteHttpBase`). Nothing else ever gets http.
+    const scheme = /^(https|file):\/\//.exec(o.remoteUrl)?.[1] ?? (o.allowLoopbackHttp === true && PUSH_LOOPBACK_HTTP_URL.test(o.remoteUrl) ? "http" : undefined);
     if (!scheme)
         throw new Error("The push URL is neither https nor a local test folder.");
     return [
@@ -12915,7 +12928,7 @@ export function pushChildEnv(o) {
         if (typeof v === "string" && v !== "")
             out[name] = v;
     }
-    const config = pushChildConfig({ token: o.token, remoteUrl: o.remoteUrl, hooksPath });
+    const config = pushChildConfig({ token: o.token, remoteUrl: o.remoteUrl, hooksPath, allowLoopbackHttp: o.allowLoopbackHttp });
     Object.assign(out, {
         // Every place git and curl look for the person's own settings and logins now leads to the bridge's empty folder.
         HOME: o.home,
@@ -13116,7 +13129,9 @@ export async function pushOnce(o) {
             return fail("link-broken", "The linked repository has no usable id.");
         let url;
         try {
-            url = pushRemoteUrl(o.repo.fullName, o.remoteBase);
+            if (o.remoteHttpBase !== undefined && o.remoteBase !== undefined)
+                throw new Error("A push has one test remote, not two.");
+            url = o.remoteHttpBase !== undefined ? pushRemoteLoopbackHttpUrl(o.repo.fullName, o.remoteHttpBase) : pushRemoteUrl(o.repo.fullName, o.remoteBase);
         }
         catch (e) {
             return fail("link-broken", e.message);
@@ -13137,7 +13152,6 @@ export async function pushOnce(o) {
             gitBin = byName.bin;
         }
         const bin = gitBin ?? "git";
-        const nul = gitEmptyFile(o.privateDir, platform);
         const hooks = gitNoHooksPath(o.privateDir, platform);
         if (hooks.notEmpty)
             return fail("unknown", "The bridge's empty hooks folder is not empty, so nothing was pushed.");
@@ -13151,7 +13165,11 @@ export async function pushOnce(o) {
         liveTemps.add(pushDir);
         // The git dir of this push: a config the bridge wrote (no remote, no url.insteadOf, no hook, no helper) and the project's objects, lent read-only by GIT_OBJECT_DIRECTORY.
         makePrivateAddGitDir(pushDir, gitDir, "sha1", "ref: refs/heads/main", []);
-        const env = pushChildEnv({ token: o.token, remoteUrl: url, parentEnv: byName ? withGitPath(env0, byName, process.platform) : env0, home: home.path, proxy: o.proxy, gitDir: pushDir, workTree: folder, objectDir: path.join(gitDir, "objects"), platform, nul, hooksPath: hooks.path });
+        // The empty file git reads as its global config and attributes: this push's own, inside its own folder. WHY not gitEmptyFile: on Windows that one is a single file of the
+        // bridge's private folder that every call makes empty again, and a save that reads it at the same moment would see it cut. Here nothing else ever opens it.
+        const nul = path.join(pushDir, "empty");
+        fs.writeFileSync(nul, "", { mode: 0o600, flag: "wx" });
+        const env = pushChildEnv({ token: o.token, remoteUrl: url, parentEnv: byName ? withGitPath(env0, byName, process.platform) : env0, home: home.path, proxy: o.proxy, gitDir: pushDir, workTree: folder, objectDir: path.join(gitDir, "objects"), platform, nul, hooksPath: hooks.path, allowLoopbackHttp: o.remoteHttpBase !== undefined });
         const hard = gitHardenedArgs(hooks.path, nul, nul);
         const run = o.run ?? runPushGit;
         const day = new Date(now()).toISOString().slice(0, 10);
@@ -13220,6 +13238,23 @@ export const PUSH_QUEUE_MAX_BYTES = 4096;
 const PUSH_LOG_MAX_BYTES = 1024 * 1024;
 const PUSH_CODES = ["auth", "link-broken", "network", "rate-limited", "too-large", "rejected", "unknown"];
 const PUSH_QUEUE_KEYS = ["attempts", "enqueuedAt", "fullName", "lastCode", "nextAttemptAt", "repoId", "sha"];
+/**
+ * A try that ends in "unknown" (words no row of PUSH_CLASSIFIERS knows, or a push that could not run) is tried again this many times after the first, with the usual backoff.
+ * WHY a limit: nobody knows whether the next try will differ, so one try more is a fair price; but a push that fails the same unknown way for ever must end in a state a page can show.
+ */
+export const PUSH_UNKNOWN_RETRIES = 3;
+/**
+ * True when the waiting commit's push has ended in a failure that is not tried again and does not stop the link: "unknown" after its retries (the count of this run of unknowns
+ * is the entry's `attempts`: the worker starts it again at 1 when the class changes to unknown), and a refusal by the remote's own rule ("rejected", "too-large"), which a retry cannot fix.
+ * Read from the queue file, so it holds after a restart. A newer commit replaces the entry and is tried at once.
+ */
+export function pushFailedOf(e) {
+    if (!e)
+        return false;
+    if (e.lastCode === "unknown")
+        return e.attempts > PUSH_UNKNOWN_RETRIES;
+    return e.lastCode === "rejected" || e.lastCode === "too-large";
+}
 /** The end of a temp file's name, after the name of the file it is written for (writePushFile). */
 const PUSH_TMP_TAIL = /^\.tmp-\d+-[0-9a-f]{12}$/;
 const PUSH_BRANCH = /^(?:main|gilb\/sync-\d{4}-\d{2}-\d{2}(?:-[2-9])?)$/;
@@ -13407,12 +13442,30 @@ export function enqueuePush(dir, e, now, beforeRename) {
     writePushQueue(dir, fresh, beforeRename);
     return fresh;
 }
-/** Writes down a try that did not push: one more attempt, its outcome class and when the next try is due. Null (nothing written) when the queue no longer holds that commit: a newer one took its place while the push ran. */
+/**
+ * Writes down a try: one more attempt, the outcome class and when the next try is due. Null (nothing written) when the queue no longer holds that commit: a newer one took its place while the push ran.
+ * The worker calls it BEFORE a try starts (with the entry's own `lastCode`, which is null for a commit not tried yet), so a bridge that dies in the middle of a try has still counted it.
+ * `code` null keeps "no outcome known".
+ */
 export function markAttempt(dir, a) {
     const old = readPushQueue(dir).entry;
     if (!old || old.sha !== a.sha)
         return null;
     const next = pushQueueEntryOf({ ...old, attempts: old.attempts + 1, lastCode: a.code, nextAttemptAt: Math.floor(a.nextAttemptAt) });
+    if (!next)
+        throw new Error("This is not an attempt the bridge can write down.");
+    writePushQueue(dir, next);
+    return next;
+}
+/**
+ * Writes down how a try that markAttempt already counted ended: the outcome class and when the next try is due, with NO new attempt. `attempts` puts the count back to a number
+ * (a refusal that is not a failed try, and a try the bridge itself ended at close). Null (nothing written) when the queue no longer holds that commit.
+ */
+export function settleAttempt(dir, a) {
+    const old = readPushQueue(dir).entry;
+    if (!old || old.sha !== a.sha)
+        return null;
+    const next = pushQueueEntryOf({ ...old, attempts: a.attempts ?? old.attempts, lastCode: a.code, nextAttemptAt: Math.floor(a.nextAttemptAt) });
     if (!next)
         throw new Error("This is not an attempt the bridge can write down.");
     writePushQueue(dir, next);
@@ -13568,6 +13621,57 @@ export function sweepPushHomes(privateDir, log) {
         /* no push folder to look at */
     }
     return swept;
+}
+/** A `pushgit-<pid>-…` folder is swept at bridge start only when it is older than this (its mtime) AND its process is gone. */
+export const PUSHGIT_SWEEP_AGE_MS = 60 * 60_000;
+/**
+ * At bridge start: removes the private git folders of pushes that a killed bridge left (`pushgit-<pid>-<12 hex>` in the bridge's private folder). A folder goes only when BOTH hold:
+ * its pid is dead (process.kill(pid, 0) says ESRCH) and the folder is more than PUSHGIT_SWEEP_AGE_MS old. WHY both: a live pid may still be pushing from it (and pids are reused, so
+ * a young folder of a dead pid may be a new process's), and a push that is hours old is not running. The folder holds a config, a HEAD and empty folders, never the token, but it names
+ * the project's object folder, and nothing of it is needed once its push is over. Only a real folder with exactly that name is looked at; a link or a file is left. Never throws.
+ *
+ * @param {string} privateDir - The bridge's private git folder
+ * @param {{ nowMs?: () => number; alive?: (pid: number) => boolean; log?: (line: string) => void }} [o] - TEST-ONLY clock and process check; the log
+ * @returns {number} How many folders were removed
+ */
+export function sweepPushGitDirs(privateDir, o = {}) {
+    let removed = 0;
+    let names;
+    try {
+        names = fs.readdirSync(privateDir);
+    }
+    catch {
+        return 0;
+    }
+    const nowMs = o.nowMs ?? Date.now;
+    for (const n of names) {
+        const m = /^pushgit-(\d+)-[0-9a-f]{12}$/.exec(n);
+        if (!m)
+            continue;
+        const pid = Number(m[1]);
+        if (!Number.isSafeInteger(pid) || pid <= 0)
+            continue;
+        const full = path.join(privateDir, n);
+        // A folder this process is using (or could not remove and still guards) is never swept.
+        if (liveTemps.has(full))
+            continue;
+        try {
+            const st = fs.lstatSync(full);
+            if (!st.isDirectory())
+                continue;
+            if (nowMs() - st.mtimeMs <= PUSHGIT_SWEEP_AGE_MS)
+                continue;
+            if ((o.alive ?? pidAlive)(pid))
+                continue;
+            retryWhileBusy(() => fs.rmSync(full, { recursive: true, force: true }));
+            removed++;
+            o.log?.(`git push: removed ${n}, left by a bridge that is gone`);
+        }
+        catch (e) {
+            o.log?.(`git push: could not remove ${n} (${String(e?.code ?? "error")})`);
+        }
+    }
+    return removed;
 }
 /** One whole push run (main and every sync branch it tries) gets this long (pushOnce's deadlineAt): well inside the 5 minutes a held token always has left. */
 export const PUSH_RUN_MAX_MS = 240_000;
@@ -13799,15 +13903,16 @@ export function pushStatusOf(o) {
     const notBelieved = !link && read.problem !== undefined;
     const reason = notBelieved ? "link-not-believed" : !link ? null : link.state === "broken" ? link.reason ?? "unknown" : o.stop ?? null;
     // --- The first state that fits, in the order of PushState ---
-    const state = !link && !notBelieved ? "no-link" : reason !== null ? "stopped" : o.pushing ? "pushing" : entry ? (entry.attempts > 0 ? "retrying" : "queued") : log.pushed ? "pushed" : "idle";
+    const failed = Boolean(link) && reason === null && !o.pushing && pushFailedOf(entry);
+    const state = !link && !notBelieved ? "no-link" : reason !== null ? "stopped" : o.pushing ? "pushing" : failed ? "failed" : entry ? (entry.attempts > 0 ? "retrying" : "queued") : log.pushed ? "pushed" : "idle";
     return {
         project: o.project,
         state,
         link: link ? { repoId: link.repoId, fullName: link.fullName } : null,
         tokenHeld: o.tokenHeld,
-        needsToken: Boolean(link && reason === null && entry && !o.tokenHeld),
+        needsToken: Boolean(link && reason === null && entry && !o.tokenHeld && !failed),
         head: o.head !== null && PUSH_SHA.test(o.head) ? o.head : null,
-        reason,
+        reason: failed ? entry.lastCode : reason,
         pushed: log.pushed ? { sha: log.pushed.sha, ref: `refs/heads/${log.pushed.branch}`, at: log.pushed.at, fallback: log.pushed.branch !== "main" } : null,
         pushedHead: log.pushed ? log.pushed.sha : null,
         pushedRef: log.pushed ? `refs/heads/${log.pushed.branch}` : null,
@@ -19483,7 +19588,7 @@ export function createBridge(opts = {}) {
     const pushRunOf = (dir) => {
         let st = pushRuns.get(dir);
         if (!st) {
-            st = { running: false, pushing: false, again: false, timer: null, authRefused: false, seq: 0, askedAt: null, askTimer: null, stop: null };
+            st = { running: false, pushing: false, again: false, timer: null, authRefused: false, seq: 0, askedAt: null, askedTo: [], askTimer: null, stop: null };
             pushRuns.set(dir, st);
         }
         return st;
@@ -19515,21 +19620,31 @@ export function createBridge(opts = {}) {
         }
     }
     /**
-     * Asks the page for a token: `git_push_token_request {project}` on the project's open turn streams (or on `only`, a stream that just opened).
-     * One request is outstanding for PUSH_ASK_WAIT_MS; within it no other goes out unless `force` says so (a stream that never saw it; the one new token after a refusal).
-     * While the wait for a token goes on, the request is repeated after PUSH_ASK_AGAIN_MS. With no stream open nothing is sent: the queue waits on disk.
+     * Asks the page for a token: `git_push_token_request {project}` on the project's open turn streams. Three rules keep one page from being asked again and again:
+     *   1. One request is outstanding per project. While a stream that got it is still open, no other goes out (that page has it). A stream that opens after the ones that got
+     *      it have closed gets it again: its page never saw it.
+     *   2. At most one request per project per PUSH_ASK_WAIT_MS (30 s), whatever the streams do. A request that the cap holds back is sent when the 30 s are over, if the commit still waits.
+     *   3. With no stream open nothing is sent, and nothing counts as asked: the queue waits on disk.
+     * WHY: a page that opens many streams (a tab that reloads, a script) must not turn each one into a request for a token; each token costs a call to the token server.
+     * An outstanding request is repeated after PUSH_ASK_AGAIN_MS while the wait goes on.
      *
      * @returns {boolean} True when a request was sent
      */
-    function pushAsk(p, o = {}) {
+    function pushAsk(p) {
         const st = pushRunOf(p.dir);
-        const to = o.only ? [o.only] : pushStreams(p);
+        const to = pushStreams(p);
         if (to.length === 0)
             return false;
-        const t = now();
-        if (!o.force && st.askedAt !== null && t - st.askedAt < PUSH_ASK_WAIT_MS)
+        if (st.askedTo.some((t) => !t.closed))
             return false;
+        const t = now();
+        if (st.askedAt !== null && t - st.askedAt < PUSH_ASK_WAIT_MS) {
+            // Held back by the cap. The wait is at least a second: a clock that does not move must not make a timer that fires again and again.
+            pushAskTimer(p, st, Math.max(1000, st.askedAt + PUSH_ASK_WAIT_MS - t));
+            return false;
+        }
         st.askedAt = t;
+        st.askedTo = [...to];
         for (const turn of to) {
             try {
                 turn.send("git_push_token_request", { project: p.name });
@@ -19538,14 +19653,19 @@ export function createBridge(opts = {}) {
                 /* a stream that just closed */
             }
         }
+        pushAskTimer(p, st, PUSH_ASK_AGAIN_MS);
+        return true;
+    }
+    /** Sets the one timer of a folder for its next token request (never two). When it fires, nothing is outstanding any more and the worker looks at the commit again. */
+    function pushAskTimer(p, st, ms) {
         if (st.askTimer)
             clearTimeout(st.askTimer);
         st.askTimer = setTimeout(() => {
             st.askTimer = null;
+            st.askedTo = [];
             kickPush(p);
-        }, PUSH_ASK_AGAIN_MS);
+        }, ms);
         st.askTimer.unref();
-        return true;
     }
     /** Sets the one wait of a folder for its next try (never two). Unref'd: it does not keep the bridge's process alive. */
     function pushWait(p, st, at) {
@@ -19616,6 +19736,9 @@ export function createBridge(opts = {}) {
         const entry = q.entry;
         if (!entry)
             return;
+        // --- A commit whose push ended in a failure that is not tried again waits for a newer commit; no token is asked for it ---
+        if (pushFailedOf(entry))
+            return;
         // --- The token: none (or one inside its last 5 minutes, which the store no longer gives) means ask the page and wait ---
         const held = pushWire.tokens.get(p.dir);
         if (!held) {
@@ -19631,7 +19754,7 @@ export function createBridge(opts = {}) {
         }
         // --- The repository: the token's, the link's and the queued commit's must be one (repoGuard is the only compare) ---
         if (!repoGuard({ repoId: link.repoId }, { id: held.repoId }).ok || !repoGuard({ repoId: entry.repoId }, { id: held.repoId }).ok) {
-            markAttempt(p.dir, { sha: entry.sha, code: "link-broken", nextAttemptAt: now() });
+            settleAttempt(p.dir, { sha: entry.sha, code: "link-broken", nextAttemptAt: now(), attempts: entry.attempts + 1 });
             pushBreakLink(p, link, "link-broken");
             log(`git push in ${name}: the token, the link and the waiting commit do not name one repository; nothing was pushed`);
             pushTell(p, "git_push_error", { sha: entry.sha, reason: "link-broken", retry: false });
@@ -19647,6 +19770,15 @@ export function createBridge(opts = {}) {
             return;
         }
         st.stop = null;
+        // --- The try is counted BEFORE it starts. WHY: a bridge that is killed in the middle of a try would otherwise leave the count as it was, and a push that kills its bridge every time would never back off. ---
+        // The wait written now is the one the next try gets if this one never ends; the end of the try writes the real one.
+        const counted = markAttempt(p.dir, { sha: entry.sha, code: entry.lastCode, nextAttemptAt: now() + pushBackoffMs(entry.attempts + 1, opts.push?.rand) });
+        // A newer commit took the queue's place since it was read: that one is pushed by the run that follows.
+        if (!counted) {
+            st.again = true;
+            return;
+        }
+        const attempts = counted.attempts;
         // --- Push. The whole run ends well before the token does: the store gives a token only with 5 minutes left, and the run has PUSH_RUN_MAX_MS. ---
         st.pushing = true;
         let r;
@@ -19660,16 +19792,16 @@ export function createBridge(opts = {}) {
                 deadlineAt: Date.now() + (opts.push?.runMaxMs ?? PUSH_RUN_MAX_MS),
                 ...(opts.push?.minStartMs !== undefined ? { minStartMs: opts.push.minStartMs } : {}),
                 ...(opts.push?.remoteBase !== undefined ? { remoteBase: opts.push.remoteBase } : {}),
+                ...(opts.push?.remoteHttpBase !== undefined ? { remoteHttpBase: opts.push.remoteHttpBase } : {}),
                 ...(opts.push?.run !== undefined ? { run: opts.push.run } : {}),
             });
         }
         finally {
             st.pushing = false;
         }
-        // The bridge is closing and ended the git itself: that is no answer of GitHub. The queue stays as it is, for the next start.
+        // The bridge is closing and ended the git itself: that is no answer of GitHub. The try stays counted, as a kill would leave it (the count was written before the try), and the queue is kept for the next start.
         if (pushClosed)
             return;
-        const attempts = entry.attempts + 1;
         const logRow = (outcome, branch) => {
             try {
                 appendPushLog(p.dir, { at: Math.max(0, Math.floor(now())), sha: entry.sha, outcome, ...(branch !== undefined ? { branch } : {}), ms: Math.max(0, Math.floor(r.ms)), attempts });
@@ -19697,26 +19829,50 @@ export function createBridge(opts = {}) {
             pushWire.tokens.drop(p.dir);
             if (!st.authRefused) {
                 st.authRefused = true;
+                // Not a failed try: the count goes back to what it was, and the commit is due at once when the new token comes.
+                settleAttempt(p.dir, { sha: entry.sha, code: entry.lastCode, nextAttemptAt: now(), attempts: entry.attempts });
                 pushTell(p, "git_push_error", { sha: entry.sha, reason: "auth", retry: true });
-                pushAsk(p, { force: true });
+                // The request goes out when the 30 s cap allows (pushAsk); the earlier request was answered, so it is no longer outstanding.
+                pushAsk(p);
                 return;
             }
-            markAttempt(p.dir, { sha: entry.sha, code: "auth", nextAttemptAt: now() });
+            settleAttempt(p.dir, { sha: entry.sha, code: "auth", nextAttemptAt: now() });
             pushBreakLink(p, link, "auth");
             pushTell(p, "git_push_error", { sha: entry.sha, reason: "auth", retry: false });
+            return;
+        }
+        // --- Words nobody knows: the same push is tried again up to PUSH_UNKNOWN_RETRIES times, then the state is "failed" with the raw class. The link is NOT marked broken. ---
+        if (r.code === "unknown") {
+            // The count of this run of unknowns: a try after another class starts it at 1 (the queue file has no field of its own for it).
+            const run = entry.lastCode === "unknown" ? attempts : 1;
+            if (run > PUSH_UNKNOWN_RETRIES) {
+                settleAttempt(p.dir, { sha: entry.sha, code: "unknown", nextAttemptAt: now(), attempts: run });
+                pushTell(p, "git_push_error", { sha: entry.sha, reason: "unknown", retry: false });
+                return;
+            }
+            const next = now() + pushBackoffMs(run, opts.push?.rand);
+            settleAttempt(p.dir, { sha: entry.sha, code: "unknown", nextAttemptAt: next, attempts: run });
+            pushWait(p, st, next);
+            pushTell(p, "git_push_error", { sha: entry.sha, reason: "unknown", retry: true, nextAttemptAt: new Date(next).toISOString() });
             return;
         }
         // --- The network, a time limit, a busy server: the same push is tried again after a growing wait ---
         if (r.retry) {
             const next = now() + pushBackoffMs(attempts, opts.push?.rand);
-            markAttempt(p.dir, { sha: entry.sha, code: r.code, nextAttemptAt: next });
+            settleAttempt(p.dir, { sha: entry.sha, code: r.code, nextAttemptAt: next });
             pushWait(p, st, next);
             pushTell(p, "git_push_error", { sha: entry.sha, reason: r.code, retry: true, nextAttemptAt: new Date(next).toISOString() });
             return;
         }
-        // --- A refusal a retry cannot fix: the link is marked broken with its class. The queue is kept; a token for the same repository links again and gives one try. ---
-        markAttempt(p.dir, { sha: entry.sha, code: r.code, nextAttemptAt: now() });
-        pushBreakLink(p, link, r.code);
+        // --- The repository is gone (or the app was removed from it, which GitHub answers the same way): the link is marked broken. The queue is kept; a token for the same repository links again and gives one try. ---
+        if (r.code === "link-broken") {
+            settleAttempt(p.dir, { sha: entry.sha, code: r.code, nextAttemptAt: now() });
+            pushBreakLink(p, link, r.code);
+            pushTell(p, "git_push_error", { sha: entry.sha, reason: r.code, retry: false });
+            return;
+        }
+        // --- GitHub's own rule said no (too large, a secret, a protected branch): a retry would get the same answer, so the state is "failed" with that class. The link stays good; a newer commit is tried. ---
+        settleAttempt(p.dir, { sha: entry.sha, code: r.code, nextAttemptAt: now() });
         pushTell(p, "git_push_error", { sha: entry.sha, reason: r.code, retry: false });
     }
     /**
@@ -19724,6 +19880,8 @@ export function createBridge(opts = {}) {
      * before it was linked is pushed, and a stopped one gets its one try); then the worker starts. Never throws.
      */
     function pushTokenAccepted(p, change) {
+        // The page answered: the request is no longer outstanding (a later one is held only by the 30 s cap).
+        pushRunOf(p.dir).askedTo = [];
         try {
             if (change === "created" || change === "relinked") {
                 const head = pushHeadOf(p);
@@ -19771,14 +19929,14 @@ export function createBridge(opts = {}) {
             return linked ? "queued" : "no-link";
         }
     }
-    /** A turn stream of a project just opened: when a commit of that project waits for a token, this stream is asked for one (it never saw an earlier request). Never throws. */
+    /** A turn stream of a project just opened: when a commit of that project waits for a token, the page is asked for one unless a stream that got the request is still open or the 30 s cap holds it (pushAsk). Never throws. */
     function pushStreamOpened(turn) {
         try {
             if (!turn.proj)
                 return;
             const p = pushProjectOf(turn.proj);
             if (p && pushStatusNow(p).needsToken)
-                pushAsk(p, { force: true, only: turn });
+                pushAsk(p);
         }
         catch {
             /* the push never stands in a turn's way */
@@ -19798,6 +19956,8 @@ export function createBridge(opts = {}) {
     }
     // At start: a push home that holds anything is emptied and named in the log (during a run it stops the push instead).
     sweepPushHomes(gitPrivateDir, log);
+    // At start too: the private git folders of pushes that a killed bridge left (dead pid and more than an hour old).
+    sweepPushGitDirs(gitPrivateDir, { log });
     /** The per-project git save switch (default on): `{ project?, sync? }` reads it, or sets it when `sync` is a boolean. No project = the code folder itself. */
     async function handleGitSync(req, res) {
         let body;
