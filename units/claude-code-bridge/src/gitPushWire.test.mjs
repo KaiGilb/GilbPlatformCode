@@ -1,7 +1,8 @@
 // @vitest-environment node
 /**
  * GitHubSync Step 3 (Step.PushGitHub), PR4b-1: the token relay (`POST /v1/git/push/token`), the link of a project to its repository (`link.json`), the token store
- * (memory only) and the status read (`GET /v1/git/push/status`). NOTHING PUSHES in this PR, so no test here pushes.
+ * (memory only) and the status read (`GET /v1/git/push/status`). The worker that pushes (PR4b-2) is tested in gitPushWorker.test.mjs.
+ * NO TEST HERE REACHES GITHUB: every bridge of this file gets a stand-in for git's push (`push.run`), so a commit that is queued is "pushed" by the stand-in and by nothing else.
  *
  * Over real HTTP against a bridge from the createBridge test base (startGitBridge in gitTestKit.mjs), on 127.0.0.1 only. No GitHub, no real token.
  *
@@ -51,7 +52,14 @@ async function start({ ticking = false } = {}) {
   // Off Windows the bridge gets a stand-in process list (empty), as closeGitSave.test.mjs does: the tests that run a code turn then need no `ps` (a sandbox may refuse to start it).
   // On Windows the real listing stays, exactly as the git save tests run there.
   const noProcs = win ? {} : { procList: async () => [], procListSync: () => [] };
-  g = await startGitBridge({ bridgeOpts: { now: () => clock.t, log: (line) => logs.push(line), ...noProcs } });
+  // The stand-in for `git push` (TEST-ONLY seam of createBridge): it writes down each call and answers with the words a real git gave for a new branch (REAL row of classifyPush).
+  const pushCalls = [];
+  const run = async (c) => {
+    pushCalls.push(c);
+    return { code: 0, stdout: `*\t${c.args.at(-1)}\t[new branch]\nDone\n`, stderr: "", timedOut: false };
+  };
+  g = await startGitBridge({ bridgeOpts: { now: () => clock.t, log: (line) => logs.push(line), push: { run }, ...noProcs } });
+  g.pushCalls = pushCalls;
   g.answers = [];
   /** One request, with every answer written down (status, headers, body text) for the canary search. */
   g.req = async (method, route, { body, headers = {}, secret = g.secret } = {}) => {
@@ -373,7 +381,7 @@ describe("the link: the first accepted token pins the repository", () => {
   });
 
   // Spec: P.Queue.NoLoss / P.Sec.GrantScope (PR4b-1 B1) — link.json is read like the queue: a file the bridge did not write is not believed, is said in the log without its content, and never crashes a request.
-  it("a link file the bridge did not write is not believed: the status says no-link, the log says why, and the next token writes a good one", async () => {
+  it("a link file the bridge did not write is not believed: the status says stopped (link-not-believed), the log says why, and the next token writes a good one", async () => {
     await start();
     fs.mkdirSync(g.pushDir, { recursive: true });
     for (const [what, text, problem] of [
@@ -386,7 +394,7 @@ describe("the link: the first accepted token pins the repository", () => {
     ]) {
       fs.writeFileSync(g.linkFile, text);
       expect(B.readPushLink(g.pushDir), what).toEqual({ link: null, problem });
-      expect((await g.status()).json, what).toMatchObject({ state: "no-link", link: null });
+      expect((await g.status()).json, what).toMatchObject({ state: "stopped", reason: "link-not-believed", link: null, needsToken: false });
       logs.length = 0;
       expect((await g.postToken()).status, what).toBe(204);
       expect(logs.filter((l) => l.startsWith("git push link:")), what).toEqual([`git push link: ${problem}; it is not used`]);
@@ -496,20 +504,22 @@ describe("the token store: memory only, gone 5 minutes before the token expires"
 });
 
 describe("GET /v1/git/push/status", () => {
-  const KEYS = ["error", "head", "link", "needsToken", "project", "pushed", "state", "tokenHeld"];
+  const KEYS = ["error", "head", "link", "needsToken", "project", "pushed", "pushedHead", "pushedRef", "reason", "seq", "state", "tokenHeld"];
 
-  // Spec: Step.PushGitHub PR4b-1 C (status) — `no-link` before a token, `idle` after; the answer has exactly the eight fields, and neither the token nor its expiry time.
+  // Spec: Step.PushGitHub PR4b-1 C (status), PR4b-2 rulings 6 and 8 — `no-link` before a token, `idle` after; the answer has exactly these twelve fields, and neither the token nor its expiry time.
   it("says no-link, then idle; the answer holds no token and no expiresAt", async () => {
     await start();
     const before = await g.status();
     expect(before.status).toBe(200);
-    expect(before.json).toEqual({ project: "app", state: "no-link", link: null, tokenHeld: false, needsToken: false, head: null, pushed: null, error: null });
+    expect(before.json).toEqual({ project: "app", state: "no-link", link: null, tokenHeld: false, needsToken: false, head: null, reason: null, pushed: null, pushedHead: null, pushedRef: null, seq: 0, error: null });
     // The read made nothing: no push folder for a project that has no link.
     expect(fs.existsSync(g.pushDir)).toBe(false);
     const expiresAt = iso(clock.t + 60 * MIN);
     expect((await g.postToken(g.message({ expiresAt }))).status).toBe(204);
     const after = await g.status();
-    expect(after.json).toEqual({ project: "app", state: "idle", link: { repoId: 4242, fullName: "octo/demo" }, tokenHeld: true, needsToken: false, head: null, pushed: null, error: null });
+    expect(after.json).toEqual({ project: "app", state: "idle", link: { repoId: 4242, fullName: "octo/demo" }, tokenHeld: true, needsToken: false, head: null, reason: null, pushed: null, pushedHead: null, pushedRef: null, seq: 0, error: null });
+    // A link with nothing saved yet: no git was started.
+    expect(g.pushCalls).toEqual([]);
     expect(Object.keys(after.json).sort()).toEqual(KEYS);
     expect(after.headers["cache-control"]).toBe("no-store");
     for (const a of [before, after]) {
@@ -522,22 +532,22 @@ describe("GET /v1/git/push/status", () => {
     expect([none.status, none.json]).toEqual([404, { error: "unknown-project" }]);
   });
 
-  // Spec: Step.PushGitHub PR4b-1 ("git_saved and /v1/hello stay as they are") — with a link and a held token a save still says pushed: "no-link", the hello still says push: false,
-  // nothing is queued and nothing is pushed. The status' head is the commit the bridge's own save wrote.
-  it("a save in a linked project still says no-link and queues nothing; head is the saved commit", async () => {
+  // Spec: F.Push.AfterCommit (Step.PushGitHub, PR4b-2 E.6, F) — with a link and a held token a save says pushed: "pushing" and the commit goes to the push (here: the stand-in git);
+  // the hello says the bridge pushes. The status' head is the commit the bridge's own save wrote, and after the push it equals pushedHead.
+  it("a save in a linked project with a token says pushing, and the saved commit is the one pushed; the hello says push: true", async () => {
     await start({ ticking: true });
     expect((await g.postToken()).status).toBe(204);
     const r = await g.turn([writes([{ p: "a.txt", c: "a" }]), "Wrote a"]);
     const saved = ev(r, "git_saved");
     expect(saved).toHaveLength(1);
-    expect(saved[0]).toMatchObject({ commit: expect.stringMatching(/^[0-9a-f]{40}$/), pushed: "no-link" });
-    // No event of the push wire exists yet.
-    expect(r.events.map((e) => e[0]).filter((n) => /^git_push/.test(n))).toEqual([]);
-    expect(fs.readdirSync(g.pushDir)).toEqual([B.PUSH_LINK_FILE]);
+    expect(saved[0]).toMatchObject({ commit: expect.stringMatching(/^[0-9a-f]{40}$/), pushed: "pushing" });
+    await vi.waitFor(async () => expect((await g.status()).json.state).toBe("pushed"), { timeout: 20000, interval: 50 });
+    expect(g.pushCalls).toHaveLength(1);
+    expect(g.pushCalls[0].args.at(-1)).toBe(`${saved[0].commit}:refs/heads/main`);
     const s = (await g.status()).json;
-    expect(s).toEqual({ project: "app", state: "idle", link: { repoId: 4242, fullName: "octo/demo" }, tokenHeld: true, needsToken: false, head: saved[0].commit, pushed: null, error: null });
+    expect(s).toMatchObject({ state: "pushed", link: { repoId: 4242, fullName: "octo/demo" }, tokenHeld: true, needsToken: false, head: saved[0].commit, pushedHead: saved[0].commit, pushedRef: "refs/heads/main", error: null });
     const hello = await g.req("GET", "/v1/hello");
-    expect(hello.json.options.git).toEqual({ save: true, push: false });
+    expect(hello.json.options.git).toEqual({ save: true, push: true });
   });
 
   // Spec: P.Queue.NoLoss (PR4b-1 C, status 5) — `pushed` and `error` are read from what PR4a's queue and log keep; `needsToken` is true while a commit waits on a good link with no token.
@@ -548,10 +558,10 @@ describe("GET /v1/git/push/status", () => {
     expect((await g.postToken(g.message({ expiresAt: iso(NOON + 30 * MIN) }))).status).toBe(204);
     // What the worker of PR4b-2 will write, written here by PR4a's own functions.
     B.appendPushLog(g.pushDir, { at: NOON + 1000, sha: A, outcome: "pushed", branch: "main", ms: 900, attempts: 1 });
-    expect((await g.status()).json).toMatchObject({ state: "idle", needsToken: false, pushed: { sha: A, ref: "refs/heads/main", at: iso(NOON + 1000), fallback: false }, error: null });
+    expect((await g.status()).json).toMatchObject({ state: "pushed", needsToken: false, pushed: { sha: A, ref: "refs/heads/main", at: iso(NOON + 1000), fallback: false }, pushedHead: A, pushedRef: "refs/heads/main", error: null });
     B.enqueuePush(g.pushDir, { repoId: 4242, fullName: "octo/demo", sha: C }, NOON + 2000);
-    // A commit waits and a token is held: nothing to ask the page for.
-    expect((await g.status()).json).toMatchObject({ tokenHeld: true, needsToken: false, error: null });
+    // A commit waits and a token is held: nothing to ask the page for. A commit that waits is "queued", whatever the log says of an older push.
+    expect((await g.status()).json).toMatchObject({ state: "queued", tokenHeld: true, needsToken: false, error: null });
     B.appendPushLog(g.pushDir, { at: NOON + 3000, sha: C, outcome: "network", ms: 1200, attempts: 1 });
     B.markAttempt(g.pushDir, { sha: C, code: "network", nextAttemptAt: NOON + 5000 });
     B.appendPushLog(g.pushDir, { at: NOON + 6000, sha: C, outcome: "auth", ms: 300, attempts: 2 });
@@ -559,7 +569,7 @@ describe("GET /v1/git/push/status", () => {
     // Lines that are not rows of the log are passed over.
     fs.appendFileSync(path.join(g.pushDir, B.PUSH_LOG_FILE), 'not json\n{"at":"2026-12-06T12:00:09.000Z","sha":"zz","outcome":"pushed","branch":"main"}\n{"at":"soon","sha":"' + C + '","outcome":"auth"}\n');
     expect((await g.status()).json).toMatchObject({
-      state: "idle", tokenHeld: true, needsToken: false,
+      state: "retrying", tokenHeld: true, needsToken: false,
       pushed: { sha: A, ref: "refs/heads/main", at: iso(NOON + 1000), fallback: false },
       error: { reason: "auth", at: iso(NOON + 6000), attempts: 2, nextAttemptAt: iso(NOON + 10000) },
     });
@@ -569,7 +579,7 @@ describe("GET /v1/git/push/status", () => {
     // A push that went to the day's sync branch is a fallback.
     B.appendPushLog(g.pushDir, { at: NOON + 26 * MIN, sha: C, outcome: "pushed", branch: "gilb/sync-2026-12-06", ms: 800, attempts: 3 });
     B.clearPushQueue(g.pushDir, C);
-    expect((await g.status()).json).toMatchObject({ needsToken: false, error: null, pushed: { sha: C, ref: "refs/heads/gilb/sync-2026-12-06", at: iso(NOON + 26 * MIN), fallback: true } });
+    expect((await g.status()).json).toMatchObject({ state: "pushed", needsToken: false, error: null, pushed: { sha: C, ref: "refs/heads/gilb/sync-2026-12-06", at: iso(NOON + 26 * MIN), fallback: true }, pushedHead: C, pushedRef: "refs/heads/gilb/sync-2026-12-06" });
   });
 });
 

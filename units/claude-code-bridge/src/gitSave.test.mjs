@@ -234,10 +234,11 @@ describe("the per-project switch (sync), default on", () => {
     expect((await b.api("/v1/git/sync", { project: "../x" })).status).toBe(400);
   });
 
-  it("/v1/hello says the bridge saves to git and does not push", async () => {
+  it("/v1/hello says the bridge saves to git and pushes to GitHub (when a project is linked)", async () => {
     b = await startGitBridge();
     const h = await (await fetch(`${b.base}/v1/hello`)).json();
-    expect(h.options.git).toEqual({ save: true, push: false });
+    // A fixed answer, not read from any project's link: it says what this bridge can do.
+    expect(h.options.git).toEqual({ save: true, push: true });
   });
 });
 
