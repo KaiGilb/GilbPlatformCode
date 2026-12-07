@@ -37,7 +37,7 @@ import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { domainToASCII, fileURLToPath, pathToFileURL } from "node:url";
 import type { ChildProcess } from "node:child_process";
 
-export const CONNECTOR_VERSION = "0.6.12";
+export const CONNECTOR_VERSION = "0.6.13";
 export const DEFAULT_AGENT = "Kai-Zen";
 /** The identity door. A proof for any other host is refused, so this is the default. */
 export const DEFAULT_ORIGIN = "https://id.gilb.com";
@@ -2255,6 +2255,14 @@ const GILB_WHOAMI: ToolSpec = {
     "Report this connector's sign-in: the connector version, the mode, the Client ID, the principal, whether this AI is bound, and the selected vaults.",
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
 };
+
+const GILB_READ_OWN_CARD: ToolSpec = {
+  name: "read_own_card",
+  description: "Read this app's own card (its vault and card address), for example to set a:statedBy on what it writes. No input.",
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+};
+
+const OWN_CARD_PERSON_SENTENCE = "This connector signs in as a person, not as a bound app, so it has no app card.";
 
 const GILB_AGENT: ToolSpec = {
   name: "gilbplatform_agent",
@@ -4939,7 +4947,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
    * `repeatable`: a read, so a restart's 5xx or network error may be tried again. Any other call is tried again
    * only when the connection was refused, which proves nothing reached the server and nothing ran.
    */
-  async function postPlatform(url: string, payload: unknown, signal?: AbortSignal, repeatable = false): Promise<{ status: number; body: unknown }> {
+  async function postPlatform(url: string, payload: unknown, signal?: AbortSignal, repeatable = false, method: "POST" | "GET" = "POST"): Promise<{ status: number; body: unknown }> {
     let lastNetwork: unknown = null;
     const send = async (): Promise<{ status: number; body: unknown }> => {
       const cred = await credential();
@@ -4947,8 +4955,8 @@ export function startConnector(opts: StartOptions): ConnectorSession {
       let headers: Record<string, string>;
       try {
         headers = {
-          ...(await cred.authHeaders("POST", url)),
-          "content-type": "application/json",
+          ...(await cred.authHeaders(method, url)),
+          ...(method === "POST" ? { "content-type": "application/json" } : {}),
           accept: "application/json",
         };
       } catch (err) {
@@ -4959,9 +4967,9 @@ export function startConnector(opts: StartOptions): ConnectorSession {
       let res: Response;
       try {
         res = await fetch(url, {
-          method: "POST",
+          method,
           headers,
-          body: JSON.stringify(payload),
+          ...(method === "POST" ? { body: JSON.stringify(payload) } : {}),
           redirect: asMode === "ai" ? "manual" : "follow",
           ...(signal ? { signal } : {}),
         });
@@ -5031,9 +5039,10 @@ export function startConnector(opts: StartOptions): ConnectorSession {
   function localTools(): McpTool[] {
     const useVault = mcpTool(GILB_USE_VAULT);
     const upload = mcpTool(GILB_UPLOAD_FILE);
+    const ownCard = mcpTool(GILB_READ_OWN_CARD);
     return asMode === "ai"
-      ? [mcpTool(GILB_WHOAMI), mcpTool(GILB_AGENT), mcpTool(GILB_TASK), mcpTool(GILB_CALL_STATUS), useVault, upload]
-      : [mcpTool(GILB_AGENT), mcpTool(GILB_TASK), mcpTool(GILB_CALL_STATUS), useVault, upload];
+      ? [mcpTool(GILB_WHOAMI), mcpTool(GILB_AGENT), mcpTool(GILB_TASK), mcpTool(GILB_CALL_STATUS), useVault, upload, ownCard]
+      : [mcpTool(GILB_AGENT), mcpTool(GILB_TASK), mcpTool(GILB_CALL_STATUS), useVault, upload, ownCard];
   }
 
   async function fetchContext(forAgent: string): Promise<Ctx> {
@@ -5116,7 +5125,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
 
   /**
    * Closes a hop on the turn that opened it (the main process may have rolled since). Says whether the server cut it; never throws.
-   * `left` (0.6.12): what the server says is left of the turn's limits, `handoffsLeft`, `roundsLeft` and `warning`, each only when it came in the right kind. An older server sends none.
+   * `left` (0.6.13): what the server says is left of the turn's limits, `handoffsLeft`, `roundsLeft` and `warning`, each only when it came in the right kind. An older server sends none.
    */
   async function closeHop(id: string, hopTurn: string = turnId): Promise<{ cut: boolean; dailyLimit: boolean; left: Record<string, number | string> }> {
     try {
@@ -5603,7 +5612,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     }
   }
 
-  /** The `part`, `why` and `reason` the server puts on a limit answer (0.6.12), each only when it is a non-empty string. They never decide which limit it is. */
+  /** The `part`, `why` and `reason` the server puts on a limit answer (0.6.13), each only when it is a non-empty string. They never decide which limit it is. */
   function limitDetailOf(result: string): Record<string, string> {
     try {
       const row: unknown = JSON.parse(result);
@@ -6107,6 +6116,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
       if (!hopMode && name === GILB_AGENT.name) return await onAgent(args);
       if (!hopMode && name === GILB_USE_VAULT.name) return await onUseVault(args, ac.signal);
       if (!hopMode && name === GILB_UPLOAD_FILE.name) return await onUploadFile(args, ac.signal);
+      if (!hopMode && name === GILB_READ_OWN_CARD.name) return await onReadOwnCard(args, ac.signal);
       if (hopMode && !hopTools.some((tool) => tool.name === name)) {
         return toolResult(JSON.stringify({ error: `Unknown tool ${name}` }), true);
       }
@@ -6247,6 +6257,33 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     ];
     if (typeof row.byteSize === "number" && row.byteSize !== bytes.length) lines.push(`warning: the vault reports ${row.byteSize} bytes`);
     return toolResult(lines.join("\n"), false);
+  }
+
+  /** GET /base/ai/own-card on the identity origin: no input, no query, read only. Answers `vault` and `card` and nothing else. */
+  async function onReadOwnCard(args: unknown, signal: AbortSignal): Promise<ToolResult> {
+    const given = args && typeof args === "object" && !Array.isArray(args) ? Object.keys(args) : args === undefined || args === null ? [] : ["?"];
+    if (given.length > 0) return toolResult(JSON.stringify({ error: "read_own_card takes no input." }), true);
+    let res: { status: number; body: unknown };
+    try {
+      res = await postPlatform(`${origin}/base/ai/own-card`, undefined, signal, true, "GET");
+    } catch (err) {
+      if (err instanceof PlatformError && err.status === 401) return toolResult("not signed in", true);
+      if (err instanceof PlatformError && err.status === 503) return toolResult("your card could not be read; nothing was made", true);
+      throw err;
+    }
+    if (res.status === 200) {
+      const row = res.body && typeof res.body === "object" ? (res.body as { vault?: unknown; card?: unknown }) : {};
+      if (typeof row.vault !== "string" || typeof row.card !== "string") return toolResult("The platform answered, but gave no vault and card.", true);
+      return toolResult(JSON.stringify({ vault: row.vault, card: row.card }), false);
+    }
+    if (res.status === 403) {
+      const said = res.body && typeof res.body === "object" ? (res.body as { message?: unknown }).message : undefined;
+      const message = typeof said === "string" && said !== "" ? said : "The platform refused: this route answers only a bound app, about its own card.";
+      return toolResult(asMode === "ai" ? message : `${message} ${OWN_CARD_PERSON_SENTENCE}`, true);
+    }
+    if (res.status === 401) return toolResult("not signed in", true);
+    if (res.status === 503) return toolResult("your card could not be read; nothing was made", true);
+    return toolResult(`The platform answered ${res.status}.`, true);
   }
 
   function onTask(args: unknown): ToolResult {
