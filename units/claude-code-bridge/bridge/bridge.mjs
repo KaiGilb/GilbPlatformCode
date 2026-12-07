@@ -6225,7 +6225,7 @@ export function replyStats(result) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.8.2";
+export const BRIDGE_BUILD = "0.8.3";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -13933,6 +13933,11 @@ function readGitSyncOff(file) {
     }
 }
 const MAX_BODY = 2 * 1024 * 1024;
+/** 0.8.3: a body over its route's limit is read to the end and thrown away (so the 413 can be read); past this many times the limit the connection is cut. */
+const MAX_BODY_DRAIN_FACTOR = 4;
+const TOO_LARGE_PREFIX = "The request is larger than ";
+/** The 413 text; N is the route's limit in MB. */
+const tooLargeText = (limit) => `${TOO_LARGE_PREFIX}${Math.round(limit / (1024 * 1024))} MB.`;
 /** `/v1/turn` only: room for up to 4 pictures (10 MiB decoded is about 13.4 MiB of base64) plus the text. */
 const MAX_TURN_BODY = 16 * 1024 * 1024;
 // Pictures in a turn. KEEP IN STEP with IMAGE_RULES in units/claude-code-client/src/client.ts (the client checks the same rules first).
@@ -16419,8 +16424,10 @@ export function createBridge(opts = {}) {
         return { origin: raw, relayed: false };
     }
     const json = (res, status, body) => {
-        res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
-        res.end(JSON.stringify(body));
+        // 0.8.3: the answer to a request over the size limit (readBody) says so in a code the page can read, and the connection is closed after it (the rest of that body was thrown away).
+        const big = status === 413 && typeof body?.error === "string" && body.error.startsWith(TOO_LARGE_PREFIX);
+        res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...(big ? { connection: "close" } : {}) });
+        res.end(JSON.stringify(big ? { ...body, code: "TooLarge" } : body));
     };
     /** Pairings (by owner key) whose chat asked for a ship or a signing and was refused `relay-repair-needed`, and when: the app tells the person to pair again only after that (10 minutes), not as a nag. */
     const repairAsked = new Map();
@@ -16450,17 +16457,27 @@ export function createBridge(opts = {}) {
     function readBody(req, maxBody = MAX_BODY) {
         return new Promise((resolve, reject) => {
             let size = 0;
-            const chunks = [];
+            let over = false;
+            let chunks = [];
             req.on("data", (c) => {
                 size += c.length;
                 if (size > maxBody) {
-                    reject(Object.assign(new Error("too large"), { status: 413 }));
-                    req.destroy();
+                    // 0.8.3: over the limit is ANSWERED, not dropped. A destroyed socket makes the page's fetch throw, and the page then cannot tell "too large" from "the bridge is not running".
+                    // So the rest of the body is read and thrown away (the answer is sent when it has ended, so the browser is done sending and can read it), and the answer is a 413.
+                    // Abuse stays cut: a body that goes on past MAX_BODY_DRAIN_FACTOR times the limit loses its connection, as before.
+                    over = true;
+                    chunks = [];
+                    if (size > maxBody * MAX_BODY_DRAIN_FACTOR) {
+                        reject(Object.assign(new Error(tooLargeText(maxBody)), { status: 413 }));
+                        req.destroy();
+                    }
                     return;
                 }
                 chunks.push(c);
             });
             req.on("end", () => {
+                if (over)
+                    return reject(Object.assign(new Error(tooLargeText(maxBody)), { status: 413 }));
                 try {
                     const text = Buffer.concat(chunks).toString("utf8");
                     rawBodies.set(req, text); // the relay MAC covers the sha256 of exactly these bytes
@@ -20846,7 +20863,8 @@ export function createBridge(opts = {}) {
             if (req.method === "POST" && url.pathname === "/v1/tool-result") {
                 let body;
                 try {
-                    body = await readBody(req);
+                    // 0.8.3: up to MAX_TURN_BODY (16 MB), not 2 MB: a tool's answer (a vault read, a lookup) is the person's own data for this turn, like a Write's content on bridge_approve.
+                    body = await readBody(req, MAX_TURN_BODY);
                 }
                 catch (e) {
                     return json(res, e.status ?? 400, { error: e.message });
