@@ -1,4 +1,4 @@
-// Client 0.5.3 (bridge 0.8.2). MOCK: a stub fetch plays the bridge and the platform.
+// Client 0.5.3 (bridge 0.8.2; text of "not reachable" extended in 0.5.5). MOCK: a stub fetch plays the bridge and the platform.
 //  1  a tool answer the bridge refuses as too large (413) goes back to the model as a tool error for the same call; the turn goes on
 //  2  a thrown fetch while /v1/hello answers: status 0 with the "dropped this request" text; hello silent: today's "not reachable" text; the request is never sent again
 //  3  a thrown fetch while /v1/hello never answers: the not-reachable text arrives in about 2 s (guards the 1.5 s hello timeout)
