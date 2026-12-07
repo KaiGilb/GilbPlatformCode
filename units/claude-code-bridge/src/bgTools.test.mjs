@@ -23,7 +23,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const STREAM = path.join(HERE, "fake-claude-stream.mjs");
 const ONESHOT = path.join(HERE, "fake-claude.mjs");
 const APP = "http://localhost:5197";
-const GONE = "The page that ran this call is gone. The call may or may not have run. Check the result on the platform before you repeat it.";
+const GONE_HEAD = "The page that ran this call is gone";
+const GONE_TAIL = "The call may or may not have run. Check the result on the platform before you repeat it.";
+/** 0.5.11: the sentence keeps its first words and its last two sentences word for word; the middle names the call and the times. */
+const isGone = (t) => typeof t === "string" && t.startsWith(GONE_HEAD) && t.endsWith(GONE_TAIL);
 const GRACE = 400; // the bridge's wait for a page that has no stream open (the real one is 60 s)
 const sha = (t) => crypto.createHash("sha256").update(t).digest("hex");
 const pageName = (n) => `page-${String(n).padStart(2, "0")}-abcdefghij`; // 16-64 characters of [A-Za-z0-9_-]
@@ -251,7 +254,7 @@ describe("a call in flight when the page goes (F3, D4)", () => {
     expect((await claim(a.turnId, id, pageName(2))).status).toBe(409);
     const t0 = Date.now();
     const reply = await until(() => rows("mcp-result").find((r) => r.ref === "c1")).then((r) => r.reply);
-    expect(replyText(reply)).toBe(GONE);
+    expect(isGone(replyText(reply))).toBe(true);
     expect(reply.isError).toBe(true);
     expect(Date.now() - t0).toBeLessThan(GRACE * 4);
     expect(platform).toHaveLength(1); // seen once; nobody ran it again
@@ -475,7 +478,7 @@ describe("a hand-off with a re-attached page (D9)", () => {
     expect(alive(pid)).toBe(true);
     a.abort(); // only the main stream goes; the nested one is left open on purpose
     const reply = await until(() => rows("mcp-result").find((r) => r.ref === "h1"), 8000).then((r) => r.reply);
-    expect(replyText(reply)).toBe(GONE);
+    expect(isGone(replyText(reply))).toBe(true);
     await until(() => !alive(pid));
     expect(nf.of("message")).toEqual([]);
   });
@@ -493,7 +496,99 @@ describe("a hand-off with a re-attached page (D9)", () => {
     a.abort();
     ctlr.abort(); // a real reload closes both
     await until(() => !alive(pid));
-    expect(replyText(await until(() => rows("mcp-result").find((r) => r.ref === "h1")).then((r) => r.reply))).toBe(GONE);
+    expect(isGone(replyText(await until(() => rows("mcp-result").find((r) => r.ref === "h1")).then((r) => r.reply)))).toBe(true);
+  });
+});
+
+describe("a lost call names its call and times, and claims are logged (ERF4, 0.5.11)", () => {
+  const NUM = "\\d+(?:\\.\\d)?";
+  const SENTENCE = new RegExp(`^The page that ran this call is gone \\(call list_vaults ([0-9a-f]{8}), claimed (${NUM}) s before; the page's last stream closed (${NUM}) s before, and it did not come back within 0\\.4 s\\)\\. The call may or may not have run\\. Check the result on the platform before you repeat it\\.$`);
+  const logged = (kind) => lines.filter((l) => l.startsWith(`${kind} `));
+
+  it("E1 a claimed call whose page's last stream closed past the grace: the CLI's result names the call and the times, begins and ends with the old sentences", async () => {
+    await start();
+    const a = await startTurn(pageName(1));
+    const ra = runner(a, pageName(1), { mode: "claim" });
+    ctl({ cmd: "mcp", ref: "c1", tool: "list_vaults", arguments: {} });
+    await until(() => platform.length === 1);
+    const id = a.of("tool_request")[0].data.id;
+    await sleep(60);
+    ra.stop();
+    const reply = await until(() => rows("mcp-result").find((r) => r.ref === "c1")).then((r) => r.reply);
+    const text = replyText(reply);
+    expect(reply.isError).toBe(true);
+    expect(text.startsWith("The page that ran this call is gone")).toBe(true);
+    expect(text.endsWith("The call may or may not have run. Check the result on the platform before you repeat it.")).toBe(true);
+    const m = SENTENCE.exec(text);
+    expect(m, text).not.toBeNull();
+    expect(m[1]).toBe(id.slice(0, 8));
+    expect(Number(m[2])).toBeGreaterThanOrEqual(0.4); // claimed at least the grace (and the 60 ms) before
+    expect(Number(m[3])).toBeGreaterThanOrEqual(0.4);
+  });
+
+  it("E2 a page that comes back within the grace keeps its calls, and the log says it came back", async () => {
+    await start();
+    const a = await startTurn(pageName(1));
+    ctl({ cmd: "mcp", ref: "c1", tool: "list_vaults", arguments: {} });
+    const id = (await until(() => a.of("tool_request")[0])).data.id;
+    expect((await claim(a.turnId, id, pageName(1))).status).toBe(200);
+    const last = a.lastSeq();
+    a.abort();
+    await sleep(GRACE / 4);
+    await attach(a.turnId, last, pageName(1));
+    await sleep(GRACE * 2);
+    expect(rows("mcp-result")).toEqual([]);
+    expect((await answer(a.turnId, id, pageName(1), "{\"ok\":1}")).status).toBe(200);
+    expect(replyText(await until(() => rows("mcp-result").find((r) => r.ref === "c1")).then((r) => r.reply))).toBe("{\"ok\":1}");
+    await until(() => logged("page-back").length >= 1);
+    expect(logged("page-back")[0]).toContain(`page=${pageName(1)}`);
+    expect(logged("page-gone")).toEqual([]);
+  });
+
+  it("E3 a call nobody claimed is not failed when the page goes; the claimed one is, and the log names only that one", async () => {
+    await start();
+    const a = await startTurn(pageName(1));
+    ctl({ cmd: "mcp", ref: "mine", tool: "list_vaults", arguments: {} });
+    const idMine = (await until(() => a.of("tool_request")[0])).data.id;
+    expect((await claim(a.turnId, idMine, pageName(1))).status).toBe(200);
+    ctl({ cmd: "mcp", ref: "free", tool: "list_vaults", arguments: {} });
+    const idFree = (await until(() => a.of("tool_request")[1])).data.id;
+    a.abort();
+    await until(() => rows("mcp-result").find((r) => r.ref === "mine"));
+    await sleep(GRACE * 2);
+    expect(rows("mcp-result").map((r) => r.ref)).toEqual(["mine"]); // the unclaimed one still waits for a page
+    const gone = logged("page-gone");
+    expect(gone).toHaveLength(1);
+    expect(gone[0]).toContain(`calls=${idMine}`);
+    expect(gone[0]).not.toContain(idFree);
+  });
+
+  it("E4 the log has a line for a claim, a closed last stream, a page back and calls failed; none holds the secret, an argument or a header", async () => {
+    await start();
+    const a = await startTurn(pageName(1));
+    ctl({ cmd: "mcp", ref: "c1", tool: "list_vaults", arguments: { marker: "ARGUMENT-MARKER-77" } });
+    const id = (await until(() => a.of("tool_request")[0])).data.id;
+    expect((await claim(a.turnId, id, pageName(1))).status).toBe(200);
+    const last = a.lastSeq();
+    a.abort();
+    await sleep(GRACE / 4);
+    const b = await attach(a.turnId, last, pageName(1));
+    b.abort();
+    await until(() => logged("page-gone").length === 1);
+    const claimLine = logged("tool-claim")[0];
+    expect(claimLine).toContain(`call=${id}`);
+    expect(claimLine).toContain("tool=list_vaults");
+    expect(claimLine).toContain(`page=${pageName(1)}`);
+    expect(claimLine).toContain(`turn=${a.turnId}`);
+    expect(logged("page-stream-closed").length).toBeGreaterThanOrEqual(2);
+    expect(logged("page-stream-closed")[0]).toContain(`page=${pageName(1)}`);
+    expect(logged("page-back")).toHaveLength(1);
+    expect(logged("page-gone")[0]).toContain(`page=${pageName(1)}`);
+    const all = lines.join("\n");
+    expect(all).not.toContain(secret);
+    expect(all.toLowerCase()).not.toContain("x-bridge-secret");
+    expect(all).not.toContain("ARGUMENT-MARKER-77");
+    expect(all).not.toContain("put it in vault X");
   });
 });
 
@@ -596,7 +691,7 @@ describe("soak (T11)", () => {
     // The last page stays; whatever nobody claimed is run by it, whatever a gone page claimed fails after the grace.
     await until(() => rows("mcp-result").length === 200, 30_000);
     const replies = rows("mcp-result").map((r) => r.reply);
-    const gone = replies.filter((r) => r.isError && replyText(r) === GONE);
+    const gone = replies.filter((r) => r.isError && isGone(replyText(r)));
     const ok = replies.filter((r) => !r.isError);
     expect(gone.length + ok.length).toBe(200); // answered by a result or by the sentence; never anything else
     // Each call id reached the platform at most once; a call answered with a result reached it exactly once.

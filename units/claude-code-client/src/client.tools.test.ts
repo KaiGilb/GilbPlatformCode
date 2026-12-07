@@ -23,7 +23,8 @@ const PLATFORM = "https://platform.example";
 const CONTEXT_URL = `${PLATFORM}/base/ai/claude-code/context`;
 const TOOL_URL = `${PLATFORM}/base/ai/claude-code/tool`;
 const PRINCIPAL = "https://p.example/base";
-const GONE = "The page that ran this call is gone. The call may or may not have run. Check the result on the platform before you repeat it.";
+// Bridge 0.5.11 names the call and the times inside the first sentence; its first words and its last two sentences are unchanged.
+const isGone = (t: string | undefined) => typeof t === "string" && t.startsWith("The page that ran this call is gone") && t.endsWith("The call may or may not have run. Check the result on the platform before you repeat it.");
 const MSGS = [{ role: "user" as const, content: "put it in vault X" }];
 const TOOLS = [
   { name: "list_vaults", description: "list", inputSchema: { type: "object", properties: {} } },
@@ -310,7 +311,7 @@ describe("a call in flight when the page goes (F3)", () => {
     await sleep(200);
     expect(cliResult("c1")).toBeUndefined(); // not before the grace
     await until(() => cliResult("c1"));
-    expect(cliText("c1")).toBe(GONE);
+    expect(isGone(cliText("c1"))).toBe(true);
     expect(cliResult("c1")!.isError).toBe(true);
     expect(platform).toHaveLength(1); // the new page never ran it
     expect(of(events, "tool_start")).toEqual([]);
@@ -513,7 +514,7 @@ describe("a hand-off with a re-attached page (D9)", () => {
     for (const b of breakers.splice(0)) b();
     await until(() => !alive(pid));
     await until(() => cliText("h1"));
-    expect(cliText("h1")).toBe(GONE); // the page that ran the hand-off is gone: it may or may not have finished
+    expect(isGone(cliText("h1"))).toBe(true); // the page that ran the hand-off is gone: it may or may not have finished
   });
 });
 
@@ -713,7 +714,7 @@ describe("soak at the client (H5)", () => {
     let gone = 0;
     for (let i = 0; i < 200; i++) {
       const text = cliText(`s${i}`);
-      if (text === GONE) { gone++; expect(cliResult(`s${i}`)!.isError).toBe(true); }
+      if (isGone(text)) { gone++; expect(cliResult(`s${i}`)!.isError).toBe(true); }
       else { answered++; expect(text).toBe(JSON.stringify({ ran: JSON.stringify({ i }) })); expect(perCall.get(JSON.stringify({ i }))).toBe(1); }
     }
     expect(answered + gone).toBe(200);
@@ -806,7 +807,7 @@ describe("a platform call with no definite answer (T1d)", () => {
     for (const b of breakers.splice(0)) b();
     fail(new TypeError("Failed to fetch")); // ...and its platform request dies with it
     await until(() => cliText("c1"), 10000);
-    expect(cliText("c1")).toBe(GONE);
+    expect(isGone(cliText("c1"))).toBe(true);
   });
 
   // Spec: V2 — a hand-off cut off after it started says the Agent may have done part of its work; one refused before it started keeps today's text.

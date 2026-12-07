@@ -85,6 +85,8 @@ interface PendingCall {
   claimedBy?: string;
   /** The page's own random id of the claim that won (POST /v1/tool-claim `claimId`), so the same page asking again with it (its answer was lost) gets the same 200. */
   claimId?: string;
+  /** 0.8.4: when the claim won (ms), so a page-gone sentence can say how long before the call was claimed. */
+  claimedAt?: number;
   /**
    * Live turn with a tool context only: the platform turnId that was the job's CURRENT one when the CLI made this call (not when a page claims it). A claim hands out
    * this one, so a call, the hand-off it opens and that hand-off's later calls always run under one platform turnId, whatever message arrived in between.
@@ -240,7 +242,7 @@ interface LiveState {
   /** The person's texts for this job: the first one, then each one the bridge answered 202 to (recorded before the line goes to the CLI). Only the newest that can ever fit MAX_USER_TEXT are kept. */
   texts: string[];
   /** The pages (a page object's random pageId) that read this turn, and when the last stream of one closed (see PAGE_GRACE_MS). */
-  pages: Map<string, { streams: number; timer: ReturnType<typeof setTimeout> | null }>;
+  pages: Map<string, { streams: number; timer: ReturnType<typeof setTimeout> | null; closedAt?: number }>;
 }
 /** What a page needs to run a platform call for a live turn, as it posted it. */
 interface ToolContext { principal: string; fields: { turnId: string; contentVaultIds?: string[]; agent?: string; agentEntry?: string }; userText: string }
@@ -542,7 +544,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.8.3";
+export const BRIDGE_BUILD = "0.8.4";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -8120,8 +8122,18 @@ export const PAGE_GRACE_MS = 60_000;
 const TOOL_CONTEXT_MAX = 64 * 1024;
 /** The most the texts of a job are kept at (UTF-16 units): the platform reads at most MAX_USER_TEXT of them, so an older text can never be needed. */
 const TEXTS_KEEP = 24_000;
-/** What the CLI is told when the page that claimed its call has gone and not come back. */
-export const PAGE_GONE_SENTENCE = "The page that ran this call is gone. The call may or may not have run. Check the result on the platform before you repeat it.";
+/**
+ * What the CLI is told when the page that claimed its call has gone and not come back. 0.8.4: the first sentence says which call and when (see pageGoneText); its first words
+ * and the last two sentences are word for word these, because callers may match them. The constant stays the plain form (no call named).
+ */
+const PAGE_GONE_HEAD = "The page that ran this call is gone";
+const PAGE_GONE_TAIL = "The call may or may not have run. Check the result on the platform before you repeat it.";
+export const PAGE_GONE_SENTENCE = `${PAGE_GONE_HEAD}. ${PAGE_GONE_TAIL}`;
+/** Seconds for a sentence: whole when whole, else one decimal (a test grace is under a second). */
+const secText = (ms: number) => { const s = Math.max(0, ms) / 1000; return Number.isInteger(s) ? String(s) : s.toFixed(1); };
+export function pageGoneText(name: string, id: string, claimedMs: number, closedMs: number, graceMs: number): string {
+  return `${PAGE_GONE_HEAD} (call ${cleanForLog(name)} ${id.slice(0, 8)}, claimed ${secText(claimedMs)} s before; the page's last stream closed ${secText(closedMs)} s before, and it did not come back within ${secText(graceMs)} s). ${PAGE_GONE_TAIL}`;
+}
 /**
  * How many top-level turns run at once on this bridge. WHY 12: one bridge serves every browser on the Mac (Kai, 2026-12-05: four projects across three
  * browsers, each with a main turn, sometimes a coder turn, and a long test turn). A turn beyond it WAITS (see the turn queue); it is not refused.
@@ -11178,11 +11190,15 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (!L || !L.toolCtx || turn.closed) return;
     const e = pageEntry(L, pageId);
     if (e.streams > 0) return;
+    e.closedAt ??= now();
     if (e.timer) clearTimeout(e.timer);
     e.timer = setTimeout(() => {
       e.timer = null;
       if (e.streams > 0 || turn.closed) return;
-      for (const [id, p] of [...turn.pending]) if (p.claimedBy === pageId) failClaimed(turn, id, p);
+      const failed: string[] = [];
+      const closedAt = e.closedAt ?? now();
+      for (const [id, p] of [...turn.pending]) if (p.claimedBy === pageId) { failed.push(id); failClaimed(turn, id, p, closedAt); }
+      log(`page-gone turn=${turn.id} page=${pageId} calls=${failed.join(",")}`);
       L.pages.delete(pageId);
     }, pageGraceMs);
     e.timer.unref();
@@ -11194,21 +11210,22 @@ export function createBridge(opts: BridgeOptions = {}) {
     const e = pageEntry(L, pageId);
     e.streams += 1;
     if (e.timer) { clearTimeout(e.timer); e.timer = null; }
+    if (e.closedAt !== undefined) { delete e.closedAt; log(`page-back turn=${turn.id} page=${pageId}`); }
     let done = false;
     res.on("close", () => {
       if (done) return;
       done = true;
       e.streams -= 1;
-      if (e.streams <= 0) armPage(turn, pageId);
+      if (e.streams <= 0) { log(`page-stream-closed turn=${turn.id} page=${pageId}`); armPage(turn, pageId); }
     });
   }
   /** A claimed call whose page is gone: the CLI is told, a hand-off the call asked for is stopped, and a page that comes back later is told to drop it. */
-  function failClaimed(turn: Turn, id: string, p: PendingCall) {
+  function failClaimed(turn: Turn, id: string, p: PendingCall, closedAt: number) {
     stopHandoffFor(turn, id);
     turn.pending.delete(id);
     turn.cancelled.add(id);
     if (turn.cancelled.size > MAX_CANCELLED_KEPT) turn.cancelled.delete(turn.cancelled.values().next().value as string);
-    p.resolve({ text: PAGE_GONE_SENTENCE, isError: true });
+    p.resolve({ text: pageGoneText(p.name, id, now() - (p.claimedAt ?? closedAt), now() - closedAt, pageGraceMs), isError: true });
     turn.send("tool_cancelled", { type: "tool_cancelled", id });
   }
   /** Keeps a text the person sent into a job (only the newest that can fit what the platform reads). */
@@ -14048,6 +14065,8 @@ export function createBridge(opts: BridgeOptions = {}) {
           return json(res, 409, { error: "This tool call is already taken by a page." });
         }
         p.claimedBy = body.pageId;
+        p.claimedAt = now();
+        log(`tool-claim turn=${turn.id} call=${body.id} tool=${cleanForLog(p.name)} page=${body.pageId}`);
         if (typeof body.claimId === "string") p.claimId = body.claimId;
         // A page that claims without any stream open (its streams closed since) still has the grace to answer.
         if ((L.pages.get(body.pageId)?.streams ?? 0) === 0) armPage(turn, body.pageId);
