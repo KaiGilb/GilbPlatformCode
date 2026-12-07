@@ -1,4 +1,4 @@
-// Client 0.4.11 (bridge 0.5.10). MOCK: a stub fetch plays the bridge and the platform.
+// Client 0.4.11 (bridge 0.5.10; text of "not reachable" extended in 0.4.12). MOCK: a stub fetch plays the bridge and the platform.
 //  1  a tool answer the bridge refuses as too large (413) goes back to the model as a tool error for the same call; the turn goes on
 //  2  a thrown fetch while /v1/hello answers: status 0 with the "dropped this request" text; hello silent: today's "not reachable" text; the request is never sent again
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
