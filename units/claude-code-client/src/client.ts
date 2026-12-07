@@ -614,6 +614,12 @@ export interface ClaudeCodeClientConfig {
    * Default: in memory, for this client only.
    */
   seqStore?: TurnSeqStore;
+  /**
+   * Client 0.4.12. Told when a request to the bridge has waited more than 5 s for an answer, which is what happens when the browser holds all its connections to the bridge
+   * (Chrome keeps at most 6 per profile, shared by every tab). `{ waiting: true, text: BRIDGE_WAIT_TEXT }` once when the first request has waited that long, then
+   * `{ waiting: false, text: "" }` when none is waiting any more. Show the text quietly. The request is never cut short: a tool answer must not be dropped.
+   */
+  onBridgeWait?: (state: { waiting: boolean; text: string }) => void;
 }
 
 /** See {@link ClaudeCodeClientConfig.seqStore}. `get` returns undefined for a turn it knows nothing of. */
@@ -943,6 +949,21 @@ export function releaseStateOf(json: unknown): ReleaseState | null {
 
 /** Most tool requests of one turn handled at once; the rest wait their turn. A running hand-off counts as one. */
 const MAX_CONCURRENT_TOOLS = 6;
+/**
+ * Most hand-offs (nested turns) one page keeps open at once, across all its turns (client 0.4.12). A hand-off holds one long stream to the bridge, and Chrome allows 6 connections
+ * per profile to it, shared by every tab: with more than 3 open, a turn's own stream and one tool call fill them and the bridge looks "not reachable". The rest wait in a queue.
+ */
+const MAX_OPEN_HANDOFFS = 3;
+/** This page holds this many requests to the bridge open (or more) when its hello check fails: the browser's connections are used up by this page (client 0.4.12). */
+const BUSY_AT = 5;
+/** A request to the bridge that has waited this long for an answer is shown as waiting (client 0.4.12). */
+const BRIDGE_WAIT_AFTER_MS = 5000;
+/** What the page shows while a request waits for a free connection to the bridge. */
+export const BRIDGE_WAIT_TEXT = "Waiting for a free connection to the bridge…";
+/** The hello check failed while this page itself holds the browser's connections to the bridge. Status 0, like "not reachable". */
+export const BRIDGE_BUSY_TEXT = "The Claude Code bridge is running, but this browser's connections to it are all in use by this page. Wait for the running hand-offs to finish.";
+/** Added to "not reachable": the hello check can fail because other tabs hold the connections. The first sentences are unchanged (GilbApp matches their start). */
+const OTHER_TABS_TEXT = "If the bridge window is open and running, other GilbApp tabs may be using all of this browser's connections to it: close them or wait.";
 const DISCONNECTED = "Claude Code was disconnected, so the turn was stopped.";
 
 /** The research hand-off (Agents.Internet): the tool GilbPlatform may offer, and the exact words around the findings the person's Claude Code sends back. */
@@ -1286,8 +1307,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
   const notRunning = () => {
     const cmd = typeof config.startCommand === "function" ? config.startCommand() : config.startCommand;
     return cmd
-      ? `The Claude Code bridge is not reachable on this computer. Start it in Terminal with: ${cmd}`
-      : "The Claude Code bridge is not reachable on this computer. Start it with the command shown under Connect > Claude Code.";
+      ? `The Claude Code bridge is not reachable on this computer. Start it in Terminal with: ${cmd}\n${OTHER_TABS_TEXT}`
+      : `The Claude Code bridge is not reachable on this computer. Start it with the command shown under Connect > Claude Code.\n${OTHER_TABS_TEXT}`;
   };
 
   // ---- The transport: ONE function every bridge call goes through, with two routes. -------------------------------------
@@ -1490,7 +1511,92 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
    */
   function bridgeRequest(path: string, init: RequestInit, headTimeoutMs?: number): Promise<Response> {
     if (relayStateNow === "open" && relayWindow !== null) return relayRequest(path, init, headTimeoutMs);
-    return fetch(`${bridgeUrl}${path}`, init);
+    return countedDirect(() => fetch(`${bridgeUrl}${path}`, init));
+  }
+
+  /** Requests this page has open to the bridge on the direct route (client 0.4.12): from the call until the body is read to its end, cancelled or failed. */
+  let directInFlight = 0;
+  /** Requests that have waited over 5 s for an answer, now. */
+  let waitingCount = 0;
+  const tellWait = (waiting: boolean) => {
+    try {
+      config.onBridgeWait?.({ waiting, text: waiting ? BRIDGE_WAIT_TEXT : "" });
+    } catch {
+      /* the app's own callback must never break a request */
+    }
+  };
+  /**
+   * The direct fetch, counted. It adds nothing to the request: no signal, no timeout. After 5 s without an answer the app is told once (`onBridgeWait`), and told again when
+   * the last waiting request has its answer. The request itself is never cut: a tool answer posted here must not be dropped.
+   */
+  async function countedDirect(send: () => Promise<Response>): Promise<Response> {
+    directInFlight += 1;
+    let counted = true;
+    const release = () => {
+      if (counted) {
+        counted = false;
+        directInFlight -= 1;
+      }
+    };
+    let flagged = false;
+    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      timer = null;
+      flagged = true;
+      waitingCount += 1;
+      if (waitingCount === 1) tellWait(true);
+    }, BRIDGE_WAIT_AFTER_MS);
+    const answered = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (flagged) {
+        flagged = false;
+        waitingCount -= 1;
+        if (waitingCount === 0) tellWait(false);
+      }
+    };
+    let res: Response;
+    try {
+      res = await send();
+    } catch (e) {
+      answered();
+      release();
+      throw e;
+    }
+    answered();
+    const body = res.body;
+    if (!body) {
+      release();
+      return res;
+    }
+    // The connection stays used until the body is read to its end (a stream of a turn or a hand-off may be open for an hour) or the reader leaves.
+    let reader: ReadableStreamDefaultReader<Uint8Array>;
+    try {
+      reader = body.getReader();
+    } catch {
+      release(); // a body that is already locked or read (a stub that hands the same Response twice): it is passed on as it is
+      return res;
+    }
+    const counting = new ReadableStream<Uint8Array>({
+      async pull(c) {
+        try {
+          const r = await reader.read();
+          if (r.done) {
+            release();
+            c.close();
+          } else c.enqueue(r.value);
+        } catch (e) {
+          release();
+          c.error(e);
+        }
+      },
+      cancel(reason) {
+        release();
+        return reader.cancel(reason);
+      },
+    });
+    return new Response(counting, { status: res.status, statusText: res.statusText, headers: res.headers });
   }
 
   async function bridgeFetch(path: string, init: RequestInit, headTimeoutMs?: number): Promise<Response> {
@@ -1502,7 +1608,10 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       // 0.4.11: the fetch threw. "Not reachable" is only true when the bridge does not answer either: ask it once (the same 1.5 s as directBlocked). If it answers, the bridge is
       // running and it was this request that was dropped (too large, a reset socket): say so, still with status 0 so callers that test for 0 work. The request itself is NEVER sent
       // again here: a hand-off start has no dedupe on the bridge, so a second send could run the hand-off twice.
+      // 0.4.12: if the bridge does not answer while THIS page holds 5 or more requests to it, the browser's connections (6 per profile) are used up by this page: that is "busy", not "not reachable".
+      const held = relayStateNow !== "open" ? directInFlight : 0;
       if (relayStateNow !== "open" && (await bridgeAnswersHello())) throw new ClaudeCodeBridgeError(0, DROPPED_REQUEST);
+      if (held >= BUSY_AT) throw new ClaudeCodeBridgeError(0, BRIDGE_BUSY_TEXT);
       throw new ClaudeCodeBridgeError(0, notRunning());
     }
   }
@@ -1588,6 +1697,37 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       await pause(wait, sig);
       wait = Math.min(wait * 2, RETRY_MAX_MS);
     }
+  }
+  /** Hand-offs this page has open now, and the ones waiting for a place (client 0.4.12). One count for the page, not one per turn. */
+  let handOffsOpen = 0;
+  const handOffQueue: { go: () => void; drop: () => void }[] = [];
+  /** Waits for one of the page's MAX_OPEN_HANDOFFS places. Resolves true when it has one (give it back with `freeHandOff`), false when `sig` aborted first. Never refuses. */
+  function takeHandOff(sig: AbortSignal): Promise<boolean> {
+    if (sig.aborted) return Promise.resolve(false);
+    if (handOffsOpen < MAX_OPEN_HANDOFFS) {
+      handOffsOpen += 1;
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      const entry = {
+        go: () => {
+          sig.removeEventListener("abort", entry.drop);
+          handOffsOpen += 1;
+          resolve(true);
+        },
+        drop: () => {
+          const i = handOffQueue.indexOf(entry);
+          if (i >= 0) handOffQueue.splice(i, 1);
+          resolve(false);
+        },
+      };
+      handOffQueue.push(entry);
+      sig.addEventListener("abort", entry.drop, { once: true });
+    });
+  }
+  function freeHandOff(): void {
+    handOffsOpen -= 1;
+    while (handOffsOpen < MAX_OPEN_HANDOFFS && handOffQueue.length > 0) handOffQueue.shift()!.go();
   }
   /** The calls this page object has started to run (`<bridge turn>/<call id>`): a call starts at most once per page object, whatever the bridge hands over or answers. */
   const startedCalls = new Set<string>();
@@ -2500,11 +2640,22 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         return { result: JSON.stringify({ error: "The hand-off returned an unexpected answer.", next: HAND_OFF_FAILED_NEXT }), isError: true };
       }
       // However the nested turn ends (or never starts), its id stops working on GilbPlatform once its answer goes back to the asking turn.
-      const closeHop = async () => {
+      // Returns what the platform says is left of the turn's limits (client 0.4.12): `handoffsLeft`, `roundsLeft` and `warning`, each only when it came in the right kind. An older platform sends none.
+      const closeHop = async (): Promise<Record<string, number | string>> => {
         try {
-          await postPlatform(toolUrl, { ...fields, name: "hop_done", arguments: "{}", hop: { id: hop.id, done: true } });
+          const res = await postPlatform(toolUrl, { ...fields, name: "hop_done", arguments: "{}", hop: { id: hop.id, done: true } });
+          const body = (await res.json()) as { result?: unknown } | null;
+          if (typeof body?.result !== "string") return {};
+          const row = JSON.parse(body.result) as Record<string, unknown> | null;
+          if (!row || typeof row !== "object" || Array.isArray(row)) return {};
+          const left: Record<string, number | string> = {};
+          if (typeof row.handoffsLeft === "number" && Number.isFinite(row.handoffsLeft)) left.handoffsLeft = row.handoffsLeft;
+          if (typeof row.roundsLeft === "number" && Number.isFinite(row.roundsLeft)) left.roundsLeft = row.roundsLeft;
+          if (typeof row.warning === "string" && row.warning !== "") left.warning = row.warning;
+          return left;
         } catch {
           // Best effort: an id that is never closed still expires on the server.
+          return {};
         }
       };
       // The research contract: ask_agent_research gets exactly the research hop; no other hand-off may carry a `web` key at all.
@@ -2518,7 +2669,11 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         await closeHop();
         return { result: JSON.stringify({ error: "The hand-off could not be linked to its turn.", next: HAND_OFF_FAILED_NEXT }), isError: true };
       }
+      // At most MAX_OPEN_HANDOFFS hand-offs run at once on this page, across all its turns; the rest wait here, and the model sees only the later answer.
+      let tookPlace = false;
       try {
+        tookPlace = await takeHandOff(sig);
+        if (!tookPlace) throw new DOMException("aborted", "AbortError");
         const nestedBody: Record<string, unknown> = { prompt: hop.task, system: hop.system, tools: hop.tools, parentTurnId };
         if (typeof callId === "string" && callId !== "") nestedBody.parentCallId = callId;
         if (research) nestedBody.web = 1;
@@ -2531,10 +2686,10 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           (d) => opts.onBridgeStatus?.({ nested: true, ...d }),
           sig,
         );
-        await closeHop();
+        const left = await closeHop();
         // A research run answers only with the findings that passed the strict check (never the hop's own answer fields, never the run's other text).
         if (research) return { result: JSON.stringify(researchAnswer(done.content)), isError: false };
-        return { result: JSON.stringify({ ...hop.answer, content: done.content }), isError: false };
+        return { result: JSON.stringify({ ...hop.answer, content: done.content, ...left }), isError: false };
       } catch (err) {
         await closeHop();
         // Refused before it started (the bridge said no, or could not be reached) keeps today's text. A Stop stays as it was.
@@ -2549,6 +2704,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           }),
           isError: true,
         };
+      } finally {
+        if (tookPlace) freeHandOff();
       }
     };
 
