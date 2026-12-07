@@ -46,7 +46,6 @@ describe("git_saved / git_error (after the answer)", () => {
       ["git_saved", { commit: "not-a-sha", files: [], skipped: [], pushed: "no-link" }],
       ["git_saved", { commit: C, files: "a.txt", skipped: [], pushed: "no-link" }],
       ["git_saved", { commit: C, files: [], skipped: [{ path: 1 }], pushed: "no-link" }],
-      ["git_saved", { commit: C, files: [], skipped: [], pushed: "elsewhere" }],
       ["git_error", { reason: "A stale .git/index.lock stops git; nothing was saved." }],
       ["git_error", { reason: 5 }],
       ["git_saved", { commit: C, files: ["b"], skipped: [], pushed: "no-link", recovered: ["index.lock"] }],
