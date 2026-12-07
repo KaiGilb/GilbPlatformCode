@@ -37,7 +37,7 @@ import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { domainToASCII, fileURLToPath, pathToFileURL } from "node:url";
 import type { ChildProcess } from "node:child_process";
 
-export const CONNECTOR_VERSION = "0.6.11";
+export const CONNECTOR_VERSION = "0.6.12";
 export const DEFAULT_AGENT = "Kai-Zen";
 /** The identity door. A proof for any other host is refused, so this is the default. */
 export const DEFAULT_ORIGIN = "https://id.gilb.com";
@@ -5114,19 +5114,26 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     cache = null;
   }
 
-  /** Closes a hop on the turn that opened it (the main process may have rolled since). Says whether the server cut it; never throws. */
-  async function closeHop(id: string, hopTurn: string = turnId): Promise<{ cut: boolean; dailyLimit: boolean }> {
+  /**
+   * Closes a hop on the turn that opened it (the main process may have rolled since). Says whether the server cut it; never throws.
+   * `left` (0.6.12): what the server says is left of the turn's limits, `handoffsLeft`, `roundsLeft` and `warning`, each only when it came in the right kind. An older server sends none.
+   */
+  async function closeHop(id: string, hopTurn: string = turnId): Promise<{ cut: boolean; dailyLimit: boolean; left: Record<string, number | string> }> {
     try {
       const res = await postPlatform(toolUrl, { ...turnFields(agent, hopTurn), name: "hop_done", arguments: "{}", hop: { id, done: true } });
       const body = res.body && typeof res.body === "object" ? (res.body as { result?: unknown }) : {};
-      if (typeof body.result !== "string") return { cut: false, dailyLimit: false };
+      if (typeof body.result !== "string") return { cut: false, dailyLimit: false, left: {} };
       const parsed: unknown = JSON.parse(body.result);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { cut: false, dailyLimit: false };
-      const row = parsed as { cut?: unknown; dailyLimit?: unknown };
-      return { cut: row.cut === true, dailyLimit: row.dailyLimit === true };
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { cut: false, dailyLimit: false, left: {} };
+      const row = parsed as { cut?: unknown; dailyLimit?: unknown; handoffsLeft?: unknown; roundsLeft?: unknown; warning?: unknown };
+      const left: Record<string, number | string> = {};
+      if (typeof row.handoffsLeft === "number" && Number.isFinite(row.handoffsLeft)) left.handoffsLeft = row.handoffsLeft;
+      if (typeof row.roundsLeft === "number" && Number.isFinite(row.roundsLeft)) left.roundsLeft = row.roundsLeft;
+      if (typeof row.warning === "string" && row.warning !== "") left.warning = row.warning;
+      return { cut: row.cut === true, dailyLimit: row.dailyLimit === true, left };
     } catch {
       // An id that is never closed still expires on the server.
-      return { cut: false, dailyLimit: false };
+      return { cut: false, dailyLimit: false, left: {} };
     }
   }
 
@@ -5500,7 +5507,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
   }
 
   /** What the AI is told when a call was refused at a turn limit and was NOT re-sent. The turn is new (or says it could not be). */
-  function renewedAnswer(name: string, renewed: boolean, why: string): ToolResult {
+  function renewedAnswer(name: string, renewed: boolean, why: string, detail: Record<string, string> = {}): ToolResult {
     const check = name === "run_named_role" ? "list_records or read_record on what the hand-off should have written" : "a read of what it should have changed";
     return toolResult(
       JSON.stringify({
@@ -5509,6 +5516,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
         next: renewed
           ? `The connector started a new turn, so you may go on. This call was not sent again (${why}). It did not run: call ${name} again if you still need it. If you are not sure it did not run, check first with ${check}. Do not stop for this.`
           : `The connector could not start a new turn (${why}). Tell the person what you did, and stop.`,
+        ...detail,
       }),
       true,
     );
@@ -5568,7 +5576,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
       // What the server refused inside the hop, word for word: the hand-off's own closing text may leave it out.
       const refused = ran.refused.length > 0 ? { refused: ran.refused } : {};
       const paused = closed.dailyLimit ? { conceptPaused: true, next: CONCEPT_PAUSED_NEXT.daily } : {};
-      return toolResult(JSON.stringify(closed.cut ? { ...shaped.answer, content, ...refused, ...paused, cut: CUT_TEXT } : { ...shaped.answer, content, ...refused, ...paused }), false);
+      return toolResult(JSON.stringify(closed.cut ? { ...shaped.answer, content, ...refused, ...paused, ...closed.left, cut: CUT_TEXT } : { ...shaped.answer, content, ...refused, ...paused, ...closed.left }), false);
     } catch (err) {
       const closed = await closeHop(shaped.id, hopTurn);
       if (signal.aborted) return CANCELLED;
@@ -5592,6 +5600,22 @@ export function startConnector(opts: StartOptions): ConnectorSession {
       return typeof error === "string" && DAILY_LIMIT_ERRORS.has(error);
     } catch {
       return false;
+    }
+  }
+
+  /** The `part`, `why` and `reason` the server puts on a limit answer (0.6.12), each only when it is a non-empty string. They never decide which limit it is. */
+  function limitDetailOf(result: string): Record<string, string> {
+    try {
+      const row: unknown = JSON.parse(result);
+      if (!row || typeof row !== "object" || Array.isArray(row)) return {};
+      const out: Record<string, string> = {};
+      for (const key of ["part", "why", "reason"] as const) {
+        const v = (row as Record<string, unknown>)[key];
+        if (typeof v === "string" && v !== "") out[key] = v;
+      }
+      return out;
+    } catch {
+      return {};
     }
   }
 
@@ -5820,13 +5844,13 @@ export function startConnector(opts: StartOptions): ConnectorSession {
       const alreadyNew = turnId !== sentTurn;
       if (resendBarrier === "") {
         if (alreadyNew || renewTurn("this chat reached a turn limit")) return callPlatformTool(name, sendArgs, signal, true, callId);
-        return toolResult(JSON.stringify({ error: `this chat has used ${toolCallsSent} tool rounds; start a new chat to go on` }), true);
+        return toolResult(JSON.stringify({ error: `this chat has used ${toolCallsSent} tool rounds; start a new chat to go on`, ...limitDetailOf(result) }), true);
       }
       // Agent.Concept too (W4.4): the turn is renewed and the answer says to call again; the call itself is not sent again, because a mint is
       // not safe to repeat. No brake is set: the person's daily package limit is counted on the server, so a renewed turn does not get round it.
       if (alreadyNew) logRollSkipped("the turn was already renewed");
       const renewed = alreadyNew || renewTurn(`${name} was refused at a turn limit and ${resendBarrier}`);
-      return renewedAnswer(name, renewed, resendBarrier);
+      return renewedAnswer(name, renewed, resendBarrier, limitDetailOf(result));
     }
     if (hopMode && turnLimitOf(result)) logRollSkipped("this process is a hand-off");
     if (!hopMode && isVaultNamespace(reportedPrincipal) && listsNoVaults(name, result)) {
