@@ -85,7 +85,7 @@ export function useStudioCore(opts: UseStyleStudioOptions) {
   const start = useRef(initialSheet(initial)).current;
   const [sheet, dispatch] = useReducer(reducer, start.sheet);
   const [rejected, setRejected] = useState<string[]>(start.errors);
-  const [section, setSection] = useState<StudioSectionId>(startSection);
+  const [section, setSection] = useState<StudioSectionId>(startSection === "website" && !extractFromUrl ? "palettes" : startSection);
   const [peek, setPeek] = useState<StyleSheet | null>(null);
   const [harmony, setHarmony] = useState<Harmony>("analogous");
   const [previewMode, setPreviewMode] = useState<Mode>(start.sheet.mode === "dark" ? "dark" : "light");
@@ -230,6 +230,13 @@ export function useStudioCore(opts: UseStyleStudioOptions) {
     panel: (
       <div className="gs-studio gs-studio--embedded">
         <div className="gs-embedded-panel" data-section={section}>{renderSection(section, { showSave: false })}</div>
+        <div className="gs-live" style={{ padding: "0 12px 12px" }} aria-live="polite" data-testid="gs-errors">
+          {errors.length ? (
+            <ul>
+              {errors.map((e, i) => <li key={i}>{e}</li>)}
+            </ul>
+          ) : null}
+        </div>
       </div>
     ),
     preview: (

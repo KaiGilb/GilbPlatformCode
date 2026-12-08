@@ -122,6 +122,20 @@ describe("useStyleStudio in a host", () => {
     act(() => ctl.select("website"));
     expect(ctl.section).toBe("website");
   });
+  it("a rejected value shows its error inside the embedded panel", async () => {
+    render(<Host startSection="save" />);
+    const input = document.querySelector('input[type="file"][accept*="json"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [new File([JSON.stringify({ version: 1 })], "style.tokens.json", { type: "application/json" })] } });
+    const box = await screen.findByTestId("gs-errors");
+    await waitFor(() => expect(box.querySelectorAll("li").length).toBeGreaterThan(0));
+    expect(screen.getByTestId("panel").contains(box)).toBe(true);
+    expect(ctl.errors.length).toBeGreaterThan(0);
+  });
+  it("startSection website without extractFromUrl starts on palettes", () => {
+    render(<Host startSection="website" />);
+    expect(ctl.section).toBe("palettes");
+    expect(ctl.sections.some((s) => s.id === ctl.section)).toBe(true);
+  });
   it("select clears a palette peek", () => {
     render(<Host includeWada={false} />);
     const before = accent();
