@@ -1,0 +1,51 @@
+/* Neobrutalism (whole app or one place).
+   Whole app: class on <body>; every .card, .panel or [data-surface] and every button gets a hard border and an offset shadow.
+   One place: class on the element itself. */
+.se-neobrutalism {
+  --se-neobrutalism-o: var(--se-neobrutalism-offset, 6px);
+  --se-neobrutalism-b: var(--se-neobrutalism-border, 3px);
+}
+
+body.se-neobrutalism,
+html.se-neobrutalism {
+  background: var(--paper, #ffffff);
+  color: var(--ink, #1a1a1a);
+}
+
+.se-neobrutalism:not(body, html),
+.se-neobrutalism :where(.card, .panel, [data-surface]) {
+  border: var(--se-neobrutalism-b) solid var(--ink, #1a1a1a);
+  border-radius: 6px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+  box-shadow: var(--se-neobrutalism-o) var(--se-neobrutalism-o) 0 var(--ink, #1a1a1a);
+}
+
+.se-neobrutalism :where(button, [type="button"], [type="submit"]) {
+  border: var(--se-neobrutalism-b) solid var(--ink, #1a1a1a);
+  border-radius: 6px;
+  background: var(--accent, #3b5bdb);
+  color: var(--accent-ink, #ffffff);
+  font-weight: 700;
+  box-shadow: var(--se-neobrutalism-o) var(--se-neobrutalism-o) 0 var(--ink, #1a1a1a);
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.se-neobrutalism :where(button, [type="button"], [type="submit"]):hover {
+  transform: translate(-2px, -2px);
+  box-shadow: calc(var(--se-neobrutalism-o) + 2px) calc(var(--se-neobrutalism-o) + 2px) 0 var(--ink, #1a1a1a);
+}
+
+.se-neobrutalism :where(button, [type="button"], [type="submit"]):active {
+  transform: translate(var(--se-neobrutalism-o), var(--se-neobrutalism-o));
+  box-shadow: 0 0 0 var(--ink, #1a1a1a);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-neobrutalism :where(button, [type="button"], [type="submit"]) {
+    transition: none;
+  }
+  .se-neobrutalism :where(button, [type="button"], [type="submit"]):hover {
+    transform: none;
+  }
+}

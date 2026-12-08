@@ -1,0 +1,23 @@
+/* Film Grain (whole app or one place).
+   Whole app: class on <body>. One place: class on the block. A fine noise layer sits on top and lets clicks through. */
+.se-film-grain {
+  position: relative;
+  isolation: isolate;
+}
+
+.se-film-grain::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='%75rl(%23n)'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
+  filter: contrast(2.2);
+  opacity: var(--se-film-grain-amount, 12%);
+}
+
+body.se-film-grain::after {
+  position: fixed;
+  z-index: 9999;
+}

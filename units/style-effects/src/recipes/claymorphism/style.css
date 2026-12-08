@@ -1,0 +1,53 @@
+/* Claymorphism (whole app or one place).
+   Whole app: class on <body>; every .card, .panel or [data-surface] and every button becomes soft clay.
+   One place: class on the element itself. */
+.se-claymorphism {
+  --se-claymorphism-p: var(--se-claymorphism-puff, 8px);
+}
+
+body.se-claymorphism,
+html.se-claymorphism {
+  background: var(--paper, #ffffff);
+  color: var(--ink, #1a1a1a);
+}
+
+.se-claymorphism:not(body, html),
+.se-claymorphism :where(.card, .panel, [data-surface]) {
+  border: 0;
+  border-radius: var(--se-claymorphism-radius, 28px);
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 12%, var(--surface, #ffffff));
+  color: var(--ink, #1a1a1a);
+  box-shadow:
+    inset 0 calc(var(--se-claymorphism-p) * -1) calc(var(--se-claymorphism-p) * 2) color-mix(in srgb, var(--accent, #3b5bdb) 24%, transparent),
+    inset 0 var(--se-claymorphism-p) calc(var(--se-claymorphism-p) * 2) color-mix(in srgb, var(--surface, #ffffff) 90%, transparent),
+    0 calc(var(--se-claymorphism-p) * 2) calc(var(--se-claymorphism-p) * 4) calc(var(--se-claymorphism-p) * -1) color-mix(in srgb, var(--accent, #3b5bdb) 40%, transparent);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.se-claymorphism :where(button, [type="button"], [type="submit"]) {
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent, #3b5bdb);
+  color: var(--accent-ink, #ffffff);
+  box-shadow:
+    inset 0 calc(var(--se-claymorphism-p) * -0.6) calc(var(--se-claymorphism-p) * 1.2) color-mix(in srgb, var(--ink, #1a1a1a) 28%, transparent),
+    inset 0 calc(var(--se-claymorphism-p) * 0.6) calc(var(--se-claymorphism-p) * 1.2) color-mix(in srgb, var(--surface, #ffffff) 45%, transparent),
+    0 calc(var(--se-claymorphism-p) * 1.2) calc(var(--se-claymorphism-p) * 2.4) calc(var(--se-claymorphism-p) * -0.8) color-mix(in srgb, var(--accent, #3b5bdb) 55%, transparent);
+  transition: transform 0.2s ease;
+}
+
+.se-claymorphism:not(body, html):hover,
+.se-claymorphism :where(.card, .panel, [data-surface], button, [type="button"], [type="submit"]):hover {
+  transform: translateY(-2px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-claymorphism:not(body, html),
+  .se-claymorphism :where(.card, .panel, [data-surface], button, [type="button"], [type="submit"]) {
+    transition: none;
+  }
+  .se-claymorphism:not(body, html):hover,
+  .se-claymorphism :where(.card, .panel, [data-surface], button, [type="button"], [type="submit"]):hover {
+    transform: none;
+  }
+}
