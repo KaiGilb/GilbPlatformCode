@@ -23,7 +23,7 @@
 .gs-studio .gs-error { color: #8a1c1c; font-size: 13px; margin: 0; }
 .gs-studio .gs-live { min-height: 1.4em; margin: 8px 0 0; }
 .gs-studio .gs-live ul { margin: 0; padding-left: 18px; color: #8a1c1c; }
-.gs-studio input[type="text"], .gs-studio input[type="url"], .gs-studio select { font: inherit; padding: 6px 8px; border: 1px solid var(--gs-line-strong, #aab1b8); border-radius: var(--gs-radius, 6px); background: var(--gs-surface, #fff); color: var(--gs-ink, #1f2328); min-width: 0; }
+.gs-studio input[type="text"], .gs-studio input[type="url"], .gs-studio input[type="search"], .gs-studio select { font: inherit; padding: 6px 8px; border: 1px solid var(--gs-line-strong, #aab1b8); border-radius: var(--gs-radius, 6px); background: var(--gs-surface, #fff); color: var(--gs-ink, #1f2328); min-width: 0; }
 .gs-studio .gs-btn-ui { font: inherit; padding: 6px 12px; border: 1px solid var(--gs-line-strong, #aab1b8); border-radius: var(--gs-radius, 6px); background: var(--gs-surface-2, #f3f4f6); color: var(--gs-ink, #1f2328); cursor: pointer; }
 .gs-studio .gs-btn-ui:hover:not(:disabled) { background: #e6e8eb; }
 .gs-studio .gs-btn-ui:disabled { color: #8b949e; cursor: not-allowed; }

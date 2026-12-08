@@ -24,7 +24,7 @@ export const STUDIO_GROUPS: readonly { id: StudioGroupId; label: string }[] = [
 export function studioSections(opts: { includeWada: boolean; website: boolean }): StudioSection[] {
   const palettes = listCatalogues().reduce((n, c) => n + c.palettes.length, 0) + (opts.includeWada ? WADA_PALETTE_COUNT : 0);
   const all: (StudioSection | null)[] = [
-    { id: "palettes", label: "Palettes", group: "colours", count: palettes, help: "Ready-made colour sets. Arrow keys preview." },
+    { id: "palettes", label: "Palettes", group: "colours", count: palettes, help: "Ready-made colour sets." },
     { id: "seed", label: "One colour", group: "colours", help: "Pick one colour; the rest follow from it." },
     { id: "many", label: "Many colours", group: "colours", help: "Type every colour yourself." },
     opts.website ? { id: "website", label: "From website", group: "colours", help: "Read the colours of a website you name." } : null,

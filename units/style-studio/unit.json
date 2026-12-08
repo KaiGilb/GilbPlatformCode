@@ -2,7 +2,7 @@
   "schema": 1,
   "unit": "units/style-studio",
   "package": "@kaigilb/gilbplatformcode-style-studio",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "purpose": "`<StyleStudio />` is a React screen for choosing the app's colours, fonts, buttons, windows and logo before building, and `saveStyle` writes the result to the app's resource vault.",
   "source": {
     "repo": "KaiGilb/gilb-style",
@@ -136,6 +136,7 @@
     ]
   },
   "namedChanges": [
+    "0.4.1. fixed: the Fonts \"Search fonts\" box (`type=\"search\"`) now has the same themed border, padding and background as the other fields (`studio.css` styled only text, url and select, so a host reset left it invisible); the Palettes help line is \"Ready-made colour sets.\" because the panel already says the arrow keys preview a palette. Additive.",
     "0.4.0. new, additive: `useStyleStudio(props)` gives a host the Studio's state and parts so it can lay them out itself: `sections` (from `studioSections({ includeWada, website })`, grouped by `STUDIO_GROUPS`, with `count` for palettes, fonts, buttons and windows), `section` and `select`, `panel` (the chosen section's controls) and `preview` (the Live preview bar and the Preview), both in embedded mode (`.gs-studio--embedded`: no outer box, lists fill their column), `errors`, `canSave`, `whyNoSave`, `saveStatus`, `saveMessage` and `save()`; `onChange(sheet)` after every accepted change and `startSection` options; theme variables `--gs-ink`, `--gs-ink-soft`, `--gs-line`, `--gs-line-strong`, `--gs-surface`, `--gs-surface-2`, `--gs-bg`, `--gs-accent`, `--gs-accent-soft`, `--gs-radius`, `--gs-font` for the chrome (today's values are the fallbacks); `SaveTab` takes `showSave` (false hides the Save row so the host shows Save in its own footer). Additive: <StyleStudio> unchanged.",
     "0.3.1. the website reader says \"This site does not allow its style to be read. Try another site.\" for a 502 site_status of 401, 403 or 429 and for site_refused, and \"The site could not be reached.\" for site_unreachable (friction 58). Additive.",
     "0.3.0. the page background is its own choice, apart from the palette: a Background selector left of the Light/Dark button (light: white, off-whites and very light tints; dark: five dark options); a palette or seed change keeps accent and hues only and leaves paper alone; `paletteToSheetColors(palette, mode, paper?)` no longer writes a palette colour into paper or surface (new optional third argument; default white / dark grey); a new tab \"Many colours\" after \"One colour\" where every colour is typed by hand (stored exactly as typed, source kind `manual`, saved as handPicked); while the source is `manual` a background pick sets paper and surface only and repairs nothing;",
