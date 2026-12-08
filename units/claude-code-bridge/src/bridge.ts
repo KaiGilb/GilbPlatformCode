@@ -46,7 +46,7 @@ import type { AddressInfo } from "node:net";
 import type { ChildProcess, ExecFileException } from "node:child_process";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { extractTimeLines } from "@kaigilb/gilbplatformcode-time-line";
-import { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, plainFileCheck, storeFolder, validateRequest, validateSetting } from "./settingGrants.js";
+import { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, TOOL_GRANTS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, plainFileCheck, storeFolder, validateRequest, validateSetting } from "./settingGrants.js";
 import type { ProjectRef } from "./settingGrants.js";
 import { ACTION_KINDS, ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, BRIDGE_SIGN, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps, shipKeyPath } from "./approvedActions.js";
 import type { ShipDeps } from "./approvedActions.js";
@@ -59,6 +59,7 @@ import type { SignOps } from "./signBook.js";
 import type { SignCommitConfig } from "./signCommit.js";
 import { injectBridge, normalizeOrigin } from "./bridgeInject.js";
 import { RENDER_PDF_TOOL, renderPdf, renderPdfDescription, renderPdfSchema } from "./renderPdf.js";
+import { APPLE_RUN_GRANT, APPLE_RUN_TOOL, appleRunDescription, appleRunSchema, runAppleApp } from "./appleRun.js";
 import { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX } from "./researchWeb.js";
 import type { OpenPageDeps, ResearchBrief } from "./researchWeb.js";
 import { createNonceCache, relayWindowCheck, relayProof, releaseFor } from "./releaseAuthority.js";
@@ -66,7 +67,7 @@ import type { ReleasePairing, ReleaseReq, ReleaseResult, ReleaseWho } from "./re
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 // research hand-off logic (src/researchWeb.ts): re-exported for the tests
 export { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX };
-export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
+export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, TOOL_GRANTS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
 
 /** What the code reads from a caught error (Node errors carry `code`; our own body errors carry `status`). */
 type ErrLike = { code?: string; message?: string; status?: number };
@@ -540,7 +541,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.5.11";
+export const BRIDGE_BUILD = "0.5.12";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1722,6 +1723,7 @@ export const APPROVAL_WAIT_MS = 10 * 60 * 1000;
 export const APPROVE_TOOL = "bridge_approve";
 /** The one tool a sandboxed code turn in a project has to ASK for a wider setting (0.4.1). It can only ask: approval comes from the app, never from the chat. */
 export const REQUEST_SETTING_TOOL = "request_setting";
+const isToolGrantName = (s: string): s is keyof typeof TOOL_GRANTS => Object.prototype.hasOwnProperty.call(TOOL_GRANTS, s);
 /** No approve, grant or confirm field: the request carries what is wanted and why, nothing that could approve it. */
 export const requestSettingSchema = {
   type: "object", additionalProperties: false, required: ["setting", "value", "reason"],
@@ -5018,7 +5020,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (method === "tools/list") {
       return ok({
         tools: [
-          ...turn.tools.filter((t: ToolSpec) => !(settingTurn(turn) && (t.name === REQUEST_SETTING_TOOL || t.name === RENDER_PDF_TOOL)) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t: ToolSpec) => ({
+          ...turn.tools.filter((t: ToolSpec) => !(settingTurn(turn) && (t.name === REQUEST_SETTING_TOOL || t.name === RENDER_PDF_TOOL || t.name === APPLE_RUN_TOOL)) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t: ToolSpec) => ({
             name: t.name,
             description: t.description ?? "",
             inputSchema: t.inputSchema ?? { type: "object", properties: {} },
@@ -5027,6 +5029,8 @@ export function createBridge(opts: BridgeOptions = {}) {
           ...(settingTurn(turn) ? [{ name: REQUEST_SETTING_TOOL, description: requestSettingDescription, inputSchema: requestSettingSchema }] : []),
           // 0.5.2: offered exactly where request_setting is (a sandboxed code turn in a project), because the bridge prints the PDF outside the sandbox where Chrome cannot run.
           ...(settingTurn(turn) ? [{ name: RENDER_PDF_TOOL, description: renderPdfDescription, inputSchema: renderPdfSchema }] : []),
+          // 0.5.12: run_apple_app, offered on a Mac only, in the same turns. It still waits for the person's yes, once per project.
+          ...(settingTurn(turn) && codePlatform === "darwin" ? [{ name: APPLE_RUN_TOOL, description: appleRunDescription, inputSchema: appleRunSchema }] : []),
           ...(actionTurn(turn) && actionKindsNow(turn).length > 0 ? [{ name: REQUEST_ACTION_TOOL, description: requestActionDescription(actionKindsNow(turn)), inputSchema: requestActionSchema(actionKindsNow(turn)) }, { name: ACTION_STATUS_TOOL, description: "The state and, at the end, the result of an action you asked for.", inputSchema: actionStatusSchema }] : []),
         ],
       });
@@ -5041,6 +5045,10 @@ export function createBridge(opts: BridgeOptions = {}) {
       // The bridge makes the PDF itself, outside the sandbox: never relayed to the page. One at a time per turn, and it counts against the turn's tool budget.
       if (name === RENDER_PDF_TOOL && settingTurn(turn)) {
         return renderPdfFor(turn, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
+      }
+      // 0.5.12: the bridge builds and runs the Apple app itself, outside the sandbox, after the person's yes for this project. Never relayed to the page.
+      if (name === APPLE_RUN_TOOL && settingTurn(turn) && codePlatform === "darwin") {
+        return appleRunFor(turn, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }, ...(r.image ? [{ type: "image", data: r.image.data, mimeType: r.image.mimeType }] : [])], isError: r.isError }));
       }
       // Also answered by the bridge itself. It can only ASK: it saves one pending request and never touches a grant.
       if (name === REQUEST_SETTING_TOOL && settingTurn(turn)) {
@@ -7104,7 +7112,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       const ref = project();
       if (!ref) return json(res, 400, { error: NO_SUCH_PROJECT });
       // The card needs the exact value, the reason, and the nonce and hash it sends back with its click.
-      return json(res, 200, { requests: grantBook.listRequests(ref.id).map((r) => ({ requestId: r.requestId, nonce: r.nonce, hash: r.hash, setting: r.normalized.setting, value: r.normalized.value, reason: r.reason, createdAt: r.createdAt, project: r.project.id, turnEnded: r.turnEnded })) });
+      return json(res, 200, { requests: grantBook.listRequests(ref.id).map((r) => ({ requestId: r.requestId, nonce: r.nonce, hash: r.hash, setting: r.normalized.setting, value: r.normalized.value, ...(isToolGrantName(r.normalized.setting) ? { kind: "tool", cardText: TOOL_GRANTS[r.normalized.setting] } : { kind: "setting" }), reason: r.reason, createdAt: r.createdAt, project: r.project.id, turnEnded: r.turnEnded })) });
     }
     if (route === "/v1/settings/grants") {
       const ref = project();
@@ -7232,6 +7240,31 @@ export function createBridge(opts: BridgeOptions = {}) {
     } finally {
       renderingTurns.delete(key);
     }
+  }
+  // ---- run_apple_app (0.5.12): the bridge builds and runs a project's Apple app in the Simulator, outside the sandbox (the logic is src/appleRun.ts; this only wires it) ----
+  /** The bridge-owned folder of the Apple builds (derived data per project): inside the state folder, which a sandboxed turn can neither read nor write. */
+  const appleDir = opts.stateDir ? path.join(opts.stateDir, "apple") : null;
+  /** Projects with a build running now: one at a time per project. */
+  const appleBusy = new Set<string>();
+  /** Aborted by close(): a build or Simulator step still running is stopped. */
+  const appleAbort = new AbortController();
+  async function appleRunFor(turn: Turn, args: unknown): Promise<{ text: string; isError: boolean; image?: { data: string; mimeType: "image/png" } }> {
+    const ref = projectRefOf(turn);
+    if (!turn.proj || !workspace || !grantBook || !ref) return { text: "This turn cannot build an Apple app.", isError: true };
+    if (idOf(turn.proj.path) !== turn.proj.id) return { text: "The project folder changed on disk, so this turn cannot build an Apple app.", isError: true };
+    if (!appleDir || stateDirProblem(opts.stateDir!, workspace.path, home, platform) !== "") return { text: "This bridge has no state folder that a code turn cannot change, so it cannot build an Apple app.", isError: true };
+    if (!spendToolCall(turn)) return { text: BUDGET_MSG, isError: true };
+    const po = protectOpts(turn);
+    fs.mkdirSync(appleDir, { recursive: true, mode: 0o700 });
+    return await runAppleApp(args, {
+      project: turn.proj.path, projectName: turn.proj.name, ownRoot: appleDir,
+      protectedHit: (p) => protectedHit(p, po),
+      writeBlock: (p) => writeBlock(p, po, writableAreas(home, workspace?.path ?? home, sandboxTmpDirs()), writeOnlyPlaces(home)),
+      // Read afresh and checked again from nothing on every call: a removed grant stops the next call; a planted file grants nothing.
+      hasGrant: () => grantsOff() === "" && grantBook.hasToolGrant(ref, APPLE_RUN_GRANT as "tool.apple-run"),
+      requestGrant: () => { grantBook.requestTool(ref, APPLE_RUN_GRANT as "tool.apple-run", TOOL_GRANTS["tool.apple-run"], turn.id); },
+      busy: appleBusy, platform: codePlatform, env, signal: appleAbort.signal, log,
+    });
   }
   const closeRunning = async (p: Running) => { await closePreviewServers(p); await rmSnap(p.snap); };
   const closeAllPreviews = async (): Promise<void> => {
@@ -8097,6 +8130,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     awakeJobs.clear();
     stopAwake(); // the jobs are about to be stopped: the Mac may sleep again
     renderAbort.abort(); // a Chrome of render_pdf still running is killed
+    appleAbort.abort(); // a build of run_apple_app still running is stopped
     closeListingDeadline = Date.now() + SNAPSHOT_CAP_MS;
     closeCapLogged = false;
     const previewsClosed = closeAllPreviews();
