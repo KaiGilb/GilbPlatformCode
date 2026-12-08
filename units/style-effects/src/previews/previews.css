@@ -1,0 +1,320 @@
+/* Shared preview frame and the little scenes. Base looks use :where() so a recipe's own rules always win.
+   Colours come from the style tokens only. */
+.se-preview {
+  position: relative;
+  display: flex;
+  box-sizing: border-box;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  min-height: 220px;
+  overflow: hidden;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 20%, transparent);
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 4%, var(--paper, #ffffff));
+  color: var(--ink, #1a1a1a);
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.se-preview--still *,
+.se-preview--still *::before,
+.se-preview--still *::after {
+  animation: none !important;
+  transition: none !important;
+}
+
+/* A scene fills the frame. */
+.se-pv-scene,
+.se-pv-stage {
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.se-pv-stage {
+  position: relative;
+  display: grid;
+  place-items: center;
+  padding: 22px;
+  overflow: hidden;
+}
+
+.se-pv-stage--neu {
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 6%, var(--paper, #ffffff));
+}
+
+.se-pv-stage--paper {
+  background: var(--paper, #ffffff);
+}
+
+.se-pv-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 22px;
+}
+
+.se-pv-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.se-pv-bar span:last-child {
+  font-weight: 500;
+  opacity: 0.7;
+}
+
+/* Blobs behind glass. */
+.se-pv-blob {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.se-pv-blob--a {
+  width: 190px;
+  height: 190px;
+  left: 12%;
+  top: 8%;
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 70%, transparent);
+}
+
+.se-pv-blob--b {
+  width: 150px;
+  height: 150px;
+  right: 14%;
+  bottom: 6%;
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 40%, var(--ink, #1a1a1a));
+  opacity: 0.8;
+}
+
+.se-pv-wash {
+  background:
+    radial-gradient(60% 80% at 20% 20%, color-mix(in srgb, var(--accent, #3b5bdb) 55%, transparent), transparent 70%),
+    radial-gradient(60% 70% at 85% 85%, color-mix(in srgb, var(--accent, #3b5bdb) 30%, var(--ink, #1a1a1a)), transparent 70%),
+    var(--paper, #ffffff);
+}
+
+/* Card and its content. */
+.se-pv-card {
+  position: relative;
+  border-radius: 14px;
+  box-sizing: border-box;
+  width: min(100%, 300px);
+  padding: 20px 22px;
+}
+
+.se-pv-surface {
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 20%, transparent);
+  border-radius: 12px;
+  background: var(--surface, #ffffff);
+}
+
+.se-pv-card--wide {
+  width: min(100%, 360px);
+}
+
+.se-pv-eyebrow {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  opacity: 0.65;
+}
+
+.se-pv-title {
+  margin: 0 0 6px;
+  font-size: 20px;
+  line-height: 1.15;
+  font-weight: 700;
+}
+
+.se-pv-text {
+  margin: 0 0 14px;
+  font-size: 13px;
+  opacity: 0.8;
+}
+
+:where(.se-pv-button) {
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--accent, #3b5bdb);
+  color: var(--accent-ink, #ffffff);
+  font: inherit;
+  font-weight: 600;
+  cursor: default;
+}
+
+.se-pv-field {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 34px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+}
+
+/* Bento scene. */
+.se-pv-bento-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 16px;
+}
+
+.se-pv-scene .se-pv-bento {
+  height: 100%;
+  grid-template-rows: repeat(3, minmax(0, 1fr));
+  grid-auto-rows: minmax(0, 1fr);
+}
+
+.se-pv-tile-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0.7;
+}
+
+.se-pv-tile-num {
+  display: block;
+  margin-top: 4px;
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.se-pv-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 5px;
+  height: 46px;
+  margin-top: 10px;
+}
+
+.se-pv-bars i {
+  flex: 1;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent-ink, #ffffff) 75%, transparent);
+}
+
+.se-pv-dots {
+  display: flex;
+  margin-top: 10px;
+}
+
+.se-pv-dots i {
+  width: 26px;
+  height: 26px;
+  margin-right: -8px;
+  border-radius: 50%;
+  border: 2px solid var(--surface, #ffffff);
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 60%, var(--ink, #1a1a1a));
+}
+
+.se-pv-dots i:nth-child(2) { background: color-mix(in srgb, var(--accent, #3b5bdb) 80%, var(--surface, #ffffff)); }
+.se-pv-dots i:nth-child(3) { background: color-mix(in srgb, var(--ink, #1a1a1a) 70%, var(--surface, #ffffff)); }
+
+/* A picture drawn with gradients: sky, sun, two hills. No image files. */
+.se-pv-picture {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background:
+    radial-gradient(circle at 70% 30%, var(--surface, #ffffff) 0 14%, transparent 15%),
+    radial-gradient(120% 70% at 20% 112%, color-mix(in srgb, var(--ink, #1a1a1a) 78%, var(--accent, #3b5bdb)) 0 60%, transparent 61%),
+    radial-gradient(120% 60% at 85% 118%, color-mix(in srgb, var(--ink, #1a1a1a) 45%, var(--accent, #3b5bdb)) 0 62%, transparent 63%),
+    linear-gradient(to bottom, color-mix(in srgb, var(--accent, #3b5bdb) 70%, var(--surface, #ffffff)), color-mix(in srgb, var(--accent, #3b5bdb) 18%, var(--surface, #ffffff)));
+}
+
+.se-pv-photo {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 16px;
+  border-radius: 12px;
+}
+
+/* Swiss scene. */
+.se-pv-swiss-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+.se-pv-swiss-big {
+  margin: 0;
+  font-size: 34px;
+}
+
+/* Dark mode scene. */
+.se-pv-modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  align-content: center;
+  padding: 22px;
+}
+
+.se-pv-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 25%, transparent);
+  background: var(--paper, #ffffff);
+  color: var(--ink, #1a1a1a);
+}
+
+.se-pv-mode--dark {
+  background: var(--ink, #1a1a1a);
+  color: var(--paper, #ffffff);
+}
+
+.se-pv-line {
+  display: block;
+  height: 8px;
+  border-radius: 4px;
+  background: currentColor;
+  opacity: 0.25;
+}
+
+.se-pv-line--short { width: 60%; }
+
+.se-pv-switch {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.se-pv-switch i {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  border-radius: 10px;
+  background: color-mix(in srgb, currentColor 30%, transparent);
+}
+
+.se-pv-switch i::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.se-pv-mode--dark .se-pv-switch i { background: var(--accent, #3b5bdb); }
+.se-pv-mode--dark .se-pv-switch i::after { left: 17px; background: var(--paper, #ffffff); }

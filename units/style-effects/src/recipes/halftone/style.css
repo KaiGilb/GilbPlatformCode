@@ -1,0 +1,24 @@
+/* Halftone (place). Put .se-halftone on the block that holds a picture or a colour area.
+   A grid of dots lets the picture through; between the dots the page colour shows. */
+.se-halftone {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+}
+
+.se-halftone > * {
+  filter: contrast(1.25) saturate(1.1);
+}
+
+.se-halftone::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: radial-gradient(
+    circle at center,
+    transparent var(--se-halftone-density, 38%),
+    var(--paper, #ffffff) calc(var(--se-halftone-density, 38%) + 2%)
+  );
+  background-size: var(--se-halftone-dot, 8px) var(--se-halftone-dot, 8px);
+}

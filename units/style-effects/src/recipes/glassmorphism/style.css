@@ -1,0 +1,41 @@
+/* Glassmorphism (whole app or one place).
+   Whole app: class on <body>. It gets a soft colour backdrop, and every .card, .panel or [data-surface] becomes glass.
+   One place: class on the element itself. Glass needs something colourful behind it to blur. */
+.se-glassmorphism {
+  --se-glassmorphism-alt: color-mix(in srgb, var(--accent, #3b5bdb) 55%, var(--ink, #1a1a1a));
+}
+@supports (color: oklch(from red l c h)) {
+  .se-glassmorphism {
+    --se-glassmorphism-alt: oklch(from var(--accent, #3b5bdb) l c calc(h + 50));
+  }
+}
+
+body.se-glassmorphism {
+  min-height: 100vh;
+  background-color: var(--paper, #ffffff);
+  background-image:
+    radial-gradient(38rem 28rem at 10% 6%, color-mix(in srgb, var(--accent, #3b5bdb) 34%, transparent), transparent 70%),
+    radial-gradient(34rem 26rem at 92% 88%, color-mix(in srgb, var(--se-glassmorphism-alt) 30%, transparent), transparent 70%);
+  background-attachment: fixed;
+  color: var(--ink, #1a1a1a);
+}
+
+.se-glassmorphism:not(body, html),
+.se-glassmorphism :where(.card, .panel, [data-surface]) {
+  background: color-mix(in srgb, var(--surface, #ffffff) var(--se-glassmorphism-tint, 35%), transparent);
+  -webkit-backdrop-filter: blur(var(--se-glassmorphism-blur, 16px)) saturate(150%);
+  backdrop-filter: blur(var(--se-glassmorphism-blur, 16px)) saturate(150%);
+  border: 1px solid color-mix(in srgb, var(--surface, #ffffff) 55%, transparent);
+  border-radius: 18px;
+  box-shadow:
+    0 8px 32px color-mix(in srgb, var(--ink, #1a1a1a) 12%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--surface, #ffffff) 60%, transparent);
+  color: var(--ink, #1a1a1a);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .se-glassmorphism:not(body, html),
+  .se-glassmorphism :where(.card, .panel, [data-surface]) {
+    background: color-mix(in srgb, var(--surface, #ffffff) 88%, transparent);
+  }
+}

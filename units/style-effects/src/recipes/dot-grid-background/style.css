@@ -1,0 +1,15 @@
+/* Dot & Grid Background (whole app or one place). Class on <body>, or on the block that should look like dotted paper.
+   Add .se-dot-grid-background--lines next to it for thin lines instead of dots. */
+.se-dot-grid-background {
+  --se-dot-grid-background-c: color-mix(in srgb, var(--ink, #1a1a1a) var(--se-dot-grid-background-strength, 22%), transparent);
+  background-color: var(--paper, #ffffff);
+  background-image: radial-gradient(circle at center, var(--se-dot-grid-background-c) 1.2px, transparent 1.6px);
+  background-size: var(--se-dot-grid-background-spacing, 24px) var(--se-dot-grid-background-spacing, 24px);
+  color: var(--ink, #1a1a1a);
+}
+
+.se-dot-grid-background.se-dot-grid-background--lines {
+  background-image:
+    linear-gradient(to right, var(--se-dot-grid-background-c) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--se-dot-grid-background-c) 1px, transparent 1px);
+}

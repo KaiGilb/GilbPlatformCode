@@ -1,0 +1,66 @@
+/* Minimal (Swiss) (whole app). Put .se-minimal-swiss on <body>.
+   Flat and square: thin rules, no shadows, no rounded corners, small capital labels.
+   Import it after the app's own styles, so its rules win over equal ones. */
+.se-minimal-swiss {
+  --se-minimal-swiss-r: var(--se-minimal-swiss-rule, 1px);
+  background: var(--paper, #ffffff);
+  color: var(--ink, #1a1a1a);
+  font-family: "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  line-height: 1.45;
+  letter-spacing: -0.005em;
+}
+
+.se-minimal-swiss :where(h1, h2, h3, h4) {
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+}
+
+.se-minimal-swiss :where(a) {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.se-minimal-swiss :where(.card, .panel, [data-surface]) {
+  border: 0;
+  border-top: var(--se-minimal-swiss-r) solid var(--ink, #1a1a1a);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding-block: 12px;
+}
+
+.se-minimal-swiss :where(button, [type="button"], [type="submit"]) {
+  border: var(--se-minimal-swiss-r) solid var(--ink, #1a1a1a);
+  border-radius: 0;
+  background: var(--ink, #1a1a1a);
+  color: var(--paper, #ffffff);
+  box-shadow: none;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.se-minimal-swiss :where(input, select, textarea) {
+  border: 0;
+  border-bottom: var(--se-minimal-swiss-r) solid var(--ink, #1a1a1a);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.se-minimal-swiss .se-minimal-swiss__label {
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, var(--ink, #1a1a1a) 60%, var(--paper, #ffffff));
+}
+
+.se-minimal-swiss .se-minimal-swiss__grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 16px;
+}

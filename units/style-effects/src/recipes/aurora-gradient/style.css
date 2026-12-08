@@ -1,0 +1,43 @@
+/* Aurora Gradient (whole app or one place).
+   Whole app: class on <body>. One place: class on the block (a hero, a sign-in panel).
+   Slow bands of blurred light drift behind the content. */
+.se-aurora-gradient {
+  --se-aurora-gradient-b: color-mix(in srgb, var(--accent, #3b5bdb) 55%, var(--ink, #1a1a1a));
+  --se-aurora-gradient-c: color-mix(in srgb, var(--accent, #3b5bdb) 45%, var(--surface, #ffffff));
+  position: relative;
+  isolation: isolate;
+  background-color: var(--paper, #ffffff);
+  color: var(--ink, #1a1a1a);
+}
+@supports (color: oklch(from red l c h)) {
+  .se-aurora-gradient {
+    --se-aurora-gradient-b: oklch(from var(--accent, #3b5bdb) l c calc(h + 55));
+    --se-aurora-gradient-c: oklch(from var(--accent, #3b5bdb) l c calc(h - 55));
+  }
+}
+.se-aurora-gradient:not(body, html) { overflow: hidden; }
+
+.se-aurora-gradient::before {
+  content: "";
+  position: absolute;
+  inset: -25%;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(40% 55% at 25% 35%, var(--accent, #3b5bdb), transparent 70%),
+    radial-gradient(38% 50% at 70% 30%, var(--se-aurora-gradient-b), transparent 70%),
+    radial-gradient(45% 45% at 55% 75%, var(--se-aurora-gradient-c), transparent 70%);
+  filter: blur(48px);
+  opacity: var(--se-aurora-gradient-strength, 45%);
+  animation: se-aurora-gradient-drift var(--se-aurora-gradient-speed, 24s) ease-in-out infinite alternate;
+}
+body.se-aurora-gradient::before { position: fixed; }
+
+@keyframes se-aurora-gradient-drift {
+  from { transform: translate3d(-5%, -3%, 0) rotate(0deg) scale(1); }
+  to { transform: translate3d(5%, 4%, 0) rotate(14deg) scale(1.12); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-aurora-gradient::before { animation: none; }
+}

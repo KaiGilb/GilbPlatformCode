@@ -1,0 +1,22 @@
+/* Duotone (place). Put .se-duotone on the block that holds one picture (an img, or a drawn scene).
+   The picture turns grey, then its darks take the dark colour and its lights the light colour. */
+.se-duotone {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: var(--se-duotone-highlight, #f4c7a1);
+}
+
+.se-duotone > * {
+  filter: grayscale(1) contrast(1.1);
+  mix-blend-mode: multiply;
+}
+
+.se-duotone::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: var(--se-duotone-shadow, #2b2f77);
+  mix-blend-mode: lighten;
+}
