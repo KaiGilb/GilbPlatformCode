@@ -23,6 +23,9 @@ export function listCatalogues(): Catalogue[] {
   ];
 }
 
+/** How many palettes the Wada chunk holds. Kept here so a count can be shown without loading the chunk; a test checks it against the data. */
+export const WADA_PALETTE_COUNT = 348;
+
 /** Loads the 348 Wada palettes on demand (dynamic import, so they stay out of the main bundle until asked for). */
 export async function loadWadaCatalogue(): Promise<Catalogue> {
   const m = await import("./wada");
