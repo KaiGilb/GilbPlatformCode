@@ -149,11 +149,16 @@ describe("the locks: no archive, device or signing, and no agent text as an argu
     const { d } = await run(p, { path: "App.xcodeproj" });
     for (const c of d._f.calls) { expect(c.o.env.ANTHROPIC_API_KEY).toBeUndefined(); expect(c.o.env.GITHUB_TOKEN).toBeUndefined(); expect(c.o.env.HOME).toBe("/h"); }
   });
-  it("is Mac only", async () => {
+  it("is Mac only: on any other system it refuses with one plain sentence and starts nothing (not even a grant request)", async () => {
     const p = makeProject();
-    const { r, d } = await run(p, { path: "App.xcodeproj" }, { platform: "linux" });
-    expect(r.isError).toBe(true);
-    ranNothing(d);
+    for (const platform of ["linux", "win32", "freebsd"]) {
+      let asked = 0;
+      const { r, d } = await run(p, { path: "App.xcodeproj" }, { platform, hasGrant: () => true, requestGrant: () => { asked += 1; } });
+      expect(r.isError, platform).toBe(true);
+      expect(r.text, platform).toBe("Apple apps can be built only on a Mac with Xcode.");
+      expect(asked).toBe(0);
+      ranNothing(d);
+    }
   });
 });
 
@@ -264,13 +269,14 @@ describe("what it returns", () => {
     const { r, d } = await run(p, { path: "App.xcodeproj" });
     expect(r.isError).toBe(false);
     const j = JSON.parse(r.text);
-    expect(j).toMatchObject({ status: "ok", exit: 0, scheme: "App", device: "iPhone 17", bundleId: "com.test.app", launched: true, screenshot: "reports/apple-run.png", screenshotShown: true });
+    expect(j).toMatchObject({ status: "ok", exit: 0, scheme: "App", device: "iPhone 17", bundleId: "com.test.app", launched: true, screenshotShown: true });
+    expect(String(j.screenshot).replace(/\\/g, "/")).toBe("reports/apple-run.png"); // compared the same on every system
     expect(j.buildLogEnd).toContain("BUILD SUCCEEDED");
     expect(r.image).toEqual({ data: PNG.toString("base64"), mimeType: "image/png" });
     expect(fs.readFileSync(path.join(p.proj, "reports", "apple-run.png")).equals(PNG)).toBe(true);
     // a second run never overwrites the first
     const again = await run(p, { path: "App.xcodeproj" });
-    expect(JSON.parse(again.r.text).screenshot).toBe("reports/apple-run-2.png");
+    expect(String(JSON.parse(again.r.text).screenshot).replace(/\\/g, "/")).toBe("reports/apple-run-2.png");
     // the device the run started is shut down again
     expect(d._f.calls.some((c) => c.args[1] === "shutdown" && c.args[2] === UDID)).toBe(true);
     // the newest iPhone is the default, not the iPad and not the older runtime
@@ -338,7 +344,8 @@ describe("the caps", () => {
     expect(t((c) => c.args[1] === "io")).toBe(120000);
     for (const c of d._f.calls) expect(c.o.captureBytes).toBe(64 * 1024 * 1024);
   });
-  it("REAL runner: a process over its time cap is killed with its whole group; one over its output cap is stopped", async () => {
+  // A process group is POSIX; on Windows the runner is not used (the tool refuses on any system but a Mac), so this runs on darwin and linux only.
+  it.skipIf(process.platform === "win32")("REAL runner: a process over its time cap is killed with its whole group; one over its output cap is stopped", async () => {
     const t0 = Date.now();
     const slow = await A.spawnExec("/bin/sh", ["-c", "sleep 30 & sleep 30"], { cwd: root(), env: { PATH: "/bin:/usr/bin" }, timeoutMs: 300, captureBytes: 1 << 20 });
     expect(slow.timedOut).toBe(true);

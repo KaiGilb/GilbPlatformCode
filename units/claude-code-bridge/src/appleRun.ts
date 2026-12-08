@@ -259,7 +259,7 @@ export function saveShot(projectReal: string, bytes: Buffer, writeBlock: (p: str
       return refuse("The screenshot could not be saved in reports/.");
     }
     try { fs.writeSync(fd, bytes); } finally { fs.closeSync(fd); }
-    return path.join("reports", path.basename(file));
+    return `reports/${path.basename(file)}`; // always a forward slash: the answer reads the same on every system
   }
   return refuse(`There are already ${limits.suffixMax} screenshots in reports/; remove some.`);
 }
@@ -306,7 +306,7 @@ export async function runAppleApp(input: unknown, d: AppleDeps): Promise<AppleAn
   const env = appleEnv(d.env);
   const run = (cmd: string, args: string[], cwd: string, timeoutMs: number) => exec(cmd, args, { cwd, env, timeoutMs, captureBytes: limits.captureBytes, ...(d.signal ? { signal: d.signal } : {}) });
   try {
-    if (platform !== "darwin") return refuse("Building Apple apps needs a Mac with Xcode.");
+    if (platform !== "darwin") return refuse("Apple apps can be built only on a Mac with Xcode.");
     const a = checkInput(input);
     if (!PROJECT_NAME_RE.test(d.projectName)) return refuse("This project has no usable name.");
     const x = checkXcodePath(d.project, a.path, d.protectedHit);
