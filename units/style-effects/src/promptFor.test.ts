@@ -43,7 +43,7 @@ describe("promptFor: scope place", () => {
   test("with a place and chosen values (a range takes its unit, a select does not)", () => {
     expect(promptFor(get("bento-grid"), { gap: "16" }, "the Dashboard page", ctx)).toBe(
       [
-        'Add the style "Bento Grid" (Tile layout) to this place in my app: the Dashboard page.',
+        'Add the style "Bento Grid" (Apple-style cards) to this place in my app: the Dashboard page.',
         "Take it from GitHubStandard: repository KaiGilb/GilbPlatformCode at main, folder units/style-effects/src/recipes/bento-grid. Read its README.md first; it says what to copy and where.",
         "Choices: gap = 16px; radius = 16px.",
         TOKENS,
@@ -54,7 +54,7 @@ describe("promptFor: scope place", () => {
   test("without a place it asks where", () => {
     expect(promptFor(get("halftone"), {}, null, ctx)).toBe(
       [
-        'Add the style "Halftone" (Dot pattern) to this place in my app: [say where, for example "the Save button on the Settings page"].',
+        'Add the style "Halftone" (Retro dots) to this place in my app: [say where, for example "the Save button on the Settings page"].',
         "Take it from GitHubStandard: repository KaiGilb/GilbPlatformCode at main, folder units/style-effects/src/recipes/halftone. Read its README.md first; it says what to copy and where.",
         "Choices: dot = 8px; density = 38%.",
         TOKENS,
@@ -154,18 +154,18 @@ describe("validateChoices", () => {
 describe("place sanitising", () => {
   const first = (place: string | null) => promptFor(get("halftone"), {}, place, ctx).split("\n")[0];
   test("a newline becomes a space", () => {
-    expect(first("the hero\nof the home page")).toBe('Add the style "Halftone" (Dot pattern) to this place in my app: the hero of the home page.');
+    expect(first("the hero\nof the home page")).toBe('Add the style "Halftone" (Retro dots) to this place in my app: the hero of the home page.');
   });
   test("backticks are removed", () => {
-    expect(first("the `Save` button")).toBe('Add the style "Halftone" (Dot pattern) to this place in my app: the Save button.');
+    expect(first("the `Save` button")).toBe('Add the style "Halftone" (Retro dots) to this place in my app: the Save button.');
   });
   test("angle brackets are removed", () => {
     const line = first("<script>alert(1)</script>");
-    expect(line).toBe('Add the style "Halftone" (Dot pattern) to this place in my app: scriptalert(1)/script.');
+    expect(line).toBe('Add the style "Halftone" (Retro dots) to this place in my app: scriptalert(1)/script.');
   });
   test("300 characters are cut to 200", () => {
     const line = first("a".repeat(300));
-    expect(line).toBe(`Add the style "Halftone" (Dot pattern) to this place in my app: ${"a".repeat(200)}.`);
+    expect(line).toBe(`Add the style "Halftone" (Retro dots) to this place in my app: ${"a".repeat(200)}.`);
   });
   test("it is trimmed; blank means none", () => {
     expect(first("   the footer  ")).toContain("app: the footer.");

@@ -13,7 +13,7 @@ Whole app: put `se-film-grain` on `<body>`. One place: put it on the block.
 
 ## Choices
 Set these custom properties on the same element; each has a default in the CSS.
-- `--se-film-grain-amount`: how visible the noise is (default `12%`)
+- `--se-film-grain-amount`: how visible the noise is (default `24%`)
 
 ## Take it back
 Remove the import from `src/main.tsx`, delete `src/styles/effects/film-grain.css`, and remove the class `se-film-grain`.
