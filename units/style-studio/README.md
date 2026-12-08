@@ -98,6 +98,38 @@ export default defineConfig({
 });
 ```
 
+## Lay the Studio out yourself (useStyleStudio)
+
+`<StyleStudio />` is one block. A host that wants its own layout (a menu on the left, the controls in a column, the preview on the right, Save in its footer) uses the hook:
+
+```tsx
+import { useStyleStudio, STUDIO_GROUPS } from "@kaigilb/gilbplatformcode-style-studio";
+
+function MyStudio() {
+  const s = useStyleStudio({ initial, onChange: saveDraft, onSave });
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "220px 360px 1fr" }}>
+      <nav>
+        {STUDIO_GROUPS.map((g) => (
+          <div key={g.id}><h4>{g.label}</h4>
+            {s.sections.filter((x) => x.group === g.id).map((x) => (
+              <button key={x.id} aria-current={s.section === x.id} onClick={() => s.select(x.id)}>{x.label} {x.count ?? ""}<small>{x.help}</small></button>
+            ))}
+          </div>
+        ))}
+      </nav>
+      <div>{s.panel}</div>
+      <div>{s.preview}</div>
+      <footer title={s.whyNoSave ?? ""}><button disabled={!s.canSave} onClick={s.save}>Save</button> {s.whyNoSave}</footer>
+    </div>
+  );
+}
+```
+
+`panel` and `preview` are scoped in `.gs-studio.gs-studio--embedded` (no outer box). The "Check & export" panel has no Save button, because the host shows its own. `onChange(sheet)` is called after every accepted change, never with an invalid sheet. `select("website")` does nothing unless `extractFromUrl` is given.
+
+Theme variables for the chrome (set them on any ancestor; the Preview keeps its own look): `--gs-ink`, `--gs-ink-soft`, `--gs-line`, `--gs-line-strong`, `--gs-surface`, `--gs-surface-2`, `--gs-bg`, `--gs-accent`, `--gs-accent-soft`, `--gs-radius`, `--gs-font`.
+
 ## What the host must supply
 
 - **`publicGrantee`** (a string, required). The address of the vault's "public" grantee: the principal that every public-read grant goes to. It is a required field of `saveStyle`'s options and of the `vault` prop. On GilbPlatform it is `https://veda.gilb.com/base/t/PublicGrantee`. The unit holds no such address itself.

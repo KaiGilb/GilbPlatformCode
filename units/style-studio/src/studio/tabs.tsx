@@ -6,8 +6,8 @@ import type { Harmony } from "@kaigilb/gilbplatformcode-style-runtime";
 import { usePreviewVars } from "./Preview";
 import { FONT_CATALOGUE, FONT_CATEGORIES, FONT_PAIRINGS, GENERIC_FOR, SYSTEM_FONT, closestBundled, loadFontFamily, matchBundled, type FontCategory, type FontPairing, type FontRole } from "./fonts";
 import { ExtractError } from "./extractClient";
-import { dataUrlToBlob, processLogoFile, readFileText } from "./logo";
-import { saveStyle, type SavedIds, type StoreDeps } from "../save/styleStore";
+import { processLogoFile, readFileText } from "./logo";
+import { type SavedIds, type StoreDeps } from "../save/styleStore";
 import { clampRadius, contrastReport, paletteFromBrand, resolvePalette, sheetFromCatalogue, sheetFromSeed, type Mode } from "./model";
 import type { PaletteInput } from "@kaigilb/gilbplatformcode-style-runtime";
 
@@ -36,7 +36,11 @@ export interface TabCtx {
   /** Data URL last uploaded per logo role, so an unchanged logo is not uploaded again. */
   uploaded: { current: Record<string, string> };
   onSaved?: (ids: SavedIds) => void;
+  /** The one save: shared by SaveTab and the useStyleStudio hook. */
+  saveState: { save: () => Promise<void>; canSave: boolean; status: SaveStatus; saveMsg: string };
 }
+
+export type SaveStatus = "idle" | "saving" | "saved" | "failed";
 
 const BTN = "gs-btn-ui";
 
@@ -646,7 +650,7 @@ function Sample({ sheet, mode, harmony, clear, children }: { sheet: StyleSheet; 
   );
 }
 
-const BUTTONS: StyleSheet["button"][] = ["filled", "outline", "soft", "text", "pill"];
+export const BUTTONS: StyleSheet["button"][] = ["filled", "outline", "soft", "text", "pill"];
 const DENSITIES: StyleSheet["shape"]["density"][] = ["compact", "comfortable", "spacious"];
 
 export function ButtonsTab({ ctx }: { ctx: TabCtx }) {
@@ -682,7 +686,7 @@ export function ButtonsTab({ ctx }: { ctx: TabCtx }) {
   );
 }
 
-const WINDOWS: StyleSheet["window"][] = ["flat", "bordered", "card", "glass"];
+export const WINDOWS: StyleSheet["window"][] = ["flat", "bordered", "card", "glass"];
 const SHADOWS: StyleSheet["shape"]["shadow"][] = ["none", "soft", "medium", "strong"];
 
 export function WindowsTab({ ctx }: { ctx: TabCtx }) {
@@ -774,16 +778,14 @@ export function LogoTab({ ctx }: { ctx: TabCtx }) {
 }
 
 // ---------------------------------------------------------------- Save & export
-export function SaveTab({ ctx }: { ctx: TabCtx }) {
-  const { sheet, apply, showErrors, onSave, vault, ids, setIds, uploaded, onSaved } = ctx;
+export function SaveTab({ ctx, showSave = true }: { ctx: TabCtx; showSave?: boolean }) {
+  const { sheet, apply, showErrors, vault, ids } = ctx;
+  const { save, canSave, status, saveMsg } = ctx.saveState;
   const uid = useId();
   const [importErrors, setImportErrors] = useState<string[]>([]);
   const [importOk, setImportOk] = useState(false);
-  const [status, setStatus] = useState<"idle" | "saving" | "saved" | "failed">("idle");
-  const validation = validateStyleSheet(sheet);
   const rows = contrastReport(sheet);
   const allPass = rows.every((r) => r.pass);
-  const canSave = validation.ok && allPass && status !== "saving";
 
   const download = () => {
     const blob = new Blob([JSON.stringify(sheet, null, 2)], { type: "application/json" });
@@ -813,44 +815,7 @@ export function SaveTab({ ctx }: { ctx: TabCtx }) {
     if (apply(r.value)) setImportOk(true);
   };
 
-  const [saveMsg, setSaveMsg] = useState("");
   const [copied, setCopied] = useState(false);
-  const save = async () => {
-    const r = validateStyleSheet(sheet);
-    if (!r.ok || !allPass) return;
-    setStatus("saving");
-    setSaveMsg("");
-    try {
-      if (vault) {
-        const roles = [["primary", "logo", "logoPng"], ["mark", "logoMark", "logoMarkPng"], ["favicon", "favicon", "faviconPng"]] as const;
-        const blobs: Partial<Record<"logoPng" | "logoMarkPng" | "faviconPng", Blob>> = {};
-        let existing = ids ? { ...ids } : undefined;
-        const nextUploaded: Record<string, string> = {};
-        for (const [role, idKey, blobKey] of roles) {
-          const url = r.value.logo?.[role];
-          if (!url) {
-            if (existing) delete existing[idKey];
-          } else if (url.startsWith("data:") && uploaded.current[role] !== url) {
-            const b = dataUrlToBlob(url);
-            if (b) blobs[blobKey] = b;
-            nextUploaded[role] = url;
-          } else if (uploaded.current[role]) nextUploaded[role] = uploaded.current[role]!;
-        }
-        const saved = await saveStyle({ fetch: vault.fetch, auth: vault.auth, toFetchUrl: vault.toFetchUrl, toEntityUri: vault.toEntityUri }, { vaultBase: vault.vaultBase, vaultId: vault.vaultId, publicGrantee: vault.publicGrantee, sheet: r.value, existing, ...blobs });
-        uploaded.current = nextUploaded;
-        setIds(saved);
-        onSaved?.(saved);
-      } else await onSave?.(r.value);
-      setStatus("saved");
-    } catch (e) {
-      setStatus("failed");
-      if (vault && e instanceof Error) {
-        setSaveMsg(e.message);
-        const partial = (e as { ids?: Partial<SavedIds> }).ids;
-        if (partial?.sheet && partial.palette && partial.brandKit) setIds(partial as SavedIds);
-      }
-    }
-  };
   const sheetUrl = ids?.sheet.id;
   const copy = async () => {
     try {
@@ -901,18 +866,20 @@ export function SaveTab({ ctx }: { ctx: TabCtx }) {
         </div>
       ) : null}
       {importOk ? <p className="gs-note" role="status">Imported.</p> : null}
+      {showSave ? (
       <div className="gs-inline">
         <button type="button" className={`${BTN} gs-primary`} data-testid="gs-save" disabled={!canSave} onClick={save}>Save</button>
         {status === "saved" ? <span role="status">Saved</span> : null}
         {status === "failed" ? <span role="alert" className="gs-error">{saveMsg || "Failed"}</span> : null}
       </div>
+      ) : null}
       {vault && sheetUrl ? (
         <div className="gs-inline" data-testid="gs-sheet-url">
           <span>Your app reads its style from: <code>{sheetUrl}</code></span>
           <button type="button" className={BTN} onClick={copy}>{copied ? "Copied" : "Copy"}</button>
         </div>
       ) : null}
-      {!allPass ? <p className="gs-error">Save is off until every contrast check passes.</p> : null}
+      {showSave && !allPass ? <p className="gs-error">Save is off until every contrast check passes.</p> : null}
     </>
   );
 }
