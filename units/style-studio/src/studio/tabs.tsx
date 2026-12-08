@@ -300,7 +300,7 @@ export function ManyTab({ ctx }: { ctx: TabCtx }) {
   };
   return (
     <>
-      <p className="gs-note">Type every colour you want. They are used exactly as typed: nothing is changed to pass contrast. The contrast check on the Save tab shows any pair that fails.</p>
+      <p className="gs-note">Type every colour you want. They are used exactly as typed: nothing is changed to pass contrast. The contrast check on Check & export shows any pair that fails.</p>
       {(["light", "dark"] as const).map((mode) => {
         const v = manyValues(sheet, mode);
         return (

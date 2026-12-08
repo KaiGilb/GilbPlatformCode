@@ -99,7 +99,7 @@ export function useStudioCore(opts: UseStyleStudioOptions) {
   const errors = [...rejected, ...(validation.ok ? [] : validation.errors)];
   const allPass = contrastReport(sheet).every((r) => r.pass);
   const canSave = validation.ok && allPass && status !== "saving";
-  const whyNoSave = !allPass ? "Save is off until every contrast check passes." : !validation.ok ? (validation.errors[0] ?? "The style is not valid.") : null;
+  const whyNoSave = !allPass ? "Every contrast check must pass first (see Check & export)." : !validation.ok ? (validation.errors[0] ?? "The style is not valid.") : null;
 
   // Bundled fonts are loaded lazily, only when a sheet uses them.
   const { sans, serif, mono } = sheet.fonts;
