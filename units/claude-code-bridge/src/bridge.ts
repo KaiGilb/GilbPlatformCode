@@ -541,7 +541,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.5.12";
+export const BRIDGE_BUILD = "0.5.13";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -7194,6 +7194,222 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
   }
 
+  // ---- style apply (0.5.13): POST /v1/style/apply and /v1/style/undo. The bridge writes one file, <app>/public/style.tokens.json, in a starter app of a project; it runs no command. ----
+  const STYLE_FILE_REL = "public/style.tokens.json";
+  const STYLE_APPLY_MAX = 256 * 1024;
+  const STYLE_UNDO_MAX = 4 * 1024;
+  const STYLE_DEP = "@kaigilb/gilbplatformcode-style-runtime";
+  const STYLE_DEPTH_MAX = 8;
+  const STYLE_SETTINGS_READ = 64 * 1024;
+  const STYLE_PREVIOUS_MAX = 4 * 1024 * 1024;
+  type StyleFail = { status: number; body: Record<string, unknown> };
+  const styleFail = (status: number, reason: string, extra: Record<string, unknown> = {}): StyleFail => ({ status, body: { ok: false, reason, ...extra } });
+  const insideDir = (root: string, p: string): boolean => {
+    const r = path.relative(root, p);
+    return r !== "" && r !== ".." && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r);
+  };
+  const sha256Hex = (b: string | Buffer) => crypto.createHash("sha256").update(b).digest("hex");
+  /** The sheet's sanity: a plain object with version 1, no prototype keys at any depth, nested at most 8 deep. GilbApp validates fully; this only guards. */
+  function styleSheetOk(sheet: unknown): boolean {
+    if (!sheet || typeof sheet !== "object" || Array.isArray(sheet) || (sheet as Record<string, unknown>).version !== 1) return false;
+    const walk = (v: unknown, depth: number): boolean => {
+      if (!v || typeof v !== "object") return true;
+      if (depth > STYLE_DEPTH_MAX) return false;
+      for (const k of Object.keys(v)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") return false;
+        if (!walk((v as Record<string, unknown>)[k], depth + 1)) return false;
+      }
+      return true;
+    };
+    return walk(sheet, 1);
+  }
+  /** Writes `data` to `target` through a temp file in the same folder and a rename. */
+  function styleWriteAtomic(target: string, data: string): void {
+    const tmp = `${target}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+    try {
+      fs.writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
+      fs.renameSync(tmp, target);
+    } catch (e) {
+      try { fs.unlinkSync(tmp); } catch { /* never made */ }
+      throw e;
+    }
+  }
+  /** The project folder, as /v1/projects lists it, or why not. */
+  function styleProject(name: unknown): { name: string; real: string } | StyleFail {
+    if (!workspace) return styleFail(404, "no_folder");
+    if (typeof name !== "string" || name === "" || name === "." || name === ".." || /[\\/\0]/.test(name) || !projectNameOk(name)) return styleFail(400, "bad_project");
+    const cand = path.join(workspace.path, name);
+    let st: fs.Stats;
+    try { st = fs.lstatSync(cand); } catch { return styleFail(400, "bad_project"); }
+    let real: string;
+    try { real = realPath(cand); } catch { return styleFail(400, "bad_project"); }
+    if (path.dirname(real) !== workspace.path) return styleFail(400, st.isSymbolicLink() ? "outside" : "bad_project");
+    if (st.isSymbolicLink() || !st.isDirectory()) return styleFail(400, "bad_project");
+    if (protectedHit(real, protectOpts({ proj: null } as unknown as Turn))) return styleFail(400, "bad_project");
+    return { name, real };
+  }
+  /** Starter apps of a project: the folder itself and each direct subfolder whose package.json depends on the style runtime. */
+  function styleStarters(projectReal: string): { rel: string; dir: string }[] {
+    const out: { rel: string; dir: string }[] = [];
+    const isStarter = (dir: string): boolean => {
+      try {
+        const pj = path.join(dir, "package.json");
+        const st = fs.lstatSync(pj);
+        if (!st.isFile() || st.size > 1024 * 1024) return false;
+        const j = JSON.parse(fs.readFileSync(pj, "utf8")) as { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> };
+        const has = (o: unknown) => !!o && typeof o === "object" && Object.prototype.hasOwnProperty.call(o, STYLE_DEP);
+        return has(j?.dependencies) || has(j?.devDependencies);
+      } catch {
+        return false;
+      }
+    };
+    if (isStarter(projectReal)) out.push({ rel: ".", dir: projectReal });
+    let names: string[] = [];
+    try { names = fs.readdirSync(projectReal).sort(); } catch { /* unreadable: no subfolder app */ }
+    for (const n of names) {
+      if (n.startsWith(".") || n === "node_modules") continue;
+      const dir = path.join(projectReal, n);
+      try {
+        const st = fs.lstatSync(dir);
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      } catch { continue; }
+      if (isStarter(dir)) out.push({ rel: n, dir });
+    }
+    return out;
+  }
+  function styleApp(projectReal: string, app: unknown): { rel: string; dir: string; real: string } | StyleFail {
+    const starters = styleStarters(projectReal);
+    if (starters.length === 0) return styleFail(409, "not_starter");
+    let pick: { rel: string; dir: string } | undefined;
+    if (app !== undefined && app !== null) {
+      pick = typeof app === "string" ? starters.find((s) => s.rel === app) : undefined;
+      if (!pick) return styleFail(400, "bad_app");
+    } else if (starters.length > 1) return styleFail(409, "several_apps", { apps: starters.map((s) => s.rel) });
+    else pick = starters[0]!;
+    let real: string;
+    try { real = realPath(pick.dir); } catch { return styleFail(400, "bad_app"); }
+    if (real !== projectReal && !insideDir(projectReal, real)) return styleFail(400, "outside");
+    return { ...pick, real };
+  }
+  /** The public folder and the target path, checked: never a link, inside the app. `make` creates a missing public folder. */
+  function styleTarget(appReal: string, make: boolean): { pub: string; target: string } | StyleFail {
+    const pub = path.join(appReal, "public");
+    let st: fs.Stats | null = null;
+    try { st = fs.lstatSync(pub); } catch { st = null; }
+    if (!st) {
+      if (!make) return styleFail(409, "nothing_to_undo");
+      try { fs.mkdirSync(pub); } catch { return styleFail(500, "write_failed"); }
+    } else if (st.isSymbolicLink() || !st.isDirectory()) return styleFail(400, "outside");
+    let pubReal: string;
+    try { pubReal = realPath(pub); } catch { return styleFail(400, "outside"); }
+    if (!insideDir(appReal, pubReal)) return styleFail(400, "outside");
+    const target = path.join(pubReal, "style.tokens.json");
+    try {
+      const t = fs.lstatSync(target);
+      if (t.isSymbolicLink() || !t.isFile()) return styleFail(400, "outside");
+    } catch { /* absent: fine */ }
+    return { pub: pubReal, target };
+  }
+  type StyleUndo = { v: 1; appReal: string; file: string; previous: string | null; writtenSha256: string; at: string };
+  const styleUndoPath = (appReal: string): string => path.join(opts.stateDir!, "style-undo", `${sha256Hex(appReal)}.json`);
+  /** The undo record of this app, or null when there is none or it is not exactly what the bridge wrote. */
+  function styleUndoRead(appReal: string): StyleUndo | null {
+    try {
+      const p = styleUndoPath(appReal);
+      const st = fs.lstatSync(p);
+      if (!st.isFile() || st.size > STYLE_PREVIOUS_MAX + 4096) return null;
+      const r = JSON.parse(fs.readFileSync(p, "utf8")) as Record<string, unknown>;
+      if (!r || typeof r !== "object" || r.v !== 1 || r.appReal !== appReal || r.file !== STYLE_FILE_REL) return null;
+      if (typeof r.writtenSha256 !== "string" || !/^[0-9a-f]{64}$/.test(r.writtenSha256)) return null;
+      if (r.previous !== null && typeof r.previous !== "string") return null;
+      if (typeof r.at !== "string") return null;
+      return r as unknown as StyleUndo;
+    } catch {
+      return null;
+    }
+  }
+  async function handleStyle(req: IncomingMessage, res: ServerResponse, route: "/v1/style/apply" | "/v1/style/undo") {
+    const apply = route === "/v1/style/apply";
+    const send = (f: StyleFail) => json(res, f.status, f.body);
+    let body: Record<string, unknown>;
+    try {
+      body = await readBody(req, apply ? STYLE_APPLY_MAX : STYLE_UNDO_MAX);
+    } catch (e) {
+      return (e as ErrLike).status === 413 ? json(res, 413, { ok: false, reason: "too_big" }) : json(res, 400, { ok: false, reason: "bad_request" });
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { ok: false, reason: "bad_request" });
+    recheckSavedFolder();
+    if (workspace) folderStillGood();
+    if (!workspace) return noFolder(res);
+    if (!opts.stateDir || stateDirProblem(opts.stateDir, workspace.path, home, platform) !== "") return send(styleFail(409, "no_state"));
+    const proj = styleProject(body.project);
+    if ("status" in proj) return send(proj);
+    if (apply && !styleSheetOk(body.sheet)) return send(styleFail(400, "bad_sheet"));
+    const app = styleApp(proj.real, body.app);
+    if ("status" in app) return send(app);
+    const display = (rel: string) => `${proj.name}/${rel === "." ? "" : `${rel}/`}${STYLE_FILE_REL}`;
+    try {
+      if (apply) {
+        const settings = path.join(app.real, "src", "settings.ts");
+        try {
+          const st = fs.lstatSync(settings);
+          if (st.isFile() && !st.isSymbolicLink()) {
+            const fd = fs.openSync(settings, "r");
+            let text = "";
+            try {
+              const buf = Buffer.alloc(Math.min(st.size, STYLE_SETTINGS_READ));
+              const n = fs.readSync(fd, buf, 0, buf.length, 0);
+              text = buf.subarray(0, n).toString("utf8");
+            } finally { fs.closeSync(fd); }
+            const m = /styleSheetUrl\s*:\s*["'`]([^"'`]*)["'`]/.exec(text);
+            if (m && m[1] !== "") return send(styleFail(409, "saved_style_wins", { url: m[1] }));
+          }
+        } catch { /* no settings file: nothing saved */ }
+        const t = styleTarget(app.real, true);
+        if ("status" in t) return send(t);
+        let previous: string | null = null;
+        let prevBuf: Buffer | null = null;
+        try {
+          const st = fs.lstatSync(t.target);
+          if (st.size > STYLE_PREVIOUS_MAX) return send(styleFail(413, "too_big"));
+          prevBuf = fs.readFileSync(t.target);
+          previous = prevBuf.toString("utf8");
+          if (!Buffer.from(previous, "utf8").equals(prevBuf)) return send(styleFail(409, "previous_unreadable"));
+        } catch { /* absent */ }
+        const content = `${JSON.stringify(body.sheet, null, 2)}\n`;
+        const old = styleUndoRead(app.real);
+        // Several applies in a row still undo to the person's own file: while the file is what the last apply wrote, the oldest `previous` stays.
+        if (old && prevBuf && sha256Hex(prevBuf) === old.writtenSha256) previous = old.previous;
+        const rec: StyleUndo = { v: 1, appReal: app.real, file: STYLE_FILE_REL, previous, writtenSha256: sha256Hex(content), at: new Date(now()).toISOString() };
+        const recPath = styleUndoPath(app.real);
+        fs.mkdirSync(path.dirname(recPath), { recursive: true, mode: 0o700 });
+        styleWriteAtomic(recPath, JSON.stringify(rec));
+        try {
+          styleWriteAtomic(t.target, content);
+        } catch (e) {
+          try { fs.unlinkSync(recPath); } catch { /* none */ }
+          if (old) { try { styleWriteAtomic(recPath, JSON.stringify(old)); } catch { /* best effort */ } }
+          throw e;
+        }
+        return json(res, 200, { ok: true, file: display(app.rel), app: app.rel, undo: true });
+      }
+      const rec = styleUndoRead(app.real);
+      if (!rec) return send(styleFail(409, "nothing_to_undo"));
+      const t = styleTarget(app.real, false);
+      if ("status" in t) return send(t.status === 409 ? styleFail(409, "changed_since") : t);
+      let cur: Buffer | null = null;
+      try { cur = fs.readFileSync(t.target); } catch { cur = null; }
+      if (!cur || sha256Hex(cur) !== rec.writtenSha256) return send(styleFail(409, "changed_since"));
+      if (rec.previous === null) fs.unlinkSync(t.target);
+      else styleWriteAtomic(t.target, rec.previous);
+      try { fs.unlinkSync(styleUndoPath(app.real)); } catch { /* gone */ }
+      return json(res, 200, { ok: true, restored: true });
+    } catch (e) {
+      log(`style ${apply ? "apply" : "undo"} failed: ${(e as ErrLike)?.code ?? "error"}`);
+      return json(res, 500, { ok: false, reason: "write_failed" });
+    }
+  }
+
   // ---- preview of the built app (POST /v1/preview) -------------------------------------------------------------------
   /** One running preview and the snapshot folder it serves. */
   interface Running extends Preview { snap: string }
@@ -7845,7 +8061,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // The next use after code mode was switched off: check the saved folder again (a paired caller only, so an unpaired hello does no work on disk).
       if (paired) recheckSavedFolder();
       return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, helpers: helperOptions(), images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
-  ...(hasSecret(req, origin) ? { update: await updateHello(), ...(latestLimits ? { limits: latestLimits } : {}), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
+  ...(hasSecret(req, origin) ? { styleApply: true, update: await updateHello(), ...(latestLimits ? { limits: latestLimits } : {}), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
     }
     if (req.method === "POST" && url.pathname === "/v1/pair") {
       if (pairLockLevel > 0 && now() - pairLastFailureAt >= PAIR_LOCK_DECAY_MS) pairLockLevel = 0;
@@ -7893,6 +8109,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         return workspace ? json(res, 200, { name: workspace.name, path: workspace.path }) : noFolder(res);
       }
       if (req.method === "POST" && url.pathname === "/v1/projects") return handleProjects(res);
+      if (req.method === "POST" && (url.pathname === "/v1/style/apply" || url.pathname === "/v1/style/undo")) return handleStyle(req, res, url.pathname);
       if (url.pathname === "/v1/preview") {
         if (req.method !== "POST") { res.setHeader("allow", "POST"); return json(res, 405, { error: "Use POST." }); }
         return handlePreview(req, res);
