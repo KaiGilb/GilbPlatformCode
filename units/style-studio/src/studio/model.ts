@@ -56,7 +56,7 @@ export function onPaper(p: PaletteInput, mode: Mode, paperIn: string): PaletteIn
 
 /**
  * Change the background for one mode only. For a hand-typed palette (source "manual") only paper and surface change and every typed
- * colour is kept byte for byte (Kai, 2026-11-20); the Save tab's contrast report shows any failure. Other palettes are contrast-repaired.
+ * colour is kept byte for byte (Kai, 2026-11-20); the Check & export contrast report shows any failure. Other palettes are contrast-repaired.
  */
 export function withBackground(sheet: StyleSheet, mode: Mode, paper: string): StyleSheet {
   const hand = sheet.paletteSource?.kind === "manual";

@@ -7,3 +7,4 @@ export type { ExtractResult } from "./tabs";
 export { normaliseWebAddress } from "./tabs";
 export { useStyleStudio, type UseStyleStudioOptions, type StudioController } from "./useStyleStudio";
 export { studioSections, STUDIO_GROUPS, type StudioSection, type StudioSectionId, type StudioGroupId } from "./sections";
+export { FONT_CATALOGUE, type CatalogueFont, type FontCategory } from "./fonts";

@@ -99,7 +99,7 @@ describe("useStyleStudio in a host", () => {
     const onSave = vi.fn();
     render(<Host initial={bad} onSave={onSave} />);
     expect(ctl.canSave).toBe(false);
-    expect(ctl.whyNoSave).toBe("Save is off until every contrast check passes.");
+    expect(ctl.whyNoSave).toBe("Every contrast check must pass first (see Check & export).");
     expect((screen.getByTestId("host-save") as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByTestId("host-save"));
     expect(onSave).not.toHaveBeenCalled();
