@@ -64,6 +64,19 @@ export function stampHostElements(ts, code, file, relPath) {
   } catch {
     return null;
   }
+  // Lines are counted by "\n" only (an editor does), not by U+2028 or U+2029, which TypeScript also counts.
+  const starts = [0];
+  for (let i = 0; i < code.length; i++) if (code[i] === "\n") starts.push(i + 1);
+  const lineAt = (pos) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if ((starts[mid] ?? 0) <= pos) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
   const inserts = [];
   const visit = (n) => {
     if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
@@ -71,7 +84,7 @@ export function stampHostElements(ts, code, file, relPath) {
       if (ts.isIdentifier(tag) && /^[a-z]/.test(tag.text)) {
         const has = n.attributes.properties.some((p) => ts.isJsxAttribute(p) && p.name.getText(sf) === "data-gs-src");
         if (!has) {
-          const line = sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+          const line = lineAt(n.getStart(sf));
           inserts.push([tag.end, ` data-gs-src="${relPath.replace(/"/g, "")}:${line}"`]);
         }
       }
@@ -106,6 +119,9 @@ export function stylePlacePicker(options = {}) {
   let root = process.cwd();
   let ts;
   let triedTs = false;
+  // Never in a test run: vitest runs Vite in serve mode, and a snapshot or innerHTML test must see the app as it is.
+  let testMode = false;
+  const inTest = () => testMode || Boolean(process.env.VITEST);
   const warn = (m) => console.warn(`[style-place-picker] ${m}`);
   function loadTs() {
     if (triedTs) return ts;
@@ -126,8 +142,10 @@ export function stylePlacePicker(options = {}) {
     enforce: "pre",
     configResolved(config) {
       root = config.root ?? root;
+      testMode = config.mode === "test";
     },
     transform(code, id) {
+      if (inTest()) return null;
       const file = id.split("?")[0] ?? id;
       if (!/\.(tsx|jsx)$/.test(file) || file.includes("\0")) return null;
       const rel = path.relative(root, file);
@@ -144,7 +162,11 @@ export function stylePlacePicker(options = {}) {
   const client = {
     name: "style-place-client",
     apply: "serve",
+    configResolved(config) {
+      testMode = config.mode === "test";
+    },
     transformIndexHtml() {
+      if (inTest()) return [];
       return [{ tag: "script", children: clientScript(options), injectTo: "body" }];
     },
   };

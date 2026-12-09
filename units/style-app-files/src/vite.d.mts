@@ -18,7 +18,7 @@ export interface StylePlacePlugin {
   name: string;
   apply: "serve";
   enforce?: "pre";
-  configResolved?(config: { root?: string }): void;
+  configResolved?(config: { root?: string; mode?: string }): void;
   transform?(code: string, id: string): { code: string; map: object } | null;
   transformIndexHtml?(): { tag: string; children: string; injectTo: "body" }[];
 }

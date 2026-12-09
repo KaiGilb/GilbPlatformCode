@@ -53,6 +53,47 @@ describe("the gs-place v1 line", () => {
     page(`<button>a</button><button data-gs-src="/Users/me/app/src/A.tsx:3">b</button>`);
     for (const b of document.querySelectorAll("button")) expect(h.buildLine(b, loc("/"))).not.toContain("src=");
   });
+  it("gives near from the nearest stamped ancestor when the element has no stamp, never both src and near", () => {
+    page(`<main data-gs-src="src/App.tsx:9"><div data-gs-src="src/Card.tsx:3"><button>Go</button><button data-gs-src="src/Card.tsx:5">Own</button></div></main>`);
+    const [a, b] = [...document.querySelectorAll("button")].map((e) => h.buildLine(e, loc("/")));
+    expect(a).toMatch(/ \| near=src\/Card\.tsx:3 \| css=/);
+    expect(a).not.toContain("src=");
+    expect(b).toMatch(/ \| src=src\/Card\.tsx:5 \| css=/);
+    expect(b).not.toContain("near=");
+    page(`<div><button>Go</button></div>`);
+    expect(h.buildLine(document.querySelector("button")!, loc("/"))).not.toMatch(/near=|src=/);
+  });
+  it("applies the path rule to src and near: no leading slash, tilde, drive letter or .. segment; brackets, parentheses and spaces are fine", () => {
+    const line = (v: string) => {
+      page(`<p data-gs-src="${v}">x</p>`);
+      return h.buildLine(document.querySelector("p")!, loc("/"));
+    };
+    expect(line("src/routes/[id]/page.tsx:12")).toContain("src=src/routes/[id]/page.tsx:12");
+    expect(line("app/(auth)/My Files/login.tsx:1")).toContain("src=app/(auth)/My Files/login.tsx:1");
+    for (const bad of ["/abs/A.tsx:1", "~/A.tsx:1", "C:/A.tsx:1", "../A.tsx:1", "src/../A.tsx:1"]) expect(line(bad)).not.toMatch(/src=|near=/);
+  });
+  it("leaves src and near out, never cuts them: over 80 characters, a colon, backtick, < or | in the path", () => {
+    const line = (v: string, own = true) => {
+      page(own ? `<p data-gs-src="${v}">x</p>` : `<div data-gs-src="${v}"><p>x</p></div>`);
+      return h.buildLine(document.querySelector("p")!, loc("/"));
+    };
+    const long = "src/" + "d/".repeat(36) + "a.tsx:12";
+    expect(long.length).toBeGreaterThan(80);
+    expect(line(long)).not.toMatch(/src=|near=|\u2026 \|/);
+    expect(line(long, false)).not.toMatch(/src=|near=/);
+    expect(line("src/" + "d/".repeat(33) + "a.tsx:12")).toContain("src=");
+    for (const bad of ["src/a:b.tsx:1", "src/a`b.tsx:1", "src/a<b.tsx:1", "src/a|b.tsx:1", "src/a.tsx", "src/a.tsx:x"]) {
+      expect(line(bad)).not.toMatch(/src=|near=/);
+      expect(line(bad, false)).not.toMatch(/src=|near=/);
+    }
+    expect(line("src/a.tsx:12", false)).toContain("near=src/a.tsx:12");
+  });
+  it("replaces a double quote with a single quote in in, from a heading or a landmark label", () => {
+    page(`<h2>Probe "quoted" heading</h2><p>x</p>`);
+    expect(fields(h.buildLine(document.querySelector("p")!, loc("/"))).in).toBe("Probe 'quoted' heading");
+    page(`<nav aria-label='The "main" menu'><a href="/x">Home</a></nav>`);
+    expect(fields(h.buildLine(document.querySelector("a")!, loc("/"))).in).toBe("The 'main' menu");
+  });
   it("takes in from the nearest heading before the element, h1 to h3 only", () => {
     page(`<h1>Top</h1><h2>Billing</h2><h4>Minor</h4><div><button>Pay</button></div>`);
     expect(fields(h.buildLine(document.querySelector("button")!, loc("/"))).in).toBe("Billing");
@@ -116,6 +157,70 @@ describe("the picker UI", () => {
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     document.getElementById("b")!.click();
     expect(app).toHaveBeenCalledTimes(2);
+  });
+  it("in pick mode no pointer, mouse or touch event reaches the app, and a click on a frame copies nothing", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    await start({});
+    const b = document.getElementById("b")!;
+    const seen: string[] = [];
+    const types = ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "contextmenu", "touchstart"];
+    for (const t of types) b.addEventListener(t, () => seen.push(t));
+    // an app's own React-style handlers sit on the document, in the capture phase too
+    for (const t of types) document.addEventListener(t, () => seen.push("doc-" + t));
+    ui()!.shadowRoot!.querySelector("button")!.click();
+    seen.length = 0; // the press on the picker's own button is not the app's
+    for (const t of [...types.filter((x) => x !== "click"), "click"]) b.dispatchEvent(new Event(t, { bubbles: true, cancelable: true }));
+    expect(seen).toEqual([]);
+    expect(writeText).toHaveBeenCalledTimes(1); // only the click picked
+    // pick mode has ended after the click: the app hears everything again
+    for (const t of types) b.dispatchEvent(new Event(t, { bubbles: true, cancelable: true }));
+    expect(seen.filter((x) => !x.startsWith("doc-")).sort()).toEqual([...types].sort());
+    document.querySelector("main")!.insertAdjacentHTML("beforeend", `<iframe id="f"></iframe>`);
+    ui()!.shadowRoot!.querySelector("button")!.click();
+    writeText.mockClear();
+    document.getElementById("f")!.click();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(ui()!.shadowRoot!.textContent).toContain("Can't pick inside a frame. Open that page on its own.");
+  });
+  it("keys: ArrowUp outlines the parent, ArrowDown goes back, Enter copies the outlined element, the pill shows the keys; the toast ignores the pointer", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    await start({});
+    const key = (k: string) => document.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+    const b = ui()!.shadowRoot!.querySelector("button")!;
+    expect(b.textContent).toContain("Pick a place");
+    b.click();
+    expect(b.textContent).toContain("\u2191 parent \u00b7 Enter copy \u00b7 Esc stop");
+    document.getElementById("b")!.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    key("ArrowUp");
+    key("Enter");
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(writeText.mock.calls[0]![0]).toContain('el=main');
+    expect(writeText.mock.calls[0]![0]).not.toContain("el=button");
+    const status = ui()!.shadowRoot!.querySelector("[role=status]") as HTMLElement;
+    expect(status.style.pointerEvents).toBe("none");
+    b.click();
+    document.getElementById("b")!.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    key("ArrowUp");
+    key("ArrowDown");
+    key("Enter");
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    expect(writeText.mock.calls[1]![0]).toContain('el=button "Save"');
+  });
+  it("at rest the button is a small round icon, and its words show on hover or focus", async () => {
+    await start({});
+    const b = ui()!.shadowRoot!.querySelector("button")!;
+    const words = b.querySelector("span") as HTMLElement;
+    expect(b.style.height).toBe("28px");
+    expect(b.style.borderRadius).toBe("999px");
+    expect(words.style.display).toBe("none");
+    b.dispatchEvent(new MouseEvent("mouseenter"));
+    expect(words.style.display).toBe("inline");
+    b.dispatchEvent(new MouseEvent("mouseleave"));
+    expect(words.style.display).toBe("none");
+    b.dispatchEvent(new Event("focus"));
+    expect(words.style.display).toBe("inline");
   });
   it("shows the line selected in a box when the clipboard fails", async () => {
     Object.defineProperty(navigator, "clipboard", { value: { writeText: vi.fn().mockRejectedValue(new Error("no")) }, configurable: true });
