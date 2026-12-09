@@ -1,1 +1,70 @@
 /* Previews of the ux category. Only this category's scene classes (se-pv-ux-*) go here. */
+.se-pv-ux-stage {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 14px;
+  overflow: hidden;
+  /* A transform makes the stage the box that "fixed" recipe parts (the palette, the help sheet) are fixed to. */
+  transform: translateZ(0);
+}
+
+.se-pv-ux-stage--center { align-items: center; }
+.se-pv-ux-stage--flush { padding: 0; gap: 0; justify-content: flex-start; }
+.se-pv-ux-stage:focus-visible { outline: 2px solid var(--accent, #3b5bdb); outline-offset: -2px; }
+.se-pv-ux-root { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 14px; box-sizing: border-box; }
+.se-pv-ux-two { flex-direction: row; align-items: flex-start; justify-content: stretch; gap: 10px; padding-top: 18px; }
+.se-pv-ux-col { display: grid; flex: 1 1 0; gap: 6px; min-width: 0; align-content: start; }
+
+.se-pv-ux-page { display: grid; gap: 6px; width: 100%; }
+.se-pv-ux-h { display: block; font-size: 14px; line-height: 1.2; }
+.se-pv-ux-line { display: block; height: 7px; border-radius: 4px; background: color-mix(in srgb, var(--ink, #1a1a1a) 14%, transparent); }
+.se-pv-ux-line--short { width: 60%; }
+.se-pv-ux-eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.6; }
+.se-pv-ux-hint { font-size: 12px; opacity: 0.7; }
+.se-pv-ux-big { font-size: 22px; font-weight: 700; }
+.se-pv-ux-cap { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; line-height: 1.2; }
+.se-pv-ux-cap span { font-variant-numeric: tabular-nums; opacity: 0.7; }
+.se-pv-ux-actions { display: flex; align-items: center; gap: 10px; }
+
+.se-pv-ux-card { display: grid; align-content: start; gap: 6px; min-height: 76px; padding: 10px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 60%, transparent); background: var(--surface, #ffffff); }
+.se-pv-ux-card--wide { width: min(100%, 250px); }
+.se-pv-ux-card .se-pv-text { margin: 0; }
+.se-pv-ux-media { display: flex; align-items: center; gap: 10px; }
+.se-pv-ux-grow { display: grid; flex: 1; gap: 6px; }
+.se-pv-ux-avatar { width: 40px; height: 40px; border-radius: 50%; background: var(--accent, #3b5bdb); }
+.se-pv-ux-pic { display: block; height: 72px; margin-top: 8px; border-radius: 8px; }
+.se-pv-ux-row { padding: 8px 12px; border-bottom: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 60%, transparent); background: var(--surface, #ffffff); font-size: 13px; }
+
+.se-pv-ux-rubber { background: color-mix(in srgb, var(--accent, #3b5bdb) 14%, var(--paper, #ffffff)); }
+.se-pv-ux-scroller { flex: 1 1 auto; min-height: 0; }
+
+/* Two lanes: what happens without the habit, and with it. */
+.se-pv-ux-lane { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.se-pv-ux-lane > span:first-child { width: 96px; flex: none; }
+.se-pv-ux-lane > b { min-width: 3.5em; font-variant-numeric: tabular-nums; }
+.se-pv-ux-ticks { display: flex; flex: 1; gap: 3px; min-height: 14px; }
+.se-pv-ux-tick { width: 4px; height: 14px; border-radius: 2px; background: color-mix(in srgb, var(--ink, #1a1a1a) 55%, transparent); }
+.se-pv-ux-ticks--accent .se-pv-ux-tick { background: var(--accent, #3b5bdb); }
+.se-pv-ux-lane--btn { justify-content: flex-start; gap: 14px; padding-left: 10px; }
+.se-pv-ux-lane--btn .se-pv-button:disabled { opacity: 0.45; }
+.se-pv-ux-reach .se-coyote-time::after { outline: 1px dashed var(--accent, #3b5bdb); border-radius: 14px; }
+
+.se-pv-ux-stage .se-command-palette__list { max-height: 7.5rem; }
+.se-pv-ux-stage .se-command-palette__panel { top: 8%; }
+.se-pv-ux-stage .se-keyboard-shortcuts { top: 6%; }
+.se-pv-ux-stage .se-drag-and-drop__item { padding: 8px 12px; font-size: 13px; }
+.se-pv-ux-stage .se-optimistic-ui__item { padding: 6px 8px; font-size: 12px; }
+.se-pv-ux-wrap { display: grid; gap: 8px; }
+.se-pv-ux-stage [hidden] { display: none; }
+.se-pv-ux-stage--top { justify-content: flex-start; padding-top: 18px; }
+.se-pv-ux-stage .se-pv-field { height: 30px; border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 80%, transparent); background: var(--surface, #ffffff); }
+
+/* The frame's "still" switch kills animation; show the quiet version the recipes show under prefers-reduced-motion. */
+.se-preview--still .se-long-press[data-holding]::before { clip-path: none; opacity: 0.6; }
+.se-preview--still .se-debounce[data-waiting] .se-debounce__bar::after { transform: scaleX(1); opacity: 0.5; }

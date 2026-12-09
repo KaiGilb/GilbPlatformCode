@@ -1,0 +1,19 @@
+/* Rubber Banding (app). Put .se-rubber-banding on the scrolling container. Its content goes in one __inner child.
+   behavior.js sets --se-rubber-banding-pull while the person pulls past an end, and lets go with a spring-back. */
+.se-rubber-banding {
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  color: var(--ink, #1a1a1a);
+}
+
+.se-rubber-banding__inner {
+  transform: translateY(var(--se-rubber-banding-pull, 0px));
+  transition: transform 0.45s cubic-bezier(0.2, 1.4, 0.4, 1);
+  will-change: transform;
+}
+
+.se-rubber-banding[data-pulling] .se-rubber-banding__inner { transition: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .se-rubber-banding__inner { transform: none; transition: none; }
+}

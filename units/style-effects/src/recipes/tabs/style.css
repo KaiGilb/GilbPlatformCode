@@ -1,0 +1,27 @@
+/* Tabs (place). Markup: .se-tabs > [role="tablist"] of button[role="tab"] + [role="tabpanel"] blocks. behavior.js wires the roles and keys. */
+.se-tabs { color: var(--ink, #1a1a1a); }
+
+.se-tabs [role="tablist"] {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 70%, transparent);
+}
+
+.se-tabs [role="tab"] {
+  margin-bottom: -1px;
+  padding: 8px 14px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  opacity: 0.65;
+  cursor: pointer;
+}
+
+.se-tabs [role="tab"]:hover { opacity: 1; }
+.se-tabs [role="tab"][aria-selected="true"] { border-bottom-color: var(--accent, #3b5bdb); color: var(--accent, #3b5bdb); opacity: 1; }
+.se-tabs [role="tab"]:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); outline-offset: -3px; border-radius: 6px; }
+.se-tabs [role="tabpanel"] { padding: 14px 4px; }
+.se-tabs [role="tabpanel"][hidden] { display: none; }

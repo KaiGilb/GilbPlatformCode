@@ -1,0 +1,41 @@
+/* Toast Notifications (app). One .se-toast-notifications region near the end of <body>; behavior.js adds the toasts. */
+.se-toast-notifications {
+  position: fixed;
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(16px, env(safe-area-inset-bottom));
+  z-index: 60;
+  display: grid;
+  gap: 8px;
+  width: min(360px, calc(100% - 32px));
+  pointer-events: none;
+}
+
+.se-toast-notifications__toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  box-sizing: border-box;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 70%, transparent);
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+  box-shadow: 0 8px 22px color-mix(in srgb, var(--ink, #1a1a1a) 22%, transparent);
+  pointer-events: auto;
+  transition: opacity 0.25s ease, translate 0.25s ease;
+}
+
+@starting-style {
+  .se-toast-notifications__toast { opacity: 0; translate: 0 12px; }
+}
+
+.se-toast-notifications__toast::before { content: ""; width: 4px; align-self: stretch; border-radius: 2px; background: var(--accent, #3b5bdb); }
+.se-toast-notifications__toast--leaving { opacity: 0; translate: 0 8px; }
+.se-toast-notifications__text { flex: 1; }
+.se-toast-notifications__close { padding: 2px 6px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; opacity: 0.6; cursor: pointer; }
+.se-toast-notifications__close:hover { opacity: 1; }
+.se-toast-notifications__close:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); }
+
+@media (prefers-reduced-motion: reduce) {
+  .se-toast-notifications__toast { transition: none; }
+}

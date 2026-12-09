@@ -1,0 +1,36 @@
+/* Long Press (place). Put .se-long-press on a <button>. Hold it (mouse, finger, or Space or Enter) until the ring is full.
+   behavior.js sets data-holding while held and data-done at the end, and sends a "se-long-press" event. */
+.se-long-press {
+  position: relative;
+  padding: 10px 18px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--ink, #1a1a1a);
+  color: var(--paper, #ffffff);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+}
+
+.se-long-press::before {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  border-radius: 16px;
+  border: 3px solid transparent;
+  pointer-events: none;
+}
+
+.se-long-press:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); outline-offset: 6px; }
+.se-long-press[data-holding]::before { border-color: var(--accent, #3b5bdb); clip-path: inset(0 100% 0 0); animation: se-long-press-fill var(--se-long-press-hold, 700ms) linear forwards; }
+.se-long-press[data-done] { background: var(--accent, #3b5bdb); color: var(--accent-ink, #ffffff); }
+.se-long-press[data-done]::before { border-color: var(--accent, #3b5bdb); }
+
+@keyframes se-long-press-fill { to { clip-path: inset(0 0 0 0); } }
+
+@media (prefers-reduced-motion: reduce) {
+  /* No ring sweep: a steady ring shows that the button is being held. */
+  .se-long-press[data-holding]::before { animation: none; clip-path: none; opacity: 0.6; }
+}

@@ -1,0 +1,45 @@
+/* Bottom Sheet (place). Markup: .se-bottom-sheet > [data-se-open] trigger, __scrim, __panel (role="dialog"). */
+.se-bottom-sheet__scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 45%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.25s ease;
+}
+
+.se-bottom-sheet__panel {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 41;
+  box-sizing: border-box;
+  width: min(100%, 32rem);
+  max-height: 80%;
+  margin-inline: auto;
+  padding: 10px 20px 24px;
+  overflow: auto;
+  border-radius: 18px 18px 0 0;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+  box-shadow: 0 -8px 28px color-mix(in srgb, var(--ink, #1a1a1a) 25%, transparent);
+  transform: translateY(100%);
+  visibility: hidden;
+  transition: transform 0.3s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s linear 0.3s;
+}
+
+.se-bottom-sheet__panel:focus { outline: none; }
+.se-bottom-sheet__grip { width: 40px; height: 4px; margin: 0 auto 12px; border-radius: 2px; background: color-mix(in srgb, var(--ink, #1a1a1a) 25%, transparent); }
+
+.se-bottom-sheet[data-open] .se-bottom-sheet__scrim { opacity: 1; pointer-events: auto; }
+.se-bottom-sheet[data-open] .se-bottom-sheet__panel { transform: none; visibility: visible; transition-delay: 0s; }
+
+@media (prefers-reduced-motion: reduce) {
+  .se-bottom-sheet__scrim,
+  .se-bottom-sheet__panel { transition: none; }
+}
+
+.se-bottom-sheet[data-se-still] .se-bottom-sheet__scrim,
+.se-bottom-sheet[data-se-still] .se-bottom-sheet__panel { transition: none; }

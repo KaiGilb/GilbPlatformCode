@@ -1,0 +1,31 @@
+/* Split Screen (place). Put .se-split-screen on the container with two children: __media and __main. */
+.se-split-screen {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  min-height: 16rem;
+  overflow: hidden;
+  border-radius: 14px;
+}
+
+.se-split-screen__media {
+  display: flex;
+  align-items: flex-end;
+  padding: 24px;
+  background: linear-gradient(140deg, var(--accent, #3b5bdb), color-mix(in srgb, var(--accent, #3b5bdb) 55%, var(--ink, #1a1a1a)));
+  color: var(--accent-ink, #ffffff);
+}
+
+.se-split-screen__main {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  background: var(--paper, #ffffff);
+  color: var(--ink, #1a1a1a);
+}
+
+@media (max-width: 720px) {
+  .se-split-screen { grid-template-columns: 1fr; }
+  .se-split-screen__media { min-height: 8rem; }
+}

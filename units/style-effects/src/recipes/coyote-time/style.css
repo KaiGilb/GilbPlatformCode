@@ -1,0 +1,11 @@
+/* Coyote Time (place). Put .se-coyote-time on the buttons and drop targets that should be forgiving.
+   CSS makes the hit area a bit bigger than it looks; behavior.js counts a click that comes a moment after a button turns off. */
+.se-coyote-time { position: relative; }
+
+.se-coyote-time::after {
+  content: "";
+  position: absolute;
+  inset: calc(-1 * var(--se-coyote-time-reach, 10px));
+}
+
+.se-coyote-time[data-se-grace] { cursor: pointer; }

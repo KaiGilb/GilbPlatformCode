@@ -1,0 +1,63 @@
+/* Lightbox (both). Markup: .se-lightbox > thumbnails with [data-se-open="0"], __scrim, and __panel (role="dialog")
+   holding __slide figures, [data-se-prev], [data-se-next], [data-se-close] and a __count. */
+.se-lightbox__scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: color-mix(in srgb, var(--paper, #ffffff) 90%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.25s ease;
+}
+
+.se-lightbox__panel {
+  position: fixed;
+  inset: 0;
+  z-index: 51;
+  display: grid;
+  place-items: center;
+  padding: 16px 56px;
+  color: var(--ink, #1a1a1a);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.25s ease, visibility 0s linear 0.25s;
+}
+
+.se-lightbox__panel:focus { outline: none; }
+.se-lightbox__slide { display: grid; gap: 8px; max-width: 100%; margin: 0; text-align: center; }
+.se-lightbox__slide[hidden] { display: none; }
+.se-lightbox__slide > :first-child { max-width: 100%; max-height: 70vh; border-radius: 10px; }
+
+.se-lightbox__btn {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 12%, transparent);
+  color: inherit;
+  font: inherit;
+  font-size: 1.25rem;
+  cursor: pointer;
+}
+
+.se-lightbox__btn:hover { background: color-mix(in srgb, var(--ink, #1a1a1a) 22%, transparent); }
+.se-lightbox__btn:focus-visible { outline: 3px solid var(--accent, #3b5bdb); outline-offset: 2px; }
+.se-lightbox__btn[data-se-prev] { left: 8px; top: 50%; translate: 0 -50%; }
+.se-lightbox__btn[data-se-next] { right: 8px; top: 50%; translate: 0 -50%; }
+.se-lightbox__btn[data-se-close] { top: 8px; right: 8px; }
+.se-lightbox__count { position: absolute; bottom: 10px; left: 0; right: 0; text-align: center; font-size: 0.85rem; opacity: 0.8; }
+
+.se-lightbox[data-open] .se-lightbox__scrim { opacity: 1; pointer-events: auto; }
+.se-lightbox[data-open] .se-lightbox__panel { opacity: 1; visibility: visible; transition-delay: 0s; }
+
+@media (prefers-reduced-motion: reduce) {
+  .se-lightbox__scrim,
+  .se-lightbox__panel { transition: none; }
+}
+
+.se-lightbox[data-se-still] .se-lightbox__scrim,
+.se-lightbox[data-se-still] .se-lightbox__panel { transition: none; }

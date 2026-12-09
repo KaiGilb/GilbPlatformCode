@@ -1,0 +1,33 @@
+/* Undo Pattern (both). Markup: .se-undo-pattern > rows (__item, with a [data-se-delete] button) + a __bar
+   (role="status") holding a __message and a [data-se-undo] button. */
+.se-undo-pattern { position: relative; color: var(--ink, #1a1a1a); }
+.se-undo-pattern__item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-bottom: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 60%, transparent); }
+.se-undo-pattern__item[hidden] { display: none; }
+.se-undo-pattern__item button,
+.se-undo-pattern__bar button { padding: 4px 10px; border: 0; border-radius: 8px; background: color-mix(in srgb, var(--ink, #1a1a1a) 10%, transparent); color: inherit; font: inherit; cursor: pointer; }
+.se-undo-pattern__item button:focus-visible,
+.se-undo-pattern__bar button:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); }
+
+.se-undo-pattern__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--ink, #1a1a1a);
+  color: var(--paper, #ffffff);
+  transition: opacity 0.2s ease, translate 0.2s ease;
+}
+
+.se-undo-pattern__bar[hidden] { display: none; }
+.se-undo-pattern__bar button { background: color-mix(in srgb, var(--paper, #ffffff) 20%, transparent); font-weight: 600; }
+
+@starting-style {
+  .se-undo-pattern__bar { opacity: 0; translate: 0 8px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-undo-pattern__bar { transition: none; }
+}
