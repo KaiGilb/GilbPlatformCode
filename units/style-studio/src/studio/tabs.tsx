@@ -8,7 +8,7 @@ import { FONT_CATALOGUE, FONT_CATEGORIES, FONT_PAIRINGS, GENERIC_FOR, SYSTEM_FON
 import { ExtractError } from "./extractClient";
 import { processLogoFile, readFileText } from "./logo";
 import { type SavedIds, type StoreDeps } from "../save/styleStore";
-import { clampRadius, contrastReport, paletteFromBrand, resolvePalette, sheetFromCatalogue, sheetFromSeed, type Mode } from "./model";
+import { accentTextProblems, clampRadius, contrastReport, makeAccentReadable, paletteFromBrand, resolvePalette, sheetFromCatalogue, sheetFromSeed, type Mode } from "./model";
 import type { PaletteInput } from "@kaigilb/gilbplatformcode-style-runtime";
 
 export interface ExtractResult {
@@ -813,6 +813,7 @@ export function SaveTab({ ctx, showSave = true }: { ctx: TabCtx; showSave?: bool
   const [importOk, setImportOk] = useState(false);
   const rows = contrastReport(sheet);
   const allPass = rows.every((r) => r.pass);
+  const accentProblems = accentTextProblems(sheet);
 
   const download = () => {
     const blob = new Blob([JSON.stringify(sheet, null, 2)], { type: "application/json" });
@@ -879,6 +880,12 @@ export function SaveTab({ ctx, showSave = true }: { ctx: TabCtx; showSave?: bool
           ))}
         </tbody>
       </table>
+      {accentProblems.length ? (
+        <div className="gs-inline" data-testid="gs-accent-text">
+          <span className="gs-error" data-testid="gs-accent-text-line">{accentProblems.map((p) => p.line).join(". ")}</span>
+          <button type="button" className={BTN} onClick={() => apply(makeAccentReadable(sheet))}>Make it readable</button>
+        </div>
+      ) : null}
       <div className="gs-inline">
         <button type="button" className={BTN} onClick={download}>Download style.tokens.json</button>
         <label className={BTN} style={{ display: "inline-block" }}>

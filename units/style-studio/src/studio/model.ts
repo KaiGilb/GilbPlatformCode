@@ -172,6 +172,10 @@ export interface ReportRow extends PaletteCheckRow {
   mode: Mode;
 }
 
+/** Apps colour text with the accent (links, outline buttons, active tabs), so the accent is judged as text: 4.5:1 (SSP-S15). */
+export const ACCENT_TEXT_MIN = 4.5;
+export const ACCENT_TEXT_LABEL = "Accent as text";
+
 export function contrastReport(sheet: StyleSheet): ReportRow[] {
   const rows: ReportRow[] = [];
   for (const mode of ["light", "dark"] as const) {
@@ -182,6 +186,71 @@ export function contrastReport(sheet: StyleSheet): ReportRow[] {
     }
   }
   return rows;
+}
+
+/**
+ * The accent used as text, judged at 4.5:1 on paper, and on surface when the sheet has one different from paper (both modes).
+ * Advisory: it is shown on Check & export with a fix, and does not switch Save off (the runtime's own default and generated palettes
+ * keep their accent at 3:1 as a non-text colour).
+ */
+export function accentTextReport(sheet: StyleSheet): ReportRow[] {
+  const rows: ReportRow[] = [];
+  for (const mode of ["light", "dark"] as const) {
+    try {
+      const p = resolvePalette(sheet, mode);
+      const onPaper = contrastRatio(p.accent, p.paper);
+      rows.push({ mode, pair: ACCENT_TEXT_LABEL, ratio: onPaper, pass: onPaper >= ACCENT_TEXT_MIN });
+      if (p.surface.toLowerCase() !== p.paper.toLowerCase()) {
+        const onSurface = contrastRatio(p.accent, p.surface);
+        rows.push({ mode, pair: `${ACCENT_TEXT_LABEL} (on surface)`, ratio: onSurface, pass: onSurface >= ACCENT_TEXT_MIN });
+      }
+    } catch {
+      /* contrastReport already says the colours could not be read */
+    }
+  }
+  return rows;
+}
+
+/** The failing "Accent as text" lines, one per mode (the lower of paper and surface), e.g. "Accent as text: 3.0:1, needs 4.5:1". */
+export function accentTextProblems(sheet: StyleSheet): { mode: Mode; ratio: number; line: string }[] {
+  const out: { mode: Mode; ratio: number; line: string }[] = [];
+  for (const mode of ["light", "dark"] as const) {
+    const bad = accentTextReport(sheet).filter((r) => r.mode === mode && !r.pass);
+    if (!bad.length) continue;
+    const ratio = Math.min(...bad.map((r) => r.ratio));
+    const shown = (Math.floor(ratio * 10) / 10).toFixed(1); // floor, so 4.48 never reads as 4.5
+    out.push({ mode, ratio, line: `${ACCENT_TEXT_LABEL}${mode === "dark" ? " (dark)" : ""}: ${shown}:1, needs ${ACCENT_TEXT_MIN}:1` });
+  }
+  return out;
+}
+
+const readableAccent = (accent: string, paper: string, surface: string): string => {
+  let a = accent;
+  for (let i = 0; i < 3; i++) {
+    a = ensureContrast(ensureContrast(a, paper, ACCENT_TEXT_MIN), surface, ACCENT_TEXT_MIN);
+    if (contrastRatio(a, paper) >= ACCENT_TEXT_MIN && contrastRatio(a, surface) >= ACCENT_TEXT_MIN) break;
+  }
+  return a;
+};
+
+/** "Make it readable": move only the accent, as little as needed, so it reaches 4.5:1 on paper (and surface) in both modes. Paper and ink stay. */
+export function makeAccentReadable(sheet: StyleSheet): StyleSheet {
+  const fixOne = (p: PaletteInput): PaletteInput => {
+    const paper = p.paper;
+    const surface = p.surface ?? p.paper;
+    const accent = readableAccent(p.accent, paper, surface);
+    if (accent === p.accent) return p;
+    // an explicit on-accent colour must keep its own contrast on the moved accent
+    const onAccent = p.onAccent === undefined ? undefined : ensureContrast(contrastRatio("#ffffff", accent) >= contrastRatio("#111111", accent) ? "#ffffff" : "#111111", accent, 4.5);
+    return { ...p, accent, ...(onAccent !== undefined ? { onAccent } : {}) };
+  };
+  let next: StyleSheet = { ...sheet, palette: fixOne(sheet.palette) };
+  if (sheet.dark) return { ...next, dark: fixOne(sheet.dark) };
+  // no stored dark palette: it is generated from the light accent; store one only when the generated one fails
+  const gen = paletteFromSeed(next.palette.accent, { mode: "dark", harmony: "mono" });
+  const fixed = fixOne(pickInput(gen));
+  if (fixed.accent !== gen.accent) next = { ...next, dark: fixed };
+  return next;
 }
 
 export const clampRadius = (n: number): number => Math.min(32, Math.max(0, Math.round(n)));
