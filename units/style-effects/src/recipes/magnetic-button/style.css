@@ -1,0 +1,12 @@
+/* Magnetic Button (one place). Class on the button; behavior.js writes the two offsets. */
+.se-magnetic-button {
+  transform: translate(var(--se-magnetic-button-dx, 0px), var(--se-magnetic-button-dy, 0px));
+  transition: transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-magnetic-button {
+    transform: none;
+    transition: none;
+  }
+}

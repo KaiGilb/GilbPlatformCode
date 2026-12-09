@@ -1,0 +1,31 @@
+/* Scroll Progress (whole app). Put <div class="se-scroll-progress" aria-hidden="true"></div> as the first child of the scrolling area (or <body>). */
+.se-scroll-progress {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  height: 4px;
+  margin-bottom: -4px;
+  background: var(--accent, #3b5bdb);
+  transform: scaleX(0);
+  transform-origin: 0 50%;
+}
+
+@supports (animation-timeline: scroll()) {
+  .se-scroll-progress {
+    animation: se-scroll-progress-fill linear both;
+    animation-timeline: scroll(nearest);
+  }
+}
+
+@keyframes se-scroll-progress-fill {
+  to {
+    transform: scaleX(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* The bar is information, not decoration: it stays, with no easing. */
+  .se-scroll-progress {
+    transition: none;
+  }
+}

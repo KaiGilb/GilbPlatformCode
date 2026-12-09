@@ -1,0 +1,40 @@
+/* Image Magnifier (one place). Class on the picture's box; behavior.js adds the lens. */
+.se-image-magnifier {
+  position: relative;
+  cursor: crosshair;
+}
+
+.se-image-magnifier__lens {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 5;
+  width: 96px;
+  height: 96px;
+  margin: -48px 0 0 -48px;
+  box-sizing: border-box;
+  overflow: hidden;
+  border: 2px solid var(--paper, #ffffff);
+  border-radius: 50%;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--ink, #1a1a1a) 35%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.se-image-magnifier--on > .se-image-magnifier__lens {
+  opacity: 1;
+}
+
+.se-image-magnifier__inner {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-image-magnifier__lens {
+    transition: none;
+  }
+}

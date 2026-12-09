@@ -1,0 +1,37 @@
+/* Tooltip (one place). Markup: <span class="se-tooltip"><button aria-describedby="t1">..</button><span id="t1" role="tooltip" class="se-tooltip__tip">Save</span></span> */
+.se-tooltip {
+  position: relative;
+  display: inline-block;
+}
+
+.se-tooltip__tip {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 8px);
+  z-index: 10;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--ink, #1a1a1a);
+  color: var(--paper, #ffffff);
+  font-size: 12px;
+  line-height: 1.3;
+  width: max-content;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, 4px);
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.se-tooltip:hover .se-tooltip__tip,
+.se-tooltip:focus-within .se-tooltip__tip,
+.se-tooltip--on .se-tooltip__tip {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-tooltip__tip {
+    transform: translate(-50%, 0);
+    transition: none;
+  }
+}

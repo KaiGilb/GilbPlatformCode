@@ -1,0 +1,11 @@
+/* Focus Ring (whole app). Class on <body>: one clear outline for every control the keyboard reaches. */
+.se-focus-ring :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible,
+.se-focus-ring :where(a, button, input, select, textarea, summary, [tabindex]).se-focus-ring--on {
+  outline: var(--se-focus-ring-width, 2px) solid var(--accent, #3b5bdb);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 calc(var(--se-focus-ring-width, 2px) + 2px) color-mix(in srgb, var(--paper, #ffffff) 85%, transparent);
+}
+
+.se-focus-ring :where(a, button, input, select, textarea, summary, [tabindex]):focus:not(:focus-visible) {
+  outline: none;
+}

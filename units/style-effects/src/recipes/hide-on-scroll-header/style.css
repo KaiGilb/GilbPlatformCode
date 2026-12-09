@@ -1,0 +1,22 @@
+/* Hide-on-scroll Header (one place). Class on the header; behavior.js adds the hidden class while the page scrolls down. */
+.se-hide-on-scroll-header {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  transition: transform 0.25s ease;
+}
+
+.se-hide-on-scroll-header--hidden {
+  transform: translateY(-100%);
+}
+
+.se-hide-on-scroll-header:focus-within {
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* The header still hides and returns, with no slide. */
+  .se-hide-on-scroll-header {
+    transition: none;
+  }
+}

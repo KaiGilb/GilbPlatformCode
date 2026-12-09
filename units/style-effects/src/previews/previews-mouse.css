@@ -1,1 +1,136 @@
 /* Previews of the mouse category. Only this category's scene classes (se-pv-mouse-*) go here. */
+.se-pv-mouse-wrap {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.se-pv-mouse-area {
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+/* The fake pointer of the automatic demo. It never takes a click. */
+.se-pv-mouse-ptr {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 80;
+  width: 14px;
+  height: 14px;
+  margin: -3px 0 0 -3px;
+  box-sizing: border-box;
+  border: 2px solid var(--ink, #1a1a1a);
+  border-radius: 50% 50% 50% 0;
+  background: var(--paper, #ffffff);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.se-pv-mouse-cards {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.se-pv-mouse-mini {
+  display: grid;
+  gap: 2px;
+  min-width: 78px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--surface, #ffffff);
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 30%, transparent);
+  font-size: 12px;
+}
+
+.se-pv-mouse-mini b {
+  font-size: 15px;
+}
+
+.se-pv-mouse-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: var(--surface, #ffffff);
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 30%, transparent);
+}
+
+.se-pv-mouse-chip {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 18%, transparent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+:where(.se-pv-mouse-quiet) {
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 10%, transparent);
+  color: var(--ink, #1a1a1a);
+}
+
+.se-pv-mouse-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.se-pv-mouse-input {
+  width: 70%;
+  box-sizing: border-box;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 40%, transparent);
+  border-radius: 10px;
+  background: var(--surface, #ffffff);
+  color: inherit;
+  font: inherit;
+}
+
+/* A made-up picture for the magnifier, drawn with tokens only. */
+.se-pv-mouse-art {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent, #3b5bdb) 70%, var(--paper, #ffffff)), color-mix(in srgb, var(--ink, #1a1a1a) 25%, var(--paper, #ffffff)));
+}
+
+.se-pv-mouse-art i {
+  position: absolute;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--paper, #ffffff) 80%, transparent);
+}
+
+.se-pv-mouse-art i:first-child {
+  left: 14%;
+  top: 22%;
+  width: 22%;
+  aspect-ratio: 1;
+}
+
+.se-pv-mouse-art i:nth-child(2) {
+  right: 12%;
+  bottom: 16%;
+  width: 34%;
+  aspect-ratio: 1;
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 55%, transparent);
+}
+
+.se-pv-mouse-art b {
+  position: absolute;
+  left: 40%;
+  top: 30%;
+  font-size: 34px;
+  color: var(--paper, #ffffff);
+}

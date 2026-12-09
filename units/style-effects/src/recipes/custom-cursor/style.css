@@ -1,0 +1,46 @@
+/* Custom Cursor (whole app). Class on the app root; behavior.js adds a ring and the class se-custom-cursor--on while the pointer is inside. */
+.se-custom-cursor {
+  position: relative;
+}
+
+.se-custom-cursor--on,
+.se-custom-cursor--on :where(a, button, [role="button"], label, summary) {
+  cursor: none;
+}
+
+.se-custom-cursor--on :where(input, textarea, select, [contenteditable]) {
+  cursor: text;
+}
+
+.se-custom-cursor__ring {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 9999;
+  width: 24px;
+  height: 24px;
+  margin: -12px 0 0 -12px;
+  box-sizing: border-box;
+  border: 2px solid var(--accent, #3b5bdb);
+  border-radius: 50%;
+  pointer-events: none;
+  opacity: 0;
+  transition: transform 0.09s linear, opacity 0.15s ease, width 0.18s ease, height 0.18s ease, margin 0.18s ease, background-color 0.18s ease;
+}
+
+.se-custom-cursor--on .se-custom-cursor__ring {
+  opacity: 1;
+}
+
+.se-custom-cursor__ring--big {
+  width: 44px;
+  height: 44px;
+  margin: -22px 0 0 -22px;
+  background-color: color-mix(in srgb, var(--accent, #3b5bdb) 18%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-custom-cursor__ring {
+    transition: none;
+  }
+}

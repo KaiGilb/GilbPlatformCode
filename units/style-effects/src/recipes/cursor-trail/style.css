@@ -1,0 +1,32 @@
+/* Cursor Trail (whole app or one place). Class on the area; behavior.js adds a layer of dots inside it. */
+.se-cursor-trail {
+  position: relative;
+}
+
+.se-cursor-trail__layer {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  overflow: hidden;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+
+.se-cursor-trail__dot {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 12px;
+  height: 12px;
+  margin: -6px 0 0 -6px;
+  border-radius: 50%;
+  background: var(--accent, #3b5bdb);
+  opacity: calc(0.7 - var(--se-cursor-trail-i, 0) * 0.6);
+  scale: calc(1 - var(--se-cursor-trail-i, 0) * 0.7);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-cursor-trail__layer {
+    display: none;
+  }
+}
