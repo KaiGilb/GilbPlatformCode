@@ -130,11 +130,11 @@ describe("exportFonts", () => {
   it("a missing package is a warning; the others are still exported", async () => {
     const app = makeApp();
     installFont(app, "inter");
-    const r = await exportFonts(sheetWith({ sans: { family: "Inter", source: "bundled" }, serif: { family: "Fraunces", source: "bundled" } }), { appRoot: app });
+    const r = await exportFonts(sheetWith({ sans: { family: "Inter", source: "bundled" }, serif: { family: "Nonesuch Font", source: "bundled" } }), { appRoot: app });
     expect(r.families).toEqual(["Inter"]);
-    expect(r.warnings).toEqual(["Font package @fontsource/fraunces is not installed; skipped."]);
+    expect(r.warnings).toEqual(["Font package @fontsource/nonesuch-font is not installed; skipped."]);
     expect(existsSync(path.join(app, "public/fonts/inter/inter-latin-400-normal.woff2"))).toBe(true);
-    expect(existsSync(path.join(app, "public/fonts/fraunces"))).toBe(false);
+    expect(existsSync(path.join(app, "public/fonts/nonesuch-font"))).toBe(false);
     expect(readFileSync(path.join(app, "public/fonts.css"), "utf8")).toContain("'Inter'");
   });
   it("a family name that climbs out of the folder is refused with a warning and writes nothing outside publicDir", async () => {

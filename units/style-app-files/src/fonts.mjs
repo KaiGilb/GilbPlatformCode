@@ -47,11 +47,13 @@ function unsafeFamily(family) {
   return typeof family !== "string" || family === "" || /[\\/\0]|\.\./.test(family);
 }
 
-async function locatePackage(require, slug) {
-  for (const dir of require.resolve.paths(`@fontsource/${slug}`) ?? []) {
-    const candidate = path.join(dir, "@fontsource", slug);
-    const s = await stat(candidate).catch(() => null);
-    if (s?.isDirectory()) return candidate;
+async function locatePackage(requires, slug) {
+  for (const require of requires) {
+    for (const dir of require.resolve.paths(`@fontsource/${slug}`) ?? []) {
+      const candidate = path.join(dir, "@fontsource", slug);
+      const s = await stat(candidate).catch(() => null);
+      if (s?.isDirectory()) return candidate;
+    }
   }
   return null;
 }
@@ -115,7 +117,8 @@ export async function exportFonts(sheet, o) {
   if (!weights.every((w) => Number.isInteger(w) && w > 0 && w < 1000)) throw new Error("weights must be whole numbers such as 400 and 600.");
   if (cssFile.includes("/") || cssFile.includes("\\") || cssFile === "" || cssFile.includes("..")) throw new Error("cssFile must be a plain file name.");
   const fontsDir = path.join(publicDir, "fonts");
-  const require = createRequire(path.join(appRoot, "package.json"));
+  // The app's own packages first; then the ones this package brings (it depends on every font the Studio offers).
+  const requires = [createRequire(path.join(appRoot, "package.json")), createRequire(import.meta.url)];
   const warnings = [];
 
   // Migration first, so the old marker is gone before anything else runs and the stale pass below sees one record.
@@ -146,7 +149,7 @@ export async function exportFonts(sheet, o) {
   const exported = []; // [slug, family]
   const wrote = new Map(); // slug -> files written
   for (const [slug, family] of wanted) {
-    const pkg = await locatePackage(require, slug);
+    const pkg = await locatePackage(requires, slug);
     if (pkg === null) {
       warnings.push(`Font package @fontsource/${slug} is not installed; skipped.`);
       continue;

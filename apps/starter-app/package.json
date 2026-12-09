@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "proof:browser": "node scripts/browser-proof.mjs"
+    "proof:browser": "node scripts/browser-proof.mjs",
+    "proof:connected": "node scripts/connected-proof.mjs"
   },
   "dependencies": {
     "@kaigilb/gilbplatformcode-app-shell": "file:../../units/app-shell",
@@ -39,6 +40,7 @@
   "devDependencies": {
     "@kaigilb/gilbplatformcode-browser-proof": "file:../../units/browser-proof",
     "@kaigilb/gilbplatformcode-fake-platform": "file:../../units/fake-platform",
+    "@kaigilb/gilbplatformcode-style-app-files": "file:../../units/style-app-files",
     "@tailwindcss/vite": "^4.3.2",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.0",

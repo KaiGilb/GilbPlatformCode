@@ -2,6 +2,8 @@
 
 The first code of a new GilbPlatform app. It runs on a computer and on a phone, loads its style, signs a person in and out, sets up a vault for each new person's records, and lets them share that vault. It has no records of its own: you add yours.
 
+**Connected to the App Style Studio from the start: fonts, buttons, windows, headings.** When the style file (`public/style.tokens.json`) changes (for example the GilbApp bridge writes it after "Use this style"), reload the page and the whole style shows: the fonts it names are copied into `public/fonts/` and `public/fonts.css` by the `styleAppFonts()` plugin in `vite.config.ts`, the buttons read `--gs-button-*`, the cards, sheets and drawer read `--gs-window-*`, and the headings read `--gs-font-heading`. No prompt run and no extra step. `public/fonts/`, `public/fonts.css` and `style-app-files.manifest.json` are made files, left out of git like `dist/`. `npm run proof:connected` (with `npm run dev:fake` running) shows it in Chrome.
+
 Everything it does is the `starter-app` unit (`units/starter-app` of the GilbPlatformCode library) and the units that one joins. This folder adds only the app's own settings, its default style file, the place for its record screens, a fake-platform mode and its tests.
 
 <!-- take: from here to the next take mark is for the library only; take.mjs replaces it in a new app -->
@@ -124,6 +126,7 @@ To add a unit to this app, ask the library for the install line and run it here:
 | `src/App.tsx`, `src/main.tsx` | the start: settings check, style and credential before the first render, then the app |
 | `src/fake.tsx` | the fake mode; loaded only by `vite --mode fake` |
 | `public/style.tokens.json` | the app's own style file (the platform's default style) |
+| `scripts/connected-proof.mjs` | `npm run proof:connected`: writes two styles in turn and checks that fonts, button, window and heading follow each on a reload |
 | `styles/app.css` | Tailwind for the frame, and the app's own few rules |
 | `scripts/` | `check-build.mjs`, `browser-proof.mjs`, and in the library `take.mjs` |
 

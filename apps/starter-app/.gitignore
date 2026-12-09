@@ -2,3 +2,8 @@ node_modules
 dist
 tsconfig.tsbuildinfo
 proof-out
+
+# Made by styleAppFonts from the fonts public/style.tokens.json names: regenerated at every start and build, like dist.
+public/fonts/
+public/fonts.css
+style-app-files.manifest.json

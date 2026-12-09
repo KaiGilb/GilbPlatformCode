@@ -33,6 +33,10 @@
       "family": "System Sans",
       "source": "system"
     },
+    "serif": {
+      "family": "System Sans",
+      "source": "system"
+    },
     "baseSizePx": 16,
     "scaleRatio": 1.25
   },

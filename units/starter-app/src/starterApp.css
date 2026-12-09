@@ -95,9 +95,11 @@
   margin: 0;
   max-width: 420px;
   padding: 10px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-md);
-  background: var(--surface);
+  border: var(--gs-window-border, 1px solid var(--line));
+  border-radius: var(--gs-window-radius, var(--r-md));
+  background: var(--gs-window-bg, var(--surface));
+  box-shadow: var(--gs-window-shadow, none);
+  backdrop-filter: var(--gs-window-backdrop, none);
 }
 
 .sa-panel {
@@ -105,13 +107,16 @@
   max-width: 460px;
   box-sizing: border-box;
   padding: 20px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-lg);
-  background: var(--surface);
+  border: var(--gs-window-border, 1px solid var(--line));
+  border-radius: var(--gs-window-radius, var(--r-lg));
+  background: var(--gs-window-bg, var(--surface));
+  box-shadow: var(--gs-window-shadow, none);
+  backdrop-filter: var(--gs-window-backdrop, none);
 }
 
 .sa-panel-title {
   margin: 0 0 8px;
+  font-family: var(--gs-font-heading, var(--sans));
   font-size: 1.15em;
 }
 
@@ -127,6 +132,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-family: var(--gs-font-heading, var(--sans));
   font-weight: 650;
   font-size: 1.05em;
 }
@@ -287,4 +293,48 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The style's windows and headings reach the units the starter draws. Every value after the comma is what the unit draws
+   without a style, so with no style loaded nothing changes. Kept as they are on purpose: the drawer's side border (it
+   is one edge, a window border is four), the red of a danger button, and the sheet's rounded top only on a phone. */
+
+/* The sign-in card. */
+.sa-stage .gilb-signin-card {
+  background: var(--gs-window-bg, var(--signin-card));
+  border: var(--gs-window-border, 1px solid var(--signin-line, var(--line, #cececd)));
+  border-radius: var(--gs-window-radius, 12px);
+  box-shadow: var(--gs-window-shadow, 0 1px 0 rgba(22, 21, 20, 0.04));
+  backdrop-filter: var(--gs-window-backdrop, none);
+}
+
+/* The sheets (share sheet, vault chooser): modal-sheet's panel. A phone gets a bottom sheet, so only its top corners round. */
+.ms-backdrop .ms-panel {
+  background: var(--gs-window-bg, var(--paper, #ffffff));
+  border: var(--gs-window-border, 0 none);
+  border-radius: var(--gs-window-radius, var(--r-lg, 1rem)) var(--gs-window-radius, var(--r-lg, 1rem)) 0 0;
+  box-shadow: var(--gs-window-shadow, var(--shadow-lg, 0 -0.5rem 2rem rgba(0, 0, 0, 0.25)));
+  backdrop-filter: var(--gs-window-backdrop, none);
+}
+@media (min-width: 600px) {
+  .ms-backdrop .ms-panel {
+    border-radius: var(--gs-window-radius, var(--r-lg, 1rem));
+    box-shadow: var(--gs-window-shadow, var(--shadow-lg, 0 0.5rem 2rem rgba(0, 0, 0, 0.25)));
+  }
+}
+
+/* The menu drawer (the drawer unit draws it with utility classes; this sheet is not in a layer, so it wins). */
+.sa-app [role="dialog"].outline-none {
+  background: var(--gs-window-bg, var(--paper-2));
+  box-shadow: var(--gs-window-shadow, var(--shadow-lg));
+  backdrop-filter: var(--gs-window-backdrop, none);
+}
+
+/* Headings: the sheet's heading font, else the body font. */
+.sa-app h1,
+.sa-app h2,
+.sa-app h3,
+.ms-title,
+.sa-app [role="dialog"].outline-none > div:first-child > span:first-child {
+  font-family: var(--gs-font-heading, var(--sans));
 }

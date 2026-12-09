@@ -33,7 +33,13 @@ function shadows(kind: StyleSheet["shape"]["shadow"], mode: Mode): [string, stri
 
 const px = (n: number) => `${n}px`;
 
+/** The Studio's system font names (SYSTEM_FONT in style-studio's fonts.ts): each means its own stack, whatever role it fills. */
+const SYSTEM_STACKS: Record<string, string> = { "System Sans": SANS_STACK, "System Serif": SERIF_STACK, "System Mono": MONO_STACK };
+
 function fontValue(family: string | undefined, stack: string): string {
+  // A system font name is not an installed font: quoted, it would fall through to the role's stack (a serif stack for a heading
+  // named System Sans). So it means its own stack. Own-property check: "constructor" must not find anything.
+  if (family && Object.prototype.hasOwnProperty.call(SYSTEM_STACKS, family)) return SYSTEM_STACKS[family] as string;
   // family is validated: letters, digits, spaces, hyphens only, so quoting is safe.
   return family ? `"${family}", ${stack}` : stack;
 }
