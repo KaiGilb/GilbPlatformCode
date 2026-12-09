@@ -59,10 +59,10 @@ describe("style-app-fonts", () => {
   });
   it("exits 0 and prints a warning for a missing package", async () => {
     const app = makeApp();
-    writeFileSync(path.join(app, "public/style.tokens.json"), JSON.stringify(sheetWith({ sans: { family: "Fraunces", source: "bundled" } })));
+    writeFileSync(path.join(app, "public/style.tokens.json"), JSON.stringify(sheetWith({ sans: { family: "Nonesuch Font", source: "bundled" } })));
     const r = await run([app]);
     expect(r.code).toBe(0);
-    expect(r.err).toBe("Warning: Font package @fontsource/fraunces is not installed; skipped.\n");
+    expect(r.err).toBe("Warning: Font package @fontsource/nonesuch-font is not installed; skipped.\n");
     expect(r.out).toContain("1 warning(s)");
   });
   it("uses the current folder when no appRoot is given", async () => {

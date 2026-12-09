@@ -155,9 +155,9 @@ describe("createStudioSaveMiddleware", () => {
     expect(existsSync(path.join(app, "public/brand-logo.png"))).toBe(false);
   });
   it("a font problem is 200 with fontsWarning", async () => {
-    const r = await post({ sheet: sheetWith({ sans: { family: "Fraunces", source: "bundled" } }) });
+    const r = await post({ sheet: sheetWith({ sans: { family: "Nonesuch Font", source: "bundled" } }) });
     expect(r.status).toBe(200);
-    expect(await r.json()).toEqual({ message: "Saved style.", fontsWarning: "Font package @fontsource/fraunces is not installed; skipped." });
+    expect(await r.json()).toEqual({ message: "Saved style.", fontsWarning: "Font package @fontsource/nonesuch-font is not installed; skipped." });
     expect(existsSync(path.join(app, "public/style.tokens.json"))).toBe(true);
   });
 });

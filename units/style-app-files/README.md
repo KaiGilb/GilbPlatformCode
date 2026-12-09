@@ -40,7 +40,7 @@ All of it is exported from the package root (`src/index.mjs`, with `src/index.d.
 
 ## The app must have the fonts installed
 
-Packages are found with `createRequire(<appRoot>/package.json)`, so `@fontsource/<slug>` must be installed where the app can resolve it. Taking `style-studio` brings every font it offers; or install the ones you use.
+Packages are found with `createRequire(<appRoot>/package.json)` first, then from this package's own location. This package depends on every `@fontsource/*` font the Studio offers (the same list as `style-studio`, and a test keeps the two equal), so taking it brings them all; an app that installs one of them itself keeps its own copy.
 
 ## After taking it (the app)
 
@@ -67,6 +67,21 @@ const studioSave = (): Plugin => ({
 ```
 
 In the Studio page, `onSave={makeDevServerSave()}` (from `style-studio`) posts to `/__studio/save`.
+
+## Vite plugin
+
+`styleAppFonts()` from the subpath `@kaigilb/gilbplatformcode-style-app-files/vite` runs the font export for you, so no `prebuild` script and no Connect step is needed.
+
+```ts
+// vite.config.ts
+import { styleAppFonts } from "@kaigilb/gilbplatformcode-style-app-files/vite";
+export default defineConfig({ plugins: [styleAppFonts()] });
+```
+
+- Options: `{ tokensPath = "public/style.tokens.json" }`, relative to the app root. It returns a plain plugin object and does not import vite.
+- At `buildStart` (dev and build) it reads the sheet and runs `exportFonts`, so `public/fonts.css` always exists.
+- In dev it watches the sheet; when the file changes (for example the bridge writes it after "Use this style") it exports again. The page is not reloaded: the person reloads.
+- A sheet that does not parse is a console warning. It never throws and never stops the dev server.
 
 ## What this is not
 
