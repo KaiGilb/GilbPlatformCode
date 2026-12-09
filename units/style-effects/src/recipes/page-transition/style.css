@@ -1,0 +1,31 @@
+/* Page Transition (whole app).
+   Class on the page area (<main>), not on <body>, so the header stays still. A page change then crossfades and slides a little.
+   Browsers that cannot do view transitions simply switch pages. */
+.se-page-transition {
+  view-transition-name: se-page;
+}
+
+@view-transition {
+  navigation: auto;
+}
+
+::view-transition-old(se-page) {
+  animation: se-page-transition-out 160ms ease-in both;
+}
+
+::view-transition-new(se-page) {
+  animation: se-page-transition-in 260ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+@keyframes se-page-transition-out {
+  to { opacity: 0; transform: translateY(-6px); }
+}
+
+@keyframes se-page-transition-in {
+  from { opacity: 0; transform: translateY(10px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(se-page),
+  ::view-transition-new(se-page) { animation: none; }
+}

@@ -1,1 +1,211 @@
 /* Previews of the animation category. Only this category's scene classes (se-pv-animation-*) go here. */
+.se-pv-animation-stage {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 10px;
+  padding: 16px;
+  position: relative;
+  overflow: hidden;
+  background: var(--paper, #ffffff);
+}
+
+.se-pv-animation-fill {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 10px;
+  inline-size: 100%;
+  block-size: 100%;
+}
+
+.se-pv-animation-card {
+  box-sizing: border-box;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 60%, transparent);
+  border-radius: 10px;
+  background: var(--surface, #f7f7f7);
+  color: var(--ink, #1a1a1a);
+}
+
+.se-pv-animation-card .se-pv-title { font-size: 16px; margin-bottom: 4px; }
+.se-pv-animation-card .se-pv-text { margin-bottom: 0; }
+
+.se-pv-animation-list {
+  display: grid;
+  gap: 6px;
+  inline-size: min(240px, 100%);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.se-pv-animation-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 60%, transparent);
+  border-radius: 8px;
+  background: var(--surface, #f7f7f7);
+  font-size: 13px;
+}
+
+.se-pv-animation-tag {
+  padding: 1px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 18%, transparent);
+}
+
+.se-pv-animation-label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0.65;
+}
+
+/* Easing: two tracks with a dot. */
+.se-pv-animation-track {
+  position: relative;
+  inline-size: 220px;
+  block-size: 18px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 8%, transparent);
+}
+
+.se-pv-animation-dot {
+  position: absolute;
+  inset: 1px auto 1px 1px;
+  inline-size: 16px;
+  border-radius: 50%;
+  background: var(--accent, #3b5bdb);
+}
+
+.se-pv-animation-dot[data-end="true"] { transform: translateX(202px); }
+
+/* Shared element and flip tiles. */
+.se-pv-animation-tiles {
+  display: grid;
+  grid-template-columns: repeat(3, 64px);
+  gap: 8px;
+}
+
+.se-pv-animation-tile {
+  inline-size: 64px;
+  block-size: 64px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 70%, var(--paper, #ffffff));
+  color: var(--accent-ink, #ffffff);
+  font: inherit;
+  font-weight: 700;
+}
+
+.se-pv-animation-tile:nth-child(2) { background: color-mix(in srgb, var(--accent, #3b5bdb) 45%, var(--paper, #ffffff)); }
+.se-pv-animation-tile:nth-child(3) { background: color-mix(in srgb, var(--accent, #3b5bdb) 85%, var(--ink, #1a1a1a)); }
+
+.se-pv-animation-detail {
+  display: grid;
+  gap: 6px;
+  inline-size: 220px;
+  padding: 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 70%, var(--paper, #ffffff));
+  color: var(--accent-ink, #ffffff);
+}
+
+.se-pv-animation-stage .se-shared-element-transition[data-se-open] .se-pv-animation-detail { display: grid; }
+
+.se-pv-animation-back {
+  justify-self: start;
+  padding: 3px 10px;
+  border: 1px solid currentColor;
+  border-radius: 99px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+}
+
+/* Hitstop: a ball that runs along a track, and a target. */
+.se-pv-animation-run {
+  position: relative;
+  inline-size: 220px;
+  block-size: 22px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 8%, transparent);
+}
+
+.se-pv-animation-ball {
+  position: absolute;
+  inset: 3px auto auto 3px;
+  inline-size: 16px;
+  block-size: 16px;
+  border-radius: 50%;
+  background: var(--accent, #3b5bdb);
+  animation: se-pv-animation-run 1400ms ease-in-out infinite alternate;
+}
+
+@keyframes se-pv-animation-run {
+  to { transform: translateX(198px); }
+}
+
+.se-pv-animation-ball--still { transform: translateX(100px); }
+
+/* Impact frame and confetti. */
+.se-pv-animation-big {
+  font-size: 22px;
+  font-weight: 800;
+  line-height: 1.1;
+}
+
+/* Page transition. */
+.se-pv-animation-page { display: grid; gap: 6px; justify-items: center; }
+.se-pv-animation-pages[data-page="a"] .se-pv-animation-page--b { display: none; }
+.se-pv-animation-pages[data-page="b"] .se-pv-animation-page--a { display: none; }
+
+/* Reduced motion: two halves. */
+.se-pv-animation-halves {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  inline-size: 100%;
+  block-size: 100%;
+}
+
+.se-pv-animation-half {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 10px;
+  padding: 12px;
+  background: var(--paper, #ffffff);
+}
+
+.se-pv-animation-half + .se-pv-animation-half {
+  border-inline-start: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 60%, transparent);
+}
+
+.se-pv-animation-slider {
+  position: relative;
+  inline-size: 100px;
+  block-size: 16px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 8%, transparent);
+}
+
+.se-pv-animation-slider i {
+  position: absolute;
+  inset: 1px auto 1px 1px;
+  inline-size: 14px;
+  border-radius: 50%;
+  background: var(--accent, #3b5bdb);
+  animation: se-pv-animation-slide 1200ms ease-in-out infinite alternate;
+}
+
+@keyframes se-pv-animation-slide {
+  to { transform: translateX(84px); }
+}

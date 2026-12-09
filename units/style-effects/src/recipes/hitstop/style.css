@@ -1,0 +1,16 @@
+/* Hitstop (one place).
+   Class on a block. behavior.js adds .se-hitstop--frozen to it for a moment when a button inside is clicked: running animations
+   pause and the button gets a small press (.se-hitstop--hit). */
+.se-hitstop--frozen,
+.se-hitstop--frozen * {
+  animation-play-state: paused !important;
+}
+
+.se-hitstop--hit {
+  transform: scale(0.95);
+  filter: brightness(1.12);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-hitstop--hit { transform: none; filter: none; }
+}
