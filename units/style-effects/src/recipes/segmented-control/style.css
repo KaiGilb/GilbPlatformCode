@@ -1,0 +1,65 @@
+/* Segmented Control (whole app or one place). Class on a role="radiogroup" of two to four <label><input type="radio"><span> options. */
+.se-segmented-control {
+  --se-segmented-control-n: 2;
+  --se-segmented-control-i: 0;
+  position: relative;
+  display: inline-grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  padding: 3px;
+  border-radius: var(--se-segmented-control-shape, 999px);
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 10%, var(--surface, #ffffff));
+}
+
+.se-segmented-control:has(> :nth-child(3)) { --se-segmented-control-n: 3; }
+.se-segmented-control:has(> :nth-child(4)) { --se-segmented-control-n: 4; }
+.se-segmented-control:has(> :nth-child(2) input:checked) { --se-segmented-control-i: 1; }
+.se-segmented-control:has(> :nth-child(3) input:checked) { --se-segmented-control-i: 2; }
+.se-segmented-control:has(> :nth-child(4) input:checked) { --se-segmented-control-i: 3; }
+
+/* The sliding highlight. */
+.se-segmented-control::before {
+  content: "";
+  position: absolute;
+  inset-block: 3px;
+  inset-inline-start: 3px;
+  width: calc((100% - 6px) / var(--se-segmented-control-n));
+  border-radius: calc(var(--se-segmented-control-shape, 999px) - 3px);
+  background: var(--accent, #3b5bdb);
+  transform: translateX(calc(var(--se-segmented-control-i) * 100%));
+  transition: transform var(--se-segmented-control-duration, 200ms) ease;
+}
+
+.se-segmented-control > * {
+  position: relative;
+  z-index: 1;
+  padding: 5px 14px;
+  border-radius: inherit;
+  text-align: center;
+  cursor: pointer;
+  transition: color var(--se-segmented-control-duration, 200ms) ease;
+}
+
+.se-segmented-control > * > input {
+  position: absolute;
+  opacity: 0;
+  inset: 0;
+  margin: 0;
+  cursor: inherit;
+}
+
+.se-segmented-control > :has(input:checked) {
+  color: var(--on-accent, #ffffff);
+}
+
+.se-segmented-control > :has(input:focus-visible) {
+  outline: 2px solid var(--ink, #1a1a1a);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-segmented-control::before,
+  .se-segmented-control > * {
+    transition: none;
+  }
+}

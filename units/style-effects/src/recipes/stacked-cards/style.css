@@ -1,0 +1,36 @@
+/* Stacked Cards (one place). Class on the block; its direct children are the cards (up to six). */
+.se-stacked-cards {
+  display: grid;
+  gap: calc(var(--se-stacked-cards-offset, 16px) * 4);
+}
+
+.se-stacked-cards > * {
+  --se-stacked-cards-k: 1;
+  position: sticky;
+  top: calc(var(--se-stacked-cards-offset, 16px) * var(--se-stacked-cards-i, 1));
+  box-sizing: border-box;
+  transform-origin: top center;
+  transform: scale(calc(100% - var(--se-stacked-cards-shrink, 3%) * (var(--se-stacked-cards-k) - 1)));
+  background: var(--surface, #ffffff);
+  border: 1px solid var(--lines, #d9d9d9);
+  border-radius: 14px;
+  box-shadow: 0 -6px 14px color-mix(in srgb, var(--ink, #1a1a1a) 12%, transparent);
+}
+
+.se-stacked-cards > :nth-child(2) { --se-stacked-cards-i: 2; }
+.se-stacked-cards > :nth-child(3) { --se-stacked-cards-i: 3; }
+.se-stacked-cards > :nth-child(4) { --se-stacked-cards-i: 4; }
+.se-stacked-cards > :nth-child(5) { --se-stacked-cards-i: 5; }
+.se-stacked-cards > :nth-child(n + 6) { --se-stacked-cards-i: 6; }
+.se-stacked-cards > :nth-last-child(2) { --se-stacked-cards-k: 2; }
+.se-stacked-cards > :nth-last-child(3) { --se-stacked-cards-k: 3; }
+.se-stacked-cards > :nth-last-child(4) { --se-stacked-cards-k: 4; }
+.se-stacked-cards > :nth-last-child(5) { --se-stacked-cards-k: 5; }
+.se-stacked-cards > :nth-last-child(n + 6) { --se-stacked-cards-k: 6; }
+
+@media (prefers-reduced-motion: reduce) {
+  .se-stacked-cards > * {
+    position: static;
+    transform: none;
+  }
+}

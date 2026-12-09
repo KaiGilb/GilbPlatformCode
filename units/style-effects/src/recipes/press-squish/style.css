@@ -1,0 +1,29 @@
+/* Press Squish (whole app or one place). Class on <body> or on the block that holds the buttons. */
+.se-press-squish {
+  --se-press-squish-now: var(--se-press-squish-feel, soft);
+}
+
+.se-press-squish :is(button, [role="button"], input[type="submit"]) {
+  transition: transform 0.18s ease-out;
+}
+
+.se-press-squish :is(button, [role="button"], input[type="submit"]):is(:active, .se-press-squish--on):not(:disabled) {
+  transform: scale(calc(100% - var(--se-press-squish-depth, 4%)));
+  transition-duration: 0.08s;
+}
+
+@container style(--se-press-squish-now: snappy) {
+  .se-press-squish :is(button, [role="button"], input[type="submit"]) {
+    transition: transform 0.34s cubic-bezier(0.3, 1.9, 0.5, 1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-press-squish :is(button, [role="button"], input[type="submit"]) {
+    transition: none;
+  }
+
+  .se-press-squish :is(button, [role="button"], input[type="submit"]):is(:active, .se-press-squish--on) {
+    transform: none;
+  }
+}

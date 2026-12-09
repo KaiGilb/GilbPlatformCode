@@ -1,0 +1,70 @@
+/* Anchored Menu (whole app or one place). Class on a wrapper; the panel is a popover opened by its button. */
+.se-anchor-menu {
+  position: relative;
+  display: inline-block;
+}
+
+.se-anchor-menu__panel {
+  box-sizing: border-box;
+  min-width: 140px;
+  margin: var(--se-anchor-menu-gap, 6px);
+  padding: 6px;
+  border: 1px solid var(--lines, #d9d9d9);
+  border-radius: 12px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+  box-shadow: 0 8px 22px color-mix(in srgb, var(--ink, #1a1a1a) 20%, transparent);
+}
+
+.se-anchor-menu__panel :is(button, a, [role="menuitem"]) {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+}
+
+.se-anchor-menu__panel :is(button, a, [role="menuitem"]):is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 14%, transparent);
+}
+
+/* Where anchor positioning works the panel sits next to its button and flips near an edge.
+   Elsewhere a popover opens centred on the screen: still usable, still closes on outside click or Escape. */
+@supports (position-area: bottom) {
+  .se-anchor-menu__panel[popover] {
+    inset: auto;
+    position-anchor: auto;
+    position-area: var(--se-anchor-menu-side, bottom);
+    position-try-fallbacks: flip-block, flip-inline;
+  }
+
+  .se-anchor-menu__panel[popover]:popover-open {
+    transition: opacity 0.18s ease, transform 0.18s ease, display 0.18s allow-discrete, overlay 0.18s allow-discrete;
+  }
+
+  .se-anchor-menu__panel[popover]:not(:popover-open) {
+    opacity: 0;
+    transform: translateY(-4px);
+    transition: opacity 0.18s ease, transform 0.18s ease, display 0.18s allow-discrete, overlay 0.18s allow-discrete;
+  }
+
+  @starting-style {
+    .se-anchor-menu__panel[popover]:popover-open {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-anchor-menu__panel[popover],
+  .se-anchor-menu__panel[popover]:popover-open,
+  .se-anchor-menu__panel[popover]:not(:popover-open) {
+    transition: none;
+    transform: none;
+  }
+}

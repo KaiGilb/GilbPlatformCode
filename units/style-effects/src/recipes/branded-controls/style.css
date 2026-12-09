@@ -1,0 +1,27 @@
+/* Branded Controls (whole app or one place). Class on <body> or on the form. */
+.se-branded-controls {
+  --se-branded-controls-now: var(--se-branded-controls-selection, soft);
+  accent-color: var(--se-branded-controls-accent, var(--accent, #3b5bdb));
+  caret-color: var(--se-branded-controls-accent, var(--accent, #3b5bdb));
+}
+
+.se-branded-controls ::selection {
+  background: color-mix(in srgb, var(--se-branded-controls-accent, var(--accent, #3b5bdb)) 32%, transparent);
+  color: inherit;
+}
+
+@container style(--se-branded-controls-now: solid) {
+  .se-branded-controls ::selection {
+    background: var(--se-branded-controls-accent, var(--accent, #3b5bdb));
+    color: var(--on-accent, #ffffff);
+  }
+}
+
+.se-branded-controls :is(input[type="range"], progress, meter) {
+  accent-color: var(--se-branded-controls-accent, var(--accent, #3b5bdb));
+}
+
+.se-branded-controls :is(input, textarea, select):focus-visible {
+  outline: 2px solid var(--se-branded-controls-accent, var(--accent, #3b5bdb));
+  outline-offset: 1px;
+}
