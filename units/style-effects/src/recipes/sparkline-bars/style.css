@@ -1,0 +1,65 @@
+/* Sparkline Bars (one place). Class on a span or div that holds one <i> per value.
+   Each <i> gets style="--v:60" (0 to 100). For type "line" also add --p, the value before it (the first one: its own). */
+.se-sparkline-bars {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 3px;
+  width: 7em;
+  height: var(--se-sparkline-bars-height, 28px);
+  vertical-align: middle;
+  --se-sparkline-bars-m: var(--se-sparkline-bars-mark, #3b5bdb);
+  --se-sparkline-bars-mode: var(--se-sparkline-bars-type, bars);
+}
+
+.se-sparkline-bars > i {
+  flex: 1 1 0;
+  align-self: flex-end;
+  height: calc(var(--v, 50) * 1%);
+  min-height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--se-sparkline-bars-m);
+  transform-origin: bottom;
+  animation: se-sparkline-bars-grow 600ms ease-out both;
+}
+
+.se-sparkline-bars > i:last-child {
+  background: color-mix(in srgb, var(--se-sparkline-bars-m) 70%, var(--ink, #1a1a1a));
+}
+
+@container style(--se-sparkline-bars-mode: line) {
+  .se-sparkline-bars { gap: 0; }
+  .se-sparkline-bars > i {
+    --se-sparkline-bars-y0: calc(100% - var(--p, var(--v, 50)) * 1%);
+    --se-sparkline-bars-y1: calc(100% - var(--v, 50) * 1%);
+    align-self: stretch;
+    height: auto;
+    border-radius: 0;
+    background: color-mix(in srgb, var(--se-sparkline-bars-m) 18%, transparent);
+    clip-path: polygon(0 var(--se-sparkline-bars-y0), 100% var(--se-sparkline-bars-y1), 100% 100%, 0 100%);
+    animation-name: se-sparkline-bars-fade;
+  }
+  .se-sparkline-bars > i::before {
+    content: "";
+    display: block;
+    height: 100%;
+    background: var(--se-sparkline-bars-m);
+    clip-path: polygon(
+      0 var(--se-sparkline-bars-y0),
+      100% var(--se-sparkline-bars-y1),
+      100% calc(var(--se-sparkline-bars-y1) + 2px),
+      0 calc(var(--se-sparkline-bars-y0) + 2px)
+    );
+  }
+  .se-sparkline-bars > i:last-child { background: color-mix(in srgb, var(--se-sparkline-bars-m) 18%, transparent); }
+}
+
+@keyframes se-sparkline-bars-grow {
+  from { transform: scaleY(0); }
+}
+@keyframes se-sparkline-bars-fade {
+  from { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-sparkline-bars > i { animation: none; }
+}
