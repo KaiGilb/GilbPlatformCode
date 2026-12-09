@@ -1,0 +1,31 @@
+/* Easing (whole app).
+   Class on <body>. Sets --se-ease and --se-duration for every element; use them in your own transitions.
+   Buttons, links, fields and .se-easing__item already use them. */
+.se-easing {
+  --se-easing-now: var(--se-easing-curve, standard);
+}
+
+.se-easing * {
+  --se-ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --se-duration: var(--se-easing-speed, 220ms);
+}
+
+@container style(--se-easing-now: gentle) {
+  .se-easing * { --se-ease: cubic-bezier(0.45, 0, 0.55, 1); }
+}
+
+@container style(--se-easing-now: snappy) {
+  .se-easing * { --se-ease: cubic-bezier(0.2, 0.9, 0.3, 1); }
+}
+
+.se-easing :where(a, button, input, select, textarea, summary, [role="button"]),
+.se-easing__item {
+  transition-property: color, background-color, border-color, box-shadow, opacity, transform;
+  transition-timing-function: var(--se-ease, cubic-bezier(0.4, 0, 0.2, 1));
+  transition-duration: var(--se-duration, 220ms);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-easing :where(a, button, input, select, textarea, summary, [role="button"]),
+  .se-easing__item { transition-duration: 1ms; }
+}

@@ -1,0 +1,37 @@
+/* Slide In (one place).
+   Class on a block; its children glide in from a side. The direction is read with a style query. */
+.se-slide-in {
+  --se-slide-in-now: var(--se-slide-in-from, bottom);
+}
+
+.se-slide-in > * {
+  --se-slide-in-dx: 0px;
+  --se-slide-in-dy: var(--se-slide-in-distance, 24px);
+  animation: se-slide-in-in 420ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+@container style(--se-slide-in-now: left) {
+  .se-slide-in > * {
+    --se-slide-in-dx: calc(var(--se-slide-in-distance, 24px) * -1);
+    --se-slide-in-dy: 0px;
+  }
+}
+
+@container style(--se-slide-in-now: right) {
+  .se-slide-in > * {
+    --se-slide-in-dx: var(--se-slide-in-distance, 24px);
+    --se-slide-in-dy: 0px;
+  }
+}
+
+@container style(--se-slide-in-now: top) {
+  .se-slide-in > * { --se-slide-in-dy: calc(var(--se-slide-in-distance, 24px) * -1); }
+}
+
+@keyframes se-slide-in-in {
+  from { opacity: 0; transform: translate(var(--se-slide-in-dx), var(--se-slide-in-dy)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-slide-in > * { animation: none; }
+}

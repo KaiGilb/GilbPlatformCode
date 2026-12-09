@@ -1,0 +1,37 @@
+/* Shared Element Transition (one place).
+   Class on a block that holds a __list of __item buttons and one __detail view. behavior.js moves the picked item into the detail
+   with the browser's view transition. Browsers without it just switch views. */
+.se-shared-element-transition {
+  position: relative;
+}
+
+.se-shared-element-transition__item {
+  cursor: pointer;
+}
+
+.se-shared-element-transition__detail {
+  display: none;
+}
+
+.se-shared-element-transition[data-se-open] .se-shared-element-transition__detail {
+  display: block;
+}
+
+.se-shared-element-transition[data-se-open] .se-shared-element-transition__list {
+  display: none;
+}
+
+::view-transition-group(se-shared) {
+  animation-duration: 360ms;
+  animation-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+::view-transition-old(se-shared),
+::view-transition-new(se-shared) {
+  block-size: 100%;
+  overflow: clip;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(se-shared) { animation: none; }
+}

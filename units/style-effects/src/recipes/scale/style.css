@@ -1,0 +1,26 @@
+/* Scale Animation (one place, or every button and card).
+   Class on a button or card. It grows when pointed at, shrinks when pressed, and .se-scale--pop pops in. */
+.se-scale {
+  transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@media (hover: hover) {
+  .se-scale:hover { transform: scale(calc(100% + var(--se-scale-amount, 6%))); }
+}
+
+.se-scale--on { transform: scale(calc(100% + var(--se-scale-amount, 6%))); }
+
+.se-scale:active { transform: scale(calc(100% - var(--se-scale-amount, 6%))); }
+
+.se-scale--pop {
+  animation: se-scale-pop 280ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+@keyframes se-scale-pop {
+  from { opacity: 0; transform: scale(calc(100% - var(--se-scale-amount, 6%) * 4)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-scale { transition: none; }
+  .se-scale--pop { animation: none; }
+}

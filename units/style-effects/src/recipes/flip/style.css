@@ -1,0 +1,14 @@
+/* FLIP Animation (one place).
+   Class on the list (a flex or grid parent). behavior.js watches its children; when they change place, each one glides
+   from its old spot to the new one with .se-flip__moving. */
+.se-flip {
+  position: relative;
+}
+
+.se-flip__moving {
+  transition: transform 340ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-flip__moving { transition: none; }
+}

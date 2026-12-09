@@ -1,0 +1,23 @@
+/* Staggered Animation (one place).
+   Class on a list or grid; its children appear one after another. */
+.se-staggered > * {
+  animation: se-staggered-in 360ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  animation-delay: calc(var(--se-staggered-i, 0) * var(--se-staggered-delay, 60ms));
+}
+
+.se-staggered > :nth-child(2) { --se-staggered-i: 1; }
+.se-staggered > :nth-child(3) { --se-staggered-i: 2; }
+.se-staggered > :nth-child(4) { --se-staggered-i: 3; }
+.se-staggered > :nth-child(5) { --se-staggered-i: 4; }
+.se-staggered > :nth-child(6) { --se-staggered-i: 5; }
+.se-staggered > :nth-child(7) { --se-staggered-i: 6; }
+.se-staggered > :nth-child(8) { --se-staggered-i: 7; }
+.se-staggered > :nth-child(n + 9) { --se-staggered-i: 8; }
+
+@keyframes se-staggered-in {
+  from { opacity: 0; transform: translateY(10px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-staggered > * { animation: none; }
+}

@@ -1,0 +1,17 @@
+/* Overshoot (whole app).
+   Class on <body>. Dialogs and popovers, and anything with .se-overshoot__pop, pop in a little too big and settle. */
+.se-overshoot :where(dialog[open], [popover]:popover-open),
+.se-overshoot__pop {
+  animation: se-overshoot-pop 340ms ease-out both;
+}
+
+@keyframes se-overshoot-pop {
+  0% { opacity: 0; transform: scale(80%); }
+  60% { opacity: 1; transform: scale(calc(100% + var(--se-overshoot-amount, 12%))); }
+  100% { opacity: 1; transform: scale(100%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-overshoot :where(dialog[open], [popover]:popover-open),
+  .se-overshoot__pop { animation: none; }
+}
