@@ -83,6 +83,16 @@ export default defineConfig({ plugins: [styleAppFonts()] });
 - In dev it watches the sheet; when the file changes (for example the bridge writes it after "Use this style") it exports again. The page is not reloaded: the person reloads.
 - A sheet that does not parse is a console warning. It never throws and never stops the dev server.
 
+## Pick a place
+
+`styleAppFonts()` also gives your dev server a place picker, so the App Style Studio's "Where in your app?" can be an exact line instead of a guess. Dev only: both parts are `apply: "serve"`, so `vite build` holds nothing of it (the starter app's `check-build` greps `dist` for `gs-place` and `data-gs-src`).
+
+- A small "Pick a place" button sits at the bottom left of your running app (or press Alt+Shift+P). Click it, point at the spot (an outline follows the pointer), click. Escape leaves.
+- The click does not reach your app. One line is copied, for example `gs-place v1 | page=/settings | in=Account | el=button "Save changes" | src=src/pages/Settings.tsx:42 | css=section > button`, and a toast says "Place copied. Paste it into 'Where in your app?' in GilbApp." If the clipboard is refused, a box shows the line selected so you can copy it by hand.
+- `src` comes from a dev-only JSX transform: every lowercase (host) element in the app's own `.tsx`/`.jsx` files gets `data-gs-src="file:line"` (not `node_modules`, not components, not fragments). It loads `typescript` from your app; without it the transform is skipped with one warning and `src` is left out.
+- It does nothing until the button or the shortcut is used. No network, no storage. Under `prefers-reduced-motion` it has no transitions.
+- Turn it off with `styleAppFonts({ placePicker: false })`, hide the button with `styleAppFonts({ placePicker: { button: false } })`, or use `stylePlacePicker({ button })` by itself (it returns two plugins).
+
 ## What this is not
 
 - Not a font loader in the browser: it only prepares files; the page loads them with the `<link>`.

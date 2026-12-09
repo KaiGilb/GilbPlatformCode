@@ -1,9 +1,9 @@
 {
   "name": "@kaigilb/gilbplatformcode-style-app-files",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "Writes the app's style files on the developer's machine: the dev save endpoint for style.tokens.json and the logo, and the chosen fonts and fonts.css copied out of @fontsource.",
+  "description": "Writes the app's style files on the developer's machine: the dev save endpoint for style.tokens.json and the logo, and the chosen fonts and fonts.css copied out of @fontsource. Also the dev-only place picker (stylePlacePicker).",
   "bin": {
     "style-app-fonts": "./bin/style-app-fonts.mjs"
   },
@@ -32,6 +32,7 @@
   "devDependencies": {
     "@kaigilb/gilbplatformcode-style-runtime": "file:../style-runtime",
     "@types/node": "^22.0.0",
+    "jsdom": "^25.0.1",
     "typescript": "^5.9.2",
     "vitest": "^2.1.9"
   },

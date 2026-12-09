@@ -2,7 +2,7 @@
   "schema": 1,
   "unit": "units/style-app-files",
   "package": "@kaigilb/gilbplatformcode-style-app-files",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "purpose": "Writes the app's style files on the developer's machine: the dev save endpoint for `style.tokens.json` and the logo, and the chosen fonts and `fonts.css` copied out of `@fontsource`.",
   "source": {
     "repo": "KaiGilb/GilbPlatformCode",
@@ -10,6 +10,7 @@
     "files": []
   },
   "namedChanges": [
+    "0.3.0. new `stylePlacePicker()` from `./vite` (dev only, `apply: \"serve\"`): a JSX source transform that stamps `data-gs-src=\"file:line\"` on every host element of the app's own .tsx/.jsx files (the TypeScript compiler is loaded lazily from the app, the source map is built in the unit, no new dependency), and an injected browser script (src/place-client.js) with a \"Pick a place\" button (Alt+Shift+P) that copies one `gs-place v1` line to the clipboard; `styleAppFonts()` now returns `[fontsPlugin, ...stylePlacePicker()]` (the fonts plugin's members are also on the array, so every old call works), and `styleAppFonts({ placePicker: false })` turns it off (src/place.mjs, src/place.d.mts, src/place-client.js, src/vite.mjs, src/vite.d.mts, tests)",
     "0.2.0. new subpath export `./vite` with `styleAppFonts()`, a Vite plugin that exports the chosen fonts at start and whenever `public/style.tokens.json` changes; the package now depends on every `@fontsource/*` font style-studio offers, and `exportFonts` finds a font in the app first, then in this package (src/vite.mjs, src/vite.d.mts, src/fonts.mjs, src/vite.test.ts, src/exports.test.ts, package.json)",
     "New code, written for EESpeed Round 7 (U4) from the PictureRecords run-7 `vite.config.ts` (studioSave) and `scripts/exportFonts.mjs`; plain ES modules (.mjs) with a hand-written `src/index.d.mts`, because a bin and a Vite config must run it under Node, which does not run TypeScript from node_modules;",
     "added over the original: the PNG signature check on the logo, 413 for a body over the limit, 405 with Allow, atomic writes, the safe-name rule for a family, and a manifest file at the app root so only folders this tool made are ever removed;",
@@ -32,7 +33,12 @@
     "src/hostAgnostic.test.ts",
     "src/vite.mjs",
     "src/vite.d.mts",
-    "src/vite.test.ts"
+    "src/vite.test.ts",
+    "src/place.mjs",
+    "src/place.d.mts",
+    "src/place-client.js",
+    "src/place.test.ts",
+    "src/place-client.test.ts"
   ],
   "host": [],
   "library": {
