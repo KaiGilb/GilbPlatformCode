@@ -9,6 +9,8 @@ const get = (id: string): StyleEntry => {
   return e;
 };
 
+const recipeLine = (id: string) =>
+  `Take it from the GilbPlatformCode library this app already uses (the "file:" path of its @kaigilb units in package.json); update that library to its latest main first. Folder units/style-effects/src/recipes/${id}: read its README.md first; it says what to copy and where.`;
 const LAST = "Change nothing else. Run the app's build and tests, then tell me what changed and how to take it back.";
 const TOKENS = "Use the app's own style tokens (--accent, --paper, --ink, --surface, --lines) and keep the recipe's reduced-motion rule.";
 
@@ -17,7 +19,7 @@ describe("promptFor: scope app", () => {
     expect(promptFor(get("minimal-swiss"), {}, null, ctx)).toBe(
       [
         'Add the style "Minimal (Swiss)" (Clean grid) to the whole app.',
-        "Take it from GitHubStandard: repository KaiGilb/GilbPlatformCode at main, folder units/style-effects/src/recipes/minimal-swiss. Read its README.md first; it says what to copy and where.",
+        recipeLine("minimal-swiss"),
         "Choices: rule = 1px.",
         TOKENS,
         LAST,
@@ -28,7 +30,7 @@ describe("promptFor: scope app", () => {
     expect(promptFor(get("dark-mode-switch"), {}, null, ctx)).toBe(
       [
         'Add the style "Dark Mode Switch" (Light or dark) to the whole app.',
-        "Take it from GitHubStandard: repository KaiGilb/GilbPlatformCode at main, folder units/style-effects/src/recipes/dark-mode-switch. Read its README.md first; it says what to copy and where.",
+        recipeLine("dark-mode-switch"),
         TOKENS,
         LAST,
       ].join("\n"),
@@ -44,7 +46,7 @@ describe("promptFor: scope place", () => {
     expect(promptFor(get("bento-grid"), { gap: "16" }, "the Dashboard page", ctx)).toBe(
       [
         'Add the style "Bento Grid" (Apple-style cards) to this place in my app: the Dashboard page.',
-        "Take it from GitHubStandard: repository KaiGilb/GilbPlatformCode at main, folder units/style-effects/src/recipes/bento-grid. Read its README.md first; it says what to copy and where.",
+        recipeLine("bento-grid"),
         "Choices: gap = 16px; radius = 16px.",
         TOKENS,
         LAST,
@@ -55,7 +57,7 @@ describe("promptFor: scope place", () => {
     expect(promptFor(get("halftone"), {}, null, ctx)).toBe(
       [
         'Add the style "Halftone" (Retro dots) to this place in my app: [say where, for example "the Save button on the Settings page"].',
-        "Take it from GitHubStandard: repository KaiGilb/GilbPlatformCode at main, folder units/style-effects/src/recipes/halftone. Read its README.md first; it says what to copy and where.",
+        recipeLine("halftone"),
         "Choices: dot = 8px; density = 38%.",
         TOKENS,
         LAST,
@@ -76,7 +78,7 @@ describe("promptFor: scope both", () => {
     expect(promptFor(get("glassmorphism"), { blur: "24", tint: "50" }, null, ctx)).toBe(
       [
         'Add the style "Glassmorphism" (Frosted glass) to [the whole app, or say where].',
-        "Take it from GitHubStandard: repository KaiGilb/GilbPlatformCode at main, folder units/style-effects/src/recipes/glassmorphism. Read its README.md first; it says what to copy and where.",
+        recipeLine("glassmorphism"),
         "Choices: blur = 24px; tint = 50%.",
         TOKENS,
         LAST,
@@ -188,12 +190,21 @@ describe("every prompt", () => {
   });
   test("a recipe prompt names its own recipe folder", () => {
     for (const s of STYLES.filter((x) => x.via === "recipe")) {
-      expect(promptFor(s, {}, null, ctx), s.id).toContain(`folder units/style-effects/src/recipes/${s.id}. Read its README.md first`);
+      expect(promptFor(s, {}, null, ctx).split("\n"), s.id).toContain(recipeLine(s.id));
     }
   });
-  test("the repository and ref are cleaned of brackets and newlines", () => {
+  test("the repository and ref are no longer printed", () => {
     const t = promptFor(get("halftone"), {}, "x", { repo: "A/<b>\nB", ref: "ma`in" });
-    expect(t).not.toMatch(/[<>`]/);
-    expect(t).toContain("repository A/bB at main,");
+    expect(t).not.toContain("A/");
+    expect(t).not.toContain("ma`in");
+    expect(t).toBe(promptFor(get("halftone"), {}, "x", ctx));
+    expect(promptFor(get("halftone"), {}, "x")).toBe(t);
+  });
+  test("a recipe with a behavior.js adds the line that says to copy it; one without does not", () => {
+    const withB = { ...get("halftone"), hasBehavior: true };
+    const lines = promptFor(withB, {}, "x", ctx).split("\n");
+    expect(lines[1]).toBe(recipeLine("halftone"));
+    expect(lines[2]).toBe("Copy behavior.js too and call attach() as the README says.");
+    expect(promptFor(get("halftone"), {}, "x", ctx)).not.toContain("behavior.js");
   });
 });

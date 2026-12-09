@@ -28,6 +28,7 @@ export interface StyleEntry {
   keywords: readonly string[]; // 2-5 lower-case search words
   choices: readonly ChoiceSpec[]; // 0-3; only where a choice really changes the look
   motion: "none" | "reduces" | "stops"; // what the recipe does under prefers-reduced-motion
+  hasBehavior: boolean; // true when the recipe folder holds a behavior.js (from recipes/behaviors.generated.ts)
 }
 
 export interface PreviewProps {
@@ -36,7 +37,8 @@ export interface PreviewProps {
 }
 export type PreviewMap = Readonly<Record<string, (p: PreviewProps) => import("react").ReactElement>>;
 
+/** Kept for compatibility. promptFor no longer prints repo or ref: the recipe is taken from the app's own library clone. */
 export interface PromptContext {
-  repo: string; // e.g. "KaiGilb/GilbPlatformCode"
-  ref: string; // e.g. "main"
+  repo: string;
+  ref: string;
 }

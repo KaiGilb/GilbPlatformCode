@@ -3,7 +3,7 @@
 // real script against a scratch copy of src/.
 import { describe, expect, test } from "vitest";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,10 +11,18 @@ import { fileURLToPath } from "node:url";
 const unit = fileURLToPath(new URL("..", import.meta.url));
 const script = join(unit, "scripts", "check-host-agnostic.mjs");
 
+const GOOD_BEHAVIOR = `export function attach(root) {
+  const mq = matchMedia("(prefers-reduced-motion: reduce)");
+  if (mq.matches) return () => {};
+  return () => {};
+}
+`;
+
 function runWithPlant(file: string, text: string) {
   const dir = mkdtempSync(join(tmpdir(), "hostcheck-"));
   try {
     cpSync(join(unit, "src"), join(dir, "src"), { recursive: true });
+    if (file.includes("/")) mkdirSync(join(dir, "src", file.split("/").slice(0, -1).join("/")), { recursive: true });
     writeFileSync(join(dir, "src", file), text);
     return spawnSync(process.execPath, [script, dir], { encoding: "utf8" });
   } finally {
@@ -45,6 +53,26 @@ describe("host-agnostic check", () => {
     const r = runWithPlant(file, text);
     expect(r.status, r.stdout).toBe(1);
     expect(r.stderr).toMatch(/FAIL/);
+  });
+  test.each([
+    ["fetch", `fetch("/x");`],
+    ["XMLHttpRequest", `new XMLHttpRequest();`],
+    ["localStorage", `localStorage.getItem("k");`],
+    ["eval", `eval("1");`],
+    ["new Function", `new Function("return 1");`],
+    ["an import", `import { x } from "react";`],
+  ])("a behavior.js with %s fails", (_n, line) => {
+    const r = runWithPlant("recipes/planted-effect/behavior.js", `${GOOD_BEHAVIOR}\n${line}\n`);
+    expect(r.status, r.stdout).toBe(1);
+    expect(r.stderr).toMatch(/behavior\.js/);
+  });
+  test("a behavior.js without attach() or without a reduced-motion check fails", () => {
+    expect(runWithPlant("recipes/planted-effect/behavior.js", `export const x = 1;\n`).status).toBe(1);
+    expect(runWithPlant("recipes/planted-effect/behavior.js", `export function attach(root) { return () => {}; }\n`).status).toBe(1);
+  });
+  test("a clean behavior.js passes", () => {
+    const r = runWithPlant("recipes/planted-effect/behavior.js", GOOD_BEHAVIOR);
+    expect(r.status, r.stderr).toBe(0);
   });
   test("an inline SVG url() is allowed, for grain and halftone", () => {
     const r = runWithPlant("planted.css", `.x { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3C/svg%3E"); }`);

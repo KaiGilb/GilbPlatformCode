@@ -1,13 +1,15 @@
 # style-effects
 
-A catalogue of 112 app styles, the code an app copies in for each, a live preview of each, and the prompt that tells an AI coder to build one into the person's app.
+A catalogue of 121 app styles, the code an app copies in for each, a live preview of each, and the prompt that tells an AI coder to build one into the person's app.
 
 ## What this is
 
+A catalogue of 121 app styles with the plain CSS (and, where needed, a small script) an app copies in for each, a live preview of each, and the prompt that tells an AI coder to build one in.
+
 - `STYLES` and `CATEGORIES`: the catalogue (data only). Each entry has a name, a short text, a category, a scope (`app`, `place` or `both`), an `instant` flag, 0 to 3 choices and what it does under reduced motion. `styleById`, `stylesIn` and `searchStyles` read it.
-- Recipes, `src/recipes/<id>/`: a `README.md` (what to copy, where, how to take it back) and a `style.css`, plain CSS, class prefix `se-<id>`, choices as `--se-<id>-<choice>` custom properties. In this version only the 13 Visual Styles have recipes; the Basics go through `style-runtime` and the other categories follow in later versions.
-- `loadPreviews(category)`: a small React scene per style, drawn with the recipe's own CSS, so the preview is what the app gets. Only `visual` has previews so far; the other categories give `{}`.
-- `promptFor(entry, values, place, { repo, ref })`: the exact chat prompt. `validateChoices` checks the values and throws on a bad one.
+- Recipes, `src/recipes/<id>/`: a `README.md` (what to copy, where, how to take it back) and a `style.css`, plain CSS, class prefix `se-<id>`, choices as `--se-<id>-<choice>` custom properties. A recipe may also hold a `behavior.js` (plain ES module, `attach(root, options?)` returns a detach, honours reduced motion) for effects that need script. The Basics go through `style-runtime` and have no recipe; the other categories get their recipes as the catalogue is built out. The house rules are in `src/recipes/RECIPE-GUIDE.md`.
+- `loadPreviews(category)`: a small React scene per style, drawn with the recipe's own CSS, so the preview is what the app gets. One file per category (`src/previews/<category>.tsx`, with its own `previews-<category>.css`), loaded lazily; the Basics give `{}`, and a category with no previews yet gives `{}`.
+- `promptFor(entry, values, place)`: the exact chat prompt. It points the AI at the app's own GilbPlatformCode library clone (the `file:` path of its `@kaigilb` units) and no longer prints a repository or ref; the old fourth argument is still accepted and ignored. `validateChoices` checks the values and throws on a bad one.
 
 No network, no vault, no host names, no fonts. React is the only runtime peer.
 
@@ -26,7 +28,7 @@ import { CATEGORIES, stylesIn, searchStyles, promptFor, loadPreviews } from "@ka
 
 const previews = await loadPreviews("visual");
 const Preview = previews["glassmorphism"];
-const text = promptFor(entry, { blur: "24" }, null, { repo: "KaiGilb/GilbPlatformCode", ref: "main" });
+const text = promptFor(entry, { blur: "24" }, null);
 ```
 
 An app takes a recipe by copying its folder's `style.css` (the recipe README says where). Recipes are reachable at `@kaigilb/gilbplatformcode-style-effects/recipes/<id>/style.css`.
@@ -36,13 +38,17 @@ An app takes a recipe by copying its folder's `style.css` (the recipe README say
 - React `^19.0.0` (peer), only for the previews.
 - The style tokens `--accent`, `--paper`, `--ink`, `--surface`, `--lines` (and `--accent-ink` on accent fills), as `style-runtime` writes them. Every recipe has a fallback for each.
 - A bundler that imports `.css` files, for the previews.
-- The `repo` and `ref` for `promptFor`; the unit names no host.
+- A local clone of GilbPlatformCode, which the app already uses for its `file:` units; the prompt tells the AI to update it to its latest main first.
 
 ## Do not
 
 - Do not put a colour, a font, a remote `url(` or an `@import` in a recipe. The check allows `url("data:image/svg+xml,` only.
 - Do not re-write theme logic in `dark-mode-switch`; it uses `ThemeToggle` from `style-runtime/react`.
 - Do not change a `name` or `short` of an entry without Kai: they are the words he approved.
+
+## Where it came from
+
+New code, in this repository (`KaiGilb/GilbPlatformCode`), commit `4774ffbb032bb1b2126f952e81ad336cf23eff49` (main when 0.2.0 landed). Built for the App Style Studio's Effects group; the catalogue holds Kai's approved names and short texts.
 
 ## Proof
 

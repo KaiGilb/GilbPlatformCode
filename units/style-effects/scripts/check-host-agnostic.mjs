@@ -6,6 +6,8 @@
  * included; when it imports anything but its own modules ("./x") and the packages listed in
  * ALLOWED_IMPORT; and when a CSS file pulls anything in (`@import`, or `url(` other than the inline
  * `url("data:image/svg+xml,...")` used for grain and halftone) or names a host.
+ * A recipe's behavior.js may not use the network, storage, eval or new Function, may not import, and must
+ * export attach() and honour prefers-reduced-motion.
  * Imports are parsed with the TypeScript compiler, not matched by line, so a multi-line import and a
  * template-literal dynamic import are both seen. Tests may use example.test.
  *
@@ -77,6 +79,26 @@ for (const file of code) {
       if (!RELATIVE.test(spec) || relative(srcRoot, target).startsWith("..")) hits.push(`${rel}:${line}: import outside the unit: ${spec}`);
     } else if (!ALLOWED_IMPORT.some((re) => re.test(spec))) hits.push(`${rel}:${line}: import outside the unit: ${spec}`);
   }
+}
+// A recipe's behavior.js is plain script the app copies in: no network, no storage, no dynamic code.
+const BEHAVIOR_FORBIDDEN = [
+  [/\bfetch\s*\(/, "fetch"],
+  [/\bXMLHttpRequest\b/, "XMLHttpRequest"],
+  [/\b(?:WebSocket|EventSource)\b/, "a network socket"],
+  [/\bsendBeacon\b/, "sendBeacon"],
+  [/\b(?:localStorage|sessionStorage|indexedDB)\b/, "storage"],
+  [/\bdocument\.cookie\b/, "cookies"],
+  [/\beval\s*\(/, "eval"],
+  [/\bnew\s+Function\b/, "new Function"],
+  [/\bimportScripts\b/, "importScripts"],
+];
+for (const file of code.filter((f) => /[\\/]recipes[\\/][^\\/]+[\\/]behavior\.js$/.test(f))) {
+  const rel = relative(root, file);
+  const text = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+  for (const [re, what] of BEHAVIOR_FORBIDDEN) if (re.test(text)) hits.push(`${rel}: behavior.js uses ${what}`);
+  if (/\bimport\b/.test(text)) hits.push(`${rel}: behavior.js must not import anything`);
+  if (!/export\s+function\s+attach\s*\(/.test(text)) hits.push(`${rel}: behavior.js must export function attach(root, options)`);
+  if (!/prefers-reduced-motion/.test(readFileSync(file, "utf8"))) hits.push(`${rel}: behavior.js must honour prefers-reduced-motion`);
 }
 for (const file of css) {
   const rel = relative(root, file);

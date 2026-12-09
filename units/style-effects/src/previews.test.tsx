@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { render } from "@testing-library/react";
-import { loadPreviews, stylesIn } from "./index";
+import { CATEGORIES, loadPreviews, stylesIn } from "./index";
 
 const visualIds = stylesIn("visual").map((s) => s.id);
 
@@ -10,9 +10,11 @@ describe("previews", () => {
     expect(Object.keys(map).sort()).toEqual([...visualIds].sort());
   });
 
-  test("the other categories resolve to an empty map for now", async () => {
-    for (const c of ["basics", "lighting", "animation", "mouse", "scrolling", "typography", "layout", "ux"] as const) {
-      expect(await loadPreviews(c)).toEqual({});
+  test("the Basics have no previews; every category loads a map whose keys are its own entries", async () => {
+    expect(await loadPreviews("basics")).toEqual({});
+    for (const c of CATEGORIES) {
+      const own = stylesIn(c.id).map((s) => s.id);
+      for (const k of Object.keys(await loadPreviews(c.id))) expect(own, `${k} in ${c.id}`).toContain(k);
     }
   });
 

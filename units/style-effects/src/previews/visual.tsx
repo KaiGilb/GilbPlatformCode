@@ -257,7 +257,7 @@ function darkModeSwitch(p: PreviewProps): ReactElement {
   );
 }
 
-export const visualPreviews: PreviewMap = {
+export const previews: PreviewMap = {
   "bento-grid": bento,
   glassmorphism,
   neumorphism,

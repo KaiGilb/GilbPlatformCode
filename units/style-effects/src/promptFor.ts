@@ -40,12 +40,10 @@ function cleanPlace(place: string | null): string | null {
   return t === "" ? null : t;
 }
 
-const plain = (s: string) => s.replace(/[\r\n\u2028\u2029`<>]/g, "").trim();
-
 const LAST = "Change nothing else. Run the app's build and tests, then tell me what changed and how to take it back.";
 
 /** The exact chat prompt that tells an AI coder to build this style into the person's app. */
-export function promptFor(entry: StyleEntry, values: Readonly<Record<string, string>>, place: string | null, ctx: PromptContext): string {
+export function promptFor(entry: StyleEntry, values: Readonly<Record<string, string>>, place: string | null, _ctx?: PromptContext): string {
   const chosen = validateChoices(entry, values);
   const where = cleanPlace(place);
   const label = `"${entry.name}" (${entry.short})`;
@@ -70,7 +68,8 @@ export function promptFor(entry: StyleEntry, values: Readonly<Record<string, str
 
   return [
     first,
-    `Take it from GitHubStandard: repository ${plain(ctx.repo)} at ${plain(ctx.ref)}, folder units/style-effects/src/recipes/${entry.id}. Read its README.md first; it says what to copy and where.`,
+    `Take it from the GilbPlatformCode library this app already uses (the "file:" path of its @kaigilb units in package.json); update that library to its latest main first. Folder units/style-effects/src/recipes/${entry.id}: read its README.md first; it says what to copy and where.`,
+    ...(entry.hasBehavior ? ["Copy behavior.js too and call attach() as the README says."] : []),
     ...(choiceLine ? [choiceLine] : []),
     "Use the app's own style tokens (--accent, --paper, --ink, --surface, --lines) and keep the recipe's reduced-motion rule.",
     LAST,

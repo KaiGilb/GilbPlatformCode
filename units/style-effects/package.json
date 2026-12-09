@@ -1,9 +1,9 @@
 {
   "name": "@kaigilb/gilbplatformcode-style-effects",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Style effects: a catalogue of 112 looks, the code an app copies in for each, a live preview of each, and the prompt that tells an AI coder to build one into the app.",
+  "description": "Style effects: a catalogue of 121 looks, the code an app copies in for each, a live preview of each, and the prompt that tells an AI coder to build one into the app.",
   "exports": {
     ".": "./src/index.ts",
     "./recipes/*": "./src/recipes/*"
@@ -15,6 +15,7 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
+    "gen:behaviors": "node ./scripts/gen-behaviors.mjs",
     "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
   },
   "peerDependencies": {

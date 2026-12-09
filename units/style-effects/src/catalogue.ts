@@ -1,3 +1,4 @@
+import { BEHAVIOR_IDS } from "./recipes/behaviors.generated";
 import type { CategoryEntry, CategoryId, ChoiceOption, ChoiceSpec, Scope, StyleEntry } from "./types";
 
 export const CATEGORIES: readonly CategoryEntry[] = [
@@ -49,6 +50,7 @@ function make(category: CategoryId, rows: readonly Row[]): StyleEntry[] {
     keywords: r.keywords,
     choices: r.choices ?? [],
     motion: r.motion ?? "none",
+    hasBehavior: BEHAVIOR_IDS.includes(r.id),
   }));
 }
 
