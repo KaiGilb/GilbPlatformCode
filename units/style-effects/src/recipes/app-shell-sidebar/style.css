@@ -1,0 +1,81 @@
+/* App Shell (the whole app). Class on the app's outer box; it measures itself, so it folds by its own width. */
+.se-app-shell-sidebar {
+  --se-app-shell-sidebar-now: var(--se-app-shell-sidebar-collapse, icons);
+  --se-app-shell-sidebar-where: var(--se-app-shell-sidebar-side, left);
+  --se-app-shell-sidebar-rest: 52px;
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+@container style(--se-app-shell-sidebar-now: hidden) {
+  .se-app-shell-sidebar__body { --se-app-shell-sidebar-rest: 0px; }
+}
+
+.se-app-shell-sidebar__top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--lines, #d9d9d9);
+  background: var(--surface, #ffffff);
+}
+
+.se-app-shell-sidebar__toggle {
+  accent-color: var(--accent, #3b5bdb);
+}
+
+.se-app-shell-sidebar__body {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+@container style(--se-app-shell-sidebar-where: right) {
+  .se-app-shell-sidebar__body { flex-direction: row-reverse; }
+}
+
+.se-app-shell-sidebar__side {
+  flex: none;
+  overflow: hidden;
+  text-wrap: nowrap;
+  box-sizing: border-box;
+  /* wide box: the full width; narrow box: only the folded width */
+  width: clamp(var(--se-app-shell-sidebar-rest), calc((100cqw - var(--se-app-shell-sidebar-fold-at, 32rem)) * 999 + var(--se-app-shell-sidebar-rest)), var(--se-app-shell-sidebar-sidebar, 240px));
+  padding: 8px;
+  border-inline-end: 1px solid var(--lines, #d9d9d9);
+  background: var(--surface, #ffffff);
+  transition: width 0.2s ease;
+}
+
+.se-app-shell-sidebar__main {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: auto;
+  padding: 12px;
+}
+
+/* The menu button opens the folded menu on top of the page. */
+.se-app-shell-sidebar:has(.se-app-shell-sidebar__toggle:checked) .se-app-shell-sidebar__side {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  z-index: 3;
+  width: var(--se-app-shell-sidebar-sidebar, 240px);
+  box-shadow: 0 0 18px color-mix(in srgb, var(--ink, #1a1a1a) 25%, transparent);
+}
+
+@container style(--se-app-shell-sidebar-where: right) {
+  .se-app-shell-sidebar:has(.se-app-shell-sidebar__toggle:checked) .se-app-shell-sidebar__side {
+    inset-inline: auto 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-app-shell-sidebar__side {
+    transition: none;
+  }
+}

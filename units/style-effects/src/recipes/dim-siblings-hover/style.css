@@ -1,0 +1,32 @@
+/* Dim Siblings (whole app or one place). Class on the list or grid; its children are the items. */
+.se-dim-siblings-hover {
+  --se-dim-siblings-hover-now: var(--se-dim-siblings-hover-what, fade);
+}
+
+.se-dim-siblings-hover > * {
+  transition: opacity 0.2s ease, filter 0.2s ease;
+}
+
+.se-dim-siblings-hover:has(> :is(:hover, :focus-within, .se-dim-siblings-hover--on)) > :not(:hover, :focus-within, .se-dim-siblings-hover--on) {
+  opacity: calc(100% - var(--se-dim-siblings-hover-dim, 50%));
+}
+
+@container style(--se-dim-siblings-hover-now: blur) {
+  .se-dim-siblings-hover:has(> :is(:hover, :focus-within, .se-dim-siblings-hover--on)) > :not(:hover, :focus-within, .se-dim-siblings-hover--on) {
+    opacity: calc(100% - var(--se-dim-siblings-hover-dim, 50%) / 2);
+    filter: blur(2px);
+  }
+}
+
+@container style(--se-dim-siblings-hover-now: mono) {
+  .se-dim-siblings-hover:has(> :is(:hover, :focus-within, .se-dim-siblings-hover--on)) > :not(:hover, :focus-within, .se-dim-siblings-hover--on) {
+    opacity: calc(100% - var(--se-dim-siblings-hover-dim, 50%) / 2);
+    filter: grayscale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-dim-siblings-hover > * {
+    transition: none;
+  }
+}

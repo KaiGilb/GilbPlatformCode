@@ -1,0 +1,23 @@
+/* Link Underline Grow (whole app or one place). Class on each link. */
+.se-link-underline-grow {
+  padding-bottom: 2px;
+  color: inherit;
+  text-decoration: none;
+  background-image: linear-gradient(var(--se-link-underline-grow-line, var(--accent, #3b5bdb)), var(--se-link-underline-grow-line, var(--accent, #3b5bdb)));
+  background-repeat: no-repeat;
+  background-position: var(--se-link-underline-grow-from, left) 100%;
+  background-size: 0% var(--se-link-underline-grow-thickness, 2px);
+  transition: background-size 0.25s ease;
+}
+
+.se-link-underline-grow:hover,
+.se-link-underline-grow:focus-visible,
+.se-link-underline-grow--on {
+  background-size: 100% var(--se-link-underline-grow-thickness, 2px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-link-underline-grow {
+    transition: none;
+  }
+}

@@ -1,0 +1,46 @@
+/* Stuck Header Shadow (whole app or one place). Class on the sticky header, inside the box that scrolls. */
+.se-stuck-header-shadow {
+  --se-stuck-header-shadow-now: var(--se-stuck-header-shadow-style, shadow);
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--paper, #ffffff);
+}
+
+.se-stuck-header-shadow::after {
+  content: "";
+  position: absolute;
+  inset: 100% 0 auto;
+  height: var(--se-stuck-header-shadow-shadow, 10px);
+  pointer-events: none;
+  background: linear-gradient(color-mix(in srgb, var(--ink, #1a1a1a) 22%, transparent), transparent);
+}
+
+@container style(--se-stuck-header-shadow-now: line) {
+  .se-stuck-header-shadow::after {
+    height: 1px;
+    background: var(--lines, #d9d9d9);
+  }
+}
+
+@container style(--se-stuck-header-shadow-now: blur) {
+  .se-stuck-header-shadow::after {
+    background: linear-gradient(color-mix(in srgb, var(--paper, #ffffff) 90%, transparent), transparent);
+    backdrop-filter: blur(6px);
+    mask-image: linear-gradient(var(--ink, #1a1a1a), transparent);
+  }
+}
+
+/* Where scroll-driven animation works the shadow fades in over the first 40px of scrolling; elsewhere it stays on. */
+@supports (animation-timeline: scroll()) {
+  .se-stuck-header-shadow::after {
+    opacity: 0;
+    animation: se-stuck-header-shadow-in linear both;
+    animation-timeline: scroll(nearest block);
+    animation-range: 0 40px;
+  }
+}
+
+@keyframes se-stuck-header-shadow-in {
+  to { opacity: 1; }
+}

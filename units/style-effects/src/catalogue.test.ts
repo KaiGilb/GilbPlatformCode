@@ -91,11 +91,11 @@ const KAI_ENTRIES: readonly (readonly [id: string, name: string, short: string])
   ["perceived-latency", "Perceived Latency", "Making things feel faster"],
 ];
 
-const COUNTS = { basics: 6, visual: 19, lighting: 14, animation: 22, mouse: 12, scrolling: 13, typography: 17, layout: 14, ux: 16, backgrounds: 5, data: 5 } as const;
+const COUNTS = { basics: 6, visual: 19, lighting: 14, animation: 22, mouse: 16, scrolling: 17, typography: 17, layout: 18, ux: 22, backgrounds: 5, data: 5 } as const;
 
 describe("catalogue", () => {
-  test("has 143 entries and the eleven categories in order", () => {
-    expect(STYLES).toHaveLength(143);
+  test("has 161 entries and the eleven categories in order", () => {
+    expect(STYLES).toHaveLength(161);
     expect(CATEGORIES.map((c) => c.id)).toEqual(["basics", "visual", "lighting", "animation", "mouse", "scrolling", "typography", "layout", "ux", "backgrounds", "data"]);
     expect(CATEGORIES.map((c) => c.name)).toEqual(["Basics", "Visual Styles", "Lighting & Texture", "Animation", "Mouse Interactions", "Scrolling", "Typography", "Layout", "UX Patterns", "Backgrounds & Patterns", "Data Display"]);
     for (const c of CATEGORIES) {
@@ -114,8 +114,8 @@ describe("catalogue", () => {
     expect(STYLES.filter((s) => s.category === cat)).toHaveLength(n);
   });
 
-  test("the total of the counts is 143", () => {
-    expect(Object.values(COUNTS).reduce((a, b) => a + b, 0)).toBe(143);
+  test("the total of the counts is 161", () => {
+    expect(Object.values(COUNTS).reduce((a, b) => a + b, 0)).toBe(161);
   });
 
   test("Kai's 85 entries have exactly his name and short, in his order within each category", () => {
@@ -174,7 +174,7 @@ describe("catalogue", () => {
     }
   });
 
-  test("the added entries are 52 beyond Kai's list", () => {
-    expect(STYLES.filter((s) => s.added && s.category !== "basics")).toHaveLength(52);
+  test("the added entries are 70 beyond Kai's list", () => {
+    expect(STYLES.filter((s) => s.added && s.category !== "basics")).toHaveLength(70);
   });
 });

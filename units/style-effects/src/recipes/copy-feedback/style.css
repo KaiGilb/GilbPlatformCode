@@ -1,0 +1,64 @@
+/* Copy Feedback (whole app or one place). Class on the copy button; behavior.js sets data-se-state="copied" for a moment. */
+.se-copy-feedback {
+  --se-copy-feedback-now: var(--se-copy-feedback-label, both);
+  --se-copy-feedback-held: var(--se-copy-feedback-hold, 2s);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border: 1px solid var(--lines, #d9d9d9);
+  border-radius: 10px;
+  background: var(--surface, #ffffff);
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+}
+
+.se-copy-feedback__done,
+.se-copy-feedback[data-se-state="copied"] .se-copy-feedback__idle {
+  display: none;
+}
+
+.se-copy-feedback[data-se-state="copied"] {
+  border-color: var(--accent, #3b5bdb);
+  background: var(--accent, #3b5bdb);
+  color: var(--on-accent, #ffffff);
+}
+
+.se-copy-feedback[data-se-state="copied"] .se-copy-feedback__done {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.se-copy-feedback__tick {
+  display: inline-block;
+  animation: se-copy-feedback-pop 0.3s ease-out;
+}
+
+@container style(--se-copy-feedback-now: tick) {
+  .se-copy-feedback__text { display: none; }
+}
+
+@container style(--se-copy-feedback-now: text) {
+  .se-copy-feedback__tick { display: none; }
+}
+
+/* Spoken, not shown: the status line the script adds. */
+.se-copy-feedback__live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  text-wrap: nowrap;
+}
+
+@keyframes se-copy-feedback-pop {
+  from { transform: scale(0.3); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-copy-feedback__tick {
+    animation: none;
+  }
+}

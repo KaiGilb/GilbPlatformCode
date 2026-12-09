@@ -1,0 +1,36 @@
+/* Subgrid Rows (whole app or one place). Class on the grid; each child is a card of three parts: title, text, action. */
+.se-subgrid-rows {
+  display: grid;
+  grid-template-columns: repeat(var(--se-subgrid-rows-columns, 3), minmax(0, 1fr));
+  gap: var(--se-subgrid-rows-gap, 16px);
+}
+
+.se-subgrid-rows > * {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  padding: 14px;
+  border: 1px solid var(--lines, #d9d9d9);
+  border-radius: 12px;
+  background: var(--surface, #ffffff);
+}
+
+/* Without subgrid each card keeps its action at the bottom. */
+.se-subgrid-rows > * > :last-child {
+  margin-top: auto;
+}
+
+@supports (grid-template-rows: subgrid) {
+  .se-subgrid-rows > * {
+    display: grid;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    gap: 8px;
+  }
+
+  .se-subgrid-rows > * > :last-child {
+    margin-top: 0;
+    align-self: end;
+  }
+}

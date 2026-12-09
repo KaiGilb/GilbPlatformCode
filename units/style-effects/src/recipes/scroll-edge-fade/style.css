@@ -1,0 +1,56 @@
+/* Scroll Edge Fade (whole app or one place). Class on a wrapper; the scrolling box inside has the box class. */
+@property --se-scroll-edge-fade-a {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --se-scroll-edge-fade-b {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+.se-scroll-edge-fade {
+  --se-scroll-edge-fade-now: var(--se-scroll-edge-fade-axis, vertical);
+  --se-scroll-edge-fade-s: var(--se-scroll-edge-fade-size, 32px);
+}
+
+.se-scroll-edge-fade__box {
+  overflow: auto;
+  max-height: 100%;
+  mask-image: linear-gradient(to bottom, transparent, var(--ink, #1a1a1a) var(--se-scroll-edge-fade-s), var(--ink, #1a1a1a) calc(100% - var(--se-scroll-edge-fade-s)), transparent);
+}
+
+@container style(--se-scroll-edge-fade-now: horizontal) {
+  .se-scroll-edge-fade__box {
+    mask-image: linear-gradient(to right, transparent, var(--ink, #1a1a1a) var(--se-scroll-edge-fade-s), var(--ink, #1a1a1a) calc(100% - var(--se-scroll-edge-fade-s)), transparent);
+  }
+}
+
+/* Where scroll-driven animation works, each edge fades out as you reach it. */
+@supports (animation-timeline: scroll()) {
+  .se-scroll-edge-fade__box {
+    mask-image: linear-gradient(to bottom, transparent, var(--ink, #1a1a1a) var(--se-scroll-edge-fade-a), var(--ink, #1a1a1a) calc(100% - var(--se-scroll-edge-fade-b)), transparent);
+    animation: se-scroll-edge-fade-a linear both, se-scroll-edge-fade-b linear both;
+    animation-timeline: scroll(self block), scroll(self block);
+    animation-range: 0 var(--se-scroll-edge-fade-s), calc(100% - var(--se-scroll-edge-fade-s)) 100%;
+  }
+
+  @container style(--se-scroll-edge-fade-now: horizontal) {
+    .se-scroll-edge-fade__box {
+      mask-image: linear-gradient(to right, transparent, var(--ink, #1a1a1a) var(--se-scroll-edge-fade-a), var(--ink, #1a1a1a) calc(100% - var(--se-scroll-edge-fade-b)), transparent);
+      animation-timeline: scroll(self inline), scroll(self inline);
+    }
+  }
+}
+
+@keyframes se-scroll-edge-fade-a {
+  from { --se-scroll-edge-fade-a: 0px; }
+  to { --se-scroll-edge-fade-a: var(--se-scroll-edge-fade-s); }
+}
+
+@keyframes se-scroll-edge-fade-b {
+  from { --se-scroll-edge-fade-b: var(--se-scroll-edge-fade-s); }
+  to { --se-scroll-edge-fade-b: 0px; }
+}

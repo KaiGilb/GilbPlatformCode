@@ -1,0 +1,56 @@
+/* Scroll Spy Nav (whole app or one place). Class on the <nav>; behavior.js marks the current link with aria-current. */
+.se-scroll-spy-nav {
+  --se-scroll-spy-nav-now: var(--se-scroll-spy-nav-marker, bar);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.se-scroll-spy-nav a {
+  position: relative;
+  padding: 4px 10px;
+  border-left: 3px solid transparent;
+  color: inherit;
+  opacity: 0.7;
+  text-decoration: none;
+  transition: opacity 0.2s ease, border-color 0.2s ease;
+}
+
+.se-scroll-spy-nav a[aria-current="location"] {
+  border-left-color: var(--se-scroll-spy-nav-active, var(--accent, #3b5bdb));
+  opacity: 1;
+  font-weight: 600;
+}
+
+@container style(--se-scroll-spy-nav-now: dot) {
+  .se-scroll-spy-nav a { border-left-color: transparent !important; padding-left: 18px; }
+  .se-scroll-spy-nav a::before {
+    content: "";
+    position: absolute;
+    left: 4px;
+    top: 50%;
+    width: 7px;
+    height: 7px;
+    margin-top: -3px;
+    border-radius: 50%;
+    background: var(--se-scroll-spy-nav-active, var(--accent, #3b5bdb));
+    transform: scale(0);
+    transition: transform 0.2s ease;
+  }
+  .se-scroll-spy-nav a[aria-current="location"]::before { transform: scale(1); }
+}
+
+@container style(--se-scroll-spy-nav-now: bold) {
+  .se-scroll-spy-nav a { border-left-color: transparent !important; }
+  .se-scroll-spy-nav a[aria-current="location"] {
+    color: var(--se-scroll-spy-nav-active, var(--accent-ink, var(--accent, #3b5bdb)));
+    font-weight: 800;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-scroll-spy-nav a,
+  .se-scroll-spy-nav a::before {
+    transition: none;
+  }
+}

@@ -68,3 +68,67 @@
 /* The frame's "still" switch kills animation; show the quiet version the recipes show under prefers-reduced-motion. */
 .se-preview--still .se-long-press[data-holding]::before { clip-path: none; opacity: 0.6; }
 .se-preview--still .se-debounce[data-waiting] .se-debounce__bar::after { transform: scaleX(1); opacity: 0.5; }
+
+/* ---- auto-grow-textarea, anchor-menu, branded-controls, copy-feedback, inline-validation, segmented-control ---- */
+.se-pv-ux-n-top {
+  align-items: start;
+}
+
+.se-anchor-menu.se-pv-ux-n-menuwrap {
+  position: static;
+}
+
+/* The preview panel is not a popover (that would sit on top of the page); it is placed with the same anchor rules, with a fallback. */
+.se-pv-ux-n-panel {
+  position: absolute;
+  z-index: 5;
+  top: 100%;
+  left: 0;
+}
+
+.se-pv-ux-n-panel[hidden] {
+  display: none;
+}
+
+.se-pv-ux-n-panel--top {
+  top: auto;
+  bottom: 100%;
+}
+
+.se-pv-ux-n-panel--right {
+  top: 0;
+  left: 100%;
+}
+
+@supports (position-area: bottom) {
+  .se-pv-ux-n-anchor {
+    anchor-name: --se-pv-ux-n-anchor;
+  }
+
+  .se-pv-ux-n-panel {
+    inset: auto;
+    position-anchor: --se-pv-ux-n-anchor;
+    position-area: var(--se-anchor-menu-side, bottom);
+    position-try-fallbacks: flip-block, flip-inline;
+  }
+}
+
+.se-pv-ux-n-form {
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+  justify-content: center;
+  gap: 10px;
+}
+
+.se-pv-ux-n-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.se-pv-ux-n-grp {
+  display: grid;
+  gap: 3px;
+  font-size: 13px;
+}
