@@ -2,14 +2,15 @@
   "schema": 1,
   "unit": "units/style-effects",
   "package": "@kaigilb/gilbplatformcode-style-effects",
-  "version": "0.2.0",
-  "purpose": "A catalogue of 121 app styles with the plain CSS (and, where needed, a small script) an app copies in for each, a live preview of each, and the prompt that tells an AI coder to build one in.",
+  "version": "0.3.0",
+  "purpose": "A catalogue of 161 app styles in 11 categories (6 Basics, 155 with a recipe), the plain CSS (and, in 43 of them, a small script) an app copies in for each, a live preview of each, and the prompt that tells an AI coder to build one in.",
   "source": {
     "repo": "KaiGilb/GilbPlatformCode",
     "commit": "4774ffbb032bb1b2126f952e81ad336cf23eff49",
     "files": []
   },
   "namedChanges": [
+    "0.3.0. the catalogue grows from 121 to 161 entries in 11 categories (Basics 6, Visual Styles 19, Lighting & Texture 14, Animation 22, Mouse Interactions 16, Scrolling 17, Typography 17, Layout 18, UX Patterns 22, Backgrounds & Patterns 5, Data Display 5): 85 are Kai's approved styles, 70 are researched additions (`added: true`) and 6 are the Basics. Every entry except the Basics has a recipe (155) and a live preview; 43 recipes hold a `behavior.js`. Two new categories (`backgrounds`, `data`). `promptFor` points at the app's own library clone. The README gains 'Browser support' and 'Tokens'.",
     "0.2.0. lands on main (0.1.0 was parked on a branch). `promptFor` now points the AI at the app's own GilbPlatformCode library clone (the `file:` path of its @kaigilb units, updated to its latest main first) and no longer prints a repository or ref; `PromptContext` keeps its shape and the fourth argument is optional and ignored (src/promptFor.ts, src/types.ts);",
     "a recipe may hold an optional `behavior.js` (`attach(root, options?)` returns a detach, honours reduced motion); `StyleEntry.hasBehavior` comes from the generated `src/recipes/behaviors.generated.ts` (`npm run gen:behaviors`, a test fails when it is stale); the host check scans every `behavior.js` (no network, storage, eval, new Function or import);",
     "one preview file per category (`src/previews/<category>.tsx` exporting `previews`, with its own `previews-<category>.css`), loaded lazily through one static map in `src/previews/index.ts`, so adding a preview never touches that file; `visual.tsx` now exports `previews` (was `visualPreviews`, not exported from the package);",
