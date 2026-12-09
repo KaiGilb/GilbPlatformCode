@@ -1,0 +1,20 @@
+/* Horizontal Scroll (one place). Class on the row; each card gets .se-horizontal-scroll__item. The next card peeks in. */
+.se-horizontal-scroll {
+  display: flex;
+  gap: 12px;
+  overflow-x: auto;
+  padding-bottom: 8px;
+  scroll-snap-type: x proximity;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+
+.se-horizontal-scroll__item {
+  flex: 0 0 72%;
+  scroll-snap-align: start;
+}
+
+.se-horizontal-scroll:focus-visible {
+  outline: 2px solid var(--accent, #3b5bdb);
+  outline-offset: 2px;
+}

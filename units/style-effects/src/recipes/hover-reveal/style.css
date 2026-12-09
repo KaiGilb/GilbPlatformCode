@@ -1,0 +1,28 @@
+/* Hover Reveal (one place). Class on each item; the extra content goes in .se-hover-reveal__more. */
+.se-hover-reveal__more {
+  opacity: 0;
+  transform: translateY(6px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.se-hover-reveal:hover .se-hover-reveal__more,
+.se-hover-reveal:focus-within .se-hover-reveal__more,
+.se-hover-reveal--on .se-hover-reveal__more {
+  opacity: 1;
+  transform: none;
+}
+
+/* Touch screens have no hover: show the extra content all the time. */
+@media (hover: none) {
+  .se-hover-reveal__more {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-hover-reveal__more {
+    transform: none;
+    transition: none;
+  }
+}

@@ -1,0 +1,13 @@
+/* 3D Tilt (one place). Class on the card; behavior.js writes the pointer position as -1 to 1. */
+.se-3d-tilt {
+  transform: perspective(700px) rotateX(calc(var(--se-3d-tilt-y, 0) * var(--se-3d-tilt-angle, 10deg) * -1)) rotateY(calc(var(--se-3d-tilt-x, 0) * var(--se-3d-tilt-angle, 10deg)));
+  transition: transform 0.2s ease-out;
+  transform-style: preserve-3d;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-3d-tilt {
+    transform: none;
+    transition: none;
+  }
+}
