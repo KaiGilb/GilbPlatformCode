@@ -21,6 +21,13 @@ import { attach as attachInfinite } from "../recipes/infinite-scroll/behavior.js
 import { attach as attachHeader } from "../recipes/hide-on-scroll-header/behavior.js";
 import { attach as attachTop } from "../recipes/back-to-top/behavior.js";
 import { attach as attachPull } from "../recipes/pull-to-refresh/behavior.js";
+import { useId } from "react";
+import { useAutoScroll } from "./demoHooks";
+import "../recipes/stuck-header-shadow/style.css";
+import "../recipes/scroll-edge-fade/style.css";
+import "../recipes/scroll-spy-nav/style.css";
+import "../recipes/stacked-cards/style.css";
+import { attach as attachSpy } from "../recipes/scroll-spy-nav/behavior.js";
 
 type State = { pos: number; dir: number; hold: number; n: number; t: number };
 /** One frame of the automatic demo. dt is in seconds. */
@@ -428,6 +435,108 @@ function PullDemo(p: PreviewProps): ReactElement {
 const infiniteScroll = (p: PreviewProps): ReactElement => <InfiniteDemo {...p} />;
 const pullToRefresh = (p: PreviewProps): ReactElement => <PullDemo {...p} />;
 
+/* ---------- the four new scrolling styles: each scene is a small box that scrolls itself, and answers a real scroll ---------- */
+const asScene = (C: (p: PreviewProps) => ReactElement) => (p: PreviewProps): ReactElement => <C {...p} />;
+const LINES = ["Write the report", "Call the studio", "Book the train", "Send the invoice", "Water the plants", "Plan the week", "Read the notes", "Pack the bag"];
+
+function StuckHeaderShadowPv(p: PreviewProps): ReactElement {
+  const ref = useRef<HTMLDivElement>(null);
+  useAutoScroll(ref, p.reducedMotion, 0.3);
+  return (
+    <Frame id="stuck-header-shadow" {...p}>
+      <div className="se-pv-scrolling-n-box" ref={ref} tabIndex={0} aria-label="Scrolling list">
+        <header className="se-stuck-header-shadow se-pv-scrolling-n-head">Plan your week</header>
+        {LINES.map((l) => (
+          <p key={l} className="se-pv-scrolling-n-row">
+            {l}
+          </p>
+        ))}
+      </div>
+    </Frame>
+  );
+}
+
+function ScrollEdgeFadePv(p: PreviewProps): ReactElement {
+  const ref = useRef<HTMLDivElement>(null);
+  const horizontal = p.values.axis === "horizontal";
+  useAutoScroll(ref, p.reducedMotion, 0.4, horizontal ? "x" : "y");
+  return (
+    <Frame id="scroll-edge-fade" {...p}>
+      <div className="se-scroll-edge-fade se-pv-scrolling-n-fade">
+        <div className={horizontal ? "se-scroll-edge-fade__box se-pv-scrolling-n-chips" : "se-scroll-edge-fade__box"} ref={ref} tabIndex={0} aria-label="Scrolling list">
+          {LINES.map((l) => (
+            <p key={l} className="se-pv-scrolling-n-row se-pv-scrolling-n-item">
+              {l}
+            </p>
+          ))}
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+const SPY = [
+  ["Profile", "Name, photo and the few words about you."],
+  ["Alerts", "Which news reaches you, and how often."],
+  ["Billing", "Your plan, the card and the receipts."],
+];
+
+function ScrollSpyNavPv(p: PreviewProps): ReactElement {
+  const uid = useId().replace(/:/g, "");
+  const navRef = useRef<HTMLElement>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
+  useAutoScroll(boxRef, p.reducedMotion, 0.55, "y", 10);
+  useEffect(() => {
+    const nav = navRef.current;
+    const box = boxRef.current;
+    return nav && box ? attachSpy(nav, { root: box }) : undefined;
+  }, []);
+  const go = (e: React.MouseEvent, k: number) => {
+    e.preventDefault();
+    const sec = boxRef.current?.querySelector<HTMLElement>(`#${uid}-${k}`);
+    if (sec && boxRef.current) boxRef.current.scrollTop = sec.offsetTop - boxRef.current.offsetTop;
+  };
+  return (
+    <Frame id="scroll-spy-nav" {...p}>
+      <div className="se-pv-scrolling-n-spy">
+        <nav className="se-scroll-spy-nav" ref={navRef} aria-label="Sections">
+          {SPY.map(([t], k) => (
+            <a key={t} href={`#${uid}-${k}`} onClick={(e) => go(e, k)}>
+              {t}
+            </a>
+          ))}
+        </nav>
+        <div className="se-pv-scrolling-n-spybox" ref={boxRef} tabIndex={0} aria-label="Settings sections">
+          {SPY.map(([t, d], k) => (
+            <section key={t} id={`${uid}-${k}`} className="se-pv-scrolling-n-sec">
+              <h3 className="se-pv-title">{t}</h3>
+              <p className="se-pv-text">{d}</p>
+            </section>
+          ))}
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function StackedCardsPv(p: PreviewProps): ReactElement {
+  const ref = useRef<HTMLDivElement>(null);
+  useAutoScroll(ref, p.reducedMotion, 0.7, "y", 10);
+  return (
+    <Frame id="stacked-cards" {...p}>
+      <div className="se-pv-scrolling-n-box se-pv-scrolling-n-pad" ref={ref} tabIndex={0} aria-label="Steps">
+        <div className="se-stacked-cards">
+          {["Step 1. Pick a day", "Step 2. Add a task", "Step 3. Share the plan", "Step 4. Check it off"].map((t) => (
+            <div key={t} className="se-pv-scrolling-n-card">
+              {t}
+            </div>
+          ))}
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
 export const previews: PreviewMap = {
   parallax,
   "scroll-reveal": scrollReveal,
@@ -442,4 +551,8 @@ export const previews: PreviewMap = {
   "hide-on-scroll-header": hideOnScrollHeader,
   "back-to-top": backToTop,
   "pull-to-refresh": pullToRefresh,
+  "stuck-header-shadow": asScene(StuckHeaderShadowPv),
+  "scroll-edge-fade": asScene(ScrollEdgeFadePv),
+  "scroll-spy-nav": asScene(ScrollSpyNavPv),
+  "stacked-cards": asScene(StackedCardsPv),
 };

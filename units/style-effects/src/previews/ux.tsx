@@ -32,6 +32,15 @@ import { attach as attachLongPress } from "../recipes/long-press/behavior.js";
 import { attach as attachRubber } from "../recipes/rubber-banding/behavior.js";
 import { attach as attachCoyote } from "../recipes/coyote-time/behavior.js";
 import { attach as attachShortcuts } from "../recipes/keyboard-shortcuts/behavior.js";
+import { useId } from "react";
+import { useCycle } from "./demoHooks";
+import "../recipes/auto-grow-textarea/style.css";
+import "../recipes/anchor-menu/style.css";
+import "../recipes/branded-controls/style.css";
+import "../recipes/copy-feedback/style.css";
+import "../recipes/inline-validation/style.css";
+import "../recipes/segmented-control/style.css";
+import { attach as attachCopy } from "../recipes/copy-feedback/behavior.js";
 
 type Attach = (root: Element, options?: Record<string, unknown>) => () => void;
 type Later = (fn: () => void, ms: number) => void;
@@ -636,6 +645,165 @@ function keyboardShortcuts(p: PreviewProps): ReactElement {
 }
 
 /** The live previews of the "ux" category, keyed by style id. See src/recipes/RECIPE-GUIDE.md. */
+/* ---------- the six new UX patterns ---------- */
+const NOTE = "Pick a day, add a task and see it here. Then share the plan with the team and check things off as they are done.";
+
+function AutoGrowTextareaPv(p: PreviewProps): ReactElement {
+  const [text, setText] = useState(p.reducedMotion ? NOTE : "");
+  const [mine, setMine] = useState(false);
+  useEffect(() => {
+    if (p.reducedMotion || mine) return;
+    const t = setInterval(() => setText((v) => (v.length >= NOTE.length + 12 ? "" : NOTE.slice(0, v.length + 2))), 120);
+    return () => clearInterval(t);
+  }, [p.reducedMotion, mine]);
+  return (
+    <Frame id="auto-grow-textarea" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper se-pv-ux-n-top">
+        <textarea
+          className="se-auto-grow-textarea"
+          aria-label="Note"
+          placeholder="Write a note"
+          value={text}
+          onFocus={() => setMine(true)}
+          onChange={(e) => setText(e.target.value)}
+        />
+      </div>
+    </Frame>
+  );
+}
+
+function AnchorMenuPv(p: PreviewProps): ReactElement {
+  const [open, setOpen] = useState(false);
+  const [mine, setMine] = useState(false);
+  const wrap = useRef<HTMLDivElement>(null);
+  const shown = p.reducedMotion ? true : open;
+  const id = useId().replace(/:/g, "");
+  const i = useCycle(2, 1800, p.reducedMotion || mine, 1);
+  useEffect(() => {
+    if (!p.reducedMotion && !mine) setOpen(i === 1);
+  }, [i, p.reducedMotion, mine]);
+  useEffect(() => {
+    if (!open) return;
+    const out = (e: Event) => {
+      if (wrap.current && !wrap.current.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", out);
+    return () => document.removeEventListener("pointerdown", out);
+  }, [open]);
+  const side = p.values.side ?? "bottom";
+  return (
+    <Frame id="anchor-menu" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div
+          className="se-anchor-menu se-pv-ux-n-menuwrap"
+          ref={wrap}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setOpen(false);
+          }}
+        >
+          <button type="button" className="se-pv-button se-pv-ux-n-anchor" aria-haspopup="menu" aria-expanded={shown} aria-controls={id} onClick={() => (setMine(true), setOpen((v) => !v))}>
+            Share
+          </button>
+          <div id={id} role="menu" aria-label="Share" hidden={!shown} className={`se-anchor-menu__panel se-pv-ux-n-panel se-pv-ux-n-panel--${side}`}>
+            <button type="button" role="menuitem">Copy link</button>
+            <button type="button" role="menuitem">Send by mail</button>
+          </div>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function BrandedControlsPv(p: PreviewProps): ReactElement {
+  const uid = useId().replace(/:/g, "");
+  return (
+    <Frame id="branded-controls" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper se-branded-controls se-pv-ux-n-form">
+        <label className="se-pv-ux-n-opt">
+          <input type="checkbox" defaultChecked /> Remind me
+        </label>
+        <label className="se-pv-ux-n-opt">
+          <input type="radio" name={uid} defaultChecked /> Daily
+          <input type="radio" name={uid} /> Weekly
+        </label>
+        <input type="range" defaultValue={60} aria-label="Volume" />
+        <progress value={70} max={100} aria-label="Progress" />
+        <span className="se-pv-text">Select this line to see the colour.</span>
+      </div>
+    </Frame>
+  );
+}
+
+function CopyFeedbackPv(p: PreviewProps): ReactElement {
+  const root = useRef<HTMLDivElement>(null);
+  const i = useCycle(2, 1700, p.reducedMotion, 1);
+  useEffect(() => {
+    const el = root.current;
+    return el ? attachCopy(el, { write: () => Promise.resolve() }) : undefined;
+  }, []);
+  return (
+    <Frame id="copy-feedback" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper" ref={root}>
+        <button type="button" className="se-copy-feedback" data-se-copy="PLAN-2026" data-se-state={i === 1 ? "copied" : undefined}>
+          <span className="se-copy-feedback__idle">Copy code</span>
+          <span className="se-copy-feedback__done">
+            <span className="se-copy-feedback__tick" aria-hidden="true">✓</span>
+            <span className="se-copy-feedback__text">Copied</span>
+          </span>
+        </button>
+      </div>
+    </Frame>
+  );
+}
+
+function InlineValidationPv(p: PreviewProps): ReactElement {
+  const uid = useId().replace(/:/g, "");
+  const i = useCycle(2, 2200, p.reducedMotion, 1);
+  const checked = i === 1;
+  return (
+    <Frame id="inline-validation" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper se-pv-ux-n-top">
+        <form className="se-inline-validation" noValidate onSubmit={(e) => e.preventDefault()}>
+          <div className="se-pv-ux-n-grp">
+            <label htmlFor={`${uid}n`}>Name</label>
+            <input id={`${uid}n`} className={checked ? "se-inline-validation__field se-inline-validation__field--good" : "se-inline-validation__field"} required placeholder=" " defaultValue="Ana" aria-describedby={`${uid}nm`} />
+            <small id={`${uid}nm`} className="se-inline-validation__msg">Enter your name</small>
+            <span className="se-inline-validation__ok" aria-hidden="true">✓ Looks good</span>
+          </div>
+          <div className="se-pv-ux-n-grp">
+            <label htmlFor={`${uid}e`}>Email</label>
+            <input id={`${uid}e`} type="email" className={checked ? "se-inline-validation__field se-inline-validation__field--bad" : "se-inline-validation__field"} required placeholder=" " defaultValue="ana@" aria-describedby={`${uid}em`} />
+            <small id={`${uid}em`} className="se-inline-validation__msg">Enter an email like ana@site.com</small>
+            <span className="se-inline-validation__ok" aria-hidden="true">✓ Looks good</span>
+          </div>
+        </form>
+      </div>
+    </Frame>
+  );
+}
+
+const SEG = ["Day", "Week", "Month"];
+function SegmentedControlPv(p: PreviewProps): ReactElement {
+  const uid = useId().replace(/:/g, "");
+  const [mine, setMine] = useState<number | null>(null);
+  const auto = useCycle(SEG.length, 1500, p.reducedMotion || mine !== null, 1);
+  const sel = mine ?? auto;
+  return (
+    <Frame id="segmented-control" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-segmented-control" role="radiogroup" aria-label="View">
+          {SEG.map((s, k) => (
+            <label key={s}>
+              <input type="radio" name={uid} checked={sel === k} onChange={() => setMine(k)} />
+              <span>{s}</span>
+            </label>
+          ))}
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
 export const previews: PreviewMap = {
   "command-palette": comp(commandPalette),
   "drag-and-drop": comp(dragAndDrop),
@@ -653,4 +821,10 @@ export const previews: PreviewMap = {
   "skeleton-loading": comp(skeletonLoading),
   "empty-state": comp(emptyStateScene),
   "keyboard-shortcuts": comp(keyboardShortcuts),
+  "auto-grow-textarea": comp(AutoGrowTextareaPv),
+  "anchor-menu": comp(AnchorMenuPv),
+  "branded-controls": comp(BrandedControlsPv),
+  "copy-feedback": comp(CopyFeedbackPv),
+  "inline-validation": comp(InlineValidationPv),
+  "segmented-control": comp(SegmentedControlPv),
 };

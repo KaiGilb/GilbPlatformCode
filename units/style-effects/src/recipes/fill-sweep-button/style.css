@@ -1,0 +1,52 @@
+/* Fill Sweep Button (whole app or one place). Class on the button. */
+.se-fill-sweep-button {
+  --se-fill-sweep-button-now: var(--se-fill-sweep-button-direction, left);
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  padding: 8px 18px;
+  border: 2px solid var(--se-fill-sweep-button-fill, var(--accent, #3b5bdb));
+  border-radius: 10px;
+  background: transparent;
+  color: var(--se-fill-sweep-button-fill, var(--accent, #3b5bdb));
+  font: inherit;
+  font-weight: 600;
+  transition: color 0.25s ease;
+}
+
+.se-fill-sweep-button::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--se-fill-sweep-button-fill, var(--accent, #3b5bdb));
+  transform: translateX(-101%);
+  transition: transform 0.28s ease;
+}
+
+@container style(--se-fill-sweep-button-now: bottom) {
+  .se-fill-sweep-button::before { transform: translateY(101%); }
+}
+
+@container style(--se-fill-sweep-button-now: diagonal) {
+  .se-fill-sweep-button::before { transform: translate(-101%, 101%); }
+}
+
+.se-fill-sweep-button:hover,
+.se-fill-sweep-button:focus-visible,
+.se-fill-sweep-button--on {
+  color: var(--on-accent, #ffffff);
+}
+
+.se-fill-sweep-button:hover::before,
+.se-fill-sweep-button:focus-visible::before,
+.se-fill-sweep-button--on::before {
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-fill-sweep-button,
+  .se-fill-sweep-button::before {
+    transition: none;
+  }
+}

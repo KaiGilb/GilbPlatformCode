@@ -23,6 +23,11 @@ import { attach as attachMagnifier } from "../recipes/image-magnifier/behavior.j
 import { attach as attachRipple } from "../recipes/ripple/behavior.js";
 import { attach as attachParticles } from "../recipes/particle-trail/behavior.js";
 import { attach as attachGradient } from "../recipes/cursor-following-gradient/behavior.js";
+import { useCycle } from "./demoHooks";
+import "../recipes/link-underline-grow/style.css";
+import "../recipes/fill-sweep-button/style.css";
+import "../recipes/dim-siblings-hover/style.css";
+import "../recipes/press-squish/style.css";
 
 /** What a demo script can do with the fake pointer. Every call sends the same events a real pointer would, so the recipe's own code runs. */
 interface Api {
@@ -396,6 +401,80 @@ function focusRing(p: PreviewProps): ReactElement {
   );
 }
 
+/* ---------- the four new pointer styles: CSS only, so each scene steps a state class by itself and still answers a real pointer ---------- */
+const asComp = (C: (p: PreviewProps) => ReactElement) => (p: PreviewProps): ReactElement => <C {...p} />;
+const NAV = ["Today", "Week", "Month"];
+const CARDS = ["Plan", "Notes", "Tasks", "Files"];
+
+function LinkUnderlineGrowPv(p: PreviewProps): ReactElement {
+  const i = useCycle(NAV.length, 1400, p.reducedMotion, 0);
+  return (
+    <Frame id="link-underline-grow" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper se-pv-mouse-n-col">
+        <nav className="se-pv-mouse-n-nav" aria-label="Views">
+          {NAV.map((n, k) => (
+            <a key={n} href="#" className={k === i ? "se-link-underline-grow se-link-underline-grow--on" : "se-link-underline-grow"} onClick={(e) => e.preventDefault()}>
+              {n}
+            </a>
+          ))}
+        </nav>
+        <p className="se-pv-text">
+          Read the <a href="#" className="se-link-underline-grow" onClick={(e) => e.preventDefault()}>plan for your week</a> first.
+        </p>
+      </div>
+    </Frame>
+  );
+}
+
+function FillSweepButtonPv(p: PreviewProps): ReactElement {
+  const i = useCycle(2, 1300, p.reducedMotion, 1);
+  return (
+    <Frame id="fill-sweep-button" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper se-pv-mouse-n-col">
+        <button type="button" className={i === 1 ? "se-fill-sweep-button se-fill-sweep-button--on" : "se-fill-sweep-button"}>
+          Add task
+        </button>
+        <button type="button" className="se-fill-sweep-button">
+          Cancel
+        </button>
+      </div>
+    </Frame>
+  );
+}
+
+function DimSiblingsHoverPv(p: PreviewProps): ReactElement {
+  const i = useCycle(CARDS.length + 1, 1300, p.reducedMotion, 0);
+  return (
+    <Frame id="dim-siblings-hover" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-dim-siblings-hover se-pv-mouse-n-grid">
+          {CARDS.map((c, k) => (
+            <div key={c} tabIndex={0} className={k === i ? "se-pv-mouse-n-tile se-dim-siblings-hover--on" : "se-pv-mouse-n-tile"}>
+              {c}
+            </div>
+          ))}
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function PressSquishPv(p: PreviewProps): ReactElement {
+  const i = useCycle(3, 1000, p.reducedMotion, 0);
+  return (
+    <Frame id="press-squish" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper se-press-squish se-pv-mouse-n-col">
+        <button type="button" className={i === 1 ? "se-pv-button se-press-squish--on" : "se-pv-button"}>
+          Add task
+        </button>
+        <button type="button" className={i === 2 ? "se-pv-button se-press-squish--on" : "se-pv-button"}>
+          Done
+        </button>
+      </div>
+    </Frame>
+  );
+}
+
 export const previews: PreviewMap = {
   "magnetic-button": magneticButton,
   "3d-tilt": tilt,
@@ -409,4 +488,8 @@ export const previews: PreviewMap = {
   "cursor-following-gradient": cursorFollowingGradient,
   tooltip,
   "focus-ring": focusRing,
+  "link-underline-grow": asComp(LinkUnderlineGrowPv),
+  "fill-sweep-button": asComp(FillSweepButtonPv),
+  "dim-siblings-hover": asComp(DimSiblingsHoverPv),
+  "press-squish": asComp(PressSquishPv),
 };

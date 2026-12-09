@@ -61,3 +61,107 @@
 .se-pv-layout-stage .se-accordion { width: 100%; }
 .se-pv-layout-stage .se-accordion__item > summary { padding: 9px 12px; font-size: 13px; }
 .se-pv-layout-stage .se-toast-notifications { width: min(200px, 70%); }
+
+/* ---- container-query-cards, subgrid-rows, app-shell-sidebar, overlap-collage ---- */
+.se-pv-layout-n-fit {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.se-pv-layout-n-fit__in {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: top left;
+  box-sizing: border-box;
+  padding: 14px;
+  font-size: 15px;
+}
+
+.se-pv-layout-n-cqbox {
+  transition: width 0.9s ease;
+}
+
+.se-pv-layout-n-cqnote {
+  display: block;
+  margin-top: 8px;
+  font-size: 12px;
+  opacity: 0.65;
+}
+
+.se-pv-layout-n-top {
+  align-items: start;
+}
+
+.se-pv-layout-n-h {
+  margin: 0;
+  font-size: 15px;
+}
+
+.se-pv-layout-n-p {
+  margin: 0;
+  font-size: 12px;
+  opacity: 0.8;
+}
+
+.se-pv-layout-n-shellwrap {
+  height: 100%;
+  border: 1px solid var(--lines, #d9d9d9);
+  border-radius: 10px;
+  overflow: hidden;
+  transition: width 0.9s ease;
+}
+
+.se-pv-layout-n-shellwrap .se-app-shell-sidebar {
+  height: 100%;
+}
+
+.se-pv-layout-n-navrow {
+  display: flex;
+  gap: 8px;
+  padding: 6px 2px;
+  font-size: 12px;
+}
+
+.se-pv-layout-n-navrow span {
+  display: inline-block;
+  width: 24px;
+  text-align: center;
+  font-weight: 700;
+}
+
+.se-overlap-collage > .se-pv-layout-n-pic {
+  flex: 0 1 38%;
+  height: 90px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, var(--accent, #3b5bdb), color-mix(in srgb, var(--accent, #3b5bdb) 30%, var(--paper, #ffffff)));
+}
+
+.se-overlap-collage > .se-pv-layout-n-pic--b {
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 45%, var(--surface, #ffffff));
+}
+
+.se-pv-layout-n-note {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+
+.se-pv-layout-n-top .se-subgrid-rows {
+  width: 100%;
+  gap: 8px;
+}
+
+.se-pv-layout-n-top .se-subgrid-rows button {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 2px;
+  font-size: 12px;
+}
+
+.se-pv-stage .se-overlap-collage {
+  width: 100%;
+}

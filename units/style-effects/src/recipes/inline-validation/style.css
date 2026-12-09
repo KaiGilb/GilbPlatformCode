@@ -1,0 +1,55 @@
+/* Inline Validation (whole app or one place). Class on the form. Fields: .se-inline-validation__field, then __msg and __ok. */
+.se-inline-validation {
+  --se-inline-validation-now: var(--se-inline-validation-when, on-blur);
+  --se-inline-validation-tone-now: var(--se-inline-validation-tone, calm);
+  --se-inline-validation-w: 1px;
+  display: grid;
+  gap: 4px;
+}
+
+.se-inline-validation__field {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px 10px;
+  border: var(--se-inline-validation-w, 1px) solid var(--lines, #d9d9d9);
+  border-radius: 10px;
+  background: var(--surface, #ffffff);
+  color: inherit;
+  font: inherit;
+}
+
+.se-inline-validation__msg,
+.se-inline-validation__ok {
+  display: none;
+  font-size: 12px;
+}
+
+/* The message and the tick come with a symbol, so colour is never the only sign. */
+.se-inline-validation__msg::before { content: "! "; font-weight: 700; }
+
+.se-inline-validation__field:is(:user-invalid, .se-inline-validation__field--bad) {
+  border-color: var(--danger, #c92a2a);
+  border-width: var(--se-inline-validation-w, 1px);
+}
+
+.se-inline-validation__field:is(:user-invalid, .se-inline-validation__field--bad) ~ .se-inline-validation__msg {
+  display: block;
+  color: var(--danger, #c92a2a);
+}
+
+.se-inline-validation__field:is(:user-valid, .se-inline-validation__field--good) ~ .se-inline-validation__ok {
+  display: block;
+  color: var(--success, #2f9e44);
+}
+
+@container style(--se-inline-validation-now: as-you-type) {
+  .se-inline-validation__field:invalid:not(:placeholder-shown) { border-color: var(--danger, #c92a2a); }
+  .se-inline-validation__field:invalid:not(:placeholder-shown) ~ .se-inline-validation__msg { display: block; color: var(--danger, #c92a2a); }
+  .se-inline-validation__field:valid:not(:placeholder-shown) ~ .se-inline-validation__ok { display: block; color: var(--success, #2f9e44); }
+}
+
+/* Strong: a thicker edge and a bold message. Calm: a thin edge and plain text. */
+@container style(--se-inline-validation-tone-now: strong) {
+  .se-inline-validation__field { --se-inline-validation-w: 2px; }
+  .se-inline-validation__msg { font-weight: 700; }
+}

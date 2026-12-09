@@ -1,0 +1,35 @@
+/* Container Cards (whole app or one place). Class on the box that measures itself; the card sits inside it. */
+.se-container-query-cards {
+  --se-container-query-cards-now: var(--se-container-query-cards-narrow, stack);
+  --se-container-query-cards-h: 112;
+  container-type: inline-size;
+}
+
+@container style(--se-container-query-cards-now: compact) {
+  .se-container-query-cards__card { --se-container-query-cards-h: 44; }
+}
+
+.se-container-query-cards__card {
+  display: flex;
+  flex-wrap: wrap;
+  overflow: hidden;
+  border: 1px solid var(--lines, #d9d9d9);
+  border-radius: 12px;
+  background: var(--surface, #ffffff);
+}
+
+/* The width test: with room the two parts sit side by side; without it they wrap. No fixed breakpoint, no media query. */
+.se-container-query-cards__card > * {
+  flex: 1 1 calc((var(--se-container-query-cards-switch-at, 400px) - 100%) * 999);
+  box-sizing: border-box;
+}
+
+.se-container-query-cards__media {
+  /* clamp() gives 1px when the box is narrow and 0 when it is wide; times the height in px (a plain number) */
+  min-height: calc(clamp(0px, (var(--se-container-query-cards-switch-at, 400px) - 100cqw) * 999, 1px) * var(--se-container-query-cards-h, 112));
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 35%, var(--surface, #ffffff));
+}
+
+.se-container-query-cards__body {
+  padding: 12px 14px;
+}

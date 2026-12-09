@@ -25,6 +25,12 @@ import { attach as attachLightbox } from "../recipes/lightbox/behavior.js";
 import { attach as attachTabs } from "../recipes/tabs/behavior.js";
 import { attach as attachCarousel } from "../recipes/carousel/behavior.js";
 import { attach as attachToast } from "../recipes/toast-notifications/behavior.js";
+import { useId } from "react";
+import { useCycle, useFit } from "./demoHooks";
+import "../recipes/container-query-cards/style.css";
+import "../recipes/subgrid-rows/style.css";
+import "../recipes/app-shell-sidebar/style.css";
+import "../recipes/overlap-collage/style.css";
 
 type Attach = (root: Element, options?: Record<string, unknown>) => () => void;
 
@@ -390,6 +396,122 @@ function toastNotifications(p: PreviewProps): ReactElement {
 /** A preview that uses hooks must be a component: the studio and the tests may call the function directly. */
 const comp = (C: (p: PreviewProps) => ReactElement) => (p: PreviewProps): ReactElement => <C {...p} />;
 
+/* ---------- the four new layout styles ---------- */
+/** A scene drawn at a fixed design width and shrunk to fit the frame, so a 400 px switch point can be shown in a small box. */
+function Fit({ width, children }: { width: number; children: (h: number) => React.ReactNode }): ReactElement {
+  const { ref, scale, height } = useFit(width);
+  return (
+    <div className="se-pv-layout-n-fit" ref={ref}>
+      <div className="se-pv-layout-n-fit__in" style={{ width, height, transform: `scale(${scale})` }}>
+        {children(height)}
+      </div>
+    </div>
+  );
+}
+
+function ContainerQueryCardsPv(p: PreviewProps): ReactElement {
+  const i = useCycle(2, 2600, p.reducedMotion, 1);
+  return (
+    <Frame id="container-query-cards" {...p}>
+      <Fit width={480}>
+        {() => (
+          <div className="se-container-query-cards se-pv-layout-n-cqbox" style={{ width: i === 0 ? 460 : 280 }}>
+            <div className="se-container-query-cards__card">
+              <div className="se-container-query-cards__media" />
+              <div className="se-container-query-cards__body">
+                <h3 className="se-pv-title">Plan your week</h3>
+                <p className="se-pv-text">Pick a day, add a task and see it here.</p>
+              </div>
+            </div>
+            <span className="se-pv-layout-n-cqnote">{i === 0 ? "a box 460 px wide" : "a box 280 px wide"}</span>
+          </div>
+        )}
+      </Fit>
+    </Frame>
+  );
+}
+
+const PLANS: readonly (readonly [string, string])[] = [
+  ["Free", "One person."],
+  ["Team", "Share plans with your team."],
+  ["Studio", "Every plan and file, and a monthly call."],
+];
+function SubgridRowsPv(p: PreviewProps): ReactElement {
+  const n = Number(p.values.columns ?? 3);
+  const cards = Array.from({ length: n }, (_, k) => PLANS[k % PLANS.length]!);
+  return (
+    <Frame id="subgrid-rows" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper se-pv-layout-n-top">
+        <div className="se-subgrid-rows">
+          {cards.map(([t, d], k) => (
+            <div key={k}>
+              <h3 className="se-pv-layout-n-h">{t}</h3>
+              <p className="se-pv-layout-n-p">{d}</p>
+              <button type="button" className="se-pv-button">
+                Choose
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function AppShellSidebarPv(p: PreviewProps): ReactElement {
+  const i = useCycle(2, 2800, p.reducedMotion, 0);
+  const uid = useId().replace(/:/g, "");
+  return (
+    <Frame id="app-shell-sidebar" {...p}>
+      <Fit width={600}>
+        {() => (
+          <div className="se-pv-layout-n-shellwrap" style={{ width: i === 0 ? 600 : 400 }}>
+            <div className="se-app-shell-sidebar" style={{ ["--se-app-shell-sidebar-fold-at" as string]: "480px" }}>
+              <div className="se-app-shell-sidebar__top">
+                <input type="checkbox" id={uid} className="se-app-shell-sidebar__toggle" aria-label="Menu" />
+                <label htmlFor={uid}>Menu</label>
+                <strong>My plans</strong>
+              </div>
+              <div className="se-app-shell-sidebar__body">
+                <nav className="se-app-shell-sidebar__side" aria-label="Main">
+                  {["Today", "Week", "Files"].map((n) => (
+                    <div key={n} className="se-pv-layout-n-navrow">
+                      <span aria-hidden="true">{n[0]}</span> {n}
+                    </div>
+                  ))}
+                </nav>
+                <main className="se-app-shell-sidebar__main">
+                  <h3 className="se-pv-title">Plan your week</h3>
+                  <p className="se-pv-text">Pick a day, add a task and see it here.</p>
+                </main>
+              </div>
+            </div>
+          </div>
+        )}
+      </Fit>
+    </Frame>
+  );
+}
+
+function OverlapCollagePv(p: PreviewProps): ReactElement {
+  const i = useCycle(4, 1500, p.reducedMotion, 3);
+  const on = (k: number) => (k === i ? " se-overlap-collage--on" : "");
+  return (
+    <Frame id="overlap-collage" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-overlap-collage">
+          <div className={`se-pv-layout-n-pic${on(0)}`} tabIndex={0} aria-label="Picture" />
+          <div className={`se-pv-layout-n-pic se-pv-layout-n-pic--b${on(1)}`} tabIndex={0} aria-label="Picture" />
+          <div className={`se-pv-layout-n-note${on(2)}`} tabIndex={0}>
+            <strong>Plan your week</strong>
+            <span>Pick a day.</span>
+          </div>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
 export const previews: PreviewMap = {
   masonry,
   "split-screen": splitScreen,
@@ -405,4 +527,8 @@ export const previews: PreviewMap = {
   accordion: comp(accordion),
   carousel: comp(carousel),
   "toast-notifications": comp(toastNotifications),
+  "container-query-cards": comp(ContainerQueryCardsPv),
+  "subgrid-rows": comp(SubgridRowsPv),
+  "app-shell-sidebar": comp(AppShellSidebarPv),
+  "overlap-collage": comp(OverlapCollagePv),
 };
