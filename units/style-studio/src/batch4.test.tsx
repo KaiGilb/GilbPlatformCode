@@ -157,7 +157,7 @@ describe("Fonts tab", () => {
   it("searches, filters by category, and renders each row in its own font", () => {
     render(<StyleStudio />);
     fireEvent.click(tab("Fonts"));
-    expect(rows().length).toBe(1 + 48); // Body slot, All: System Sans plus every catalogue font
+    expect(rows().length).toBe(1 + 48); // Headings slot, All: System Sans plus every catalogue font
     fireEvent.change(screen.getByLabelText("Search fonts"), { target: { value: "fraun" } });
     expect(rows().map((r) => r.dataset.font)).toEqual(["Fraunces"]);
     expect(rows()[0]!.style.fontFamily).toContain("Fraunces");

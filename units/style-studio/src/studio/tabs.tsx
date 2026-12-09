@@ -4,7 +4,7 @@ import { isSafeColor, validateStyleSheet, type StyleSheet } from "@kaigilb/gilbp
 import { parseColor, toHex } from "@kaigilb/gilbplatformcode-style-runtime";
 import type { Harmony } from "@kaigilb/gilbplatformcode-style-runtime";
 import { usePreviewVars } from "./Preview";
-import { FONT_CATALOGUE, FONT_CATEGORIES, FONT_PAIRINGS, GENERIC_FOR, SYSTEM_FONT, closestBundled, loadFontFamily, matchBundled, type FontCategory, type FontPairing, type FontRole } from "./fonts";
+import { FONT_CATALOGUE, FONT_CATEGORIES, FONT_PAIRINGS, GENERIC_FOR, SYSTEM_FONT, classifyFont, closestBundled, loadFontFamily, matchBundled, type FontCategory, type FontPairing, type FontRole } from "./fonts";
 import { ExtractError } from "./extractClient";
 import { processLogoFile, readFileText } from "./logo";
 import { type SavedIds, type StoreDeps } from "../save/styleStore";
@@ -361,6 +361,21 @@ export function normaliseWebAddress(raw: string): string {
   return v.replace(/^(https?:\/\/)(?:https?:\/\/)+/i, "$1");
 }
 
+const ROLE_LABEL: Record<FontRole, string> = { serif: "Headings", sans: "Body", mono: "Code" };
+const ROLE_ORDER: FontRole[] = ["serif", "sans", "mono"];
+
+/** What "Use these" sets: the first font found for each role, bundled as is or the closest bundled one. Used by both the button and the note, so they cannot disagree. */
+function websiteFontPlan(found: string[]): { role: FontRole; family: string; from?: string }[] {
+  const byRole: Partial<Record<FontRole, { role: FontRole; family: string; from?: string }>> = {};
+  for (const value of found) {
+    const m = matchBundled(value);
+    const role = m ? m.role : classifyFont(value);
+    if (byRole[role]) continue;
+    byRole[role] = m ? { role, family: m.family } : { role, family: closestBundled(value), from: value };
+  }
+  return ROLE_ORDER.flatMap((r) => (byRole[r] ? [byRole[r]!] : []));
+}
+
 export function WebsiteTab({ ctx }: { ctx: TabCtx }) {
   const { sheet, apply, harmony, extractFromUrl } = ctx;
   const uid = useId();
@@ -408,6 +423,8 @@ export function WebsiteTab({ ctx }: { ctx: TabCtx }) {
 
   const good = colors.filter((c) => c.ok);
   const rejected = [...colors, ...fonts].filter((c) => !c.ok);
+  const fontPlan = websiteFontPlan(fonts.filter((f) => f.ok).map((f) => f.value));
+  const fontPlanText = fontPlan.map((f) => `${ROLE_LABEL[f.role]} ${f.family}${f.from ? ` (closest to ${f.from})` : ""}`).join(" · ");
   const use = () => {
     const accent = assign.accent ?? good[0]?.value;
     if (!accent) return setErr("There is no usable colour to build from.");
@@ -423,6 +440,8 @@ export function WebsiteTab({ ctx }: { ctx: TabCtx }) {
       // The site's own colours, in the order found, feed the preview's chart row.
       if (good.length) next = { ...next, palette: { ...next.palette, extra: good.slice(0, 6).map((c) => c.value) } };
       if (radius !== undefined) next = { ...next, shape: { ...next.shape, radius } };
+      // The site's fonts, one per role; a role with no font found keeps the current font.
+      for (const f of fontPlan) next = { ...next, fonts: { ...next.fonts, [f.role]: { family: f.family, source: "bundled" } } };
       if (apply(next)) setErr("");
     } catch {
       setErr("Those colours could not be turned into a palette.");
@@ -496,18 +515,26 @@ export function WebsiteTab({ ctx }: { ctx: TabCtx }) {
                 </button>
               </li>
             ) : (
-              <li key={i} className="gs-chipui">
-                {f.value} (not bundled — closest: {closestBundled(f.value)})
+              <li key={i}>
+                <button
+                  type="button"
+                  className="gs-chipui"
+                  onClick={() => apply({ ...sheet, fonts: { ...sheet.fonts, [classifyFont(f.value)]: { family: closestBundled(f.value), source: "bundled" } } })}
+                >
+                  Use {closestBundled(f.value)} for {f.value}
+                </button>
               </li>
             );
           })}
         </ul>
       ) : null}
+      {fontPlan.length ? <p className="gs-note">Use these sets: {fontPlanText}</p> : null}
       <label>
         <input type="checkbox" checked={rights} onChange={(e) => setRights(e.target.checked)} /> I have the right to use this brand
       </label>
+      {!rights && good.length > 0 ? <p className="gs-note" id={`${uid}-why`}>Tick "I have the right to use this brand" to use these.</p> : null}
       <div>
-        <button type="button" className={`${BTN} gs-primary`} disabled={!rights || good.length === 0} onClick={use}>
+        <button type="button" className={`${BTN} gs-primary`} disabled={!rights || good.length === 0} aria-describedby={!rights && good.length > 0 ? `${uid}-why` : undefined} onClick={use}>
           Use these
         </button>
       </div>
@@ -520,8 +547,8 @@ const RATIOS = [1.125, 1.2, 1.25, 1.333, 1.5];
 
 type Slot = "body" | "heading" | "code";
 const SLOTS: { id: Slot; role: FontRole; label: string }[] = [
-  { id: "body", role: "sans", label: "Body" },
   { id: "heading", role: "serif", label: "Headings" },
+  { id: "body", role: "sans", label: "Body" },
   { id: "code", role: "mono", label: "Code" },
 ];
 
@@ -566,7 +593,7 @@ function FontRow({ font, system, selected, onPick }: { font: { family: string; c
 export function FontsTab({ ctx }: { ctx: TabCtx }) {
   const { sheet, apply } = ctx;
   const uid = useId();
-  const [slot, setSlot] = useState<Slot>("body");
+  const [slot, setSlot] = useState<Slot>("heading");
   const [cat, setCat] = useState<FontCategory | "all">("all");
   const [q, setQ] = useState("");
   const active = SLOTS.find((x) => x.id === slot)!;

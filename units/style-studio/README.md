@@ -17,6 +17,8 @@ A developer tool. Not loaded by the app at runtime; the app takes style-runtime.
 - `saveStyle`, which writes the sheet into the app's resource vault as three typed records (palette, brand kit, style sheet) and makes them public-read, so the app can load its style at start without signing in.
 - `ThemeToggle` (a light/dark button; it now lives in `style-runtime/react` and is re-exported here), `ActionRow` (a Mac-order button row with spec objects; `ActionRowSlots` is `style-runtime/react`'s slot-based row, which an app should use), the palette catalogues, and, re-exported from `style-runtime` (where they live, so an app that only applies its style never takes the Studio), the vault reader `loadStyleFromVault`, `makeVaultFetchRemote` and `recordsToSheet`.
 
+On From website, "Use these" sets the colours, the radius and the fonts the site uses (Headings, Body, Code; the closest bundled font when the site's is not bundled), once "I have the right to use this brand" is ticked. The Fonts tab slots read Headings, Body, Code. (0.4.3)
+
 The Studio has a Background selector (left of the Light/Dark button) and a "Many colours" tab. The background is chosen apart from the palette, so a palette changes accent and hues only. In "Many colours" you type every colour and none is changed; the Save tab's contrast check shows any pair that fails. (0.3.0)
 
 A site that refuses the read (the server answers 502 `site_status` 401, 403 or 429, or `site_refused`) shows "This site does not allow its style to be read. Try another site."; `site_unreachable` shows "The site could not be reached." (0.3.1)
