@@ -19,6 +19,8 @@ A developer tool. Not loaded by the app at runtime; the app takes style-runtime.
 
 On From website, "Use these" sets the colours, the radius and the fonts the site uses (Headings, Body, Code; the closest bundled font when the site's is not bundled), once "I have the right to use this brand" is ticked. The Fonts tab slots read Headings, Body, Code. (0.4.3)
 
+Check & export judges the accent used as text (links, outline buttons, active tabs) at 4.5:1 on paper, and on surface when it differs, in light and dark. When it fails, one line names the ratio ("Accent as text: 3.0:1, needs 4.5:1") and the button "Make it readable" moves only the accent, as little as needed, through the normal apply path. It is advisory: Save is not switched off by it. (0.4.4)
+
 The Studio has a Background selector (left of the Light/Dark button) and a "Many colours" tab. The background is chosen apart from the palette, so a palette changes accent and hues only. In "Many colours" you type every colour and none is changed; the Save tab's contrast check shows any pair that fails. (0.3.0)
 
 A site that refuses the read (the server answers 502 `site_status` 401, 403 or 429, or `site_refused`) shows "This site does not allow its style to be read. Try another site."; `site_unreachable` shows "The site could not be reached." (0.3.1)
