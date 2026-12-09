@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { ReactElement } from "react";
 import type { PreviewMap, PreviewProps } from "../types";
 import { Frame } from "./Frame";
@@ -14,6 +15,13 @@ import "../recipes/duotone/style.css";
 import "../recipes/minimal-swiss/style.css";
 import "../recipes/dot-grid-background/style.css";
 import "../recipes/dark-mode-switch/style.css";
+import "./previews-visual.css";
+import "../recipes/corner-shapes/style.css";
+import "../recipes/paper-texture/style.css";
+import "../recipes/pixel-ui/style.css";
+import "../recipes/terminal-crt/style.css";
+import "../recipes/soft-keycaps/style.css";
+import "../recipes/sticker-look/style.css";
 
 /** The same small piece of text on every scene, so the eye compares the styles and not the words. */
 function Copy({ title = "Plan your week", button = "Add task" }: { title?: string; button?: string }) {
@@ -257,6 +265,112 @@ function darkModeSwitch(p: PreviewProps): ReactElement {
   );
 }
 
+function cornerShapes(p: PreviewProps): ReactElement {
+  return (
+    <Frame id="corner-shapes" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-corner-shapes">
+          <div className="se-pv-visual-card se-corner-shapes__item">
+            <span className="se-pv-eyebrow">This week</span>
+            <h3 className="se-pv-title">Plan your week</h3>
+            <p className="se-pv-text">Pick a day, add a task and see it here.</p>
+            <button type="button" className="se-pv-button se-corner-shapes__item">
+              Add task
+            </button>
+          </div>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function paperTexture(p: PreviewProps): ReactElement {
+  return (
+    <Frame id="paper-texture" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-pv-visual-card se-pv-visual-card--sq se-paper-texture">
+          <Copy />
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function pixelUi(p: PreviewProps): ReactElement {
+  return (
+    <Frame id="pixel-ui" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-pixel-ui se-pv-visual-pixel">
+          <div className="se-pixel-ui__item">
+            <span className="se-pv-eyebrow">This week</span>
+            <h3 className="se-pv-title">Plan your week</h3>
+            <p className="se-pv-text">Pick a day, add a task and see it here.</p>
+          </div>
+          <button type="button" className="se-pixel-ui__item se-pixel-ui__item--accent se-pv-visual-pixelbtn">
+            Add task
+          </button>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function terminalCrt(p: PreviewProps): ReactElement {
+  return (
+    <Frame id="terminal-crt" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-terminal-crt se-pv-visual-term">
+          <p className="se-terminal-crt__text">&gt; Plan your week</p>
+          <p className="se-terminal-crt__text">Pick a day, add a task</p>
+          <p className="se-terminal-crt__text">and see it here.</p>
+          <p className="se-terminal-crt__text">[ Add task ]_</p>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function SoftKeycaps(p: PreviewProps): ReactElement {
+  const [down, setDown] = useState(false);
+  useEffect(() => {
+    if (p.reducedMotion) return;
+    const t = setInterval(() => setDown((d) => !d), 1400);
+    return () => clearInterval(t);
+  }, [p.reducedMotion]);
+  return (
+    <Frame id="soft-keycaps" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-pv-visual-keys">
+          <button type="button" className="se-soft-keycaps" aria-pressed={down} onClick={() => setDown((d) => !d)}>
+            Add task
+          </button>
+          <button type="button" className="se-soft-keycaps">
+            Done
+          </button>
+          <button type="button" className="se-soft-keycaps">
+            Undo
+          </button>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function stickerLook(p: PreviewProps): ReactElement {
+  return (
+    <Frame id="sticker-look" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-pv-visual-stickers">
+          <span className="se-sticker-look">New</span>
+          <span className="se-sticker-look se-pv-visual-sticker--b">This week</span>
+          <span className="se-sticker-look se-pv-visual-sticker--c">Add task</span>
+          <span className="se-sticker-look se-pv-visual-sticker--d">6 d streak</span>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
 export const previews: PreviewMap = {
   "bento-grid": bento,
   glassmorphism,
@@ -271,4 +385,10 @@ export const previews: PreviewMap = {
   "minimal-swiss": minimalSwiss,
   "dot-grid-background": dotGrid,
   "dark-mode-switch": darkModeSwitch,
+  "corner-shapes": cornerShapes,
+  "paper-texture": paperTexture,
+  "pixel-ui": pixelUi,
+  "terminal-crt": terminalCrt,
+  "soft-keycaps": (p) => <SoftKeycaps {...p} />,
+  "sticker-look": stickerLook,
 };

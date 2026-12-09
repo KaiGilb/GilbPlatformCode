@@ -1,0 +1,26 @@
+/* Scanlines (one place, or the whole app on <body>).
+   Class on a block. Thin dark lines run across it, like an old screen. They sit on top and let clicks through. */
+.se-scanlines {
+  position: relative;
+  isolation: isolate;
+}
+
+.se-scanlines::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--se-scanlines-line, #000000) var(--se-scanlines-strength, 20%), transparent) 0,
+    color-mix(in srgb, var(--se-scanlines-line, #000000) var(--se-scanlines-strength, 20%), transparent) 1px,
+    transparent 1px,
+    transparent var(--se-scanlines-spacing, 4px)
+  );
+}
+
+body.se-scanlines::after {
+  position: fixed;
+  z-index: 9999;
+}

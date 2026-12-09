@@ -1,0 +1,34 @@
+/* Soft Keycaps (whole app or one place).
+   Class on a button. It looks like a physical key: a lit top and a dark edge below. It dips when pressed (or when aria-pressed="true"). */
+.se-soft-keycaps {
+  --se-soft-keycaps-d: var(--se-soft-keycaps-depth, 5px);
+  --se-soft-keycaps-edge: color-mix(in srgb, var(--se-soft-keycaps-key, #3b5bdb) 58%, var(--se-soft-keycaps-shade, #000000));
+  display: inline-block;
+  margin-block-end: var(--se-soft-keycaps-d);
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 10px;
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--se-soft-keycaps-key, #3b5bdb) 80%, var(--se-soft-keycaps-light, #ffffff)), var(--se-soft-keycaps-key, #3b5bdb));
+    color: var(--se-soft-keycaps-ink, #ffffff);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--se-soft-keycaps-light, #ffffff) 55%, transparent),
+    0 var(--se-soft-keycaps-d) 0 var(--se-soft-keycaps-edge),
+    0 calc(var(--se-soft-keycaps-d) + 3px) 8px color-mix(in srgb, var(--se-soft-keycaps-shade, #000000) 28%, transparent);
+  transition: transform 90ms ease, box-shadow 90ms ease;
+}
+
+.se-soft-keycaps:active,
+.se-soft-keycaps[aria-pressed="true"] {
+  transform: translateY(calc(var(--se-soft-keycaps-d) - 1px));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--se-soft-keycaps-light, #ffffff) 35%, transparent),
+    0 1px 0 var(--se-soft-keycaps-edge),
+    0 2px 4px color-mix(in srgb, var(--se-soft-keycaps-shade, #000000) 28%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-soft-keycaps { transition: none; }
+}

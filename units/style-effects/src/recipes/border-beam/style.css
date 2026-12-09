@@ -1,0 +1,40 @@
+/* Border Beam (one place: one featured card).
+   Class on a card. A bright spot runs round its border. Where @property is missing the beam stays still on the border. */
+@property --se-border-beam-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+.se-border-beam {
+  position: relative;
+}
+
+.se-border-beam::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  padding: var(--se-border-beam-width, 2px);
+  border-radius: inherit;
+  pointer-events: none;
+  background: conic-gradient(
+    from var(--se-border-beam-angle),
+    transparent 0 60%,
+    color-mix(in srgb, var(--se-border-beam-beam, #7c9cff) 35%, transparent) 78%,
+    var(--se-border-beam-beam, #7c9cff) 94%,
+    transparent 100%
+  );
+  -webkit-mask: linear-gradient(var(--ink, #000000) 0 0) content-box, linear-gradient(var(--ink, #000000) 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  animation: se-border-beam-spin var(--se-border-beam-speed, 6s) linear infinite;
+}
+
+@keyframes se-border-beam-spin {
+  to { --se-border-beam-angle: 360deg; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-border-beam::before { animation: none; }
+}

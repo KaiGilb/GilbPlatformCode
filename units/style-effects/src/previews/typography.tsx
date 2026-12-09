@@ -18,6 +18,12 @@ import "../recipes/glitch/style.css";
 import "../recipes/fluid-type-scale/style.css";
 import "../recipes/highlight-marker/style.css";
 import "./previews-typography.css";
+import "../recipes/balanced-text/style.css";
+import "../recipes/drop-cap/style.css";
+import "../recipes/odometer/style.css";
+import "../recipes/pull-quote/style.css";
+import "../recipes/wavy-underline/style.css";
+import { attach as attachOdometer } from "../recipes/odometer/behavior.js";
 
 /** The live previews of the "typography" category, keyed by style id. See src/recipes/RECIPE-GUIDE.md. */
 
@@ -297,6 +303,111 @@ function marker(p: PreviewProps): ReactElement {
   );
 }
 
+function balancedText(p: PreviewProps): ReactElement {
+  return (
+    <Frame id="balanced-text" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-pv-typography-split">
+          <div>
+            <span className="se-pv-eyebrow">Plain</span>
+            <h3 className="se-pv-title se-pv-typography-small">Plan your week and keep every task on track</h3>
+            <p className="se-pv-text">Pick a day, add a task and see it here.</p>
+          </div>
+          <div className="se-balanced-text">
+            <span className="se-pv-eyebrow">Balanced</span>
+            <h3 className="se-pv-title se-pv-typography-small">Plan your week and keep every task on track</h3>
+            <p className="se-pv-text">Pick a day, add a task and see it here.</p>
+          </div>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function dropCap(p: PreviewProps): ReactElement {
+  return (
+    <Frame id="drop-cap" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-pv-typography-block">
+          <p className="se-pv-text se-pv-typography-lead se-drop-cap">Pick a day, add a task and see it here. A calm week starts with one small plan, written down.</p>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function Odometer(p: PreviewProps): ReactElement {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = box.current;
+    if (!el || p.reducedMotion) return;
+    const detach = attachOdometer(el);
+    const sets = [["1,240", "$48.20"], ["1,285", "$51.75"], ["1,372", "$49.10"]];
+    let i = 0;
+    const t = setInterval(() => {
+      i = (i + 1) % sets.length;
+      el.querySelectorAll("[data-odometer]").forEach((n, k) => n.setAttribute("data-odometer", sets[i]![k]!));
+    }, 2200);
+    return () => {
+      clearInterval(t);
+      detach();
+    };
+  }, [p.reducedMotion]);
+  return (
+    <Frame id="odometer" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-pv-typography-figures" ref={box}>
+          <div>
+            <strong className="se-odometer se-pv-typography-num" data-odometer="1,240">
+              1,240
+            </strong>
+            <span className="se-pv-eyebrow">Tasks</span>
+          </div>
+          <div>
+            <strong className="se-odometer se-pv-typography-num" data-odometer="$48.20">
+              $48.20
+            </strong>
+            <span className="se-pv-eyebrow">Price</span>
+          </div>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function pullQuote(p: PreviewProps): ReactElement {
+  return (
+    <Frame id="pull-quote" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-pv-typography-article">
+          <span className="se-pv-line" />
+          <span className="se-pv-line se-pv-line--short" />
+          <figure className="se-pull-quote">
+            <blockquote className="se-pull-quote__text">Plan the week, then enjoy it.</blockquote>
+          </figure>
+          <span className="se-pv-line" />
+          <span className="se-pv-line se-pv-line--short" />
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function wavyUnderline(p: PreviewProps): ReactElement {
+  return (
+    <Frame id="wavy-underline" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-pv-typography-block">
+          <span className="se-pv-eyebrow">This week</span>
+          <p className="se-pv-text se-pv-typography-lead">
+            Pick a day, <span className="se-wavy-underline">add a task</span> and see it here.
+          </p>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
 export const previews: PreviewMap = {
   kinetic,
   typewriter,
@@ -310,4 +421,9 @@ export const previews: PreviewMap = {
   glitch,
   "fluid-type-scale": fluid,
   "highlight-marker": marker,
+  "balanced-text": balancedText,
+  "drop-cap": dropCap,
+  odometer: (p) => <Odometer {...p} />,
+  "pull-quote": pullQuote,
+  "wavy-underline": wavyUnderline,
 };

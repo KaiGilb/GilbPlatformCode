@@ -1,0 +1,29 @@
+/* Theme Reveal (whole app).
+   Put se-theme-reveal-transition on the element that holds the toggle button (se-theme-reveal-transition__toggle), then call attach() from behavior.js.
+   The script runs the theme change inside a view transition and adds one class to <html> while it runs; these rules shape that transition.
+   Browsers without view transitions switch the theme at once. */
+.se-theme-reveal-transition {
+  --se-theme-reveal-transition-now: var(--se-theme-reveal-transition-shape, circle);
+  --se-theme-reveal-transition-time: var(--se-theme-reveal-transition-duration, 500ms);
+}
+
+.se-theme-reveal-transition__toggle {
+  cursor: pointer;
+}
+
+html.se-theme-reveal-transition--wipe::view-transition-old(root),
+html.se-theme-reveal-transition--wipe::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+html.se-theme-reveal-transition--fade::view-transition-group(root) {
+  animation-duration: var(--se-theme-reveal-transition-time, 500ms);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.se-theme-reveal-transition--wipe::view-transition-group(root),
+  html.se-theme-reveal-transition--fade::view-transition-group(root) {
+    animation: none;
+  }
+}

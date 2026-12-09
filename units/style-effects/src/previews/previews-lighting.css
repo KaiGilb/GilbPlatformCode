@@ -133,3 +133,22 @@
 }
 
 .se-pv-lighting-skel--short { width: 60%; }
+
+/* Scanlines: a picture with a title over it. */
+.se-pv-lighting-hero {
+  position: relative;
+  width: min(100%, 300px);
+  height: 130px;
+  overflow: hidden;
+  border-radius: 12px;
+}
+
+.se-pv-lighting-hero .se-pv-picture { position: absolute; inset: 0; }
+
+.se-pv-lighting-hero-title {
+  position: absolute;
+  inset-inline-start: 14px;
+  inset-block-end: 8px;
+  margin: 0;
+  color: var(--on-accent, #ffffff);
+}

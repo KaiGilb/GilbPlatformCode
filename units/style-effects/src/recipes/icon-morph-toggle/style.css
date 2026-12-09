@@ -1,0 +1,71 @@
+/* Icon Morph Toggle (one place: a toggle button).
+   <button class="se-icon-morph-toggle" aria-pressed="false" aria-label="Menu"><span class="se-icon-morph-toggle__icon"><i class="se-icon-morph-toggle__a"></i><i class="se-icon-morph-toggle__b"></i><i class="se-icon-morph-toggle__c"></i></span></button>.
+   Set aria-pressed (or aria-expanded) to "true" and the icon bends into its second form. */
+.se-icon-morph-toggle {
+  --se-icon-morph-toggle-now: var(--se-icon-morph-toggle-icon, menu-close);
+  --se-icon-morph-toggle-time: var(--se-icon-morph-toggle-duration, 250ms);
+  display: inline-grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.se-icon-morph-toggle__icon {
+  position: relative;
+  width: 20px;
+  height: 20px;
+}
+
+.se-icon-morph-toggle__a,
+.se-icon-morph-toggle__b,
+.se-icon-morph-toggle__c {
+  position: absolute;
+  left: 0;
+  width: 20px;
+  height: 2px;
+  border-radius: 1px;
+  background: currentColor;
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%);
+  opacity: var(--se-icon-morph-toggle-o, 1);
+  transform: translateY(var(--se-icon-morph-toggle-y, 0px)) rotate(var(--se-icon-morph-toggle-r, 0deg));
+  transition: transform var(--se-icon-morph-toggle-time) ease, opacity var(--se-icon-morph-toggle-time) ease, left var(--se-icon-morph-toggle-time) ease, width var(--se-icon-morph-toggle-time) ease, clip-path var(--se-icon-morph-toggle-time) ease;
+}
+
+.se-icon-morph-toggle__a { top: 4px; }
+.se-icon-morph-toggle__b { top: 9px; }
+.se-icon-morph-toggle__c { top: 14px; }
+
+.se-icon-morph-toggle:is([aria-pressed="true"], [aria-expanded="true"]) .se-icon-morph-toggle__a { --se-icon-morph-toggle-y: 5px; --se-icon-morph-toggle-r: 45deg; }
+.se-icon-morph-toggle:is([aria-pressed="true"], [aria-expanded="true"]) .se-icon-morph-toggle__b { --se-icon-morph-toggle-o: 0; }
+.se-icon-morph-toggle:is([aria-pressed="true"], [aria-expanded="true"]) .se-icon-morph-toggle__c { --se-icon-morph-toggle-y: -5px; --se-icon-morph-toggle-r: -45deg; }
+
+@container style(--se-icon-morph-toggle-now: plus-minus) {
+  .se-icon-morph-toggle__a { top: 9px; }
+  .se-icon-morph-toggle__b { --se-icon-morph-toggle-r: 90deg; }
+  .se-icon-morph-toggle__c { --se-icon-morph-toggle-o: 0; }
+  .se-icon-morph-toggle:is([aria-pressed="true"], [aria-expanded="true"]) .se-icon-morph-toggle__a { --se-icon-morph-toggle-y: 0px; --se-icon-morph-toggle-r: 0deg; }
+  .se-icon-morph-toggle:is([aria-pressed="true"], [aria-expanded="true"]) .se-icon-morph-toggle__b { --se-icon-morph-toggle-o: 1; --se-icon-morph-toggle-r: 0deg; }
+  .se-icon-morph-toggle:is([aria-pressed="true"], [aria-expanded="true"]) .se-icon-morph-toggle__c { --se-icon-morph-toggle-y: 0px; --se-icon-morph-toggle-r: 0deg; --se-icon-morph-toggle-o: 0; }
+}
+
+@container style(--se-icon-morph-toggle-now: play-pause) {
+  .se-icon-morph-toggle__a, .se-icon-morph-toggle__b { top: 2px; height: 16px; border-radius: 0; }
+  .se-icon-morph-toggle__a { left: 3px; width: 7px; clip-path: polygon(0 0, 100% 25%, 100% 75%, 0 100%); }
+  .se-icon-morph-toggle__b { left: 10px; width: 7px; clip-path: polygon(0 25%, 100% 50%, 100% 50%, 0 75%); }
+  .se-icon-morph-toggle__c { --se-icon-morph-toggle-o: 0; }
+  .se-icon-morph-toggle:is([aria-pressed="true"], [aria-expanded="true"]) .se-icon-morph-toggle__a { --se-icon-morph-toggle-y: 0px; --se-icon-morph-toggle-r: 0deg; left: 4px; width: 4px; clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%); }
+  .se-icon-morph-toggle:is([aria-pressed="true"], [aria-expanded="true"]) .se-icon-morph-toggle__b { --se-icon-morph-toggle-o: 1; left: 12px; width: 4px; clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%); }
+  .se-icon-morph-toggle:is([aria-pressed="true"], [aria-expanded="true"]) .se-icon-morph-toggle__c { --se-icon-morph-toggle-y: 0px; --se-icon-morph-toggle-r: 0deg; --se-icon-morph-toggle-o: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-icon-morph-toggle__a,
+  .se-icon-morph-toggle__b,
+  .se-icon-morph-toggle__c { transition: none; }
+}

@@ -209,3 +209,119 @@
 @keyframes se-pv-animation-slide {
   to { transform: translateX(84px); }
 }
+
+/* Theme reveal: a scene that swaps between the paper and ink tokens. */
+.se-pv-animation-theme {
+  display: grid;
+  flex: 1 1 auto;
+  place-content: center;
+  justify-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 16px;
+  background: var(--paper, #ffffff);
+  color: var(--ink, #1a1a1a);
+}
+
+.se-pv-animation-theme[data-mode="dark"] {
+  background: var(--ink, #1a1a1a);
+  color: var(--paper, #ffffff);
+}
+
+.se-pv-animation-theme .se-pv-title { margin-bottom: 8px; }
+
+/* Entry from nothing: a button and the menu that opens under it. */
+.se-pv-animation-menu { display: grid; gap: 8px; justify-items: start; }
+
+.se-pv-animation-panel {
+  display: grid;
+  gap: 4px;
+  min-width: 150px;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 35%, transparent);
+  border-radius: 10px;
+  background: var(--surface, #ffffff);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* Shake on error. */
+.se-pv-animation-form { display: grid; gap: 6px; width: min(100%, 240px); }
+
+.se-pv-animation-input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 45%, transparent);
+  border-radius: 8px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+  font: inherit;
+}
+
+.se-pv-animation-error { margin: 0; min-height: 1.4em; font-size: 12px; font-weight: 600; }
+
+.se-pv-animation-error[hidden] { display: block; visibility: hidden; }
+
+/* Pulse ping. */
+.se-pv-animation-live { display: flex; align-items: center; gap: 36px; }
+
+.se-pv-animation-livelabel { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; }
+
+/* Line draw. */
+.se-pv-animation-draw { display: grid; justify-items: center; gap: 4px; }
+
+/* Icon morph. */
+.se-pv-animation-iconbox {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 18px 8px 8px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 35%, transparent);
+  border-radius: 12px;
+  background: var(--surface, #ffffff);
+}
+
+.se-pv-animation-iconbox .se-pv-text { margin: 0; font-weight: 600; }
+
+/* Auto height. */
+.se-pv-animation-details {
+  width: min(100%, 250px);
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 35%, transparent);
+  border-radius: 10px;
+  background: var(--surface, #ffffff);
+}
+
+.se-pv-animation-details summary { padding: 10px 14px; font-weight: 700; cursor: pointer; }
+
+.se-pv-animation-detailsbody { padding: 0 14px 10px; font-size: 13px; }
+
+.se-pv-animation-detailsbody p { margin: 0 0 4px; }
+
+/* Theme reveal: a dark copy of the scene is wiped in by the loop. */
+.se-pv-animation-theme { position: relative; overflow: hidden; }
+
+.se-pv-animation-themeghost {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 6px;
+  padding: 16px;
+  background: var(--ink, #1a1a1a);
+  color: var(--paper, #ffffff);
+  pointer-events: none;
+  clip-path: circle(0% at 50% 82%);
+  animation: se-pv-animation-wipe 6s ease-in-out infinite;
+}
+
+.se-pv-animation-themeghost .se-pv-title { margin-bottom: 8px; }
+
+.se-pv-animation-theme[data-mode="dark"] .se-pv-animation-themeghost { display: none; }
+
+@keyframes se-pv-animation-wipe {
+  0%, 10% { clip-path: circle(0% at 50% 82%); }
+  40%, 62% { clip-path: circle(150% at 50% 82%); }
+  92%, 100% { clip-path: circle(0% at 50% 82%); }
+}

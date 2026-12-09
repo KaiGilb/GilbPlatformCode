@@ -1,0 +1,20 @@
+/* Sticker Look (one place: badges, labels, avatars).
+   Class on each badge. A thick white outline, a light shadow and a small tilt; every second sticker leans the other way. */
+.se-sticker-look {
+  display: inline-block;
+  box-sizing: border-box;
+  padding: 5px 12px;
+  border: var(--se-sticker-look-outline, 5px) solid var(--se-sticker-look-edge, #ffffff);
+  border-radius: 14px;
+  background: var(--accent, #3b5bdb);
+  color: var(--on-accent, #ffffff);
+  font-weight: 700;
+  box-shadow:
+    0 2px 0 color-mix(in srgb, var(--se-sticker-look-shade, #000000) 18%, transparent),
+    0 5px 10px color-mix(in srgb, var(--se-sticker-look-shade, #000000) 28%, transparent);
+  transform: rotate(var(--se-sticker-look-tilt, 3deg));
+}
+
+.se-sticker-look:nth-child(even) {
+  transform: rotate(calc(var(--se-sticker-look-tilt, 3deg) * -1));
+}

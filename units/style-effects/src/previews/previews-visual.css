@@ -1,0 +1,29 @@
+/* Previews of the visual category. Only this category's scene classes (se-pv-visual-*) go here.
+   The older Visual scenes keep their classes in previews.css. */
+.se-pv-visual-card {
+  box-sizing: border-box;
+  width: min(100%, 250px);
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 30%, transparent);
+  background: var(--surface, #ffffff);
+}
+
+.se-pv-visual-card--sq { border-radius: 6px; }
+
+.se-pv-visual-card .se-pv-text { margin-bottom: 10px; }
+
+.se-pv-visual-pixel { display: grid; gap: 6px; justify-items: start; width: min(100%, 250px); }
+
+.se-pv-visual-pixel .se-pixel-ui__item:first-child { width: calc(100% - 20px); box-sizing: border-box; }
+
+.se-pv-visual-pixelbtn { font-size: 13px; cursor: default; }
+
+.se-pv-visual-term { width: min(100%, 270px); font-size: 13px; line-height: 1.5; }
+
+.se-pv-visual-keys { display: flex; flex-wrap: wrap; gap: 14px; justify-content: center; }
+
+.se-pv-visual-stickers { display: flex; flex-wrap: wrap; gap: 8px 6px; justify-content: center; max-width: 250px; }
+
+.se-pv-visual-sticker--b { background: color-mix(in srgb, var(--accent, #3b5bdb) 35%, var(--ink, #1a1a1a)); }
+.se-pv-visual-sticker--c { background: var(--ink, #1a1a1a); color: var(--paper, #ffffff); }
+.se-pv-visual-sticker--d { background: color-mix(in srgb, var(--accent, #3b5bdb) 55%, var(--surface, #ffffff)); color: var(--ink, #1a1a1a); }

@@ -1,0 +1,51 @@
+/* Entry From Nothing (whole app or one place).
+   Put se-starting-style-entry on the parent of the things that appear (a menu, a dialog, a list). Its direct children fade and move in
+   when they are added or un-hidden, and out again when they get [hidden] or close. Browsers without @starting-style just show and hide them. */
+.se-starting-style-entry {
+  --se-starting-style-entry-now: var(--se-starting-style-entry-from, below);
+  --se-starting-style-entry-time: var(--se-starting-style-entry-duration, 250ms);
+}
+
+@supports (transition-behavior: allow-discrete) {
+  .se-starting-style-entry > * {
+    --se-starting-style-entry-dy: 12px;
+    --se-starting-style-entry-zoom: 1;
+    transition:
+      opacity var(--se-starting-style-entry-time) ease,
+      translate var(--se-starting-style-entry-time) ease,
+      scale var(--se-starting-style-entry-time) ease,
+      display var(--se-starting-style-entry-time) allow-discrete,
+      overlay var(--se-starting-style-entry-time) allow-discrete;
+  }
+
+  @container style(--se-starting-style-entry-now: above) {
+    .se-starting-style-entry > * { --se-starting-style-entry-dy: -12px; }
+  }
+
+  @container style(--se-starting-style-entry-now: scale) {
+    .se-starting-style-entry > * {
+      --se-starting-style-entry-dy: 0px;
+      --se-starting-style-entry-zoom: 0.92;
+    }
+  }
+
+  .se-starting-style-entry > [hidden],
+  .se-starting-style-entry > :is([popover], dialog):not(:popover-open, [open]) {
+    display: none;
+    opacity: 0;
+    translate: 0 var(--se-starting-style-entry-dy);
+    scale: var(--se-starting-style-entry-zoom);
+  }
+
+  @starting-style {
+    .se-starting-style-entry > * {
+      opacity: 0;
+      translate: 0 var(--se-starting-style-entry-dy);
+      scale: var(--se-starting-style-entry-zoom);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-starting-style-entry > * { transition: none; }
+}

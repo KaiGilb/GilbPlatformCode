@@ -31,3 +31,13 @@
 .se-pv-typography-reset { margin: 0 0 4px; font-weight: 700; }
 
 .se-pv-typography-ladder p.se-pv-typography-reset { font-weight: 400; }
+
+/* Balanced text: plain on the left, balanced on the right. */
+.se-pv-typography-split { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; width: 100%; }
+
+.se-pv-typography-small { font-size: 16px; }
+
+.se-pv-typography-split .se-pv-text { font-size: 12px; }
+
+/* Pull quote: grey lines stand for the paragraphs around it. */
+.se-pv-typography-article { display: flex; flex-direction: column; gap: 9px; width: min(100%, 290px); padding-inline-start: 16px; }

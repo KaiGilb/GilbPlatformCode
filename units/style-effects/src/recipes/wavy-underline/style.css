@@ -1,0 +1,10 @@
+/* Wavy Underline (one place: a few words).
+   <span class="se-wavy-underline">words</span>. A wavy line under the words, with its own colour, thickness and gap. */
+.se-wavy-underline {
+  text-decoration-line: underline;
+  text-decoration-style: wavy;
+  text-decoration-color: var(--se-wavy-underline-line, #e03131);
+  text-decoration-thickness: var(--se-wavy-underline-thickness, 2px);
+  text-underline-offset: var(--se-wavy-underline-offset, 4px);
+  text-decoration-skip-ink: none;
+}
