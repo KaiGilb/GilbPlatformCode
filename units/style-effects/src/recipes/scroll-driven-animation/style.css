@@ -1,0 +1,29 @@
+/* Scroll-driven Animation (one place). Class on the element; it turns and grows as it crosses the screen. Needs no script. */
+@supports (animation-timeline: view()) {
+  .se-scroll-driven-animation {
+    animation: se-scroll-driven-animation-turn linear both;
+    animation-timeline: view();
+    animation-range: cover 0% cover 100%;
+  }
+}
+
+@keyframes se-scroll-driven-animation-turn {
+  0% {
+    transform: scale(0.6) rotate(-12deg);
+    opacity: 0.3;
+  }
+  50% {
+    transform: scale(1) rotate(0deg);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(0.6) rotate(12deg);
+    opacity: 0.3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-scroll-driven-animation {
+    animation: none;
+  }
+}

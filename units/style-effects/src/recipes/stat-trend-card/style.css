@@ -1,0 +1,53 @@
+/* Stat Trend Card (one place). Class on the card. Parts: __label, __value, __delta (add --up or --down to __delta).
+   The delta shows a symbol and the percent, so colour is never the only signal. */
+.se-stat-trend-card {
+  display: grid;
+  gap: 4px;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 60%, transparent);
+  border-radius: 12px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+  --se-stat-trend-card-a: var(--se-stat-trend-card-arrow, triangle);
+  --se-stat-trend-card-t: var(--se-stat-trend-card-tone, colour);
+}
+
+.se-stat-trend-card__label {
+  font-size: 12px;
+  font-weight: 600;
+  opacity: 0.7;
+}
+
+.se-stat-trend-card__value {
+  font-size: 28px;
+  line-height: 1.1;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.se-stat-trend-card__delta {
+  --se-stat-trend-card-c: var(--ink, #1a1a1a);
+  justify-self: start;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--se-stat-trend-card-c);
+  background: color-mix(in srgb, var(--se-stat-trend-card-c) 12%, transparent);
+}
+
+.se-stat-trend-card__delta--up { --se-stat-trend-card-c: var(--positive, #1f8a4d); }
+.se-stat-trend-card__delta--down { --se-stat-trend-card-c: var(--negative, #c23b3b); }
+
+.se-stat-trend-card__delta--up::before { content: "\25B2\00a0"; }
+.se-stat-trend-card__delta--down::before { content: "\25BC\00a0"; }
+
+/* Choice "arrow" = arrow, and choice "tone" = mono, need style queries (Chrome, Edge, Safari 18+); other browsers keep triangles and colour. */
+@container style(--se-stat-trend-card-a: arrow) {
+  .se-stat-trend-card__delta--up::before { content: "\2191\00a0"; }
+  .se-stat-trend-card__delta--down::before { content: "\2193\00a0"; }
+}
+@container style(--se-stat-trend-card-t: mono) {
+  .se-stat-trend-card__delta--up,
+  .se-stat-trend-card__delta--down { --se-stat-trend-card-c: var(--ink, #1a1a1a); }
+}

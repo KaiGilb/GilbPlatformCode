@@ -1,0 +1,32 @@
+/* Scroll Scrubbing (one place). .se-scroll-scrubbing is a tall track; .se-scroll-scrubbing__stage stays pinned and its .se-scroll-scrubbing__frame plays as you scroll. */
+.se-scroll-scrubbing {
+  min-height: 300vh;
+}
+
+.se-scroll-scrubbing__stage {
+  position: sticky;
+  top: 0;
+  display: grid;
+  place-items: center;
+  height: 100vh;
+  overflow: hidden;
+}
+
+@supports (animation-timeline: scroll()) {
+  .se-scroll-scrubbing__frame {
+    animation: se-scroll-scrubbing-play linear both;
+    animation-timeline: scroll(nearest);
+  }
+}
+
+@keyframes se-scroll-scrubbing-play {
+  0% { transform: translateX(-70px) scale(0.6) rotate(0deg); border-radius: 50%; }
+  50% { transform: translateX(0) scale(1.1) rotate(180deg); border-radius: 24%; }
+  100% { transform: translateX(70px) scale(0.6) rotate(360deg); border-radius: 8%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-scroll-scrubbing__frame {
+    animation: none;
+  }
+}

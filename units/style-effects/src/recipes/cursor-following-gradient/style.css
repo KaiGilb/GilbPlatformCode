@@ -1,0 +1,30 @@
+/* Cursor-following Gradient (one place). Class on the block; behavior.js writes the pointer position. */
+.se-cursor-following-gradient {
+  position: relative;
+  isolation: isolate;
+}
+
+.se-cursor-following-gradient::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(circle 150px at var(--se-cursor-following-gradient-x, 50%) var(--se-cursor-following-gradient-y, 50%), color-mix(in srgb, var(--accent, #3b5bdb) 40%, transparent), transparent 70%);
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+
+.se-cursor-following-gradient:hover::before,
+.se-cursor-following-gradient--on::before {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* A still glow in the middle; the glow does not follow the pointer. */
+  .se-cursor-following-gradient::before {
+    opacity: 1;
+    transition: none;
+  }
+}

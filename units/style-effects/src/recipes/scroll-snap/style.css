@@ -1,0 +1,17 @@
+/* Scroll Snap (one place). Class on the scrolling box (give it a height); each section or card gets .se-scroll-snap__item. */
+.se-scroll-snap {
+  overflow-y: auto;
+  scroll-snap-type: y mandatory;
+  overscroll-behavior: contain;
+}
+
+.se-scroll-snap--x {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: x mandatory;
+}
+
+.se-scroll-snap__item {
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+}

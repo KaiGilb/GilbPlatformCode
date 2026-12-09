@@ -1,0 +1,51 @@
+/* Pull to Refresh (one place). Class on the scrolling list; behavior.js adds the indicator and sets --se-pull-to-refresh-pull (px) and --se-pull-to-refresh-ratio (0 to 1) while you pull. */
+.se-pull-to-refresh {
+  position: relative;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.se-pull-to-refresh__body {
+  transform: translateY(var(--se-pull-to-refresh-pull, 0px));
+  transition: transform 0.25s ease;
+}
+
+.se-pull-to-refresh--pulling .se-pull-to-refresh__body {
+  transition: none;
+}
+
+.se-pull-to-refresh__spinner {
+  position: absolute;
+  left: 50%;
+  top: 8px;
+  width: 22px;
+  height: 22px;
+  margin-left: -11px;
+  box-sizing: border-box;
+  border: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 25%, transparent);
+  border-top-color: var(--accent, #3b5bdb);
+  border-radius: 50%;
+  opacity: var(--se-pull-to-refresh-ratio, 0);
+  rotate: calc(var(--se-pull-to-refresh-ratio, 0) * 270deg);
+}
+
+.se-pull-to-refresh--loading .se-pull-to-refresh__spinner {
+  opacity: 1;
+  animation: se-pull-to-refresh-spin 0.8s linear infinite;
+}
+
+@keyframes se-pull-to-refresh-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-pull-to-refresh__body {
+    transition: none;
+  }
+
+  .se-pull-to-refresh--loading .se-pull-to-refresh__spinner {
+    animation: none;
+  }
+}

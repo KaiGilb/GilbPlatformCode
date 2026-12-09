@@ -1,0 +1,25 @@
+/* Scroll Reveal (whole app or one place). Class on each block that should fade in. Browsers without scroll timelines show the block at once. */
+@supports (animation-timeline: view()) {
+  .se-scroll-reveal {
+    animation: se-scroll-reveal-in linear both;
+    animation-timeline: view();
+    animation-range: entry 0% entry 70%;
+  }
+}
+
+@keyframes se-scroll-reveal-in {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-scroll-reveal {
+    animation: none;
+  }
+}
