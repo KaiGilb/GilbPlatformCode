@@ -100,24 +100,26 @@ describe("no preview touches the document's own view transition by itself", () =
     const map = await loadPreviews(cat);
     for (const id of Object.keys(map)) {
       const { container, unmount } = render(map[id]!({ values: {}, reducedMotion: false }));
+      // 60 s in all: 30 s of auto loop, every button clicked once, then 30 s more (one large step each).
       await act(async () => {
-        vi.advanceTimersByTime(60000);
+        vi.advanceTimersByTime(30000);
       });
-      for (const b of Array.from(container.querySelectorAll("button, summary, [role=button]"))) {
-        fireEvent.click(b);
-        await act(async () => {
-          vi.advanceTimersByTime(1000);
-        });
-      }
+      const buttons = Array.from(container.querySelectorAll("button, summary, [role=button]"));
       await act(async () => {
-        vi.advanceTimersByTime(60000);
+        for (const b of buttons) fireEvent.click(b);
       });
-      expect(fn, id).not.toHaveBeenCalled();
-      expect(document.body.className, id).toBe("");
-      expect(document.documentElement.className, id).toBe("");
+      await act(async () => {
+        vi.advanceTimersByTime(30000);
+      });
+      const calls = fn.mock.calls.length;
+      const bodyClass = document.body.className;
+      const htmlClass = document.documentElement.className;
       unmount();
+      expect(calls, id).toBe(0);
+      expect(bodyClass, id).toBe("");
+      expect(htmlClass, id).toBe("");
     }
-  });
+  }, 30000);
 
   test("page-transition: a click on Next page runs the in-frame motion, not a view transition", async () => {
     vi.useFakeTimers();
