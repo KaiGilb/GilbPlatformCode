@@ -24,7 +24,7 @@ const MEASURE = `JSON.stringify((() => {
   const cs = (s) => getComputedStyle(document.querySelector(s));
   const h = cs('[data-testid="records-home"] h1'), b = cs(".sa-button--main"), w = cs(".ms-panel");
   const width = (family) => { const e = document.createElement("span"); e.style.cssText = "position:absolute;visibility:hidden;white-space:nowrap;font-size:40px;font-family:" + family; e.textContent = "Hamburgefonstiv 0123"; document.body.appendChild(e); const w = e.offsetWidth; e.remove(); return w; };
-  return { headingWidth: width(h.fontFamily), bodyWidth: width(cs("body").fontFamily), heading: h.fontFamily, body: cs("body").fontFamily, headingLoaded: document.fonts.check("20px " + h.fontFamily.split(",")[0]), buttonRadius: b.borderTopLeftRadius, windowBg: w.backgroundColor, windowBackdrop: w.backdropFilter, windowBorder: w.borderTopWidth, windowRadius: w.borderTopLeftRadius };
+  return { headingVar: getComputedStyle(document.documentElement).getPropertyValue("--gs-font-heading").trim(), sansVar: getComputedStyle(document.documentElement).getPropertyValue("--sans").trim(), headingWidth: width(h.fontFamily), bodyWidth: width(cs("body").fontFamily), heading: h.fontFamily, body: cs("body").fontFamily, headingLoaded: document.fonts.check("20px " + h.fontFamily.split(",")[0]), buttonRadius: b.borderTopLeftRadius, windowBg: w.backgroundColor, windowBackdrop: w.backdropFilter, windowBorder: w.borderTopWidth, windowRadius: w.borderTopLeftRadius };
 })())`;
 
 function expect(ok, what, got) {
@@ -56,6 +56,8 @@ try {
   const d = await open(page);
   console.log("default", d);
   expect(d.headingWidth === d.bodyWidth, "default: the heading draws like the body (same text, same width)", [d.headingWidth, d.bodyWidth]);
+
+  expect(d.headingVar !== "" && d.headingVar === d.sansVar, "default: --gs-font-heading is the same stack as --sans", [d.headingVar, d.sansVar]);
 
   writeFileSync(tokens, JSON.stringify(before, null, 2));
   await page.sleep(1200); // the dev server's watcher exports the fonts

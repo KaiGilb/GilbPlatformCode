@@ -34,7 +34,7 @@
       "source": "system"
     },
     "serif": {
-      "family": "system-ui",
+      "family": "System Sans",
       "source": "system"
     },
     "baseSizePx": 16,

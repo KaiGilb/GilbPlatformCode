@@ -78,3 +78,30 @@ describe("toCssText", () => {
     expect(() => toCssText(bad)).toThrow();
   });
 });
+
+describe("system font names", () => {
+  const SANS = `ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif`;
+  const SERIF = `"Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, "Times New Roman", serif`;
+  const MONO = `ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace`;
+  const withFonts = (fonts: Record<string, unknown>) => ({ ...validSheet(), fonts: { ...validSheet().fonts, ...fonts } }) as ReturnType<typeof validSheet>;
+
+  it("System Sans in the serif role gives the heading the sans stack", () => {
+    const v = toCssVars(withFonts({ serif: { family: "System Sans", source: "system" } }), "light");
+    expect(v["--gs-font-heading"]).toBe(SANS);
+    expect(v["--serif"]).toBe(SANS);
+  });
+  it("System Sans in the sans role is the sans stack, as the unquoted name could only have fallen back to it", () => {
+    const v = toCssVars(withFonts({ sans: { family: "System Sans", source: "system" } }), "light");
+    expect(v["--sans"]).toBe(SANS);
+  });
+  it("System Serif and System Mono mean their own stacks in any role", () => {
+    const v = toCssVars(withFonts({ sans: { family: "System Serif", source: "system" }, serif: { family: "System Mono", source: "system" }, mono: { family: "System Sans", source: "system" } }), "light");
+    expect([v["--sans"], v["--gs-font-heading"], v["--mono"]]).toEqual([SERIF, MONO, SANS]);
+  });
+  it("any other family is quoted in front of the role's stack, as before", () => {
+    const v = toCssVars(withFonts({ serif: { family: "Source Serif 4", source: "system" } }), "light");
+    expect(v["--gs-font-heading"]).toBe(`"Source Serif 4", ${SERIF}`);
+    expect(v["--sans"]).toBe(`"Inter", ${SANS}`);
+  });
+});
+

@@ -19,7 +19,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 describe("a new app exports the fonts its style names", () => {
   it("the default style is valid and names a sans-looking heading font, so headings do not switch to serif", () => {
     expect(validateStyleSheet(base).ok).toBe(true);
-    expect(base.fonts.serif).toEqual({ family: "system-ui", source: "system" });
+    expect(base.fonts.serif).toEqual({ family: "System Sans", source: "system" });
   });
 
   it("wires the plugin and the stylesheet", () => {
