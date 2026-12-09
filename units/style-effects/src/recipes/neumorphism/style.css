@@ -1,0 +1,56 @@
+/* Neumorphism (whole app or one place).
+   Whole app: class on <body>; the page and every .card, .panel or [data-surface] share one soft tone.
+   One place: class on the element; put it on a page area that has the same tone (or on <body>). */
+.se-neumorphism {
+  --se-neumorphism-base: color-mix(in srgb, var(--ink, #1a1a1a) 6%, var(--paper, #ffffff));
+  --se-neumorphism-d: var(--se-neumorphism-depth, 8px);
+}
+
+body.se-neumorphism,
+html.se-neumorphism {
+  background: var(--se-neumorphism-base);
+  color: var(--ink, #1a1a1a);
+}
+
+.se-neumorphism:not(body, html),
+.se-neumorphism :where(.card, .panel, [data-surface]) {
+  border: 0;
+  border-radius: 18px;
+  background: var(--se-neumorphism-base);
+  color: var(--ink, #1a1a1a);
+  box-shadow:
+    var(--se-neumorphism-d) var(--se-neumorphism-d) calc(var(--se-neumorphism-d) * 2)
+      color-mix(in srgb, var(--ink, #1a1a1a) var(--se-neumorphism-strength, 22%), transparent),
+    calc(var(--se-neumorphism-d) * -1) calc(var(--se-neumorphism-d) * -1) calc(var(--se-neumorphism-d) * 2)
+      color-mix(in srgb, var(--surface, #ffffff) 90%, transparent);
+}
+
+.se-neumorphism :where(button, [type="button"], [type="submit"]) {
+  border: 0;
+  border-radius: 12px;
+  background: var(--se-neumorphism-base);
+  color: var(--ink, #1a1a1a);
+  box-shadow:
+    calc(var(--se-neumorphism-d) * 0.5) calc(var(--se-neumorphism-d) * 0.5) var(--se-neumorphism-d)
+      color-mix(in srgb, var(--ink, #1a1a1a) var(--se-neumorphism-strength, 22%), transparent),
+    calc(var(--se-neumorphism-d) * -0.5) calc(var(--se-neumorphism-d) * -0.5) var(--se-neumorphism-d)
+      color-mix(in srgb, var(--surface, #ffffff) 90%, transparent);
+}
+
+.se-neumorphism :where(input, select, textarea) {
+  border: 0;
+  border-radius: 12px;
+  background: var(--se-neumorphism-base);
+  color: var(--ink, #1a1a1a);
+}
+
+/* Pressed in: buttons while pressed, and fields. */
+.se-neumorphism :where(button, [type="button"], [type="submit"]):active,
+.se-neumorphism :where(input, select, textarea),
+.se-neumorphism .se-neumorphism__pressed {
+  box-shadow:
+    inset calc(var(--se-neumorphism-d) * 0.5) calc(var(--se-neumorphism-d) * 0.5) var(--se-neumorphism-d)
+      color-mix(in srgb, var(--ink, #1a1a1a) var(--se-neumorphism-strength, 22%), transparent),
+    inset calc(var(--se-neumorphism-d) * -0.5) calc(var(--se-neumorphism-d) * -0.5) var(--se-neumorphism-d)
+      color-mix(in srgb, var(--surface, #ffffff) 90%, transparent);
+}

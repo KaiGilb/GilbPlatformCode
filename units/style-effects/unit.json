@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "unit": "units/style-effects",
+  "package": "@kaigilb/gilbplatformcode-style-effects",
+  "version": "0.2.0",
+  "purpose": "A catalogue of 121 app styles with the plain CSS (and, where needed, a small script) an app copies in for each, a live preview of each, and the prompt that tells an AI coder to build one in.",
+  "source": {
+    "repo": "KaiGilb/GilbPlatformCode",
+    "commit": "4774ffbb032bb1b2126f952e81ad336cf23eff49",
+    "files": []
+  },
+  "namedChanges": [
+    "0.2.0. lands on main (0.1.0 was parked on a branch). `promptFor` now points the AI at the app's own GilbPlatformCode library clone (the `file:` path of its @kaigilb units, updated to its latest main first) and no longer prints a repository or ref; `PromptContext` keeps its shape and the fourth argument is optional and ignored (src/promptFor.ts, src/types.ts);",
+    "a recipe may hold an optional `behavior.js` (`attach(root, options?)` returns a detach, honours reduced motion); `StyleEntry.hasBehavior` comes from the generated `src/recipes/behaviors.generated.ts` (`npm run gen:behaviors`, a test fails when it is stale); the host check scans every `behavior.js` (no network, storage, eval, new Function or import);",
+    "one preview file per category (`src/previews/<category>.tsx` exporting `previews`, with its own `previews-<category>.css`), loaded lazily through one static map in `src/previews/index.ts`, so adding a preview never touches that file; `visual.tsx` now exports `previews` (was `visualPreviews`, not exported from the package);",
+    "the recipe tests are data-driven: every recipe folder is checked (README sections, own class prefix, no @import, @font-face, remote url( or colour literal outside a var() fallback, a reduced-motion rule when it moves), and every category that has previews must have a recipe and a preview for every entry;",
+    "`src/recipes/RECIPE-GUIDE.md` holds the house rules for the category batches; `allowJs` in tsconfig so a preview can import a recipe's `behavior.js`."
+  ],
+  "newFiles": [
+    "scripts/gen-behaviors.mjs",
+    "src/behaviors.test.ts",
+    "src/recipes/behaviors.generated.ts",
+    "src/recipes/RECIPE-GUIDE.md",
+    "src/previews/lighting.tsx",
+    "src/previews/animation.tsx",
+    "src/previews/mouse.tsx",
+    "src/previews/scrolling.tsx",
+    "src/previews/typography.tsx",
+    "src/previews/layout.tsx",
+    "src/previews/ux.tsx",
+    "src/previews/previews-lighting.css",
+    "src/previews/previews-animation.css",
+    "src/previews/previews-mouse.css",
+    "src/previews/previews-scrolling.css",
+    "src/previews/previews-typography.css",
+    "src/previews/previews-layout.css",
+    "src/previews/previews-ux.css"
+  ],
+  "host": [],
+  "library": {
+    "admitted": false
+  }
+}
