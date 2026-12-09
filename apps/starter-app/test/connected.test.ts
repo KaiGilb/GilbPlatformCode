@@ -49,13 +49,19 @@ describe("a new app exports the fonts its style names", () => {
 
     writeFileSync(tokens, sheet({ sans: font("Inter"), serif: undefined }));
     watcher.emit("change", tokens);
-    await vi.waitFor(() => expect(existsSync(join(dir, "public/fonts/inter"))).toBe(true));
-    expect(files("inter").some((f) => f.endsWith(".woff2"))).toBe(true);
-    expect(existsSync(join(dir, "public/fonts/caveat"))).toBe(false);
-    expect(existsSync(join(dir, "public/fonts/abril-fatface"))).toBe(false);
-    const after = readFileSync(join(dir, "public/fonts.css"), "utf8");
-    expect(after).toContain("/fonts/inter/");
-    expect(after).not.toContain("caveat");
-    expect(after).not.toContain("abril");
-  });
+    // The plugin copies Inter first and removes the old folders afterwards, so wait for the whole after-state.
+    await vi.waitFor(
+      () => {
+        expect(existsSync(join(dir, "public/fonts/inter"))).toBe(true);
+        expect(files("inter").some((f) => f.endsWith(".woff2"))).toBe(true);
+        expect(existsSync(join(dir, "public/fonts/caveat"))).toBe(false);
+        expect(existsSync(join(dir, "public/fonts/abril-fatface"))).toBe(false);
+        const after = readFileSync(join(dir, "public/fonts.css"), "utf8");
+        expect(after).toContain("/fonts/inter/");
+        expect(after).not.toContain("caveat");
+        expect(after).not.toContain("abril");
+      },
+      { timeout: 10000, interval: 50 },
+    );
+  }, 20000);
 });
