@@ -23,7 +23,8 @@ const text = (sel) => `(document.querySelector(${JSON.stringify(sel)})?.textCont
 const MEASURE = `JSON.stringify((() => {
   const cs = (s) => getComputedStyle(document.querySelector(s));
   const h = cs('[data-testid="records-home"] h1'), b = cs(".sa-button--main"), w = cs(".ms-panel");
-  return { heading: h.fontFamily, body: cs("body").fontFamily, headingLoaded: document.fonts.check("20px " + h.fontFamily.split(",")[0]), buttonRadius: b.borderTopLeftRadius, windowBg: w.backgroundColor, windowBackdrop: w.backdropFilter, windowBorder: w.borderTopWidth, windowRadius: w.borderTopLeftRadius };
+  const width = (family) => { const e = document.createElement("span"); e.style.cssText = "position:absolute;visibility:hidden;white-space:nowrap;font-size:40px;font-family:" + family; e.textContent = "Hamburgefonstiv 0123"; document.body.appendChild(e); const w = e.offsetWidth; e.remove(); return w; };
+  return { headingWidth: width(h.fontFamily), bodyWidth: width(cs("body").fontFamily), heading: h.fontFamily, body: cs("body").fontFamily, headingLoaded: document.fonts.check("20px " + h.fontFamily.split(",")[0]), buttonRadius: b.borderTopLeftRadius, windowBg: w.backgroundColor, windowBackdrop: w.backdropFilter, windowBorder: w.borderTopWidth, windowRadius: w.borderTopLeftRadius };
 })())`;
 
 function expect(ok, what, got) {
@@ -51,6 +52,11 @@ mkdirSync(out, { recursive: true });
 const { page, close } = await startBrowser({ profileDir: join(out, ".chrome-profile"), width: 1280, height: 800 });
 let failed = false;
 try {
+  // The default style: headings must draw as the body does (a new app does not switch to serif headings).
+  const d = await open(page);
+  console.log("default", d);
+  expect(d.headingWidth === d.bodyWidth, "default: the heading draws like the body (same text, same width)", [d.headingWidth, d.bodyWidth]);
+
   writeFileSync(tokens, JSON.stringify(before, null, 2));
   await page.sleep(1200); // the dev server's watcher exports the fonts
   const a = await open(page);

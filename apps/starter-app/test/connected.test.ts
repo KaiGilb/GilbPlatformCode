@@ -6,6 +6,7 @@ import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { validateStyleSheet } from "@kaigilb/gilbplatformcode-style-runtime";
 import { styleAppFonts } from "@kaigilb/gilbplatformcode-style-app-files/vite";
 
 const base = JSON.parse(readFileSync(join(process.cwd(), "public/style.tokens.json"), "utf8")) as { fonts: Record<string, unknown> };
@@ -16,6 +17,11 @@ const dir = mkdtempSync(join(tmpdir(), "starter-connected-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("a new app exports the fonts its style names", () => {
+  it("the default style is valid and names a sans-looking heading font, so headings do not switch to serif", () => {
+    expect(validateStyleSheet(base).ok).toBe(true);
+    expect(base.fonts.serif).toEqual({ family: "system-ui", source: "system" });
+  });
+
   it("wires the plugin and the stylesheet", () => {
     expect(readFileSync(join(process.cwd(), "vite.config.ts"), "utf8")).toContain("styleAppFonts()");
     expect(readFileSync(join(process.cwd(), "index.html"), "utf8")).toContain('href="/fonts.css"');
