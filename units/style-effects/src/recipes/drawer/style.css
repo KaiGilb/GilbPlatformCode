@@ -1,0 +1,43 @@
+/* Drawer (place). Markup: .se-drawer > [data-se-open] trigger, __scrim, __panel (role="dialog").
+   Add .se-drawer--right to slide in from the right. */
+.se-drawer__scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 45%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.25s ease;
+}
+
+.se-drawer__panel {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 41;
+  box-sizing: border-box;
+  width: min(320px, 85%);
+  padding: 20px;
+  overflow: auto;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+  box-shadow: 8px 0 28px color-mix(in srgb, var(--ink, #1a1a1a) 25%, transparent);
+  transform: translateX(-100%);
+  visibility: hidden;
+  transition: transform 0.28s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s linear 0.28s;
+}
+
+.se-drawer--right .se-drawer__panel { right: 0; left: auto; transform: translateX(100%); box-shadow: -8px 0 28px color-mix(in srgb, var(--ink, #1a1a1a) 25%, transparent); }
+.se-drawer__panel:focus { outline: none; }
+
+.se-drawer[data-open] .se-drawer__scrim { opacity: 1; pointer-events: auto; }
+.se-drawer[data-open] .se-drawer__panel { transform: none; visibility: visible; transition-delay: 0s; }
+
+@media (prefers-reduced-motion: reduce) {
+  .se-drawer__scrim,
+  .se-drawer__panel { transition: none; }
+}
+
+.se-drawer[data-se-still] .se-drawer__scrim,
+.se-drawer[data-se-still] .se-drawer__panel { transition: none; }

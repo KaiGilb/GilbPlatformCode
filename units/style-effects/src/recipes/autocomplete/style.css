@@ -1,0 +1,35 @@
+/* Autocomplete (place). Markup: .se-autocomplete > __input (a text input) + __list (ul). behavior.js fills the list. */
+.se-autocomplete { position: relative; color: var(--ink, #1a1a1a); }
+
+.se-autocomplete__input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 80%, transparent);
+  background: var(--surface, #ffffff);
+  color: inherit;
+  font: inherit;
+}
+
+.se-autocomplete__input:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); outline-offset: 0; border-color: var(--accent, #3b5bdb); }
+
+.se-autocomplete__list {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  left: 0;
+  z-index: 10;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 70%, transparent);
+  background: var(--surface, #ffffff);
+  box-shadow: 0 10px 24px color-mix(in srgb, var(--ink, #1a1a1a) 20%, transparent);
+}
+
+.se-autocomplete__list[hidden] { display: none; }
+.se-autocomplete__option { padding: 7px 10px; border-radius: 7px; cursor: pointer; }
+.se-autocomplete__option[aria-selected="true"] { background: var(--accent, #3b5bdb); color: var(--accent-ink, #ffffff); }
+.se-autocomplete__option mark { background: none; color: inherit; font-weight: 700; text-decoration: underline; }

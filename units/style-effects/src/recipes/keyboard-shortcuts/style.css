@@ -1,0 +1,37 @@
+/* Keyboard Shortcuts (app). Give any button or link data-se-key="n" and a label. Add one help sheet:
+   .se-keyboard-shortcuts (hidden, role="dialog") with a __list. Press ? to open it; Escape closes it. */
+.se-keyboard-shortcuts {
+  position: fixed;
+  top: 12%;
+  left: 50%;
+  z-index: 80;
+  box-sizing: border-box;
+  width: min(420px, calc(100% - 24px));
+  max-height: 70%;
+  padding: 16px 18px;
+  overflow: auto;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 70%, transparent);
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+  box-shadow: 0 18px 48px color-mix(in srgb, var(--ink, #1a1a1a) 30%, transparent);
+  translate: -50% 0;
+}
+
+.se-keyboard-shortcuts[hidden] { display: none; }
+.se-keyboard-shortcuts__title { margin: 0 0 10px; font-size: 1rem; }
+.se-keyboard-shortcuts__list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.se-keyboard-shortcuts__row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+
+.se-keyboard-shortcuts__key {
+  min-width: 1.6em;
+  padding: 1px 7px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 90%, transparent);
+  border-bottom-width: 2px;
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 5%, var(--surface, #ffffff));
+  font: inherit;
+  font-size: 0.85em;
+  font-weight: 600;
+  text-align: center;
+}

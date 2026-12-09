@@ -1,0 +1,25 @@
+/* Perceived Latency (both). Show the frame and the title at once, put a __progress bar on top while the rest loads,
+   and let the content fade in (__content) when it arrives. Press feedback is instant. */
+.se-perceived-latency { position: relative; color: var(--ink, #1a1a1a); }
+
+.se-perceived-latency__progress { height: 3px; overflow: hidden; border-radius: 2px; background: color-mix(in srgb, var(--lines, #e5e5e5) 50%, transparent); }
+.se-perceived-latency__progress::after { content: ""; display: block; width: 40%; height: 100%; background: var(--accent, #3b5bdb); animation: se-perceived-latency-run 1.1s ease-in-out infinite; }
+.se-perceived-latency__progress[hidden] { display: none; }
+
+.se-perceived-latency__content { transition: opacity 0.3s ease, translate 0.3s ease; }
+
+@starting-style {
+  .se-perceived-latency__content { opacity: 0; translate: 0 6px; }
+}
+
+.se-perceived-latency :where(button, a):active { scale: 0.97; }
+
+@keyframes se-perceived-latency-run {
+  from { translate: -100% 0; }
+  to { translate: 250% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-perceived-latency__progress::after { animation: none; width: 100%; opacity: 0.4; }
+  .se-perceived-latency__content { transition: none; }
+}

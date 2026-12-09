@@ -1,0 +1,28 @@
+/* Inline Editing (place). Markup: .se-inline-editing > __text (tabindex="0" role="button") + __input (hidden).
+   Click, Enter or F2 starts editing; Enter saves; Escape cancels. */
+.se-inline-editing { display: inline-block; color: var(--ink, #1a1a1a); }
+
+.se-inline-editing__text {
+  padding: 4px 8px;
+  margin: -4px -8px;
+  border-radius: 8px;
+  border: 1px dashed transparent;
+  cursor: text;
+}
+
+.se-inline-editing__text:hover { border-color: color-mix(in srgb, var(--ink, #1a1a1a) 30%, transparent); background: color-mix(in srgb, var(--accent, #3b5bdb) 8%, transparent); }
+.se-inline-editing__text:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); }
+.se-inline-editing__text[hidden] { display: none; }
+
+.se-inline-editing__input {
+  box-sizing: border-box;
+  padding: 3px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--accent, #3b5bdb);
+  background: var(--surface, #ffffff);
+  color: inherit;
+  font: inherit;
+  outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 30%, transparent);
+}
+
+.se-inline-editing__input[hidden] { display: none; }

@@ -1,0 +1,39 @@
+/* Hero Section (place). Put .se-hero-section on the first block of a page, with __title, __text and one __action. */
+.se-hero-section {
+  display: grid;
+  justify-items: start;
+  gap: 14px;
+  padding: clamp(24px, 6vw, 72px) clamp(16px, 4vw, 48px);
+  background: radial-gradient(120% 140% at 0% 0%, color-mix(in srgb, var(--accent, #3b5bdb) 14%, var(--paper, #ffffff)), var(--paper, #ffffff));
+  color: var(--ink, #1a1a1a);
+}
+
+.se-hero-section__title {
+  max-width: 18ch;
+  margin: 0;
+  font-size: clamp(1.75rem, 4.5vw, 3.25rem);
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.se-hero-section__text {
+  max-width: 44ch;
+  margin: 0;
+  font-size: clamp(1rem, 1.6vw, 1.2rem);
+  opacity: 0.8;
+}
+
+.se-hero-section__action {
+  padding: 12px 22px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--accent, #3b5bdb);
+  color: var(--accent-ink, #ffffff);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.se-hero-section__action:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); outline-offset: 2px; }

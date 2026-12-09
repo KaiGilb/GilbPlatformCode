@@ -1,0 +1,20 @@
+/* Masonry Layout (place). Put .se-masonry on the container; every child becomes a card in a column. */
+.se-masonry {
+  column-count: var(--se-masonry-columns, 3);
+  column-gap: 12px;
+}
+
+.se-masonry > * {
+  box-sizing: border-box;
+  margin: 0 0 12px;
+  padding: 14px;
+  break-inside: avoid;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 60%, transparent);
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+}
+
+@media (max-width: 640px) {
+  .se-masonry { column-count: 2; }
+}

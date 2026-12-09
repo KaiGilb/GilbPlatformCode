@@ -1,0 +1,16 @@
+/* Responsive Grid (place). Put .se-responsive-grid on the container; columns appear and vanish with the space. */
+.se-responsive-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--se-responsive-grid-min, 240px)), 1fr));
+  gap: 14px;
+}
+
+.se-responsive-grid > * {
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 60%, transparent);
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+}

@@ -1,0 +1,30 @@
+/* Floating Action Button (app). Put .se-floating-action-button on ONE <button> with an aria-label. */
+.se-floating-action-button {
+  position: fixed;
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(16px, env(safe-area-inset-bottom));
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent, #3b5bdb);
+  color: var(--accent-ink, #ffffff);
+  font: inherit;
+  font-size: 1.6rem;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--ink, #1a1a1a) 30%, transparent);
+  transition: transform 0.15s ease;
+}
+
+.se-floating-action-button:hover { transform: scale(1.06); }
+.se-floating-action-button:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); outline-offset: 3px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .se-floating-action-button { transition: none; }
+  .se-floating-action-button:hover { transform: none; }
+}

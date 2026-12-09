@@ -1,0 +1,29 @@
+/* Optimistic UI (both). Put .se-optimistic-ui on a list. Each __item gets data-state="pending", "saved" or "failed".
+   Show the new item at once as pending, then set saved, or failed with a __note and a retry. */
+.se-optimistic-ui { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; color: var(--ink, #1a1a1a); }
+
+.se-optimistic-ui__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 70%, transparent);
+  background: var(--surface, #ffffff);
+  transition: opacity 0.2s ease, border-color 0.2s ease;
+}
+
+.se-optimistic-ui__item[data-state="pending"] { opacity: 0.6; }
+.se-optimistic-ui__item[data-state="pending"]::after { content: "Saving"; font-size: 0.75rem; opacity: 0.8; }
+.se-optimistic-ui__item[data-state="failed"] { border-color: var(--ink, #1a1a1a); border-style: dashed; }
+.se-optimistic-ui__note { font-size: 0.8rem; font-weight: 600; }
+.se-optimistic-ui__item[data-state="failed"] .se-optimistic-ui__note { text-decoration: underline; }
+
+@starting-style {
+  .se-optimistic-ui__item { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-optimistic-ui__item { transition: none; }
+}

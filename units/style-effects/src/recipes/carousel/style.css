@@ -1,0 +1,41 @@
+/* Carousel (place). Markup: .se-carousel > __track (tabindex="0") of __slide, then [data-se-prev], [data-se-next], __dots and __count.
+   The row scrolls and snaps with CSS; behavior.js drives the buttons, dots and count. */
+.se-carousel { position: relative; color: var(--ink, #1a1a1a); }
+
+.se-carousel__track {
+  display: flex;
+  gap: 12px;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  scroll-behavior: smooth;
+  scrollbar-width: none;
+  border-radius: 12px;
+}
+
+.se-carousel__track::-webkit-scrollbar { display: none; }
+.se-carousel__track:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); outline-offset: 2px; }
+
+.se-carousel__slide {
+  box-sizing: border-box;
+  flex: 0 0 var(--se-carousel-width, 100%);
+  min-height: 7rem;
+  padding: 16px;
+  scroll-snap-align: start;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 60%, transparent);
+  background: var(--surface, #ffffff);
+}
+
+.se-carousel__bar { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 10px; }
+.se-carousel__btn { width: 32px; height: 32px; padding: 0; border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 70%, transparent); border-radius: 50%; background: var(--surface, #ffffff); color: inherit; font: inherit; cursor: pointer; }
+.se-carousel__btn:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); outline-offset: 2px; }
+.se-carousel__btn:disabled { opacity: 0.35; cursor: default; }
+.se-carousel__dots { display: flex; gap: 6px; }
+.se-carousel__dot { width: 8px; height: 8px; border-radius: 50%; background: color-mix(in srgb, var(--ink, #1a1a1a) 25%, transparent); transition: background 0.2s ease, scale 0.2s ease; }
+.se-carousel__dot[aria-current="true"] { background: var(--accent, #3b5bdb); scale: 1.3; }
+.se-carousel__count { min-width: 3.5em; text-align: center; font-size: 0.85rem; font-variant-numeric: tabular-nums; opacity: 0.75; }
+
+@media (prefers-reduced-motion: reduce) {
+  .se-carousel__track { scroll-behavior: auto; }
+  .se-carousel__dot { transition: none; }
+}

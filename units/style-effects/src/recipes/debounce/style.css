@@ -1,0 +1,26 @@
+/* Debounce (place). Markup: .se-debounce > __input + __bar (a thin line) + __status (aria-live text).
+   While the person types, the bar shows the wait; when it ends the app searches or saves. */
+.se-debounce { display: grid; gap: 6px; color: var(--ink, #1a1a1a); }
+
+.se-debounce__input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 80%, transparent);
+  background: var(--surface, #ffffff);
+  color: inherit;
+  font: inherit;
+}
+
+.se-debounce__input:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); outline-offset: 0; }
+.se-debounce__bar { height: 3px; overflow: hidden; border-radius: 2px; background: color-mix(in srgb, var(--lines, #e5e5e5) 50%, transparent); }
+.se-debounce__bar::after { content: ""; display: block; height: 100%; background: var(--accent, #3b5bdb); transform: scaleX(0); transform-origin: left; }
+.se-debounce[data-waiting] .se-debounce__bar::after { animation: se-debounce-wait var(--se-debounce-wait, 300ms) linear forwards; }
+.se-debounce__status { font-size: 0.8rem; opacity: 0.7; }
+
+@keyframes se-debounce-wait { to { transform: scaleX(1); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .se-debounce[data-waiting] .se-debounce__bar::after { animation: none; transform: scaleX(1); opacity: 0.5; }
+}

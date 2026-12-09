@@ -1,0 +1,28 @@
+/* Progressive Disclosure (place). Put .se-progressive-disclosure on a native <details>. The summary is the "More" link. */
+.se-progressive-disclosure {
+  color: var(--ink, #1a1a1a);
+}
+
+.se-progressive-disclosure > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+  color: var(--accent, #3b5bdb);
+  font-weight: 600;
+  list-style: none;
+  cursor: pointer;
+}
+
+.se-progressive-disclosure > summary::-webkit-details-marker { display: none; }
+.se-progressive-disclosure > summary::before { content: "+"; }
+.se-progressive-disclosure[open] > summary::before { content: "\2212"; }
+.se-progressive-disclosure > summary:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); outline-offset: 2px; }
+
+.se-progressive-disclosure__more {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+  padding-left: 12px;
+  border-left: 2px solid color-mix(in srgb, var(--accent, #3b5bdb) 40%, transparent);
+}

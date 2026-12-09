@@ -1,0 +1,36 @@
+/* Swipe Actions (place). Each row is a sideways scroller: __content fills the row, __actions wait on the right.
+   Swiping, a trackpad, or the arrow keys on the focused row bring the buttons in. No script. */
+.se-swipe-actions__row {
+  display: flex;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  scroll-behavior: smooth;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+  border-bottom: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 60%, transparent);
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+}
+
+.se-swipe-actions__row::-webkit-scrollbar { display: none; }
+.se-swipe-actions__row:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); outline-offset: -3px; }
+.se-swipe-actions__content { flex: 0 0 100%; box-sizing: border-box; padding: 12px 16px; scroll-snap-align: start; }
+.se-swipe-actions__actions { display: flex; flex: 0 0 auto; scroll-snap-align: end; }
+
+.se-swipe-actions__action {
+  min-width: 76px;
+  padding: 0 16px;
+  border: 0;
+  background: var(--accent, #3b5bdb);
+  color: var(--accent-ink, #ffffff);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.se-swipe-actions__action + .se-swipe-actions__action { background: var(--ink, #1a1a1a); color: var(--paper, #ffffff); }
+.se-swipe-actions__action:focus-visible { outline: 3px solid var(--paper, #ffffff); outline-offset: -5px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .se-swipe-actions__row { scroll-behavior: auto; }
+}

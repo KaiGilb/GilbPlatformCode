@@ -1,0 +1,36 @@
+/* Empty State (place). Put .se-empty-state on the block that shows when a list has no items: __icon, __title, __text, one __action. */
+.se-empty-state {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 28px 20px;
+  border-radius: 14px;
+  border: 2px dashed color-mix(in srgb, var(--lines, #e5e5e5) 80%, transparent);
+  color: var(--ink, #1a1a1a);
+  text-align: center;
+}
+
+.se-empty-state__icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  border: 2px solid color-mix(in srgb, var(--accent, #3b5bdb) 60%, transparent);
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 12%, transparent);
+}
+
+.se-empty-state__title { margin: 0; font-size: 1.1rem; font-weight: 700; }
+.se-empty-state__text { max-width: 32ch; margin: 0; opacity: 0.75; }
+
+.se-empty-state__action {
+  margin-top: 6px;
+  padding: 9px 18px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--accent, #3b5bdb);
+  color: var(--accent-ink, #ffffff);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.se-empty-state__action:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); outline-offset: 2px; }

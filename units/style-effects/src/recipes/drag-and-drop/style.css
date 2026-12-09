@@ -1,0 +1,25 @@
+/* Drag and Drop (place). Put .se-drag-and-drop on a <ul>; each <li class="se-drag-and-drop__item" tabindex="0"> can be dragged
+   with the mouse or moved with the keyboard (Space grabs, Up and Down move, Space drops, Escape cancels). */
+.se-drag-and-drop { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; color: var(--ink, #1a1a1a); }
+
+.se-drag-and-drop__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 70%, transparent);
+  background: var(--surface, #ffffff);
+  cursor: grab;
+  user-select: none;
+}
+
+.se-drag-and-drop__item::before { content: "\22EE\22EE"; letter-spacing: -3px; opacity: 0.45; }
+.se-drag-and-drop__item:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); outline-offset: 1px; }
+.se-drag-and-drop__item[data-grabbed] { border-color: var(--accent, #3b5bdb); box-shadow: 0 8px 18px color-mix(in srgb, var(--ink, #1a1a1a) 22%, transparent); scale: 1.02; cursor: grabbing; }
+.se-drag-and-drop__item[data-dragging] { opacity: 0.45; }
+.se-drag-and-drop__status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+@media (prefers-reduced-motion: reduce) {
+  .se-drag-and-drop__item { transition: none; scale: none; }
+}

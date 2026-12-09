@@ -1,0 +1,32 @@
+/* Skeleton Loading (place). Put .se-skeleton-loading (and aria-busy="true") on the block while it loads. Inside, use
+   __line, __block and __circle for the shapes of the coming content. Remove it when the real content arrives. */
+.se-skeleton-loading { display: grid; gap: 10px; color: var(--ink, #1a1a1a); }
+.se-skeleton-loading[hidden] { display: none; }
+
+.se-skeleton-loading__line,
+.se-skeleton-loading__block,
+.se-skeleton-loading__circle {
+  display: block;
+  border-radius: 8px;
+  background: linear-gradient(100deg,
+    color-mix(in srgb, var(--ink, #1a1a1a) 8%, transparent) 30%,
+    color-mix(in srgb, var(--ink, #1a1a1a) 16%, transparent) 50%,
+    color-mix(in srgb, var(--ink, #1a1a1a) 8%, transparent) 70%) 0 0 / 300% 100%;
+  animation: se-skeleton-loading-shimmer 1.4s ease-in-out infinite;
+}
+
+.se-skeleton-loading__line { height: 12px; }
+.se-skeleton-loading__line--short { width: 55%; }
+.se-skeleton-loading__block { height: 72px; }
+.se-skeleton-loading__circle { width: 40px; height: 40px; border-radius: 50%; }
+
+@keyframes se-skeleton-loading-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: 0 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-skeleton-loading__line,
+  .se-skeleton-loading__block,
+  .se-skeleton-loading__circle { animation: none; background: color-mix(in srgb, var(--ink, #1a1a1a) 10%, transparent); }
+}
