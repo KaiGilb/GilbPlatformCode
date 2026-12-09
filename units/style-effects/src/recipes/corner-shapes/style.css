@@ -1,0 +1,21 @@
+/* Corner Shapes (whole app or one place).
+   Put se-corner-shapes on a wrapper and se-corner-shapes__item on the cards and buttons inside it.
+   Chrome draws true squircle, bevel, notch and scoop corners (corner-shape); other browsers keep plain round corners. */
+.se-corner-shapes {
+  --se-corner-shapes-now: var(--se-corner-shapes-shape, squircle);
+}
+
+.se-corner-shapes__item {
+  border-radius: var(--se-corner-shapes-size, 16px);
+}
+
+@supports (corner-shape: squircle) {
+  .se-corner-shapes__item {
+    corner-shape: var(--se-corner-shapes-shape, squircle);
+  }
+
+  /* A squircle needs a larger radius than a round corner to look the same size. */
+  @container style(--se-corner-shapes-now: squircle) {
+    .se-corner-shapes__item { border-radius: calc(var(--se-corner-shapes-size, 16px) * 1.6); }
+  }
+}

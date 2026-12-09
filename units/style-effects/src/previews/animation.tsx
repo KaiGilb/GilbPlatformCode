@@ -22,6 +22,15 @@ import { attach as attachFlip } from "../recipes/flip/behavior.js";
 import { attach as attachHitstop } from "../recipes/hitstop/behavior.js";
 import { attach as attachImpact } from "../recipes/impact-frame/behavior.js";
 import { attach as attachConfetti } from "../recipes/confetti/behavior.js";
+import "../recipes/theme-reveal-transition/style.css";
+import "../recipes/starting-style-entry/style.css";
+import "../recipes/shake-error/style.css";
+import "../recipes/pulse-ping/style.css";
+import "../recipes/svg-line-draw/style.css";
+import "../recipes/icon-morph-toggle/style.css";
+import "../recipes/auto-height-expand/style.css";
+import { attach as attachThemeReveal } from "../recipes/theme-reveal-transition/behavior.js";
+import { attach as attachShakeError } from "../recipes/shake-error/behavior.js";
 
 /** The live previews of the "animation" category, keyed by style id. See src/recipes/RECIPE-GUIDE.md. */
 
@@ -461,6 +470,168 @@ function ReducedMotion(p: PreviewProps): ReactElement {
   );
 }
 
+function ThemeReveal(p: PreviewProps): ReactElement {
+  const scene = useRef<HTMLDivElement>(null);
+  const flip = () => {
+    const el = scene.current;
+    if (el) el.dataset.mode = el.dataset.mode === "dark" ? "light" : "dark";
+  };
+  useEffect(() => {
+    const el = scene.current;
+    if (!el || p.reducedMotion) return;
+    return attachThemeReveal(el, { apply: flip });
+  }, [p.reducedMotion]);
+  const head = (
+    <>
+      <span className="se-pv-eyebrow">This week</span>
+      <h3 className="se-pv-title">Plan your week</h3>
+    </>
+  );
+  // The automatic loop only imitates the wipe with a copy of the scene in the other theme (the page's own view transition is left alone).
+  // A real click on the button runs the recipe's attach(): a true view transition.
+  return (
+    <Frame id="theme-reveal-transition" {...p}>
+      <div className="se-pv-animation-theme se-theme-reveal-transition" data-mode="light" ref={scene}>
+        {head}
+        <button type="button" className="se-pv-button se-theme-reveal-transition__toggle" onClick={p.reducedMotion ? flip : undefined}>
+          Switch theme
+        </button>
+        <div className="se-pv-animation-themeghost" aria-hidden="true">
+          {head}
+          <span className="se-pv-button">Switch theme</span>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function StartingStyle(p: PreviewProps): ReactElement {
+  const [open, setOpen] = useState(true);
+  useAuto(() => setOpen((o) => !o), 2000, p.reducedMotion, 1000);
+  return (
+    <Frame id="starting-style-entry" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-starting-style-entry se-pv-animation-menu">
+          <button type="button" className="se-pv-button" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+            Menu
+          </button>
+          <div className="se-pv-animation-panel" hidden={!open}>
+            <span>Plan your week</span>
+            <span>Add task</span>
+            <span>Done</span>
+          </div>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function ShakeError(p: PreviewProps): ReactElement {
+  const form = useRef<HTMLDivElement>(null);
+  const [bad, setBad] = useState(p.reducedMotion);
+  useEffect(() => {
+    const el = form.current;
+    if (!el || p.reducedMotion) return;
+    return attachShakeError(el);
+  }, [p.reducedMotion]);
+  useAuto(() => setBad((b) => !b), 1700, p.reducedMotion, 900);
+  return (
+    <Frame id="shake-error" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-shake-error se-pv-animation-form" ref={form}>
+          <span className="se-pv-eyebrow">Email</span>
+          <input className="se-pv-animation-input" value="anna@" readOnly aria-invalid={bad} aria-label="Email" />
+          <p className="se-pv-animation-error" hidden={!bad}>
+            Enter a full email address.
+          </p>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function pulsePing(p: PreviewProps): ReactElement {
+  return (
+    <Frame id="pulse-ping" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-pv-animation-live">
+          <span className="se-pv-animation-livelabel">
+            <span className="se-pulse-ping se-pulse-ping--dot" aria-hidden="true" />
+            Live
+          </span>
+          <button type="button" className="se-pv-button se-pulse-ping">
+            Add task
+          </button>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function LineDraw(p: PreviewProps): ReactElement {
+  const n = useTick(4200, p.reducedMotion);
+  return (
+    <Frame id="svg-line-draw" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-pv-animation-draw">
+          <svg key={n} className="se-svg-line-draw" viewBox="0 0 120 90" width="150" height="112" role="img" aria-label="Saved">
+            <path className="se-svg-line-draw__stroke" pathLength={1} d="M26 44 L50 68 L98 16" />
+            <path className="se-svg-line-draw__stroke" pathLength={1} d="M10 82 H110" />
+          </svg>
+          <span className="se-pv-eyebrow">Saved</span>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function IconMorph(p: PreviewProps): ReactElement {
+  const [on, setOn] = useState(false);
+  useAuto(() => setOn((o) => !o), 1800, p.reducedMotion, 800);
+  return (
+    <Frame id="icon-morph-toggle" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-pv-animation-iconbox">
+          <button type="button" className="se-icon-morph-toggle" aria-pressed={on} aria-label="Menu" onClick={() => setOn((o) => !o)}>
+            <span className="se-icon-morph-toggle__icon">
+              <i className="se-icon-morph-toggle__a" />
+              <i className="se-icon-morph-toggle__b" />
+              <i className="se-icon-morph-toggle__c" />
+            </span>
+          </button>
+          <span className="se-pv-text">Menu</span>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function AutoHeight(p: PreviewProps): ReactElement {
+  const box = useRef<HTMLDetailsElement>(null);
+  useAuto(
+    () => {
+      if (box.current) box.current.open = !box.current.open;
+    },
+    2600,
+    p.reducedMotion,
+    1000,
+  );
+  return (
+    <Frame id="auto-height-expand" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <details className="se-auto-height-expand se-pv-animation-details" ref={box} open>
+          <summary>Today</summary>
+          <div className="se-pv-animation-detailsbody">
+            <p>Write the brief</p>
+            <p>Review the draft</p>
+            <p>Send the invoice</p>
+          </div>
+        </details>
+      </div>
+    </Frame>
+  );
+}
+
 export const previews: PreviewMap = {
   staggered: (p) => <Staggered {...p} />,
   spring: (p) => <Spring {...p} />,
@@ -477,4 +648,11 @@ export const previews: PreviewMap = {
   "page-transition": (p) => <PageTransition {...p} />,
   confetti: (p) => <Confetti {...p} />,
   "reduced-motion": (p) => <ReducedMotion {...p} />,
+  "theme-reveal-transition": (p) => <ThemeReveal {...p} />,
+  "starting-style-entry": (p) => <StartingStyle {...p} />,
+  "shake-error": (p) => <ShakeError {...p} />,
+  "pulse-ping": pulsePing,
+  "svg-line-draw": (p) => <LineDraw {...p} />,
+  "icon-morph-toggle": (p) => <IconMorph {...p} />,
+  "auto-height-expand": (p) => <AutoHeight {...p} />,
 };

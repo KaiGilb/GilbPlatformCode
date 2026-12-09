@@ -1,0 +1,51 @@
+/* Pull Quote (one place: a long text).
+   <figure class="se-pull-quote"><blockquote class="se-pull-quote__text">The key line.</blockquote></figure>. A large line with a short rule or a quote mark above it. */
+.se-pull-quote {
+  --se-pull-quote-mark-now: var(--se-pull-quote-mark, rule);
+  --se-pull-quote-align-now: var(--se-pull-quote-align, left);
+  margin: 0;
+}
+
+.se-pull-quote__text {
+  margin: 0;
+  font-size: 1.35em;
+  font-weight: 600;
+  line-height: 1.25;
+  text-align: start;
+  text-wrap: balance;
+}
+
+.se-pull-quote__text::before {
+  content: "";
+  display: block;
+  inline-size: 2.5rem;
+  block-size: 4px;
+  margin-block-end: 0.6em;
+  background: var(--accent, #3b5bdb);
+}
+
+@container style(--se-pull-quote-mark-now: quote) {
+  .se-pull-quote__text::before {
+    content: "\201C";
+    inline-size: auto;
+    block-size: auto;
+    margin-block-end: 0;
+    background: none;
+    color: var(--accent, #3b5bdb);
+    font-size: 2.6em;
+    line-height: 0.7;
+  }
+}
+
+@container style(--se-pull-quote-mark-now: none) {
+  .se-pull-quote__text::before { display: none; }
+}
+
+@container style(--se-pull-quote-align-now: centre) {
+  .se-pull-quote__text { text-align: center; }
+  .se-pull-quote__text::before { margin-inline: auto; }
+}
+
+@container style(--se-pull-quote-align-now: hang) {
+  .se-pull-quote__text { margin-inline-start: -0.9em; }
+}

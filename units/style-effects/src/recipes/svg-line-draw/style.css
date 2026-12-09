@@ -1,0 +1,40 @@
+/* Line Draw (one place: an icon, a tick or line art).
+   <svg class="se-svg-line-draw"><path class="se-svg-line-draw__stroke" pathLength="1" d="..." /></svg>. Every stroke needs pathLength="1".
+   The strokes draw on when the page loads, or as they scroll into view (where animation-timeline exists; otherwise they draw on load). */
+.se-svg-line-draw {
+  --se-svg-line-draw-now: var(--se-svg-line-draw-trigger, load);
+  overflow: visible;
+}
+
+.se-svg-line-draw__stroke {
+  fill: none;
+  stroke: var(--accent, #3b5bdb);
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 1 1;
+  stroke-dashoffset: 0;
+  animation: se-svg-line-draw-draw var(--se-svg-line-draw-duration, 900ms) ease-out both;
+}
+
+@keyframes se-svg-line-draw-draw {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
+}
+
+@supports (animation-timeline: view()) {
+  @container style(--se-svg-line-draw-now: scroll) {
+    .se-svg-line-draw__stroke {
+      animation-timeline: view();
+      animation-range: entry 10% cover 45%;
+      animation-duration: auto;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-svg-line-draw__stroke {
+    animation: none;
+    stroke-dashoffset: 0;
+  }
+}

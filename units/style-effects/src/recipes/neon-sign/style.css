@@ -1,0 +1,37 @@
+/* Neon Sign (one place: a heading panel).
+   <div class="se-neon-sign"><h2 class="se-neon-sign__text">Open late</h2></div>. A dark panel, a glowing border and tube-lit text. */
+.se-neon-sign {
+  --se-neon-sign-now: var(--se-neon-sign-flicker, off);
+  --se-neon-sign-tone: var(--se-neon-sign-tube, #ff4fd8);
+  box-sizing: border-box;
+  padding: 14px 18px;
+  border: 2px solid var(--se-neon-sign-tone);
+  border-radius: 12px;
+  background: var(--se-neon-sign-night, #0d0a16);
+  box-shadow:
+    0 0 var(--se-neon-sign-glow, 12px) var(--se-neon-sign-tone),
+    inset 0 0 calc(var(--se-neon-sign-glow, 12px) / 2) color-mix(in srgb, var(--se-neon-sign-tone) 60%, transparent);
+}
+
+.se-neon-sign__text {
+  margin: 0;
+  color: color-mix(in srgb, var(--se-neon-sign-tone) 40%, var(--se-neon-sign-core, #ffffff));
+  text-shadow:
+    0 0 calc(var(--se-neon-sign-glow, 12px) / 4) var(--se-neon-sign-tone),
+    0 0 calc(var(--se-neon-sign-glow, 12px) / 2) var(--se-neon-sign-tone),
+    0 0 var(--se-neon-sign-glow, 12px) var(--se-neon-sign-tone);
+}
+
+@container style(--se-neon-sign-now: slow) {
+  .se-neon-sign__text { animation: se-neon-sign-flicker 4.5s steps(1) infinite; }
+}
+
+@keyframes se-neon-sign-flicker {
+  0%, 17%, 21%, 60%, 63%, 100% { opacity: 1; }
+  19% { opacity: 0.45; }
+  61% { opacity: 0.7; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-neon-sign__text { animation: none; }
+}

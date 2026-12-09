@@ -1,0 +1,27 @@
+/* Terminal CRT (whole app or one place).
+   Put se-terminal-crt on a block and se-terminal-crt__text on the text inside it. The screen stays dark in light and dark themes;
+   the text takes the phosphor colour and a soft glow. The font is the system monospace. */
+.se-terminal-crt {
+  --se-terminal-crt-now: var(--se-terminal-crt-phosphor, classic);
+  box-sizing: border-box;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--se-terminal-crt-screen, #0a120c);
+  box-shadow: inset 0 0 36px color-mix(in srgb, var(--se-terminal-crt-classic, #38e07b) 14%, transparent);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+}
+
+.se-terminal-crt__text {
+  --se-terminal-crt-tone: var(--se-terminal-crt-classic, #38e07b);
+  margin: 0;
+  color: var(--se-terminal-crt-tone);
+  text-shadow: 0 0 var(--se-terminal-crt-glow, 4px) var(--se-terminal-crt-tone);
+}
+
+@container style(--se-terminal-crt-now: amber) {
+  .se-terminal-crt__text { --se-terminal-crt-tone: var(--se-terminal-crt-amber, #ffb02e); }
+}
+
+@container style(--se-terminal-crt-now: mono) {
+  .se-terminal-crt__text { --se-terminal-crt-tone: var(--se-terminal-crt-mono, #e6ecf2); }
+}

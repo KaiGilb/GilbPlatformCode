@@ -1,0 +1,37 @@
+/* Pulse Ping (one place: a dot, a badge or a button).
+   Class on the element. A ring grows out of it and fades, again and again. se-pulse-ping--dot makes a small filled dot. */
+.se-pulse-ping {
+  position: relative;
+}
+
+.se-pulse-ping--dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--se-pulse-ping-ring, #e8590c);
+}
+
+.se-pulse-ping::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border: 2px solid var(--se-pulse-ping-ring, #e8590c);
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0.7;
+  animation: se-pulse-ping-ring var(--se-pulse-ping-speed, 2s) ease-out infinite;
+}
+
+@keyframes se-pulse-ping-ring {
+  to { transform: scale(2.6); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-pulse-ping::after {
+    animation: none;
+    transform: scale(1.7);
+    opacity: 0.35;
+  }
+}

@@ -1,0 +1,36 @@
+/* Paper Texture (whole app or one place).
+   Class on a surface (a card, a page, a note). A warm tint and a faint fibre pattern sit on top and let clicks through. */
+.se-paper-texture {
+  --se-paper-texture-now: var(--se-paper-texture-paper, cream);
+  position: relative;
+  isolation: isolate;
+}
+
+.se-paper-texture::before,
+.se-paper-texture::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  pointer-events: none;
+  mix-blend-mode: multiply;
+}
+
+.se-paper-texture::before {
+  background: color-mix(in srgb, var(--se-paper-texture-warm, #e9c98f) 30%, transparent);
+}
+
+.se-paper-texture::after {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='p'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.7 .45' numOctaves='4' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='%75rl(%23p)'/%3E%3C/svg%3E");
+  background-size: 200px 200px;
+  opacity: var(--se-paper-texture-grain, 40%);
+}
+
+@container style(--se-paper-texture-now: plain) {
+  .se-paper-texture::before { background: transparent; }
+}
+
+@container style(--se-paper-texture-now: kraft) {
+  .se-paper-texture::before { background: color-mix(in srgb, var(--se-paper-texture-kraft, #b98b57) 42%, transparent); }
+}

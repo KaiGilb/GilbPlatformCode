@@ -1,0 +1,37 @@
+/* Pixel UI (whole app or one place).
+   Put se-pixel-ui on a wrapper and se-pixel-ui__item on the cards and buttons inside it (se-pixel-ui__item--accent for a filled one).
+   The border is four square-edged bars, so every corner is a step. The font is the system monospace. */
+.se-pixel-ui {
+  --se-pixel-ui-now: var(--se-pixel-ui-font, blocky);
+  --se-pixel-ui-px: var(--se-pixel-ui-pixel-size, 3px);
+}
+
+.se-pixel-ui__item {
+  margin: calc(var(--se-pixel-ui-px) * 2);
+  padding: calc(var(--se-pixel-ui-px) * 3) calc(var(--se-pixel-ui-px) * 5);
+  border: 0;
+  border-radius: 0;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  box-shadow:
+    var(--se-pixel-ui-px) 0 0 0 var(--ink, #1a1a1a),
+    calc(var(--se-pixel-ui-px) * -1) 0 0 0 var(--ink, #1a1a1a),
+    0 var(--se-pixel-ui-px) 0 0 var(--ink, #1a1a1a),
+    0 calc(var(--se-pixel-ui-px) * -1) 0 0 var(--ink, #1a1a1a),
+    calc(var(--se-pixel-ui-px) * 3) calc(var(--se-pixel-ui-px) * 3) 0 0 color-mix(in srgb, var(--se-pixel-ui-accent, #2f9e44) 70%, transparent);
+}
+
+.se-pixel-ui__item--accent {
+  background: var(--se-pixel-ui-accent, #2f9e44);
+  color: var(--se-pixel-ui-ink, #ffffff);
+}
+
+@container style(--se-pixel-ui-now: thin) {
+  .se-pixel-ui__item {
+    font-weight: 400;
+    letter-spacing: 0.08em;
+  }
+}

@@ -1,0 +1,22 @@
+/* Shake On Error (whole app or one form).
+   Put se-shake-error on the form, then call attach() from behavior.js on it. A field that turns invalid (the invalid event, or aria-invalid="true")
+   shakes once. Always show the error text too; the shake is only a hint. */
+.se-shake-error :where([aria-invalid="true"]) {
+  outline: 2px solid var(--se-shake-error-tone, #e03131);
+  outline-offset: 1px;
+}
+
+.se-shake-error--shake {
+  animation: se-shake-error-x var(--se-shake-error-duration, 400ms) cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+@keyframes se-shake-error-x {
+  10%, 90% { translate: calc(var(--se-shake-error-strength, 6px) * -0.3) 0; }
+  20%, 80% { translate: calc(var(--se-shake-error-strength, 6px) * 0.6) 0; }
+  30%, 50%, 70% { translate: calc(var(--se-shake-error-strength, 6px) * -1) 0; }
+  40%, 60% { translate: var(--se-shake-error-strength, 6px) 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-shake-error--shake { animation: none; }
+}

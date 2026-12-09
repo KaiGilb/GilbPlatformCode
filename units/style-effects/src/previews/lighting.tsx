@@ -15,6 +15,9 @@ import "../recipes/chromatic-aberration/style.css";
 import "../recipes/liquid-glass/style.css";
 import "../recipes/shimmer/style.css";
 import "./previews-lighting.css";
+import "../recipes/scanlines/style.css";
+import "../recipes/neon-sign/style.css";
+import "../recipes/border-beam/style.css";
 
 /** The live previews of the "lighting" category, keyed by style id. See src/recipes/RECIPE-GUIDE.md. */
 
@@ -248,6 +251,48 @@ function shimmer(p: PreviewProps): ReactElement {
   );
 }
 
+function scanlines(p: PreviewProps): ReactElement {
+  return (
+    <Frame id="scanlines" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-scanlines se-pv-lighting-hero">
+          <span className="se-pv-picture" />
+          <h3 className="se-pv-title se-pv-lighting-hero-title">Plan your week</h3>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function neonSign(p: PreviewProps): ReactElement {
+  return (
+    <Frame id="neon-sign" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-neon-sign">
+          <h3 className="se-pv-title se-neon-sign__text">Plan your week</h3>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
+function borderBeam(p: PreviewProps): ReactElement {
+  return (
+    <Frame id="border-beam" {...p}>
+      <div className="se-pv-stage se-pv-stage--paper">
+        <div className="se-pv-card se-pv-surface se-pv-lighting-card se-border-beam">
+          <span className="se-pv-eyebrow">Pro plan</span>
+          <h3 className="se-pv-title">Plan your week</h3>
+          <p className="se-pv-text">Pick a day, add a task and see it here.</p>
+          <button type="button" className="se-pv-button">
+            Add task
+          </button>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
 export const previews: PreviewMap = {
   glow,
   "inner-shadow": innerShadow,
@@ -260,4 +305,7 @@ export const previews: PreviewMap = {
   "chromatic-aberration": chromatic,
   "liquid-glass": liquid,
   shimmer,
+  scanlines,
+  "neon-sign": neonSign,
+  "border-beam": borderBeam,
 };

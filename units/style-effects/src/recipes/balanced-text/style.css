@@ -1,0 +1,20 @@
+/* Balanced Text (whole app or one place).
+   Class on a wrapper (or <body>). Headings break into even lines (text-wrap: balance) and, in "pretty" or "both" mode, paragraphs avoid a lone last word.
+   Browsers without text-wrap ignore it and wrap as before. */
+.se-balanced-text {
+  --se-balanced-text-now: var(--se-balanced-text-mode, balance);
+  max-inline-size: var(--se-balanced-text-max-width, 60ch);
+}
+
+.se-balanced-text :is(h1, h2, h3, h4) {
+  text-wrap: balance;
+}
+
+@container style(--se-balanced-text-now: pretty) {
+  .se-balanced-text :is(h1, h2, h3, h4) { text-wrap: wrap; }
+  .se-balanced-text p { text-wrap: pretty; }
+}
+
+@container style(--se-balanced-text-now: both) {
+  .se-balanced-text p { text-wrap: pretty; }
+}

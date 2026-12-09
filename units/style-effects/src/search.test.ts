@@ -4,8 +4,8 @@ import { STYLES, searchStyles } from "./index";
 const ids = (q: string) => searchStyles(q).map((s) => s.id);
 
 describe("searchStyles", () => {
-  test("an empty query returns all 122, in catalogue order", () => {
-    expect(searchStyles("")).toHaveLength(122);
+  test("an empty query returns all 143, in catalogue order", () => {
+    expect(searchStyles("")).toHaveLength(143);
     expect(searchStyles("   ").map((s) => s.id)).toEqual(STYLES.map((s) => s.id));
   });
   test("glass finds glassmorphism", () => {

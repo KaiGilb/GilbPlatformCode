@@ -1,0 +1,50 @@
+/* Odometer Digits (one place: a counter or a price).
+   <span class="se-odometer" data-odometer="1,240">1,240</span>, then call attach() from behavior.js on the block that holds it.
+   Each digit becomes a short strip of 0 to 9 that rolls to the right number when data-odometer changes. */
+.se-odometer {
+  --se-odometer-now: var(--se-odometer-direction, up);
+  --se-odometer-time: var(--se-odometer-duration, 600ms);
+  display: inline-flex;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.se-odometer__digit {
+  display: inline-block;
+  width: 1ch;
+  height: 1em;
+  overflow: hidden;
+}
+
+.se-odometer__strip {
+  display: flex;
+  flex-direction: column;
+  transform: translateY(calc(var(--se-odometer-d, 0) * -1em));
+  transition: transform var(--se-odometer-time) cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.se-odometer__strip > span {
+  display: block;
+  height: 1em;
+  line-height: 1;
+  text-align: center;
+}
+
+.se-odometer__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+@container style(--se-odometer-now: down) {
+  .se-odometer__strip {
+    flex-direction: column-reverse;
+    transform: translateY(calc((var(--se-odometer-d, 0) - 9) * 1em));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-odometer__strip { transition: none; }
+}

@@ -1,0 +1,42 @@
+/* Drop Cap (one place: an article).
+   Class on the first paragraph. Its first letter is large and sits over several lines (initial-letter).
+   Browsers without initial-letter float a large letter instead. */
+.se-drop-cap {
+  --se-drop-cap-now: var(--se-drop-cap-style, serif);
+}
+
+.se-drop-cap::first-letter {
+  float: left;
+  padding-right: 0.12em;
+  margin-right: 0.08em;
+  color: inherit;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: calc(var(--se-drop-cap-lines, 3) * 1.15em);
+  font-weight: 700;
+  line-height: 0.8;
+}
+
+@supports (initial-letter: 3) or (-webkit-initial-letter: 3) {
+  .se-drop-cap::first-letter {
+    float: none;
+    font-size: inherit;
+    line-height: inherit;
+    initial-letter: var(--se-drop-cap-lines, 3);
+    -webkit-initial-letter: var(--se-drop-cap-lines, 3);
+  }
+}
+
+@container style(--se-drop-cap-now: bold) {
+  .se-drop-cap::first-letter {
+    font-family: inherit;
+    font-weight: 800;
+  }
+}
+
+@container style(--se-drop-cap-now: colour) {
+  .se-drop-cap::first-letter {
+    color: var(--se-drop-cap-letter, #3b5bdb);
+    font-family: inherit;
+    font-weight: 800;
+  }
+}

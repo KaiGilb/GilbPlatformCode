@@ -1,0 +1,33 @@
+/* Auto Height Expand (whole app or one place).
+   Class on a <details> element. Its content opens to its real height with no fixed pixel guess (interpolate-size and ::details-content).
+   Browsers without them open and close the panel at once. */
+.se-auto-height-expand {
+  --se-auto-height-expand-time: var(--se-auto-height-expand-duration, 300ms);
+  --se-auto-height-expand-now: var(--se-auto-height-expand-easing, ease);
+}
+
+@supports (interpolate-size: allow-keywords) and selector(::details-content) {
+  .se-auto-height-expand {
+    interpolate-size: allow-keywords;
+  }
+
+  .se-auto-height-expand::details-content {
+    block-size: 0;
+    overflow: clip;
+    transition: block-size var(--se-auto-height-expand-time) ease, content-visibility var(--se-auto-height-expand-time) allow-discrete;
+  }
+
+  .se-auto-height-expand[open]::details-content {
+    block-size: auto;
+  }
+
+  @container style(--se-auto-height-expand-now: spring) {
+    .se-auto-height-expand::details-content {
+      transition: block-size var(--se-auto-height-expand-time) linear(0, 0.4 12%, 0.92 26%, 1.07 40%, 0.98 58%, 1.01 76%, 1), content-visibility var(--se-auto-height-expand-time) allow-discrete;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-auto-height-expand::details-content { transition: none; }
+}

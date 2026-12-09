@@ -30,8 +30,8 @@ afterEach(() => {
 });
 
 describe("animation previews", () => {
-  test("there are 15 entries and every one has a preview", async () => {
-    expect(ids).toHaveLength(15);
+  test("there are 22 entries and every one has a preview", async () => {
+    expect(ids).toHaveLength(22);
     expect(Object.keys(await loadPreviews("animation")).sort()).toEqual([...ids].sort());
   });
 
