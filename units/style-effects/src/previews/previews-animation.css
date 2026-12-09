@@ -100,7 +100,7 @@
   border: 0;
   border-radius: 10px;
   background: color-mix(in srgb, var(--accent, #3b5bdb) 70%, var(--paper, #ffffff));
-  color: var(--accent-ink, #ffffff);
+  color: var(--on-accent, #ffffff);
   font: inherit;
   font-weight: 700;
 }
@@ -115,7 +115,7 @@
   padding: 12px;
   border-radius: 12px;
   background: color-mix(in srgb, var(--accent, #3b5bdb) 70%, var(--paper, #ffffff));
-  color: var(--accent-ink, #ffffff);
+  color: var(--on-accent, #ffffff);
 }
 
 .se-pv-animation-stage .se-shared-element-transition[data-se-open] .se-pv-animation-detail { display: grid; }

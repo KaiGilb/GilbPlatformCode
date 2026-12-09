@@ -33,7 +33,7 @@ End with the line about the style tokens (copy it from a Visual README).
 - No `@import`, no `@font-face`, no `url(` except an inline `url("data:image/svg+xml,...")`, no remote file of any kind.
 - No font of your own: `font-family` may only be `inherit`, a generic family, a system font or a `var()`.
 - No colour literal outside a `var()` fallback. Take colours from the app's tokens, each with a fallback:
-  `--accent`, `--paper`, `--ink`, `--surface`, `--lines`, `--accent-ink` (text on an accent fill), e.g. `var(--accent, #3b5bdb)`. Mix with `color-mix(in srgb, var(--accent, #3b5bdb) 30%, transparent)`.
+  `--accent`, `--paper`, `--ink`, `--surface`, `--lines`, `--on-accent` (text on an accent fill), `--accent-ink` (accent-coloured text on the paper, for links; optional), e.g. `var(--accent, #3b5bdb)`. Mix with `color-mix(in srgb, var(--accent, #3b5bdb) 30%, transparent)`.
 - A choice is a custom property `--se-<id>-<choice>`, always read with a fallback equal to the choice default: `var(--se-<id>-<choice>, 16px)`. The catalogue entry's `choices` and the CSS must agree (a test checks the property is read with a fallback).
 - When the entry's `motion` is not `"none"`, a `@media (prefers-reduced-motion: reduce)` rule is required (`animation: none; transition: none;`, or the quiet version of the effect).
 

@@ -31,5 +31,5 @@
 
 .se-autocomplete__list[hidden] { display: none; }
 .se-autocomplete__option { padding: 7px 10px; border-radius: 7px; cursor: pointer; }
-.se-autocomplete__option[aria-selected="true"] { background: var(--accent, #3b5bdb); color: var(--accent-ink, #ffffff); }
+.se-autocomplete__option[aria-selected="true"] { background: var(--accent, #3b5bdb); color: var(--on-accent, #ffffff); }
 .se-autocomplete__option mark { background: none; color: inherit; font-weight: 700; text-decoration: underline; }

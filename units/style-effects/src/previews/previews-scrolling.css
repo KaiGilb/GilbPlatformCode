@@ -102,7 +102,7 @@
   margin: 18px auto;
   border-radius: 18px;
   background: var(--accent, #3b5bdb);
-  color: var(--accent-ink, #ffffff);
+  color: var(--on-accent, #ffffff);
   font-size: 26px;
   font-weight: 700;
 }
@@ -113,7 +113,7 @@
   height: 110px;
   border-radius: 14px;
   background: var(--accent, #3b5bdb);
-  color: var(--accent-ink, #ffffff);
+  color: var(--on-accent, #ffffff);
   font-size: 30px;
   font-weight: 700;
 }

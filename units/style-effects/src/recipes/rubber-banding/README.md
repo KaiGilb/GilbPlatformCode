@@ -19,4 +19,4 @@ Remove the import from `src/main.tsx`, delete `src/styles/effects/rubber-banding
 ## Reduced motion
 No stretch at all: the script does nothing.
 
-Colours come only from the app's style tokens (`--accent`, `--paper`, `--ink`, `--surface`, `--lines`, `--accent-ink`), each with a fallback. Light and dark follow the tokens; `html[data-theme="dark"]` needs no extra rule.
+Colours come only from the app's style tokens (`--accent`, `--paper`, `--ink`, `--surface`, `--lines`, `--on-accent` for text on an accent fill, and optionally `--accent-ink` for accent-coloured text on the paper), each with a fallback. Light and dark follow the tokens; `html[data-theme="dark"]` needs no extra rule.

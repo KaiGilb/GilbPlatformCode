@@ -17,4 +17,4 @@ Remove the import from `src/main.tsx`, delete `src/styles/effects/reduced-motion
 ## Reduced motion
 This recipe is the rule: animations run once in 0.01 ms, transitions take 0.01 ms, and smooth scrolling is off.
 
-Colours come only from the app's style tokens (`--accent`, `--paper`, `--ink`, `--surface`, `--lines`, `--accent-ink`), each with a fallback. Light and dark follow the tokens; `html[data-theme="dark"]` needs no extra rule.
+Colours come only from the app's style tokens (`--accent`, `--paper`, `--ink`, `--surface`, `--lines`, `--on-accent` for text on an accent fill, and optionally `--accent-ink` for accent-coloured text on the paper), each with a fallback. Light and dark follow the tokens; `html[data-theme="dark"]` needs no extra rule.

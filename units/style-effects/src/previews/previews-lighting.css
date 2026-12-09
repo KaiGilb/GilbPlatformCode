@@ -53,7 +53,7 @@
   display: inline-block;
   margin-top: 10px;
   background-color: var(--accent, #3b5bdb);
-  color: var(--accent-ink, #ffffff);
+  color: var(--on-accent, #ffffff);
 }
 
 /* Backdrop blur: coloured shapes drift behind a bar. */

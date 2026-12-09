@@ -145,7 +145,7 @@
   border: 0;
   border-radius: 10px;
   background: var(--accent, #3b5bdb);
-  color: var(--accent-ink, #ffffff);
+  color: var(--on-accent, #ffffff);
   font: inherit;
   font-weight: 600;
   cursor: default;
@@ -202,7 +202,7 @@
 .se-pv-bars i {
   flex: 1;
   border-radius: 3px;
-  background: color-mix(in srgb, var(--accent-ink, #ffffff) 75%, transparent);
+  background: color-mix(in srgb, var(--on-accent, #ffffff) 75%, transparent);
 }
 
 .se-pv-dots {

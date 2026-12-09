@@ -28,7 +28,7 @@ html.se-claymorphism {
   border: 0;
   border-radius: 999px;
   background: var(--accent, #3b5bdb);
-  color: var(--accent-ink, #ffffff);
+  color: var(--on-accent, #ffffff);
   box-shadow:
     inset 0 calc(var(--se-claymorphism-p) * -0.6) calc(var(--se-claymorphism-p) * 1.2) color-mix(in srgb, var(--ink, #1a1a1a) 28%, transparent),
     inset 0 calc(var(--se-claymorphism-p) * 0.6) calc(var(--se-claymorphism-p) * 1.2) color-mix(in srgb, var(--surface, #ffffff) 45%, transparent),

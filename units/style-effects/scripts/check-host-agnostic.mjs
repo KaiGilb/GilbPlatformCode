@@ -104,6 +104,8 @@ for (const file of css) {
   const rel = relative(root, file);
   const text = readFileSync(file, "utf8");
   for (const re of FORBIDDEN) if (re.test(text)) hits.push(`${rel}: host named in CSS`);
+  // A white fallback on --accent-ink means the author meant text on an accent fill.
+  for (const m of text.matchAll(/var\(\s*--accent-ink\s*,\s*#f{3}(?:f{3})?\b[^)]*\)/gi)) hits.push(`${rel}: use --on-accent for text on an accent fill: ${m[0]}`);
   const noComments = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/url\("data:image\/svg\+xml,[^"]*"\)/g, "");
   for (const m of noComments.matchAll(/@import\b[^;]*;?|url\(\s*[^)]*\)/gi)) hits.push(`${rel}: CSS pulls something in: ${m[0].trim().slice(0, 80)}`);
 }
