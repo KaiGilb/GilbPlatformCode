@@ -9,7 +9,7 @@ Browsers without it just switch pages.
 - No other file is needed; no package to install.
 
 ## Apply
-Whole app: put `se-page-transition` on the page area (`<main>`), not on `<body>`. A multi-page site needs nothing more. In a single-page app wrap the change: `document.startViewTransition ? document.startViewTransition(() => navigate(path)) : navigate(path);` (with React Router: `navigate(path, { viewTransition: true })`).
+Whole app: put `se-page-transition` on the page area (`<main>`), not on `<body>`. A multi-page site also copies `navigation.css` to `src/styles/effects/page-transition-navigation.css` and imports it once; it switches the transition on for ordinary links. In a single-page app wrap the change: `document.startViewTransition ? document.startViewTransition(() => navigate(path)) : navigate(path);` (with React Router: `navigate(path, { viewTransition: true })`).
 
 ## Take it back
 Remove the import from `src/main.tsx`, delete `src/styles/effects/page-transition.css` and remove the class `se-page-transition` (and any `se-page-transition__` classes).

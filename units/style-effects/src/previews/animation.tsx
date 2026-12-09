@@ -184,18 +184,60 @@ function Morphing(p: PreviewProps): ReactElement {
   );
 }
 
+const SHARED_EASE = "transform 360ms cubic-bezier(0.2, 0.8, 0.2, 1)";
+
+/** Moves the detail view between the rect of the tile and its own rect, the way the recipe's view transition does, but only inside the frame (no document-level transition). */
+function simulateShared(root: HTMLElement, opening: boolean, saved: { rect: DOMRect | null }, timers: Set<ReturnType<typeof setTimeout>>): void {
+  const detail = root.querySelector<HTMLElement>(".se-shared-element-transition__detail");
+  const item = root.querySelector<HTMLElement>(".se-shared-element-transition__item");
+  if (!detail) return;
+  const fit = (r: DOMRect, to: DOMRect) => `translate(${r.left - to.left}px, ${r.top - to.top}px) scale(${r.width / to.width}, ${r.height / to.height})`;
+  detail.style.transformOrigin = "0 0";
+  if (opening) {
+    if (!item) return;
+    const from = item.getBoundingClientRect();
+    saved.rect = from;
+    root.setAttribute("data-se-open", "");
+    const to = detail.getBoundingClientRect();
+    detail.style.transition = "none";
+    detail.style.transform = fit(from, to);
+    void detail.offsetWidth;
+    detail.style.transition = SHARED_EASE;
+    detail.style.transform = "";
+  } else {
+    const to = detail.getBoundingClientRect();
+    detail.style.transition = SHARED_EASE;
+    detail.style.transform = saved.rect ? fit(saved.rect, to) : "";
+    const t = setTimeout(() => {
+      timers.delete(t);
+      root.removeAttribute("data-se-open");
+      detail.style.transition = "none";
+      detail.style.transform = "";
+    }, 380);
+    timers.add(t);
+  }
+}
+
 function SharedElement(p: PreviewProps): ReactElement {
   const root = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (p.reducedMotion || !root.current) return;
     return attachSharedElement(root.current);
   }, [p.reducedMotion]);
+  const saved = useRef<{ rect: DOMRect | null }>({ rect: null });
+  const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
+  useEffect(() => {
+    const live = timers.current;
+    return () => {
+      for (const t of live) clearTimeout(t);
+      live.clear();
+    };
+  }, []);
+  // The automatic loop only moves things inside this frame. The real view transition runs only on a person's click (behavior.js).
   useAuto(
     () => {
       const el = root.current;
-      if (!el) return;
-      const target = el.hasAttribute("data-se-open") ? ".se-shared-element-transition__back" : ".se-shared-element-transition__item";
-      el.querySelector<HTMLElement>(target)?.click();
+      if (el) simulateShared(el, !el.hasAttribute("data-se-open"), saved.current, timers.current);
     },
     3800,
     p.reducedMotion,
@@ -304,23 +346,53 @@ function ImpactFrame(p: PreviewProps): ReactElement {
   );
 }
 
+const PAGE_OUT = "se-page-transition-out 160ms ease-in both";
+const PAGE_IN = "se-page-transition-in 260ms cubic-bezier(0.2, 0.7, 0.2, 1) both";
+
 function PageTransition(p: PreviewProps): ReactElement {
   const pages = useRef<HTMLDivElement>(null);
-  useAuto(
-    () => {
-      const el = pages.current;
-      if (!el) return;
-      const flip = () => {
-        el.dataset.page = el.dataset.page === "a" ? "b" : "a";
-      };
-      const start = (document as Document & { startViewTransition?: (cb: () => void) => { ready: Promise<unknown> } }).startViewTransition;
-      if (typeof start === "function") start.call(document, flip).ready.catch(() => {});
-      else flip();
-    },
-    3000,
-    p.reducedMotion,
-    1200,
-  );
+  const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
+  useEffect(() => {
+    const live = timers.current;
+    return () => {
+      for (const t of live) clearTimeout(t);
+      live.clear();
+    };
+  }, []);
+  const page = (el: HTMLElement, name: string) => el.querySelector<HTMLElement>(`.se-pv-animation-page--${name}`);
+  // Automatic loop: the recipe's own keyframes on the two pages, inside this frame only (no document-level transition).
+  const simulate = () => {
+    const el = pages.current;
+    if (!el) return;
+    const cur = el.dataset.page === "b" ? "b" : "a";
+    const next = cur === "a" ? "b" : "a";
+    const out = page(el, cur);
+    if (out) out.style.animation = PAGE_OUT;
+    const t = setTimeout(() => {
+      timers.current.delete(t);
+      if (out) out.style.animation = "";
+      el.dataset.page = next;
+      const inn = page(el, next);
+      if (inn) {
+        inn.style.animation = "none";
+        void inn.offsetWidth;
+        inn.style.animation = PAGE_IN;
+      }
+    }, 160);
+    timers.current.add(t);
+  };
+  useAuto(simulate, 3000, p.reducedMotion, 1200);
+  // A real click: the browser's own view transition, only when it exists.
+  const onClick = () => {
+    const el = pages.current;
+    if (!el) return;
+    const flip = () => {
+      el.dataset.page = el.dataset.page === "a" ? "b" : "a";
+    };
+    const start = (document as Document & { startViewTransition?: (cb: () => void) => { ready: Promise<unknown> } }).startViewTransition;
+    if (!p.reducedMotion && typeof start === "function") start.call(document, flip).ready.catch(() => {});
+    else flip();
+  };
   return (
     <Frame id="page-transition" {...p}>
       <div className="se-pv-scene se-pv-animation-stage se-page-transition">
@@ -336,12 +408,13 @@ function PageTransition(p: PreviewProps): ReactElement {
             <span className="se-pv-animation-label">Page 2</span>
             <div className="se-pv-animation-card">
               <h3 className="se-pv-title">Add task</h3>
-              <button type="button" className="se-pv-button">
-                Save
-              </button>
+              <p className="se-pv-text">Pick a day, add a task and see it here.</p>
             </div>
           </div>
         </div>
+        <button type="button" className="se-pv-button" onClick={onClick}>
+          Next page
+        </button>
       </div>
     </Frame>
   );

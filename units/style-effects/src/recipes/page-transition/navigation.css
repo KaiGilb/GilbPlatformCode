@@ -1,0 +1,6 @@
+/* Page Transition, multi-page sites only.
+   Switches the browser's view transition on for ordinary links between pages of the same site. A single-page app does not
+   need this file; it calls document.startViewTransition() itself. */
+@view-transition {
+  navigation: auto;
+}

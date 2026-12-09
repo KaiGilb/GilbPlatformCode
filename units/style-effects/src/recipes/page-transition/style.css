@@ -1,12 +1,9 @@
 /* Page Transition (whole app).
    Class on the page area (<main>), not on <body>, so the header stays still. A page change then crossfades and slides a little.
-   Browsers that cannot do view transitions simply switch pages. */
+   Browsers that cannot do view transitions simply switch pages.
+   Multi-page sites also copy navigation.css (it switches on the transition for ordinary links). */
 .se-page-transition {
   view-transition-name: se-page;
-}
-
-@view-transition {
-  navigation: auto;
 }
 
 ::view-transition-old(se-page) {
