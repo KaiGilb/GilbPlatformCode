@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
-import { loadPreviews, stylesIn } from "./index";
+import { CATEGORIES, loadPreviews, stylesIn } from "./index";
 import { attach as flip } from "./recipes/flip/behavior.js";
 import { attach as confetti } from "./recipes/confetti/behavior.js";
 import { attach as hitstop } from "./recipes/hitstop/behavior.js";
@@ -92,34 +92,56 @@ describe("no preview touches the document's own view transition by itself", () =
     delete (document as unknown as { startViewTransition?: unknown }).startViewTransition;
   });
 
-  test.each(ids)("%s: a long automatic loop never calls document.startViewTransition", async (id) => {
+  test.each(CATEGORIES.map((c) => c.id))("%s: across a 60 s auto loop and after clicks no preview calls document.startViewTransition", async (cat) => {
+    vi.useFakeTimers();
+    const fn = start();
+    vi.stubGlobal("scrollTo", () => {});
+    Element.prototype.scrollTo = () => {};
+    const map = await loadPreviews(cat);
+    for (const id of Object.keys(map)) {
+      const { container, unmount } = render(map[id]!({ values: {}, reducedMotion: false }));
+      await act(async () => {
+        vi.advanceTimersByTime(60000);
+      });
+      for (const b of Array.from(container.querySelectorAll("button, summary, [role=button]"))) {
+        fireEvent.click(b);
+        await act(async () => {
+          vi.advanceTimersByTime(1000);
+        });
+      }
+      await act(async () => {
+        vi.advanceTimersByTime(60000);
+      });
+      expect(fn, id).not.toHaveBeenCalled();
+      expect(document.body.className, id).toBe("");
+      expect(document.documentElement.className, id).toBe("");
+      unmount();
+    }
+  });
+
+  test("page-transition: a click on Next page runs the in-frame motion, not a view transition", async () => {
     vi.useFakeTimers();
     const fn = start();
     const map = await loadPreviews("animation");
-    const { unmount } = render(map[id]!({ values: {}, reducedMotion: false }));
+    const { container } = render(map["page-transition"]!({ values: {}, reducedMotion: false }));
+    const pages = container.querySelector<HTMLElement>(".se-pv-animation-pages")!;
+    fireEvent.click(container.querySelector("button")!);
+    expect(container.querySelector<HTMLElement>(".se-pv-animation-page--a")!.style.animation).toContain("se-page-transition-out");
     await act(async () => {
-      vi.advanceTimersByTime(60000);
+      vi.advanceTimersByTime(200);
     });
+    expect(pages.dataset.page).toBe("b");
     expect(fn).not.toHaveBeenCalled();
-    expect(document.body.className).toBe("");
-    expect(document.documentElement.className).toBe("");
-    unmount();
   });
 
-  test("shared-element-transition: a real click on a tile calls it once", async () => {
+  test("shared-element-transition: a click on a tile opens the detail inside the frame", async () => {
+    vi.useFakeTimers();
     const fn = start();
     const map = await loadPreviews("animation");
     const { container } = render(map["shared-element-transition"]!({ values: {}, reducedMotion: false }));
     fireEvent.click(container.querySelector(".se-shared-element-transition__item")!);
-    expect(fn).toHaveBeenCalledTimes(1);
-  });
-
-  test("page-transition: a real click on Next page calls it once", async () => {
-    const fn = start();
-    const map = await loadPreviews("animation");
-    const { container } = render(map["page-transition"]!({ values: {}, reducedMotion: false }));
-    fireEvent.click(container.querySelector("button")!);
-    expect(fn).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".se-shared-element-transition")!.hasAttribute("data-se-open")).toBe(true);
+    expect(fn).not.toHaveBeenCalled();
   });
 });
 

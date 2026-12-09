@@ -805,6 +805,8 @@ export function LogoTab({ ctx }: { ctx: TabCtx }) {
 }
 
 // ---------------------------------------------------------------- Save & export
+/** The table judges the accent as a shape (borders, icons, fills) at 3:1; the advisory line below it judges the accent as text at 4.5:1. */
+const ACCENT_SHAPES_LABEL = "Accent on paper (shapes, 3:1)";
 export function SaveTab({ ctx, showSave = true }: { ctx: TabCtx; showSave?: boolean }) {
   const { sheet, apply, showErrors, vault, ids } = ctx;
   const { save, canSave, status, saveMsg } = ctx.saveState;
@@ -873,7 +875,7 @@ export function SaveTab({ ctx, showSave = true }: { ctx: TabCtx; showSave?: bool
           {rows.map((r, i) => (
             <tr key={i}>
               <td>{r.mode}</td>
-              <td>{r.pair}</td>
+              <td>{r.pair === "accent/paper" ? ACCENT_SHAPES_LABEL : r.pair}</td>
               <td>{r.ratio.toFixed(2)}</td>
               <td>{r.pass ? "✓ PASS" : "✕ FAIL"}</td>
             </tr>

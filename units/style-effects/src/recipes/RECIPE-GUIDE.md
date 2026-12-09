@@ -68,3 +68,4 @@ export function attach(root, options = {}) {
 - Honour `reducedMotion`: Frame already adds `se-preview--still`, which switches CSS animation and transition off. A scene driven by script must also stop, and `attach()` must not run (or must show its still end state) when `reducedMotion` is true.
 - A preview may import its recipe's `behavior.js` (`import { attach } from "../recipes/<id>/behavior.js"`) and call it in `useEffect`, returning the detach.
 - No `<img>`, no `url(`, no text longer than a line or two. The root element carries `data-style-id`, which Frame sets.
+- A preview never calls `document.startViewTransition` or touches `<html>`/`<body>`; it simulates inside its frame.

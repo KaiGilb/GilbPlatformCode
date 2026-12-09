@@ -2,6 +2,8 @@
 
 A catalogue of 161 app styles in 11 categories, the code an app copies in for each, a live preview of each, and the prompt that tells an AI coder to build one into the person's app.
 
+0.3.1: the live previews never call `document.startViewTransition`; a click on Page Transition, Theme Reveal or Shared Element Transition runs the same in-frame motion as the loop. The recipes themselves still use the real API.
+
 ## What this is
 
 A catalogue of 161 app styles in 11 categories (6 Basics, 155 with a recipe), the plain CSS (and, in 43 of them, a small script) an app copies in for each, a live preview of each, and the prompt that tells an AI coder to build one in.

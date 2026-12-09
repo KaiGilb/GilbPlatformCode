@@ -2,7 +2,7 @@
   "schema": 1,
   "unit": "units/style-studio",
   "package": "@kaigilb/gilbplatformcode-style-studio",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "purpose": "`<StyleStudio />` is a React screen for choosing the app's colours, fonts, buttons, windows and logo before building, and `saveStyle` writes the result to the app's resource vault.",
   "source": {
     "repo": "KaiGilb/gilb-style",
@@ -136,6 +136,7 @@
     ]
   },
   "namedChanges": [
+    "0.4.5. changed: on Check & export the contrast table row \"accent/paper\" now reads \"Accent on paper (shapes, 3:1)\" in light and dark, so it is plainly a different use from the \"Accent as text\" line (4.5:1). No threshold changes.",
     "0.4.4. changed: Check & export judges the accent used as text at 4.5:1 on paper (and on surface when it differs), light and dark, and when it fails shows one line (\"Accent as text: 3.0:1, needs 4.5:1\") and a button \"Make it readable\" that moves only the accent, as little as needed, through the normal apply path; paper and ink stay. New exports in `studio/model`: `accentTextReport`, `accentTextProblems`, `makeAccentReadable`. Advisory: it does not switch Save off. Additive.",
     "0.4.3. changed: on From website, \"Use these\" also sets the fonts it found, one per role (the first font found for each: Headings, Body, Code), as the bundled font or the closest bundled one; a role with no font found keeps its font. Each unbundled font chip is now a button \"Use <closest> for <font>\". A line \"Use these sets: ...\" names what it will set, and while the \"I have the right to use this brand\" box is unticked a line says so above the (still disabled) button, which carries `aria-describedby`. The Fonts tab slots are in the order Headings, Body, Code and Headings is selected first. Additive.",
     "0.4.2. new, additive: the package root exports `FONT_CATALOGUE`, `CatalogueFont` and `FontCategory`, so a host can list the bundled fonts (family, category, weights) without a deep import. fixed: with `useStyleStudio`, `whyNoSave` for a contrast failure is \"Every contrast check must pass first (see Check & export).\" (the host has no Save tab); the One-colour panel help says \"Check & export\" instead of \"the Save tab\". `<StyleStudio>`'s own Save line is unchanged.",
