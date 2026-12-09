@@ -2,7 +2,7 @@
   "schema": 1,
   "unit": "units/style-studio",
   "package": "@kaigilb/gilbplatformcode-style-studio",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "purpose": "`<StyleStudio />` is a React screen for choosing the app's colours, fonts, buttons, windows and logo before building, and `saveStyle` writes the result to the app's resource vault.",
   "source": {
     "repo": "KaiGilb/gilb-style",
@@ -136,6 +136,7 @@
     ]
   },
   "namedChanges": [
+    "0.4.3. changed: on From website, \"Use these\" also sets the fonts it found, one per role (the first font found for each: Headings, Body, Code), as the bundled font or the closest bundled one; a role with no font found keeps its font. Each unbundled font chip is now a button \"Use <closest> for <font>\". A line \"Use these sets: ...\" names what it will set, and while the \"I have the right to use this brand\" box is unticked a line says so above the (still disabled) button, which carries `aria-describedby`. The Fonts tab slots are in the order Headings, Body, Code and Headings is selected first. Additive.",
     "0.4.2. new, additive: the package root exports `FONT_CATALOGUE`, `CatalogueFont` and `FontCategory`, so a host can list the bundled fonts (family, category, weights) without a deep import. fixed: with `useStyleStudio`, `whyNoSave` for a contrast failure is \"Every contrast check must pass first (see Check & export).\" (the host has no Save tab); the One-colour panel help says \"Check & export\" instead of \"the Save tab\". `<StyleStudio>`'s own Save line is unchanged.",
     "0.4.1. fixed: the Fonts \"Search fonts\" box (`type=\"search\"`) now has the same themed border, padding and background as the other fields (`studio.css` styled only text, url and select, so a host reset left it invisible); the Palettes help line is \"Ready-made colour sets.\" because the panel already says the arrow keys preview a palette. Additive.",
     "0.4.0. new, additive: `useStyleStudio(props)` gives a host the Studio's state and parts so it can lay them out itself: `sections` (from `studioSections({ includeWada, website })`, grouped by `STUDIO_GROUPS`, with `count` for palettes, fonts, buttons and windows), `section` and `select`, `panel` (the chosen section's controls) and `preview` (the Live preview bar and the Preview), both in embedded mode (`.gs-studio--embedded`: no outer box, lists fill their column), `errors`, `canSave`, `whyNoSave`, `saveStatus`, `saveMessage` and `save()`; `onChange(sheet)` after every accepted change and `startSection` options; theme variables `--gs-ink`, `--gs-ink-soft`, `--gs-line`, `--gs-line-strong`, `--gs-surface`, `--gs-surface-2`, `--gs-bg`, `--gs-accent`, `--gs-accent-soft`, `--gs-radius`, `--gs-font` for the chrome (today's values are the fallbacks); `SaveTab` takes `showSave` (false hides the Save row so the host shows Save in its own footer). Additive: <StyleStudio> unchanged.",
