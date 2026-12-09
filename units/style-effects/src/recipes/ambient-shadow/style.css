@@ -1,0 +1,9 @@
+/* Ambient Shadow (whole app or one place).
+   Whole app: class on <body>; every .card, .panel or [data-surface] gets one wide, faint shadow with no direction. */
+.se-ambient-shadow:not(body, html),
+.se-ambient-shadow :where(.card, .panel, [data-surface]) {
+  box-shadow:
+    0 0 var(--se-ambient-shadow-spread, 24px) color-mix(in srgb, var(--ink, #1a1a1a) 14%, transparent),
+    0 calc(var(--se-ambient-shadow-spread, 24px) / 6) calc(var(--se-ambient-shadow-spread, 24px) / 2)
+      color-mix(in srgb, var(--ink, #1a1a1a) 7%, transparent);
+}

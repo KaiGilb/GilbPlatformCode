@@ -1,1 +1,33 @@
 /* Previews of the typography category. Only this category's scene classes (se-pv-typography-*) go here. */
+.se-pv-typography-block { width: min(100%, 300px); }
+
+.se-pv-typography-big { font-size: 26px; margin-bottom: 8px; }
+
+.se-pv-typography-sub { font-size: 15px; font-weight: 500; opacity: 0.75; }
+
+.se-pv-typography-lead { font-size: 15px; line-height: 1.6; opacity: 1; }
+
+.se-pv-typography-display {
+  margin: 0;
+  font-size: 76px;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.se-pv-typography-strip { width: 100%; padding: 14px 0; border-block: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 30%, transparent); }
+
+.se-pv-typography-chip { font-size: 18px; font-weight: 700; }
+
+.se-pv-typography-figures { display: flex; gap: 28px; }
+
+.se-pv-typography-figures > div { display: flex; flex-direction: column; }
+
+.se-pv-typography-num { margin-bottom: 6px; font-size: 32px; line-height: 1; }
+
+/* Fluid type: a short ladder in the card. Sizes come from the recipe; the scene only clips and spaces. */
+.se-pv-typography-ladder { width: min(100%, 320px); max-height: 100%; overflow: hidden; }
+
+.se-pv-typography-reset { margin: 0 0 4px; font-weight: 700; }
+
+.se-pv-typography-ladder p.se-pv-typography-reset { font-weight: 400; }

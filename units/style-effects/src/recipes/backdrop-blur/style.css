@@ -1,0 +1,14 @@
+/* Backdrop Blur (one place: a sticky header, menu or panel).
+   Whatever sits behind the element is blurred, and a see-through surface colour keeps the text readable. */
+.se-backdrop-blur {
+  background: color-mix(in srgb, var(--surface, #ffffff) 92%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 30%, transparent);
+}
+
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  .se-backdrop-blur {
+    background: color-mix(in srgb, var(--surface, #ffffff) 60%, transparent);
+    -webkit-backdrop-filter: blur(var(--se-backdrop-blur-blur, 12px)) saturate(1.4);
+    backdrop-filter: blur(var(--se-backdrop-blur-blur, 12px)) saturate(1.4);
+  }
+}

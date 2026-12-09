@@ -1,0 +1,19 @@
+/* Gradient Text (one place: a word or two of a headline).
+   The letters are filled with a gradient of the accent colour. Without support for clipped backgrounds the text keeps its plain colour. */
+.se-gradient-text { color: var(--accent, #3b5bdb); }
+
+@supports ((-webkit-background-clip: text) or (background-clip: text)) {
+  .se-gradient-text {
+    background-image: linear-gradient(100deg, var(--accent, #3b5bdb), color-mix(in srgb, var(--accent, #3b5bdb) 35%, var(--ink, #1a1a1a)));
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    color: transparent;
+  }
+}
+
+@supports (color: oklch(from red l c h)) and ((-webkit-background-clip: text) or (background-clip: text)) {
+  .se-gradient-text {
+    background-image: linear-gradient(100deg, var(--accent, #3b5bdb), oklch(from var(--accent, #3b5bdb) l c calc(h + 60)));
+  }
+}
