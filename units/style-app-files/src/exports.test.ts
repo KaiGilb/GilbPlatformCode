@@ -22,8 +22,8 @@ describe("exports", () => {
     expect(fonts(pkg.dependencies ?? {}).length).toBeGreaterThan(40);
     expect(fonts(pkg.dependencies ?? {})).toEqual(fonts(studio.dependencies));
   });
-  it("has the ./vite subpath, whose only export is styleAppFonts", async () => {
+  it("has the ./vite subpath, whose exports are styleAppFonts and stylePlacePicker", async () => {
     expect(Object.keys(pkg.exports)).toEqual([".", "./vite"]);
-    expect(Object.keys(await import("./vite.mjs")).sort()).toEqual(["styleAppFonts"]);
+    expect(Object.keys(await import("./vite.mjs")).sort()).toEqual(["styleAppFonts", "stylePlacePicker"]);
   });
 });
