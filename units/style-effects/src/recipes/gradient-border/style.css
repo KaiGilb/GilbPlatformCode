@@ -1,0 +1,17 @@
+/* Gradient Border (one place: a card or button).
+   The border fades from the accent colour to a second tone. The element's own fill stays inside. */
+.se-gradient-border {
+  border: var(--se-gradient-border-width, 2px) solid transparent;
+  border-radius: 14px;
+  background:
+    linear-gradient(var(--surface, #ffffff), var(--surface, #ffffff)) padding-box,
+    linear-gradient(135deg, var(--accent, #3b5bdb), color-mix(in srgb, var(--accent, #3b5bdb) 25%, var(--ink, #1a1a1a))) border-box;
+}
+
+@supports (color: oklch(from red l c h)) {
+  .se-gradient-border {
+    background:
+      linear-gradient(var(--surface, #ffffff), var(--surface, #ffffff)) padding-box,
+      linear-gradient(135deg, var(--accent, #3b5bdb), oklch(from var(--accent, #3b5bdb) l c calc(h + 70))) border-box;
+  }
+}

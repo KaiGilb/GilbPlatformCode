@@ -1,0 +1,22 @@
+/* Specular Highlight (one place: a button, a badge or a chip).
+   A bright thin edge on top and a soft glint across the upper half, like light on a polished object. */
+.se-specular-highlight {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background-image: linear-gradient(to bottom, color-mix(in srgb, var(--surface, #ffffff) 22%, transparent), transparent 55%);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--surface, #ffffff) 70%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, var(--ink, #1a1a1a) 25%, transparent);
+}
+
+.se-specular-highlight::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: -1;
+  height: 48%;
+  pointer-events: none;
+  border-radius: inherit;
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--surface, #ffffff) 38%, transparent), color-mix(in srgb, var(--surface, #ffffff) 4%, transparent));
+}

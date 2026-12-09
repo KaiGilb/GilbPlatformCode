@@ -1,0 +1,19 @@
+/* Count-up Animation (one place: a key figure).
+   <span class="se-count-up" data-count="1240">1,240</span>. Call attach() from behavior.js on the section that holds the figures.
+   The number counts up when it scrolls into view. This file keeps the digits the same width so the line does not jitter. */
+.se-count-up {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.se-count-up__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-count-up { transition: none; }
+}

@@ -1,0 +1,20 @@
+/* Chromatic Aberration (one place: a headline or a picture).
+   Two faint coloured copies sit one pixel to each side of the text, like a cheap lens. For a picture, use the class on its wrapper. */
+.se-chromatic-aberration {
+  --se-chromatic-aberration-a: color-mix(in srgb, var(--accent, #3b5bdb) 70%, var(--ink, #1a1a1a));
+  --se-chromatic-aberration-b: color-mix(in srgb, var(--accent, #3b5bdb) 40%, var(--surface, #ffffff));
+  text-shadow:
+    -1.5px 0 var(--se-chromatic-aberration-a),
+    1.5px 0 var(--se-chromatic-aberration-b);
+}
+@supports (color: oklch(from red l c h)) {
+  .se-chromatic-aberration {
+    --se-chromatic-aberration-a: oklch(from var(--accent, #3b5bdb) l c calc(h + 150) / 0.8);
+    --se-chromatic-aberration-b: oklch(from var(--accent, #3b5bdb) l c calc(h - 150) / 0.8);
+  }
+}
+
+.se-chromatic-aberration:where(div, figure, picture, span:has(svg)) {
+  filter: drop-shadow(-1.5px 0 var(--se-chromatic-aberration-a)) drop-shadow(1.5px 0 var(--se-chromatic-aberration-b));
+  text-shadow: none;
+}

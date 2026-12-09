@@ -1,0 +1,26 @@
+/* Shimmer (one place: a loading block, a badge or a special card).
+   A band of light sweeps across now and then. */
+.se-shimmer {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.se-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(105deg, transparent 35%, color-mix(in srgb, var(--surface, #ffffff) 60%, transparent) 50%, transparent 65%);
+  transform: translateX(-120%);
+  animation: se-shimmer-sweep 2.6s ease-in-out infinite;
+}
+
+@keyframes se-shimmer-sweep {
+  0% { transform: translateX(-120%); }
+  60%, 100% { transform: translateX(120%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-shimmer::after { animation: none; transform: translateX(-120%); }
+}

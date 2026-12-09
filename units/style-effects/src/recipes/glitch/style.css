@@ -1,0 +1,32 @@
+/* Glitch Effect (one place: a title).
+   <h2 class="se-glitch" data-text="Same words">Same words</h2>. The text splits into two coloured slices that jump for a moment now and then. */
+.se-glitch {
+  position: relative;
+  display: inline-block;
+}
+
+.se-glitch::before,
+.se-glitch::after {
+  content: attr(data-text);
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  animation: se-glitch-burst 3.6s steps(1) infinite;
+}
+
+.se-glitch::before { color: var(--accent, #3b5bdb); }
+.se-glitch::after { color: var(--ink, #1a1a1a); animation-delay: 0.08s; }
+
+@keyframes se-glitch-burst {
+  0%, 86%, 100% { opacity: 0; transform: none; clip-path: inset(0 0 0 0); }
+  88% { opacity: 0.9; transform: translate(-4px, 1px); clip-path: inset(10% 0 55% 0); }
+  91% { opacity: 0.9; transform: translate(4px, -1px); clip-path: inset(55% 0 12% 0); }
+  94% { opacity: 0.9; transform: translate(-2px, 0); clip-path: inset(30% 0 35% 0); }
+  97% { opacity: 0; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-glitch::before,
+  .se-glitch::after { animation: none; opacity: 0; }
+}
