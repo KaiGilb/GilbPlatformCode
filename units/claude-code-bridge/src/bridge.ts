@@ -48,7 +48,7 @@ import type { AddressInfo } from "node:net";
 import type { ChildProcess, ExecFileException } from "node:child_process";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { extractTimeLines } from "@kaigilb/gilbplatformcode-time-line";
-import { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, plainFileCheck, storeFolder, validateRequest, validateSetting } from "./settingGrants.js";
+import { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, TOOL_GRANTS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, plainFileCheck, storeFolder, validateRequest, validateSetting } from "./settingGrants.js";
 import type { ProjectRef } from "./settingGrants.js";
 import { ACTION_KINDS, ACTION_STATUS_TOOL, ACTION_TOOL_NAMES, BRIDGE_SIGN, CANNOT_SHIP, GRANT_KIND, REQUEST_ACTION_TOOL, SHIP_BACKEND, createActionBook, realShipDeps, shipKeyPath } from "./approvedActions.js";
 import type { ShipDeps } from "./approvedActions.js";
@@ -61,6 +61,7 @@ import type { SignOps } from "./signBook.js";
 import type { SignCommitConfig } from "./signCommit.js";
 import { injectBridge, normalizeOrigin } from "./bridgeInject.js";
 import { RENDER_PDF_TOOL, renderPdf, renderPdfDescription, renderPdfSchema } from "./renderPdf.js";
+import { APPLE_RUN_GRANT, APPLE_RUN_TOOL, appleRunDescription, appleRunSchema, runAppleApp } from "./appleRun.js";
 import { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX } from "./researchWeb.js";
 import type { OpenPageDeps, ResearchBrief } from "./researchWeb.js";
 import { createNonceCache, relayWindowCheck, relayProof, releaseFor } from "./releaseAuthority.js";
@@ -68,7 +69,7 @@ import type { ReleasePairing, ReleaseReq, ReleaseResult, ReleaseWho } from "./re
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 // research hand-off logic (src/researchWeb.ts): re-exported for the tests
 export { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX };
-export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
+export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, TOOL_GRANTS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
 
 /** What the code reads from a caught error (Node errors carry `code`; our own body errors carry `status`). */
 type ErrLike = { code?: string; message?: string; status?: number };
@@ -544,7 +545,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.8.4";
+export const BRIDGE_BUILD = "0.8.5";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1766,6 +1767,7 @@ export const APPROVAL_WAIT_MS = 10 * 60 * 1000;
 export const APPROVE_TOOL = "bridge_approve";
 /** The one tool a sandboxed code turn in a project has to ASK for a wider setting (0.4.1). It can only ask: approval comes from the app, never from the chat. */
 export const REQUEST_SETTING_TOOL = "request_setting";
+const isToolGrantName = (s: string): s is keyof typeof TOOL_GRANTS => Object.prototype.hasOwnProperty.call(TOOL_GRANTS, s);
 /** No approve, grant or confirm field: the request carries what is wanted and why, nothing that could approve it. */
 export const requestSettingSchema = {
   type: "object", additionalProperties: false, required: ["setting", "value", "reason"],
@@ -10334,6 +10336,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     });
   }
 
+
   /** True when the request carries a live secret that was issued to THIS origin. Using it slides its expiry. */
   const hasSecret = (req: IncomingMessage, origin: string | undefined) => {
     const s = req.headers["x-bridge-secret"];
@@ -10440,7 +10443,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (method === "tools/list") {
       return ok({
         tools: [
-          ...turn.tools.filter((t: ToolSpec) => !(settingTurn(turn) && (t.name === REQUEST_SETTING_TOOL || t.name === RENDER_PDF_TOOL)) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t: ToolSpec) => ({
+          ...turn.tools.filter((t: ToolSpec) => !(settingTurn(turn) && (t.name === REQUEST_SETTING_TOOL || t.name === RENDER_PDF_TOOL || t.name === APPLE_RUN_TOOL)) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t: ToolSpec) => ({
             name: t.name,
             description: t.description ?? "",
             inputSchema: t.inputSchema ?? { type: "object", properties: {} },
@@ -10449,6 +10452,8 @@ export function createBridge(opts: BridgeOptions = {}) {
           ...(settingTurn(turn) ? [{ name: REQUEST_SETTING_TOOL, description: requestSettingDescription, inputSchema: requestSettingSchema }] : []),
           // 0.5.2: offered exactly where request_setting is (a sandboxed code turn in a project), because the bridge prints the PDF outside the sandbox where Chrome cannot run.
           ...(settingTurn(turn) ? [{ name: RENDER_PDF_TOOL, description: renderPdfDescription, inputSchema: renderPdfSchema }] : []),
+          // 0.5.12: run_apple_app, offered on a Mac only, in the same turns. It still waits for the person's yes, once per project.
+          ...(settingTurn(turn) && codePlatform === "darwin" ? [{ name: APPLE_RUN_TOOL, description: appleRunDescription, inputSchema: appleRunSchema }] : []),
           ...(actionTurn(turn) && actionKindsNow(turn).length > 0 ? [{ name: REQUEST_ACTION_TOOL, description: requestActionDescription(actionKindsNow(turn)), inputSchema: requestActionSchema(actionKindsNow(turn)) }, { name: ACTION_STATUS_TOOL, description: "The state and, at the end, the result of an action you asked for.", inputSchema: actionStatusSchema }] : []),
         ],
       });
@@ -10463,6 +10468,10 @@ export function createBridge(opts: BridgeOptions = {}) {
       // The bridge makes the PDF itself, outside the sandbox: never relayed to the page. One at a time per turn, and it counts against the turn's tool budget.
       if (name === RENDER_PDF_TOOL && settingTurn(turn)) {
         return renderPdfFor(turn, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
+      }
+      // 0.5.12: the bridge builds and runs the Apple app itself, outside the sandbox, after the person's yes for this project. Never relayed to the page.
+      if (name === APPLE_RUN_TOOL && settingTurn(turn) && codePlatform === "darwin") {
+        return appleRunFor(turn, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }, ...(r.image ? [{ type: "image", data: r.image.data, mimeType: r.image.mimeType }] : [])], isError: r.isError }));
       }
       // Also answered by the bridge itself. It can only ASK: it saves one pending request and never touches a grant.
       if (name === REQUEST_SETTING_TOOL && settingTurn(turn)) {
@@ -12670,7 +12679,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       const ref = project();
       if (!ref) return json(res, 400, { error: NO_SUCH_PROJECT });
       // The card needs the exact value, the reason, and the nonce and hash it sends back with its click.
-      return json(res, 200, { requests: grantBook.listRequests(ref.id).map((r) => ({ requestId: r.requestId, nonce: r.nonce, hash: r.hash, setting: r.normalized.setting, value: r.normalized.value, reason: r.reason, createdAt: r.createdAt, project: r.project.id, turnEnded: r.turnEnded })) });
+      return json(res, 200, { requests: grantBook.listRequests(ref.id).map((r) => ({ requestId: r.requestId, nonce: r.nonce, hash: r.hash, setting: r.normalized.setting, value: r.normalized.value, ...(isToolGrantName(r.normalized.setting) ? { kind: "tool", cardText: TOOL_GRANTS[r.normalized.setting] } : { kind: "setting" }), reason: r.reason, createdAt: r.createdAt, project: r.project.id, turnEnded: r.turnEnded })) });
     }
     if (route === "/v1/settings/grants") {
       const ref = project();
@@ -12752,6 +12761,222 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
   }
 
+  // ---- style apply (0.5.13): POST /v1/style/apply and /v1/style/undo. The bridge writes one file, <app>/public/style.tokens.json, in a starter app of a project; it runs no command. ----
+  const STYLE_FILE_REL = "public/style.tokens.json";
+  const STYLE_APPLY_MAX = 256 * 1024;
+  const STYLE_UNDO_MAX = 4 * 1024;
+  const STYLE_DEP = "@kaigilb/gilbplatformcode-style-runtime";
+  const STYLE_DEPTH_MAX = 8;
+  const STYLE_SETTINGS_READ = 64 * 1024;
+  const STYLE_PREVIOUS_MAX = 4 * 1024 * 1024;
+  type StyleFail = { status: number; body: Record<string, unknown> };
+  const styleFail = (status: number, reason: string, extra: Record<string, unknown> = {}): StyleFail => ({ status, body: { ok: false, reason, ...extra } });
+  const insideDir = (root: string, p: string): boolean => {
+    const r = path.relative(root, p);
+    return r !== "" && r !== ".." && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r);
+  };
+  const sha256Hex = (b: string | Buffer) => crypto.createHash("sha256").update(b).digest("hex");
+  /** The sheet's sanity: a plain object with version 1, no prototype keys at any depth, nested at most 8 deep. GilbApp validates fully; this only guards. */
+  function styleSheetOk(sheet: unknown): boolean {
+    if (!sheet || typeof sheet !== "object" || Array.isArray(sheet) || (sheet as Record<string, unknown>).version !== 1) return false;
+    const walk = (v: unknown, depth: number): boolean => {
+      if (!v || typeof v !== "object") return true;
+      if (depth > STYLE_DEPTH_MAX) return false;
+      for (const k of Object.keys(v)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") return false;
+        if (!walk((v as Record<string, unknown>)[k], depth + 1)) return false;
+      }
+      return true;
+    };
+    return walk(sheet, 1);
+  }
+  /** Writes `data` to `target` through a temp file in the same folder and a rename. */
+  function styleWriteAtomic(target: string, data: string): void {
+    const tmp = `${target}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+    try {
+      fs.writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
+      fs.renameSync(tmp, target);
+    } catch (e) {
+      try { fs.unlinkSync(tmp); } catch { /* never made */ }
+      throw e;
+    }
+  }
+  /** The project folder, as /v1/projects lists it, or why not. */
+  function styleProject(name: unknown): { name: string; real: string } | StyleFail {
+    if (!workspace) return styleFail(404, "no_folder");
+    if (typeof name !== "string" || name === "" || name === "." || name === ".." || /[\\/\0]/.test(name) || !projectNameOk(name)) return styleFail(400, "bad_project");
+    const cand = path.join(workspace.path, name);
+    let st: fs.Stats;
+    try { st = fs.lstatSync(cand); } catch { return styleFail(400, "bad_project"); }
+    let real: string;
+    try { real = realPath(cand); } catch { return styleFail(400, "bad_project"); }
+    if (path.dirname(real) !== workspace.path) return styleFail(400, st.isSymbolicLink() ? "outside" : "bad_project");
+    if (st.isSymbolicLink() || !st.isDirectory()) return styleFail(400, "bad_project");
+    if (protectedHit(real, protectOpts({ proj: null } as unknown as Turn))) return styleFail(400, "bad_project");
+    return { name, real };
+  }
+  /** Starter apps of a project: the folder itself and each direct subfolder whose package.json depends on the style runtime. */
+  function styleStarters(projectReal: string): { rel: string; dir: string }[] {
+    const out: { rel: string; dir: string }[] = [];
+    const isStarter = (dir: string): boolean => {
+      try {
+        const pj = path.join(dir, "package.json");
+        const st = fs.lstatSync(pj);
+        if (!st.isFile() || st.size > 1024 * 1024) return false;
+        const j = JSON.parse(fs.readFileSync(pj, "utf8")) as { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> };
+        const has = (o: unknown) => !!o && typeof o === "object" && Object.prototype.hasOwnProperty.call(o, STYLE_DEP);
+        return has(j?.dependencies) || has(j?.devDependencies);
+      } catch {
+        return false;
+      }
+    };
+    if (isStarter(projectReal)) out.push({ rel: ".", dir: projectReal });
+    let names: string[] = [];
+    try { names = fs.readdirSync(projectReal).sort(); } catch { /* unreadable: no subfolder app */ }
+    for (const n of names) {
+      if (n.startsWith(".") || n === "node_modules") continue;
+      const dir = path.join(projectReal, n);
+      try {
+        const st = fs.lstatSync(dir);
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      } catch { continue; }
+      if (isStarter(dir)) out.push({ rel: n, dir });
+    }
+    return out;
+  }
+  function styleApp(projectReal: string, app: unknown): { rel: string; dir: string; real: string } | StyleFail {
+    const starters = styleStarters(projectReal);
+    if (starters.length === 0) return styleFail(409, "not_starter");
+    let pick: { rel: string; dir: string } | undefined;
+    if (app !== undefined && app !== null) {
+      pick = typeof app === "string" ? starters.find((s) => s.rel === app) : undefined;
+      if (!pick) return styleFail(400, "bad_app");
+    } else if (starters.length > 1) return styleFail(409, "several_apps", { apps: starters.map((s) => s.rel) });
+    else pick = starters[0]!;
+    let real: string;
+    try { real = realPath(pick.dir); } catch { return styleFail(400, "bad_app"); }
+    if (real !== projectReal && !insideDir(projectReal, real)) return styleFail(400, "outside");
+    return { ...pick, real };
+  }
+  /** The public folder and the target path, checked: never a link, inside the app. `make` creates a missing public folder. */
+  function styleTarget(appReal: string, make: boolean): { pub: string; target: string } | StyleFail {
+    const pub = path.join(appReal, "public");
+    let st: fs.Stats | null = null;
+    try { st = fs.lstatSync(pub); } catch { st = null; }
+    if (!st) {
+      if (!make) return styleFail(409, "nothing_to_undo");
+      try { fs.mkdirSync(pub); } catch { return styleFail(500, "write_failed"); }
+    } else if (st.isSymbolicLink() || !st.isDirectory()) return styleFail(400, "outside");
+    let pubReal: string;
+    try { pubReal = realPath(pub); } catch { return styleFail(400, "outside"); }
+    if (!insideDir(appReal, pubReal)) return styleFail(400, "outside");
+    const target = path.join(pubReal, "style.tokens.json");
+    try {
+      const t = fs.lstatSync(target);
+      if (t.isSymbolicLink() || !t.isFile()) return styleFail(400, "outside");
+    } catch { /* absent: fine */ }
+    return { pub: pubReal, target };
+  }
+  type StyleUndo = { v: 1; appReal: string; file: string; previous: string | null; writtenSha256: string; at: string };
+  const styleUndoPath = (appReal: string): string => path.join(opts.stateDir!, "style-undo", `${sha256Hex(appReal)}.json`);
+  /** The undo record of this app, or null when there is none or it is not exactly what the bridge wrote. */
+  function styleUndoRead(appReal: string): StyleUndo | null {
+    try {
+      const p = styleUndoPath(appReal);
+      const st = fs.lstatSync(p);
+      if (!st.isFile() || st.size > STYLE_PREVIOUS_MAX + 4096) return null;
+      const r = JSON.parse(fs.readFileSync(p, "utf8")) as Record<string, unknown>;
+      if (!r || typeof r !== "object" || r.v !== 1 || r.appReal !== appReal || r.file !== STYLE_FILE_REL) return null;
+      if (typeof r.writtenSha256 !== "string" || !/^[0-9a-f]{64}$/.test(r.writtenSha256)) return null;
+      if (r.previous !== null && typeof r.previous !== "string") return null;
+      if (typeof r.at !== "string") return null;
+      return r as unknown as StyleUndo;
+    } catch {
+      return null;
+    }
+  }
+  async function handleStyle(req: IncomingMessage, res: ServerResponse, route: "/v1/style/apply" | "/v1/style/undo") {
+    const apply = route === "/v1/style/apply";
+    const send = (f: StyleFail) => json(res, f.status, f.body);
+    let body: Record<string, unknown>;
+    try {
+      body = await readBody(req, apply ? STYLE_APPLY_MAX : STYLE_UNDO_MAX);
+    } catch (e) {
+      return (e as ErrLike).status === 413 ? json(res, 413, { ok: false, reason: "too_big" }) : json(res, 400, { ok: false, reason: "bad_request" });
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { ok: false, reason: "bad_request" });
+    recheckSavedFolder();
+    if (workspace) folderStillGood();
+    if (!workspace) return noFolder(res);
+    if (!opts.stateDir || stateDirProblem(opts.stateDir, workspace.path, home, platform) !== "") return send(styleFail(409, "no_state"));
+    const proj = styleProject(body.project);
+    if ("status" in proj) return send(proj);
+    if (apply && !styleSheetOk(body.sheet)) return send(styleFail(400, "bad_sheet"));
+    const app = styleApp(proj.real, body.app);
+    if ("status" in app) return send(app);
+    const display = (rel: string) => `${proj.name}/${rel === "." ? "" : `${rel}/`}${STYLE_FILE_REL}`;
+    try {
+      if (apply) {
+        const settings = path.join(app.real, "src", "settings.ts");
+        try {
+          const st = fs.lstatSync(settings);
+          if (st.isFile() && !st.isSymbolicLink()) {
+            const fd = fs.openSync(settings, "r");
+            let text = "";
+            try {
+              const buf = Buffer.alloc(Math.min(st.size, STYLE_SETTINGS_READ));
+              const n = fs.readSync(fd, buf, 0, buf.length, 0);
+              text = buf.subarray(0, n).toString("utf8");
+            } finally { fs.closeSync(fd); }
+            const m = /styleSheetUrl\s*:\s*["'`]([^"'`]*)["'`]/.exec(text);
+            if (m && m[1] !== "") return send(styleFail(409, "saved_style_wins", { url: m[1] }));
+          }
+        } catch { /* no settings file: nothing saved */ }
+        const t = styleTarget(app.real, true);
+        if ("status" in t) return send(t);
+        let previous: string | null = null;
+        let prevBuf: Buffer | null = null;
+        try {
+          const st = fs.lstatSync(t.target);
+          if (st.size > STYLE_PREVIOUS_MAX) return send(styleFail(413, "too_big"));
+          prevBuf = fs.readFileSync(t.target);
+          previous = prevBuf.toString("utf8");
+          if (!Buffer.from(previous, "utf8").equals(prevBuf)) return send(styleFail(409, "previous_unreadable"));
+        } catch { /* absent */ }
+        const content = `${JSON.stringify(body.sheet, null, 2)}\n`;
+        const old = styleUndoRead(app.real);
+        // Several applies in a row still undo to the person's own file: while the file is what the last apply wrote, the oldest `previous` stays.
+        if (old && prevBuf && sha256Hex(prevBuf) === old.writtenSha256) previous = old.previous;
+        const rec: StyleUndo = { v: 1, appReal: app.real, file: STYLE_FILE_REL, previous, writtenSha256: sha256Hex(content), at: new Date(now()).toISOString() };
+        const recPath = styleUndoPath(app.real);
+        fs.mkdirSync(path.dirname(recPath), { recursive: true, mode: 0o700 });
+        styleWriteAtomic(recPath, JSON.stringify(rec));
+        try {
+          styleWriteAtomic(t.target, content);
+        } catch (e) {
+          try { fs.unlinkSync(recPath); } catch { /* none */ }
+          if (old) { try { styleWriteAtomic(recPath, JSON.stringify(old)); } catch { /* best effort */ } }
+          throw e;
+        }
+        return json(res, 200, { ok: true, file: display(app.rel), app: app.rel, undo: true });
+      }
+      const rec = styleUndoRead(app.real);
+      if (!rec) return send(styleFail(409, "nothing_to_undo"));
+      const t = styleTarget(app.real, false);
+      if ("status" in t) return send(t.status === 409 ? styleFail(409, "changed_since") : t);
+      let cur: Buffer | null = null;
+      try { cur = fs.readFileSync(t.target); } catch { cur = null; }
+      if (!cur || sha256Hex(cur) !== rec.writtenSha256) return send(styleFail(409, "changed_since"));
+      if (rec.previous === null) fs.unlinkSync(t.target);
+      else styleWriteAtomic(t.target, rec.previous);
+      try { fs.unlinkSync(styleUndoPath(app.real)); } catch { /* gone */ }
+      return json(res, 200, { ok: true, restored: true });
+    } catch (e) {
+      log(`style ${apply ? "apply" : "undo"} failed: ${(e as ErrLike)?.code ?? "error"}`);
+      return json(res, 500, { ok: false, reason: "write_failed" });
+    }
+  }
+
   // ---- preview of the built app (POST /v1/preview) -------------------------------------------------------------------
   /** One running preview and the snapshot folder it serves. */
   interface Running extends Preview { snap: string }
@@ -12798,6 +13023,31 @@ export function createBridge(opts: BridgeOptions = {}) {
     } finally {
       renderingTurns.delete(key);
     }
+  }
+  // ---- run_apple_app (0.5.12): the bridge builds and runs a project's Apple app in the Simulator, outside the sandbox (the logic is src/appleRun.ts; this only wires it) ----
+  /** The bridge-owned folder of the Apple builds (derived data per project): inside the state folder, which a sandboxed turn can neither read nor write. */
+  const appleDir = opts.stateDir ? path.join(opts.stateDir, "apple") : null;
+  /** Projects with a build running now: one at a time per project. */
+  const appleBusy = new Set<string>();
+  /** Aborted by close(): a build or Simulator step still running is stopped. */
+  const appleAbort = new AbortController();
+  async function appleRunFor(turn: Turn, args: unknown): Promise<{ text: string; isError: boolean; image?: { data: string; mimeType: "image/png" } }> {
+    const ref = projectRefOf(turn);
+    if (!turn.proj || !workspace || !grantBook || !ref) return { text: "This turn cannot build an Apple app.", isError: true };
+    if (idOf(turn.proj.path) !== turn.proj.id) return { text: "The project folder changed on disk, so this turn cannot build an Apple app.", isError: true };
+    if (!appleDir || stateDirProblem(opts.stateDir!, workspace.path, home, platform) !== "") return { text: "This bridge has no state folder that a code turn cannot change, so it cannot build an Apple app.", isError: true };
+    if (!spendToolCall(turn)) return { text: BUDGET_MSG, isError: true };
+    const po = protectOpts(turn);
+    fs.mkdirSync(appleDir, { recursive: true, mode: 0o700 });
+    return await runAppleApp(args, {
+      project: turn.proj.path, projectName: turn.proj.name, ownRoot: appleDir,
+      protectedHit: (p) => protectedHit(p, po),
+      writeBlock: (p) => writeBlock(p, po, writableAreas(home, workspace?.path ?? home, sandboxTmpDirs()), writeOnlyPlaces(home)),
+      // Read afresh and checked again from nothing on every call: a removed grant stops the next call; a planted file grants nothing.
+      hasGrant: () => grantsOff() === "" && grantBook.hasToolGrant(ref, APPLE_RUN_GRANT as "tool.apple-run"),
+      requestGrant: () => { grantBook.requestTool(ref, APPLE_RUN_GRANT as "tool.apple-run", TOOL_GRANTS["tool.apple-run"], turn.id); },
+      busy: appleBusy, platform: codePlatform, env, signal: appleAbort.signal, log,
+    });
   }
   const closeRunning = async (p: Running) => { await opts.previewCloseHook?.(); await closePreviewServers(p); await rmSnap(p.snap); };
   const closeAllPreviews = async (): Promise<void> => {
@@ -13884,7 +14134,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // The next use after code mode was switched off: check the saved folder again (a paired caller only, so an unpaired hello does no work on disk).
       if (paired) recheckSavedFolder();
       return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, helpers: helperOptions(), images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] }, git: { save: true, push: true } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
-  ...(hasSecret(req, origin) ? { update: await updateHello(), ...(latestLimits ? { limits: latestLimits } : {}), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
+  ...(hasSecret(req, origin) ? { styleApply: true, update: await updateHello(), ...(latestLimits ? { limits: latestLimits } : {}), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}) } : {}) });
     }
     if (req.method === "POST" && url.pathname === "/v1/pair") {
       if (pairLockLevel > 0 && now() - pairLastFailureAt >= PAIR_LOCK_DECAY_MS) pairLockLevel = 0;
@@ -13932,6 +14182,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         return workspace ? json(res, 200, { name: workspace.name, path: workspace.path }) : noFolder(res);
       }
       if (req.method === "POST" && url.pathname === "/v1/projects") return handleProjects(res);
+      if (req.method === "POST" && (url.pathname === "/v1/style/apply" || url.pathname === "/v1/style/undo")) return handleStyle(req, res, url.pathname);
       if (url.pathname === "/v1/preview") {
         if (req.method !== "POST") { res.setHeader("allow", "POST"); return json(res, 405, { error: "Use POST." }); }
         return handlePreview(req, res);
@@ -14196,6 +14447,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     renderAbort.abort(); // a Chrome of render_pdf still running is killed
     closePush(); // no new push starts and every wait is cleared; the queue stays on disk
     pushWire.tokens.close(); // every push token leaves memory and its timer is cleared
+    appleAbort.abort(); // a build of run_apple_app still running is stopped
     closeListingDeadline = Date.now() + SNAPSHOT_CAP_MS;
     closeCapLogged = false;
     const previewsClosed = closeAllPreviews();

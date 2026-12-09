@@ -44,6 +44,7 @@ describe("bridgePost (direct)", () => {
     expect(BRIDGE_POST_PATHS).toEqual([
       "/v1/settings/requests", "/v1/settings/grant", "/v1/settings/decline", "/v1/settings/grants", "/v1/settings/revoke",
       "/v1/actions/requests", "/v1/actions/approve", "/v1/actions/decline", "/v1/actions/status", "/v1/actions/confirm",
+      "/v1/style/apply", "/v1/style/undo",
     ]);
     for (const p of BRIDGE_POST_PATHS) {
       fetchMock.mockResolvedValueOnce(json(200, { ok: true }));

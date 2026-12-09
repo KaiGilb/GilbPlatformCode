@@ -899,7 +899,7 @@ export interface ClaudeCodeClient {
   /** True when a bridge answers on this computer. Does not need the secret. */
   probe(): Promise<boolean>;
   /** The same check as probe(), plus the build `/v1/hello` reports. An older bridge sends none, so `build` is null. */
-  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; liveTurns?: true; toolClaims?: true; webHop?: 1; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true; limits?: PlanLimits }>;
+  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; styleApply?: true; liveTurns?: true; toolClaims?: true; webHop?: 1; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true; limits?: PlanLimits }>;
   /**
    * Updates the bridge from the app (`POST /v1/update`, bridge 0.3.16; needs the pairing; goes through the relay when open).
    * `{ check: true }` only asks: `{ check, current, latest, available }`. Otherwise the bridge downloads, checks our signature and
@@ -956,6 +956,14 @@ export interface ClaudeCodeClient {
    * the bridge serves a COPY made at each call. A bridge older than 0.3.22 gives `unsupported`.
    */
   preview(project: string): Promise<PreviewResult>;
+  /**
+   * Writes a style sheet into the project's starter app at once (`POST /v1/style/apply`, bridge 0.5.13; offer it only when `bridgeInfo().styleApply` is true).
+   * The bridge writes `<app>/public/style.tokens.json` and keeps the old file for {@link undoStyle}; it runs no command. Needs the pairing; goes through the relay when open.
+   * Never throws: `{ ok: true, file, app, undo: true }` or `{ ok: false, reason, apps?, url? }`.
+   */
+  applyStyle(args: { project: string; sheet: Record<string, unknown>; app?: string }): Promise<ApplyStyleResult>;
+  /** Puts back the file the last {@link applyStyle} replaced (`POST /v1/style/undo`, bridge 0.5.13). Never throws: `{ ok: true, restored: true }` or `{ ok: false, reason }` (`nothing_to_undo`, `changed_since`, ...). */
+  undoStyle(args: { project: string; app?: string }): Promise<UndoStyleResult>;
   /** Makes the project `name` (a subfolder) in the code folder. 409 when it exists, 400 for a bad name, with the bridge's sentence. */
   createProject(name: string): Promise<{ name: string }>;
   /** Trades the code printed in the bridge's terminal for a secret and keeps it for this tab. Wrong code -> 401 with the bridge's own sentence. */
@@ -1032,6 +1040,18 @@ export interface ClaudeCodeClient {
   bridgePost(path: string, body: unknown): Promise<{ status: number; json: unknown }>;
 }
 
+/** What `applyStyle` and `undoStyle` answer when the bridge refused or could not be asked (client 0.4.13). `reason` is the bridge's own (bad_project, outside, not_starter, several_apps, bad_app, saved_style_wins, bad_sheet, too_big, nothing_to_undo, changed_since, ...), or `unpaired`, `unreachable`, `unsupported` (a bridge older than 0.5.13) from this client. */
+export interface StyleRefusal {
+  ok: false;
+  reason: string;
+  /** `several_apps` only: the starter apps of the project (relative paths, `.` for the project folder itself). Pass one back as `app`. */
+  apps?: string[];
+  /** `saved_style_wins` only: the app's own `styleSheetUrl`. */
+  url?: string;
+}
+export type ApplyStyleResult = { ok: true; file: string; app: string; undo: true } | StyleRefusal;
+export type UndoStyleResult = { ok: true; restored: true } | StyleRefusal;
+
 /** The only paths {@link ClaudeCodeClient.bridgePost} will call. Closed: an exact match, never a prefix. */
 export const BRIDGE_POST_PATHS = [
   "/v1/settings/requests",
@@ -1044,6 +1064,8 @@ export const BRIDGE_POST_PATHS = [
   "/v1/actions/decline",
   "/v1/actions/status",
   "/v1/actions/confirm",
+  "/v1/style/apply",
+  "/v1/style/undo",
 ] as const;
 
 /**
@@ -2982,6 +3004,30 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     };
   }
 
+  /** One style route (client 0.4.13): a refusal comes back as data, never a throw. `ok` builds the answer from a 200 body, or null when the body is not the expected shape. */
+  async function stylePost<T extends ApplyStyleResult | UndoStyleResult>(route: string, payload: unknown, ok: (b: Record<string, unknown>) => T | null): Promise<T | StyleRefusal> {
+    const conn = client.load();
+    if (!conn) return { ok: false, reason: "unpaired" };
+    let res: Response;
+    try {
+      res = await bridgeFetch(route, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify(payload) });
+    } catch {
+      return { ok: false, reason: "unreachable" };
+    }
+    const b = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (res.status === 200 && b) {
+      const done = ok(b);
+      if (done) return done;
+      return { ok: false, reason: "unexpected" };
+    }
+    if (res.status === 401) return { ok: false, reason: "unpaired" };
+    if (b && b.ok === false && typeof b.reason === "string") {
+      return { ok: false, reason: b.reason, ...(Array.isArray(b.apps) ? { apps: b.apps.filter((a): a is string => typeof a === "string") } : {}), ...(typeof b.url === "string" ? { url: b.url } : {}) };
+    }
+    // A bridge older than 0.5.13 has no such route; a plain 404 or 403 with no reason is that.
+    return { ok: false, reason: res.status === 404 || res.status === 403 ? "unsupported" : "unexpected" };
+  }
+
   const client: ClaudeCodeClient = {
     principal,
     bridgeUrl,
@@ -3003,7 +3049,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         const conn = client.load();
         const res = await bridgeRequest("/v1/hello", { method: "GET", ...(conn ? { headers: { "x-bridge-secret": conn.secret } } : {}) });
         if (!res.ok) return { reachable: false, build: null, codeTurns: false, workspace: false, codeMode: null, access: null };
-        const body = (await res.json()) as { bridge?: unknown; build?: unknown; codeTurns?: unknown; workspace?: unknown; codeMode?: unknown; access?: unknown; options?: unknown; update?: unknown; openFolder?: unknown; liveTurns?: unknown; toolClaims?: unknown; webHop?: unknown; accessChangeable?: unknown; accessSource?: unknown; accessSaveFailed?: unknown; limits?: unknown };
+        const body = (await res.json()) as { bridge?: unknown; build?: unknown; codeTurns?: unknown; workspace?: unknown; codeMode?: unknown; access?: unknown; options?: unknown; update?: unknown; openFolder?: unknown; styleApply?: unknown; liveTurns?: unknown; toolClaims?: unknown; webHop?: unknown; accessChangeable?: unknown; accessSource?: unknown; accessSaveFailed?: unknown; limits?: unknown };
         // Self-update (bridge 0.3.16): four booleans, or absent (an older bridge).
         const up = body.update && typeof body.update === "object" ? (body.update as Record<string, unknown>) : null;
         const update = up && typeof up.supported === "boolean" && typeof up.supervised === "boolean" && typeof up.canWrite === "boolean" && typeof up.busy === "boolean" ? { supported: up.supported, supervised: up.supervised, canWrite: up.canWrite, busy: up.busy } : null;
@@ -3041,6 +3087,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           ...(update ? { update } : {}),
           // Bridge 0.3.18: only a literal true; an older bridge sends none.
           ...(body.openFolder === true ? { openFolder: true as const } : {}),
+          // Bridge 0.5.13: the routes /v1/style/apply and /v1/style/undo exist. Only a literal true.
+          ...(body.styleApply === true ? { styleApply: true as const } : {}),
           // Background job runtime: only a literal true. An older bridge ignores `live: true` and runs a one-shot turn, so the page asks for a live turn only when this is true.
           ...(body.liveTurns === true ? { liveTurns: true as const } : {}),
           // Tool calls that survive a reload (bridge 0.5.4 and later): only a literal true. A live turn needs BOTH this and liveTurns.
@@ -3229,6 +3277,14 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       const status = res.ok ? parsePushStatus(body) : null;
       if (!status) throw new ClaudeCodeBridgeError(res.ok ? 502 : res.status, "The bridge returned an unexpected answer.");
       return status;
+    },
+
+    async applyStyle(args) {
+      return stylePost("/v1/style/apply", { project: args.project, sheet: args.sheet, ...(args.app !== undefined ? { app: args.app } : {}) }, (b) => (b.ok === true && typeof b.file === "string" && typeof b.app === "string" && b.undo === true ? { ok: true, file: b.file, app: b.app, undo: true } : null));
+    },
+
+    async undoStyle(args) {
+      return stylePost("/v1/style/undo", { project: args.project, ...(args.app !== undefined ? { app: args.app } : {}) }, (b) => (b.ok === true && b.restored === true ? { ok: true, restored: true } : null));
     },
 
     async preview(project) {
