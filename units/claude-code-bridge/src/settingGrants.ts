@@ -31,6 +31,17 @@ export const ALLOWED = {
 } as const;
 export type SettingName = keyof typeof ALLOWED;
 
+/**
+ * TOOL grants (0.5.12): a yes to let the bridge run one of ITS OWN tools for this project. They are kept, sealed and checked again exactly like the setting
+ * grants, but they are NOT sandbox settings: they are not in ALLOWED (so request_setting refuses them), never reach mergeGrant's sandbox block, and only the
+ * bridge's own tool can ask for one (requestTool). `tool.apple-run`: let run_apple_app build and run Apple apps for this project on the person's Mac.
+ */
+export const TOOL_GRANTS = {
+  "tool.apple-run": "Let this project build and run Apple apps on your Mac; the app and its build scripts run with your rights",
+} as const;
+export type ToolGrantName = keyof typeof TOOL_GRANTS;
+export const isToolGrant = (s: unknown): s is ToolGrantName => typeof s === "string" && Object.prototype.hasOwnProperty.call(TOOL_GRANTS, s);
+
 /** One line per allowed setting, for the refusal the agent sees. */
 export const ALLOWED_LIST: readonly string[] = Object.entries(ALLOWED).map(([k, v]) => `${k}: ${v}`);
 
@@ -66,7 +77,7 @@ const PENDING_MS = 15 * 60 * 1000;
 /** The project a request or a grant belongs to: its name in the bridge's project list, the folder's device:inode, and its real path. */
 export interface ProjectRef { id: string; folderId: string; root: string }
 /** A setting after checking: the name and the exact value that would go into the sandbox. */
-export interface NormalizedSetting { setting: SettingName; value: true | string }
+export interface NormalizedSetting { setting: SettingName | ToolGrantName; value: true | string }
 export type Verdict = { ok: true; normalized: NormalizedSetting; hash: string } | { ok: false; reason: string };
 /** One stored grant. `scope` is always GRANT_SCOPE; `grantedBy` is a short fingerprint of the pairing that approved; `mac` is the keyed seal of this install (macOf). */
 export interface SettingGrant {
@@ -168,6 +179,15 @@ export function validateSetting(setting: unknown, value: unknown, project: Proje
   return { ok: true, normalized, hash: hashOf(project, normalized) };
 }
 
+/** Checks one tool grant for one project: the name must be a TOOL_GRANTS name and the value true. Same project check as a setting. */
+export function validateToolGrant(setting: unknown, value: unknown, project: ProjectRef): Verdict {
+  if (!project || typeof project.id !== "string" || !PROJECT_ID_RE.test(project.id) || typeof project.folderId !== "string" || project.folderId === "" || typeof project.root !== "string") return { ok: false, reason: "No such project." };
+  if (!isToolGrant(setting)) return { ok: false, reason: "That is not a tool the bridge can be allowed to run." };
+  if (value !== true) return { ok: false, reason: "A tool grant has the value true." };
+  const normalized: NormalizedSetting = { setting, value: true };
+  return { ok: true, normalized, hash: hashOf(project, normalized) };
+}
+
 /**
  * The reason text, as the person will read it: a short string with no control character of any kind. C0, DEL, C1 and the line and paragraph
  * separators (U+2028, U+2029) become a space; every format character (bidi controls U+202A-202E and U+2066-2069, zero-width U+200B-200D, U+FEFF
@@ -211,6 +231,7 @@ export function validateRequest(req: unknown, project: ProjectRef, rp: Realpath 
  * turn already has `*`, so a host is not listed twice there. This guard is its own step, apart from the checks, on purpose: it is the last line.
  */
 export function mergeGrant(settings: Record<string, any>, n: NormalizedSetting, mode: GrantMode): void {
+  if (isToolGrant(n.setting)) return; // a tool grant is not a sandbox setting: nothing is widened
   const sb = settings.sandbox;
   if (!sb || typeof sb !== "object") return; // no sandbox block (Windows files-only): nothing to widen
   if (!sb.network || typeof sb.network !== "object") sb.network = {};
@@ -250,7 +271,7 @@ function recheck(g: unknown, project: ProjectRef, key: Buffer | null | undefined
   const n = e.normalized;
   if (!n || typeof n !== "object" || typeof e.hash !== "string") return null;
   if (typeof e.mac !== "string" || !eq(macOf(key, e), e.mac)) return null; // written by hand, by another install, or changed since
-  const v = validateSetting(n.setting, n.value, project, rp);
+  const v = isToolGrant(n.setting) ? validateToolGrant(n.setting, n.value, project) : validateSetting(n.setting, n.value, project, rp);
   if (!v.ok) return null; // unknown, on the never-list, outside the project, not in the catalog
   if (v.hash !== e.hash || v.normalized.setting !== n.setting || v.normalized.value !== n.value) return null; // tampered, or a link now points elsewhere
   return v.normalized;
@@ -595,6 +616,33 @@ export function createGrantBook(o: GrantBookOptions) {
       };
       pending.set(project.id, p);
       return { status: "pending", requestId: p.requestId, merged: false };
+    },
+    /**
+     * The bridge's OWN tool asks for a tool grant (run_apple_app does, on its first call in a project). One pending request per project, like request(); the agent
+     * cannot reach this (request_setting refuses a tool name) and it can neither grant nor write the store. Returns "granted" if the project already has it.
+     */
+    requestTool(project: ProjectRef, name: ToolGrantName, reason: string, turnId: string): "granted" | "pending" | "refused" {
+      const v = validateToolGrant(name, true, project);
+      if (!v.ok) return "refused";
+      if (readAll(project.id).some((e) => { const n = recheck(e, project, keyMem, rp); return n !== null && n.setting === name; })) return "granted";
+      sweep();
+      const have = pending.get(project.id);
+      if (have) {
+        if (have.hash === v.hash) { have.turnEnded = false; have.turnId = turnId; return "pending"; }
+        if (!have.turnEnded) return "refused";
+        pending.delete(project.id);
+      }
+      if (readAll(project.id).filter((e) => recheck(e, project, keyMem, rp) !== null).length >= MAX_GRANTS_PER_PROJECT) return "refused";
+      const clean = cleanReason(reason) ?? "";
+      pending.set(project.id, {
+        requestId: crypto.randomBytes(12).toString("hex"), nonce: crypto.randomBytes(16).toString("hex"), hash: v.hash, reason: clean, turnId,
+        createdAt: now().toISOString(), project, normalized: v.normalized, turnEnded: false,
+      });
+      return "pending";
+    },
+    /** Does this project hold this tool grant now? Every stored entry is checked again from nothing (seal, project, name, hash): a planted file is not a grant. */
+    hasToolGrant(project: ProjectRef, name: ToolGrantName): boolean {
+      return readAll(project.id).some((e) => { const n = recheck(e, project, keyMem, rp); return n !== null && n.setting === name; });
     },
     /** What the app shows on a card: the exact setting and value, the reason, and the nonce and hash it must send back. */
     listRequests(projectId: string): PendingRequest[] {

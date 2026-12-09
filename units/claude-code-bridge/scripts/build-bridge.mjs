@@ -204,6 +204,12 @@ export function buildAll() {
       if (!rm || js.split('from "./renderPdf.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./renderPdf.js"`);
       const rNames = rm[1].split(",").map((x) => x.trim()).filter(Boolean);
       js = js.replace(re, () => settingGrantsBlock(rNames, "renderPdf", signMarker("renderPdf"), []) + "\n");
+      // appleRun.ts (0.5.12): run_apple_app, inlined the same way (node:fs, node:path and node:child_process only).
+      const arRe = /^import \{([^}]*)\} from "\.\/appleRun\.js";[ \t]*\n/m;
+      const arm = arRe.exec(js);
+      if (!arm || js.split('from "./appleRun.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./appleRun.js"`);
+      const arNames = arm[1].split(",").map((x) => x.trim()).filter(Boolean);
+      js = js.replace(arRe, () => settingGrantsBlock(arNames, "appleRun", signMarker("appleRun"), []) + "\n");
       // researchWeb.ts (Agents.Internet B1): the research hand-off's pure logic, inlined the same way.
       const rwRe = /^import \{([^}]*)\} from "\.\/researchWeb\.js";[ \t]*\n/m;
       const rwm = rwRe.exec(js);
