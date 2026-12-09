@@ -1,0 +1,26 @@
+/* Text Reveal (one place: a heading of one to three lines).
+   Wrap each line: <span class="se-text-reveal__line"><span class="se-text-reveal__inner" style="--i: 0">Line</span></span>
+   Each line slides up out of a mask, one after another, once, when the page shows it. */
+.se-text-reveal { display: block; }
+
+.se-text-reveal__line {
+  display: block;
+  overflow: hidden;
+  padding-bottom: 0.12em;
+  margin-bottom: -0.12em;
+}
+
+.se-text-reveal__inner {
+  display: block;
+  animation: se-text-reveal-up 0.8s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  animation-delay: calc(var(--i, 0) * 0.14s);
+}
+
+@keyframes se-text-reveal-up {
+  from { transform: translateY(105%); }
+  to { transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-text-reveal__inner { animation: none; transform: none; }
+}

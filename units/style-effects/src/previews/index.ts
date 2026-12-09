@@ -12,6 +12,8 @@ const LOADERS: Readonly<Record<Exclude<CategoryId, "basics">, Loader>> = {
   typography: () => import("./typography"),
   layout: () => import("./layout"),
   ux: () => import("./ux"),
+  backgrounds: () => import("./backgrounds"),
+  data: () => import("./data"),
 };
 
 /** The live previews of one category, keyed by style id. The Basics have none (they go through style-runtime). */

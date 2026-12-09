@@ -1,0 +1,45 @@
+/* Progress Ring (one place). Class on a block that holds an <svg class="se-progress-ring__svg"> with two circles and a label.
+   Set --se-progress-ring-value (0 to 100) on the block. The ring fills to it and the label shows the number. */
+.se-progress-ring {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 100px;
+  height: 100px;
+  font-weight: 700;
+  color: var(--ink, #1a1a1a);
+}
+
+.se-progress-ring__svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+  fill: none;
+}
+
+.se-progress-ring__track,
+.se-progress-ring__bar {
+  r: calc(50px - var(--se-progress-ring-thickness, 8px) / 2);
+  stroke-width: var(--se-progress-ring-thickness, 8px);
+}
+
+.se-progress-ring__track {
+  stroke: color-mix(in srgb, var(--ink, #1a1a1a) 12%, transparent);
+}
+
+.se-progress-ring__bar {
+  stroke: var(--se-progress-ring-ring, #3b5bdb);
+  stroke-linecap: var(--se-progress-ring-cap, round);
+  stroke-dasharray: var(--se-progress-ring-value, 72) 100;
+  animation: se-progress-ring-fill 900ms ease-out both;
+}
+
+@keyframes se-progress-ring-fill {
+  from { stroke-dasharray: 0 100; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-progress-ring__bar { animation: none; }
+}

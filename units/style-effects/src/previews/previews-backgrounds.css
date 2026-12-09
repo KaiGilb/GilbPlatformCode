@@ -1,0 +1,35 @@
+/* Previews of the backgrounds category. Only this category's scene classes (se-pv-bg-*) go here. */
+.se-pv-bg-scene {
+  display: grid;
+  place-items: center;
+  background-color: var(--paper, #ffffff);
+}
+
+.se-pv-bg-label {
+  text-align: center;
+}
+
+.se-pv-bg-label .se-pv-text {
+  margin-bottom: 10px;
+}
+
+.se-pv-bg-bands {
+  display: flex;
+  flex-direction: column;
+}
+
+.se-pv-bg-band-top {
+  flex: 0 0 auto;
+  padding: 22px 24px 0;
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 28%, var(--paper, #ffffff));
+}
+
+.se-pv-bg-band-top .se-pv-title {
+  margin-bottom: 0;
+}
+
+.se-pv-bg-band-bottom {
+  flex: 1 1 auto;
+  padding: 6px 24px;
+  background: var(--paper, #ffffff);
+}

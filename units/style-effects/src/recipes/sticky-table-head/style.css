@@ -1,0 +1,60 @@
+/* Sticky Table Head (app or place). Class on a wrapper around one <table>. The wrapper scrolls; the header stays on top.
+   Set a height on the wrapper (or --se-sticky-table-head-max) so it can scroll.
+   Choices other than the defaults (soft stripes, header only) need style queries (Chrome, Edge, Safari 18+). */
+.se-sticky-table-head {
+  max-height: var(--se-sticky-table-head-max, 18rem);
+  overflow: auto;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 60%, transparent);
+  border-radius: 10px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+  --se-sticky-table-head-s: var(--se-sticky-table-head-stripes, soft);
+  --se-sticky-table-head-p: var(--se-sticky-table-head-pin, header);
+}
+
+.se-sticky-table-head table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 13px;
+}
+
+.se-sticky-table-head th,
+.se-sticky-table-head td {
+  padding: 6px 12px;
+  text-align: left;
+}
+
+.se-sticky-table-head thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 7%, var(--surface, #ffffff));
+  border-bottom: 1px solid var(--lines, #e5e5e5);
+}
+
+.se-sticky-table-head tbody tr:nth-child(even) {
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 4%, transparent);
+}
+
+.se-sticky-table-head tbody tr:hover {
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 14%, transparent);
+}
+
+@container style(--se-sticky-table-head-s: none) {
+  .se-sticky-table-head tbody tr:nth-child(even) { background: transparent; }
+}
+@container style(--se-sticky-table-head-s: strong) {
+  .se-sticky-table-head tbody tr:nth-child(even) { background: color-mix(in srgb, var(--ink, #1a1a1a) 10%, transparent); }
+}
+@container style(--se-sticky-table-head-p: both) {
+  .se-sticky-table-head th:first-child,
+  .se-sticky-table-head td:first-child {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background: color-mix(in srgb, var(--ink, #1a1a1a) 7%, var(--surface, #ffffff));
+    font-weight: 600;
+  }
+  .se-sticky-table-head thead th:first-child { z-index: 3; }
+}

@@ -1,1 +1,135 @@
 /* Previews of the lighting category. Only this category's scene classes (se-pv-lighting-*) go here. */
+.se-pv-lighting-card {
+  width: min(100%, 260px);
+  padding: 16px 18px;
+  box-sizing: border-box;
+  border-radius: 14px;
+  background: var(--surface, #ffffff);
+}
+
+.se-pv-lighting-card .se-pv-text { margin-bottom: 12px; }
+
+.se-pv-lighting-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.se-pv-lighting-plain {
+  padding: 8px 14px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 35%, transparent);
+  border-radius: 10px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1a1a1a);
+  font: inherit;
+  font-weight: 600;
+  cursor: default;
+}
+
+.se-pv-lighting-input {
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+
+.se-pv-lighting-pair { display: grid; place-items: center; }
+
+.se-pv-lighting-pair .se-pv-card { width: min(100%, 240px); }
+
+.se-pv-lighting-big { padding: 12px 22px; font-size: 15px; }
+
+.se-pv-lighting-badge {
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent);
+  background-color: color-mix(in srgb, var(--accent, #3b5bdb) 25%, var(--surface, #ffffff));
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.se-pv-lighting-badge--solid {
+  display: inline-block;
+  margin-top: 10px;
+  background-color: var(--accent, #3b5bdb);
+  color: var(--accent-ink, #ffffff);
+}
+
+/* Backdrop blur: coloured shapes drift behind a bar. */
+.se-pv-lighting-behind { align-items: start; }
+
+.se-pv-lighting-shape {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+  animation: se-pv-lighting-drift 9s ease-in-out infinite alternate;
+}
+
+.se-pv-lighting-shape--a { width: 120px; height: 120px; left: 14%; top: 10px; background: var(--accent, #3b5bdb); }
+.se-pv-lighting-shape--b { width: 90px; height: 90px; left: 52%; top: 36px; background: color-mix(in srgb, var(--accent, #3b5bdb) 45%, var(--ink, #1a1a1a)); animation-delay: -3s; }
+.se-pv-lighting-shape--c { width: 140px; height: 70px; right: 6%; bottom: 14px; border-radius: 24px; background: color-mix(in srgb, var(--accent, #3b5bdb) 55%, var(--surface, #ffffff)); animation-delay: -6s; }
+
+@keyframes se-pv-lighting-drift {
+  from { transform: translateX(-24px); }
+  to { transform: translateX(30px); }
+}
+
+.se-pv-lighting-bar {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  box-sizing: border-box;
+  margin: -22px -22px 0;
+  padding: 12px 22px;
+  width: calc(100% + 44px);
+  font-size: 13px;
+}
+
+.se-pv-lighting-bar span { font-weight: 600; opacity: 0.75; }
+
+/* Spotlight: four tiles. */
+.se-pv-lighting-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  width: min(100%, 300px);
+}
+
+.se-pv-lighting-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  box-sizing: border-box;
+}
+
+/* Chromatic aberration. */
+.se-pv-lighting-split { display: flex; align-items: center; gap: 18px; }
+.se-pv-lighting-display { margin: 0; font-size: 26px; }
+.se-pv-lighting-pic { width: 86px; height: 70px; flex: none; border-radius: 10px; overflow: hidden; }
+
+/* Liquid glass. */
+.se-pv-lighting-glass {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 14px 22px;
+  font-size: 13px;
+}
+
+.se-pv-lighting-glass span { font-weight: 600; opacity: 0.8; }
+
+/* Shimmer. */
+.se-pv-lighting-skel {
+  height: 14px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 12%, var(--surface, #ffffff));
+}
+
+.se-pv-lighting-skel--short { width: 60%; }

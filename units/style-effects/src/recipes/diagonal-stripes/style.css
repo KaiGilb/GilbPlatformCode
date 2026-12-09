@@ -1,0 +1,11 @@
+/* Diagonal Stripes (whole app or one place). Class on <body>, or on the block that gets the stripes.
+   The stripes sit on top of the block's own background colour. */
+.se-diagonal-stripes {
+  --se-diagonal-stripes-c: color-mix(in srgb, var(--se-diagonal-stripes-stripe, var(--accent, #3b5bdb)) 16%, transparent);
+  background-image: repeating-linear-gradient(
+    var(--se-diagonal-stripes-angle, 45deg),
+    var(--se-diagonal-stripes-c) 0 var(--se-diagonal-stripes-width, 10px),
+    transparent var(--se-diagonal-stripes-width, 10px) calc(var(--se-diagonal-stripes-width, 10px) * 2)
+  );
+  color: var(--ink, #1a1a1a);
+}

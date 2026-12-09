@@ -1,0 +1,17 @@
+/* Inner Shadow (one place: a field, a well or a pressed button).
+   The surface looks pushed into the page. Pressed buttons go one step deeper. */
+.se-inner-shadow {
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 35%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--ink, #1a1a1a) 5%, var(--paper, #ffffff));
+  box-shadow:
+    inset 0 2px 5px color-mix(in srgb, var(--ink, #1a1a1a) 26%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--ink, #1a1a1a) 6%, transparent),
+    0 1px 0 color-mix(in srgb, var(--surface, #ffffff) 80%, transparent);
+}
+
+.se-inner-shadow:is(:active, [aria-pressed="true"]) {
+  box-shadow:
+    inset 0 4px 9px color-mix(in srgb, var(--ink, #1a1a1a) 34%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--ink, #1a1a1a) 8%, transparent);
+}

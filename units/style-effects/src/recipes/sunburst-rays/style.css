@@ -1,0 +1,34 @@
+/* Sunburst Rays (place). Class on the block behind a title or product. Rays spread from its centre and fade out.
+   Choice "spin" = slow needs style queries (Chrome, Edge, Safari 18+); other browsers keep the rays still. */
+.se-sunburst-rays {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  --se-sunburst-rays-mode: var(--se-sunburst-rays-spin, off);
+}
+
+.se-sunburst-rays::before {
+  content: "";
+  position: absolute;
+  inset: -40%;
+  z-index: -1;
+  pointer-events: none;
+  background-image: repeating-conic-gradient(
+    color-mix(in srgb, var(--se-sunburst-rays-ray, #f2b01e) 42%, transparent) 0 calc(180deg / var(--se-sunburst-rays-rays, 16)),
+    transparent calc(180deg / var(--se-sunburst-rays-rays, 16)) calc(360deg / var(--se-sunburst-rays-rays, 16))
+  );
+  -webkit-mask-image: radial-gradient(circle at center, var(--ink, #1a1a1a) 8%, transparent 46%);
+  mask-image: radial-gradient(circle at center, var(--ink, #1a1a1a) 8%, transparent 46%);
+}
+
+@container style(--se-sunburst-rays-mode: slow) {
+  .se-sunburst-rays::before { animation: se-sunburst-rays-spin 60s linear infinite; }
+}
+
+@keyframes se-sunburst-rays-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-sunburst-rays::before { animation: none !important; }
+}

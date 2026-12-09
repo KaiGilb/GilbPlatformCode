@@ -1,0 +1,27 @@
+/* Spotlight Effect (one place: a grid of cards).
+   Put .se-spotlight on each card. behavior.js sets --se-spotlight-x and --se-spotlight-y while the pointer moves over the group.
+   Without script, or with reduced motion, the light rests at the top of the card. */
+.se-spotlight {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.se-spotlight::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: radial-gradient(180px circle at var(--se-spotlight-x, 50%) var(--se-spotlight-y, 0%),
+    color-mix(in srgb, var(--accent, #3b5bdb) 30%, transparent), transparent 70%);
+  opacity: 0.55;
+  transition: opacity 0.25s ease;
+}
+
+.se-spotlight:hover::before { opacity: 1; }
+
+@media (prefers-reduced-motion: reduce) {
+  .se-spotlight::before { transition: none; opacity: 0.55; }
+  .se-spotlight:hover::before { opacity: 0.55; }
+}

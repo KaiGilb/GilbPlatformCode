@@ -1,0 +1,58 @@
+/* Previews of the data category. Only this category's scene classes (se-pv-data-*) go here. */
+.se-pv-data-scene {
+  display: grid;
+  place-items: center;
+  padding: 18px 22px;
+  background: var(--paper, #ffffff);
+}
+
+.se-pv-data-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+}
+
+.se-pv-data-tile {
+  display: grid;
+  gap: 4px;
+  width: min(100%, 210px);
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 60%, transparent);
+  border-radius: 12px;
+  background: var(--surface, #ffffff);
+}
+
+.se-pv-data-tile .se-pv-tile-label {
+  font-size: 12px;
+  opacity: 0.7;
+}
+
+.se-pv-data-tile .se-pv-tile-num {
+  font-size: 28px;
+  font-weight: 700;
+}
+
+.se-pv-data-spark {
+  width: 100%;
+}
+
+.se-pv-data-table {
+  --se-sticky-table-head-max: 9.5rem;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.se-pv-data-table table {
+  min-width: 460px;
+}
+
+.se-pv-data-timeline {
+  align-content: center;
+  padding-left: 40px;
+  padding-right: 40px;
+}
+
+.se-pv-data-timeline .se-timeline-rail {
+  width: 100%;
+}

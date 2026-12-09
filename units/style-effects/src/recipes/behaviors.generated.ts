@@ -2,6 +2,7 @@
 export const BEHAVIOR_IDS: readonly string[] = [
   "3d-tilt",
   "back-to-top",
+  "count-up",
   "cursor-following-gradient",
   "cursor-trail",
   "custom-cursor",
@@ -13,4 +14,7 @@ export const BEHAVIOR_IDS: readonly string[] = [
   "pull-to-refresh",
   "ripple",
   "scrollytelling",
+  "spotlight",
+  "text-scramble",
+  "typewriter",
 ];

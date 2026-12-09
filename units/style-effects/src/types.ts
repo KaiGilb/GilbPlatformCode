@@ -1,4 +1,4 @@
-export type CategoryId = "basics" | "visual" | "lighting" | "animation" | "mouse" | "scrolling" | "typography" | "layout" | "ux";
+export type CategoryId = "basics" | "visual" | "lighting" | "animation" | "mouse" | "scrolling" | "typography" | "layout" | "ux" | "backgrounds" | "data";
 export type Scope = "app" | "place" | "both";
 export interface ChoiceOption {
   value: string;
