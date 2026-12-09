@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactElement } from "react";
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactElement } from "react";
 import type { PreviewMap, PreviewProps } from "../types";
 import { Frame } from "./Frame";
 import "./previews-animation.css";
@@ -17,7 +17,6 @@ import "../recipes/impact-frame/style.css";
 import "../recipes/page-transition/style.css";
 import "../recipes/confetti/style.css";
 import "../recipes/reduced-motion/style.css";
-import { attach as attachSharedElement } from "../recipes/shared-element-transition/behavior.js";
 import { attach as attachFlip } from "../recipes/flip/behavior.js";
 import { attach as attachHitstop } from "../recipes/hitstop/behavior.js";
 import { attach as attachImpact } from "../recipes/impact-frame/behavior.js";
@@ -29,7 +28,6 @@ import "../recipes/pulse-ping/style.css";
 import "../recipes/svg-line-draw/style.css";
 import "../recipes/icon-morph-toggle/style.css";
 import "../recipes/auto-height-expand/style.css";
-import { attach as attachThemeReveal } from "../recipes/theme-reveal-transition/behavior.js";
 import { attach as attachShakeError } from "../recipes/shake-error/behavior.js";
 
 /** The live previews of the "animation" category, keyed by style id. See src/recipes/RECIPE-GUIDE.md. */
@@ -229,10 +227,6 @@ function simulateShared(root: HTMLElement, opening: boolean, saved: { rect: DOMR
 
 function SharedElement(p: PreviewProps): ReactElement {
   const root = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (p.reducedMotion || !root.current) return;
-    return attachSharedElement(root.current);
-  }, [p.reducedMotion]);
   const saved = useRef<{ rect: DOMRect | null }>({ rect: null });
   const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
   useEffect(() => {
@@ -242,7 +236,19 @@ function SharedElement(p: PreviewProps): ReactElement {
       live.clear();
     };
   }, []);
-  // The automatic loop only moves things inside this frame. The real view transition runs only on a person's click (behavior.js).
+  // The loop and a click run the same in-frame motion. A preview never calls document.startViewTransition.
+  const onClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    const el = root.current;
+    if (!el || !(e.target instanceof Element)) return;
+    const open = el.hasAttribute("data-se-open");
+    if (p.reducedMotion) {
+      if (!open && e.target.closest(".se-shared-element-transition__item")) el.setAttribute("data-se-open", "");
+      else if (open && e.target.closest(".se-shared-element-transition__back")) el.removeAttribute("data-se-open");
+      return;
+    }
+    if (!open && e.target.closest(".se-shared-element-transition__item")) simulateShared(el, true, saved.current, timers.current);
+    else if (open && e.target.closest(".se-shared-element-transition__back")) simulateShared(el, false, saved.current, timers.current);
+  };
   useAuto(
     () => {
       const el = root.current;
@@ -255,7 +261,7 @@ function SharedElement(p: PreviewProps): ReactElement {
   return (
     <Frame id="shared-element-transition" {...p}>
       <div className="se-pv-scene se-pv-animation-stage">
-        <div className="se-shared-element-transition se-pv-animation-fill" ref={root}>
+        <div className="se-shared-element-transition se-pv-animation-fill" ref={root} onClick={onClick}>
           <div className="se-shared-element-transition__list se-pv-animation-tiles">
             {["Mon", "Tue", "Wed"].map((d) => (
               <button key={d} type="button" className="se-shared-element-transition__item se-pv-animation-tile">
@@ -391,16 +397,12 @@ function PageTransition(p: PreviewProps): ReactElement {
     timers.current.add(t);
   };
   useAuto(simulate, 3000, p.reducedMotion, 1200);
-  // A real click: the browser's own view transition, only when it exists.
+  // A click runs the same in-frame motion as the loop. A preview never calls document.startViewTransition.
   const onClick = () => {
     const el = pages.current;
     if (!el) return;
-    const flip = () => {
-      el.dataset.page = el.dataset.page === "a" ? "b" : "a";
-    };
-    const start = (document as Document & { startViewTransition?: (cb: () => void) => { ready: Promise<unknown> } }).startViewTransition;
-    if (!p.reducedMotion && typeof start === "function") start.call(document, flip).ready.catch(() => {});
-    else flip();
+    if (p.reducedMotion) el.dataset.page = el.dataset.page === "a" ? "b" : "a";
+    else simulate();
   };
   return (
     <Frame id="page-transition" {...p}>
@@ -476,11 +478,25 @@ function ThemeReveal(p: PreviewProps): ReactElement {
     const el = scene.current;
     if (el) el.dataset.mode = el.dataset.mode === "dark" ? "light" : "dark";
   };
-  useEffect(() => {
+  const ghost = useRef<HTMLDivElement>(null);
+  // A click: the dark copy wipes in over the scene (the recipe's circle and ease-in-out, 500 ms), then the scene turns dark. Inside this frame only.
+  const onToggle = () => {
     const el = scene.current;
-    if (!el || p.reducedMotion) return;
-    return attachThemeReveal(el, { apply: flip });
-  }, [p.reducedMotion]);
+    const g = ghost.current;
+    if (!el) return;
+    if (p.reducedMotion || el.dataset.mode === "dark" || !g || typeof g.animate !== "function") return flip();
+    g.style.animation = "none";
+    const a = g.animate({ clipPath: ["circle(0% at 50% 82%)", "circle(150% at 50% 82%)"] }, { duration: 500, easing: "ease-in-out", fill: "forwards" });
+    const done = () => {
+      flip();
+      g.style.animation = "";
+      a.cancel();
+    };
+    a.onfinish = done;
+    a.oncancel = () => {
+      g.style.animation = "";
+    };
+  };
   const head = (
     <>
       <span className="se-pv-eyebrow">This week</span>
@@ -488,15 +504,15 @@ function ThemeReveal(p: PreviewProps): ReactElement {
     </>
   );
   // The automatic loop only imitates the wipe with a copy of the scene in the other theme (the page's own view transition is left alone).
-  // A real click on the button runs the recipe's attach(): a true view transition.
+  // A click does the same wipe in this frame; a preview never calls document.startViewTransition.
   return (
     <Frame id="theme-reveal-transition" {...p}>
       <div className="se-pv-animation-theme se-theme-reveal-transition" data-mode="light" ref={scene}>
         {head}
-        <button type="button" className="se-pv-button se-theme-reveal-transition__toggle" onClick={p.reducedMotion ? flip : undefined}>
+        <button type="button" className="se-pv-button se-theme-reveal-transition__toggle" onClick={onToggle}>
           Switch theme
         </button>
-        <div className="se-pv-animation-themeghost" aria-hidden="true">
+        <div className="se-pv-animation-themeghost" aria-hidden="true" ref={ghost}>
           {head}
           <span className="se-pv-button">Switch theme</span>
         </div>

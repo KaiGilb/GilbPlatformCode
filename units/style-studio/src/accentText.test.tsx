@@ -79,4 +79,12 @@ describe("accent as text at 4.5:1", () => {
     const fixed = makeAccentReadable(s);
     expect(contrastRatio(fixed.palette.onAccent!, fixed.palette.accent)).toBeGreaterThanOrEqual(4.5);
   });
+
+  it("the contrast table names its accent row as a shapes check at 3:1, in light and dark, apart from the 4.5:1 text line", () => {
+    openSave(light("#F4A04A"));
+    const rows = screen.getAllByText("Accent on paper (shapes, 3:1)");
+    expect(rows).toHaveLength(2);
+    expect(rows.map((el) => el.closest("tr")!.firstElementChild!.textContent)).toEqual(["light", "dark"]);
+    expect(screen.queryByText("accent/paper")).toBeNull();
+  });
 });

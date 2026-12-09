@@ -1,6 +1,6 @@
 {
   "name": "@kaigilb/gilbplatformcode-style-effects",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "Style effects: a catalogue of 161 looks in 11 categories, the code an app copies in for each of the 155 that have a recipe, a live preview of each, and the prompt that tells an AI coder to build one into the app.",
