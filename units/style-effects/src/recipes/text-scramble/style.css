@@ -1,0 +1,24 @@
+/* Text Scramble (one place: a headline or a short line).
+   Put .se-text-scramble on the element and call attach() from behavior.js on it.
+   Random letters settle into the real words. This file keeps the width steady while the letters change. */
+.se-text-scramble__text {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+
+.se-text-scramble__text .se-text-scramble__noise {
+  color: color-mix(in srgb, var(--accent, #3b5bdb) 80%, var(--ink, #1a1a1a));
+  opacity: 0.8;
+}
+
+.se-text-scramble__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-text-scramble__text .se-text-scramble__noise { opacity: 1; }
+}

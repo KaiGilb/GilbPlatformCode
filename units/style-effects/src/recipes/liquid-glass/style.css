@@ -1,0 +1,30 @@
+/* Liquid Glass (one place: a floating bar or a small panel).
+   Clear, rounded glass with a bright rim and a curved glint. Colours behind it show through, a little brighter. */
+.se-liquid-glass {
+  position: relative;
+  border-radius: 24px;
+  border: 1px solid color-mix(in srgb, var(--surface, #ffffff) 55%, transparent);
+  background: linear-gradient(160deg, color-mix(in srgb, var(--surface, #ffffff) 38%, transparent), color-mix(in srgb, var(--surface, #ffffff) 10%, transparent));
+  color: var(--ink, #1a1a1a);
+  box-shadow:
+    inset 0 1px 1px color-mix(in srgb, var(--surface, #ffffff) 85%, transparent),
+    inset 0 -6px 12px color-mix(in srgb, var(--accent, #3b5bdb) 12%, transparent),
+    0 10px 28px color-mix(in srgb, var(--ink, #1a1a1a) 16%, transparent);
+}
+
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  .se-liquid-glass {
+    -webkit-backdrop-filter: blur(var(--se-liquid-glass-blur, 6px)) saturate(1.8) brightness(1.08);
+    backdrop-filter: blur(var(--se-liquid-glass-blur, 6px)) saturate(1.8) brightness(1.08);
+  }
+}
+
+.se-liquid-glass::after {
+  content: "";
+  position: absolute;
+  inset: 3px 12% auto;
+  height: 38%;
+  pointer-events: none;
+  border-radius: 999px;
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--surface, #ffffff) 55%, transparent), transparent);
+}

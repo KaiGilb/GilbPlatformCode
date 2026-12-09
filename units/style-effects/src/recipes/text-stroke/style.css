@@ -1,0 +1,14 @@
+/* Text Stroke (one place: a big display word).
+   Large letters drawn as an outline with no fill. Use it from about 48 px up; small outline text is hard to read. */
+.se-text-stroke {
+  color: var(--accent, #3b5bdb);
+  font-weight: 800;
+}
+
+@supports (-webkit-text-stroke: 1px currentColor) {
+  .se-text-stroke {
+    -webkit-text-stroke: var(--se-text-stroke-width, 2px) var(--accent, #3b5bdb);
+    -webkit-text-fill-color: transparent;
+    paint-order: stroke fill;
+  }
+}

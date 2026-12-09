@@ -1,0 +1,27 @@
+/* Variable Font Animation (one place: a headline or a menu).
+   Needs a variable font with a weight axis (the system font on most computers has one).
+   The weight and width change smoothly on hover and focus; add .se-variable-font-animation--loop to breathe by itself. */
+.se-variable-font-animation {
+  font-weight: 400;
+  font-stretch: 100%;
+  transition: font-weight 0.4s ease, font-stretch 0.4s ease, letter-spacing 0.4s ease;
+}
+
+.se-variable-font-animation:is(:hover, :focus-visible) {
+  font-weight: 800;
+  font-stretch: 112%;
+}
+
+.se-variable-font-animation--loop {
+  animation: se-variable-font-animation-breathe 3.4s ease-in-out infinite alternate;
+}
+
+@keyframes se-variable-font-animation-breathe {
+  from { font-weight: 300; }
+  to { font-weight: 850; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-variable-font-animation { transition: none; }
+  .se-variable-font-animation--loop { animation: none; font-weight: 600; }
+}

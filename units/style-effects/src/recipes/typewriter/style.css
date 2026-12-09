@@ -1,0 +1,29 @@
+/* Typewriter Effect (one place: a short line).
+   Put .se-typewriter on the element that holds the text and call attach() from behavior.js on it.
+   The script types the text letter by letter; this file draws the blinking cursor and hides the full text from the eye (not from screen readers). */
+.se-typewriter__text::after {
+  content: "";
+  display: inline-block;
+  width: 0.08em;
+  height: 1em;
+  margin-left: 0.08em;
+  vertical-align: -0.12em;
+  background: var(--accent, #3b5bdb);
+  animation: se-typewriter-blink calc(var(--se-typewriter-speed, 50ms) * 10) steps(1) infinite;
+}
+
+.se-typewriter__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+@keyframes se-typewriter-blink {
+  50% { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-typewriter__text::after { animation: none; }
+}

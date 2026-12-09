@@ -1,0 +1,31 @@
+/* Text Marquee (one place: a strip of words or logos).
+   <div class="se-marquee"><div class="se-marquee__track"><span class="se-marquee__item">...</span> ...
+   then the same items again inside <span class="se-marquee__copy" aria-hidden="true">.</div></div>
+   The strip scrolls sideways forever and pauses on hover and focus. */
+.se-marquee {
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to right, transparent, var(--ink, #1a1a1a) 8%, var(--ink, #1a1a1a) 92%, transparent);
+  mask-image: linear-gradient(to right, transparent, var(--ink, #1a1a1a) 8%, var(--ink, #1a1a1a) 92%, transparent);
+}
+
+.se-marquee__track {
+  display: inline-flex;
+  gap: 2rem;
+  padding-right: 2rem;
+  animation: se-marquee-run var(--se-marquee-speed, 24s) linear infinite;
+}
+
+.se-marquee__track > *, .se-marquee__copy > * { flex: none; }
+.se-marquee__copy { display: inline-flex; gap: 2rem; }
+
+.se-marquee:is(:hover, :focus-within) .se-marquee__track { animation-play-state: paused; }
+
+@keyframes se-marquee-run {
+  to { transform: translateX(-50%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-marquee { overflow-x: auto; -webkit-mask-image: none; mask-image: none; }
+  .se-marquee__track { animation: none; }
+  .se-marquee__copy { display: none; }
+}
