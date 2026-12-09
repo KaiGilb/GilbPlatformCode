@@ -1,0 +1,22 @@
+/* Kinetic Typography (one place: one headline).
+   Wrap each word in <span class="se-kinetic__word" style="--i: 0"> (0, 1, 2 ...) inside an element with .se-kinetic.
+   The words rise, stretch and settle one after the other, in a loop. */
+.se-kinetic { display: block; }
+
+.se-kinetic__word {
+  display: inline-block;
+  transform-origin: 50% 100%;
+  animation: se-kinetic-hop 3.2s cubic-bezier(0.3, 0.7, 0.3, 1) infinite;
+  animation-delay: calc(var(--i, 0) * 0.14s);
+}
+
+@keyframes se-kinetic-hop {
+  0%, 55%, 100% { transform: translateY(0) scale(1, 1); letter-spacing: 0; }
+  12% { transform: translateY(-0.28em) scale(0.94, 1.1); letter-spacing: 0.04em; }
+  24% { transform: translateY(0) scale(1.06, 0.92); }
+  34% { transform: translateY(-0.06em) scale(1, 1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-kinetic__word { animation: none; }
+}

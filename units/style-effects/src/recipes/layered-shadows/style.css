@@ -1,0 +1,16 @@
+/* Layered Shadows (whole app or one place).
+   Whole app: class on <body>; every .card, .panel or [data-surface] lifts. One place: class on the element.
+   Five shadows from tight to wide; the "layers" choice switches the wide ones off. */
+.se-layered-shadows {
+  --se-layered-shadows-n: var(--se-layered-shadows-layers, 3);
+}
+
+.se-layered-shadows:not(body, html),
+.se-layered-shadows :where(.card, .panel, [data-surface]) {
+  box-shadow:
+    0 1px 1px color-mix(in srgb, var(--ink, #1a1a1a) calc(clamp(0, var(--se-layered-shadows-n) - 0, 1) * 9%), transparent),
+    0 2px 2px color-mix(in srgb, var(--ink, #1a1a1a) calc(clamp(0, var(--se-layered-shadows-n) - 1, 1) * 8%), transparent),
+    0 4px 4px color-mix(in srgb, var(--ink, #1a1a1a) calc(clamp(0, var(--se-layered-shadows-n) - 2, 1) * 8%), transparent),
+    0 8px 8px color-mix(in srgb, var(--ink, #1a1a1a) calc(clamp(0, var(--se-layered-shadows-n) - 3, 1) * 7%), transparent),
+    0 16px 16px color-mix(in srgb, var(--ink, #1a1a1a) calc(clamp(0, var(--se-layered-shadows-n) - 4, 1) * 7%), transparent);
+}

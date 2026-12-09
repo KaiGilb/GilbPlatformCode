@@ -1,0 +1,31 @@
+/* Impact Frame (one place, or the whole app).
+   Class on a block or <body>. behavior.js adds .se-impact-frame--flash for one short flash: ink, then paper, then clear. */
+.se-impact-frame {
+  position: relative;
+  isolation: isolate;
+}
+
+.se-impact-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 9998;
+  pointer-events: none;
+  opacity: 0;
+}
+
+body.se-impact-frame::after { position: fixed; }
+
+.se-impact-frame--flash::after {
+  animation: se-impact-frame-flash 160ms linear both;
+}
+
+@keyframes se-impact-frame-flash {
+  0%, 49% { opacity: 1; background: var(--ink, #1a1a1a); }
+  50%, 99% { opacity: 1; background: var(--paper, #ffffff); }
+  100% { opacity: 0; background: var(--paper, #ffffff); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-impact-frame--flash::after { animation: none; }
+}

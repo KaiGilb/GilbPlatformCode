@@ -1,0 +1,30 @@
+/* Infinite Scroll (one place). Class on the list's wrapper; an empty .se-infinite-scroll__sentinel after the last item tells behavior.js when to load more. */
+.se-infinite-scroll__sentinel {
+  display: block;
+  min-height: 1px;
+  padding: 10px 0;
+  text-align: center;
+  font-size: 12px;
+  opacity: 0.6;
+}
+
+.se-infinite-scroll[aria-busy="true"] .se-infinite-scroll__sentinel::after {
+  content: "Loading";
+}
+
+.se-infinite-scroll__item {
+  animation: se-infinite-scroll-in 0.3s ease both;
+}
+
+@keyframes se-infinite-scroll-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-infinite-scroll__item {
+    animation: none;
+  }
+}

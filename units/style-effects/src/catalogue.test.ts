@@ -91,13 +91,13 @@ const KAI_ENTRIES: readonly (readonly [id: string, name: string, short: string])
   ["perceived-latency", "Perceived Latency", "Making things feel faster"],
 ];
 
-const COUNTS = { basics: 6, visual: 13, lighting: 11, animation: 15, mouse: 12, scrolling: 13, typography: 12, layout: 14, ux: 16 } as const;
+const COUNTS = { basics: 6, visual: 13, lighting: 11, animation: 15, mouse: 12, scrolling: 13, typography: 12, layout: 14, ux: 16, backgrounds: 5, data: 5 } as const;
 
 describe("catalogue", () => {
-  test("has 112 entries and the nine categories in order", () => {
-    expect(STYLES).toHaveLength(112);
-    expect(CATEGORIES.map((c) => c.id)).toEqual(["basics", "visual", "lighting", "animation", "mouse", "scrolling", "typography", "layout", "ux"]);
-    expect(CATEGORIES.map((c) => c.name)).toEqual(["Basics", "Visual Styles", "Lighting & Texture", "Animation", "Mouse Interactions", "Scrolling", "Typography", "Layout", "UX Patterns"]);
+  test("has 122 entries and the eleven categories in order", () => {
+    expect(STYLES).toHaveLength(122);
+    expect(CATEGORIES.map((c) => c.id)).toEqual(["basics", "visual", "lighting", "animation", "mouse", "scrolling", "typography", "layout", "ux", "backgrounds", "data"]);
+    expect(CATEGORIES.map((c) => c.name)).toEqual(["Basics", "Visual Styles", "Lighting & Texture", "Animation", "Mouse Interactions", "Scrolling", "Typography", "Layout", "UX Patterns", "Backgrounds & Patterns", "Data Display"]);
     for (const c of CATEGORIES) {
       expect(c.blurb.length).toBeGreaterThan(0);
       expect(c.blurb.length).toBeLessThanOrEqual(80);
@@ -114,8 +114,8 @@ describe("catalogue", () => {
     expect(STYLES.filter((s) => s.category === cat)).toHaveLength(n);
   });
 
-  test("the total of the counts is 112", () => {
-    expect(Object.values(COUNTS).reduce((a, b) => a + b, 0)).toBe(112);
+  test("the total of the counts is 122", () => {
+    expect(Object.values(COUNTS).reduce((a, b) => a + b, 0)).toBe(122);
   });
 
   test("Kai's 85 entries have exactly his name and short, in his order within each category", () => {
@@ -174,7 +174,7 @@ describe("catalogue", () => {
     }
   });
 
-  test("the added entries are 21 beyond Kai's list", () => {
-    expect(STYLES.filter((s) => s.added && s.category !== "basics")).toHaveLength(21);
+  test("the added entries are 31 beyond Kai's list", () => {
+    expect(STYLES.filter((s) => s.added && s.category !== "basics")).toHaveLength(31);
   });
 });

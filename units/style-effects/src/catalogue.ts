@@ -11,6 +11,8 @@ export const CATEGORIES: readonly CategoryEntry[] = [
   { id: "typography", name: "Typography", blurb: "Moving, filled and outlined text." },
   { id: "layout", name: "Layout", blurb: "How blocks sit on the page." },
   { id: "ux", name: "UX Patterns", blurb: "Habits that make an app feel quick and kind." },
+  { id: "backgrounds", name: "Backgrounds & Patterns", blurb: "Stripes, grids, blobs and edges behind your content." },
+  { id: "data", name: "Data Display", blurb: "Numbers, tables, rings and timelines." },
 ];
 
 const range = (id: string, label: string, min: number, max: number, step: number, unit: string, def: number): ChoiceSpec => ({
@@ -193,6 +195,22 @@ const ux: Row[] = [
   { id: "keyboard-shortcuts", name: "Keyboard Shortcuts", short: "Keys for speed", scope: "A", added: true, about: "Single keys for common actions, with a help sheet that lists them. Press the question mark to see all.", keywords: ["keyboard", "shortcuts", "keys", "help"] },
 ];
 
+const backgrounds: Row[] = [
+  { id: "diagonal-stripes", name: "Diagonal Stripes", short: "Striped panel fill", scope: "B", added: true, about: "Soft diagonal stripes behind a block, with the angle and colour set. Use it for banners, draft marks and busy states.", keywords: ["stripes", "pattern", "diagonal", "repeating"], choices: [range("angle", "Angle", 0, 90, 5, "deg", 45), range("width", "Stripe width", 4, 24, 2, "px", 10), color("stripe", "Stripe colour", "#3b5bdb")] },
+  { id: "masked-grid-fade", name: "Fading Grid", short: "Grid fades to edges", scope: "B", added: true, about: "A fine grid sits behind the hero and fades out toward the edges. Use it for tech and product pages.", keywords: ["grid", "mask", "radial", "hero"], choices: [range("cell", "Cell size", 16, 64, 4, "px", 32), select("fade", "Fade", [["radial", "From the centre"], ["bottom", "Toward the bottom"]], "radial"), color("line", "Line colour", "#8a8f98")] },
+  { id: "blob-float", name: "Floating Blobs", short: "Slow soft colour blobs", scope: "B", added: true, about: "Big blurred colour shapes drift behind the page. Use it for calm sign-in pages and landing heroes.", keywords: ["blob", "blur", "background", "drift"], choices: [range("count", "Number of blobs", 2, 5, 1, "", 3), range("speed", "Drift time", 10, 60, 5, "s", 30), color("tint", "Tint", "#3b5bdb")], motion: "stops" },
+  { id: "sunburst-rays", name: "Sunburst Rays", short: "Rays from a centre", scope: "B", added: true, about: "Light rays spread from one point behind a title or product. Use it for launches, prizes and focus.", keywords: ["sunburst", "conic", "rays", "burst"], choices: [range("rays", "Number of rays", 8, 36, 4, "", 16), color("ray", "Ray colour", "#f2b01e"), select("spin", "Spin", [["off", "Off"], ["slow", "Slow"]], "off")], motion: "stops" },
+  { id: "wavy-divider", name: "Wavy Divider", short: "Curved section edge", scope: "P", added: true, about: "Sections meet along a wave, curve or zigzag instead of a straight line. Use it between page bands.", keywords: ["divider", "wave", "section", "edge"], choices: [select("shape", "Shape", [["wave", "Wave"], ["curve", "Curve"], ["zigzag", "Zigzag"], ["slant", "Slant"]], "wave"), range("height", "Height", 24, 120, 8, "px", 48)] },
+];
+
+const data: Row[] = [
+  { id: "sparkline-bars", name: "Sparkline Bars", short: "Tiny trend bars", scope: "B", added: true, about: "A small row of bars or a line beside a number shows the trend. Use it in tables and stat cards.", keywords: ["sparkline", "bars", "trend", "chart"], choices: [select("type", "Type", [["bars", "Bars"], ["line", "Line"]], "bars"), color("mark", "Mark colour", "#3b5bdb"), range("height", "Height", 16, 48, 4, "px", 28)], motion: "reduces" },
+  { id: "progress-ring", name: "Progress Ring", short: "Circular progress", scope: "B", added: true, about: "A ring fills to a percentage with the number in the middle. Use it for goals, uploads and scores.", keywords: ["ring", "progress", "conic", "percent"], choices: [range("thickness", "Thickness", 4, 16, 2, "px", 8), color("ring", "Ring colour", "#3b5bdb"), select("cap", "Ends", [["round", "Round"], ["butt", "Flat"]], "round")], motion: "reduces" },
+  { id: "stat-trend-card", name: "Stat Trend Card", short: "Number with up/down", scope: "B", added: true, about: "A big number with a small up or down arrow and percent, in green or red plus a symbol. Use it on dashboards.", keywords: ["stat", "kpi", "trend", "card"], choices: [select("tone", "Tone", [["colour", "Green and red"], ["mono", "One colour"]], "colour"), select("arrow", "Arrow", [["triangle", "Triangle"], ["arrow", "Arrow"]], "triangle")] },
+  { id: "sticky-table-head", name: "Sticky Table Head", short: "Header stays, rows stripe", scope: "A", added: true, about: "A table keeps its header and first column pinned while it scrolls, with soft row stripes and a hover row. Use it for long tables.", keywords: ["table", "sticky", "zebra", "rows"], choices: [select("stripes", "Row stripes", [["none", "None"], ["soft", "Soft"], ["strong", "Strong"]], "soft"), select("pin", "Pinned", [["header", "Header only"], ["both", "Header and first column"]], "header")] },
+  { id: "timeline-rail", name: "Timeline Rail", short: "Events on a line", scope: "B", added: true, about: "Events sit along a vertical line with dots and dates. Use it for history, order status and changelogs.", keywords: ["timeline", "rail", "steps", "history"], choices: [select("side", "Side", [["left", "All on the left"], ["alternate", "Alternating"]], "left"), color("line", "Line colour", "#8a8f98")] },
+];
+
 export const STYLES: readonly StyleEntry[] = [
   ...make("basics", basics),
   ...make("visual", visual),
@@ -203,6 +221,8 @@ export const STYLES: readonly StyleEntry[] = [
   ...make("typography", typography),
   ...make("layout", layout),
   ...make("ux", ux),
+  ...make("backgrounds", backgrounds),
+  ...make("data", data),
 ];
 
 const BY_ID = new Map(STYLES.map((s) => [s.id, s] as const));

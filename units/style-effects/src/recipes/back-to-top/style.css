@@ -1,0 +1,33 @@
+/* Back to Top (whole app). Put <button class="se-back-to-top" aria-label="Back to top">Top</button> in the page; behavior.js shows it after a long scroll. */
+.se-back-to-top {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 60;
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent, #3b5bdb);
+  color: var(--accent-ink, #ffffff);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(8px);
+  transition: opacity 0.2s ease, transform 0.2s ease, visibility 0s linear 0.2s;
+}
+
+.se-back-to-top--visible {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+  transition-delay: 0s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-back-to-top {
+    transform: none;
+    transition: none;
+  }
+}

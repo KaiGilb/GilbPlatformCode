@@ -1,0 +1,38 @@
+/* Confetti (one place, or the whole app).
+   Class on a block or <body> (it must be positioned; the class does that). behavior.js adds a short-lived burst of paper bits
+   next to the element you click. */
+.se-confetti {
+  position: relative;
+}
+
+.se-confetti__burst {
+  position: absolute;
+  inline-size: 0;
+  block-size: 0;
+  z-index: 9999;
+  pointer-events: none;
+}
+
+.se-confetti__bit {
+  position: absolute;
+  inset: -3px auto auto -4px;
+  inline-size: 8px;
+  block-size: 6px;
+  border-radius: 1px;
+  background: var(--accent, #3b5bdb);
+  animation: se-confetti-fly 1000ms cubic-bezier(0.1, 0.7, 0.3, 1) both;
+}
+
+.se-confetti__bit--1 { background: var(--ink, #1a1a1a); }
+.se-confetti__bit--2 { background: color-mix(in srgb, var(--accent, #3b5bdb) 50%, var(--paper, #ffffff)); }
+.se-confetti__bit--3 { background: color-mix(in srgb, var(--accent, #3b5bdb) 55%, var(--ink, #1a1a1a)); }
+
+@keyframes se-confetti-fly {
+  0% { transform: translate(0, 0) rotate(0deg); opacity: 1; }
+  45% { transform: translate(calc(var(--se-confetti-dx, 0px) * 0.8), var(--se-confetti-dy, -80px)) rotate(calc(var(--se-confetti-rot, 0deg) * 0.5)); opacity: 1; }
+  100% { transform: translate(var(--se-confetti-dx, 0px), calc(var(--se-confetti-dy, -80px) + 120px)) rotate(var(--se-confetti-rot, 0deg)); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-confetti__burst { display: none; }
+}

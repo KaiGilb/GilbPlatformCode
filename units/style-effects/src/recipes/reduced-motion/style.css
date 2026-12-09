@@ -1,0 +1,28 @@
+/* Reduced Motion (whole app).
+   Class on <body>. When the system asks for less motion, every animation and transition in the app ends at once, at its final
+   state. .se-reduced-motion--on does the same without the system setting, for your own "calm" switch. */
+.se-reduced-motion--on,
+.se-reduced-motion--on *,
+.se-reduced-motion--on *::before,
+.se-reduced-motion--on *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-reduced-motion,
+  .se-reduced-motion *,
+  .se-reduced-motion *::before,
+  .se-reduced-motion *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}

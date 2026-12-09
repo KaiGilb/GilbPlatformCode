@@ -1,0 +1,16 @@
+/* Glow Effect (one place, or a card or button).
+   Put the class on the button or card. A soft halo of the accent colour surrounds it, stronger on hover and focus. */
+.se-glow {
+  box-shadow: 0 0 var(--se-glow-size, 16px) calc(var(--se-glow-size, 16px) / 4)
+    color-mix(in srgb, var(--accent, #3b5bdb) var(--se-glow-strength, 45%), transparent);
+  transition: box-shadow 0.2s ease;
+}
+
+.se-glow:is(:hover, :focus-visible) {
+  box-shadow: 0 0 calc(var(--se-glow-size, 16px) * 1.6) calc(var(--se-glow-size, 16px) / 3)
+    color-mix(in srgb, var(--accent, #3b5bdb) calc(var(--se-glow-strength, 45%) * 1.3), transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-glow { transition: none; }
+}

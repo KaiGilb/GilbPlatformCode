@@ -1,0 +1,35 @@
+/* Particle Trail (whole app or one place). Class on the area; behavior.js adds a layer where the sparks fall. */
+.se-particle-trail {
+  position: relative;
+}
+
+.se-particle-trail__layer {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.se-particle-trail__dot {
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  margin: -3px 0 0 -3px;
+  border-radius: 50%;
+  background: var(--accent, #3b5bdb);
+  animation: se-particle-trail-fall 0.9s ease-in forwards;
+}
+
+@keyframes se-particle-trail-fall {
+  to {
+    transform: translate(var(--se-particle-trail-dx, 0px), var(--se-particle-trail-dy, 40px));
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-particle-trail__layer {
+    display: none;
+  }
+}

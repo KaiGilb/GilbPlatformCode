@@ -1,0 +1,18 @@
+/* Fluid Type Scale (whole app).
+   Class on <body>. Body text, then each heading level, grows smoothly with the screen width. Each step is the one before times the ratio. */
+.se-fluid-type-scale {
+  --se-fluid-type-scale-r: var(--se-fluid-type-scale-ratio, 1.25);
+  --se-fluid-type-scale-0: clamp(1rem, 0.92rem + 0.4vw, 1.125rem);
+  --se-fluid-type-scale-1: calc(var(--se-fluid-type-scale-0) * var(--se-fluid-type-scale-r));
+  --se-fluid-type-scale-2: calc(var(--se-fluid-type-scale-1) * var(--se-fluid-type-scale-r));
+  --se-fluid-type-scale-3: calc(var(--se-fluid-type-scale-2) * var(--se-fluid-type-scale-r));
+  --se-fluid-type-scale-4: calc(var(--se-fluid-type-scale-3) * var(--se-fluid-type-scale-r));
+  font-size: var(--se-fluid-type-scale-0);
+  line-height: 1.55;
+}
+
+.se-fluid-type-scale :where(h1) { font-size: var(--se-fluid-type-scale-4); line-height: 1.1; }
+.se-fluid-type-scale :where(h2) { font-size: var(--se-fluid-type-scale-3); line-height: 1.15; }
+.se-fluid-type-scale :where(h3) { font-size: var(--se-fluid-type-scale-2); line-height: 1.2; }
+.se-fluid-type-scale :where(h4) { font-size: var(--se-fluid-type-scale-1); line-height: 1.3; }
+.se-fluid-type-scale :where(small) { font-size: calc(var(--se-fluid-type-scale-0) / var(--se-fluid-type-scale-r)); }

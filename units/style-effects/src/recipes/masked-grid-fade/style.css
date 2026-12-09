@@ -1,0 +1,29 @@
+/* Fading Grid (place). Class on the block (usually a hero). A fine grid sits behind its content and fades out.
+   Choice "fade" = bottom needs style queries (Chrome, Edge, Safari 18+); other browsers keep the centre fade. */
+.se-masked-grid-fade {
+  position: relative;
+  isolation: isolate;
+  --se-masked-grid-fade-mode: var(--se-masked-grid-fade-fade, radial);
+}
+
+.se-masked-grid-fade::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  --se-masked-grid-fade-c: color-mix(in srgb, var(--se-masked-grid-fade-line, #8a8f98) 40%, transparent);
+  background-image:
+    linear-gradient(to right, var(--se-masked-grid-fade-c) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--se-masked-grid-fade-c) 1px, transparent 1px);
+  background-size: var(--se-masked-grid-fade-cell, 32px) var(--se-masked-grid-fade-cell, 32px);
+  -webkit-mask-image: radial-gradient(ellipse at center, var(--ink, #1a1a1a) 15%, transparent 72%);
+  mask-image: radial-gradient(ellipse at center, var(--ink, #1a1a1a) 15%, transparent 72%);
+}
+
+@container style(--se-masked-grid-fade-mode: bottom) {
+  .se-masked-grid-fade::before {
+    -webkit-mask-image: linear-gradient(to bottom, var(--ink, #1a1a1a) 25%, transparent 95%);
+    mask-image: linear-gradient(to bottom, var(--ink, #1a1a1a) 25%, transparent 95%);
+  }
+}

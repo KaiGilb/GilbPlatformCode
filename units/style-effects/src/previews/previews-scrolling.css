@@ -1,1 +1,169 @@
 /* Previews of the scrolling category. Only this category's scene classes (se-pv-scrolling-*) go here. */
+.se-pv-scrolling-wrap {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.se-pv-scrolling-area {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.se-pv-scrolling-area.se-pv-scrolling-area--x {
+  overflow-x: auto;
+  overflow-y: hidden;
+  align-items: center;
+  padding: 0 18px;
+}
+
+.se-pv-scrolling-area:focus-visible {
+  outline: 2px solid var(--accent, #3b5bdb);
+  outline-offset: -2px;
+}
+
+.se-pv-scrolling-pad {
+  padding: 16px 20px;
+}
+
+.se-pv-scrolling-fill {
+  display: grid;
+  gap: 8px;
+  padding: 14px 20px;
+}
+
+.se-pv-scrolling-fill > .se-pv-line {
+  height: 10px;
+}
+
+.se-pv-scrolling-card {
+  display: grid;
+  gap: 6px;
+  margin: 12px 20px;
+  padding: 14px 16px;
+  box-sizing: border-box;
+  border-radius: 12px;
+  background: var(--surface, #ffffff);
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 30%, transparent);
+}
+
+.se-pv-scrolling-card--tall {
+  height: 120px;
+  align-content: center;
+}
+
+.se-pv-scrolling-area--x .se-pv-scrolling-card {
+  margin: 0;
+  height: 70%;
+  align-content: center;
+}
+
+.se-pv-scrolling-hero {
+  height: 150px;
+  border-radius: 14px;
+  margin: 0 20px;
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 14%, var(--paper, #ffffff));
+}
+
+.se-pv-scrolling-back i {
+  position: absolute;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent, #3b5bdb) 40%, transparent);
+}
+
+.se-pv-scrolling-back i:nth-child(1) { left: 8%; top: 22%; width: 56px; height: 56px; }
+.se-pv-scrolling-back i:nth-child(2) { left: 62%; top: 40%; width: 90px; height: 90px; }
+.se-pv-scrolling-back i:nth-child(3) { left: 36%; top: 62%; width: 34px; height: 34px; }
+
+.se-pv-scrolling-front {
+  display: grid;
+  place-items: center;
+}
+
+.se-pv-scrolling-front .se-pv-title {
+  padding: 8px 16px;
+  border-radius: 10px;
+  background: var(--paper, #ffffff);
+  margin: 0;
+}
+
+.se-pv-scrolling-badge {
+  display: grid;
+  place-items: center;
+  width: 80px;
+  height: 80px;
+  margin: 18px auto;
+  border-radius: 18px;
+  background: var(--accent, #3b5bdb);
+  color: var(--accent-ink, #ffffff);
+  font-size: 26px;
+  font-weight: 700;
+}
+
+.se-pv-scrolling-pic {
+  display: grid;
+  place-items: center;
+  height: 110px;
+  border-radius: 14px;
+  background: var(--accent, #3b5bdb);
+  color: var(--accent-ink, #ffffff);
+  font-size: 30px;
+  font-weight: 700;
+}
+
+.se-pv-scrolling-cq {
+  container-type: size;
+}
+
+.se-pv-scrolling-cq .se-scroll-scrubbing {
+  min-height: 600px;
+}
+
+.se-pv-scrolling-cq .se-scroll-scrubbing__stage {
+  height: 100cqh;
+}
+
+.se-pv-scrolling-shape {
+  width: 70px;
+  height: 70px;
+  background: var(--accent, #3b5bdb);
+}
+
+.se-pv-scrolling-step {
+  display: grid;
+  gap: 6px;
+  min-height: 130px;
+  align-content: start;
+}
+
+.se-pv-scrolling-row {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface, #ffffff);
+  border: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 30%, transparent);
+}
+
+.se-pv-scrolling-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 20px;
+  background: var(--surface, #ffffff);
+  border-bottom: 1px solid color-mix(in srgb, var(--lines, #e5e5e5) 30%, transparent);
+  font-size: 13px;
+}
+
+/* The button lives outside the scroller, in the corner of the frame. */
+.se-pv-scrolling-wrap > .se-pv-scrolling-top {
+  position: absolute;
+}

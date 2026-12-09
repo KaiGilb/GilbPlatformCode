@@ -1,0 +1,40 @@
+/* Parallax Scrolling (one place). Class on the hero; layers go in .se-parallax__back and .se-parallax__front. */
+.se-parallax {
+  position: relative;
+  overflow: hidden;
+}
+
+.se-parallax__back,
+.se-parallax__front {
+  position: absolute;
+  inset: -20% 0;
+}
+
+@supports (animation-timeline: view()) {
+  .se-parallax__back {
+    animation: se-parallax-back linear both;
+    animation-timeline: view();
+  }
+
+  .se-parallax__front {
+    animation: se-parallax-front linear both;
+    animation-timeline: view();
+  }
+}
+
+@keyframes se-parallax-back {
+  from { transform: translateY(-12%); }
+  to { transform: translateY(12%); }
+}
+
+@keyframes se-parallax-front {
+  from { transform: translateY(24%); }
+  to { transform: translateY(-24%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-parallax__back,
+  .se-parallax__front {
+    animation: none;
+  }
+}
