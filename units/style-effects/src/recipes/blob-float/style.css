@@ -1,0 +1,59 @@
+/* Floating Blobs (whole app or one place). Class on <body> or on a block. Soft blurred colour shapes drift behind its content.
+   Choice "count" other than 3 needs style queries (Chrome, Edge, Safari 18+); other browsers show 3 blobs. */
+.se-blob-float {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  --se-blob-float-n: var(--se-blob-float-count, 3);
+  --se-blob-float-t: var(--se-blob-float-tint, #3b5bdb);
+  --se-blob-float-g1: radial-gradient(circle at 18% 28%, color-mix(in srgb, var(--se-blob-float-t) 55%, transparent), transparent 24%);
+  --se-blob-float-g2: radial-gradient(circle at 78% 22%, color-mix(in srgb, var(--se-blob-float-t) 38%, var(--paper, #ffffff)), transparent 22%);
+  --se-blob-float-g3: radial-gradient(circle at 62% 80%, color-mix(in srgb, var(--se-blob-float-t) 48%, transparent), transparent 26%);
+  --se-blob-float-g4: radial-gradient(circle at 12% 84%, color-mix(in srgb, var(--se-blob-float-t) 34%, var(--paper, #ffffff)), transparent 20%);
+  --se-blob-float-g5: radial-gradient(circle at 46% 46%, color-mix(in srgb, var(--se-blob-float-t) 30%, transparent), transparent 18%);
+}
+
+.se-blob-float::before,
+.se-blob-float::after {
+  content: "";
+  position: absolute;
+  inset: -18%;
+  z-index: -1;
+  pointer-events: none;
+  filter: blur(22px);
+}
+
+.se-blob-float::before {
+  background-image: var(--se-blob-float-g1), var(--se-blob-float-g2);
+  animation: se-blob-float-a var(--se-blob-float-speed, 30s) ease-in-out infinite alternate;
+}
+
+.se-blob-float::after {
+  background-image: var(--se-blob-float-g3);
+  animation: se-blob-float-b calc(var(--se-blob-float-speed, 30s) * 1.3) ease-in-out infinite alternate;
+}
+
+@container style(--se-blob-float-n: 2) {
+  .se-blob-float::after { background-image: none; }
+}
+@container style(--se-blob-float-n: 4) {
+  .se-blob-float::after { background-image: var(--se-blob-float-g3), var(--se-blob-float-g4); }
+}
+@container style(--se-blob-float-n: 5) {
+  .se-blob-float::before { background-image: var(--se-blob-float-g1), var(--se-blob-float-g2), var(--se-blob-float-g5); }
+  .se-blob-float::after { background-image: var(--se-blob-float-g3), var(--se-blob-float-g4); }
+}
+
+@keyframes se-blob-float-a {
+  from { transform: translate3d(-6%, -4%, 0) rotate(-6deg) scale(1); }
+  to { transform: translate3d(7%, 5%, 0) rotate(8deg) scale(1.12); }
+}
+@keyframes se-blob-float-b {
+  from { transform: translate3d(6%, 4%, 0) rotate(5deg) scale(1.08); }
+  to { transform: translate3d(-7%, -5%, 0) rotate(-9deg) scale(0.96); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-blob-float::before,
+  .se-blob-float::after { animation: none; }
+}

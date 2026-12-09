@@ -1,0 +1,40 @@
+/* Wavy Divider (place). Class on a page band. Its bottom edge becomes a wave instead of a straight line.
+   The shape under the edge is the next band's colour: set --se-wavy-divider-fill to it (default: the app's --paper).
+   Shapes other than wave need style queries (Chrome, Edge, Safari 18+); other browsers keep the wave. */
+.se-wavy-divider {
+  position: relative;
+  padding-bottom: var(--se-wavy-divider-height, 48px);
+  --se-wavy-divider-mode: var(--se-wavy-divider-shape, wave);
+}
+
+.se-wavy-divider::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: var(--se-wavy-divider-height, 48px);
+  pointer-events: none;
+  background: var(--se-wavy-divider-fill, var(--paper, #ffffff));
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 24' preserveAspectRatio='none'%3E%3Cpath d='M0 12C20 0 40 0 60 12S100 24 120 12V24H0Z'/%3E%3C/svg%3E") bottom left / calc(var(--se-wavy-divider-height, 48px) * 2.5) 100% repeat-x;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 24' preserveAspectRatio='none'%3E%3Cpath d='M0 12C20 0 40 0 60 12S100 24 120 12V24H0Z'/%3E%3C/svg%3E") bottom left / calc(var(--se-wavy-divider-height, 48px) * 2.5) 100% repeat-x;
+}
+
+@container style(--se-wavy-divider-mode: curve) {
+  .se-wavy-divider::after {
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 24' preserveAspectRatio='none'%3E%3Cpath d='M0 24V20Q60 -10 120 20V24Z'/%3E%3C/svg%3E") bottom left / 100% 100% no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 24' preserveAspectRatio='none'%3E%3Cpath d='M0 24V20Q60 -10 120 20V24Z'/%3E%3C/svg%3E") bottom left / 100% 100% no-repeat;
+  }
+}
+@container style(--se-wavy-divider-mode: zigzag) {
+  .se-wavy-divider::after {
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 20' preserveAspectRatio='none'%3E%3Cpath d='M0 20V10L10 0L20 10L30 0L40 10V20Z'/%3E%3C/svg%3E") bottom left / calc(var(--se-wavy-divider-height, 48px) * 2) 100% repeat-x;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 20' preserveAspectRatio='none'%3E%3Cpath d='M0 20V10L10 0L20 10L30 0L40 10V20Z'/%3E%3C/svg%3E") bottom left / calc(var(--se-wavy-divider-height, 48px) * 2) 100% repeat-x;
+  }
+}
+@container style(--se-wavy-divider-mode: slant) {
+  .se-wavy-divider::after {
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 24' preserveAspectRatio='none'%3E%3Cpath d='M0 24L120 0V24Z'/%3E%3C/svg%3E") bottom left / 100% 100% no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 24' preserveAspectRatio='none'%3E%3Cpath d='M0 24L120 0V24Z'/%3E%3C/svg%3E") bottom left / 100% 100% no-repeat;
+  }
+}

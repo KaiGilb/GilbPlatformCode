@@ -1,0 +1,71 @@
+/* Timeline Rail (one place). Class on an <ol>. Each <li> holds a <time> (or any date text) and a text.
+   Choice "side" = alternate needs style queries (Chrome, Edge, Safari 18+); other browsers keep everything on the left. */
+.se-timeline-rail {
+  --se-timeline-rail-c: var(--se-timeline-rail-line, #8a8f98);
+  position: relative;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--ink, #1a1a1a);
+  --se-timeline-rail-s: var(--se-timeline-rail-side, left);
+}
+
+.se-timeline-rail::before {
+  content: "";
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 5px;
+  width: 2px;
+  background: var(--se-timeline-rail-c);
+}
+
+.se-timeline-rail > li {
+  position: relative;
+  padding: 0 0 14px 24px;
+}
+
+.se-timeline-rail > li:last-child { padding-bottom: 0; }
+
+.se-timeline-rail > li::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  box-sizing: border-box;
+  border: 2px solid var(--se-timeline-rail-c);
+  border-radius: 50%;
+  background: var(--paper, #ffffff);
+}
+
+.se-timeline-rail > li:first-child::before {
+  background: var(--se-timeline-rail-c);
+}
+
+.se-timeline-rail time {
+  display: block;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  opacity: 0.65;
+}
+
+@container style(--se-timeline-rail-s: alternate) {
+  .se-timeline-rail::before { left: calc(50% - 1px); }
+  .se-timeline-rail > li {
+    width: 50%;
+    box-sizing: border-box;
+    padding: 0 24px 14px 0;
+    text-align: right;
+  }
+  .se-timeline-rail > li::before { left: auto; right: -6px; }
+  .se-timeline-rail > li:nth-child(even) {
+    margin-left: 50%;
+    padding: 0 0 14px 24px;
+    text-align: left;
+  }
+  .se-timeline-rail > li:nth-child(even)::before { right: auto; left: -6px; }
+}
