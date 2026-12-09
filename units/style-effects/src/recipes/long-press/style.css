@@ -25,7 +25,7 @@
 
 .se-long-press:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent, #3b5bdb) 50%, transparent); outline-offset: 6px; }
 .se-long-press[data-holding]::before { border-color: var(--accent, #3b5bdb); clip-path: inset(0 100% 0 0); animation: se-long-press-fill var(--se-long-press-hold, 700ms) linear forwards; }
-.se-long-press[data-done] { background: var(--accent, #3b5bdb); color: var(--accent-ink, #ffffff); }
+.se-long-press[data-done] { background: var(--accent, #3b5bdb); color: var(--on-accent, #ffffff); }
 .se-long-press[data-done]::before { border-color: var(--accent, #3b5bdb); }
 
 @keyframes se-long-press-fill { to { clip-path: inset(0 0 0 0); } }

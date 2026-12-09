@@ -1,4 +1,6 @@
 import { describe, expect, test } from "vitest";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { render } from "@testing-library/react";
 import { CATEGORIES, loadPreviews, stylesIn } from "./index";
 
@@ -51,5 +53,30 @@ describe("previews", () => {
     const root = container.firstElementChild as HTMLElement;
     expect(root.style.getPropertyValue("--se-duotone-shadow")).toBe("#102030");
     expect(root.style.getPropertyValue("--se-duotone-highlight")).toBe("#f4c7a1");
+  });
+});
+
+describe("text on an accent fill uses --on-accent", () => {
+  test("the Visual bento accent tile paints its text from --on-accent, with the tokens on the frame", async () => {
+    const map = await loadPreviews("visual");
+    const { container } = render(map["bento-grid"]!({ values: {}, reducedMotion: false }));
+    const frame = container.firstElementChild as HTMLElement;
+    frame.style.setProperty("--accent", "#1d4ed8");
+    frame.style.setProperty("--on-accent", "#ffffff");
+    frame.style.setProperty("--accent-ink", "#1d4ed8");
+    expect(container.querySelector(".se-bento-grid__accent")).not.toBeNull();
+    // jsdom does not resolve var(); assert the cascade source: the accent tile rule reads --on-accent.
+    const css = readFileSync(join(__dirname, "recipes/bento-grid/style.css"), "utf8");
+    const rule = css.match(/\.se-bento-grid__accent\s*\{[^}]*\}/)![0];
+    expect(rule).toMatch(/background:\s*var\(--accent,/);
+    expect(rule).toMatch(/color:\s*var\(--on-accent,\s*#ffffff\)/);
+  });
+
+  test("no stylesheet in the unit uses --accent-ink with a white fallback", () => {
+    const walk = (d: string): string[] =>
+      readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : [join(d, e.name)]));
+    for (const f of walk(__dirname).filter((x) => /\.(css|tsx?|js|md)$/.test(x) && !/\.test\./.test(x))) {
+      expect(readFileSync(f, "utf8"), f).not.toMatch(/--accent-ink,\s*#f{3,6}\b/i);
+    }
   });
 });

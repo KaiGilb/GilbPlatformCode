@@ -27,7 +27,7 @@
   border: 0;
   border-radius: 10px;
   background: var(--accent, #3b5bdb);
-  color: var(--accent-ink, #ffffff);
+  color: var(--on-accent, #ffffff);
   font: inherit;
   font-weight: 600;
   cursor: pointer;

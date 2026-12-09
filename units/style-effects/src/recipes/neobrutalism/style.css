@@ -25,7 +25,7 @@ html.se-neobrutalism {
   border: var(--se-neobrutalism-b) solid var(--ink, #1a1a1a);
   border-radius: 6px;
   background: var(--accent, #3b5bdb);
-  color: var(--accent-ink, #ffffff);
+  color: var(--on-accent, #ffffff);
   font-weight: 700;
   box-shadow: var(--se-neobrutalism-o) var(--se-neobrutalism-o) 0 var(--ink, #1a1a1a);
   transition: transform 0.12s ease, box-shadow 0.12s ease;

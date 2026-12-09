@@ -48,6 +48,8 @@ describe("host-agnostic check", () => {
     ["an unquoted CSS url() of an SVG", "planted.css", `.x { background: url(data:image/svg+xml,%3Csvg/%3E); }`],
     ["a vault host in a file", "planted.ts", `export const U = "https://x.gilb.com";`],
     ["a vault host in a CSS file", "planted.css", `/* https://x.gilb.com */ .x { color: red; }`],
+    ["a CSS accent-ink with a white fallback (use --on-accent)", "planted.css", `.x { color: var(--accent-ink, #ffffff); }`],
+    ["a CSS accent-ink with a short white fallback", "planted.css", `.x { color: var(--accent-ink, #fff); }`],
     ["an import of another unit's package", "planted.ts", `import { x } from "@kaigilb/gilbplatformcode-style-runtime";`],
   ] as const)("a planted %s fails", (_name, file, text) => {
     const r = runWithPlant(file, text);

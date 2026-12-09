@@ -23,4 +23,4 @@ Remove the import from `src/main.tsx`, delete `src/styles/effects/cursor-trail.c
 ## Reduced motion
 No trail; `attach()` does nothing.
 
-Colours come only from the app's style tokens (`--accent`, `--paper`, `--ink`, `--surface`, `--lines`, `--accent-ink`), each with a fallback. Light and dark follow the tokens; `html[data-theme="dark"]` needs no extra rule.
+Colours come only from the app's style tokens (`--accent`, `--paper`, `--ink`, `--surface`, `--lines`, `--on-accent` for text on an accent fill, and optionally `--accent-ink` for accent-coloured text on the paper), each with a fallback. Light and dark follow the tokens; `html[data-theme="dark"]` needs no extra rule.

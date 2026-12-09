@@ -12,7 +12,7 @@
   align-items: flex-end;
   padding: 24px;
   background: linear-gradient(140deg, var(--accent, #3b5bdb), color-mix(in srgb, var(--accent, #3b5bdb) 55%, var(--ink, #1a1a1a)));
-  color: var(--accent-ink, #ffffff);
+  color: var(--on-accent, #ffffff);
 }
 
 .se-split-screen__main {

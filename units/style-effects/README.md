@@ -36,7 +36,7 @@ An app takes a recipe by copying its folder's `style.css` (the recipe README say
 ## Host must supply
 
 - React `^19.0.0` (peer), only for the previews.
-- The style tokens `--accent`, `--paper`, `--ink`, `--surface`, `--lines` (and `--accent-ink` on accent fills), as `style-runtime` writes them. Every recipe has a fallback for each.
+- The style tokens `--accent`, `--paper`, `--ink`, `--surface`, `--lines` (and `--on-accent` for text on accent fills; `--accent-ink` is accent-coloured text on the paper, optional), as `style-runtime` writes them. Every recipe has a fallback for each.
 - A bundler that imports `.css` files, for the previews.
 - A local clone of GilbPlatformCode, which the app already uses for its `file:` units; the prompt tells the AI to update it to its latest main first.
 
