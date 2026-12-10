@@ -1997,23 +1997,34 @@ function parseHelpers(body: Record<string, unknown>, kind: "code" | "plan" | "ot
   if (out.coding === undefined && kind === "code" && body.delegateCoding === true) out.coding = "sonnet";
   return { helpers: out };
 }
-/** Codex chat turn: the same body shape as {@link parseHelpers}, but writing and reading only, and each model is a Codex model (`modelOk`). */
-function parseCodexHelpersWith(body: Record<string, unknown>, handOff: boolean, modelOk: (m: unknown) => m is string): { helpers: HelperMap } | { error: string } {
+/**
+ * Codex turn: the same body shape as {@link parseHelpers}, and each model is a Codex model (`modelOk`). A chat turn has writing and reading only.
+ * A code turn (`codeTurn`) has the coder only (decision, step C2): `helpers.coding`, or `delegateCoding: true` (the coder runs on the turn's own model: the value is "" when the turn names none);
+ * a writing or reading entry is checked and then dropped, because those helpers are read-only chat helpers.
+ */
+function parseCodexHelpersWith(body: Record<string, unknown>, handOff: boolean, modelOk: (m: unknown) => m is string, codeTurn = false): { helpers: HelperMap } | { error: string } {
   const raw = body.helpers;
   const out: HelperMap = {};
-  if (raw === undefined) return { helpers: out };
+  if (raw === undefined) {
+    if (codeTurn && !handOff && body.delegateCoding === true) out.coding = modelOk(body.model) ? body.model : "";
+    return { helpers: out };
+  }
   if (handOff || body.web !== undefined) return { error: "Helpers are only for chat and code turns." };
   if (typeof raw !== "object" || raw === null || Array.isArray(raw) || Object.keys(raw).some((k) => !(HELPER_KINDS as readonly string[]).includes(k))) return { error: "helpers must be an object with coding, writing and reading." };
   for (const k of HELPER_KINDS) {
     const v = (raw as Record<string, unknown>)[k];
     if (v === undefined) continue;
     if (!modelOk(v)) return { error: "That model is not allowed." };
-    if (k === "coding") return { error: "helpers.coding is only for code turns." };
+    if (k === "coding" && !codeTurn) return { error: "helpers.coding is only for code turns." };
     out[k] = v;
+  }
+  if (codeTurn) {
+    if (out.coding === undefined && body.delegateCoding === true) out.coding = modelOk(body.model) ? body.model : "";
+    return { helpers: out.coding !== undefined ? { coding: out.coding } : {} };
   }
   return { helpers: out };
 }
-/** A Codex chat turn that has helpers gets the start_helper tool. */
+/** A Codex turn that has helpers gets the start_helper tool. */
 const codexHelperTurn = (t: Turn): boolean => t.engine === "codex" && !t.parent && hasHelpers(t.helpers);
 const FOLDER_PROMPT = "Choose the folder where the AI may build your app";
 const FOLDER_SUGGEST = /^[A-Za-z0-9 ._-]{1,64}$/;
@@ -9338,8 +9349,9 @@ function codexHelperSentences(helpers: HelperMap): string {
   return `\n\nYou have helpers. To start one, call the ${HELPER_TOOL_NAME} tool with kind (the helper's name: ${helperAgentNames(helpers).join(", ")}) and brief (everything the helper needs: it knows only the brief). The tool returns the helper's answer. A helper cannot start another helper. ${kinds.map((k) => HELPERS[k].sentence).join(" ")}`;
 }
 
-/** The instructions of a helper's own Codex thread: its job from the HELPERS table, and what this chat gives it. */
-function codexHelperInstructions(kind: HelperKind): string {
+/** The instructions of a helper's own Codex thread: its job from the HELPERS table, and what this chat gives it. A coder on a code turn works in the chosen folder. */
+function codexHelperInstructions(kind: HelperKind, codeTurn = false): string {
+  if (codeTurn && kind === "coding") return `${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.`;
   return `${HELPERS[kind].prompt}\n\nUse only the gilb tools you were given. You have no web, file or shell tools here, and you cannot start other agents: say plainly what you could not do.`;
 }
 
@@ -13364,6 +13376,32 @@ export function createBridge(opts: BridgeOptions = {}) {
     return [claude, codex];
   }
 
+  /**
+   * A Codex code turn's approval request (also its coder helper's): the person decides through the same question the Claude approval uses (askPerson: the same card,
+   * the same answer route, the same wait). Anything that is not an answer of "accept" (a decline, no answer in time, a request the bridge cannot show, an error) is a decline,
+   * and each decline is logged with its kind (never its command or path). Session mode asks nothing and declines at once, nothing remembered.
+   * @returns true when the method was an approval request and was answered (now or later); false for any other request.
+   */
+  function answerCodexCodeApproval(turn: Turn, rpc: CodexRpc, method: string, id: unknown, params: Record<string, unknown> | undefined, ended: () => boolean): boolean {
+    const isAsk = method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval";
+    if (!isAsk && !/\/requestApproval$/.test(method)) return false;
+    const kind = typeof params?.kind === "string" ? params.kind.slice(0, 40) : "unknown";
+    const declineIt = () => { log(`codex code turn: declined ${method} (kind ${JSON.stringify(kind)})`); try { rpc.respond(id, { decision: "decline" }); } catch { /* the child is gone */ } };
+    if (!isAsk || turn.approval !== "each-write") { declineIt(); return true; }
+    void (async () => {
+      try {
+        if (turn.closed || ended()) return declineIt();
+        const q = codexApprovalQuestion(method, params ?? {});
+        if ("deny" in q) { log(`codex code turn: not shown (${q.deny})`); return declineIt(); }
+        const a = await askPerson(turn, q.tool, q.summary, q.detail);
+        if (!a.allow) return declineIt();
+        // EachWrite: every request is asked; no grant is kept.
+        rpc.respond(id, { decision: "accept" });
+      } catch { declineIt(); }
+    })();
+    return true;
+  }
+
   /** Runs one Codex chat turn. Resolves the same shape as {@link runClaude}, plus `codexUsage` when the counts are usable. */
   function runCodex(turn: Turn, mode: ClaudeMode, prompt: string): Promise<RunClaudeOut> {
     return new Promise((resolve) => {
@@ -13475,32 +13513,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       };
       const seenAsk = new Set<string>();
       rpc.onServerRequest((method, id, params) => {
-        // A code turn: the person decides, through the same question the Claude approval uses (askPerson: the same card, the same answer route, the same wait).
-        // Anything that is not an answer of "accept" (a decline, no answer in time, a request the bridge cannot show, an error) is a decline, and each decline is logged with its kind (never its command or path).
-        if (codeTurn && (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval")) {
-          const kind = typeof params?.kind === "string" ? params.kind.slice(0, 40) : "unknown";
-          const declineIt = () => { log(`codex code turn: declined ${method} (kind ${JSON.stringify(kind)})`); try { rpc.respond(id, { decision: "decline" }); } catch { /* the child is gone */ } };
-          // Session mode (as Claude's acceptEdits with no question): Codex asks only for what leaves the folder, so the person is not asked and it is declined at once, nothing remembered.
-          if (turn.approval !== "each-write") return declineIt();
-          void (async () => {
-            try {
-              if (turn.closed || settled) return declineIt();
-              const q = codexApprovalQuestion(method, params ?? {});
-              if ("deny" in q) { log(`codex code turn: not shown (${q.deny})`); return declineIt(); }
-              const a = await askPerson(turn, q.tool, q.summary, q.detail);
-              if (!a.allow) return declineIt();
-              // EachWrite: every request is asked; no grant is kept.
-              rpc.respond(id, { decision: "accept" });
-            } catch { declineIt(); }
-          })();
-          return;
-        }
-        if (codeTurn && /\/requestApproval$/.test(method)) {
-          const kind = typeof params?.kind === "string" ? params.kind.slice(0, 40) : "unknown";
-          log(`codex code turn: declined ${method} (kind ${JSON.stringify(kind)})`);
-          rpc.respond(id, { decision: "decline" });
-          return;
-        }
+        // A code turn: the person decides (or Session mode declines), in one place shared with the coder helper's own Codex child.
+        if (codeTurn && answerCodexCodeApproval(turn, rpc, method, id, params, () => settled)) return;
         // A chat turn is not asked anything. Decline the two approval methods the probe saw Codex send; refuse the rest.
         if (!seenAsk.has(method)) { seenAsk.add(method); log(`codex asked ${method}`); }
         if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") rpc.respond(id, { decision: "decline" });
@@ -13778,12 +13792,26 @@ export function createBridge(opts: BridgeOptions = {}) {
     const fail = (why: string): ToolResult => ({ text: `The ${agent} helper could not finish: ${why}`, isError: true });
     const launch = getCodexLaunch();
     if (!launch.ok) return fail(launch.reason);
-    const started = startCodexProcess(launch, workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv));
+    // The coder of a Codex code turn works in the turn's own folder (workspace-write, on-request, the code flags); every other helper is read-only in the empty chat folder.
+    const codeHelper = turn.code === true && kind === "coding";
+    const codeScope = codeHelper ? (turn.proj ?? workspace) : null;
+    if (codeHelper) {
+      if (!codeScope) return fail(offAnswer());
+      if (!folderStillGood()) return fail(CODE_FOLDER_CHANGED);
+      if (turn.proj && !projectStillGood(turn.proj)) return fail(PROJECT_CHANGED);
+    }
+    const started = startCodexProcess(launch, codeScope ? codeScope.path : workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeHelper ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS);
     if ("error" in started) return fail(`Codex did not start: ${started.error}`.slice(0, 300));
     const rpc = started.rpc;
     const kids = turn.helperKids ?? (turn.helperKids = new Set());
     kids.add(rpc.child);
     watchCodex(rpc.child);
+    if (codeHelper && codeScope) {
+      // The same registration as the turn's own child: live group, recorded descendants, the git-save wait and the folder guard.
+      trackCodeChild(rpc.child, turn);
+      if (rpc.child.pid !== undefined) turn.codePids.push(rpc.child.pid);
+      if (rpc.child.pid !== undefined) liveFolder.set(rpc.child.pid, { path: guardPath(codeScope.path), id: codeScope.id });
+    }
     const stop = () => { try { void stopChild(rpc.child); } catch { /* already gone */ } };
     const idleMs = opts.codexIdleMs ?? CODEX_IDLE_MS;
     const turnMaxMs = opts.codexTurnMaxMs ?? CODEX_TURN_MAX_MS;
@@ -13817,8 +13845,10 @@ export function createBridge(opts: BridgeOptions = {}) {
       });
     };
     const over = () => stopWhy !== "" || timedOut || turn.closed || turn.cancelRequested || rpc.hasExited();
-    rpc.onServerRequest((method, id) => {
-      // A helper is asked nothing: the two approval methods are declined and the rest refused, as on the turn itself.
+    rpc.onServerRequest((method, id, params) => {
+      // The coder of a code turn asks through the turn's own approval (same card, same Session or EachWrite mode, same declines).
+      if (codeHelper && answerCodexCodeApproval(turn, rpc, method, id, params, over)) return;
+      // Any other helper is asked nothing: the two approval methods are declined and the rest refused, as on the turn itself.
       if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") rpc.respond(id, { decision: "decline" });
       else if (method === "mcpServer/elicitation/request") rpc.respond(id, { action: "decline", content: null, _meta: null });
       else rpc.respondError(id, -32601, "Not supported by this bridge.");
@@ -13832,7 +13862,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       if (method === "account/updated" && !stopWhy && !codexAccountUpdateKeeps(params)) stopWhy = "the Codex sign-in changed.";
       if (threadId !== "") {
-        const blocked = codexBlockedItem(params);
+        const blocked = codexBlockedItem(params, codeHelper);
         if (!stopWhy && blocked) { log(`codex helper item guard stopped the helper (${blocked})`); stopWhy = "Codex tried to use a tool this chat does not allow."; }
       }
       if (threadId !== "" && params.threadId === threadId) {
@@ -13876,14 +13906,14 @@ export function createBridge(opts: BridgeOptions = {}) {
       let threadResult: unknown;
       try {
         threadResult = await rpc.request("thread/start", {
-          cwd: workDir, approvalPolicy: "never", sandbox: "read-only", developerInstructions: codexHelperInstructions(kind), config, ...(model ? { model } : {}), ephemeral: false,
+          cwd: codeScope ? codeScope.path : workDir, ...(codeHelper ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), developerInstructions: codexHelperInstructions(kind, codeHelper), config, ...(model ? { model } : {}), ephemeral: false,
         }, 20_000);
       } catch { return fail("the thread did not start."); }
       const thread = parseCodexThread(threadResult);
       if (!thread || !UUID.test(thread.id)) return fail("the thread did not start.");
       threadId = thread.id;
       if (thread.modelProvider !== "openai") return fail("Codex is not using its own model service.");
-      if (thread.approvalPolicy !== "never" || thread.sandboxType !== "readOnly") return fail("Codex did not start with only this chat's limits.");
+      if (thread.approvalPolicy !== (codeHelper ? "on-request" : "never") || thread.sandboxType !== (codeHelper ? "workspaceWrite" : "readOnly")) return fail("Codex did not start with only this chat's limits.");
       if (stopWhy) return fail(stopWhy);
       if (helperTools.length > 0) {
         await waitFor(() => gilbReady || over(), 30_000);
@@ -13967,15 +13997,14 @@ export function createBridge(opts: BridgeOptions = {}) {
       // The research web turn runs a Claude Code search, so it is not available on a Codex turn.
       if (isWeb) return json(res, 409, { error: RESEARCH_NOT_AVAILABLE });
       // A Codex code turn runs in the chosen folder (workspace-write). With no folder it is refused further down by the same sentence a Claude code turn gets (NO_WORKSPACE, or the switched-off sentence).
-      if (body.delegateCoding === true) return json(res, 400, { error: "delegateCoding is only for Claude Code." });
+      if (body.delegateCoding === true && body.mode !== "code") return json(res, 400, { error: "delegateCoding is only for Claude Code." });
       if (body.delegateCoding !== undefined && typeof body.delegateCoding !== "boolean") return json(res, 400, { error: BAD_REQUEST });
       if (body.model !== undefined && !codexModelAllowed(body.model)) return json(res, 400, { error: "That model is not allowed." });
       if (body.effort !== undefined && (typeof body.effort !== "string" || !(CODEX_EFFORTS as readonly string[]).includes(body.effort))) return json(res, 400, { error: "That effort is not allowed." });
       // Helpers on a Codex chat turn (writing, reading): the bridge's start_helper tool runs each as a nested Codex thread. A model is a Codex model.
       // Coding is the Claude coder sub-agent: refused on Codex (PARITY-GAP-CODER, next step); a hand-off has no helpers.
-      parsedHelpers = parseCodexHelpersWith(body, typeof body.parentTurnId === "string" && body.parentTurnId !== "", codexModelAllowed);
-      // PARITY-GAP-CODER: the coder helper on a Codex code turn is the next step (C2). It stays refused, with a sentence that is true for a code turn.
-      if ("error" in parsedHelpers && body.mode === "code" && parsedHelpers.error === "helpers.coding is only for code turns.") return json(res, 400, { error: "The coder helper is not available on Codex yet.", code: "EngineNoCoder" });
+      // On a code turn the one helper is the coder (a nested Codex turn in the chosen folder, under this turn's approval mode); a code turn with no folder is refused further down.
+      parsedHelpers = parseCodexHelpersWith(body, typeof body.parentTurnId === "string" && body.parentTurnId !== "", codexModelAllowed, body.mode === "code");
       if ("error" in parsedHelpers) return json(res, 400, { error: parsedHelpers.error });
     } else {
       // The model and the effort the person chose (chat and code turns); delegateCoding is for code turns only.

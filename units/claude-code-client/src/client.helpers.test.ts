@@ -89,6 +89,19 @@ describe("helpers on sendTurn", () => {
     expect(turnBody(calls)).toMatchObject({ delegateCoding: true });
     expect(turnBody(calls)).not.toHaveProperty("helpers");
   });
+  it("a Codex code turn: delegateCoding or a coding helper is sent as delegateCoding true (the coder on Codex's own model), never a helpers map; chat still refuses delegateCoding", async () => {
+    for (const extra of [{ delegateCoding: true }, { helpers: { coding: "sonnet" } }, { helpers: { coding: "sonnet", writing: "haiku" } }]) {
+      const calls = bridge();
+      await client.sendTurn(U, { thread: "T", mode: "code", engine: "codex", ...extra } as never);
+      expect(turnBody(calls), JSON.stringify(extra)).toMatchObject({ engine: "codex", mode: "code", delegateCoding: true });
+      expect(turnBody(calls)).not.toHaveProperty("helpers");
+    }
+    const calls = bridge();
+    await client.sendTurn(U, { thread: "T", mode: "code", engine: "codex", helpers: { writing: "haiku" } } as never);
+    expect(turnBody(calls)).not.toHaveProperty("delegateCoding");
+    expect(turnBody(calls)).not.toHaveProperty("helpers");
+    await expect(client.sendTurn(U, { thread: "T", engine: "codex", delegateCoding: true } as never)).rejects.toMatchObject({ status: 400, message: "delegateCoding is only for Claude Code." });
+  });
   it("a wrong value throws the bridge's sentence before any network call", async () => {
     const bad: [Record<string, unknown>, string | undefined, string][] = [
       [{ helpers: "x" }, undefined, "helpers must be an object with coding, writing and reading."],

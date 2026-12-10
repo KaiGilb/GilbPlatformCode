@@ -3074,7 +3074,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       if (opts.effort !== undefined && !(typeof opts.effort === "string" && (CODEX_EFFORTS as readonly string[]).includes(opts.effort))) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");
       if (opts.delegateCoding !== undefined && typeof opts.delegateCoding !== "boolean") throw new ClaudeCodeBridgeError(400, "delegateCoding must be true or false.");
       // A code turn on Codex is allowed: it runs in the bridge's chosen folder (workspace-write). With no folder the bridge refuses it with its own sentence (409).
-      if (opts.delegateCoding === true) throw new ClaudeCodeBridgeError(400, "delegateCoding is only for Claude Code.");
+      // delegateCoding on a code turn is the coder sub-agent (a nested Codex turn in the same folder); on any other turn it is still refused.
+      if (opts.delegateCoding === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "delegateCoding is only for Claude Code.");
       // Pictures on Codex pass the same checks as on Claude.
       checkImages(opts.images);
     } else {
@@ -3089,6 +3090,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     const roleModelsAsked = opts.roleModels !== undefined ? checkRoleModels(opts.roleModels, engine) : undefined;
     // PARITY-GAP (Codex): helpers name Claude models and Claude helper agents. A Codex turn does not send them.
     const helpers = engine === "codex" ? undefined : helpersAsked;
+    // A Codex code turn runs the coder on the turn's own Codex model: the page's coding choice (a Claude model name) becomes `delegateCoding: true`, never a model sent to Codex.
+    // Writing and reading helpers are not sent on a Codex code turn (the bridge offers the coder only there).
+    const codexCoder = engine === "codex" && opts.mode === "code" && (opts.delegateCoding === true || helpersAsked?.coding !== undefined);
     // A Codex turn sends a role's model only when the bridge's hello lists it for Codex. A Claude name, or a model the hello does not list (or no list), is not sent:
     // that hand-off runs on the Codex default. PARITY-GAP-ROLE: no replacement is guessed.
     let roleModels = roleModelsAsked;
@@ -3175,7 +3179,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         ...(opts.model !== undefined ? { model: opts.model } : {}),
         ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
         ...(opts.images && opts.images.length > 0 ? { images: opts.images.map((im) => ({ mediaType: im.mediaType, data: im.data })) } : {}),
-        ...(codeMode && opts.delegateCoding !== undefined ? { delegateCoding: opts.delegateCoding } : {}),
+        ...(codeMode && (opts.delegateCoding !== undefined || codexCoder) ? { delegateCoding: opts.delegateCoding === true || codexCoder ? true : opts.delegateCoding } : {}),
         ...(codeMode && opts.gitIdentity ? { gitIdentity: opts.gitIdentity } : {}),
         ...(helpers && Object.keys(helpers).length > 0 ? { helpers } : {}),
         // Built field by field, never spread from opts.client: a page cannot add keys the bridge did not ask for.

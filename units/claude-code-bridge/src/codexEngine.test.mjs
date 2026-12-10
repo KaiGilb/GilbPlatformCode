@@ -42,6 +42,7 @@ import {
   CODEX_FIXED_LOOKUP_DIRS,
   codexBinOption,
   HELPERS,
+  CODER_STANDARDS_SENTENCE,
   HELPER_TOOL_NAME,
   MAX_HELPERS_AT_ONCE,
 } from "../bridge/bridge.mjs";
@@ -2755,12 +2756,136 @@ describe("Codex code turns (step 3c)", () => {
     expect(rpcs("thread/start")).toHaveLength(0);
   });
 
-  it("the refusals that stay on a Codex code turn: the coder helper, delegateCoding", async () => {
-    // Spec: PARITY-GAP-CODER stays refused. Pictures are taken now (step 4d).
+  it("the refusals that stay on a Codex code turn: a Claude model for the coder, helpers.coding on a chat turn, delegateCoding on a chat turn", async () => {
+    // Spec: the coder helper and delegateCoding are taken on a code turn with a folder (step C2); these stay refused, and nothing starts.
     await startBridge({ code: {} });
-    const r = async (extra) => (await turn(secret, { engine: "codex", mode: "code", ...extra }));
-    expect((await r({ helpers: { coding: "gpt-fake-a" } })).json).toEqual({ error: "The coder helper is not available on Codex yet.", code: "EngineNoCoder" });
+    const r = async (extra) => (await turn(secret, { engine: "codex", ...extra }));
+    expect((await r({ mode: "code", helpers: { coding: "claude-sonnet-5" } })).json).toEqual({ error: "That model is not allowed." });
+    expect((await r({ helpers: { coding: "gpt-fake-a" } })).json).toEqual({ error: "helpers.coding is only for code turns." });
     expect((await r({ delegateCoding: true })).json).toEqual({ error: "delegateCoding is only for Claude Code." });
+    expect(rpcs("thread/start")).toHaveLength(0);
+  });
+
+  // ---- Chat.CodexConnect step 3c, C2: the coder sub-agent on a Codex code turn: a nested Codex turn in the chosen folder, under the parent's approval mode ----
+  const spec = (name) => ({ name, description: "d", inputSchema: { type: "object", properties: {} } });
+  const helperCall = (...calls) => `HELPERCALLS:${Buffer.from(JSON.stringify(calls)).toString("base64")}`;
+  const startRows = () => rpcs("thread/start");
+  const gilbUrlOf = (row) => row.params.config.mcp_servers.gilb.url;
+  const mcpPost = async (url, body) => (await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 9, ...body }) })).json();
+  const CODER = HELPERS.coding.agent;
+  const CODER_BODY = { engine: "codex", mode: "code", helpers: { coding: "gpt-fake-a" } };
+  const coderCall = (brief) => helperCall({ kind: CODER, brief });
+  const endCode = async (live) => { live.close(); await api(secret, "/v1/turn/cancel", { turnId: live.turnId }); await until(() => rpcs("thread/start").every((x) => !alive(x.pid))); await delay(300); };
+
+  it("C2 a: a Codex code turn with the coder offers start_helper (coder only) with the page's tools, and the start check passes", async () => {
+    await startBridge({ code: {} });
+    const live = await openTurn(secret, { ...CODER_BODY, helpers: { coding: "gpt-fake-a", writing: "gpt-fake-a", reading: "gpt-fake-b" }, prompt: "WAITFOREVER", tools: [spec("probe_a")] });
+    await until(() => live.turnId && rpcs("turn/start").length === 1);
+    expect([...live.events.find((e) => e[0] === "status")[1].tools].sort()).toEqual(["probe_a", HELPER_TOOL_NAME].sort());
+    expect(live.events.some((e) => e[0] === "error")).toBe(false);
+    const instructions = startRows()[0].params.developerInstructions;
+    expect(instructions).toContain(CODEX_CODE_SENTENCE);
+    expect(instructions).toContain(HELPER_TOOL_NAME);
+    expect(instructions).toContain(HELPERS.coding.sentence);
+    expect(instructions).not.toContain(HELPERS.writing.sentence);
+    expect(instructions).not.toContain(HELPERS.reading.sentence);
+    const list = await mcpPost(gilbUrlOf(startRows()[0]), { method: "tools/list", params: {} });
+    const tool = list.result.tools.find((t) => t.name === HELPER_TOOL_NAME);
+    expect(tool.inputSchema.properties.kind.enum).toEqual([CODER]);
+    await endCode(live);
+  });
+
+  it("C2 b: start_helper coder runs a nested Codex turn in the folder: workspace-write, on-request, the coder instructions, the turn's flags; its answer is the tool text", async () => {
+    await startBridge({ code: {} });
+    const r = await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+    expect(r.error).toBeUndefined();
+    expect(r.events.some((e) => e[0] === "tool_request")).toBe(false);
+    expect(JSON.parse(r.message.content)).toEqual([{ text: "write-this", isError: false }]);
+    const [mainRow, helperRow] = startRows();
+    expect(startRows()).toHaveLength(2);
+    expect(helperRow.pid).not.toBe(mainRow.pid);
+    expect(helperRow.params).toMatchObject({ cwd: codeFolder, sandbox: "workspace-write", approvalPolicy: "on-request", model: "gpt-fake-a" });
+    expect(helperRow.params.developerInstructions).toContain(HELPERS.coding.prompt);
+    expect(helperRow.params.developerInstructions).toContain(CODER_STANDARDS_SENTENCE);
+    expect(helperRow.params.developerInstructions).toContain("ONLY inside the chosen folder");
+    expect(helperRow.params.developerInstructions).not.toContain("You have helpers.");
+    const boots = [mainRow, helperRow].map((row) => rows().find((x) => x.event === "boot" && x.pid === row.pid));
+    expect(boots[1].cwd).toBe(codeFolder);
+    expect(boots[1].argv).toEqual(boots[0].argv);
+    expect(boots[1].argv.filter((x, i) => boots[1].argv[i - 1] === "--disable")).toHaveLength(17);
+    expect(rpcs("turn/start").map((x) => x.params.input[0].text).at(-1)).toBe("write-this");
+  });
+
+  it("C2 b2: delegateCoding on a code turn is the coder on the turn's own model; a failed coder answers the model with an error text and the turn finishes", async () => {
+    await startBridge({ code: {} });
+    const r = await turn(secret, { engine: "codex", mode: "code", model: "gpt-fake-b", delegateCoding: true, prompt: helperCall({ kind: CODER, brief: "FAILTURN" }, { kind: CODER, brief: "ok" }) });
+    expect(r.error).toBeUndefined();
+    const texts = JSON.parse(r.message.content);
+    expect(texts[0]).toEqual({ text: `The ${CODER} helper could not finish: the model broke badly`, isError: true });
+    expect(texts[1]).toEqual({ text: "ok", isError: false });
+    expect(startRows().slice(1).map((x) => x.params.model)).toEqual(["gpt-fake-b", "gpt-fake-b"]);
+  });
+
+  it("C2 c: a writer or reader call on a code turn is refused with a clear text; writing or reading alone offers no start_helper", async () => {
+    await startBridge({ code: {} });
+    const r = await turn(secret, { ...CODER_BODY, helpers: { coding: "gpt-fake-a", writing: "gpt-fake-a" }, prompt: helperCall({ kind: HELPERS.writing.agent, brief: "x" }, { kind: HELPERS.reading.agent, brief: "y" }) });
+    expect(r.error).toBeUndefined();
+    const texts = JSON.parse(r.message.content);
+    for (const t of texts) expect(t).toEqual({ text: `That helper is not available. Use kind: ${CODER}.`, isError: true });
+    expect(startRows()).toHaveLength(1);
+    await delay(300);
+    const none = await openTurn(secret, { engine: "codex", mode: "code", helpers: { writing: "gpt-fake-a" }, prompt: "WAITFOREVER", tools: [spec("probe_a")] });
+    await until(() => none.turnId && rpcs("turn/start").length === 2);
+    expect(none.events.find((e) => e[0] === "status")[1].tools).toEqual(["probe_a"]);
+    await endCode(none);
+  });
+
+  it("C2 d: the coder's own tool list has no start_helper, and a start_helper call there is refused", async () => {
+    await startBridge({ code: {} });
+    const live = await openTurn(secret, { ...CODER_BODY, prompt: coderCall("WAITFOREVER"), tools: [spec("probe_a")] });
+    await until(() => startRows().length === 2 && rpcs("turn/start").length === 2);
+    const [mainRow, helperRow] = startRows();
+    expect(gilbUrlOf(helperRow)).not.toBe(gilbUrlOf(mainRow));
+    const helperList = await mcpPost(gilbUrlOf(helperRow), { method: "tools/list", params: {} });
+    expect(helperList.result.tools.map((t) => t.name)).toEqual(["probe_a"]);
+    const nested = await mcpPost(gilbUrlOf(helperRow), { method: "tools/call", params: { name: HELPER_TOOL_NAME, arguments: { kind: CODER, brief: "again" } } });
+    expect(nested.error.message).toContain("Unknown tool");
+    expect(startRows()).toHaveLength(2);
+    await endCode(live);
+  });
+
+  it("C2 e: the coder's approval request goes through the parent's mode: Session declines with no card; EachWrite asks the card, accept lets the coder go on, decline declines", async () => {
+    await startBridge({ code: {} });
+    const session = await approvingCodex({ ...CODER_BODY, prompt: coderCall("ASKAPPROVAL") }, () => true);
+    expect(askedOf(session)).toHaveLength(0);
+    expect(JSON.parse(session.message.content)).toEqual([{ text: "approval:decline", isError: false }]);
+    const asked = await approvingCodex({ ...CODER_BODY, approval: "each-write", prompt: coderCall("ASKAPPROVAL") }, () => true);
+    expect(askedOf(asked)).toHaveLength(1);
+    expect(askedOf(asked)[0]).toMatchObject({ tool: "Bash", detail: "Allow writing notes.txt?" });
+    expect(JSON.parse(asked.message.content)).toEqual([{ text: "approval:accept", isError: false }]);
+    const declined = await approvingCodex({ ...CODER_BODY, approval: "each-write", prompt: coderCall("ASKAPPROVAL") }, () => false);
+    expect(askedOf(declined)).toHaveLength(1);
+    expect(JSON.parse(declined.message.content)).toEqual([{ text: "approval:decline", isError: false }]);
+  });
+
+  it("C2 f: stopping the parent turn stops the coder's Codex child", async () => {
+    await startBridge({ code: {} });
+    const live = await openTurn(secret, { ...CODER_BODY, prompt: coderCall("WAITFOREVER") });
+    await until(() => live.turnId && startRows().length === 2 && rpcs("turn/start").length === 2);
+    const helperPid = startRows()[1].pid;
+    expect(alive(helperPid)).toBe(true);
+    expect((await api(secret, "/v1/turn/cancel", { turnId: live.turnId })).json).toEqual({ cancelled: true });
+    await until(() => !alive(helperPid));
+    await until(() => !alive(startRows()[0].pid));
+  });
+
+  it("C2 g: a code turn with no folder and the coder (or delegateCoding) is refused with the folder sentence and starts nothing", async () => {
+    await startBridge();
+    for (const extra of [{ helpers: { coding: "gpt-fake-a" } }, { delegateCoding: true }]) {
+      const r = await turn(secret, { engine: "codex", mode: "code", prompt: "x", ...extra });
+      expect(r.status).toBe(409);
+      expect(r.json).toEqual({ error: "This bridge has no code folder. Start it with --workspace <folder>." });
+    }
     expect(rpcs("thread/start")).toHaveLength(0);
   });
 
