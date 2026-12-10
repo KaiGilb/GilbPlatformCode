@@ -8955,7 +8955,7 @@ export async function systemAccessDialog(platform: string, env: NodeJS.ProcessEn
  * A higher line gets the sentence for a version this bridge does not support yet.
  * A lower line keeps the too-old sentence. A turn stops after the handshake, before account/read.
  */
-export const CODEX_SUPPORTED_LINE = "0.167";
+export const CODEX_SUPPORTED_LINE = "0.174";
 /** No line from the Codex child for this long ends the turn. Longer than the 31 minutes a relayed tool may take, because Codex sends nothing while it waits for one. */
 export const CODEX_IDLE_MS = 35 * 60 * 1000;
 /** A Codex turn ends after this long even when lines keep arriving. The idle sentence is used: the ruling named one sentence for both stops. */
@@ -9009,6 +9009,18 @@ export const CODEX_OPENAI_BASE_URL = "https://chatgpt.com/backend-api/codex";
  * A process-level setting is needed because the sign-in check runs at startup, before any thread config exists. The thread config carries the same values.
  * The value has no TOML quotes: Codex reads a `-c` value that is not valid TOML as a plain string, and a bare URL keeps a Windows command line free of quote marks.
  */
+/**
+ * A Codex code turn starts with the chat flags minus the three that switch the shell off: it writes files through the shell
+ * (P3 probe on Codex 0.174.0: the model ran `/bin/bash -lc "printf ... > file"`). INFERRED: the other seventeen stay off for a code turn too.
+ */
+export const CODEX_CODE_FLAGS: readonly string[] = (() => {
+  const out: string[] = [];
+  for (let i = 0; i < CODEX_CHAT_FLAGS.length; i += 2) {
+    if (["shell_tool", "unified_exec", "unified_exec_tty"].includes(CODEX_CHAT_FLAGS[i + 1]!)) continue;
+    out.push(CODEX_CHAT_FLAGS[i]!, CODEX_CHAT_FLAGS[i + 1]!);
+  }
+  return out;
+})();
 export const CODEX_CHAT_OVERRIDES: readonly string[] = [
   "-c", `chatgpt_base_url=${CODEX_CHATGPT_BASE_URL}`,
   "-c", `openai_base_url=${CODEX_OPENAI_BASE_URL}`,
@@ -9039,7 +9051,7 @@ export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] 
 const CODEX_MODEL_RE = /^[a-z0-9][a-z0-9.-]{0,62}$/;
 /** Shown when `codex` cannot be found, on a turn and in hello. */
 export const CODEX_NOT_INSTALLED = "Codex is not installed on this computer (the `codex` command was not found). Install it with `npm install -g @openai/codex`, run `codex login` and choose Sign in with ChatGPT.";
-const CODEX_TOO_OLD = "Your Codex is too old for this bridge. Update it with `npm install -g @openai/codex`.";
+const CODEX_TOO_OLD = "Codex 0.174 or newer is needed. Update Codex.";
 const CODEX_APIKEY_MSG = "Codex is signed in with an API key. This bridge runs Codex only on your ChatGPT sign-in. Run `codex logout`, then `codex login` and choose Sign in with ChatGPT.";
 const CODEX_NONE_MSG = "Codex is not signed in. Run `codex login` and choose Sign in with ChatGPT.";
 const CODEX_OTHER_MSG = "Codex is signed in with another kind of account. This bridge runs Codex only on your ChatGPT sign-in.";
@@ -9068,6 +9080,8 @@ const CODEX_PROVIDER_MSG = "The bridge stopped this turn: your Codex is set to u
  * Names are compared exactly as Codex writes them: no trimming, no case folding.
  */
 const CODEX_ALLOWED_ITEMS: ReadonlySet<string> = new Set(["agentMessage", "reasoning", "userMessage", "mcpToolCall", "collabAgentToolCall", "plan", "contextCompaction"]);
+/** The two item types a CODE turn adds: how Codex runs a command and changes a file. The sandbox (workspace-write) keeps them inside the folder. */
+const CODEX_CODE_ITEMS: ReadonlySet<string> = new Set(["commandExecution", "fileChange"]);
 /**
  * Tools Codex itself exposes on the pseudo-server named `codex`.
  * They list or read the resources of the MCP servers this turn connected, which here is only `gilb`.
@@ -9266,13 +9280,13 @@ function codexServersRefusal(servers: { name: string; tools: string[] }[] | null
  * @param params The notification's params.
  * @returns A short reason for the log, never the item's own text.
  */
-function codexBlockedItem(params: Record<string, unknown>): string | null {
+function codexBlockedItem(params: Record<string, unknown>, allowCode = false): string | null {
   if (!Object.prototype.hasOwnProperty.call(params, "item")) return null;
   const item = asRecord(params.item);
   if (!item) return "item is not an object";
   const type = item.type;
   if (typeof type !== "string") return "item type is not a string";
-  if (!CODEX_ALLOWED_ITEMS.has(type)) return `item type ${JSON.stringify(type.slice(0, 40))}`;
+  if (!CODEX_ALLOWED_ITEMS.has(type) && !(allowCode && CODEX_CODE_ITEMS.has(type))) return `item type ${JSON.stringify(type.slice(0, 40))}`;
   if (type === "mcpToolCall" && !codexMcpCallAllowed(item)) return "mcpToolCall to a server or tool this chat does not allow";
   return null;
 }
@@ -9918,9 +9932,9 @@ function stopCodexProcess(child: ChildProcess | null | undefined, o: { graceMs?:
   return job;
 }
 
-function startCodexProcess(launch: { command: string; prefix: string[] }, cwd: string, env: NodeJS.ProcessEnv): { rpc: CodexRpc } | { error: string } {
+function startCodexProcess(launch: { command: string; prefix: string[] }, cwd: string, env: NodeJS.ProcessEnv, flags: readonly string[] = CODEX_CHAT_FLAGS): { rpc: CodexRpc } | { error: string } {
   try {
-    const child = spawn(launch.command, [...launch.prefix, "app-server", ...CODEX_CHAT_FLAGS, ...CODEX_CHAT_OVERRIDES], {
+    const child = spawn(launch.command, [...launch.prefix, "app-server", ...flags, ...CODEX_CHAT_OVERRIDES], {
       cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -10783,7 +10797,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       })
     : null;
   /** A code turn inside a project may use the action tools; the kinds listed (and the ship kind) are decided afresh at each call. */
-  const actionTurn = (t: Turn): boolean => actionBook !== null && t.code && !t.parent && t.proj !== null;
+  const actionTurn = (t: Turn): boolean => actionBook !== null && t.code && t.engine !== "codex" && !t.parent && t.proj !== null; // Claude code turns only: a Codex code turn lists no bridge tool beyond the chat's own
   const projectRefOf = (t: Turn): ProjectRef | null => (t.proj ? { id: t.proj.name, folderId: t.proj.id, root: t.proj.path } : null);
   /**
    * Why setting grants are off, or "": the state folder is inside the code folder (or ~/Developer), where a code turn can write, so the store could not be
@@ -10831,7 +10845,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     return why ? latchGrantsOff(why) : "";
   };
   /** Does this turn get the request tool? A top code turn inside a project, running inside the OS sandbox. */
-  const settingTurn = (t: Turn): boolean => grantBook !== null && grantsOff() === "" && t.code && !t.parent && t.proj !== null && (t.computer ? sandboxedTurn(t) : !t.filesOnly && codePlatform !== "win32");
+  const settingTurn = (t: Turn): boolean => grantBook !== null && grantsOff() === "" && t.code && t.engine !== "codex" && !t.parent && t.proj !== null && (t.computer ? sandboxedTurn(t) : !t.filesOnly && codePlatform !== "win32");
   /** The turn's settings with this project's grants applied (read afresh from disk, every one checked again). */
   const withGrants = <T extends Record<string, any>>(t: Turn, base: T, mode: "folder" | "computer"): T => {
     const ref = projectRefOf(t);
@@ -11750,7 +11764,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     // Every code turn has the bridge's approval tool: a folder turn's WebFetch is asked in both approval settings, Windows files-only too (0.5.5).
     // The plan-web approval tool is Claude Code's permission prompt tool; a Codex turn lists only the chat's own tools, which the start check compares.
-    const askingTurn = turn.code || (turn.engine !== "codex" && planWebTurn(turn));
+    const askingTurn = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
     if (method === "tools/list") {
       return ok({
         tools: [
@@ -13328,7 +13342,18 @@ export function createBridge(opts: BridgeOptions = {}) {
     return new Promise((resolve) => {
       const launch = getCodexLaunch();
       if (!launch.ok) return resolve({ error: launch.reason, sessionId: mode.sessionId, model: "" });
-      const started = startCodexProcess(launch, workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv));
+      // A code turn works inside the one folder the person chose (the same checks and the same folder as a Claude code turn). A chat turn keeps its empty folder.
+      const codeTurn = turn.code === true;
+      if (codeTurn && !workspace) return resolve({ error: offAnswer(), sessionId: mode.sessionId, model: "", bridgeRefused: true });
+      // Windows folder mode lets a Claude code turn read and write files only. A Codex code turn runs commands, so it is not started there: the folder promise would not be the same.
+      if (codeTurn && turn.filesOnly) return resolve({ error: "A Codex code turn runs commands, and this computer's folder mode only reads and writes files. Codex code turns are not available here.", sessionId: mode.sessionId, model: "", bridgeRefused: true });
+      if (codeTurn) opts.beforeRecheck?.();
+      if (codeTurn && !folderStillGood()) return resolve({ error: CODE_FOLDER_CHANGED, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+      if (codeTurn && turn.proj && !projectStillGood(turn.proj)) return resolve({ error: PROJECT_CHANGED, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+      const codeScope = codeTurn ? (turn.proj ?? workspace) : undefined;
+      const turnCwd = codeScope ? codeScope.path : workDir;
+      if (codeTurn) opts.beforeSpawn?.();
+      const started = startCodexProcess(launch, turnCwd, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeTurn ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS);
       if ("error" in started) return resolve({ error: `Could not start Codex: ${started.error}`, sessionId: mode.sessionId, model: "" });
       const rpc = started.rpc;
       turn.child = rpc.child;
@@ -13415,7 +13440,14 @@ export function createBridge(opts: BridgeOptions = {}) {
         });
       };
       const seenAsk = new Set<string>();
-      rpc.onServerRequest((method, id) => {
+      rpc.onServerRequest((method, id, params) => {
+        // A code turn: every approval request is declined until the approval card exists (Part 4), and each one is logged with its kind (never its command or path).
+        if (codeTurn && /\/requestApproval$/.test(method)) {
+          const kind = typeof params?.kind === "string" ? params.kind.slice(0, 40) : "unknown";
+          log(`codex code turn: declined ${method} (kind ${JSON.stringify(kind)})`);
+          rpc.respond(id, { decision: "decline" });
+          return;
+        }
         // A chat turn is not asked anything. Decline the two approval methods the probe saw Codex send; refuse the rest.
         if (!seenAsk.has(method)) { seenAsk.add(method); log(`codex asked ${method}`); }
         if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") rpc.respond(id, { decision: "decline" });
@@ -13438,7 +13470,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         // One guard for every notification that carries an item, from the moment this turn's thread exists.
         // A sub-agent's shell is still a shell. The type name is compared exactly as Codex writes it, against an allow list.
         if (threadId !== "") {
-          const blocked = codexBlockedItem(params);
+          const blocked = codexBlockedItem(params, codeTurn);
           if (!stopReason && blocked) stopReason = { kind: "guard", detail: blocked };
         }
         const own = threadId !== "" && params.threadId === threadId;
@@ -13528,7 +13560,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (failStopped()) return;
           const config = codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`);
           const base: Record<string, unknown> = {
-            cwd: workDir, approvalPolicy: "never", sandbox: "read-only", developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers), config,
+            cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers), config,
             ...(turn.model ? { model: turn.model } : {}),
           };
           let threadResult: unknown;
@@ -13563,7 +13595,7 @@ export function createBridge(opts: BridgeOptions = {}) {
             return;
           }
           if (failStopped()) return;
-          if (thread.approvalPolicy !== "never" || thread.sandboxType !== "readOnly") {
+          if (thread.approvalPolicy !== (codeTurn ? "on-request" : "never") || thread.sandboxType !== (codeTurn ? "workspaceWrite" : "readOnly")) {
             log(`codex did not start with only this chat's tools (approvalPolicy ${String(thread.approvalPolicy)}, sandbox ${String(thread.sandboxType)})`);
             finish({ error: CODEX_LIMITS_MSG, sessionId: threadId, model, bridgeRefused: true });
             stop();
@@ -13877,15 +13909,17 @@ export function createBridge(opts: BridgeOptions = {}) {
       // Codex checks, in this order, after the shape checks and before any child. Claude's model list does not apply here.
       // The research web turn runs a Claude Code search, so it is not available on a Codex turn.
       if (isWeb) return json(res, 409, { error: RESEARCH_NOT_AVAILABLE });
-      if (body.mode === "code") return json(res, 400, { error: "Codex cannot run code turns on this bridge yet.", code: "EngineNoCodeTurns" });
+      // A Codex code turn runs in the chosen folder (workspace-write). With no folder it is refused further down by the same sentence a Claude code turn gets (NO_WORKSPACE, or the switched-off sentence).
       if (imgCheck.images.length > 0) return json(res, 400, { error: "Codex cannot take pictures on this bridge yet." });
       if (body.delegateCoding === true) return json(res, 400, { error: "delegateCoding is only for Claude Code." });
       if (body.delegateCoding !== undefined && typeof body.delegateCoding !== "boolean") return json(res, 400, { error: BAD_REQUEST });
       if (body.model !== undefined && !codexModelAllowed(body.model)) return json(res, 400, { error: "That model is not allowed." });
       if (body.effort !== undefined && (typeof body.effort !== "string" || !(CODEX_EFFORTS as readonly string[]).includes(body.effort))) return json(res, 400, { error: "That effort is not allowed." });
       // Helpers on a Codex chat turn (writing, reading): the bridge's start_helper tool runs each as a nested Codex thread. A model is a Codex model.
-      // Coding is for code turns, which Codex does not run yet (refused above); a hand-off has no helpers.
+      // Coding is the Claude coder sub-agent: refused on Codex (PARITY-GAP-CODER, next step); a hand-off has no helpers.
       parsedHelpers = parseCodexHelpersWith(body, typeof body.parentTurnId === "string" && body.parentTurnId !== "", codexModelAllowed);
+      // PARITY-GAP-CODER: the coder helper on a Codex code turn is the next step (C2). It stays refused, with a sentence that is true for a code turn.
+      if ("error" in parsedHelpers && body.mode === "code" && parsedHelpers.error === "helpers.coding is only for code turns.") return json(res, 400, { error: "The coder helper is not available on Codex yet.", code: "EngineNoCoder" });
       if ("error" in parsedHelpers) return json(res, 400, { error: parsedHelpers.error });
     } else {
       // The model and the effort the person chose (chat and code turns); delegateCoding is for code turns only.
@@ -14077,8 +14111,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       ...(clientRef ? { clientRef } : {}),
       // Background job runtime: a code turn keeps its CLI session open, numbers its events and lets the page leave and come back.
       // Only a page that asks for it (`live: true`, a page that can re-attach) gets a live turn; an older page keeps the one-shot turn that ends with its request.
-      ...(isCode && !parent && liveInputOn && body.live === true ? { live: { log: new TurnLog(opts.liveLog?.maxEvents, opts.liveLog?.maxBytes), attached: new Set<ServerResponse>(), bg: new Map<string, string>(), all: new Set<string>(), awaitingResult: false, pending: [], answers: 0, progressAt: -Infinity, cliStopLine: "", stdinClosed: false, resultSeen: false, lastEventAt: now(), toolCtx, texts: toolCtx ? [toolCtx.userText] : [], pages: new Map() } satisfies LiveState } : {}),
-      ...(isCode && !parent && !(liveInputOn && body.live === true) ? { inputQueue: [] as string[] } : {}),
+      ...(isCode && !parent && liveInputOn && body.live === true && engine !== "codex" ? { live: { log: new TurnLog(opts.liveLog?.maxEvents, opts.liveLog?.maxBytes), attached: new Set<ServerResponse>(), bg: new Map<string, string>(), all: new Set<string>(), awaitingResult: false, pending: [], answers: 0, progressAt: -Infinity, cliStopLine: "", stdinClosed: false, resultSeen: false, lastEventAt: now(), toolCtx, texts: toolCtx ? [toolCtx.userText] : [], pages: new Map() } satisfies LiveState } : {}),
+      ...(isCode && !parent && !(liveInputOn && body.live === true && engine !== "codex") ? { inputQueue: [] as string[] } : {}),
       ...(isWeb ? { web: { addresses: [], searchIds: new Set<string>(), store: new PageStore(), slot: new FindingsSlot(), waiters: new Set<() => void>(), refused: false, answered: false } satisfies WebRun } : {}),
     };
     if (parent) {

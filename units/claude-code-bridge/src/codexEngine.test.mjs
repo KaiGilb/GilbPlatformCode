@@ -66,7 +66,7 @@ const OTHER = "Codex is signed in with another kind of account. This bridge runs
 const GARBAGE = "The bridge stopped this turn: Codex did not confirm your ChatGPT sign-in. Send your message again. If this keeps happening, run `codex login`.";
 const UNKNOWN_TURN = "Could not start Codex: this bridge does not know your Codex version yet. Update the bridge.";
 const UNKNOWN_HELLO = "This bridge does not support your Codex version yet. Update the bridge.";
-const TOO_OLD = "Your Codex is too old for this bridge. Update it with `npm install -g @openai/codex`.";
+const TOO_OLD = "Codex 0.174 or newer is needed. Update Codex.";
 
 let dir;
 let bridge;
@@ -76,6 +76,7 @@ let codexLog;
 let claudeLog;
 let lines;
 let open = [];
+let codeFolder;
 
 // The keep list drops the stand-in's FAKE_CODEX_* controls, so the tests name them as extra kept names (platformOpts.codexKeepEnv).
 const fakeKeep = (env) => Object.keys(env).filter((n) => n.startsWith("FAKE_CODEX_"));
@@ -124,10 +125,18 @@ async function startBridge(extra = {}) {
     AZURE_OPENAI_API_KEY: "azure-key",
     ...(extra.env ?? {}),
   };
+  // extra.code: a code folder for code turns (as the Apple-run tests make it), and a state folder outside it.
+  if (extra.code) {
+    fs.mkdirSync(path.join(dir, "state"));
+    fs.mkdirSync(path.join(dir, "MyCode"));
+    fs.mkdirSync(path.join(dir, ".ssh"));
+    codeFolder = fs.realpathSync.native(path.join(dir, "MyCode"));
+  }
   bridge = createBridge({
     port: 0,
     claudeBin: FAKE_CLAUDE,
     codexBin: extra.codexBin ?? FAKE_CODEX,
+    ...(extra.code ? { workspace: codeFolder, stateDir: path.join(dir, "state"), codePlatform: extra.code.platform ?? "darwin", codeEnvExtraPrefixes: ["FAKE_"], sandboxWritableAreas: [] } : {}),
     allowedOrigins: [APP],
     workDir: path.join(dir, "work"),
     home: dir,
@@ -278,12 +287,12 @@ describe("codexChildEnv", () => {
 describe("Codex version and launch", () => {
   it("reads an exact three-number version and compares two versions", () => {
     // Spec: H-5 HK1-05 — the supported range is the one constant, and the compare helper still orders three-number versions
-    expect(CODEX_SUPPORTED_LINE).toBe("0.167");
-    expect(codexVersionOf("gilb-bridge/0.167.2 (fake)")).toBe("0.167.2");
+    expect(CODEX_SUPPORTED_LINE).toBe("0.174");
+    expect(codexVersionOf("gilb-bridge/0.174.0 (fake)")).toBe("0.174.0");
     expect(codexVersionOf("no version here")).toBe(null);
-    expect(codexVersionAtLeast("0.167.2", "0.167.0")).toBe(true);
-    expect(codexVersionAtLeast("0.167.0", "0.167.0")).toBe(true);
-    expect(codexVersionAtLeast("0.100.0", "0.167.0")).toBe(false);
+    expect(codexVersionAtLeast("0.174.2", "0.174.0")).toBe(true);
+    expect(codexVersionAtLeast("0.174.0", "0.174.0")).toBe(true);
+    expect(codexVersionAtLeast("0.100.0", "0.174.0")).toBe(false);
   });
 
   it("starts a .mjs Codex with this node, and a missing binary has the install sentence", () => {
@@ -414,7 +423,7 @@ describe("a Codex chat turn", () => {
     await startBridge();
     await waitCodex();
     expect((await turn(secret, { engine: "gpt" })).json).toEqual({ error: "That engine is not known." });
-    expect((await turn(secret, { engine: "codex", mode: "code" })).json).toEqual({ error: "Codex cannot run code turns on this bridge yet.", code: "EngineNoCodeTurns" });
+    expect((await turn(secret, { engine: "codex", mode: "code" })).json).toEqual({ error: "This bridge has no code folder. Start it with --workspace <folder>." });
     const pictures = await turn(secret, { engine: "codex", images: [{ mediaType: "image/png", data: PNG }] });
     expect(pictures.json).toEqual({ error: "Codex cannot take pictures on this bridge yet." });
     const badPicture = await turn(secret, { engine: "codex", images: [{ mediaType: "image/png", data: "@@@@" }] });
@@ -719,7 +728,7 @@ describe("a Codex chat turn", () => {
     await until(() => !alive(helperPid));
   });
 
-  it("helpers on a Codex turn: coding, a Claude model, a hand-off and delegateCoding are refused; a code turn is still refused", async () => {
+  it("helpers on a Codex turn: coding, a Claude model, a hand-off and delegateCoding are refused; a code turn with no folder is refused", async () => {
     // Proves: (7) the refusals that stay; nothing starts for any of them.
     await startBridge();
     const refuse = async (extra) => (await turn(secret, { engine: "codex", ...extra }));
@@ -727,7 +736,7 @@ describe("a Codex chat turn", () => {
     expect((await refuse({ helpers: { writing: "claude-sonnet-5" } })).json).toEqual({ error: "That model is not allowed." });
     expect((await refuse({ helpers: { speaking: "gpt-fake-a" } })).json).toEqual({ error: "helpers must be an object with coding, writing and reading." });
     expect((await refuse({ delegateCoding: true })).json).toEqual({ error: "delegateCoding is only for Claude Code." });
-    expect((await refuse({ mode: "code", helpers: { writing: "gpt-fake-a" } })).json).toMatchObject({ code: "EngineNoCodeTurns" });
+    expect((await refuse({ mode: "code", helpers: { writing: "gpt-fake-a" } })).json).toEqual({ error: "This bridge has no code folder. Start it with --workspace <folder>." });
     const parent = await openTurn(secret, { engine: "codex", prompt: "WAITFOREVER" });
     await until(() => parent.turnId && rpcs("turn/start").length === 1);
     expect((await turn(secret, { parentTurnId: parent.turnId, prompt: "x", helpers: { writing: "gpt-fake-a" } })).json).toEqual({ error: "Helpers are only for chat and code turns." });
@@ -852,7 +861,7 @@ describe("hello engines", () => {
     expect(unpaired.build).toBe("0.8.5");
     const codex = await waitCodex();
     expect(codex).toMatchObject({
-      id: "codex", name: "Codex", installed: true, version: "0.167.2", supported: true, account: "chatgpt", ready: true,
+      id: "codex", name: "Codex", installed: true, version: "0.174.0", supported: true, account: "chatgpt", ready: true,
       billing: "chatgpt-subscription", codeTurns: false, images: false, delegateCoding: false,
       efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
     });
@@ -1124,7 +1133,7 @@ describe("round 3 Codex tool and item guards", () => {
 
   it("a stop item is caught on every item notification once the thread exists", async () => {
     // Spec: Chat.CodexConnect round 3 F7 — item/completed, item/updated, and an item while turn/start is unanswered.
-    // CommandExecution is not a Codex 0.167.2 item type. Since H-2 the guard is an allow list, so it stops the turn too.
+    // CommandExecution is not a Codex 0.174.0 item type. Since H-2 the guard is an allow list, so it stops the turn too.
     await startBridge();
     expect((await turnWithin({ engine: "codex", prompt: "COMPLETEDSHELL" })).error).toEqual({ message: GUARD });
     expect((await turnWithin({ engine: "codex", prompt: "UPDATEDSHELL" })).error).toEqual({ message: GUARD });
@@ -1305,7 +1314,7 @@ describe("finding the Codex binary", () => {
     const ready = await waitCodex();
     expect(ready.installed).toBe(true);
     expect(ready.ready).toBe(true);
-    expect(ready.version).toBe("0.167.2");
+    expect(ready.version).toBe("0.174.0");
   });
 
   it("the README lists the Codex lookup and does not compare it with claude", () => {
@@ -1328,23 +1337,23 @@ describe("finding the Codex binary", () => {
   });
 });
 
-// Spec: H-5 HK1-05 — the version token is exactly three numbers, and only the 0.167 line is driven.
-const HK1_05_REAL_UA = "gilb-codex-probe/0.167.2 (Mac OS 26.5.1; arm64) Apple_Terminal/470.2 (gilb-codex-probe; 0)";
+// Spec: H-5 HK1-05 — the version token is exactly three numbers, and only the 0.174 line is driven.
+const HK1_05_REAL_UA = "gilb-codex-probe/0.174.0 (Mac OS 26.5.1; arm64) Apple_Terminal/470.2 (gilb-codex-probe; 0)";
 const HK1_05_CASES = [
-  { id: "0.167.0", env: { FAKE_CODEX_VERSION: "0.167.0" }, kind: "pass", version: "0.167.0" },
-  { id: "0.167.2", env: { FAKE_CODEX_VERSION: "0.167.2" }, kind: "pass", version: "0.167.2" },
-  { id: "0.168.0", env: { FAKE_CODEX_VERSION: "0.168.0" }, kind: "newer", version: "0.168.0" },
+  { id: "0.174.0", env: { FAKE_CODEX_VERSION: "0.174.0" }, kind: "pass", version: "0.174.0" },
+  { id: "0.174.2", env: { FAKE_CODEX_VERSION: "0.174.2" }, kind: "pass", version: "0.174.2" },
+  { id: "0.175.0", env: { FAKE_CODEX_VERSION: "0.175.0" }, kind: "newer", version: "0.175.0" },
   { id: "1.0.0", env: { FAKE_CODEX_VERSION: "1.0.0" }, kind: "newer", version: "1.0.0" },
-  { id: "0.166.9", env: { FAKE_CODEX_VERSION: "0.166.9" }, kind: "older", version: "0.166.9" },
-  { id: "0.167.2-beta", env: { FAKE_CODEX_VERSION: "0.167.2-beta" }, kind: "unread" },
-  { id: "v0.167.2", env: { FAKE_CODEX_VERSION: "v0.167.2" }, kind: "unread" },
-  { id: "0.167", env: { FAKE_CODEX_VERSION: "0.167" }, kind: "unread" },
-  { id: "0.167.2.1", env: { FAKE_CODEX_VERSION: "0.167.2.1" }, kind: "unread" },
+  { id: "0.173.9", env: { FAKE_CODEX_VERSION: "0.173.9" }, kind: "older", version: "0.173.9" },
+  { id: "0.174.2-beta", env: { FAKE_CODEX_VERSION: "0.174.2-beta" }, kind: "unread" },
+  { id: "v0.174.2", env: { FAKE_CODEX_VERSION: "v0.174.2" }, kind: "unread" },
+  { id: "0.174", env: { FAKE_CODEX_VERSION: "0.174" }, kind: "unread" },
+  { id: "0.174.2.1", env: { FAKE_CODEX_VERSION: "0.174.2.1" }, kind: "unread" },
   { id: "0.1", env: { FAKE_CODEX_VERSION: "0.1" }, kind: "unread" },
   { id: "999", env: { FAKE_CODEX_VERSION: "999" }, kind: "unread" },
-  { id: "0.167.2-hk1", env: { FAKE_CODEX_VERSION: "0.167.2-hk1" }, kind: "unread" },
-  { id: "0.0167.3", env: { FAKE_CODEX_VERSION: "0.0167.3" }, kind: "unread" },
-  { id: "0.1670.0", env: { FAKE_CODEX_VERSION: "0.1670.0" }, kind: "newer", version: "0.1670.0" },
+  { id: "0.174.2-hk1", env: { FAKE_CODEX_VERSION: "0.174.2-hk1" }, kind: "unread" },
+  { id: "0.0174.3", env: { FAKE_CODEX_VERSION: "0.0174.3" }, kind: "unread" },
+  { id: "0.1740.0", env: { FAKE_CODEX_VERSION: "0.1740.0" }, kind: "newer", version: "0.1740.0" },
   { id: "empty", env: { FAKE_CODEX_USER_AGENT: "" }, kind: "unread" },
   { id: "no-version-text", env: { FAKE_CODEX_USER_AGENT: "no version here" }, kind: "unread" },
 ];
@@ -1358,38 +1367,38 @@ describe("HK1-05 strict Codex version", () => {
       const got = parsed(ua);
       if (got !== want) misses.push(`${JSON.stringify(ua)} => ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
     };
-    check(HK1_05_REAL_UA, "0.167.2");
-    check("gilb-bridge/0.167.0 (fake)", "0.167.0");
-    check("gilb-bridge/0.167.2 (fake)", "0.167.2");
-    check("gilb-bridge/0.168.0 (fake)", "0.168.0");
+    check(HK1_05_REAL_UA, "0.174.0");
+    check("gilb-bridge/0.174.0 (fake)", "0.174.0");
+    check("gilb-bridge/0.174.2 (fake)", "0.174.2");
+    check("gilb-bridge/0.175.0 (fake)", "0.175.0");
     check("gilb-bridge/1.0.0 (fake)", "1.0.0");
-    check("gilb-bridge/0.166.9 (fake)", "0.166.9");
-    check("gilb-bridge/0.167.2-beta (fake)", null);
-    check("gilb-bridge/0.167.2-hk1 (fake)", null);
-    check("gilb-bridge/v0.167.2 (fake)", null);
-    check("gilb-bridge/0.167 (fake)", null);
-    check("gilb-bridge/0.167.2.1 (fake)", null);
+    check("gilb-bridge/0.173.9 (fake)", "0.173.9");
+    check("gilb-bridge/0.174.2-beta (fake)", null);
+    check("gilb-bridge/0.174.2-hk1 (fake)", null);
+    check("gilb-bridge/v0.174.2 (fake)", null);
+    check("gilb-bridge/0.174 (fake)", null);
+    check("gilb-bridge/0.174.2.1 (fake)", null);
     check("gilb-bridge/0.1 (fake)", null);
     check("gilb-bridge/999 (fake)", null);
     check("", null);
     check("no version here", null);
-    check("codex-cli 0.167.2", null);
-    check("gilb-bridge/0.0167.3 (fake)", null);
-    check("gilb-bridge/0.1670.0 (fake)", "0.1670.0");
-    check("gilb-bridge/00.167.2 (fake)", null);
-    check("gilb-bridge/0.167.02 (fake)", null);
+    check("codex-cli 0.174.2", null);
+    check("gilb-bridge/0.0174.3 (fake)", null);
+    check("gilb-bridge/0.1740.0 (fake)", "0.1740.0");
+    check("gilb-bridge/00.174.2 (fake)", null);
+    check("gilb-bridge/0.174.02 (fake)", null);
     expect(misses).toEqual([]);
   });
 
-  it("the README names the 0.167 line and the newer-version sentence", () => {
+  it("the README names the 0.174 line and the newer-version sentence", () => {
     // Spec: H-5 HK1-05 — the supported range and the newer-version sentence are in the README
     const text = fs.readFileSync(path.join(HERE, "../README.md"), "utf8");
-    expect(text).toContain("0.167.x");
+    expect(text).toContain("0.174.x");
     expect(text).toContain("This bridge does not support your Codex version yet. Update the bridge.");
   });
 
   it.each(HK1_05_CASES)("HK1-05 $id is $kind", async (row) => {
-    // Spec: H-5 HK1-05 — 0.167.0 and 0.167.2 are driven; a newer line gets the not-supported sentence; an older line stays too old; any other shape is not read
+    // Spec: H-5 HK1-05 — 0.174.0 and 0.174.2 are driven; a newer line gets the not-supported sentence; an older line stays too old; any other shape is not read
     await startBridge({ env: row.env });
     const r = await turn(secret, { engine: "codex", prompt: "hk1-05" });
     if (row.kind === "pass") {
@@ -2543,4 +2552,129 @@ describe("p1-r14 close() with both engines live", () => {
       try { decoy.kill("SIGKILL"); } catch { /* already gone */ }
     }
   }, 8 * HARNESS_WAIT_MS);
+});
+
+// Spec: Chat.CodexConnect step 3c (Part 3, C1) — a code turn on Codex works inside the chosen folder only; chat turns stay read-only.
+describe("Codex code turns (step 3c)", () => {
+  it("a code turn with a folder starts the thread workspace-write, on-request, with the folder as cwd, and the shell flags are on", async () => {
+    // Spec: Folder.Bounded parity — test a.
+    await startBridge({ code: {} });
+    const r = await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
+    expect(r.error).toBeUndefined();
+    expect(r.message.content).toBe("write it");
+    expect(r.message.engine).toBe("codex");
+    const p = rpcs("thread/start").at(-1).params;
+    expect(p.sandbox).toBe("workspace-write");
+    expect(p.approvalPolicy).toBe("on-request");
+    expect(p.cwd).toBe(codeFolder);
+    const turnBoot = rows().filter((row) => row.event === "boot").find((row) => row.pid === rpcs("thread/start").at(-1).pid);
+    expect(turnBoot.cwd).toBe(codeFolder);
+    const disabled = turnBoot.argv.filter((x, i) => turnBoot.argv[i - 1] === "--disable");
+    for (const name of ["shell_tool", "unified_exec", "unified_exec_tty"]) expect(disabled).not.toContain(name);
+    expect(disabled).toContain("apps");
+    expect(disabled).toHaveLength(17);
+  });
+
+  it("a chat turn is unchanged: read-only, never, the empty folder, all twenty flags", async () => {
+    // Spec: test b.
+    await startBridge({ code: {} });
+    const r = await turn(secret, { engine: "codex", prompt: "just chat" });
+    expect(r.error).toBeUndefined();
+    const start = rpcs("thread/start").at(-1);
+    expect(start.params.sandbox).toBe("read-only");
+    expect(start.params.approvalPolicy).toBe("never");
+    expect(start.params.cwd).not.toBe(codeFolder);
+    const boot = rows().filter((row) => row.event === "boot").find((row) => row.pid === start.pid);
+    expect(boot.argv.filter((x, i) => boot.argv[i - 1] === "--disable")).toHaveLength(20);
+  });
+
+  it("a code turn's approval request is declined, no card is shown, and one line is logged; a chat turn's is declined the old way", async () => {
+    // Spec: test c.
+    await startBridge({ code: {} });
+    const r = await turn(secret, { engine: "codex", mode: "code", prompt: "ASKAPPROVAL" });
+    expect(r.message.content).toBe("approval:decline");
+    expect(r.events.map((e) => e[0])).not.toContain("approval");
+    expect(r.events.map((e) => e[0])).not.toContain("approval_request");
+    const logged = lines.filter((l) => l.includes("declined item/commandExecution/requestApproval"));
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain('kind "command"');
+    const chat = await turn(secret, { engine: "codex", prompt: "ASKAPPROVAL" });
+    expect(chat.message.content).toBe("approval:decline");
+    expect(lines.filter((l) => l.includes("declined item/commandExecution/requestApproval"))).toHaveLength(1);
+  });
+
+  it("the guard lets a code turn's commandExecution and fileChange items pass and still stops a chat turn's", async () => {
+    // Spec: test d.
+    await startBridge({ code: {} });
+    const items = b64([
+      { method: "item/started", params: { threadId: "$T", turnId: "t", item: { type: "commandExecution" } } },
+      { method: "item/completed", params: { threadId: "$T", turnId: "t", item: { type: "fileChange" } } },
+    ]);
+    const code = await turn(secret, { engine: "codex", mode: "code", prompt: `ITEMS:${items}` });
+    expect(code.error).toBeUndefined();
+    expect(code.message.content).toBe("items-done");
+    const chat = await turn(secret, { engine: "codex", prompt: `ITEMS:${items}` });
+    expect(chat.error).toEqual({ message: GUARD });
+    // Every other guard rule stays on a code turn.
+    const foreign = b64([{ method: "item/started", params: { threadId: "$T", turnId: "t", item: { type: "mcpToolCall", server: "other", tool: "x" } } }]);
+    expect((await turn(secret, { engine: "codex", mode: "code", prompt: `ITEMS:${foreign}` })).error).toEqual({ message: GUARD });
+    const odd = b64([{ method: "item/started", params: { threadId: "$T", turnId: "t", item: { type: "webSearch" } } }]);
+    expect((await turn(secret, { engine: "codex", mode: "code", prompt: `ITEMS:${odd}` })).error).toEqual({ message: GUARD });
+  });
+
+  it("Codex 0.167.2 is refused with the new sentence, before any thread; 0.174.0 and 0.174.5 are driven", async () => {
+    // Spec: test e. The stand-in's version switch is FAKE_CODEX_VERSION.
+    await startBridge({ code: {}, env: { FAKE_CODEX_VERSION: "0.167.2" } });
+    const old = await turn(secret, { engine: "codex", mode: "code", prompt: "x" });
+    expect(old.error).toEqual({ message: "Codex 0.174 or newer is needed. Update Codex." });
+    expect(rpcs("thread/start")).toHaveLength(0);
+    await bridge.close();
+    bridge = undefined;
+    await removeTestDir(dir);
+    for (const v of ["0.174.0", "0.174.5"]) {
+      await startBridge({ code: {}, env: { FAKE_CODEX_VERSION: v } });
+      const ok = await turn(secret, { engine: "codex", mode: "code", prompt: "fine" });
+      expect(ok.error).toBeUndefined();
+      expect(ok.message.content).toBe("fine");
+      await bridge.close();
+      bridge = undefined;
+      await removeTestDir(dir);
+    }
+  });
+
+  it("a code turn with no folder is refused with the folder sentence and starts nothing", async () => {
+    // Spec: test f.
+    await startBridge();
+    const r = await turn(secret, { engine: "codex", mode: "code", prompt: "x" });
+    expect(r.status).toBe(409);
+    expect(r.json).toEqual({ error: "This bridge has no code folder. Start it with --workspace <folder>." });
+    expect(rpcs("thread/start")).toHaveLength(0);
+  });
+
+  it("the refusals that stay on a Codex code turn: the coder helper, delegateCoding, pictures, a hand-off", async () => {
+    // Spec: PARITY-GAP-CODER and Part 4 pictures stay refused.
+    await startBridge({ code: {} });
+    const r = async (extra) => (await turn(secret, { engine: "codex", mode: "code", ...extra }));
+    expect((await r({ helpers: { coding: "gpt-fake-a" } })).json).toEqual({ error: "The coder helper is not available on Codex yet.", code: "EngineNoCoder" });
+    expect((await r({ delegateCoding: true })).json).toEqual({ error: "delegateCoding is only for Claude Code." });
+    expect((await r({ images: [{ mediaType: "image/png", data: PNG }] })).json).toEqual({ error: "Codex cannot take pictures on this bridge yet." });
+    expect(rpcs("thread/start")).toHaveLength(0);
+  });
+
+  it("Windows folder mode (files only) does not start a Codex code turn", async () => {
+    // The Claude code turn there cannot run commands; the Codex one could, so it is not started.
+    await startBridge({ code: { platform: "win32" } });
+    const r = await turn(secret, { engine: "codex", mode: "code", prompt: "x" });
+    expect(r.error.message).toContain("Codex code turns are not available here");
+    expect(rpcs("thread/start")).toHaveLength(0);
+  });
+
+  it("a Claude code turn on the same bridge still runs the Claude stand-in", async () => {
+    // Spec: test g (Claude behaviour unchanged).
+    await startBridge({ code: {} });
+    const r = await turn(secret, { mode: "code", prompt: "claude code" });
+    expect(r.error).toBeUndefined();
+    expect(claudeRuns().length).toBe(1);
+    expect(rpcs("thread/start")).toHaveLength(0);
+  });
 });

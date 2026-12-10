@@ -42,7 +42,7 @@ function claudeEntry(over: Record<string, unknown> = {}) {
 }
 function codexEntry(over: Record<string, unknown> = {}) {
   return {
-    id: "codex", name: "Codex", installed: true, version: "0.167.2", supported: true, account: "chatgpt",
+    id: "codex", name: "Codex", installed: true, version: "0.174.0", supported: true, account: "chatgpt",
     ready: true, billing: "chatgpt-subscription",
     models: [{ id: "gpt-fake-a", label: "Fake A", default: true, efforts: ["low", "high"] }],
     efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -135,6 +135,42 @@ describe("sendTurn engines", () => {
       expect(Object.keys(statuses[0]!).sort()).toEqual(["apiKeySource", "model", "nested"]);
     }, 30000);
 
+    test("a codex code turn is no longer refused by the client: it names the engine and mode, never live, and a bridge with no folder refuses it", async () => {
+      // Spec: Chat.CodexConnect step 3c — the client's "Codex cannot run code turns yet." is gone; the bridge's no-folder sentence reaches the page.
+      const c = await paired();
+      await expect(c.sendTurn([{ role: "user", content: "build it" }], { thread: "code1", engine: "codex", mode: "code", live: true } as never)).rejects.toMatchObject({ status: 409, message: "This bridge has no code folder. Start it with --workspace <folder>." });
+      expect(turnBodies).toHaveLength(1);
+      expect(turnBodies[0]).toMatchObject({ engine: "codex", mode: "code" });
+      expect(turnBodies[0]).not.toHaveProperty("live");
+      expect(rpcCount("thread/start")).toBe(0);
+    }, 30000);
+
+    test("a codex code turn on a bridge with a folder runs and answers as Codex", async () => {
+      // Spec: Chat.CodexConnect step 3c — the whole path: client, bridge, stand-in Codex with workspace-write inside the folder.
+      const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "client-engine-code-")));
+      fs.mkdirSync(path.join(home, "state"));
+      fs.mkdirSync(path.join(home, "MyCode"));
+      fs.mkdirSync(path.join(home, ".ssh"));
+      const folder = fs.realpathSync.native(path.join(home, "MyCode"));
+      const second = createBridge({
+        port: 0, claudeBin: FAKE, codexBin: FAKE_CODEX, allowedOrigins: ["https://app.example"], workDir: path.join(home, "work"), home,
+        workspace: folder, stateDir: path.join(home, "state"), codePlatform: "darwin", sandboxWritableAreas: [],
+        env: { ...process.env, FAKE_CODEX_LOG: logPath }, platformOpts: { codexKeepEnv: ["FAKE_CODEX_LOG"] },
+      });
+      await second.start();
+      try {
+        const c = createClaudeCodeClient({ principal: PRINCIPAL, platformOrigin: PLATFORM, bridgeUrl: `http://127.0.0.1:${second.port}`, getAuthHeaders: async () => ({ authorization: "DPoP proof" }), storage: memoryStorage() });
+        await c.pair(second.pairingCode);
+        const reply = await c.sendTurn([{ role: "user", content: "write a file" }], { thread: "code2", engine: "codex", mode: "code" } as never);
+        expect(reply).toMatchObject({ role: "assistant", payer: "person-codex", engine: "codex" });
+        const start = fs.readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { method?: string; params?: Record<string, unknown> }).filter((r) => r.method === "thread/start").at(-1);
+        expect(start?.params).toMatchObject({ sandbox: "workspace-write", approvalPolicy: "on-request", cwd: folder });
+      } finally {
+        await second.close();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    }, 30000);
+
     test("a codex turn returns person-codex, keeps its session apart, and the next turn sends that id", async () => {
       // Spec: Chat.CodexConnect.PagePart.Units — codex reply, usage, session key, and resume.
       const c = await paired();
@@ -225,7 +261,7 @@ describe("sendTurn engines", () => {
       expect(claude?.models).toEqual([
         { id: "opus", label: "opus" }, { id: "sonnet", label: "sonnet" }, { id: "haiku", label: "haiku" }, { id: "fable", label: "fable" },
       ]);
-      expect(codex).toMatchObject({ id: "codex", ready: true, account: "chatgpt", installed: true, version: "0.167.2" });
+      expect(codex).toMatchObject({ id: "codex", ready: true, account: "chatgpt", installed: true, version: "0.174.0" });
       expect(codex?.models).toEqual([
         { id: "gpt-fake-a", label: "Fake A", default: true, efforts: ["low", "high"] },
         { id: "gpt-fake-b", label: "Fake B", default: false, efforts: ["medium"] },
@@ -262,7 +298,6 @@ describe("sendTurn engines", () => {
         [{ engine: "codex", model: "claude-opus-4" }, "That model is not allowed."],
         [{ engine: "codex", model: "bad id" }, "That model is not allowed."],
         [{ engine: "codex", effort: "extreme" }, "That effort is not allowed."],
-        [{ engine: "codex", mode: "code", model: "gpt-fake-a" }, "Codex cannot run code turns yet."],
         [{ engine: "codex", images: [{ mediaType: "image/png", data: "aaaa" }] }, "Codex cannot take pictures yet."],
         [{ engine: "codex", delegateCoding: true }, "delegateCoding is only for Claude Code."],
       ];

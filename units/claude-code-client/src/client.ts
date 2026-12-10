@@ -3073,7 +3073,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       if (opts.model !== undefined && !(typeof opts.model === "string" && CODEX_MODEL.test(opts.model) && !opts.model.startsWith("claude-"))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
       if (opts.effort !== undefined && !(typeof opts.effort === "string" && (CODEX_EFFORTS as readonly string[]).includes(opts.effort))) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");
       if (opts.delegateCoding !== undefined && typeof opts.delegateCoding !== "boolean") throw new ClaudeCodeBridgeError(400, "delegateCoding must be true or false.");
-      if (opts.mode === "code") throw new ClaudeCodeBridgeError(400, "Codex cannot run code turns yet.");
+      // A code turn on Codex is allowed: it runs in the bridge's chosen folder (workspace-write). With no folder the bridge refuses it with its own sentence (409).
       if (opts.images !== undefined && (!Array.isArray(opts.images) || opts.images.length > 0)) throw new ClaudeCodeBridgeError(400, "Codex cannot take pictures yet.");
       if (opts.delegateCoding === true) throw new ClaudeCodeBridgeError(400, "delegateCoding is only for Claude Code.");
     } else {
@@ -3145,7 +3145,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     // D10: a live turn is asked for only of a bridge that says it can hold the tool calls (`liveTurns` AND `toolClaims`); any other bridge runs the turn one-shot, as 0.4.3 did.
     // WHY a fresh /v1/hello here and not a remembered answer: it is one local GET per live turn, and a bridge that updated itself or was swapped since an earlier answer would
     // otherwise be given a `live: true` it cannot serve (its calls would never be claimable). A hello that fails counts as "not live"; the turn's own POST then reports the real problem.
-    let live = codeMode && opts.live === true;
+    // A live (background) turn is a Claude Code feature: a Codex code turn always runs one-shot.
+    let live = codeMode && opts.live === true && engine !== "codex";
     if (live) {
       const info = await client.bridgeInfo();
       live = info.reachable && info.liveTurns === true && info.toolClaims === true;

@@ -33,7 +33,7 @@ const CLAUDE_BILLING = "Billing: Claude subscription (checked at every start; ne
 const CODEX_BILLING = "Billing: ChatGPT subscription, plan plus";
 const APIKEY = "Codex is signed in with an API key. This bridge runs Codex only on your ChatGPT sign-in. Run `codex logout`, then `codex login` and choose Sign in with ChatGPT.";
 const NONE = "Codex is not signed in. Run `codex login` and choose Sign in with ChatGPT.";
-const TOO_OLD = "Your Codex is too old for this bridge. Update it with `npm install -g @openai/codex`.";
+const TOO_OLD = "Codex 0.174 or newer is needed. Update Codex.";
 const UNKNOWN_HELLO = "This bridge does not support your Codex version yet. Update the bridge.";
 const CLAUDE_REASON = "You are logged in with an API key. Remove it and sign in with a subscription.";
 const CODEX_REASON = "Codex is not signed in. Run `codex login` and choose Sign in with ChatGPT.";
@@ -63,7 +63,7 @@ function keep(dir) {
 
 const claudeOk = { ok: true, info: { email: "a@b.c", subscriptionType: "max" } };
 const claudeNo = { ok: false, reason: CLAUDE_REASON };
-const codexOk = { ok: true, info: { version: "0.167.2", plan: "plus" } };
+const codexOk = { ok: true, info: { version: "0.174.0", plan: "plus" } };
 const codexMissing = { ok: false, installed: false, reason: CODEX_NOT_INSTALLED };
 const codexBad = { ok: false, installed: true, reason: CODEX_REASON };
 
@@ -115,7 +115,7 @@ describe("decideStart", () => {
 
   test("a ready Codex with no plan is billed as unknown", () => {
     // Spec: Chat.CodexConnect.EitherEngine — the plan text is present even when Codex names none.
-    const out = decideStart({ ok: true, info: { subscriptionType: "max" } }, { ok: true, info: { version: "0.167.2", plan: null } });
+    const out = decideStart({ ok: true, info: { subscriptionType: "max" } }, { ok: true, info: { version: "0.174.0", plan: null } });
     expect(out).toMatchObject({ start: true, billingLines: ["Claude subscription, plan max", "ChatGPT subscription, plan unknown"] });
   });
 
@@ -148,7 +148,7 @@ describe("checkCodexReady", () => {
   test("a ChatGPT sign-in is ready, with the version and the plan, and no e-mail address", async () => {
     // Spec: Chat.CodexConnect.EitherEngine — the start check returns version and plan, never the account e-mail.
     const { result } = await probe();
-    expect(result).toEqual({ ok: true, info: { version: "0.167.2", plan: "plus" } });
+    expect(result).toEqual({ ok: true, info: { version: "0.174.0", plan: "plus" } });
     expect(JSON.stringify(result)).not.toMatch(/@|email/i);
   });
 
@@ -377,7 +377,7 @@ describe("serviceInstall either engine", () => {
   }
 
   const codexReady = {
-    checkCodex: async () => ({ ok: true, info: { version: "0.167.2", plan: "plus" } }),
+    checkCodex: async () => ({ ok: true, info: { version: "0.174.0", plan: "plus" } }),
     resolveCodex: () => CODEX_W,
   };
   const codexAbsent = {

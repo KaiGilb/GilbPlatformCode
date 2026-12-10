@@ -172,7 +172,9 @@ function accountResult() {
 function threadResult(id, params) {
   const model = typeof params.model === "string" && params.model ? params.model : "gpt-fake-a";
   // Measured: a request sandbox of "read-only" comes back as type "readOnly". Any other string was not measured.
-  const sandbox = params.sandbox === "read-only" ? { type: "readOnly", networkAccess: false } : { type: String(params.sandbox), networkAccess: false };
+  // Measured on Codex 0.174.0 (P3): "workspace-write" is reported as workspaceWrite, "danger-full-access" as dangerFullAccess.
+  const typeOf = { "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" };
+  const sandbox = { type: typeOf[params.sandbox] ?? String(params.sandbox), networkAccess: false };
   // Measured 2026-11-24: the thread answer carries modelProvider "openai". Any other value is a test switch.
   const modelProvider = process.env.FAKE_CODEX_MODEL_PROVIDER || "openai";
   return {
@@ -429,7 +431,7 @@ async function runScenario(prompt, threadId, turnId) {
   if (prompt.includes("ASKAPPROVAL")) {
     let decision = "error";
     try {
-      const result = await request("item/commandExecution/requestApproval", { threadId, turnId });
+      const result = await request("item/commandExecution/requestApproval", { kind: "command", threadId, turnId });
       decision = result?.decision ?? "missing";
     } catch {
       decision = "error";
@@ -490,7 +492,7 @@ async function onRequest(id, method, params) {
     }
     // Guess: a userAgent with no x.y.z. The measured userAgent carried the CLI version.
     // FAKE_CODEX_USER_AGENT is the whole string, including an empty one, so a test can send a shape the wrapper would hide.
-    const version = process.env.FAKE_CODEX_NO_VERSION === "1" ? "" : (process.env.FAKE_CODEX_VERSION || "0.167.2");
+    const version = process.env.FAKE_CODEX_NO_VERSION === "1" ? "" : (process.env.FAKE_CODEX_VERSION || "0.174.0");
     const userAgent = process.env.FAKE_CODEX_USER_AGENT !== undefined
       ? process.env.FAKE_CODEX_USER_AGENT
       : (version ? `gilb-bridge/${version} (fake)` : "gilb-bridge (fake)");
