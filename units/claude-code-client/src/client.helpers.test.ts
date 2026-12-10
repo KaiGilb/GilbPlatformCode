@@ -26,14 +26,14 @@ afterEach(() => vi.unstubAllGlobals());
 const ALL = ["opus", "sonnet", "haiku", "fable"];
 const HELLO_OPTIONS = { models: ALL, efforts: ["low"], delegateCoding: true, helpers: { coding: ALL, writing: ALL, reading: ALL } };
 /** A bridge that answers hello with `options` (or nothing at all when `hello` is null: unreachable), the context, and a turn whose message is `message`. */
-const bridge = (opts: { options?: unknown; hello?: "down" | "ok"; message?: Record<string, unknown> } = {}) => {
+const bridge = (opts: { options?: unknown; hello?: "down" | "ok"; message?: Record<string, unknown>; engines?: unknown } = {}) => {
   const calls: { url: string; init: RequestInit }[] = [];
   fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
     calls.push({ url, init });
     if (url === CONTEXT_URL) return json(200, { system: "S", tools: [] });
     if (url === `${BRIDGE}/v1/hello`) {
       if (opts.hello === "down") throw new TypeError("connection refused");
-      return json(200, { bridge: "gilb-claude-code-bridge", build: "0.5.9", codeTurns: true, workspace: true, options: "options" in opts ? opts.options : HELLO_OPTIONS });
+      return json(200, { bridge: "gilb-claude-code-bridge", build: "0.5.9", codeTurns: true, workspace: true, options: "options" in opts ? opts.options : HELLO_OPTIONS, ...("engines" in opts ? { engines: opts.engines } : {}) });
     }
     if (url === `${BRIDGE}/v1/turn`) return sse([["start", { ok: true, turnId: "t1" }], ["message", { role: "assistant", content: "done", model: "m", ...(opts.message ?? {}) }]]);
     throw new Error(`unexpected ${url}`);
@@ -42,6 +42,10 @@ const bridge = (opts: { options?: unknown; hello?: "down" | "ok"; message?: Reco
 };
 const turnBody = (calls: { url: string; init: RequestInit }[]) => JSON.parse(String(calls.find((c) => c.url === `${BRIDGE}/v1/turn`)!.init.body)) as Record<string, unknown>;
 const U = [{ role: "user" as const, content: "hi" }];
+const CODEX_ENGINES = [
+  { id: "claude", name: "Claude Code", ready: true, billing: "claude-subscription", models: [{ id: "opus", label: "opus" }], efforts: ["low"], codeTurns: true, images: true, delegateCoding: true },
+  { id: "codex", name: "Codex", ready: true, billing: "chatgpt-subscription", models: [{ id: "gpt-fake-a", label: "A", default: true }, { id: "gpt-fake-b", label: "B" }], efforts: ["low"], codeTurns: true, images: false, delegateCoding: true, installed: true, version: "1.0.0", supported: true, account: "chatgpt" },
+];
 
 describe("the hello's options.helpers", () => {
   it("is kept when all three kinds list models, each cut to the models the client would send", async () => {
@@ -89,14 +93,14 @@ describe("helpers on sendTurn", () => {
     expect(turnBody(calls)).toMatchObject({ delegateCoding: true });
     expect(turnBody(calls)).not.toHaveProperty("helpers");
   });
-  it("a Codex code turn: delegateCoding or a coding helper is sent as delegateCoding true (the coder on Codex's own model), never a helpers map; chat still refuses delegateCoding", async () => {
+  it("a Codex code turn: delegateCoding or a Claude-named coding helper (no listed Codex model) is sent as delegateCoding true, never a helpers map; chat still refuses delegateCoding", async () => {
     for (const extra of [{ delegateCoding: true }, { helpers: { coding: "sonnet" } }, { helpers: { coding: "sonnet", writing: "haiku" } }]) {
-      const calls = bridge();
+      const calls = bridge({ engines: CODEX_ENGINES });
       await client.sendTurn(U, { thread: "T", mode: "code", engine: "codex", ...extra } as never);
       expect(turnBody(calls), JSON.stringify(extra)).toMatchObject({ engine: "codex", mode: "code", delegateCoding: true });
       expect(turnBody(calls)).not.toHaveProperty("helpers");
     }
-    const calls = bridge();
+    const calls = bridge({ engines: CODEX_ENGINES });
     await client.sendTurn(U, { thread: "T", mode: "code", engine: "codex", helpers: { writing: "haiku" } } as never);
     expect(turnBody(calls)).not.toHaveProperty("delegateCoding");
     expect(turnBody(calls)).not.toHaveProperty("helpers");
@@ -155,5 +159,77 @@ describe("the reply's helpers and helpersRan", () => {
       expect(r).not.toHaveProperty("helpers");
       expect(r).not.toHaveProperty("helpersRan");
     }
+  });
+});
+
+// Chat.CodexConnect step 4 (U2): a Codex turn sends the helpers whose model the hello lists for Codex.
+describe("helpers on a Codex turn", () => {
+  const code = { thread: "T", mode: "code", engine: "codex" } as const;
+  const chat = { thread: "T", engine: "codex" } as const;
+  it("a code turn sends a listed coder as helpers.coding and no delegateCoding", async () => {
+    const calls = bridge({ engines: CODEX_ENGINES });
+    await client.sendTurn(U, { ...code, helpers: { coding: "gpt-fake-a" } } as never);
+    expect(turnBody(calls).helpers).toEqual({ coding: "gpt-fake-a" });
+    expect(turnBody(calls)).not.toHaveProperty("delegateCoding");
+    const calls2 = bridge({ engines: CODEX_ENGINES });
+    await client.sendTurn(U, { ...code, delegateCoding: true, helpers: { coding: "gpt-fake-a" } } as never);
+    expect(turnBody(calls2).helpers).toEqual({ coding: "gpt-fake-a" });
+    expect(turnBody(calls2)).not.toHaveProperty("delegateCoding");
+  });
+  it("a code turn with a Claude-named coder sends no helpers and delegateCoding true", async () => {
+    const calls = bridge({ engines: CODEX_ENGINES });
+    await client.sendTurn(U, { ...code, helpers: { coding: "claude-sonnet-4.5" } } as never);
+    expect(turnBody(calls)).not.toHaveProperty("helpers");
+    expect(turnBody(calls)).toMatchObject({ delegateCoding: true });
+  });
+  it("a code turn keeps only the coder", async () => {
+    const calls = bridge({ engines: CODEX_ENGINES });
+    await client.sendTurn(U, { ...code, helpers: { coding: "gpt-fake-a", writing: "gpt-fake-b" } } as never);
+    expect(turnBody(calls).helpers).toEqual({ coding: "gpt-fake-a" });
+  });
+  it("a chat turn sends the listed writer and reader, only the listed one, or none", async () => {
+    let calls = bridge({ engines: CODEX_ENGINES });
+    await client.sendTurn(U, { ...chat, helpers: { reading: "gpt-fake-b", writing: "gpt-fake-a" } } as never);
+    expect(turnBody(calls).helpers).toEqual({ writing: "gpt-fake-a", reading: "gpt-fake-b" });
+    calls = bridge({ engines: CODEX_ENGINES });
+    await client.sendTurn(U, { ...chat, helpers: { writing: "gpt-fake-a", reading: "gpt-unlisted" } } as never);
+    expect(turnBody(calls).helpers).toEqual({ writing: "gpt-fake-a" });
+    calls = bridge({ engines: CODEX_ENGINES });
+    await client.sendTurn(U, { ...chat, helpers: { writing: "gpt-unlisted", reading: "opus" } } as never);
+    expect(turnBody(calls)).not.toHaveProperty("helpers");
+    expect(turnBody(calls)).not.toHaveProperty("delegateCoding");
+  });
+  it("a chat turn with helpers.coding throws", async () => {
+    const calls = bridge({ engines: CODEX_ENGINES });
+    await expect(client.sendTurn(U, { ...chat, helpers: { coding: "gpt-fake-a" } } as never)).rejects.toMatchObject({ status: 400, message: "helpers.coding is only for code turns." });
+    expect(calls).toEqual([]);
+  });
+  it("a hello with no Codex models sends no helpers; a code turn that asked for the coder gets delegateCoding true", async () => {
+    for (const engines of [undefined, [], [{ ...CODEX_ENGINES[1], models: [] }]]) {
+      let calls = bridge({ engines });
+      await client.sendTurn(U, { ...chat, helpers: { writing: "gpt-fake-a" } } as never);
+      expect(turnBody(calls)).not.toHaveProperty("helpers");
+      calls = bridge({ engines });
+      await client.sendTurn(U, { ...code, helpers: { coding: "gpt-fake-a" } } as never);
+      expect(turnBody(calls)).not.toHaveProperty("helpers");
+      expect(turnBody(calls)).toMatchObject({ delegateCoding: true });
+    }
+  });
+  it("a Codex turn is not refused as too old when the hello has a Codex entry but no options.helpers", async () => {
+    for (const options of [undefined, { models: ALL, efforts: ["low"], delegateCoding: true }]) {
+      const calls = bridge({ options, engines: CODEX_ENGINES });
+      await client.sendTurn(U, { ...chat, helpers: { writing: "gpt-fake-a" } } as never);
+      expect(turnBody(calls).helpers).toEqual({ writing: "gpt-fake-a" });
+    }
+  });
+  it("reads the hello once per turn when helpers and roleModels are both given", async () => {
+    const calls = bridge({ engines: CODEX_ENGINES });
+    await client.sendTurn(U, { ...chat, helpers: { writing: "gpt-fake-a" }, roleModels: { "Agent.Writing": "gpt-fake-b" } } as never);
+    expect(calls.filter((c) => c.url === `${BRIDGE}/v1/hello`).length).toBe(1);
+  });
+  it("a Claude turn still refuses a Codex model in helpers", async () => {
+    const calls = bridge({ engines: CODEX_ENGINES });
+    await expect(client.sendTurn(U, { thread: "T", helpers: { writing: "gpt-fake-a" } } as never)).rejects.toMatchObject({ status: 400, message: "That model is not allowed." });
+    expect(calls).toEqual([]);
   });
 });
