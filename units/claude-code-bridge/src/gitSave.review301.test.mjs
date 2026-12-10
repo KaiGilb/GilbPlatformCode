@@ -845,6 +845,7 @@ describe.skipIf(!posix)("F4 / spec 7: the log lines of a refused save", () => {
     await bridge.start();
     const base = `http://127.0.0.1:${bridge.port}`;
     const secret = (await (await fetch(`${base}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: bridge.pairingCode }) })).json()).secret;
+    await fetch(`${base}/v1/git/sync`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify({ sync: true }) }); // 0.8.6: save is off until chosen
     const turn = async (lines) => (await fetch(`${base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify({ system: "You are the agent.", prompt: lines.join("\n"), mode: "code" }) })).text();
     await turn([writes([{ p: "a.txt", c: "a" }]), "first"]);
     // a setting the bridge does not save with: the second save is refused, and the refusal is logged

@@ -48,7 +48,8 @@ export const fsckOk = (repo) => {
 export const writes = (list) => `WRITEFILES:${Buffer.from(JSON.stringify(list)).toString("base64")}`;
 
 /** Starts a bridge with a code folder `ws` (and optionally a project folder in it), paired. */
-export async function startGitBridge({ project = "app", stateDir = true, bridgeOpts = {}, env = {} } = {}) {
+/** 0.8.6: git save is off until chosen, so by default this kit turns it on for the project and the code folder; `gitOn: false` leaves them never chosen. */
+export async function startGitBridge({ project = "app", stateDir = true, bridgeOpts = {}, env = {}, gitOn = true } = {}) {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-git-")));
   const logFile = path.join(dir, "claude.log");
   const ws = path.join(dir, "MyCode");
@@ -77,6 +78,10 @@ export async function startGitBridge({ project = "app", stateDir = true, bridgeO
     } else json = await r.json().catch(() => null);
     return { status: r.status, json, events };
   };
+  if (gitOn) {
+    if (project) await api("/v1/git/sync", { project, sync: true });
+    await api("/v1/git/sync", { sync: true });
+  }
   const projPath = project ? path.join(ws, project) : ws;
   /** One code turn: `lines` are prompt lines; the stand-in answers "echo: <last line>", which becomes the commit's first line. */
   const turn = (lines, extra = {}) => api("/v1/turn", { system: "You are the agent.", prompt: lines.join("\n"), mode: "code", ...(project ? { project } : {}), ...extra });
