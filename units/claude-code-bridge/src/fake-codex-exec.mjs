@@ -202,7 +202,6 @@ function runExec(argv, log) {
         const itemId = nextItem();
         if (!(await mayRun(`mcp__gilb__${step.mcp.tool}`, step.mcp.args, execId, step.mcp.noHook))) continue;
         const item = { id: itemId, type: "mcp_tool_call", server: step.mcp.server ?? "gilb", tool: step.mcp.tool, arguments: step.mcp.args };
-        out({ type: "item.started", item: { ...item, result: null, error: null, status: "in_progress" } });
         if (!initialised) {
           await mcpPost(url, { id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-codex-exec", version: "0" } } });
           initialised = true;
@@ -212,6 +211,9 @@ function runExec(argv, log) {
         const answer = await mcpPost(url, { id: 10 + execN, method: "tools/call", params: { name: step.mcp.tool, arguments: step.mcp.args, ...meta } });
         const result = answer.result ?? { content: [{ type: "text", text: String(answer.error?.message ?? "error") }] };
         log({ event: "mcp", tool: step.mcp.tool, isError: result.isError === true, text: result.content.map((c) => c.text).join("\n").slice(0, 300) });
+        // Real Codex order (R3, P7): the hook runs, the MCP call is made and its reply awaited, and only then are the item's events written. Writing item.started first
+        // raced the reader (it could stop the hop before the call reached the bridge).
+        out({ type: "item.started", item: { ...item, result: null, error: null, status: "in_progress" } });
         out({ type: "item.completed", item: { ...item, result: { content: result.content, structured_content: null }, error: null, status: "completed" } });
       }
     }
