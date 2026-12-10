@@ -429,14 +429,25 @@ async function runScenario(prompt, threadId, turnId) {
     return;
   }
   if (prompt.includes("ASKAPPROVAL")) {
-    let decision = "error";
-    try {
-      const result = await request("item/commandExecution/requestApproval", { kind: "command", threadId, turnId });
-      decision = result?.decision ?? "missing";
-    } catch {
-      decision = "error";
+    // Measured (P3): item/commandExecution/requestApproval with kind, reason, command, cwd; the reply is {decision}. ASKAPPROVAL2 asks twice (the answers are joined with a comma);
+    // ASKAPPROVALFILE asks item/fileChange/requestApproval (guess: schema only, with reason and grantRoot). An accepted request is followed by a completed fileChange item, as a write that went ahead.
+    const file = prompt.includes("ASKAPPROVALFILE");
+    const times = prompt.includes("ASKAPPROVAL2") ? 2 : 1;
+    const decisions = [];
+    for (let i = 0; i < times; i++) {
+      let decision = "error";
+      try {
+        const result = file
+          ? await request("item/fileChange/requestApproval", { threadId, turnId, itemId: `file-${i}`, reason: "Write notes.txt", grantRoot: "/work/notes" })
+          : await request("item/commandExecution/requestApproval", { kind: "command", threadId, turnId, itemId: `exec-${i}`, reason: "Allow writing notes.txt?", command: `/bin/bash -lc "echo hi > notes${i}.txt"`, cwd: process.cwd() });
+        decision = result?.decision ?? "missing";
+      } catch {
+        decision = "error";
+      }
+      decisions.push(decision);
+      if (decision === "accept") note("item/completed", { threadId, turnId, item: { type: "fileChange", status: "completed" } });
     }
-    finishTurn(threadId, turnId, `approval:${decision}`, "final_answer");
+    finishTurn(threadId, turnId, `approval:${decisions.join(",")}`, "final_answer");
     return;
   }
   if (prompt.includes("LIMIT")) {

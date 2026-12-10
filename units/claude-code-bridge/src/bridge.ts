@@ -12295,6 +12295,30 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
   }
 
+  /**
+   * What the person is asked when Codex asks to run a command or change files in a code turn: the same fields as a Claude question (tool, summary, detail),
+   * with the same checks on hidden characters and size. A command is shown as "Bash", a file change as "Edit", so the page's one card serves both engines.
+   * Shapes: item/commandExecution/requestApproval MEASURED (P3: command, reason, cwd). item/fileChange/requestApproval UNSURE-SHAPE (schema only: reason, grantRoot).
+   */
+  function codexApprovalQuestion(method: string, params: Record<string, unknown>): { tool: string; summary: string; detail: string } | { deny: string } {
+    const str = (v: unknown) => (typeof v === "string" ? v : "");
+    const reason = str(params.reason);
+    if (hasHidden(reason)) return { deny: "hidden characters in the reason" };
+    const detail = descOf(reason);
+    if (method === "item/commandExecution/requestApproval") {
+      const c = str(params.command);
+      if (c === "") return { deny: "no command" };
+      if (hasHidden(c)) return { deny: "hidden characters in the command" };
+      const summary = showCommand(c);
+      if (summary.length > APPROVAL_COMMAND_MAX) return { deny: "command too long" };
+      return { tool: "Bash", summary, detail };
+    }
+    const root = str(params.grantRoot);
+    if (hasHidden(root)) return { deny: "hidden characters in the path" };
+    if (root.length > APPROVAL_PATH_MAX || HAS_BREAK.test(root)) return { deny: "path not showable" };
+    return { tool: "Edit", summary: root || "Change files in the folder", detail };
+  }
+
   /** What `bridge_approve` answers to Claude Code: {"behavior":"allow","updatedInput":...} or {"behavior":"deny","message":...}. */
   async function decideApproval(turn: Turn, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (opts.logApproveArgs) log(`bridge_approve raw arguments: ${JSON.stringify(args)}`);
@@ -13398,6 +13422,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         turn.child = null;
         stopHelpers(turn);
         for (const pid of [...turn.pending.keys()]) cancelCall(turn, pid);
+        for (const a of [...turn.approvals.values()]) a.settle(false, "The turn ended."); // a question still waiting for this child is over
         poke();
         resolve(out);
       };
@@ -13448,8 +13473,28 @@ export function createBridge(opts: BridgeOptions = {}) {
         });
       };
       const seenAsk = new Set<string>();
+      const codexGrants = new Set<string>(); // Session mode: the request kinds the person already accepted in this turn
       rpc.onServerRequest((method, id, params) => {
-        // A code turn: every approval request is declined until the approval card exists (Part 4), and each one is logged with its kind (never its command or path).
+        // A code turn: the person decides, through the same question the Claude approval uses (askPerson: the same card, the same answer route, the same wait).
+        // Anything that is not an answer of "accept" (a decline, no answer in time, a request the bridge cannot show, an error) is a decline, and each decline is logged with its kind (never its command or path).
+        if (codeTurn && (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval")) {
+          const kind = typeof params?.kind === "string" ? params.kind.slice(0, 40) : "unknown";
+          const declineIt = () => { log(`codex code turn: declined ${method} (kind ${JSON.stringify(kind)})`); try { rpc.respond(id, { decision: "decline" }); } catch { /* the child is gone */ } };
+          if (turn.approval === "session" && codexGrants.has(method)) { try { rpc.respond(id, { decision: "accept" }); } catch { /* the child is gone */ } return; }
+          void (async () => {
+            try {
+              if (turn.closed || settled) return declineIt();
+              const q = codexApprovalQuestion(method, params ?? {});
+              if ("deny" in q) { log(`codex code turn: not shown (${q.deny})`); return declineIt(); }
+              const a = await askPerson(turn, q.tool, q.summary, q.detail);
+              if (!a.allow) return declineIt();
+              // Session (the default): one accept covers later requests of the same kind in this turn. EachWrite: every request is asked.
+              if (turn.approval === "session") codexGrants.add(method);
+              rpc.respond(id, { decision: "accept" });
+            } catch { declineIt(); }
+          })();
+          return;
+        }
         if (codeTurn && /\/requestApproval$/.test(method)) {
           const kind = typeof params?.kind === "string" ? params.kind.slice(0, 40) : "unknown";
           log(`codex code turn: declined ${method} (kind ${JSON.stringify(kind)})`);

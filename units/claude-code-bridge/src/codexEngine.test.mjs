@@ -2604,19 +2604,104 @@ describe("Codex code turns (step 3c)", () => {
     expect(boot.argv.filter((x, i) => boot.argv[i - 1] === "--disable")).toHaveLength(20);
   });
 
-  it("a code turn's approval request is declined, no card is shown, and one line is logged; a chat turn's is declined the old way", async () => {
-    // Spec: test c.
+  /** Plays the page: reads the stream as it comes and answers each approval_request with decide(request) (true, false, or undefined for no answer). */
+  async function approvingCodex(body, decide) {
+    // A Codex code child is held by the folder guard until it is gone, so the next code turn waits for the earlier one.
+    const prev = rpcs("thread/start").at(-1);
+    if (prev) { await until(() => !alive(prev.pid)); await delay(300); }
+    const res = await fetch(`${base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify({ system: "You are the agent.", prompt: "hello", ...body }) });
+    const events = [];
+    let turnId = "";
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const blk = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        const ev = /event: (.*)/.exec(blk)?.[1];
+        const data = /data: (.*)/.exec(blk)?.[1];
+        if (!ev || !data) continue;
+        const parsed = JSON.parse(data);
+        events.push([ev, parsed]);
+        if (ev === "start") turnId = parsed.turnId;
+        if (ev === "approval_request") {
+          const allow = await decide(parsed);
+          if (allow !== undefined) await api(secret, "/v1/approval", { turnId, id: parsed.id, allow });
+        }
+      }
+    }
+    return { events, message: events.find((e) => e[0] === "message")?.[1], error: events.find((e) => e[0] === "error")?.[1] };
+  }
+  const askedOf = (r) => r.events.filter((e) => e[0] === "approval_request").map((e) => e[1]);
+  const codeBody = (prompt, approval) => ({ engine: "codex", mode: "code", prompt, ...(approval ? { approval } : {}) });
+
+  it("P4a a: the person accepts: the card is the Claude card, Codex gets accept and the write item completes", async () => {
     await startBridge({ code: {} });
-    const r = await turn(secret, { engine: "codex", mode: "code", prompt: "ASKAPPROVAL" });
+    const r = await approvingCodex(codeBody("ASKAPPROVAL"), () => true);
+    expect(r.message.content).toBe("approval:accept");
+    const asked = askedOf(r);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toMatchObject({ tool: "Bash", detail: "Allow writing notes.txt?" });
+    expect(asked[0].summary).toContain("notes0.txt");
+    expect(r.events.filter((e) => e[0] === "approval_done").map((e) => e[1].allow)).toEqual([true]);
+    expect(lines.filter((l) => l.includes("codex code turn: declined"))).toHaveLength(0);
+  });
+
+  it("P4a b: the person declines: Codex gets decline, the turn carries on, one line is logged with the kind", async () => {
+    await startBridge({ code: {} });
+    const r = await approvingCodex(codeBody("ASKAPPROVAL"), () => false);
+    expect(r.error).toBeUndefined();
     expect(r.message.content).toBe("approval:decline");
-    expect(r.events.map((e) => e[0])).not.toContain("approval");
-    expect(r.events.map((e) => e[0])).not.toContain("approval_request");
     const logged = lines.filter((l) => l.includes("declined item/commandExecution/requestApproval"));
     expect(logged).toHaveLength(1);
     expect(logged[0]).toContain('kind "command"');
-    const chat = await turn(secret, { engine: "codex", prompt: "ASKAPPROVAL" });
+    expect(logged[0]).not.toContain("notes0");
+  });
+
+  it("P4a c: no answer within the approval time: Codex gets decline", async () => {
+    await startBridge({ code: {}, opts: { approvalWaitMs: 200 } });
+    const r = await approvingCodex(codeBody("ASKAPPROVAL"), () => undefined);
+    expect(r.message.content).toBe("approval:decline");
+    expect(askedOf(r)).toHaveLength(1);
+  });
+
+  it("P4a d: Session mode (the default): one accept covers the second request of the same kind in this turn", async () => {
+    await startBridge({ code: {} });
+    const r = await approvingCodex(codeBody("ASKAPPROVAL2"), () => true);
+    expect(r.message.content).toBe("approval:accept,accept");
+    expect(askedOf(r)).toHaveLength(1);
+    const r2 = await approvingCodex(codeBody("ASKAPPROVAL2", "session"), () => true);
+    expect(askedOf(r2)).toHaveLength(1);
+    // A decline is not a grant: the second request is asked again.
+    const r3 = await approvingCodex(codeBody("ASKAPPROVAL2"), () => false);
+    expect(askedOf(r3)).toHaveLength(2);
+    expect(r3.message.content).toBe("approval:decline,decline");
+  });
+
+  it("P4a e: EachWrite mode: the second request is asked again", async () => {
+    await startBridge({ code: {} });
+    const r = await approvingCodex(codeBody("ASKAPPROVAL2", "each-write"), () => true);
+    expect(askedOf(r)).toHaveLength(2);
+    expect(r.message.content).toBe("approval:accept,accept");
+  });
+
+  it("P4a f: a chat turn's approval request is declined without asking the page", async () => {
+    await startBridge({ code: {} });
+    const chat = await approvingCodex({ engine: "codex", prompt: "ASKAPPROVAL" }, () => true);
     expect(chat.message.content).toBe("approval:decline");
-    expect(lines.filter((l) => l.includes("declined item/commandExecution/requestApproval"))).toHaveLength(1);
+    expect(askedOf(chat)).toHaveLength(0);
+  });
+
+  it("P4a: a file-change request (UNSURE-SHAPE) is asked the same way (tool Edit)", async () => {
+    await startBridge({ code: {} });
+    const r = await approvingCodex(codeBody("ASKAPPROVALFILE"), () => true);
+    expect(r.message.content).toBe("approval:accept");
+    expect(askedOf(r)[0]).toMatchObject({ tool: "Edit", summary: "/work/notes", detail: "Write notes.txt" });
   });
 
   it("the guard lets a code turn's commandExecution and fileChange items pass and still stops a chat turn's", async () => {
