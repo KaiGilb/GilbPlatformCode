@@ -21246,7 +21246,7 @@ export function createBridge(opts = {}) {
             if (body.mode === "code" && body.approval === "each-write")
                 return json(res, 400, { error: CODEX_NO_EACH_WRITE, code: "EngineNoEachWrite" });
             // Helpers on a Codex chat turn (writing, reading): the bridge's start_helper tool runs each as a nested Codex thread. A model is a Codex model.
-            // Coding is the Claude coder sub-agent: refused on Codex (PARITY-GAP-CODER, next step); a hand-off has no helpers.
+            // A chat turn has writing and reading helpers only; a coding helper is refused there (it belongs to code turns); a hand-off has no helpers.
             // On a code turn the one helper is the coder (a nested Codex turn in the chosen folder, under this turn's approval mode); a code turn with no folder is refused further down.
             parsedHelpers = parseCodexHelpersWith(body, typeof body.parentTurnId === "string" && body.parentTurnId !== "", codexModelAllowed, body.mode === "code");
             if ("error" in parsedHelpers)

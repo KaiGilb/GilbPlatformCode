@@ -42,6 +42,7 @@ function codexEngine(over: Partial<BridgeEngine> = {}): BridgeEngine {
     codeTurns: false,
     images: false,
     delegateCoding: false,
+    approvals: ["session"],
     ...over,
   };
 }

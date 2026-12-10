@@ -728,6 +728,12 @@ describe("a Codex chat turn", () => {
     const helperPid = startRows()[1].pid;
     expect(alive(helperPid)).toBe(true);
     expect((await api(secret, "/v1/turn/cancel", { turnId: live.turnId })).json).toEqual({ cancelled: true });
+    if (process.platform === "win32") {
+      // Windows ends the helper's child with taskkill /F, so the stand-in gets no SIGTERM and writes no row. Only the pid going away can be shown there.
+      expect(typeof helperPid).toBe("number");
+      await until(() => !alive(helperPid));
+      return;
+    }
     await until(() => rows().some((x) => x.event === "sigterm" && x.pid === helperPid));
     await until(() => !alive(helperPid));
   });
