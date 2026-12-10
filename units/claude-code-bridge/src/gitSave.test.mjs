@@ -9,16 +9,18 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   DEFAULT_GITIGNORE,
+  GIT_SAVE_DEFAULT,
   GIT_FIRST_SAVE_TIMEOUT_MS,
   GIT_FIRST_SAVE_TOTAL_MS,
   GIT_LOCK_UNNOTED_MS,
   GIT_SAVE_TOTAL_MS,
   GIT_TIMEOUT_MS,
+  createBridge,
   gitCommitMessage,
   saveTurnToGit,
   scanForSecret,
 } from "../bridge/bridge.mjs";
-import { commitCount, committedFiles, ev, fsckOk, lastMessage, outsideEv, plainGit, startGitBridge, writes } from "./gitTestKit.mjs";
+import { APP, FAKE, commitCount, committedFiles, ev, evAll, fsckOk, lastMessage, outsideEv, plainGit, startGitBridge, writes } from "./gitTestKit.mjs";
 
 let b;
 afterEach(async () => {
@@ -186,43 +188,137 @@ describe("the commit message and identity", () => {
   });
 });
 
-describe("the per-project switch (sync), default on", () => {
-  it("reads on by default, turns off, off => zero commits, on again => commits", async () => {
-    b = await startGitBridge();
-    expect((await b.api("/v1/git/sync", { project: "app" })).json).toEqual({ project: "app", sync: true });
-    expect((await b.api("/v1/git/sync", { project: "app", sync: false })).json).toEqual({ project: "app", sync: false });
+describe("the per-project switch (sync), default off (0.8.6)", () => {
+  /** A bridge of its own on `dir` (so a restart can use the same state folder); returns an api like the kit's. */
+  async function ownBridge(dir, ws) {
+    const bridge = createBridge({
+      port: 0, claudeBin: FAKE, allowedOrigins: [APP], workDir: path.join(dir, "work"), home: dir, workspace: ws,
+      codeEnvExtraPrefixes: ["FAKE_"], codePlatform: process.platform === "win32" ? "win32" : "darwin", stateDir: path.join(dir, "state"),
+      env: { ...process.env, FAKE_CLAUDE_LOG: path.join(dir, "claude.log") },
+    });
+    await bridge.start();
+    const base = `http://127.0.0.1:${bridge.port}`;
+    const secret = (await (await fetch(`${base}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: bridge.pairingCode }) })).json()).secret;
+    const sync = async (body) => (await (await fetch(`${base}/v1/git/sync`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify(body) })).json());
+    return { bridge, sync };
+  }
+  const own = [];
+  afterEach(async () => {
+    for (const o of own.splice(0)) await o.bridge.close();
+  });
+  const tmpDir = () => {
+    const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-git-sw-")));
+    fs.mkdirSync(path.join(d, "MyCode", "p1"), { recursive: true });
+    fs.mkdirSync(path.join(d, "MyCode", "p2"));
+    fs.mkdirSync(path.join(d, "MyCode", "p3"));
+    return d;
+  };
+
+  it("a folder never set reads off and is not saved: no .git, no .gitignore, no commit after a turn that changed files", async () => {
+    b = await startGitBridge({ gitOn: false });
+    expect((await b.api("/v1/git/sync", { project: "app" })).json).toEqual({ project: "app", sync: false });
+    expect(GIT_SAVE_DEFAULT).toBe(false);
     const r = await b.turn([writes([{ p: "a.txt", c: "a" }]), "x"]);
     expect(ev(r, "files_changed")).toHaveLength(1);
     expect(ev(r, "git_saved")).toEqual([]);
+    expect(ev(r, "git_error")).toEqual([]);
+    expect(outsideEv(r, "git_saved")).toEqual([]);
     expect(fs.existsSync(path.join(b.projPath, ".git"))).toBe(false);
-    await b.api("/v1/git/sync", { project: "app", sync: true });
-    const r2 = await b.turn([writes([{ p: "b.txt", c: "b" }]), "y"]);
-    expect(ev(r2, "git_saved")).toHaveLength(1);
+    expect(fs.existsSync(path.join(b.projPath, ".gitignore"))).toBe(false);
+    expect(fs.existsSync(path.join(b.dir, "state", "git-sync.json"))).toBe(false); // reading chose nothing
+  });
+
+  it("a folder never set that already has a repo gets no commit and no outside-the-chat save", async () => {
+    b = await startGitBridge({ gitOn: false });
+    plainGit(b.projPath, ["init", "-q", "--template="]);
+    fs.writeFileSync(path.join(b.projPath, "old.txt"), "old");
+    plainGit(b.projPath, ["add", "."]);
+    plainGit(b.projPath, ["-c", "user.name=p", "-c", "user.email=p@example.test", "commit", "-q", "-m", "start"]);
+    fs.writeFileSync(path.join(b.projPath, "by-hand.txt"), "x");
+    const r = await b.turn([writes([{ p: "a.txt", c: "a" }]), "x"]);
+    expect(evAll(r, "git_saved")).toEqual([]);
     expect(commitCount(b.projPath)).toBe(1);
   });
 
-  it("is per project: off in one leaves another on", async () => {
-    b = await startGitBridge();
-    fs.mkdirSync(path.join(b.ws, "other"));
-    await b.api("/v1/git/sync", { project: "app", sync: false });
-    expect((await b.api("/v1/git/sync", { project: "other" })).json).toEqual({ project: "other", sync: true });
-    const r = await b.turn([writes([{ p: "a.txt", c: "a" }]), "x"], { project: "other" });
+  it("set on => saved; set off after on => not saved; each answer is the effective value", async () => {
+    b = await startGitBridge({ gitOn: false });
+    expect((await b.api("/v1/git/sync", { project: "app", sync: true })).json).toEqual({ project: "app", sync: true });
+    const r = await b.turn([writes([{ p: "a.txt", c: "a" }]), "x"]);
     expect(ev(r, "git_saved")).toHaveLength(1);
+    expect(commitCount(b.projPath)).toBe(1);
+    expect((await b.api("/v1/git/sync", { project: "app", sync: false })).json).toEqual({ project: "app", sync: false });
+    const r2 = await b.turn([writes([{ p: "b.txt", c: "b" }]), "y"]);
+    expect(evAll(r2, "git_saved")).toEqual([]);
+    expect(commitCount(b.projPath)).toBe(1);
+    expect((await b.api("/v1/git/sync", { project: "app" })).json).toEqual({ project: "app", sync: false });
+    expect(JSON.parse(fs.readFileSync(path.join(b.dir, "state", "git-sync.json"), "utf8"))).toEqual({ off: [fs.realpathSync.native(b.projPath)], on: [] });
   });
 
-  it("the code folder itself has its own switch (no project)", async () => {
-    b = await startGitBridge({ project: null });
-    expect((await b.api("/v1/git/sync", {})).json).toEqual({ project: null, sync: true });
-    expect((await b.api("/v1/git/sync", { sync: false })).json).toEqual({ project: null, sync: false });
+  it("an old file with off only keeps that folder off, and every other folder is off too", async () => {
+    const dir = tmpDir();
+    const ws = path.join(dir, "MyCode");
+    fs.mkdirSync(path.join(dir, "state"));
+    fs.writeFileSync(path.join(dir, "state", "git-sync.json"), JSON.stringify({ off: [path.join(ws, "p1")] }));
+    const o = await ownBridge(dir, ws);
+    own.push(o);
+    expect(await o.sync({ project: "p1" })).toEqual({ project: "p1", sync: false });
+    expect(await o.sync({ project: "p2" })).toEqual({ project: "p2", sync: false });
+    expect(await o.sync({ project: "p2", sync: true })).toEqual({ project: "p2", sync: true });
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "state", "git-sync.json"), "utf8"))).toEqual({ off: [path.join(ws, "p1")], on: [path.join(ws, "p2")] });
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("is kept in the bridge's state folder across a restart (never in the project folder)", async () => {
-    b = await startGitBridge();
+  it("choices survive a restart, both ways, read back from the file; a folder never chosen stays off", async () => {
+    const dir = tmpDir();
+    const ws = path.join(dir, "MyCode");
+    const o1 = await ownBridge(dir, ws);
+    await o1.sync({ project: "p1", sync: true });
+    await o1.sync({ project: "p2", sync: true });
+    await o1.sync({ project: "p2", sync: false });
+    await o1.bridge.close();
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "state", "git-sync.json"), "utf8"))).toEqual({ off: [path.join(ws, "p2")], on: [path.join(ws, "p1")] });
+    const o2 = await ownBridge(dir, ws);
+    own.push(o2);
+    expect(await o2.sync({ project: "p1" })).toEqual({ project: "p1", sync: true });
+    expect(await o2.sync({ project: "p2" })).toEqual({ project: "p2", sync: false });
+    expect(await o2.sync({ project: "p3" })).toEqual({ project: "p3", sync: false });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("is per project: on in one leaves another off", async () => {
+    b = await startGitBridge({ gitOn: false });
+    fs.mkdirSync(path.join(b.ws, "other"));
+    await b.api("/v1/git/sync", { project: "app", sync: true });
+    expect((await b.api("/v1/git/sync", { project: "other" })).json).toEqual({ project: "other", sync: false });
+    const r = await b.turn([writes([{ p: "a.txt", c: "a" }]), "x"], { project: "other" });
+    expect(evAll(r, "git_saved")).toEqual([]);
+    expect(fs.existsSync(path.join(b.ws, "other", ".git"))).toBe(false);
+  });
+
+  it("the code folder itself has its own switch (no project), off until set", async () => {
+    b = await startGitBridge({ project: null, gitOn: false });
+    expect((await b.api("/v1/git/sync", {})).json).toEqual({ project: null, sync: false });
+    expect((await b.api("/v1/git/sync", { sync: true })).json).toEqual({ project: null, sync: true });
+  });
+
+  it("a save of the code folder itself leaves out every project that is not on (never chosen, or off)", async () => {
+    b = await startGitBridge({ project: null, gitOn: false });
+    for (const n of ["pon", "pnever", "poff"]) fs.mkdirSync(path.join(b.ws, n));
+    await b.api("/v1/git/sync", { sync: true });
+    await b.api("/v1/git/sync", { project: "pon", sync: true });
+    await b.api("/v1/git/sync", { project: "poff", sync: false });
+    const r = await b.turn([writes([{ p: "pon/a.txt", c: "a" }, { p: "pnever/b.txt", c: "b" }, { p: "poff/c.txt", c: "c" }, { p: "root.txt", c: "r" }]), "x"]);
+    expect(ev(r, "git_saved")[0].files.sort()).toEqual([".gitignore", "pon/a.txt", "root.txt"]);
+    expect(committedFiles(b.ws).sort()).toEqual([".gitignore", "pon/a.txt", "root.txt"]);
+  });
+
+  it("is kept in the bridge's state folder (never in the project folder)", async () => {
+    b = await startGitBridge({ gitOn: false });
     await b.api("/v1/git/sync", { project: "app", sync: false });
     const stateFile = path.join(b.dir, "state", "git-sync.json");
     expect(fs.existsSync(stateFile)).toBe(true);
     expect(fs.readdirSync(b.projPath)).toEqual([]);
-    expect(JSON.parse(fs.readFileSync(stateFile, "utf8"))).toEqual({ off: [fs.realpathSync.native(b.projPath)] });
+    expect(JSON.parse(fs.readFileSync(stateFile, "utf8"))).toEqual({ off: [fs.realpathSync.native(b.projPath)], on: [] });
   });
 
   it("needs pairing, and refuses a bad body or an unknown project", async () => {
@@ -684,6 +780,7 @@ describe("final round (Agent.Hacker FN1-FN4, Agent.Tester N4)", () => {
   it("N4: a project made with New project: the bridge's own .gitignore and .npmrc are in the turn's first commit, not 'outside the chat'", async () => {
     b = await startGitBridge({ project: null });
     await b.api("/v1/projects/create", { name: "fresh" });
+    await b.api("/v1/git/sync", { project: "fresh", sync: true }); // 0.8.6: a new project is off until the person turns save on
     const r = await b.turn([writes([{ p: "index.html", c: "<p>hi</p>" }]), "made the page"], { project: "fresh" });
     expect(outsideEv(r, "git_saved")).toEqual([]);
     const files = ev(r, "git_saved")[0].files;

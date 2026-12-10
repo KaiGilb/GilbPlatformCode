@@ -47,6 +47,8 @@ describe("close() and the git save of a stopped code turn", () => {
     const base = `http://127.0.0.1:${bridge.port}`;
     const post = (route, secret, body) => fetch(`${base}${route}`, { method: "POST", headers: { "content-type": "application/json", ...(secret ? { "x-bridge-secret": secret } : {}) }, body: JSON.stringify(body) });
     const secret = (await (await post("/v1/pair", "", { code: bridge.pairingCode })).json()).secret;
+    // 0.8.6: git save is off until the person turns it on, and this test is about the save that runs.
+    expect((await (await post("/v1/git/sync", secret, { sync: true })).json()).sync).toBe(true);
     const ctl = new AbortController();
     const res = await fetch(`${base}/v1/turn`, { method: "POST", signal: ctl.signal, headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify({ system: "s", tools: [], prompt: "CODEWRITE HOLDAFTER", mode: "code" }) });
     expect(res.status).toBe(200);

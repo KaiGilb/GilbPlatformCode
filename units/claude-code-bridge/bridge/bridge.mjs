@@ -6789,7 +6789,7 @@ export function codexReplyStats(usage) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.8.5";
+export const BRIDGE_BUILD = "0.8.6";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -14568,16 +14568,22 @@ export function pushStatusOf(o) {
         error: entry && entry.lastCode !== null ? { reason: entry.lastCode, at: log.failedAt, attempts: entry.attempts, nextAttemptAt: new Date(Math.min(entry.nextAttemptAt, PUSH_LAST_DATE_MS)).toISOString() } : null,
     };
 }
-/** The per-folder switch, kept in the bridge's state folder (never in a code folder): the real paths whose save is off. */
-function readGitSyncOff(file) {
+/** 0.8.6: whether git save is on for a folder the person never chose for. Off: nothing is saved until the person turns it on for that project. */
+export const GIT_SAVE_DEFAULT = false;
+/**
+ * The per-folder switch, kept in the bridge's state folder (never in a code folder): the real paths the person turned off and the real paths
+ * the person turned on. A folder in neither has no choice yet and follows GIT_SAVE_DEFAULT. A file of 0.8.5 and older holds `off` only.
+ */
+function readGitSync(file) {
+    const strings = (v) => new Set(Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
     if (!file)
-        return new Set();
+        return { off: new Set(), on: new Set() };
     try {
         const j = JSON.parse(fs.readFileSync(file, "utf8"));
-        return new Set(Array.isArray(j.off) ? j.off.filter((x) => typeof x === "string") : []);
+        return { off: strings(j.off), on: strings(j.on) };
     }
     catch {
-        return new Set();
+        return { off: new Set(), on: new Set() };
     }
 }
 const MAX_BODY = 2 * 1024 * 1024;
@@ -17928,9 +17934,11 @@ export function createBridge(opts = {}) {
         residual.set(pid, start);
     const procList = opts.procList ?? (() => listProcs(platform, env));
     const liveFile = opts.stateDir ? path.join(opts.stateDir, "live-groups.json") : null;
-    // Git save (GitHubSync Step 1): the per-folder switch (default on) and the bridge's own git folder, both outside any code folder.
+    // Git save (GitHubSync Step 1): the per-folder switch (default off since 0.8.6) and the bridge's own git folder, both outside any code folder.
     const gitSyncFile = opts.stateDir ? path.join(opts.stateDir, "git-sync.json") : null;
-    const gitOff = readGitSyncOff(gitSyncFile);
+    const gitChoice = readGitSync(gitSyncFile);
+    /** The ONE answer to "is git save on for this folder?" (real path): an explicit on, else not an explicit off and the default. */
+    const gitSaveOn = (realPath) => gitChoice.on.has(realPath) || (GIT_SAVE_DEFAULT && !gitChoice.off.has(realPath));
     const gitPrivateDir = opts.stateDir ? path.join(opts.stateDir, "git") : path.join(path.dirname(workDir), "git-private");
     /** One git save at a time per folder, and per folder that overlaps it (see createSaveQueue). */
     const gitQueue = createSaveQueue((f) => guardPath(f), platform);
@@ -17939,13 +17947,13 @@ export function createBridge(opts = {}) {
     /** Per folder: how it looked when the last code turn there ended with its changes accounted for (saved, or nothing to save). */
     const lastAfterSnap = new Map();
     const sameSnapshot = (a, b) => !a.truncated && !b.truncated && a.files.size === b.files.size && [...a.files].every(([k, v]) => b.files.get(k) === v);
-    function saveGitOff() {
+    function saveGitChoice() {
         if (!gitSyncFile)
             return true;
         try {
             fs.mkdirSync(path.dirname(gitSyncFile), { recursive: true, mode: 0o700 });
             const tmp = `${gitSyncFile}.${process.pid}.tmp`;
-            fs.writeFileSync(tmp, JSON.stringify({ off: [...gitOff].sort() }), { mode: 0o600 });
+            fs.writeFileSync(tmp, JSON.stringify({ off: [...gitChoice.off].sort(), on: [...gitChoice.on].sort() }), { mode: 0o600 });
             fs.renameSync(tmp, gitSyncFile);
             return true;
         }
@@ -17953,6 +17961,28 @@ export function createBridge(opts = {}) {
             log(`git-sync.json not saved: ${e?.message ?? e}`);
             return false;
         }
+    }
+    /** A save of the code folder itself leaves out every project (direct subfolder) that is not on, listed or not. */
+    function gitExcludeNotOn(ws) {
+        const out = [];
+        try {
+            for (const e of fs.readdirSync(ws)) {
+                if (e.startsWith(".") || !projectNameOk(e))
+                    continue;
+                try {
+                    const st = fs.lstatSync(path.join(ws, e));
+                    if (st.isDirectory() && !st.isSymbolicLink() && !gitSaveOn(path.join(ws, e)))
+                        out.push(e);
+                }
+                catch {
+                    /* gone while listing */
+                }
+            }
+        }
+        catch {
+            /* unreadable: the save itself refuses */
+        }
+        return out;
     }
     const gitSaveQueued = (folder, run) => gitQueue.run(folder, run);
     const LIVE_FILE_DESC_MAX = 40;
@@ -21626,7 +21656,7 @@ export function createBridge(opts = {}) {
             if (!isCode || !workspace || !before)
                 return;
             const folder = proj ? proj.path : workspace.path;
-            if (gitOff.has(folder) || !fs.existsSync(path.join(folder, ".git")))
+            if (!gitSaveOn(folder) || !fs.existsSync(path.join(folder, ".git")))
                 return;
             const last = lastAfterSnap.get(folder);
             if (last && sameSnapshot(last, before))
@@ -21657,7 +21687,7 @@ export function createBridge(opts = {}) {
                 }
             }
             const ws = workspace.path;
-            const exclude = proj ? [] : [...gitOff].filter((p) => path.dirname(p) === ws).map((p) => path.basename(p));
+            const exclude = proj ? [] : gitExcludeNotOn(ws);
             const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary: "", turnId: turn.id, outside: true, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: gitKeepOut(ws), children: gitChildren, log }));
             if (!r.ok) {
                 log(`git save (outside changes) in ${cleanForLog(path.basename(folder))}: ${cleanForLog(r.reason)}`);
@@ -21674,8 +21704,8 @@ export function createBridge(opts = {}) {
             if (!isCode || !workspace || !before)
                 return;
             const folder = proj ? proj.path : workspace.path;
-            if (gitOff.has(folder)) {
-                lastAfterSnap.delete(folder); // changes made while off are saved as "outside the chat" once it is on again
+            if (!gitSaveOn(folder)) {
+                lastAfterSnap.delete(folder); // changes made while not on are saved as "outside the chat" once it is on again
                 return;
             }
             // A FRESH look at the folder, now that the child has exited (4(b)). A live turn took its snapshot at its last `result`, and the child may have
@@ -21705,7 +21735,7 @@ export function createBridge(opts = {}) {
             }
             // A save of the code folder itself leaves out every project whose own switch is off.
             const ws = workspace.path;
-            const exclude = proj ? [] : [...gitOff].filter((p) => path.dirname(p) === ws).map((p) => path.basename(p));
+            const exclude = proj ? [] : gitExcludeNotOn(ws);
             const r = await gitSaveQueued(folder, () => saveTurnToGit({ folder, summary, prompt, turnId: turn.id, identity: gitIdentity, env, privateDir: gitPrivateDir, gitBin: opts.gitBin, exclude, keepOutOfPath: gitKeepOut(ws), children: gitChildren, log }));
             if (!r.ok) {
                 log(`git save in ${cleanForLog(path.basename(folder))}: ${cleanForLog(r.reason)}`);
@@ -23283,7 +23313,7 @@ export function createBridge(opts = {}) {
     sweepPushHomes(gitPrivateDir, log);
     // At start too: the private git folders of pushes that a killed bridge left (dead pid and more than an hour old).
     sweepPushGitDirs(gitPrivateDir, { log });
-    /** The per-project git save switch (default on): `{ project?, sync? }` reads it, or sets it when `sync` is a boolean. No project = the code folder itself. */
+    /** The per-project git save switch (default off since 0.8.6): `{ project?, sync? }` reads it, or sets it when `sync` is a boolean. No project = the code folder itself. */
     async function handleGitSync(req, res) {
         let body;
         try {
@@ -23311,20 +23341,20 @@ export function createBridge(opts = {}) {
             name = p.name;
         }
         if (typeof body.sync === "boolean") {
-            const was = gitOff.has(folder);
-            if (body.sync)
-                gitOff.delete(folder);
-            else
-                gitOff.add(folder);
-            if (!saveGitOff()) {
-                if (was)
-                    gitOff.add(folder);
-                else
-                    gitOff.delete(folder);
+            const was = { off: gitChoice.off.has(folder), on: gitChoice.on.has(folder) };
+            (body.sync ? gitChoice.off : gitChoice.on).delete(folder);
+            (body.sync ? gitChoice.on : gitChoice.off).add(folder);
+            if (!saveGitChoice()) {
+                for (const [set, had] of [[gitChoice.off, was.off], [gitChoice.on, was.on]]) {
+                    if (had)
+                        set.add(folder);
+                    else
+                        set.delete(folder);
+                }
                 return json(res, 500, { error: "The switch could not be saved on this computer, so it was not changed." });
             }
         }
-        return json(res, 200, { project: name, sync: !gitOff.has(folder) });
+        return json(res, 200, { project: name, sync: gitSaveOn(folder) });
     }
     async function handleProjectCreate(req, res) {
         let body;

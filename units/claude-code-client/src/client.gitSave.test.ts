@@ -101,11 +101,11 @@ describe("the per-project switch", () => {
       bodies.push(b);
       if (b.project === "nope") return json(400, { error: "No such project." });
       if (b.project === "weird") return json(200, { project: "weird", sync: "yes" });
-      return json(200, { project: b.project ?? null, sync: b.sync ?? true });
+      return json(200, { project: b.project ?? null, sync: b.sync ?? false });
     });
-    expect(await client.gitSync({ project: "app" })).toEqual({ project: "app", sync: true });
+    expect(await client.gitSync({ project: "app" })).toEqual({ project: "app", sync: false });
     expect(await client.gitSync({ project: "app", sync: false })).toEqual({ project: "app", sync: false });
-    expect(await client.gitSync({})).toEqual({ project: null, sync: true });
+    expect(await client.gitSync({})).toEqual({ project: null, sync: false });
     expect(bodies).toEqual([{ project: "app" }, { project: "app", sync: false }, {}]);
     await expect(client.gitSync({ project: "nope" })).rejects.toMatchObject({ status: 400, message: "No such project." });
     await expect(client.gitSync({ project: "weird" })).rejects.toMatchObject({ status: 502 });

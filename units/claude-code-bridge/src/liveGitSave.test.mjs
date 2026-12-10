@@ -55,6 +55,8 @@ async function start(extra = {}) {
   base = `http://127.0.0.1:${bridge.port}`;
   const res = await fetch(`${base}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: bridge.pairingCode }) });
   secret = (await res.json()).secret;
+  // 0.8.6: git save is off until chosen; these tests are about the save, so the code folder itself is turned on.
+  await fetch(`${base}/v1/git/sync`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify({ sync: true }) });
 }
 /** An event-stream response read into frames { id, event, data }. */
 function readFrames(res) {
