@@ -11184,17 +11184,17 @@ export function createBridge(opts: BridgeOptions = {}) {
    * Which turn each code child (by pid, which is also its process group) belongs to, with when it started. Kept apart from the turns table because a turn
    * leaves that table when its page hangs up while its claude may still run; the stop line must still name the turn. Goes when the child is reaped.
    */
-  const turnOfGroup = new Map<number, { id: string; startedAt: number }>();
+  const turnOfGroup = new Map<number, { id: string; startedAt: number; engine: "claude" | "codex" }>();
   /**
    * One line each time the bridge stops a code turn's processes, so "why did my background agent end" has an answer in the log:
-   * `turn-stop reason=<reap|request-close|cancel|update-restart> turn=<id> pid=<pgid> descendants=<n> turnAgeMs=<n>`.
+   * `turn-stop reason=<reap|request-close|cancel|update-restart> engine=<claude|codex> turn=<id> pid=<pgid> descendants=<n> turnAgeMs=<n>`.
    * Only ids and counts: never a prompt, a token or a path. A stop is usually followed by the reap (claude exits), so one turn can show two lines.
    */
   const logTurnStop = (reason: "reap" | "request-close" | "cancel" | "update-restart", pid: number | undefined) => {
     if (pid === undefined) return;
     const t = turnOfGroup.get(pid);
     if (!t) return; // not a code child (a chat turn's child has no group of its own)
-    log(`turn-stop reason=${reason} turn=${t.id} pid=${pid} descendants=${tracks.get(pid)?.desc.size ?? 0} turnAgeMs=${Math.max(0, now() - t.startedAt)}`);
+    log(`turn-stop reason=${reason} engine=${t.engine} turn=${t.id} pid=${pid} descendants=${tracks.get(pid)?.desc.size ?? 0} turnAgeMs=${Math.max(0, now() - t.startedAt)}`);
   };
   /** Stops a child (and its group). A tracked code child is looked at first, so what it started is known before the group is gone and its children are re-parented. */
   const stopChild = async (c: ChildProcess | null | undefined): Promise<void> => {
@@ -11425,11 +11425,11 @@ export function createBridge(opts: BridgeOptions = {}) {
   }
   /** Each code child's reap (its group, then its recorded descendants) and what was recorded below it: a git save waits on these. */
   const reapsOf = new Map<number, { done: Promise<void>; desc: Map<number, string> }>();
-  function trackCodeChild(child: ChildProcess, turn: { id: string; startedAt: number }) {
+  function trackCodeChild(child: ChildProcess, turn: { id: string; startedAt: number; engine: "claude" | "codex" }) {
     const pid = child.pid;
     if (pid === undefined) return;
     liveGroups.set(pid, child);
-    turnOfGroup.set(pid, { id: turn.id, startedAt: turn.startedAt });
+    turnOfGroup.set(pid, { id: turn.id, startedAt: turn.startedAt, engine: turn.engine });
     const tr: Track = { pid, start: "", desc: new Map() };
     tracks.set(pid, tr);
     let reapSettled!: () => void;
@@ -13693,7 +13693,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (failStopped()) return;
           const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`), ...(codeTurn ? CODEX_CODE_SANDBOX_CONFIG : {}) };
           const base: Record<string, unknown> = {
-            cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn), config,
+            cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), baseInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn), config,
             ...(turn.model ? { model: turn.model } : {}),
           };
           let threadResult: unknown;

@@ -413,7 +413,8 @@ describe("a Codex chat turn", () => {
     expect(p.approvalPolicy).toBe("never");
     expect(p.sandbox).toBe("read-only");
     expect(p.ephemeral).toBe(false);
-    expect(p.developerInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect(p.baseInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect("developerInstructions" in p).toBe(false);
     expect(p.config.web_search).toBe(CODEX_CHAT_CONFIG.web_search);
     expect(p.config.mcp_servers.PersonServer).toEqual({ enabled: false });
     expect(p.config.mcp_servers.gilb.url).toContain(`/mcp/`);
@@ -585,16 +586,17 @@ describe("a Codex chat turn", () => {
     expect(CODEX_CODE_SENTENCE.startsWith("You may read and change files and run commands ONLY inside the chosen folder")).toBe(true);
     await startBridge({ code: {} });
     await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
-    const code = rpcs("thread/start").at(-1).params.developerInstructions;
+    const code = rpcs("thread/start").at(-1).params.baseInstructions;
     expect(count(code)).toBe(1);
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
-    const chat = rpcs("thread/start").at(-1).params.developerInstructions;
+    const chat = rpcs("thread/start").at(-1).params.baseInstructions;
     expect(count(chat)).toBe(1);
     const { parent, call } = await parentAsking("run_named_role");
     const child = await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
     expect(child.status).toBe(200);
-    const nested = rpcs("thread/start").at(-1).params.developerInstructions;
+    const nested = rpcs("thread/start").at(-1).params.baseInstructions;
     expect(nested.startsWith("You are the hop agent.")).toBe(true);
+    expect("developerInstructions" in rpcs("thread/start").at(-1).params).toBe(false);
     expect(count(nested)).toBe(1);
     await answerCall(parent, call, "ROLE-ANSWER");
     parent.close();
@@ -666,7 +668,7 @@ describe("a Codex chat turn", () => {
     const status = live.events.find((e) => e[0] === "status")[1];
     expect([...status.tools].sort()).toEqual(["probe_a", HELPER_TOOL_NAME].sort());
     expect(live.events.some((e) => e[0] === "error")).toBe(false);
-    const instructions = startRows()[0].params.developerInstructions;
+    const instructions = startRows()[0].params.baseInstructions;
     expect(instructions).toContain(HELPER_TOOL_NAME);
     expect(instructions).toContain(HELPERS.writing.sentence);
     expect(instructions).not.toContain(HELPERS.coding.sentence);
@@ -674,7 +676,7 @@ describe("a Codex chat turn", () => {
     const plain = await openTurn(secret, { engine: "codex", prompt: "WAITFOREVER", tools: [spec("probe_a")] });
     await until(() => plain.turnId && rpcs("turn/start").length === 2);
     expect(plain.events.find((e) => e[0] === "status")[1].tools).toEqual(["probe_a"]);
-    expect(startRows()[1].params.developerInstructions).not.toContain(HELPER_TOOL_NAME);
+    expect(startRows()[1].params.baseInstructions).not.toContain(HELPER_TOOL_NAME);
   });
 
   it("start_helper is answered by the bridge, not relayed, and the helper runs read-only on its own Codex child with the helper's instructions and model", async () => {
@@ -702,6 +704,8 @@ describe("a Codex chat turn", () => {
     expect(JSON.parse(reader.message.content)).toEqual([{ text: "read-this", isError: false }]);
     expect(startRows().at(-1).params.model).toBe("gpt-fake-b");
     expect(startRows().at(-1).params.developerInstructions).toContain(HELPERS.reading.prompt);
+    expect(startRows().at(-1).params.developerInstructions).toBe(`${HELPERS.reading.prompt}\n\nUse only the gilb tools you were given. You have no web, file or shell tools here, and you cannot start other agents: say plainly what you could not do.`);
+    expect("baseInstructions" in startRows().at(-1).params).toBe(false);
   });
 
   it("the helper's own tool list is the turn's tools without start_helper, and it cannot start a helper", async () => {
@@ -2620,12 +2624,12 @@ describe("Codex code turns (step 3c)", () => {
     // Spec: E1 tests a and b.
     await startBridge({ code: {} });
     await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
-    const code = rpcs("thread/start").at(-1).params.developerInstructions;
+    const code = rpcs("thread/start").at(-1).params.baseInstructions;
     expect(code).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE}`);
     expect(code).toContain("ONLY inside the chosen folder");
     expect(code).not.toContain("Use only the gilb tools");
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
-    const chat = rpcs("thread/start").at(-1).params.developerInstructions;
+    const chat = rpcs("thread/start").at(-1).params.baseInstructions;
     expect(chat).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
     expect(chat).toContain("Use only the gilb tools");
     expect(chat).not.toContain("ONLY inside the chosen folder");
@@ -2883,13 +2887,52 @@ describe("Codex code turns (step 3c)", () => {
   const coderCall = (brief) => helperCall({ kind: CODER, brief });
   const endCode = async (live) => { live.close(); await api(secret, "/v1/turn/cancel", { turnId: live.turnId }); await until(() => rpcs("thread/start").every((x) => !alive(x.pid))); await delay(300); };
 
+  it("E3: the agent prompt goes as baseInstructions (never developerInstructions) on a chat turn and a code turn, and again on thread/resume (the nested hand-off turn is pinned in the hand-off test)", async () => {
+    // Spec: S-E3 — the text is the old developerInstructions text; the two keys are never both sent.
+    await startBridge({ code: {} });
+    await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
+    await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+    const starts = rpcs("thread/start").map((r) => r.params);
+    const texts = starts.map((p) => p.baseInstructions);
+    expect(texts[0]).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE}`);
+    expect(texts[1]).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    for (const p of starts) expect("developerInstructions" in p).toBe(false);
+    // A resumed Codex thread carries the same text on thread/resume.
+    const first = await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "first" });
+    await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "second", sessionId: first.message.sessionId });
+    const resumed = rpcs("thread/resume").at(-1).params;
+    expect(resumed.baseInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect("developerInstructions" in resumed).toBe(false);
+  });
+
+  it("E3: a helper's thread keeps its own developerInstructions, exactly as before, and gets no baseInstructions; the code sandbox config is unchanged", async () => {
+    // Snapshot of the helper texts taken from the code before E3 (codexHelperInstructions).
+    await startBridge({ code: {} });
+    await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+    const [mainRow, helperRow] = startRows();
+    expect(helperRow.params.developerInstructions).toBe(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.`);
+    expect("baseInstructions" in helperRow.params).toBe(false);
+    expect("developerInstructions" in mainRow.params).toBe(false);
+    expect(helperRow.params.config.sandbox_workspace_write).toEqual(CODEX_CODE_SANDBOX_CONFIG.sandbox_workspace_write);
+    expect(mainRow.params.config.sandbox_workspace_write).toEqual(CODEX_CODE_SANDBOX_CONFIG.sandbox_workspace_write);
+  });
+
+  it("E3: the turn-stop line names the engine right after the reason", async () => {
+    await startBridge({ code: {} });
+    const live = await openTurn(secret, { engine: "codex", mode: "code", prompt: "WAITFOREVER" });
+    await until(() => live.turnId && rpcs("turn/start").length === 1);
+    expect((await api(secret, "/v1/turn/cancel", { turnId: live.turnId })).json).toEqual({ cancelled: true });
+    await until(() => lines.some((l) => l.startsWith("turn-stop ")));
+    expect(lines.filter((l) => l.startsWith("turn-stop "))[0]).toMatch(new RegExp(`^turn-stop reason=cancel engine=codex turn=${live.turnId} pid=\\d+ descendants=\\d+ turnAgeMs=\\d+$`));
+  });
+
   it("C2 a: a Codex code turn with the coder offers start_helper (coder only) with the page's tools, and the start check passes", async () => {
     await startBridge({ code: {} });
     const live = await openTurn(secret, { ...CODER_BODY, helpers: { coding: "gpt-fake-a", writing: "gpt-fake-a", reading: "gpt-fake-b" }, prompt: "WAITFOREVER", tools: [spec("probe_a")] });
     await until(() => live.turnId && rpcs("turn/start").length === 1);
     expect([...live.events.find((e) => e[0] === "status")[1].tools].sort()).toEqual(["probe_a", HELPER_TOOL_NAME].sort());
     expect(live.events.some((e) => e[0] === "error")).toBe(false);
-    const instructions = startRows()[0].params.developerInstructions;
+    const instructions = startRows()[0].params.baseInstructions;
     expect(instructions).toContain(CODEX_CODE_SENTENCE);
     expect(instructions).toContain(HELPER_TOOL_NAME);
     expect(instructions).toContain(HELPERS.coding.sentence);

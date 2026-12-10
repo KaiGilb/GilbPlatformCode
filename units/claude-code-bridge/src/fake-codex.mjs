@@ -187,7 +187,7 @@ function threadResult(id, params) {
   // Test switches: FAKE_CODEX_SLASHTMP_OPEN=1 reports excludeSlashTmp:false despite the request, FAKE_CODEX_WRITABLE_ROOTS=1 reports a non-empty writableRoots, FAKE_CODEX_NO_NETWORK_FIELD=1 omits networkAccess.
   const swc = params.config?.sandbox_workspace_write;
   // "1": every thread reports /tmp open; "helper": only a thread whose instructions do not carry the main turn's "You have helpers." (the coder helper's).
-  const slashOpen = process.env.FAKE_CODEX_SLASHTMP_OPEN === "1" || (process.env.FAKE_CODEX_SLASHTMP_OPEN === "helper" && !String(params.developerInstructions ?? "").includes("You have helpers."));
+  const slashOpen = process.env.FAKE_CODEX_SLASHTMP_OPEN === "1" || (process.env.FAKE_CODEX_SLASHTMP_OPEN === "helper" && !`${params.developerInstructions ?? ""}${params.baseInstructions ?? ""}`.includes("You have helpers."));
   const sandbox = {
     type: typeOf[params.sandbox] ?? String(params.sandbox),
     ...(params.sandbox === "workspace-write" ? {

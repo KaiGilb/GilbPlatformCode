@@ -18411,7 +18411,7 @@ export function createBridge(opts = {}) {
     const turnOfGroup = new Map();
     /**
      * One line each time the bridge stops a code turn's processes, so "why did my background agent end" has an answer in the log:
-     * `turn-stop reason=<reap|request-close|cancel|update-restart> turn=<id> pid=<pgid> descendants=<n> turnAgeMs=<n>`.
+     * `turn-stop reason=<reap|request-close|cancel|update-restart> engine=<claude|codex> turn=<id> pid=<pgid> descendants=<n> turnAgeMs=<n>`.
      * Only ids and counts: never a prompt, a token or a path. A stop is usually followed by the reap (claude exits), so one turn can show two lines.
      */
     const logTurnStop = (reason, pid) => {
@@ -18420,7 +18420,7 @@ export function createBridge(opts = {}) {
         const t = turnOfGroup.get(pid);
         if (!t)
             return; // not a code child (a chat turn's child has no group of its own)
-        log(`turn-stop reason=${reason} turn=${t.id} pid=${pid} descendants=${tracks.get(pid)?.desc.size ?? 0} turnAgeMs=${Math.max(0, now() - t.startedAt)}`);
+        log(`turn-stop reason=${reason} engine=${t.engine} turn=${t.id} pid=${pid} descendants=${tracks.get(pid)?.desc.size ?? 0} turnAgeMs=${Math.max(0, now() - t.startedAt)}`);
     };
     /** Stops a child (and its group). A tracked code child is looked at first, so what it started is known before the group is gone and its children are re-parented. */
     const stopChild = async (c) => {
@@ -18713,7 +18713,7 @@ export function createBridge(opts = {}) {
         if (pid === undefined)
             return;
         liveGroups.set(pid, child);
-        turnOfGroup.set(pid, { id: turn.id, startedAt: turn.startedAt });
+        turnOfGroup.set(pid, { id: turn.id, startedAt: turn.startedAt, engine: turn.engine });
         const tr = { pid, start: "", desc: new Map() };
         tracks.set(pid, tr);
         let reapSettled;
@@ -21353,7 +21353,7 @@ export function createBridge(opts = {}) {
                         return;
                     const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`), ...(codeTurn ? CODEX_CODE_SANDBOX_CONFIG : {}) };
                     const base = {
-                        cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn), config,
+                        cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), baseInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn), config,
                         ...(turn.model ? { model: turn.model } : {}),
                     };
                     let threadResult;
