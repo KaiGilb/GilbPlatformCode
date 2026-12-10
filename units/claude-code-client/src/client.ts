@@ -362,7 +362,7 @@ function checkHelpers(raw: unknown, mode: string | undefined): HelperMap {
 export type RoleModels = Record<string, string>;
 const ROLE_KEY = /^[A-Za-z][A-Za-z0-9._-]*$/;
 /** The checks on `roleModels`, with plain sentences. Returns an own-entries copy, so a later lookup never meets an inherited key. */
-function checkRoleModels(raw: unknown): RoleModels {
+function checkRoleModels(raw: unknown, engine: BridgeEngineId = "claude"): RoleModels {
   const proto = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? Object.getPrototypeOf(raw) : 0;
   if (proto !== Object.prototype && proto !== null) throw new ClaudeCodeBridgeError(400, "roleModels must be an object of role names and models.");
   const entries = Object.entries(raw as Record<string, unknown>);
@@ -370,8 +370,9 @@ function checkRoleModels(raw: unknown): RoleModels {
   const out: RoleModels = {};
   for (const [k, v] of entries) {
     if (k.length === 0 || k.length > 80 || !ROLE_KEY.test(k)) throw new ClaudeCodeBridgeError(400, "A role name in roleModels is not valid.");
-    if (!modelOk(v)) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
-    out[k] = v;
+    // Same checks for both engines; a Codex turn also takes a Codex model shape (the hello's Codex list decides later which of them are sent).
+    if (!(modelOk(v) || (engine === "codex" && typeof v === "string" && CODEX_MODEL.test(v) && !v.startsWith("claude-")))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
+    out[k] = v as string;
   }
   return out;
 }
@@ -3022,8 +3023,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         if (typeof callId === "string" && callId !== "") nestedBody.parentCallId = callId;
         if (research) nestedBody.web = 1;
         // A role the page named runs on the page's model for it (an OWN key, exact match); every other hand-off carries no model and inherits its parent's.
-        // A Codex turn's hand-off carries no model: the role map names Claude models, which a Codex turn's bridge would refuse.
-        if (engine !== "codex" && opts.roleModels && typeof hop.role === "string" && Object.prototype.hasOwnProperty.call(opts.roleModels, hop.role)) nestedBody.model = opts.roleModels[hop.role];
+        // On Codex the map was cut in sendTurn to models the hello lists for Codex, so a Claude name never gets here.
+        if (opts.roleModels && typeof hop.role === "string" && Object.prototype.hasOwnProperty.call(opts.roleModels, hop.role)) nestedBody.model = opts.roleModels[hop.role];
         const done = await streamBridgeTurn(
           nestedBody,
           (name, args, _turn, toolSig, nestedCallId) => callTool(fields, name, args, hop.id, "", toolSig, nestedCallId, hop.role, liveJob),
@@ -3084,10 +3085,17 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     }
     // Shapes main checks for every engine. For Codex they are checked and then not sent (see helpers and roleModels below).
     const helpersAsked = opts.helpers !== undefined ? checkHelpers(opts.helpers, opts.mode) : undefined;
-    const roleModelsAsked = opts.roleModels !== undefined ? checkRoleModels(opts.roleModels) : undefined;
-    // PARITY-GAP (Codex): helpers and roleModels name Claude models and Claude helper agents. A Codex turn does not send them.
+    const roleModelsAsked = opts.roleModels !== undefined ? checkRoleModels(opts.roleModels, engine) : undefined;
+    // PARITY-GAP (Codex): helpers name Claude models and Claude helper agents. A Codex turn does not send them.
     const helpers = engine === "codex" ? undefined : helpersAsked;
-    const roleModels = engine === "codex" ? undefined : roleModelsAsked;
+    // A Codex turn sends a role's model only when the bridge's hello lists it for Codex. A Claude name, or a model the hello does not list (or no list), is not sent:
+    // that hand-off runs on the Codex default. PARITY-GAP-ROLE: no replacement is guessed.
+    let roleModels = roleModelsAsked;
+    if (engine === "codex" && roleModelsAsked && Object.keys(roleModelsAsked).length > 0) {
+      const info = await client.bridgeInfo();
+      const listed = new Set((info.engines?.find((e) => e.id === "codex")?.models ?? []).map((m) => m.id));
+      roleModels = Object.fromEntries(Object.entries(roleModelsAsked).filter(([, m]) => listed.has(m) && !m.startsWith("claude-")));
+    } else if (engine === "codex") roleModels = undefined;
     if (opts.live !== undefined && typeof opts.live !== "boolean") throw new ClaudeCodeBridgeError(400, "live must be true or false.");
     if (opts.live === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "live is only for code turns.");
     // Helpers are sent only to a bridge that lists them in its hello (an older bridge ignores unknown fields, so the person's choice would be dropped without a word). A hello that fails is not
