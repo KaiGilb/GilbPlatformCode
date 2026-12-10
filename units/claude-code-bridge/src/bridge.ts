@@ -13379,12 +13379,14 @@ export function createBridge(opts: BridgeOptions = {}) {
     const installed = codexWanted && (c?.installed ?? false);
     const supported = codexWanted && (c?.supported ?? false);
     const account = codexWanted ? (c?.account ?? "unknown") : "unknown";
+    const codexReady = installed && supported && account === "chatgpt";
     const codex: Record<string, unknown> = {
       id: "codex", name: "Codex", installed, version: codexWanted ? (c?.version ?? null) : null, supported, account,
-      ready: installed && supported && account === "chatgpt", billing: "chatgpt-subscription",
-      // Pictures reach Codex as data-URL items in memory (same checks as Claude), so a ready Codex can take them.
-      models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: false, images: installed && supported && account === "chatgpt", delegateCoding: false,
-      // Codex code turns run in Session approval only (PARITY-GAP-EACHWRITE): the page offers no each-write choice for Codex.
+      ready: codexReady, billing: "chatgpt-subscription",
+      // A ready Codex can take pictures (data-URL items in memory, same checks as Claude), run code turns in the chosen folder, and run the coder helper
+      // (a nested Codex turn in the same folder). Code turns are Session approval only, tmp excluded (PARITY-GAP-EACHWRITE): the page offers no each-write choice for Codex.
+      // A Codex that is not ready says false for all three.
+      models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady, images: codexReady, delegateCoding: codexReady,
       approvals: ["session"],
     };
     if (codexWanted && codexChecking) codex.checking = true;

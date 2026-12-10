@@ -262,6 +262,9 @@ describe("sendTurn engines", () => {
         { id: "opus", label: "opus" }, { id: "sonnet", label: "sonnet" }, { id: "haiku", label: "haiku" }, { id: "fable", label: "fable" },
       ]);
       expect(codex).toMatchObject({ id: "codex", ready: true, account: "chatgpt", installed: true, version: "0.174.0" });
+      // Real bridge: a ready Codex offers code turns and the coder, Session approval only; Claude (no `approvals` on its hello entry) reads as both modes.
+      expect(codex).toMatchObject({ codeTurns: true, images: true, delegateCoding: true, approvals: ["session"] });
+      expect(claude?.approvals).toEqual(["session", "each-write"]);
       expect(codex?.models).toEqual([
         { id: "gpt-fake-a", label: "Fake A", default: true, efforts: ["low", "high"] },
         { id: "gpt-fake-b", label: "Fake B", default: false, efforts: ["medium"] },
@@ -349,6 +352,27 @@ describe("sendTurn engines", () => {
       });
     });
     afterEach(() => vi.unstubAllGlobals());
+
+    test("approvals: kept when valid, defaulted by engine when absent, entry dropped when malformed", async () => {
+      // Spec: Chat.CodexConnect step 3d follow-up: the page learns each engine's approval modes from the hello.
+      const read = async (engines: unknown[]) => {
+        hello = { ...hello, engines };
+        return (await client.bridgeInfo()).engines ?? [];
+      };
+      const ap = (list: BridgeEngine[], id: string) => list.find((e) => e.id === id)?.approvals;
+      expect(ap(await read([claudeEntry(), codexEntry({ approvals: ["session"] })]), "codex")).toEqual(["session"]);
+      // An older bridge's Codex entry has no field: Session only (pre-3d Codex code turns are unsafe).
+      const old = await read([claudeEntry(), codexEntry()]);
+      expect(ap(old, "codex")).toEqual(["session"]);
+      expect(ap(old, "claude")).toEqual(["session", "each-write"]);
+      expect(ap(await read([claudeEntry({ approvals: ["each-write"] })]), "claude")).toEqual(["each-write"]);
+      for (const bad of [[], ["session", "session"], ["always"], "session"]) {
+        const list = await read([claudeEntry(), codexEntry({ approvals: bad })]);
+        expect(list.map((e) => e.id), JSON.stringify(bad)).toEqual(["claude"]);
+        const listC = await read([claudeEntry({ approvals: bad }), codexEntry()]);
+        expect(listC.map((e) => e.id), JSON.stringify(bad)).toEqual(["codex"]);
+      }
+    });
 
     test("drops a wrong id, a model id with a space, 60 models, and a reason of 400 characters", async () => {
       // Spec: Chat.CodexConnect.PagePart.Units — a malformed engine entry is dropped, and the rest of bridgeInfo stays.

@@ -435,6 +435,8 @@ export interface BridgeEngine {
   codeTurns: boolean;
   images: boolean;
   delegateCoding: boolean;
+  /** The approval modes this engine's code turns accept. Always present on a parsed entry: the page never has to guess. Codex is `["session"]` only (PARITY-GAP-EACHWRITE). */
+  approvals: ("session" | "each-write")[];
   /** Codex only: the `codex` command was found. */
   installed?: boolean;
   /** Codex only: the version read from Codex, or null when there is none. */
@@ -1521,6 +1523,15 @@ function readEngineEntry(raw: unknown): BridgeEngine | null {
   if (o.efforts.some((e) => typeof e !== "string" || !effortOk(e))) return null;
   if (o.reason !== undefined && boundedText(o.reason, ENGINE_REASON_MAX) === null) return null;
   if (o.checking !== undefined && o.checking !== true) return null;
+  // `approvals`, when sent, must be a non-empty list of "session" / "each-write" with no repeats, else the entry is dropped.
+  // Absent: Claude has both modes today. A Codex entry without the field comes from a bridge older than step 3d; if that bridge runs Codex code turns at all, it is unsafe
+  // (an accepted ask runs outside the folder), so it is read as Session only.
+  let approvals: ("session" | "each-write")[];
+  if (o.approvals === undefined) approvals = codex ? ["session"] : ["session", "each-write"];
+  else {
+    if (!Array.isArray(o.approvals) || o.approvals.length === 0 || o.approvals.some((a) => a !== "session" && a !== "each-write") || new Set(o.approvals).size !== o.approvals.length) return null;
+    approvals = [...(o.approvals as ("session" | "each-write")[])];
+  }
   const shared = {
     name,
     ready: o.ready,
@@ -1529,6 +1540,7 @@ function readEngineEntry(raw: unknown): BridgeEngine | null {
     codeTurns: o.codeTurns,
     images: o.images,
     delegateCoding: o.delegateCoding,
+    approvals,
     ...(o.checking === true ? { checking: true as const } : {}),
     ...(typeof o.reason === "string" ? { reason: o.reason } : {}),
   };

@@ -866,7 +866,7 @@ describe("hello engines", () => {
     const codex = await waitCodex();
     expect(codex).toMatchObject({
       id: "codex", name: "Codex", installed: true, version: "0.174.0", supported: true, account: "chatgpt", ready: true,
-      billing: "chatgpt-subscription", codeTurns: false, images: true, delegateCoding: false,
+      billing: "chatgpt-subscription", codeTurns: true, images: true, delegateCoding: true, approvals: ["session"],
       efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
     });
     expect(codex.models).toEqual([
@@ -907,6 +907,9 @@ describe("hello engines", () => {
       await startBridge({ env: c.env, codexBin: c.codexBin });
       const codex = await waitCodex();
       expect(codex.ready, c.reason).toBe(false);
+      // A Codex that is not ready offers no code turns, no coder and no pictures, and still says Session only.
+      expect([codex.codeTurns, codex.delegateCoding, codex.images], c.reason).toEqual([false, false, false]);
+      expect(codex.approvals, c.reason).toEqual(["session"]);
       expect(codex.installed).toBe(c.installed);
       expect(codex.supported).toBe(c.supported);
       expect(codex.account).toBe(c.account);
@@ -2692,8 +2695,8 @@ describe("Codex code turns (step 3c)", () => {
     const h = await (await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } })).json();
     const codex = h.engines.find((e) => e.id === "codex");
     expect(codex.approvals).toEqual(["session"]);
-    expect(codex.codeTurns).toBe(false);
-    expect(codex.delegateCoding).toBe(false);
+    expect(codex.codeTurns).toBe(true);
+    expect(codex.delegateCoding).toBe(true);
     const claude = h.engines.find((e) => e.id === "claude");
     expect(Object.keys(claude).sort()).toEqual(["billing", "codeTurns", "delegateCoding", "efforts", "id", "images", "models", "name", "ready"]);
   });
