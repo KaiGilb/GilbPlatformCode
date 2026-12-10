@@ -682,6 +682,34 @@ describe("readHookLog and the own-setup refusal (copied)", () => {
 });
 
 // ====================================================================================================================
+describe("8. the hop runs on its parent's engine, whatever the nested body says (W1b A3: bridge.ts engineParent, ~14232-14236; run selector ~14750)", () => {
+  it("a research web turn under a Codex parent that names claude is 400 with a plain sentence, and no codex exec starts; naming codex or nothing runs runCodexWeb", async () => {
+    const server = await pageServer(PAGE);
+    await startBridge({ env: flowEnv(HAPPY), opts: { researchDeps: fakeDeps(server) } });
+    const { parent, call } = await askForResearch(true);
+    const named = await openTurn(hopBody(parent, call, { engine: "claude" }));
+    expect(named.status).toBe(400);
+    expect(named.json).toEqual({ error: "A hand-off runs on its turn's engine." });
+    expect(execRows()).toEqual([]);
+    // Naming its parent's own engine is fine and runs the Codex hop (one codex exec).
+    const ok = await openTurn(hopBody(parent, call, { engine: "codex" }));
+    await ok.done;
+    expect(evs(ok, "error")).toHaveLength(0);
+    expect(evs(ok, "message")[0].payer).toBe("person-codex");
+    expect(execRows()).toHaveLength(1);
+  });
+
+  it("a research web turn under a Claude parent that names codex is 400 (the check is on the parent's engine, before any web check)", async () => {
+    await startBridge({ env: flowEnv(HAPPY) });
+    const parent = await openTurn({ prompt: "hello claude parent" });
+    await until(() => parent.turnId);
+    const named = await openTurn({ system: "x", prompt: "p", tools: [], web: 1, parentTurnId: parent.turnId, engine: "codex" });
+    expect(named.status).toBe(400);
+    expect(named.json).toEqual({ error: "A hand-off runs on its turn's engine." });
+    expect(execRows()).toEqual([]);
+  });
+});
+
 describe("the guard on a whole hop: stops, refusals and the checks before the process", () => {
   const hopError = (hop) => evs(hop, "error")[0]?.message;
   async function roundWith(steps, { env = {}, opts = {}, page = true } = {}) {

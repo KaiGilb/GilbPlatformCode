@@ -60,6 +60,8 @@ describe("sendTurn engines", () => {
     let onTool: (body: Record<string, unknown>) => unknown;
     let contextTools: { name: string; description: string; inputSchema: { type: string; properties: Record<string, unknown> } }[];
     let contextResearch: unknown;
+    // "native" leaves the real hello alone; anything else is written into the Codex entry's `research` (undefined removes the key).
+    let helloResearch: unknown;
 
     beforeEach(async () => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), "client-engine-"));
@@ -69,6 +71,7 @@ describe("sendTurn engines", () => {
       // The stand-in calls the first listed tool. A plain tool is the default; a hand-off test swaps in a hand-off name.
       contextTools = [{ name: "list_vaults", description: "d", inputSchema: { type: "object", properties: {} } }];
       contextResearch = undefined;
+      helloResearch = "native";
       bridge = createBridge({
         port: 0,
         claudeBin: FAKE,
@@ -91,7 +94,13 @@ describe("sendTurn engines", () => {
           return json({});
         }
         if (u.includes("/v1/turn") && init?.body) turnBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
-        return realFetch(url, init);
+        const real = await realFetch(url, init);
+        if (helloResearch !== "native" && u.includes("/v1/hello")) {
+          const hello = (await real.json()) as { engines?: Record<string, unknown>[] };
+          for (const e of hello.engines ?? []) if (e.id === "codex") { if (helloResearch === undefined) delete e.research; else e.research = helloResearch; }
+          return new Response(JSON.stringify(hello), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return real;
       });
     });
     afterEach(async () => {
@@ -233,16 +242,54 @@ describe("sendTurn engines", () => {
       expect(rpcCount("turn/start")).toBe(2);
     }, 30000);
 
-    test("the research hand-off tool is offered on a claude turn and never on a codex turn", async () => {
-      // Spec: Chat.CodexConnect 3b-1 — parity gap: the research web hop is Claude Code only until the Codex web step (3b-4) carries it.
+    test("the research hand-off tool: a claude turn gets it as before; a codex chat turn gets it only when the hello says Codex can run it", async () => {
+      // Spec: Chat.CodexConnect step 4, W1b — the offer follows the Codex entry's `research` from this turn's fresh hello.
       contextResearch = { v: 1, tool: { name: "ask_agent_research", description: "d", inputSchema: { type: "object", properties: {} } } };
       const c = await paired();
       const names = (body: Record<string, unknown>) => (body.tools as { name: string }[]).map((t) => t.name);
       await c.sendTurn([{ role: "user", content: "hello claude" }], { thread: "r-claude", onApproval: async () => false });
       expect(names(turnBodies[0]!)).toEqual(["list_vaults", "ask_agent_research"]);
+      // research: true -> listed.
+      helloResearch = true;
       await c.sendTurn([{ role: "user", content: "hello codex" }], { thread: "r-codex", engine: "codex", onApproval: async () => false });
       expect(turnBodies[1]).toMatchObject({ engine: "codex" });
-      expect(names(turnBodies[1]!)).toEqual(["list_vaults"]);
+      expect(names(turnBodies[1]!)).toEqual(["list_vaults", "ask_agent_research"]);
+      // research: false, then absent -> not listed.
+      for (const v of [false, undefined]) {
+        helloResearch = v;
+        turnBodies.length = 0;
+        await c.sendTurn([{ role: "user", content: "hello codex" }], { thread: `r-codex-${String(v)}`, engine: "codex", onApproval: async () => false });
+        expect(names(turnBodies[0]!)).toEqual(["list_vaults"]);
+      }
+      // No question handler -> not listed even with research true.
+      helloResearch = true;
+      turnBodies.length = 0;
+      await c.sendTurn([{ role: "user", content: "hello codex" }], { thread: "r-codex-noask", engine: "codex" });
+      expect(names(turnBodies[0]!)).toEqual(["list_vaults"]);
+    }, 60000);
+
+    test("a research tool the platform listed itself is taken out of a codex turn when Codex research is not available, and kept when it is", async () => {
+      // Spec: Chat.CodexConnect step 4, W1b — today's filter stays for the not-available case.
+      const rt = { name: "ask_agent_research", description: "d", inputSchema: { type: "object", properties: {} } };
+      contextTools = [{ name: "list_vaults", description: "d", inputSchema: { type: "object", properties: {} } }, rt];
+      contextResearch = { v: 1, tool: rt };
+      const c = await paired();
+      const names = (body: Record<string, unknown>) => (body.tools as { name: string }[]).map((t) => t.name);
+      helloResearch = false;
+      await c.sendTurn([{ role: "user", content: "hello codex" }], { thread: "r-strip", engine: "codex", onApproval: async () => false });
+      expect(names(turnBodies[0]!)).toEqual(["list_vaults"]);
+    }, 30000);
+
+    test("a codex code turn is never offered the research tool", async () => {
+      // Spec: Chat.CodexConnect step 4, W1b — only a chat turn can ask for research.
+      contextResearch = { v: 1, tool: { name: "ask_agent_research", description: "d", inputSchema: { type: "object", properties: {} } } };
+      helloResearch = true;
+      const c = await paired();
+      // The stand-in bridge has no code folder, so the turn is refused; the body it sent still tells what was listed.
+      await c.sendTurn([{ role: "user", content: "code it" }], { thread: "r-code", engine: "codex", mode: "code", onApproval: async () => false }).catch(() => undefined);
+      const body = turnBodies[0];
+      expect(body).toMatchObject({ engine: "codex", mode: "code" });
+      expect((body!.tools as { name: string }[]).map((t) => t.name)).toEqual(["list_vaults"]);
     }, 30000);
 
     test("bridgeInfo engines for a paired client lists both, and an unpaired client has none", async () => {

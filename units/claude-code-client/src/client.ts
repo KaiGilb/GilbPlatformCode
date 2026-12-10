@@ -450,6 +450,8 @@ export interface BridgeEngine {
   checking?: true;
   /** Codex only: one sentence when Codex is not ready. */
   reason?: string;
+  /** Codex only: this bridge can run a research hop on Codex (bridge with the Codex web run). Read only when it is a boolean; absent means no research. */
+  research?: boolean;
 }
 /** What the bridge's `/v1/hello` says the page may choose from (bridge 0.3.5). Absent on an older bridge. */
 export interface BridgeOptions {
@@ -1556,6 +1558,7 @@ function readEngineEntry(raw: unknown): BridgeEngine | null {
     version: o.version as string | null,
     supported: o.supported,
     account: o.account as BridgeEngine["account"],
+    ...(typeof o.research === "boolean" ? { research: o.research } : {}),
     ...shared,
   };
 }
@@ -3186,12 +3189,15 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     }
     // The research hand-off: listed for the model only when the platform offered it THIS turn, this turn's fresh hello says the bridge can run a web hop (`webHop` literally 1),
     // this is a chat turn (not code, not live) and the page can show the person the question card (`onApproval`: the bridge asks before any search). Never listed twice.
-    // A Codex turn is never offered it: the web hop is a Claude Code search until the Codex web step (Chat.CodexConnect 3b-4) carries it. A research tool the platform put in the list itself is taken out for Codex too.
+    // A Claude turn is offered it when the hello's `webHop` is 1. A Codex chat turn is offered it only when this turn's fresh hello has the Codex entry with `research === true`
+    // (the bridge can run the hop on Codex, billed to the person's ChatGPT subscription); the hop runs on its parent's engine. A research tool the platform put in the list itself
+    // is taken out for Codex when Codex research is not available (Chat.CodexConnect, step 4, W1b).
     let tools: unknown[] = engine === "codex" ? ctx.tools.filter((t) => !(isPlainObj(t) && t.name === RESEARCH_TOOL_NAME)) : ctx.tools;
     const offer = readResearchOffer(ctx.research);
-    if (offer && engine !== "codex" && !codeMode && !live && typeof opts.onApproval === "function" && !ctx.tools.some((t) => isPlainObj(t) && t.name === RESEARCH_TOOL_NAME)) {
+    if (offer && !codeMode && !live && typeof opts.onApproval === "function" && !ctx.tools.some((t) => isPlainObj(t) && t.name === RESEARCH_TOOL_NAME)) {
       const info = await client.bridgeInfo();
-      if (info.reachable && info.webHop === 1) {
+      const canResearch = engine === "codex" ? info.reachable && info.engines?.find((e) => e.id === "codex")?.research === true : info.reachable && info.webHop === 1;
+      if (canResearch) {
         tools = [...ctx.tools, offer];
         rt.setResearchListed();
       }
