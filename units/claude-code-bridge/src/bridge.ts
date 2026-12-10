@@ -193,6 +193,10 @@ interface Turn {
   web?: WebRun;
   /** Which program runs this turn. A hand-off keeps its parent's. A request that names none is Claude Code. */
   engine: "claude" | "codex";
+  /** Codex chat turn with helpers only: the start_helper runs now (the cap counts these), the Codex child of each, and the MCP token the helpers' own gilb server uses (no start_helper in its list). */
+  helperRuns?: number;
+  helperKids?: Set<ChildProcess>;
+  helperMcpToken?: string;
 }
 /** What one research web turn holds: the addresses its searches returned, the pages it opened, the findings it saved, and what waits for an address. */
 interface WebRun {
@@ -1993,6 +1997,24 @@ function parseHelpers(body: Record<string, unknown>, kind: "code" | "plan" | "ot
   if (out.coding === undefined && kind === "code" && body.delegateCoding === true) out.coding = "sonnet";
   return { helpers: out };
 }
+/** Codex chat turn: the same body shape as {@link parseHelpers}, but writing and reading only, and each model is a Codex model (`modelOk`). */
+function parseCodexHelpersWith(body: Record<string, unknown>, handOff: boolean, modelOk: (m: unknown) => m is string): { helpers: HelperMap } | { error: string } {
+  const raw = body.helpers;
+  const out: HelperMap = {};
+  if (raw === undefined) return { helpers: out };
+  if (handOff || body.web !== undefined) return { error: "Helpers are only for chat and code turns." };
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw) || Object.keys(raw).some((k) => !(HELPER_KINDS as readonly string[]).includes(k))) return { error: "helpers must be an object with coding, writing and reading." };
+  for (const k of HELPER_KINDS) {
+    const v = (raw as Record<string, unknown>)[k];
+    if (v === undefined) continue;
+    if (!modelOk(v)) return { error: "That model is not allowed." };
+    if (k === "coding") return { error: "helpers.coding is only for code turns." };
+    out[k] = v;
+  }
+  return { helpers: out };
+}
+/** A Codex chat turn that has helpers gets the start_helper tool. */
+const codexHelperTurn = (t: Turn): boolean => t.engine === "codex" && !t.parent && hasHelpers(t.helpers);
 const FOLDER_PROMPT = "Choose the folder where the AI may build your app";
 const FOLDER_SUGGEST = /^[A-Za-z0-9 ._-]{1,64}$/;
 /** A folder name the page may send: the character rule, no space at either end, and not only spaces and dots. */
@@ -8225,6 +8247,12 @@ export const MAX_TURNS_AT_ONCE = 12;
 export const MAX_QUEUED_TURNS = 24;
 /** How many nested hand-offs one turn may have running at once. */
 export const MAX_HANDOFFS_AT_ONCE = 4;
+/** How many start_helper runs one Codex chat turn may have at once (the hand-off count). */
+export const MAX_HELPERS_AT_ONCE = MAX_HANDOFFS_AT_ONCE;
+/** The one tool a Codex chat turn with helpers is given for them; the bridge answers it itself. */
+export const HELPER_TOOL_NAME = "start_helper";
+/** The most characters a helper's brief may have. */
+const HELPER_BRIEF_MAX = 60000;
 /** `parentCallId` on a nested turn: the bridge's own id for the relayed call that asked. */
 const PARENT_CALL_ID = /^[0-9a-f]{16}$/;
 /** A page's own reference for a turn it is about to start (POST /v1/turn `clientRef`). */
@@ -9283,8 +9311,36 @@ function rpcMessage(error: unknown): string {
 }
 
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
-function codexDeveloperInstructions(system: string): string {
-  return `${system}\n\n${CODEX_CHAT_SENTENCE}`;
+function codexDeveloperInstructions(system: string, helpers: HelperMap = {}): string {
+  return `${system}\n\n${CODEX_CHAT_SENTENCE}${codexHelperSentences(helpers)}`;
+}
+
+/** What the model of a Codex chat turn is told about its helpers: the tool, then one sentence per kind. Empty when the turn has none. */
+function codexHelperSentences(helpers: HelperMap): string {
+  const kinds = helperKindsOf(helpers);
+  if (kinds.length === 0) return "";
+  return `\n\nYou have helpers. To start one, call the ${HELPER_TOOL_NAME} tool with kind (the helper's name: ${helperAgentNames(helpers).join(", ")}) and brief (everything the helper needs: it knows only the brief). The tool returns the helper's answer. A helper cannot start another helper. ${kinds.map((k) => HELPERS[k].sentence).join(" ")}`;
+}
+
+/** The instructions of a helper's own Codex thread: its job from the HELPERS table, and what this chat gives it. */
+function codexHelperInstructions(kind: HelperKind): string {
+  return `${HELPERS[kind].prompt}\n\nUse only the gilb tools you were given. You have no web, file or shell tools here, and you cannot start other agents: say plainly what you could not do.`;
+}
+
+/** The start_helper tool of a Codex chat turn: `kind` is one of the turn's helper names. */
+function codexHelperTool(helpers: HelperMap): ToolSpec {
+  return {
+    name: HELPER_TOOL_NAME,
+    description: "Start a helper agent on a brief and get its answer. The helper knows only the brief.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: helperAgentNames(helpers), description: "The helper's name." },
+        brief: { type: "string", description: "The task for the helper, with everything it needs." },
+      },
+      required: ["kind", "brief"],
+    },
+  };
 }
 
 /** Thread config: the person's servers off, and this turn's gilb server on with no approval question. */
@@ -11671,7 +11727,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   }
 
   // ---- MCP server (one per turn), spoken to by `claude` over HTTP on 127.0.0.1 ----------------------------------
-  function mcpReply(turn: Turn, msg: McpMsg): unknown {
+  function mcpReply(turn: Turn, msg: McpMsg, asHelper = false): unknown {
     const { id, method, params } = msg;
     const ok = (result: unknown) => ({ jsonrpc: "2.0", id, result });
     const bad = (code: number, message: string) => ({ jsonrpc: "2.0", id, error: { code, message } });
@@ -11698,7 +11754,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (method === "tools/list") {
       return ok({
         tools: [
-          ...turn.tools.filter((t: ToolSpec) => !(settingTurn(turn) && (t.name === REQUEST_SETTING_TOOL || t.name === RENDER_PDF_TOOL || t.name === APPLE_RUN_TOOL)) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t: ToolSpec) => ({
+          ...turn.tools.filter((t: ToolSpec) => !(asHelper && t.name === HELPER_TOOL_NAME) && !(settingTurn(turn) && (t.name === REQUEST_SETTING_TOOL || t.name === RENDER_PDF_TOOL || t.name === APPLE_RUN_TOOL)) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t: ToolSpec) => ({
             name: t.name,
             description: t.description ?? "",
             inputSchema: t.inputSchema ?? { type: "object", properties: {} },
@@ -11715,6 +11771,12 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     if (method === "tools/call") {
       const name = params?.name;
+      // A helper's own server has no start_helper (one level only), and a name left in the turn's list is never relayed to the page.
+      if (name === HELPER_TOOL_NAME && codexHelperTurn(turn)) {
+        if (asHelper) return Promise.resolve(bad(-32602, `Unknown tool ${name}`));
+        noteActivity(turn, cap(String(name)), true);
+        return startHelperFor(turn, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
+      }
       // The bridge answers this one itself: never relayed to the page, never counted against the tool budget.
       // 0.5.2: ALWAYS a valid answer (see approveAnswer): Claude Code reads anything else as "Permission prompt tool returned an invalid result".
       if (name === APPROVE_TOOL && (askingTurn || !turn.tools.some((t: ToolSpec) => t.name === APPROVE_TOOL))) {
@@ -12506,7 +12568,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     // Only the local claude process uses this; a browser must never reach it.
     if (req.headers.origin !== undefined) return json(res, 403, { error: "no browsers here" });
     const turn = turns.get(turnId);
-    if (!turn || !same(token, turn.mcpToken)) return json(res, 404, { error: "no such turn" });
+    const asHelper = !!turn && turn.helperMcpToken !== undefined && same(token, turn.helperMcpToken);
+    if (!turn || !(same(token, turn.mcpToken) || asHelper)) return json(res, 404, { error: "no such turn" });
     if (req.method === "GET" || req.method === "DELETE") {
       res.writeHead(405, { allow: "POST" });
       return res.end();
@@ -12546,7 +12609,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         for (const [pid, p] of [...turn.pending]) if (String(p.rpcId) === String(only.id)) cancelCall(turn, pid);
       });
       try {
-        write(await mcpReply(turn, only));
+        write(await mcpReply(turn, only, asHelper));
         replied = true;
       } finally {
         clearInterval(timer);
@@ -12563,7 +12626,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         }
         continue;
       }
-      replies.push(await mcpReply(turn, m));
+      replies.push(await mcpReply(turn, m, asHelper));
     }
     if (replies.length === 0) {
       res.writeHead(202);
@@ -13300,6 +13363,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         settled = true;
         clearLimits();
         turn.child = null;
+        stopHelpers(turn);
         for (const pid of [...turn.pending.keys()]) cancelCall(turn, pid);
         poke();
         resolve(out);
@@ -13464,7 +13528,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (failStopped()) return;
           const config = codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`);
           const base: Record<string, unknown> = {
-            cwd: workDir, approvalPolicy: "never", sandbox: "read-only", developerInstructions: codexDeveloperInstructions(turn.system), config,
+            cwd: workDir, approvalPolicy: "never", sandbox: "read-only", developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers), config,
             ...(turn.model ? { model: turn.model } : {}),
           };
           let threadResult: unknown;
@@ -13588,6 +13652,187 @@ export function createBridge(opts: BridgeOptions = {}) {
     });
   }
 
+  /** Ends every helper child of a Codex chat turn (the turn ended, was stopped, or its Codex child went away). */
+  function stopHelpers(turn: Turn) {
+    for (const c of [...(turn.helperKids ?? [])]) void stopChild(c);
+  }
+
+  /**
+   * The start_helper tool of a Codex chat turn, answered by the bridge: checks the call, holds the cap, runs the helper, and always gives the model a text.
+   * A refusal or a failure is an error text for the model; the turn itself goes on.
+   */
+  async function startHelperFor(turn: Turn, args: unknown): Promise<ToolResult> {
+    const a = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
+    const kind = HELPER_KINDS.find((k) => turn.helpers[k] !== undefined && HELPERS[k].agent === a.kind);
+    if (!kind) return { text: `That helper is not available. Use kind: ${helperAgentNames(turn.helpers).join(" or ")}.`, isError: true };
+    if (typeof a.brief !== "string" || !a.brief.trim()) return { text: "The helper needs a brief: the task, with everything it needs.", isError: true };
+    if (a.brief.length > HELPER_BRIEF_MAX) return { text: `The brief is too long (at most ${HELPER_BRIEF_MAX} characters).`, isError: true };
+    if (turn.closed || turn.cancelRequested) return { text: "The turn was stopped, so no helper was started.", isError: true };
+    if ((turn.helperRuns ?? 0) >= MAX_HELPERS_AT_ONCE) return { text: `Too many helpers are running for this turn at once (${MAX_HELPERS_AT_ONCE}). Wait for one to answer, then start it again.`, isError: true };
+    turn.helperRuns = (turn.helperRuns ?? 0) + 1; // no await before this line: two calls in one tick cannot both pass the cap
+    try {
+      return await runCodexHelper(turn, kind, a.brief);
+    } catch (e) {
+      return { text: `The ${HELPERS[kind].agent} helper could not finish: ${String((e as ErrLike)?.message ?? e).slice(0, 300)}`, isError: true };
+    } finally {
+      turn.helperRuns = Math.max(0, (turn.helperRuns ?? 1) - 1);
+    }
+  }
+
+  /**
+   * One helper of a Codex chat turn: its own `codex app-server` process and thread, the helper's instructions from HELPERS, read-only, approval never,
+   * the same child environment and flags as the turn, and the turn's own gilb tools without start_helper (its MCP address carries a second token).
+   * Resolves the helper's final answer as the tool result; any failure is an error text. Never throws on a Codex fault and never stops the parent.
+   */
+  async function runCodexHelper(turn: Turn, kind: HelperKind, brief: string): Promise<ToolResult> {
+    const agent = HELPERS[kind].agent;
+    const fail = (why: string): ToolResult => ({ text: `The ${agent} helper could not finish: ${why}`, isError: true });
+    const launch = getCodexLaunch();
+    if (!launch.ok) return fail(launch.reason);
+    const started = startCodexProcess(launch, workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv));
+    if ("error" in started) return fail(`Codex did not start: ${started.error}`.slice(0, 300));
+    const rpc = started.rpc;
+    const kids = turn.helperKids ?? (turn.helperKids = new Set());
+    kids.add(rpc.child);
+    watchCodex(rpc.child);
+    const stop = () => { try { void stopChild(rpc.child); } catch { /* already gone */ } };
+    const idleMs = opts.codexIdleMs ?? CODEX_IDLE_MS;
+    const turnMaxMs = opts.codexTurnMaxMs ?? CODEX_TURN_MAX_MS;
+    let threadId = "";
+    let gilbReady = false;
+    let stopWhy = "";
+    let timedOut = false;
+    let lastAny = "";
+    let lastFinal = "";
+    let sawFinal = false;
+    let sawAgent = false;
+    const doneBox: { turn: { status: string; error: unknown } | null } = { turn: null };
+    let wake: (() => void) | null = null;
+    const poke = () => { wake?.(); };
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let maxTimer: ReturnType<typeof setTimeout> | undefined;
+    const armIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => { timedOut = true; poke(); stop(); }, idleMs);
+    };
+    const waitFor = (pred: () => boolean, ms: number): Promise<boolean> => {
+      if (pred()) return Promise.resolve(true);
+      return new Promise((done) => {
+        const timer = setTimeout(() => { wake = null; done(false); }, ms);
+        wake = () => {
+          if (!pred()) return;
+          clearTimeout(timer);
+          wake = null;
+          done(true);
+        };
+      });
+    };
+    const over = () => stopWhy !== "" || timedOut || turn.closed || turn.cancelRequested || rpc.hasExited();
+    rpc.onServerRequest((method, id) => {
+      // A helper is asked nothing: the two approval methods are declined and the rest refused, as on the turn itself.
+      if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") rpc.respond(id, { decision: "decline" });
+      else if (method === "mcpServer/elicitation/request") rpc.respond(id, { action: "decline", content: null, _meta: null });
+      else rpc.respondError(id, -32601, "Not supported by this bridge.");
+    });
+    rpc.onNotification((method, params) => {
+      if (method === "mcpServer/startupStatus/updated") {
+        const name = typeof params.name === "string" ? params.name : "";
+        if (!stopWhy && name !== "gilb" && (params.status === "starting" || params.status === "ready")) stopWhy = "Codex started a tool this chat does not allow.";
+        if (name === "gilb" && params.status === "ready") gilbReady = true;
+        if (!stopWhy && name === "gilb" && params.status === "failed") stopWhy = "the chat's tools did not start.";
+      }
+      if (method === "account/updated" && !stopWhy && !codexAccountUpdateKeeps(params)) stopWhy = "the Codex sign-in changed.";
+      if (threadId !== "") {
+        const blocked = codexBlockedItem(params);
+        if (!stopWhy && blocked) { log(`codex helper item guard stopped the helper (${blocked})`); stopWhy = "Codex tried to use a tool this chat does not allow."; }
+      }
+      if (threadId !== "" && params.threadId === threadId) {
+        if (method === "item/completed") {
+          const item = asRecord(params.item);
+          if (item?.type === "agentMessage" && typeof item.text === "string") {
+            sawAgent = true;
+            lastAny = item.text;
+            if (item.phase === "final_answer") { lastFinal = item.text; sawFinal = true; }
+          }
+        }
+        if (method === "turn/completed") {
+          const done = asRecord(params.turn);
+          doneBox.turn = { status: typeof done?.status === "string" ? done.status : "", error: done?.error ?? null };
+        }
+      }
+      if (stopWhy) stop();
+      poke();
+    });
+    rpc.setActivity(() => armIdle());
+    rpc.setLineTooLong(() => { stopWhy = "Codex sent a line that was too long."; stop(); poke(); });
+    rpc.child.on("close", () => { poke(); stop(); });
+    armIdle();
+    try {
+      const init = await rpc.request("initialize", CODEX_CLIENT, 20_000);
+      rpc.notify("initialized", {});
+      const version = codexVersionOf(asRecord(init)?.userAgent);
+      if (!version || !codexOnSupportedLine(version)) return fail("this Codex version is not supported by the bridge.");
+      let accountResult: unknown;
+      try { accountResult = await rpc.request("account/read", { refreshToken: false }, 20_000); } catch { return fail("Codex did not confirm the ChatGPT sign-in."); }
+      const refusal = codexAccountRefusal(classifyCodexAccount(accountResult).kind);
+      if (refusal) return fail(refusal);
+      let names: string[] | null;
+      try { names = codexConfigServers(await rpc.request("config/read", { includeLayers: false }, 20_000)); } catch { names = null; }
+      if (!names) return fail("Codex's tool list could not be read.");
+      if (over()) return fail(stopWhy || "the turn was stopped.");
+      turn.helperMcpToken ??= crypto.randomBytes(24).toString("hex");
+      const helperTools = turn.tools.filter((t) => t.name !== HELPER_TOOL_NAME).map((t) => t.name);
+      const model = typeof turn.helpers[kind] === "string" && codexModelAllowed(turn.helpers[kind]) ? (turn.helpers[kind] as string) : turn.model;
+      const config = codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`);
+      let threadResult: unknown;
+      try {
+        threadResult = await rpc.request("thread/start", {
+          cwd: workDir, approvalPolicy: "never", sandbox: "read-only", developerInstructions: codexHelperInstructions(kind), config, ...(model ? { model } : {}), ephemeral: false,
+        }, 20_000);
+      } catch { return fail("the thread did not start."); }
+      const thread = parseCodexThread(threadResult);
+      if (!thread || !UUID.test(thread.id)) return fail("the thread did not start.");
+      threadId = thread.id;
+      if (thread.modelProvider !== "openai") return fail("Codex is not using its own model service.");
+      if (thread.approvalPolicy !== "never" || thread.sandboxType !== "readOnly") return fail("Codex did not start with only this chat's limits.");
+      if (stopWhy) return fail(stopWhy);
+      if (helperTools.length > 0) {
+        await waitFor(() => gilbReady || over(), 30_000);
+        if (over()) return fail(stopWhy || "the turn was stopped.");
+        if (!gilbReady) return fail("the chat's tools did not start.");
+      }
+      let servers: { name: string; tools: string[] }[] | null;
+      try { servers = parseCodexServers(await rpc.request("mcpServerStatus/list", { threadId }, 20_000)); } catch { servers = null; }
+      const why = codexServersRefusal(servers, helperTools);
+      if (why) { log(`codex helper did not start with only this chat's tools (${why})`); return fail("Codex did not start with only this chat's tools."); }
+      maxTimer = setTimeout(() => { timedOut = true; poke(); stop(); }, turnMaxMs);
+      try {
+        await rpc.request("turn/start", {
+          threadId,
+          input: [{ type: "text", text: brief, text_elements: [] }],
+          ...(model ? { model } : {}),
+          ...(turn.effort ? { effort: turn.effort } : {}),
+        }, 20_000);
+      } catch (e) { return fail(`the helper's turn did not start${e instanceof Error ? ` (${e.message})` : ""}.`.slice(0, 300)); }
+      await waitFor(() => doneBox.turn !== null || over(), turnMaxMs);
+      if (stopWhy) return fail(stopWhy);
+      if (turn.closed || turn.cancelRequested) return fail("the turn was stopped.");
+      const completed = doneBox.turn;
+      if (timedOut || !completed) return fail(timedOut ? CODEX_IDLE_MSG : "Codex stopped without an answer.");
+      if (completed.status === "completed") return sawAgent ? { text: sawFinal ? lastFinal : lastAny, isError: false } : fail("Codex gave no answer.");
+      if (completed.status === "failed") {
+        const message = asRecord(completed.error)?.message;
+        return fail(typeof message === "string" && message ? message.slice(0, 300) : "the helper's turn failed.");
+      }
+      return fail("Codex stopped without an answer.");
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (maxTimer) clearTimeout(maxTimer);
+      stop();
+      kids.delete(rpc.child);
+    }
+  }
+
   /** While the bridge updates itself (or is about to restart after it) no turn may start: its claude child would be cut off or orphaned. */
   const updating = () => isUpdateRunning() || restartPending;
   const UPDATING = { error: "The bridge is updating. Send your message again in a minute.", code: "UpdateRunning" };
@@ -13638,8 +13883,9 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (body.delegateCoding !== undefined && typeof body.delegateCoding !== "boolean") return json(res, 400, { error: BAD_REQUEST });
       if (body.model !== undefined && !codexModelAllowed(body.model)) return json(res, 400, { error: "That model is not allowed." });
       if (body.effort !== undefined && (typeof body.effort !== "string" || !(CODEX_EFFORTS as readonly string[]).includes(body.effort))) return json(res, 400, { error: "That effort is not allowed." });
-      // Helpers are Claude Code's own agents (coding, writing, reading): a Codex turn has none.
-      parsedHelpers = body.helpers === undefined ? { helpers: {} } : { error: "Helpers are only for Claude Code." };
+      // Helpers on a Codex chat turn (writing, reading): the bridge's start_helper tool runs each as a nested Codex thread. A model is a Codex model.
+      // Coding is for code turns, which Codex does not run yet (refused above); a hand-off has no helpers.
+      parsedHelpers = parseCodexHelpersWith(body, typeof body.parentTurnId === "string" && body.parentTurnId !== "", codexModelAllowed);
       if ("error" in parsedHelpers) return json(res, 400, { error: parsedHelpers.error });
     } else {
       // The model and the effort the person chose (chat and code turns); delegateCoding is for code turns only.
@@ -13728,7 +13974,9 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     const prompt = typeof body.prompt === "string" ? body.prompt : "";
     const system = typeof body.system === "string" ? body.system : "";
-    const tools: ToolSpec[] = Array.isArray(body.tools) ? body.tools.filter((t: ToolSpec) => t && typeof t.name === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(t.name)) : [];
+    const pageTools: ToolSpec[] = Array.isArray(body.tools) ? body.tools.filter((t: ToolSpec) => t && typeof t.name === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(t.name)) : [];
+    // A Codex chat turn with helpers is offered one more tool, the bridge's own; a page tool of that name is dropped so the name is the bridge's alone.
+    const tools: ToolSpec[] = engine === "codex" && !parent && hasHelpers(parsedHelpers.helpers) ? [...pageTools.filter((t) => t.name !== HELPER_TOOL_NAME), codexHelperTool(parsedHelpers.helpers)] : pageTools;
     if ((!prompt.trim() && imgCheck.images.length === 0) || !system.trim()) return json(res, 400, { error: "prompt and system are required." });
     // A top-level turn beyond the limit waits for a place (the turn queue); nothing is refused but a queue that is full. `refuse` is the one answer after
     // the wait: the response is already open, so a refusal is an `error` event; before the wait it is the plain JSON answer.
@@ -13908,6 +14156,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       turn.handoffs.clear();
       turn.closed = true;
+      stopHelpers(turn);
       for (const a of [...turn.approvals.values()]) a.settle(false, "The person did not answer."); // the page left the turn: deny what still waits
       for (const p of turn.pending.values()) p.reject(new Error("The turn ended."));
       turn.pending.clear();
@@ -16036,6 +16285,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           void stopChild(h.child);
         }
         logTurnStop("cancel", t.child?.pid);
+        stopHelpers(t);
         if (t.live) t.live.pending = []; // Stop clears what was waiting to be sent
         if (t.inputQueue) t.inputQueue.length = 0;
         void stopChild(t.child);

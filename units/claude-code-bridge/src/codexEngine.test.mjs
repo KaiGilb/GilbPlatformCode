@@ -40,6 +40,9 @@ import {
   CODEX_NOT_INSTALLED,
   CODEX_FIXED_LOOKUP_DIRS,
   codexBinOption,
+  HELPERS,
+  HELPER_TOOL_NAME,
+  MAX_HELPERS_AT_ONCE,
 } from "../bridge/bridge.mjs";
 import * as BridgeAll from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
@@ -604,6 +607,131 @@ describe("a Codex chat turn", () => {
     const web = await turn(secret, { parentTurnId: parent.turnId, web: 1, tools: [], prompt: "search" });
     expect(web.status).toBe(409);
     expect(web.json).toEqual({ error: NO_RESEARCH });
+  });
+
+  // ---- Chat.CodexConnect step 3b-3a: sub-agents (helpers) on a Codex chat turn, as the bridge's own start_helper tool (parity rule) ----
+  const HELPER_BODY = { engine: "codex", helpers: { writing: "gpt-fake-a", reading: "gpt-fake-b" } };
+  const helperCall = (...calls) => `HELPERCALLS:${Buffer.from(JSON.stringify(calls)).toString("base64")}`;
+  const FIRST_HELPER = HELPERS.writing.agent; // the first helper name a chat turn offers (coding is for code turns)
+  const startRows = () => rpcs("thread/start");
+  const gilbUrlOf = (row) => row.params.config.mcp_servers.gilb.url;
+  const mcpPost = async (url, body) => (await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 9, ...body }) })).json();
+
+  it("a Codex chat turn with helpers offers start_helper with the page's tools, the start check passes, and the model is told about the helpers", async () => {
+    // Proves: (a) the offered list is the page's tools plus start_helper and codexServersRefusal accepts it (no LIMITS error); the instructions name the tool.
+    await startBridge();
+    const live = await openTurn(secret, { ...HELPER_BODY, prompt: "WAITFOREVER", tools: [spec("probe_a")] });
+    await until(() => live.turnId && rpcs("turn/start").length === 1);
+    const status = live.events.find((e) => e[0] === "status")[1];
+    expect([...status.tools].sort()).toEqual(["probe_a", HELPER_TOOL_NAME].sort());
+    expect(live.events.some((e) => e[0] === "error")).toBe(false);
+    const instructions = startRows()[0].params.developerInstructions;
+    expect(instructions).toContain(HELPER_TOOL_NAME);
+    expect(instructions).toContain(HELPERS.writing.sentence);
+    expect(instructions).not.toContain(HELPERS.coding.sentence);
+    // No helpers asked for: no tool and no sentence (the turn is as before).
+    const plain = await openTurn(secret, { engine: "codex", prompt: "WAITFOREVER", tools: [spec("probe_a")] });
+    await until(() => plain.turnId && rpcs("turn/start").length === 2);
+    expect(plain.events.find((e) => e[0] === "status")[1].tools).toEqual(["probe_a"]);
+    expect(startRows()[1].params.developerInstructions).not.toContain(HELPER_TOOL_NAME);
+  });
+
+  it("start_helper is answered by the bridge, not relayed, and the helper runs read-only on its own Codex child with the helper's instructions and model", async () => {
+    // Proves: (b) no tool_request reaches the page; the second thread/start is read-only, approval never, the writer's instructions, the helper's Codex model; its answer is the tool text.
+    await startBridge();
+    const r = await turn(secret, { ...HELPER_BODY, prompt: helperCall({ kind: FIRST_HELPER, brief: "write-this" }), tools: [spec("probe_a")] });
+    expect(r.error).toBeUndefined();
+    expect(r.events.some((e) => e[0] === "tool_request")).toBe(false);
+    expect(JSON.parse(r.message.content)).toEqual([{ text: "write-this", isError: false }]);
+    const starts = startRows();
+    expect(starts).toHaveLength(2);
+    const [mainRow, helperRow] = starts;
+    expect(helperRow.pid).not.toBe(mainRow.pid);
+    expect(helperRow.params).toMatchObject({ sandbox: "read-only", approvalPolicy: "never", model: "gpt-fake-a" });
+    expect(helperRow.params.developerInstructions).toContain(HELPERS.writing.prompt);
+    expect(helperRow.params.developerInstructions).not.toContain("You have helpers.");
+    expect(helperRow.params.config.mcp_servers.gilb.default_tools_approval_mode).toBe("approve");
+    // The helper's child was started with the same flags as the turn's.
+    const boots = rows().filter((x) => x.event === "boot").slice(0, 2);
+    expect(boots).toHaveLength(2);
+    expect(boots[1].argv).toEqual(boots[0].argv);
+    expect(rpcs("turn/start").map((x) => x.params.input[0].text).at(-1)).toBe("write-this");
+    // The reader helper takes its own model.
+    const reader = await turn(secret, { ...HELPER_BODY, prompt: helperCall({ kind: HELPERS.reading.agent, brief: "read-this" }) });
+    expect(JSON.parse(reader.message.content)).toEqual([{ text: "read-this", isError: false }]);
+    expect(startRows().at(-1).params.model).toBe("gpt-fake-b");
+    expect(startRows().at(-1).params.developerInstructions).toContain(HELPERS.reading.prompt);
+  });
+
+  it("the helper's own tool list is the turn's tools without start_helper, and it cannot start a helper", async () => {
+    // Proves: (c) the helper's gilb server lists only the page's tools; a start_helper call there is refused; the turn's own list still has it.
+    await startBridge();
+    const live = await openTurn(secret, { ...HELPER_BODY, prompt: helperCall({ kind: FIRST_HELPER, brief: "WAITFOREVER" }), tools: [spec("probe_a")] });
+    await until(() => startRows().length === 2 && rpcs("turn/start").length === 2);
+    const [mainRow, helperRow] = startRows();
+    expect(gilbUrlOf(helperRow)).not.toBe(gilbUrlOf(mainRow));
+    const helperList = await mcpPost(gilbUrlOf(helperRow), { method: "tools/list", params: {} });
+    expect(helperList.result.tools.map((t) => t.name)).toEqual(["probe_a"]);
+    const nested = await mcpPost(gilbUrlOf(helperRow), { method: "tools/call", params: { name: HELPER_TOOL_NAME, arguments: { kind: FIRST_HELPER, brief: "again" } } });
+    expect(nested.error.message).toContain("Unknown tool");
+    const mainList = await mcpPost(gilbUrlOf(mainRow), { method: "tools/list", params: {} });
+    expect(mainList.result.tools.map((t) => t.name).sort()).toEqual(["probe_a", HELPER_TOOL_NAME].sort());
+    expect(startRows()).toHaveLength(2);
+    expect(live.events.some((e) => e[0] === "tool_request")).toBe(false);
+    live.close();
+  });
+
+  it("a helper that fails answers the model with an error text, and the turn finishes normally", async () => {
+    // Proves: (d) a failed helper turn becomes isError text; the parent is not stopped and sends its message, no error event.
+    await startBridge();
+    const r = await turn(secret, { ...HELPER_BODY, prompt: helperCall({ kind: FIRST_HELPER, brief: "FAILTURN" }, { kind: "nobody", brief: "x" }, { kind: FIRST_HELPER, brief: "  " }) });
+    expect(r.error).toBeUndefined();
+    const texts = JSON.parse(r.message.content);
+    expect(texts[0]).toEqual({ text: `The ${FIRST_HELPER} helper could not finish: the model broke badly`, isError: true });
+    expect(texts[1].isError).toBe(true);
+    expect(texts[1].text).toContain(`Use kind: ${HELPERS.writing.agent} or ${HELPERS.reading.agent}`);
+    expect(texts[2]).toEqual({ text: "The helper needs a brief: the task, with everything it needs.", isError: true });
+  });
+
+  it("more helpers at once than the cap: the extra call is refused with a clear sentence and the others answer", async () => {
+    // Proves: (e) MAX_HELPERS_AT_ONCE (4) run; the fifth gets the "Too many helpers" sentence; four helper threads were started.
+    await startBridge();
+    expect(MAX_HELPERS_AT_ONCE).toBe(4);
+    const calls = [1, 2, 3, 4, 5].map((n) => ({ kind: FIRST_HELPER, brief: `SLOW-${n}` }));
+    const r = await turn(secret, { ...HELPER_BODY, prompt: helperCall(...calls) });
+    expect(r.error).toBeUndefined();
+    const texts = JSON.parse(r.message.content);
+    const refused = texts.filter((t) => t.isError);
+    expect(refused).toEqual([{ text: "Too many helpers are running for this turn at once (4). Wait for one to answer, then start it again.", isError: true }]);
+    expect(texts.filter((t) => !t.isError)).toHaveLength(4);
+    expect(startRows()).toHaveLength(5); // the turn and four helpers
+  });
+
+  it("stopping the turn stops a running helper's Codex child", async () => {
+    // Proves: (f) POST /v1/turn/cancel ends the helper's own process, not only the turn's.
+    await startBridge();
+    const live = await openTurn(secret, { ...HELPER_BODY, prompt: helperCall({ kind: FIRST_HELPER, brief: "WAITFOREVER" }) });
+    await until(() => live.turnId && startRows().length === 2 && rpcs("turn/start").length === 2);
+    const helperPid = startRows()[1].pid;
+    expect(alive(helperPid)).toBe(true);
+    expect((await api(secret, "/v1/turn/cancel", { turnId: live.turnId })).json).toEqual({ cancelled: true });
+    await until(() => rows().some((x) => x.event === "sigterm" && x.pid === helperPid));
+    await until(() => !alive(helperPid));
+  });
+
+  it("helpers on a Codex turn: coding, a Claude model, a hand-off and delegateCoding are refused; a code turn is still refused", async () => {
+    // Proves: (7) the refusals that stay; nothing starts for any of them.
+    await startBridge();
+    const refuse = async (extra) => (await turn(secret, { engine: "codex", ...extra }));
+    expect((await refuse({ helpers: { coding: "gpt-fake-a" } })).json).toEqual({ error: "helpers.coding is only for code turns." });
+    expect((await refuse({ helpers: { writing: "claude-sonnet-5" } })).json).toEqual({ error: "That model is not allowed." });
+    expect((await refuse({ helpers: { speaking: "gpt-fake-a" } })).json).toEqual({ error: "helpers must be an object with coding, writing and reading." });
+    expect((await refuse({ delegateCoding: true })).json).toEqual({ error: "delegateCoding is only for Claude Code." });
+    expect((await refuse({ mode: "code", helpers: { writing: "gpt-fake-a" } })).json).toMatchObject({ code: "EngineNoCodeTurns" });
+    const parent = await openTurn(secret, { engine: "codex", prompt: "WAITFOREVER" });
+    await until(() => parent.turnId && rpcs("turn/start").length === 1);
+    expect((await turn(secret, { parentTurnId: parent.turnId, prompt: "x", helpers: { writing: "gpt-fake-a" } })).json).toEqual({ error: "Helpers are only for chat and code turns." });
+    expect(rpcs("turn/start")).toHaveLength(1);
   });
 
   it("cancelling a turn that waits ends the child and says the turn was cancelled", async () => {

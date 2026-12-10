@@ -25,6 +25,7 @@
  * item/completed), UPDATEDSHELL (only as item/updated), NOANSWER (turn/completed with no agentMessage),
  * WIDE (the long answer), BIGLINE (the long line, then an answer the bridge must not show),
  * GRANDKIDS (starts three grandchildren: a plain one, one in the background through sh and nohup, and one in its own session; logs their pids; then waits, or with GRANDKIDS-OK answers, or with GRANDKIDS-EXIT ends itself 1500 ms later and leaves them running; the word SETPGID adds a fourth helper in a new process group of the same session, and BEAT sends a status line every 40 ms),
+ * HELPERCALLS:<base64 JSON array> (calls the gilb tool start_helper once per array item, all at the same time, with the item as its arguments, then answers with the JSON array of the texts it got back; also logs the tool names it saw as event "helper-tools"), SLOW (a prompt that holds its answer 800 ms, so helper calls overlap),
  * TOOLTHENFAIL (one tool call, then a failed turn), ITEMS:<base64 JSON array of notifications> (written as given, then an answer), ACCTUPDATE (an account/updated notice with authMode FAKE_CODEX_ACCT_MODE, then an answer).
  */
 import fs from "node:fs";
@@ -265,6 +266,29 @@ function writeBigLine() {
 }
 
 async function runScenario(prompt, threadId, turnId) {
+  // Guess: a model that calls the bridge's start_helper tool several times at once (the arguments come from the prompt) and then answers with what the tool said.
+  // Checked first, because the base64 text could spell another prompt word.
+  const helperCalls = /^HELPERCALLS:([A-Za-z0-9+/=]+)/.exec(prompt);
+  if (helperCalls) {
+    const url = thread?.gilbUrl;
+    log({ event: "helper-tools", tools: thread?.gilbTools ?? [] });
+    const texts = await Promise.all(JSON.parse(Buffer.from(helperCalls[1], "base64").toString()).map(async (args, i) => {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 100 + i, method: "tools/call", params: { name: "start_helper", arguments: args } }),
+      });
+      const body = await res.json();
+      return { text: body?.result?.content?.[0]?.text ?? body?.error?.message ?? "no text", isError: body?.result?.isError === true };
+    }));
+    finishTurn(threadId, turnId, JSON.stringify(texts), "final_answer");
+    return;
+  }
+  if (prompt.includes("SLOW")) {
+    await new Promise((r) => setTimeout(r, 800));
+    finishTurn(threadId, turnId, prompt, "final_answer");
+    return;
+  }
   // Guess: nothing after the turn/start answer. SILENT is the same wait as WAITFOREVER.
   if (prompt.includes("WAITFOREVER") || prompt.includes("SILENT")) return;
   if (prompt.includes("TICK")) {
