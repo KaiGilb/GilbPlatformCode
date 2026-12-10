@@ -66,10 +66,15 @@ import { RENDER_PDF_TOOL, renderPdf, renderPdfDescription, renderPdfSchema } fro
 import { APPLE_RUN_GRANT, APPLE_RUN_TOOL, appleRunDescription, appleRunSchema, runAppleApp } from "./appleRun.js";
 import { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX } from "./researchWeb.js";
 import type { OpenPageDeps, ResearchBrief } from "./researchWeb.js";
+import { CODEX_WEB_SERVER, CODEX_DISABLE_FEATURES, CODEX_WEB_VERSION_PREFIX, codexWebExecArgs, codexWebHookCommand, codexWebHookDecision, codexWebHookMain, codexWebReader, codexWebVersionOk, codexWebFeaturesOk, codexWebArgsFrom, codexExecArgs, codexOwnSetupFiles, codexResearchOwnSetupRefusal, codexStoredAuthMode, codexStoredApiKey, parseCodexFeatureNames, readHookLog, tomlString, tomlStringArray } from "./codexWeb.js";
+import type { HookLogRecord, HopProgress } from "./codexWeb.js";
 import { createNonceCache, relayWindowCheck, relayProof, releaseFor } from "./releaseAuthority.js";
 import type { ReleasePairing, ReleaseReq, ReleaseResult, ReleaseWho } from "./releaseAuthority.js";
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 // research hand-off logic (src/researchWeb.ts): re-exported for the tests
+// Codex research hop (src/codexWeb.ts, copied from the connector's C4): re-exported for the tests
+export { CODEX_WEB_SERVER, CODEX_DISABLE_FEATURES, CODEX_WEB_VERSION_PREFIX, codexWebExecArgs, codexWebHookCommand, codexWebHookDecision, codexWebHookMain, codexWebReader, codexWebVersionOk, codexWebFeaturesOk, codexWebArgsFrom, codexExecArgs, codexOwnSetupFiles, codexResearchOwnSetupRefusal, codexStoredAuthMode, codexStoredApiKey, parseCodexFeatureNames, readHookLog, tomlString, tomlStringArray };
+export type { HookLogRecord };
 export { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX };
 export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, TOOL_GRANTS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
 
@@ -212,6 +217,8 @@ interface WebRun {
   refused: boolean;
   /** The one findings message was sent. */
   answered: boolean;
+  /** Codex hop only: the PreToolUse hook's log, and the ids of the calls that were already paid for. No guard on a Codex hop means no call is served. */
+  codexGuard?: { hookLog: string; used: Set<string> };
 }
 /** The state of a live code turn (see TurnLog): its numbered events, the responses that are reading them now, and what the CLI said about background work. */
 interface LiveState {
@@ -259,7 +266,7 @@ interface ToolContext { principal: string; fields: { turnId: string; contentVaul
 export type WebScope = "once" | "turn";
 export const WEB_SCOPES: WebScope[] = ["once", "turn"];
 /** A JSON-RPC message from the local claude process. */
-interface McpMsg { id?: unknown; method?: string; params?: { _meta?: { progressToken?: unknown }; protocolVersion?: string; name?: unknown; arguments?: unknown; requestId?: unknown } }
+interface McpMsg { id?: unknown; method?: string; params?: { _meta?: { progressToken?: unknown; callId?: unknown }; protocolVersion?: string; name?: unknown; arguments?: unknown; requestId?: unknown } }
 /** One line of claude's stream-json output (only the fields read here). */
 interface ClaudeEvent {
   type?: string;
@@ -11820,7 +11827,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (turn.web && method === "tools/call") {
       const webName = params?.name;
       if (webName !== OPEN_PAGE_TOOL.name && webName !== SAVE_FINDINGS_TOOL.name) return Promise.resolve(bad(-32602, `Unknown tool ${String(webName)}`));
-      return webToolCall(turn, turn.web, webName, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
+      return webToolCall(turn, turn.web, webName, params?.arguments, params).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
     }
     // Every code turn has the bridge's approval tool: a folder turn's WebFetch is asked in both approval settings, Windows files-only too (0.5.5).
     // The plan-web approval tool is Claude Code's permission prompt tool; a Codex turn lists only the chat's own tools, which the start check compares.
@@ -12007,8 +12014,8 @@ export function createBridge(opts: BridgeOptions = {}) {
    * (hidden characters, over a cap: it is never cut); a person who says no or does not answer. The person is asked with scope "once" only.
    */
   async function researchGate(turn: Turn, args: unknown): Promise<{ brief: ResearchBrief } | { error: string }> {
-    // A Codex turn has no research hop yet (the web hop is a Claude Code search; the 409 below says the same). Refused here, before any question is put to the person.
-    if (researchOff || turn.code || turn.parent || turn.live || turn.engine === "codex") return { error: RESEARCH_NOT_AVAILABLE };
+    // A Codex chat turn asks the same question and, on a yes, runs a Codex hop (runCodexWeb). Refused here, before any question is put to the person: research off, a code turn, a nested turn, a live turn.
+    if (researchOff || turn.code || turn.parent || turn.live) return { error: RESEARCH_NOT_AVAILABLE };
     const parsed = parseBriefArgs(args);
     if ("error" in parsed) return { error: parsed.error };
     const brief = parsed.brief;
@@ -12049,9 +12056,35 @@ export function createBridge(opts: BridgeOptions = {}) {
     });
   }
 
+  /**
+   * The connector's guardRefusal for a Codex hop (C4): with the hop's hook log, the call must carry params._meta.callId, and the log must hold an allow record with exactly that id and this
+   * tool's name. Each id pays once, for either tool. No id, another id, a deny record, the other tool's record, an unreadable log, a hop with no guard at all: the call is refused before anything is opened or saved.
+   */
+  function codexWebGuardRefusal(web: WebRun, tool: string, params: unknown): ToolResult | undefined {
+    const refuse = (): ToolResult => ({ text: "This call was not allowed by the research guard, so nothing was done.", isError: true });
+    const guard = web.codexGuard;
+    if (!guard) return refuse();
+    const meta = isRec(params) && isRec(params._meta) ? params._meta : undefined;
+    const raw = meta?.callId;
+    if (typeof raw !== "string" || raw === "") return refuse();
+    // The hook wrote the id with line breaks as spaces, cut to 120 characters (codexWebHookDecision).
+    const id = raw.replace(/[\r\n]/g, " ").slice(0, 120);
+    if (guard.used.has(id)) return refuse();
+    const name = `mcp__${CODEX_WEB_SERVER}__${tool}`;
+    const rows = readHookLog(guard.hookLog);
+    if (rows === null || !rows.some((row) => row.allow && row.name === name && row.id === id)) return refuse();
+    guard.used.add(id);
+    return undefined;
+  }
+
   /** The two tools the bridge serves on a web turn's MCP server. Each call counts against the turn's tool budget and is shown as activity. */
-  async function webToolCall(turn: Turn, web: WebRun, name: string, args: unknown): Promise<ToolResult> {
+  async function webToolCall(turn: Turn, web: WebRun, name: string, args: unknown, params?: unknown): Promise<ToolResult> {
     if (turn.closed) return { text: "The turn ended.", isError: true };
+    // A Codex hop: the call must carry the id Codex gives it (params._meta.callId, which is the hook's tool_use_id) and the guard's log must hold an allow record for it. A Claude hop is not asked.
+    if (turn.engine === "codex") {
+      const refusal = codexWebGuardRefusal(web, name, params);
+      if (refusal) return refusal;
+    }
     if (!spendToolCall(turn)) return { text: BUDGET_MSG, isError: true };
     if (name === OPEN_PAGE_TOOL.name) {
       const url = isRec(args) && Object.keys(args).every((k) => k === "url") && typeof args.url === "string" ? args.url : undefined;
@@ -13388,6 +13421,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       // A Codex that is not ready says false for all three.
       models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady, images: codexReady, delegateCoding: codexReady,
       approvals: ["session"],
+      // A research hop on Codex (one `codex exec`, see runCodexWeb) needs a ready Codex on the 0.174 line, and research not switched off (--no-web). `supported` is exactly "Codex 0.174.x".
+      research: codexReady && !researchOff && typeof c?.version === "string" && c.version.startsWith(CODEX_WEB_VERSION_PREFIX),
     };
     if (codexWanted && codexChecking) codex.checking = true;
     // No binary was asked for: the same sentence as a missing install, and no probe is ever started.
@@ -13769,6 +13804,199 @@ export function createBridge(opts: BridgeOptions = {}) {
     });
   }
 
+  // ---- engine: codex, the research hop (Chat.CodexConnect step 4, W1a) ----
+  // A Codex chat turn's ask_agent_research runs ONE `codex exec --json` process per hop, started the connector's way (C4, src/codexWeb.ts): the trust-bypass flag, web_search="cached",
+  // the isolation flags, a PreToolUse hook (onFailure="block") that allows only a web search and this hop's two tools, and a fresh temp folder per hop. The stream is checked against the
+  // hook's own log (codexWebReader); open_page and save_findings need an allow record for their call id (webToolCall). It never shares a process with the chat turn.
+  const CODEX_WEB_DOCTOR_FAILED = "Could not run codex doctor, so the hand-off was stopped.";
+  const CODEX_WEB_NOT_CHATGPT = "Codex is not signed in with ChatGPT, so the hand-off was stopped. Run: codex login and choose Sign in with ChatGPT.";
+  const CODEX_WEB_FEATURES_UNKNOWN = "This Codex version's feature list is not one the bridge knows, so the hand-off was stopped.";
+  const CODEX_WEB_NO_FEATURES = "Could not read Codex's feature list, so the hand-off was stopped.";
+  /** The model named in a hop's findings message when the hop did not name one: `codex exec --json` does not report it. */
+  const CODEX_WEB_MODEL_LABEL = "codex";
+
+  /** Runs a short Codex command (doctor, features list) to the end: its stdout, or null when it fails, times out, or the turn is stopped (the turn's own child, so Stop ends it). */
+  function captureCodex(turn: Turn, launch: { command: string; prefix: string[] }, args: string[], cenv: NodeJS.ProcessEnv, timeoutMs: number): Promise<string | null> {
+    return new Promise((resolve) => {
+      let out = "";
+      let done = false;
+      let child!: ChildProcess;
+      const timer = setTimeout(() => { void stopCodexProcess(child, codexKillOpts()); end(null); }, timeoutMs);
+      timer.unref();
+      function end(value: string | null): void {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (turn.child === child) turn.child = null;
+        resolve(value);
+      }
+      try {
+        child = spawn(launch.command, [...launch.prefix, ...args], { cwd: workDir, env: cenv, stdio: ["ignore", "pipe", "ignore"], windowsHide: true, ...(process.platform !== "win32" ? { detached: true } : {}) });
+      } catch {
+        end(null);
+        return;
+      }
+      (child as unknown as Record<symbol, true>)[CODEX_CHILD] = true;
+      if (process.platform !== "win32" && child.pid !== undefined) (child as unknown as Record<symbol, number>)[GROUP_LEADER] = child.pid;
+      watchCodex(child);
+      turn.child = child;
+      child.stdout?.on("data", (chunk: Buffer | string) => { if (out.length < 4_000_000) out += chunk; });
+      child.on("error", () => end(null));
+      child.on("close", (code) => end(code === 0 && !turn.closed && !turn.cancelRequested ? out : null));
+    });
+  }
+
+  /**
+   * One research hop of a Codex chat turn. Resolves the same shape as {@link runClaude}: a hop that never started, or was stopped by the guard, is an error the page shows
+   * (`model` empty or `bridgeRefused`); otherwise the answer is the findings the bridge holds (the run's own text is never used), whether Codex ended, failed or was stopped.
+   */
+  function runCodexWeb(turn: Turn, mode: ClaudeMode, prompt: string): Promise<RunClaudeOut> {
+    const sid = mode.sessionId;
+    const refused = (error: string): RunClaudeOut => ({ error, sessionId: sid, model: "", bridgeRefused: true });
+    const web = turn.web;
+    if (!web) return Promise.resolve(refused(RESEARCH_NOT_AVAILABLE));
+    const launch = getCodexLaunch();
+    if (!launch.ok) return Promise.resolve(refused(launch.reason));
+    const platformName = opts.platformOpts?.platform ?? process.platform;
+    return (async (): Promise<RunClaudeOut> => {
+      // Nothing of the person's own Codex setup may load into this run; Codex has no switch for hooks.json (a global AGENTS.md is allowed, see codexResearchOwnSetupRefusal).
+      const ownSetup = codexResearchOwnSetupRefusal(env, platformName);
+      if (ownSetup !== undefined) return refused(ownSetup);
+      const cenv = codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv);
+      // The checks before any run (the connector's codexPreflight): a stored ChatGPT sign-in (doctor), the version, a feature list the bridge can read.
+      const doctor = await captureCodex(turn, launch, ["doctor", "--json"], cenv, 60 * 1000);
+      if (turn.closed || turn.cancelRequested) return refused("The turn was cancelled.");
+      if (doctor === null) return refused(CODEX_WEB_DOCTOR_FAILED);
+      let version: unknown;
+      let signedIn = false;
+      try {
+        const json = JSON.parse(doctor) as { codexVersion?: unknown } | null;
+        // Only an absent field, false, or the string "false" (Codex 0.167 reports strings) passes: anything else is refused.
+        const key = codexStoredApiKey(json);
+        const apiKeyOk = key === undefined || key === false || (typeof key === "string" && key.trim().toLowerCase() === "false");
+        signedIn = codexStoredAuthMode(json) === "chatgpt" && apiKeyOk;
+        version = json?.codexVersion;
+      } catch {
+        return refused(CODEX_WEB_DOCTOR_FAILED);
+      }
+      if (!signedIn) return refused(CODEX_WEB_NOT_CHATGPT);
+      if (!codexWebVersionOk(version)) {
+        const has = typeof version === "string" && version !== "" ? version.slice(0, 40).replace(/[\r\n]/g, " ") : "an unknown version";
+        return refused(`Research on Codex needs Codex 0.174 (this computer has ${has}). Update Codex, or use Claude Code for research.`);
+      }
+      const listed = await captureCodex(turn, launch, ["features", "list"], cenv, 30 * 1000);
+      if (turn.closed || turn.cancelRequested) return refused("The turn was cancelled.");
+      if (listed === null) return refused(CODEX_WEB_NO_FEATURES);
+      const names = parseCodexFeatureNames(listed);
+      if (!codexWebFeaturesOk(names)) return refused(CODEX_WEB_FEATURES_UNKNOWN);
+      // A fresh folder for this hop only: the guard's log, the instructions. Removed when the hop is over.
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gilb-hop-"));
+      try {
+        const hookLog = path.join(dir, "hook.jsonl");
+        fs.writeFileSync(hookLog, "", { mode: 0o600 }); // the guard's log exists, empty and private, before Codex starts
+        const instructionsPath = path.join(dir, "instructions.md");
+        fs.writeFileSync(instructionsPath, turn.system, { mode: 0o600 });
+        web.codexGuard = { hookLog, used: new Set<string>() };
+        const disable = CODEX_DISABLE_FEATURES.filter((name) => names.includes(name));
+        const hookCommand = codexWebHookCommand(process.execPath, updateFile(), hookLog, platformName);
+        const mcpUrl = `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`;
+        const args = [...launch.prefix, ...codexWebExecArgs({ dir, instructionsPath, mcpUrl, disable, hookCommand, ...(turn.model ? { model: turn.model } : {}) })];
+        return await new Promise<RunClaudeOut>((resolve) => {
+          let child: ChildProcess;
+          try {
+            child = spawn(launch.command, args, { cwd: dir, env: cenv, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, ...(process.platform !== "win32" ? { detached: true } : {}) });
+          } catch (e) {
+            resolve({ error: `Could not start Codex: ${(e as ErrLike)?.message ?? String(e)}`.slice(0, 500), sessionId: sid, model: "" });
+            return;
+          }
+          (child as unknown as Record<symbol, true>)[CODEX_CHILD] = true;
+          if (process.platform !== "win32" && child.pid !== undefined) (child as unknown as Record<symbol, number>)[GROUP_LEADER] = child.pid;
+          watchCodexTree(child);
+          watchCodex(child);
+          turn.child = child;
+          const kill = () => { void stopChild(child); };
+          const onAddress = (address: string) => {
+            if (web.addresses.length >= WEB_ADDRESSES_MAX || web.addresses.includes(address)) return;
+            web.addresses.push(address);
+            for (const wake of [...web.waiters]) wake();
+          };
+          const reader = codexWebReader(onAddress, hookLog, turn.id);
+          const progress: HopProgress = { lastText: "", toolCalls: [] };
+          let buf = "";
+          let stderr = "";
+          let sawThread = false;
+          let tooLong = false;
+          let settled = false;
+          const handleLine = (line: string) => {
+            let raw: unknown;
+            try { raw = JSON.parse(line); } catch { return; }
+            if (!isRec(raw)) return;
+            if (raw.type === "thread.started") sawThread = true;
+            reader.onEvent(raw, progress, kill);
+            if (reader.stopped?.()) return;
+            // A web search the guard allowed is shown and counted against the turn's tool budget, like a Claude hop's WebSearch; a spent budget ends the hop with what it saved.
+            if (raw.type === "item.completed" && isRec(raw.item) && raw.item.type === "web_search") {
+              const query = typeof raw.item.query === "string" ? raw.item.query : "";
+              const shown = cap(showCommand(query) || "WebSearch");
+              noteActivity(turn, shown, false);
+              turn.send("activity", { tool: "WebSearch", summary: shown });
+              if (!spendToolCall(turn)) kill();
+            }
+          };
+          const drain = () => {
+            let i;
+            while ((i = buf.indexOf("\n")) >= 0) {
+              const line = buf.slice(0, i).trim();
+              buf = buf.slice(i + 1);
+              if (line) handleLine(line);
+            }
+            if (buf.length > CODEX_LINE_MAX && !tooLong) { tooLong = true; kill(); }
+          };
+          child.stdout?.setEncoding("utf8");
+          child.stdout?.on("data", (d: string) => { if (tooLong) return; buf += d; drain(); });
+          child.stderr?.setEncoding("utf8");
+          child.stderr?.on("data", (d: string) => { stderr = (stderr + d).slice(-8000); });
+          child.stdin?.on("error", () => {});
+          child.on("error", (e) => {
+            if (settled) return;
+            settled = true;
+            if (turn.child === child) turn.child = null;
+            resolve({ error: `Could not start Codex: ${e.message}`.slice(0, 500), sessionId: sid, model: "" });
+          });
+          child.on("close", () => {
+            if (settled) return;
+            settled = true;
+            if (turn.child === child) turn.child = null;
+            // A last line with no line break is still one event.
+            if (buf.trim() && !tooLong) { const last = buf.trim(); buf = ""; handleLine(last); }
+            const outcome = reader.outcome(stderr);
+            if (reader.stopped?.() || tooLong) {
+              web.refused = true;
+              const why = "error" in outcome ? outcome.error : CODEX_LINE_TURN;
+              log(`research run ${turn.id.slice(0, 40)} on Codex stopped: ${cleanForLog(why).slice(0, 200)}`);
+              resolve({ error: tooLong && !reader.stopped?.() ? CODEX_LINE_TURN : why, sessionId: sid, model: "", bridgeRefused: true });
+              return;
+            }
+            // Codex never said it had a thread: it did not start (or died at once). Nothing was searched.
+            if (!sawThread) {
+              resolve({ error: `Could not start Codex: ${stderrTail(stderr) || "codex exec ended at once"}`.slice(0, 500), sessionId: sid, model: "" });
+              return;
+            }
+            // The answer is the findings, whether Codex ended, failed, ran out of rounds or was stopped by the time limit.
+            resolve({ sessionId: sid, model: turn.model || CODEX_WEB_MODEL_LABEL });
+          });
+          // The brief and the time limit, as the connector feeds them: on stdin, the system text in the instructions file.
+          child.stdin?.end(prompt);
+        });
+      } finally {
+        // The folder goes when the hop is over; a process that is still being stopped is waited for first, so it cannot write into a folder that is gone.
+        const left = turn.child;
+        if (left && (left as unknown as Record<symbol, true | undefined>)[CODEX_CHILD]) { try { await stopCodexProcess(left, codexKillOpts()); } catch { /* already gone */ } }
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* left for the next sweep of the temp folder */ }
+      }
+    })();
+  }
+
   /** Ends every helper child of a Codex chat turn (the turn ended, was stopped, or its Codex child went away). */
   function stopHelpers(turn: Turn) {
     for (const c of [...(turn.helperKids ?? [])]) void stopChild(c);
@@ -14008,8 +14236,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     let parsedHelpers: { helpers: HelperMap } | { error: string };
     if (engine === "codex") {
       // Codex checks, in this order, after the shape checks and before any child. Claude's model list does not apply here.
-      // The research web turn runs a Claude Code search, so it is not available on a Codex turn.
-      if (isWeb) return json(res, 409, { error: RESEARCH_NOT_AVAILABLE });
+      // The research web turn of a Codex parent runs one `codex exec` (runCodexWeb); the parent checks further down are the same as for Claude.
       // A Codex code turn runs in the chosen folder (workspace-write). With no folder it is refused further down by the same sentence a Claude code turn gets (NO_WORKSPACE, or the switched-off sentence).
       if (body.delegateCoding === true && body.mode !== "code") return json(res, 400, { error: "delegateCoding is only for Claude Code." });
       if (body.delegateCoding !== undefined && typeof body.delegateCoding !== "boolean") return json(res, 400, { error: BAD_REQUEST });
@@ -14268,7 +14495,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         content: JSON.stringify(findingsForChat("Agent.Research", w.slot.last, w.store)),
         model: model || turn.model,
         ...(turn.effort ? { effort: turn.effort } : {}),
-        payer: "person-claude-code",
+        payer: turn.engine === "codex" ? "person-codex" : "person-claude-code",
       });
     };
     // A hand-off is stopped by the bridge after HOP_MAX_MS, whatever the page does. A research web turn has its own limit (the connector's 15 minutes) and still answers what it saved.
@@ -14520,7 +14747,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       const webLimit = turn.web ? webTimeLimitParagraph(webMaxMs) : "";
       // The Codex result's session id is the thread Codex returned, not the id we made up.
       // Claude still retries any failed resume. Codex retries only when thread/resume itself was refused.
-      const run = (m: ClaudeMode, text: string, onRes?: typeof onResult) => (turn.engine === "codex" ? runCodex(turn, m, text) : runClaude(turn, m, text, onRes));
+      const run = (m: ClaudeMode, text: string, onRes?: typeof onResult) => (turn.engine === "codex" ? (turn.web ? runCodexWeb(turn, m, text) : runCodex(turn, m, text)) : runClaude(turn, m, text, onRes));
       let sessionId = resumeId || crypto.randomUUID();
       try {
         await saveOutside();
@@ -17775,6 +18002,12 @@ export function stableNodePath(t: { named?: string | null; execPath?: string; re
 // ---- command line ----------------------------------------------------------------------------------------------------
 async function main() {
   const argv = process.argv.slice(2);
+  // The Codex research hop's PreToolUse hook is this file started as `node bridge.mjs --codex-web-hook <log>` (Codex runs the command line). It decides one call, writes one line to the log
+  // and exits. It comes before everything else: no server, no state, no sign-in, no network, and no other option is read.
+  if (argv[0] === "--codex-web-hook") {
+    await codexWebHookMain(argv[1]);
+    return;
+  }
   // --selftest comes before anything else: the update checks the new file with it. It opens no port, reads no state, starts nothing.
   if (argv.includes("--selftest")) {
     console.log(`build ${BRIDGE_BUILD}`);

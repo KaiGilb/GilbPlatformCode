@@ -548,7 +548,6 @@ describe("a Codex chat turn", () => {
   // ---- Chat.CodexConnect step 3b-1: the real hand-off shapes on Codex, and the research gap (parity rule: Codex runs the same hand-offs as Claude Code) ----
   const spec = (name) => ({ name, description: "d", inputSchema: { type: "object", properties: {} } });
   const HOP_TOOLS = [spec("probe_hop_a"), spec("probe_hop_b")];
-  const NO_RESEARCH = "Research is not available in this chat.";
   /** A Codex parent whose one tool is a hand-off tool; the stand-in calls it, and the call waits for the page. Returns the parent and the relayed call. */
   async function parentAsking(handoffTool) {
     const parent = await openTurn(secret, { engine: "codex", prompt: "CALLTOOL", tools: [spec(handoffTool)] });
@@ -608,18 +607,23 @@ describe("a Codex chat turn", () => {
     expect(rpcs("turn/start")).toHaveLength(2);
   });
 
-  it("a research request on a Codex turn is refused at once: no approval card, and the web hop is 409", async () => {
-    // Proves: researchGate refuses a Codex parent before the person is asked (no approval_request, no tool_request), and a web hop under it is 409 with the same sentence.
+  it("a research request on a Codex turn asks the person like a Claude turn (W1a); a no ends it with the Claude sentence; a web hop with no research call waiting is 409", async () => {
+    // Proves: researchGate no longer refuses a Codex parent. The card is asked (approval_request) and a no answers "The person did not allow this search." with nothing relayed.
+    // A web hop under a Codex parent that has no approved research call waiting is refused with the same "no longer waiting" sentence a Claude parent gets.
     await startBridge();
-    const asked = await openTurn(secret, { engine: "codex", prompt: "CALLTOOL", tools: [spec("ask_agent_research")] });
+    const asked = await openTurn(secret, { engine: "codex", prompt: "RESEARCHCALL", tools: [spec("ask_agent_research")] });
+    await until(() => asked.events.some((e) => e[0] === "approval_request"));
+    const card = asked.events.find((e) => e[0] === "approval_request")[1];
+    expect(card.tool).toBe("ask_agent_research");
+    expect((await api(secret, "/v1/approval", { turnId: asked.turnId, id: card.id, allow: false })).status).toBe(200);
     await until(() => asked.events.some((e) => e[0] === "message" || e[0] === "error"));
-    expect(asked.events.find((e) => e[0] === "message")[1].content).toBe(NO_RESEARCH);
-    expect(asked.events.some((e) => e[0] === "approval_request" || e[0] === "tool_request")).toBe(false);
+    expect(asked.events.find((e) => e[0] === "message")[1].content).toBe("The person did not allow this search.");
+    expect(asked.events.some((e) => e[0] === "tool_request")).toBe(false);
     const parent = await openTurn(secret, { engine: "codex", prompt: "WAITFOREVER" });
     await until(() => parent.turnId && rpcs("turn/start").some((r) => r.params.input?.[0]?.text === "WAITFOREVER"));
     const web = await turn(secret, { parentTurnId: parent.turnId, web: 1, tools: [], prompt: "search" });
     expect(web.status).toBe(409);
-    expect(web.json).toEqual({ error: NO_RESEARCH });
+    expect(web.json).toEqual({ error: "The call that asked for this hand-off is no longer waiting." });
   });
 
   // ---- Chat.CodexConnect step 3b-3a: sub-agents (helpers) on a Codex chat turn, as the bridge's own start_helper tool (parity rule) ----
@@ -850,7 +854,7 @@ describe("a bridge that was not given a Codex binary", () => {
     const codexOf = (body) => body.engines.find((e) => e.id === "codex");
     const want = {
       id: "codex", name: "Codex", installed: false, version: null, supported: false, account: "unknown", ready: false,
-      billing: "chatgpt-subscription", models: [], efforts: [...CODEX_EFFORTS], codeTurns: false, images: false, delegateCoding: false, approvals: ["session"],
+      billing: "chatgpt-subscription", models: [], efforts: [...CODEX_EFFORTS], codeTurns: false, images: false, delegateCoding: false, approvals: ["session"], research: false,
       reason: CODEX_NOT_INSTALLED,
     };
     expect(codexOf(await hello())).toEqual(want);

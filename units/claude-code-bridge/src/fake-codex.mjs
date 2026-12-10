@@ -48,6 +48,14 @@ process.on("SIGTERM", () => {
   process.exit(143);
 });
 
+// `doctor`, `features` and `exec` are the research hop's commands (the bridge starts `codex exec` for a Codex chat turn's research, as the connector does). They live in fake-codex-exec.mjs;
+// the app-server below is not started for them.
+const EXEC_MODE = ["doctor", "features", "exec"].includes(argv[0]);
+if (EXEC_MODE) {
+  const { runExecMode } = await import("./fake-codex-exec.mjs");
+  runExecMode({ argv, log });
+}
+
 // Guess: the config the person's CODEX_HOME/config.toml and the `-c key=value` arguments give. Real Codex was not measured to read them this way.
 // Only the two base URLs and `notify` (an array of strings, written as JSON) are read. A later -c wins over the file. The value is TOML, so a quoted string loses its quotes.
 function effectiveConfig() {
@@ -481,6 +489,26 @@ async function runScenario(prompt, threadId, turnId) {
     finishTurn(threadId, turnId, "no-phase-text");
     return;
   }
+  // Guess: a model that asks for research (the page's ask_agent_research tool) with a brief from the prompt (RESEARCHCALL:<base64 JSON>, or the default brief), waits for the answer, and answers with the tool's text.
+  const researchCall = /^RESEARCHCALL(?::([A-Za-z0-9+/=]+))?/.exec(prompt);
+  if (researchCall) {
+    const brief = researchCall[1] ? JSON.parse(Buffer.from(researchCall[1], "base64").toString()) : { question: "What are typical lead times for solar panel imports into Norway?", purpose: "General background for a planning note" };
+    const url = thread?.gilbUrl;
+    note("item/started", { threadId, turnId, item: { type: "mcpToolCall", server: "gilb", tool: "ask_agent_research", status: "inProgress" } });
+    let text = "no tool";
+    if (url) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "ask_agent_research", arguments: brief } }),
+      });
+      const body = await res.json();
+      text = body?.result?.content?.[0]?.text ?? "no text";
+    }
+    note("item/completed", { threadId, turnId, item: { type: "mcpToolCall", server: "gilb", tool: "ask_agent_research", status: "completed" } });
+    finishTurn(threadId, turnId, text, "final_answer");
+    return;
+  }
   if (prompt.includes("CALLTOOL") || prompt.includes("TOOLTHENFAIL")) {
     const name = thread?.gilbTools?.[0];
     const url = thread?.gilbUrl;
@@ -588,8 +616,8 @@ async function onRequest(id, method, params) {
   respondError(id, -32601, "not implemented");
 }
 
-const rl = readline.createInterface({ input: process.stdin });
-rl.on("line", (line) => {
+const rl = EXEC_MODE ? null : readline.createInterface({ input: process.stdin });
+rl?.on("line", (line) => {
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
   if (msg && msg.id !== undefined && msg.method === undefined) {

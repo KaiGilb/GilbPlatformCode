@@ -6396,6 +6396,562 @@ class RollingCopyGuard {
 
 return { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX };
 })();
+import __cw_fs from "node:fs";
+import __cw_os from "node:os";
+import __cw_path from "node:path";
+const { CODEX_WEB_SERVER, CODEX_DISABLE_FEATURES, CODEX_WEB_VERSION_PREFIX, codexWebExecArgs, codexWebHookCommand, codexWebHookDecision, codexWebHookMain, codexWebReader, codexWebVersionOk, codexWebFeaturesOk, codexWebArgsFrom, codexExecArgs, codexOwnSetupFiles, codexResearchOwnSetupRefusal, codexStoredAuthMode, codexStoredApiKey, parseCodexFeatureNames, readHookLog, tomlString, tomlStringArray } = (() => { /* inlined from src/codexWeb.ts by build-bridge.mjs; do not edit */
+// Copied from units/gilb-connector/src/connector.ts at e619453b (PR #346, research on Codex: one codex exec per hop, a PreToolUse hook, a reader that checks every stream item against the hook's log).
+// Keep in step: codexWebDrift.test.mjs compares every function below with the connector's, apart from the named changes (the MCP server is the bridge's HTTP server "gilb", the reader gives
+// result addresses to a callback instead of a file). Changing a function here without the connector, or the connector without this file, fails that test.
+const { appendFileSync, readFileSync, statSync } = __cw_fs;
+const { homedir } = __cw_os;
+const { posix: posixPath, win32: win32Path } = __cw_path;
+/** The bridge's MCP server is named gilb (the connector's is GilbPlatform). Codex names its tool calls mcp__<server>__<tool>, and an mcp_tool_call item carries the server's name. */
+const CODEX_WEB_SERVER = "gilb";
+/** The bridge's MCP tool wait for a research hop: the thread config's own 2000 seconds. */
+const MCP_TOOL_TIMEOUT_MS = 2000 * 1000;
+const isRecord = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+/** The details object of codex doctor's auth check: the flat `checks["auth.credentials"]` (Codex 0.167), else the nested `checks.auth.credentials`. */
+function codexAuthDetails(doctor) {
+    const checks = isRecord(doctor) ? doctor.checks : undefined;
+    if (!isRecord(checks))
+        return undefined;
+    const flat = checks["auth.credentials"];
+    if (isRecord(flat) && isRecord(flat.details))
+        return flat.details;
+    const auth = checks.auth;
+    const nested = isRecord(auth) ? auth.credentials : undefined;
+    return isRecord(nested) && isRecord(nested.details) ? nested.details : undefined;
+}
+/** The sign-in mode `codex doctor --json` reports ("chatgpt", "apikey", ...), or undefined when it cannot be read. */
+function codexStoredAuthMode(doctor) {
+    const flat = isRecord(doctor) && isRecord(doctor.checks) ? doctor.checks["auth.credentials"] : undefined;
+    const flatMode = isRecord(flat) && isRecord(flat.details) ? flat.details["stored auth mode"] : undefined;
+    if (typeof flatMode === "string")
+        return flatMode;
+    const mode = codexAuthDetails(doctor)?.["stored auth mode"];
+    return typeof mode === "string" ? mode : undefined;
+}
+function codexStoredApiKey(doctor) {
+    return codexAuthDetails(doctor)?.["stored API key"];
+}
+/** Codex features a hand-off must not have: shells, other agents, browsers, plugins, memory. Never code_mode_host (the MCP tools need it). */
+const CODEX_DISABLE_FEATURES = [
+    "shell_tool",
+    "unified_exec",
+    "apps",
+    "plugins",
+    "multi_agent",
+    "multi_agent_v2",
+    "view_image",
+    "image_generation",
+    "goals",
+    "computer_use",
+    "browser_use",
+    "browser_use_external",
+    "tool_suggest",
+    "skill_search",
+    "in_app_browser",
+    "hooks",
+    "sleep_tool",
+    "remote_plugin",
+    "incremental_tools",
+    "request_permissions_tool",
+    "write_stdin_approval",
+    "memories",
+    "collaboration_modes",
+    "default_mode_request_user_input",
+    "multi_agent_v2_dynamic_tools",
+    "agent_message_board",
+    "runtime_agent_instances",
+    "wake_on_agent_messages",
+    "enable_fanout",
+    "skill_mcp_dependency_install",
+    "shell_snapshot",
+    "unified_exec_tty",
+    "browser_use_full_cdp_access",
+    "plugin_sharing",
+    "plugin_discovery_prefetch",
+];
+/** A TOML basic string. JSON escaping is valid TOML escaping, except that TOML also wants U+007F escaped. */
+function tomlString(value) {
+    return JSON.stringify(value).replace(/\u007f/g, "\\u007F");
+}
+function tomlStringArray(values) {
+    return "[" + values.map(tomlString).join(", ") + "]";
+}
+/** The feature names in `codex features list`: ANSI colour, indent, bullets, CRLF and blank lines are all tolerated. */
+function parseCodexFeatureNames(output) {
+    return output
+        .replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")
+        .split(/\r?\n/)
+        .map((line) => line.trim().replace(/^(?:\*|-|\u2022)\s+/, "").split(/\s+/)[0] ?? "")
+        .filter((name) => name !== "");
+}
+/** The argv of `codex exec` for one hand-off. The prompt comes on stdin (the last `-`); the system text is in a file, not here. */
+function codexExecArgs(input) {
+    const args = [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--strict-config",
+        "-C",
+        input.dir,
+        "-s",
+        "read-only",
+        "-c",
+        `mcp_servers.gilb.url=${tomlString(input.mcpUrl)}`,
+        "-c",
+        'mcp_servers.gilb.default_tools_approval_mode="approve"',
+        "-c",
+        "mcp_servers.gilb.startup_timeout_sec=30",
+        "-c",
+        `mcp_servers.gilb.tool_timeout_sec=${Math.ceil(MCP_TOOL_TIMEOUT_MS / 1000)}`,
+        "-c",
+        `model_instructions_file=${tomlString(input.instructionsPath)}`,
+        "-c",
+        'web_search="disabled"',
+    ];
+    for (const name of input.disable)
+        args.push("--disable", name);
+    if (input.model !== undefined)
+        args.push("-m", input.model);
+    args.push("-");
+    return args;
+}
+/** The Codex build the research run (web search through Codex) is measured on. Another line is not trusted until it is measured. */
+const CODEX_WEB_VERSION_PREFIX = "0.174.";
+function codexWebVersionOk(version) {
+    return typeof version === "string" && version.startsWith(CODEX_WEB_VERSION_PREFIX);
+}
+/** The feature list must still know the four names the research argv relies on (hooks, multi_agent_v2 stay on; code_mode_host and shell_tool are the known-list check). */
+function codexWebFeaturesOk(names) {
+    return ["hooks", "multi_agent_v2", "code_mode_host", "shell_tool"].every((name) => names.includes(name));
+}
+/**
+ * The hook's command line, as Codex 0.174 runs it. Source: codex-rs/hooks/src/engine/command_runner.rs (rust-v0.174.0), build_command():
+ *  - macOS and Linux: `$SHELL -lc <command>` (a login shell; /bin/sh when SHELL is not set). The whole string is one shell line, so
+ *    each path is POSIX single-quoted (an apostrophe is written '\'').
+ *  - Windows: `%COMSPEC% /C` (cmd.exe) with the line given raw as `"<command>"`. cmd drops that outer pair and keeps the inner ones,
+ *    so each path is double-quoted. A Windows path cannot hold a double quote.
+ * There is no argv split and no `command_windows` use here: the one string works on all three.
+ */
+function codexWebHookCommand(nodePath, selfFile, logPath, platform = process.platform) {
+    const quote = platform === "win32" ? (value) => `"${value}"` : (value) => `'${value.replace(/'/g, "'\\''")}'`;
+    return `${quote(nodePath)} ${quote(selfFile)} --codex-web-hook ${quote(logPath)}`;
+}
+const WEB_HOOK_ALLOWED_MCP = new Set([`mcp__${CODEX_WEB_SERVER}__open_page`, `mcp__${CODEX_WEB_SERVER}__save_findings`]);
+const WEB_HOOK_SEARCH_MAX = 4;
+const WEB_HOOK_Q_MAX = 300;
+const WEB_HOOK_RESPONSE_LENGTHS = new Set(["short"]);
+/** What a Codex research run may do (PreToolUse). Pure. Allowed: a web search (only that sub-command), open_page and save_findings of the GilbPlatform server. Everything else is denied. */
+function codexWebHookDecision(input) {
+    const rec = isRecord(input) ? input : {};
+    const name = typeof rec.tool_name === "string" ? rec.tool_name.replace(/[\r\n]/g, " ").slice(0, 80) : "?";
+    const id = typeof rec.tool_use_id === "string" ? rec.tool_use_id.replace(/[\r\n]/g, " ").slice(0, 120) : "";
+    const deny = (reason) => ({ allow: false, reason, name, id });
+    if (!isRecord(input))
+        return deny("not a hook input");
+    if (input.hook_event_name !== "PreToolUse")
+        return deny("not a PreToolUse event");
+    const tool = input.tool_name;
+    if (typeof tool === "string" && WEB_HOOK_ALLOWED_MCP.has(tool))
+        return { allow: true, name, id };
+    if (tool !== "webrun")
+        return deny("this tool is not allowed in a research run");
+    const args = input.tool_input;
+    if (!isRecord(args))
+        return deny("the web call has no arguments");
+    const keys = Object.keys(args).sort().join(",");
+    if (keys !== "search_query" && keys !== "response_length,search_query")
+        return deny("only a web search is allowed");
+    if (args.response_length !== undefined && !(typeof args.response_length === "string" && WEB_HOOK_RESPONSE_LENGTHS.has(args.response_length))) {
+        return deny("response_length is not a known value");
+    }
+    const queries = args.search_query;
+    if (!Array.isArray(queries) || queries.length < 1 || queries.length > WEB_HOOK_SEARCH_MAX)
+        return deny("a search call has one to four queries");
+    for (const entry of queries) {
+        if (!isRecord(entry) || Object.keys(entry).length !== 1 || typeof entry.q !== "string")
+            return deny("a query is only a q");
+        if (entry.q.length < 1 || entry.q.length > WEB_HOOK_Q_MAX || /[\r\n]/.test(entry.q))
+            return deny("a query is one line of 1 to 300 characters");
+    }
+    return { allow: true, name, id };
+}
+const WEB_HOOK_STDIN_MAX = 1024 * 1024;
+/**
+ * The hook process (--codex-web-hook LOG): decides one tool call and writes one line to LOG. No sign-in, no network.
+ * Codex runs it through `$SHELL -lc`, and a profile may print a banner to stdout first. Codex (hooks/src/events/pre_tool_use.rs, rust-v0.174.0)
+ * ignores exit 0 with stdout that does not start with { or [, so a deny on stdout would let the call run. So: allow is exit 0 with no output;
+ * deny is the reason, one non-empty line, on STDERR and exit 2 (a block whatever stdout holds). Every error is a deny.
+ */
+async function codexWebHookMain(logPath) {
+    let denyReason;
+    try {
+        let text = "";
+        let tooBig = false;
+        let bytes = 0;
+        for await (const chunk of process.stdin) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+            bytes += buf.length;
+            if (bytes > WEB_HOOK_STDIN_MAX) {
+                tooBig = true;
+                break;
+            }
+            text += buf.toString("utf8");
+        }
+        let parsed;
+        try {
+            parsed = tooBig ? undefined : JSON.parse(text);
+        }
+        catch {
+            parsed = undefined;
+        }
+        const decision = tooBig ? { allow: false, reason: "the hook input is too large", name: "?", id: "" } : codexWebHookDecision(parsed);
+        const keys = isRecord(parsed) && isRecord(parsed.tool_input) ? Object.keys(parsed.tool_input).sort() : [];
+        let logged = false;
+        try {
+            if (logPath !== undefined && logPath !== "") {
+                appendFileSync(logPath, JSON.stringify({ v: 1, id: decision.id, name: decision.name, allow: decision.allow, keys }) + "\n");
+                logged = true;
+            }
+        }
+        catch {
+            logged = false;
+        }
+        if (!logged)
+            denyReason = "the research log could not be written";
+        else if (!decision.allow)
+            denyReason = decision.reason;
+    }
+    catch {
+        denyReason = "the research hook failed";
+    }
+    if (denyReason === undefined)
+        process.exit(0);
+    const line = denyReason.replace(/[\r\n]+/g, " ").trim() || "denied";
+    await new Promise((done) => {
+        process.stderr.write(`${line}\n`, () => done());
+    });
+    process.exit(2);
+}
+/**
+ * What `--ignore-user-config` does NOT keep out of a Codex 0.174 run, and what closes each one. Read in rust-v0.174.0:
+ *
+ * 1. Skills catalog (names, descriptions and the home path of every skill under ~/.agents/skills, $CODEX_HOME/skills and a git ancestor's .agents/skills).
+ *    codex-rs/ext/skills/src/extension.rs contribute*(): the catalog is added only when `config.include_instructions` is true, and
+ *    codex-rs/config/src/skills_config.rs: `[skills] include_instructions` (bool) turns it off; `[skills.bundled] enabled` turns the bundled ones off.
+ *    There is NO feature named `skills` (`codex features list`; `--disable skills` stops with "Unknown feature flag: skills"). Closed by -c flags.
+ * 2. AGENTS.md of the repository around the run's folder: codex-rs/core/src/agents_md.rs load_project_instructions() walks from the folder up to the
+ *    first `project_root_markers` entry (default `.git`) and returns at once when `project_doc_max_bytes == 0`. Closed by
+ *    `project_doc_max_bytes=0`, and `project_root_markers=[]` (an empty list disables the walk upwards) as a second lock.
+ * 3. $CODEX_HOME/AGENTS.override.md or AGENTS.md: codex-rs/codex-home/src/instructions/mod.rs CodexHomeUserInstructionsProvider, which the CLI
+ *    (codex-rs/cli/src/main.rs) always installs on the home it resolved. codex-rs/core/src/agents_md_manager.rs refresh() adds its text through
+ *    `with_instructions()` whatever `project_doc_max_bytes` is. No config key, feature or flag turns it off, and CODEX_HOME may not be changed
+ *    (it holds the sign-in). Closed by refusing the run (codexOwnSetupFiles).
+ * 4. Hooks: codex-rs/hooks/src/engine/discovery.rs discover_handlers() loads, for EVERY config layer, `hooks.json` from layer.hooks_config_folder()
+ *    (codex-rs/config/src/state.rs: the folder of the layer's config file) and the `[hooks]` of its config.toml. `--ignore-user-config`
+ *    (codex-rs/config/src/loader/mod.rs load_user_config_layer) only empties the user layer's TOML: its folder, $CODEX_HOME, still gives hooks.json.
+ *    The layers are: packaged defaults, MDM, system (/etc/codex), cloud, user ($CODEX_HOME), project (.codex folders: loaded only when the project is trusted),
+ *    session flags (ours); plus admin requirements (managed hooks: requirements.toml, MDM, cloud) and plugin hooks (core/src/session/plugin_selection.rs;
+ *    off with the `plugins` feature, which CODEX_DISABLE_FEATURES turns off). `allow_managed_hooks_only` is a requirement an administrator sets;
+ *    no -c key sets it, and `hooks.state` switches single hooks by their hash, which cannot be known ahead.
+ *    `--dangerously-bypass-hook-trust` (needed for OUR hook) trusts all of them. So no switch removes the person's hooks. Closed by refusing the run
+ *    when $CODEX_HOME/hooks.json or the system hooks.json is a file. Left open on purpose: hooks an administrator enforces (requirements.toml, MDM,
+ *    /etc/codex/config.toml [hooks]) are the machine's policy, not the person's; they cannot be seen without reading those files.
+ */
+const CODEX_WEB_ISOLATION_ARGS = [
+    "-c",
+    "skills.include_instructions=false",
+    "-c",
+    "skills.bundled.enabled=false",
+    "-c",
+    "project_doc_max_bytes=0",
+    "-c",
+    "project_root_markers=[]",
+];
+/** The research argv from a plain hand-off argv: only the web changes. Throws when the plain argv no longer carries web_search="disabled". */
+function codexWebArgsFrom(plain, input) {
+    const at = plain.indexOf('web_search="disabled"');
+    if (at < 1 || plain[at - 1] !== "-c")
+        throw new Error('codexExecArgs no longer has web_search="disabled"; the research argv was not built.');
+    const args = [...plain];
+    args[at] = 'web_search="cached"';
+    const last = args.pop();
+    if (last !== "-")
+        throw new Error("codexExecArgs no longer ends with the prompt marker; the research argv was not built.");
+    args.push("--dangerously-bypass-hook-trust", "-c", "features.multi_agent_v2.enabled=true", "-c", "features.multi_agent_v2.disable_native_tools=true", "-c", `hooks.PreToolUse=[{hooks=[{type="command",command=${tomlString(input.hookCommand)},onFailure="block"}]}]`, ...CODEX_WEB_ISOLATION_ARGS, "-");
+    return args;
+}
+/** The argv of `codex exec` for a research run: a hand-off's argv with web search cached, hooks and multi_agent_v2 left on, and a PreToolUse hook that blocks on failure. */
+function codexWebExecArgs(input) {
+    const disable = input.disable.filter((name) => name !== "hooks" && name !== "multi_agent_v2");
+    return codexWebArgsFrom(codexExecArgs({ ...input, disable }), input);
+}
+const probeByStat = (path) => {
+    try {
+        const info = statSync(path);
+        return { file: info.isFile(), size: info.size };
+    }
+    catch {
+        return undefined;
+    }
+};
+/**
+ * The files of the person's own Codex setup that a research run would load (see the comment at CODEX_WEB_ISOLATION_ARGS): hook files (the home's
+ * hooks.json, the system hooks.json) and global instructions (the home's AGENTS.override.md and AGENTS.md, when they hold something).
+ * The home is resolved as Codex does: CODEX_HOME when it is set and not empty, else ~/.codex. Only a stat is made, never a read.
+ */
+function codexOwnSetupFiles(env, platform = process.platform, probe = probeByStat) {
+    const path = platform === "win32" ? win32Path : posixPath;
+    const home = env.CODEX_HOME !== undefined && env.CODEX_HOME !== "" ? env.CODEX_HOME : path.join((platform === "win32" ? env.USERPROFILE : env.HOME) || homedir(), ".codex");
+    const systemDir = platform === "win32" ? path.join(env.ProgramData || env.PROGRAMDATA || "C:\\ProgramData", "OpenAI", "Codex") : "/etc/codex";
+    const isFile = (file, needContent) => {
+        const found = probe(file);
+        return found !== undefined && found.file && (!needContent || found.size > 0);
+    };
+    const hooks = [path.join(home, "hooks.json"), path.join(systemDir, "hooks.json")].filter((file) => isFile(file, false));
+    const instructions = [path.join(home, "AGENTS.override.md"), path.join(home, "AGENTS.md")].filter((file) => isFile(file, true));
+    return { hooks, instructions };
+}
+/**
+ * The sentence that refuses a research run on Codex when the person's own hooks would load, or undefined when none would.
+ * Global instructions (AGENTS.md, AGENTS.override.md) deliberately do NOT refuse (Kai-Zen decision, release C batch C5): the file goes only to
+ * OpenAI, which already gets it in every Codex use; the run has no way to send it to anyone else (search is OpenAI's stored index, open_page only
+ * opens addresses the search returned); refusing would block most Codex users. Accepted limit, recorded in the vault decision.
+ */
+function codexResearchOwnSetupRefusal(env, platform = process.platform, probe = probeByStat) {
+    const found = codexOwnSetupFiles(env, platform, probe);
+    const one = (file) => file.replace(/[\r\n]+/g, " ").slice(0, 200);
+    if (found.hooks.length > 0) {
+        return `Research on Codex cannot run while your Codex has its own hooks (${one(found.hooks[0])}). Use Claude Code for research, or remove those hooks.`;
+    }
+    return undefined;
+}
+/**
+ * The guard's log, read fresh: its lines, or null when the file cannot be read or a line is not a record of the hook (v 1, text id, text name,
+ * true or false allow). A last line with no line break that does not parse is a write in progress and is left out.
+ */
+function readHookLog(file) {
+    let text;
+    try {
+        text = readFileSync(file, "utf8");
+    }
+    catch {
+        return null;
+    }
+    const lines = text.split("\n");
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+        const line = (lines[i] ?? "").replace(/\r$/, "");
+        if (line.trim() === "")
+            continue;
+        let row;
+        try {
+            row = JSON.parse(line);
+        }
+        catch {
+            if (i === lines.length - 1)
+                continue;
+            return null;
+        }
+        if (!isRecord(row) || row.v !== 1 || typeof row.id !== "string" || typeof row.name !== "string" || typeof row.allow !== "boolean")
+            return null;
+        out.push({ v: 1, id: row.id, name: row.name, allow: row.allow, keys: Array.isArray(row.keys) ? row.keys.filter((k) => typeof k === "string") : [] });
+    }
+    return out;
+}
+/** The notice `codex exec --json` prints, twice, when the hook trust is bypassed (item of type error, Codex 0.174.0). Any other error stops a research run. */
+const CODEX_WEB_BYPASS_NOTICE = "`--dangerously-bypass-hook-trust` is enabled. Enabled hooks may run without review for this invocation.";
+const CODEX_WEB_PLATFORM_TOOLS = ["open_page", "save_findings"];
+const CODEX_WEB_NAMES = new Set(["webrun", ...CODEX_WEB_PLATFORM_TOOLS.map((tool) => `mcp__${CODEX_WEB_SERVER}__${tool}`)]);
+const TOOL_CALLS_MAX = 60;
+const TOOL_CALL_CHARS = 200;
+const TOOL_TAG_KEYS = ["tag", "unitTag", "table", "entity"];
+/** Name plus tag, unitTag, table and entity only. Any other input field (a body, a token, a file) is left out. */
+function toolCallLine(name, input) {
+    let line = name;
+    if (input && typeof input === "object" && !Array.isArray(input)) {
+        const row = input;
+        for (const key of TOOL_TAG_KEYS) {
+            const value = row[key];
+            if (typeof value !== "string" || value === "")
+                continue;
+            line += ` ${key}=${value}`;
+        }
+    }
+    return line.slice(0, TOOL_CALL_CHARS);
+}
+const PAGE_ADDRESS_MAX = 250;
+/** An address from a search result that may be opened later: http or https, at most 250 characters, one line. */
+function searchResultAddress(value) {
+    if (typeof value !== "string" || value.length > PAGE_ADDRESS_MAX || /[\r\n]/.test(value))
+        return undefined;
+    try {
+        const url = new URL(value);
+        return url.protocol === "http:" || url.protocol === "https:" ? value : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function safeTail(stderr) {
+    if (/dpop|authorization|bearer |api[_-]?key|token|proof/i.test(stderr))
+        return "";
+    const tail = stderr.trim().split("\n").slice(-2).join(" ");
+    return tail ? ` ${tail}` : "";
+}
+/** One stderr line for a Codex research run that was stopped: the hop id and the reason. Never an input, a name from the stream or a page. */
+function logCodexWebStopped(hopId, reason) {
+    try {
+        process.stderr.write(`gilb-bridge: research run ${hopId.slice(0, 40)} stopped: ${reason}\n`);
+    }
+    catch {
+        // A line that cannot be written adds nothing.
+    }
+}
+/**
+ * Reads the Codex research run's stream (`codex exec --json`) against the guard's own log (what the PreToolUse hook allowed, written before Codex runs a call).
+ *  - a web_search item must be a search whose (last) id is an allow record of webrun in the log; its result addresses go to the addresses file;
+ *  - an mcp_tool_call must be open_page or save_findings of GilbPlatform, and no more of them than the log allowed;
+ *  - an item of any other type, and any error but the hook-trust notice, stops the run (kill, then an error outcome).
+ * The run's own text is never the answer. `stopped()` tells the supervisor the reader ended the run.
+ */
+function codexWebReader(onAddress, hookLog, hopId) {
+    let stopReason;
+    let failed;
+    let completed = false;
+    let sawTool = false;
+    const mcpItems = new Map();
+    const stop = (reason, kill) => {
+        if (stopReason !== undefined)
+            return;
+        stopReason = reason;
+        logCodexWebStopped(hopId, reason);
+        kill();
+    };
+    /** The log at this moment, or the reason the run must stop. */
+    const readGuard = () => {
+        const log = readHookLog(hookLog);
+        if (log === null)
+            return { reason: "the guard log could not be read" };
+        if (log.some((row) => row.allow && !CODEX_WEB_NAMES.has(row.name)))
+            return { reason: "the guard log holds a tool that is not allowed" };
+        if (log.length === 0)
+            return { reason: "the guard did not run" };
+        return { log };
+    };
+    const item = (raw, started, progress, kill) => {
+        const row = raw.item;
+        if (!isRecord(row))
+            return stop("an item that is not part of a research run", kill);
+        const type = row.type;
+        if (type === "agent_message") {
+            if (!started && typeof row.text === "string" && row.text !== "")
+                progress.lastText = row.text;
+            return;
+        }
+        if (type === "reasoning")
+            return;
+        if (type === "error") {
+            if (row.message !== CODEX_WEB_BYPASS_NOTICE)
+                stop("an unexpected error from Codex", kill);
+            return;
+        }
+        if (type === "web_search") {
+            sawTool = true;
+            const guard = readGuard();
+            if ("reason" in guard)
+                return stop(guard.reason, kill);
+            const id = row.id;
+            const allowed = typeof id === "string" && guard.log.some((entry) => entry.allow && entry.name === "webrun" && entry.id === id);
+            const action = isRecord(row.action) ? row.action.type : undefined;
+            if (!allowed || (!started && action !== "search"))
+                return stop("a web call the guard did not allow", kill);
+            if (started)
+                return;
+            if (progress.toolCalls.length < TOOL_CALLS_MAX)
+                progress.toolCalls.push("web_search");
+            if (Array.isArray(row.results)) {
+                for (const result of row.results) {
+                    const address = isRecord(result) ? searchResultAddress(result.url) : undefined;
+                    if (address !== undefined)
+                        onAddress(address);
+                }
+            }
+            return;
+        }
+        if (type === "mcp_tool_call") {
+            sawTool = true;
+            const tool = row.tool;
+            if (row.server !== CODEX_WEB_SERVER || typeof tool !== "string" || !CODEX_WEB_PLATFORM_TOOLS.includes(tool)) {
+                return stop("a tool call the guard did not allow", kill);
+            }
+            const guard = readGuard();
+            if ("reason" in guard)
+                return stop(guard.reason, kill);
+            const ids = mcpItems.get(tool) ?? new Set();
+            mcpItems.set(tool, ids);
+            const id = typeof row.id === "string" && row.id !== "" ? row.id : `#${ids.size}`;
+            const first = !ids.has(id);
+            ids.add(id);
+            const allowedCount = guard.log.filter((entry) => entry.allow && entry.name === `mcp__${CODEX_WEB_SERVER}__${tool}`).length;
+            if (ids.size > allowedCount)
+                return stop("a tool call the guard did not allow", kill);
+            if (first && progress.toolCalls.length < TOOL_CALLS_MAX)
+                progress.toolCalls.push(toolCallLine(tool, row.arguments));
+            return;
+        }
+        stop("an item that is not part of a research run", kill);
+    };
+    return {
+        onEvent(raw, progress, kill) {
+            try {
+                if (!isRecord(raw) || stopReason !== undefined)
+                    return;
+                if (raw.type === "item.started" || raw.type === "item.completed")
+                    item(raw, raw.type === "item.started", progress, kill);
+                else if (raw.type === "turn.completed")
+                    completed = true;
+                else if (raw.type === "turn.failed") {
+                    const err = raw.error;
+                    const message = isRecord(err) ? err.message : undefined;
+                    failed = `Codex: ${String(message ?? "the turn failed").slice(0, 500)}`;
+                }
+                else if (raw.type === "error" && raw.message !== CODEX_WEB_BYPASS_NOTICE)
+                    stop("an unexpected error from Codex", kill);
+            }
+            catch {
+                // A stream line the reader cannot handle is not trusted.
+                stop("an event that could not be read", kill);
+            }
+        },
+        outcome(stderr) {
+            if (stopReason === undefined) {
+                const guard = readGuard();
+                if ("reason" in guard && (sawTool || guard.reason !== "the guard did not run")) {
+                    stopReason = guard.reason;
+                    logCodexWebStopped(hopId, guard.reason);
+                }
+            }
+            if (stopReason !== undefined)
+                return { error: `The research run on Codex was stopped: ${stopReason}.` };
+            if (failed !== undefined)
+                return { error: failed };
+            if (!completed)
+                return { error: `Codex stopped without an answer.${safeTail(stderr)}` };
+            // The run's own closing text is thrown away; the answer is the findings file.
+            return { text: "" };
+        },
+        stopped: () => stopReason !== undefined,
+    };
+}
+
+return { CODEX_WEB_SERVER, CODEX_DISABLE_FEATURES, CODEX_WEB_VERSION_PREFIX, codexWebExecArgs, codexWebHookCommand, codexWebHookDecision, codexWebHookMain, codexWebReader, codexWebVersionOk, codexWebFeaturesOk, codexWebArgsFrom, codexExecArgs, codexOwnSetupFiles, codexResearchOwnSetupRefusal, codexStoredAuthMode, codexStoredApiKey, parseCodexFeatureNames, readHookLog, tomlString, tomlStringArray };
+})();
 const { isReleaseAuthority, relayProof, relayWindowCheck, relayMac, relayMacInput, createNonceCache, releaseFor, reasonSentence, RELAY_TS_WINDOW_MS, RELAY_TS_FUTURE_MS, NONCE_TTL_MS } = (() => { /* inlined from src/releaseAuthority.ts by build-bridge.mjs; do not edit */
 /**
  * Release authority (0.5.0): the ONE place that decides whether a pairing may ask for, approve or confirm `ship.backend` and `bridge.sign`.
@@ -6550,6 +7106,8 @@ return { isReleaseAuthority, relayProof, relayWindowCheck, relayMac, relayMacInp
 })();
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 // research hand-off logic (src/researchWeb.ts): re-exported for the tests
+// Codex research hop (src/codexWeb.ts, copied from the connector's C4): re-exported for the tests
+export { CODEX_WEB_SERVER, CODEX_DISABLE_FEATURES, CODEX_WEB_VERSION_PREFIX, codexWebExecArgs, codexWebHookCommand, codexWebHookDecision, codexWebHookMain, codexWebReader, codexWebVersionOk, codexWebFeaturesOk, codexWebArgsFrom, codexExecArgs, codexOwnSetupFiles, codexResearchOwnSetupRefusal, codexStoredAuthMode, codexStoredApiKey, parseCodexFeatureNames, readHookLog, tomlString, tomlStringArray };
 export { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX };
 export { ALLOWED, ALLOWED_LIST, DOMAIN_CATALOG, NEVER_SETTINGS, TOOL_GRANTS, applyGrants, createGrantBook, hashOf, macOf, mergeGrant, neverReason, storeFolder, validateRequest, validateSetting };
 export const WEB_SCOPES = ["once", "turn"];
@@ -18594,7 +19152,7 @@ export function createBridge(opts = {}) {
             const webName = params?.name;
             if (webName !== OPEN_PAGE_TOOL.name && webName !== SAVE_FINDINGS_TOOL.name)
                 return Promise.resolve(bad(-32602, `Unknown tool ${String(webName)}`));
-            return webToolCall(turn, turn.web, webName, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
+            return webToolCall(turn, turn.web, webName, params?.arguments, params).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
         }
         // Every code turn has the bridge's approval tool: a folder turn's WebFetch is asked in both approval settings, Windows files-only too (0.5.5).
         // The plan-web approval tool is Claude Code's permission prompt tool; a Codex turn lists only the chat's own tools, which the start check compares.
@@ -18785,8 +19343,8 @@ export function createBridge(opts = {}) {
      * (hidden characters, over a cap: it is never cut); a person who says no or does not answer. The person is asked with scope "once" only.
      */
     async function researchGate(turn, args) {
-        // A Codex turn has no research hop yet (the web hop is a Claude Code search; the 409 below says the same). Refused here, before any question is put to the person.
-        if (researchOff || turn.code || turn.parent || turn.live || turn.engine === "codex")
+        // A Codex chat turn asks the same question and, on a yes, runs a Codex hop (runCodexWeb). Refused here, before any question is put to the person: research off, a code turn, a nested turn, a live turn.
+        if (researchOff || turn.code || turn.parent || turn.live)
             return { error: RESEARCH_NOT_AVAILABLE };
         const parsed = parseBriefArgs(args);
         if ("error" in parsed)
@@ -18834,10 +19392,40 @@ export function createBridge(opts = {}) {
             timer = setTimeout(finish, waitFor);
         });
     }
+    /**
+     * The connector's guardRefusal for a Codex hop (C4): with the hop's hook log, the call must carry params._meta.callId, and the log must hold an allow record with exactly that id and this
+     * tool's name. Each id pays once, for either tool. No id, another id, a deny record, the other tool's record, an unreadable log, a hop with no guard at all: the call is refused before anything is opened or saved.
+     */
+    function codexWebGuardRefusal(web, tool, params) {
+        const refuse = () => ({ text: "This call was not allowed by the research guard, so nothing was done.", isError: true });
+        const guard = web.codexGuard;
+        if (!guard)
+            return refuse();
+        const meta = isRec(params) && isRec(params._meta) ? params._meta : undefined;
+        const raw = meta?.callId;
+        if (typeof raw !== "string" || raw === "")
+            return refuse();
+        // The hook wrote the id with line breaks as spaces, cut to 120 characters (codexWebHookDecision).
+        const id = raw.replace(/[\r\n]/g, " ").slice(0, 120);
+        if (guard.used.has(id))
+            return refuse();
+        const name = `mcp__${CODEX_WEB_SERVER}__${tool}`;
+        const rows = readHookLog(guard.hookLog);
+        if (rows === null || !rows.some((row) => row.allow && row.name === name && row.id === id))
+            return refuse();
+        guard.used.add(id);
+        return undefined;
+    }
     /** The two tools the bridge serves on a web turn's MCP server. Each call counts against the turn's tool budget and is shown as activity. */
-    async function webToolCall(turn, web, name, args) {
+    async function webToolCall(turn, web, name, args, params) {
         if (turn.closed)
             return { text: "The turn ended.", isError: true };
+        // A Codex hop: the call must carry the id Codex gives it (params._meta.callId, which is the hook's tool_use_id) and the guard's log must hold an allow record for it. A Claude hop is not asked.
+        if (turn.engine === "codex") {
+            const refusal = codexWebGuardRefusal(web, name, params);
+            if (refusal)
+                return refusal;
+        }
         if (!spendToolCall(turn))
             return { text: BUDGET_MSG, isError: true };
         if (name === OPEN_PAGE_TOOL.name) {
@@ -20426,6 +21014,8 @@ export function createBridge(opts = {}) {
             // A Codex that is not ready says false for all three.
             models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady, images: codexReady, delegateCoding: codexReady,
             approvals: ["session"],
+            // A research hop on Codex (one `codex exec`, see runCodexWeb) needs a ready Codex on the 0.174 line, and research not switched off (--no-web). `supported` is exactly "Codex 0.174.x".
+            research: codexReady && !researchOff && typeof c?.version === "string" && c.version.startsWith(CODEX_WEB_VERSION_PREFIX),
         };
         if (codexWanted && codexChecking)
             codex.checking = true;
@@ -20899,6 +21489,246 @@ export function createBridge(opts = {}) {
             })();
         });
     }
+    // ---- engine: codex, the research hop (Chat.CodexConnect step 4, W1a) ----
+    // A Codex chat turn's ask_agent_research runs ONE `codex exec --json` process per hop, started the connector's way (C4, src/codexWeb.ts): the trust-bypass flag, web_search="cached",
+    // the isolation flags, a PreToolUse hook (onFailure="block") that allows only a web search and this hop's two tools, and a fresh temp folder per hop. The stream is checked against the
+    // hook's own log (codexWebReader); open_page and save_findings need an allow record for their call id (webToolCall). It never shares a process with the chat turn.
+    const CODEX_WEB_DOCTOR_FAILED = "Could not run codex doctor, so the hand-off was stopped.";
+    const CODEX_WEB_NOT_CHATGPT = "Codex is not signed in with ChatGPT, so the hand-off was stopped. Run: codex login and choose Sign in with ChatGPT.";
+    const CODEX_WEB_FEATURES_UNKNOWN = "This Codex version's feature list is not one the bridge knows, so the hand-off was stopped.";
+    const CODEX_WEB_NO_FEATURES = "Could not read Codex's feature list, so the hand-off was stopped.";
+    /** The model named in a hop's findings message when the hop did not name one: `codex exec --json` does not report it. */
+    const CODEX_WEB_MODEL_LABEL = "codex";
+    /** Runs a short Codex command (doctor, features list) to the end: its stdout, or null when it fails, times out, or the turn is stopped (the turn's own child, so Stop ends it). */
+    function captureCodex(turn, launch, args, cenv, timeoutMs) {
+        return new Promise((resolve) => {
+            let out = "";
+            let done = false;
+            let child;
+            const timer = setTimeout(() => { void stopCodexProcess(child, codexKillOpts()); end(null); }, timeoutMs);
+            timer.unref();
+            function end(value) {
+                if (done)
+                    return;
+                done = true;
+                clearTimeout(timer);
+                if (turn.child === child)
+                    turn.child = null;
+                resolve(value);
+            }
+            try {
+                child = spawn(launch.command, [...launch.prefix, ...args], { cwd: workDir, env: cenv, stdio: ["ignore", "pipe", "ignore"], windowsHide: true, ...(process.platform !== "win32" ? { detached: true } : {}) });
+            }
+            catch {
+                end(null);
+                return;
+            }
+            child[CODEX_CHILD] = true;
+            if (process.platform !== "win32" && child.pid !== undefined)
+                child[GROUP_LEADER] = child.pid;
+            watchCodex(child);
+            turn.child = child;
+            child.stdout?.on("data", (chunk) => { if (out.length < 4_000_000)
+                out += chunk; });
+            child.on("error", () => end(null));
+            child.on("close", (code) => end(code === 0 && !turn.closed && !turn.cancelRequested ? out : null));
+        });
+    }
+    /**
+     * One research hop of a Codex chat turn. Resolves the same shape as {@link runClaude}: a hop that never started, or was stopped by the guard, is an error the page shows
+     * (`model` empty or `bridgeRefused`); otherwise the answer is the findings the bridge holds (the run's own text is never used), whether Codex ended, failed or was stopped.
+     */
+    function runCodexWeb(turn, mode, prompt) {
+        const sid = mode.sessionId;
+        const refused = (error) => ({ error, sessionId: sid, model: "", bridgeRefused: true });
+        const web = turn.web;
+        if (!web)
+            return Promise.resolve(refused(RESEARCH_NOT_AVAILABLE));
+        const launch = getCodexLaunch();
+        if (!launch.ok)
+            return Promise.resolve(refused(launch.reason));
+        const platformName = opts.platformOpts?.platform ?? process.platform;
+        return (async () => {
+            // Nothing of the person's own Codex setup may load into this run; Codex has no switch for hooks.json (a global AGENTS.md is allowed, see codexResearchOwnSetupRefusal).
+            const ownSetup = codexResearchOwnSetupRefusal(env, platformName);
+            if (ownSetup !== undefined)
+                return refused(ownSetup);
+            const cenv = codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv);
+            // The checks before any run (the connector's codexPreflight): a stored ChatGPT sign-in (doctor), the version, a feature list the bridge can read.
+            const doctor = await captureCodex(turn, launch, ["doctor", "--json"], cenv, 60 * 1000);
+            if (turn.closed || turn.cancelRequested)
+                return refused("The turn was cancelled.");
+            if (doctor === null)
+                return refused(CODEX_WEB_DOCTOR_FAILED);
+            let version;
+            let signedIn = false;
+            try {
+                const json = JSON.parse(doctor);
+                // Only an absent field, false, or the string "false" (Codex 0.167 reports strings) passes: anything else is refused.
+                const key = codexStoredApiKey(json);
+                const apiKeyOk = key === undefined || key === false || (typeof key === "string" && key.trim().toLowerCase() === "false");
+                signedIn = codexStoredAuthMode(json) === "chatgpt" && apiKeyOk;
+                version = json?.codexVersion;
+            }
+            catch {
+                return refused(CODEX_WEB_DOCTOR_FAILED);
+            }
+            if (!signedIn)
+                return refused(CODEX_WEB_NOT_CHATGPT);
+            if (!codexWebVersionOk(version)) {
+                const has = typeof version === "string" && version !== "" ? version.slice(0, 40).replace(/[\r\n]/g, " ") : "an unknown version";
+                return refused(`Research on Codex needs Codex 0.174 (this computer has ${has}). Update Codex, or use Claude Code for research.`);
+            }
+            const listed = await captureCodex(turn, launch, ["features", "list"], cenv, 30 * 1000);
+            if (turn.closed || turn.cancelRequested)
+                return refused("The turn was cancelled.");
+            if (listed === null)
+                return refused(CODEX_WEB_NO_FEATURES);
+            const names = parseCodexFeatureNames(listed);
+            if (!codexWebFeaturesOk(names))
+                return refused(CODEX_WEB_FEATURES_UNKNOWN);
+            // A fresh folder for this hop only: the guard's log, the instructions. Removed when the hop is over.
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gilb-hop-"));
+            try {
+                const hookLog = path.join(dir, "hook.jsonl");
+                fs.writeFileSync(hookLog, "", { mode: 0o600 }); // the guard's log exists, empty and private, before Codex starts
+                const instructionsPath = path.join(dir, "instructions.md");
+                fs.writeFileSync(instructionsPath, turn.system, { mode: 0o600 });
+                web.codexGuard = { hookLog, used: new Set() };
+                const disable = CODEX_DISABLE_FEATURES.filter((name) => names.includes(name));
+                const hookCommand = codexWebHookCommand(process.execPath, updateFile(), hookLog, platformName);
+                const mcpUrl = `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`;
+                const args = [...launch.prefix, ...codexWebExecArgs({ dir, instructionsPath, mcpUrl, disable, hookCommand, ...(turn.model ? { model: turn.model } : {}) })];
+                return await new Promise((resolve) => {
+                    let child;
+                    try {
+                        child = spawn(launch.command, args, { cwd: dir, env: cenv, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, ...(process.platform !== "win32" ? { detached: true } : {}) });
+                    }
+                    catch (e) {
+                        resolve({ error: `Could not start Codex: ${e?.message ?? String(e)}`.slice(0, 500), sessionId: sid, model: "" });
+                        return;
+                    }
+                    child[CODEX_CHILD] = true;
+                    if (process.platform !== "win32" && child.pid !== undefined)
+                        child[GROUP_LEADER] = child.pid;
+                    watchCodexTree(child);
+                    watchCodex(child);
+                    turn.child = child;
+                    const kill = () => { void stopChild(child); };
+                    const onAddress = (address) => {
+                        if (web.addresses.length >= WEB_ADDRESSES_MAX || web.addresses.includes(address))
+                            return;
+                        web.addresses.push(address);
+                        for (const wake of [...web.waiters])
+                            wake();
+                    };
+                    const reader = codexWebReader(onAddress, hookLog, turn.id);
+                    const progress = { lastText: "", toolCalls: [] };
+                    let buf = "";
+                    let stderr = "";
+                    let sawThread = false;
+                    let tooLong = false;
+                    let settled = false;
+                    const handleLine = (line) => {
+                        let raw;
+                        try {
+                            raw = JSON.parse(line);
+                        }
+                        catch {
+                            return;
+                        }
+                        if (!isRec(raw))
+                            return;
+                        if (raw.type === "thread.started")
+                            sawThread = true;
+                        reader.onEvent(raw, progress, kill);
+                        if (reader.stopped?.())
+                            return;
+                        // A web search the guard allowed is shown and counted against the turn's tool budget, like a Claude hop's WebSearch; a spent budget ends the hop with what it saved.
+                        if (raw.type === "item.completed" && isRec(raw.item) && raw.item.type === "web_search") {
+                            const query = typeof raw.item.query === "string" ? raw.item.query : "";
+                            const shown = cap(showCommand(query) || "WebSearch");
+                            noteActivity(turn, shown, false);
+                            turn.send("activity", { tool: "WebSearch", summary: shown });
+                            if (!spendToolCall(turn))
+                                kill();
+                        }
+                    };
+                    const drain = () => {
+                        let i;
+                        while ((i = buf.indexOf("\n")) >= 0) {
+                            const line = buf.slice(0, i).trim();
+                            buf = buf.slice(i + 1);
+                            if (line)
+                                handleLine(line);
+                        }
+                        if (buf.length > CODEX_LINE_MAX && !tooLong) {
+                            tooLong = true;
+                            kill();
+                        }
+                    };
+                    child.stdout?.setEncoding("utf8");
+                    child.stdout?.on("data", (d) => { if (tooLong)
+                        return; buf += d; drain(); });
+                    child.stderr?.setEncoding("utf8");
+                    child.stderr?.on("data", (d) => { stderr = (stderr + d).slice(-8000); });
+                    child.stdin?.on("error", () => { });
+                    child.on("error", (e) => {
+                        if (settled)
+                            return;
+                        settled = true;
+                        if (turn.child === child)
+                            turn.child = null;
+                        resolve({ error: `Could not start Codex: ${e.message}`.slice(0, 500), sessionId: sid, model: "" });
+                    });
+                    child.on("close", () => {
+                        if (settled)
+                            return;
+                        settled = true;
+                        if (turn.child === child)
+                            turn.child = null;
+                        // A last line with no line break is still one event.
+                        if (buf.trim() && !tooLong) {
+                            const last = buf.trim();
+                            buf = "";
+                            handleLine(last);
+                        }
+                        const outcome = reader.outcome(stderr);
+                        if (reader.stopped?.() || tooLong) {
+                            web.refused = true;
+                            const why = "error" in outcome ? outcome.error : CODEX_LINE_TURN;
+                            log(`research run ${turn.id.slice(0, 40)} on Codex stopped: ${cleanForLog(why).slice(0, 200)}`);
+                            resolve({ error: tooLong && !reader.stopped?.() ? CODEX_LINE_TURN : why, sessionId: sid, model: "", bridgeRefused: true });
+                            return;
+                        }
+                        // Codex never said it had a thread: it did not start (or died at once). Nothing was searched.
+                        if (!sawThread) {
+                            resolve({ error: `Could not start Codex: ${stderrTail(stderr) || "codex exec ended at once"}`.slice(0, 500), sessionId: sid, model: "" });
+                            return;
+                        }
+                        // The answer is the findings, whether Codex ended, failed, ran out of rounds or was stopped by the time limit.
+                        resolve({ sessionId: sid, model: turn.model || CODEX_WEB_MODEL_LABEL });
+                    });
+                    // The brief and the time limit, as the connector feeds them: on stdin, the system text in the instructions file.
+                    child.stdin?.end(prompt);
+                });
+            }
+            finally {
+                // The folder goes when the hop is over; a process that is still being stopped is waited for first, so it cannot write into a folder that is gone.
+                const left = turn.child;
+                if (left && left[CODEX_CHILD]) {
+                    try {
+                        await stopCodexProcess(left, codexKillOpts());
+                    }
+                    catch { /* already gone */ }
+                }
+                try {
+                    fs.rmSync(dir, { recursive: true, force: true });
+                }
+                catch { /* left for the next sweep of the temp folder */ }
+            }
+        })();
+    }
     /** Ends every helper child of a Codex chat turn (the turn ended, was stopped, or its Codex child went away). */
     function stopHelpers(turn) {
         for (const c of [...(turn.helperKids ?? [])])
@@ -21227,9 +22057,7 @@ export function createBridge(opts = {}) {
         let parsedHelpers;
         if (engine === "codex") {
             // Codex checks, in this order, after the shape checks and before any child. Claude's model list does not apply here.
-            // The research web turn runs a Claude Code search, so it is not available on a Codex turn.
-            if (isWeb)
-                return json(res, 409, { error: RESEARCH_NOT_AVAILABLE });
+            // The research web turn of a Codex parent runs one `codex exec` (runCodexWeb); the parent checks further down are the same as for Claude.
             // A Codex code turn runs in the chosen folder (workspace-write). With no folder it is refused further down by the same sentence a Claude code turn gets (NO_WORKSPACE, or the switched-off sentence).
             if (body.delegateCoding === true && body.mode !== "code")
                 return json(res, 400, { error: "delegateCoding is only for Claude Code." });
@@ -21540,7 +22368,7 @@ export function createBridge(opts = {}) {
                 content: JSON.stringify(findingsForChat("Agent.Research", w.slot.last, w.store)),
                 model: model || turn.model,
                 ...(turn.effort ? { effort: turn.effort } : {}),
-                payer: "person-claude-code",
+                payer: turn.engine === "codex" ? "person-codex" : "person-claude-code",
             });
         };
         // A hand-off is stopped by the bridge after HOP_MAX_MS, whatever the page does. A research web turn has its own limit (the connector's 15 minutes) and still answers what it saved.
@@ -21829,7 +22657,7 @@ export function createBridge(opts = {}) {
             const webLimit = turn.web ? webTimeLimitParagraph(webMaxMs) : "";
             // The Codex result's session id is the thread Codex returned, not the id we made up.
             // Claude still retries any failed resume. Codex retries only when thread/resume itself was refused.
-            const run = (m, text, onRes) => (turn.engine === "codex" ? runCodex(turn, m, text) : runClaude(turn, m, text, onRes));
+            const run = (m, text, onRes) => (turn.engine === "codex" ? (turn.web ? runCodexWeb(turn, m, text) : runCodex(turn, m, text)) : runClaude(turn, m, text, onRes));
             let sessionId = resumeId || crypto.randomUUID();
             try {
                 await saveOutside();
@@ -25595,6 +26423,12 @@ export function stableNodePath(t = {}) {
 // ---- command line ----------------------------------------------------------------------------------------------------
 async function main() {
     const argv = process.argv.slice(2);
+    // The Codex research hop's PreToolUse hook is this file started as `node bridge.mjs --codex-web-hook <log>` (Codex runs the command line). It decides one call, writes one line to the log
+    // and exits. It comes before everything else: no server, no state, no sign-in, no network, and no other option is read.
+    if (argv[0] === "--codex-web-hook") {
+        await codexWebHookMain(argv[1]);
+        return;
+    }
     // --selftest comes before anything else: the update checks the new file with it. It opens no port, reads no state, starts nothing.
     if (argv.includes("--selftest")) {
         console.log(`build ${BRIDGE_BUILD}`);
