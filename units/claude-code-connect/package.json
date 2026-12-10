@@ -12,6 +12,8 @@
     "src"
   ],
   "scripts": {
+    "pretest": "node ./scripts/refresh-client-copy.mjs",
+    "refresh:client": "node ./scripts/refresh-client-copy.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"

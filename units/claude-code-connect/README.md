@@ -76,6 +76,10 @@ cd <app> && npm install ./vendor/gilbplatformcode-claude-code-client/kaigilb-gil
 
 The client is a peer dependency, not a dependency, on purpose: `instanceof ClaudeCodeBridgeError` only works when the app and this unit share one copy. Install both in the same command. The package ships TypeScript source and the stylesheet (`src/`); the host's bundler compiles it. React 19 is a peer.
 
+## Running the tests
+
+`npm test` first runs `scripts/refresh-client-copy.mjs` (the `pretest` step), which updates the installed copy of the client unit that the tests import. `npm run refresh:client` does the same step alone; if it says the copy is missing, run `npm ci` here first.
+
 ## Examples
 
 ```tsx

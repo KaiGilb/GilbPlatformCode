@@ -42,6 +42,10 @@ cd <app> && npm install ./vendor/gilbplatformcode-claude-code-client/kaigilb-gil
 
 The package ships TypeScript source (`src/`); the host's bundler compiles it. The unit's own tests use the `claude-code-bridge` unit as a dev dependency; the host does not need it for this unit.
 
+## Running the tests
+
+`npm test` first runs `scripts/refresh-bridge-copy.mjs` (the `pretest` step): it rebuilds `bridge/bridge.mjs` if the bridge source changed, then updates the installed copy of the bridge unit that the tests import. So a bridge change needs no hand copy. `npm run refresh:bridge` does the same step alone; if it says the copy is missing, run `npm ci` here first.
+
 ## Examples
 
 ```ts
