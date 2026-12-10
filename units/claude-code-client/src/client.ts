@@ -935,7 +935,7 @@ export interface ClaudeCodeClient {
   /** The projects (direct subfolders) of the bridge's code folder: `{ name, modified }`, sorted by name. Needs the pairing; goes through the relay when open. */
   listProjects(): Promise<{ name: string; modified: string }[]>;
   /**
-   * The bridge's per-project git save switch (bridge 0.3.22; default on). `{ project }` reads it; with `sync` it sets it. No project = the
+   * The bridge's per-project git save switch (bridge 0.3.22; default off since bridge 0.8.6: a project is saved only after `sync: true`). `{ project }` reads the effective value; with `sync` it sets it. No project = the
    * code folder itself. Throws ClaudeCodeBridgeError: 401 not connected, the bridge's own sentence for 400/404/500, 502 for an unexpected answer.
    */
   gitSync(req: { project?: string; sync?: boolean }): Promise<{ project: string | null; sync: boolean }>;
