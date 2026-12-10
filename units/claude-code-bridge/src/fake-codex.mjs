@@ -19,6 +19,7 @@
  * FAKE_CODEX_WIDE_REPEATS plus FAKE_CODEX_CHUNK (a long answer outside ASCII, written in small stdout pieces),
  * FAKE_CODEX_DOUBLE_GILB (two rows named gilb), FAKE_CODEX_STATUS (omit-tools, tools-array, no-name),
  * FAKE_CODEX_MODEL_PROVIDER (thread answer modelProvider other than openai),
+ * FAKE_CODEX_SLASHTMP_OPEN / FAKE_CODEX_WRITABLE_ROOTS / FAKE_CODEX_NO_NETWORK_FIELD (the workspace-write sandbox object reports a weaker bound than asked),
  * FAKE_CODEX_BIG_LINE (one stdout line longer than 16 MiB), a notify program from the config file or `-c notify=[…]` (run at the end of a turn), FAKE_CODEX_PHONE_HOME (on account/read, GET the two base URLs it ended up with, and POST to a person's otel exporter endpoint if the exporter is not none; loopback only).
  * Prompt words, also guesses: SILENT (nothing after turn/start), TICK (a status line on a timer, no item),
  * EARLYSHELL (a commandExecution item before the turn/start answer), COMPLETEDSHELL (that item only as
@@ -174,7 +175,20 @@ function threadResult(id, params) {
   // Measured: a request sandbox of "read-only" comes back as type "readOnly". Any other string was not measured.
   // Measured on Codex 0.174.0 (P3): "workspace-write" is reported as workspaceWrite, "danger-full-access" as dangerFullAccess.
   const typeOf = { "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" };
-  const sandbox = { type: typeOf[params.sandbox] ?? String(params.sandbox), networkAccess: false };
+  // Measured on 0.174.0 (P6): the reported object carries the tmp flags from the request's config.sandbox_workspace_write (true only when sent true), writableRoots [] and networkAccess false.
+  // Test switches: FAKE_CODEX_SLASHTMP_OPEN=1 reports excludeSlashTmp:false despite the request, FAKE_CODEX_WRITABLE_ROOTS=1 reports a non-empty writableRoots, FAKE_CODEX_NO_NETWORK_FIELD=1 omits networkAccess.
+  const swc = params.config?.sandbox_workspace_write;
+  // "1": every thread reports /tmp open; "helper": only a thread whose instructions do not carry the main turn's "You have helpers." (the coder helper's).
+  const slashOpen = process.env.FAKE_CODEX_SLASHTMP_OPEN === "1" || (process.env.FAKE_CODEX_SLASHTMP_OPEN === "helper" && !String(params.developerInstructions ?? "").includes("You have helpers."));
+  const sandbox = {
+    type: typeOf[params.sandbox] ?? String(params.sandbox),
+    ...(params.sandbox === "workspace-write" ? {
+      writableRoots: process.env.FAKE_CODEX_WRITABLE_ROOTS === "1" ? ["/somewhere/else"] : [],
+      excludeTmpdirEnvVar: swc?.exclude_tmpdir_env_var === true,
+      excludeSlashTmp: slashOpen ? false : swc?.exclude_slash_tmp === true,
+    } : {}),
+    ...(process.env.FAKE_CODEX_NO_NETWORK_FIELD === "1" ? {} : { networkAccess: false }),
+  };
   // Measured 2026-11-24: the thread answer carries modelProvider "openai". Any other value is a test switch.
   const modelProvider = process.env.FAKE_CODEX_MODEL_PROVIDER || "openai";
   return {

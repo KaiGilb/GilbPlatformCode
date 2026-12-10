@@ -15707,6 +15707,12 @@ export const CODEX_CODE_FLAGS = (() => {
     }
     return out;
 })();
+/**
+ * Sent in the thread config of a Codex code turn and of its coder helper, on top of `sandbox: "workspace-write"`.
+ * P6 (measured on Codex 0.174.0): without it a code turn may write to $TMPDIR and /tmp with no question (reported excludeTmpdirEnvVar:false, excludeSlashTmp:false);
+ * with it Codex reports both true and a tmp write becomes an ask, which the bridge declines. The reply is checked by {@link codexCodeSandboxOk}.
+ */
+export const CODEX_CODE_SANDBOX_CONFIG = { sandbox_workspace_write: { exclude_tmpdir_env_var: true, exclude_slash_tmp: true } };
 export const CODEX_CHAT_OVERRIDES = [
     "-c", `chatgpt_base_url=${CODEX_CHATGPT_BASE_URL}`,
     "-c", `openai_base_url=${CODEX_OPENAI_BASE_URL}`,
@@ -15744,6 +15750,8 @@ const CODEX_APIKEY_MSG = "Codex is signed in with an API key. This bridge runs C
 const CODEX_NONE_MSG = "Codex is not signed in. Run `codex login` and choose Sign in with ChatGPT.";
 const CODEX_OTHER_MSG = "Codex is signed in with another kind of account. This bridge runs Codex only on your ChatGPT sign-in.";
 const CODEX_UNREADABLE_MSG = "The bridge stopped this turn: Codex did not confirm your ChatGPT sign-in. Send your message again. If this keeps happening, run `codex login`.";
+/** PARITY-GAP-EACHWRITE: shown (HTTP 400, code EngineNoEachWrite) when a Codex code turn asks for approval "each-write". The client throws the same sentence. */
+export const CODEX_NO_EACH_WRITE = "Codex cannot ask before each change yet: an approved Codex command would run outside your folder. Choose Session approval for Codex, or use Claude Code to be asked each time.";
 const CODEX_LIMITS_MSG = "The bridge stopped this turn: Codex did not start with only this chat's tools.";
 const CODEX_GUARD_MSG = "The bridge stopped this turn: Codex tried to use a tool this chat does not allow.";
 const CODEX_CONFIG_MSG = "The bridge stopped this turn: it could not read which tools your Codex has.";
@@ -15937,7 +15945,16 @@ function parseCodexThread(result) {
     if (!root || !id)
         return null;
     const model = typeof root.model === "string" ? root.model : typeof thread?.model === "string" ? thread.model : "";
-    return { id, model, approvalPolicy: root.approvalPolicy, sandboxType: asRecord(root.sandbox)?.type, modelProvider: root.modelProvider };
+    const sb = asRecord(root.sandbox);
+    return { id, model, approvalPolicy: root.approvalPolicy, sandboxType: sb?.type, modelProvider: root.modelProvider, excludeTmpdirEnvVar: sb?.excludeTmpdirEnvVar, excludeSlashTmp: sb?.excludeSlashTmp, writableRoots: sb?.writableRoots, networkAccess: sb?.networkAccess };
+}
+/**
+ * True only when Codex reported the bound a code turn was asked for: workspace-write, $TMPDIR and /tmp excluded, no extra writable root, no network.
+ * Strict: a field the reply does not carry is NOT ok (P6: Codex 0.174.0 reports all five).
+ */
+export function codexCodeSandboxOk(thread) {
+    return thread.sandboxType === "workspaceWrite" && thread.excludeTmpdirEnvVar === true && thread.excludeSlashTmp === true
+        && Array.isArray(thread.writableRoots) && thread.writableRoots.length === 0 && thread.networkAccess === false;
 }
 /** One row per server. Null when a row has no string name or its tools are not a plain object: a guess must not pass the check. */
 function parseCodexServers(result) {
@@ -19170,35 +19187,6 @@ export function createBridge(opts = {}) {
             return deny(`The bridge could not decide this request: ${why || "an internal error"}. Write inside the project folder instead.`);
         }
     }
-    /**
-     * What the person is asked when Codex asks to run a command or change files in a code turn: the same fields as a Claude question (tool, summary, detail),
-     * with the same checks on hidden characters and size. A command is shown as "Bash", a file change as "Edit", so the page's one card serves both engines.
-     * Shapes: item/commandExecution/requestApproval MEASURED (P3: command, reason, cwd). item/fileChange/requestApproval UNSURE-SHAPE (schema only: reason, grantRoot).
-     */
-    function codexApprovalQuestion(method, params) {
-        const str = (v) => (typeof v === "string" ? v : "");
-        const reason = str(params.reason);
-        if (hasHidden(reason))
-            return { deny: "hidden characters in the reason" };
-        const detail = descOf(reason);
-        if (method === "item/commandExecution/requestApproval") {
-            const c = str(params.command);
-            if (c === "")
-                return { deny: "no command" };
-            if (hasHidden(c))
-                return { deny: "hidden characters in the command" };
-            const summary = showCommand(c);
-            if (summary.length > APPROVAL_COMMAND_MAX)
-                return { deny: "command too long" };
-            return { tool: "Bash", summary, detail };
-        }
-        const root = str(params.grantRoot);
-        if (hasHidden(root))
-            return { deny: "hidden characters in the path" };
-        if (root.length > APPROVAL_PATH_MAX || HAS_BREAK.test(root))
-            return { deny: "path not showable" };
-        return { tool: "Edit", summary: root || "Change files in the folder", detail };
-    }
     /** What `bridge_approve` answers to Claude Code: {"behavior":"allow","updatedInput":...} or {"behavior":"deny","message":...}. */
     async function decideApproval(turn, args) {
         if (opts.logApproveArgs)
@@ -20434,6 +20422,8 @@ export function createBridge(opts = {}) {
             ready: installed && supported && account === "chatgpt", billing: "chatgpt-subscription",
             // Pictures reach Codex as data-URL items in memory (same checks as Claude), so a ready Codex can take them.
             models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: false, images: installed && supported && account === "chatgpt", delegateCoding: false,
+            // Codex code turns run in Session approval only (PARITY-GAP-EACHWRITE): the page offers no each-write choice for Codex.
+            approvals: ["session"],
         };
         if (codexWanted && codexChecking)
             codex.checking = true;
@@ -20451,43 +20441,20 @@ export function createBridge(opts = {}) {
         return [claude, codex];
     }
     /**
-     * A Codex code turn's approval request (also its coder helper's): the person decides through the same question the Claude approval uses (askPerson: the same card,
-     * the same answer route, the same wait). Anything that is not an answer of "accept" (a decline, no answer in time, a request the bridge cannot show, an error) is a decline,
-     * and each decline is logged with its kind (never its command or path). Session mode asks nothing and declines at once, nothing remembered.
-     * @returns true when the method was an approval request and was answered (now or later); false for any other request.
+     * A Codex code turn's approval request (also its coder helper's) is ALWAYS declined, in both modes, and no card is shown. P6 measured that `accept` runs the command outside
+     * the sandbox on Codex 0.174 under on-request and untrusted, so the bridge never accepts. PARITY-GAP-EACHWRITE (see the POST /v1/turn Codex checks): EachWrite is refused on Codex.
+     * Each decline is logged with its kind only (never the command, path or reason). `ended` is kept so both callers stay as they are.
+     * @returns true when the method was an approval request and was answered; false for any other request.
      */
-    function answerCodexCodeApproval(turn, rpc, method, id, params, ended) {
-        const isAsk = method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval";
-        if (!isAsk && !/\/requestApproval$/.test(method))
+    function answerCodexCodeApproval(_turn, rpc, method, id, params, _ended) {
+        if (!/\/requestApproval$/.test(method))
             return false;
         const kind = typeof params?.kind === "string" ? params.kind.slice(0, 40) : "unknown";
-        const declineIt = () => { log(`codex code turn: declined ${method} (kind ${JSON.stringify(kind)})`); try {
+        log(`codex code turn: declined ${method} (kind ${JSON.stringify(kind)})`);
+        try {
             rpc.respond(id, { decision: "decline" });
         }
-        catch { /* the child is gone */ } };
-        if (!isAsk || turn.approval !== "each-write") {
-            declineIt();
-            return true;
-        }
-        void (async () => {
-            try {
-                if (turn.closed || ended())
-                    return declineIt();
-                const q = codexApprovalQuestion(method, params ?? {});
-                if ("deny" in q) {
-                    log(`codex code turn: not shown (${q.deny})`);
-                    return declineIt();
-                }
-                const a = await askPerson(turn, q.tool, q.summary, q.detail);
-                if (!a.allow)
-                    return declineIt();
-                // EachWrite: every request is asked; no grant is kept.
-                rpc.respond(id, { decision: "accept" });
-            }
-            catch {
-                declineIt();
-            }
-        })();
+        catch { /* the child is gone */ }
         return true;
     }
     /** Runs one Codex chat turn. Resolves the same shape as {@link runClaude}, plus `codexUsage` when the counts are usable. */
@@ -20629,7 +20596,7 @@ export function createBridge(opts = {}) {
             };
             const seenAsk = new Set();
             rpc.onServerRequest((method, id, params) => {
-                // A code turn: the person decides (or Session mode declines), in one place shared with the coder helper's own Codex child.
+                // A code turn: every ask is declined, in one place shared with the coder helper's own Codex child (PARITY-GAP-EACHWRITE).
                 if (codeTurn && answerCodexCodeApproval(turn, rpc, method, id, params, () => settled))
                     return;
                 // A chat turn is not asked anything. Decline the two approval methods the probe saw Codex send; refuse the rest.
@@ -20775,7 +20742,7 @@ export function createBridge(opts = {}) {
                     }
                     if (failStopped())
                         return;
-                    const config = codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`);
+                    const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`), ...(codeTurn ? CODEX_CODE_SANDBOX_CONFIG : {}) };
                     const base = {
                         cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn), config,
                         ...(turn.model ? { model: turn.model } : {}),
@@ -20816,8 +20783,8 @@ export function createBridge(opts = {}) {
                     }
                     if (failStopped())
                         return;
-                    if (thread.approvalPolicy !== (codeTurn ? "on-request" : "never") || thread.sandboxType !== (codeTurn ? "workspaceWrite" : "readOnly")) {
-                        log(`codex did not start with only this chat's tools (approvalPolicy ${String(thread.approvalPolicy)}, sandbox ${String(thread.sandboxType)})`);
+                    if (thread.approvalPolicy !== (codeTurn ? "on-request" : "never") || thread.sandboxType !== (codeTurn ? "workspaceWrite" : "readOnly") || (codeTurn && !codexCodeSandboxOk(thread))) {
+                        log(`codex did not start with only this chat's tools (approvalPolicy ${String(thread.approvalPolicy)}, sandbox ${String(thread.sandboxType)}${codeTurn ? `, excludeTmpdirEnvVar ${String(thread.excludeTmpdirEnvVar)}, excludeSlashTmp ${String(thread.excludeSlashTmp)}, writableRoots ${Array.isArray(thread.writableRoots) ? thread.writableRoots.length : "missing"}, networkAccess ${String(thread.networkAccess)}` : ""})`);
                         finish({ error: CODEX_LIMITS_MSG, sessionId: threadId, model, bridgeRefused: true });
                         stop();
                         return;
@@ -21125,7 +21092,7 @@ export function createBridge(opts = {}) {
             turn.helperMcpToken ??= crypto.randomBytes(24).toString("hex");
             const helperTools = turn.tools.filter((t) => t.name !== HELPER_TOOL_NAME).map((t) => t.name);
             const model = typeof turn.helpers[kind] === "string" && codexModelAllowed(turn.helpers[kind]) ? turn.helpers[kind] : turn.model;
-            const config = codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`);
+            const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`), ...(codeHelper ? CODEX_CODE_SANDBOX_CONFIG : {}) };
             let threadResult;
             try {
                 threadResult = await rpc.request("thread/start", {
@@ -21141,7 +21108,7 @@ export function createBridge(opts = {}) {
             threadId = thread.id;
             if (thread.modelProvider !== "openai")
                 return fail("Codex is not using its own model service.");
-            if (thread.approvalPolicy !== (codeHelper ? "on-request" : "never") || thread.sandboxType !== (codeHelper ? "workspaceWrite" : "readOnly"))
+            if (thread.approvalPolicy !== (codeHelper ? "on-request" : "never") || thread.sandboxType !== (codeHelper ? "workspaceWrite" : "readOnly") || (codeHelper && !codexCodeSandboxOk(thread)))
                 return fail("Codex did not start with only this chat's limits.");
             if (stopWhy)
                 return fail(stopWhy);
@@ -21270,6 +21237,12 @@ export function createBridge(opts = {}) {
                 return json(res, 400, { error: "That model is not allowed." });
             if (body.effort !== undefined && (typeof body.effort !== "string" || !CODEX_EFFORTS.includes(body.effort)))
                 return json(res, 400, { error: "That effort is not allowed." });
+            // PARITY-GAP-EACHWRITE. Missing on Codex: "ask before each change". P6 measured on Codex 0.174.0 that, under both on-request and untrusted, answering an ask with `accept`
+            // runs the command OUTSIDE the sandbox, and no request field tells an escalation from an in-folder write; so one "yes" could write anywhere on the computer, which breaks Folder.Bounded.
+            // Closing step: probe Codex's `granular` approval policy and each new Codex line for an accept that keeps the command sandboxed; lift this refusal only when a real run shows
+            // an accepted in-folder write and a refused outside write. (A hand-off is never a code turn, so it is always Session: see the isCode check below.) Runs after the generic approval-value check above.
+            if (body.mode === "code" && body.approval === "each-write")
+                return json(res, 400, { error: CODEX_NO_EACH_WRITE, code: "EngineNoEachWrite" });
             // Helpers on a Codex chat turn (writing, reading): the bridge's start_helper tool runs each as a nested Codex thread. A model is a Codex model.
             // Coding is the Claude coder sub-agent: refused on Codex (PARITY-GAP-CODER, next step); a hand-off has no helpers.
             // On a code turn the one helper is the coder (a nested Codex turn in the chosen folder, under this turn's approval mode); a code turn with no folder is refused further down.

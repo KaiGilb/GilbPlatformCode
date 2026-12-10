@@ -405,6 +405,8 @@ export type BridgeEngineId = "claude" | "codex";
  * Spec: Chat.CodexConnect.PagePart.Units — Codex efforts.
  */
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
+/** The sentence the bridge answers (HTTP 400, code EngineNoEachWrite) to a Codex code turn that asks for "each-write" approval (PARITY-GAP-EACHWRITE). The client throws it before any request. */
+export const CODEX_NO_EACH_WRITE = "Codex cannot ask before each change yet: an approved Codex command would run outside your folder. Choose Session approval for Codex, or use Claude Code to be asked each time.";
 /** One effort from {@link CODEX_EFFORTS}. */
 export type CodexEffort = (typeof CODEX_EFFORTS)[number];
 /** A Codex model id: a short lowercase name, and not a Claude model id. */
@@ -3076,6 +3078,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       // A code turn on Codex is allowed: it runs in the bridge's chosen folder (workspace-write). With no folder the bridge refuses it with its own sentence (409).
       // delegateCoding on a code turn is the coder sub-agent (a nested Codex turn in the same folder); on any other turn it is still refused.
       if (opts.delegateCoding === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "delegateCoding is only for Claude Code.");
+      // PARITY-GAP-EACHWRITE: an approved Codex command would run outside the folder, so a Codex code turn is Session approval only.
+      if (opts.mode === "code" && opts.approval === "each-write") throw new ClaudeCodeBridgeError(400, CODEX_NO_EACH_WRITE);
       // Pictures on Codex pass the same checks as on Claude.
       checkImages(opts.images);
     } else {

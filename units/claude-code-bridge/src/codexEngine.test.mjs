@@ -39,6 +39,9 @@ import {
   CODEX_EFFORTS,
   CODEX_SUPPORTED_LINE,
   CODEX_NOT_INSTALLED,
+  CODEX_NO_EACH_WRITE,
+  CODEX_CODE_SANDBOX_CONFIG,
+  codexCodeSandboxOk,
   CODEX_FIXED_LOOKUP_DIRS,
   codexBinOption,
   HELPERS,
@@ -841,7 +844,7 @@ describe("a bridge that was not given a Codex binary", () => {
     const codexOf = (body) => body.engines.find((e) => e.id === "codex");
     const want = {
       id: "codex", name: "Codex", installed: false, version: null, supported: false, account: "unknown", ready: false,
-      billing: "chatgpt-subscription", models: [], efforts: [...CODEX_EFFORTS], codeTurns: false, images: false, delegateCoding: false,
+      billing: "chatgpt-subscription", models: [], efforts: [...CODEX_EFFORTS], codeTurns: false, images: false, delegateCoding: false, approvals: ["session"],
       reason: CODEX_NOT_INSTALLED,
     };
     expect(codexOf(await hello())).toEqual(want);
@@ -2604,6 +2607,97 @@ describe("Codex code turns (step 3c)", () => {
     expect(boot.argv.filter((x, i) => boot.argv[i - 1] === "--disable")).toHaveLength(20);
   });
 
+  it("S2 d: a code turn's thread/start (as the fake received it) carries both tmp excludes, keeps the gilb server, and the reported bound is accepted", async () => {
+    await startBridge({ code: {} });
+    const r = await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
+    expect(r.error).toBeUndefined();
+    const p = rpcs("thread/start").at(-1).params;
+    expect(p.config.sandbox_workspace_write).toEqual({ exclude_tmpdir_env_var: true, exclude_slash_tmp: true });
+    expect(p.config.sandbox_workspace_write).toEqual(CODEX_CODE_SANDBOX_CONFIG.sandbox_workspace_write);
+    expect(p.config.mcp_servers.gilb.url).toContain("/mcp/");
+    expect(p.config.model_provider).toBe("openai");
+  });
+
+  it("S2 e: a chat turn's thread/start does not carry sandbox_workspace_write and stays read-only, never", async () => {
+    await startBridge({ code: {} });
+    const r = await turn(secret, { engine: "codex", prompt: "just chat" });
+    expect(r.error).toBeUndefined();
+    const p = rpcs("thread/start").at(-1).params;
+    expect(p.config).not.toHaveProperty("sandbox_workspace_write");
+    expect(p.sandbox).toBe("read-only");
+    expect(p.approvalPolicy).toBe("never");
+  });
+
+  for (const [name, env] of [
+    ["excludeSlashTmp false", { FAKE_CODEX_SLASHTMP_OPEN: "1" }],
+    ["a non-empty writableRoots", { FAKE_CODEX_WRITABLE_ROOTS: "1" }],
+    ["no networkAccess field", { FAKE_CODEX_NO_NETWORK_FIELD: "1" }],
+  ]) {
+    it(`S2 f: a code turn whose reply shows ${name} ends with the limits sentence, bridgeRefused, the child stopped, no turn started`, async () => {
+      await startBridge({ code: {}, env });
+      const r = await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
+      expect(r.error).toEqual({ message: LIMITS });
+      expect(rpcs("turn/start")).toHaveLength(0);
+      await until(() => !alive(rpcs("thread/start").at(-1).pid));
+      expect(lines.some((l) => l.includes("did not start with only this chat's tools") && l.includes("excludeSlashTmp"))).toBe(true);
+      expect(lines.join("\n")).not.toContain(codeFolder);
+    });
+  }
+
+  it("S2 g: codexCodeSandboxOk is strict: every field must be present and exactly right", () => {
+    const good = { sandboxType: "workspaceWrite", excludeTmpdirEnvVar: true, excludeSlashTmp: true, writableRoots: [], networkAccess: false };
+    expect(codexCodeSandboxOk(good)).toBe(true);
+    for (const k of Object.keys(good)) {
+      const { [k]: _gone, ...missing } = good;
+      expect(codexCodeSandboxOk(missing)).toBe(false);
+    }
+    for (const bad of [{ sandboxType: "readOnly" }, { excludeTmpdirEnvVar: false }, { excludeSlashTmp: false }, { writableRoots: ["/x"] }, { writableRoots: null }, { networkAccess: true }]) expect(codexCodeSandboxOk({ ...good, ...bad })).toBe(false);
+  });
+
+  it("S2 h: EachWrite on a Codex code turn is refused with 400 EngineNoEachWrite before any child starts; a bad approval value still gets the generic sentence; Session still runs", async () => {
+    await startBridge({ code: {} });
+    const bootsBefore = rows().filter((x) => x.event === "boot").length;
+    const r = await turn(secret, { engine: "codex", mode: "code", approval: "each-write", prompt: "x" });
+    expect(r.status).toBe(400);
+    expect(r.json).toEqual({ error: CODEX_NO_EACH_WRITE, code: "EngineNoEachWrite" });
+    expect(rpcs("thread/start")).toHaveLength(0);
+    expect(rows().filter((x) => x.event === "boot").length).toBe(bootsBefore);
+    const bad = await turn(secret, { engine: "codex", mode: "code", approval: "sometimes", prompt: "x" });
+    expect(bad.json).toEqual({ error: 'approval must be "session" or "each-write"' });
+    // A coder helper under each-write is refused the same way (the parent's approval is the helper's).
+    const coder = await turn(secret, { ...CODER_BODY, approval: "each-write", prompt: coderCall("x") });
+    expect(coder.json).toEqual({ error: CODEX_NO_EACH_WRITE, code: "EngineNoEachWrite" });
+    expect(rpcs("thread/start")).toHaveLength(0);
+    const ok = await turn(secret, { engine: "codex", mode: "code", approval: "session", prompt: "fine" });
+    expect(ok.error).toBeUndefined();
+    expect(ok.message.content).toBe("fine");
+  });
+
+  it("S2 i: a hand-off on a Codex turn can never be a code turn, so it can never carry each-write", async () => {
+    await startBridge({ code: {} });
+    const live = await openTurn(secret, { engine: "codex", prompt: "WAITFOREVER" });
+    await until(() => live.turnId && rpcs("turn/start").length === 1);
+    const r = await api(secret, "/v1/turn", { engine: "codex", mode: "code", approval: "each-write", parentTurnId: live.turnId, prompt: "x" });
+    expect(r.status).toBe(400);
+    const r2 = await api(secret, "/v1/turn", { mode: "code", approval: "each-write", parentTurnId: live.turnId, prompt: "x" });
+    expect(r2.status).toBe(400);
+    expect(rpcs("thread/start")).toHaveLength(1);
+    live.close();
+    await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
+  });
+
+  it("S2 j: the hello's Codex entry offers only Session approval; the Claude entry has exactly its earlier keys and no approvals field", async () => {
+    await startBridge();
+    await waitCodex();
+    const h = await (await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } })).json();
+    const codex = h.engines.find((e) => e.id === "codex");
+    expect(codex.approvals).toEqual(["session"]);
+    expect(codex.codeTurns).toBe(false);
+    expect(codex.delegateCoding).toBe(false);
+    const claude = h.engines.find((e) => e.id === "claude");
+    expect(Object.keys(claude).sort()).toEqual(["billing", "codeTurns", "delegateCoding", "efforts", "id", "images", "models", "name", "ready"]);
+  });
+
   /** Plays the page: reads the stream as it comes and answers each approval_request with decide(request) (true, false, or undefined for no answer). */
   async function approvingCodex(body, decide) {
     // A Codex code child is held by the folder guard until it is gone, so the next code turn waits for the earlier one.
@@ -2640,22 +2734,13 @@ describe("Codex code turns (step 3c)", () => {
   const askedOf = (r) => r.events.filter((e) => e[0] === "approval_request").map((e) => e[1]);
   const codeBody = (prompt, approval) => ({ engine: "codex", mode: "code", prompt, ...(approval ? { approval } : {}) });
 
-  it("P4a a: the person accepts: the card is the Claude card, Codex gets accept and the write item completes", async () => {
+  // ---- Chat.CodexConnect step 3d (P6): a Codex code turn stays inside the folder: every ask is declined, tmp is excluded and checked, EachWrite is refused (PARITY-GAP-EACHWRITE) ----
+  it("S2 a: a Codex code turn in Session mode: a command ask is declined, no card reaches the page, the decline is logged with the kind only", async () => {
     await startBridge({ code: {} });
-    const r = await approvingCodex(codeBody("ASKAPPROVAL", "each-write"), () => true);
-    expect(r.message.content).toBe("approval:accept");
-    const asked = askedOf(r);
-    expect(asked).toHaveLength(1);
-    expect(asked[0]).toMatchObject({ tool: "Bash", detail: "Allow writing notes.txt?" });
-    expect(asked[0].summary).toContain("notes0.txt");
-    expect(r.events.filter((e) => e[0] === "approval_done").map((e) => e[1].allow)).toEqual([true]);
-    expect(lines.filter((l) => l.includes("codex code turn: declined"))).toHaveLength(0);
-  });
-
-  it("P4a b: the person declines: Codex gets decline, the turn carries on, one line is logged with the kind", async () => {
-    await startBridge({ code: {} });
-    const r = await approvingCodex(codeBody("ASKAPPROVAL", "each-write"), () => false);
+    const r = await approvingCodex(codeBody("ASKAPPROVAL", "session"), () => true);
     expect(r.error).toBeUndefined();
+    expect(askedOf(r)).toHaveLength(0);
+    expect(r.events.some((e) => e[0] === "approval_request" || e[0] === "approval_done")).toBe(false);
     expect(r.message.content).toBe("approval:decline");
     const logged = lines.filter((l) => l.includes("declined item/commandExecution/requestApproval"));
     expect(logged).toHaveLength(1);
@@ -2663,14 +2748,15 @@ describe("Codex code turns (step 3c)", () => {
     expect(logged[0]).not.toContain("notes0");
   });
 
-  it("P4a c: no answer within the approval time: Codex gets decline", async () => {
-    await startBridge({ code: {}, opts: { approvalWaitMs: 200 } });
-    const r = await approvingCodex(codeBody("ASKAPPROVAL", "each-write"), () => undefined);
+  it("S2 b: a file-change ask in a code turn is declined too, with no card", async () => {
+    await startBridge({ code: {} });
+    const r = await approvingCodex(codeBody("ASKAPPROVALFILE"), () => true);
+    expect(askedOf(r)).toHaveLength(0);
     expect(r.message.content).toBe("approval:decline");
-    expect(askedOf(r)).toHaveLength(1);
+    expect(lines.filter((l) => l.includes("declined item/fileChange/requestApproval"))).toHaveLength(1);
   });
 
-  it("P4a d: Session mode (the default): nothing is asked; a request outside the folder is declined, and a second one too (no grant kept)", async () => {
+  it("P4a d: Session mode (the default): nothing is asked; a request is declined, and a second one too (no grant kept)", async () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVAL2"), () => true);
     expect(askedOf(r)).toHaveLength(0);
@@ -2681,28 +2767,11 @@ describe("Codex code turns (step 3c)", () => {
     expect(lines.filter((l) => l.includes("codex code turn: declined item/commandExecution/requestApproval")).length).toBeGreaterThanOrEqual(4);
   });
 
-  it("P4a e: EachWrite mode: every request is asked; accept accepts each time, decline declines each time", async () => {
-    await startBridge({ code: {} });
-    const r = await approvingCodex(codeBody("ASKAPPROVAL2", "each-write"), () => true);
-    expect(askedOf(r)).toHaveLength(2);
-    expect(r.message.content).toBe("approval:accept,accept");
-    const r2 = await approvingCodex(codeBody("ASKAPPROVAL2", "each-write"), () => false);
-    expect(askedOf(r2)).toHaveLength(2);
-    expect(r2.message.content).toBe("approval:decline,decline");
-  });
-
   it("P4a f: a chat turn's approval request is declined without asking the page", async () => {
     await startBridge({ code: {} });
     const chat = await approvingCodex({ engine: "codex", prompt: "ASKAPPROVAL" }, () => true);
     expect(chat.message.content).toBe("approval:decline");
     expect(askedOf(chat)).toHaveLength(0);
-  });
-
-  it("P4a: a file-change request (UNSURE-SHAPE) is asked the same way (tool Edit)", async () => {
-    await startBridge({ code: {} });
-    const r = await approvingCodex(codeBody("ASKAPPROVALFILE", "each-write"), () => true);
-    expect(r.message.content).toBe("approval:accept");
-    expect(askedOf(r)[0]).toMatchObject({ tool: "Edit", summary: "/work/notes", detail: "Write notes.txt" });
   });
 
   it("the guard lets a code turn's commandExecution and fileChange items pass and still stops a chat turn's", async () => {
@@ -2854,18 +2923,23 @@ describe("Codex code turns (step 3c)", () => {
     await endCode(live);
   });
 
-  it("C2 e: the coder's approval request goes through the parent's mode: Session declines with no card; EachWrite asks the card, accept lets the coder go on, decline declines", async () => {
+  it("C2 e (S2): the coder's approval request is declined with no card, and the coder's own thread/start carries the tmp excludes", async () => {
     await startBridge({ code: {} });
     const session = await approvingCodex({ ...CODER_BODY, prompt: coderCall("ASKAPPROVAL") }, () => true);
     expect(askedOf(session)).toHaveLength(0);
     expect(JSON.parse(session.message.content)).toEqual([{ text: "approval:decline", isError: false }]);
-    const asked = await approvingCodex({ ...CODER_BODY, approval: "each-write", prompt: coderCall("ASKAPPROVAL") }, () => true);
-    expect(askedOf(asked)).toHaveLength(1);
-    expect(askedOf(asked)[0]).toMatchObject({ tool: "Bash", detail: "Allow writing notes.txt?" });
-    expect(JSON.parse(asked.message.content)).toEqual([{ text: "approval:accept", isError: false }]);
-    const declined = await approvingCodex({ ...CODER_BODY, approval: "each-write", prompt: coderCall("ASKAPPROVAL") }, () => false);
-    expect(askedOf(declined)).toHaveLength(1);
-    expect(JSON.parse(declined.message.content)).toEqual([{ text: "approval:decline", isError: false }]);
+    const [mainRow, helperRow] = startRows();
+    for (const row of [mainRow, helperRow]) expect(row.params.config.sandbox_workspace_write).toEqual({ exclude_tmpdir_env_var: true, exclude_slash_tmp: true });
+    expect(helperRow.params.config.mcp_servers.gilb.url).toContain("/mcp/");
+  });
+
+  it("S2 c: a coder helper whose thread reports excludeSlashTmp false fails with the limits sentence, and the main turn goes on", async () => {
+    await startBridge({ code: {}, env: { FAKE_CODEX_SLASHTMP_OPEN: "helper" } });
+    const r = await turn(secret, { ...CODER_BODY, prompt: coderCall("x") });
+    expect(r.error).toBeUndefined();
+    expect(JSON.parse(r.message.content)).toEqual([{ text: `The ${CODER} helper could not finish: Codex did not start with only this chat's limits.`, isError: true }]);
+    expect(startRows()).toHaveLength(2);
+    expect(rpcs("turn/start")).toHaveLength(1); // only the main turn ever started a turn
   });
 
   it("C2 f: stopping the parent turn stops the coder's Codex child", async () => {

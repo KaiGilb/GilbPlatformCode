@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { createBridge } from "@kaigilb/gilbplatformcode-claude-code-bridge/bridge.mjs";
-import { createClaudeCodeClient, type BridgeEngine, type ClaudeCodeClient } from "./client";
+import { createClaudeCodeClient, CODEX_NO_EACH_WRITE, type BridgeEngine, type ClaudeCodeClient } from "./client";
 
 const FAKE = createRequire(import.meta.url).resolve("@kaigilb/gilbplatformcode-claude-code-bridge/fake-claude.mjs");
 const FAKE_CODEX = createRequire(import.meta.url).resolve("@kaigilb/gilbplatformcode-claude-code-bridge/fake-codex.mjs");
@@ -304,6 +304,14 @@ describe("sendTurn engines", () => {
       for (const [extra, message] of bad) {
         await expect(client.sendTurn([{ role: "user", content: "hi" }], { thread: "t", ...extra } as never), JSON.stringify(extra)).rejects.toMatchObject({ status: 400, message });
       }
+      expect(calls).toEqual([]);
+    });
+
+    test("S2: Codex + code + each-write throws the bridge's sentence before any request", async () => {
+      // Spec: Chat.CodexConnect step 3d — PARITY-GAP-EACHWRITE.
+      const sentence = "Codex cannot ask before each change yet: an approved Codex command would run outside your folder. Choose Session approval for Codex, or use Claude Code to be asked each time.";
+      expect(CODEX_NO_EACH_WRITE).toBe(sentence);
+      await expect(client.sendTurn([{ role: "user", content: "hi" }], { thread: "t", engine: "codex", mode: "code", approval: "each-write" } as never)).rejects.toMatchObject({ status: 400, message: sentence });
       expect(calls).toEqual([]);
     });
 
