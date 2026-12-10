@@ -122,6 +122,28 @@ With a bridge started with `--workspace <folder>` (bridge 0.2.0), a turn can be 
 - `bridgeInfo().options` keeps only the models `sendTurn` would send (an alias or a full `claude-...` name) and the five efforts; other strings in the hello are dropped.
 - `helpers` (0.4.10, bridge 0.5.9): `sendTurn` option `{ coding?, writing?, reading? }`, a model for each kind of job (an alias or a full `claude-...` name, like `model`). The AI hands each kind of job to a helper agent on that model: `coding` (code turns only) to a coder, `writing` to a writer of text, `reading` to a reader of the web and of files (code turns and chat turns). The names are exported (`HELPER_KINDS`, the types `HelperKind` and `HelperMap`). Wrong values throw before any request (400: "helpers must be an object with coding, writing and reading.", "That model is not allowed.", "helpers.coding is only for code turns."). A bridge whose hello has no `options.helpers` is never sent `helpers`: the turn throws (400, "This bridge is too old for helpers. Update the bridge.") because an older bridge would drop them without a word; a hello that fails does not block the turn. `roleModels` (0.4.10) is a map from an agent role tag to a model, for example `{ "Agent.Writing": "fable" }`: a hand-off whose role is an own key of the map (exact match) runs on that model, any other hand-off inherits the turn's model; the research hand-off too; `attachTurn` takes the same option, so a re-attached live turn keeps it (the automatic re-attach of a turn `sendTurn` started does by itself); the page gives the map, the client holds no role names, and a wrong map throws a 400 before any request. `delegateCoding: true` is the same as `helpers: { coding: "sonnet" }`; `helpers.coding` wins when both are given. `bridgeInfo().options.helpers` is `{ coding, writing, reading }`, each the models this bridge accepts (kept only when all three lists are there). The reply carries `helpers` (the models the turn used) and `helpersRan` (`{ coder?, writer?, reader? }`, how many times each helper ran), only valid values, and neither on an older bridge.
 
+## Engines (0.4.0)
+
+A turn may name `engine`: `"claude"` (the default) or `"codex"`. Anything else throws a `ClaudeCodeBridgeError` (400, "That engine is not known.") before any request.
+
+What the host passes on `sendTurn`, for `engine: "codex"`:
+
+- `model`: a Codex model id matching `/^[a-z0-9][a-z0-9.-]{0,62}$/` and not starting with `claude-`. A Claude alias or a `claude-...` name is refused.
+- `effort`: `low`, `medium`, `high`, `xhigh`, `max` or `ultra` (`CODEX_EFFORTS`). `Effort` is unchanged; `CodexEffort` is the Codex list. `effort` accepts either.
+- The turn body gains `engine: "codex"`. A Claude turn has no `engine` key, so an older bridge sees today's body. A hand-off's nested body is unchanged: the bridge runs it on the parent's engine.
+
+What comes back:
+
+- The reply has `payer: "person-codex"` and `engine: "codex"`, plus `usage` when the bridge sends one (the same field names as a Claude turn).
+- `onBridgeStatus` for a Codex status is `{ nested, apiKeySource: null, model, engine: "codex", account }`. A Claude status is still `{ nested, apiKeySource, model }` with no new keys.
+- A paired `bridgeInfo()` has `engines` when the hello holds an array: one Claude entry and one Codex entry, each kept only when its fields, model ids, efforts and string lengths check out. A bad entry is dropped. An unpaired hello, or an older bridge, leaves `engines` off. `BridgeEngineId`, `CODEX_EFFORTS` and `BridgeEngine` are exported.
+
+Refused for a Codex turn, before any request: mode `"code"` ("Codex cannot run code turns yet."), pictures ("Codex cannot take pictures yet."), and `delegateCoding: true` ("delegateCoding is only for Claude Code."). A model or an effort off the Codex list uses the same sentences as today ("That model is not allowed.", "That effort is not allowed."). "Codex returned no answer." and "Codex could not answer." name Codex. "Claude Code is not connected. Press Connect." stays for both engines. A Claude turn that cannot reach the bridge still says "The Claude Code bridge is not reachable…". A Codex turn says "Codex cannot be reached: the bridge is not running on this computer." and, when a start command is set, "Start it in Terminal with: " and that command.
+
+Sessions are kept per engine. A Codex chat session is stored under `<namespace>.claude-code-session.<principal>.engine-codex/<thread>` (the thread is encoded). Claude keys are unchanged. Disconnect still removes every key under that prefix, so it removes both.
+
+Platform requests (`/base/ai/claude-code/context` and `/tool`) are the same for both engines.
+
 ## Running turns (0.3.2)
 
 For a page that can lose track of a turn (a remount, a reload). These need bridge 0.3.2; against an older bridge each degrades as noted. Everything is additive.
