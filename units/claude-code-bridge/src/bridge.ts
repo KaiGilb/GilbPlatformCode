@@ -198,6 +198,8 @@ interface Turn {
   web?: WebRun;
   /** Which program runs this turn. A hand-off keeps its parent's. A request that names none is Claude Code. */
   engine: "claude" | "codex";
+  /** `--diag` only: the counts the turn-end line reports. Set when the turn-start line was written. Tool names only, never an argument or a result. */
+  diag?: { calls: number; handoffs: number; seq: string[]; startedAt: number; instr: string } | undefined;
   /** Codex chat turn with helpers only: the start_helper runs now (the cap counts these), the Codex child of each, and the MCP token the helpers' own gilb server uses (no start_helper in its list). */
   helperRuns?: number;
   helperKids?: Set<ChildProcess>;
@@ -10206,6 +10208,18 @@ export function decideStart(
   return { start: true, claudeReady: claude.ok, codexReady: codex.ok, billingLines };
 }
 
+/**
+ * `--diag`: the first 80 characters of a system text for the turn-start line. Newlines and other control characters become spaces, a backslash and a double quote get a backslash,
+ * so the head is one quoted token. Never more than the 80 characters of the text (the escapes add to the line, not to the text shown).
+ */
+export function diagHead(text: string): string {
+  return String(text).slice(0, 80).replace(/[\x00-\x1f\x7f]/g, " ").replace(/[\\"]/g, (c) => `\\${c}`);
+}
+/** `--diag`: a tool name as it may appear in the log: letters, digits and `_ . : -` only, at most 64 characters (a name the model made up cannot carry text). */
+export function diagToolName(name: unknown): string {
+  return String(name).replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 64) || "?";
+}
+
 export interface BridgeOptions {
   port?: number | undefined;
   claudeBin?: string | undefined;
@@ -10290,6 +10304,13 @@ export interface BridgeOptions {
   winOwnerOk?: ((file: string) => boolean) | undefined;
   /** Switches off the research hand-off only (`--no-web`, or GILB_NO_WEB=1): no ask_agent_research call is answered, no web turn starts, hello leaves out webHop. Code-turn web is not touched. */
   noWeb?: boolean | undefined;
+  /**
+   * Where a Codex AGENT turn (chat, code, nested hand-off) puts the agent's system text: `developer` (default: `developerInstructions`, as before E3) or `base`
+   * (`baseInstructions`, E3). The coder/other helper threads and the web hop are the same in both. Command line: `--codex-instructions=developer|base`.
+   */
+  codexInstructions?: "developer" | "base" | undefined;
+  /** `--diag`: one `diag turn-start` and one `diag turn-end` log line for every turn (ids, counts and tool names only; never an argument, a result or a prompt). Default off. */
+  diag?: boolean | undefined;
   /** TEST-ONLY, undocumented: how long a research web turn may run (default WEB_MAX_MS, 15 minutes). */
   webMaxMs?: number | undefined;
   /** TEST-ONLY, undocumented: replaces parts of open_page's own machinery in a web turn (the DNS lookup, the page transport, the clock, the wait for a search result), so a page can be served by a fake transport. */
@@ -11190,6 +11211,37 @@ export function createBridge(opts: BridgeOptions = {}) {
    * `turn-stop reason=<reap|request-close|cancel|update-restart> engine=<claude|codex> turn=<id> pid=<pgid> descendants=<n> turnAgeMs=<n>`.
    * Only ids and counts: never a prompt, a token or a path. A stop is usually followed by the reap (claude exits), so one turn can show two lines.
    */
+  /** E3 switch: `base` sends a Codex agent turn's system text as baseInstructions, the default `developer` as developerInstructions (the way before E3). */
+  const codexBase = opts.codexInstructions === "base";
+  const diagOn = opts.diag === true;
+  /** `--diag`: the one start line of a turn. What the model is told and offered, in lengths, a head of 80 characters and tool names; never a prompt, an argument or a result. */
+  const diagStart = (turn: Turn) => {
+    if (!diagOn || turn.diag) return;
+    const codex = turn.engine === "codex";
+    const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+    const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
+    const asking = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
+    let tools = "";
+    try { tools = servedTools(turn, false, asking).map((t) => diagToolName(t.name)).join(","); } catch { /* the line still goes without the list */ }
+    turn.diag = { calls: 0, handoffs: 0, seq: [], startedAt: now(), instr };
+    log(`diag turn-start engine=${turn.engine} turn=${turn.id} parent=${turn.parent ? turn.parent.id : "-"} mode=${turn.code ? "code" : "chat"} model=${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"} effort=${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"} instr=${instr} sysLen=${text.length} sysHead="${diagHead(text)}" tools=${tools}`);
+  };
+  /** `--diag`: one tool call this turn's MCP server received (its name only). */
+  const diagCall = (turn: Turn, name: unknown) => {
+    const d = turn.diag;
+    if (!d) return;
+    const n = diagToolName(name);
+    d.calls += 1;
+    if (HAND_OFF_TOOLS.has(n)) d.handoffs += 1;
+    if (d.seq.length < 40) d.seq.push(n);
+  };
+  /** `--diag`: the one end line of a turn. */
+  const diagEnd = (turn: Turn) => {
+    const d = turn.diag;
+    if (!d) return;
+    turn.diag = undefined;
+    log(`diag turn-end engine=${turn.engine} turn=${turn.id} ms=${Math.max(0, now() - d.startedAt)} calls=${d.calls} handoffs=${d.handoffs} seq=${d.seq.join(",")}`);
+  };
   const logTurnStop = (reason: "reap" | "request-close" | "cancel" | "update-restart", pid: number | undefined) => {
     if (pid === undefined) return;
     const t = turnOfGroup.get(pid);
@@ -11821,6 +11873,25 @@ export function createBridge(opts: BridgeOptions = {}) {
   }
 
   // ---- MCP server (one per turn), spoken to by `claude` over HTTP on 127.0.0.1 ----------------------------------
+  /** The tools this turn's MCP server lists (what `tools/list` answers, and what the `--diag` start line names). */
+  function servedTools(turn: Turn, asHelper: boolean, askingTurn: boolean): Array<{ name: string; [k: string]: unknown }> {
+    if (turn.web) return RESEARCH_HOP_TOOLS.map((t) => ({ name: t.name }));
+    return [
+          ...turn.tools.filter((t: ToolSpec) => !(asHelper && t.name === HELPER_TOOL_NAME) && !(settingTurn(turn) && (t.name === REQUEST_SETTING_TOOL || t.name === RENDER_PDF_TOOL || t.name === APPLE_RUN_TOOL)) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t: ToolSpec) => ({
+            name: t.name,
+            description: t.description ?? "",
+            inputSchema: t.inputSchema ?? { type: "object", properties: {} },
+          })),
+          ...(askingTurn ? [{ name: APPROVE_TOOL, description: "Permission prompt tool: decides whether Claude Code may run a tool.", inputSchema: approveSchema }] : []),
+          ...(settingTurn(turn) ? [{ name: REQUEST_SETTING_TOOL, description: requestSettingDescription, inputSchema: requestSettingSchema }] : []),
+          // 0.5.2: offered exactly where request_setting is (a sandboxed code turn in a project), because the bridge prints the PDF outside the sandbox where Chrome cannot run.
+          ...(settingTurn(turn) ? [{ name: RENDER_PDF_TOOL, description: renderPdfDescription, inputSchema: renderPdfSchema }] : []),
+          // 0.5.12: run_apple_app, offered on a Mac only, in the same turns. It still waits for the person's yes, once per project.
+          ...(settingTurn(turn) && codePlatform === "darwin" ? [{ name: APPLE_RUN_TOOL, description: appleRunDescription, inputSchema: appleRunSchema }] : []),
+          ...(actionTurn(turn) && actionKindsNow(turn).length > 0 ? [{ name: REQUEST_ACTION_TOOL, description: requestActionDescription(actionKindsNow(turn)), inputSchema: requestActionSchema(actionKindsNow(turn)) }, { name: ACTION_STATUS_TOOL, description: "The state and, at the end, the result of an action you asked for.", inputSchema: actionStatusSchema }] : []),
+    ];
+  }
+
   function mcpReply(turn: Turn, msg: McpMsg, asHelper = false): unknown {
     const { id, method, params } = msg;
     const ok = (result: unknown) => ({ jsonrpc: "2.0", id, result });
@@ -11839,6 +11910,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     if (turn.web && method === "tools/call") {
       const webName = params?.name;
+      diagCall(turn, webName);
       if (webName !== OPEN_PAGE_TOOL.name && webName !== SAVE_FINDINGS_TOOL.name) return Promise.resolve(bad(-32602, `Unknown tool ${String(webName)}`));
       return webToolCall(turn, turn.web, webName, params?.arguments, params).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }));
     }
@@ -11846,25 +11918,11 @@ export function createBridge(opts: BridgeOptions = {}) {
     // The plan-web approval tool is Claude Code's permission prompt tool; a Codex turn lists only the chat's own tools, which the start check compares.
     const askingTurn = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
     if (method === "tools/list") {
-      return ok({
-        tools: [
-          ...turn.tools.filter((t: ToolSpec) => !(asHelper && t.name === HELPER_TOOL_NAME) && !(settingTurn(turn) && (t.name === REQUEST_SETTING_TOOL || t.name === RENDER_PDF_TOOL || t.name === APPLE_RUN_TOOL)) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t: ToolSpec) => ({
-            name: t.name,
-            description: t.description ?? "",
-            inputSchema: t.inputSchema ?? { type: "object", properties: {} },
-          })),
-          ...(askingTurn ? [{ name: APPROVE_TOOL, description: "Permission prompt tool: decides whether Claude Code may run a tool.", inputSchema: approveSchema }] : []),
-          ...(settingTurn(turn) ? [{ name: REQUEST_SETTING_TOOL, description: requestSettingDescription, inputSchema: requestSettingSchema }] : []),
-          // 0.5.2: offered exactly where request_setting is (a sandboxed code turn in a project), because the bridge prints the PDF outside the sandbox where Chrome cannot run.
-          ...(settingTurn(turn) ? [{ name: RENDER_PDF_TOOL, description: renderPdfDescription, inputSchema: renderPdfSchema }] : []),
-          // 0.5.12: run_apple_app, offered on a Mac only, in the same turns. It still waits for the person's yes, once per project.
-          ...(settingTurn(turn) && codePlatform === "darwin" ? [{ name: APPLE_RUN_TOOL, description: appleRunDescription, inputSchema: appleRunSchema }] : []),
-          ...(actionTurn(turn) && actionKindsNow(turn).length > 0 ? [{ name: REQUEST_ACTION_TOOL, description: requestActionDescription(actionKindsNow(turn)), inputSchema: requestActionSchema(actionKindsNow(turn)) }, { name: ACTION_STATUS_TOOL, description: "The state and, at the end, the result of an action you asked for.", inputSchema: actionStatusSchema }] : []),
-        ],
-      });
+      return ok({ tools: servedTools(turn, asHelper, askingTurn) });
     }
     if (method === "tools/call") {
       const name = params?.name;
+      if (name !== APPROVE_TOOL) diagCall(turn, name); // --diag: the bridge's own permission tool is not a call of the model
       // A helper's own server has no start_helper (one level only), and a name left in the turn's list is never relayed to the page.
       if (name === HELPER_TOOL_NAME && codexHelperTurn(turn)) {
         if (asHelper) return Promise.resolve(bad(-32602, `Unknown tool ${name}`));
@@ -13693,7 +13751,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (failStopped()) return;
           const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`), ...(codeTurn ? CODEX_CODE_SANDBOX_CONFIG : {}) };
           const base: Record<string, unknown> = {
-            cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), baseInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn), config,
+            cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), ...(codexBase ? { baseInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn) } : { developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn) }), config,
             ...(turn.model ? { model: turn.model } : {}),
           };
           let threadResult: unknown;
@@ -14556,6 +14614,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       turn.handoffs.clear();
       turn.closed = true;
+      diagEnd(turn);
       stopHelpers(turn);
       for (const a of [...turn.approvals.values()]) a.settle(false, "The person did not answer."); // the page left the turn: deny what still waits
       for (const p of turn.pending.values()) p.reject(new Error("The turn ended."));
@@ -14643,6 +14702,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       before = snapshotFolder(folder); // the save may have written the default .gitignore: the turn starts from here
     };
     let summary = "";
+    diagStart(turn);
     /** After the answer: the bridge (never the code turn) commits what the turn changed. A failure is an event, never the turn's error. */
     const saveToGit = async () => {
       if (!isCode || !workspace || !before) return;
@@ -17033,6 +17093,10 @@ export function parseCli(argv: string[]) {
     fullAccess: argv.includes("--full-access"),
     /** `--no-web`: switches off the research hand-off only (the same as GILB_NO_WEB=1). */
     noWeb: argv.includes("--no-web"),
+    /** `--codex-instructions=developer|base` (or with a space): the first value given, "" when the flag has no value, undefined when absent. main() refuses anything but developer or base. */
+    codexInstructions: ((all) => all[0])(valAll("--codex-instructions")),
+    /** `--diag`: a start line and an end line in the log for every turn. */
+    diag: argv.includes("--diag"),
     /** `--access folder`: lowers the saved mode (never raises it). Every value given is checked: the first that is not "folder" is kept here so main() and --install refuse it. */
     access: ((all) => all.find((v) => v !== "folder") ?? all[0])(valAll("--access")),
   };
@@ -17258,6 +17322,8 @@ export async function serviceInstall(opts: CliOptions, deps: ServiceDeps): Promi
   const f = serviceFiles(opts, home);
   const args = serviceEngineArgs(port, f.stateDir, claudeBin, codexPath, extraOrigins, opts.workspace);
   if (opts.noWeb) args.push("--no-web");
+  if (opts.codexInstructions) args.push(`--codex-instructions=${opts.codexInstructions}`);
+  if (opts.diag) args.push("--diag");
   const stateBad = stateDirProblem(f.stateDir, opts.workspace, home, platform);
   if (stateBad) return { ok: false, message: `Not installed.\n${stateBad}` };
   // Codex's folder is not added. The bridge starts Codex by the recorded path, not by PATH.
@@ -17679,6 +17745,8 @@ async function installWindows(opts: CliOptions, deps: ServiceDeps, ctx: { claude
   if (bad) return { ok: false, message: `Not installed.\nThe path ${bad} contains a % sign, which Windows would expand inside the start-up command. Move the file to a folder without one.` };
   const base = serviceEngineArgs(port, f.stateDir, claudeBin, codexBin, extraOrigins, opts.workspace);
   if (opts.noWeb) base.push("--no-web");
+  if (opts.codexInstructions) base.push(`--codex-instructions=${opts.codexInstructions}`);
+  if (opts.diag) base.push("--diag");
   const stateBadW = stateDirProblem(f.stateDir, opts.workspace, home, "win32");
   if (stateBadW) return { ok: false, message: `Not installed.\n${stateBadW}` };
   const value = runValue(f);
@@ -17961,6 +18029,8 @@ export async function runSupervisor(cli: CliOptions, io: SuperviseIo = {}): Prom
   for (const o of cli.allowOrigins ?? []) childArgs.push("--allow-origin", o);
   if (cli.workspace) childArgs.push("--workspace", cli.workspace);
   if (cli.noWeb) childArgs.push("--no-web");
+  if (cli.codexInstructions) childArgs.push(`--codex-instructions=${cli.codexInstructions}`);
+  if (cli.diag) childArgs.push("--diag");
   const realSpawn = (): SupervisedChild => {
     try {
       if (fs.statSync(f.logFile).size > LOG_ROTATE_BYTES) fs.renameSync(f.logFile, `${f.logFile}.1`); // no child holds it now
@@ -18055,7 +18125,7 @@ async function main() {
   }
   const cli = parseCli(argv);
   if (cli.mode === "help") {
-    console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--access folder]
+    console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--diag] [--access folder]
        node bridge.mjs --install | --uninstall | --status | --code | --unpair-all | --access-reset   (${process.platform === "win32" ? "Windows: starts at login with no window, through a per-user Run entry" : "macOS: an always-on LaunchAgent"}; add --label L to use another label)
        node bridge.mjs --selftest   prints the build number and exits (the app's update uses it to check a new file)
        node bridge.mjs --rollback   puts the previous bridge file (kept as <file>.prev by an update) back; restart the bridge after it
@@ -18065,10 +18135,14 @@ async function main() {
     return;
   }
   // A misspelled option (--allow-orgin) must not be quietly ignored: the bridge would start without what the person asked for.
-  const KNOWN = new Set(["--port", "--claude", "--codex", "--allow-origin", "--state-dir", "--workspace", "--full-access", "--no-web", "--access", "--label", "--install", "--uninstall", "--status", "--code", "--unpair-all", "--access-reset", "--supervise", "--selftest", "--rollback", "--help", "-h"]);
+  const KNOWN = new Set(["--port", "--claude", "--codex", "--allow-origin", "--state-dir", "--workspace", "--full-access", "--no-web", "--codex-instructions", "--diag", "--access", "--label", "--install", "--uninstall", "--status", "--code", "--unpair-all", "--access-reset", "--supervise", "--selftest", "--rollback", "--help", "-h"]);
   const unknown = argv.filter((a) => a.startsWith("-") && !KNOWN.has(a.split("=")[0]!));
   if (unknown.length > 0) {
-    console.error(`Unknown option: ${unknown.join(" ")}\nOptions: --port, --claude, --codex, --allow-origin, --state-dir, --workspace, --full-access, --no-web, --access, --label, --install, --uninstall, --status, --code, --unpair-all, --access-reset, --selftest, --rollback, --help`);
+    console.error(`Unknown option: ${unknown.join(" ")}\nOptions: --port, --claude, --codex, --allow-origin, --state-dir, --workspace, --full-access, --no-web, --codex-instructions, --diag, --access, --label, --install, --uninstall, --status, --code, --unpair-all, --access-reset, --selftest, --rollback, --help`);
+    process.exit(2);
+  }
+  if (cli.codexInstructions !== undefined && cli.codexInstructions !== "developer" && cli.codexInstructions !== "base") {
+    console.error("--codex-instructions must be developer or base.");
     process.exit(2);
   }
   const accessBad = accessFlagProblem(cli.access);
@@ -18169,7 +18243,7 @@ async function main() {
   // bind must not overwrite the running one's token or status). Readable by this user only. `--code` uses it.
   const controlToken = crypto.randomBytes(32).toString("hex");
   installCrashNet({ log: (l) => console.log(`  ${l}`), secrets: () => [controlToken] }); // one stray socket error must not end every running job
-  const bridge = createBridge({ port, claudeBin, ...codexBinOption(cli), ...(login.ok ? {} : { claudeNotReady: login.reason }), controlToken, allowedOrigins, pairingsFile: f.pairingsFile, workDir: path.join(f.stateDir, "work"), workspace, fullAccess: cli.fullAccess, workspaceFile: path.join(f.stateDir, "workspace.json"), label: cli.label, stateDir: f.stateDir, noWeb: cli.noWeb, log: (l) => console.log(`  ${l}`) });
+  const bridge = createBridge({ port, claudeBin, ...codexBinOption(cli), ...(login.ok ? {} : { claudeNotReady: login.reason }), controlToken, allowedOrigins, pairingsFile: f.pairingsFile, workDir: path.join(f.stateDir, "work"), workspace, fullAccess: cli.fullAccess, workspaceFile: path.join(f.stateDir, "workspace.json"), label: cli.label, stateDir: f.stateDir, noWeb: cli.noWeb, ...(cli.codexInstructions ? { codexInstructions: cli.codexInstructions as "developer" | "base" } : {}), diag: cli.diag, log: (l) => console.log(`  ${l}`) });
   try {
     await bridge.start();
   } catch (e) {
@@ -18215,6 +18289,7 @@ ${billingText}
                 API keys are removed from every Claude Code and Codex run; none is ever used.
 ${claudeLine}
 ${codexLine}
+  Codex instructions: ${cli.codexInstructions === "base" ? "base" : cli.codexInstructions === "developer" ? "developer" : "developer (default)"}${cli.diag ? "\n  Diagnostics: on (diag turn-start / turn-end lines in the log)" : ""}
 ${bridge.access === "computer" ? `  ${platform === "win32" ? FULL_ACCESS_NOTICE_WINDOWS : FULL_ACCESS_NOTICE}\n` : cli.fullAccess ? `  ${FULL_ACCESS_SAVED_FOLDER_NOTICE}\n` : ""}${bridge.workspacePath ? `  Code folder:  ${bridge.workspacePath}  (${bridge.access === "computer" ? "the start folder of a code turn; full computer access is on" : platform === "win32" ? "a code turn may read and edit files only there; it cannot run commands on Windows" : "a code turn may read, edit and run commands only there"})\n` : ""}
   Allowed apps: ${allowedOrigins.join(", ")}
                 (any other web page is refused; add one with --allow-origin)

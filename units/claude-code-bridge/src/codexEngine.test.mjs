@@ -147,6 +147,8 @@ async function startBridge(extra = {}) {
     home: dir,
     log: (l) => lines.push(String(l)),
     ...(extra.now ? { now: extra.now } : {}),
+    // The E3 tests of this file run with the switch on (`--codex-instructions=base`). A test of the default passes opts: { codexInstructions: undefined }.
+    codexInstructions: "base",
     ...(extra.opts ?? {}),
     platformOpts: { ...(extra.opts?.platformOpts ?? {}), codexKeepEnv: fakeKeep(childEnvIn) },
     env: childEnvIn,
@@ -2915,6 +2917,165 @@ describe("Codex code turns (step 3c)", () => {
     expect("developerInstructions" in mainRow.params).toBe(false);
     expect(helperRow.params.config.sandbox_workspace_write).toEqual(CODEX_CODE_SANDBOX_CONFIG.sandbox_workspace_write);
     expect(mainRow.params.config.sandbox_workspace_write).toEqual(CODEX_CODE_SANDBOX_CONFIG.sandbox_workspace_write);
+  });
+
+  // ---- S-DIAG: E3 behind a switch (--codex-instructions, default developer) and the --diag turn lines ----
+  const DEFAULT_OPTS = { codexInstructions: undefined };
+  const HOP_TOOLS = [spec("probe_hop_a"), spec("probe_hop_b")];
+  /** A Codex parent whose one tool is a hand-off tool; the stand-in calls it and the call waits for the page. */
+  async function parentAsking(handoffTool) {
+    const parent = await openTurn(secret, { engine: "codex", prompt: "CALLTOOL", tools: [spec(handoffTool)] });
+    await until(() => parent.events.some((e) => e[0] === "tool_request"));
+    return { parent, call: parent.events.find((e) => e[0] === "tool_request")[1] };
+  }
+  const answerCall = (parent, call, result) => api(secret, "/v1/tool-result", { turnId: parent.turnId, id: call.id, result, isError: false });
+  const diagLines = (kind) => lines.filter((l) => l.startsWith(`diag turn-${kind} `));
+
+  it("DIAG a: the default sends developerInstructions and no baseInstructions, on a chat turn, a code turn and thread/resume", async () => {
+    await startBridge({ code: {}, opts: DEFAULT_OPTS });
+    await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
+    await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+    const starts = rpcs("thread/start").map((r) => r.params);
+    expect(starts.map((p) => p.developerInstructions)).toEqual([`You are the agent.\n\n${CODEX_CODE_SENTENCE}`, `You are the agent.\n\n${CODEX_CHAT_SENTENCE}`]);
+    for (const p of starts) expect("baseInstructions" in p).toBe(false);
+    const first = await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "first" });
+    await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "second", sessionId: first.message.sessionId });
+    const resumed = rpcs("thread/resume").at(-1).params;
+    expect(resumed.developerInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect("baseInstructions" in resumed).toBe(false);
+  });
+
+  it("DIAG b: with the flag set to base, a Codex agent turn sends baseInstructions and no developerInstructions, and the coder helper keeps developerInstructions (start and resume)", async () => {
+    await startBridge({ code: {}, opts: { codexInstructions: "base" } });
+    await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+    const start = rpcs("thread/start").at(-1).params;
+    expect(start.baseInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect("developerInstructions" in start).toBe(false);
+    const first = await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "first" });
+    await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "second", sessionId: first.message.sessionId });
+    const resumed = rpcs("thread/resume").at(-1).params;
+    expect(resumed.baseInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect("developerInstructions" in resumed).toBe(false);
+  });
+
+  it("DIAG c: in the default mode the coder helper and the nested hand-off turn are as before E3 too", async () => {
+    await startBridge({ code: {}, opts: DEFAULT_OPTS });
+    await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+    const [mainRow, helperRow] = startRows();
+    expect(mainRow.params.developerInstructions).toContain(CODEX_CODE_SENTENCE);
+    expect("baseInstructions" in mainRow.params).toBe(false);
+    expect(helperRow.params.developerInstructions).toContain(HELPERS.coding.prompt);
+    expect("baseInstructions" in helperRow.params).toBe(false);
+    const { parent, call } = await parentAsking("run_named_role");
+    const child = await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+    expect(child.status).toBe(200);
+    const nested = rpcs("thread/start").at(-1).params;
+    expect(nested.developerInstructions.startsWith("You are the hop agent.")).toBe(true);
+    expect("baseInstructions" in nested).toBe(false);
+    await answerCall(parent, call, "ROLE-ANSWER");
+    parent.close();
+  });
+
+  it("DIAG d: parseCli reads --codex-instructions (both spellings) and --diag; the banner prints the choice on its own line; a bad value is refused", async () => {
+    expect(parseCli([]).codexInstructions).toBeUndefined();
+    expect(parseCli(["--codex-instructions=base"]).codexInstructions).toBe("base");
+    expect(parseCli(["--codex-instructions", "developer"]).codexInstructions).toBe("developer");
+    expect(parseCli([]).diag).toBe(false);
+    expect(parseCli(["--diag"]).diag).toBe(true);
+    const bad = spawnSync(process.execPath, [BUILT, "--codex-instructions=other", "--claude", FAKE_CLAUDE, "--port", "0"], { encoding: "utf8", timeout: 15000 });
+    expect(bad.status).toBe(2);
+    expect(String(bad.stderr)).toContain("--codex-instructions must be developer or base");
+    expect(String(bad.stderr)).not.toMatch(/Unknown option/);
+    const net = await import("node:net");
+    const runBanner = async (flags) => {
+      const state = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diag-banner-"));
+      fs.mkdirSync(path.join(state, "codex-home"), { recursive: true });
+      const port = await new Promise((r) => { const sv = net.createServer(); sv.listen(0, "127.0.0.1", () => { const p = sv.address().port; sv.close(() => r(p)); }); });
+      const child = spawn(process.execPath, [BUILT, "--port", String(port), "--claude", FAKE_CLAUDE, "--codex", FAKE_CODEX, "--state-dir", state, "--allow-origin", APP, ...flags], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, HOME: state, CODEX_HOME: path.join(state, "codex-home") } });
+      let out = "";
+      let exited = false;
+      child.stdout.on("data", (d) => { out += d; });
+      child.stderr.on("data", (d) => { out += d; });
+      child.on("exit", () => { exited = true; });
+      try {
+        await until(() => out.includes("Codex instructions:") || exited, 2 * HARNESS_WAIT_MS);
+        return out.split("\n").filter((l) => l.includes("Codex instructions:"));
+      } finally {
+        try { process.kill(child.pid, "SIGTERM"); } catch { /* gone */ }
+        await until(() => exited, HARNESS_WAIT_MS).catch(() => { try { process.kill(child.pid, "SIGKILL"); } catch { /* gone */ } });
+        await removeTestDir(state);
+      }
+    };
+    expect(await runBanner([])).toEqual(["  Codex instructions: developer (default)"]);
+    expect(await runBanner(["--codex-instructions=base"])).toEqual(["  Codex instructions: base"]);
+  });
+
+  it("DIAG e: with --diag, a Codex turn that calls one tool and does one hand-off writes both lines with the right counts and sequence; the nested turn writes its own pair with parent=<id>", async () => {
+    await startBridge({ opts: { codexInstructions: "base", diag: true } });
+    const { parent, call } = await parentAsking("run_named_role");
+    const child = await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+    expect(child.status).toBe(200);
+    await answerCall(parent, call, "ROLE-ANSWER");
+    await until(() => parent.events.some((e) => e[0] === "message" || e[0] === "error"));
+    await until(() => diagLines("end").length === 2);
+    const starts = diagLines("start");
+    const ends = diagLines("end");
+    expect(starts.length).toBe(2);
+    const own = starts.find((l) => l.includes(`turn=${parent.turnId} `));
+    expect(own).toMatch(/^diag turn-start engine=codex turn=[0-9a-f]+ parent=- mode=chat model=- effort=- instr=base sysLen=\d+ sysHead="You are the agent\.  Use only the gilb tools\. Do not start other agents yourself:" tools=run_named_role$/);
+    expect(own).toContain(`sysLen=${`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`.length} `);
+    const ownEnd = ends.find((l) => l.includes(`turn=${parent.turnId} `));
+    expect(ownEnd).toMatch(/^diag turn-end engine=codex turn=[0-9a-f]+ ms=\d+ calls=1 handoffs=1 seq=run_named_role$/);
+    const nestedStart = starts.find((l) => !l.includes(`turn=${parent.turnId} `));
+    expect(nestedStart).toContain(` parent=${parent.turnId} `);
+    expect(nestedStart).toContain("tools=probe_hop_a,probe_hop_b");
+    expect(nestedStart).toContain('sysHead="You are the hop agent.');
+    const nestedEnd = ends.find((l) => !l.includes(`turn=${parent.turnId} `));
+    expect(nestedEnd).toMatch(/ calls=0 handoffs=0 seq=$/);
+    // Nothing of the prompt, the tool's arguments or its result is in any diag line.
+    for (const l of [...starts, ...ends]) {
+      expect(l).not.toContain("CALLTOOL");
+      expect(l).not.toContain("handoff-body");
+      expect(l).not.toContain("ROLE-ANSWER");
+    }
+    parent.close();
+  });
+
+  it("DIAG f: with --diag a default-mode turn says instr=developer; a plain Claude turn says instr=claude-system with its tools", async () => {
+    await startBridge({ opts: { ...DEFAULT_OPTS, diag: true } });
+    await turn(secret, { engine: "codex", system: "S1", prompt: "hello", model: "gpt-fake-a", effort: "high" });
+    await turn(secret, { engine: "claude", system: "S2", prompt: "hi", tools: [spec("probe_c")] });
+    await until(() => diagLines("end").length === 2);
+    const [codexStart, claudeStart] = diagLines("start");
+    expect(codexStart).toMatch(/engine=codex turn=\S+ parent=- mode=chat model=gpt-fake-a effort=high instr=developer sysLen=\d+ sysHead="S1 /);
+    expect(claudeStart).toMatch(/^diag turn-start engine=claude turn=\S+ parent=- mode=chat model=- effort=- instr=claude-system sysLen=2 sysHead="S2" tools=probe_c,bridge_approve$/);
+    for (const l of diagLines("end")) expect(l).toMatch(/ ms=\d+ calls=0 handoffs=0 seq=$/);
+  });
+
+  it("DIAG g: without --diag no diag line is written, with or without a hand-off", async () => {
+    await startBridge({ opts: { codexInstructions: "base" } });
+    const { parent, call } = await parentAsking("run_named_role");
+    await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+    await answerCall(parent, call, "ROLE-ANSWER");
+    await until(() => parent.events.some((e) => e[0] === "message" || e[0] === "error"));
+    await turn(secret, { engine: "claude", system: "S2", prompt: "hi" });
+    await delay(200);
+    expect(lines.filter((l) => l.includes("diag turn-"))).toEqual([]);
+    parent.close();
+  });
+
+  it("DIAG h: an 80-character head with a newline and a quote is escaped, never longer than 80 characters of text; a tool name that is not a plain name is cut down", async () => {
+    const text = `${"a".repeat(10)}\nline two "quoted" and a back\\slash ${"x".repeat(100)}`;
+    const head = BridgeAll.diagHead(text);
+    expect(head).not.toContain("\n");
+    expect(head.startsWith('aaaaaaaaaa line two \\"quoted\\" and a back\\\\slash x')).toBe(true);
+    expect(head.replace(/\\(["\\])/g, "$1").length).toBe(80);
+    await startBridge({ opts: { codexInstructions: "base", diag: true } });
+    await turn(secret, { engine: "codex", system: 'Line one\nsays "hi"', prompt: "hello" });
+    await until(() => diagLines("end").length === 1);
+    expect(diagLines("start")[0]).toContain('sysHead="Line one says \\"hi\\"  Use only the gilb tools.');
+    expect(BridgeAll.diagToolName("x y\n\"z\"")).toBe("xyz");
+    expect(BridgeAll.diagToolName("a".repeat(100)).length).toBe(64);
   });
 
   it("E3: the turn-stop line names the engine right after the reason", async () => {
