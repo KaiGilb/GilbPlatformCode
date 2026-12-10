@@ -20543,7 +20543,6 @@ export function createBridge(opts = {}) {
                 });
             };
             const seenAsk = new Set();
-            const codexGrants = new Set(); // Session mode: the request kinds the person already accepted in this turn
             rpc.onServerRequest((method, id, params) => {
                 // A code turn: the person decides, through the same question the Claude approval uses (askPerson: the same card, the same answer route, the same wait).
                 // Anything that is not an answer of "accept" (a decline, no answer in time, a request the bridge cannot show, an error) is a decline, and each decline is logged with its kind (never its command or path).
@@ -20553,13 +20552,9 @@ export function createBridge(opts = {}) {
                         rpc.respond(id, { decision: "decline" });
                     }
                     catch { /* the child is gone */ } };
-                    if (turn.approval === "session" && codexGrants.has(method)) {
-                        try {
-                            rpc.respond(id, { decision: "accept" });
-                        }
-                        catch { /* the child is gone */ }
-                        return;
-                    }
+                    // Session mode (as Claude's acceptEdits with no question): Codex asks only for what leaves the folder, so the person is not asked and it is declined at once, nothing remembered.
+                    if (turn.approval !== "each-write")
+                        return declineIt();
                     void (async () => {
                         try {
                             if (turn.closed || settled)
@@ -20572,9 +20567,7 @@ export function createBridge(opts = {}) {
                             const a = await askPerson(turn, q.tool, q.summary, q.detail);
                             if (!a.allow)
                                 return declineIt();
-                            // Session (the default): one accept covers later requests of the same kind in this turn. EachWrite: every request is asked.
-                            if (turn.approval === "session")
-                                codexGrants.add(method);
+                            // EachWrite: every request is asked; no grant is kept.
                             rpc.respond(id, { decision: "accept" });
                         }
                         catch {

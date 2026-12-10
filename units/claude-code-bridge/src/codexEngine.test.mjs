@@ -2642,7 +2642,7 @@ describe("Codex code turns (step 3c)", () => {
 
   it("P4a a: the person accepts: the card is the Claude card, Codex gets accept and the write item completes", async () => {
     await startBridge({ code: {} });
-    const r = await approvingCodex(codeBody("ASKAPPROVAL"), () => true);
+    const r = await approvingCodex(codeBody("ASKAPPROVAL", "each-write"), () => true);
     expect(r.message.content).toBe("approval:accept");
     const asked = askedOf(r);
     expect(asked).toHaveLength(1);
@@ -2654,7 +2654,7 @@ describe("Codex code turns (step 3c)", () => {
 
   it("P4a b: the person declines: Codex gets decline, the turn carries on, one line is logged with the kind", async () => {
     await startBridge({ code: {} });
-    const r = await approvingCodex(codeBody("ASKAPPROVAL"), () => false);
+    const r = await approvingCodex(codeBody("ASKAPPROVAL", "each-write"), () => false);
     expect(r.error).toBeUndefined();
     expect(r.message.content).toBe("approval:decline");
     const logged = lines.filter((l) => l.includes("declined item/commandExecution/requestApproval"));
@@ -2665,29 +2665,30 @@ describe("Codex code turns (step 3c)", () => {
 
   it("P4a c: no answer within the approval time: Codex gets decline", async () => {
     await startBridge({ code: {}, opts: { approvalWaitMs: 200 } });
-    const r = await approvingCodex(codeBody("ASKAPPROVAL"), () => undefined);
+    const r = await approvingCodex(codeBody("ASKAPPROVAL", "each-write"), () => undefined);
     expect(r.message.content).toBe("approval:decline");
     expect(askedOf(r)).toHaveLength(1);
   });
 
-  it("P4a d: Session mode (the default): one accept covers the second request of the same kind in this turn", async () => {
+  it("P4a d: Session mode (the default): nothing is asked; a request outside the folder is declined, and a second one too (no grant kept)", async () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVAL2"), () => true);
-    expect(r.message.content).toBe("approval:accept,accept");
-    expect(askedOf(r)).toHaveLength(1);
+    expect(askedOf(r)).toHaveLength(0);
+    expect(r.message.content).toBe("approval:decline,decline");
     const r2 = await approvingCodex(codeBody("ASKAPPROVAL2", "session"), () => true);
-    expect(askedOf(r2)).toHaveLength(1);
-    // A decline is not a grant: the second request is asked again.
-    const r3 = await approvingCodex(codeBody("ASKAPPROVAL2"), () => false);
-    expect(askedOf(r3)).toHaveLength(2);
-    expect(r3.message.content).toBe("approval:decline,decline");
+    expect(askedOf(r2)).toHaveLength(0);
+    expect(r2.message.content).toBe("approval:decline,decline");
+    expect(lines.filter((l) => l.includes("codex code turn: declined item/commandExecution/requestApproval")).length).toBeGreaterThanOrEqual(4);
   });
 
-  it("P4a e: EachWrite mode: the second request is asked again", async () => {
+  it("P4a e: EachWrite mode: every request is asked; accept accepts each time, decline declines each time", async () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVAL2", "each-write"), () => true);
     expect(askedOf(r)).toHaveLength(2);
     expect(r.message.content).toBe("approval:accept,accept");
+    const r2 = await approvingCodex(codeBody("ASKAPPROVAL2", "each-write"), () => false);
+    expect(askedOf(r2)).toHaveLength(2);
+    expect(r2.message.content).toBe("approval:decline,decline");
   });
 
   it("P4a f: a chat turn's approval request is declined without asking the page", async () => {
@@ -2699,7 +2700,7 @@ describe("Codex code turns (step 3c)", () => {
 
   it("P4a: a file-change request (UNSURE-SHAPE) is asked the same way (tool Edit)", async () => {
     await startBridge({ code: {} });
-    const r = await approvingCodex(codeBody("ASKAPPROVALFILE"), () => true);
+    const r = await approvingCodex(codeBody("ASKAPPROVALFILE", "each-write"), () => true);
     expect(r.message.content).toBe("approval:accept");
     expect(askedOf(r)[0]).toMatchObject({ tool: "Edit", summary: "/work/notes", detail: "Write notes.txt" });
   });
