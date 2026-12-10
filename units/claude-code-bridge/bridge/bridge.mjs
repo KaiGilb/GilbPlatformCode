@@ -20388,7 +20388,8 @@ export function createBridge(opts = {}) {
         const codex = {
             id: "codex", name: "Codex", installed, version: codexWanted ? (c?.version ?? null) : null, supported, account,
             ready: installed && supported && account === "chatgpt", billing: "chatgpt-subscription",
-            models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: false, images: false, delegateCoding: false,
+            // Pictures reach Codex as data-URL items in memory (same checks as Claude), so a ready Codex can take them.
+            models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: false, images: installed && supported && account === "chatgpt", delegateCoding: false,
         };
         if (codexWanted && codexChecking)
             codex.checking = true;
@@ -20817,7 +20818,11 @@ export function createBridge(opts = {}) {
                         armMax();
                         await rpc.request("turn/start", {
                             threadId,
-                            input: [{ type: "text", text: prompt, text_elements: [] }],
+                            // Pictures first, then the text, as on Claude. A data URL held in memory: no picture file is written.
+                            input: [
+                                ...turn.images.map((im) => ({ type: "image", url: `data:${im.mediaType};base64,${im.data}` })),
+                                { type: "text", text: turn.images.length > 0 && !prompt.trim() ? IMAGE_DEFAULT_PROMPT : prompt, text_elements: [] },
+                            ],
                             ...(turn.model ? { model: turn.model } : {}),
                             ...(turn.effort ? { effort: turn.effort } : {}),
                         }, 20_000);
@@ -21186,8 +21191,6 @@ export function createBridge(opts = {}) {
             if (isWeb)
                 return json(res, 409, { error: RESEARCH_NOT_AVAILABLE });
             // A Codex code turn runs in the chosen folder (workspace-write). With no folder it is refused further down by the same sentence a Claude code turn gets (NO_WORKSPACE, or the switched-off sentence).
-            if (imgCheck.images.length > 0)
-                return json(res, 400, { error: "Codex cannot take pictures on this bridge yet." });
             if (body.delegateCoding === true)
                 return json(res, 400, { error: "delegateCoding is only for Claude Code." });
             if (body.delegateCoding !== undefined && typeof body.delegateCoding !== "boolean")

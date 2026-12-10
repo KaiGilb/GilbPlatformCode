@@ -3074,8 +3074,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       if (opts.effort !== undefined && !(typeof opts.effort === "string" && (CODEX_EFFORTS as readonly string[]).includes(opts.effort))) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");
       if (opts.delegateCoding !== undefined && typeof opts.delegateCoding !== "boolean") throw new ClaudeCodeBridgeError(400, "delegateCoding must be true or false.");
       // A code turn on Codex is allowed: it runs in the bridge's chosen folder (workspace-write). With no folder the bridge refuses it with its own sentence (409).
-      if (opts.images !== undefined && (!Array.isArray(opts.images) || opts.images.length > 0)) throw new ClaudeCodeBridgeError(400, "Codex cannot take pictures yet.");
       if (opts.delegateCoding === true) throw new ClaudeCodeBridgeError(400, "delegateCoding is only for Claude Code.");
+      // Pictures on Codex pass the same checks as on Claude.
+      checkImages(opts.images);
     } else {
       if (opts.model !== undefined && !(typeof opts.model === "string" && ((MODEL_ALIASES as readonly string[]).includes(opts.model) || FULL_MODEL.test(opts.model)))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
       if (opts.effort !== undefined && !(typeof opts.effort === "string" && (EFFORTS as readonly string[]).includes(opts.effort))) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");

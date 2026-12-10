@@ -494,7 +494,14 @@ async function runScenario(prompt, threadId, turnId) {
 }
 
 async function onRequest(id, method, params) {
-  log({ event: "rpc", method, id, params });
+  // A picture's base64 body is never logged: an image item keeps its type and only the "data:image/...;base64," head of its url, and `items` lists type and data-URL flag.
+  const logged = method === "turn/start" && Array.isArray(params.input)
+    ? { ...params, input: params.input.map((it) => (it && it.type === "image" && typeof it.url === "string" ? { ...it, url: it.url.slice(0, it.url.indexOf(",") + 1) + "<omitted>" } : it)) }
+    : params;
+  const items = method === "turn/start" && Array.isArray(params.input)
+    ? params.input.map((it) => ({ type: it?.type, dataImage: typeof it?.url === "string" && it.url.startsWith("data:image/") }))
+    : undefined;
+  log({ event: "rpc", method, id, params: logged, ...(items ? { items } : {}) });
   if (method === "initialize") {
     // Guess: one line the bridge should refuse to hold. Written here so the reader is already attached.
     if (process.env.FAKE_CODEX_BIG_LINE === "1") {

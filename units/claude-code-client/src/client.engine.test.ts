@@ -298,7 +298,7 @@ describe("sendTurn engines", () => {
         [{ engine: "codex", model: "claude-opus-4" }, "That model is not allowed."],
         [{ engine: "codex", model: "bad id" }, "That model is not allowed."],
         [{ engine: "codex", effort: "extreme" }, "That effort is not allowed."],
-        [{ engine: "codex", images: [{ mediaType: "image/png", data: "aaaa" }] }, "Codex cannot take pictures yet."],
+        [{ engine: "codex", images: [{ mediaType: "image/png", data: "aaaa" }] }, "Picture 1 does not look like the image/png picture it says it is."],
         [{ engine: "codex", delegateCoding: true }, "delegateCoding is only for Claude Code."],
       ];
       for (const [extra, message] of bad) {

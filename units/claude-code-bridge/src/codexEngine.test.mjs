@@ -425,10 +425,9 @@ describe("a Codex chat turn", () => {
     await waitCodex();
     expect((await turn(secret, { engine: "gpt" })).json).toEqual({ error: "That engine is not known." });
     expect((await turn(secret, { engine: "codex", mode: "code" })).json).toEqual({ error: "This bridge has no code folder. Start it with --workspace <folder>." });
-    const pictures = await turn(secret, { engine: "codex", images: [{ mediaType: "image/png", data: PNG }] });
-    expect(pictures.json).toEqual({ error: "Codex cannot take pictures on this bridge yet." });
+    // Pictures: a good one is taken (see the picture tests); a bad one gets the Claude sentence.
     const badPicture = await turn(secret, { engine: "codex", images: [{ mediaType: "image/png", data: "@@@@" }] });
-    expect(badPicture.json.error).not.toBe("Codex cannot take pictures on this bridge yet.");
+    expect(badPicture.json).toEqual({ error: "Picture 1 is not valid base64 data." });
     expect((await turn(secret, { engine: "codex", delegateCoding: true })).json).toEqual({ error: "delegateCoding is only for Claude Code." });
     expect((await turn(secret, { engine: "codex", delegateCoding: "yes" })).json).toEqual({ error: "Bad request." });
     expect((await turn(secret, { engine: "codex", model: "claude-opus-5-5" })).json).toEqual({ error: "That model is not allowed." });
@@ -863,7 +862,7 @@ describe("hello engines", () => {
     const codex = await waitCodex();
     expect(codex).toMatchObject({
       id: "codex", name: "Codex", installed: true, version: "0.174.0", supported: true, account: "chatgpt", ready: true,
-      billing: "chatgpt-subscription", codeTurns: false, images: false, delegateCoding: false,
+      billing: "chatgpt-subscription", codeTurns: false, images: true, delegateCoding: false,
       efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
     });
     expect(codex.models).toEqual([
@@ -2756,14 +2755,71 @@ describe("Codex code turns (step 3c)", () => {
     expect(rpcs("thread/start")).toHaveLength(0);
   });
 
-  it("the refusals that stay on a Codex code turn: the coder helper, delegateCoding, pictures, a hand-off", async () => {
-    // Spec: PARITY-GAP-CODER and Part 4 pictures stay refused.
+  it("the refusals that stay on a Codex code turn: the coder helper, delegateCoding", async () => {
+    // Spec: PARITY-GAP-CODER stays refused. Pictures are taken now (step 4d).
     await startBridge({ code: {} });
     const r = async (extra) => (await turn(secret, { engine: "codex", mode: "code", ...extra }));
     expect((await r({ helpers: { coding: "gpt-fake-a" } })).json).toEqual({ error: "The coder helper is not available on Codex yet.", code: "EngineNoCoder" });
     expect((await r({ delegateCoding: true })).json).toEqual({ error: "delegateCoding is only for Claude Code." });
-    expect((await r({ images: [{ mediaType: "image/png", data: PNG }] })).json).toEqual({ error: "Codex cannot take pictures on this bridge yet." });
     expect(rpcs("thread/start")).toHaveLength(0);
+  });
+
+  // ---- Chat.CodexConnect step 4d: pictures reach Codex as data-URL items in memory, with the same checks as Claude ----
+  const pic = (extra = 0) => ({ mediaType: "image/png", data: Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(extra + 24, 7)]).toString("base64") });
+  const filesUnder = (d) => fs.readdirSync(d, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.join(e.parentPath ?? e.path, e.name)).sort();
+
+  it("a chat turn with a picture sends [image data URL, text] to Codex, and writes no file", async () => {
+    // Proves: pictures first, then the text; the stand-in saw type image and a data:image/ url; the base64 is in no log and no file.
+    await startBridge();
+    await waitCodex();
+    const a = pic();
+    const before = filesUnder(dir).filter((f) => f !== codexLog && f !== claudeLog);
+    const r = await turn(secret, { engine: "codex", prompt: "describe", images: [a] });
+    expect(r.error).toBeUndefined();
+    const starts = rpcs("turn/start");
+    expect(starts).toHaveLength(1);
+    expect(starts[0].items).toEqual([{ type: "image", dataImage: true }, { type: "text", dataImage: false }]);
+    expect(starts[0].params.input[0].url.startsWith("data:image/png;base64,")).toBe(true);
+    expect(starts[0].params.input[1]).toMatchObject({ type: "text", text: "describe" });
+    // Disk check: no new file appears under the bridge's folder, and no file but the stand-in's own log holds the picture.
+    const after = filesUnder(dir).filter((f) => f !== codexLog && f !== claudeLog);
+    expect(after).toEqual(before);
+    for (const f of after) expect(fs.readFileSync(f).includes(a.data)).toBe(false);
+    expect(fs.readFileSync(codexLog, "utf8")).not.toContain(a.data);
+    expect(lines.join("\n")).not.toContain(a.data);
+  });
+
+  it("a code turn with two pictures sends both image items first, in order, then the text", async () => {
+    await startBridge({ code: {} });
+    await waitCodex();
+    const r = await turn(secret, { engine: "codex", mode: "code", prompt: "look at these", images: [pic(), pic(5)] });
+    expect(r.error).toBeUndefined();
+    const start = rpcs("turn/start")[0];
+    expect(start.items).toEqual([{ type: "image", dataImage: true }, { type: "image", dataImage: true }, { type: "text", dataImage: false }]);
+    expect(start.params.input[2].text).toBe("look at these");
+  });
+
+  it("pictures over the Claude limits are refused with Claude's sentences, and nothing starts", async () => {
+    await startBridge();
+    await waitCodex();
+    const five = await turn(secret, { engine: "codex", images: [pic(), pic(), pic(), pic(), pic()] });
+    expect(five.status).toBe(400);
+    expect(five.json).toEqual({ error: "A turn can carry at most 4 pictures." });
+    const big = pic(5 * 1048576);
+    const over = await turn(secret, { engine: "codex", images: [big] });
+    expect(over.status).toBe(400);
+    expect(over.json.error).toMatch(/larger than 5 MiB/);
+    expect(rpcs("turn/start")).toHaveLength(0);
+  });
+
+  it("a hand-off with a picture is still refused on a Codex turn", async () => {
+    await startBridge();
+    const parent = await openTurn(secret, { engine: "codex", prompt: "WAITFOREVER" });
+    await until(() => parent.turnId && rpcs("turn/start").some((r) => r.params.input?.[0]?.text === "WAITFOREVER"));
+    const child = await turn(secret, { parentTurnId: parent.turnId, prompt: "x", images: [pic()] });
+    expect(child.status).toBe(400);
+    expect(child.json).toEqual({ error: "A hand-off cannot carry pictures." });
+    parent.close();
   });
 
   it("Windows folder mode (files only) does not start a Codex code turn", async () => {
