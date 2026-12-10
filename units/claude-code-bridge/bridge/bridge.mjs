@@ -20403,6 +20403,14 @@ export function createBridge(opts = {}) {
             const rpc = started.rpc;
             turn.child = rpc.child;
             watchCodex(rpc.child);
+            if (codeTurn) {
+                // The same registration as a Claude code child: live group, recorded descendants (live-groups.json, swept at the next start), the git-save wait and the folder guard.
+                trackCodeChild(rpc.child, turn);
+                if (rpc.child.pid !== undefined)
+                    turn.codePids.push(rpc.child.pid);
+                if (rpc.child.pid !== undefined && codeScope)
+                    liveFolder.set(rpc.child.pid, { path: guardPath(codeScope.path), id: codeScope.id });
+            }
             const idleMs = opts.codexIdleMs ?? CODEX_IDLE_MS;
             const turnMaxMs = opts.codexTurnMaxMs ?? CODEX_TURN_MAX_MS;
             let settled = false;
@@ -24334,10 +24342,40 @@ export function createBridge(opts = {}) {
         /** Last resort, synchronous (for `process.on("exit")`): SIGKILL each tracked code child's group and each recorded descendant, only while its start time still matches what was seen. */
         killAllSync() {
             stopAwake();
+            // Codex children (turn, hand-off, helper, probe), the same last resort as a Claude code child: SIGKILL to the group of each one still running, and below it
+            // to what was seen there once the process list shows the same start time. They are ours (the pid is not reused while the child has not exited).
+            const codexSeen = [];
+            for (const c of codexLive) {
+                if (c.pid === undefined || c.exitCode !== null || c.signalCode !== null)
+                    continue;
+                if (platform !== "win32") {
+                    try {
+                        process.kill(-c.pid, "SIGKILL");
+                    }
+                    catch { /* gone */ }
+                }
+                try {
+                    c.kill("SIGKILL");
+                }
+                catch { /* gone */ }
+                const seen = c[CODEX_TREE]?.seen;
+                if (seen)
+                    codexSeen.push(seen);
+            }
             const rows = (opts.procListSync ?? (() => listProcsSync(platform)))();
             if (!rows)
                 return;
             const byPid = new Map(rows.map((r) => [r.pid, r]));
+            for (const seen of codexSeen) {
+                for (const [pid, row] of seen) {
+                    if (pid !== process.pid && byPid.get(pid)?.start === row.start) {
+                        try {
+                            process.kill(pid, "SIGKILL");
+                        }
+                        catch { /* gone */ }
+                    }
+                }
+            }
             for (const tr of tracks.values()) {
                 if (tr.start !== "" && byPid.get(tr.pid)?.start === tr.start && platform !== "win32") {
                     try {

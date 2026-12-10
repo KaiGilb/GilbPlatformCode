@@ -2618,6 +2618,9 @@ describe("Codex code turns (step 3c)", () => {
     // Every other guard rule stays on a code turn.
     const foreign = b64([{ method: "item/started", params: { threadId: "$T", turnId: "t", item: { type: "mcpToolCall", server: "other", tool: "x" } } }]);
     expect((await turn(secret, { engine: "codex", mode: "code", prompt: `ITEMS:${foreign}` })).error).toEqual({ message: GUARD });
+    // A Codex code child is held by the folder guard like a Claude one until it is gone (D1), so the next code turn waits for the stopped child.
+    await until(() => !alive(rpcs("thread/start").at(-1).pid));
+    await delay(300);
     const odd = b64([{ method: "item/started", params: { threadId: "$T", turnId: "t", item: { type: "webSearch" } } }]);
     expect((await turn(secret, { engine: "codex", mode: "code", prompt: `ITEMS:${odd}` })).error).toEqual({ message: GUARD });
   });
@@ -2676,5 +2679,101 @@ describe("Codex code turns (step 3c)", () => {
     expect(r.error).toBeUndefined();
     expect(claudeRuns().length).toBe(1);
     expect(rpcs("thread/start")).toHaveLength(0);
+  });
+});
+
+describe("D1 every Codex child is stopped by Stop, by a close and by the exit hook (Chat.CodexConnect step 3c safety)", () => {
+  // Spec: parity rule: a Codex child has the same safety as a Claude child. Claude Code behaviour is not touched.
+  const skipWin = (ctx) => { if (process.platform === "win32") ctx.skip("POSIX pids and signals; Windows ends the tree with taskkill /T /F; Part 5."); };
+  const killLeft = (...pids) => { for (const p of pids) { if (p) { try { process.kill(p, "SIGKILL"); } catch { /* already gone */ } } } };
+
+  it("a) a running Codex turn: close() returns with the child gone", async (ctx) => {
+    skipWin(ctx);
+    let pid;
+    try {
+      await startBridge();
+      const live = await openTurn(secret, { engine: "codex", prompt: "WAITFOREVER" });
+      await until(() => live.turnId && rpcs("turn/start").length === 1);
+      pid = rpcs("turn/start").at(-1).pid;
+      expect(alive(pid)).toBe(true);
+      await bridge.close();
+      bridge = undefined;
+      expect(alive(pid)).toBe(false);
+    } finally { killLeft(pid); }
+  });
+
+  it("a) a running Codex CODE turn is registered like a Claude code child, and close() ends it", async (ctx) => {
+    skipWin(ctx);
+    let pid;
+    try {
+      await startBridge({ code: {} });
+      const live = await openTurn(secret, { engine: "codex", mode: "code", prompt: "WAITFOREVER" });
+      await until(() => live.turnId && rpcs("turn/start").length === 1);
+      pid = rpcs("turn/start").at(-1).pid;
+      const listFile = path.join(dir, "state", "live-groups.json");
+      await until(() => { try { return JSON.parse(fs.readFileSync(listFile, "utf8")).groups.some((g) => g.pid === pid); } catch { return false; } });
+      await bridge.close();
+      bridge = undefined;
+      expect(alive(pid)).toBe(false);
+      expect(JSON.parse(fs.readFileSync(listFile, "utf8")).groups).toEqual([]);
+    } finally { killLeft(pid); }
+  });
+
+  it("b) Stop of a running Codex turn ends its child (chat and code)", async (ctx) => {
+    skipWin(ctx);
+    await startBridge({ code: {} });
+    for (const extra of [{}, { mode: "code" }]) {
+      const before = rpcs("turn/start").length;
+      const live = await openTurn(secret, { engine: "codex", prompt: "WAITFOREVER", ...extra });
+      await until(() => live.turnId && rpcs("turn/start").length === before + 1);
+      const pid = rpcs("turn/start").at(-1).pid;
+      expect(alive(pid)).toBe(true);
+      expect((await api(secret, "/v1/turn/cancel", { turnId: live.turnId })).json).toEqual({ cancelled: true });
+      await until(() => !alive(pid), 8000);
+    }
+  });
+
+  it("c) a helper running when the parent turn is stopped: the helper's child and the parent's are both gone", async (ctx) => {
+    skipWin(ctx);
+    await startBridge();
+    const body = { engine: "codex", helpers: { writing: "gpt-fake-a", reading: "gpt-fake-b" } };
+    const call = `HELPERCALLS:${Buffer.from(JSON.stringify([{ kind: HELPERS.writing.agent, brief: "WAITFOREVER" }])).toString("base64")}`;
+    const live = await openTurn(secret, { ...body, prompt: call });
+    await until(() => live.turnId && rpcs("thread/start").length === 2 && rpcs("turn/start").length === 2);
+    const [parentPid, helperPid] = rpcs("thread/start").map((r) => r.pid);
+    expect(parentPid).not.toBe(helperPid);
+    expect(alive(helperPid)).toBe(true);
+    expect((await api(secret, "/v1/turn/cancel", { turnId: live.turnId })).json).toEqual({ cancelled: true });
+    await until(() => !alive(helperPid) && !alive(parentPid), 8000);
+  });
+
+  it("d) a probe child still running at close is ended by close()", async (ctx) => {
+    skipWin(ctx);
+    let pid;
+    try {
+      await startBridge({ env: { FAKE_CODEX_HANG_ACCOUNT: "1" } });
+      // The start-up probe asks account/read, which this stand-in never answers: its child stays up.
+      pid = await until(() => rows().find((r) => r.event === "rpc" && r.method === "account/read")?.pid);
+      expect(alive(pid)).toBe(true);
+      await bridge.close();
+      bridge = undefined;
+      expect(alive(pid)).toBe(false);
+    } finally { killLeft(pid); }
+  });
+
+  it("the exit hook (killAllSync) kills a Codex chat child, a helper and what is left, synchronously", async (ctx) => {
+    skipWin(ctx);
+    let pids = [];
+    try {
+      await startBridge();
+      const body = { engine: "codex", helpers: { writing: "gpt-fake-a", reading: "gpt-fake-b" } };
+      const call = `HELPERCALLS:${Buffer.from(JSON.stringify([{ kind: HELPERS.writing.agent, brief: "WAITFOREVER" }])).toString("base64")}`;
+      const live = await openTurn(secret, { ...body, prompt: call });
+      await until(() => live.turnId && rpcs("thread/start").length === 2 && rpcs("turn/start").length === 2);
+      pids = rpcs("thread/start").map((r) => r.pid);
+      expect(pids.every(alive)).toBe(true);
+      bridge.killAllSync();
+      await until(() => pids.every((p) => !alive(p)), 5000);
+    } finally { killLeft(...pids); }
   });
 });

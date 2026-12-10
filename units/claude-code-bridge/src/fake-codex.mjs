@@ -500,6 +500,8 @@ async function onRequest(id, method, params) {
     return;
   }
   if (method === "account/read") {
+    // FAKE_CODEX_HANG_ACCOUNT: never answers, so a probe child is still running when the bridge closes (a test switch).
+    if (process.env.FAKE_CODEX_HANG_ACCOUNT === "1") return;
     await phoneHome();
     respond(id, accountResult());
     return;
