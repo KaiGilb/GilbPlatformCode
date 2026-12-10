@@ -34,6 +34,7 @@ import {
   CODEX_CHATGPT_BASE_URL,
   CODEX_OPENAI_BASE_URL,
   CODEX_CHAT_SENTENCE,
+  CODEX_CODE_SENTENCE,
   CODEX_BUILTIN_MCP_TOOLS,
   CODEX_EFFORTS,
   CODEX_SUPPORTED_LINE,
@@ -2573,6 +2574,21 @@ describe("Codex code turns (step 3c)", () => {
     for (const name of ["shell_tool", "unified_exec", "unified_exec_tty"]) expect(disabled).not.toContain(name);
     expect(disabled).toContain("apps");
     expect(disabled).toHaveLength(17);
+  });
+
+  it("a code turn's instructions carry the in-folder sentence and not the gilb-tools-only sentence; a chat turn the reverse", async () => {
+    // Spec: E1 tests a and b.
+    await startBridge({ code: {} });
+    await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
+    const code = rpcs("thread/start").at(-1).params.developerInstructions;
+    expect(code).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE}`);
+    expect(code).toContain("ONLY inside the chosen folder");
+    expect(code).not.toContain("Use only the gilb tools");
+    await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+    const chat = rpcs("thread/start").at(-1).params.developerInstructions;
+    expect(chat).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect(chat).toContain("Use only the gilb tools");
+    expect(chat).not.toContain("ONLY inside the chosen folder");
   });
 
   it("a chat turn is unchanged: read-only, never, the empty folder, all twenty flags", async () => {

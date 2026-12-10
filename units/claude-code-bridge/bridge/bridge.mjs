@@ -15714,6 +15714,8 @@ export const CODEX_CHAT_CONFIG = {
 };
 /** Appended to the page's system text. Sub-agents cannot be switched off in Codex 0.167.2, so the model is told to hand off instead. */
 export const CODEX_CHAT_SENTENCE = "Use only the gilb tools. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you.";
+/** A Codex code turn is told this instead of CODEX_CHAT_SENTENCE: the shell is on (it writes files through it), the folder is the only reach. Still no other agents of its own. */
+export const CODEX_CODE_SENTENCE = "You may read and change files and run commands ONLY inside the chosen folder, and the gilb tools are also available. Do not try to reach any other folder. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you.";
 /** Efforts a Codex turn may name. Claude's list is separate and does not include `ultra`. */
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const CODEX_MODEL_RE = /^[a-z0-9][a-z0-9.-]{0,62}$/;
@@ -16016,8 +16018,8 @@ function rpcMessage(error) {
     return typeof message === "string" && message.trim() ? message.slice(0, 300) : "the request failed";
 }
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
-function codexDeveloperInstructions(system, helpers = {}) {
-    return `${system}\n\n${CODEX_CHAT_SENTENCE}${codexHelperSentences(helpers)}`;
+function codexDeveloperInstructions(system, helpers = {}, codeTurn = false) {
+    return `${system}\n\n${codeTurn ? CODEX_CODE_SENTENCE : CODEX_CHAT_SENTENCE}${codexHelperSentences(helpers)}`;
 }
 /** What the model of a Codex chat turn is told about its helpers: the tool, then one sentence per kind. Empty when the turn has none. */
 function codexHelperSentences(helpers) {
@@ -20663,7 +20665,7 @@ export function createBridge(opts = {}) {
                         return;
                     const config = codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`);
                     const base = {
-                        cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers), config,
+                        cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn), config,
                         ...(turn.model ? { model: turn.model } : {}),
                     };
                     let threadResult;
