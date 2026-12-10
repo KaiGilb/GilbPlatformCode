@@ -11871,7 +11871,8 @@ export function createBridge(opts: BridgeOptions = {}) {
    * (hidden characters, over a cap: it is never cut); a person who says no or does not answer. The person is asked with scope "once" only.
    */
   async function researchGate(turn: Turn, args: unknown): Promise<{ brief: ResearchBrief } | { error: string }> {
-    if (researchOff || turn.code || turn.parent || turn.live) return { error: RESEARCH_NOT_AVAILABLE };
+    // A Codex turn has no research hop yet (the web hop is a Claude Code search; the 409 below says the same). Refused here, before any question is put to the person.
+    if (researchOff || turn.code || turn.parent || turn.live || turn.engine === "codex") return { error: RESEARCH_NOT_AVAILABLE };
     const parsed = parseBriefArgs(args);
     if ("error" in parsed) return { error: parsed.error };
     const brief = parsed.brief;

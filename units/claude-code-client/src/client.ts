@@ -3144,9 +3144,10 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     }
     // The research hand-off: listed for the model only when the platform offered it THIS turn, this turn's fresh hello says the bridge can run a web hop (`webHop` literally 1),
     // this is a chat turn (not code, not live) and the page can show the person the question card (`onApproval`: the bridge asks before any search). Never listed twice.
-    let tools: unknown[] = ctx.tools;
+    // A Codex turn is never offered it: the web hop is a Claude Code search until the Codex web step (Chat.CodexConnect 3b-4) carries it. A research tool the platform put in the list itself is taken out for Codex too.
+    let tools: unknown[] = engine === "codex" ? ctx.tools.filter((t) => !(isPlainObj(t) && t.name === RESEARCH_TOOL_NAME)) : ctx.tools;
     const offer = readResearchOffer(ctx.research);
-    if (offer && !codeMode && !live && typeof opts.onApproval === "function" && !ctx.tools.some((t) => isPlainObj(t) && t.name === RESEARCH_TOOL_NAME)) {
+    if (offer && engine !== "codex" && !codeMode && !live && typeof opts.onApproval === "function" && !ctx.tools.some((t) => isPlainObj(t) && t.name === RESEARCH_TOOL_NAME)) {
       const info = await client.bridgeInfo();
       if (info.reachable && info.webHop === 1) {
         tools = [...ctx.tools, offer];

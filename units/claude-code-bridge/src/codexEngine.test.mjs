@@ -529,6 +529,83 @@ describe("a Codex chat turn", () => {
     parent.close();
   });
 
+  // ---- Chat.CodexConnect step 3b-1: the real hand-off shapes on Codex, and the research gap (parity rule: Codex runs the same hand-offs as Claude Code) ----
+  const spec = (name) => ({ name, description: "d", inputSchema: { type: "object", properties: {} } });
+  const HOP_TOOLS = [spec("probe_hop_a"), spec("probe_hop_b")];
+  const NO_RESEARCH = "Research is not available in this chat.";
+  /** A Codex parent whose one tool is a hand-off tool; the stand-in calls it, and the call waits for the page. Returns the parent and the relayed call. */
+  async function parentAsking(handoffTool) {
+    const parent = await openTurn(secret, { engine: "codex", prompt: "CALLTOOL", tools: [spec(handoffTool)] });
+    await until(() => parent.events.some((e) => e[0] === "tool_request"));
+    return { parent, call: parent.events.find((e) => e[0] === "tool_request")[1] };
+  }
+  const answerCall = (parent, call, result) => api(secret, "/v1/tool-result", { turnId: parent.turnId, id: call.id, result, isError: false });
+
+  for (const handoffTool of ["run_named_role", "ask_agent_concept"]) {
+    it(`a Codex parent's ${handoffTool} hand-off runs as a Codex nested turn with the hop's own tools, and the parent goes on`, async () => {
+      // Proves: the nested turn is engine codex, payer person-codex, lists exactly the tools the page sent for the hop, and the parent is not stopped by it.
+      await startBridge();
+      const { parent, call } = await parentAsking(handoffTool);
+      expect(call.name).toBe(handoffTool);
+      const child = await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, prompt: "handoff-body", tools: HOP_TOOLS });
+      expect(child.status).toBe(200);
+      expect(child.message).toMatchObject({ content: "handoff-body", payer: "person-codex", engine: "codex" });
+      expect(child.events.find((e) => e[0] === "status")[1].tools).toEqual(["probe_hop_a", "probe_hop_b"]);
+      // The parent is still waiting for its call: no error, no message.
+      expect(parent.events.some((e) => e[0] === "error" || e[0] === "message")).toBe(false);
+      await answerCall(parent, call, "ROLE-ANSWER");
+      await until(() => parent.events.some((e) => e[0] === "message" || e[0] === "error"));
+      expect(parent.events.find((e) => e[0] === "error")).toBeUndefined();
+      expect(parent.events.find((e) => e[0] === "message")[1].content).toBe("ROLE-ANSWER");
+      expect(rpcs("turn/start").map((r) => r.params.input[0].text)).toEqual(["CALLTOOL", "handoff-body"]);
+    });
+  }
+
+  it("a hand-off that carries parentCallId is accepted, and one without it is accepted too", async () => {
+    // Proves: parentCallId is optional on a plain hand-off (the same parent, the same engine either way).
+    await startBridge();
+    const { parent, call } = await parentAsking("run_named_role");
+    const withId = await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, prompt: "with-call-id" });
+    expect(withId.status).toBe(200);
+    expect(withId.message).toMatchObject({ content: "with-call-id", payer: "person-codex", engine: "codex" });
+    const without = await turn(secret, { parentTurnId: parent.turnId, prompt: "without-call-id" });
+    expect(without.status).toBe(200);
+    expect(without.message).toMatchObject({ content: "without-call-id", payer: "person-codex", engine: "codex" });
+    await answerCall(parent, call, "done");
+    await until(() => parent.events.some((e) => e[0] === "message" || e[0] === "error"));
+    expect(parent.events.find((e) => e[0] === "message")[1].content).toBe("done");
+  });
+
+  it("a hand-off from inside a hand-off is refused with the Claude sentence, and one naming claude is 400", async () => {
+    // Proves: one level only on Codex too ("A hand-off cannot hand off again."), and a hand-off names no other engine than its turn's.
+    await startBridge();
+    const parent = await openTurn(secret, { engine: "codex", prompt: "WAITFOREVER" });
+    await until(() => parent.turnId && rpcs("turn/start").length === 1);
+    const nested = await openTurn(secret, { parentTurnId: parent.turnId, prompt: "WAITFOREVER nested" });
+    await until(() => nested.turnId && rpcs("turn/start").length === 2);
+    const grand = await turn(secret, { parentTurnId: nested.turnId, prompt: "grandchild" });
+    expect(grand.status).toBe(400);
+    expect(grand.json).toEqual({ error: "A hand-off cannot hand off again." });
+    const named = await turn(secret, { parentTurnId: parent.turnId, engine: "claude", prompt: "nope" });
+    expect(named.status).toBe(400);
+    expect(named.json).toEqual({ error: "A hand-off runs on its turn's engine." });
+    expect(rpcs("turn/start")).toHaveLength(2);
+  });
+
+  it("a research request on a Codex turn is refused at once: no approval card, and the web hop is 409", async () => {
+    // Proves: researchGate refuses a Codex parent before the person is asked (no approval_request, no tool_request), and a web hop under it is 409 with the same sentence.
+    await startBridge();
+    const asked = await openTurn(secret, { engine: "codex", prompt: "CALLTOOL", tools: [spec("ask_agent_research")] });
+    await until(() => asked.events.some((e) => e[0] === "message" || e[0] === "error"));
+    expect(asked.events.find((e) => e[0] === "message")[1].content).toBe(NO_RESEARCH);
+    expect(asked.events.some((e) => e[0] === "approval_request" || e[0] === "tool_request")).toBe(false);
+    const parent = await openTurn(secret, { engine: "codex", prompt: "WAITFOREVER" });
+    await until(() => parent.turnId && rpcs("turn/start").some((r) => r.params.input?.[0]?.text === "WAITFOREVER"));
+    const web = await turn(secret, { parentTurnId: parent.turnId, web: 1, tools: [], prompt: "search" });
+    expect(web.status).toBe(409);
+    expect(web.json).toEqual({ error: NO_RESEARCH });
+  });
+
   it("cancelling a turn that waits ends the child and says the turn was cancelled", async () => {
     // Proves: POST /v1/turn/cancel stops the Codex child and the stream says the turn was cancelled.
     // Spec: Chat.CodexConnect B-W1 — a Windows stop asks taskkill for this child's pid, and an undefined pid fails the test (meter: the execFile seam records /PID)

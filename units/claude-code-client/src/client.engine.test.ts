@@ -59,6 +59,7 @@ describe("sendTurn engines", () => {
     let turnBodies: Record<string, unknown>[];
     let onTool: (body: Record<string, unknown>) => unknown;
     let contextTools: { name: string; description: string; inputSchema: { type: string; properties: Record<string, unknown> } }[];
+    let contextResearch: unknown;
 
     beforeEach(async () => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), "client-engine-"));
@@ -67,6 +68,7 @@ describe("sendTurn engines", () => {
       onTool = () => ({ result: JSON.stringify({ vaults: ["v1"] }) });
       // The stand-in calls the first listed tool. A plain tool is the default; a hand-off test swaps in a hand-off name.
       contextTools = [{ name: "list_vaults", description: "d", inputSchema: { type: "object", properties: {} } }];
+      contextResearch = undefined;
       bridge = createBridge({
         port: 0,
         claudeBin: FAKE,
@@ -84,7 +86,7 @@ describe("sendTurn engines", () => {
         if (u.startsWith(PLATFORM)) {
           const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
           const json = (o: unknown) => new Response(JSON.stringify(o), { status: 200, headers: { "content-type": "application/json" } });
-          if (u.endsWith("/context")) return json({ system: "You are the agent.", tools: contextTools });
+          if (u.endsWith("/context")) return json({ system: "You are the agent.", tools: contextTools, ...(contextResearch !== undefined ? { research: contextResearch } : {}) });
           if (u.endsWith("/tool")) return json(onTool(body));
           return json({});
         }
@@ -193,6 +195,18 @@ describe("sendTurn engines", () => {
       expect(reply.content).toContain("nested plain answer");
       expect(reply).toMatchObject({ payer: "person-codex", engine: "codex" });
       expect(rpcCount("turn/start")).toBe(2);
+    }, 30000);
+
+    test("the research hand-off tool is offered on a claude turn and never on a codex turn", async () => {
+      // Spec: Chat.CodexConnect 3b-1 — parity gap: the research web hop is Claude Code only until the Codex web step (3b-4) carries it.
+      contextResearch = { v: 1, tool: { name: "ask_agent_research", description: "d", inputSchema: { type: "object", properties: {} } } };
+      const c = await paired();
+      const names = (body: Record<string, unknown>) => (body.tools as { name: string }[]).map((t) => t.name);
+      await c.sendTurn([{ role: "user", content: "hello claude" }], { thread: "r-claude", onApproval: async () => false });
+      expect(names(turnBodies[0]!)).toEqual(["list_vaults", "ask_agent_research"]);
+      await c.sendTurn([{ role: "user", content: "hello codex" }], { thread: "r-codex", engine: "codex", onApproval: async () => false });
+      expect(turnBodies[1]).toMatchObject({ engine: "codex" });
+      expect(names(turnBodies[1]!)).toEqual(["list_vaults"]);
     }, 30000);
 
     test("bridgeInfo engines for a paired client lists both, and an unpaired client has none", async () => {
