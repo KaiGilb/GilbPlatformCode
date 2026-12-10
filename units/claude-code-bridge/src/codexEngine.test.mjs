@@ -576,6 +576,30 @@ describe("a Codex chat turn", () => {
     });
   }
 
+  it("E12: the Hands off to sentence is in a chat turn, a code turn and a nested hand-off turn, once each, after the existing text", async () => {
+    const HANDS_OFF = 'When your instructions say "Hands off to" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.';
+    const count = (text) => text.split(HANDS_OFF).length - 1;
+    expect(CODEX_CHAT_SENTENCE.endsWith(` ${HANDS_OFF}`)).toBe(true);
+    expect(CODEX_CODE_SENTENCE.endsWith(` ${HANDS_OFF}`)).toBe(true);
+    expect(CODEX_CHAT_SENTENCE.startsWith("Use only the gilb tools. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you.")).toBe(true);
+    expect(CODEX_CODE_SENTENCE.startsWith("You may read and change files and run commands ONLY inside the chosen folder")).toBe(true);
+    await startBridge({ code: {} });
+    await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
+    const code = rpcs("thread/start").at(-1).params.developerInstructions;
+    expect(count(code)).toBe(1);
+    await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+    const chat = rpcs("thread/start").at(-1).params.developerInstructions;
+    expect(count(chat)).toBe(1);
+    const { parent, call } = await parentAsking("run_named_role");
+    const child = await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+    expect(child.status).toBe(200);
+    const nested = rpcs("thread/start").at(-1).params.developerInstructions;
+    expect(nested.startsWith("You are the hop agent.")).toBe(true);
+    expect(count(nested)).toBe(1);
+    await answerCall(parent, call, "ROLE-ANSWER");
+    parent.close();
+  });
+
   it("a hand-off that carries parentCallId is accepted, and one without it is accepted too", async () => {
     // Proves: parentCallId is optional on a plain hand-off (the same parent, the same engine either way).
     await startBridge();

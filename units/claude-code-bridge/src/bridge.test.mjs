@@ -660,6 +660,7 @@ describe("a turn", () => {
     expect(after("--permission-mode")).toBe("manual"); // 0.5.8: the bridge's approval tool answers (WebFetch is asked of the person)
     expect(argv).toContain("--restricted");
     expect(after("--system-prompt")).toBe("You are the GilbPlatform agent.");
+    expect(after("--system-prompt")).not.toContain("Hands off to"); // E12: the Codex sentence is never added to Claude's prompt
     expect(argv).toContain("--session-id");
     expect(argv).not.toContain("--model"); // Claude Code's own default
     expect(fs.realpathSync(cwd)).toBe(fs.realpathSync(path.join(dir, "work")));
