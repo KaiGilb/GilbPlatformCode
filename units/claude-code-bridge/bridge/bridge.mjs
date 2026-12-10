@@ -8692,6 +8692,19 @@ export const CODER_STANDARDS_SENTENCE = "Before you write or change code, load y
 export const PREVIEW_SENTENCE = "When you change the app, finish by running `npm run build` in the project folder. Do not tell the person to run a terminal command or to start a server. The chat shows an Open button for the built app; after a rebuild, tell them to press Open again to see the new build.";
 /** 0.5.9: the job kinds a person can give a model to. */
 export const HELPER_KINDS = ["coding", "writing", "reading"];
+/**
+ * MX2a: a coding helper may run on the OTHER engine: `helpers.coding` is `{ engine, model }` instead of a model string. These are the refusals, each before any process or child
+ * is started. The client (units/claude-code-client/src/client.ts) holds the same sentences; a drift test keeps the two in step.
+ * The check order is: unknown, not code, not ready, model, files-only, each-write, not yet.
+ */
+export const CROSS_CODER_UNKNOWN = "Unknown AI for the coding helper.";
+export const CROSS_CODER_NOT_CODE = "A coding helper from the other AI needs a code turn in a folder.";
+export const CROSS_CODER_NOT_READY = "The coding helper's AI is not ready on this computer.";
+export const CROSS_CODER_MODEL = "That model is not offered by the coding helper's AI.";
+export const CROSS_CODER_FILES_ONLY = "A coding helper from the other AI cannot run in files-only mode.";
+export const CROSS_CODER_EACH_WRITE = "Codex can be the coding helper only when the folder is allowed for the session, not change by change.";
+export const CROSS_CODER_NOT_YET = "This bridge cannot yet run the coding helper on the other AI.";
+const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 /** The ONE place the helper kinds are listed: agent, description, prompt, tools per turn kind, and the sentence for the main model. */
 export const HELPERS = {
     coding: {
@@ -21000,6 +21013,10 @@ export function createBridge(opts = {}) {
             return codexCache.models.some((row) => row.id === m);
         return true;
     }
+    /** MX2a: the "<main>><coder>" pairs this bridge can run. None yet (batches MX2b and later fill it); an older bridge has no such field and a client reads that as none. */
+    function crossCoderPairs() {
+        return [];
+    }
     function enginesHello() {
         const c = codexCache;
         const installed = codexWanted && (c?.installed ?? false);
@@ -22054,6 +22071,32 @@ export function createBridge(opts = {}) {
         if (engineParent && body.engine !== undefined && body.engine !== engineParent.engine)
             return json(res, 400, { error: "A hand-off runs on its turn's engine." });
         const engine = engineParent ? engineParent.engine : body.engine === "codex" ? "codex" : "claude";
+        // MX2a: `helpers.coding` may be `{ engine, model }`. An object naming this turn's own engine is the plain model string from here on (the same body as ever);
+        // an object naming the other engine is checked here, before any child, and in this batch is always refused at the last check (the bridge cannot run it yet).
+        if (isPlainObject(body.helpers) && isPlainObject(body.helpers.coding)) {
+            const cc = body.helpers.coding;
+            if (Object.keys(cc).some((k) => k !== "engine" && k !== "model") || (cc.engine !== "claude" && cc.engine !== "codex"))
+                return json(res, 400, { error: CROSS_CODER_UNKNOWN });
+            if (cc.engine === engine) {
+                body = { ...body, helpers: { ...body.helpers, coding: typeof cc.model === "string" ? cc.model : "" } };
+            }
+            else {
+                const coder = cc.engine;
+                if (body.mode !== "code" || !workspace)
+                    return json(res, 400, { error: CROSS_CODER_NOT_CODE });
+                const entry = enginesHello().find((e) => e.id === coder);
+                if (!entry || !(entry.ready === true && entry.codeTurns === true && entry.delegateCoding === true))
+                    return json(res, 400, { error: CROSS_CODER_NOT_READY });
+                if (!(coder === "codex" ? codexModelAllowed(cc.model) : modelAllowed(cc.model)))
+                    return json(res, 400, { error: CROSS_CODER_MODEL });
+                if (filesOnlyFor(accessMode))
+                    return json(res, 400, { error: CROSS_CODER_FILES_ONLY });
+                if (body.approval === "each-write")
+                    return json(res, 400, coder === "codex" ? { error: CROSS_CODER_EACH_WRITE } : { error: CODEX_NO_EACH_WRITE, code: "EngineNoEachWrite" });
+                if (!crossCoderPairs().includes(`${engine}>${coder}`))
+                    return json(res, 400, { error: CROSS_CODER_NOT_YET });
+            }
+        }
         let parsedHelpers;
         if (engine === "codex") {
             // Codex checks, in this order, after the shape checks and before any child. Claude's model list does not apply here.
@@ -24767,7 +24810,7 @@ export function createBridge(opts = {}) {
                 refreshCodexProbe();
             }
             return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, helpers: helperOptions(), images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] }, git: { save: true, push: true } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
-                ...(hasSecret(req, origin) ? { styleApply: true, update: await updateHello(), ...(latestLimits ? { limits: latestLimits } : {}), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}), engines: enginesHello() } : {}) });
+                ...(hasSecret(req, origin) ? { styleApply: true, update: await updateHello(), ...(latestLimits ? { limits: latestLimits } : {}), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}), engines: enginesHello(), crossCoder: crossCoderPairs() } : {}) });
         }
         if (req.method === "POST" && url.pathname === "/v1/pair") {
             if (pairLockLevel > 0 && now() - pairLastFailureAt >= PAIR_LOCK_DECAY_MS)

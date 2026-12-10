@@ -339,8 +339,26 @@ const FULL_MODEL = /^claude-[a-z0-9][a-z0-9.-]{0,62}$/;
 /** The job kinds a person can give a model to (bridge 0.5.9): the AI hands each kind of job to a helper on that model. `coding` is for code turns only. */
 export const HELPER_KINDS = ["coding", "writing", "reading"] as const;
 export type HelperKind = (typeof HELPER_KINDS)[number];
-/** The model the person chose for each kind of job; a kind left out has no helper. */
-export type HelperMap = Partial<Record<HelperKind, string>>;
+/** A coding helper on a named engine (MX2a). A plain model string means the turn's own engine, as it always has. */
+export interface HelperCoder {
+  engine: BridgeEngineId;
+  model: string;
+}
+/** The model the person chose for each kind of job; a kind left out has no helper. `coding` may name the other engine (bridge with `crossCoder` in its hello). */
+export type HelperMap = Partial<Record<Exclude<HelperKind, "coding">, string>> & { coding?: string | HelperCoder };
+/** A helper map whose coding is a plain model string: what a same-engine turn sends. */
+type PlainHelperMap = Partial<Record<HelperKind, string>>;
+/**
+ * The refusals for a coding helper on the other engine (MX2a). KEEP IN STEP with the CROSS_CODER_* constants in units/claude-code-bridge/src/bridge.ts
+ * (the bridge checks again); crossCoder.drift.test.ts compares the two files.
+ */
+export const CROSS_CODER_UNKNOWN = "Unknown AI for the coding helper.";
+export const CROSS_CODER_NOT_CODE = "A coding helper from the other AI needs a code turn in a folder.";
+export const CROSS_CODER_NOT_READY = "The coding helper's AI is not ready on this computer.";
+export const CROSS_CODER_MODEL = "That model is not offered by the coding helper's AI.";
+export const CROSS_CODER_FILES_ONLY = "A coding helper from the other AI cannot run in files-only mode.";
+export const CROSS_CODER_EACH_WRITE = "Codex can be the coding helper only when the folder is allowed for the session, not change by change.";
+export const CROSS_CODER_NOT_YET = "This bridge cannot yet run the coding helper on the other AI.";
 /** The helper agents' names in a reply's `helpersRan`: coding runs as `coder`, writing as `writer`, reading as `reader`. */
 export const HELPER_AGENTS = ["coder", "writer", "reader"] as const;
 export type HelperAgent = (typeof HELPER_AGENTS)[number];
@@ -352,6 +370,22 @@ function checkHelpers(raw: unknown, mode: string | undefined, engine: BridgeEngi
   for (const k of HELPER_KINDS) {
     const v = (raw as Record<string, unknown>)[k];
     if (v === undefined) continue;
+    // MX2a: coding may be { engine, model }. The engine is checked first, then (for the other engine) that this is a code turn; the model of the OTHER engine is checked against its hello entry later.
+    if (k === "coding" && typeof v === "object" && v !== null && !Array.isArray(v)) {
+      const c = v as Record<string, unknown>;
+      if (Object.keys(c).some((x) => x !== "engine" && x !== "model") || (c.engine !== "claude" && c.engine !== "codex")) throw new ClaudeCodeBridgeError(400, CROSS_CODER_UNKNOWN);
+      if (c.engine !== engine) {
+        if (mode !== "code") throw new ClaudeCodeBridgeError(400, CROSS_CODER_NOT_CODE);
+        out.coding = { engine: c.engine, model: c.model as string };
+        continue;
+      }
+      // The turn's own engine: the same checks, and from here on it is the plain model string.
+      const codexShaped = typeof c.model === "string" && CODEX_MODEL.test(c.model) && !c.model.startsWith("claude-");
+      if (!(modelOk(c.model) || (engine === "codex" && codexShaped))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
+      if (mode !== "code") throw new ClaudeCodeBridgeError(400, "helpers.coding is only for code turns.");
+      out.coding = c.model as string;
+      continue;
+    }
     // Codex: a Codex-shaped id (the test checkRoleModels uses), or a Claude choice the page may still hold (sendTurn then leaves it out).
     if (!(modelOk(v) || (engine === "codex" && typeof v === "string" && CODEX_MODEL.test(v) && !v.startsWith("claude-")))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
     if (k === "coding" && mode !== "code") throw new ClaudeCodeBridgeError(400, "helpers.coding is only for code turns.");
@@ -384,6 +418,11 @@ function readHelpers(raw: unknown): HelperMap | undefined {
   for (const k of HELPER_KINDS) {
     const v = Object.prototype.hasOwnProperty.call(raw, k) ? (raw as Record<string, unknown>)[k] : undefined;
     if (modelOk(v)) out[k] = v;
+    else if (k === "coding" && typeof v === "object" && v !== null && !Array.isArray(v)) {
+      // MX2a: a reply may name a coder on the other engine; kept only when both parts are well formed.
+      const c = v as Record<string, unknown>;
+      if ((c.engine === "claude" || c.engine === "codex") && typeof c.model === "string" && (CODEX_MODEL.test(c.model) || FULL_MODEL.test(c.model))) out.coding = { engine: c.engine, model: c.model };
+    }
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -971,7 +1010,7 @@ export interface ClaudeCodeClient {
   /** True when a bridge answers on this computer. Does not need the secret. */
   probe(): Promise<boolean>;
   /** The same check as probe(), plus the build `/v1/hello` reports. An older bridge sends none, so `build` is null. */
-  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; styleApply?: true; liveTurns?: true; toolClaims?: true; webHop?: 1; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true; limits?: PlanLimits; engines?: BridgeEngine[] }>;
+  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; styleApply?: true; liveTurns?: true; toolClaims?: true; webHop?: 1; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true; limits?: PlanLimits; engines?: BridgeEngine[]; crossCoder?: string[] }>;
   /**
    * Updates the bridge from the app (`POST /v1/update`, bridge 0.3.16; needs the pairing; goes through the relay when open).
    * `{ check: true }` only asks: `{ check, current, latest, available }`. Otherwise the bridge downloads, checks our signature and
@@ -3106,9 +3145,21 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       checkImages(opts.images);
     }
     // Shapes main checks for every engine. A Codex turn then keeps only what the hello lists for Codex (see below).
-    const helpersAsked = opts.helpers !== undefined ? checkHelpers(opts.helpers, opts.mode, engine) : undefined;
+    const helpersChecked = opts.helpers !== undefined ? checkHelpers(opts.helpers, opts.mode, engine) : undefined;
+    // MX2a: a coding helper on the OTHER engine is held apart (`crossCoding`), so every line below that works on the turn's own helpers is exactly as before.
+    let crossCoding: HelperCoder | undefined;
+    let helpersAsked: PlainHelperMap | undefined;
+    if (helpersChecked) {
+      helpersAsked = {};
+      for (const k of HELPER_KINDS) {
+        const v = helpersChecked[k];
+        if (v === undefined) continue;
+        if (typeof v === "object") crossCoding = v;
+        else helpersAsked[k] = v;
+      }
+    }
     const roleModelsAsked = opts.roleModels !== undefined ? checkRoleModels(opts.roleModels, engine) : undefined;
-    let helpers: HelperMap | undefined = engine === "codex" ? undefined : helpersAsked;
+    let helpers: PlainHelperMap | undefined = engine === "codex" ? undefined : helpersAsked;
     let roleModels = roleModelsAsked;
     if (engine === "codex") {
       // A Codex turn sends a model (a role's, or a helper's) only when the bridge's hello lists it for Codex. A Claude name, or a model the hello does not list (or no list), is not sent.
@@ -3121,7 +3172,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       roleModels = wantRoles ? Object.fromEntries(Object.entries(roleModelsAsked!).filter(([, m]) => sendable(m))) : undefined;
       // A code turn keeps only the coder; a chat turn keeps the writer and the reader (the bridge refuses the rest).
       const kinds: readonly HelperKind[] = opts.mode === "code" ? ["coding"] : ["writing", "reading"];
-      const kept: HelperMap = {};
+      const kept: PlainHelperMap = {};
       for (const k of kinds) {
         const m = helpersAsked?.[k];
         if (m !== undefined && sendable(m)) kept[k] = m;
@@ -3130,7 +3181,17 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     }
     // A Codex code turn whose coder was asked for but has no listed Codex model runs the coder on the turn's own model: `delegateCoding: true`, never a model sent to Codex.
     // PARITY-GAP-ROLE: a role or helper whose model the hello does not list for Codex is not sent, and no replacement is guessed.
-    const codexCoder = engine === "codex" && opts.mode === "code" && !helpers?.coding && (opts.delegateCoding === true || helpersAsked?.coding !== undefined);
+    const codexCoder = engine === "codex" && opts.mode === "code" && !helpers?.coding && !crossCoding && (opts.delegateCoding === true || helpersAsked?.coding !== undefined);
+    // A coding helper on the other engine: refused here, before any request, unless the hello lists the pair. Order: not ready, model, files-only, each-write, not yet.
+    if (crossCoding) {
+      const info = await client.bridgeInfo();
+      const entry = info.reachable ? info.engines?.find((e) => e.id === crossCoding!.engine) : undefined;
+      if (!entry || !(entry.ready && entry.codeTurns && entry.delegateCoding)) throw new ClaudeCodeBridgeError(400, CROSS_CODER_NOT_READY);
+      if (!(typeof crossCoding.model === "string" && entry.models.some((m) => m.id === crossCoding!.model))) throw new ClaudeCodeBridgeError(400, CROSS_CODER_MODEL);
+      if (info.codeMode === "files-only") throw new ClaudeCodeBridgeError(400, CROSS_CODER_FILES_ONLY);
+      if (crossCoding.engine === "codex" && opts.approval === "each-write") throw new ClaudeCodeBridgeError(400, CROSS_CODER_EACH_WRITE);
+      if (!(info.crossCoder ?? []).includes(`${engine}>${crossCoding.engine}`)) throw new ClaudeCodeBridgeError(400, CROSS_CODER_NOT_YET);
+    }
     if (opts.live !== undefined && typeof opts.live !== "boolean") throw new ClaudeCodeBridgeError(400, "live must be true or false.");
     if (opts.live === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "live is only for code turns.");
     // Helpers are sent only to a bridge that lists them in its hello (an older bridge ignores unknown fields, so the person's choice would be dropped without a word). A hello that fails is not
@@ -3150,6 +3211,15 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     if (agentEntry) turnFields.agentEntry = agentEntry;
     else if (opts.agent?.trim()) turnFields.agent = opts.agent.trim();
     const rt = makeTurnRuntime(conn, roleModels ? { ...opts, roleModels } : opts, signal, keepOpen);
+    // What goes in `helpers`: the turn's own helpers, as ever; with a coder on the other engine (only reached when the hello listed the pair) coding is its { engine, model }.
+    let sendHelpers: HelperMap | undefined = helpers;
+    if (crossCoding) {
+      sendHelpers = {};
+      for (const k of HELPER_KINDS) {
+        if (k === "coding") sendHelpers.coding = crossCoding;
+        else if (helpers?.[k] !== undefined) sendHelpers[k] = helpers[k];
+      }
+    }
 
     // 1. What makes this the platform's agent: the composed prompt and the tools.
     const ctxRes = await postPlatform(contextUrl, turnFields, signal);
@@ -3215,7 +3285,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         ...(opts.images && opts.images.length > 0 ? { images: opts.images.map((im) => ({ mediaType: im.mediaType, data: im.data })) } : {}),
         ...(codeMode && !(engine === "codex" && helpers?.coding) && (opts.delegateCoding !== undefined || codexCoder) ? { delegateCoding: opts.delegateCoding === true || codexCoder ? true : opts.delegateCoding } : {}),
         ...(codeMode && opts.gitIdentity ? { gitIdentity: opts.gitIdentity } : {}),
-        ...(helpers && Object.keys(helpers).length > 0 ? { helpers } : {}),
+        ...(sendHelpers && Object.keys(sendHelpers).length > 0 ? { helpers: sendHelpers } : {}),
         // Built field by field, never spread from opts.client: a page cannot add keys the bridge did not ask for.
         ...(opts.client?.preview === true ? { client: { preview: true } } : {}),
         // Only the person's own code turn is live: a hand-off's nested body (above, in runHop) never carries it.
@@ -3372,6 +3442,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
             ? { options: { models: models ?? [], efforts: efforts ?? [], delegateCoding: o!.delegateCoding === true, ...(helpersOpt ? { helpers: helpersOpt } : {}), ...(images ? { images } : {}), ...(web ? { web } : {}), ...(approvals ? { approvals } : {}), ...(git ? { git } : {}) } }
             : {}),
           ...(engines ? { engines } : {}),
+          // MX2a: the "<main>><coder>" pairs the bridge can run. Only well-formed pairs are kept; an older bridge has no such field, and the client reads that as none.
+          ...(Array.isArray((body as { crossCoder?: unknown }).crossCoder) ? { crossCoder: ((body as { crossCoder: unknown[] }).crossCoder).filter((x): x is string => typeof x === "string" && /^(claude>codex|codex>claude)$/.test(x)) } : {}),
         };
       } catch {
         return { reachable: false, build: null, codeTurns: false, workspace: false, codeMode: null, access: null };
