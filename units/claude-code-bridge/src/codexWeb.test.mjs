@@ -799,7 +799,7 @@ describe("the guard on a whole hop: stops, refusals and the checks before the pr
 
   it("6. Codex 0.167: the 0.174 sentence, and no codex exec is started", async () => {
     const { hop } = await roundWith(HAPPY, { env: { FAKE_CODEX_DOCTOR_VERSION: "0.167.2" } });
-    expect(hopError(hop)).toBe("Research on Codex needs Codex 0.174 (this computer has 0.167.2). Update Codex, or use Claude Code for research.");
+    expect(hopError(hop)).toBe("Research on Codex needs Codex 0.174 or newer (this computer has 0.167.2). Update Codex, or use Claude Code for research.");
     expect(execRows()).toEqual([]);
     expect(evs(hop, "message")).toHaveLength(0);
   });

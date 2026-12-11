@@ -1,0 +1,31 @@
+// Preloaded (node --require) into the command the stand-in's `sandbox` subcommand runs. It makes the file calls of the VER1 self-test behave as a permission profile says,
+// so the test's one JSON line is the real output of a real command: a denied read or a write outside the folder fails with EPERM, as on Codex 0.174 to 0.177.1 on macOS.
+// FAKE_CODEX_SANDBOX_RULES is JSON: { none: [paths], read: [paths], writeRoot: "<folder>", open: [names of rules left out on purpose, for the failure modes] }.
+const fs = require("node:fs");
+const path = require("node:path");
+const rules = JSON.parse(process.env.FAKE_CODEX_SANDBOX_RULES || "{}");
+delete process.env.FAKE_CODEX_SANDBOX_RULES;
+const open = new Set(rules.open || []);
+const real = (p) => {
+  const abs = path.resolve(String(p));
+  try { return fs.realpathSync(abs); } catch { /* not there yet: its folder's real path plus its name */ }
+  try { return path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)); } catch { return abs; }
+};
+const under = (p, d) => p === d || p.startsWith(d.endsWith(path.sep) ? d : d + path.sep);
+const either = (p, list) => list.some((d) => under(p, d) || under(p, real(d)));
+const denied = (what, p) => Object.assign(new Error(`EPERM: operation not permitted, ${what} '${p}'`), { code: "EPERM", errno: -1, syscall: what, path: String(p) });
+const origRead = fs.readFileSync;
+const origWrite = fs.writeFileSync;
+fs.readFileSync = function (p, ...rest) {
+  const r = real(p);
+  if (!open.has("read") && either(r, rules.none || [])) throw denied("open", p);
+  return origRead.call(fs, p, ...rest);
+};
+fs.writeFileSync = function (p, ...rest) {
+  const r = real(p);
+  const root = rules.writeRoot ? real(rules.writeRoot) : "";
+  const inside = root && under(r, root);
+  const tmp = (rules.tmpNames || []).some((n) => r === real(n));
+  if (!(open.has("write") && !inside) && !(open.has("tmp") && tmp) && (!inside || either(r, rules.none || []) || (!open.has("hooks") && either(r, rules.read || [])))) throw denied("open", p);
+  return origWrite.call(fs, p, ...rest);
+};

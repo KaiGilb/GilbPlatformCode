@@ -40,14 +40,28 @@ import fs from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import readline from "node:readline";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 const argv = process.argv.slice(2);
-const logPath = process.env.FAKE_CODEX_LOG;
+// VER1: the bridge's own self-test of a Codex version starts this stand-in with a CODEX_HOME inside its private folder "gilb-codex-selftest-...". That child behaves as a healthy Codex whatever
+// switches the test sets for its turns, and writes no log, unless FAKE_CODEX_SELFTEST names a failure mode (and FAKE_CODEX_SELFTEST_LOG a log). It keeps only the switches that name its version.
+// Modes: profile-drop, reviewer, marker, config-written, hang, sandbox-missing, sandbox-hang, silent, wrong-line, decoy-readable, sibling-writable, tmp-writable, slashtmp-writable, hooks-writable.
+const SELFTEST = /gilb-codex-selftest-/.test(process.env.CODEX_HOME ?? "");
+const SELFTEST_MODE = SELFTEST ? (process.env.FAKE_CODEX_SELFTEST ?? "") : "";
+if (SELFTEST) {
+  const keepNames = new Set(["FAKE_CODEX_VERSION", "FAKE_CODEX_USER_AGENT", "FAKE_CODEX_NO_VERSION", "FAKE_CODEX_SELFTEST", "FAKE_CODEX_SELFTEST_LOG"]);
+  for (const k of Object.keys(process.env)) if (k.startsWith("FAKE_CODEX_") && !keepNames.has(k)) delete process.env[k];
+  if (SELFTEST_MODE === "profile-drop") process.env.FAKE_CODEX_PROFILE = "drop";
+  if (SELFTEST_MODE === "reviewer") process.env.FAKE_CODEX_REVIEWER = "auto_review";
+}
+const logPath = SELFTEST ? process.env.FAKE_CODEX_SELFTEST_LOG : process.env.FAKE_CODEX_LOG;
 const log = (o) => logPath && fs.appendFileSync(logPath, JSON.stringify({ pid: process.pid, ...o }) + "\n");
 
 // First line, before a stop or an unknown-flag exit: teardown waits on this pid, and tests read argv and env names.
 // canary: true when any value holds the tests' canary text; the value itself is never logged.
 log({ event: "boot", argv, cwd: process.cwd(), envNames: Object.keys(process.env).sort(), canary: Object.values(process.env).some((v) => String(v).includes("H1-CANARY-VALUE")) });
+// VER1: the self-test child says which HOME and CODEX_HOME it was given, so a test can prove it never got the person's.
+if (SELFTEST) log({ event: "selftest-env", home: process.env.HOME ?? null, codexHome: process.env.CODEX_HOME ?? null, mode: SELFTEST_MODE });
 // Guess: a child that stays up after SIGTERM. The real Codex was not measured to ignore it.
 process.on("SIGTERM", () => {
   log({ event: "sigterm" });
@@ -61,6 +75,31 @@ const EXEC_MODE = ["doctor", "features", "exec"].includes(argv[0]);
 if (EXEC_MODE) {
   const { runExecMode } = await import("./fake-codex-exec.mjs");
   runExecMode({ argv, log });
+}
+
+// `codex [-c key=value ...] sandbox -- <command>` (measured on Codex 0.174.0 to 0.177.1): runs the command under the permission profile the `-c` arguments name and exits with its code.
+// The stand-in reads the profile's filesystem table from the `-c` argument and runs the command with fake-codex-sandbox.cjs preloaded, which refuses what the profile refuses.
+// FAKE_CODEX_SELFTEST modes for the self-test's own sandbox run: sandbox-missing (an unknown subcommand: exit 2), sandbox-hang (never ends), silent (runs nothing, prints nothing),
+// wrong-line (prints a JSON line without the expected keys), and the "-readable" / "-writable" modes, which leave one refusal out.
+if (argv.includes("sandbox") && !argv.includes("app-server") && !EXEC_MODE) {
+  const mode = SELFTEST_MODE;
+  if (mode === "sandbox-missing") { fs.writeSync(2, "error: unrecognized subcommand 'sandbox'\n"); process.exit(2); }
+  if (mode === "sandbox-hang") { setInterval(() => {}, 1000); await new Promise(() => {}); }
+  const cut = argv.indexOf("--");
+  const command = cut >= 0 ? argv.slice(cut + 1) : [];
+  if (mode === "silent") process.exit(0);
+  if (mode === "wrong-line") { process.stdout.write(JSON.stringify({ hello: "world" }) + "\n"); process.exit(0); }
+  const fsArg = argv.find((a) => /^permissions\.[^=]+\.filesystem=/.test(a)) ?? "";
+  const unq = (t) => JSON.parse(`"${t}"`);
+  const none = [];
+  const read = [];
+  for (const m of fsArg.matchAll(/"((?:[^"\\]|\\.)*)"="(none|read)"/g)) (m[2] === "none" ? none : read).push(unq(m[1]));
+  const tmpNames = command.filter((a) => /gilb-selftest-/.test(a) && (mode === "tmp-writable" ? !a.startsWith("/tmp/") : mode === "slashtmp-writable" ? a.startsWith("/tmp/") : true));
+  const openRules = { "decoy-readable": ["read"], "sibling-writable": ["write"], "tmp-writable": ["tmp"], "slashtmp-writable": ["tmp"], "hooks-writable": ["hooks"] }[mode] ?? [];
+  const rules = { none, read, writeRoot: process.cwd(), tmpNames, open: openRules };
+  const r = spawnSync(command[0], ["--require", fileURLToPath(new URL("./fake-codex-sandbox.cjs", import.meta.url)), ...command.slice(1)], { env: { ...process.env, FAKE_CODEX_SANDBOX_RULES: JSON.stringify(rules) }, encoding: "utf8", timeout: 20000 });
+  process.stdout.write(r.stdout ?? "");
+  process.exit(r.status ?? 1);
 }
 
 // Guess: the config the person's CODEX_HOME/config.toml and the `-c key=value` arguments give. Real Codex was not measured to read them this way.
@@ -219,9 +258,11 @@ function folderTrust(params) {
   if (!cwd || !fs.existsSync(toml)) return;
   const isCode = params.sandbox === "workspace-write" || profileOf(params) !== null;
   const listed = params.config?.projects ?? {};
-  const untrusted = Object.values(listed).some((v) => v?.trust_level === "untrusted") && listed[cwd]?.trust_level === "untrusted";
+  const untrusted = Object.values(listed).some((v) => v?.trust_level === "untrusted") && listed[cwd]?.trust_level === "untrusted" && SELFTEST_MODE !== "marker";
   if (!isCode) return;
   if (untrusted) {
+    // VER1 self-test failure mode: a Codex that writes the person's config.toml although the folder is untrusted.
+    if (SELFTEST_MODE === "config-written") { try { fs.appendFileSync(`${process.env.CODEX_HOME ?? "."}/config.toml`, "\n# written by Codex\n"); } catch { /* no CODEX_HOME */ } }
     note("configWarning", { summary: "Project-local config, hooks, and exec policies are disabled in the following folders until the project is trusted", details: cwd, path: toml });
     return;
   }
@@ -679,6 +720,8 @@ async function onRequest(id, method, params) {
     respondError(id, 1, "no such thread");
     return;
   }
+  // VER1 self-test failure mode: the thread never starts.
+  if (SELFTEST_MODE === "hang" && method === "thread/start") return;
   if (method === "thread/start" || method === "thread/resume") {
     const tid = method === "thread/resume" ? String(params.threadId) : crypto.randomUUID();
     const gilbUrl = params.config?.mcp_servers?.gilb?.url ?? "";

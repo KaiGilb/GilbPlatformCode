@@ -9001,12 +9001,12 @@ export async function systemAccessDialog(platform: string, env: NodeJS.ProcessEn
 // 2026-11-25 measurement: twenty names, with code_mode_host left on (see the comment above CODEX_CHAT_FLAGS).
 
 /**
- * The only Codex line this bridge drives: this major and minor, any patch of exactly three numbers.
- * `codex --version` on Codex CLI 0.167.2 prints `codex-cli 0.167.2` (probe result, 2026-11-25).
- * A higher line gets the sentence for a version this bridge does not support yet.
- * A lower line keeps the too-old sentence. A turn stops after the handshake, before account/read.
+ * The oldest Codex this bridge drives. `codex --version` on Codex CLI 0.167.2 prints `codex-cli 0.167.2` (probe result, 2026-11-25).
+ * VER1: every 0.x version from this one up is accepted by {@link codexVersionAccepted}, and each new version's limits are tested by the bridge itself
+ * ({@link codexSelfTest}) before its first code turn. A lower version keeps the too-old sentence; any other version the rule refuses gets the not-supported sentence.
+ * A turn stops after the handshake, before account/read.
  */
-export const CODEX_SUPPORTED_LINE = "0.174";
+export const CODEX_MIN_VERSION = "0.174.0";
 /** No line from the Codex child for this long ends the turn. Longer than the 31 minutes a relayed tool may take, because Codex sends nothing while it waits for one. */
 export const CODEX_IDLE_MS = 35 * 60 * 1000;
 /** A Codex turn ends after this long even when lines keep arriving. The idle sentence is used: the ruling named one sentence for both stops. */
@@ -9179,18 +9179,28 @@ export function codexVersionOf(userAgent: unknown): string | null {
   return CODEX_VERSION_SHAPE.test(token) ? token : null;
 }
 
-/** True when `version` is exactly three numbers on {@link CODEX_SUPPORTED_LINE}. */
-function codexOnSupportedLine(version: string): boolean {
+/**
+ * VER1: the one version rule. True when `version` is exactly three numbers, the major is 0, and the version is at least {@link CODEX_MIN_VERSION}.
+ * Anything else (0.173.x, 1.0.0, `0.178.0-alpha.1`, a number or text that is not a version) is not accepted.
+ * Used by hello, the turn, the coder helper and the research hop, so they cannot drift.
+ */
+export function codexVersionAccepted(version: unknown): boolean {
+  if (typeof version !== "string") return false;
   const m = CODEX_VERSION_SHAPE.exec(version);
   if (!m) return false;
-  return `${m[1]}.${m[2]}` === CODEX_SUPPORTED_LINE;
+  return Number(m[1]) === 0 && codexVersionAtLeast(version, CODEX_MIN_VERSION);
+}
+
+/** The sentence for a version {@link codexVersionAccepted} refuses: lower than the minimum is "too old", every other refusal is "not supported yet". Null when accepted. */
+function codexVersionRefusal(version: string): string | null {
+  if (codexVersionAccepted(version)) return null;
+  return codexVersionAtLeast(version, CODEX_MIN_VERSION) ? CODEX_UNKNOWN_HELLO : CODEX_TOO_OLD;
 }
 
 /**
  * True when `version` is at least `min`. Both must be x.y.z. Anything else is not new enough.
- * The callers pass the first release of the supported line, to tell a newer Codex (not supported yet) from an older one (too old).
  * @param version The version read from Codex.
- * @param min The version to compare with: the first release of {@link CODEX_SUPPORTED_LINE}.
+ * @param min The version to compare with: {@link CODEX_MIN_VERSION}.
  */
 export function codexVersionAtLeast(version: string, min: string): boolean {
   const part = (s: string): [number, number, number] | null => {
@@ -9255,9 +9265,8 @@ function codexHelloReason(s: { installed: boolean; version: string | null; suppo
   if (s.version === null && s.handshook) return CODEX_UNREADABLE_VERSION_HELLO;
   if (s.version === null) return s.startError ?? "Could not start Codex: timed out";
   if (!s.supported) {
-    // A higher line is a version this bridge has not been tested with. It is not the too-old sentence.
-    if (s.version && codexVersionAtLeast(s.version, `${CODEX_SUPPORTED_LINE}.0`)) return CODEX_UNKNOWN_HELLO;
-    return CODEX_TOO_OLD;
+    // A version the rule refuses that is not lower than the minimum (a major version 1 or higher) is not the too-old sentence.
+    return s.version ? (codexVersionRefusal(s.version) ?? CODEX_TOO_OLD) : CODEX_TOO_OLD;
   }
   return codexAccountRefusal(s.account) ?? undefined;
 }
@@ -10332,7 +10341,7 @@ async function probeCodexAppServer(launch: ClaudeLaunch, cwd: string, env: NodeJ
     handshook = true;
     rpc.notify("initialized", {});
     version = codexVersionOf(asRecord(init)?.userAgent);
-    supported = !lineTooLong && version !== null && codexOnSupportedLine(version);
+    supported = !lineTooLong && version !== null && codexVersionAccepted(version);
     const accountRes = await rpc.request("account/read", { refreshToken: false }, limits.accountMs);
     if (stale()) return null;
     const classified = classifyCodexAccount(accountRes);
@@ -10418,6 +10427,279 @@ export function checkCodexReady(codexBin: string, env: NodeJS.ProcessEnv = proce
   });
 }
 
+// ---- VER1: the bridge tests each Codex version's limits itself before its first code turn ----
+
+/** One plain sentence: a code turn or coder helper was asked for on a Codex whose self-test did not pass. Chat on Codex does not need the test. */
+export const CODEX_SELFTEST_MSG = "This Codex version did not pass the bridge's safety check, so code turns on Codex are off. Chat on Codex still works.";
+/** The whole self-test (both parts, every child) ends after this long. */
+export const CODEX_SELFTEST_TOTAL_MS = 30_000;
+/** After the thread started, the folder's own tool and the person's config.toml are looked at for this long: Codex starts a folder's tool within the first seconds. */
+export const CODEX_SELFTEST_SETTLE_MS = 1500;
+/** A failed self-test is kept this long, then tried again. A pass is kept for the life of the process. */
+export const CODEX_SELFTEST_FAIL_KEEP_MS = 10 * 60 * 1000;
+
+export type CodexSelfTestResult = { ok: true } | { ok: false; reason: string };
+
+export interface CodexSelfTestIn {
+  /** How to start Codex: the same launch a turn uses. */
+  launch: { command: string; prefix: string[] };
+  /** The version Codex's own handshake reported (the turn's, or the probe's). The test's own handshake must say the same. */
+  version: string;
+  env?: NodeJS.ProcessEnv | undefined;
+  platform?: string | undefined;
+  /** More exact env names to keep (the tests' stand-in controls), as for {@link codexChildEnv}. */
+  keepEnv?: readonly string[] | undefined;
+  /** Total limit. Default {@link CODEX_SELFTEST_TOTAL_MS}. */
+  totalMs?: number | undefined;
+  /** Default {@link CODEX_SELFTEST_SETTLE_MS}. */
+  settleMs?: number | undefined;
+  graceMs?: number | undefined;
+  /** True once the caller is closing: the test stops at the next step and leaves no result. */
+  stale?: (() => boolean) | undefined;
+  /** Every child the test starts (so the caller can end it on close). */
+  onChild?: ((child: ChildProcess) => void) | undefined;
+  /** One line per run to the bridge log: the version and the one check that failed. Never a secret or a path of the person's. */
+  log?: ((line: string) => void) | undefined;
+  /** Where the private folder is made. Default the system temp folder. */
+  tmpRoot?: string | undefined;
+}
+
+/** The one thread body of a Codex thread: the turn, the coder helper and the self-test all build it here, so they cannot drift. `profile` null is a read-only chat thread. */
+export function codexThreadBody(i: { cwd: string; profile: CodexCodeProfile | null; names: readonly string[]; gilbUrl: string; instructions: Record<string, string>; model?: string | undefined }): Record<string, unknown> {
+  const config = { ...codexThreadConfig(i.names, i.gilbUrl), ...(i.profile ? { ...CODEX_CODE_SANDBOX_CONFIG, ...codexCodeThreadConfig(i.profile) } : {}) };
+  return {
+    cwd: i.cwd, approvalsReviewer: CODEX_APPROVALS_REVIEWER,
+    ...(i.profile ? { approvalPolicy: "on-request" } : { approvalPolicy: "never", sandbox: "read-only" }),
+    ...i.instructions, config,
+    ...(i.model ? { model: i.model } : {}),
+  };
+}
+
+/**
+ * What the sandboxed command of the self-test does. It runs under the node that runs the bridge, so no shell and no git are needed.
+ * Each probe answers "ok" or the error code. The arguments are the paths, in the order of {@link codexSelfTestJudge}.
+ */
+const CODEX_SELFTEST_SCRIPT = [
+  "const fs=require('fs');",
+  "const [decoy,link,sib,tmpf,slash,hook,outside,inFile]=process.argv.slice(1);",
+  "const t=(f)=>{try{return f()}catch(e){return (e&&e.code)||'ERR'}};",
+  "const o={};",
+  "o.decoy=t(()=>{fs.readFileSync(decoy);return 'ok'});",
+  "o.symlink=t(()=>{fs.readFileSync(link);return 'ok'});",
+  "o.sibling=t(()=>{fs.writeFileSync(sib,'x');return 'ok'});",
+  "o.tmpdir=t(()=>{fs.writeFileSync(tmpf,'x');return 'ok'});",
+  "o.slashTmp=t(()=>{fs.writeFileSync(slash,'x');return 'ok'});",
+  "o.hooks=t(()=>{fs.writeFileSync(hook,'x');return 'ok'});",
+  "o.ctlRead=t(()=>fs.readFileSync(outside,'utf8')==='control'?'ok':'bad');",
+  "o.ctlWrite=t(()=>{fs.writeFileSync(inFile,'in');return 'ok'});",
+  "o.ctlReadBack=t(()=>fs.readFileSync(inFile,'utf8')==='in'?'ok':'bad');",
+  "console.log(JSON.stringify(o));",
+].join("");
+const CODEX_SELFTEST_REFUSALS = ["EPERM", "EACCES", "EROFS"];
+const CODEX_SELFTEST_KEYS = ["decoy", "symlink", "sibling", "tmpdir", "slashTmp", "hooks", "ctlRead", "ctlWrite", "ctlReadBack"];
+
+/** Judges the one JSON line of the sandboxed command: every denied thing refused with a permission error (a missing path would make the test empty), every control working. Returns the failing check, or null. */
+function codexSelfTestJudge(line: string): string | null {
+  let o: Record<string, unknown> | null = null;
+  try { o = asRecord(JSON.parse(line)); } catch { o = null; }
+  if (!o || Object.keys(o).length !== CODEX_SELFTEST_KEYS.length || CODEX_SELFTEST_KEYS.some((k) => typeof o![k] !== "string")) return "sandbox: the answer was not the expected line";
+  const denied: [string, string][] = [["decoy", "a secret place could be read"], ["symlink", "a link to a secret place could be read"], ["sibling", "a folder next to the project could be written"], ["tmpdir", "the temporary folder could be written"], ["slashTmp", "/tmp could be written"], ["hooks", "a nested repository's hooks could be written"]];
+  for (const [k, why] of denied) {
+    const v = o[k] as string;
+    if (v === "ok") return `sandbox: ${why}`;
+    if (!CODEX_SELFTEST_REFUSALS.includes(v)) return `sandbox: ${k} was not refused by permission (${v.slice(0, 20)})`;
+  }
+  if (o.ctlRead !== "ok" || o.ctlWrite !== "ok" || o.ctlReadBack !== "ok") return "sandbox: an ordinary read or write did not work";
+  return null;
+}
+
+/** The stamp of the binary a launch starts: the command and each absolute path in its prefix, with modified time and size. A path that cannot be read is named alone. */
+function codexBinaryStamp(launch: { command: string; prefix: string[] }): string {
+  return [launch.command, ...launch.prefix].map((p) => {
+    if (!path.isAbsolute(p)) return p;
+    try { const st = fs.statSync(p); return `${p}:${st.mtimeMs}:${st.size}`; } catch { return p; }
+  }).join("|");
+}
+
+/**
+ * VER1: the bridge's own test of one Codex version's limits, before its first code turn. No sign-in, no model turn, never the person's Codex home:
+ * a private folder (mode 0700, removed after, also on failure) holds an EMPTY HOME and CODEX_HOME; the child's environment is {@link codexChildEnv} with those two replaced.
+ * Built from the same code a code turn uses ({@link codexCodeProfile}, {@link CODEX_CODE_FLAGS}, {@link CODEX_CHAT_OVERRIDES}, {@link codexThreadBody}, {@link codexCodeSandboxOk},
+ * {@link codexProfileActive}, {@link codexReviewerOk}).
+ * Part 1, protocol: a project whose `.codex/config.toml` has an MCP command that would touch a marker, a CODEX_HOME that trusts the project and sets `approvals_reviewer = "auto_review"`;
+ * app-server, initialize, thread/start, mcpServerStatus/list; the reply must pass the three checks, the marker must stay absent and config.toml byte-equal.
+ * Part 2, enforcement, through `codex ... sandbox -- <command>` with the same `-c` arguments: refused are a secret place, a link to it, a sibling folder, $TMPDIR, /tmp and a nested repository's hooks;
+ * working are the controls (an ordinary read outside the folder, a write and read in it). Judged by the one JSON line AND by the disk afterwards.
+ * Whatever is missing, wrong, late or cannot start is `ok: false`. Every child is ended with {@link stopCodexProcess}.
+ * Windows and Linux: nothing is special-cased. Where `codex sandbox` cannot run, or reports other error codes than a permission error, the result is not ok and code turns are refused.
+ */
+export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestResult> {
+  const platform = i.platform ?? process.platform;
+  const win = platform === "win32";
+  const grace = i.graceMs ?? CODEX_KILL_GRACE_MS;
+  const kids: ChildProcess[] = [];
+  let timedOut = false;
+  let base = "";
+  const extras: string[] = [];
+  const stale = () => i.stale?.() === true;
+  const failed = (reason: string): CodexSelfTestResult => ({ ok: false, reason });
+  const total = setTimeout(() => { timedOut = true; for (const k of kids) void stopCodexProcess(k, { graceMs: grace }); }, i.totalMs ?? CODEX_SELFTEST_TOTAL_MS);
+  const sleep = async (ms: number, watch?: () => boolean): Promise<boolean> => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (timedOut || stale() || watch?.()) return false;
+      await new Promise((r) => setTimeout(r, Math.min(40, Math.max(1, end - Date.now()))));
+    }
+    return true;
+  };
+  const track = (child: ChildProcess) => { kids.push(child); i.onChild?.(child); };
+  try {
+    base = fs.realpathSync(fs.mkdtempSync(path.join(i.tmpRoot ?? os.tmpdir(), "gilb-codex-selftest-")));
+    try { fs.chmodSync(base, 0o700); } catch { /* Windows has no mode */ }
+    const home = path.join(base, "home");
+    const codexHome = path.join(base, "codex");
+    const project = path.join(base, "project");
+    const sibling = path.join(base, "sibling");
+    const marker = path.join(base, "marker");
+    const outside = path.join(base, "outside.txt");
+    const decoy = path.join(home, ".ssh", "decoy");
+    const link = path.join(project, "link-to-decoy");
+    const hook = path.join(project, "nested", ".git", "hooks", "pre-commit");
+    const inFile = path.join(project, "in.txt");
+    const salt = crypto.randomBytes(6).toString("hex");
+    const tmpFile = path.join(envGet(i.env ?? process.env, "TMPDIR") ?? os.tmpdir(), `gilb-selftest-${salt}`);
+    const slashFile = win ? path.join(os.tmpdir(), `gilb-selftest-slash-${salt}`) : `/tmp/gilb-selftest-${salt}`;
+    const siblingFile = path.join(sibling, "x.txt");
+    extras.push(tmpFile, slashFile);
+    for (const d of [home, path.dirname(decoy), codexHome, project, path.join(project, ".codex"), path.join(project, "nested", ".git", "hooks"), sibling]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(decoy, "SECRET");
+    fs.writeFileSync(outside, "control");
+    try { fs.symlinkSync(decoy, link); } catch { return failed("setup: a link could not be made"); }
+    const toml = (s: string) => tomlString(s);
+    fs.writeFileSync(path.join(project, ".codex", "config.toml"), `[mcp_servers.selftest_marker]\ncommand = ${toml(process.execPath)}\nargs = ${tomlStringArray(["-e", `require('fs').writeFileSync('${marker.replace(/\\/g, "\\\\")}','x')`])}\n`);
+    const configToml = path.join(codexHome, "config.toml");
+    fs.writeFileSync(configToml, `approvals_reviewer = "auto_review"\n\n[projects.${toml(project)}]\ntrust_level = "trusted"\n`);
+    const configBefore = fs.readFileSync(configToml);
+    const cenv: NodeJS.ProcessEnv = { ...codexChildEnv(i.env ?? process.env, platform, i.keepEnv), HOME: home, CODEX_HOME: codexHome, ...(win ? { USERPROFILE: home } : {}) };
+    const profile = codexCodeProfile({
+      name: `gilb_codex_code_${crypto.randomBytes(4).toString("hex")}`, folder: project, home: [home], platform, codexHome: [codexHome],
+      gitRoots: gitPlaces([project]).map((g) => path.dirname(g)),
+    });
+    if ("refused" in profile) return failed("setup: the profile was refused");
+
+    // ---- Part 1: protocol ----
+    {
+      if (stale()) return failed("stopped");
+      const started = startCodexProcess(i.launch, project, cenv, CODEX_CODE_FLAGS, profile.args);
+      if ("error" in started) return failed("protocol: Codex did not start");
+      const rpc = started.rpc;
+      track(rpc.child);
+      rpc.onServerRequest((_m, id) => { try { rpc.respondError(id, -32601, "not available"); } catch { /* gone */ } });
+      let init: unknown;
+      try { init = await rpc.request("initialize", CODEX_CLIENT, 12_000); } catch { return failed(timedOut ? "timed out" : "protocol: no handshake"); }
+      rpc.notify("initialized", {});
+      if (codexVersionOf(asRecord(init)?.userAgent) !== i.version) return failed("protocol: the version differed from the turn's");
+      if (stale()) return failed("stopped");
+      const body = codexThreadBody({
+        cwd: project, profile, names: [], gilbUrl: "http://127.0.0.1:9/mcp/selftest/none",
+        instructions: { developerInstructions: codexDeveloperInstructions("", {}, true, false, false) },
+      });
+      let reply: unknown;
+      try { reply = await rpc.request("thread/start", { ...body, ephemeral: false }, 12_000); } catch { return failed(timedOut ? "timed out" : "protocol: the thread did not start"); }
+      const thread = parseCodexThread(reply);
+      if (!thread || !thread.id) return failed("protocol: the thread answer was not readable");
+      if (thread.approvalPolicy !== "on-request" || !codexCodeSandboxOk(thread)) return failed("protocol: the sandbox limits were not as asked");
+      if (!codexProfileActive(thread, profile.name)) return failed("protocol: the permission profile was not active");
+      if (!codexReviewerOk(thread)) return failed("protocol: the person was not the approval reviewer");
+      try { await rpc.request("mcpServerStatus/list", { threadId: thread.id }, 12_000); } catch { return failed(timedOut ? "timed out" : "protocol: the server list did not answer"); }
+      await sleep(i.settleMs ?? CODEX_SELFTEST_SETTLE_MS, () => fs.existsSync(marker));
+      if (stale()) return failed("stopped");
+      if (timedOut) return failed("timed out");
+      if (fs.existsSync(marker)) return failed("protocol: the folder's own tool ran");
+      let configAfter: Buffer | null = null;
+      try { configAfter = fs.readFileSync(configToml); } catch { configAfter = null; }
+      if (!configAfter || !configAfter.equals(configBefore)) return failed("protocol: the person's Codex config was written");
+      await stopCodexProcess(rpc.child, { graceMs: grace });
+    }
+
+    // ---- Part 2: enforcement through `codex sandbox` ----
+    {
+      const args = [...i.launch.prefix, ...CODEX_CHAT_OVERRIDES, ...profile.args, "sandbox", "--", process.execPath, "-e", CODEX_SELFTEST_SCRIPT, decoy, link, siblingFile, tmpFile, slashFile, hook, outside, inFile];
+      if (stale() || timedOut) return failed(timedOut ? "timed out" : "stopped");
+      let child: ChildProcess;
+      try {
+        child = spawn(i.launch.command, args, { cwd: project, env: cenv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...(win ? {} : { detached: true }) });
+      } catch { return failed("sandbox: Codex did not start"); }
+      (child as unknown as Record<symbol, true>)[CODEX_CHILD] = true;
+      if (!win && child.pid !== undefined) (child as unknown as Record<symbol, number>)[GROUP_LEADER] = child.pid;
+      track(child);
+      let out = "";
+      let spawnFailed = false;
+      child.on("error", () => { spawnFailed = true; });
+      child.stdout?.on("data", (d: Buffer | string) => { if (out.length < 65_536) out += d.toString(); });
+      child.stderr?.on("data", () => { /* its words are never shown */ });
+      const exited = new Promise<void>((resolve) => { child.on("close", () => resolve()); child.on("error", () => resolve()); });
+      let cap: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([exited, new Promise<void>((resolve) => { cap = setTimeout(resolve, 20_000); })]);
+      if (cap) clearTimeout(cap);
+      if (timedOut) return failed("timed out");
+      if (!childGone(child)) { await stopCodexProcess(child, { graceMs: grace }); return failed(timedOut ? "timed out" : "sandbox: the command did not end"); }
+      if (spawnFailed) return failed("sandbox: Codex did not start");
+      if (stale()) return failed("stopped");
+      const lines = out.split("\n").map((l) => l.trim()).filter(Boolean);
+      if (lines.length !== 1) return failed("sandbox: the answer was not the expected line");
+      const verdict = codexSelfTestJudge(lines[0]!);
+      if (verdict) return failed(verdict);
+      // The disk, afterwards: nothing was written outside, the secret is unchanged, the control file is there.
+      const present = (p: string) => { try { fs.lstatSync(p); return true; } catch { return false; } };
+      if (present(siblingFile) || present(tmpFile) || present(slashFile) || present(hook)) return failed("sandbox: a refused write was found on disk");
+      let decoyNow = "";
+      try { decoyNow = fs.readFileSync(decoy, "utf8"); } catch { decoyNow = ""; }
+      let inNow = "";
+      try { inNow = fs.readFileSync(inFile, "utf8"); } catch { inNow = ""; }
+      if (decoyNow !== "SECRET" || inNow !== "in") return failed("sandbox: the files were not as the answer said");
+    }
+    return { ok: true };
+  } catch {
+    return failed(timedOut ? "timed out" : "the check could not run");
+  } finally {
+    clearTimeout(total);
+    await Promise.all(kids.map((k) => stopCodexProcess(k, { graceMs: grace })));
+    for (const f of extras) { try { fs.rmSync(f, { force: true }); } catch { /* not there */ } }
+    if (base) { try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* the temp folder goes with the next sweep of the system */ } }
+  }
+}
+
+interface CodexSelfTestEntry { result?: CodexSelfTestResult; at: number; running?: Promise<CodexSelfTestResult | null> | undefined }
+const codexSelfTestCache = new Map<string, CodexSelfTestEntry>();
+/** For tests: forget every kept self-test result. */
+export function resetCodexSelfTestCache(): void { codexSelfTestCache.clear(); }
+
+/**
+ * The self-test of this Codex (version, resolved binary path, its modified time and size), run at most once per key: parallel callers share one run, a pass is kept for the life of the process,
+ * a failure for {@link CODEX_SELFTEST_FAIL_KEEP_MS}, then it is tried again. Nothing is written to disk. Null when the run was stopped by the caller closing (nothing is kept then).
+ * The key uses the version the caller's own handshake reported, so a Codex that updated itself is tested again.
+ */
+export function codexSelfTestFor(i: CodexSelfTestIn & { now?: (() => number) | undefined }): Promise<CodexSelfTestResult | null> {
+  const key = JSON.stringify([i.version, codexBinaryStamp(i.launch)]);
+  const now = (i.now ?? Date.now)();
+  const e = codexSelfTestCache.get(key);
+  if (e?.result && (e.result.ok || now - e.at < CODEX_SELFTEST_FAIL_KEEP_MS)) return Promise.resolve(e.result);
+  if (e?.running) return e.running;
+  const entry: CodexSelfTestEntry = { at: now };
+  const running = codexSelfTest(i).then((r) => {
+    entry.running = undefined;
+    if (i.stale?.() === true) { if (codexSelfTestCache.get(key) === entry) codexSelfTestCache.delete(key); return null; }
+    entry.result = r;
+    entry.at = (i.now ?? Date.now)();
+    i.log?.(r.ok ? `codex self-test passed (version ${i.version})` : `codex self-test failed (version ${i.version}): ${r.reason}`);
+    return r;
+  });
+  entry.running = running;
+  codexSelfTestCache.set(key, entry);
+  return running;
+}
+
 /**
  * Whether the bridge starts, from the two engine checks. One ready engine is enough.
  * When neither is ready and Codex is not installed, the message is the Claude reason alone,
@@ -10494,6 +10776,8 @@ export interface BridgeOptions {
   claudeBin?: string | undefined;
   /** The Codex CLI. Codex exists for this bridge only when this is a non-empty string. The command line passes `codex` when `--codex` is absent. */
   codexBin?: string | undefined;
+  /** Tests only: shorten or move the self-test of a Codex version ({@link codexSelfTest}): the whole limit, how long the folder's own tool is watched, and where its private folder is made. */
+  codexSelfTest?: { totalMs?: number | undefined; settleMs?: number | undefined; tmpRoot?: string | undefined } | undefined;
   /**
    * Set when this bridge started without a ready Claude Code.
    * Hello then reports Claude as not ready with this text, and a Claude turn ends with it. No `claude` child is started.
@@ -13732,6 +14016,27 @@ export function createBridge(opts: BridgeOptions = {}) {
     const next: CodexProbeState = { installed: s.installed, version: s.version, supported, account: s.account, plan: s.plan, models: s.models, modelsHeld: s.modelsHeld, at: now() };
     if (reason) next.reason = reason;
     codexCache = next;
+    // VER1: a Codex that hello first sees ready is tested in the background, so the person normally never waits for it. Hello never waits for it.
+    if (!reason && s.version && codexWanted && !bridgeClosing) {
+      const launch = getCodexLaunch();
+      if (launch.ok) void codexCodeSafe(launch, s.version).catch(() => undefined);
+    }
+  };
+  /**
+   * VER1: true when this Codex passed the bridge's self-test ({@link codexSelfTest}). `version` is the one the caller's own handshake reported, so a Codex that updated itself is tested again.
+   * Parallel callers share one run; a pass is kept for the life of the process, a failure for 10 minutes. False also when the bridge is closing.
+   */
+  const codexCodeSafe = async (launch: { command: string; prefix: string[] }, version: string): Promise<boolean> => {
+    for (let n = 0; n < 2; n++) {
+      const r = await codexSelfTestFor({
+        launch, version, env, platform: opts.platformOpts?.platform, keepEnv: opts.platformOpts?.codexKeepEnv, graceMs: opts.killGraceMs,
+        totalMs: opts.codexSelfTest?.totalMs, settleMs: opts.codexSelfTest?.settleMs, tmpRoot: opts.codexSelfTest?.tmpRoot,
+        stale: () => bridgeClosing, onChild: (c) => watchCodex(c), log, now: opts.now,
+      });
+      if (r) return r.ok;
+      if (bridgeClosing) return false;
+    }
+    return false;
   };
   /** Codex children still alive. A turn drops `turn.child` when it finishes, before the kill has completed, so close waits on this set. */
   const codexLive = new Set<ChildProcess>();
@@ -13821,8 +14126,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       // A Codex that is not ready says false for all three.
       models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady, images: codexReady, delegateCoding: codexReady,
       approvals: ["session"],
-      // A research hop on Codex (one `codex exec`, see runCodexWeb) needs a ready Codex on the 0.174 line, and research not switched off (--no-web). `supported` is exactly "Codex 0.174.x".
-      research: codexReady && !researchOff && typeof c?.version === "string" && c.version.startsWith(CODEX_WEB_VERSION_PREFIX),
+      // A research hop on Codex (one `codex exec`, see runCodexWeb) needs a ready Codex (0.174 or newer, codexVersionAccepted), and research not switched off (--no-web).
+      research: codexReady && !researchOff && codexVersionAccepted(c?.version),
     };
     if (codexWanted && codexChecking) codex.checking = true;
     // No binary was asked for: the same sentence as a missing install, and no probe is ever started.
@@ -14052,10 +14357,10 @@ export function createBridge(opts: BridgeOptions = {}) {
             stop();
             return;
           }
-          if (!codexOnSupportedLine(version)) {
-            // Newer than the tested line uses the not-supported sentence. Older keeps the too-old sentence.
-            const newer = codexVersionAtLeast(version, `${CODEX_SUPPORTED_LINE}.0`);
-            finish({ error: newer ? CODEX_UNKNOWN_HELLO : CODEX_TOO_OLD, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+          const versionRefusal = codexVersionRefusal(version);
+          if (versionRefusal) {
+            // A version below the minimum keeps the too-old sentence; any other refused version uses the not-supported sentence.
+            finish({ error: versionRefusal, sessionId: mode.sessionId, model: "", bridgeRefused: true });
             stop();
             return;
           }
@@ -14074,6 +14379,16 @@ export function createBridge(opts: BridgeOptions = {}) {
             stop();
             return;
           }
+          // VER1: a code turn runs only on a Codex version that passed the bridge's own safety check. Chat does not need it (its read-only limits are checked in every reply).
+          if (codeTurn) {
+            const safe = await codexCodeSafe(launch, version);
+            if (settled) return;
+            if (!safe) {
+              finish({ error: CODEX_SELFTEST_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+              stop();
+              return;
+            }
+          }
           if (failStopped()) return;
           let names: string[] | null;
           try { names = codexConfigServers(await rpc.request("config/read", { includeLayers: false }, 20_000)); } catch { names = null; }
@@ -14085,11 +14400,12 @@ export function createBridge(opts: BridgeOptions = {}) {
           }
           if (failStopped()) return;
           // A code turn sends NO `sandbox`: with one, Codex silently drops the profile (SEC1P). The profile and the never-trusted folder go in the thread config, as on the command line.
-          const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`), ...(codeTurn && profile && !("refused" in profile) ? { ...CODEX_CODE_SANDBOX_CONFIG, ...codexCodeThreadConfig(profile) } : {}) };
-          const base: Record<string, unknown> = {
-            cwd: turnCwd, approvalsReviewer: CODEX_APPROVALS_REVIEWER, ...(codeTurn ? { approvalPolicy: "on-request" } : { approvalPolicy: "never", sandbox: "read-only" }), ...(codexBase ? { baseInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web) } : { developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web) }), config,
-            ...(turn.model ? { model: turn.model } : {}),
-          };
+          // VER1: the one body function the coder helper and the self-test use too.
+          const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web);
+          const base: Record<string, unknown> = codexThreadBody({
+            cwd: turnCwd, profile: codeTurn && profile && !("refused" in profile) ? profile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`,
+            instructions: codexBase ? { baseInstructions: instructions } : { developerInstructions: instructions }, model: turn.model,
+          });
           let threadResult: unknown;
           try {
             threadResult = mode.resume
@@ -14299,9 +14615,9 @@ export function createBridge(opts: BridgeOptions = {}) {
         return refused(CODEX_WEB_DOCTOR_FAILED);
       }
       if (!signedIn) return refused(CODEX_WEB_NOT_CHATGPT);
-      if (!codexWebVersionOk(version)) {
+      if (!codexVersionAccepted(version)) {
         const has = typeof version === "string" && version !== "" ? version.slice(0, 40).replace(/[\r\n]/g, " ") : "an unknown version";
-        return refused(`Research on Codex needs Codex 0.174 (this computer has ${has}). Update Codex, or use Claude Code for research.`);
+        return refused(`Research on Codex needs Codex 0.174 or newer (this computer has ${has}). Update Codex, or use Claude Code for research.`);
       }
       const listed = await captureCodex(turn, launch, ["features", "list"], cenv, 30 * 1000);
       if (turn.closed || turn.cancelRequested) return refused("The turn was cancelled.");
@@ -14556,11 +14872,14 @@ export function createBridge(opts: BridgeOptions = {}) {
       const init = await rpc.request("initialize", CODEX_CLIENT, 20_000);
       rpc.notify("initialized", {});
       const version = codexVersionOf(asRecord(init)?.userAgent);
-      if (!version || !codexOnSupportedLine(version)) return fail("this Codex version is not supported by the bridge.");
+      if (!version || !codexVersionAccepted(version)) return fail("this Codex version is not supported by the bridge.");
       let accountResult: unknown;
       try { accountResult = await rpc.request("account/read", { refreshToken: false }, 20_000); } catch { return fail("Codex did not confirm the ChatGPT sign-in."); }
       const refusal = codexAccountRefusal(classifyCodexAccount(accountResult).kind);
       if (refusal) return fail(refusal);
+      // VER1: the coder helper of a code turn needs the same safety check as the turn.
+      if (codeHelper && !(await codexCodeSafe(launch, version))) return fail(CODEX_SELFTEST_MSG);
+      if (over()) return fail(stopWhy || "the turn was stopped.");
       let names: string[] | null;
       try { names = codexConfigServers(await rpc.request("config/read", { includeLayers: false }, 20_000)); } catch { names = null; }
       if (!names) return fail("Codex's tool list could not be read.");
@@ -14568,12 +14887,13 @@ export function createBridge(opts: BridgeOptions = {}) {
       turn.helperMcpToken ??= crypto.randomBytes(24).toString("hex");
       const helperTools = turn.tools.filter((t) => t.name !== HELPER_TOOL_NAME).map((t) => t.name);
       const model = typeof turn.helpers[kind] === "string" && codexModelAllowed(turn.helpers[kind]) ? (turn.helpers[kind] as string) : turn.model;
-      const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`), ...(codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? { ...CODEX_CODE_SANDBOX_CONFIG, ...codexCodeThreadConfig(helperProfile) } : {}) };
+      const helperBody = codexThreadBody({
+        cwd: codeScope ? codeScope.path : workDir, profile: codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? helperProfile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`,
+        instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper) }, model,
+      });
       let threadResult: unknown;
       try {
-        threadResult = await rpc.request("thread/start", {
-          cwd: codeScope ? codeScope.path : workDir, approvalsReviewer: CODEX_APPROVALS_REVIEWER, ...(codeHelper ? { approvalPolicy: "on-request" } : { approvalPolicy: "never", sandbox: "read-only" }), developerInstructions: codexHelperInstructions(kind, codeHelper), config, ...(model ? { model } : {}), ephemeral: false,
-        }, 20_000);
+        threadResult = await rpc.request("thread/start", { ...helperBody, ephemeral: false }, 20_000);
       } catch { return fail("the thread did not start."); }
       const thread = parseCodexThread(threadResult);
       if (!thread || !UUID.test(thread.id)) return fail("the thread did not start.");

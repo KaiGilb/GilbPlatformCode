@@ -40,7 +40,8 @@ import {
   diagReadLine,
   CODEX_BUILTIN_MCP_TOOLS,
   CODEX_EFFORTS,
-  CODEX_SUPPORTED_LINE,
+  CODEX_MIN_VERSION,
+  codexVersionAccepted,
   CODEX_NOT_INSTALLED,
   CODEX_NO_EACH_WRITE,
   CODEX_CODE_SANDBOX_CONFIG,
@@ -296,8 +297,9 @@ describe("codexChildEnv", () => {
 
 describe("Codex version and launch", () => {
   it("reads an exact three-number version and compares two versions", () => {
-    // Spec: H-5 HK1-05 — the supported range is the one constant, and the compare helper still orders three-number versions
-    expect(CODEX_SUPPORTED_LINE).toBe("0.174");
+    // Spec: H-5 HK1-05, VER1 — the supported range is the one constant and the one rule, and the compare helper still orders three-number versions
+    expect(CODEX_MIN_VERSION).toBe("0.174.0");
+    expect(codexVersionAccepted("0.174.0")).toBe(true);
     expect(codexVersionOf("gilb-bridge/0.174.0 (fake)")).toBe("0.174.0");
     expect(codexVersionOf("no version here")).toBe(null);
     expect(codexVersionAtLeast("0.174.2", "0.174.0")).toBe(true);
@@ -1389,12 +1391,12 @@ describe("finding the Codex binary", () => {
   });
 });
 
-// Spec: H-5 HK1-05 — the version token is exactly three numbers, and only the 0.174 line is driven.
+// Spec: H-5 HK1-05, VER1 — the version token is exactly three numbers, and every 0.x version from 0.174.0 on is driven (the version table of the self-test is in codexSelfTest.test.mjs).
 const HK1_05_REAL_UA = "gilb-codex-probe/0.174.0 (Mac OS 26.5.1; arm64) Apple_Terminal/470.2 (gilb-codex-probe; 0)";
 const HK1_05_CASES = [
   { id: "0.174.0", env: { FAKE_CODEX_VERSION: "0.174.0" }, kind: "pass", version: "0.174.0" },
   { id: "0.174.2", env: { FAKE_CODEX_VERSION: "0.174.2" }, kind: "pass", version: "0.174.2" },
-  { id: "0.175.0", env: { FAKE_CODEX_VERSION: "0.175.0" }, kind: "newer", version: "0.175.0" },
+  { id: "0.175.0", env: { FAKE_CODEX_VERSION: "0.175.0" }, kind: "pass", version: "0.175.0" },
   { id: "1.0.0", env: { FAKE_CODEX_VERSION: "1.0.0" }, kind: "newer", version: "1.0.0" },
   { id: "0.173.9", env: { FAKE_CODEX_VERSION: "0.173.9" }, kind: "older", version: "0.173.9" },
   { id: "0.174.2-beta", env: { FAKE_CODEX_VERSION: "0.174.2-beta" }, kind: "unread" },
@@ -1405,7 +1407,7 @@ const HK1_05_CASES = [
   { id: "999", env: { FAKE_CODEX_VERSION: "999" }, kind: "unread" },
   { id: "0.174.2-hk1", env: { FAKE_CODEX_VERSION: "0.174.2-hk1" }, kind: "unread" },
   { id: "0.0174.3", env: { FAKE_CODEX_VERSION: "0.0174.3" }, kind: "unread" },
-  { id: "0.1740.0", env: { FAKE_CODEX_VERSION: "0.1740.0" }, kind: "newer", version: "0.1740.0" },
+  { id: "0.1740.0", env: { FAKE_CODEX_VERSION: "0.1740.0" }, kind: "pass", version: "0.1740.0" },
   { id: "empty", env: { FAKE_CODEX_USER_AGENT: "" }, kind: "unread" },
   { id: "no-version-text", env: { FAKE_CODEX_USER_AGENT: "no version here" }, kind: "unread" },
 ];
@@ -1442,15 +1444,16 @@ describe("HK1-05 strict Codex version", () => {
     expect(misses).toEqual([]);
   });
 
-  it("the README names the 0.174 line and the newer-version sentence", () => {
-    // Spec: H-5 HK1-05 — the supported range and the newer-version sentence are in the README
+  it("the README names the 0.174-or-newer rule, the self-test and the newer-version sentence", () => {
+    // Spec: H-5 HK1-05, VER1 — the supported range, the check of each new version and the not-supported sentence are in the README
     const text = fs.readFileSync(path.join(HERE, "../README.md"), "utf8");
-    expect(text).toContain("0.174.x");
+    expect(text).toContain("0.174 or newer");
+    expect(text).not.toContain("0.174.x line");
     expect(text).toContain("This bridge does not support your Codex version yet. Update the bridge.");
   });
 
   it.each(HK1_05_CASES)("HK1-05 $id is $kind", async (row) => {
-    // Spec: H-5 HK1-05 — 0.174.0 and 0.174.2 are driven; a newer line gets the not-supported sentence; an older line stays too old; any other shape is not read
+    // Spec: H-5 HK1-05 — 0.174.0 and 0.174.2 are driven; 0.175.0 and 0.1740.0 are driven too; major 1 gets the not-supported sentence; an older line stays too old; any other shape is not read
     await startBridge({ env: row.env });
     const r = await turn(secret, { engine: "codex", prompt: "hk1-05" });
     if (row.kind === "pass") {
