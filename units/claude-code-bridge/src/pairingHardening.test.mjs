@@ -77,7 +77,7 @@ describe("T1.1 the pairing code is in no file (REAL: the built bridge run as a p
     fds.push(out);
     const port = await freePort();
     const state = path.join(home, ".gilb-claude-code-bridge");
-    const kid = spawn(process.execPath, [BUILT, "--claude", FAKE, "--port", String(port), "--allow-origin", APP], { stdio: ["ignore", out, out], env: { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: tmpd, TEMP: tmpd, TMP: tmpd, FAKE_CLAUDE_LOG: path.join(dir, "claude.log") } });
+    const kid = spawn(process.execPath, [BUILT, "--claude", FAKE, "--codex", "/no/such", "--port", String(port), "--allow-origin", APP], { stdio: ["ignore", out, out], env: { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: tmpd, TEMP: tmpd, TMP: tmpd, FAKE_CLAUDE_LOG: path.join(dir, "claude.log") } });
     kids.push(kid);
     const token = await until(async () => fs.readFileSync(path.join(state, "control-token"), "utf8"));
     await until(async () => (await fetch(`http://127.0.0.1:${port}/v1/hello`)).ok);

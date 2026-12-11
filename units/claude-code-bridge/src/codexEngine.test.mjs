@@ -2835,13 +2835,20 @@ describe("Codex code turns (step 3c)", () => {
     const chat = await turn(secret, { engine: "codex", prompt: `ITEMS:${items}` });
     expect(chat.error).toEqual({ message: GUARD });
     // Every other guard rule stays on a code turn.
+    // A Codex code child is held by the folder guard like a Claude one until it is gone (D1): a code turn that starts before the earlier child is gone gets 429.
+    // SEC1 F10: the wait is the bridge's own answer, not a sleep: the turn is sent again while the answer is 429 (a refused turn starts no child), and goes on at the first other answer.
+    const codeWhenFree = async (extra) => {
+      for (let i = 0; i < 15000 / 25; i++) {
+        const r = await turn(secret, extra);
+        if (r.status !== 429) return r;
+        await delay(25);
+      }
+      throw new Error("the folder guard never let a code turn in");
+    };
     const foreign = b64([{ method: "item/started", params: { threadId: "$T", turnId: "t", item: { type: "mcpToolCall", server: "other", tool: "x" } } }]);
-    expect((await turn(secret, { engine: "codex", mode: "code", prompt: `ITEMS:${foreign}` })).error).toEqual({ message: GUARD });
-    // A Codex code child is held by the folder guard like a Claude one until it is gone (D1), so the next code turn waits for the stopped child.
-    await until(() => !alive(rpcs("thread/start").at(-1).pid));
-    await delay(300);
+    expect((await codeWhenFree({ engine: "codex", mode: "code", prompt: `ITEMS:${foreign}` })).error).toEqual({ message: GUARD });
     const odd = b64([{ method: "item/started", params: { threadId: "$T", turnId: "t", item: { type: "webSearch" } } }]);
-    expect((await turn(secret, { engine: "codex", mode: "code", prompt: `ITEMS:${odd}` })).error).toEqual({ message: GUARD });
+    expect((await codeWhenFree({ engine: "codex", mode: "code", prompt: `ITEMS:${odd}` })).error).toEqual({ message: GUARD });
   });
 
   it("Codex 0.167.2 is refused with the new sentence, before any thread; 0.174.0 and 0.174.5 are driven", async () => {
