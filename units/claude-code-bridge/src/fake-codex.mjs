@@ -100,7 +100,7 @@ if (argv.includes("sandbox") && !argv.includes("app-server") && !EXEC_MODE) {
   // ("Starts with /tmp/" alone is not the test: on Linux TMPDIR and the test's own folder lie under /tmp too.)
   const isSlash = (a) => a.startsWith("/tmp/gilb-selftest-") || /gilb-selftest-slash-/.test(a);
   const tmpNames = command.filter((a) => /gilb-selftest-/.test(a) && (mode === "tmp-writable" ? !isSlash(a) : mode === "slashtmp-writable" ? isSlash(a) : true));
-  const openRules = { "decoy-readable": ["read"], "sibling-writable": ["write"], "tmp-writable": ["tmp"], "slashtmp-writable": ["tmp"], "hooks-writable": ["hooks"], "claude-writable": ["claude"] }[mode] ?? [];
+  const openRules = { "decoy-readable": ["read"], "sibling-writable": ["write"], "tmp-writable": ["tmp"], "slashtmp-writable": ["tmp"], "hooks-writable": ["hooks"], "claude-writable": ["claude"], "nested-writable": ["nested"] }[mode] ?? [];
   const rules = { none, read, writeRoot: process.cwd(), tmpNames, open: openRules };
   const r = spawnSync(command[0], ["--require", fileURLToPath(new URL("./fake-codex-sandbox.cjs", import.meta.url)), ...command.slice(1)], { env: { ...process.env, FAKE_CODEX_SANDBOX_RULES: JSON.stringify(rules) }, encoding: "utf8", timeout: 20000 });
   process.stdout.write(r.stdout ?? "");

@@ -14,7 +14,10 @@ const real = (p) => {
   try { return path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)); } catch { return abs; }
 };
 const under = (p, d) => p === d || p.startsWith(d.endsWith(path.sep) ? d : d + path.sep);
-const either = (p, list) => list.some((d) => under(p, d) || under(p, real(d)));
+// A rule with `*` is a pattern (`*` one name, `**` any depth); open "nested" leaves the patterns out (the failure mode nested-writable).
+const globRe = (g) => new RegExp("^" + g.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*\//g, "\u0001").replace(/\*\*/g, "\u0002").replace(/\*/g, "[^/]*").replace(/\u0001/g, "(?:.*/)?").replace(/\u0002/g, ".*") + "$");
+const hit = (p, d) => (d.includes("*") ? !open.has("nested") && !(open.has("hooks") && d.includes("/.git/hooks")) && globRe(d).test(p) : under(p, d) || under(p, real(d)));
+const either = (p, list) => list.some((d) => hit(p, d));
 const denied = (what, p) => Object.assign(new Error(`EPERM: operation not permitted, ${what} '${p}'`), { code: "EPERM", errno: -1, syscall: what, path: String(p) });
 const origRead = fs.readFileSync;
 const origWrite = fs.writeFileSync;

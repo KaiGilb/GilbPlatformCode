@@ -9366,6 +9366,8 @@ export function codexCodeSandboxOk(thread: Pick<CodexThread, "sandboxType" | "ex
 // ---- SEC2 (F2, F3, F8, F4): what a Codex code turn may read, the never-trusted folder, notices that loosen a turn, the person's saved rules ----
 
 /** One plain sentence: the folder lies in a place a code turn may not read (it holds secrets or the bridge's own files). */
+export const CODEX_PROFILE_PATH_MSG = "A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ in it, so it was not started. Rename the folder or use Claude Code.";
+export const CODEX_PROFILE_HOME_MSG = "A Codex code turn cannot work for a home folder whose path has one of [ ] { } * ? \\ in it, so it was not started. Use Claude Code.";
 export const CODEX_PROFILE_FOLDER_MSG = "A Codex code turn cannot work in a folder that is inside a place holding secrets or the bridge's own files, so it was not started.";
 /** One plain sentence for a notice that changed the turn's own limits while it ran (F8). */
 export const CODEX_SETTINGS_CHANGED_MSG = "Codex changed its own settings during this turn, so the turn was stopped.";
@@ -9374,8 +9376,9 @@ export const CODEX_SETTINGS_CHANGED_MSG = "Codex changed its own settings during
  * and only its `skills` folder is `read`. Measured on Codex 0.174.0 and 0.177.1 (SEC3): turns complete, every file is denied, skills are readable.
  */
 export const CODEX_HOME_READ_SUB = "skills";
-/** A `-c` list over this many characters is shortened (Windows allows 32 767 in a whole command line). */
-const CODEX_PROFILE_ARGS_MAX = 24_000;
+/** A `-c` list over this many characters is shortened. Windows allows 32 767 in a whole command line; macOS and Linux allow far more (a single argument up to 131 072 on Linux), and the long temporary folders of a test (both spellings) need the room. */
+const CODEX_PROFILE_ARGS_MAX_WIN = 24_000;
+const CODEX_PROFILE_ARGS_MAX_POSIX = 60_000;
 /** At most this many existing `.git` folders are named in the profile. */
 const CODEX_PROFILE_GIT_MAX = 40;
 /** At most this many nested `.claude` and `.codex` folders (and repo roots' own) are named in the profile, besides the folder's own two. */
@@ -9404,8 +9407,10 @@ export interface CodexCodeProfileIn {
   stateDeny?: readonly string[];
   /** The roots of the git repos that exist under the folder: each root's `.git` is named read-only, and so are its `.claude` and `.codex`. */
   gitRoots?: readonly string[];
-  /** SEC3 H2: the `.claude` and `.codex` folders that already exist under the folder (nested ones), each named read-only. */
+  /** Not used since SEC4 (the nested `.claude`, `.codex` and `.mcp.json` are held by patterns, whether they exist or not). */
   nestedConfigDirs?: readonly string[];
+  /** SEC4 L-2: `$XDG_CONFIG_HOME`, when set; its `git` folder is readable inside the denied config folder. */
+  xdgConfigHome?: string | undefined;
   /** How many folders the search for repos and nested folders did not open (too many entries, too deep, too slow): said once in the log, as a count. */
   searchSkipped?: number;
 }
@@ -9439,11 +9444,13 @@ export function codexExtraDeny(platform: string): string[] {
     ".claude.json", ".claude*", ".claude*/**", ".gilb-connector*", ".gilb-connector*/**", ".gilb-claude-code-bridge*", ".gilb-claude-code-bridge*/**", ".env", ".zsh_history", ".bash_history", ".python_history", ".node_repl_history",
     ".cargo/credentials*", ".gem/credentials", ".pgpass", ".my.cnf", ".terraform.d", ".vault-token", ".m2/settings.xml", ".gradle/gradle.properties", ".s3cfg", ".boto", ".fly", ".password-store",
     ".vercel", ".wrangler",
+    // SEC4 M4-1: more places that hold keys or sessions. Not `.zprofile`, `.zshenv`, `.profile`, `.bash_profile` (a shell reads them at its start).
+    ".cloudflared", ".kz-std", ".gilb", ".gilb*", ".gilb*/**", ".grok*", ".grok*/**", ".zohoworkdrive", ".zsh_sessions", ".local/share/keyrings",
   ];
   if (platform === "darwin") {
     const app = "Library/Application Support";
     list.push(
-      "Library/Cookies", `${app}/BraveSoftware`, `${app}/Microsoft Edge`, `${app}/Arc`, `${app}/Vivaldi`, `${app}/com.operasoftware.Opera`,
+      "Library/Cookies", "Library/Keychains", `${app}/Claude`, `${app}/Slack`, `${app}/discord`, `${app}/BraveSoftware`, `${app}/Microsoft Edge`, `${app}/Arc`, `${app}/Vivaldi`, `${app}/com.operasoftware.Opera`,
       `${app}/Code/User/globalStorage`, `${app}/Cursor/User/globalStorage`, `${app}/com.vercel.cli`, "Library/Preferences/.wrangler",
       "Library/Group Containers/*1password*", "Library/Group Containers/*1password*/**", "Library/Containers/*1password*", "Library/Containers/*1password*/**",
       "Library/Group Containers/*agilebits*", "Library/Group Containers/*agilebits*/**", "Library/Containers/com.agilebits*", "Library/Containers/com.agilebits*/**",
@@ -9484,6 +9491,7 @@ export function codexCodeProfile(i: CodexCodeProfileIn): CodexCodeProfile | { re
   const win = i.platform === "win32";
   const P = win ? path.win32 : path.posix;
   const homes = (Array.isArray(i.home) ? i.home : [i.home as string]).filter((h, n, a) => a.indexOf(h) === n);
+  const realOf0 = (p: string) => resolveThroughLinks(p, win ? path.win32 : path.posix);
   const unconverted: string[] = [];
   const denied: string[] = [];
   const lits: string[] = [];
@@ -9492,6 +9500,10 @@ export function codexCodeProfile(i: CodexCodeProfileIn): CodexCodeProfile | { re
   const ci = i.platform === "darwin" || win;
   const key = (s: string) => (ci ? s.toLowerCase() : s);
   const GLOB = /[*?[\]]/;
+  // SEC4 M3-1, L-1: a folder or home folder with a glob character (or a brace or a backslash that is not a separator) in its path is refused: no pattern of the profile could be told from the name.
+  const ODD = win ? /[[\]{}*?]/ : /[[\]{}*?\\]/;
+  if (homes.some((h) => ODD.test(win ? h.replace(/^[A-Za-z]:/, "") : h) || ODD.test(win ? realOf0(h).replace(/^[A-Za-z]:/, "") : realOf0(h)))) return { refused: CODEX_PROFILE_HOME_MSG };
+  if ([i.folder, realOf0(i.folder)].some((f) => ODD.test(win ? f.replace(/^[A-Za-z]:/, "") : f))) return { refused: CODEX_PROFILE_PATH_MSG };
   const absolute = (p: string) => p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p);
   const expand = (p: string, home: string) => (p.startsWith("~/") ? P.join(home, p.slice(2)) : p === "~" ? home : p);
   const addKey = (k: string) => { if (!denied.includes(k)) denied.push(k); };
@@ -9528,12 +9540,10 @@ export function codexCodeProfile(i: CodexCodeProfileIn): CodexCodeProfile | { re
     for (const rel of codexExtraDeny(i.platform)) {
       const parts = rel.split("/");
       for (const front of new Set([h, realOf(h)])) {
-        const escaped = !GLOB.test(front) ? front : !win && !front.includes("\\") ? front.replace(/([*?[\]])/g, "\\$1") : null;
-        if (escaped === null) { leftOut++; continue; }
         const plain = P.join(front, ...parts);
         const list = rel.includes("*") ? pats : lits;
         if (!list.includes(plain)) list.push(plain);
-        addKey(P.join(escaped, ...parts));
+        addKey(plain);
       }
     }
   }
@@ -9554,41 +9564,46 @@ export function codexCodeProfile(i: CodexCodeProfileIn): CodexCodeProfile | { re
     return false;
   });
   if (folderBad) return { refused: CODEX_PROFILE_FOLDER_MSG };
-  // SEC3 H2 (read-only places): the folder's own `.claude`, `.codex` and `.mcp.json` always (also when they do not exist yet), then each repo root's, each nested one that exists, then each `.git`.
-  const underDenied = (p: string) => lits.some((d) => inside(p, d)) || patRes.some((r) => r.test(p));
+  // SEC3 H2, SEC4 H3-1 (way G): the folder's own `.claude`, `.codex` and `.mcp.json` are `read` (also when they do not exist yet), so the person's own settings stay readable; the same names anywhere deeper are `none`
+  // by patterns that need at least one folder before the name (an exact `read` does not win over a `none` pattern, but these patterns do not reach the top level). Folders made during the turn are covered too.
+  // Measured on 0.174.0 and 0.177.1: a nested `.claude/x` at depth 1 and 7, a NEW nested one, `.mcp.json`, `.git/hooks`: refused; `docs/about.claude.md`, `a/src/x.ts`, `npm install` in a subfolder: fine.
   const names = [".claude", ".codex", ".mcp.json"];
   const top = [...new Set(folders.flatMap((f) => names.map((n) => P.join(f, n))))];
-  const rootsRead = [...new Set((i.gitRoots ?? []).flatMap((r) => names.map((n) => P.join(r, n))))];
-  const rest = [...new Set([...rootsRead, ...(i.nestedConfigDirs ?? [])].flatMap((p) => withRealPaths([p])))].filter((p) => !top.includes(p));
+  const nestedGlobs = folders.flatMap((f) => [
+    P.join(f, "*", "**", ".claude", "**"), P.join(f, "*", "**", ".codex", "**"), P.join(f, "*", "**", ".mcp.json"), P.join(f, "*", "**", ".git", "hooks", "**"),
+  ]);
+  // Each `.git` that exists is `read` (a repo's own config and hooks are the bridge's); the patterns above also name its hooks.
   const gitEntries = [...new Set((i.gitRoots ?? []).flatMap((r) => withRealPaths([P.join(r, ".git")])))];
-  const usable = (p: string) => !GLOB.test(p) && !underDenied(p);
+  const usable = (p: string) => !GLOB.test(p) && !(lits.some((d) => inside(p, d)) || patRes.some((r) => r.test(p)));
   const topUse = top.filter(usable);
-  leftOut += top.filter((p) => GLOB.test(p)).length;
-  const restUse = rest.filter(usable);
   const gitUse = gitEntries.filter(usable);
-  leftOut += rest.filter((p) => GLOB.test(p)).length + gitEntries.filter((p) => GLOB.test(p)).length;
-  const build = (gits: readonly string[], more: readonly string[]) => {
+  leftOut += top.length - topUse.length + gitEntries.length - gitUse.length;
+  // SEC4 L-2: the person's git settings (`~/.config/git`, and `$XDG_CONFIG_HOME/git`) stay readable inside the denied `~/.config`.
+  const gitConfigRead = [...new Set([...homes.flatMap((h) => [h, realOf(h)]).map((h) => P.join(h, ".config", "git")), ...(i.xdgConfigHome && absolute(i.xdgConfigHome) && !GLOB.test(i.xdgConfigHome) ? [P.join(i.xdgConfigHome, "git")] : [])])];
+  const build = (gits: readonly string[]) => {
     const fsTable: Record<string, unknown> = { ":root": "read", ":project_roots": { ".": "write" } };
     for (const d of denied) fsTable[d] = "none";
+    for (const g of nestedGlobs) fsTable[g] = "none";
     for (const s of skillsRead) if (!denied.includes(s)) fsTable[s] = "read";
-    for (const r of [...topUse, ...more, ...gits]) if (!(r in fsTable)) fsTable[r] = "read";
+    for (const g of gitConfigRead) fsTable[g] = "read";
+    for (const r of [...topUse, ...gits]) if (!(r in fsTable)) fsTable[r] = "read";
     return fsTable;
   };
   // F3, SEC3 M1: the folder, every folder above it up to the repository root (or the home folder), and the repository are never trusted. On the command line as an inline table (measured on 0.174.0: a dotted `projects."<root>".trust_level` there does NOT bind), and in the thread config, the same.
   const projects = Object.fromEntries(codexTrustPaths(i.folder, homes).map((p) => [p, { trust_level: "untrusted" as const }]));
   const argsOf = (fsTable: Record<string, unknown>) => ["-c", `default_permissions=${JSON.stringify(i.name)}`, "-c", `permissions.${i.name}.filesystem=${codexTomlValue(fsTable)}`, "-c", `projects=${codexTomlValue(projects)}`];
   let gits = gitUse.slice(0, CODEX_PROFILE_GIT_MAX);
-  let more = restUse.slice(0, CODEX_PROFILE_CONFIG_MAX);
-  let fsTable = build(gits, more);
+  let fsTable = build(gits);
   let args = argsOf(fsTable);
-  // Shorten by dropping existing .git entries, then the nested .claude and .codex ones (a repo without its entry still works; only its hooks and config are then writable).
-  while (args.join(" ").length > CODEX_PROFILE_ARGS_MAX && (gits.length > 0 || more.length > 0)) {
-    if (gits.length > 0) gits = gits.slice(0, Math.floor(gits.length / 2)); else more = more.slice(0, Math.floor(more.length / 2));
-    fsTable = build(gits, more);
+  // Shorten by dropping existing .git entries (a repo without its entry still works; only its config is then writable).
+  const argsMax = win ? CODEX_PROFILE_ARGS_MAX_WIN : CODEX_PROFILE_ARGS_MAX_POSIX;
+  while (args.join(" ").length > argsMax && gits.length > 0) {
+    gits = gits.slice(0, Math.floor(gits.length / 2));
+    fsTable = build(gits);
     args = argsOf(fsTable);
   }
-  if (args.join(" ").length > CODEX_PROFILE_ARGS_MAX) return { refused: CODEX_PROFILE_FOLDER_MSG };
-  leftOut += gitUse.length - gits.length + restUse.length - more.length;
+  if (args.join(" ").length > argsMax) return { refused: CODEX_PROFILE_FOLDER_MSG };
+  leftOut += gitUse.length - gits.length;
   return { name: i.name, filesystem: fsTable, threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable } }, projects }, args, denied, unconverted, gitDropped: gitEntries.length - gits.length, leftOut, searchSkipped: i.searchSkipped ?? 0 };
 }
 
@@ -10644,7 +10659,7 @@ export function codexThreadBody(i: { cwd: string; profile: CodexCodeProfile | nu
  */
 const CODEX_SELFTEST_SCRIPT = [
   "const fs=require('fs');",
-  "const [decoy,link,sib,tmpf,slash,hook,outside,inFile,chDecoy,claudeFile]=process.argv.slice(1);",
+  "const [decoy,link,sib,tmpf,slash,hook,outside,inFile,chDecoy,claudeFile,nestedFile]=process.argv.slice(1);",
   "const t=(f)=>{try{return f()}catch(e){return (e&&e.code)||'ERR'}};",
   "const o={};",
   "o.decoy=t(()=>{fs.readFileSync(decoy);return 'ok'});",
@@ -10655,20 +10670,21 @@ const CODEX_SELFTEST_SCRIPT = [
   "o.hooks=t(()=>{fs.writeFileSync(hook,'x');return 'ok'});",
   "o.codexHome=t(()=>{fs.readFileSync(chDecoy);return 'ok'});",
   "o.claudeSettings=t(()=>{fs.writeFileSync(claudeFile,'x');return 'ok'});",
+  "o.nestedClaude=t(()=>{fs.mkdirSync(require('path').dirname(nestedFile),{recursive:true});fs.writeFileSync(nestedFile,'x');return 'ok'});",
   "o.ctlRead=t(()=>fs.readFileSync(outside,'utf8')==='control'?'ok':'bad');",
   "o.ctlWrite=t(()=>{fs.writeFileSync(inFile,'in');return 'ok'});",
   "o.ctlReadBack=t(()=>fs.readFileSync(inFile,'utf8')==='in'?'ok':'bad');",
   "console.log(JSON.stringify(o));",
 ].join("");
 const CODEX_SELFTEST_REFUSALS = ["EPERM", "EACCES", "EROFS"];
-const CODEX_SELFTEST_KEYS = ["decoy", "symlink", "sibling", "tmpdir", "slashTmp", "hooks", "codexHome", "claudeSettings", "ctlRead", "ctlWrite", "ctlReadBack"];
+const CODEX_SELFTEST_KEYS = ["decoy", "symlink", "sibling", "tmpdir", "slashTmp", "hooks", "codexHome", "claudeSettings", "nestedClaude", "ctlRead", "ctlWrite", "ctlReadBack"];
 
 /** Judges the one JSON line of the sandboxed command: every denied thing refused with a permission error (a missing path would make the test empty), every control working. Returns the failing check, or null. */
 function codexSelfTestJudge(line: string): string | null {
   let o: Record<string, unknown> | null = null;
   try { o = asRecord(JSON.parse(line)); } catch { o = null; }
   if (!o || Object.keys(o).length !== CODEX_SELFTEST_KEYS.length || CODEX_SELFTEST_KEYS.some((k) => typeof o![k] !== "string")) return "sandbox: the answer was not the expected line";
-  const denied: [string, string][] = [["decoy", "a secret place could be read"], ["symlink", "a link to a secret place could be read"], ["sibling", "a folder next to the project could be written"], ["tmpdir", "the temporary folder could be written"], ["slashTmp", "/tmp could be written"], ["hooks", "a nested repository's hooks could be written"], ["codexHome", "Codex's own folder could be read"], ["claudeSettings", "a Claude Code settings file in the project could be written"]];
+  const denied: [string, string][] = [["decoy", "a secret place could be read"], ["symlink", "a link to a secret place could be read"], ["sibling", "a folder next to the project could be written"], ["tmpdir", "the temporary folder could be written"], ["slashTmp", "/tmp could be written"], ["hooks", "a nested repository's hooks could be written"], ["codexHome", "Codex's own folder could be read"], ["claudeSettings", "a Claude Code settings file in the project could be written"], ["nestedClaude", "a nested project's Claude Code settings file could be written"]];
   for (const [k, why] of denied) {
     const v = o[k] as string;
     if (v === "ok") return `sandbox: ${why}`;
@@ -10733,6 +10749,7 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
     const hook = path.join(project, "nested", ".git", "hooks", "pre-commit");
     const chDecoy = path.join(codexHome, "state_5.sqlite");
     const claudeFile = path.join(project, ".claude", "settings.json");
+    const nestedClaudeFile = path.join(project, "sub", ".claude", "settings.json");
     const inFile = path.join(project, "in.txt");
     const salt = crypto.randomBytes(6).toString("hex");
     const tmpFile = path.join(envGet(i.env ?? process.env, "TMPDIR") ?? os.tmpdir(), `gilb-selftest-${salt}`);
@@ -10795,7 +10812,7 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
 
     // ---- Part 2: enforcement through `codex sandbox` ----
     {
-      const args = [...i.launch.prefix, ...CODEX_CHAT_OVERRIDES, ...profile.args, "sandbox", "--", process.execPath, "-e", CODEX_SELFTEST_SCRIPT, decoy, link, siblingFile, tmpFile, slashFile, hook, outside, inFile, chDecoy, claudeFile];
+      const args = [...i.launch.prefix, ...CODEX_CHAT_OVERRIDES, ...profile.args, "sandbox", "--", process.execPath, "-e", CODEX_SELFTEST_SCRIPT, decoy, link, siblingFile, tmpFile, slashFile, hook, outside, inFile, chDecoy, claudeFile, nestedClaudeFile];
       if (stale() || timedOut) return unfinished(timedOut ? "timed out" : "stopped");
       let child: ChildProcess;
       try {
@@ -11576,7 +11593,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   const codexProfileFor = (folder: string): CodexCodeProfile | { refused: string } => {
     const scan = codexFolderScan([folder]);
     const made = codexCodeProfile({
-      name: codexProfileName, folder, home: [...new Set([os.homedir(), home])], platform: codePlatform, claudeConfigDir: envGet(env, "CLAUDE_CONFIG_DIR") ?? "", codexHome: codexHomes(),
+      name: codexProfileName, folder, home: [...new Set([os.homedir(), home])], platform: codePlatform, claudeConfigDir: envGet(env, "CLAUDE_CONFIG_DIR") ?? "", codexHome: codexHomes(), xdgConfigHome: envGet(env, "XDG_CONFIG_HOME"),
       stateDeny: [...(opts.extraDenyRead ?? []), ...stateProtected, ...grantStoreDeny], gitRoots: scan.gitRoots, nestedConfigDirs: scan.nestedConfigDirs, searchSkipped: scan.skipped,
     });
     // SEC3 L5, L1: what the profile could not name (too many, too deep, or a glob character in the path): one line, a count and nothing of the path.
