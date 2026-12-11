@@ -3667,3 +3667,82 @@ describe("D1 every Codex child is stopped by Stop, by a close and by the exit ho
     } finally { killLeft(...pids); }
   });
 });
+
+// ---- SEC1 F1 (hacker finding): the person, never Codex, answers approval asks ----
+describe("SEC1 F1 approvalsReviewer is user on every thread, and read back", () => {
+  // Schema 0.174 (codex-probe-p6/schema/codex_app_server_protocol.v2.schemas.json): ThreadStartParams L24921, ThreadResumeParams L24158, TurnStartParams L26154 carry
+  // approvalsReviewer (optional); ThreadStartResponse L25039 and ThreadResumeResponse L24254 carry it (required).
+  const REVIEWER_MSG = "Codex was set to approve its own requests, so this turn was not started.";
+  const spec = (name) => ({ name, description: "d", inputSchema: { type: "object", properties: {} } });
+  const helperCall = (...calls) => `HELPERCALLS:${Buffer.from(JSON.stringify(calls)).toString("base64")}`;
+  const CODER = HELPERS.coding.agent;
+  const READER = HELPERS.reading.agent;
+
+  it("a chat turn, a code turn and a resumed turn send approvalsReviewer user on thread/start, thread/resume and turn/start", async () => {
+    await startBridge({ code: {} });
+    const chat = await turn(secret, { engine: "codex", prompt: "hello" });
+    await turn(secret, { engine: "codex", prompt: "again", sessionId: chat.message.sessionId });
+    const prev = rpcs("thread/start").at(-1);
+    await until(() => !alive(prev.pid));
+    await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
+    for (const m of ["thread/start", "thread/resume", "turn/start"]) {
+      expect(rpcs(m).length).toBeGreaterThan(0);
+      for (const r of rpcs(m)) expect(r.params.approvalsReviewer).toBe("user");
+    }
+  });
+
+  it("a hand-off helper and a coder helper send it too, on their thread/start and turn/start", async () => {
+    await startBridge({ code: {} });
+    await turn(secret, { engine: "codex", helpers: { reading: "gpt-fake-b" }, prompt: helperCall({ kind: READER, brief: "read-this" }), tools: [spec("probe_a")] });
+    const prev = rpcs("thread/start").at(-1);
+    await until(() => rpcs("thread/start").every((x) => !alive(x.pid)));
+    await delay(300);
+    await turn(secret, { engine: "codex", mode: "code", helpers: { coding: "gpt-fake-a" }, prompt: helperCall({ kind: CODER, brief: "code-this" }) });
+    expect(prev).toBeTruthy();
+    expect(rpcs("thread/start").length).toBe(4);
+    expect(rpcs("turn/start").length).toBe(4);
+    for (const r of [...rpcs("thread/start"), ...rpcs("turn/start")]) expect(r.params.approvalsReviewer).toBe("user");
+  });
+
+  it.each([["auto_review"], ["guardian_subagent"], ["omit"]])("a thread reply that says %s is refused before any prompt is sent", async (value) => {
+    await startBridge({ env: { FAKE_CODEX_REVIEWER: value } });
+    const r = await turn(secret, { engine: "codex", prompt: "hello" });
+    expect(r.error).toEqual({ message: REVIEWER_MSG });
+    expect(rpcs("turn/start")).toHaveLength(0);
+  });
+
+  it("a resumed thread whose reply says auto_review is refused too, and the refusal is not retried as a new thread", async () => {
+    await startBridge();
+    const first = await turn(secret, { engine: "codex", prompt: "hello" });
+    await bridge.close();
+    bridge = undefined;
+    if (dir) await removeTestDir(dir);
+    await startBridge({ env: { FAKE_CODEX_REVIEWER: "auto_review" } });
+    const r = await turn(secret, { engine: "codex", prompt: "again", sessionId: first.message.sessionId });
+    expect(r.error).toEqual({ message: REVIEWER_MSG });
+    expect(rpcs("turn/start")).toHaveLength(0);
+    expect(rpcs("thread/start")).toHaveLength(0);
+  });
+
+  it("a helper whose reply says auto_review fails with one plain sentence, and the main turn goes on", async () => {
+    await startBridge({ env: { FAKE_CODEX_REVIEWER_HELPER: "auto_review" } });
+    const r = await turn(secret, { engine: "codex", helpers: { reading: "gpt-fake-b" }, prompt: helperCall({ kind: READER, brief: "read-this" }), tools: [spec("probe_a")] });
+    expect(r.error).toBeUndefined();
+    const out = JSON.parse(r.message.content);
+    expect(out[0].isError).toBe(true);
+    expect(out[0].text).toContain(REVIEWER_MSG);
+    expect(rpcs("turn/start")).toHaveLength(1); // only the main turn started a turn
+  });
+
+  it("the hacker's attack: the person's config says auto_review, the bridge sent user, the reply says user: the ask reaches the bridge, is declined, and no outside file appears", async () => {
+    const outside = path.join(os.tmpdir(), `sec1-outside-${process.pid}-${Date.now()}`);
+    try {
+      await startBridge({ code: {}, env: { FAKE_CODEX_CONFIG_REVIEWER: "auto_review", FAKE_CODEX_OUTSIDE_FILE: outside } });
+      const r = await turn(secret, { engine: "codex", mode: "code", prompt: "ASKAPPROVAL" });
+      expect(r.error).toBeUndefined();
+      expect(r.message.content).toBe("approval:decline");
+      expect(fs.existsSync(outside)).toBe(false);
+      expect(lines.filter((l) => l.includes("declined item/commandExecution/requestApproval"))).toHaveLength(1);
+    } finally { fs.rmSync(outside, { force: true }); }
+  });
+});

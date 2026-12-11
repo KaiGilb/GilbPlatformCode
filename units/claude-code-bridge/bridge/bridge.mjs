@@ -16528,7 +16528,18 @@ function parseCodexThread(result) {
         return null;
     const model = typeof root.model === "string" ? root.model : typeof thread?.model === "string" ? thread.model : "";
     const sb = asRecord(root.sandbox);
-    return { id, model, approvalPolicy: root.approvalPolicy, sandboxType: sb?.type, modelProvider: root.modelProvider, excludeTmpdirEnvVar: sb?.excludeTmpdirEnvVar, excludeSlashTmp: sb?.excludeSlashTmp, writableRoots: sb?.writableRoots, networkAccess: sb?.networkAccess };
+    return { id, model, approvalPolicy: root.approvalPolicy, approvalsReviewer: root.approvalsReviewer, sandboxType: sb?.type, modelProvider: root.modelProvider, excludeTmpdirEnvVar: sb?.excludeTmpdirEnvVar, excludeSlashTmp: sb?.excludeSlashTmp, writableRoots: sb?.writableRoots, networkAccess: sb?.networkAccess };
+}
+/**
+ * SEC1 F1: who answers Codex's approval asks. The bridge sends "user" on every thread start, resume and turn (schema 0.174: ThreadStartParams, ThreadResumeParams and TurnStartParams
+ * carry `approvalsReviewer`; the thread replies carry it as a required field). Without it the person's config.toml may name `auto_review` and a Codex subagent would answer a sandbox-escape ask.
+ */
+export const CODEX_APPROVALS_REVIEWER = "user";
+/** One plain sentence for every path that refuses a reply whose reviewer is not the person. */
+export const CODEX_REVIEWER_MSG = "Codex was set to approve its own requests, so this turn was not started.";
+/** True only when the thread reply carries exactly "user". A field the reply does not carry is NOT ok. One function for the main turn and the helper. */
+export function codexReviewerOk(thread) {
+    return thread.approvalsReviewer === CODEX_APPROVALS_REVIEWER;
 }
 /**
  * True only when Codex reported the bound a code turn was asked for: workspace-write, $TMPDIR and /tmp excluded, no extra writable root, no network.
@@ -21507,7 +21518,7 @@ export function createBridge(opts = {}) {
                         return;
                     const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`), ...(codeTurn ? CODEX_CODE_SANDBOX_CONFIG : {}) };
                     const base = {
-                        cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), ...(codexBase ? { baseInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web) } : { developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web) }), config,
+                        cwd: turnCwd, approvalsReviewer: CODEX_APPROVALS_REVIEWER, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), ...(codexBase ? { baseInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web) } : { developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web) }), config,
                         ...(turn.model ? { model: turn.model } : {}),
                     };
                     let threadResult;
@@ -21546,6 +21557,12 @@ export function createBridge(opts = {}) {
                     }
                     if (failStopped())
                         return;
+                    if (!codexReviewerOk(thread)) {
+                        log(`codex did not start with the person as the approval reviewer (approvalsReviewer ${String(thread.approvalsReviewer)})`);
+                        finish({ error: CODEX_REVIEWER_MSG, sessionId: threadId, model, bridgeRefused: true });
+                        stop();
+                        return;
+                    }
                     if (thread.approvalPolicy !== (codeTurn ? "on-request" : "never") || thread.sandboxType !== (codeTurn ? "workspaceWrite" : "readOnly") || (codeTurn && !codexCodeSandboxOk(thread))) {
                         log(`codex did not start with only this chat's tools (approvalPolicy ${String(thread.approvalPolicy)}, sandbox ${String(thread.sandboxType)}${codeTurn ? `, excludeTmpdirEnvVar ${String(thread.excludeTmpdirEnvVar)}, excludeSlashTmp ${String(thread.excludeSlashTmp)}, writableRoots ${Array.isArray(thread.writableRoots) ? thread.writableRoots.length : "missing"}, networkAccess ${String(thread.networkAccess)}` : ""})`);
                         finish({ error: CODEX_LIMITS_MSG, sessionId: threadId, model, bridgeRefused: true });
@@ -21597,6 +21614,7 @@ export function createBridge(opts = {}) {
                         armMax();
                         await rpc.request("turn/start", {
                             threadId,
+                            approvalsReviewer: CODEX_APPROVALS_REVIEWER,
                             // Pictures first, then the text, as on Claude. A data URL held in memory: no picture file is written.
                             input: [
                                 ...turn.images.map((im) => ({ type: "image", url: `data:${im.mediaType};base64,${im.data}` })),
@@ -22099,7 +22117,7 @@ export function createBridge(opts = {}) {
             let threadResult;
             try {
                 threadResult = await rpc.request("thread/start", {
-                    cwd: codeScope ? codeScope.path : workDir, ...(codeHelper ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), developerInstructions: codexHelperInstructions(kind, codeHelper), config, ...(model ? { model } : {}), ephemeral: false,
+                    cwd: codeScope ? codeScope.path : workDir, approvalsReviewer: CODEX_APPROVALS_REVIEWER, ...(codeHelper ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), developerInstructions: codexHelperInstructions(kind, codeHelper), config, ...(model ? { model } : {}), ephemeral: false,
                 }, 20_000);
             }
             catch {
@@ -22111,6 +22129,10 @@ export function createBridge(opts = {}) {
             threadId = thread.id;
             if (thread.modelProvider !== "openai")
                 return fail("Codex is not using its own model service.");
+            if (!codexReviewerOk(thread)) {
+                log(`codex helper did not start with the person as the approval reviewer (approvalsReviewer ${String(thread.approvalsReviewer)})`);
+                return fail(CODEX_REVIEWER_MSG);
+            }
             if (thread.approvalPolicy !== (codeHelper ? "on-request" : "never") || thread.sandboxType !== (codeHelper ? "workspaceWrite" : "readOnly") || (codeHelper && !codexCodeSandboxOk(thread)))
                 return fail("Codex did not start with only this chat's limits.");
             if (stopWhy)
@@ -22138,6 +22160,7 @@ export function createBridge(opts = {}) {
             try {
                 await rpc.request("turn/start", {
                     threadId,
+                    approvalsReviewer: CODEX_APPROVALS_REVIEWER,
                     input: [{ type: "text", text: brief, text_elements: [] }],
                     ...(model ? { model } : {}),
                     ...(turn.effort ? { effort: turn.effort } : {}),
