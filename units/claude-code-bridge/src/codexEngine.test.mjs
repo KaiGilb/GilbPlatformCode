@@ -2616,7 +2616,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(r.message.content).toBe("write it");
     expect(r.message.engine).toBe("codex");
     const p = rpcs("thread/start").at(-1).params;
-    expect(p.sandbox).toBe("workspace-write");
+    expect(p.sandbox).toBeUndefined(); // SEC2: a `sandbox` param silently cancels the permission profile, so a code turn sends none
     expect(p.approvalPolicy).toBe("on-request");
     expect(p.cwd).toBe(codeFolder);
     const turnBoot = rows().filter((row) => row.event === "boot").find((row) => row.pid === rpcs("thread/start").at(-1).pid);
@@ -3415,7 +3415,8 @@ describe("Codex code turns (step 3c)", () => {
     const [mainRow, helperRow] = startRows();
     expect(startRows()).toHaveLength(2);
     expect(helperRow.pid).not.toBe(mainRow.pid);
-    expect(helperRow.params).toMatchObject({ cwd: codeFolder, sandbox: "workspace-write", approvalPolicy: "on-request", model: "gpt-fake-a" });
+    expect(helperRow.params).toMatchObject({ cwd: codeFolder, approvalPolicy: "on-request", model: "gpt-fake-a" });
+    expect(helperRow.params.sandbox).toBeUndefined(); // SEC2: the profile is the bound, no `sandbox` param
     expect(helperRow.params.developerInstructions).toContain(HELPERS.coding.prompt);
     expect(helperRow.params.developerInstructions).toContain(CODER_STANDARDS_SENTENCE);
     expect(helperRow.params.developerInstructions).toContain("ONLY inside the chosen folder");

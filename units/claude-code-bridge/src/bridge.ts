@@ -9292,7 +9292,7 @@ function codexConfigServers(result: unknown): string[] | null {
   return Object.keys(mcp);
 }
 
-type CodexThread = { id: string; model: string; approvalPolicy: unknown; approvalsReviewer: unknown; sandboxType: unknown; modelProvider: unknown; excludeTmpdirEnvVar: unknown; excludeSlashTmp: unknown; writableRoots: unknown; networkAccess: unknown };
+type CodexThread = { id: string; model: string; approvalPolicy: unknown; approvalsReviewer: unknown; sandboxType: unknown; modelProvider: unknown; excludeTmpdirEnvVar: unknown; excludeSlashTmp: unknown; writableRoots: unknown; networkAccess: unknown; cwd?: unknown; sandbox?: unknown; profileId?: unknown };
 function parseCodexThread(result: unknown): CodexThread | null {
   const root = asRecord(result);
   const thread = asRecord(root?.thread);
@@ -9300,7 +9300,7 @@ function parseCodexThread(result: unknown): CodexThread | null {
   if (!root || !id) return null;
   const model = typeof root.model === "string" ? root.model : typeof thread?.model === "string" ? thread.model : "";
   const sb = asRecord(root.sandbox);
-  return { id, model, approvalPolicy: root.approvalPolicy, approvalsReviewer: root.approvalsReviewer, sandboxType: sb?.type, modelProvider: root.modelProvider, excludeTmpdirEnvVar: sb?.excludeTmpdirEnvVar, excludeSlashTmp: sb?.excludeSlashTmp, writableRoots: sb?.writableRoots, networkAccess: sb?.networkAccess };
+  return { id, model, approvalPolicy: root.approvalPolicy, approvalsReviewer: root.approvalsReviewer, sandboxType: sb?.type, modelProvider: root.modelProvider, excludeTmpdirEnvVar: sb?.excludeTmpdirEnvVar, excludeSlashTmp: sb?.excludeSlashTmp, writableRoots: sb?.writableRoots, networkAccess: sb?.networkAccess, cwd: root.cwd, sandbox: root.sandbox, profileId: asRecord(root.activePermissionProfile)?.id };
 }
 
 /**
@@ -9322,6 +9322,203 @@ export function codexReviewerOk(thread: Pick<CodexThread, "approvalsReviewer">):
 export function codexCodeSandboxOk(thread: Pick<CodexThread, "sandboxType" | "excludeTmpdirEnvVar" | "excludeSlashTmp" | "writableRoots" | "networkAccess">): boolean {
   return thread.sandboxType === "workspaceWrite" && thread.excludeTmpdirEnvVar === true && thread.excludeSlashTmp === true
     && Array.isArray(thread.writableRoots) && thread.writableRoots.length === 0 && thread.networkAccess === false;
+}
+
+// ---- SEC2 (F2, F3, F8, F4): what a Codex code turn may read, the never-trusted folder, notices that loosen a turn, the person's saved rules ----
+
+/** One plain sentence: the folder lies in a place a code turn may not read (it holds secrets or the bridge's own files). */
+export const CODEX_PROFILE_FOLDER_MSG = "A Codex code turn cannot work in a folder that is inside a place holding secrets or the bridge's own files, so it was not started.";
+/** One plain sentence for a notice that changed the turn's own limits while it ran (F8). */
+export const CODEX_SETTINGS_CHANGED_MSG = "Codex changed its own settings during this turn, so the turn was stopped.";
+/** The line the bridge logs when the person's own Codex folder holds an always-allow rule (F4). */
+export const CODEX_SAVED_RULES_NOTE = "codex: your saved always-allow rules in Codex also apply in chat";
+/** The names in CODEX_HOME that hold the ChatGPT sign-in and Codex's own records: a sandboxed command may not read them. Not the whole folder (skills live there). */
+export const CODEX_HOME_SECRET_NAMES: readonly string[] = ["auth.json", "config.toml", "history.jsonl", "sessions", "log"];
+/** A `-c` list over this many characters is shortened (Windows allows 32 767 in a whole command line). */
+const CODEX_PROFILE_ARGS_MAX = 24_000;
+/** At most this many existing `.git` folders are named in the profile. */
+const CODEX_PROFILE_GIT_MAX = 40;
+
+/** A value as TOML text for a `-c key=value` argument: a string, a boolean, or an inline table. Every key is quoted. */
+export function codexTomlValue(v: unknown): string {
+  if (typeof v === "string") return JSON.stringify(v);
+  if (typeof v === "boolean" || typeof v === "number") return String(v);
+  if (v && typeof v === "object") return `{${Object.entries(v as Record<string, unknown>).map(([k, x]) => `${JSON.stringify(k)}=${codexTomlValue(x)}`).join(", ")}}`;
+  return JSON.stringify(String(v));
+}
+
+export interface CodexCodeProfileIn {
+  /** `gilb_codex_code_<8 random hex>`, one per bridge start. */
+  name: string;
+  /** The folder the turn works in (as chosen; the real path is found here). */
+  folder: string;
+  /** The home folders whose credential places are denied (the caller passes os.homedir() and the bridge's own home when they differ). */
+  home: string | readonly string[];
+  platform: string;
+  claudeConfigDir?: string;
+  /** Codex's own folder (CODEX_HOME, or `~/.codex`); more than one when the bridge cannot tell which the child uses. */
+  codexHome: string | readonly string[];
+  /** What the Claude code turn also denies for reading: extraDenyRead, the bridge's state and log places, the grant store, the ship and sign folders. */
+  stateDeny?: readonly string[];
+  /** The roots of the git repos that exist under the folder: each root's `.git` is named read-only. */
+  gitRoots?: readonly string[];
+}
+export interface CodexCodeProfile {
+  name: string;
+  /** The `filesystem` table of the profile. */
+  filesystem: Record<string, unknown>;
+  /** What goes in the thread config (start and resume) for the profile. */
+  threadConfig: { default_permissions: string; permissions: Record<string, { filesystem: Record<string, unknown> }>; projects: Record<string, { trust_level: "untrusted" }> };
+  /** The same three (profile name, profile table, the never-trusted folders) as `-c` arguments on `codex app-server`. */
+  args: string[];
+  /** Every path the profile denies, as written (both the given and the real spelling). */
+  denied: string[];
+  /** A place Claude's list names that could not be turned into a form Codex takes. */
+  unconverted: string[];
+  /** Existing `.git` folders left out so the command line stays short. */
+  gitDropped: number;
+}
+
+/**
+ * SEC2 F2: the permission profile of a Codex code turn and of its coder helper, from the SAME places a Claude code turn's denyRead covers
+ * (credentialPlaces, the CLAUDE_CONFIG_DIR, extraDenyRead, the state and grant store places), plus Codex's own sign-in and records.
+ * Measured on Codex 0.174.0 to 0.177.1 (SEC1P, VER1P): `:root` read and `:project_roots` write, `none` on a path denies it (EPERM), a path that does not exist is accepted,
+ * `<root>/.git` = read keeps `git status` working and refuses a write to the repo's hooks and config; a glob entry takes only `none` and a `.git` glob breaks `git status`, so none is used.
+ * Returns `{ refused }` when the folder lies inside a denied place (the Claude turn's folder check does not cover every such place).
+ */
+export function codexCodeProfile(i: CodexCodeProfileIn): CodexCodeProfile | { refused: string } {
+  const win = i.platform === "win32";
+  const P = win ? path.win32 : path.posix;
+  const homes = (Array.isArray(i.home) ? i.home : [i.home as string]).filter((h, n, a) => a.indexOf(h) === n);
+  const unconverted: string[] = [];
+  const denied: string[] = [];
+  const add = (p: string) => { if (!denied.includes(p)) denied.push(p); };
+  const glob = /[*?[{]/;
+  const absolute = (p: string) => p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p);
+  const expand = (p: string, home: string) => (p.startsWith("~/") ? P.join(home, p.slice(2)) : p === "~" ? home : p);
+  const place = (raw: string) => {
+    if (!raw || raw.includes("\0") || !absolute(raw)) { unconverted.push(raw); return; }
+    if (glob.test(raw)) {
+      // A glob is kept as written, and with the real spelling of its fixed front part when that differs.
+      add(raw);
+      const at = raw.search(glob);
+      const cut = Math.max(raw.lastIndexOf("/", at), raw.lastIndexOf("\\", at));
+      const front = cut > 0 ? raw.slice(0, cut) : "";
+      if (front) { const real = resolveThroughLinks(front, win ? path.win32 : path.posix); if (real !== front) add(real + raw.slice(cut)); }
+      return;
+    }
+    for (const q of withRealPaths([raw])) add(q);
+  };
+  for (const h of homes) for (const p of credentialPlaces(h, i.platform, i.claudeConfigDir ?? "")) place(p);
+  for (const p of i.stateDeny ?? []) place(expand(p, homes[0] ?? ""));
+  for (const ch of Array.isArray(i.codexHome) ? i.codexHome : [i.codexHome as string]) for (const n of CODEX_HOME_SECRET_NAMES) place(P.join(ch, n));
+  // The folder inside a denied place: the Claude turn's folder check refuses most of them; this is the one place that covers the rest.
+  const ci = i.platform === "darwin" || win;
+  const key = (s: string) => (ci ? s.toLowerCase() : s);
+  const inside = (child: string, parent: string) => { const c = key(child); const q = key(parent); return c === q || c.startsWith(q.endsWith(P.sep) ? q : q + P.sep); };
+  const realFolder = resolveThroughLinks(i.folder, win ? path.win32 : path.posix);
+  if (denied.some((d) => !glob.test(d) && [i.folder, realFolder].some((f) => inside(f, d)))) return { refused: CODEX_PROFILE_FOLDER_MSG };
+  const gitEntries = [...new Set((i.gitRoots ?? []).flatMap((r) => withRealPaths([P.join(r, ".git")])))];
+  const build = (gits: readonly string[]) => {
+    const fsTable: Record<string, unknown> = { ":root": "read", ":project_roots": { ".": "write" } };
+    for (const d of denied) fsTable[d] = "none";
+    for (const g of gits) if (!(g in fsTable)) fsTable[g] = "read";
+    return fsTable;
+  };
+  // F3: the folder and its repository are never trusted. On the command line as an inline table (measured on 0.174.0: a dotted `projects."<root>".trust_level` there does NOT bind), and in the thread config, the same.
+  const projects = Object.fromEntries(codexTrustPaths(i.folder).map((p) => [p, { trust_level: "untrusted" as const }]));
+  const argsOf = (fsTable: Record<string, unknown>) => ["-c", `default_permissions=${JSON.stringify(i.name)}`, "-c", `permissions.${i.name}.filesystem=${codexTomlValue(fsTable)}`, "-c", `projects=${codexTomlValue(projects)}`];
+  let gits = gitEntries.slice(0, CODEX_PROFILE_GIT_MAX);
+  let fsTable = build(gits);
+  let args = argsOf(fsTable);
+  // Shorten by dropping existing .git entries (a repo without its entry still works; only its hooks and config are then writable).
+  while (args.join(" ").length > CODEX_PROFILE_ARGS_MAX && gits.length > 0) { gits = gits.slice(0, Math.floor(gits.length / 2)); fsTable = build(gits); args = argsOf(fsTable); }
+  if (args.join(" ").length > CODEX_PROFILE_ARGS_MAX) return { refused: CODEX_PROFILE_FOLDER_MSG };
+  return { name: i.name, filesystem: fsTable, threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable } }, projects }, args, denied, unconverted, gitDropped: gitEntries.length - gits.length };
+}
+
+/**
+ * SEC2 F3: every place Codex might decide the folder's trust by: the folder as given, its real path, the enclosing git repository's root, and (for a linked worktree) the main
+ * repository's root. A `.git` that is a file points at the worktree's own folder inside the main repo's `.git/worktrees/`.
+ */
+export function codexTrustPaths(folder: string): string[] {
+  const out: string[] = [];
+  const add = (p: string) => { if (p && !out.includes(p)) out.push(p); };
+  add(folder);
+  const real = resolveThroughLinks(folder);
+  add(real);
+  let dir = real;
+  for (let n = 0; n < 64; n++) {
+    let st: fs.Stats | null = null;
+    try { st = fs.lstatSync(path.join(dir, ".git")); } catch { st = null; }
+    if (st) {
+      add(dir);
+      if (st.isFile()) {
+        try {
+          const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(path.join(dir, ".git"), "utf8"));
+          const g = m ? path.resolve(dir, m[1]!.trim()) : "";
+          const at = g.lastIndexOf(`${path.sep}.git${path.sep}worktrees${path.sep}`);
+          if (at > 0) add(g.slice(0, at));
+        } catch { /* an unreadable .git file: the enclosing root is still named */ }
+      }
+      break;
+    }
+    const up = path.dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  return out;
+}
+
+/** The thread config a Codex code turn adds: the profile, and the folder (and its repository) never trusted. The profile was made for this folder. */
+export function codexCodeThreadConfig(profile: CodexCodeProfile): Record<string, unknown> {
+  return { ...profile.threadConfig };
+}
+
+/** The bridge's own check on a code thread's reply: the profile it asked for is the one active. */
+export function codexProfileActive(thread: Pick<CodexThread, "profileId">, name: string): boolean {
+  return typeof thread.profileId === "string" && thread.profileId === name;
+}
+
+function stableJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(",")}]`;
+  if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableJson((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  return JSON.stringify(v) ?? "null";
+}
+/** What a thread's start reply said about its own limits: the baseline a later `thread/settings/updated` is compared with. */
+export interface CodexLimits { approvalPolicy: unknown; approvalsReviewer: unknown; cwd: unknown; sandbox: unknown; profileId: unknown }
+export function codexLimitsOf(t: Pick<CodexThread, "approvalPolicy" | "approvalsReviewer" | "cwd" | "sandbox" | "profileId">): CodexLimits {
+  return { approvalPolicy: t.approvalPolicy, approvalsReviewer: t.approvalsReviewer, cwd: t.cwd, sandbox: t.sandbox, profileId: t.profileId ?? null };
+}
+/**
+ * SEC2 F8: true when a `thread/settings/updated` notice differs from what the start reply said, in sandboxPolicy, approvalPolicy, approvalsReviewer, cwd or the profile id.
+ * A field the notice leaves out that the schema (0.174, ThreadSettings) lists as required counts as different; the profile is optional there, so only a profile the notice names is compared.
+ * A change of model, effort, summary or anything else alone is not a change here.
+ */
+export function codexSettingsChanged(base: CodexLimits, params: Record<string, unknown>): boolean {
+  const ts = asRecord(params.threadSettings);
+  if (!ts) return true;
+  const same = (a: unknown, b: unknown) => a !== undefined && stableJson(a) === stableJson(b);
+  if (!same(ts.sandboxPolicy, base.sandbox) || !same(ts.approvalPolicy, base.approvalPolicy) || !same(ts.approvalsReviewer, base.approvalsReviewer) || !same(ts.cwd, base.cwd)) return true;
+  if ("activePermissionProfile" in ts) {
+    const id = asRecord(ts.activePermissionProfile)?.id ?? null;
+    if (id !== (base.profileId ?? null)) return true;
+  }
+  return false;
+}
+
+/** True when `<codexHome>/rules/*.rules` holds a rule that allows a command (F4). Nothing of the rule text or path is returned. */
+export function codexSavedAllowRules(codexHome: string): boolean {
+  try {
+    const dir = path.join(codexHome, "rules");
+    for (const n of fs.readdirSync(dir)) {
+      if (!n.endsWith(".rules")) continue;
+      let text = "";
+      try { text = fs.readFileSync(path.join(dir, n), "utf8").slice(0, 1_000_000); } catch { continue; }
+      if (/decision\s*=\s*(["'])allow\1/.test(text)) return true;
+    }
+  } catch { /* no rules folder */ }
+  return false;
 }
 
 /** One row per server. Null when a row has no string name or its tools are not a plain object: a guess must not pass the check. */
@@ -10033,9 +10230,9 @@ function stopCodexProcess(child: ChildProcess | null | undefined, o: { graceMs?:
   return job;
 }
 
-function startCodexProcess(launch: { command: string; prefix: string[] }, cwd: string, env: NodeJS.ProcessEnv, flags: readonly string[] = CODEX_CHAT_FLAGS): { rpc: CodexRpc } | { error: string } {
+function startCodexProcess(launch: { command: string; prefix: string[] }, cwd: string, env: NodeJS.ProcessEnv, flags: readonly string[] = CODEX_CHAT_FLAGS, extraArgs: readonly string[] = []): { rpc: CodexRpc } | { error: string } {
   try {
-    const child = spawn(launch.command, [...launch.prefix, "app-server", ...flags, ...CODEX_CHAT_OVERRIDES], {
+    const child = spawn(launch.command, [...launch.prefix, "app-server", ...flags, ...CODEX_CHAT_OVERRIDES, ...extraArgs], {
       cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -10903,6 +11100,17 @@ export function createBridge(opts: BridgeOptions = {}) {
   const signAreaReal = opts.stateDir ? path.join(path.dirname(stateRealAtStart), ".gilb-claude-code-bridge-sign") : "";
   if (opts.stateDir) shipDeny.push(...new Set([path.join(path.resolve(opts.stateDir), "sign"), path.join(stateRealAtStart, "sign"), signAreaRoot, signAreaReal]));
   grantStoreDeny.push(...shipDeny);
+  // SEC2 F2: one profile name per bridge start (a person's own config.toml cannot hold a profile of this name, so nothing of theirs is merged in).
+  const codexProfileName = `gilb_codex_code_${crypto.randomBytes(4).toString("hex")}`;
+  /** The places the child's Codex keeps its sign-in and records. The bridge cannot tell which of the two the child reads, so both are denied. */
+  const codexHomes = (): string[] => [...new Set([envGet(env, "CODEX_HOME") ?? "", path.join(home, ".codex"), path.join(os.homedir(), ".codex")].filter((x) => x && path.isAbsolute(x)))];
+  /** The profile of a Codex code turn or coder helper in this folder, or the one sentence that refuses it. The deny list is the Claude code turn's own (codeTurnSettings reads the same functions and values). */
+  const codexProfileFor = (folder: string): CodexCodeProfile | { refused: string } => codexCodeProfile({
+    name: codexProfileName, folder, home: [...new Set([os.homedir(), home])], platform: codePlatform, claudeConfigDir: envGet(env, "CLAUDE_CONFIG_DIR") ?? "", codexHome: codexHomes(),
+    stateDeny: [...(opts.extraDenyRead ?? []), ...stateProtected, ...grantStoreDeny], gitRoots: gitPlaces([folder]).map((g) => path.dirname(g)),
+  });
+  /** F4: the person's saved always-allow rules apply in Codex too. Accepted on purpose; said once per Codex start in the log (the events have no plain notice a code turn shows). Never the rule text or path. */
+  const noteSavedCodexRules = () => { if (codexHomes().some(codexSavedAllowRules)) log(CODEX_SAVED_RULES_NOTE); };
   const actionBook = opts.stateDir
     ? createActionBook({
         // stateProblem: the same check that turns setting grants off (state folder inside the code folder, ~/Developer or a place a code turn can write, or moved
@@ -13658,8 +13866,12 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (codeTurn && turn.proj && !projectStillGood(turn.proj)) return resolve({ error: PROJECT_CHANGED, sessionId: mode.sessionId, model: "", bridgeRefused: true });
       const codeScope = codeTurn ? (turn.proj ?? workspace) : undefined;
       const turnCwd = codeScope ? codeScope.path : workDir;
+      // SEC2 F2: the profile first; a folder inside a place that holds secrets is refused before anything starts.
+      const profile = codeTurn ? codexProfileFor(turnCwd) : null;
+      if (profile && "refused" in profile) return resolve({ error: profile.refused, sessionId: mode.sessionId, model: "", bridgeRefused: true });
       if (codeTurn) opts.beforeSpawn?.();
-      const started = startCodexProcess(launch, turnCwd, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeTurn ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS);
+      if (codeTurn) noteSavedCodexRules();
+      const started = startCodexProcess(launch, turnCwd, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeTurn ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, profile && !("refused" in profile) ? profile.args : []);
       if ("error" in started) return resolve({ error: `Could not start Codex: ${codexNoPaths(started.error)}`, sessionId: mode.sessionId, model: "" });
       const rpc = started.rpc;
       turn.child = rpc.child;
@@ -13678,7 +13890,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       let model = "";
       let gilbReady = false;
       let sawAgent = false;
-      let stopReason: { kind: "guard" | "foreign" | "account"; detail: string } | null = null;
+      let stopReason: { kind: "guard" | "foreign" | "account" | "settings"; detail: string } | null = null;
+      let limits: CodexLimits | null = null;
       let lastAny = "";
       let lastFinal = "";
       let sawFinal = false;
@@ -13730,6 +13943,9 @@ export function createBridge(opts: BridgeOptions = {}) {
         if (stopReason.kind === "account") {
           log(`codex account notice stopped the turn (${stopReason.detail})`);
           finish({ error: CODEX_UNREADABLE_MSG, sessionId: threadId || mode.sessionId, model, apiKeyRefused: true });
+        } else if (stopReason.kind === "settings") {
+          log(`codex changed its own settings during the turn (${stopReason.detail})`);
+          finish({ error: CODEX_SETTINGS_CHANGED_MSG, sessionId: threadId || mode.sessionId, model, bridgeRefused: true });
         } else if (stopReason.kind === "guard") {
           log(`codex item guard stopped the turn (${stopReason.detail})`);
           finish({ error: CODEX_GUARD_MSG, sessionId: threadId || mode.sessionId, model, bridgeRefused: true });
@@ -13775,6 +13991,8 @@ export function createBridge(opts: BridgeOptions = {}) {
         // because a sign-in changed in the middle (a logout, or an API key) must not keep running under the first check.
         // Only the exact word codexAccountUpdateKeeps accepts passes; a missing or odd field is not "still ChatGPT".
         if (method === "account/updated" && !stopReason && !codexAccountUpdateKeeps(params)) stopReason = { kind: "account", detail: "account/updated" };
+        // SEC2 F8: a notice that the thread's own limits changed (sandbox, approval policy, reviewer, folder, profile) stops the turn. A change of model or effort alone does not.
+        if (method === "thread/settings/updated" && !stopReason && limits && (params.threadId === undefined || params.threadId === threadId) && codexSettingsChanged(limits, params)) stopReason = { kind: "settings", detail: "thread/settings/updated" };
         // One guard for every notification that carries an item, from the moment this turn's thread exists.
         // A sub-agent's shell is still a shell. The type name is compared exactly as Codex writes it, against an allow list.
         if (threadId !== "") {
@@ -13866,9 +14084,10 @@ export function createBridge(opts: BridgeOptions = {}) {
             return;
           }
           if (failStopped()) return;
-          const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`), ...(codeTurn ? CODEX_CODE_SANDBOX_CONFIG : {}) };
+          // A code turn sends NO `sandbox`: with one, Codex silently drops the profile (SEC1P). The profile and the never-trusted folder go in the thread config, as on the command line.
+          const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`), ...(codeTurn && profile && !("refused" in profile) ? { ...CODEX_CODE_SANDBOX_CONFIG, ...codexCodeThreadConfig(profile) } : {}) };
           const base: Record<string, unknown> = {
-            cwd: turnCwd, approvalsReviewer: CODEX_APPROVALS_REVIEWER, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), ...(codexBase ? { baseInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web) } : { developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web) }), config,
+            cwd: turnCwd, approvalsReviewer: CODEX_APPROVALS_REVIEWER, ...(codeTurn ? { approvalPolicy: "on-request" } : { approvalPolicy: "never", sandbox: "read-only" }), ...(codexBase ? { baseInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web) } : { developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web) }), config,
             ...(turn.model ? { model: turn.model } : {}),
           };
           let threadResult: unknown;
@@ -13897,6 +14116,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           }
           threadId = thread.id;
           model = thread.model;
+          limits = codexLimitsOf(thread);
           if (thread.modelProvider !== "openai") {
             finish({ error: CODEX_PROVIDER_MSG, sessionId: threadId, model, bridgeRefused: true });
             stop();
@@ -13909,8 +14129,8 @@ export function createBridge(opts: BridgeOptions = {}) {
             stop();
             return;
           }
-          if (thread.approvalPolicy !== (codeTurn ? "on-request" : "never") || thread.sandboxType !== (codeTurn ? "workspaceWrite" : "readOnly") || (codeTurn && !codexCodeSandboxOk(thread))) {
-            log(`codex did not start with only this chat's tools (approvalPolicy ${String(thread.approvalPolicy)}, sandbox ${String(thread.sandboxType)}${codeTurn ? `, excludeTmpdirEnvVar ${String(thread.excludeTmpdirEnvVar)}, excludeSlashTmp ${String(thread.excludeSlashTmp)}, writableRoots ${Array.isArray(thread.writableRoots) ? thread.writableRoots.length : "missing"}, networkAccess ${String(thread.networkAccess)}` : ""})`);
+          if (thread.approvalPolicy !== (codeTurn ? "on-request" : "never") || thread.sandboxType !== (codeTurn ? "workspaceWrite" : "readOnly") || (codeTurn && (!codexCodeSandboxOk(thread) || !profile || "refused" in profile || !codexProfileActive(thread, profile.name)))) {
+            log(`codex did not start with only this chat's tools (approvalPolicy ${String(thread.approvalPolicy)}, sandbox ${String(thread.sandboxType)}${codeTurn ? `, profile ${profile && !("refused" in profile) && codexProfileActive(thread, profile.name) ? "active" : "not active"}, excludeTmpdirEnvVar ${String(thread.excludeTmpdirEnvVar)}, excludeSlashTmp ${String(thread.excludeSlashTmp)}, writableRoots ${Array.isArray(thread.writableRoots) ? thread.writableRoots.length : "missing"}, networkAccess ${String(thread.networkAccess)}` : ""})`);
             finish({ error: CODEX_LIMITS_MSG, sessionId: threadId, model, bridgeRefused: true });
             stop();
             return;
@@ -14241,7 +14461,10 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (!folderStillGood()) return fail(CODE_FOLDER_CHANGED);
       if (turn.proj && !projectStillGood(turn.proj)) return fail(PROJECT_CHANGED);
     }
-    const started = startCodexProcess(launch, codeScope ? codeScope.path : workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeHelper ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS);
+    const helperProfile = codeHelper && codeScope ? codexProfileFor(codeScope.path) : null;
+    if (helperProfile && "refused" in helperProfile) return fail(helperProfile.refused);
+    if (codeHelper) noteSavedCodexRules();
+    const started = startCodexProcess(launch, codeScope ? codeScope.path : workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeHelper ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, helperProfile && !("refused" in helperProfile) ? helperProfile.args : []);
     if ("error" in started) return fail(`Codex did not start: ${started.error}`.slice(0, 300));
     const rpc = started.rpc;
     const kids = turn.helperKids ?? (turn.helperKids = new Set());
@@ -14259,6 +14482,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     let threadId = "";
     let gilbReady = false;
     let stopWhy = "";
+    let limits: CodexLimits | null = null;
     let timedOut = false;
     let lastAny = "";
     let lastFinal = "";
@@ -14302,6 +14526,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         if (!stopWhy && name === "gilb" && params.status === "failed") stopWhy = "the chat's tools did not start.";
       }
       if (method === "account/updated" && !stopWhy && !codexAccountUpdateKeeps(params)) stopWhy = "the Codex sign-in changed.";
+      if (method === "thread/settings/updated" && !stopWhy && limits && (params.threadId === undefined || params.threadId === threadId) && codexSettingsChanged(limits, params)) { log("codex changed its own settings during a helper's turn (thread/settings/updated)"); stopWhy = CODEX_SETTINGS_CHANGED_MSG; }
       if (threadId !== "") {
         const blocked = codexBlockedItem(params, codeHelper);
         if (!stopWhy && blocked) { log(`codex helper item guard stopped the helper (${blocked})`); stopWhy = "Codex tried to use a tool this chat does not allow."; }
@@ -14343,19 +14568,20 @@ export function createBridge(opts: BridgeOptions = {}) {
       turn.helperMcpToken ??= crypto.randomBytes(24).toString("hex");
       const helperTools = turn.tools.filter((t) => t.name !== HELPER_TOOL_NAME).map((t) => t.name);
       const model = typeof turn.helpers[kind] === "string" && codexModelAllowed(turn.helpers[kind]) ? (turn.helpers[kind] as string) : turn.model;
-      const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`), ...(codeHelper ? CODEX_CODE_SANDBOX_CONFIG : {}) };
+      const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`), ...(codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? { ...CODEX_CODE_SANDBOX_CONFIG, ...codexCodeThreadConfig(helperProfile) } : {}) };
       let threadResult: unknown;
       try {
         threadResult = await rpc.request("thread/start", {
-          cwd: codeScope ? codeScope.path : workDir, approvalsReviewer: CODEX_APPROVALS_REVIEWER, ...(codeHelper ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), developerInstructions: codexHelperInstructions(kind, codeHelper), config, ...(model ? { model } : {}), ephemeral: false,
+          cwd: codeScope ? codeScope.path : workDir, approvalsReviewer: CODEX_APPROVALS_REVIEWER, ...(codeHelper ? { approvalPolicy: "on-request" } : { approvalPolicy: "never", sandbox: "read-only" }), developerInstructions: codexHelperInstructions(kind, codeHelper), config, ...(model ? { model } : {}), ephemeral: false,
         }, 20_000);
       } catch { return fail("the thread did not start."); }
       const thread = parseCodexThread(threadResult);
       if (!thread || !UUID.test(thread.id)) return fail("the thread did not start.");
       threadId = thread.id;
+      limits = codexLimitsOf(thread);
       if (thread.modelProvider !== "openai") return fail("Codex is not using its own model service.");
       if (!codexReviewerOk(thread)) { log(`codex helper did not start with the person as the approval reviewer (approvalsReviewer ${String(thread.approvalsReviewer)})`); return fail(CODEX_REVIEWER_MSG); }
-      if (thread.approvalPolicy !== (codeHelper ? "on-request" : "never") || thread.sandboxType !== (codeHelper ? "workspaceWrite" : "readOnly") || (codeHelper && !codexCodeSandboxOk(thread))) return fail("Codex did not start with only this chat's limits.");
+      if (thread.approvalPolicy !== (codeHelper ? "on-request" : "never") || thread.sandboxType !== (codeHelper ? "workspaceWrite" : "readOnly") || (codeHelper && (!codexCodeSandboxOk(thread) || !helperProfile || "refused" in helperProfile || !codexProfileActive(thread, helperProfile.name)))) return fail("Codex did not start with only this chat's limits.");
       if (stopWhy) return fail(stopWhy);
       if (helperTools.length > 0) {
         await waitFor(() => gilbReady || over(), 30_000);

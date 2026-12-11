@@ -173,7 +173,8 @@ describe("sendTurn engines", () => {
         const reply = await c.sendTurn([{ role: "user", content: "write a file" }], { thread: "code2", engine: "codex", mode: "code" } as never);
         expect(reply).toMatchObject({ role: "assistant", payer: "person-codex", engine: "codex" });
         const start = fs.readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { method?: string; params?: Record<string, unknown> }).filter((r) => r.method === "thread/start").at(-1);
-        expect(start?.params).toMatchObject({ sandbox: "workspace-write", approvalPolicy: "on-request", cwd: folder });
+        expect(start?.params).toMatchObject({ approvalPolicy: "on-request", cwd: folder });
+        expect(start?.params).not.toHaveProperty("sandbox"); // SEC2: a code turn is bound by a permission profile; a `sandbox` param would cancel it
       } finally {
         await second.close();
         fs.rmSync(home, { recursive: true, force: true });

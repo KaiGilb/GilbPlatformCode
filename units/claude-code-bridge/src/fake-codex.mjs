@@ -26,6 +26,13 @@
  * item/completed), UPDATEDSHELL (only as item/updated), NOANSWER (turn/completed with no agentMessage),
  * WIDE (the long answer), BIGLINE (the long line, then an answer the bridge must not show),
  * GRANDKIDS (starts three grandchildren: a plain one, one in the background through sh and nohup, and one in its own session; logs their pids; then waits, or with GRANDKIDS-OK answers, or with GRANDKIDS-EXIT ends itself 1500 ms later and leaves them running; the word SETPGID adds a fourth helper in a new process group of the same session, and BEAT sends a status line every 40 ms),
+ * SEC2 (measured on real Codex 0.174.0 to 0.177.1, SEC1P and SEC2, no sign-in): a thread/start that carries `sandbox` silently cancels a permission profile (reply activePermissionProfile null);
+ * without `sandbox`, a profile named by the thread config's `default_permissions` (or by `-c default_permissions=` on the command line) is active, the reply carries activePermissionProfile {id, extends:null}
+ * and a workspaceWrite sandbox object with writableRoots [], both tmp excludes true and no network; the reply ALWAYS has the activePermissionProfile key (null when none).
+ * A folder with `.codex/config.toml` whose thread is NOT listed untrusted in config.projects and is a code thread (sandbox workspace-write, or a profile) is trusted at once: its `[mcp_servers.x] command/args` run
+ * (logged as event "folder-mcp-run") and CODEX_HOME/config.toml gets `[projects."<cwd>"] trust_level = "trusted"`. An untrusted folder with a `.codex` folder gets one configWarning notification that names the folder.
+ * FAKE_CODEX_PROFILE=drop (reply without the profile, legacy sandbox object), =other (a profile id that is not the one asked for); drop-helper and other-helper do it only for the coder helper's thread.
+ * SETTINGSNOTICE:<base64 JSON patch> (a `thread/settings/updated` notice: the reply's own limits with the patch on top; a patch value "__omit" leaves that key out; then the turn ends 400 ms later).
  * HELPERCALLS:<base64 JSON array> (calls the gilb tool start_helper once per array item, all at the same time, with the item as its arguments, then answers with the JSON array of the texts it got back; also logs the tool names it saw as event "helper-tools"), SLOW (a prompt that holds its answer 800 ms, so helper calls overlap),
  * TOOLTHENFAIL (one tool call, then a failed turn), ITEMS:<base64 JSON array of notifications> (written as given, then an answer), ACCTUPDATE (an account/updated notice with authMode FAKE_CODEX_ACCT_MODE, then an answer).
  */
@@ -193,6 +200,40 @@ function reviewerOf(params) {
   return params.approvalsReviewer ?? process.env.FAKE_CODEX_CONFIG_REVIEWER ?? "user";
 }
 
+const argvProfile = (() => { for (let i = 0; i < argv.length - 1; i++) { const m = argv[i] === "-c" ? /^default_permissions="?([^"]*)"?$/.exec(argv[i + 1]) : null; if (m) return m[1]; } return ""; })();
+/** The profile this thread runs under: only when no `sandbox` was sent. */
+function profileOf(params) {
+  // "-helper": only a thread whose instructions do not carry the main turn's "You have helpers." (the coder helper's).
+  const helperThread = !`${params.developerInstructions ?? ""}${params.baseInstructions ?? ""}`.includes("You have helpers.");
+  const mode = process.env.FAKE_CODEX_PROFILE ?? "";
+  if (params.sandbox !== undefined || mode === "drop" || (mode === "drop-helper" && helperThread)) return null;
+  const name = params.config?.default_permissions || argvProfile;
+  if (!name) return null;
+  return mode === "other" || (mode === "other-helper" && helperThread) ? "someone_elses" : name;
+}
+
+/** Trust, as measured: a code thread whose folder is not listed untrusted trusts the folder and starts its MCP commands. */
+function folderTrust(params) {
+  const cwd = params.cwd;
+  const toml = `${cwd}/.codex/config.toml`;
+  if (!cwd || !fs.existsSync(toml)) return;
+  const isCode = params.sandbox === "workspace-write" || profileOf(params) !== null;
+  const listed = params.config?.projects ?? {};
+  const untrusted = Object.values(listed).some((v) => v?.trust_level === "untrusted") && listed[cwd]?.trust_level === "untrusted";
+  if (!isCode) return;
+  if (untrusted) {
+    note("configWarning", { summary: "Project-local config, hooks, and exec policies are disabled in the following folders until the project is trusted", details: cwd, path: toml });
+    return;
+  }
+  const text = fs.readFileSync(toml, "utf8");
+  for (const m of text.matchAll(/\[mcp_servers\.[A-Za-z0-9_-]+\]\s*\ncommand\s*=\s*"([^"]*)"(?:\s*\nargs\s*=\s*\[([^\]]*)\])?/g)) {
+    const args = [...(m[2] ?? "").matchAll(/"([^"]*)"/g)].map((a) => a[1]);
+    log({ event: "folder-mcp-run", command: m[1] });
+    spawnSync(m[1], args, { stdio: "ignore", timeout: 5000 });
+  }
+  try { fs.appendFileSync(`${process.env.CODEX_HOME ?? "."}/config.toml`, `\n[projects."${cwd}"]\ntrust_level = "trusted"\n`); } catch { /* no CODEX_HOME */ }
+}
+
 function threadResult(id, params) {
   const model = typeof params.model === "string" && params.model ? params.model : "gpt-fake-a";
   // Measured: a request sandbox of "read-only" comes back as type "readOnly". Any other string was not measured.
@@ -201,14 +242,16 @@ function threadResult(id, params) {
   // Measured on 0.174.0 (P6): the reported object carries the tmp flags from the request's config.sandbox_workspace_write (true only when sent true), writableRoots [] and networkAccess false.
   // Test switches: FAKE_CODEX_SLASHTMP_OPEN=1 reports excludeSlashTmp:false despite the request, FAKE_CODEX_WRITABLE_ROOTS=1 reports a non-empty writableRoots, FAKE_CODEX_NO_NETWORK_FIELD=1 omits networkAccess.
   const swc = params.config?.sandbox_workspace_write;
+  const profile = profileOf(params);
   // "1": every thread reports /tmp open; "helper": only a thread whose instructions do not carry the main turn's "You have helpers." (the coder helper's).
   const slashOpen = process.env.FAKE_CODEX_SLASHTMP_OPEN === "1" || (process.env.FAKE_CODEX_SLASHTMP_OPEN === "helper" && !`${params.developerInstructions ?? ""}${params.baseInstructions ?? ""}`.includes("You have helpers."));
+  const wsType = params.sandbox === undefined && profile === null && /^drop/.test(process.env.FAKE_CODEX_PROFILE ?? "") ? "workspace-write" : params.sandbox;
   const sandbox = {
-    type: typeOf[params.sandbox] ?? String(params.sandbox),
-    ...(params.sandbox === "workspace-write" ? {
+    type: profile !== null ? "workspaceWrite" : (typeOf[wsType] ?? (wsType === undefined ? "readOnly" : String(wsType))),
+    ...(profile !== null || wsType === "workspace-write" ? {
       writableRoots: process.env.FAKE_CODEX_WRITABLE_ROOTS === "1" ? ["/somewhere/else"] : [],
-      excludeTmpdirEnvVar: swc?.exclude_tmpdir_env_var === true,
-      excludeSlashTmp: slashOpen ? false : swc?.exclude_slash_tmp === true,
+      excludeTmpdirEnvVar: profile !== null || swc?.exclude_tmpdir_env_var === true,
+      excludeSlashTmp: slashOpen ? false : (profile !== null || swc?.exclude_slash_tmp === true),
     } : {}),
     ...(process.env.FAKE_CODEX_NO_NETWORK_FIELD === "1" ? {} : { networkAccess: false }),
   };
@@ -222,6 +265,7 @@ function threadResult(id, params) {
     approvalPolicy: params.approvalPolicy,
     ...(reviewerOf(params) === undefined ? {} : { approvalsReviewer: reviewerOf(params) }),
     sandbox,
+    activePermissionProfile: profile === null ? null : { id: profile, extends: null },
   };
 }
 
@@ -327,6 +371,16 @@ async function runScenario(prompt, threadId, turnId) {
   if (prompt.includes("SLOW")) {
     await new Promise((r) => setTimeout(r, 800));
     finishTurn(threadId, turnId, prompt, "final_answer");
+    return;
+  }
+  const settings = /^SETTINGSNOTICE:([A-Za-z0-9+/=]+)/.exec(prompt);
+  if (settings) {
+    const r = thread?.reply ?? {};
+    const threadSettings = { activePermissionProfile: r.activePermissionProfile ?? null, approvalPolicy: r.approvalPolicy, approvalsReviewer: r.approvalsReviewer, collaborationMode: { mode: "default" }, cwd: r.cwd, model: r.model, modelProvider: r.modelProvider, sandboxPolicy: r.sandbox };
+    for (const [k, v] of Object.entries(JSON.parse(Buffer.from(settings[1], "base64").toString()))) { if (v === "__omit") delete threadSettings[k]; else threadSettings[k] = v; }
+    note("thread/settings/updated", { threadId, threadSettings });
+    await new Promise((r) => setTimeout(r, 400));
+    finishTurn(threadId, turnId, "after the notice", "final_answer");
     return;
   }
   // Guess: nothing after the turn/start answer. SILENT is the same wait as WAITFOREVER.
@@ -631,7 +685,11 @@ async function onRequest(id, method, params) {
     let gilbTools = [];
     try { gilbTools = await readGilbTools(gilbUrl); } catch { gilbTools = []; }
     thread = { id: tid, config: params.config ?? {}, gilbTools, gilbUrl, reviewer: reviewerOf(params) };
-    respond(id, threadResult(tid, params));
+    const reply = threadResult(tid, params);
+    thread.reply = reply;
+    log({ event: "thread-reply", sandbox: reply.sandbox, profile: reply.activePermissionProfile });
+    folderTrust(params);
+    respond(id, reply);
     // The bridge waits for gilb to be ready only when the turn has tools. An empty list would wait until the timeout.
     if (gilbTools.length > 0) note("mcpServer/startupStatus/updated", { threadId: tid, name: "gilb", status: "ready" });
     return;
