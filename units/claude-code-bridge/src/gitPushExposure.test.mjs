@@ -166,6 +166,54 @@ function push(pj, T, base, extra = {}) {
   const p = B.pushOnce({ folder: pj.folder, sha: pj.sha, repo: REPO, token: T, privateDir: pj.priv, now: () => NOON, remoteHttpBase: base, env: process.env, timeoutMs: 30000, run: async (c) => (calls.push(c), B.runPushGit(c)), ...extra });
   return { p, calls };
 }
+/** The pids of every process whose environment names this push's private git folder (the git chain). */
+async function pushPids(pushgitName) {
+  if (process.platform === "darwin") {
+    const r = await readProcesses();
+    return r.text.split("\n").filter((l) => l.includes(pushgitName)).map((l) => Number.parseInt(l.trim(), 10)).filter((n) => Number.isSafeInteger(n));
+  }
+  const out = [];
+  for (const pid of fs.readdirSync("/proc").filter((n) => /^\d+$/.test(n))) {
+    try {
+      if (fs.readFileSync(`/proc/${pid}/environ`).toString("latin1").includes(pushgitName)) out.push(Number(pid));
+    } catch {
+      /* not ours, or gone */
+    }
+  }
+  return out;
+}
+/** What fd 3 of each pid is: `socket` (a socketpair), or the kind of anything else (file, fifo, named path). A pid with no fd 3 is left out. macOS: lsof (it must be there: no lsof is a FAILURE here, not a skip). Linux: /proc only. */
+async function fd3Of(pids) {
+  const found = [];
+  if (process.platform === "linux") {
+    for (const pid of pids) {
+      let link;
+      try {
+        link = fs.readlinkSync(`/proc/${pid}/fd/3`);
+      } catch {
+        continue;
+      }
+      found.push({ pid, kind: link.startsWith("socket:[") ? "socket" : `other:${link.startsWith("/") ? "path" : link.split(":")[0]}` });
+    }
+    return found;
+  }
+  const out = await new Promise((resolve, reject) => {
+    execFile("/usr/sbin/lsof", ["-a", "-p", pids.join(","), "-d", "3", "-F", "pft"], { maxBuffer: 16 * 1024 * 1024 }, (e, so) => {
+      if (e && e.code === "ENOENT") return reject(new Error("lsof is not at /usr/sbin/lsof, so fd 3 of git's processes cannot be looked at: this test cannot prove anything on macOS without it"));
+      resolve(so ?? "");
+    });
+  });
+  let pid = null;
+  let fd = null;
+  for (const line of out.split("\n")) {
+    const tag = line[0];
+    const val = line.slice(1);
+    if (tag === "p") pid = Number(val);
+    else if (tag === "f") fd = val;
+    else if (tag === "t" && fd === "3" && pid !== null) found.push({ pid, kind: val === "unix" ? "socket" : `other:${val}` });
+  }
+  return found;
+}
 /** The control child: a program with a canary of its own in its environment (proves the reading sees environments). */
 function controlChild(canary) {
   const k = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { env: { ...process.env, CONTROL: canary }, stdio: "ignore" });
@@ -189,13 +237,24 @@ async function watch(T, control, pushgitName) {
 
 describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outside (real git, loopback http MOCK)", () => {
   // Spec: P.Sec.CredentialIsolation — while git waits for the server, no process of this user shows the token, in any form, in its environment or arguments.
-  it("A1: five readings of every process, while the push is held, find no token; both positive controls are in the same readings", async () => {
+  it("A1: five readings of every process while the push is held, and back-to-back readings during the whole push, find no token; both positive controls are in the same held readings", async () => {
     const T = token("EXP1");
     const CONTROL = token("CTRL1");
     const remote = await startHeld(T);
     const pj = project();
     const control = controlChild(CONTROL);
     expect(control.pid).toBeGreaterThan(0);
+    // The second sampler: readings back to back (no pause) from just before pushOnce starts until it ends.
+    let stopSampler = false;
+    const sampler = (async () => {
+      const o = { readings: 0, hits: 0 };
+      while (!stopSampler) {
+        const rd = await readProcesses();
+        o.readings++;
+        o.hits += hits(rd.text, T);
+      }
+      return o;
+    })();
     const r = push(pj, T, remote.url);
     await remote.state.heldPromise;
     await vi.waitFor(() => expect(r.calls).toHaveLength(1));
@@ -206,6 +265,11 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     const w = await watch(T, CONTROL, pushgit);
     remote.state.release();
     const res = await r.p;
+    stopSampler = true;
+    const sampled = await sampler;
+    console.log(`[exposure A1 sampler] ${sampled.readings} back-to-back readings from before pushOnce until it ended, token hits ${sampled.hits}`);
+    expect(sampled.readings).toBeGreaterThanOrEqual(5);
+    expect(sampled.hits).toBe(0);
     console.log(`[exposure A1] ${w.readings} readings, up to ${w.processes} processes each, token hits ${w.hits}, control found in ${w.controlFound}/${w.readings}, git chain (${"pushgit-"} folder in an environment) found in ${w.chainFound}/${w.readings}`);
     expect(w.hits).toBe(0);
     expect(w.controlFound).toBe(w.readings);
@@ -258,9 +322,9 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     const marks = tmp("push-expm-");
     const mk = (n) => path.join(marks, n);
     const helper = (n) => `!touch ${mk(`marker-${n}`)}; cat > ${mk(`file-${n}`)}`;
-    fs.appendFileSync(path.join(pj.folder, ".git", "config"), `[credential]\n\thelper = ${helper("repo")}\n[credential "http://127.0.0.1:${remote.port}"]\n\thelper = ${helper("repo-url")}\n`);
+    fs.appendFileSync(path.join(pj.folder, ".git", "config"), `[credential]\n\thelper = "${helper("repo")}"\n[credential "http://127.0.0.1:${remote.port}"]\n\thelper = "${helper("repo-url")}"\n`);
     const home = tmp("push-exph-");
-    fs.writeFileSync(path.join(home, ".gitconfig"), `[credential]\n\thelper = ${helper("home")}\n[credential "http://127.0.0.1:${remote.port}"]\n\thelper = ${helper("home-url")}\n`);
+    fs.writeFileSync(path.join(home, ".gitconfig"), `[credential]\n\thelper = "${helper("home")}"\n[credential "http://127.0.0.1:${remote.port}"]\n\thelper = "${helper("home-url")}"\n`);
     const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "credential.helper", GIT_CONFIG_VALUE_0: helper("env"), GIT_CONFIG_KEY_1: `credential.http://127.0.0.1:${remote.port}.helper`, GIT_CONFIG_VALUE_1: helper("env-url") };
     const res = await push(pj, T, remote.url, { env }).p;
     expect(res).toMatchObject({ pushed: true, branch: "main" });
@@ -302,27 +366,49 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     expect(fs.readFileSync(mk("file-pre-push"), "utf8")).toBe("a\n");
   });
 
-  // Spec: P.Sec.CredentialIsolation — fd 3 belongs to git only: a program the test starts while the push is held cannot read it.
-  it("A5: a plain child started while the push is held has no fd 3 (EBADF)", async () => {
+  // Spec: P.Sec.CredentialIsolation — fd 3 belongs to git only: looked at on git's own processes while the push is held, it is a socket (never a file, fifo or named path), and no other program can open or read it.
+  it("A5: while the push is held, fd 3 of git's processes is a socket and no other program can open or read it", async () => {
     const T = token("EXP5");
     const remote = await startHeld(T);
     const pj = project();
     const r = push(pj, T, remote.url);
     await remote.state.heldPromise;
-    // A shell, not node: a node child's own fd 3 is its event loop's descriptor (reading it gives ENXIO, REAL on macOS), which says nothing; sh has no fd 3 unless it is given one.
-    const out = await new Promise((resolve) => {
-      const k = spawn("/bin/sh", ["-c", "cat <&3"], { stdio: ["ignore", "pipe", "pipe"] });
-      kids.push(k);
-      let so = "";
-      let se = "";
-      k.stdout.on("data", (d) => (so += d));
-      k.stderr.on("data", (d) => (se += d));
-      k.on("close", (code) => resolve({ code, so, se }));
-    });
+    await vi.waitFor(() => expect(r.calls).toHaveLength(1));
+    const pushgit = path.basename(r.calls[0].env.GIT_DIR);
+    // The processes of this push: those that have its private folder name in their environment (as the watcher finds the git chain).
+    const pids = await pushPids(pushgit);
+    expect(pids.length).toBeGreaterThanOrEqual(1);
+    const fd3 = await fd3Of(pids);
+    console.log(`[exposure A5] ${pids.length} processes of the push, ${fd3.length} with an fd 3: ${fd3.map((x) => x.kind).join(",")}`);
+    // Positive control: at least one git process has an fd 3 at all (a process without one is fine).
+    expect(fd3.length).toBeGreaterThanOrEqual(1);
+    for (const f of fd3) expect(f.kind, `pid ${f.pid}`).toBe("socket");
+    // Another program of the test: it has no fd 3 (a shell, not node, whose own fd 3 is its event loop's), and /dev/fd/3 is an error with no bytes.
+    const shell = async (cmd) =>
+      await new Promise((resolve) => {
+        const k = spawn("/bin/sh", ["-c", cmd], { stdio: ["ignore", "pipe", "pipe"] });
+        kids.push(k);
+        let so = "";
+        let se = "";
+        k.stdout.on("data", (d) => (so += d));
+        k.stderr.on("data", (d) => (se += d));
+        k.on("close", (code) => resolve({ code, so, se }));
+      });
+    for (const cmd of ["cat <&3", "cat /dev/fd/3"]) {
+      const out = await shell(cmd);
+      expect(out.code, cmd).not.toBe(0);
+      expect(out.se, cmd).toMatch(/Bad file descriptor|No such|Not a directory|Operation not|denied/i);
+      expect(out.so, cmd).toBe("");
+    }
+    // Linux: the descriptor of another process, opened by path, is refused too (a socket cannot be opened this way).
+    if (process.platform === "linux") {
+      for (const f of fd3) {
+        const out = await shell(`cat /proc/${f.pid}/fd/3`);
+        expect(out.code, `pid ${f.pid}`).not.toBe(0);
+        expect(out.so).toBe("");
+      }
+    }
     remote.state.release();
-    expect(out.code).not.toBe(0);
-    expect(out.se).toMatch(/Bad file descriptor/i);
-    expect(out.so).toBe("");
     expect(await r.p).toMatchObject({ pushed: true });
   });
 
@@ -339,5 +425,51 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     expect(remote.state.seen[0]).toBeNull();
     expect(remote.state.seen.some((a) => a === basic(T))).toBe(true);
     expect(other.seen).toEqual([]);
+  });
+
+  // A credential helper planted in the push's PRIVATE git dir config, when git is about to run, must not get the login: the child's own `credential.helper=` reset comes after it.
+  const plant = (text) => async (c) => {
+    fs.appendFileSync(path.join(c.env.GIT_DIR, "config"), text);
+    return B.runPushGit(c);
+  };
+
+  // Spec: P.Sec.CredentialIsolation, RuleOneHelper — the reset: a helper in the private git config is cleared by the first entry of pushChildConfig.
+  it("A7: a credential helper planted in the push's private git dir config gets nothing (no marker, no file)", async () => {
+    const T = token("EXP7");
+    const remote = await startHeld(T, { hold: false });
+    const pj = project();
+    const marks = tmp("push-expm-");
+    const mk = (n) => path.join(marks, n);
+    // In a git config file an unquoted `;` starts a comment, so the value is quoted (REAL: unquoted, git ran only `f() { touch <marker>` and the test proved nothing).
+    const helper = `!f() { touch ${mk("marker")}; cat <&3 > ${mk("file-fd3")}; cat > ${mk("file-stdin")}; }; f`;
+    const res = await push(pj, T, remote.url, { run: plant(`[credential]\n\thelper = "${helper}"\n`) }).p;
+    expect(res).toMatchObject({ pushed: true, branch: "main" });
+    expect(fs.readdirSync(marks)).toEqual([]);
+    expect(remote.state.seen.some((a) => a === basic(T))).toBe(true);
+  });
+
+  // Spec: P.Sec.CredentialIsolation, RuleOneOrigin — the helper is bound to the one origin: a url rewrite planted in the private config sends git to another server, which never gets the login.
+  it("A8: a url insteadOf planted in the private git dir config sends git to a second server, which sees no Authorization", async () => {
+    const T = token("EXP8");
+    const remote = await startHeld(T, { hold: false });
+    const second = [];
+    const sv = http.createServer((req, res) => {
+      req.resume();
+      second.push(typeof req.headers.authorization === "string" ? req.headers.authorization : null);
+      res.writeHead(401, { "www-authenticate": 'Basic realm="x"' });
+      res.end("no");
+    });
+    await new Promise((r) => sv.listen(0, "127.0.0.1", r));
+    servers.push({ close: () => new Promise((r) => sv.close(r)) });
+    const port2 = sv.address().port;
+    const pj = project();
+    const res = await push(pj, T, remote.url, { run: plant(`[url "http://127.0.0.1:${port2}/"]\n\tinsteadOf = http://127.0.0.1:${remote.port}/\n`) }).p;
+    expect(res.pushed).toBe(false);
+    // Positive control: git did go to the second server.
+    expect(second.length).toBeGreaterThanOrEqual(1);
+    expect(second.every((a) => a === null)).toBe(true);
+    expect(hits(res.detail ?? "", T)).toBe(0);
+    // And the first server was never asked.
+    expect(remote.state.seen).toEqual([]);
   });
 });
