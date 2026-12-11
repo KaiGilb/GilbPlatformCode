@@ -689,7 +689,7 @@ describe.skipIf(WIN)("SEC3 M4: what only a Codex code turn also may not read (po
     expect(p.filesystem[path.join(home, "Library/Cookies")]).toBe("none");
     for (const k of [".m2", ".gradle", ".cargo", ".gitconfig", ".npmrc-not"]) expect(p.filesystem[path.join(home, k)], k).not.toBe("none");
     const globs = Object.keys(p.filesystem).filter((k) => k.startsWith(home) && !k.startsWith(folder) && k.includes("*")).map((k) => path.relative(home, k));
-    expect(globs.every((g) => /^\.claude\*|^\.gilb|^\.grok\*|^\.cargo\/credentials\*|^Library\/(Group )?Containers\//.test(g))).toBe(true);
+    expect(globs.every((g) => /^\.claude\*|^\.gilb|^\.grok\*|^\.cargo\/credentials\*|^\.cache\/git|^Library\/(Group )?Containers\//.test(g))).toBe(true);
   });
 
   it("SEC4 M4-1: more names, and SEC5 L4-3: the shell start files too (measured: a shell still runs without them)", () => {
@@ -711,6 +711,15 @@ describe.skipIf(WIN)("SEC3 M4: what only a Codex code turn also may not read (po
       for (const f of ["credentials", "credentials-work", "token"]) expect(p.filesystem[path.join(base, f)], f).toBeUndefined(); // denied by the folder above
     }
     expect(profileIn({ home, folder }).filesystem[path.join(home, "xdg", "git", "config")]).toBeUndefined();
+  });
+
+  it("SEC6 L5-3: git's credential cache folders (~/.cache/git, ~/.cache/git-credential-oauth) are none, whole; pip and npm caches are not named", () => {
+    const list = codexExtraDeny("darwin");
+    for (const w of [".cache/git", ".cache/git/**", ".cache/git-credential-oauth", ".cache/git-credential-oauth/**"]) expect(list, w).toContain(w);
+    const { home, folder } = mkHome();
+    const p = profileIn({ home, folder });
+    for (const w of [".cache/git", ".cache/git/**", ".cache/git-credential-oauth", ".cache/git-credential-oauth/**"]) expect(p.filesystem[path.join(home, w)], w).toBe("none");
+    for (const k of [".cache/pip", ".cache", ".npm"]) expect(p.filesystem[path.join(home, k)], k).not.toBe("none");
   });
 
   it("a folder in a place the list names is refused, also by a glob (a folder in ~/.claude-work)", () => {

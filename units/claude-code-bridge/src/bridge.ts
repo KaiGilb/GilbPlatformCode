@@ -9405,6 +9405,8 @@ export function codexExtraDeny(platform: string): string[] {
     // SEC5 L4-3: the shell start files (a hostile one is code the person's own shell runs later, and they often export keys). Measured on 0.174.0 and 0.177.1 with all seven denied: `zsh -l -c`, `zsh -i -c`, `zsh -c`
     // and `bash -c` start with no message; `bash -l -c` and `sh -l -c` print one "Operation not permitted" line (for `.bash_profile`, `.profile`) and still run; node, npm, python3 and git run.
     ".zprofile", ".zshenv", ".zlogin", ".zshrc", ".profile", ".bash_profile", ".bashrc",
+    // SEC6 L5-3: git's credential-cache places under ~/.cache (a helper may keep a token there). Only these two; ~/.cache/pip and the npm cache stay readable and writable.
+    ".cache/git", ".cache/git/**", ".cache/git-credential-oauth", ".cache/git-credential-oauth/**",
   ];
   if (platform === "darwin") {
     const app = "Library/Application Support";
@@ -10553,6 +10555,8 @@ export const CODEX_SELFTEST_TOTAL_MS = 60_000;
 /** The handshake, the thread start and the server list each get this long in the self-test, as in a turn (20 s). */
 export const CODEX_SELFTEST_STEP_MS = 20_000;
 /** SEC3 M2: said when the check did not finish (late, could not start, stopped); never kept, the next code turn tries again. */
+/** SEC6 point 2: a Codex code turn (and the Codex coder helper) is not started on Windows: the sandbox profile there was never measured on a real Windows Codex. Chat and research on Codex are unchanged. */
+export const CODEX_WIN_CODE_MSG = "Codex code turns are not available on Windows yet, so this turn was not started. Chat on Codex works, and Claude Code can do code turns.";
 export const CODEX_SELFTEST_UNFINISHED_MSG = "The bridge could not finish its safety check of Codex, so this turn was not started. Try again.";
 /** After the thread started, the folder's own tool and the person's config.toml are looked at for this long: Codex starts a folder's tool within the first seconds. */
 export const CODEX_SELFTEST_SETTLE_MS = 1500;
@@ -14170,7 +14174,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (reason) next.reason = reason;
     codexCache = next;
     // VER1: a Codex that hello first sees ready is tested in the background, so the person normally never waits for it. Hello never waits for it.
-    if (!reason && s.version && codexWanted && !bridgeClosing) {
+    // SEC6: not on Windows (no Codex code turn runs there, so there is nothing to check).
+    if (!reason && s.version && codexWanted && !bridgeClosing && codePlatform !== "win32") {
       const launch = getCodexLaunch();
       if (launch.ok) void codexCodeSafe(launch, s.version).catch(() => undefined);
     }
@@ -14279,7 +14284,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // A ready Codex can take pictures (data-URL items in memory, same checks as Claude), run code turns in the chosen folder, and run the coder helper
       // (a nested Codex turn in the same folder). Code turns are Session approval only, tmp excluded (PARITY-GAP-EACHWRITE): the page offers no each-write choice for Codex.
       // A Codex that is not ready says false for all three.
-      models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady && !codexUnsafeNow(), images: codexReady, delegateCoding: codexReady,
+      models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady && codePlatform !== "win32" && !codexUnsafeNow(), images: codexReady, delegateCoding: codexReady,
       approvals: ["session"],
       // A research hop on Codex (one `codex exec`, see runCodexWeb) needs a ready Codex (0.174 or newer, codexVersionAccepted), and research not switched off (--no-web).
       research: codexReady && !researchOff && codexVersionAccepted(c?.version),
@@ -14319,6 +14324,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       // A code turn works inside the one folder the person chose (the same checks and the same folder as a Claude code turn). A chat turn keeps its empty folder.
       const codeTurn = turn.code === true;
       if (codeTurn && !workspace) return resolve({ error: offAnswer(), sessionId: mode.sessionId, model: "", bridgeRefused: true });
+      // SEC6: no Codex code turn on Windows yet; refused before anything starts.
+      if (codeTurn && codePlatform === "win32") return resolve({ error: CODEX_WIN_CODE_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
       // Windows folder mode lets a Claude code turn read and write files only. A Codex code turn runs commands, so it is not started there: the folder promise would not be the same.
       if (codeTurn && turn.filesOnly) return resolve({ error: "A Codex code turn runs commands, and this computer's folder mode only reads and writes files. Codex code turns are not available here.", sessionId: mode.sessionId, model: "", bridgeRefused: true });
       if (codeTurn) opts.beforeRecheck?.();
@@ -14931,6 +14938,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     const codeScope = codeHelper ? (turn.proj ?? workspace) : null;
     if (codeHelper) {
       if (!codeScope) return fail(offAnswer());
+      if (codePlatform === "win32") return fail(CODEX_WIN_CODE_MSG); // SEC6
       if (!folderStillGood()) return fail(CODE_FOLDER_CHANGED);
       if (turn.proj && !projectStillGood(turn.proj)) return fail(PROJECT_CHANGED);
     }

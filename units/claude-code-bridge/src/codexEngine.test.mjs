@@ -3568,10 +3568,10 @@ describe("Codex code turns (step 3c)", () => {
   });
 
   it("Windows folder mode (files only) does not start a Codex code turn", async () => {
-    // The Claude code turn there cannot run commands; the Codex one could, so it is not started.
+    // The Claude code turn there cannot run commands; the Codex one could, so it is not started (SEC6: now with the Windows sentence for every Windows code turn).
     await startBridge({ code: { platform: "win32" } });
     const r = await turn(secret, { engine: "codex", mode: "code", prompt: "x" });
-    expect(r.error.message).toContain("Codex code turns are not available here");
+    expect(r.error.message).toContain("Codex code turns are not available on Windows yet");
     expect(rpcs("thread/start")).toHaveLength(0);
   });
 
@@ -3867,5 +3867,37 @@ describe("SEC1 F7 no absolute path with a user name reaches the page in a Codex 
     const died = await turn(secret, { engine: "codex", prompt: "DIEPATH" });
     expect(died.error.message).toContain("~/.codex/config.toml");
     expect(JSON.stringify(died.error)).not.toMatch(/\/Users\/|\/home\//);
+  });
+});
+
+describe("SEC6 point 2: Codex code turns are not available on Windows yet (chat and research unchanged)", () => {
+  const WIN_MSG = "Codex code turns are not available on Windows yet, so this turn was not started. Chat on Codex works, and Claude Code can do code turns.";
+  it("a Codex code turn on win32 is refused before Codex starts, with the sentence; a Codex chat turn still runs", async () => {
+    await startBridge({ code: { platform: "win32" } });
+    await waitCodex();
+    const before = rows().filter((r) => r.event === "boot").length;
+    const r = await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
+    expect(r.error?.message).toBe(WIN_MSG);
+    expect(rows().filter((x) => x.event === "boot").length).toBe(before); // no Codex process for the turn
+    expect(rpcs("thread/start")).toHaveLength(0);
+    const chat = await turn(secret, { engine: "codex", prompt: "hello" });
+    expect(chat.error).toBeUndefined();
+    expect(rpcs("thread/start")).toHaveLength(1);
+  });
+
+  it("hello's Codex entry on win32 says codeTurns false (ready, chat and images stay true), and the self-test is not run", async () => {
+    await startBridge({ code: { platform: "win32" } });
+    const c = await waitCodex();
+    expect(c.ready).toBe(true);
+    expect(c.codeTurns).toBe(false);
+    expect(c.images).toBe(true);
+    await delay(1500);
+    expect(rpcs("thread/start")).toHaveLength(0); // the self-test starts a thread; none was started
+    expect(lines.some((l) => l.startsWith("codex self-test"))).toBe(false);
+  });
+
+  it("on darwin hello still says codeTurns true", async () => {
+    await startBridge({ code: {} });
+    expect((await waitCodex()).codeTurns).toBe(true);
   });
 });
