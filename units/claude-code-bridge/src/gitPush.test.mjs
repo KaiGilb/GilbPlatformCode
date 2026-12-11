@@ -222,19 +222,41 @@ describe("pushChildEnv: a new environment from an allowlist", () => {
     expect(env.LC_ALL).toBe("C");
   });
 
-  // Spec: Step.PushGitHub S.PushEnv — the exact config the child gets, and the token in exactly one value, as a Basic header for x-access-token.
-  it("carries exactly these config keys, with the token only in the header value", () => {
+  // Spec: Step.PushGitHub S.PushEnv, P.Sec.CredentialIsolation — on POSIX the exact config the child gets holds the token nowhere: the bridge's own helper, bound to the one origin, takes its place.
+  it("carries exactly these config keys on POSIX, with the token in no value, and the fd 3 helper for the one origin", () => {
     const env = make();
     const n = Number(env.GIT_CONFIG_COUNT);
     const pairs = Array.from({ length: n }, (_, i) => [env[`GIT_CONFIG_KEY_${i}`], env[`GIT_CONFIG_VALUE_${i}`]]);
     expect(Object.keys(env).filter((k) => /^GIT_CONFIG_(KEY|VALUE)_/.test(k))).toHaveLength(2 * n);
+    expect(pairs.map((p) => p[0])).toEqual(["credential.helper", "credential.https://github.com.helper", "core.askPass", "core.hooksPath", "http.followRedirects", "protocol.allow", "protocol.https.allow", "push.recurseSubmodules"]);
+    expect(Object.fromEntries(pairs)).toEqual({ "credential.helper": "", "credential.https://github.com.helper": B.PUSH_FD_HELPER, "core.askPass": "", "core.hooksPath": "/dev/null", "http.followRedirects": "false", "protocol.allow": "never", "protocol.https.allow": "always", "push.recurseSubmodules": "no" });
+    // (1) no environment value holds the token, in any of its forms; (2) no value names an extra header.
+    expect(Object.entries(env).filter(([, v]) => holdsCanary(String(v))).map(([k]) => k)).toEqual([]);
+    expect(Object.values(env).some((v) => /extraHeader|Authorization/i.test(String(v)))).toBe(false);
+    // The helper text has the two characters backslash and n inside printf's quotes, and no token.
+    expect(B.PUSH_FD_HELPER).toContain('printf "%s\\n"');
+    expect(B.PUSH_FD_HELPER.startsWith("!")).toBe(true);
+    // A file: remote asks for nothing, so there is no helper line for it.
+    const f = make({ remoteUrl: "file:///r/octo/demo.git" });
+    expect(Array.from({ length: Number(f.GIT_CONFIG_COUNT) }, (_, i) => f[`GIT_CONFIG_KEY_${i}`])).toEqual(["credential.helper", "core.askPass", "core.hooksPath", "http.followRedirects", "protocol.allow", "protocol.file.allow", "push.recurseSubmodules"]);
+  });
+
+  // Spec: P.Sec.CredentialIsolation — pushCredential: what the helper may read from fd 3, and when there is none.
+  it("pushCredential gives the login for https and loopback http on POSIX, and nothing for file: or win32", () => {
+    expect(B.pushCredential({ token: CANARY, remoteUrl: url, platform: "linux" })).toBe(`username=x-access-token\npassword=${CANARY}\n`);
+    expect(B.pushCredential({ token: CANARY, remoteUrl: "http://127.0.0.1:5000/octo/demo.git", platform: "darwin" })).toBe(`username=x-access-token\npassword=${CANARY}\n`);
+    expect(B.pushCredential({ token: CANARY, remoteUrl: "file:///r/octo/demo.git", platform: "linux" })).toBeUndefined();
+    expect(B.pushCredential({ token: CANARY, remoteUrl: url, platform: "win32" })).toBeUndefined();
+  });
+
+  // Spec: Step.PushGitHub S.PushEnv — win32 keeps its old shape, byte for byte: the Basic header is the first config value and the only value that holds the token.
+  it("on win32 the token is in GIT_CONFIG_VALUE_0 only, as the Basic header of the one URL", () => {
+    const env = B.pushChildEnv({ token: CANARY, remoteUrl: url, parentEnv: { Path: "C:\\x" }, home: "C:\\s\\push\\k\\home", gitDir: "C:\\s\\pushgit-1", workTree: "C:\\w", platform: "win32", nul: "C:\\s\\empty", hooksPath: "C:\\s\\no-hooks" });
+    const n = Number(env.GIT_CONFIG_COUNT);
+    const pairs = Array.from({ length: n }, (_, i) => [env[`GIT_CONFIG_KEY_${i}`], env[`GIT_CONFIG_VALUE_${i}`]]);
     expect(pairs.map((p) => p[0])).toEqual([`http.${url}.extraHeader`, "credential.helper", "core.askPass", "core.hooksPath", "http.followRedirects", "protocol.allow", "protocol.https.allow", "push.recurseSubmodules"]);
-    expect(Object.fromEntries(pairs.slice(1))).toEqual({ "credential.helper": "", "core.askPass": "", "core.hooksPath": "/dev/null", "http.followRedirects": "false", "protocol.allow": "never", "protocol.https.allow": "always", "push.recurseSubmodules": "no" });
-    const header = pairs[0][1];
-    expect(header.startsWith("Authorization: Basic ")).toBe(true);
-    expect(Buffer.from(header.slice("Authorization: Basic ".length), "base64").toString("utf8")).toBe(`x-access-token:${CANARY}`);
-    const withToken = Object.entries(env).filter(([, v]) => holdsCanary(String(v))).map(([k]) => k);
-    expect(withToken).toEqual(["GIT_CONFIG_VALUE_0"]);
+    expect(pairs[0][1]).toBe(`Authorization: Basic ${CANARY_B64}`);
+    expect(Object.entries(env).filter(([, v]) => holdsCanary(String(v))).map(([k]) => k)).toEqual(["GIT_CONFIG_VALUE_0"]);
     // Not even the plain token: only its base64 inside the header.
     expect(Object.values(env).some((v) => String(v).includes(CANARY))).toBe(false);
   });
@@ -894,8 +916,10 @@ describe("pushOnce with real git and a local bare repo as the remote", () => {
     // 1. argv, working directory and program of every git that ran.
     expect(fx.calls.length).toBe(3);
     for (const c of fx.calls) expect(holdsCanary([c.bin, c.cwd, ...c.args].join("\n"))).toBe(false);
-    // 2. the environment: exactly one value.
-    for (const c of fx.calls) expect(Object.entries(c.env).filter(([, v]) => holdsCanary(String(v))).map(([k]) => k)).toEqual(["GIT_CONFIG_VALUE_0"]);
+    // 2. the environment: no value (POSIX, where the token goes through fd 3); on win32 exactly GIT_CONFIG_VALUE_0.
+    for (const c of fx.calls) expect(Object.entries(c.env).filter(([, v]) => holdsCanary(String(v))).map(([k]) => k)).toEqual(win ? ["GIT_CONFIG_VALUE_0"] : []);
+    // 2b. a file: remote asks for no login, so there is nothing for fd 3 either (the https and http remotes are covered in gitPushHttp.test.mjs).
+    for (const c of fx.calls) expect(c.credential).toBeUndefined();
     // 3. every returned string.
     for (const r of results) expect(holdsCanary(JSON.stringify(r)), JSON.stringify(r)).toBe(false);
     // 4. every file of the project's .git (its config among them), of the bridge's private folder (queue and log among them) and of the remote.
@@ -939,6 +963,47 @@ describe("pushOnce with real git and a local bare repo as the remote", () => {
     const none = await B.runPushGit({ bin: path.join(os.tmpdir(), "no-such-git-here"), args: [], env: process.env, cwd: os.tmpdir(), timeoutMs: 5000 });
     expect(none).toMatchObject({ code: null, timedOut: false, error: "ENOENT" });
     expect(B.classifyPush(none)).toEqual({ kind: "error", code: "unknown", retry: false });
+  });
+});
+
+// Spec: Step.TokenOutOfEnv — runPushGit with a credential: fd 3 is a private socketpair; a program that never reads it, one that cannot start and one that outlives its limit all end cleanly.
+describe.skipIf(win)("runPushGit with a credential on fd 3", () => {
+  const CRED = `username=x-access-token\npassword=${CANARY}\n`;
+  const base = { env: process.env, cwd: os.tmpdir() };
+  it("hands the credential to the program on fd 3, and not in its environment or arguments", async () => {
+    const code = "const fs=require('node:fs');process.stdout.write(JSON.stringify({fd3:fs.readFileSync(3,'utf8'),env:JSON.stringify(process.env),argv:process.argv.join(' ')}))";
+    const r = await B.runPushGit({ ...base, bin: process.execPath, args: ["-e", code], timeoutMs: 10000, credential: CRED });
+    expect(r).toMatchObject({ code: 0, timedOut: false });
+    const got = JSON.parse(r.stdout);
+    expect(got.fd3).toBe(CRED);
+    expect(holdsCanary(got.env) || holdsCanary(got.argv)).toBe(false);
+  });
+  it("a program that never reads fd 3 and exits at once ends normally (no EPIPE crash)", async () => {
+    const errors = [];
+    const onErr = (e) => errors.push(e);
+    process.on("uncaughtException", onErr);
+    process.on("unhandledRejection", onErr);
+    try {
+      // A big credential, so the write cannot all sit in the socket's buffer before the program is gone.
+      for (const credential of [CRED, `${CRED}${"x".repeat(1024 * 1024)}`]) {
+        const r = await B.runPushGit({ ...base, bin: process.execPath, args: ["-e", "process.exit(0)"], timeoutMs: 10000, credential });
+        expect(r).toMatchObject({ code: 0, timedOut: false });
+      }
+      await new Promise((res) => setTimeout(res, 200));
+      expect(errors).toEqual([]);
+    } finally {
+      process.off("uncaughtException", onErr);
+      process.off("unhandledRejection", onErr);
+    }
+  });
+  it("a program that cannot start says so with its error code", async () => {
+    const r = await B.runPushGit({ ...base, bin: path.join(os.tmpdir(), "no-such-git-here"), args: [], timeoutMs: 5000, credential: CRED });
+    expect(r).toMatchObject({ code: null, timedOut: false });
+    expect(r.error).toBe("ENOENT");
+  });
+  it("a program that outlives the limit ends as timedOut", async () => {
+    const r = await B.runPushGit({ ...base, bin: process.execPath, args: ["-e", "setInterval(()=>{},1000)"], timeoutMs: 700, credential: CRED });
+    expect(r.timedOut).toBe(true);
   });
 });
 

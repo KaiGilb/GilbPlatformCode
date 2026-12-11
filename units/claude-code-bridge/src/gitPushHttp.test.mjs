@@ -13,6 +13,7 @@
  * The one skip in this file: the whole group is skipped when this computer's git has no `git http-backend` (it cannot be a server without it).
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -170,15 +171,22 @@ describe("the address rule is not widened by the http test seam", () => {
     expect(pairs["protocol.http.allow"]).toBe("always");
     expect(pairs["protocol.allow"]).toBe("never");
     expect(pairs["http.followRedirects"]).toBe("false");
-    // The token is in the one header, bound to this one URL.
-    expect(Object.keys(pairs).filter((k) => k.startsWith("http.http://"))).toEqual([`http.${url}.extraHeader`]);
+    // On POSIX the token is in no config value: no header, and a helper of the bridge's own for this one origin only.
+    expect(Object.keys(pairs).filter((k) => k.startsWith("http.http://"))).toEqual([]);
+    expect(Object.keys(pairs).filter((k) => k.startsWith("credential.http://"))).toEqual(["credential.http://127.0.0.1:5000.helper"]);
+    expect(pairs["credential.http://127.0.0.1:5000.helper"]).toBe(B.PUSH_FD_HELPER);
+    expect(Object.values(pairs).some((v) => v.includes(cfg.token))).toBe(false);
+    // Windows keeps the header as it was: the token is in the one header, bound to this one URL.
+    const wpairs = B.pushChildConfig({ ...cfg, allowLoopbackHttp: true, platform: "win32" });
+    expect(wpairs[0][0]).toBe(`http.${url}.extraHeader`);
+    expect(wpairs.filter(([k]) => k.startsWith("credential.http://"))).toEqual([]);
   });
 });
 
 describe.skipIf(gitHttpBackendMissing())("a push over http to a mock GitHub (MOCK: see the head of this file)", () => {
   // Spec: Step.PushGitHub.4b3.P5 — the server saw the Basic header with the token; the push went through a real http transport to a real bare repository; and the token string is in
   // no argv, no remote URL, no .git/config, no file of the push folders (looked at WHILE the push runs, from the server's own handler), no event, answer or log line; it is in the git
-  // child's environment value GIT_CONFIG_VALUE_0 only (positive control).
+  // child's environment at all (POSIX): git gets it through its credential helper from file descriptor 3, after a first request that carries no login (win32: GIT_CONFIG_VALUE_0 only).
   it("the server sees the Basic header; the token is nowhere else", async () => {
     const T = token("CANARY5");
     const remote = await startRemote(T, () => scan());
@@ -197,15 +205,16 @@ describe.skipIf(gitHttpBackendMissing())("a push over http to a mock GitHub (MOC
     expect(g.remoteMain()).toBe(saved.commit);
     expect(fsckOk(remote.bare)).toBe(true);
     expect(await g.status()).toMatchObject({ state: "pushed", pushedHead: saved.commit });
-    // --- The server saw the header, on every request, and let every one through ---
-    expect(mock.seen.length).toBeGreaterThanOrEqual(2);
-    for (const r of mock.seen) {
+    // --- The server saw no login on the first request (git asks without one), said 401, and then saw the Basic header on every later request and let each through ---
+    expect(mock.seen.length).toBeGreaterThanOrEqual(3);
+    expect(mock.seen[0]).toMatchObject({ authorization: null, status: 401 });
+    for (const r of mock.seen.slice(1)) {
       expect(r.authorization).toBe(basic(T));
       expect(r.status).toBe(200);
     }
     expect(mock.seen.some((r) => r.method === "POST" && /git-receive-pack$/.test(r.url))).toBe(true);
-    expect(Buffer.from(mock.seen[0].authorization.slice("Basic ".length), "base64").toString("utf8")).toBe(`x-access-token:${T}`);
-    // --- The token is nowhere but the one environment value ---
+    expect(Buffer.from(mock.seen[1].authorization.slice("Basic ".length), "base64").toString("utf8")).toBe(`x-access-token:${T}`);
+    // --- The token is in no environment value and no argument; it is only in what fd 3 was given ---
     expect(g.calls).toHaveLength(1);
     const c = g.calls[0];
     const argv = [c.bin, ...c.args, c.cwd];
@@ -213,8 +222,10 @@ describe.skipIf(gitHttpBackendMissing())("a push over http to a mock GitHub (MOC
     const url = c.args.find((a) => a.startsWith("http://"));
     expect(url).toBe(`${mock.url}/octo/demo.git`);
     expect(holds(url, T)).toBe(false);
-    expect(Object.entries(c.env).filter(([, v]) => typeof v === "string" && holds(v, T)).map(([k]) => k)).toEqual(["GIT_CONFIG_VALUE_0"]);
-    expect(c.env.GIT_CONFIG_VALUE_0).toBe(`Authorization: ${basic(T)}`);
+    expect(Object.entries(c.env).filter(([, v]) => typeof v === "string" && holds(v, T)).map(([k]) => k)).toEqual([]);
+    expect(Object.keys(c.env).filter((k) => /^GIT_CONFIG_(KEY|VALUE)_/.test(k)).some((k) => /extraHeader|Authorization/i.test(c.env[k]))).toBe(false);
+    // Positive control: the token did reach git, through the credential the call carries.
+    expect(c.credential).toBe(`username=x-access-token\npassword=${T}\n`);
     expect(holds(fs.readFileSync(path.join(g.projPath, ".git", "config"), "utf8"), T)).toBe(false);
     // The server's handler looked at the files while git ran: the push's own folder was there, and the token was in none of the files.
     expect(scans.length).toBeGreaterThanOrEqual(2);
@@ -225,7 +236,7 @@ describe.skipIf(gitHttpBackendMissing())("a push over http to a mock GitHub (MOC
     for (const e of t.events) expect(holds(JSON.stringify(e), T)).toBe(false);
     for (const a of g.answers) expect(holds(a, T)).toBe(false);
     for (const l of g.logs) expect(holds(l, T)).toBe(false);
-    console.log(`[http remote] MOCK: ${mock.seen.length} requests all with the Basic header; ${scans.length} looks at ${scans[0].files}+ files during the push (${scans.filter((s) => s.pushgit > 0).length} with a pushgit folder): 0 hits`);
+    console.log(`[http remote] MOCK: ${mock.seen.length} requests (the first without a login, the rest with the Basic header); ${scans.length} looks at ${scans[0].files}+ files during the push (${scans.filter((s) => s.pushgit > 0).length} with a pushgit folder): 0 hits`);
   });
 
   // Spec: Step.PushGitHub.4b3.P5 — a wrong token: the server answers 401, the bridge reads it as class "auth", drops the token, and asks the page for exactly ONE new token; the
@@ -242,7 +253,8 @@ describe.skipIf(gitHttpBackendMissing())("a push over http to a mock GitHub (MOC
     expect(t.of("git_push_error")[0]).toMatchObject({ sha: saved.commit, reason: "auth", retry: true });
     await vi.waitFor(() => expect(t.of("git_push_token_request")).toEqual([{ project: "app" }]), { timeout: 30000, interval: 20 });
     // The server saw the wrong header once and said 401; nothing reached the repository.
-    expect(mock.seen.map((r) => [r.authorization, r.status])).toEqual([[basic(WRONG), 401]]);
+    // (git first asks without a login, then sends the wrong one once.)
+    expect(mock.seen.map((r) => [r.authorization, r.status])).toEqual([[null, 401], [basic(WRONG), 401]]);
     expect(g.remoteMain()).toBeNull();
     expect(await g.status()).toMatchObject({ state: "queued", tokenHeld: false, needsToken: true, error: null });
     // The class is read from the words of a real git over http: the log row says "auth".
@@ -278,8 +290,156 @@ describe.skipIf(gitHttpBackendMissing())("a push over http to a mock GitHub (MOC
     await t.until("git_push_error", 2);
     expect(t.of("git_push_error")[1]).toMatchObject({ reason: "auth", retry: false });
     expect(await g.status()).toMatchObject({ state: "stopped", reason: "auth" });
-    expect(mock.seen.map((r) => r.status)).toEqual([401, 401]);
+    expect(mock.seen.map((r) => r.status)).toEqual([401, 401, 401, 401]);
+    expect(mock.seen.filter((r) => r.authorization === null)).toHaveLength(2);
     expect(t.of("git_push_token_request")).toHaveLength(1);
     expect(g.remoteMain()).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+// P.Sec.CredentialIsolation, Step.TokenOutOfEnv (batch 1): the push token goes to git through file descriptor 3 and a credential helper of the bridge's own, not through the environment.
+// These run real git (pushOnce and runPushGit) over the loopback http server (MOCK as at the head of this file). POSIX only: win32 keeps the header (see pushChildEnv).
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+describe.skipIf(win || gitHttpBackendMissing())("the push token goes through fd 3 and a credential helper (real git, loopback http MOCK)", () => {
+  const NOON = Date.UTC(2026, 11, 5, 12, 0, 0);
+  const day = "2026-12-05";
+  const servers = [];
+  afterEach(async () => {
+    for (const sv of servers.splice(0)) await new Promise((r) => sv.close(r));
+  });
+  /** A project with one commit, and the bridge's private folder. */
+  const project = () => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "push-fd3-")));
+    extra.push(root);
+    const folder = path.join(root, "proj");
+    fs.mkdirSync(folder);
+    plainGit(folder, ["init", "-q", "-b", "main"]);
+    const commit = (name) => {
+      fs.writeFileSync(path.join(folder, name), name + "\n");
+      plainGit(folder, ["add", name]);
+      plainGit(folder, ["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", `add ${name}`]);
+      return plainGit(folder, ["rev-parse", "HEAD"]).trim();
+    };
+    return { root, folder, priv: path.join(root, "priv"), commit };
+  };
+  /** One pushOnce through the real runner; every call and its end are written down. */
+  const push = (pj, T, sha, base, opts = {}) => {
+    const calls = [];
+    const ends = [];
+    const p = B.pushOnce({ folder: pj.folder, sha, repo: REPO, token: T, privateDir: pj.priv, now: () => NOON, remoteHttpBase: base, env: process.env, timeoutMs: 15000, run: async (c) => { calls.push(c); const e = await B.runPushGit(c); ends.push(e); return e; }, ...opts });
+    return { p, calls, ends };
+  };
+  /** A server of our own that answers every request the same way, and writes down the Authorization header of each. */
+  const fixed = async (status, headers = {}) => {
+    const seen = [];
+    const sv = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        seen.push(typeof req.headers.authorization === "string" ? req.headers.authorization : null);
+        res.writeHead(status, { "content-type": "text/plain", ...headers });
+        res.end(`${status} fixed\n`);
+      });
+    });
+    servers.push(sv);
+    await new Promise((r) => sv.listen(0, "127.0.0.1", r));
+    return { base: `http://127.0.0.1:${sv.address().port}`, seen };
+  };
+
+  // Spec: Step.TokenOutOfEnv — a push through the loopback server works with no login in the first request and the Basic header in a later one; the ref is there; no env value holds the token.
+  it("a push goes through: the first request has no login, a later one has the Basic header, and the ref is there", async () => {
+    const T = token("FD3A");
+    const remote = await startRemote(T);
+    const pj = project();
+    const sha = pj.commit("a.txt");
+    const r = push(pj, T, sha, mock.url);
+    expect(await r.p).toMatchObject({ pushed: true, branch: "main", tries: 1 });
+    expect(mock.seen[0]).toMatchObject({ authorization: null, status: 401 });
+    expect(mock.seen.slice(1).length).toBeGreaterThanOrEqual(1);
+    expect(mock.seen.slice(1).every((x) => x.authorization === basic(T) && x.status === 200)).toBe(true);
+    expect(plainGit(remote.bare, ["rev-parse", "refs/heads/main"]).trim()).toBe(sha);
+    expect(fsckOk(remote.bare)).toBe(true);
+    for (const c of r.calls) {
+      expect(Object.values(c.env).some((v) => typeof v === "string" && holds(v, T))).toBe(false);
+      expect(holds([c.bin, ...c.args, c.cwd].join("\n"), T)).toBe(false);
+      expect(c.credential).toBe(`username=x-access-token\npassword=${T}\n`);
+    }
+  });
+
+  // Spec: Step.TokenOutOfEnv — a wrong token: class auth, quick, no prompt, and the words do not hold the token.
+  it("a wrong token is class auth in well under 20 s, with no prompt and no token in the detail", async () => {
+    const RIGHT = token("FD3R");
+    const WRONG = token("FD3W");
+    await startRemote(RIGHT);
+    const pj = project();
+    const sha = pj.commit("a.txt");
+    const t0 = Date.now();
+    const r = push(pj, WRONG, sha, mock.url);
+    const res = await r.p;
+    expect(Date.now() - t0).toBeLessThan(20000);
+    expect(res).toMatchObject({ pushed: false, code: "auth", retry: false });
+    expect(holds(res.detail, WRONG)).toBe(false);
+    expect(r.ends[0].timedOut).toBe(false);
+    expect(r.ends[0].stderr).not.toMatch(/Username for|Password for/);
+    expect(mock.seen.some((x) => x.authorization === basic(WRONG) && x.status === 401)).toBe(true);
+  });
+
+  // Spec: Step.TokenOutOfEnv — a server that says 401 for ever to everything does not hang the push.
+  it("a server that answers 401 for ever ends the push as auth, and does not hang", async () => {
+    const sv = await fixed(401, { "www-authenticate": 'Basic realm="never"' });
+    const pj = project();
+    const sha = pj.commit("a.txt");
+    const T = token("FD3F");
+    const t0 = Date.now();
+    const res = await push(pj, T, sha, sv.base).p;
+    expect(Date.now() - t0).toBeLessThan(20000);
+    expect(res).toMatchObject({ pushed: false, code: "auth" });
+    expect(holds(res.detail, T)).toBe(false);
+    // git asked once without a login and once with it; it did not go on asking.
+    expect(sv.seen.length).toBeLessThanOrEqual(4);
+    expect(sv.seen.filter((a) => a !== null).every((a) => a === basic(T))).toBe(true);
+  });
+
+  // Spec: Step.TokenOutOfEnv — a 404 before any login: git never reads fd 3 (it ends at once), the class is link-broken, and the bridge gets no error from the closed socket.
+  it("a 404 before any login is link-broken, and fd 3 raises no unhandled error", async () => {
+    const sv = await fixed(404);
+    const pj = project();
+    const sha = pj.commit("a.txt");
+    const T = token("FD3N");
+    const errors = [];
+    const onErr = (e) => errors.push(e);
+    process.on("uncaughtException", onErr);
+    process.on("unhandledRejection", onErr);
+    try {
+      const res = await push(pj, T, sha, sv.base).p;
+      await new Promise((r) => setTimeout(r, 300));
+      expect(res).toMatchObject({ pushed: false, code: "link-broken", retry: false });
+      expect(holds(res.detail, T)).toBe(false);
+      expect(sv.seen).toEqual([null]);
+      expect(errors).toEqual([]);
+    } finally {
+      process.off("uncaughtException", onErr);
+      process.off("unhandledRejection", onErr);
+    }
+  });
+
+  // Spec: Step.TokenOutOfEnv — main holds other history, so the sync branch is tried: that second git gets its own credential and it succeeds.
+  it("main is non-fast-forward: the sync branch is tried, and its git gets its own credential", async () => {
+    const T = token("FD3S");
+    const remote = await startRemote(T);
+    const other = project();
+    const otherSha = other.commit("other.txt");
+    // Put other history on the remote's main (a push from elsewhere, through the same server).
+    expect(await push(other, T, otherSha, mock.url).p).toMatchObject({ pushed: true, branch: "main" });
+    const pj = project();
+    const sha = pj.commit("mine.txt");
+    const r = push(pj, T, sha, mock.url);
+    expect(await r.p).toMatchObject({ pushed: true, branch: `gilb/sync-${day}`, tries: 2 });
+    expect(r.calls).toHaveLength(2);
+    expect(r.calls[0].credential).toBe(`username=x-access-token\npassword=${T}\n`);
+    expect(r.calls[1].credential).toBe(r.calls[0].credential);
+    expect(plainGit(remote.bare, ["rev-parse", `refs/heads/gilb/sync-${day}`]).trim()).toBe(sha);
+    expect(plainGit(remote.bare, ["rev-parse", "refs/heads/main"]).trim()).toBe(otherSha);
+    for (const c of r.calls) expect(Object.values(c.env).some((v) => typeof v === "string" && holds(v, T))).toBe(false);
   });
 });
