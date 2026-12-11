@@ -3132,7 +3132,8 @@ describe("Codex code turns (step 3c)", () => {
 
   it("E7: a Codex nested hand-off turn ends with the depth sentence once, in both instruction modes; main turns, the coder helper and Claude's nested turn do not carry it", async () => {
     const count = (t) => t.split(CODEX_AGENT_DEPTH_SENTENCE).length - 1;
-    expect(CODEX_AGENT_DEPTH_SENTENCE).toBe("Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.");
+    expect(CODEX_AGENT_DEPTH_SENTENCE).toContain("Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty.");
+    expect(CODEX_AGENT_DEPTH_SENTENCE).toBe("Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.");
     for (const opts of [DEFAULT_OPTS, { codexInstructions: "base" }]) {
       const key = opts.codexInstructions === "base" ? "baseInstructions" : "developerInstructions";
       await startBridge({ code: {}, opts });
