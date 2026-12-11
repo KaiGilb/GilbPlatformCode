@@ -61,7 +61,10 @@ async function readProcesses() {
   }
   const parts = [];
   let count = 0;
+  let seenPids = 0;
   for (const pid of fs.readdirSync("/proc").filter((n) => /^\d+$/.test(n))) {
+    // These file reads are synchronous: without a turn for the event loop now and then, a loop of readings would starve every timer and the push itself (REAL: shown with a fake /proc, a setTimeout of 200 ms never fired).
+    if (++seenPids % 50 === 0) await new Promise((r) => setImmediate(r));
     let any = false;
     for (const f of ["environ", "cmdline"]) {
       try {
@@ -84,7 +87,7 @@ async function startHeld(accept, { redirectTo, hold = true } = {}) {
   plainGit(root, ["init", "-q", "--bare", "-b", "main", bare]);
   plainGit(bare, ["config", "http.receivepack", "true"]);
   const mock = await startMockGitHttpRemote({ root, token: accept });
-  const state = { seen: [], held: null, released: false };
+  const state = { seen: [], held: null, released: false, expired: false };
   let release;
   const gate = new Promise((r) => (release = r));
   state.release = () => {
@@ -101,7 +104,10 @@ async function startHeld(accept, { redirectTo, hold = true } = {}) {
       if (auth !== null && hold && state.held === null) {
         state.held = true;
         state.onHeld();
-        const t = setTimeout(state.release, HOLD_LIMIT_MS);
+        const t = setTimeout(() => {
+          state.expired = true;
+          state.release();
+        }, HOLD_LIMIT_MS);
         await gate;
         clearTimeout(t);
       }
@@ -133,6 +139,26 @@ async function startHeld(accept, { redirectTo, hold = true } = {}) {
   };
   servers.push({ close });
   return { root, bare, url, port: server.address().port, mock, state };
+}
+
+const LOGIN_WAIT_MS = 20_000;
+/** Waits until git has sent a login and the server holds it; fails with a clear message when git never does (or the push ended first) instead of waiting for ever. */
+async function untilHeld(remote, r) {
+  let timer;
+  const limit = new Promise((_, rej) => (timer = setTimeout(() => rej(new Error(`git sent no login within ${LOGIN_WAIT_MS / 1000} s, so there was nothing to hold`)), LOGIN_WAIT_MS)));
+  const ended = r.p.then((res) => {
+    throw new Error(`the push ended before git sent a login: ${JSON.stringify({ pushed: res.pushed, code: res.code })}`);
+  });
+  try {
+    await Promise.race([remote.state.heldPromise, limit, ended]);
+  } finally {
+    clearTimeout(timer);
+    ended.catch(() => {});
+  }
+}
+/** Fails (it never passes on an empty reading) when the held answer was let go by its time limit before the readings were done. */
+function expectStillHeld(remote) {
+  if (remote.state.expired) throw new Error(`the held request ran out of its ${HOLD_LIMIT_MS / 1000} s limit before the readings finished (a slow runner): the readings cannot count`);
 }
 
 /** A small server that counts what it is asked and answers 200 (the target of a redirect). */
@@ -198,7 +224,7 @@ async function fd3Of(pids) {
     return found;
   }
   const out = await new Promise((resolve, reject) => {
-    execFile("/usr/sbin/lsof", ["-a", "-p", pids.join(","), "-d", "3", "-F", "pft"], { maxBuffer: 16 * 1024 * 1024 }, (e, so) => {
+    execFile("/usr/sbin/lsof", ["-a", "-p", pids.join(","), "-d", "3", "-F", "pft"], { maxBuffer: 16 * 1024 * 1024, timeout: 20000 }, (e, so) => {
       if (e && e.code === "ENOENT") return reject(new Error("lsof is not at /usr/sbin/lsof, so fd 3 of git's processes cannot be looked at: this test cannot prove anything on macOS without it"));
       resolve(so ?? "");
     });
@@ -244,29 +270,39 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     const pj = project();
     const control = controlChild(CONTROL);
     expect(control.pid).toBeGreaterThan(0);
-    // The second sampler: readings back to back (no pause) from just before pushOnce starts until it ends.
+    // The second sampler: readings back to back (no pause, but a turn of the event loop after each) from just before pushOnce starts until it ends. It ends in every case: by the flag, 400 readings or 30 s.
     let stopSampler = false;
     const sampler = (async () => {
       const o = { readings: 0, hits: 0 };
-      while (!stopSampler) {
+      const end = Date.now() + 30_000;
+      while (!stopSampler && o.readings < 400 && Date.now() < end) {
         const rd = await readProcesses();
         o.readings++;
         o.hits += hits(rd.text, T);
+        await new Promise((res) => setImmediate(res));
       }
       return o;
     })();
-    const r = push(pj, T, remote.url);
-    await remote.state.heldPromise;
-    await vi.waitFor(() => expect(r.calls).toHaveLength(1));
-    const pushgit = path.basename(r.calls[0].env.GIT_DIR);
-    expect(pushgit).toMatch(/^pushgit-\d+-[0-9a-f]{12}$/);
-    // The control child must be running before the first reading.
-    await new Promise((res) => setTimeout(res, 100));
-    const w = await watch(T, CONTROL, pushgit);
-    remote.state.release();
-    const res = await r.p;
-    stopSampler = true;
-    const sampled = await sampler;
+    let res;
+    let w;
+    let sampled;
+    try {
+      const r = push(pj, T, remote.url);
+      await untilHeld(remote, r);
+      await vi.waitFor(() => expect(r.calls).toHaveLength(1));
+      const pushgit = path.basename(r.calls[0].env.GIT_DIR);
+      expect(pushgit).toMatch(/^pushgit-\d+-[0-9a-f]{12}$/);
+      // The control child must be running before the first reading.
+      await new Promise((res2) => setTimeout(res2, 100));
+      w = await watch(T, CONTROL, pushgit);
+      expectStillHeld(remote);
+      remote.state.release();
+      res = await r.p;
+    } finally {
+      stopSampler = true;
+      remote.state.release();
+      sampled = await sampler;
+    }
     console.log(`[exposure A1 sampler] ${sampled.readings} back-to-back readings from before pushOnce until it ended, token hits ${sampled.hits}`);
     expect(sampled.readings).toBeGreaterThanOrEqual(5);
     expect(sampled.hits).toBe(0);
@@ -301,10 +337,11 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     const calls = [];
     const p = B.runPushGit({ bin: "git", args: ["push", "--porcelain", "--no-verify", url, `${pj.sha}:refs/heads/main`], env, cwd: dir, timeoutMs: 30000 });
     calls.push(p);
-    await remote.state.heldPromise;
+    await untilHeld(remote, { p });
     await new Promise((res) => setTimeout(res, 100));
     // The old child has no pushgit- folder; its git dir is the project's, named by the project folder.
     const w = await watch(T, CONTROL, path.basename(pj.folder));
+    expectStillHeld(remote);
     remote.state.release();
     const end = await p;
     console.log(`[exposure A2] old shape: ${w.readings} readings, token hits ${w.hits} (must be >= 1), control found in ${w.controlFound}/${w.readings}`);
@@ -372,7 +409,7 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     const remote = await startHeld(T);
     const pj = project();
     const r = push(pj, T, remote.url);
-    await remote.state.heldPromise;
+    await untilHeld(remote, r);
     await vi.waitFor(() => expect(r.calls).toHaveLength(1));
     const pushgit = path.basename(r.calls[0].env.GIT_DIR);
     // The processes of this push: those that have its private folder name in their environment (as the watcher finds the git chain).
@@ -392,10 +429,19 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
         let se = "";
         k.stdout.on("data", (d) => (so += d));
         k.stderr.on("data", (d) => (se += d));
-        k.on("close", (code) => resolve({ code, so, se }));
+        // Bounded: a descriptor that blocks (a fifo) would wait for ever, and a block counts as a failure.
+        const t = setTimeout(() => {
+          k.kill("SIGKILL");
+          resolve({ code: null, so, se, timedOut: true });
+        }, 5000);
+        k.on("close", (code) => {
+          clearTimeout(t);
+          resolve({ code, so, se, timedOut: false });
+        });
       });
     for (const cmd of ["cat <&3", "cat /dev/fd/3"]) {
       const out = await shell(cmd);
+      expect(out.timedOut, `${cmd} blocked for 5 s`).toBe(false);
       expect(out.code, cmd).not.toBe(0);
       expect(out.se, cmd).toMatch(/Bad file descriptor|No such|Not a directory|Operation not|denied/i);
       expect(out.so, cmd).toBe("");
@@ -404,10 +450,12 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     if (process.platform === "linux") {
       for (const f of fd3) {
         const out = await shell(`cat /proc/${f.pid}/fd/3`);
+        expect(out.timedOut, `cat /proc/${f.pid}/fd/3 blocked for 5 s`).toBe(false);
         expect(out.code, `pid ${f.pid}`).not.toBe(0);
         expect(out.so).toBe("");
       }
     }
+    expectStillHeld(remote);
     remote.state.release();
     expect(await r.p).toMatchObject({ pushed: true });
   });
