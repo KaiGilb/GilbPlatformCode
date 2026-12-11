@@ -31,6 +31,8 @@ const forms = (t) => [t, b64(`x-access-token:${t}`), b64(t), encodeURIComponent(
 const hits = (text, t) => forms(t).filter((f) => text.includes(f)).length;
 const basic = (t) => `Basic ${b64(`x-access-token:${t}`)}`;
 const HOLD_LIMIT_MS = 10_000;
+/** The tests of the group that ran to their last line in this run (see the last test of the file). */
+const ran = new Set();
 
 const dirs = [];
 const servers = [];
@@ -315,6 +317,7 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     expect(remote.state.seen.filter((a) => a !== null).every((a) => a === basic(T))).toBe(true);
     expect(remote.state.seen.some((a) => a === basic(T))).toBe(true);
     expect(plainGit(remote.bare, ["rev-parse", "refs/heads/main"]).trim()).toBe(pj.sha);
+    ran.add("A1"); // the very last statement: only a test that reached its end says it ran
   });
 
   // Spec: P.Sec.CredentialIsolation — the same watcher DOES find the token in the old shape (the header in GIT_CONFIG_VALUE_0), so a green A1 means something.
@@ -349,6 +352,7 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     expect(w.controlFound).toBe(w.readings);
     expect(end.code).toBe(0);
     expect(remote.state.seen.some((a) => a === basic(T))).toBe(true);
+    ran.add("A2"); // the very last statement: only a test that reached its end says it ran
   });
 
   // Spec: P.Sec.CredentialIsolation, RuleOneHelper — no credential helper of the project, of the bridge's own environment or of the person's home is ever run.
@@ -458,6 +462,7 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     expectStillHeld(remote);
     remote.state.release();
     expect(await r.p).toMatchObject({ pushed: true });
+    ran.add("A5"); // the very last statement: only a test that reached its end says it ran
   });
 
   // Spec: P.Sec.CredentialIsolation — a redirect after the login goes nowhere: the second server is not asked at all.
@@ -494,6 +499,7 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     expect(res).toMatchObject({ pushed: true, branch: "main" });
     expect(fs.readdirSync(marks)).toEqual([]);
     expect(remote.state.seen.some((a) => a === basic(T))).toBe(true);
+    ran.add("A7"); // the very last statement: only a test that reached its end says it ran
   });
 
   // Spec: P.Sec.CredentialIsolation, RuleOneOrigin — the helper is bound to the one origin: a url rewrite planted in the private config sends git to another server, which never gets the login.
@@ -519,5 +525,16 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     expect(hits(res.detail ?? "", T)).toBe(0);
     // And the first server was never asked.
     expect(remote.state.seen).toEqual([]);
+    ran.add("A8"); // the very last statement: only a test that reached its end says it ran
   });
+});
+
+// Spec: P.Sec.CredentialIsolation — a skipped exposure test must not look green. CI prints only PASS, and a skip reads as PASS, so on CI these two say it out loud.
+it.skipIf(win)("on CI this runner has git http-backend, so the exposure tests are not skipped", () => {
+  if (!process.env.CI) return;
+  expect(gitHttpBackendMissing(), "This runner has no git http-backend, so the exposure tests were skipped and prove nothing.").toBe(false);
+});
+
+it.skipIf(win || !process.env.CI)("on CI A1, A2, A5, A7 and A8 each ran to their last line in this run", () => {
+  expect([...ran].sort()).toEqual(["A1", "A2", "A5", "A7", "A8"]);
 });
