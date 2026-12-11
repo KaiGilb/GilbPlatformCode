@@ -264,7 +264,7 @@ process.stdin.on("end", async () => {
       (await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) })).json();
     await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fake", version: "0" } }, 1);
     await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
-    for (const [name, args] of [["read_record", { id: "rec/one" }], ["read_record", { id: "rec/two" }], ["list_records", { type: "t:Thing", q: "alpha" }]]) {
+    for (const [name, args] of [["read_record", { entity: "rec/one" }], ["read_record", { entity: "rec/two", parts: false, partsOffset: 3 }], ["list_records", { type: "t:Thing", q: "alpha" }]]) {
       const call = await rpc("tools/call", { name, arguments: args }, 3);
       text = `tool said: ${call.result.content[0].text}`;
     }

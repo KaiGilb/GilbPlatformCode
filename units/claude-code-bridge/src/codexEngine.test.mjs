@@ -3246,7 +3246,7 @@ describe("Codex code turns (step 3c)", () => {
         const file = path.join(dir, `${child.turnId}.txt`);
         await until(() => fs.existsSync(file) && fs.readFileSync(file, "utf8").includes("--- reads ---"));
         const text = fs.readFileSync(file, "utf8");
-        expect(text.slice(text.indexOf("--- reads ---"))).toBe("--- reads ---\nrec/one\nrec/two\nlist t:Thing alpha\n");
+        expect(text.slice(text.indexOf("--- reads ---"))).toBe("--- reads ---\nrec/one\nrec/two parts=false from=3\nlist t:Thing alpha\n");
         expect(text).not.toContain("SECRET-RESULT");
         expect(fs.statSync(file).mode & 0o777).toBe(0o600);
         await answerCall(parent, call, "ROLE-ANSWER");
@@ -3258,9 +3258,13 @@ describe("Codex code turns (step 3c)", () => {
   });
 
   it("E9: diagReadLine reads only the address of read_record and the type and q of list_records, sanitised", () => {
-    expect(diagReadLine("read_record", { id: "a/b\n\u0001c" })).toBe("a/bc");
+    expect(diagReadLine("read_record", { entity: "a/b\n\u0001c" })).toBe("a/bc");
     expect(diagReadLine("read_record", {})).toBe("-");
-    expect(diagReadLine("read_record", JSON.stringify({ id: "x".repeat(400) }))).toBe("x".repeat(300));
+    expect(diagReadLine("read_record", { entity: "e/1", id: "old" })).toBe("e/1");
+    expect(diagReadLine("read_record", { id: "only/id" })).toBe("only/id");
+    expect(diagReadLine("read_record", { entity: "e/1", parts: false, partsOffset: 3 })).toBe("e/1 parts=false from=3");
+    expect(diagReadLine("read_record", { entity: "e/1", parts: true })).toBe("e/1");
+    expect(diagReadLine("read_record", JSON.stringify({ entity: "x".repeat(400) }))).toBe("x".repeat(300));
     expect(diagReadLine("list_records", { type: "t:A", q: "hi", other: "no" })).toBe("list t:A hi");
     expect(diagReadLine("list_records", {})).toBe("list - -");
     expect(diagReadLine("run_named_role", { task: "x" })).toBeUndefined();

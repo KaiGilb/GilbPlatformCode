@@ -512,7 +512,7 @@ async function runScenario(prompt, threadId, turnId) {
   // READSEQ: two read_record calls and one list_records call, in order (S-E9's reads section).
   if (prompt.includes("READSEQ") && thread?.gilbUrl) {
     let text = "";
-    for (const [name, args] of [["read_record", { id: "rec/one" }], ["read_record", { id: "rec/two" }], ["list_records", { type: "t:Thing", q: "alpha" }]]) {
+    for (const [name, args] of [["read_record", { entity: "rec/one" }], ["read_record", { entity: "rec/two", parts: false, partsOffset: 3 }], ["list_records", { type: "t:Thing", q: "alpha" }]]) {
       const res = await fetch(thread.gilbUrl, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } }) });
       text = (await res.json())?.result?.content?.[0]?.text ?? "no text";
     }

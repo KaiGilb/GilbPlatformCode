@@ -17543,8 +17543,11 @@ export function diagReadLine(name, args) {
             o = parsed;
     }
     catch { /* no arguments */ }
-    if (name === "read_record")
-        return one(o.id);
+    if (name === "read_record") {
+        const addr = one(typeof o.entity === "string" && o.entity ? o.entity : o.id);
+        const extra = `${o.parts === false ? " parts=false" : ""}${typeof o.partsOffset === "number" && Number.isFinite(o.partsOffset) ? ` from=${Math.trunc(o.partsOffset)}` : ""}`;
+        return `${addr}${extra}`.slice(0, 300);
+    }
     if (name === "list_records")
         return `list ${one(o.type)} ${one(o.q)}`.slice(0, 300);
     return undefined;
