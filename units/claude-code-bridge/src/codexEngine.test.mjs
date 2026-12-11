@@ -35,6 +35,7 @@ import {
   CODEX_OPENAI_BASE_URL,
   CODEX_CHAT_SENTENCE,
   CODEX_CODE_SENTENCE,
+  CODEX_MAIN_HANDOFF_SENTENCE,
   CODEX_BUILTIN_MCP_TOOLS,
   CODEX_EFFORTS,
   CODEX_SUPPORTED_LINE,
@@ -415,7 +416,7 @@ describe("a Codex chat turn", () => {
     expect(p.approvalPolicy).toBe("never");
     expect(p.sandbox).toBe("read-only");
     expect(p.ephemeral).toBe(false);
-    expect(p.baseInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect(p.baseInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     expect("developerInstructions" in p).toBe(false);
     expect(p.config.web_search).toBe(CODEX_CHAT_CONFIG.web_search);
     expect(p.config.mcp_servers.PersonServer).toEqual({ enabled: false });
@@ -2627,12 +2628,12 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
     const code = rpcs("thread/start").at(-1).params.baseInstructions;
-    expect(code).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE}`);
+    expect(code).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     expect(code).toContain("ONLY inside the chosen folder");
     expect(code).not.toContain("Use only the gilb tools");
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
     const chat = rpcs("thread/start").at(-1).params.baseInstructions;
-    expect(chat).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect(chat).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     expect(chat).toContain("Use only the gilb tools");
     expect(chat).not.toContain("ONLY inside the chosen folder");
   });
@@ -2896,14 +2897,14 @@ describe("Codex code turns (step 3c)", () => {
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
     const starts = rpcs("thread/start").map((r) => r.params);
     const texts = starts.map((p) => p.baseInstructions);
-    expect(texts[0]).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE}`);
-    expect(texts[1]).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect(texts[0]).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+    expect(texts[1]).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     for (const p of starts) expect("developerInstructions" in p).toBe(false);
     // A resumed Codex thread carries the same text on thread/resume.
     const first = await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "first" });
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "second", sessionId: first.message.sessionId });
     const resumed = rpcs("thread/resume").at(-1).params;
-    expect(resumed.baseInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect(resumed.baseInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     expect("developerInstructions" in resumed).toBe(false);
   });
 
@@ -2936,12 +2937,12 @@ describe("Codex code turns (step 3c)", () => {
     await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
     const starts = rpcs("thread/start").map((r) => r.params);
-    expect(starts.map((p) => p.developerInstructions)).toEqual([`You are the agent.\n\n${CODEX_CODE_SENTENCE}`, `You are the agent.\n\n${CODEX_CHAT_SENTENCE}`]);
+    expect(starts.map((p) => p.developerInstructions)).toEqual([`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`, `You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`]);
     for (const p of starts) expect("baseInstructions" in p).toBe(false);
     const first = await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "first" });
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "second", sessionId: first.message.sessionId });
     const resumed = rpcs("thread/resume").at(-1).params;
-    expect(resumed.developerInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect(resumed.developerInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     expect("baseInstructions" in resumed).toBe(false);
   });
 
@@ -2949,12 +2950,12 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {}, opts: { codexInstructions: "base" } });
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
     const start = rpcs("thread/start").at(-1).params;
-    expect(start.baseInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect(start.baseInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     expect("developerInstructions" in start).toBe(false);
     const first = await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "first" });
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "second", sessionId: first.message.sessionId });
     const resumed = rpcs("thread/resume").at(-1).params;
-    expect(resumed.baseInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`);
+    expect(resumed.baseInstructions).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     expect("developerInstructions" in resumed).toBe(false);
   });
 
@@ -3023,15 +3024,16 @@ describe("Codex code turns (step 3c)", () => {
     expect(starts.length).toBe(2);
     const own = starts.find((l) => l.includes(`turn=${parent.turnId} `));
     expect(own).toMatch(/^diag turn-start engine=codex turn=[0-9a-f]+ parent=- mode=chat model=- effort=- instr=base sysLen=\d+ sysHead="You are the agent\.  Use only the gilb tools\. Do not start other agents yourself:" tools=run_named_role$/);
-    expect(own).toContain(`sysLen=${`You are the agent.\n\n${CODEX_CHAT_SENTENCE}`.length} `);
+    expect(own).toContain(`sysLen=${`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`.length} `);
     const ownEnd = ends.find((l) => l.includes(`turn=${parent.turnId} `));
-    expect(ownEnd).toMatch(/^diag turn-end engine=codex turn=[0-9a-f]+ ms=\d+ calls=1 handoffs=1 seq=run_named_role$/);
+    expect(ownEnd).toMatch(/^diag turn-end engine=codex turn=[0-9a-f]+ ms=\d+ outLen=11 calls=1 handoffs=1 seq=run_named_role$/); // the parent's answer is ROLE-ANSWER
     const nestedStart = starts.find((l) => !l.includes(`turn=${parent.turnId} `));
     expect(nestedStart).toContain(` parent=${parent.turnId} `);
     expect(nestedStart).toContain("tools=probe_hop_a,probe_hop_b");
     expect(nestedStart).toContain('sysHead="You are the hop agent.');
     const nestedEnd = ends.find((l) => !l.includes(`turn=${parent.turnId} `));
-    expect(nestedEnd).toMatch(/ calls=0 handoffs=0 seq=$/);
+    expect(nestedEnd).toMatch(/ outLen=12 calls=0 handoffs=0 seq=$/); // the stand-in echoes handoff-body
+    expect(nestedStart).toMatch(/ parent=[0-9a-f]+ agent=- mode=chat /); // the call named no agent
     // Nothing of the prompt, the tool's arguments or its result is in any diag line.
     for (const l of [...starts, ...ends]) {
       expect(l).not.toContain("CALLTOOL");
@@ -3049,7 +3051,89 @@ describe("Codex code turns (step 3c)", () => {
     const [codexStart, claudeStart] = diagLines("start");
     expect(codexStart).toMatch(/engine=codex turn=\S+ parent=- mode=chat model=gpt-fake-a effort=high instr=developer sysLen=\d+ sysHead="S1 /);
     expect(claudeStart).toMatch(/^diag turn-start engine=claude turn=\S+ parent=- mode=chat model=- effort=- instr=claude-system sysLen=2 sysHead="S2" tools=probe_c,bridge_approve$/);
-    for (const l of diagLines("end")) expect(l).toMatch(/ ms=\d+ calls=0 handoffs=0 seq=$/);
+    for (const l of diagLines("end")) expect(l).toMatch(/ ms=\d+ outLen=\d+ calls=0 handoffs=0 seq=$/);
+  });
+
+  it("DIAG i: with --diag, turn-end carries outLen on a Codex and a Claude turn; a nested turn's start carries agent= (the run_named_role name only, cut down to a plain name)", async () => {
+    await startBridge({ opts: { codexInstructions: "base", diag: true } });
+    await turn(secret, { engine: "codex", system: "S1", prompt: "hello" }); // the stand-in answers with the prompt
+    await turn(secret, { engine: "claude", system: "S2", prompt: "hi there" });
+    await until(() => diagLines("end").length === 2);
+    const [codexEnd, claudeEnd] = diagLines("end");
+    expect(codexEnd).toMatch(/^diag turn-end engine=codex turn=\S+ ms=\d+ outLen=5 calls=0 /);
+    expect(claudeEnd).toMatch(/^diag turn-end engine=claude turn=\S+ ms=\d+ outLen=\d+ calls=0 /);
+    for (const engine of ["codex", "claude"]) {
+      const before = diagLines("start").length;
+      const parent = await openTurn(secret, { engine, prompt: "CALLTOOL AGENTNAME:Agent.Sec<b>ret/x;rm-rf", tools: [spec("run_named_role")] });
+      await until(() => parent.events.some((e) => e[0] === "tool_request"));
+      const call = parent.events.find((e) => e[0] === "tool_request")[1];
+      await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+      await answerCall(parent, call, "ROLE-ANSWER");
+      await until(() => parent.events.some((e) => e[0] === "message" || e[0] === "error"));
+      await until(() => diagLines("start").length === before + 2);
+      const nested = diagLines("start").find((l) => l.includes(` parent=${parent.turnId} `));
+      expect(nested).toContain(" agent=Agent.Secbretxrm-rf mode=");
+      const own = diagLines("start").find((l) => l.includes(` turn=${parent.turnId} `));
+      expect(own).not.toContain(" agent=");
+      for (const l of lines.filter((x) => x.includes("diag turn-"))) {
+        expect(l).not.toContain("<b>");
+      }
+      parent.close();
+    }
+  });
+
+  it("DIAG j: a very long agent name is cut to 60 characters; without --diag the name is logged nowhere", async () => {
+    expect(BridgeAll.diagRoleName(JSON.stringify({ name: "A".repeat(100), extra: "secret" }))).toBe("A".repeat(60));
+    expect(BridgeAll.diagRoleName(JSON.stringify({ other: "x" }))).toBe("-");
+    expect(BridgeAll.diagRoleName("not json")).toBe("-");
+    expect(BridgeAll.diagRoleName(JSON.stringify({ name: 7 }))).toBe("-");
+    await startBridge({ opts: { codexInstructions: "base" } });
+    const parent = await openTurn(secret, { engine: "codex", prompt: "CALLTOOL AGENTNAME:Agent.Hidden", tools: [spec("run_named_role")] });
+    await until(() => parent.events.some((e) => e[0] === "tool_request"));
+    const call = parent.events.find((e) => e[0] === "tool_request")[1];
+    await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+    await answerCall(parent, call, "ROLE-ANSWER");
+    await until(() => parent.events.some((e) => e[0] === "message" || e[0] === "error"));
+    await delay(200);
+    expect(lines.filter((l) => l.includes("diag turn-") || l.includes("Agent.Hidden"))).toEqual([]);
+    parent.close();
+  });
+
+  it("E6: a Codex main chat turn and a main code turn carry the hand-off sentence once, in both instruction modes; a hand-off turn, the coder helper and Claude do not", async () => {
+    const count = (t) => t.split(CODEX_MAIN_HANDOFF_SENTENCE).length - 1;
+    expect(CODEX_MAIN_HANDOFF_SENTENCE).toBe("When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person whole, with its questions, and add only what the person needs.");
+    for (const opts of [DEFAULT_OPTS, { codexInstructions: "base" }]) {
+      const key = opts.codexInstructions === "base" ? "baseInstructions" : "developerInstructions";
+      await startBridge({ code: {}, opts });
+      await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
+      await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+      const [code, chat] = rpcs("thread/start").map((r) => r.params[key]);
+      expect(code).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+      expect(chat).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+      expect(count(code)).toBe(1);
+      expect(count(chat)).toBe(1);
+      // The coder helper (a nested Codex turn in the folder) and a nested hand-off turn.
+      await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+      const rows = startRows();
+      const helperRow = rows.at(-1);
+      expect(count(helperRow.params.developerInstructions ?? "")).toBe(0);
+      expect(count(helperRow.params.baseInstructions ?? "")).toBe(0);
+      expect(count(rows.at(-2).params[key])).toBe(1); // the main code turn of the coder run
+      const { parent, call } = await parentAsking("run_named_role");
+      await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+      const nested = startRows().at(-1).params;
+      expect(count(nested.developerInstructions ?? "") + count(nested.baseInstructions ?? "")).toBe(0);
+      expect(nested[key].startsWith("You are the hop agent.")).toBe(true);
+      await answerCall(parent, call, "ROLE-ANSWER");
+      parent.close();
+    }
+  });
+
+  it("E6: Claude's system prompt never carries the Codex hand-off sentence", async () => {
+    await startBridge({ opts: { diag: true } });
+    await turn(secret, { engine: "claude", system: "S2", prompt: "hi" });
+    await until(() => diagLines("start").length === 1);
+    expect(diagLines("start")[0]).toMatch(/sysLen=2 sysHead="S2"/); // the text Claude is given is the page's system text alone
   });
 
   it("DIAG g: without --diag no diag line is written, with or without a hand-off", async () => {

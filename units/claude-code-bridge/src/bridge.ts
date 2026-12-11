@@ -88,6 +88,8 @@ interface PendingCall {
   resolve: (r: ToolResult) => void; reject: (e: unknown) => void; name: string; rpcId: unknown;
   /** Live turn with a tool context only: the arguments as sent (an attaching page is handed a call no page has claimed yet), and the seq of its `tool_request` event. */
   args?: string;
+  /** `--diag` only, a `run_named_role` call: the role name argument, sanitised for the log (nothing else of the arguments is kept). */
+  diagAgent?: string;
   seq?: number;
   /** Live turn with a tool context only: the pageId of the one page that claimed this call (POST /v1/tool-claim). Unset while the call waits for a page. */
   claimedBy?: string;
@@ -199,7 +201,7 @@ interface Turn {
   /** Which program runs this turn. A hand-off keeps its parent's. A request that names none is Claude Code. */
   engine: "claude" | "codex";
   /** `--diag` only: the counts the turn-end line reports. Set when the turn-start line was written. Tool names only, never an argument or a result. */
-  diag?: { calls: number; handoffs: number; seq: string[]; startedAt: number; instr: string } | undefined;
+  diag?: { calls: number; handoffs: number; seq: string[]; startedAt: number; instr: string; outLen: number } | undefined;
   /** Codex chat turn with helpers only: the start_helper runs now (the cap counts these), the Codex child of each, and the MCP token the helpers' own gilb server uses (no start_helper in its list). */
   helperRuns?: number;
   helperKids?: Set<ChildProcess>;
@@ -9094,6 +9096,8 @@ export const CODEX_CHAT_CONFIG = {
 export const CODEX_CHAT_SENTENCE = "Use only the gilb tools. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.";
 /** A Codex code turn is told this instead of CODEX_CHAT_SENTENCE: the shell is on (it writes files through it), the folder is the only reach. Still no other agents of its own. */
 export const CODEX_CODE_SENTENCE = "You may read and change files and run commands ONLY inside the chosen folder, and the gilb tools are also available. Do not try to reach any other folder. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.";
+/** E6: one more sentence for a Codex MAIN agent turn only (no parentTurnId; not a hand-off turn, the coder helper or the web hop): hand off at once, and give the answer back whole. */
+export const CODEX_MAIN_HANDOFF_SENTENCE = "When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person whole, with its questions, and add only what the person needs.";
 /** Efforts a Codex turn may name. Claude's list is separate and does not include `ultra`. */
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
 const CODEX_MODEL_RE = /^[a-z0-9][a-z0-9.-]{0,62}$/;
@@ -9386,8 +9390,8 @@ function rpcMessage(error: unknown): string {
 }
 
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
-function codexDeveloperInstructions(system: string, helpers: HelperMap = {}, codeTurn = false): string {
-  return `${system}\n\n${codeTurn ? CODEX_CODE_SENTENCE : CODEX_CHAT_SENTENCE}${codexHelperSentences(helpers)}`;
+function codexDeveloperInstructions(system: string, helpers: HelperMap = {}, codeTurn = false, mainTurn = false): string {
+  return `${system}\n\n${codeTurn ? CODEX_CODE_SENTENCE : CODEX_CHAT_SENTENCE}${mainTurn ? ` ${CODEX_MAIN_HANDOFF_SENTENCE}` : ""}${codexHelperSentences(helpers)}`;
 }
 
 /** What the model of a Codex chat turn is told about its helpers: the tool, then one sentence per kind. Empty when the turn has none. */
@@ -10216,6 +10220,13 @@ export function diagHead(text: string): string {
   return String(text).slice(0, 80).replace(/[\x00-\x1f\x7f]/g, " ").replace(/[\\"]/g, (c) => `\\${c}`);
 }
 /** `--diag`: a tool name as it may appear in the log: letters, digits and `_ . : -` only, at most 64 characters (a name the model made up cannot carry text). */
+export function diagAgentName(raw: unknown): string {
+  return typeof raw === "string" ? raw.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 60) || "-" : "-";
+}
+/** `--diag`: the `name` argument of a `run_named_role` call (the JSON text of its arguments), sanitised; `-` when it is not there. Nothing else of the arguments is read out. */
+export function diagRoleName(args: string): string {
+  try { const o = JSON.parse(args) as unknown; return diagAgentName(o && typeof o === "object" ? (o as Record<string, unknown>).name : undefined); } catch { return "-"; }
+}
 export function diagToolName(name: unknown): string {
   return String(name).replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 64) || "?";
 }
@@ -11218,13 +11229,14 @@ export function createBridge(opts: BridgeOptions = {}) {
   const diagStart = (turn: Turn) => {
     if (!diagOn || turn.diag) return;
     const codex = turn.engine === "codex";
-    const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+    const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
     const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
     const asking = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
     let tools = "";
     try { tools = servedTools(turn, false, asking).map((t) => diagToolName(t.name)).join(","); } catch { /* the line still goes without the list */ }
-    turn.diag = { calls: 0, handoffs: 0, seq: [], startedAt: now(), instr };
-    log(`diag turn-start engine=${turn.engine} turn=${turn.id} parent=${turn.parent ? turn.parent.id : "-"} mode=${turn.code ? "code" : "chat"} model=${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"} effort=${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"} instr=${instr} sysLen=${text.length} sysHead="${diagHead(text)}" tools=${tools}`);
+    turn.diag = { calls: 0, handoffs: 0, seq: [], startedAt: now(), instr, outLen: 0 };
+    const agentField = turn.parent ? ` agent=${turn.parentCallId ? (turn.parent.pending.get(turn.parentCallId)?.diagAgent ?? "-") : "-"}` : "";
+    log(`diag turn-start engine=${turn.engine} turn=${turn.id} parent=${turn.parent ? turn.parent.id : "-"}${agentField} mode=${turn.code ? "code" : "chat"} model=${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"} effort=${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"} instr=${instr} sysLen=${text.length} sysHead="${diagHead(text)}" tools=${tools}`);
   };
   /** `--diag`: one tool call this turn's MCP server received (its name only). */
   const diagCall = (turn: Turn, name: unknown) => {
@@ -11240,7 +11252,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     const d = turn.diag;
     if (!d) return;
     turn.diag = undefined;
-    log(`diag turn-end engine=${turn.engine} turn=${turn.id} ms=${Math.max(0, now() - d.startedAt)} calls=${d.calls} handoffs=${d.handoffs} seq=${d.seq.join(",")}`);
+    log(`diag turn-end engine=${turn.engine} turn=${turn.id} ms=${Math.max(0, now() - d.startedAt)} outLen=${d.outLen} calls=${d.calls} handoffs=${d.handoffs} seq=${d.seq.join(",")}`);
   };
   const logTurnStop = (reason: "reap" | "request-close" | "cancel" | "update-restart", pid: number | undefined) => {
     if (pid === undefined) return;
@@ -12673,6 +12685,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // `research` is passed only by the research brief gate (after the person's yes); it is what lets a web turn open for this call.
       const call: PendingCall = { resolve: fulfill, reject: fail, name, rpcId, ...(research ? { research: true } : {}) };
       turn.pending.set(id, call);
+      if (diagOn && name === "run_named_role") call.diagAgent = diagRoleName(args);
       if (turn.live?.toolCtx) { call.args = args; call.platformTurnId = turn.live.toolCtx.fields.turnId; }
       turn.send("tool_request", { id, name, arguments: args });
       if (turn.live?.toolCtx) call.seq = turn.live.log.last;
@@ -13751,7 +13764,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (failStopped()) return;
           const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`), ...(codeTurn ? CODEX_CODE_SANDBOX_CONFIG : {}) };
           const base: Record<string, unknown> = {
-            cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), ...(codexBase ? { baseInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn) } : { developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn) }), config,
+            cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), ...(codexBase ? { baseInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web) } : { developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web) }), config,
             ...(turn.model ? { model: turn.model } : {}),
           };
           let threadResult: unknown;
@@ -14583,9 +14596,11 @@ export function createBridge(opts: BridgeOptions = {}) {
       const w = turn.web;
       if (!w || w.answered) return;
       w.answered = true;
+      const webContent = JSON.stringify(findingsForChat("Agent.Research", w.slot.last, w.store));
+      if (turn.diag) turn.diag.outLen = webContent.length;
       send("message", {
         role: "assistant",
-        content: JSON.stringify(findingsForChat("Agent.Research", w.slot.last, w.store)),
+        content: webContent,
         model: model || turn.model,
         ...(turn.effort ? { effort: turn.effort } : {}),
         payer: turn.engine === "codex" ? "person-codex" : "person-claude-code",
@@ -14765,6 +14780,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         send("error", { message: `${turn.engine === "codex" ? "Codex" : "Claude Code"}: ${String(result.result ?? "the turn failed").slice(0, 500)}` });
         return;
       }
+      if (turn.diag) turn.diag.outLen = String(result.result ?? "").length; // --diag: the length of the answer text the turn returns (the last one of a live turn)
       if (turn.engine === "codex") {
         // Usage is only for the person's turn. It was already checked inside runCodex. A hand-off's message leaves it out.
         const usage = parent ? undefined : codexUsage;
