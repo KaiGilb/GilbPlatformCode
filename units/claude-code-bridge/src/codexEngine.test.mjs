@@ -3103,7 +3103,8 @@ describe("Codex code turns (step 3c)", () => {
 
   it("E6: a Codex main chat turn and a main code turn carry the hand-off sentence once, in both instruction modes; a hand-off turn, the coder helper and Claude do not", async () => {
     const count = (t) => t.split(CODEX_MAIN_HANDOFF_SENTENCE).length - 1;
-    expect(CODEX_MAIN_HANDOFF_SENTENCE).toBe("When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person whole, with its questions, and add only what the person needs.");
+    expect(CODEX_MAIN_HANDOFF_SENTENCE).toBe("When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person word for word and in its own form, with its questions; do not reformat, shorten or summarise it, and add at most one line of your own if the person needs it.");
+    expect(CODEX_MAIN_HANDOFF_SENTENCE).toContain("word for word and in its own form");
     for (const opts of [DEFAULT_OPTS, { codexInstructions: "base" }]) {
       const key = opts.codexInstructions === "base" ? "baseInstructions" : "developerInstructions";
       await startBridge({ code: {}, opts });
