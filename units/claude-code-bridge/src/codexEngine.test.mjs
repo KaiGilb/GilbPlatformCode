@@ -905,7 +905,7 @@ describe("hello engines", () => {
     await startBridge();
     const unpaired = await (await fetch(`${base}/v1/hello`)).json();
     expect(unpaired).not.toHaveProperty("engines");
-    expect(unpaired.build).toBe("0.8.6");
+    expect(unpaired.build).toBe("0.9.0");
     const codex = await waitCodex();
     expect(codex).toMatchObject({
       id: "codex", name: "Codex", installed: true, version: "0.174.0", supported: true, account: "chatgpt", ready: true,
@@ -3250,7 +3250,7 @@ describe("Codex code turns (step 3c)", () => {
         const text = fs.readFileSync(file, "utf8");
         expect(text.slice(text.indexOf("--- reads ---"))).toBe("--- reads ---\nrec/one\nrec/two parts=false from=3\nlist t:Thing alpha\n");
         expect(text).not.toContain("SECRET-RESULT");
-        expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+        if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600); // Windows has no POSIX modes (reports 0o666)
         await answerCall(parent, call, "ROLE-ANSWER");
         parent.close();
       } finally {
@@ -3288,7 +3288,7 @@ describe("Codex code turns (step 3c)", () => {
         expect(files.length).toBe(2);
         for (const f of files) {
           expect(f).toMatch(/^[0-9a-f]+\.txt$/);
-          expect(fs.statSync(path.join(dir, f)).mode & 0o777).toBe(0o600);
+          if (process.platform !== "win32") expect(fs.statSync(path.join(dir, f)).mode & 0o777).toBe(0o600); // Windows has no POSIX modes (reports 0o666)
         }
         const main = fs.readFileSync(path.join(dir, `${parent.turnId}.txt`), "utf8");
         expect(main).toMatch(new RegExp(`^engine: ${engine}\nparent: -\nagent: -\ntaskLen: -\nsysLen: \\d+\nmodel: -\neffort: -\n--- system ---\n`));
@@ -3311,8 +3311,12 @@ describe("Codex code turns (step 3c)", () => {
     const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
     try {
       await startBridge({ opts: { codexInstructions: "base", diag: true } });
-      await turn(secret, { engine: "codex", system: "S1", prompt: "hello" });
-      await until(() => diagLines("end").length === 1);
+      const last = await turn(secret, { engine: "codex", system: "S1", prompt: "hello" });
+      // The two earlier bridges of this test are still running (startBridge does not close them), and a turn of theirs may write its end line late, into the new `lines`.
+      // So count only this turn's end line, never every end line (on a loaded Linux runner a stale one made the count 2 and it never came back to 1).
+      const lastId = last.events.find((e) => e[0] === "start")?.[1]?.turnId;
+      expect(lastId).toBeTruthy();
+      await until(() => diagLines("end").filter((l) => l.includes(` turn=${lastId} `)).length === 1);
       expect(fs.readdirSync(dir2)).toEqual([]);
     } finally {
       await removeTestDir(dir2);

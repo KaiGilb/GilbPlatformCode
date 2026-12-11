@@ -49,7 +49,7 @@ const bridge = (h: Hello = {}) => {
     if (url === `${BRIDGE}/v1/hello`) {
       if (h.down) throw new TypeError("connection refused");
       return json(200, {
-        bridge: "gilb-claude-code-bridge", build: "0.8.6", codeTurns: true, workspace: true, options: HELLO_OPTIONS,
+        bridge: "gilb-claude-code-bridge", build: "0.9.0", codeTurns: true, workspace: true, options: HELLO_OPTIONS,
         ...("codeMode" in h ? { codeMode: h.codeMode } : { codeMode: "full" }),
         engines: "engines" in h ? h.engines : [claudeEntry(), codexEntry()],
         ...("crossCoder" in h ? { crossCoder: h.crossCoder } : {}),

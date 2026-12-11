@@ -297,10 +297,19 @@ describe("a Codex chat turn asks for research and the hop runs on Codex", () => 
     expect(hooks[0]).toMatch(/^hooks\.PreToolUse=\[\{hooks=\[\{type="command",command=".*",onFailure="block"\}\]\}\]$/);
     expect(hooks[0]).not.toContain("continue");
     const command = JSON.parse(/command=("(?:[^"\\]|\\.)*")/.exec(hooks[0])[1]);
-    const log = /--codex-web-hook '([^']+)'$/.exec(command)[1];
+    // codexWebHookCommand quotes with single quotes on POSIX and double quotes on win32; accept the platform's own.
+    const logMatch = /--codex-web-hook (?:'([^']+)'|"([^"]+)")$/.exec(command);
+    const log = logMatch[1] ?? logMatch[2];
     expect(command).toBe(codexWebHookCommand(process.execPath, fs.realpathSync(BUILT), log));
     const strip = (p) => p.replace(/^\/private(?=\/var\/)/, "");
-    expect(strip(path.dirname(log))).toBe(strip(execRows()[0].cwd));
+    // The log path and the child's cwd come from one mkdtemp path. On Windows the child's process.cwd() could differ in letter case, and an 8.3 short name
+    // cannot be resolved once the hop's folder is gone; so compare through realpath.native while the folder still exists, else case-insensitively with normalised separators.
+    const same = (a, b) => {
+      if (process.platform !== "win32") return strip(a) === strip(b);
+      const real = (x) => { try { return fs.realpathSync.native(x); } catch { return path.normalize(x); } };
+      return real(a).toLowerCase() === real(b).toLowerCase();
+    };
+    expect(same(path.dirname(log), execRows()[0].cwd)).toBe(true);
     // hooks and multi_agent_v2 stay ON for this hop, the shell and the other agents stay off.
     const disabled = argv.flatMap((a, i) => (a === "--disable" ? [argv[i + 1]] : []));
     expect(disabled).not.toContain("hooks");

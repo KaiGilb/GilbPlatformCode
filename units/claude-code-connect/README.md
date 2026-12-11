@@ -32,6 +32,8 @@ It needs the `claude-code-client` unit (0.1.6 or newer, for `commands.windows`) 
 
 `engine` chooses the program step 1 sets up. Leave it out, or pass `"claude"`, and the component renders the Claude Code setup. Pass `"codex"` and step 1 changes only as follows. Steps 2 and 3, the tabs, the browser lines, the Node.js block and the buttons stay. Node.js comes before Codex, because the install command is npm.
 
+This version accepts client 0.6 (peer range `^0.6.0`) as well as the older lines.
+
 The Codex item, on every tab (`{T}` is Terminal, PowerShell or terminal, as on the Claude setup):
 
 - "**Codex** signed in with your ChatGPT subscription. Install it once in {T}:"
