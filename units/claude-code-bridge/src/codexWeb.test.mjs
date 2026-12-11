@@ -810,7 +810,8 @@ describe("the guard on a whole hop: stops, refusals and the checks before the pr
     const asked = await askForResearch(true);
     const hop = await openTurn(hopBody(asked.parent, asked.call));
     await hop.done;
-    expect(hopError(hop)).toBe("Research on Codex cannot run while your Codex has its own hooks (hooks.json). Use Claude Code for research, or remove those hooks.");
+    // A path under the person's home folder is shown with `~` (SEC1 F7); a Windows runner's temp folder lies under it, so there the file's place is shown that way and the name is the same.
+    expect(hopError(hop)).toMatch(/^Research on Codex cannot run while your Codex has its own hooks \((?:~[\\/].*[\\/])?hooks\.json\)\. Use Claude Code for research, or remove those hooks\.$/);
     expect(hopError(hop)).not.toContain(dir);
     expect(rows().filter((r) => ["doctor", "features", "exec"].includes(r.event))).toEqual([]);
   });

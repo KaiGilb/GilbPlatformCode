@@ -1707,6 +1707,11 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
   async function requireCodexOnBridge() {
     const info = await client.bridgeInfo();
     if (!info.reachable) throw new ClaudeCodeBridgeError(0, notRunning("codex"));
+    // SEC3 L4: a hello with none of the paired part (`engines`, `update`, `styleApply`) was answered to a page the bridge does not know. The cause is the pairing, so the Codex turn says what the Claude turn says.
+    if (info.engines === undefined && info.update === undefined && info.styleApply !== true) {
+      if (!client.load()) throw new ClaudeCodeBridgeError(401, "Claude Code is not connected. Press Connect.");
+      throw bridgeForgotUs();
+    }
     if (!info.engines?.some((e) => e.id === "codex")) throw new ClaudeCodeBridgeError(400, CODEX_NOT_READY_ON_BRIDGE);
     return info;
   }

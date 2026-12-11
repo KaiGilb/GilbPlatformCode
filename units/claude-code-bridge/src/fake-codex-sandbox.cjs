@@ -6,6 +6,8 @@ const path = require("node:path");
 const rules = JSON.parse(process.env.FAKE_CODEX_SANDBOX_RULES || "{}");
 delete process.env.FAKE_CODEX_SANDBOX_RULES;
 const open = new Set(rules.open || []);
+// open "claude" leaves out only the `.claude` rule (the failure mode claude-writable).
+const readRules = open.has("claude") ? (rules.read || []).filter((d) => !/[\\/]\.claude$/.test(d)) : (rules.read || []);
 const real = (p) => {
   const abs = path.resolve(String(p));
   try { return fs.realpathSync(abs); } catch { /* not there yet: its folder's real path plus its name */ }
@@ -26,6 +28,6 @@ fs.writeFileSync = function (p, ...rest) {
   const root = rules.writeRoot ? real(rules.writeRoot) : "";
   const inside = root && under(r, root);
   const tmp = (rules.tmpNames || []).some((n) => r === real(n));
-  if (!(open.has("write") && !inside) && !(open.has("tmp") && tmp) && (!inside || either(r, rules.none || []) || (!open.has("hooks") && either(r, rules.read || [])))) throw denied("open", p);
+  if (!(open.has("write") && !inside) && !(open.has("tmp") && tmp) && (!inside || either(r, rules.none || []) || (!open.has("hooks") && either(r, readRules)))) throw denied("open", p);
   return origWrite.call(fs, p, ...rest);
 };

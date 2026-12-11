@@ -2623,7 +2623,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(p.approvalPolicy).toBe("on-request");
     expect(p.cwd).toBe(codeFolder);
     const turnBoot = rows().filter((row) => row.event === "boot").find((row) => row.pid === rpcs("thread/start").at(-1).pid);
-    expect(turnBoot.cwd).toBe(codeFolder);
+    expect(turnBoot.cwd).toBe(fs.realpathSync.native(path.join(dir, "work"))); // SEC3 M3: Codex starts in the bridge's own work folder; the folder is in the thread body
     const disabled = turnBoot.argv.filter((x, i) => turnBoot.argv[i - 1] === "--disable");
     for (const name of ["shell_tool", "unified_exec", "unified_exec_tty"]) expect(disabled).not.toContain(name);
     expect(disabled).toContain("apps");
@@ -3425,7 +3425,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(helperRow.params.developerInstructions).toContain("ONLY inside the chosen folder");
     expect(helperRow.params.developerInstructions).not.toContain("You have helpers.");
     const boots = [mainRow, helperRow].map((row) => rows().find((x) => x.event === "boot" && x.pid === row.pid));
-    expect(boots[1].cwd).toBe(codeFolder);
+    expect(boots[1].cwd).toBe(fs.realpathSync.native(path.join(dir, "work"))); // SEC3 M3
     expect(boots[1].argv).toEqual(boots[0].argv);
     expect(boots[1].argv.filter((x, i) => boots[1].argv[i - 1] === "--disable")).toHaveLength(17);
     expect(rpcs("turn/start").map((x) => x.params.input[0].text).at(-1)).toBe("write-this");

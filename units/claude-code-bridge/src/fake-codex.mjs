@@ -80,7 +80,7 @@ if (EXEC_MODE) {
 // `codex [-c key=value ...] sandbox -- <command>` (measured on Codex 0.174.0 to 0.177.1): runs the command under the permission profile the `-c` arguments name and exits with its code.
 // The stand-in reads the profile's filesystem table from the `-c` argument and runs the command with fake-codex-sandbox.cjs preloaded, which refuses what the profile refuses.
 // FAKE_CODEX_SELFTEST modes for the self-test's own sandbox run: sandbox-missing (an unknown subcommand: exit 2), sandbox-hang (never ends), silent (runs nothing, prints nothing),
-// wrong-line (prints a JSON line without the expected keys), and the "-readable" / "-writable" modes, which leave one refusal out.
+// wrong-line (prints a JSON line without the expected keys), and the "-readable" / "-writable" modes, which leave one refusal out (codexhome-readable: the whole CODEX_HOME; claude-writable: the project's `.claude` rule).
 if (argv.includes("sandbox") && !argv.includes("app-server") && !EXEC_MODE) {
   const mode = SELFTEST_MODE;
   if (mode === "sandbox-missing") { fs.writeSync(2, "error: unrecognized subcommand 'sandbox'\n"); process.exit(2); }
@@ -94,8 +94,13 @@ if (argv.includes("sandbox") && !argv.includes("app-server") && !EXEC_MODE) {
   const none = [];
   const read = [];
   for (const m of fsArg.matchAll(/"((?:[^"\\]|\\.)*)"="(none|read)"/g)) (m[2] === "none" ? none : read).push(unq(m[1]));
-  const tmpNames = command.filter((a) => /gilb-selftest-/.test(a) && (mode === "tmp-writable" ? !a.startsWith("/tmp/") : mode === "slashtmp-writable" ? a.startsWith("/tmp/") : true));
-  const openRules = { "decoy-readable": ["read"], "sibling-writable": ["write"], "tmp-writable": ["tmp"], "slashtmp-writable": ["tmp"], "hooks-writable": ["hooks"] }[mode] ?? [];
+  // codexhome-readable: the profile leaves the whole of CODEX_HOME out (the self-test's own CODEX_HOME is `<private folder>/codex`).
+  if (mode === "codexhome-readable") for (let k = none.length - 1; k >= 0; k--) if (/gilb-codex-selftest-[^/\\]*[\\/]codex$/.test(none[k])) none.splice(k, 1);
+  // The two temp files are told apart by name: the one in /tmp itself is `/tmp/gilb-selftest-...` (on Windows `gilb-selftest-slash-...` in the system temp folder), the one in TMPDIR is any other `gilb-selftest-...`.
+  // ("Starts with /tmp/" alone is not the test: on Linux TMPDIR and the test's own folder lie under /tmp too.)
+  const isSlash = (a) => a.startsWith("/tmp/gilb-selftest-") || /gilb-selftest-slash-/.test(a);
+  const tmpNames = command.filter((a) => /gilb-selftest-/.test(a) && (mode === "tmp-writable" ? !isSlash(a) : mode === "slashtmp-writable" ? isSlash(a) : true));
+  const openRules = { "decoy-readable": ["read"], "sibling-writable": ["write"], "tmp-writable": ["tmp"], "slashtmp-writable": ["tmp"], "hooks-writable": ["hooks"], "claude-writable": ["claude"] }[mode] ?? [];
   const rules = { none, read, writeRoot: process.cwd(), tmpNames, open: openRules };
   const r = spawnSync(command[0], ["--require", fileURLToPath(new URL("./fake-codex-sandbox.cjs", import.meta.url)), ...command.slice(1)], { env: { ...process.env, FAKE_CODEX_SANDBOX_RULES: JSON.stringify(rules) }, encoding: "utf8", timeout: 20000 });
   process.stdout.write(r.stdout ?? "");

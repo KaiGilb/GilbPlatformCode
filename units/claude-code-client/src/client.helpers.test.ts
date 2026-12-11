@@ -33,7 +33,7 @@ const bridge = (opts: { options?: unknown; hello?: "down" | "ok"; message?: Reco
     if (url === CONTEXT_URL) return json(200, { system: "S", tools: [] });
     if (url === `${BRIDGE}/v1/hello`) {
       if (opts.hello === "down") throw new TypeError("connection refused");
-      return json(200, { bridge: "gilb-claude-code-bridge", build: "0.5.9", codeTurns: true, workspace: true, options: "options" in opts ? opts.options : HELLO_OPTIONS, ...("engines" in opts ? { engines: opts.engines } : {}) });
+      return json(200, { bridge: "gilb-claude-code-bridge", build: "0.5.9", codeTurns: true, workspace: true, update: { supported: true, supervised: false, canWrite: true, busy: false }, options: "options" in opts ? opts.options : HELLO_OPTIONS, ...("engines" in opts ? { engines: opts.engines } : {}) });
     }
     if (url === `${BRIDGE}/v1/turn`) return sse([["start", { ok: true, turnId: "t1" }], ["message", { role: "assistant", content: "done", model: "m", ...(opts.message ?? {}) }]]);
     throw new Error(`unexpected ${url}`);

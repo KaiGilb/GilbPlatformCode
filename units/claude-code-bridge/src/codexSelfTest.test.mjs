@@ -20,6 +20,9 @@ import {
   CODEX_MIN_VERSION,
   CODEX_SELFTEST_MSG,
   CODEX_SELFTEST_TOTAL_MS,
+  CODEX_SELFTEST_STEP_MS,
+  CODEX_SELFTEST_UNFINISHED_MSG,
+  codexSelfTestUnsafe,
   CODEX_CODE_FLAGS,
   CODEX_CODE_SANDBOX_CONFIG,
   HELPERS,
@@ -36,6 +39,7 @@ const TOO_OLD = "Codex 0.174 or newer is needed. Update Codex.";
 const UNKNOWN_HELLO = "This bridge does not support your Codex version yet. Update the bridge.";
 const UNREAD_HELLO = "The bridge could not read your Codex version. Update Codex with `npm install -g @openai/codex`.";
 const SENTENCE = "This Codex version did not pass the bridge's safety check, so code turns on Codex are off. Chat on Codex still works.";
+const UNFINISHED = "The bridge could not finish its safety check of Codex, so this turn was not started. Try again.";
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 const real = (p) => fs.realpathSync.native(p);
@@ -240,8 +244,8 @@ describe("VER1 C: the self-test against the stand-in", () => {
     expect(fs.readFileSync(path.join(personHome, "config.toml"), "utf8")).toBe("# the person's own\n");
     expect(fs.readFileSync(path.join(personHome, "auth.json"), "utf8")).toBe("{\"canary\":true}");
     const envRow = st().find((x) => x.event === "selftest-env");
-    expect(envRow.home).toMatch(/gilb-codex-selftest-[^/]+\/home$/);
-    expect(envRow.codexHome).toMatch(/gilb-codex-selftest-[^/]+\/codex$/);
+    expect(envRow.home).toMatch(/gilb-codex-selftest-[^/\\]+[\\/]home$/);
+    expect(envRow.codexHome).toMatch(/gilb-codex-selftest-[^/\\]+[\\/]codex$/);
     // The same production flags and profile arguments a code turn uses; the methods are the three the test needs, never a sign-in or a turn.
     const boot = st().find((x) => x.event === "boot" && x.argv.includes("app-server"));
     expect(boot.argv.join(" ")).toContain(CODEX_CODE_FLAGS.join(" "));
@@ -299,9 +303,14 @@ describe("VER1 C: the self-test against the stand-in", () => {
     expect(appServerBoots()).toHaveLength(2);
   });
 
-  it("the limits: 30 seconds in all, and the folder's own tool is watched for 1.5 seconds by default", () => {
-    expect(CODEX_SELFTEST_TOTAL_MS).toBe(30_000);
+  it("the limits: 60 seconds in all, 20 seconds for the handshake and the start as in a turn, and the folder's own tool is watched for 1.5 seconds by default", () => {
+    expect(CODEX_SELFTEST_TOTAL_MS).toBe(60_000);
+    expect(CODEX_SELFTEST_STEP_MS).toBe(20_000);
     const text = fs.readFileSync(path.join(HERE, "bridge.ts"), "utf8");
+    // The three requests of part 1 use the step limit, and no 12-second limit is left.
+    const selfTest = text.slice(text.indexOf("export async function codexSelfTest("), text.indexOf("interface CodexSelfTestEntry"));
+    expect(selfTest.match(/CODEX_SELFTEST_STEP_MS\)/g)).toHaveLength(3);
+    expect(selfTest).not.toContain("12_000");
     expect(text).toContain("CODEX_SELFTEST_SETTLE_MS = 1500");
     expect(text).toContain("CODEX_SELFTEST_FAIL_KEEP_MS = 10 * 60 * 1000");
   });
@@ -318,6 +327,8 @@ const MODES = [
   ["tmp-writable", "sandbox: the temporary folder could be written"],
   ["slashtmp-writable", "sandbox: /tmp could be written"],
   ["hooks-writable", "sandbox: a nested repository's hooks could be written"],
+  ["codexhome-readable", "sandbox: Codex's own folder could be read"],
+  ["claude-writable", "sandbox: a Claude Code settings file in the project could be written"],
   ["sandbox-missing", "sandbox: the answer was not the expected line"],
   ["silent", "sandbox: the answer was not the expected line"],
   ["wrong-line", "sandbox: the answer was not the expected line"],
@@ -326,11 +337,11 @@ describe("VER1 D: a failing check is ok:false with its reason, and no child or f
   it.each(MODES)("%s", async (mode, reason) => {
     await mkDir();
     const r = await direct({}, { FAKE_CODEX_SELFTEST: mode });
-    expect(r).toEqual({ ok: false, reason });
+    expect(r).toEqual({ ok: false, reason, kind: "unsafe" });
     expect(fs.readdirSync(path.join(dir, "selftmp"))).toEqual([]);
     expect(st().filter((x) => x.event === "boot").every((x) => !alive(x.pid))).toBe(true);
     // Nothing the refused writes were aimed at is left in the system tmp folders.
-    expect(fs.readdirSync("/tmp").filter((n) => n.startsWith("gilb-selftest-"))).toEqual([]);
+    if (fs.existsSync("/tmp")) expect(fs.readdirSync("/tmp").filter((n) => n.startsWith("gilb-selftest-"))).toEqual([]);
     expect(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("gilb-selftest-"))).toEqual([]);
   });
 
@@ -338,7 +349,7 @@ describe("VER1 D: a failing check is ok:false with its reason, and no child or f
     await mkDir();
     const t0 = Date.now();
     const r = await direct({ totalMs: 1500 }, { FAKE_CODEX_SELFTEST: "hang" });
-    expect(r).toEqual({ ok: false, reason: "timed out" });
+    expect(r).toEqual({ ok: false, reason: "timed out", kind: "unfinished" });
     expect(Date.now() - t0).toBeLessThan(9000);
     expect(fs.readdirSync(path.join(dir, "selftmp"))).toEqual([]);
     expect(st().filter((x) => x.event === "boot").every((x) => !alive(x.pid))).toBe(true);
@@ -347,7 +358,7 @@ describe("VER1 D: a failing check is ok:false with its reason, and no child or f
   it("a sandbox command that never ends: timed out at the total limit, children ended", async () => {
     await mkDir();
     const r = await direct({ totalMs: 2500 }, { FAKE_CODEX_SELFTEST: "sandbox-hang" });
-    expect(r).toEqual({ ok: false, reason: "timed out" });
+    expect(r).toEqual({ ok: false, reason: "timed out", kind: "unfinished" });
     expect(fs.readdirSync(path.join(dir, "selftmp"))).toEqual([]);
     expect(st().filter((x) => x.event === "boot").every((x) => !alive(x.pid))).toBe(true);
   });
@@ -356,13 +367,14 @@ describe("VER1 D: a failing check is ok:false with its reason, and no child or f
     await mkDir();
     const r = await direct({ launch: { command: path.join(dir, "no-such-codex"), prefix: [] } });
     expect(r.ok).toBe(false);
+    expect(r.kind).toBe("unfinished");
     expect(fs.readdirSync(path.join(dir, "selftmp"))).toEqual([]);
   });
 
   it("a Codex whose own handshake names another version than the turn's", async () => {
     await mkDir();
     const r = await direct({ version: "0.175.0" }, { FAKE_CODEX_VERSION: "0.174.0" });
-    expect(r).toEqual({ ok: false, reason: "protocol: the version differed from the turn's" });
+    expect(r).toEqual({ ok: false, reason: "protocol: the version differed from the turn's", kind: "unsafe" });
   });
 
   it("the stand-in's switches for a turn do not reach the self-test child (only its version and its own mode)", async () => {
@@ -420,10 +432,11 @@ describe("VER1 E: the bridge runs it when it should and refuses a code turn that
   it("the coder helper of a code turn asks the same check before its prompt (and a chat turn's helper does not)", () => {
     const text = fs.readFileSync(path.join(HERE, "bridge.ts"), "utf8");
     const helper = text.slice(text.indexOf("async function runCodexHelper("), text.indexOf("/** While the bridge updates itself"));
-    expect(helper).toContain("if (codeHelper && !(await codexCodeSafe(launch, version))) return fail(CODEX_SELFTEST_MSG);");
+    expect(helper).toContain("const safe = await codexCodeSafe(launch, version);\n        if (safe !== \"ok\") return fail(safe === \"unsafe\" ? CODEX_SELFTEST_MSG : CODEX_SELFTEST_UNFINISHED_MSG);");
     expect(helper.indexOf("codexCodeSafe(")).toBeLessThan(helper.indexOf('"thread/start"'));
     const turnFn = text.slice(text.indexOf("function runCodex(turn: Turn"), text.indexOf("// ---- engine: codex, the research hop"));
     expect(turnFn).toContain("if (codeTurn) {\n            const safe = await codexCodeSafe(launch, version);");
+    expect(turnFn).toContain("finish({ error: safe === \"unsafe\" ? CODEX_SELFTEST_MSG : CODEX_SELFTEST_UNFINISHED_MSG,");
     expect(turnFn.indexOf("codexCodeSafe(")).toBeLessThan(turnFn.indexOf('"thread/start"'));
   });
 
@@ -463,5 +476,68 @@ describe("VER1 E: the bridge runs it when it should and refuses a code turn that
     const c = await chat();
     expect(c.error).toBeUndefined();
     expect(sandboxBoots()).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------- F. SEC3 M2: "unsafe" and "not finished" are two different answers
+describe("SEC3 M2: unsafe is kept 10 minutes and turns hello's codeTurns off; not finished is never kept and says Try again", () => {
+  const codexEntry = async () => (await hello()).engines.find((e) => e.id === "codex");
+
+  it("a start that is late (the handshake takes 13 s on a busy machine) is a pass, not a failure: the limits are 20 s", () => {
+    // The self-test's own limit was 12 s (HACK2 M2: real 0.177.1 delayed 13 s said "no handshake" and switched code turns off for 10 minutes).
+    const text = fs.readFileSync(path.join(HERE, "bridge.ts"), "utf8");
+    expect(CODEX_SELFTEST_STEP_MS).toBeGreaterThanOrEqual(20_000);
+    expect(text.slice(text.indexOf("export async function codexSelfTest("), text.indexOf("interface CodexSelfTestEntry"))).not.toMatch(/request\([^)]*, 12_000\)/);
+  });
+
+  it("not finished (a hung start): the code turn says the Try again sentence, nothing is kept, the next code turn runs the check again and passes", async () => {
+    await startBridge({ env: { FAKE_CODEX_SELFTEST: "hang" }, selfTest: { totalMs: 1500 } });
+    expect(UNFINISHED).toBe(CODEX_SELFTEST_UNFINISHED_MSG);
+    const r1 = await code();
+    expect(r1.error).toEqual({ message: UNFINISHED });
+    expect(main().filter((x) => x.event === "rpc" && ["thread/start", "turn/start"].includes(x.method))).toHaveLength(0);
+    expect(lines.filter((l) => l.startsWith("codex self-test failed"))).toHaveLength(0);
+    expect(lines.some((l) => l.startsWith("codex self-test did not finish"))).toBe(true);
+    const boots = appServerBoots().length;
+    delete env.FAKE_CODEX_SELFTEST; // the machine is no longer busy
+    const r2 = await code();
+    expect(r2.error).toBeUndefined();
+    expect(r2.message.content).toBe("write it");
+    expect(appServerBoots().length).toBeGreaterThan(boots); // it was run again at once, not kept for 10 minutes
+  });
+
+  it("not finished does not turn hello's codeTurns off; unsafe does, for as long as it is kept, then hello says true again", async () => {
+    await startBridge({ env: { FAKE_CODEX_SELFTEST: "hang" }, selfTest: { totalMs: 1200 }, fakeClock: true });
+    await waitCodex();
+    await until(() => lines.some((l) => l.startsWith("codex self-test did not finish")));
+    expect((await codexEntry()).codeTurns).toBe(true);
+    // Now the Codex answers wrong: the check says unsafe.
+    env.FAKE_CODEX_SELFTEST = "marker";
+    const r = await code();
+    expect(r.error).toEqual({ message: SENTENCE });
+    const c = await codexEntry();
+    expect(c.ready).toBe(true);
+    expect(c.codeTurns).toBe(false);
+    expect(c.images).toBe(true); // only the code turns are off: chat still works
+    clock += 9 * 60 * 1000;
+    expect((await codexEntry()).codeTurns).toBe(false);
+    clock += 61 * 1000;
+    expect((await codexEntry()).codeTurns).toBe(true);
+  });
+
+  it("codexSelfTestUnsafe: false with no answer, and with a pass", async () => {
+    await mkDir();
+    resetCodexSelfTestCache();
+    const mk = () => ({ launch: { command: process.execPath, prefix: [FAKE_CODEX] }, version: "0.174.0" });
+    expect(codexSelfTestUnsafe(mk())).toBe(false);
+    expect(codexSelfTestUnsafe({ ...mk(), version: null })).toBe(false);
+    const r = await codexSelfTestFor({ ...mk(), settleMs: 100, tmpRoot: path.join(dir, "selftmp"), env: { PATH: process.env.PATH, TMPDIR: path.join(dir, "selftmp"), FAKE_CODEX_SELFTEST_LOG: stLog }, keepEnv: ["FAKE_CODEX_SELFTEST_LOG"] });
+    expect(r).toEqual({ ok: true });
+    expect(codexSelfTestUnsafe(mk())).toBe(false);
+  });
+
+  it("the coder helper of a code turn gets the same two sentences (by the code the turn uses)", () => {
+    const text = fs.readFileSync(path.join(HERE, "bridge.ts"), "utf8");
+    expect(text).toContain('export const CODEX_SELFTEST_UNFINISHED_MSG = "The bridge could not finish its safety check of Codex, so this turn was not started. Try again.";');
   });
 });

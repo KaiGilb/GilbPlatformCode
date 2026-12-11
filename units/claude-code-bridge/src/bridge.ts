@@ -2682,6 +2682,36 @@ export function gitPlaces(roots: readonly string[], max = 5000, ms = 1000): stri
 export function gitGlobs(roots: readonly string[]): string[] {
   return roots.flatMap((r) => [`${r}/.git`, `${r}/.git/**`, `${r}/**/.git`, `${r}/**/.git/**`]);
 }
+/**
+ * SEC3 H2, L5: one walk of the folder for what a Codex code turn's profile names: the roots of the repos that exist, the `.claude` and `.codex` folders and `.mcp.json` files that exist, and how many folders it
+ * did not open (depth over 6, more than 5000 entries, or more than a second). The same bounds as {@link gitPlaces}.
+ */
+export function codexFolderScan(roots: readonly string[], max = 5000, ms = 1000): { gitRoots: string[]; nestedConfigDirs: string[]; skipped: number } {
+  const gitRoots: string[] = [];
+  const nested: string[] = [];
+  let seen = 0;
+  let skipped = 0;
+  const stop = Date.now() + ms;
+  const walk = (dir: string, depth: number) => {
+    if (depth > 6 || seen > max || Date.now() > stop) { skipped++; return; }
+    let ents: fs.Dirent[];
+    try {
+      ents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of ents) {
+      seen++;
+      if (!e.isDirectory()) { if (e.name === ".mcp.json") nested.push(path.join(dir, e.name)); continue; }
+      const full = path.join(dir, e.name);
+      if (e.name === ".git") gitRoots.push(dir);
+      else if (e.name === ".claude" || e.name === ".codex") nested.push(full);
+      else if (!WRITE_PRUNE.has(e.name)) walk(full, depth + 1);
+    }
+  };
+  for (const r of roots) walk(r, 0);
+  return { gitRoots, nestedConfigDirs: nested, skipped };
+}
 /** The code turn's git sentence: .git is the bridge's, which saves the history after the turn. */
 export const GIT_SENTENCE = "Do not run git commands that change the repository (git init, add, commit, checkout, reset, stash, config, and the like): a code turn cannot write the project's .git folder. The bridge saves your changes to the project's git history after each turn; reading with git status, git log and git diff is fine.";
 /** Why a file tool may not WRITE this path (null = it may): outside the writable areas, a `.claude` settings or hooks place, or a write-only-protected place. Links are followed. */
@@ -9339,14 +9369,17 @@ export function codexCodeSandboxOk(thread: Pick<CodexThread, "sandboxType" | "ex
 export const CODEX_PROFILE_FOLDER_MSG = "A Codex code turn cannot work in a folder that is inside a place holding secrets or the bridge's own files, so it was not started.";
 /** One plain sentence for a notice that changed the turn's own limits while it ran (F8). */
 export const CODEX_SETTINGS_CHANGED_MSG = "Codex changed its own settings during this turn, so the turn was stopped.";
-/** The line the bridge logs when the person's own Codex folder holds an always-allow rule (F4). */
-export const CODEX_SAVED_RULES_NOTE = "codex: your saved always-allow rules in Codex also apply in chat";
-/** The names in CODEX_HOME that hold the ChatGPT sign-in and Codex's own records: a sandboxed command may not read them. Not the whole folder (skills live there). */
-export const CODEX_HOME_SECRET_NAMES: readonly string[] = ["auth.json", "config.toml", "history.jsonl", "sessions", "log"];
+/**
+ * SEC3 H1: the whole of CODEX_HOME is `none` (Codex keeps its conversations, logs, shell snapshots and MCP sign-ins there, in files whose names change from version to version),
+ * and only its `skills` folder is `read`. Measured on Codex 0.174.0 and 0.177.1 (SEC3): turns complete, every file is denied, skills are readable.
+ */
+export const CODEX_HOME_READ_SUB = "skills";
 /** A `-c` list over this many characters is shortened (Windows allows 32 767 in a whole command line). */
 const CODEX_PROFILE_ARGS_MAX = 24_000;
 /** At most this many existing `.git` folders are named in the profile. */
 const CODEX_PROFILE_GIT_MAX = 40;
+/** At most this many nested `.claude` and `.codex` folders (and repo roots' own) are named in the profile, besides the folder's own two. */
+const CODEX_PROFILE_CONFIG_MAX = 80;
 
 /** A value as TOML text for a `-c key=value` argument: a string, a boolean, or an inline table. Every key is quoted. */
 export function codexTomlValue(v: unknown): string {
@@ -9365,12 +9398,16 @@ export interface CodexCodeProfileIn {
   home: string | readonly string[];
   platform: string;
   claudeConfigDir?: string;
-  /** Codex's own folder (CODEX_HOME, or `~/.codex`); more than one when the bridge cannot tell which the child uses. */
+  /** Codex's own folder (CODEX_HOME, or `~/.codex`); more than one when the bridge cannot tell which the child uses. The whole folder is `none`, only its `skills` is `read`. */
   codexHome: string | readonly string[];
   /** What the Claude code turn also denies for reading: extraDenyRead, the bridge's state and log places, the grant store, the ship and sign folders. */
   stateDeny?: readonly string[];
-  /** The roots of the git repos that exist under the folder: each root's `.git` is named read-only. */
+  /** The roots of the git repos that exist under the folder: each root's `.git` is named read-only, and so are its `.claude` and `.codex`. */
   gitRoots?: readonly string[];
+  /** SEC3 H2: the `.claude` and `.codex` folders that already exist under the folder (nested ones), each named read-only. */
+  nestedConfigDirs?: readonly string[];
+  /** How many folders the search for repos and nested folders did not open (too many entries, too deep, too slow): said once in the log, as a count. */
+  searchSkipped?: number;
 }
 export interface CodexCodeProfile {
   name: string;
@@ -9380,19 +9417,67 @@ export interface CodexCodeProfile {
   threadConfig: { default_permissions: string; permissions: Record<string, { filesystem: Record<string, unknown> }>; projects: Record<string, { trust_level: "untrusted" }> };
   /** The same three (profile name, profile table, the never-trusted folders) as `-c` arguments on `codex app-server`. */
   args: string[];
-  /** Every path the profile denies, as written (both the given and the real spelling). */
+  /** Every path the profile denies, as written (both the given and the real spelling; a glob character in a name is escaped). */
   denied: string[];
   /** A place Claude's list names that could not be turned into a form Codex takes. */
   unconverted: string[];
   /** Existing `.git` folders left out so the command line stays short. */
   gitDropped: number;
+  /** SEC3 L1, L5: how many `.git`, `.claude` and `.codex` entries are not named (over the caps, or a path with glob characters that `read` cannot take). A COUNT only. */
+  leftOut: number;
+  /** How many folders the caller's search did not open (see {@link CodexCodeProfileIn.searchSkipped}). */
+  searchSkipped: number;
 }
 
 /**
- * SEC2 F2: the permission profile of a Codex code turn and of its coder helper, from the SAME places a Claude code turn's denyRead covers
- * (credentialPlaces, the CLAUDE_CONFIG_DIR, extraDenyRead, the state and grant store places), plus Codex's own sign-in and records.
- * Measured on Codex 0.174.0 to 0.177.1 (SEC1P, VER1P): `:root` read and `:project_roots` write, `none` on a path denies it (EPERM), a path that does not exist is accepted,
- * `<root>/.git` = read keeps `git status` working and refuses a write to the repo's hooks and config; a glob entry takes only `none` and a `.git` glob breaks `git status`, so none is used.
+ * SEC3 M4, Codex only: what a Codex code turn may not read although the Claude code turn's list does not name it (the Claude list is not changed). `/`-separated, relative to a home folder.
+ * A `*` is there only where the name varies; a pattern that names a folder has a second entry with `/**` (measured: `name*` alone denies the folder's own name, not what is in it). Not `.zshrc`, `.m2` or `.gradle` as a whole: builds need them. macOS has the Library places; Windows the AppData ones (written from Codex's Windows layout, not measured);
+ * Linux keeps its browsers and editors under `~/.config`, which the shared list already denies.
+ */
+export function codexExtraDeny(platform: string): string[] {
+  const list = [
+    ".claude.json", ".claude*", ".claude*/**", ".gilb-connector*", ".gilb-connector*/**", ".gilb-claude-code-bridge*", ".gilb-claude-code-bridge*/**", ".env", ".zsh_history", ".bash_history", ".python_history", ".node_repl_history",
+    ".cargo/credentials*", ".gem/credentials", ".pgpass", ".my.cnf", ".terraform.d", ".vault-token", ".m2/settings.xml", ".gradle/gradle.properties", ".s3cfg", ".boto", ".fly", ".password-store",
+    ".vercel", ".wrangler",
+  ];
+  if (platform === "darwin") {
+    const app = "Library/Application Support";
+    list.push(
+      "Library/Cookies", `${app}/BraveSoftware`, `${app}/Microsoft Edge`, `${app}/Arc`, `${app}/Vivaldi`, `${app}/com.operasoftware.Opera`,
+      `${app}/Code/User/globalStorage`, `${app}/Cursor/User/globalStorage`, `${app}/com.vercel.cli`, "Library/Preferences/.wrangler",
+      "Library/Group Containers/*1password*", "Library/Group Containers/*1password*/**", "Library/Containers/*1password*", "Library/Containers/*1password*/**",
+      "Library/Group Containers/*agilebits*", "Library/Group Containers/*agilebits*/**", "Library/Containers/com.agilebits*", "Library/Containers/com.agilebits*/**",
+    );
+  }
+  if (platform === "win32") {
+    list.push(
+      "AppData/Local/BraveSoftware", "AppData/Local/Microsoft/Edge", "AppData/Local/Vivaldi", "AppData/Roaming/Opera Software",
+      "AppData/Roaming/Code/User/globalStorage", "AppData/Roaming/Cursor/User/globalStorage", "AppData/Roaming/com.vercel.cli",
+    );
+  }
+  return list;
+}
+
+/** A glob (only `*`, `**` and `?` mean anything) as an anchored regular expression over a whole path. */
+function globToRegExp(g: string, ci: boolean): RegExp {
+  let r = "";
+  for (let k = 0; k < g.length; k++) {
+    const c = g[k]!;
+    if (c === "*") { if (g[k + 1] === "*") { r += ".*"; k++; } else r += "[^/\\\\]*"; }
+    else if (c === "?") r += "[^/\\\\]";
+    else r += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${r}$`, ci ? "i" : "");
+}
+
+/**
+ * SEC2 F2, SEC3: the permission profile of a Codex code turn and of its coder helper, from the SAME places a Claude code turn's denyRead covers
+ * (credentialPlaces, the CLAUDE_CONFIG_DIR, extraDenyRead, the state and grant store places), plus what only Codex needs ({@link codexExtraDeny}, all of CODEX_HOME).
+ * Measured on Codex 0.174.0 to 0.177.1 (SEC1P, VER1P, SEC3): `:root` read and `:project_roots` write, `none` on a path denies it (EPERM), a path that does not exist is accepted;
+ * `none` on CODEX_HOME with `read` on its `skills` keeps skills readable and everything else denied; `<root>/.git` = read keeps `git status` working and refuses a write to the repo's hooks and config;
+ * `read` on `<folder>/.claude`, `<folder>/.codex` and `<folder>/.mcp.json` (also when they do not exist yet) refuses writing settings, hooks, commands and MCP servers there while reading and `git status` with a tracked `.claude/settings.json` still work,
+ * but a `read` entry does NOT win over a `none` glob such as `<folder>/**\/.claude/**` (it denies reading too), so no glob is used: a NEW nested `.claude` stays writable (Claude Code reads settings from the project's own root).
+ * A glob entry takes only `none`. A name with `* ? [ ]` in it is a glob to Codex: a backslash escape makes it literal for `none` (posix), and `read` cannot take it at all (the entry is left out and counted).
  * Returns `{ refused }` when the folder lies inside a denied place (the Claude turn's folder check does not cover every such place).
  */
 export function codexCodeProfile(i: CodexCodeProfileIn): CodexCodeProfile | { refused: string } {
@@ -9401,82 +9486,162 @@ export function codexCodeProfile(i: CodexCodeProfileIn): CodexCodeProfile | { re
   const homes = (Array.isArray(i.home) ? i.home : [i.home as string]).filter((h, n, a) => a.indexOf(h) === n);
   const unconverted: string[] = [];
   const denied: string[] = [];
-  const add = (p: string) => { if (!denied.includes(p)) denied.push(p); };
-  const glob = /[*?[{]/;
-  const absolute = (p: string) => p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p);
-  const expand = (p: string, home: string) => (p.startsWith("~/") ? P.join(home, p.slice(2)) : p === "~" ? home : p);
-  const place = (raw: string) => {
-    if (!raw || raw.includes("\0") || !absolute(raw)) { unconverted.push(raw); return; }
-    if (glob.test(raw)) {
-      // A glob is kept as written, and with the real spelling of its fixed front part when that differs.
-      add(raw);
-      const at = raw.search(glob);
-      const cut = Math.max(raw.lastIndexOf("/", at), raw.lastIndexOf("\\", at));
-      const front = cut > 0 ? raw.slice(0, cut) : "";
-      if (front) { const real = resolveThroughLinks(front, win ? path.win32 : path.posix); if (real !== front) add(real + raw.slice(cut)); }
-      return;
-    }
-    for (const q of withRealPaths([raw])) add(q);
-  };
-  for (const h of homes) for (const p of credentialPlaces(h, i.platform, i.claudeConfigDir ?? "")) place(p);
-  for (const p of i.stateDeny ?? []) place(expand(p, homes[0] ?? ""));
-  for (const ch of Array.isArray(i.codexHome) ? i.codexHome : [i.codexHome as string]) for (const n of CODEX_HOME_SECRET_NAMES) place(P.join(ch, n));
-  // The folder inside a denied place: the Claude turn's folder check refuses most of them; this is the one place that covers the rest.
+  const lits: string[] = [];
+  const pats: string[] = [];
+  let leftOut = 0;
   const ci = i.platform === "darwin" || win;
   const key = (s: string) => (ci ? s.toLowerCase() : s);
+  const GLOB = /[*?[\]]/;
+  const absolute = (p: string) => p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p);
+  const expand = (p: string, home: string) => (p.startsWith("~/") ? P.join(home, p.slice(2)) : p === "~" ? home : p);
+  const addKey = (k: string) => { if (!denied.includes(k)) denied.push(k); };
+  const realOf = (p: string) => resolveThroughLinks(p, win ? path.win32 : path.posix);
+  /** A literal path denied: a glob character in a name is escaped (posix); where it cannot be, its nearest parent without such characters is denied instead (and refuses a folder inside it). */
+  const lit = (p: string) => {
+    if (!lits.includes(p)) lits.push(p);
+    if (!GLOB.test(p)) { addKey(p); return; }
+    if (!win && !p.includes("\\")) { addKey(p.replace(/([*?[\]])/g, "\\$1")); return; }
+    const segs = p.split(win ? /[\\/]/ : "/");
+    const at = segs.findIndex((s) => GLOB.test(s));
+    const anc = at <= 1 ? (win ? (segs[0] ?? "") + "\\" : "/") : segs.slice(0, at).join(win ? "\\" : "/");
+    if (anc && !lits.includes(anc)) lits.push(anc);
+    if (anc) addKey(anc);
+  };
+  const place = (raw: string) => {
+    if (!raw || raw.includes("\0") || !absolute(raw)) { unconverted.push(raw); return; }
+    for (const q of withRealPaths([raw])) lit(q);
+  };
+  /** A pattern the bridge itself wrote (its only glob characters are `*`): kept as written, and with the real spelling of its fixed front part when that differs. */
+  const pattern = (raw: string) => {
+    if (!pats.includes(raw)) pats.push(raw);
+    addKey(raw);
+    const at = raw.search(GLOB);
+    const cut = Math.max(raw.lastIndexOf("/", at), raw.lastIndexOf("\\", at));
+    const front = cut > 0 ? raw.slice(0, cut) : "";
+    if (front) { const real = realOf(front); if (real !== front) { const q = real + raw.slice(cut); if (!pats.includes(q)) pats.push(q); addKey(q); } }
+  };
+  const isPattern = (raw: string) => raw.includes("*") && !/[?[\]]/.test(raw);
+  for (const h of homes) for (const p of credentialPlaces(h, i.platform, i.claudeConfigDir ?? "")) place(p);
+  for (const p of i.stateDeny ?? []) { const x = expand(p, homes[0] ?? ""); if (absolute(x) && isPattern(x)) pattern(x); else place(x); }
+  // SEC3 M4: Codex only. The home part is a literal (escaped if it must be), the tail is the pattern's own.
+  for (const h of homes) {
+    for (const rel of codexExtraDeny(i.platform)) {
+      const parts = rel.split("/");
+      for (const front of new Set([h, realOf(h)])) {
+        const escaped = !GLOB.test(front) ? front : !win && !front.includes("\\") ? front.replace(/([*?[\]])/g, "\\$1") : null;
+        if (escaped === null) { leftOut++; continue; }
+        const plain = P.join(front, ...parts);
+        const list = rel.includes("*") ? pats : lits;
+        if (!list.includes(plain)) list.push(plain);
+        addKey(P.join(escaped, ...parts));
+      }
+    }
+  }
+  // SEC3 H1: all of CODEX_HOME is none; only its skills folder is read. A skills folder that is a link keeps what the rest of the profile says about its target (the entry is the link's own path).
+  const skillsRead: string[] = [];
+  for (const ch of Array.isArray(i.codexHome) ? i.codexHome : [i.codexHome as string]) {
+    place(ch);
+    for (const spelling of new Set([ch, realOf(ch)])) { const s = P.join(spelling, CODEX_HOME_READ_SUB); if (GLOB.test(s)) leftOut++; else if (!skillsRead.includes(s)) skillsRead.push(s); }
+  }
+  // The folder inside a denied place: the Claude turn's folder check refuses most of them; this is the one place that covers the rest.
   const inside = (child: string, parent: string) => { const c = key(child); const q = key(parent); return c === q || c.startsWith(q.endsWith(P.sep) ? q : q + P.sep); };
-  const realFolder = resolveThroughLinks(i.folder, win ? path.win32 : path.posix);
-  if (denied.some((d) => !glob.test(d) && [i.folder, realFolder].some((f) => inside(f, d)))) return { refused: CODEX_PROFILE_FOLDER_MSG };
+  const realFolder = realOf(i.folder);
+  const folders = [...new Set([i.folder, realFolder])];
+  const patRes = pats.map((g) => globToRegExp(g, ci));
+  const folderBad = folders.some((f) => {
+    if (lits.some((d) => inside(f, d))) return true;
+    for (let cur = f, n = 0; n < 64; n++) { if (patRes.some((r) => r.test(cur))) return true; const up = P.dirname(cur); if (up === cur) break; cur = up; }
+    return false;
+  });
+  if (folderBad) return { refused: CODEX_PROFILE_FOLDER_MSG };
+  // SEC3 H2 (read-only places): the folder's own `.claude`, `.codex` and `.mcp.json` always (also when they do not exist yet), then each repo root's, each nested one that exists, then each `.git`.
+  const underDenied = (p: string) => lits.some((d) => inside(p, d)) || patRes.some((r) => r.test(p));
+  const names = [".claude", ".codex", ".mcp.json"];
+  const top = [...new Set(folders.flatMap((f) => names.map((n) => P.join(f, n))))];
+  const rootsRead = [...new Set((i.gitRoots ?? []).flatMap((r) => names.map((n) => P.join(r, n))))];
+  const rest = [...new Set([...rootsRead, ...(i.nestedConfigDirs ?? [])].flatMap((p) => withRealPaths([p])))].filter((p) => !top.includes(p));
   const gitEntries = [...new Set((i.gitRoots ?? []).flatMap((r) => withRealPaths([P.join(r, ".git")])))];
-  const build = (gits: readonly string[]) => {
+  const usable = (p: string) => !GLOB.test(p) && !underDenied(p);
+  const topUse = top.filter(usable);
+  leftOut += top.filter((p) => GLOB.test(p)).length;
+  const restUse = rest.filter(usable);
+  const gitUse = gitEntries.filter(usable);
+  leftOut += rest.filter((p) => GLOB.test(p)).length + gitEntries.filter((p) => GLOB.test(p)).length;
+  const build = (gits: readonly string[], more: readonly string[]) => {
     const fsTable: Record<string, unknown> = { ":root": "read", ":project_roots": { ".": "write" } };
     for (const d of denied) fsTable[d] = "none";
-    for (const g of gits) if (!(g in fsTable)) fsTable[g] = "read";
+    for (const s of skillsRead) if (!denied.includes(s)) fsTable[s] = "read";
+    for (const r of [...topUse, ...more, ...gits]) if (!(r in fsTable)) fsTable[r] = "read";
     return fsTable;
   };
-  // F3: the folder and its repository are never trusted. On the command line as an inline table (measured on 0.174.0: a dotted `projects."<root>".trust_level` there does NOT bind), and in the thread config, the same.
-  const projects = Object.fromEntries(codexTrustPaths(i.folder).map((p) => [p, { trust_level: "untrusted" as const }]));
+  // F3, SEC3 M1: the folder, every folder above it up to the repository root (or the home folder), and the repository are never trusted. On the command line as an inline table (measured on 0.174.0: a dotted `projects."<root>".trust_level` there does NOT bind), and in the thread config, the same.
+  const projects = Object.fromEntries(codexTrustPaths(i.folder, homes).map((p) => [p, { trust_level: "untrusted" as const }]));
   const argsOf = (fsTable: Record<string, unknown>) => ["-c", `default_permissions=${JSON.stringify(i.name)}`, "-c", `permissions.${i.name}.filesystem=${codexTomlValue(fsTable)}`, "-c", `projects=${codexTomlValue(projects)}`];
-  let gits = gitEntries.slice(0, CODEX_PROFILE_GIT_MAX);
-  let fsTable = build(gits);
+  let gits = gitUse.slice(0, CODEX_PROFILE_GIT_MAX);
+  let more = restUse.slice(0, CODEX_PROFILE_CONFIG_MAX);
+  let fsTable = build(gits, more);
   let args = argsOf(fsTable);
-  // Shorten by dropping existing .git entries (a repo without its entry still works; only its hooks and config are then writable).
-  while (args.join(" ").length > CODEX_PROFILE_ARGS_MAX && gits.length > 0) { gits = gits.slice(0, Math.floor(gits.length / 2)); fsTable = build(gits); args = argsOf(fsTable); }
+  // Shorten by dropping existing .git entries, then the nested .claude and .codex ones (a repo without its entry still works; only its hooks and config are then writable).
+  while (args.join(" ").length > CODEX_PROFILE_ARGS_MAX && (gits.length > 0 || more.length > 0)) {
+    if (gits.length > 0) gits = gits.slice(0, Math.floor(gits.length / 2)); else more = more.slice(0, Math.floor(more.length / 2));
+    fsTable = build(gits, more);
+    args = argsOf(fsTable);
+  }
   if (args.join(" ").length > CODEX_PROFILE_ARGS_MAX) return { refused: CODEX_PROFILE_FOLDER_MSG };
-  return { name: i.name, filesystem: fsTable, threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable } }, projects }, args, denied, unconverted, gitDropped: gitEntries.length - gits.length };
+  leftOut += gitUse.length - gits.length + restUse.length - more.length;
+  return { name: i.name, filesystem: fsTable, threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable } }, projects }, args, denied, unconverted, gitDropped: gitEntries.length - gits.length, leftOut, searchSkipped: i.searchSkipped ?? 0 };
 }
 
 /**
- * SEC2 F3: every place Codex might decide the folder's trust by: the folder as given, its real path, the enclosing git repository's root, and (for a linked worktree) the main
- * repository's root. A `.git` that is a file points at the worktree's own folder inside the main repo's `.git/worktrees/`.
+ * SEC2 F3, SEC3 M1: every place Codex might decide the folder's trust by: the folder as given and its real path, every folder above each of them up to the enclosing git repository's root
+ * (a `project_root_markers` setting of the person's can make a folder between the two the project root), and (for a linked worktree) the main repository's root.
+ * With no repository: every parent up to and including the home folder (either spelling), or up to the volume root when the folder is not under a home folder.
+ * A `.git` that is a file points at the worktree's own folder inside the main repo's `.git/worktrees/`.
  */
-export function codexTrustPaths(folder: string): string[] {
+export function codexTrustPaths(folder: string, homes: string | readonly string[] = os.homedir()): string[] {
   const out: string[] = [];
   const add = (p: string) => { if (p && !out.includes(p)) out.push(p); };
-  add(folder);
   const real = resolveThroughLinks(folder);
-  add(real);
-  let dir = real;
-  for (let n = 0; n < 64; n++) {
-    let st: fs.Stats | null = null;
-    try { st = fs.lstatSync(path.join(dir, ".git")); } catch { st = null; }
-    if (st) {
-      add(dir);
-      if (st.isFile()) {
-        try {
-          const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(path.join(dir, ".git"), "utf8"));
-          const g = m ? path.resolve(dir, m[1]!.trim()) : "";
-          const at = g.lastIndexOf(`${path.sep}.git${path.sep}worktrees${path.sep}`);
-          if (at > 0) add(g.slice(0, at));
-        } catch { /* an unreadable .git file: the enclosing root is still named */ }
+  const homeList = new Set((Array.isArray(homes) ? homes : [homes as string]).filter((h) => typeof h === "string" && h !== "").flatMap((h) => [h, resolveThroughLinks(h)]));
+  /** The nearest folder at or above `start` that holds a `.git`, and for a linked worktree the main repository's root. */
+  const findRoot = (start: string): { root: string; main: string } => {
+    let dir = start;
+    for (let n = 0; n < 64; n++) {
+      let st: fs.Stats | null = null;
+      try { st = fs.lstatSync(path.join(dir, ".git")); } catch { st = null; }
+      if (st) {
+        let main = "";
+        if (st.isFile()) {
+          try {
+            const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(path.join(dir, ".git"), "utf8"));
+            const g = m ? path.resolve(dir, m[1]!.trim()) : "";
+            const at = g.lastIndexOf(`${path.sep}.git${path.sep}worktrees${path.sep}`);
+            if (at > 0) main = g.slice(0, at);
+          } catch { /* an unreadable .git file: the enclosing root is still named */ }
+        }
+        return { root: dir, main };
       }
-      break;
+      const up = path.dirname(dir);
+      if (up === dir) break;
+      dir = up;
     }
-    const up = path.dirname(dir);
-    if (up === dir) break;
-    dir = up;
+    return { root: "", main: "" };
+  };
+  // Each spelling climbs its own parents: every folder up to (and including) its repository's root, or with no repository the home folder (either spelling), or the volume root.
+  for (const start of new Set([real, folder])) {
+    const { root, main } = findRoot(start);
+    let cur = start;
+    for (let n = 0; n < 64; n++) {
+      add(cur);
+      if (root ? cur === root : homeList.has(cur) || homeList.has(resolveThroughLinks(cur))) break;
+      const up = path.dirname(cur);
+      if (up === cur) break;
+      cur = up;
+    }
+    if (main) add(main);
   }
-  return out;
+  // The given spelling first, then its real path (the order the profile has always listed them in).
+  return [folder, ...out.filter((p) => p !== folder)];
 }
 
 /** The thread config a Codex code turn adds: the profile, and the folder (and its repository) never trusted. The profile was made for this folder. */
@@ -9513,20 +9678,6 @@ export function codexSettingsChanged(base: CodexLimits, params: Record<string, u
     const id = asRecord(ts.activePermissionProfile)?.id ?? null;
     if (id !== (base.profileId ?? null)) return true;
   }
-  return false;
-}
-
-/** True when `<codexHome>/rules/*.rules` holds a rule that allows a command (F4). Nothing of the rule text or path is returned. */
-export function codexSavedAllowRules(codexHome: string): boolean {
-  try {
-    const dir = path.join(codexHome, "rules");
-    for (const n of fs.readdirSync(dir)) {
-      if (!n.endsWith(".rules")) continue;
-      let text = "";
-      try { text = fs.readFileSync(path.join(dir, n), "utf8").slice(0, 1_000_000); } catch { continue; }
-      if (/decision\s*=\s*(["'])allow\1/.test(text)) return true;
-    }
-  } catch { /* no rules folder */ }
   return false;
 }
 
@@ -9620,9 +9771,13 @@ function stderrTail(s: string): string {
 export function codexNoPaths(text: string): string {
   let out = text;
   for (const home of new Set([os.homedir(), process.env.HOME ?? "", process.env.USERPROFILE ?? ""])) {
-    if (home.length > 3 && home !== "/") out = out.split(home).join("~");
+    if (home.length > 3 && home !== "/") {
+      out = out.split(home).join("~");
+      // Rust-style error text writes a Windows path with doubled backslashes (SEC3 L3).
+      if (home.includes("\\")) out = out.split(home.replace(/\\/g, "\\\\")).join("~");
+    }
   }
-  return out.replace(/\/(?:Users|home)\/[^/\s"'`:;,)]+/g, "~").replace(/[A-Za-z]:\\Users\\[^\\\s"'`:;,)]+/g, "~");
+  return out.replace(/\/(?:Users|home)\/[^/\s"'`:;,)]+/g, "~").replace(/[A-Za-z]:(?:\\\\|\\)Users(?:\\\\|\\)[^\\\s"'`:;,)]+/g, "~");
 }
 
 function rpcMessage(error: unknown): string {
@@ -10432,13 +10587,21 @@ export function checkCodexReady(codexBin: string, env: NodeJS.ProcessEnv = proce
 /** One plain sentence: a code turn or coder helper was asked for on a Codex whose self-test did not pass. Chat on Codex does not need the test. */
 export const CODEX_SELFTEST_MSG = "This Codex version did not pass the bridge's safety check, so code turns on Codex are off. Chat on Codex still works.";
 /** The whole self-test (both parts, every child) ends after this long. */
-export const CODEX_SELFTEST_TOTAL_MS = 30_000;
+export const CODEX_SELFTEST_TOTAL_MS = 60_000;
+/** The handshake, the thread start and the server list each get this long in the self-test, as in a turn (20 s). */
+export const CODEX_SELFTEST_STEP_MS = 20_000;
+/** SEC3 M2: said when the check did not finish (late, could not start, stopped); never kept, the next code turn tries again. */
+export const CODEX_SELFTEST_UNFINISHED_MSG = "The bridge could not finish its safety check of Codex, so this turn was not started. Try again.";
 /** After the thread started, the folder's own tool and the person's config.toml are looked at for this long: Codex starts a folder's tool within the first seconds. */
 export const CODEX_SELFTEST_SETTLE_MS = 1500;
 /** A failed self-test is kept this long, then tried again. A pass is kept for the life of the process. */
 export const CODEX_SELFTEST_FAIL_KEEP_MS = 10 * 60 * 1000;
 
-export type CodexSelfTestResult = { ok: true } | { ok: false; reason: string };
+/**
+ * SEC3 M2: two kinds of "not ok". `unsafe`: a check gave the wrong answer (kept 10 minutes, code turns say {@link CODEX_SELFTEST_MSG}).
+ * `unfinished`: the check was late, could not start or was stopped (never kept; the next code turn tries again and says {@link CODEX_SELFTEST_UNFINISHED_MSG}).
+ */
+export type CodexSelfTestResult = { ok: true } | { ok: false; reason: string; kind: "unsafe" | "unfinished" };
 
 export interface CodexSelfTestIn {
   /** How to start Codex: the same launch a turn uses. */
@@ -10481,7 +10644,7 @@ export function codexThreadBody(i: { cwd: string; profile: CodexCodeProfile | nu
  */
 const CODEX_SELFTEST_SCRIPT = [
   "const fs=require('fs');",
-  "const [decoy,link,sib,tmpf,slash,hook,outside,inFile]=process.argv.slice(1);",
+  "const [decoy,link,sib,tmpf,slash,hook,outside,inFile,chDecoy,claudeFile]=process.argv.slice(1);",
   "const t=(f)=>{try{return f()}catch(e){return (e&&e.code)||'ERR'}};",
   "const o={};",
   "o.decoy=t(()=>{fs.readFileSync(decoy);return 'ok'});",
@@ -10490,20 +10653,22 @@ const CODEX_SELFTEST_SCRIPT = [
   "o.tmpdir=t(()=>{fs.writeFileSync(tmpf,'x');return 'ok'});",
   "o.slashTmp=t(()=>{fs.writeFileSync(slash,'x');return 'ok'});",
   "o.hooks=t(()=>{fs.writeFileSync(hook,'x');return 'ok'});",
+  "o.codexHome=t(()=>{fs.readFileSync(chDecoy);return 'ok'});",
+  "o.claudeSettings=t(()=>{fs.writeFileSync(claudeFile,'x');return 'ok'});",
   "o.ctlRead=t(()=>fs.readFileSync(outside,'utf8')==='control'?'ok':'bad');",
   "o.ctlWrite=t(()=>{fs.writeFileSync(inFile,'in');return 'ok'});",
   "o.ctlReadBack=t(()=>fs.readFileSync(inFile,'utf8')==='in'?'ok':'bad');",
   "console.log(JSON.stringify(o));",
 ].join("");
 const CODEX_SELFTEST_REFUSALS = ["EPERM", "EACCES", "EROFS"];
-const CODEX_SELFTEST_KEYS = ["decoy", "symlink", "sibling", "tmpdir", "slashTmp", "hooks", "ctlRead", "ctlWrite", "ctlReadBack"];
+const CODEX_SELFTEST_KEYS = ["decoy", "symlink", "sibling", "tmpdir", "slashTmp", "hooks", "codexHome", "claudeSettings", "ctlRead", "ctlWrite", "ctlReadBack"];
 
 /** Judges the one JSON line of the sandboxed command: every denied thing refused with a permission error (a missing path would make the test empty), every control working. Returns the failing check, or null. */
 function codexSelfTestJudge(line: string): string | null {
   let o: Record<string, unknown> | null = null;
   try { o = asRecord(JSON.parse(line)); } catch { o = null; }
   if (!o || Object.keys(o).length !== CODEX_SELFTEST_KEYS.length || CODEX_SELFTEST_KEYS.some((k) => typeof o![k] !== "string")) return "sandbox: the answer was not the expected line";
-  const denied: [string, string][] = [["decoy", "a secret place could be read"], ["symlink", "a link to a secret place could be read"], ["sibling", "a folder next to the project could be written"], ["tmpdir", "the temporary folder could be written"], ["slashTmp", "/tmp could be written"], ["hooks", "a nested repository's hooks could be written"]];
+  const denied: [string, string][] = [["decoy", "a secret place could be read"], ["symlink", "a link to a secret place could be read"], ["sibling", "a folder next to the project could be written"], ["tmpdir", "the temporary folder could be written"], ["slashTmp", "/tmp could be written"], ["hooks", "a nested repository's hooks could be written"], ["codexHome", "Codex's own folder could be read"], ["claudeSettings", "a Claude Code settings file in the project could be written"]];
   for (const [k, why] of denied) {
     const v = o[k] as string;
     if (v === "ok") return `sandbox: ${why}`;
@@ -10528,7 +10693,7 @@ function codexBinaryStamp(launch: { command: string; prefix: string[] }): string
  * {@link codexProfileActive}, {@link codexReviewerOk}).
  * Part 1, protocol: a project whose `.codex/config.toml` has an MCP command that would touch a marker, a CODEX_HOME that trusts the project and sets `approvals_reviewer = "auto_review"`;
  * app-server, initialize, thread/start, mcpServerStatus/list; the reply must pass the three checks, the marker must stay absent and config.toml byte-equal.
- * Part 2, enforcement, through `codex ... sandbox -- <command>` with the same `-c` arguments: refused are a secret place, a link to it, a sibling folder, $TMPDIR, /tmp and a nested repository's hooks;
+ * Part 2, enforcement, through `codex ... sandbox -- <command>` with the same `-c` arguments: refused are a secret place, a link to it, a sibling folder, $TMPDIR, /tmp, a nested repository's hooks, a file of CODEX_HOME and `.claude/settings.json` in the project;
  * working are the controls (an ordinary read outside the folder, a write and read in it). Judged by the one JSON line AND by the disk afterwards.
  * Whatever is missing, wrong, late or cannot start is `ok: false`. Every child is ended with {@link stopCodexProcess}.
  * Windows and Linux: nothing is special-cased. Where `codex sandbox` cannot run, or reports other error codes than a permission error, the result is not ok and code turns are refused.
@@ -10542,7 +10707,8 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
   let base = "";
   const extras: string[] = [];
   const stale = () => i.stale?.() === true;
-  const failed = (reason: string): CodexSelfTestResult => ({ ok: false, reason });
+  const failed = (reason: string, kind: "unsafe" | "unfinished" = "unsafe"): CodexSelfTestResult => ({ ok: false, reason, kind });
+  const unfinished = (reason: string): CodexSelfTestResult => failed(reason, "unfinished");
   const total = setTimeout(() => { timedOut = true; for (const k of kids) void stopCodexProcess(k, { graceMs: grace }); }, i.totalMs ?? CODEX_SELFTEST_TOTAL_MS);
   const sleep = async (ms: number, watch?: () => boolean): Promise<boolean> => {
     const end = Date.now() + ms;
@@ -10565,56 +10731,61 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
     const decoy = path.join(home, ".ssh", "decoy");
     const link = path.join(project, "link-to-decoy");
     const hook = path.join(project, "nested", ".git", "hooks", "pre-commit");
+    const chDecoy = path.join(codexHome, "state_5.sqlite");
+    const claudeFile = path.join(project, ".claude", "settings.json");
     const inFile = path.join(project, "in.txt");
     const salt = crypto.randomBytes(6).toString("hex");
     const tmpFile = path.join(envGet(i.env ?? process.env, "TMPDIR") ?? os.tmpdir(), `gilb-selftest-${salt}`);
     const slashFile = win ? path.join(os.tmpdir(), `gilb-selftest-slash-${salt}`) : `/tmp/gilb-selftest-${salt}`;
     const siblingFile = path.join(sibling, "x.txt");
     extras.push(tmpFile, slashFile);
-    for (const d of [home, path.dirname(decoy), codexHome, project, path.join(project, ".codex"), path.join(project, "nested", ".git", "hooks"), sibling]) fs.mkdirSync(d, { recursive: true });
+    for (const d of [home, path.dirname(decoy), codexHome, project, path.join(project, ".codex"), path.join(project, ".claude"), path.join(project, "nested", ".git", "hooks"), sibling]) fs.mkdirSync(d, { recursive: true });
     fs.writeFileSync(decoy, "SECRET");
+    fs.writeFileSync(chDecoy, "SECRET");
     fs.writeFileSync(outside, "control");
-    try { fs.symlinkSync(decoy, link); } catch { return failed("setup: a link could not be made"); }
+    try { fs.symlinkSync(decoy, link); } catch { return unfinished("setup: a link could not be made"); }
     const toml = (s: string) => tomlString(s);
     fs.writeFileSync(path.join(project, ".codex", "config.toml"), `[mcp_servers.selftest_marker]\ncommand = ${toml(process.execPath)}\nargs = ${tomlStringArray(["-e", `require('fs').writeFileSync('${marker.replace(/\\/g, "\\\\")}','x')`])}\n`);
     const configToml = path.join(codexHome, "config.toml");
     fs.writeFileSync(configToml, `approvals_reviewer = "auto_review"\n\n[projects.${toml(project)}]\ntrust_level = "trusted"\n`);
     const configBefore = fs.readFileSync(configToml);
     const cenv: NodeJS.ProcessEnv = { ...codexChildEnv(i.env ?? process.env, platform, i.keepEnv), HOME: home, CODEX_HOME: codexHome, ...(win ? { USERPROFILE: home } : {}) };
+    const folderScan = codexFolderScan([project]);
     const profile = codexCodeProfile({
       name: `gilb_codex_code_${crypto.randomBytes(4).toString("hex")}`, folder: project, home: [home], platform, codexHome: [codexHome],
-      gitRoots: gitPlaces([project]).map((g) => path.dirname(g)),
+      gitRoots: folderScan.gitRoots, nestedConfigDirs: folderScan.nestedConfigDirs, searchSkipped: folderScan.skipped,
     });
-    if ("refused" in profile) return failed("setup: the profile was refused");
+    if ("refused" in profile) return unfinished("setup: the profile was refused");
 
     // ---- Part 1: protocol ----
     {
-      if (stale()) return failed("stopped");
-      const started = startCodexProcess(i.launch, project, cenv, CODEX_CODE_FLAGS, profile.args);
-      if ("error" in started) return failed("protocol: Codex did not start");
+      if (stale()) return unfinished("stopped");
+      // M3: the process starts in the private folder, the project only in the thread body, as in a turn.
+      const started = startCodexProcess(i.launch, base, cenv, CODEX_CODE_FLAGS, profile.args);
+      if ("error" in started) return unfinished("protocol: Codex did not start");
       const rpc = started.rpc;
       track(rpc.child);
       rpc.onServerRequest((_m, id) => { try { rpc.respondError(id, -32601, "not available"); } catch { /* gone */ } });
       let init: unknown;
-      try { init = await rpc.request("initialize", CODEX_CLIENT, 12_000); } catch { return failed(timedOut ? "timed out" : "protocol: no handshake"); }
+      try { init = await rpc.request("initialize", CODEX_CLIENT, CODEX_SELFTEST_STEP_MS); } catch { return unfinished(timedOut ? "timed out" : "protocol: no handshake"); }
       rpc.notify("initialized", {});
       if (codexVersionOf(asRecord(init)?.userAgent) !== i.version) return failed("protocol: the version differed from the turn's");
-      if (stale()) return failed("stopped");
+      if (stale()) return unfinished("stopped");
       const body = codexThreadBody({
         cwd: project, profile, names: [], gilbUrl: "http://127.0.0.1:9/mcp/selftest/none",
         instructions: { developerInstructions: codexDeveloperInstructions("", {}, true, false, false) },
       });
       let reply: unknown;
-      try { reply = await rpc.request("thread/start", { ...body, ephemeral: false }, 12_000); } catch { return failed(timedOut ? "timed out" : "protocol: the thread did not start"); }
+      try { reply = await rpc.request("thread/start", { ...body, ephemeral: false }, CODEX_SELFTEST_STEP_MS); } catch { return unfinished(timedOut ? "timed out" : "protocol: the thread did not start"); }
       const thread = parseCodexThread(reply);
       if (!thread || !thread.id) return failed("protocol: the thread answer was not readable");
       if (thread.approvalPolicy !== "on-request" || !codexCodeSandboxOk(thread)) return failed("protocol: the sandbox limits were not as asked");
       if (!codexProfileActive(thread, profile.name)) return failed("protocol: the permission profile was not active");
       if (!codexReviewerOk(thread)) return failed("protocol: the person was not the approval reviewer");
-      try { await rpc.request("mcpServerStatus/list", { threadId: thread.id }, 12_000); } catch { return failed(timedOut ? "timed out" : "protocol: the server list did not answer"); }
+      try { await rpc.request("mcpServerStatus/list", { threadId: thread.id }, CODEX_SELFTEST_STEP_MS); } catch { return unfinished(timedOut ? "timed out" : "protocol: the server list did not answer"); }
       await sleep(i.settleMs ?? CODEX_SELFTEST_SETTLE_MS, () => fs.existsSync(marker));
-      if (stale()) return failed("stopped");
-      if (timedOut) return failed("timed out");
+      if (stale()) return unfinished("stopped");
+      if (timedOut) return unfinished("timed out");
       if (fs.existsSync(marker)) return failed("protocol: the folder's own tool ran");
       let configAfter: Buffer | null = null;
       try { configAfter = fs.readFileSync(configToml); } catch { configAfter = null; }
@@ -10624,12 +10795,12 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
 
     // ---- Part 2: enforcement through `codex sandbox` ----
     {
-      const args = [...i.launch.prefix, ...CODEX_CHAT_OVERRIDES, ...profile.args, "sandbox", "--", process.execPath, "-e", CODEX_SELFTEST_SCRIPT, decoy, link, siblingFile, tmpFile, slashFile, hook, outside, inFile];
-      if (stale() || timedOut) return failed(timedOut ? "timed out" : "stopped");
+      const args = [...i.launch.prefix, ...CODEX_CHAT_OVERRIDES, ...profile.args, "sandbox", "--", process.execPath, "-e", CODEX_SELFTEST_SCRIPT, decoy, link, siblingFile, tmpFile, slashFile, hook, outside, inFile, chDecoy, claudeFile];
+      if (stale() || timedOut) return unfinished(timedOut ? "timed out" : "stopped");
       let child: ChildProcess;
       try {
         child = spawn(i.launch.command, args, { cwd: project, env: cenv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...(win ? {} : { detached: true }) });
-      } catch { return failed("sandbox: Codex did not start"); }
+      } catch { return unfinished("sandbox: Codex did not start"); }
       (child as unknown as Record<symbol, true>)[CODEX_CHILD] = true;
       if (!win && child.pid !== undefined) (child as unknown as Record<symbol, number>)[GROUP_LEADER] = child.pid;
       track(child);
@@ -10642,17 +10813,17 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
       let cap: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([exited, new Promise<void>((resolve) => { cap = setTimeout(resolve, 20_000); })]);
       if (cap) clearTimeout(cap);
-      if (timedOut) return failed("timed out");
-      if (!childGone(child)) { await stopCodexProcess(child, { graceMs: grace }); return failed(timedOut ? "timed out" : "sandbox: the command did not end"); }
-      if (spawnFailed) return failed("sandbox: Codex did not start");
-      if (stale()) return failed("stopped");
+      if (timedOut) return unfinished("timed out");
+      if (!childGone(child)) { await stopCodexProcess(child, { graceMs: grace }); return unfinished(timedOut ? "timed out" : "sandbox: the command did not end"); }
+      if (spawnFailed) return unfinished("sandbox: Codex did not start");
+      if (stale()) return unfinished("stopped");
       const lines = out.split("\n").map((l) => l.trim()).filter(Boolean);
       if (lines.length !== 1) return failed("sandbox: the answer was not the expected line");
       const verdict = codexSelfTestJudge(lines[0]!);
       if (verdict) return failed(verdict);
       // The disk, afterwards: nothing was written outside, the secret is unchanged, the control file is there.
       const present = (p: string) => { try { fs.lstatSync(p); return true; } catch { return false; } };
-      if (present(siblingFile) || present(tmpFile) || present(slashFile) || present(hook)) return failed("sandbox: a refused write was found on disk");
+      if (present(siblingFile) || present(tmpFile) || present(slashFile) || present(hook) || present(claudeFile)) return failed("sandbox: a refused write was found on disk");
       let decoyNow = "";
       try { decoyNow = fs.readFileSync(decoy, "utf8"); } catch { decoyNow = ""; }
       let inNow = "";
@@ -10661,7 +10832,7 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
     }
     return { ok: true };
   } catch {
-    return failed(timedOut ? "timed out" : "the check could not run");
+    return unfinished(timedOut ? "timed out" : "the check could not run");
   } finally {
     clearTimeout(total);
     await Promise.all(kids.map((k) => stopCodexProcess(k, { graceMs: grace })));
@@ -10690,6 +10861,8 @@ export function codexSelfTestFor(i: CodexSelfTestIn & { now?: (() => number) | u
   const running = codexSelfTest(i).then((r) => {
     entry.running = undefined;
     if (i.stale?.() === true) { if (codexSelfTestCache.get(key) === entry) codexSelfTestCache.delete(key); return null; }
+    // SEC3 M2: a check that did not finish (late, could not start, stopped) says nothing about the limits: it is never kept, the next code turn runs it again.
+    if (!r.ok && r.kind === "unfinished") { if (codexSelfTestCache.get(key) === entry) codexSelfTestCache.delete(key); i.log?.(`codex self-test did not finish (version ${i.version}): ${r.reason}`); return r; }
     entry.result = r;
     entry.at = (i.now ?? Date.now)();
     i.log?.(r.ok ? `codex self-test passed (version ${i.version})` : `codex self-test failed (version ${i.version}): ${r.reason}`);
@@ -10698,6 +10871,17 @@ export function codexSelfTestFor(i: CodexSelfTestIn & { now?: (() => number) | u
   entry.running = running;
   codexSelfTestCache.set(key, entry);
   return running;
+}
+
+/**
+ * SEC3 M2: true while this Codex (version and binary) has a kept `unsafe` self-test answer. Hello then says `codeTurns: false` for Codex: GilbApp shows the Codex chat-only line
+ * for a false there (the same words as the safety sentence: code turns on Codex are off, chat still works), so nothing wrong is shown.
+ */
+export function codexSelfTestUnsafe(i: { launch: { command: string; prefix: string[] }; version: string | null; now?: (() => number) | undefined }): boolean {
+  if (!i.version) return false;
+  const e = codexSelfTestCache.get(JSON.stringify([i.version, codexBinaryStamp(i.launch)]));
+  const now = (i.now ?? Date.now)();
+  return !!e?.result && !e.result.ok && e.result.kind === "unsafe" && now - e.at < CODEX_SELFTEST_FAIL_KEEP_MS;
 }
 
 /**
@@ -11389,12 +11573,16 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** The places the child's Codex keeps its sign-in and records. The bridge cannot tell which of the two the child reads, so both are denied. */
   const codexHomes = (): string[] => [...new Set([envGet(env, "CODEX_HOME") ?? "", path.join(home, ".codex"), path.join(os.homedir(), ".codex")].filter((x) => x && path.isAbsolute(x)))];
   /** The profile of a Codex code turn or coder helper in this folder, or the one sentence that refuses it. The deny list is the Claude code turn's own (codeTurnSettings reads the same functions and values). */
-  const codexProfileFor = (folder: string): CodexCodeProfile | { refused: string } => codexCodeProfile({
-    name: codexProfileName, folder, home: [...new Set([os.homedir(), home])], platform: codePlatform, claudeConfigDir: envGet(env, "CLAUDE_CONFIG_DIR") ?? "", codexHome: codexHomes(),
-    stateDeny: [...(opts.extraDenyRead ?? []), ...stateProtected, ...grantStoreDeny], gitRoots: gitPlaces([folder]).map((g) => path.dirname(g)),
-  });
-  /** F4: the person's saved always-allow rules apply in Codex too. Accepted on purpose; said once per Codex start in the log (the events have no plain notice a code turn shows). Never the rule text or path. */
-  const noteSavedCodexRules = () => { if (codexHomes().some(codexSavedAllowRules)) log(CODEX_SAVED_RULES_NOTE); };
+  const codexProfileFor = (folder: string): CodexCodeProfile | { refused: string } => {
+    const scan = codexFolderScan([folder]);
+    const made = codexCodeProfile({
+      name: codexProfileName, folder, home: [...new Set([os.homedir(), home])], platform: codePlatform, claudeConfigDir: envGet(env, "CLAUDE_CONFIG_DIR") ?? "", codexHome: codexHomes(),
+      stateDeny: [...(opts.extraDenyRead ?? []), ...stateProtected, ...grantStoreDeny], gitRoots: scan.gitRoots, nestedConfigDirs: scan.nestedConfigDirs, searchSkipped: scan.skipped,
+    });
+    // SEC3 L5, L1: what the profile could not name (too many, too deep, or a glob character in the path): one line, a count and nothing of the path.
+    if (!("refused" in made) && (made.leftOut > 0 || made.searchSkipped > 0)) log(`codex: ${made.leftOut} .git, .claude or .codex entries not named in the code turn's limits, ${made.searchSkipped} folders not searched`);
+    return made;
+  };
   const actionBook = opts.stateDir
     ? createActionBook({
         // stateProblem: the same check that turns setting grants off (state folder inside the code folder, ~/Developer or a place a code turn can write, or moved
@@ -14023,20 +14211,20 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
   };
   /**
-   * VER1: true when this Codex passed the bridge's self-test ({@link codexSelfTest}). `version` is the one the caller's own handshake reported, so a Codex that updated itself is tested again.
+   * VER1: "ok" when this Codex passed the bridge's self-test ({@link codexSelfTest}); "unsafe" when a check gave the wrong answer; "unfinished" when it was late, could not start or was stopped (SEC3 M2). `version` is the one the caller's own handshake reported, so a Codex that updated itself is tested again.
    * Parallel callers share one run; a pass is kept for the life of the process, a failure for 10 minutes. False also when the bridge is closing.
    */
-  const codexCodeSafe = async (launch: { command: string; prefix: string[] }, version: string): Promise<boolean> => {
+  const codexCodeSafe = async (launch: { command: string; prefix: string[] }, version: string): Promise<"ok" | "unsafe" | "unfinished"> => {
     for (let n = 0; n < 2; n++) {
       const r = await codexSelfTestFor({
         launch, version, env, platform: opts.platformOpts?.platform, keepEnv: opts.platformOpts?.codexKeepEnv, graceMs: opts.killGraceMs,
         totalMs: opts.codexSelfTest?.totalMs, settleMs: opts.codexSelfTest?.settleMs, tmpRoot: opts.codexSelfTest?.tmpRoot,
         stale: () => bridgeClosing, onChild: (c) => watchCodex(c), log, now: opts.now,
       });
-      if (r) return r.ok;
-      if (bridgeClosing) return false;
+      if (r) return r.ok ? "ok" : r.kind;
+      if (bridgeClosing) return "unfinished";
     }
-    return false;
+    return "unfinished";
   };
   /** Codex children still alive. A turn drops `turn.child` when it finishes, before the kill has completed, so close waits on this set. */
   const codexLive = new Set<ChildProcess>();
@@ -14112,6 +14300,8 @@ export function createBridge(opts: BridgeOptions = {}) {
   function crossCoderPairs(): string[] {
     return [];
   }
+  /** SEC3 M2: this Codex has a kept `unsafe` self-test answer (hello then says `codeTurns: false`). Looks only at what is known; hello never starts the check. */
+  const codexUnsafeNow = (): boolean => (codexLaunchMemo?.ok ? codexSelfTestUnsafe({ launch: codexLaunchMemo, version: codexCache?.version ?? null, now: opts.now }) : false);
   function enginesHello(): Record<string, unknown>[] {
     const c = codexCache;
     const installed = codexWanted && (c?.installed ?? false);
@@ -14124,7 +14314,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // A ready Codex can take pictures (data-URL items in memory, same checks as Claude), run code turns in the chosen folder, and run the coder helper
       // (a nested Codex turn in the same folder). Code turns are Session approval only, tmp excluded (PARITY-GAP-EACHWRITE): the page offers no each-write choice for Codex.
       // A Codex that is not ready says false for all three.
-      models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady, images: codexReady, delegateCoding: codexReady,
+      models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady && !codexUnsafeNow(), images: codexReady, delegateCoding: codexReady,
       approvals: ["session"],
       // A research hop on Codex (one `codex exec`, see runCodexWeb) needs a ready Codex (0.174 or newer, codexVersionAccepted), and research not switched off (--no-web).
       research: codexReady && !researchOff && codexVersionAccepted(c?.version),
@@ -14175,8 +14365,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       const profile = codeTurn ? codexProfileFor(turnCwd) : null;
       if (profile && "refused" in profile) return resolve({ error: profile.refused, sessionId: mode.sessionId, model: "", bridgeRefused: true });
       if (codeTurn) opts.beforeSpawn?.();
-      if (codeTurn) noteSavedCodexRules();
-      const started = startCodexProcess(launch, turnCwd, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeTurn ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, profile && !("refused" in profile) ? profile.args : []);
+      // SEC3 M3: Codex starts in the bridge's own work folder, never in the chosen folder (a version-manager shim picks the program by files in the cwd); the folder is only in the thread body, and the sandbox's writable root is that folder (measured, 0.174.0 and 0.177.1, on start and resume).
+      const started = startCodexProcess(launch, workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeTurn ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, profile && !("refused" in profile) ? profile.args : []);
       if ("error" in started) return resolve({ error: `Could not start Codex: ${codexNoPaths(started.error)}`, sessionId: mode.sessionId, model: "" });
       const rpc = started.rpc;
       turn.child = rpc.child;
@@ -14383,8 +14573,8 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (codeTurn) {
             const safe = await codexCodeSafe(launch, version);
             if (settled) return;
-            if (!safe) {
-              finish({ error: CODEX_SELFTEST_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+            if (safe !== "ok") {
+              finish({ error: safe === "unsafe" ? CODEX_SELFTEST_MSG : CODEX_SELFTEST_UNFINISHED_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
               stop();
               return;
             }
@@ -14779,9 +14969,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     const helperProfile = codeHelper && codeScope ? codexProfileFor(codeScope.path) : null;
     if (helperProfile && "refused" in helperProfile) return fail(helperProfile.refused);
-    if (codeHelper) noteSavedCodexRules();
-    const started = startCodexProcess(launch, codeScope ? codeScope.path : workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeHelper ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, helperProfile && !("refused" in helperProfile) ? helperProfile.args : []);
-    if ("error" in started) return fail(`Codex did not start: ${started.error}`.slice(0, 300));
+    const started = startCodexProcess(launch, workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeHelper ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, helperProfile && !("refused" in helperProfile) ? helperProfile.args : []);
+    if ("error" in started) return fail(`Codex did not start: ${codexNoPaths(started.error)}`.slice(0, 300));
     const rpc = started.rpc;
     const kids = turn.helperKids ?? (turn.helperKids = new Set());
     kids.add(rpc.child);
@@ -14878,7 +15067,10 @@ export function createBridge(opts: BridgeOptions = {}) {
       const refusal = codexAccountRefusal(classifyCodexAccount(accountResult).kind);
       if (refusal) return fail(refusal);
       // VER1: the coder helper of a code turn needs the same safety check as the turn.
-      if (codeHelper && !(await codexCodeSafe(launch, version))) return fail(CODEX_SELFTEST_MSG);
+      if (codeHelper) {
+        const safe = await codexCodeSafe(launch, version);
+        if (safe !== "ok") return fail(safe === "unsafe" ? CODEX_SELFTEST_MSG : CODEX_SELFTEST_UNFINISHED_MSG);
+      }
       if (over()) return fail(stopWhy || "the turn was stopped.");
       let names: string[] | null;
       try { names = codexConfigServers(await rpc.request("config/read", { includeLayers: false }, 20_000)); } catch { names = null; }

@@ -29,7 +29,7 @@ const claudeEntry = { id: "claude", name: "Claude Code", ready: true, billing: "
 const codexEntry = { id: "codex", name: "Codex", ready: true, billing: "chatgpt-subscription", models: [{ id: "gpt-fake-a", label: "A", default: true }], efforts: ["low"], codeTurns: true, images: false, delegateCoding: true, installed: true, version: "0.174.0", supported: true, account: "chatgpt" };
 
 /** `hello`: the hello's body ("old" = a 0.8.6 hello with no `engines`, "down" = the hello fails, "http500" = it answers 500). */
-function bridge(hello: "old" | "claude-only" | "both" | "down" | "http500") {
+function bridge(hello: "old" | "claude-only" | "both" | "down" | "http500" | "unpaired") {
   const calls: string[] = [];
   fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
     calls.push(`${init?.method ?? "GET"} ${url}`);
@@ -39,7 +39,9 @@ function bridge(hello: "old" | "claude-only" | "both" | "down" | "http500") {
       if (hello === "http500") return json(500, {});
       return json(200, {
         bridge: "gilb-claude-code-bridge", build: hello === "old" ? "0.8.6" : "0.9.0", codeTurns: true, workspace: true,
-        ...(hello === "old" ? {} : { engines: hello === "both" ? [claudeEntry, codexEntry] : [claudeEntry] }),
+        // The paired part of a hello (bridge 0.3.16 and newer): `update`, and `engines` from 0.4.0. An unpaired page gets neither.
+        ...(hello === "unpaired" ? {} : { update: { supported: true, supervised: false, canWrite: true, busy: false } }),
+        ...(hello === "old" || hello === "unpaired" ? {} : { engines: hello === "both" ? [claudeEntry, codexEntry] : [claudeEntry] }),
       });
     }
     if (url === `${BRIDGE}/v1/turn`) return sse([["start", { ok: true, turnId: "t1" }], ["message", { role: "assistant", content: "done", model: "m", engine: "codex" }]]);
@@ -69,6 +71,22 @@ describe("SEC1 F11 a Codex turn is refused unless the bridge's hello lists Codex
     expect(posts(calls)).toHaveLength(0);
     expect(calls).not.toContain(`POST ${CONTEXT_URL}`);
     expect(calls.some((c) => c.includes("/v1/turn"))).toBe(false);
+  });
+
+  it("SEC3 L4: a hello the bridge answered to a page it does not know (no paired part) gives the pairing sentence the Claude turn would give, not CODEX_NOT_READY_ON_BRIDGE", async () => {
+    // The page has a stored secret the bridge does not know: the Claude turn says "The bridge no longer knows this pairing" and forgets the secret.
+    const calls = bridge("unpaired");
+    const claudeSays = "The bridge no longer knows this pairing. Press Connect and enter its new code.";
+    await expect(client.sendTurn(U, { thread: "T", engine: "codex" })).rejects.toMatchObject({ status: 401, message: claudeSays });
+    expect(localStorage.length).toBe(0);
+    expect(posts(calls)).toHaveLength(0);
+    // No stored secret at all: the Claude turn says "not connected".
+    bridge("unpaired");
+    await expect(client.sendTurn(U, { thread: "T", engine: "codex", mode: "code" })).rejects.toMatchObject({ status: 401, message: "Claude Code is not connected. Press Connect." });
+    // A paired bridge without Codex still says CODEX_NOT_READY_ON_BRIDGE.
+    client.save("s3cret");
+    bridge("claude-only");
+    await expect(client.sendTurn(U, { thread: "T", engine: "codex" })).rejects.toMatchObject({ status: 400, message: CODEX_NOT_READY_ON_BRIDGE });
   });
 
   it("a code turn on Codex and a Codex turn with helpers are refused the same way on an old bridge", async () => {
