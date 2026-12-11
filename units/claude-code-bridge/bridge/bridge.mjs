@@ -15897,14 +15897,21 @@ export function migrateServiceFlag(opts, home, platform = process.platform, env 
  * started; `exit` is a last synchronous SIGKILL of what is still tracked. Returns a function that takes them off again (tests).
  */
 export function installProcessHandlers(bridge, proc = process, platform = process.platform) {
-    const stop = () => void bridge.close().then(() => proc.exit(0), () => proc.exit(1));
+    const stopOn = (sg) => () => {
+        try {
+            proc.stderr.write(`bridge: stopping on ${sg}\n`);
+        }
+        catch { /* a closed stderr must not stop the close */ }
+        void bridge.close().then(() => proc.exit(0), () => proc.exit(1));
+    };
     const onExit = () => bridge.killAllSync?.();
     const sigs = platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"] : ["SIGINT", "SIGTERM", "SIGHUP"];
-    for (const sg of sigs)
-        proc.on(sg, stop);
+    const handlers = new Map(sigs.map((sg) => [sg, stopOn(sg)]));
+    for (const [sg, h] of handlers)
+        proc.on(sg, h);
     proc.on("exit", onExit);
-    return () => { for (const sg of sigs)
-        proc.off(sg, stop); proc.off("exit", onExit); };
+    return () => { for (const [sg, h] of handlers)
+        proc.off(sg, h); proc.off("exit", onExit); };
 }
 /** The socket error codes a bridge lives through (see {@link isSurvivableSocketError}). */
 const SOCKET_ERROR_CODES = new Set(["ECONNRESET", "EPIPE", "ECONNABORTED", "ETIMEDOUT"]);

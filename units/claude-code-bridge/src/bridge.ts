@@ -8731,12 +8731,16 @@ export function migrateServiceFlag(opts: CliOptions, home: string, platform: str
  * started; `exit` is a last synchronous SIGKILL of what is still tracked. Returns a function that takes them off again (tests).
  */
 export function installProcessHandlers(bridge: { close(): Promise<void>; killAllSync?(): void }, proc: NodeJS.Process = process, platform: string = process.platform): () => void {
-  const stop = () => void bridge.close().then(() => proc.exit(0), () => proc.exit(1));
+  const stopOn = (sg: NodeJS.Signals) => () => {
+    try { proc.stderr.write(`bridge: stopping on ${sg}\n`); } catch { /* a closed stderr must not stop the close */ }
+    void bridge.close().then(() => proc.exit(0), () => proc.exit(1));
+  };
   const onExit = () => bridge.killAllSync?.();
   const sigs: NodeJS.Signals[] = platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"] : ["SIGINT", "SIGTERM", "SIGHUP"];
-  for (const sg of sigs) proc.on(sg, stop);
+  const handlers = new Map(sigs.map((sg) => [sg, stopOn(sg)] as const));
+  for (const [sg, h] of handlers) proc.on(sg, h);
   proc.on("exit", onExit);
-  return () => { for (const sg of sigs) proc.off(sg, stop); proc.off("exit", onExit); };
+  return () => { for (const [sg, h] of handlers) proc.off(sg, h); proc.off("exit", onExit); };
 }
 /** The socket error codes a bridge lives through (see {@link isSurvivableSocketError}). */
 const SOCKET_ERROR_CODES = new Set(["ECONNRESET", "EPIPE", "ECONNABORTED", "ETIMEDOUT"]);
