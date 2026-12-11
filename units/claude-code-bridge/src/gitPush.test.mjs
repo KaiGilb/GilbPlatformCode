@@ -876,7 +876,7 @@ describe("pushOnce with real git and a local bare repo as the remote", () => {
     expect(fx.remoteRef("main")).toBe(b);
   });
 
-  // Spec: Step.PushGitHub S.TokenOnlyInEnv — the canary token is in one environment value of the child and nowhere else: not argv, not a file, not the queue or the log, not a result; on success and on failure.
+  // Spec: Step.PushGitHub S.TokenOnlyInEnv — the canary token is in no environment value of the child on POSIX (one value on win32) and nowhere else: not argv, not a file, not the queue or the log, not a result; on success and on failure.
   it("the canary token is absent from argv, the project's .git, the bridge's files, the queue, the log and every returned string", async () => {
     const fx = fixture();
     const a = fx.commit("a.txt");

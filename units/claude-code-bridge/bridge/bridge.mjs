@@ -6769,7 +6769,7 @@ export function replyStats(result) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.8.6";
+export const BRIDGE_BUILD = "0.8.7";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -13340,8 +13340,8 @@ async function saveOnce(o, retried) {
 // WHY it stands here, next to the save: it runs git through the save's own hardening (gitHardenedArgs, gitEmptyFile, gitNoHooksPath, findGitByName and
 // withGitPath for the kept-out PATH, makePrivateAddGitDir, endGitTree, redactSecrets, withoutAbsolutePaths); a module of its own would have to import them back
 // from this file (an import cycle the one-file build cannot inline).
-// The three rules everything below serves: (1) the token lives in ONE environment value of the git child and nowhere else (not argv, not the URL, not a
-// file, not a log, not a result); (2) the push goes where pushRemoteUrl says and nowhere else, whatever the project's own .git/config holds, because git is
+// The three rules everything below serves: (1) the token is in no environment value of the git child on macOS and Linux (it goes through file descriptor 3 to a helper of the bridge's own;
+// on Windows it is still in one environment value), and nowhere else either (not argv, not the URL, not a file, not a log, not a result); (2) the push goes where pushRemoteUrl says and nowhere else, whatever the project's own .git/config holds, because git is
 // started in a private git dir whose config the bridge wrote (the project's config, hooks, remotes and url.insteadOf are never read) with only the project's
 // objects lent to it; (3) history on GitHub is only ever added to: no force, no `+`, no delete, no fetch.
 // ---------------------------------------------------------------------------------------------------------------------------------------------

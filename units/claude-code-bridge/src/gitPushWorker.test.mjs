@@ -933,7 +933,7 @@ describe("the push child's home, the relay, and the canary", () => {
     expect(holdsCanary(body)).toBe(true);
   });
 
-  // Spec: P.Sec.CredentialIsolation (PR4b-2; test 15) — the token is in ONE environment value of the git child and nowhere else: not in an argument, a file, a log line,
+  // Spec: P.Sec.CredentialIsolation (PR4b-2; test 15) — the token is in no environment value of the git child on POSIX (one value on win32) and nowhere else: not in an argument, a file, a log line,
   // an event or an answer, through accept, a push that went through, a refusal and a stop.
   it("the canary token is in no argv, file, event, answer or log line; it is in no value of the git child's environment on POSIX", async () => {
     await start();
@@ -973,7 +973,7 @@ describe("the push child's home, the relay, and the canary", () => {
     const argv = calls.flatMap((c) => [c.bin, ...c.args, c.cwd]);
     for (const a of argv) expect(holdsCanary(a)).toBe(false);
     console.log(`[canary] ${CANARY.slice(0, 12)}… + 24 random characters: 0 hits in ${files.length} files (${bytes} bytes), ${events.length} events, ${g.answers.length} answers, ${logs.length} log lines, ${argv.length} arguments of ${calls.length} git calls`);
-    // --- Positive controls: the token reached the git child, in its environment and only as the Basic header of the one URL ---
+    // --- Positive controls: no environment value holds the token on POSIX (win32: only the Basic header of the one URL); this remote is a file: folder, so no credential is passed ---
     for (const c of calls) {
       const withToken = Object.entries(c.env).filter(([, v]) => typeof v === "string" && holdsCanary(v));
       // POSIX: in no environment value (the token goes through fd 3, and only for an http(s) remote; this remote is a file: folder, so there is none). win32: the old shape.
