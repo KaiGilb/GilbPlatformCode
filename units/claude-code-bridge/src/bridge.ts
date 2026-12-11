@@ -545,7 +545,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.8.6";
+export const BRIDGE_BUILD = "0.8.7";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -6747,8 +6747,8 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
 // WHY it stands here, next to the save: it runs git through the save's own hardening (gitHardenedArgs, gitEmptyFile, gitNoHooksPath, findGitByName and
 // withGitPath for the kept-out PATH, makePrivateAddGitDir, endGitTree, redactSecrets, withoutAbsolutePaths); a module of its own would have to import them back
 // from this file (an import cycle the one-file build cannot inline).
-// The three rules everything below serves: (1) the token lives in ONE environment value of the git child and nowhere else (not argv, not the URL, not a
-// file, not a log, not a result); (2) the push goes where pushRemoteUrl says and nowhere else, whatever the project's own .git/config holds, because git is
+// The three rules everything below serves: (1) the token is in no environment value of the git child on macOS and Linux (it goes through file descriptor 3 to a helper of the bridge's own;
+// on Windows it is still in one environment value), and nowhere else either (not argv, not the URL, not a file, not a log, not a result); (2) the push goes where pushRemoteUrl says and nowhere else, whatever the project's own .git/config holds, because git is
 // started in a private git dir whose config the bridge wrote (the project's config, hooks, remotes and url.insteadOf are never read) with only the project's
 // objects lent to it; (3) history on GitHub is only ever added to: no force, no `+`, no delete, no fetch.
 // ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -6846,16 +6846,42 @@ export interface PushChildEnvOptions {
   /** TEST-ONLY: the URL may be http://127.0.0.1:<port>/... (pushOnce's `remoteHttpBase`). Never set by the bridge's own calls. */
   allowLoopbackHttp?: boolean | undefined;
 }
-/** The config the push child gets through GIT_CONFIG_COUNT, in order. The first entry is the only place the token is. */
-export function pushChildConfig(o: { token: string; remoteUrl: string; hooksPath: string; allowLoopbackHttp?: boolean | undefined }): [string, string][] {
+/**
+ * The credential helper of the push child on POSIX. Shell builtins only (no program is started, no token is in the text): for `get` it copies file descriptor 3 to its output,
+ * which is where runPushGit writes the login; `store` and `erase` do nothing. Git runs it as `sh -c '<this text> get'`.
+ */
+export const PUSH_FD_HELPER = '!f() { test "$1" = get || exit 0; while IFS= read -r l <&3; do printf "%s\\n" "$l"; done; }; f';
+/**
+ * What git's credential helper may read from file descriptor 3 (see PushGitCall.credential): on POSIX with an https or loopback http URL, the login as git's helper protocol wants it.
+ * Undefined for a file: URL (git asks for nothing) and on Windows (the token stays in the child's environment there, see pushChildConfig).
+ */
+export function pushCredential(o: { token: string; remoteUrl: string; platform: NodeJS.Platform }): string | undefined {
+  if (o.platform === "win32") return undefined;
+  if (!/^https?:\/\//.test(o.remoteUrl)) return undefined;
+  return `username=x-access-token\npassword=${o.token}\n`;
+}
+/**
+ * The config the push child gets through GIT_CONFIG_COUNT, in order.
+ * POSIX: the token is in none of it. A credential helper of the bridge's own (PUSH_FD_HELPER), bound to this one origin, reads the login from file descriptor 3 when git asks.
+ * Windows: the first entry holds the token (git there passes no fd 3 to its children).
+ */
+export function pushChildConfig(o: { token: string; remoteUrl: string; hooksPath: string; allowLoopbackHttp?: boolean | undefined; platform?: NodeJS.Platform | undefined }): [string, string][] {
   // TEST-ONLY `allowLoopbackHttp`: plain http, and only to this computer's own address and a port (pushOnce's `remoteHttpBase`). Nothing else ever gets http.
   const scheme = /^(https|file):\/\//.exec(o.remoteUrl)?.[1] ?? (o.allowLoopbackHttp === true && PUSH_LOOPBACK_HTTP_URL.test(o.remoteUrl) ? "http" : undefined);
   if (!scheme) throw new Error("The push URL is neither https nor a local test folder.");
+  const win = (o.platform ?? process.platform) === "win32";
   return [
-    // Bound to this one URL: git sends the header only to requests under it, so no other host ever sees it. Basic with the user x-access-token is how GitHub takes an installation token over git's https.
-    [`http.${o.remoteUrl}.extraHeader`, `Authorization: Basic ${Buffer.from(`x-access-token:${o.token}`, "utf8").toString("base64")}`],
-    // No helper is asked and none can store the token (the person's keychain stays as it was).
+    ...(win
+      ? [
+          // Windows: git there passes no fd 3 to its children, so the token is still in the child's environment. Owed: Step.TokenOutOfEnv, P.Sec.CredentialIsolation.
+          // Bound to this one URL: git sends the header only to requests under it, so no other host ever sees it. Basic with the user x-access-token is how GitHub takes an installation token over git's https.
+          [`http.${o.remoteUrl}.extraHeader`, `Authorization: Basic ${Buffer.from(`x-access-token:${o.token}`, "utf8").toString("base64")}`] as [string, string],
+        ]
+      : []),
+    // No helper of the person's is asked and none can store the token (the person's keychain stays as it was).
     ["credential.helper", ""],
+    // POSIX: the bridge's own helper, for this one origin only. It reads the login from fd 3 (runPushGit), so the token is in no variable, argument or file. A file: remote asks for nothing.
+    ...(!win && scheme !== "file" ? [[`credential.${new URL(o.remoteUrl).origin}.helper`, PUSH_FD_HELPER] as [string, string]] : []),
     // An empty GIT_ASKPASS is not passed on by every Windows; this says the same from the config, which outranks SSH_ASKPASS too.
     ["core.askPass", ""],
     ["core.hooksPath", o.hooksPath],
@@ -6868,7 +6894,7 @@ export function pushChildConfig(o: { token: string; remoteUrl: string; hooksPath
 }
 /**
  * The environment of the push child: a NEW one from an allowlist, never the bridge's with things taken out (a name nobody thought of then stays out by default).
- * Throws when it is given nothing usable. The token is in exactly one value (GIT_CONFIG_VALUE_0).
+ * Throws when it is given nothing usable. On POSIX the token is in no value (it goes to git through file descriptor 3, see pushCredential); on Windows it is in exactly one (GIT_CONFIG_VALUE_0).
  * HOME, USERPROFILE and XDG_CONFIG_HOME are the bridge's empty folder; the system and global git config are off (GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL = the null device, which
  * on Windows is the bridge's own empty file because Git for Windows cannot open `\\.\nul`); TLS checking is never switched off (no GIT_SSL_* and no SSL_CERT_* is passed or set).
  *
@@ -6895,7 +6921,7 @@ export function pushChildEnv(o: PushChildEnvOptions): NodeJS.ProcessEnv {
     const v = o.proxy?.[name];
     if (typeof v === "string" && v !== "") out[name] = v;
   }
-  const config = pushChildConfig({ token: o.token, remoteUrl: o.remoteUrl, hooksPath, allowLoopbackHttp: o.allowLoopbackHttp });
+  const config = pushChildConfig({ token: o.token, remoteUrl: o.remoteUrl, hooksPath, allowLoopbackHttp: o.allowLoopbackHttp, platform: o.platform });
   Object.assign(out, {
     // Every place git and curl look for the person's own settings and logins now leads to the bridge's empty folder.
     HOME: o.home,
@@ -6932,6 +6958,8 @@ export interface PushGitCall {
   timeoutMs: number;
   /** Every git this starts is added while it runs (the bridge's close() ends them), as the save does. */
   children?: Set<ChildProcess> | undefined;
+  /** What git's credential helper may read from file descriptor 3. Never in env or args, never logged. */
+  credential?: string | undefined;
 }
 export interface PushGitEnd {
   /** git's exit code; null when it was ended by a signal or never started. */
@@ -6965,13 +6993,33 @@ export const runPushGit: PushRun = (c) =>
       if (timer) clearTimeout(timer);
       resolve({ code, stdout: Buffer.concat(out.stdout).toString("utf8"), stderr: Buffer.concat(out.stderr).toString("utf8"), timedOut, ...(error !== undefined ? { error } : {}) });
     };
+    // With a credential (POSIX), fd 3 of git is a private socketpair the login is written to; git's helper reads it there.
+    const fd3 = c.credential !== undefined && !win;
+    let credStream: NodeJS.ReadWriteStream | undefined;
+    const dropCredential = () => {
+      try {
+        (credStream as unknown as { destroy?: () => void } | undefined)?.destroy?.();
+      } catch {
+        /* already gone */
+      }
+    };
     let child: ChildProcess;
     try {
-      child = spawn(c.bin, c.args, { cwd: c.cwd, env: c.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], detached: !win });
+      child = spawn(c.bin, c.args, { cwd: c.cwd, env: c.env, windowsHide: true, stdio: fd3 ? ["ignore", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"], detached: !win });
     } catch (e) {
       return finish(null, String((e as ErrLike)?.code ?? "error"));
     }
     c.children?.add(child);
+    if (fd3) {
+      credStream = child.stdio[3] as unknown as NodeJS.ReadWriteStream | undefined;
+      if (credStream) {
+        // First: git may end without reading (EPIPE), and that must never reach the bridge as an unhandled error.
+        credStream.on("error", () => {});
+        // Read and dropped, so the stream's close does not hold up the child's.
+        credStream.resume();
+        credStream.end(c.credential ?? "");
+      }
+    }
     for (const name of ["stdout", "stderr"] as const) {
       child[name]?.on("data", (d: Buffer) => {
         const room = PUSH_OUTPUT_MAX - kept[name];
@@ -6989,6 +7037,7 @@ export const runPushGit: PushRun = (c) =>
     };
     child.once("error", (e) => {
       c.children?.delete(child);
+      dropCredential();
       finish(null, String((e as ErrLike)?.code ?? "error"));
     });
     child.once("close", (code) => {
@@ -7004,6 +7053,7 @@ export const runPushGit: PushRun = (c) =>
         // No close comes while some process still holds a pipe (a starter's child on Windows): the answer does not wait for it for ever.
         const late = setTimeout(() => {
           c.children?.delete(child);
+          dropCredential();
           finish(null);
         }, 2000);
         late.unref();
@@ -7187,7 +7237,11 @@ export async function pushOnce(o: PushOnceOptions): Promise<PushResult> {
     const nul = path.join(pushDir, "empty");
     fs.writeFileSync(nul, "", { mode: 0o600, flag: "wx" });
     const env = pushChildEnv({ token: o.token, remoteUrl: url, parentEnv: byName ? withGitPath(env0, byName, process.platform) : env0, home: home.path, proxy: o.proxy, gitDir: pushDir, workTree: folder, objectDir: path.join(gitDir, "objects"), platform, nul, hooksPath: hooks.path, allowLoopbackHttp: o.remoteHttpBase !== undefined });
-    const hard = gitHardenedArgs(hooks.path, nul, nul);
+    const credential = pushCredential({ token: o.token, remoteUrl: url, platform });
+    // The hardened args end the credential helpers with `-c credential.helper=`, and a command-line setting comes after the child's config, so it would also clear the bridge's own helper
+    // (REAL: git 2.50.1 then asks for a username and fails). With a credential the pair is left out; the same reset is the first entry of pushChildConfig, which comes before the bridge's helper.
+    const hardAll = gitHardenedArgs(hooks.path, nul, nul);
+    const hard = credential === undefined ? hardAll : hardAll.filter((a, i, all) => !(a === "credential.helper=" && all[i - 1] === "-c") && !(a === "-c" && all[i + 1] === "credential.helper="));
     const run = o.run ?? runPushGit;
     const day = new Date(now()).toISOString().slice(0, 10);
     const branches = ["main", `gilb/sync-${day}`];
@@ -7201,7 +7255,7 @@ export async function pushOnce(o: PushOnceOptions): Promise<PushResult> {
       const limit = Math.min(perGit, left);
       tries++;
       // No `--force`, no `+` before the refspec, and the left side is always a commit id (an empty left side would delete the branch).
-      const r = await run({ bin, args: [...hard, "push", "--porcelain", "--no-verify", url, `${o.sha}:refs/heads/${branch}`], env, cwd: o.privateDir, timeoutMs: limit, children: o.children });
+      const r = await run({ bin, args: [...hard, "push", "--porcelain", "--no-verify", url, `${o.sha}:refs/heads/${branch}`], env, cwd: o.privateDir, timeoutMs: limit, children: o.children, credential });
       const c = classifyPush(r);
       if (c.kind === "pushed") return { pushed: true, branch, ms: Date.now() - t0, tries };
       if (c.kind === "non-ff") continue;
