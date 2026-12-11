@@ -86,6 +86,8 @@ interface ToolSpec { name: string; description?: string; inputSchema?: unknown }
 interface ToolResult { text: string; isError: boolean }
 interface PendingCall {
   resolve: (r: ToolResult) => void; reject: (e: unknown) => void; name: string; rpcId: unknown;
+  /** SEC1 F5: which MCP client made the call ("p" the parent's, "h:<session>" a helper's). A cancel reaches only its own space. Absent: "p". */
+  space?: string;
   /** Live turn with a tool context only: the arguments as sent (an attaching page is handed a call no page has claimed yet), and the seq of its `tool_request` event. */
   args?: string;
   /** `--diag` only, a `run_named_role` call: the role name argument, sanitised for the log (nothing else of the arguments is kept). */
@@ -11802,10 +11804,10 @@ export function createBridge(opts: BridgeOptions = {}) {
     return { origin: raw, relayed: false };
   }
 
-  const json = (res: ServerResponse, status: number, body: unknown) => {
+  const json = (res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>) => {
     // 0.8.3: the answer to a request over the size limit (readBody) says so in a code the page can read, and the connection is closed after it (the rest of that body was thrown away).
     const big = status === 413 && typeof (body as { error?: unknown } | null)?.error === "string" && (body as { error: string }).error.startsWith(TOO_LARGE_PREFIX);
-    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...(big ? { connection: "close" } : {}) });
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...(extraHeaders ?? {}), ...(big ? { connection: "close" } : {}) });
     res.end(JSON.stringify(big ? { ...(body as object), code: "TooLarge" } : body));
   };
 
@@ -11970,7 +11972,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     ];
   }
 
-  function mcpReply(turn: Turn, msg: McpMsg, asHelper = false): unknown {
+  function mcpReply(turn: Turn, msg: McpMsg, asHelper = false, space = "p"): unknown {
     const { id, method, params } = msg;
     const ok = (result: unknown) => ({ jsonrpc: "2.0", id, result });
     const bad = (code: number, message: string) => ({ jsonrpc: "2.0", id, error: { code, message } });
@@ -12036,14 +12038,14 @@ export function createBridge(opts: BridgeOptions = {}) {
         return researchGate(turn, params?.arguments).then((gate) => {
           if ("error" in gate) return ok({ content: [{ type: "text", text: gate.error }], isError: true });
           noteActivity(turn, cap(String(name)), true);
-          return relayToolCall(turn, RESEARCH_TOOL_NAME, JSON.stringify(gate.brief), id, true).then(
+          return relayToolCall(turn, RESEARCH_TOOL_NAME, JSON.stringify(gate.brief), id, true, space).then(
             (r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }),
             (e: unknown) => ok({ content: [{ type: "text", text: String((e as ErrLike)?.message ?? e) }], isError: true }),
           );
         });
       }
       noteActivity(turn, cap(String(name)), true);
-      return relayToolCall(turn, String(name), JSON.stringify(params?.arguments ?? {}), id).then(
+      return relayToolCall(turn, String(name), JSON.stringify(params?.arguments ?? {}), id, false, space).then(
         (r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }),
         (e: unknown) => ok({ content: [{ type: "text", text: String((e as ErrLike)?.message ?? e) }], isError: true }),
       );
@@ -12712,7 +12714,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     return a.allow ? { behavior: "allow", updatedInput: input } : deny(a.message);
   }
 
-  function relayToolCall(turn: Turn, name: string, args: string, rpcId?: unknown, research = false): Promise<ToolResult> {
+  function relayToolCall(turn: Turn, name: string, args: string, rpcId?: unknown, research = false, space = "p"): Promise<ToolResult> {
     return new Promise((resolve, reject) => {
       if (turn.closed) return reject(new Error("The app page left; the turn was cancelled."));
       // One budget for the turn and its hand-offs: past it nothing more is relayed, and the model is told so.
@@ -12749,7 +12751,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         cancelCall(turn, id);
       }, TOOL_WAIT_MS);
       // `research` is passed only by the research brief gate (after the person's yes); it is what lets a web turn open for this call.
-      const call: PendingCall = { resolve: fulfill, reject: fail, name, rpcId, ...(research ? { research: true } : {}) };
+      const call: PendingCall = { resolve: fulfill, reject: fail, name, rpcId, space, ...(research ? { research: true } : {}) };
       turn.pending.set(id, call);
       if (diagOn && name === "run_named_role") {
         call.diagAgent = diagRoleName(args);
@@ -12808,6 +12810,18 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (e.streams <= 0) { log(`page-stream-closed turn=${turn.id} page=${pageId}`); armPage(turn, pageId); }
     });
   }
+  /**
+   * SEC1 F5: a client's own cancel. Parent and helpers are separate MCP clients on one turn and each counts its JSON-RPC ids from the same numbers,
+   * so a call is found by (space, id), never by id alone. The parent has space "p"; a helper has "h:" plus the `Mcp-Session-Id` the bridge gave its
+   * client at `initialize`. Two helpers whose client sent no session id share the space "h:": then an id with more than one pending match is
+   * ambiguous and cancels NOTHING (a cancel that does not happen costs a wait; one that hits another client's call repeats a vault write).
+   */
+  function cancelByRpcId(turn: Turn, space: string, rpcId: unknown) {
+    const hits = [...turn.pending].filter(([, p]) => (p.space ?? "p") === space && String(p.rpcId) === String(rpcId));
+    if (hits.length === 1) cancelCall(turn, hits[0]![0]);
+    else if (hits.length > 1) log(`mcp cancel of id ${String(rpcId).slice(0, 40)} matches ${hits.length} pending calls of one client space, so none was cancelled (turn ${turn.id})`);
+  }
+
   /** A claimed call whose page is gone: the CLI is told, a hand-off the call asked for is stopped, and a page that comes back later is told to drop it. */
   function failClaimed(turn: Turn, id: string, p: PendingCall, closedAt: number) {
     stopHandoffFor(turn, id);
@@ -12844,6 +12858,10 @@ export function createBridge(opts: BridgeOptions = {}) {
     } catch (e) {
       return json(res, (e as ErrLike).status ?? 400, { error: (e as ErrLike).message });
     }
+    // SEC1 F5: the client this call comes from. The parent has its own token. The helpers share one token, so a helper's client is told apart by the
+    // `Mcp-Session-Id` the bridge hands it in the answer to `initialize` (MCP streamable HTTP: the client sends it on every later request). Claude turns have no helper token.
+    const sessionHeader = typeof req.headers["mcp-session-id"] === "string" ? req.headers["mcp-session-id"].slice(0, 64) : "";
+    const space = asHelper ? `h:${sessionHeader}` : "p";
     const batch = Array.isArray(body);
     const msgs: McpMsg[] = batch ? body as unknown as McpMsg[] : [body as McpMsg];
     // A tool call that carries a progressToken, from a client that accepts SSE, is answered as a stream: progress
@@ -12868,10 +12886,10 @@ export function createBridge(opts: BridgeOptions = {}) {
       res.on("close", () => {
         clearInterval(timer);
         if (replied || !only) return;
-        for (const [pid, p] of [...turn.pending]) if (String(p.rpcId) === String(only.id)) cancelCall(turn, pid);
+        cancelByRpcId(turn, space, only.id);
       });
       try {
-        write(await mcpReply(turn, only, asHelper));
+        write(await mcpReply(turn, only, asHelper, space));
         replied = true;
       } finally {
         clearInterval(timer);
@@ -12880,21 +12898,24 @@ export function createBridge(opts: BridgeOptions = {}) {
       return;
     }
     const replies = [];
+    let mcpSessionId = "";
     for (const m of msgs) {
       if (m && m.id === undefined) {
         // A notification. The one that matters: the CLI gave up on a call it made.
         if (m.method === "notifications/cancelled" && m.params?.requestId !== undefined) {
-          for (const [pid, p] of [...turn.pending]) if (String(p.rpcId) === String(m.params.requestId)) cancelCall(turn, pid);
+          cancelByRpcId(turn, space, m.params.requestId);
         }
         continue;
       }
-      replies.push(await mcpReply(turn, m, asHelper));
+      replies.push(await mcpReply(turn, m, asHelper, space));
     }
     if (replies.length === 0) {
       res.writeHead(202);
       return res.end();
     }
-    return json(res, 200, batch ? replies : replies[0]);
+    // A helper's client gets its own session id when it initializes (the parent's client does not: its space is the token).
+    if (asHelper && msgs.some((m) => m?.method === "initialize")) mcpSessionId = crypto.randomBytes(12).toString("hex");
+    return json(res, 200, batch ? replies : replies[0], mcpSessionId ? { "mcp-session-id": mcpSessionId } : undefined);
   }
 
   // ---- one chat turn ---------------------------------------------------------------------------------------------

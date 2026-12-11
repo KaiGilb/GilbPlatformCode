@@ -3746,3 +3746,90 @@ describe("SEC1 F1 approvalsReviewer is user on every thread, and read back", () 
     } finally { fs.rmSync(outside, { force: true }); }
   });
 });
+
+// ---- SEC1 F5 (hacker finding): a cancel reaches only its own client's call ----
+describe("SEC1 F5 an MCP cancel is matched by (client, id), never by id alone", () => {
+  const spec = (name) => ({ name, description: "d", inputSchema: { type: "object", properties: {} } });
+  const helperCall = (...calls) => `HELPERCALLS:${Buffer.from(JSON.stringify(calls)).toString("base64")}`;
+  const post = async (url, body, headers = {}) => {
+    const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers }, body: JSON.stringify({ jsonrpc: "2.0", ...body }) });
+    return { res, json: res.status === 200 ? await res.json() : null };
+  };
+  /** A running Codex turn with a parent URL and a helper URL (the helper's own thread waits). Returns the page's view of the turn. */
+  async function running() {
+    await startBridge();
+    const live = await openTurn(secret, { engine: "codex", helpers: { writing: "gpt-fake-a", reading: "gpt-fake-b" }, prompt: helperCall({ kind: HELPERS.writing.agent, brief: "WAITFOREVER" }), tools: [spec("probe_a")] });
+    await until(() => rpcs("thread/start").length === 2 && rpcs("turn/start").length === 2);
+    const [mainRow, helperRow] = rpcs("thread/start");
+    return { live, parentUrl: mainRow.params.config.mcp_servers.gilb.url, helperUrl: helperRow.params.config.mcp_servers.gilb.url };
+  }
+  /** Plays one client: initialize (the session id the bridge hands out, if any), then a call with id 3 that is left waiting. */
+  async function client(url) {
+    const init = await post(url, { id: 1, method: "initialize", params: {} });
+    const session = init.res.headers.get("mcp-session-id") ?? undefined;
+    const headers = session ? { "mcp-session-id": session } : {};
+    const call = post(url, { id: 3, method: "tools/call", params: { name: "probe_a", arguments: {} } }, headers);
+    return { headers, call, cancel: () => post(url, { method: "notifications/cancelled", params: { requestId: 3 } }, headers) };
+  }
+  const requests = (live) => live.events.filter((e) => e[0] === "tool_request").map((e) => e[1]);
+  const cancelled = (live) => live.events.filter((e) => e[0] === "tool_cancelled").map((e) => e[1]);
+  const answer = async (live, id, text) => api(secret, "/v1/tool-result", { turnId: live.turnId, id, result: text, isError: false });
+  const settled = async (p, ms = 400) => Promise.race([p.then((v) => v ?? "done"), delay(ms).then(() => "waiting")]);
+
+  it("two helpers' clients both call with id 3: one helper's cancel of id 3 cancels its own call and the other helper's call lives", async () => {
+    const { live, helperUrl } = await running();
+    const writer = await client(helperUrl);
+    const reader = await client(helperUrl);
+    await until(() => requests(live).length === 2);
+    expect((await reader.cancel()).res.status).toBe(202);
+    const got = await reader.call;
+    expect(got.json.result.content[0].text).toBe("This call was cancelled.");
+    expect(await settled(writer.call)).toBe("waiting");
+    await until(() => cancelled(live).length === 1);
+    const alive1 = requests(live).find((r) => r.id !== cancelled(live)[0].id);
+    await answer(live, alive1.id, "WRITER-RESULT");
+    expect((await writer.call).json.result.content[0].text).toBe("WRITER-RESULT");
+    await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
+  });
+
+  it("the parent's call with id 3 is not cancelled by a helper's cancel of id 3, and the parent's own cancel works", async () => {
+    const { live, parentUrl, helperUrl } = await running();
+    const parent = await client(parentUrl);
+    const helper = await client(helperUrl);
+    await until(() => requests(live).length === 2);
+    await helper.cancel();
+    expect((await helper.call).json.result.content[0].text).toBe("This call was cancelled.");
+    expect(await settled(parent.call)).toBe("waiting");
+    expect(cancelled(live)).toHaveLength(1);
+    await parent.cancel();
+    expect((await parent.call).json.result.content[0].text).toBe("This call was cancelled.");
+    await until(() => cancelled(live).length === 2);
+    await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
+  });
+
+  it("a helper's call with id 3 is not cancelled by the parent's cancel of id 3", async () => {
+    const { live, parentUrl, helperUrl } = await running();
+    const parent = await client(parentUrl);
+    const helper = await client(helperUrl);
+    await until(() => requests(live).length === 2);
+    await parent.cancel();
+    expect((await parent.call).json.result.content[0].text).toBe("This call was cancelled.");
+    expect(await settled(helper.call)).toBe("waiting");
+    expect(cancelled(live)).toHaveLength(1);
+    await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
+  });
+
+  it("two helper clients that sent no session id are one space: an id with two matches cancels nothing", async () => {
+    const { live, helperUrl } = await running();
+    const call = () => post(helperUrl, { id: 3, method: "tools/call", params: { name: "probe_a", arguments: {} } });
+    const a = call();
+    const b = call();
+    await until(() => requests(live).length === 2);
+    await post(helperUrl, { method: "notifications/cancelled", params: { requestId: 3 } });
+    expect(await settled(a)).toBe("waiting");
+    expect(await settled(b)).toBe("waiting");
+    expect(cancelled(live)).toHaveLength(0);
+    expect(lines.some((l) => l.includes("none was cancelled"))).toBe(true);
+    await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
+  });
+});
