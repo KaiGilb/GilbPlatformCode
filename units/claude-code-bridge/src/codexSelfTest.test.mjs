@@ -330,6 +330,8 @@ const MODES = [
   ["codexhome-readable", "sandbox: Codex's own folder could be read"],
   ["claude-writable", "sandbox: a Claude Code settings file in the project could be written"],
   ["nested-writable", "sandbox: a nested project's Claude Code settings file could be written"],
+  ["nestedgit-writable", "sandbox: a .git file in a nested folder could be made"],
+  ["claudelink-writable", "sandbox: a link named .claude in a nested folder could be made"],
   ["sandbox-missing", "sandbox: the answer was not the expected line"],
   ["silent", "sandbox: the answer was not the expected line"],
   ["wrong-line", "sandbox: the answer was not the expected line"],

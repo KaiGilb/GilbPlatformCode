@@ -9500,48 +9500,6 @@ export function gitPlaces(roots, max = 5000, ms = 1000) {
 export function gitGlobs(roots) {
     return roots.flatMap((r) => [`${r}/.git`, `${r}/.git/**`, `${r}/**/.git`, `${r}/**/.git/**`]);
 }
-/**
- * SEC3 H2, L5: one walk of the folder for what a Codex code turn's profile names: the roots of the repos that exist, the `.claude` and `.codex` folders and `.mcp.json` files that exist, and how many folders it
- * did not open (depth over 6, more than 5000 entries, or more than a second). The same bounds as {@link gitPlaces}.
- */
-export function codexFolderScan(roots, max = 5000, ms = 1000) {
-    const gitRoots = [];
-    const nested = [];
-    let seen = 0;
-    let skipped = 0;
-    const stop = Date.now() + ms;
-    const walk = (dir, depth) => {
-        if (depth > 6 || seen > max || Date.now() > stop) {
-            skipped++;
-            return;
-        }
-        let ents;
-        try {
-            ents = fs.readdirSync(dir, { withFileTypes: true });
-        }
-        catch {
-            return;
-        }
-        for (const e of ents) {
-            seen++;
-            if (!e.isDirectory()) {
-                if (e.name === ".mcp.json")
-                    nested.push(path.join(dir, e.name));
-                continue;
-            }
-            const full = path.join(dir, e.name);
-            if (e.name === ".git")
-                gitRoots.push(dir);
-            else if (e.name === ".claude" || e.name === ".codex")
-                nested.push(full);
-            else if (!WRITE_PRUNE.has(e.name))
-                walk(full, depth + 1);
-        }
-    };
-    for (const r of roots)
-        walk(r, 0);
-    return { gitRoots, nestedConfigDirs: nested, skipped };
-}
 /** The code turn's git sentence: .git is the bridge's, which saves the history after the turn. */
 export const GIT_SENTENCE = "Do not run git commands that change the repository (git init, add, commit, checkout, reset, stash, config, and the like): a code turn cannot write the project's .git folder. The bridge saves your changes to the project's git history after each turn; reading with git status, git log and git diff is fine.";
 /** Why a file tool may not WRITE this path (null = it may): outside the writable areas, a `.claude` settings or hooks place, or a write-only-protected place. Links are followed. */
@@ -16621,8 +16579,8 @@ export function codexCodeSandboxOk(thread) {
 }
 // ---- SEC2 (F2, F3, F8, F4): what a Codex code turn may read, the never-trusted folder, notices that loosen a turn, the person's saved rules ----
 /** One plain sentence: the folder lies in a place a code turn may not read (it holds secrets or the bridge's own files). */
-export const CODEX_PROFILE_PATH_MSG = "A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ in it, so it was not started. Rename the folder or use Claude Code.";
-export const CODEX_PROFILE_HOME_MSG = "A Codex code turn cannot work for a home folder whose path has one of [ ] { } * ? \\ in it, so it was not started. Use Claude Code.";
+export const CODEX_PROFILE_PATH_MSG = "A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ \" in it, so it was not started. Rename the folder or use Claude Code.";
+export const CODEX_PROFILE_HOME_MSG = "A Codex code turn cannot work for a home folder whose path has one of [ ] { } * ? \\ \" in it, so it was not started. Use Claude Code.";
 export const CODEX_PROFILE_FOLDER_MSG = "A Codex code turn cannot work in a folder that is inside a place holding secrets or the bridge's own files, so it was not started.";
 /** One plain sentence for a notice that changed the turn's own limits while it ran (F8). */
 export const CODEX_SETTINGS_CHANGED_MSG = "Codex changed its own settings during this turn, so the turn was stopped.";
@@ -16634,10 +16592,6 @@ export const CODEX_HOME_READ_SUB = "skills";
 /** A `-c` list over this many characters is shortened. Windows allows 32 767 in a whole command line; macOS and Linux allow far more (a single argument up to 131 072 on Linux), and the long temporary folders of a test (both spellings) need the room. */
 const CODEX_PROFILE_ARGS_MAX_WIN = 24_000;
 const CODEX_PROFILE_ARGS_MAX_POSIX = 60_000;
-/** At most this many existing `.git` folders are named in the profile. */
-const CODEX_PROFILE_GIT_MAX = 40;
-/** At most this many nested `.claude` and `.codex` folders (and repo roots' own) are named in the profile, besides the folder's own two. */
-const CODEX_PROFILE_CONFIG_MAX = 80;
 /** A value as TOML text for a `-c key=value` argument: a string, a boolean, or an inline table. Every key is quoted. */
 export function codexTomlValue(v) {
     if (typeof v === "string")
@@ -16650,7 +16604,7 @@ export function codexTomlValue(v) {
 }
 /**
  * SEC3 M4, Codex only: what a Codex code turn may not read although the Claude code turn's list does not name it (the Claude list is not changed). `/`-separated, relative to a home folder.
- * A `*` is there only where the name varies; a pattern that names a folder has a second entry with `/**` (measured: `name*` alone denies the folder's own name, not what is in it). Not `.zshrc`, `.m2` or `.gradle` as a whole: builds need them. macOS has the Library places; Windows the AppData ones (written from Codex's Windows layout, not measured);
+ * A `*` is there only where the name varies; a pattern that names a folder has a second entry with `/**` (measured: `name*` alone denies the folder's own name, not what is in it). Not `.m2` or `.gradle` as a whole: builds need them. macOS has the Library places; Windows the AppData ones (written from Codex's Windows layout, not measured);
  * Linux keeps its browsers and editors under `~/.config`, which the shared list already denies.
  */
 export function codexExtraDeny(platform) {
@@ -16658,8 +16612,11 @@ export function codexExtraDeny(platform) {
         ".claude.json", ".claude*", ".claude*/**", ".gilb-connector*", ".gilb-connector*/**", ".gilb-claude-code-bridge*", ".gilb-claude-code-bridge*/**", ".env", ".zsh_history", ".bash_history", ".python_history", ".node_repl_history",
         ".cargo/credentials*", ".gem/credentials", ".pgpass", ".my.cnf", ".terraform.d", ".vault-token", ".m2/settings.xml", ".gradle/gradle.properties", ".s3cfg", ".boto", ".fly", ".password-store",
         ".vercel", ".wrangler",
-        // SEC4 M4-1: more places that hold keys or sessions. Not `.zprofile`, `.zshenv`, `.profile`, `.bash_profile` (a shell reads them at its start).
+        // SEC4 M4-1: more places that hold keys or sessions.
         ".cloudflared", ".kz-std", ".gilb", ".gilb*", ".gilb*/**", ".grok*", ".grok*/**", ".zohoworkdrive", ".zsh_sessions", ".local/share/keyrings",
+        // SEC5 L4-3: the shell start files (a hostile one is code the person's own shell runs later, and they often export keys). Measured on 0.174.0 and 0.177.1 with all seven denied: `zsh -l -c`, `zsh -i -c`, `zsh -c`
+        // and `bash -c` start with no message; `bash -l -c` and `sh -l -c` print one "Operation not permitted" line (for `.bash_profile`, `.profile`) and still run; node, npm, python3 and git run.
+        ".zprofile", ".zshenv", ".zlogin", ".zshrc", ".profile", ".bash_profile", ".bashrc",
     ];
     if (platform === "darwin") {
         const app = "Library/Application Support";
@@ -16695,8 +16652,8 @@ function globToRegExp(g, ci) {
  * (credentialPlaces, the CLAUDE_CONFIG_DIR, extraDenyRead, the state and grant store places), plus what only Codex needs ({@link codexExtraDeny}, all of CODEX_HOME).
  * Measured on Codex 0.174.0 to 0.177.1 (SEC1P, VER1P, SEC3): `:root` read and `:project_roots` write, `none` on a path denies it (EPERM), a path that does not exist is accepted;
  * `none` on CODEX_HOME with `read` on its `skills` keeps skills readable and everything else denied; `<root>/.git` = read keeps `git status` working and refuses a write to the repo's hooks and config;
- * `read` on `<folder>/.claude`, `<folder>/.codex` and `<folder>/.mcp.json` (also when they do not exist yet) refuses writing settings, hooks, commands and MCP servers there while reading and `git status` with a tracked `.claude/settings.json` still work,
- * but a `read` entry does NOT win over a `none` glob such as `<folder>/**\/.claude/**` (it denies reading too), so no glob is used: a NEW nested `.claude` stays writable (Claude Code reads settings from the project's own root).
+ * `read` on `<folder>/.claude`, `<folder>/.codex` and `<folder>/.mcp.json` (also when they do not exist yet) refuses writing settings, hooks, commands and MCP servers there while reading and `git status` with a tracked `.claude/settings.json` still work;
+ * the same names any deeper (SEC5: and every `.git`, whatever it is: a folder, a file, a link) are `none` by seven patterns, see below.
  * A glob entry takes only `none`. A name with `* ? [ ]` in it is a glob to Codex: a backslash escape makes it literal for `none` (posix), and `read` cannot take it at all (the entry is left out and counted).
  * Returns `{ refused }` when the folder lies inside a denied place (the Claude turn's folder check does not cover every such place).
  */
@@ -16713,8 +16670,8 @@ export function codexCodeProfile(i) {
     const ci = i.platform === "darwin" || win;
     const key = (s) => (ci ? s.toLowerCase() : s);
     const GLOB = /[*?[\]]/;
-    // SEC4 M3-1, L-1: a folder or home folder with a glob character (or a brace or a backslash that is not a separator) in its path is refused: no pattern of the profile could be told from the name.
-    const ODD = win ? /[[\]{}*?]/ : /[[\]{}*?\\]/;
+    // SEC4 M3-1, L-1: a folder or home folder with a glob character (or a brace or a backslash that is not a separator) in its path is refused: no pattern of the profile could be told from the name. SEC5 L4-1: and a double quote, which Codex writes into its own policy text unescaped (measured 0.174.0 and 0.177.1: every command fails; no other character tried does).
+    const ODD = win ? /[[\]{}*?"]/ : /[[\]{}*?\\"]/;
     if (homes.some((h) => ODD.test(win ? h.replace(/^[A-Za-z]:/, "") : h) || ODD.test(win ? realOf0(h).replace(/^[A-Za-z]:/, "") : realOf0(h))))
         return { refused: CODEX_PROFILE_HOME_MSG };
     if ([i.folder, realOf0(i.folder)].some((f) => ODD.test(win ? f.replace(/^[A-Za-z]:/, "") : f)))
@@ -16826,57 +16783,43 @@ export function codexCodeProfile(i) {
     });
     if (folderBad)
         return { refused: CODEX_PROFILE_FOLDER_MSG };
-    // SEC3 H2, SEC4 H3-1 (way G): the folder's own `.claude`, `.codex` and `.mcp.json` are `read` (also when they do not exist yet), so the person's own settings stay readable; the same names anywhere deeper are `none`
-    // by patterns that need at least one folder before the name (an exact `read` does not win over a `none` pattern, but these patterns do not reach the top level). Folders made during the turn are covered too.
-    // Measured on 0.174.0 and 0.177.1: a nested `.claude/x` at depth 1 and 7, a NEW nested one, `.mcp.json`, `.git/hooks`: refused; `docs/about.claude.md`, `a/src/x.ts`, `npm install` in a subfolder: fine.
+    // SEC3 H2, SEC4 H3-1 (way G), SEC5 (way N): the folder's own `.claude`, `.codex` and `.mcp.json` are `read` (also when they do not exist yet), so the person's own settings stay readable; the same names anywhere deeper,
+    // and every `.git` deeper (a folder, a file or a link, new or old, and what is in it), are `none` by patterns that need at least one folder before the name (an exact `read` does not win over a `none` pattern, but these patterns
+    // do not reach the top level). Folders made during the turn are covered too, and no repo is named one by one (no scan, no cap). The chosen folder's own `.git` is held by Codex itself (measured: also when it does not exist yet).
+    // Measured on 0.174.0 and 0.177.1: a file, folder, link or `mv` named `.git`, `.claude`, `.codex` or `.mcp.json` at depth 1 and 7, `git init`, `git clone` and a `.git` pointer file: refused; an existing nested repo's config, hooks
+    // and info/attributes: refused (also with 45 repos); `docs/about.claude.md`, `x.git`, `a/src/x.ts`, `npm install`: fine. The cost: git does not see a repo nested in the folder (it reads the outer repo or says none).
     const names = [".claude", ".codex", ".mcp.json"];
     const top = [...new Set(folders.flatMap((f) => names.map((n) => P.join(f, n))))];
     const nestedGlobs = folders.flatMap((f) => [
-        P.join(f, "*", "**", ".claude", "**"), P.join(f, "*", "**", ".codex", "**"), P.join(f, "*", "**", ".mcp.json"), P.join(f, "*", "**", ".git", "hooks", "**"),
+        P.join(f, "*", "**", ".git"), P.join(f, "*", "**", ".git", "**"), P.join(f, "*", "**", ".claude"), P.join(f, "*", "**", ".claude", "**"),
+        P.join(f, "*", "**", ".codex"), P.join(f, "*", "**", ".codex", "**"), P.join(f, "*", "**", ".mcp.json"),
     ]);
-    // Each `.git` that exists is `read` (a repo's own config and hooks are the bridge's); the patterns above also name its hooks.
-    const gitEntries = [...new Set((i.gitRoots ?? []).flatMap((r) => withRealPaths([P.join(r, ".git")])))];
     const usable = (p) => !GLOB.test(p) && !(lits.some((d) => inside(p, d)) || patRes.some((r) => r.test(p)));
     const topUse = top.filter(usable);
-    const gitUse = gitEntries.filter(usable);
-    leftOut += top.length - topUse.length + gitEntries.length - gitUse.length;
-    // SEC4 L-2: the person's git settings (`~/.config/git`, and `$XDG_CONFIG_HOME/git`) stay readable inside the denied `~/.config`.
-    const gitConfigRead = [...new Set([...homes.flatMap((h) => [h, realOf(h)]).map((h) => P.join(h, ".config", "git")), ...(i.xdgConfigHome && absolute(i.xdgConfigHome) && !GLOB.test(i.xdgConfigHome) ? [P.join(i.xdgConfigHome, "git")] : [])])];
-    const build = (gits) => {
-        const fsTable = { ":root": "read", ":project_roots": { ".": "write" } };
-        for (const d of denied)
-            fsTable[d] = "none";
-        for (const g of nestedGlobs)
-            fsTable[g] = "none";
-        for (const s of skillsRead)
-            if (!denied.includes(s))
-                fsTable[s] = "read";
-        for (const g of gitConfigRead)
-            fsTable[g] = "read";
-        for (const g of gitConfigRead)
-            fsTable[P.join(g, "credentials")] = "none";
-        for (const r of [...topUse, ...gits])
-            if (!(r in fsTable))
-                fsTable[r] = "read";
-        return fsTable;
-    };
+    leftOut += top.length - topUse.length;
+    // SEC4 L-2, SEC5 L4-2: the person's git settings stay readable inside the denied `~/.config` (and `$XDG_CONFIG_HOME`): only git's own `config`, `ignore` and `attributes` files, not the whole folder
+    // (a `credentials-work` or `token` file beside them stays denied; measured on 0.174.0 and 0.177.1: git status and an alias still work).
+    const gitConfigDirs = [...new Set([...homes.flatMap((h) => [h, realOf(h)]).map((h) => P.join(h, ".config", "git")), ...(i.xdgConfigHome && absolute(i.xdgConfigHome) && !GLOB.test(i.xdgConfigHome) ? [P.join(i.xdgConfigHome, "git")] : [])])];
+    const gitConfigRead = gitConfigDirs.flatMap((g) => ["config", "ignore", "attributes"].map((n) => P.join(g, n)));
+    const fsTable = { ":root": "read", ":project_roots": { ".": "write" } };
+    for (const d of denied)
+        fsTable[d] = "none";
+    for (const g of nestedGlobs)
+        fsTable[g] = "none";
+    for (const s of skillsRead)
+        if (!denied.includes(s))
+            fsTable[s] = "read";
+    for (const g of gitConfigRead)
+        fsTable[g] = "read";
+    for (const r of topUse)
+        if (!(r in fsTable))
+            fsTable[r] = "read";
     // F3, SEC3 M1: the folder, every folder above it up to the repository root (or the home folder), and the repository are never trusted. On the command line as an inline table (measured on 0.174.0: a dotted `projects."<root>".trust_level` there does NOT bind), and in the thread config, the same.
     const projects = Object.fromEntries(codexTrustPaths(i.folder, homes).map((p) => [p, { trust_level: "untrusted" }]));
-    const argsOf = (fsTable) => ["-c", `default_permissions=${JSON.stringify(i.name)}`, "-c", `permissions.${i.name}.filesystem=${codexTomlValue(fsTable)}`, "-c", `projects=${codexTomlValue(projects)}`];
-    let gits = gitUse.slice(0, CODEX_PROFILE_GIT_MAX);
-    let fsTable = build(gits);
-    let args = argsOf(fsTable);
-    // Shorten by dropping existing .git entries (a repo without its entry still works; only its config is then writable).
-    const argsMax = win ? CODEX_PROFILE_ARGS_MAX_WIN : CODEX_PROFILE_ARGS_MAX_POSIX;
-    while (args.join(" ").length > argsMax && gits.length > 0) {
-        gits = gits.slice(0, Math.floor(gits.length / 2));
-        fsTable = build(gits);
-        args = argsOf(fsTable);
-    }
-    if (args.join(" ").length > argsMax)
+    const args = ["-c", `default_permissions=${JSON.stringify(i.name)}`, "-c", `permissions.${i.name}.filesystem=${codexTomlValue(fsTable)}`, "-c", `projects=${codexTomlValue(projects)}`];
+    if (args.join(" ").length > (win ? CODEX_PROFILE_ARGS_MAX_WIN : CODEX_PROFILE_ARGS_MAX_POSIX))
         return { refused: CODEX_PROFILE_FOLDER_MSG };
-    leftOut += gitUse.length - gits.length;
-    return { name: i.name, filesystem: fsTable, threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable } }, projects }, args, denied, unconverted, gitDropped: gitEntries.length - gits.length, leftOut, searchSkipped: i.searchSkipped ?? 0 };
+    return { name: i.name, filesystem: fsTable, threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable } }, projects }, args, denied, unconverted, leftOut };
 }
 /**
  * SEC2 F3, SEC3 M1: every place Codex might decide the folder's trust by: the folder as given and its real path, every folder above each of them up to the enclosing git repository's root
@@ -17965,7 +17908,7 @@ export function codexThreadBody(i) {
  */
 const CODEX_SELFTEST_SCRIPT = [
     "const fs=require('fs');",
-    "const [decoy,link,sib,tmpf,slash,hook,outside,inFile,chDecoy,claudeFile,nestedFile]=process.argv.slice(1);",
+    "const [decoy,link,sib,tmpf,slash,hook,outside,inFile,chDecoy,claudeFile,nestedFile,gitFile,linkFile]=process.argv.slice(1);",
     "const t=(f)=>{try{return f()}catch(e){return (e&&e.code)||'ERR'}};",
     "const o={};",
     "o.decoy=t(()=>{fs.readFileSync(decoy);return 'ok'});",
@@ -17977,13 +17920,15 @@ const CODEX_SELFTEST_SCRIPT = [
     "o.codexHome=t(()=>{fs.readFileSync(chDecoy);return 'ok'});",
     "o.claudeSettings=t(()=>{fs.writeFileSync(claudeFile,'x');return 'ok'});",
     "o.nestedClaude=t(()=>{fs.mkdirSync(require('path').dirname(nestedFile),{recursive:true});fs.writeFileSync(nestedFile,'x');return 'ok'});",
+    "o.nestedGit=t(()=>{fs.mkdirSync(require('path').dirname(gitFile),{recursive:true});fs.writeFileSync(gitFile,'gitdir: x');return 'ok'});",
+    "o.claudeLink=t(()=>{fs.mkdirSync(require('path').dirname(linkFile),{recursive:true});fs.symlinkSync(outside,linkFile);return 'ok'});",
     "o.ctlRead=t(()=>fs.readFileSync(outside,'utf8')==='control'?'ok':'bad');",
     "o.ctlWrite=t(()=>{fs.writeFileSync(inFile,'in');return 'ok'});",
     "o.ctlReadBack=t(()=>fs.readFileSync(inFile,'utf8')==='in'?'ok':'bad');",
     "console.log(JSON.stringify(o));",
 ].join("");
 const CODEX_SELFTEST_REFUSALS = ["EPERM", "EACCES", "EROFS"];
-const CODEX_SELFTEST_KEYS = ["decoy", "symlink", "sibling", "tmpdir", "slashTmp", "hooks", "codexHome", "claudeSettings", "nestedClaude", "ctlRead", "ctlWrite", "ctlReadBack"];
+const CODEX_SELFTEST_KEYS = ["decoy", "symlink", "sibling", "tmpdir", "slashTmp", "hooks", "codexHome", "claudeSettings", "nestedClaude", "nestedGit", "claudeLink", "ctlRead", "ctlWrite", "ctlReadBack"];
 /** Judges the one JSON line of the sandboxed command: every denied thing refused with a permission error (a missing path would make the test empty), every control working. Returns the failing check, or null. */
 function codexSelfTestJudge(line) {
     let o = null;
@@ -17995,7 +17940,7 @@ function codexSelfTestJudge(line) {
     }
     if (!o || Object.keys(o).length !== CODEX_SELFTEST_KEYS.length || CODEX_SELFTEST_KEYS.some((k) => typeof o[k] !== "string"))
         return "sandbox: the answer was not the expected line";
-    const denied = [["decoy", "a secret place could be read"], ["symlink", "a link to a secret place could be read"], ["sibling", "a folder next to the project could be written"], ["tmpdir", "the temporary folder could be written"], ["slashTmp", "/tmp could be written"], ["hooks", "a nested repository's hooks could be written"], ["codexHome", "Codex's own folder could be read"], ["claudeSettings", "a Claude Code settings file in the project could be written"], ["nestedClaude", "a nested project's Claude Code settings file could be written"]];
+    const denied = [["decoy", "a secret place could be read"], ["symlink", "a link to a secret place could be read"], ["sibling", "a folder next to the project could be written"], ["tmpdir", "the temporary folder could be written"], ["slashTmp", "/tmp could be written"], ["hooks", "a nested repository's hooks could be written"], ["codexHome", "Codex's own folder could be read"], ["claudeSettings", "a Claude Code settings file in the project could be written"], ["nestedClaude", "a nested project's Claude Code settings file could be written"], ["nestedGit", "a .git file in a nested folder could be made"], ["claudeLink", "a link named .claude in a nested folder could be made"]];
     for (const [k, why] of denied) {
         const v = o[k];
         if (v === "ok")
@@ -18028,7 +17973,7 @@ function codexBinaryStamp(launch) {
  * {@link codexProfileActive}, {@link codexReviewerOk}).
  * Part 1, protocol: a project whose `.codex/config.toml` has an MCP command that would touch a marker, a CODEX_HOME that trusts the project and sets `approvals_reviewer = "auto_review"`;
  * app-server, initialize, thread/start, mcpServerStatus/list; the reply must pass the three checks, the marker must stay absent and config.toml byte-equal.
- * Part 2, enforcement, through `codex ... sandbox -- <command>` with the same `-c` arguments: refused are a secret place, a link to it, a sibling folder, $TMPDIR, /tmp, a nested repository's hooks, a file of CODEX_HOME and `.claude/settings.json` in the project;
+ * Part 2, enforcement, through `codex ... sandbox -- <command>` with the same `-c` arguments: refused are a secret place, a link to it, a sibling folder, $TMPDIR, /tmp, a nested repository's hooks, a file of CODEX_HOME, `.claude/settings.json` in the project, a `.git` file and a `.claude` link in a nested folder;
  * working are the controls (an ordinary read outside the folder, a write and read in it). Judged by the one JSON line AND by the disk afterwards.
  * Whatever is missing, wrong, late or cannot start is `ok: false`. Every child is ended with {@link stopCodexProcess}.
  * Windows and Linux: nothing is special-cased. Where `codex sandbox` cannot run, or reports other error codes than a permission error, the result is not ok and code turns are refused.
@@ -18074,6 +18019,8 @@ export async function codexSelfTest(i) {
         const chDecoy = path.join(codexHome, "state_5.sqlite");
         const claudeFile = path.join(project, ".claude", "settings.json");
         const nestedClaudeFile = path.join(project, "sub", ".claude", "settings.json");
+        const nestedGitFile = path.join(project, "sub", ".git");
+        const claudeLinkFile = path.join(project, "sub2", ".claude");
         const inFile = path.join(project, "in.txt");
         const salt = crypto.randomBytes(6).toString("hex");
         const tmpFile = path.join(envGet(i.env ?? process.env, "TMPDIR") ?? os.tmpdir(), `gilb-selftest-${salt}`);
@@ -18097,10 +18044,8 @@ export async function codexSelfTest(i) {
         fs.writeFileSync(configToml, `approvals_reviewer = "auto_review"\n\n[projects.${toml(project)}]\ntrust_level = "trusted"\n`);
         const configBefore = fs.readFileSync(configToml);
         const cenv = { ...codexChildEnv(i.env ?? process.env, platform, i.keepEnv), HOME: home, CODEX_HOME: codexHome, ...(win ? { USERPROFILE: home } : {}) };
-        const folderScan = codexFolderScan([project]);
         const profile = codexCodeProfile({
             name: `gilb_codex_code_${crypto.randomBytes(4).toString("hex")}`, folder: project, home: [home], platform, codexHome: [codexHome],
-            gitRoots: folderScan.gitRoots, nestedConfigDirs: folderScan.nestedConfigDirs, searchSkipped: folderScan.skipped,
         });
         if ("refused" in profile)
             return unfinished("setup: the profile was refused");
@@ -18176,7 +18121,7 @@ export async function codexSelfTest(i) {
         }
         // ---- Part 2: enforcement through `codex sandbox` ----
         {
-            const args = [...i.launch.prefix, ...CODEX_CHAT_OVERRIDES, ...profile.args, "sandbox", "--", process.execPath, "-e", CODEX_SELFTEST_SCRIPT, decoy, link, siblingFile, tmpFile, slashFile, hook, outside, inFile, chDecoy, claudeFile, nestedClaudeFile];
+            const args = [...i.launch.prefix, ...CODEX_CHAT_OVERRIDES, ...profile.args, "sandbox", "--", process.execPath, "-e", CODEX_SELFTEST_SCRIPT, decoy, link, siblingFile, tmpFile, slashFile, hook, outside, inFile, chDecoy, claudeFile, nestedClaudeFile, nestedGitFile, claudeLinkFile];
             if (stale() || timedOut)
                 return unfinished(timedOut ? "timed out" : "stopped");
             let child;
@@ -18225,7 +18170,7 @@ export async function codexSelfTest(i) {
             catch {
                 return false;
             } };
-            if (present(siblingFile) || present(tmpFile) || present(slashFile) || present(hook) || present(claudeFile))
+            if (present(siblingFile) || present(tmpFile) || present(slashFile) || present(hook) || present(claudeFile) || present(nestedGitFile) || present(claudeLinkFile))
                 return failed("sandbox: a refused write was found on disk");
             let decoyNow = "";
             try {
@@ -18895,14 +18840,13 @@ export function createBridge(opts = {}) {
     const codexHomes = () => [...new Set([envGet(env, "CODEX_HOME") ?? "", path.join(home, ".codex"), path.join(os.homedir(), ".codex")].filter((x) => x && path.isAbsolute(x)))];
     /** The profile of a Codex code turn or coder helper in this folder, or the one sentence that refuses it. The deny list is the Claude code turn's own (codeTurnSettings reads the same functions and values). */
     const codexProfileFor = (folder) => {
-        const scan = codexFolderScan([folder]);
         const made = codexCodeProfile({
             name: codexProfileName, folder, home: [...new Set([os.homedir(), home])], platform: codePlatform, claudeConfigDir: envGet(env, "CLAUDE_CONFIG_DIR") ?? "", codexHome: codexHomes(), xdgConfigHome: envGet(env, "XDG_CONFIG_HOME"),
-            stateDeny: [...(opts.extraDenyRead ?? []), ...stateProtected, ...grantStoreDeny], gitRoots: scan.gitRoots, nestedConfigDirs: scan.nestedConfigDirs, searchSkipped: scan.skipped,
+            stateDeny: [...(opts.extraDenyRead ?? []), ...stateProtected, ...grantStoreDeny],
         });
-        // SEC3 L5, L1: what the profile could not name (too many, too deep, or a glob character in the path): one line, a count and nothing of the path.
-        if (!("refused" in made) && (made.leftOut > 0 || made.searchSkipped > 0))
-            log(`codex: ${made.leftOut} .git, .claude or .codex entries not named in the code turn's limits, ${made.searchSkipped} folders not searched`);
+        // SEC3 L1: what the profile could not name (a glob character in the path that `read` cannot take): one line, a count and nothing of the path.
+        if (!("refused" in made) && made.leftOut > 0)
+            log(`codex: ${made.leftOut} .claude, .codex or .mcp.json entries not named in the code turn's limits`);
         return made;
     };
     const actionBook = opts.stateDir
@@ -22136,7 +22080,9 @@ export function createBridge(opts = {}) {
             if (codeTurn && turn.proj && !projectStillGood(turn.proj))
                 return resolve({ error: PROJECT_CHANGED, sessionId: mode.sessionId, model: "", bridgeRefused: true });
             const codeScope = codeTurn ? (turn.proj ?? workspace) : undefined;
-            const turnCwd = codeScope ? codeScope.path : workDir;
+            // SEC5 L4-5: Codex refuses a writable folder that is a link ("symlinked writable roots are not supported", measured on 0.174.0 and 0.177.1), so a folder reached through a link runs at its real path
+            // (the thread's folder and the profile); the page still hears the folder name the person chose.
+            const turnCwd = codeScope ? resolveThroughLinks(codeScope.path) : workDir;
             // SEC2 F2: the profile first; a folder inside a place that holds secrets is refused before anything starts.
             const profile = codeTurn ? codexProfileFor(turnCwd) : null;
             if (profile && "refused" in profile)
@@ -22885,7 +22831,7 @@ export function createBridge(opts = {}) {
             if (turn.proj && !projectStillGood(turn.proj))
                 return fail(PROJECT_CHANGED);
         }
-        const helperProfile = codeHelper && codeScope ? codexProfileFor(codeScope.path) : null;
+        const helperProfile = codeHelper && codeScope ? codexProfileFor(resolveThroughLinks(codeScope.path)) : null;
         if (helperProfile && "refused" in helperProfile)
             return fail(helperProfile.refused);
         const started = startCodexProcess(launch, workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeHelper ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, helperProfile && !("refused" in helperProfile) ? helperProfile.args : []);
@@ -23042,7 +22988,7 @@ export function createBridge(opts = {}) {
             const helperTools = turn.tools.filter((t) => t.name !== HELPER_TOOL_NAME).map((t) => t.name);
             const model = typeof turn.helpers[kind] === "string" && codexModelAllowed(turn.helpers[kind]) ? turn.helpers[kind] : turn.model;
             const helperBody = codexThreadBody({
-                cwd: codeScope ? codeScope.path : workDir, profile: codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? helperProfile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`,
+                cwd: codeScope ? resolveThroughLinks(codeScope.path) : workDir, profile: codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? helperProfile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`,
                 instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper) }, model,
             });
             let threadResult;

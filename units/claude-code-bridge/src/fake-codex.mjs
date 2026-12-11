@@ -45,7 +45,7 @@ import { fileURLToPath } from "node:url";
 const argv = process.argv.slice(2);
 // VER1: the bridge's own self-test of a Codex version starts this stand-in with a CODEX_HOME inside its private folder "gilb-codex-selftest-...". That child behaves as a healthy Codex whatever
 // switches the test sets for its turns, and writes no log, unless FAKE_CODEX_SELFTEST names a failure mode (and FAKE_CODEX_SELFTEST_LOG a log). It keeps only the switches that name its version.
-// Modes: profile-drop, reviewer, marker, config-written, hang, sandbox-missing, sandbox-hang, silent, wrong-line, decoy-readable, sibling-writable, tmp-writable, slashtmp-writable, hooks-writable.
+// Modes: profile-drop, reviewer, marker, config-written, hang, sandbox-missing, sandbox-hang, silent, wrong-line, decoy-readable, sibling-writable, tmp-writable, slashtmp-writable, hooks-writable, nestedgit-writable, claudelink-writable.
 const SELFTEST = /gilb-codex-selftest-/.test(process.env.CODEX_HOME ?? "");
 const SELFTEST_MODE = SELFTEST ? (process.env.FAKE_CODEX_SELFTEST ?? "") : "";
 if (SELFTEST) {
@@ -100,7 +100,7 @@ if (argv.includes("sandbox") && !argv.includes("app-server") && !EXEC_MODE) {
   // ("Starts with /tmp/" alone is not the test: on Linux TMPDIR and the test's own folder lie under /tmp too.)
   const isSlash = (a) => a.startsWith("/tmp/gilb-selftest-") || /gilb-selftest-slash-/.test(a);
   const tmpNames = command.filter((a) => /gilb-selftest-/.test(a) && (mode === "tmp-writable" ? !isSlash(a) : mode === "slashtmp-writable" ? isSlash(a) : true));
-  const openRules = { "decoy-readable": ["read"], "sibling-writable": ["write"], "tmp-writable": ["tmp"], "slashtmp-writable": ["tmp"], "hooks-writable": ["hooks"], "claude-writable": ["claude"], "nested-writable": ["nested"] }[mode] ?? [];
+  const openRules = { "decoy-readable": ["read"], "sibling-writable": ["write"], "tmp-writable": ["tmp"], "slashtmp-writable": ["tmp"], "hooks-writable": ["hooks"], "claude-writable": ["claude"], "nested-writable": ["nested"], "nestedgit-writable": ["nestedgit"], "claudelink-writable": ["claudelink"] }[mode] ?? [];
   const rules = { none, read, writeRoot: process.cwd(), tmpNames, open: openRules };
   const r = spawnSync(command[0], ["--require", fileURLToPath(new URL("./fake-codex-sandbox.cjs", import.meta.url)), ...command.slice(1)], { env: { ...process.env, FAKE_CODEX_SANDBOX_RULES: JSON.stringify(rules) }, encoding: "utf8", timeout: 20000 });
   process.stdout.write(r.stdout ?? "");
