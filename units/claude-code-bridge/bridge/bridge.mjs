@@ -16313,6 +16313,8 @@ export const CODEX_CHAT_SENTENCE = "Use only the gilb tools. Do not start other 
 export const CODEX_CODE_SENTENCE = "You may read and change files and run commands ONLY inside the chosen folder, and the gilb tools are also available. Do not try to reach any other folder. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.";
 /** E6: one more sentence for a Codex MAIN agent turn only (no parentTurnId; not a hand-off turn, the coder helper or the web hop): hand off at once, and give the answer back whole. */
 export const CODEX_MAIN_HANDOFF_SENTENCE = "When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person whole, with its questions, and add only what the person needs.";
+/** E7: the last sentence of a Codex NESTED hand-off turn only (a turn with a parent, started by run_named_role or ask_agent_concept; not a main turn, the coder helper or the web hop): fill in every field, mark estimates, ask about them. */
+export const CODEX_AGENT_DEPTH_SENTENCE = "Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.";
 /** Efforts a Codex turn may name. Claude's list is separate and does not include `ultra`. */
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const CODEX_MODEL_RE = /^[a-z0-9][a-z0-9.-]{0,62}$/;
@@ -16626,8 +16628,8 @@ function rpcMessage(error) {
     return typeof message === "string" && message.trim() ? message.slice(0, 300) : "the request failed";
 }
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
-function codexDeveloperInstructions(system, helpers = {}, codeTurn = false, mainTurn = false) {
-    return `${system}\n\n${codeTurn ? CODEX_CODE_SENTENCE : CODEX_CHAT_SENTENCE}${mainTurn ? ` ${CODEX_MAIN_HANDOFF_SENTENCE}` : ""}${codexHelperSentences(helpers)}`;
+function codexDeveloperInstructions(system, helpers = {}, codeTurn = false, mainTurn = false, handOffTurn = false) {
+    return `${system}\n\n${codeTurn ? CODEX_CODE_SENTENCE : CODEX_CHAT_SENTENCE}${mainTurn ? ` ${CODEX_MAIN_HANDOFF_SENTENCE}` : ""}${codexHelperSentences(helpers)}${handOffTurn ? ` ${CODEX_AGENT_DEPTH_SENTENCE}` : ""}`;
 }
 /** What the model of a Codex chat turn is told about its helpers: the tool, then one sentence per kind. Empty when the turn has none. */
 function codexHelperSentences(helpers) {
@@ -18463,7 +18465,7 @@ export function createBridge(opts = {}) {
         if (!diagOn || turn.diag)
             return;
         const codex = turn.engine === "codex";
-        const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+        const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
         const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
         const asking = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
         let tools = "";
@@ -21464,7 +21466,7 @@ export function createBridge(opts = {}) {
                         return;
                     const config = { ...codexThreadConfig(names, `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`), ...(codeTurn ? CODEX_CODE_SANDBOX_CONFIG : {}) };
                     const base = {
-                        cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), ...(codexBase ? { baseInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web) } : { developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web) }), config,
+                        cwd: turnCwd, ...(codeTurn ? { approvalPolicy: "on-request", sandbox: "workspace-write" } : { approvalPolicy: "never", sandbox: "read-only" }), ...(codexBase ? { baseInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web) } : { developerInstructions: codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web) }), config,
                         ...(turn.model ? { model: turn.model } : {}),
                     };
                     let threadResult;

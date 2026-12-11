@@ -36,6 +36,7 @@ import {
   CODEX_CHAT_SENTENCE,
   CODEX_CODE_SENTENCE,
   CODEX_MAIN_HANDOFF_SENTENCE,
+  CODEX_AGENT_DEPTH_SENTENCE,
   CODEX_BUILTIN_MCP_TOOLS,
   CODEX_EFFORTS,
   CODEX_SUPPORTED_LINE,
@@ -3126,6 +3127,59 @@ describe("Codex code turns (step 3c)", () => {
       expect(nested[key].startsWith("You are the hop agent.")).toBe(true);
       await answerCall(parent, call, "ROLE-ANSWER");
       parent.close();
+    }
+  });
+
+  it("E7: a Codex nested hand-off turn ends with the depth sentence once, in both instruction modes; main turns, the coder helper and Claude's nested turn do not carry it", async () => {
+    const count = (t) => t.split(CODEX_AGENT_DEPTH_SENTENCE).length - 1;
+    expect(CODEX_AGENT_DEPTH_SENTENCE).toBe("Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.");
+    for (const opts of [DEFAULT_OPTS, { codexInstructions: "base" }]) {
+      const key = opts.codexInstructions === "base" ? "baseInstructions" : "developerInstructions";
+      await startBridge({ code: {}, opts });
+      await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
+      await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+      const [code, chat] = rpcs("thread/start").map((r) => r.params[key]);
+      expect(count(code)).toBe(0);
+      expect(count(chat)).toBe(0);
+      await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+      const rows = startRows();
+      expect(count(rows.at(-1).params.developerInstructions ?? "") + count(rows.at(-1).params.baseInstructions ?? "")).toBe(0);
+      expect(count(rows.at(-2).params[key])).toBe(0);
+      const { parent, call } = await parentAsking("run_named_role");
+      await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+      const nested = startRows().at(-1).params[key];
+      expect(nested).toBe(`You are the hop agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_AGENT_DEPTH_SENTENCE}`);
+      expect(count(nested)).toBe(1);
+      expect(nested.endsWith(CODEX_AGENT_DEPTH_SENTENCE)).toBe(true);
+      await answerCall(parent, call, "ROLE-ANSWER");
+      parent.close();
+    }
+  });
+
+  it("E7: a Claude nested turn's text is unchanged (no depth sentence), and with --diag-dump the Codex nested dump's system section ends with the sentence", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
+    try {
+      await startBridge({ opts: { codexInstructions: "base", diag: true, diagDump: dir } });
+      for (const engine of ["codex", "claude"]) {
+        const parent = await openTurn(secret, { engine, system: "You are the main agent.", prompt: "CALLTOOL AGENTNAME:Agent.Role TASKTEXT:the-job-text", tools: [spec("run_named_role")] });
+        await until(() => parent.events.some((e) => e[0] === "tool_request"));
+        const call = parent.events.find((e) => e[0] === "tool_request")[1];
+        const before = new Set(fs.readdirSync(dir));
+        await openTurn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+        await until(() => fs.readdirSync(dir).filter((f) => !before.has(f) && f !== `${parent.turnId}.txt`).length === 1);
+        const nestedFile = fs.readdirSync(dir).find((f) => !before.has(f) && f !== `${parent.turnId}.txt`);
+        const nested = fs.readFileSync(path.join(dir, nestedFile), "utf8");
+        const system = nested.slice(nested.indexOf("--- system ---\n") + "--- system ---\n".length);
+        if (engine === "codex") expect(system).toBe(`You are the hop agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_AGENT_DEPTH_SENTENCE}\n`);
+        else {
+          expect(nested).not.toContain(CODEX_AGENT_DEPTH_SENTENCE);
+          expect(system).toBe("You are the hop agent.\n");
+        }
+        await answerCall(parent, call, "ROLE-ANSWER");
+        parent.close();
+      }
+    } finally {
+      await removeTestDir(dir);
     }
   });
 
