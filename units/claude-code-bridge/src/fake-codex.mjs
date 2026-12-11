@@ -518,7 +518,7 @@ async function runScenario(prompt, threadId, turnId) {
       const res = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: { text: "hi", ...(/AGENTNAME:(\S+)/.exec(prompt) ? { name: /AGENTNAME:(\S+)/.exec(prompt)[1] } : {}) } } }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: { text: "hi", ...(/AGENTNAME:(\S+)/.exec(prompt) ? { role: /AGENTNAME:(\S+)/.exec(prompt)[1] } : {}), ...(/OLDNAME:(\S+)/.exec(prompt) ? { name: /OLDNAME:(\S+)/.exec(prompt)[1] } : {}), ...(/TASKTEXT:(\S+)/.exec(prompt) ? { task: /TASKTEXT:(\S+)/.exec(prompt)[1] } : {}) } } }),
       });
       const body = await res.json();
       text = body?.result?.content?.[0]?.text ?? "no text";

@@ -17510,10 +17510,25 @@ export function diagAgentName(raw) {
 export function diagRoleName(args) {
     try {
         const o = JSON.parse(args);
-        return diagAgentName(o && typeof o === "object" ? o.name : undefined);
+        if (!o || typeof o !== "object")
+            return "-";
+        const r = o;
+        // The real tool's argument is `role`; `name` is only a fallback when `role` is missing.
+        return diagAgentName(r.role !== undefined && r.role !== null ? r.role : r.name);
     }
     catch {
         return "-";
+    }
+}
+/** `--diag`: the `task` argument of a `run_named_role` call (the JSON text of its arguments) as a string; undefined when it is not there. */
+export function diagRoleTask(args) {
+    try {
+        const o = JSON.parse(args);
+        const t = o && typeof o === "object" ? o.task : undefined;
+        return typeof t === "string" ? t : undefined;
+    }
+    catch {
+        return undefined;
     }
 }
 export function diagToolName(name) {
@@ -18457,7 +18472,23 @@ export function createBridge(opts = {}) {
         }
         catch { /* the line still goes without the list */ }
         turn.diag = { calls: 0, handoffs: 0, seq: [], startedAt: now(), instr, outLen: 0 };
-        const agentField = turn.parent ? ` agent=${turn.parentCallId ? (turn.parent.pending.get(turn.parentCallId)?.diagAgent ?? "-") : "-"}` : "";
+        const parentCall = turn.parent && turn.parentCallId ? turn.parent.pending.get(turn.parentCallId) : undefined;
+        const agentName = parentCall?.diagAgent ?? "-";
+        const taskLen = parentCall?.diagTaskLen ?? "-";
+        const agentField = turn.parent ? ` agent=${agentName} taskLen=${taskLen}` : "";
+        if (opts.diagDump && /^[0-9a-f]+$/.test(String(turn.id))) {
+            try {
+                const head = [`engine: ${turn.engine}`, `parent: ${turn.parent ? turn.parent.id : "-"}`, `agent: ${turn.parent ? agentName : "-"}`, `taskLen: ${turn.parent ? taskLen : "-"}`, `sysLen: ${text.length}`, `model: ${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"}`, `effort: ${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"}`].join("\n");
+                const body = `${head}\n${parentCall && parentCall.diagTaskText !== undefined ? `--- task ---\n${parentCall.diagTaskText}\n` : ""}--- system ---\n${text}\n`;
+                const file = path.join(opts.diagDump, `${turn.id}.txt`);
+                fs.writeFileSync(file, body, { mode: 0o600 });
+                try {
+                    fs.chmodSync(file, 0o600);
+                }
+                catch { /* the mode was set at creation */ }
+            }
+            catch { /* a dump that cannot be written never stops the turn */ }
+        }
         log(`diag turn-start engine=${turn.engine} turn=${turn.id} parent=${turn.parent ? turn.parent.id : "-"}${agentField} mode=${turn.code ? "code" : "chat"} model=${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"} effort=${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"} instr=${instr} sysLen=${text.length} sysHead="${diagHead(text)}" tools=${tools}`);
     };
     /** `--diag`: one tool call this turn's MCP server received (its name only). */
@@ -20134,8 +20165,13 @@ export function createBridge(opts = {}) {
             // `research` is passed only by the research brief gate (after the person's yes); it is what lets a web turn open for this call.
             const call = { resolve: fulfill, reject: fail, name, rpcId, ...(research ? { research: true } : {}) };
             turn.pending.set(id, call);
-            if (diagOn && name === "run_named_role")
+            if (diagOn && name === "run_named_role") {
                 call.diagAgent = diagRoleName(args);
+                const taskText = diagRoleTask(args);
+                call.diagTaskLen = taskText === undefined ? "-" : String(taskText.length);
+                if (opts.diagDump && taskText !== undefined)
+                    call.diagTaskText = taskText;
+            }
             if (turn.live?.toolCtx) {
                 call.args = args;
                 call.platformTurnId = turn.live.toolCtx.fields.turnId;
@@ -25508,6 +25544,8 @@ export function parseCli(argv) {
         codexInstructions: ((all) => all[0])(valAll("--codex-instructions")),
         /** `--diag`: a start line and an end line in the log for every turn. */
         diag: argv.includes("--diag"),
+        /** `--diag-dump <dir>` (or `=dir`): the first value given, "" when the flag has no value, undefined when absent. main() refuses it without `--diag` or when the folder does not exist. */
+        diagDump: ((all) => all[0])(valAll("--diag-dump")),
         /** `--access folder`: lowers the saved mode (never raises it). Every value given is checked: the first that is not "folder" is kept here so main() and --install refuse it. */
         access: ((all) => all.find((v) => v !== "folder") ?? all[0])(valAll("--access")),
     };
@@ -26481,6 +26519,8 @@ export async function runSupervisor(cli, io = {}) {
         childArgs.push(`--codex-instructions=${cli.codexInstructions}`);
     if (cli.diag)
         childArgs.push("--diag");
+    if (cli.diagDump)
+        childArgs.push(`--diag-dump=${cli.diagDump}`);
     const realSpawn = () => {
         try {
             if (fs.statSync(f.logFile).size > LOG_ROTATE_BYTES)
@@ -26582,7 +26622,7 @@ async function main() {
     }
     const cli = parseCli(argv);
     if (cli.mode === "help") {
-        console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--diag] [--access folder]
+        console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--diag [--diag-dump DIR]] [--access folder]
        node bridge.mjs --install | --uninstall | --status | --code | --unpair-all | --access-reset   (${process.platform === "win32" ? "Windows: starts at login with no window, through a per-user Run entry" : "macOS: an always-on LaunchAgent"}; add --label L to use another label)
        node bridge.mjs --selftest   prints the build number and exits (the app's update uses it to check a new file)
        node bridge.mjs --rollback   puts the previous bridge file (kept as <file>.prev by an update) back; restart the bridge after it
@@ -26592,15 +26632,30 @@ async function main() {
         return;
     }
     // A misspelled option (--allow-orgin) must not be quietly ignored: the bridge would start without what the person asked for.
-    const KNOWN = new Set(["--port", "--claude", "--codex", "--allow-origin", "--state-dir", "--workspace", "--full-access", "--no-web", "--codex-instructions", "--diag", "--access", "--label", "--install", "--uninstall", "--status", "--code", "--unpair-all", "--access-reset", "--supervise", "--selftest", "--rollback", "--help", "-h"]);
+    const KNOWN = new Set(["--port", "--claude", "--codex", "--allow-origin", "--state-dir", "--workspace", "--full-access", "--no-web", "--codex-instructions", "--diag", "--diag-dump", "--access", "--label", "--install", "--uninstall", "--status", "--code", "--unpair-all", "--access-reset", "--supervise", "--selftest", "--rollback", "--help", "-h"]);
     const unknown = argv.filter((a) => a.startsWith("-") && !KNOWN.has(a.split("=")[0]));
     if (unknown.length > 0) {
-        console.error(`Unknown option: ${unknown.join(" ")}\nOptions: --port, --claude, --codex, --allow-origin, --state-dir, --workspace, --full-access, --no-web, --codex-instructions, --diag, --access, --label, --install, --uninstall, --status, --code, --unpair-all, --access-reset, --selftest, --rollback, --help`);
+        console.error(`Unknown option: ${unknown.join(" ")}\nOptions: --port, --claude, --codex, --allow-origin, --state-dir, --workspace, --full-access, --no-web, --codex-instructions, --diag, --diag-dump, --access, --label, --install, --uninstall, --status, --code, --unpair-all, --access-reset, --selftest, --rollback, --help`);
         process.exit(2);
     }
     if (cli.codexInstructions !== undefined && cli.codexInstructions !== "developer" && cli.codexInstructions !== "base") {
         console.error("--codex-instructions must be developer or base.");
         process.exit(2);
+    }
+    if (cli.diagDump !== undefined) {
+        if (!cli.diag) {
+            console.error("--diag-dump needs --diag.");
+            process.exit(2);
+        }
+        let isDir = false;
+        try {
+            isDir = cli.diagDump !== "" && fs.statSync(cli.diagDump).isDirectory();
+        }
+        catch { /* not there */ }
+        if (!isDir) {
+            console.error("--diag-dump needs the path of a folder that already exists.");
+            process.exit(2);
+        }
     }
     const accessBad = accessFlagProblem(cli.access);
     if (accessBad) {
@@ -26704,7 +26759,7 @@ async function main() {
     // bind must not overwrite the running one's token or status). Readable by this user only. `--code` uses it.
     const controlToken = crypto.randomBytes(32).toString("hex");
     installCrashNet({ log: (l) => console.log(`  ${l}`), secrets: () => [controlToken] }); // one stray socket error must not end every running job
-    const bridge = createBridge({ port, claudeBin, ...codexBinOption(cli), ...(login.ok ? {} : { claudeNotReady: login.reason }), controlToken, allowedOrigins, pairingsFile: f.pairingsFile, workDir: path.join(f.stateDir, "work"), workspace, fullAccess: cli.fullAccess, workspaceFile: path.join(f.stateDir, "workspace.json"), label: cli.label, stateDir: f.stateDir, noWeb: cli.noWeb, ...(cli.codexInstructions ? { codexInstructions: cli.codexInstructions } : {}), diag: cli.diag, log: (l) => console.log(`  ${l}`) });
+    const bridge = createBridge({ port, claudeBin, ...codexBinOption(cli), ...(login.ok ? {} : { claudeNotReady: login.reason }), controlToken, allowedOrigins, pairingsFile: f.pairingsFile, workDir: path.join(f.stateDir, "work"), workspace, fullAccess: cli.fullAccess, workspaceFile: path.join(f.stateDir, "workspace.json"), label: cli.label, stateDir: f.stateDir, noWeb: cli.noWeb, ...(cli.codexInstructions ? { codexInstructions: cli.codexInstructions } : {}), diag: cli.diag, ...(cli.diagDump ? { diagDump: path.resolve(cli.diagDump) } : {}), log: (l) => console.log(`  ${l}`) });
     try {
         await bridge.start();
     }

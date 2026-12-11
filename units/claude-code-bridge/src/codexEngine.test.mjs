@@ -3033,7 +3033,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(nestedStart).toContain('sysHead="You are the hop agent.');
     const nestedEnd = ends.find((l) => !l.includes(`turn=${parent.turnId} `));
     expect(nestedEnd).toMatch(/ outLen=12 calls=0 handoffs=0 seq=$/); // the stand-in echoes handoff-body
-    expect(nestedStart).toMatch(/ parent=[0-9a-f]+ agent=- mode=chat /); // the call named no agent
+    expect(nestedStart).toMatch(/ parent=[0-9a-f]+ agent=- taskLen=- mode=chat /); // the call named no agent
     // Nothing of the prompt, the tool's arguments or its result is in any diag line.
     for (const l of [...starts, ...ends]) {
       expect(l).not.toContain("CALLTOOL");
@@ -3072,7 +3072,7 @@ describe("Codex code turns (step 3c)", () => {
       await until(() => parent.events.some((e) => e[0] === "message" || e[0] === "error"));
       await until(() => diagLines("start").length === before + 2);
       const nested = diagLines("start").find((l) => l.includes(` parent=${parent.turnId} `));
-      expect(nested).toContain(" agent=Agent.Secbretxrm-rf mode=");
+      expect(nested).toContain(" agent=Agent.Secbretxrm-rf taskLen=- mode=");
       const own = diagLines("start").find((l) => l.includes(` turn=${parent.turnId} `));
       expect(own).not.toContain(" agent=");
       for (const l of lines.filter((x) => x.includes("diag turn-"))) {
@@ -3134,6 +3134,110 @@ describe("Codex code turns (step 3c)", () => {
     await turn(secret, { engine: "claude", system: "S2", prompt: "hi" });
     await until(() => diagLines("start").length === 1);
     expect(diagLines("start")[0]).toMatch(/sysLen=2 sysHead="S2"/); // the text Claude is given is the page's system text alone
+  });
+
+  it("DIAG k: agent= reads the real argument `role`, taskLen= counts `task`; `name` is only a fallback; `-` when missing; nothing logged without --diag", async () => {
+    expect(BridgeAll.diagRoleName(JSON.stringify({ role: "Agent.X", name: "Old" }))).toBe("Agent.X");
+    expect(BridgeAll.diagRoleName(JSON.stringify({ name: "Old" }))).toBe("Old");
+    expect(BridgeAll.diagRoleName(JSON.stringify({ task: "t" }))).toBe("-");
+    for (const engine of ["codex", "claude"]) {
+      await startBridge({ opts: { codexInstructions: "base", diag: true } });
+      const cases = [
+        ["AGENTNAME:Agent.Role TASKTEXT:abcdefghij", " agent=Agent.Role taskLen=10 mode="],
+        ["OLDNAME:Agent.Old", " agent=Agent.Old taskLen=- mode="],
+        ["nothing-else", " agent=- taskLen=- mode="],
+      ];
+      for (const [extra, want] of cases) {
+        const before = diagLines("start").length;
+        const parent = await openTurn(secret, { engine, prompt: `CALLTOOL ${extra}`, tools: [spec("run_named_role")] });
+        await until(() => parent.events.some((e) => e[0] === "tool_request"));
+        const call = parent.events.find((e) => e[0] === "tool_request")[1];
+        await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+        await answerCall(parent, call, "ROLE-ANSWER");
+        await until(() => parent.events.some((e) => e[0] === "message" || e[0] === "error"));
+        await until(() => diagLines("start").length === before + 2);
+        expect(diagLines("start").find((l) => l.includes(` parent=${parent.turnId} `))).toContain(want);
+        parent.close();
+      }
+    }
+    await startBridge({ opts: { codexInstructions: "base" } });
+    const parent = await openTurn(secret, { engine: "codex", prompt: "CALLTOOL AGENTNAME:Agent.Hidden TASKTEXT:abc", tools: [spec("run_named_role")] });
+    await until(() => parent.events.some((e) => e[0] === "tool_request"));
+    const call = parent.events.find((e) => e[0] === "tool_request")[1];
+    await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+    await answerCall(parent, call, "ROLE-ANSWER");
+    await until(() => parent.events.some((e) => e[0] === "message" || e[0] === "error"));
+    await delay(200);
+    expect(lines.filter((l) => l.includes("diag turn-") || l.includes("taskLen"))).toEqual([]);
+    parent.close();
+  });
+
+  it("DIAG l: with --diag-dump a Codex and a Claude hand-off write a main file and a nested file (mode 0600, header, task, system); nothing else; nothing without the flag", async () => {
+    for (const engine of ["codex", "claude"]) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
+      try {
+        await startBridge({ opts: { codexInstructions: "base", diag: true, diagDump: dir } });
+        const parent = await openTurn(secret, { engine, system: "You are the main agent.", prompt: "CALLTOOL AGENTNAME:Agent.Role TASKTEXT:the-job-text", tools: [spec("run_named_role")] });
+        await until(() => parent.events.some((e) => e[0] === "tool_request"));
+        const call = parent.events.find((e) => e[0] === "tool_request")[1];
+        const child = await openTurn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+        await until(() => fs.readdirSync(dir).length === 2);
+        await answerCall(parent, call, "ROLE-ANSWER");
+        await until(() => parent.events.some((e) => e[0] === "message" || e[0] === "error"));
+        const files = fs.readdirSync(dir).sort();
+        expect(files.length).toBe(2);
+        for (const f of files) {
+          expect(f).toMatch(/^[0-9a-f]+\.txt$/);
+          expect(fs.statSync(path.join(dir, f)).mode & 0o777).toBe(0o600);
+        }
+        const main = fs.readFileSync(path.join(dir, `${parent.turnId}.txt`), "utf8");
+        expect(main).toMatch(new RegExp(`^engine: ${engine}\nparent: -\nagent: -\ntaskLen: -\nsysLen: \\d+\nmodel: -\neffort: -\n--- system ---\n`));
+        expect(main).toContain("You are the main agent.");
+        expect(main).not.toContain("--- task ---");
+        expect(main).not.toContain("the-job-text");
+        const nestedFile = files.find((f) => f !== `${parent.turnId}.txt`);
+        const nested = fs.readFileSync(path.join(dir, nestedFile), "utf8");
+        expect(nested).toMatch(new RegExp(`^engine: ${engine}\nparent: ${parent.turnId}\nagent: Agent.Role\ntaskLen: 12\nsysLen: \\d+\nmodel: -\neffort: -\n--- task ---\nthe-job-text\n--- system ---\n`));
+        expect(nested).toContain("You are the hop agent.");
+        expect(nested).not.toContain("ROLE-ANSWER");
+        expect(nested).not.toContain("handoff-body");
+        child.close?.();
+        parent.close();
+      } finally {
+        await removeTestDir(dir);
+      }
+    }
+    // No flag, no file.
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
+    try {
+      await startBridge({ opts: { codexInstructions: "base", diag: true } });
+      await turn(secret, { engine: "codex", system: "S1", prompt: "hello" });
+      await until(() => diagLines("end").length === 1);
+      expect(fs.readdirSync(dir2)).toEqual([]);
+    } finally {
+      await removeTestDir(dir2);
+    }
+  });
+
+  it("DIAG m: --diag-dump is parsed; without --diag or with a missing folder the bridge refuses to start", async () => {
+    expect(parseCli([]).diagDump).toBeUndefined();
+    expect(parseCli(["--diag", "--diag-dump", "/x"]).diagDump).toBe("/x");
+    expect(parseCli(["--diag-dump=/y"]).diagDump).toBe("/y");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
+    try {
+      const run = (flags) => spawnSync(process.execPath, [BUILT, ...flags, "--claude", FAKE_CLAUDE, "--port", "0"], { encoding: "utf8", timeout: 15000 });
+      const alone = run(["--diag-dump", dir]);
+      expect(alone.status).toBe(2);
+      expect(String(alone.stderr)).toContain("--diag-dump needs --diag.");
+      const missing = run(["--diag", "--diag-dump", path.join(dir, "nope")]);
+      expect(missing.status).toBe(2);
+      expect(String(missing.stderr)).toContain("--diag-dump needs the path of a folder that already exists.");
+      const bare = run(["--diag", "--diag-dump"]);
+      expect(bare.status).toBe(2);
+      expect(String(bare.stderr)).not.toMatch(/Unknown option/);
+    } finally {
+      await removeTestDir(dir);
+    }
   });
 
   it("DIAG g: without --diag no diag line is written, with or without a hand-off", async () => {
