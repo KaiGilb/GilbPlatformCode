@@ -368,13 +368,17 @@ describe("sendTurn engines", () => {
     test("an empty codex answer names Codex, and an empty claude answer still names Claude Code", async () => {
       // Spec: Chat.CodexConnect.PagePart.Units — the no-answer sentences name the engine; the bridge sentences do not.
       const sse = (events: [string, unknown][]) => new Response(events.map(([e, d]) => `event: ${e}\ndata: ${JSON.stringify(d)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+      // SEC1 F11: a Codex turn reads the hello first, and goes on only when it lists Codex.
+      const hello = () => new Response(JSON.stringify({ bridge: "gilb-claude-code-bridge", build: "0.9.0", codeTurns: true, workspace: false, engines: [claudeEntry(), codexEntry()] }), { status: 200, headers: { "content-type": "application/json" } });
       vi.stubGlobal("fetch", async (url: string) => {
+        if (String(url).endsWith("/v1/hello")) return hello();
         if (String(url).endsWith("/context")) return new Response(JSON.stringify({ system: "S", tools: [] }), { status: 200, headers: { "content-type": "application/json" } });
         return sse([["start", { ok: true, turnId: "t1" }], ["message", { role: "assistant", content: "  ", model: "m" }]]);
       });
       await expect(client.sendTurn([{ role: "user", content: "hi" }], { thread: "t", engine: "codex" })).rejects.toMatchObject({ message: "Codex returned no answer." });
       await expect(client.sendTurn([{ role: "user", content: "hi" }], { thread: "t" })).rejects.toMatchObject({ message: "Claude Code returned no answer." });
       vi.stubGlobal("fetch", async (url: string) => {
+        if (String(url).endsWith("/v1/hello")) return hello();
         if (String(url).endsWith("/context")) return new Response(JSON.stringify({ system: "S", tools: [] }), { status: 200, headers: { "content-type": "application/json" } });
         return sse([["start", { ok: true, turnId: "t1" }], ["error", {}]]);
       });

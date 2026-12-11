@@ -155,7 +155,10 @@ describe("a hand-off with roleModels on a Codex turn", () => {
     stubCodex();
     await run(mk(), { engine: "codex", roleModels: { "Agent.Writing": "gpt-unlisted" } });
     expect(nested()[0]).not.toHaveProperty("model");
+    // SEC1 F11: a hello with no Codex entry refuses the Codex turn; a Codex entry that lists no models runs it with no model sent.
     stubCodex([CODEX_ENGINES[0]]);
+    await expect(run(mk(), { engine: "codex", roleModels: { "Agent.Writing": "gpt-fake-a" } })).rejects.toMatchObject({ status: 400, message: expect.stringContaining("Codex is not ready on your bridge") });
+    stubCodex([CODEX_ENGINES[0], { ...CODEX_ENGINES[1], models: [] }]);
     await run(mk(), { engine: "codex", roleModels: { "Agent.Writing": "gpt-fake-a" } });
     expect(nested()[0]).not.toHaveProperty("model");
   });

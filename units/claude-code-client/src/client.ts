@@ -446,6 +446,11 @@ export type BridgeEngineId = "claude" | "codex";
  */
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
 /** The sentence the bridge answers (HTTP 400, code EngineNoEachWrite) to a Codex code turn that asks for "each-write" approval (PARITY-GAP-EACHWRITE). The client throws it before any request. */
+/**
+ * SEC1 F11: a bridge older than 0.4.0 (for example 0.8.6 of main) ignores the `engine` key and runs Claude, while the page says Codex (and Claude's plan pays). So a Codex turn is
+ * sent only when the hello this client reads lists a Codex entry in `engines`; no hello, a failed hello and a hello without that entry all refuse, before any request that starts work.
+ */
+export const CODEX_NOT_READY_ON_BRIDGE = "Codex is not ready on your bridge yet. Check that the bridge is running and up to date, then try again.";
 export const CODEX_NO_EACH_WRITE = "Codex cannot ask before each change yet: an approved Codex command would run outside your folder. Choose Session approval for Codex, or use Claude Code to be asked each time.";
 /** One effort from {@link CODEX_EFFORTS}. */
 export type CodexEffort = (typeof CODEX_EFFORTS)[number];
@@ -1694,6 +1699,17 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       ? `The Claude Code bridge is not reachable on this computer. Start it in Terminal with: ${cmd}\n${OTHER_TABS_TEXT}`
       : `The Claude Code bridge is not reachable on this computer. Start it with the command shown under Connect > Claude Code.\n${OTHER_TABS_TEXT}`;
   };
+
+  /**
+   * SEC1 F11: throws unless a fresh hello lists a Codex entry. A hello that cannot be read refuses too: with the Codex "bridge is not running" sentence (status 0, UX-3c: it names the
+   * start command), exactly what the turn's own request would have said; a hello that was read but has no Codex entry (an older bridge) with CODEX_NOT_READY_ON_BRIDGE.
+   */
+  async function requireCodexOnBridge() {
+    const info = await client.bridgeInfo();
+    if (!info.reachable) throw new ClaudeCodeBridgeError(0, notRunning("codex"));
+    if (!info.engines?.some((e) => e.id === "codex")) throw new ClaudeCodeBridgeError(400, CODEX_NOT_READY_ON_BRIDGE);
+    return info;
+  }
 
   // ---- The transport: ONE function every bridge call goes through, with two routes. -------------------------------------
   const bridgeOrigin = new URL(bridgeUrl).origin;
@@ -3074,6 +3090,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       try {
         tookPlace = await takeHandOff(sig);
         if (!tookPlace) throw new DOMException("aborted", "AbortError");
+        // SEC1 F11: a nested turn of a Codex turn is checked against a fresh hello too: it never runs on Claude.
+        if (engine === "codex") await requireCodexOnBridge();
         // No engine key: the bridge runs a hand-off on its parent's engine, and refuses one that names a different engine.
         // Spec: Chat.CodexConnect.PagePart.Units — a hand-off stays on its turn's engine.
         const nestedBody: Record<string, unknown> = { prompt: hop.task, system: hop.system, tools: hop.tools, parentTurnId };
@@ -3159,6 +3177,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       }
     }
     const roleModelsAsked = opts.roleModels !== undefined ? checkRoleModels(opts.roleModels, engine) : undefined;
+    // SEC1 F11: a Codex turn needs a bridge whose own hello lists Codex. After the checks of the person's choices (they send nothing), before any request that starts work.
+    const codexHello = engine === "codex" ? await requireCodexOnBridge() : undefined;
     let helpers: PlainHelperMap | undefined = engine === "codex" ? undefined : helpersAsked;
     let roleModels = roleModelsAsked;
     if (engine === "codex") {
@@ -3166,7 +3186,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       // The hello is read once for both. A hand-off's nested turn is built apart (runHop) and never carries helpers.
       const wantHelpers = !!helpersAsked && Object.keys(helpersAsked).length > 0;
       const wantRoles = !!roleModelsAsked && Object.keys(roleModelsAsked).length > 0;
-      const info = wantHelpers || wantRoles ? await client.bridgeInfo() : undefined;
+      const info = wantHelpers || wantRoles ? codexHello : undefined;
       const listed = new Set((info?.engines?.find((e) => e.id === "codex")?.models ?? []).map((m) => m.id));
       const sendable = (m: string) => listed.has(m) && !m.startsWith("claude-");
       roleModels = wantRoles ? Object.fromEntries(Object.entries(roleModelsAsked!).filter(([, m]) => sendable(m))) : undefined;

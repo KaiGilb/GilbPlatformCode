@@ -1,6 +1,6 @@
 // Bridge 0.5.9 / client 0.4.10: a model for each kind of job (coding, writing, reading): the hello's `options.helpers`, the `helpers` turn option, the reply's `helpers` and `helpersRan`.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createClaudeCodeClient, HELPER_KINDS, HELPER_AGENTS } from "./client";
+import { createClaudeCodeClient, HELPER_KINDS, HELPER_AGENTS, CODEX_NOT_READY_ON_BRIDGE } from "./client";
 
 const PLATFORM = "https://platform.example.test";
 const CONTEXT_URL = `${PLATFORM}/base/ai/claude-code/context`;
@@ -205,7 +205,13 @@ describe("helpers on a Codex turn", () => {
     expect(calls).toEqual([]);
   });
   it("a hello with no Codex models sends no helpers; a code turn that asked for the coder gets delegateCoding true", async () => {
-    for (const engines of [undefined, [], [{ ...CODEX_ENGINES[1], models: [] }]]) {
+    // SEC1 F11: a hello with no Codex entry at all (undefined, []) refuses the Codex turn before anything is sent; only a Codex entry with no models runs and sends no helpers.
+    for (const engines of [undefined, []]) {
+      const calls = bridge({ engines });
+      await expect(client.sendTurn(U, { ...chat, helpers: { writing: "gpt-fake-a" } } as never)).rejects.toMatchObject({ status: 400, message: CODEX_NOT_READY_ON_BRIDGE });
+      expect(calls.some((c) => c.url === `${BRIDGE}/v1/turn`)).toBe(false);
+    }
+    for (const engines of [[{ ...CODEX_ENGINES[1], models: [] }]]) {
       let calls = bridge({ engines });
       await client.sendTurn(U, { ...chat, helpers: { writing: "gpt-fake-a" } } as never);
       expect(turnBody(calls)).not.toHaveProperty("helpers");
