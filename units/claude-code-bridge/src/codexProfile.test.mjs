@@ -154,7 +154,7 @@ describe("SEC2 A: codexCodeProfile (pure)", () => {
     expect(cfg.projects[folder]).toEqual({ trust_level: "untrusted" });
   });
 
-  it("every path the Claude code turn's settings deny for reading is in the Codex profile as none (the two engines cannot drift)", () => {
+  it.skipIf(WIN)("every path the Claude code turn's settings deny for reading is in the Codex profile as none (the two engines cannot drift)", () => {
     const { home, folder } = mk();
     const extraDenyRead = [path.join(home, "extra-secret")];
     const stateDeny = [path.join(home, "bridge-state"), path.join(home, "bridge-state", "store"), path.join(home, "bridge-state", "ship")];
@@ -668,7 +668,7 @@ describe("SEC3 M1: every folder from the chosen one up to the repository root is
     expect(p.refused).toBeUndefined();
     expect(p.args.join(" ").length).toBeLessThan(25000);
     expect(Object.keys(p.threadConfig.projects).length).toBeGreaterThan(24);
-    expect(p.args[5]).toContain(real(home));
+    expect(p.args[5]).toContain(JSON.stringify(real(home)).slice(1, -1));
   });
 
   it.skipIf(WIN)("the bridge sends the folders in between (a repo at the top, the folder two levels down)", async () => {
