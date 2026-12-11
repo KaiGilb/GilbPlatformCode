@@ -9586,6 +9586,7 @@ export function codexCodeProfile(i: CodexCodeProfileIn): CodexCodeProfile | { re
     for (const g of nestedGlobs) fsTable[g] = "none";
     for (const s of skillsRead) if (!denied.includes(s)) fsTable[s] = "read";
     for (const g of gitConfigRead) fsTable[g] = "read";
+    for (const g of gitConfigRead) fsTable[P.join(g, "credentials")] = "none";
     for (const r of [...topUse, ...gits]) if (!(r in fsTable)) fsTable[r] = "read";
     return fsTable;
   };

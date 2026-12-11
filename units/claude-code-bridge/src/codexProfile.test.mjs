@@ -715,6 +715,9 @@ describe.skipIf(WIN)("SEC3 M4: what only a Codex code turn also may not read (po
     expect(p.filesystem[path.join(home, ".config", "git")]).toBe("read");
     expect(p.filesystem[path.join(home, "xdg", "git")]).toBe("read");
     expect(profileIn({ home, folder }).filesystem[path.join(home, "xdg", "git")]).toBeUndefined();
+    // git's own credential store keeps tokens in plain text there: none, inside the read folder.
+    expect(p.filesystem[path.join(home, ".config", "git", "credentials")]).toBe("none");
+    expect(p.filesystem[path.join(home, "xdg", "git", "credentials")]).toBe("none");
   });
 
   it("a folder in a place the list names is refused, also by a glob (a folder in ~/.claude-work)", () => {
