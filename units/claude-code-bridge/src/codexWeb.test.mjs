@@ -684,7 +684,11 @@ describe("readHookLog and the own-setup refusal (copied)", () => {
   it("codexResearchOwnSetupRefusal: a hooks.json in the home or the system folder refuses; a global AGENTS.md does not", () => {
     const probe = (files) => (file) => (file in files ? { file: true, size: files[file] } : undefined);
     expect(codexResearchOwnSetupRefusal({ CODEX_HOME: "/h/.codex" }, "linux", probe({}))).toBeUndefined();
-    expect(codexResearchOwnSetupRefusal({ CODEX_HOME: "/h/.codex" }, "linux", probe({ "/h/.codex/hooks.json": 10 }))).toBe("Research on Codex cannot run while your Codex has its own hooks (/h/.codex/hooks.json). Use Claude Code for research, or remove those hooks.");
+    // SEC1 F7: no absolute path with a user name reaches the page: the home folder is written as ~, a path outside it as its file name only. The system folder has no user name and stays.
+    expect(codexResearchOwnSetupRefusal({ CODEX_HOME: "/h/.codex", HOME: "/h" }, "linux", probe({ "/h/.codex/hooks.json": 10 }))).toBe("Research on Codex cannot run while your Codex has its own hooks (~/.codex/hooks.json). Use Claude Code for research, or remove those hooks.");
+    expect(codexResearchOwnSetupRefusal({ CODEX_HOME: "/Users/kai/.codex", HOME: "/Users/kai" }, "linux", probe({ "/Users/kai/.codex/hooks.json": 10 }))).not.toContain("kai");
+    expect(codexResearchOwnSetupRefusal({ CODEX_HOME: "/Volumes/kai-disk/codex", HOME: "/Users/kai" }, "linux", probe({ "/Volumes/kai-disk/codex/hooks.json": 10 }))).toBe("Research on Codex cannot run while your Codex has its own hooks (hooks.json). Use Claude Code for research, or remove those hooks.");
+    expect(codexResearchOwnSetupRefusal({ USERPROFILE: "C:\\Users\\kai", CODEX_HOME: "C:\\Users\\kai\\.codex" }, "win32", probe({ "C:\\Users\\kai\\.codex\\hooks.json": 10 }))).toBe("Research on Codex cannot run while your Codex has its own hooks (~\\.codex\\hooks.json). Use Claude Code for research, or remove those hooks.");
     expect(codexResearchOwnSetupRefusal({ CODEX_HOME: "/h/.codex" }, "linux", probe({ "/etc/codex/hooks.json": 1 }))).toContain("/etc/codex/hooks.json");
     expect(codexResearchOwnSetupRefusal({ CODEX_HOME: "/h/.codex" }, "linux", probe({ "/h/.codex/AGENTS.md": 99 }))).toBeUndefined();
   });
@@ -806,7 +810,8 @@ describe("the guard on a whole hop: stops, refusals and the checks before the pr
     const asked = await askForResearch(true);
     const hop = await openTurn(hopBody(asked.parent, asked.call));
     await hop.done;
-    expect(hopError(hop)).toBe(`Research on Codex cannot run while your Codex has its own hooks (${path.join(dir, "codex-home", "hooks.json")}). Use Claude Code for research, or remove those hooks.`);
+    expect(hopError(hop)).toBe("Research on Codex cannot run while your Codex has its own hooks (hooks.json). Use Claude Code for research, or remove those hooks.");
+    expect(hopError(hop)).not.toContain(dir);
     expect(rows().filter((r) => ["doctor", "features", "exec"].includes(r.event))).toEqual([]);
   });
   it("6. a Codex that is not signed in with ChatGPT, one whose feature list has no hooks, and a doctor that fails: refused, no codex exec", async () => {

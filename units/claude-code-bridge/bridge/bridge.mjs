@@ -6718,6 +6718,25 @@ function codexOwnSetupFiles(env, platform = process.platform, probe = probeBySta
     return { hooks, instructions };
 }
 /**
+ * SEC1 F7 (bridge only): how a path of the person's own Codex setup is shown to the page. A path under the person's home folder is written with `~` in place of it;
+ * the system folder has no user name and stays; any other path is shown as its file name only. No absolute path with a user name leaves the computer.
+ */
+function codexSetupPathShown(file, env, platform = process.platform) {
+    const path = platform === "win32" ? win32Path : posixPath;
+    const home = (platform === "win32" ? env.USERPROFILE : env.HOME) || homedir();
+    const systemDir = platform === "win32" ? path.join(env.ProgramData || env.PROGRAMDATA || "C:\\ProgramData", "OpenAI", "Codex") : "/etc/codex";
+    const under = (root) => {
+        const rel = path.relative(root, file);
+        return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel) ? rel : undefined;
+    };
+    const inHome = under(home);
+    if (inHome !== undefined)
+        return `~${path.sep}${inHome}`;
+    if (under(systemDir) !== undefined)
+        return file;
+    return path.basename(file);
+}
+/**
  * The sentence that refuses a research run on Codex when the person's own hooks would load, or undefined when none would.
  * Global instructions (AGENTS.md, AGENTS.override.md) deliberately do NOT refuse (Kai-Zen decision, release C batch C5): the file goes only to
  * OpenAI, which already gets it in every Codex use; the run has no way to send it to anyone else (search is OpenAI's stored index, open_page only
@@ -6725,7 +6744,7 @@ function codexOwnSetupFiles(env, platform = process.platform, probe = probeBySta
  */
 function codexResearchOwnSetupRefusal(env, platform = process.platform, probe = probeByStat) {
     const found = codexOwnSetupFiles(env, platform, probe);
-    const one = (file) => file.replace(/[\r\n]+/g, " ").slice(0, 200);
+    const one = (file) => codexSetupPathShown(file, env, platform).replace(/[\r\n]+/g, " ").slice(0, 200);
     if (found.hooks.length > 0) {
         return `Research on Codex cannot run while your Codex has its own hooks (${one(found.hooks[0])}). Use Claude Code for research, or remove those hooks.`;
     }
@@ -16639,11 +16658,23 @@ function stripAnsi(s) {
     return s.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, "");
 }
 function stderrTail(s) {
-    return stripAnsi(s).trim().split("\n").map((l) => l.trim()).filter(Boolean).slice(-2).join(" ");
+    return codexNoPaths(stripAnsi(s).trim().split("\n").map((l) => l.trim()).filter(Boolean).slice(-2).join(" "));
+}
+/**
+ * SEC1 F7: text that came from Codex or from the operating system and goes to the page (a refusal, a stderr tail, a failed turn's message) must not name the person.
+ * The person's home folder, `/Users/<name>`, `/home/<name>` and `C:\Users\<name>` are written as `~`. Nothing else is changed (a system path has no user name).
+ */
+export function codexNoPaths(text) {
+    let out = text;
+    for (const home of new Set([os.homedir(), process.env.HOME ?? "", process.env.USERPROFILE ?? ""])) {
+        if (home.length > 3 && home !== "/")
+            out = out.split(home).join("~");
+    }
+    return out.replace(/\/(?:Users|home)\/[^/\s"'`:;,)]+/g, "~").replace(/[A-Za-z]:\\Users\\[^\\\s"'`:;,)]+/g, "~");
 }
 function rpcMessage(error) {
     const message = asRecord(error)?.message;
-    return typeof message === "string" && message.trim() ? message.slice(0, 300) : "the request failed";
+    return typeof message === "string" && message.trim() ? codexNoPaths(message.slice(0, 300)) : "the request failed";
 }
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
 function codexDeveloperInstructions(system, helpers = {}, codeTurn = false, mainTurn = false, handOffTurn = false) {
@@ -17013,7 +17044,7 @@ export function resolveCodexLaunch(bin, env = process.env, o = {}) {
         // The "found, but not safe to start" sentence is not named in the brief. It mirrors Claude's, with Codex's install line.
         return resolveClaudeLaunch(found, env, { ...o, platform: "win32", home }, {
             missing: () => CODEX_NOT_INSTALLED,
-            refused: (p) => `Codex was found as ${p}, which the bridge cannot start safely. Install it with \`npm install -g @openai/codex\`, then start the bridge again.`,
+            refused: (p) => `Codex was found as ${codexNoPaths(p)}, which the bridge cannot start safely. Install it with \`npm install -g @openai/codex\`, then start the bridge again.`,
         });
     }
     let real = found;
@@ -17376,7 +17407,7 @@ async function probeCodexAppServer(launch, cwd, env, hooks = {}) {
         if ("error" in started) {
             if (stale())
                 return null;
-            return { ...empty(), installed: true, startError: `Could not start Codex: ${started.error}` };
+            return { ...empty(), installed: true, startError: `Could not start Codex: ${codexNoPaths(started.error)}` };
         }
         rpc = started.rpc;
         if (stale())
@@ -21273,7 +21304,7 @@ export function createBridge(opts = {}) {
                 opts.beforeSpawn?.();
             const started = startCodexProcess(launch, turnCwd, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeTurn ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS);
             if ("error" in started)
-                return resolve({ error: `Could not start Codex: ${started.error}`, sessionId: mode.sessionId, model: "" });
+                return resolve({ error: `Could not start Codex: ${codexNoPaths(started.error)}`, sessionId: mode.sessionId, model: "" });
             const rpc = started.rpc;
             turn.child = rpc.child;
             watchCodex(rpc.child);
@@ -21626,7 +21657,7 @@ export function createBridge(opts = {}) {
                     }
                     if (failStopped())
                         return;
-                    turn.send("status", { engine: "codex", account: "chatgpt", tools: gilb.tools, mcpServers: servers.map((s) => ({ name: s.name, tools: s.tools.length })), model });
+                    turn.send("status", { engine: "codex", account: "chatgpt", tools: gilb.tools, mcpServers: [{ name: "gilb", tools: gilb.tools.length }], model });
                     try {
                         armMax();
                         await rpc.request("turn/start", {
@@ -21644,7 +21675,7 @@ export function createBridge(opts = {}) {
                     catch (e) {
                         if (settled)
                             return;
-                        const reason = e instanceof Error ? e.message : "the turn did not start";
+                        const reason = e instanceof Error ? codexNoPaths(e.message) : "the turn did not start";
                         finish({ error: `Could not start Codex: ${reason}`.slice(0, 500), sessionId: threadId, model });
                         stop();
                         return;
@@ -21673,7 +21704,7 @@ export function createBridge(opts = {}) {
                     else if (completed.status === "failed") {
                         const errObj = asRecord(completed.error);
                         const message = typeof errObj?.message === "string" ? errObj.message : "the turn failed";
-                        finish({ error: errObj?.codexErrorInfo === "usageLimitExceeded" ? "Your ChatGPT plan has reached its Codex limit. Try again later." : `Codex: ${message.slice(0, 500)}`, sessionId: threadId, model });
+                        finish({ error: errObj?.codexErrorInfo === "usageLimitExceeded" ? "Your ChatGPT plan has reached its Codex limit. Try again later." : `Codex: ${codexNoPaths(message.slice(0, 500))}`, sessionId: threadId, model });
                     }
                     else {
                         finish({ error: "Codex stopped without an answer.", sessionId: threadId, model });
@@ -21687,7 +21718,7 @@ export function createBridge(opts = {}) {
                     if (!handshook && rpc.stderr().includes("Unknown feature flag"))
                         finish({ error: CODEX_UNKNOWN_TURN, sessionId: mode.sessionId, model: "" });
                     else if (!handshook)
-                        finish({ error: `Could not start Codex: ${tail || (e instanceof Error ? e.message : "the app-server stopped")}`.slice(0, 500), sessionId: mode.sessionId, model: "" });
+                        finish({ error: `Could not start Codex: ${tail || codexNoPaths(e instanceof Error ? e.message : "the app-server stopped")}`.slice(0, 500), sessionId: mode.sessionId, model: "" });
                     else
                         finish({ error: `Codex stopped without an answer.${tail ? ` ${tail}` : ""}`, sessionId: threadId || mode.sessionId, model });
                     stop();
@@ -21811,7 +21842,7 @@ export function createBridge(opts = {}) {
                         child = spawn(launch.command, args, { cwd: dir, env: cenv, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, ...(process.platform !== "win32" ? { detached: true } : {}) });
                     }
                     catch (e) {
-                        resolve({ error: `Could not start Codex: ${e?.message ?? String(e)}`.slice(0, 500), sessionId: sid, model: "" });
+                        resolve({ error: `Could not start Codex: ${codexNoPaths(e?.message ?? String(e))}`.slice(0, 500), sessionId: sid, model: "" });
                         return;
                     }
                     child[CODEX_CHILD] = true;
@@ -21885,7 +21916,7 @@ export function createBridge(opts = {}) {
                         settled = true;
                         if (turn.child === child)
                             turn.child = null;
-                        resolve({ error: `Could not start Codex: ${e.message}`.slice(0, 500), sessionId: sid, model: "" });
+                        resolve({ error: `Could not start Codex: ${codexNoPaths(e.message)}`.slice(0, 500), sessionId: sid, model: "" });
                     });
                     child.on("close", () => {
                         if (settled)
@@ -22184,7 +22215,7 @@ export function createBridge(opts = {}) {
                 }, 20_000);
             }
             catch (e) {
-                return fail(`the helper's turn did not start${e instanceof Error ? ` (${e.message})` : ""}.`.slice(0, 300));
+                return fail(`the helper's turn did not start${e instanceof Error ? ` (${codexNoPaths(e.message)})` : ""}.`.slice(0, 300));
             }
             await waitFor(() => doneBox.turn !== null || over(), turnMaxMs);
             if (stopWhy)
@@ -22198,7 +22229,7 @@ export function createBridge(opts = {}) {
                 return sawAgent ? { text: sawFinal ? lastFinal : lastAny, isError: false } : fail("Codex gave no answer.");
             if (completed.status === "failed") {
                 const message = asRecord(completed.error)?.message;
-                return fail(typeof message === "string" && message ? message.slice(0, 300) : "the helper's turn failed.");
+                return fail(typeof message === "string" && message ? codexNoPaths(message.slice(0, 300)) : "the helper's turn failed.");
             }
             return fail("Codex stopped without an answer.");
         }

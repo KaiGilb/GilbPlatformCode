@@ -19,7 +19,7 @@ const bridgeText = fs.readFileSync(bridgeFile, "utf8");
 export const SAME = [
   "codexAuthDetails", "codexStoredAuthMode", "codexStoredApiKey", "tomlString", "tomlStringArray", "parseCodexFeatureNames",
   "codexWebVersionOk", "codexWebFeaturesOk", "codexWebHookCommand", "codexWebHookDecision", "codexWebHookMain", "codexWebArgsFrom",
-  "codexOwnSetupFiles", "codexResearchOwnSetupRefusal", "readHookLog", "toolCallLine", "searchResultAddress", "safeTail",
+  "codexOwnSetupFiles", "readHookLog", "toolCallLine", "searchResultAddress", "safeTail",
 ];
 
 /** Functions the bridge adapts: the replacements applied to the connector's text, each found exactly once. */
@@ -39,6 +39,10 @@ export const ADAPTED = {
     ["if (address !== undefined) appendFileSync(addressesFile, `${address}\\n`);", "if (address !== undefined) onAddress(address);"],
     ['row.server !== "GilbPlatform"', "row.server !== CODEX_WEB_SERVER"],
     ["entry.name === `mcp__GilbPlatform__${tool}`", "entry.name === `mcp__${CODEX_WEB_SERVER}__${tool}`"],
+  ],
+  // SEC1 F7: the bridge shows the person's own paths with ~ (codexSetupPathShown); the connector shows them whole.
+  codexResearchOwnSetupRefusal: [
+    [`  const one = (file: string): string => file.replace(/[\\r\\n]+/g, " ").slice(0, 200);`, `  const one = (file: string): string => codexSetupPathShown(file, env, platform).replace(/[\\r\\n]+/g, " ").slice(0, 200);`],
   ],
 };
 

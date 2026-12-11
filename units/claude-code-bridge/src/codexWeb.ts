@@ -345,6 +345,24 @@ export function codexOwnSetupFiles(env: NodeJS.ProcessEnv, platform: string = pr
 }
 
 /**
+ * SEC1 F7 (bridge only): how a path of the person's own Codex setup is shown to the page. A path under the person's home folder is written with `~` in place of it;
+ * the system folder has no user name and stays; any other path is shown as its file name only. No absolute path with a user name leaves the computer.
+ */
+export function codexSetupPathShown(file: string, env: NodeJS.ProcessEnv, platform: string = process.platform): string {
+  const path = platform === "win32" ? win32Path : posixPath;
+  const home = (platform === "win32" ? env.USERPROFILE : env.HOME) || homedir();
+  const systemDir = platform === "win32" ? path.join(env.ProgramData || env.PROGRAMDATA || "C:\\ProgramData", "OpenAI", "Codex") : "/etc/codex";
+  const under = (root: string): string | undefined => {
+    const rel = path.relative(root, file);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel) ? rel : undefined;
+  };
+  const inHome = under(home);
+  if (inHome !== undefined) return `~${path.sep}${inHome}`;
+  if (under(systemDir) !== undefined) return file;
+  return path.basename(file);
+}
+
+/**
  * The sentence that refuses a research run on Codex when the person's own hooks would load, or undefined when none would.
  * Global instructions (AGENTS.md, AGENTS.override.md) deliberately do NOT refuse (Kai-Zen decision, release C batch C5): the file goes only to
  * OpenAI, which already gets it in every Codex use; the run has no way to send it to anyone else (search is OpenAI's stored index, open_page only
@@ -352,7 +370,7 @@ export function codexOwnSetupFiles(env: NodeJS.ProcessEnv, platform: string = pr
  */
 export function codexResearchOwnSetupRefusal(env: NodeJS.ProcessEnv, platform: string = process.platform, probe: CodexProbe = probeByStat): string | undefined {
   const found = codexOwnSetupFiles(env, platform, probe);
-  const one = (file: string): string => file.replace(/[\r\n]+/g, " ").slice(0, 200);
+  const one = (file: string): string => codexSetupPathShown(file, env, platform).replace(/[\r\n]+/g, " ").slice(0, 200);
   if (found.hooks.length > 0) {
     return `Research on Codex cannot run while your Codex has its own hooks (${one(found.hooks[0] as string)}). Use Claude Code for research, or remove those hooks.`;
   }

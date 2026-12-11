@@ -501,6 +501,15 @@ async function runScenario(prompt, threadId, turnId) {
     note("turn/completed", { threadId, turn: { id: turnId, status: "failed", error: { message: "the model broke badly" } } });
     return;
   }
+  // FAILPATH: a failed turn whose message names a file under a person's home folder (SEC1 F7: the page must not read the user name).
+  if (prompt.includes("FAILPATH")) {
+    note("turn/completed", { threadId, turn: { id: turnId, status: "failed", error: { message: "could not read /Users/kai/.codex/config.toml, /home/kai/x and C:\\Users\\kai\\y" } } });
+    return;
+  }
+  if (prompt.includes("DIEPATH")) {
+    fs.writeSync(2, "bad config at /Users/kai/.codex/config.toml\nline 3 of /home/kai/.codex/x\n");
+    process.exit(1);
+  }
   if (prompt.includes("DIEEARLY")) {
     fs.writeSync(2, "early-one\nearly-two\n");
     process.exit(1);

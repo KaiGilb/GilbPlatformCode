@@ -404,7 +404,9 @@ describe("a Codex chat turn", () => {
     const status = r.events.find((e) => e[0] === "status")?.[1];
     expect(status).toMatchObject({ engine: "codex", account: "chatgpt", model: "gpt-fake-a" });
     expect(status.tools).toEqual(["probe_echo"]);
-    expect(status.mcpServers).toEqual(expect.arrayContaining([{ name: "gilb", tools: 1 }, { name: "PersonServer", tools: 0 }]));
+    // SEC1 F6: only the bridge's own server is named; the names of the person's own servers do not reach the page.
+    expect(status.mcpServers).toEqual([{ name: "gilb", tools: 1 }]);
+    expect(JSON.stringify(status)).not.toContain("PersonServer");
     const boots = rows().filter((row) => row.event === "boot");
     expect(boots.length).toBeGreaterThan(0);
     for (const b of boots) {
@@ -3831,5 +3833,28 @@ describe("SEC1 F5 an MCP cancel is matched by (client, id), never by id alone", 
     expect(cancelled(live)).toHaveLength(0);
     expect(lines.some((l) => l.includes("none was cancelled"))).toBe(true);
     await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
+  });
+});
+
+// ---- SEC1 F6, F7: nothing of the person's setup goes to the page ----
+describe("SEC1 F7 no absolute path with a user name reaches the page in a Codex error", () => {
+  it("codexNoPaths writes a home folder, /Users/<name>, /home/<name> and C:\\Users\\<name> as ~", () => {
+    const f = BridgeAll.codexNoPaths;
+    expect(typeof f).toBe("function");
+    expect(f("a /Users/kai/.codex/c.toml b")).toBe("a ~/.codex/c.toml b");
+    expect(f("a /home/kai/x b")).toBe("a ~/x b");
+    expect(f("a C:\\Users\\kai\\y b")).toBe("a ~\\y b");
+    expect(f(`open ${os.homedir()}/z`)).toBe("open ~/z");
+    expect(f("/etc/codex/hooks.json and relative/path")).toBe("/etc/codex/hooks.json and relative/path");
+  });
+
+  it("a failed Codex turn's message and an app-server that dies with a path on stderr both reach the page with ~ only", async () => {
+    await startBridge();
+    const failed = await turn(secret, { engine: "codex", prompt: "FAILPATH" });
+    expect(failed.error.message).toContain("~/.codex/config.toml");
+    expect(JSON.stringify(failed.error)).not.toContain("kai");
+    const died = await turn(secret, { engine: "codex", prompt: "DIEPATH" });
+    expect(died.error.message).toContain("~/.codex/config.toml");
+    expect(JSON.stringify(died.error)).not.toMatch(/\/Users\/|\/home\//);
   });
 });
