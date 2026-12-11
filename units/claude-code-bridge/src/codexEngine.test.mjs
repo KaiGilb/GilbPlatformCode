@@ -37,6 +37,7 @@ import {
   CODEX_CODE_SENTENCE,
   CODEX_MAIN_HANDOFF_SENTENCE,
   CODEX_AGENT_DEPTH_SENTENCE,
+  diagReadLine,
   CODEX_BUILTIN_MCP_TOOLS,
   CODEX_EFFORTS,
   CODEX_SUPPORTED_LINE,
@@ -3132,8 +3133,9 @@ describe("Codex code turns (step 3c)", () => {
 
   it("E7: a Codex nested hand-off turn ends with the depth sentence once, in both instruction modes; main turns, the coder helper and Claude's nested turn do not carry it", async () => {
     const count = (t) => t.split(CODEX_AGENT_DEPTH_SENTENCE).length - 1;
+    expect(CODEX_AGENT_DEPTH_SENTENCE).toContain("Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match.");
     expect(CODEX_AGENT_DEPTH_SENTENCE).toContain("Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty.");
-    expect(CODEX_AGENT_DEPTH_SENTENCE).toBe("Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.");
+    expect(CODEX_AGENT_DEPTH_SENTENCE).toBe("Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.");
     for (const opts of [DEFAULT_OPTS, { codexInstructions: "base" }]) {
       const key = opts.codexInstructions === "base" ? "baseInstructions" : "developerInstructions";
       await startBridge({ code: {}, opts });
@@ -3170,7 +3172,7 @@ describe("Codex code turns (step 3c)", () => {
         await until(() => fs.readdirSync(dir).filter((f) => !before.has(f) && f !== `${parent.turnId}.txt`).length === 1);
         const nestedFile = fs.readdirSync(dir).find((f) => !before.has(f) && f !== `${parent.turnId}.txt`);
         const nested = fs.readFileSync(path.join(dir, nestedFile), "utf8");
-        const system = nested.slice(nested.indexOf("--- system ---\n") + "--- system ---\n".length);
+        const system = nested.slice(nested.indexOf("--- system ---\n") + "--- system ---\n".length).split("--- reads ---")[0];
         if (engine === "codex") expect(system).toBe(`You are the hop agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_AGENT_DEPTH_SENTENCE}\n`);
         else {
           expect(nested).not.toContain(CODEX_AGENT_DEPTH_SENTENCE);
@@ -3225,6 +3227,43 @@ describe("Codex code turns (step 3c)", () => {
     await delay(200);
     expect(lines.filter((l) => l.includes("diag turn-") || l.includes("taskLen"))).toEqual([]);
     parent.close();
+  });
+
+  it("E9: with --diag-dump a Codex and a Claude nested turn that read twice and list once get a reads section with those three lines in order; nothing without the flag", async () => {
+    const READ_TOOLS = [spec("read_record"), spec("list_records")];
+    for (const engine of ["codex", "claude"]) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
+      try {
+        await startBridge({ opts: { codexInstructions: "base", diag: true, diagDump: dir } });
+        const parent = await openTurn(secret, { engine, system: "You are the main agent.", prompt: "CALLTOOL AGENTNAME:Agent.Role TASKTEXT:the-job-text", tools: [spec("run_named_role")] });
+        await until(() => parent.events.some((e) => e[0] === "tool_request"));
+        const call = parent.events.find((e) => e[0] === "tool_request")[1];
+        const child = await openTurn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, engine, system: "You are the hop agent.", prompt: "READSEQ", tools: READ_TOOLS });
+        for (let i = 0; i < 3; i++) {
+          await until(() => child.events.filter((e) => e[0] === "tool_request").length === i + 1);
+          await answerCall(child, child.events.filter((e) => e[0] === "tool_request")[i][1], "SECRET-RESULT");
+        }
+        const file = path.join(dir, `${child.turnId}.txt`);
+        await until(() => fs.existsSync(file) && fs.readFileSync(file, "utf8").includes("--- reads ---"));
+        const text = fs.readFileSync(file, "utf8");
+        expect(text.slice(text.indexOf("--- reads ---"))).toBe("--- reads ---\nrec/one\nrec/two\nlist t:Thing alpha\n");
+        expect(text).not.toContain("SECRET-RESULT");
+        expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+        await answerCall(parent, call, "ROLE-ANSWER");
+        parent.close();
+      } finally {
+        await removeTestDir(dir);
+      }
+    }
+  });
+
+  it("E9: diagReadLine reads only the address of read_record and the type and q of list_records, sanitised", () => {
+    expect(diagReadLine("read_record", { id: "a/b\n\u0001c" })).toBe("a/bc");
+    expect(diagReadLine("read_record", {})).toBe("-");
+    expect(diagReadLine("read_record", JSON.stringify({ id: "x".repeat(400) }))).toBe("x".repeat(300));
+    expect(diagReadLine("list_records", { type: "t:A", q: "hi", other: "no" })).toBe("list t:A hi");
+    expect(diagReadLine("list_records", {})).toBe("list - -");
+    expect(diagReadLine("run_named_role", { task: "x" })).toBeUndefined();
   });
 
   it("DIAG l: with --diag-dump a Codex and a Claude hand-off write a main file and a nested file (mode 0600, header, task, system); nothing else; nothing without the flag", async () => {

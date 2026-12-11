@@ -16314,7 +16314,7 @@ export const CODEX_CODE_SENTENCE = "You may read and change files and run comman
 /** E6: one more sentence for a Codex MAIN agent turn only (no parentTurnId; not a hand-off turn, the coder helper or the web hop): hand off at once, and give the answer back whole. */
 export const CODEX_MAIN_HANDOFF_SENTENCE = "When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person whole, with its questions, and add only what the person needs.";
 /** E7: the last sentence of a Codex NESTED hand-off turn only (a turn with a parent, started by run_named_role or ask_agent_concept; not a main turn, the coder helper or the web hop): fill in every field, mark estimates, ask about them. */
-export const CODEX_AGENT_DEPTH_SENTENCE = "Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.";
+export const CODEX_AGENT_DEPTH_SENTENCE = "Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.";
 /** Efforts a Codex turn may name. Claude's list is separate and does not include `ultra`. */
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const CODEX_MODEL_RE = /^[a-z0-9][a-z0-9.-]{0,62}$/;
@@ -17533,6 +17533,22 @@ export function diagRoleTask(args) {
         return undefined;
     }
 }
+/** `--diag-dump`: one line of the dump's reads section for a `read_record` (its `id`) or `list_records` (`list <type> <q>`) call; undefined for any other tool. Nothing else of the arguments is read. */
+export function diagReadLine(name, args) {
+    const one = (v) => (typeof v === "string" ? v.replace(/[^\x20-\x7e]/g, "").slice(0, 300) || "-" : "-");
+    let o = {};
+    try {
+        const parsed = typeof args === "string" ? JSON.parse(args) : args;
+        if (parsed && typeof parsed === "object")
+            o = parsed;
+    }
+    catch { /* no arguments */ }
+    if (name === "read_record")
+        return one(o.id);
+    if (name === "list_records")
+        return `list ${one(o.type)} ${one(o.q)}`.slice(0, 300);
+    return undefined;
+}
 export function diagToolName(name) {
     return String(name).replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 64) || "?";
 }
@@ -18488,16 +18504,25 @@ export function createBridge(opts = {}) {
                     fs.chmodSync(file, 0o600);
                 }
                 catch { /* the mode was set at creation */ }
+                if (turn.diag) {
+                    turn.diag.dumpFile = file;
+                    turn.diag.reads = [];
+                }
             }
             catch { /* a dump that cannot be written never stops the turn */ }
         }
         log(`diag turn-start engine=${turn.engine} turn=${turn.id} parent=${turn.parent ? turn.parent.id : "-"}${agentField} mode=${turn.code ? "code" : "chat"} model=${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"} effort=${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"} instr=${instr} sysLen=${text.length} sysHead="${diagHead(text)}" tools=${tools}`);
     };
     /** `--diag`: one tool call this turn's MCP server received (its name only). */
-    const diagCall = (turn, name) => {
+    const diagCall = (turn, name, callArgs) => {
         const d = turn.diag;
         if (!d)
             return;
+        if (d.reads && callArgs !== undefined) {
+            const line = diagReadLine(name, callArgs);
+            if (line !== undefined && d.reads.length < 500)
+                d.reads.push(line);
+        }
         const n = diagToolName(name);
         d.calls += 1;
         if (HAND_OFF_TOOLS.has(n))
@@ -18511,6 +18536,12 @@ export function createBridge(opts = {}) {
         if (!d)
             return;
         turn.diag = undefined;
+        if (d.dumpFile && d.reads) {
+            try {
+                fs.appendFileSync(d.dumpFile, `--- reads ---\n${d.reads.map((l) => `${l}\n`).join("")}`, { mode: 0o600 });
+            }
+            catch { /* a dump that cannot be written never stops the turn */ }
+        }
         log(`diag turn-end engine=${turn.engine} turn=${turn.id} ms=${Math.max(0, now() - d.startedAt)} outLen=${d.outLen} calls=${d.calls} handoffs=${d.handoffs} seq=${d.seq.join(",")}`);
     };
     const logTurnStop = (reason, pid) => {
@@ -19295,7 +19326,7 @@ export function createBridge(opts = {}) {
         if (method === "tools/call") {
             const name = params?.name;
             if (name !== APPROVE_TOOL)
-                diagCall(turn, name); // --diag: the bridge's own permission tool is not a call of the model
+                diagCall(turn, name, params?.arguments ?? {}); // --diag: the bridge's own permission tool is not a call of the model
             // A helper's own server has no start_helper (one level only), and a name left in the turn's list is never relayed to the page.
             if (name === HELPER_TOOL_NAME && codexHelperTurn(turn)) {
                 if (asHelper)
