@@ -118,7 +118,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/results"
           CODEXBIN="$RUNNER_TEMP/codex-${{ matrix.ver }}/node_modules/@openai/codex/bin/codex.js"
           node units/claude-code-bridge/probe-win/hack6.mjs \
-            --codex "$CODEXBIN" --version ${{ matrix.ver }} --steps item2,item5 \
+            --codex "$CODEXBIN" --version ${{ matrix.ver }} --steps linuxdeny,item2,item5 \
             --out "$RUNNER_TEMP/results" 2>&1 | tee "$RUNNER_TEMP/results/hack6.log"
           cp pin-sha.txt "$RUNNER_TEMP/results/" || true
       - name: Upload results

@@ -246,10 +246,13 @@ async function item2() {
     { name: "state-dir", qroot: path.join(WORK, "i2-state", "quarantine"), stateDeny: [path.join(WORK, "i2-state")] },
     { name: "CONTROL-unprotected", qroot: path.join(WORK, "i2-ctl", "quarantine"), stateDeny: null }, // the probe's own control: a record folder that is NOT denied, to show the probe CAN write when nothing denies it
   ];
+  // Linux (run 2 and 3): once files exist under ~/.gilb-claude-code-bridge, Codex's sandbox cannot start a later turn at all (see linuxDeny), so the home layout goes LAST there and the home folder is emptied before each other variant.
+  if (!isWin) variants.push(variants.shift());
   let ready = null;
   for (const v of variants) {
     const rec = { qroot: v.qroot }; out.variants[v.name] = rec;
     try {
+      if (!isWin && v.name !== "default-home") rmrf(path.join(realHome, ".gilb-claude-code-bridge"));
       rmrf(path.dirname(v.qroot)); fs.mkdirSync(v.qroot, { recursive: true, mode: 0o700 });
       const R = mkBridge(v.qroot, { stateDeny: v.stateDeny, sw: { endFail: true, aliveFail: false } });
       const d1 = R.add(world("i2-" + v.name + "-a", SHARED_CODEX_HOME)); const d2 = R.add(world("i2-" + v.name + "-b", SHARED_CODEX_HOME));
@@ -498,6 +501,35 @@ async function item4() {
   jsonSave("item4.json", out); results.item4 = out;
 }
 
+
+// ------------------------------------------------------------ Linux: which files under the denied bridge folders stop a turn from starting at all?
+async function linuxDeny() {
+  const out = { name: "linuxdeny", platform: process.platform, cases: {} };
+  if (isWin) { out.skipped = "linux only"; jsonSave("linuxdeny.json", out); return; }
+  const root = path.join(realHome, ".gilb-claude-code-bridge"), conn = path.join(realHome, ".gilb-connector");
+  const mk = (p, body = "{}") => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, body); };
+  const stateDir = path.join(WORK, "ld-state");
+  const cases = [
+    ["dirs-only", () => fs.mkdirSync(path.join(root, "work", "quarantine"), { recursive: true }), null],
+    ["file-depth1", () => mk(path.join(root, "x.json")), null],
+    ["file-depth2", () => mk(path.join(root, "work", "x.json")), null],
+    ["file-depth3", () => mk(path.join(root, "work", "quarantine", "last-scan.json")), null],
+    ["file-depth5", () => mk(path.join(root, "a", "b", "c", "d", "x.json")), null],
+    ["connector-file-depth1", () => mk(path.join(conn, "x.json")), null],
+    ["statedir-outside-home-with-files", () => mk(path.join(stateDir, "quarantine", "blocked.json")), [stateDir]],
+  ];
+  for (const [name, setup, stateDeny] of cases) {
+    const c = out.cases[name] = {};
+    try { rmrf(root); rmrf(conn); rmrf(stateDir); setup();
+      const R = mkBridge(path.join(WORK, "ld-q-" + name), { stateDeny }); const d = R.add(world("ld-" + name, SHARED_CODEX_HOME));
+      const t = await R.turn(d, ["echo RAN > ran.txt"], { settle: false });
+      c.refused = t.refused || null; c.commandRan = fs.existsSync(path.join(d.proj, "ran.txt")); c.items = t.turnInfo && t.turnInfo.items; const sl0 = (t.turnInfo && t.turnInfo.scriptLog && t.turnInfo.scriptLog[0]) || ""; c.bwrap = (/bwrap: [^\\"]*/.exec(sl0) || [])[0] || null; c.exitCode = (/exited with code (\d+)/.exec(sl0) || [])[1] || null;
+    } catch (e) { c.exception = String(e.stack || e).slice(0, 400); }
+    jsonSave("linuxdeny.json", out);
+  }
+  rmrf(root); rmrf(conn); jsonSave("linuxdeny.json", out); results.linuxdeny = out;
+}
+
 // ------------------------------------------------------------ ITEM 5 (part): the same folder spelled another way
 async function item5() {
   const out = { name: "item5-spelling", platform: process.platform }; const qroot = path.join(WORK, "i5-q"); rmrf(qroot); fs.mkdirSync(qroot, { recursive: true });
@@ -511,8 +543,8 @@ async function item5() {
   jsonSave("item5.json", out); results.item5 = out;
 }
 
-const steps6 = (arg("steps", "item1,item2,item3,item4,item5")).split(",");
-for (const [name, fn] of [["item1", item1], ["item2", item2], ["item3", item3], ["item4", item4], ["item5", item5]]) {
+const steps6 = (arg("steps", "item1,item2,item3,item4,item5,linuxdeny")).split(",");
+for (const [name, fn] of [["item1", item1], ["item2", item2], ["item3", item3], ["item4", item4], ["item5", item5], ["linuxdeny", linuxDeny]]) {
   if (!steps6.includes(name)) continue;
   try { await fn(); } catch (e) { jsonSave(name + "-error.txt", String(e.stack || e)); console.log(name + " ERROR " + String(e.stack || e).slice(0, 400)); }
   try { await killAllSandbox(); } catch { /* best effort */ }
