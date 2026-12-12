@@ -5,9 +5,9 @@ export const SIGDIR = process.env.PROBE_SIGDIR || "";
 export const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let n = 0;
 /** Ask the administrator watcher for a process listing (everything created since sinceMs). Returns {rows, ms} or {error}. */
-export async function sig(tag, sinceMs) {
+export async function sig(tag, sinceMs, extra = {}) {
   const id = String(++n).padStart(2, "0") + "-" + tag; const req = path.join(SIGDIR, `req-${id}.json`), ack = path.join(SIGDIR, `ack-${id}.json`);
-  const t0 = Date.now(); fs.writeFileSync(req + ".tmp", JSON.stringify({ id, since: new Date(sinceMs).toISOString() })); fs.renameSync(req + ".tmp", req);
+  const t0 = Date.now(); fs.writeFileSync(req + ".tmp", JSON.stringify({ id, since: new Date(sinceMs).toISOString(), ...extra })); fs.renameSync(req + ".tmp", req);
   while (Date.now() - t0 < 120000) { if (fs.existsSync(ack)) { await wait(100); try { return { id, ms: Date.now() - t0, ...JSON.parse(fs.readFileSync(ack, "utf8").replace(/^\uFEFF/, "")) }; } catch (e) { return { id, error: String(e) }; } } await wait(250); }
   return { id, error: "no answer from the administrator watcher in 120 s" };
 }

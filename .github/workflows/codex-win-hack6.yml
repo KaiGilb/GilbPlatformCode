@@ -1,0 +1,219 @@
+# HACK-WIN6: hostile re-check and live measurement (probe branch kaizen/codex-win-hack6 only, never landed, no product code change).
+# Under test: GilbPlatformCode PR #395, branch kaizen/codex-win2b, pinned to 4b08bb1e3af98b41092b43d4069fff993b318b5c (S-WIN2d-6).
+# Brief: /Users/kaigilb/Developer/.sonnet-runs/codexchat/HACKWIN6.md
+name: codex-win-hack6
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "which jobs: all, admin, std, linux"
+        default: all
+  push:
+    branches: [kaizen/codex-win-hack6]
+
+permissions:
+  contents: read
+
+env:
+  PIN_SHA: 4b08bb1e3af98b41092b43d4069fff993b318b5c
+  PROBE_NOPROXY: "1"
+
+jobs:
+  admin:
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.target == 'all' || github.event.inputs.target == 'admin') }}
+    name: admin ${{ matrix.os }} codex ${{ matrix.ver }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 58
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, ver: "0.177.1", items: "item1,item2,item3,item4,item5" }
+          - { os: windows-2022, ver: "0.177.1", items: "item1,item2,item3,item4,item5" }
+          - { os: windows-latest, ver: "0.174.0", items: "item1,item3,item4" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the branch under test (bridge 0.9.1), pinned
+        uses: actions/checkout@v4
+        with:
+          ref: 4b08bb1e3af98b41092b43d4069fff993b318b5c
+          repository: KaiGilb/GilbPlatformCode
+          path: win2b-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Confirm the pin
+        shell: bash
+        run: (cd win2b-src && git log -1 --format=%H) | tee pin-sha.txt
+      - name: Install real Codex (npm only)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/codex-${{ matrix.ver }}"
+          cd "$RUNNER_TEMP/codex-${{ matrix.ver }}"
+          npm init -y >/dev/null
+          npm i @openai/codex@${{ matrix.ver }} --no-audit --no-fund
+      - name: Windows one-time elevated sandbox setup (runner administrator)
+        shell: bash
+        run: |
+          CODEXBIN="$RUNNER_TEMP/codex-${{ matrix.ver }}/node_modules/@openai/codex/bin/codex.js"
+          node "$CODEXBIN" sandbox setup --elevated --current-user
+      - name: HACK-WIN6 items (administrator)
+        shell: bash
+        continue-on-error: true
+        env:
+          BRIDGE: ${{ github.workspace }}/win2b-src/units/claude-code-bridge/bridge/bridge.mjs
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          CODEXBIN="$RUNNER_TEMP/codex-${{ matrix.ver }}/node_modules/@openai/codex/bin/codex.js"
+          node units/claude-code-bridge/probe-win/hack6.mjs \
+            --codex "$CODEXBIN" --version ${{ matrix.ver }} --steps ${{ matrix.items }} \
+            --out "$RUNNER_TEMP/results" 2>&1 | tee "$RUNNER_TEMP/results/hack6.log"
+          cp pin-sha.txt "$RUNNER_TEMP/results/" || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hackwin6-admin-${{ matrix.os }}-${{ matrix.ver }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
+
+  linux:
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.target == 'all' || github.event.inputs.target == 'linux') }}
+    name: linux ubuntu-latest codex ${{ matrix.ver }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        ver: ["0.177.1", "0.174.0"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the branch under test (bridge 0.9.1), pinned
+        uses: actions/checkout@v4
+        with:
+          ref: 4b08bb1e3af98b41092b43d4069fff993b318b5c
+          repository: KaiGilb/GilbPlatformCode
+          path: win2b-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Confirm the pin
+        shell: bash
+        run: (cd win2b-src && git log -1 --format=%H) | tee pin-sha.txt
+      - name: Install real Codex (npm only)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/codex-${{ matrix.ver }}"
+          cd "$RUNNER_TEMP/codex-${{ matrix.ver }}"
+          npm init -y >/dev/null
+          npm i @openai/codex@${{ matrix.ver }} --no-audit --no-fund
+      - name: HACK-WIN6 item 2 and 5 (Linux)
+        shell: bash
+        continue-on-error: true
+        env:
+          BRIDGE: ${{ github.workspace }}/win2b-src/units/claude-code-bridge/bridge/bridge.mjs
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          CODEXBIN="$RUNNER_TEMP/codex-${{ matrix.ver }}/node_modules/@openai/codex/bin/codex.js"
+          node units/claude-code-bridge/probe-win/hack6.mjs \
+            --codex "$CODEXBIN" --version ${{ matrix.ver }} --steps item2,item5 \
+            --out "$RUNNER_TEMP/results" 2>&1 | tee "$RUNNER_TEMP/results/hack6.log"
+          cp pin-sha.txt "$RUNNER_TEMP/results/" || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hackwin6-linux-${{ matrix.ver }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
+
+  std:
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.target == 'all' || github.event.inputs.target == 'std') }}
+    name: standard user e2euser ${{ matrix.os }} codex ${{ matrix.ver }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 58
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, ver: "0.177.1", items: "item1,item2,item3,item4,item5" }
+          - { os: windows-2022, ver: "0.177.1", items: "item1,item2,item3,item4,item5" }
+          - { os: windows-2022, ver: "0.174.0", items: "item1,item3,item4" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 4b08bb1e3af98b41092b43d4069fff993b318b5c
+          repository: KaiGilb/GilbPlatformCode
+          path: win2b-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prepare C:\e2e and a standard user
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $plain = 'E2e-' + [guid]::NewGuid().ToString('N') + '!aA1'
+          $pw = ConvertTo-SecureString $plain -AsPlainText -Force
+          New-LocalUser -Name e2euser -Password $pw -AccountNeverExpires | Out-Null
+          Add-LocalGroupMember -Group 'Users' -Member 'e2euser'
+          net user e2euser
+          $sha = git -C win2b-src rev-parse HEAD
+          Write-Host "bridge source commit: $sha"
+          $root = 'C:\e2e'
+          New-Item -ItemType Directory -Force "$root\out", "$root\sig" | Out-Null
+          $sha | Out-File "$root\out\pin-sha.txt"
+          Copy-Item -Recurse units\claude-code-bridge\probe-win "$root\probe"
+          Copy-Item win2b-src\units\claude-code-bridge\bridge\bridge.mjs "$root\bridge.mjs"
+          $v = '${{ matrix.ver }}'
+          New-Item -ItemType Directory -Force "$root\codex-$v" | Out-Null; Push-Location "$root\codex-$v"; npm init -y | Out-Null; npm i "@openai/codex@$v" --no-audit --no-fund | Out-Null; Pop-Location
+          icacls $root /grant 'e2euser:(OI)(CI)M' | Out-Null
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP\pw.txt", $plain)
+          (Get-Command node).Source | Out-File "$env:RUNNER_TEMP\node.txt"
+          whoami /groups | Out-File "$root\out\admin-whoami-groups.txt"
+          Get-ComputerInfo -Property OsName,OsVersion,OsBuildNumber | Out-File "$root\out\os.txt"
+      - name: An administrator sets the sandbox up FOR the standard user, then the items run as that user
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          . C:\e2e\probe\ci-lib.ps1
+          $node = (Get-Content "$env:RUNNER_TEMP\node.txt" -Raw).Trim()
+          $v = '${{ matrix.ver }}'
+          $codexjs = "C:\e2e\codex-$v\node_modules\@openai\codex\bin\codex.js"
+          $home2 = "C:\e2e\home-$v"
+          Set-Content "C:\e2e\mkhome-$v.cmd" "@echo off`r`nmkdir $home2" -Encoding ascii
+          $pm = Start-AsUser "C:\e2e\mkhome-$v.cmd"; [void]$pm.WaitForExit(60000)
+          $env:USERPROFILE = 'C:\Users\e2euser'
+          $tries = @(
+            @{ n = 'T1-user-flag'; a = @($codexjs, 'sandbox', 'setup', '--elevated', '--user', 'e2euser', '--codex-home', $home2) },
+            @{ n = 'T2-current-user-as-e2euser-name'; a = @($codexjs, 'sandbox', 'setup', '--elevated', '--current-user'); user = 'e2euser'; home = $home2 }
+          )
+          foreach ($t in $tries) {
+            if (Test-Path "$home2\.sandbox\setup_marker.json") { break }
+            $env:CODEX_HOME = $home2
+            if ($t.user) { $env:USERNAME = $t.user }
+            $o = "C:\e2e\out\adminSetup-$v-$($t.n).txt"
+            $pr = Start-Process -FilePath $node -ArgumentList $t.a -RedirectStandardOutput $o -RedirectStandardError "$o.err" -PassThru -NoNewWindow
+            if (-not $pr.WaitForExit(240000)) { Write-Host "$($t.n) timed out"; Stop-Process -Id $pr.Id -Force; Add-Content $o 'TIMED OUT 240 s' }
+            Add-Content $o "exit $($pr.ExitCode); args: $($t.a -join ' ')"
+            Write-Host "---- $v $($t.n)"; Get-Content $o, "$o.err" -ErrorAction SilentlyContinue
+            $env:USERNAME = $env:USERNAME
+          }
+          Remove-Item Env:CODEX_HOME -ErrorAction SilentlyContinue
+          Remove-Item C:\e2e\sig\* -Force -ErrorAction SilentlyContinue
+          $bat = "C:\e2e\std-$v.cmd"
+          @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set RUNNER_TEMP=C:\e2e\tmp-std-$v", "set PROBE_SIGDIR=C:\e2e\sig", "set PROBE_NOPROXY=1", "set PROBE_TURN_MS=100000", "set PROBE_CODEX_HOME=$home2", "set PROBE_SKIP_SETUP=1", "mkdir C:\e2e\tmp-std-$v 2>nul", "whoami > C:\e2e\out\who-std-$v.txt", "whoami /groups >> C:\e2e\out\who-std-$v.txt", "`"$node`" C:\e2e\probe\hack6.mjs --codex $codexjs --version $v --steps ${{ matrix.items }} --out C:\e2e\out\std-$v > C:\e2e\out\std-$v.log 2>&1") | Set-Content $bat -Encoding ascii
+          $p = Start-AsUser $bat
+          Serve-Sig $p 3000
+          Write-Host "std $v exit $($p.ExitCode)"; Get-Content "C:\e2e\out\std-$v.log" -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force "C:\e2e\out\sandboxlogs-$v" | Out-Null
+          Copy-Item "$home2\.sandbox\*" "C:\e2e\out\sandboxlogs-$v" -ErrorAction SilentlyContinue
+          Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'node|codex' } | Select-Object ProcessId, Name, CreationDate | Out-File "C:\e2e\out\procs-after-$v.txt"
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hackwin6-std-${{ matrix.os }}-${{ matrix.ver }}
+          path: C:\e2e\out
+          if-no-files-found: warn
