@@ -32,6 +32,7 @@ export const call = (name, args) => ({ type: "function_call", call_id: "c" + cry
 /** One shell command as the model would ask for it, in whichever shell tool this Codex offers. */
 export const SHELL_TOOLS = ["exec_command", "shell_command", "shell"];
 export function shellCall(tool, cmd, cwd) {
+  if (cmd.startsWith("@@yield1000@@")) { cmd = cmd.slice(13); if (tool === "exec_command") return call("exec_command", { cmd, workdir: cwd, yield_time_ms: 1000, max_output_tokens: 60000 }); } // S-WIN2d-2: a command that is still running when the tool call returns (a background terminal)
   if (tool === "exec_command") return call("exec_command", { cmd, workdir: cwd, yield_time_ms: 60000, max_output_tokens: 60000 });
   if (tool === "shell_command") return call("shell_command", { command: cmd, workdir: cwd, timeout_ms: 120000 });
   return call("shell", { command: isWin ? ["powershell.exe", "-Command", cmd] : ["bash", "-lc", cmd], workdir: cwd, timeout_ms: 120000 });

@@ -1,5 +1,7 @@
 # S-WIN2d-2 job probe, run INSIDE the sandboxed command: starts a sleeping node child with CreateProcessW, once with CREATE_BREAKAWAY_FROM_JOB and once without, and writes what Windows answered.
 param([string]$Out, [string]$Node)
+# the compiler writes a temp file: use the folder of the output file (the sandbox may write there), not the bridge tmp
+$env:TEMP = [IO.Path]::GetDirectoryName($Out); $env:TMP = $env:TEMP
 Add-Type -TypeDefinition @'
 using System; using System.Runtime.InteropServices;
 public class BA {

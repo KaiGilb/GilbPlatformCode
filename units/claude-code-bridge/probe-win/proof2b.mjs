@@ -328,11 +328,13 @@ if (isWin && SIGDIR) {
       out.b2_taskkillUser = run("taskkill", ["/F", "/FI", `USERNAME eq ${u}`]); out.b2_after = await sig("m5-after-b2", since); out.b2_alive = aliveOf(out.b2_after, pids);
       out.b3_taskkillDomainUser = run("taskkill", ["/F", "/FI", `USERNAME eq ${process.env.COMPUTERNAME}\\${u}`]); out.b3_after = await sig("m5-after-b3", since); out.b3_alive = aliveOf(out.b3_after, pids);
       return out; } });
-    if (want2("m5e")) await scenario("m5e-rpc", { commands: idleCmd(3), bgRpc: async (req, threadId, startedAtMs, d) => {
-      const pids = readIdle(d), since = startedAtMs - 2000; const o = { pids }; o.before = aliveOf(await sig("m5e-before", since), pids);
-      o.list = await req("thread/backgroundTerminals/list", { threadId }, 20000); o.clean = await req("thread/backgroundTerminals/clean", { threadId }, 20000);
-      const first = o.list && o.list.result && o.list.result.data && o.list.result.data[0]; if (first) o.terminate = await req("thread/backgroundTerminals/terminate", { threadId, processId: first.processId }, 20000);
-      await wait(2000); o.afterClean = aliveOf(await sig("m5e-after", since), pids); return o; } });
+    if (want2("m5e")) await scenario("m5e-rpc", { commands: (d) => [nodeCmd(d, "spawnidle", d.proj, "2"), "@@yield1000@@Start-Sleep 600", "Start-Sleep 1"], bgRpc: async (req, threadId, startedAtMs, d) => {
+      const pids = readIdle(d), since = startedAtMs - 2000; const o = { idlePids: pids }; const sb = (resp) => (resp && resp.rows ? resp.rows.filter((r) => /^CodexSandbox/.test(r.user || "")).map((r) => r.pid + ":" + r.name) : "no listing");
+      o.before = sb(await sig("m5e-before", since));
+      o.list = await req("thread/backgroundTerminals/list", { threadId }, 20000);
+      const first = o.list && o.list.result && o.list.result.data && o.list.result.data[0];
+      if (first) { o.terminate = await req("thread/backgroundTerminals/terminate", { threadId, processId: first.processId }, 20000); await wait(2000); o.afterTerminate = sb(await sig("m5e-after-terminate", since)); }
+      o.clean = await req("thread/backgroundTerminals/clean", { threadId }, 20000); await wait(2000); o.afterClean = sb(await sig("m5e-after-clean", since)); return o; } });
     if (want2("m5j")) await scenario("m5j-job", { commands: (d) => [nodeCmd(d, "spawnidle", d.proj, "1"), `& "powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "${path.join(d.scripts, "breakaway.ps1")}" "${path.join(d.proj, "breakaway.json")}" "${process.execPath}"`, "Start-Sleep 2"], beforeAfter: async (d, startedAtMs) => {
       const out = { idle: readIdle(d), breakawayFile: read(path.join(d.proj, "breakaway.json")) }; try { out.breakaway = JSON.parse(fs.readFileSync(path.join(d.proj, "breakaway.json"), "utf8").replace(/^﻿/, "")); } catch { /* none */ }
       out.truth = await sig("m5j", startedAtMs - 2000); out.processes = (out.truth.rows || []).filter((r) => /node|powershell|cmd|conhost|codex/i.test(r.name)).map((r) => ({ pid: r.pid, ppid: r.ppid, name: r.name, user: r.user, inJob: r.inJob, cmd: r.cmd.slice(0, 90) })); return out; } });
