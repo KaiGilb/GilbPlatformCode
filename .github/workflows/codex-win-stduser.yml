@@ -74,7 +74,7 @@ jobs:
             $tn = "e2esetup$($v.Replace('.',''))"
             schtasks /Create /TN $tn /TR "cmd.exe /c $sb" /SC ONCE /ST 23:59 /RU "$env:COMPUTERNAME\e2euser" /RP $plain /RL HIGHEST /F
             schtasks /Run /TN $tn
-            $t0 = Get-Date; while (((Get-Date) - $t0).TotalSeconds -lt 240 -and -not (Select-String -Path "C:\e2e\out\userSetup-$v.txt" -Pattern '^exit' -Quiet -ErrorAction SilentlyContinue)) { Start-Sleep 3 }
+            $uf = "C:\e2e\out\userSetup-$v.txt"; $t0 = Get-Date; while (((Get-Date) - $t0).TotalSeconds -lt 240) { if ((Test-Path $uf) -and ((Get-Content $uf -Raw) -match 'exit ')) { break }; Start-Sleep 3 }
             Remove-LocalGroupMember -Group 'Administrators' -Member 'e2euser'
             Get-Content "C:\e2e\out\userSetup-$v.txt"
             $bat = "C:\e2e\run2-$v.cmd"
