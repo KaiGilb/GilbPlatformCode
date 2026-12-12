@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { afterAll, describe, expect, it } from "vitest";
 // @ts-expect-error a plain Node script with JSDoc types, not a module of the app
-import { checkLibraryCurrent, checkOptions, parseArgs, take, TakeError } from "../scripts/take.mjs";
+import { checkLibraryCurrent, checkOptions, GIT_ENV, parseArgs, take, TakeError } from "../scripts/take.mjs";
 
 const app = process.cwd();
 // Outside the library, as a new app must be: beside the clone, under a name no project uses.
@@ -191,6 +191,12 @@ describe("checkLibraryCurrent", () => {
   it("refuses when GitHub cannot be reached", () => {
     const w = world();
     expect(() => checkLibraryCurrent(w.clone, { url: join(w.base, "does-not-exist") })).toThrow("Cannot reach GitHub");
+  });
+});
+
+describe("the default git runner", () => {
+  it("never waits on a credential prompt", () => {
+    expect(GIT_ENV.GIT_TERMINAL_PROMPT).toBe("0");
   });
 });
 

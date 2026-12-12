@@ -32,7 +32,9 @@ export class TakeError extends Error {}
 /** The library on GitHub: the one a new app must be taken from the latest main of. */
 export const LIBRARY_URL = "https://github.com/KaiGilb/GilbPlatformCode.git";
 
-const runGit = (args) => spawnSync("git", args, { encoding: "utf8", timeout: 30000 });
+/** The default git runner: never stops on a credential prompt (it would otherwise wait out the timeout with no word). */
+export const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+const runGit = (args) => spawnSync("git", args, { encoding: "utf8", timeout: 30000, env: GIT_ENV });
 
 /**
  * Checks that the library clone holds GitHub's main, asking GitHub read only (`git ls-remote`). Writes nothing into the clone.
