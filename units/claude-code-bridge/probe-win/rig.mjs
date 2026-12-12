@@ -4,10 +4,12 @@ export const isWin = process.platform === "win32";
 export const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const B = await import(pathToFileURL(process.env.BRIDGE || path.join(HERE, "..", "bridge", "bridge.mjs")).href);
 export const realHome = process.env.PROBE_HOME || os.homedir();
+export const opts = { realProfile: false };
 export function envFor(d, extra = {}) {
   const base = B.codexChildEnv(process.env, process.platform);
   const e = { ...base, HOME: d.emptyHome, CODEX_HOME: d.codexHome, TMPDIR: d.tmp, ...(isWin ? { USERPROFILE: d.emptyHome, TEMP: d.tmp, TMP: d.tmp } : {}),
     HTTPS_PROXY: "http://127.0.0.1:9", HTTP_PROXY: "http://127.0.0.1:9", ALL_PROXY: "http://127.0.0.1:9", NO_PROXY: "127.0.0.1,localhost" };
+  if (opts.realProfile) { e.HOME = realHome; if (isWin) e.USERPROFILE = realHome; }
   return { ...e, ...extra };
 }
 export function mock(script) { // script: (n, body, toolNames) => array of output items

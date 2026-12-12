@@ -1,12 +1,12 @@
 // WIN1 probe driver. usage: node probe.mjs --codex <codex.js> --version <v> --out <dir> [--modes default,unelevated,elevated-nosetup,elevated-setup] [--only turn,sandbox,selftest,homeforms]
 import fs from "node:fs"; import path from "node:path"; import os from "node:os"; import crypto from "node:crypto"; import { spawnSync } from "node:child_process"; import { pathToFileURL } from "node:url";
-import { B, isWin, realHome, HERE, turn, sandboxRun, envFor, rmrf } from "./rig.mjs";
+import { B, isWin, realHome, HERE, turn, sandboxRun, envFor, rmrf, opts } from "./rig.mjs";
 
 const arg = (k, dflt) => { const i = process.argv.indexOf("--" + k); return i > 0 ? process.argv[i + 1] : dflt; };
 const launch = path.resolve(arg("codex")); const version = arg("version"); const OUT = path.resolve(arg("out", "probe-out"));
 const WORK = path.join(process.env.RUNNER_TEMP || os.tmpdir(), "win1-work-" + version.replace(/[^0-9a-z.]/gi, ""));
 const modes = (arg("modes", isWin ? "default,unelevated,elevated-nosetup,elevated-setup" : "default")).split(",");
-const place = arg("place", "temp");
+const place = arg("place", "temp"); if (arg("realprofile", "") === "1") opts.realProfile = true;
 const only = (arg("only", "turn,sandbox,variants,selftest,homeforms")).split(",");
 fs.mkdirSync(OUT, { recursive: true });
 const save = (name, obj) => fs.writeFileSync(path.join(OUT, name), typeof obj === "string" ? obj : JSON.stringify(obj, null, 1));

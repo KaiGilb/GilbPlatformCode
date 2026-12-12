@@ -1,4 +1,4 @@
-# WIN1 MEASURING TOOL: this workflow and units/claude-code-bridge/probe-win/ live only on branch kaizen/codex-win-measure and are NEVER landed on main. It changes no product.
+# WIN1 / S-WIN2a MEASURING TOOL: this workflow and units/claude-code-bridge/probe-win/ live only on branch kaizen/codex-win-measure and are NEVER landed on main. It changes no product.
 # It runs real Codex (no sign-in, a local fake model provider) on GitHub's Windows and Linux machines and writes down what Codex's sandbox does there.
 name: codex-win-probe
 
@@ -44,24 +44,29 @@ jobs:
             mkdir -p "$RUNNER_TEMP/codex-$v"
             (cd "$RUNNER_TEMP/codex-$v" && npm init -y >/dev/null && npm i "@openai/codex@$v" --no-audit --no-fund)
           done
-      - name: Probe
+      - name: S-WIN2a row 4, elevated setup and readiness (Windows, first, before anything else touches the machine)
+        if: runner.os == 'Windows'
+        shell: bash
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/results/${{ matrix.label }}"
+          v=0.177.1
+          node units/claude-code-bridge/probe-win/probe2.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --rows 4 --out "$RUNNER_TEMP/results/${{ matrix.label }}/s2a-row4-$v" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/s2a-row4-$v.log" || true
+      - name: S-WIN2a rows 1 2 3 6 7 8
         shell: bash
         continue-on-error: true
         run: |
           mkdir -p "$RUNNER_TEMP/results/${{ matrix.label }}"
           for v in 0.174.0 0.177.1; do
-            node units/claude-code-bridge/probe-win/probe.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --out "$RUNNER_TEMP/results/${{ matrix.label }}/$v" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/probe-$v.log" || true
+            node units/claude-code-bridge/probe-win/probe2.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --rows 1,2,3,6,7,8 --out "$RUNNER_TEMP/results/${{ matrix.label }}/s2a-$v" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/s2a-$v.log" || true
           done
-      - name: Probe with the folder inside the user profile (the usual place for a person's project)
+      - name: S-WIN2a row 5, folder inside the user profile with the child's real USERPROFILE
         shell: bash
         continue-on-error: true
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then M=elevated-setup; else M=default; fi
           for v in 0.174.0 0.177.1; do
-            for PL in home croot; do
-              if [ "$PL" = "croot" ] && [ "$RUNNER_OS" != "Windows" ]; then continue; fi
-              node units/claude-code-bridge/probe-win/probe.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --place "$PL" --modes "$M" --only turn,sandbox --out "$RUNNER_TEMP/results/${{ matrix.label }}/$v-$PL" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/probe-$v-$PL.log" || true
-            done
+            node units/claude-code-bridge/probe-win/probe.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --place home --realprofile 1 --modes "$M" --only turn,sandbox --out "$RUNNER_TEMP/results/${{ matrix.label }}/row5-$v" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/row5-$v.log" || true
           done
       - name: Summarize
         if: always()
@@ -71,6 +76,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: win1-${{ matrix.label }}
+          name: win2a-${{ matrix.label }}
           path: ${{ runner.temp }}/results
           if-no-files-found: warn
