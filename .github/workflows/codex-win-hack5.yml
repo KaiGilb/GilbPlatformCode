@@ -5,6 +5,10 @@ name: codex-win-hack5
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: "which job to run: all, attack4, attack1, attack3, attack5"
+        default: all
   push:
     branches: [kaizen/codex-win-hack5]
 
@@ -16,6 +20,7 @@ env:
 
 jobs:
   attack4-identity:
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.target == 'all' || github.event.inputs.target == 'attack4') }}
     name: attack 4 another identity (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -70,6 +75,7 @@ jobs:
           if-no-files-found: warn
 
   attack1-respawn:
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.target == 'all' || github.event.inputs.target == 'attack1') }}
     name: attack 1 re-spawner chain (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -125,6 +131,7 @@ jobs:
           if-no-files-found: warn
 
   attack3-overlap:
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.target == 'all' || github.event.inputs.target == 'attack3') }}
     name: attack 3 overlap plant (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -179,6 +186,7 @@ jobs:
           if-no-files-found: warn
 
   attack5-selftest-survivor:
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.target == 'all' || github.event.inputs.target == 'attack5') }}
     name: attack 5 self-test race from inside the sandbox (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
