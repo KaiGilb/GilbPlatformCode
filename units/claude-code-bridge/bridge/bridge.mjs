@@ -18337,13 +18337,14 @@ export async function endCodexProcesses(i) {
  * S-WIN2d-6 (way F2). Windows only: lists every process whose owner's name starts with "CodexSandbox" (the users of Codex's sandbox), with NO creation-time filter and NO stop. It prints `ALIVE <pid> <ticks>` per process
  * and `LEFT <n>` last; the answer is read as strictly as in {@link endCodexTurnLeftovers} (the count must match the lines). Other systems: `{ ok: true, alive: [] }` (Linux: a sandboxed process does not survive its command, measured by HACK-WIN5).
  * Why: on Windows the project of the self-test is a writable root of the sandbox, so any process of those users could write the self-test's result file. The self-test runs its sandboxed part only when none exists.
+ * A process that ends between the list and its owner question is not alive and is skipped (only when it is really gone); any other failure is `{ ok: false }`.
  * @returns `{ ok: true, alive }`, or `{ ok: false }` on any failure (the caller then does not run).
  */
 export async function listCodexSandboxProcesses(i) {
     if (i.platform !== "win32")
         return { ok: true, alive: [] };
     const prefix = (i.ownerPrefix ?? "CodexSandbox").replace(/[^A-Za-z0-9_.-]/g, "");
-    const script = `$ErrorActionPreference='Stop'; $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | Where-Object { $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner; $o -and $o.User -like '${prefix}*' }); foreach ($p in $left) { Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks) }; Write-Output ("LEFT " + $left.Count)`;
+    const script = `$ErrorActionPreference='Stop'; $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | Where-Object { $q = $_; try { $o = Invoke-CimMethod -InputObject $q -MethodName GetOwner } catch { if (Get-Process -Id $q.ProcessId -ErrorAction SilentlyContinue) { throw }; $o = $null }; $o -and $o.User -like '${prefix}*' }); foreach ($p in $left) { Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks) }; Write-Output ("LEFT " + $left.Count)`;
     try {
         const out = await codexRunPowerShell(i, script);
         const r = parseCodexListing(out);
@@ -19125,7 +19126,10 @@ export async function codexSelfTest(i) {
             return null;
         if ((i.busy?.() ?? 0) > 0)
             return "another Codex code turn is running";
-        const l = await listCodexSandboxProcesses({ platform, env: i.env, run: i.listRun, log: i.log });
+        const listIt = () => listCodexSandboxProcesses({ platform, env: i.env, run: i.listRun, log: i.log });
+        let l = await listIt();
+        if (!l.ok)
+            l = await listIt(); // one more try: a busy computer can make one list fail; a second failure is still "not finished"
         if (!l.ok)
             return "a Codex sandbox process is running";
         if (l.alive.length > 0) {

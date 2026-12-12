@@ -1435,6 +1435,7 @@ describe("S-WIN2d-6: the Windows self-test does not run while a sandbox process 
     const ok = await listCodexSandboxProcesses({ platform: "win32", run: async (f, a) => { seen.push(a[a.length - 1]); return "noise\nALIVE 4242 639000000000000001\nALIVE 9 5\nLEFT 2\n"; } });
     expect(ok).toEqual({ ok: true, alive: [{ pid: 4242, created: "639000000000000001" }, { pid: 9, created: "5" }] });
     expect(seen[0]).toContain("-like 'CodexSandbox*'");
+    expect(seen[0]).toContain("catch { if (Get-Process -Id $q.ProcessId -ErrorAction SilentlyContinue) { throw }"); // a vanished process is skipped, a failure of a living one is not
     expect(seen[0]).not.toMatch(/CreationDate\.ToUniversalTime\(\) -ge|Stop-Process|\$since/);
     expect(await listCodexSandboxProcesses({ platform: "win32", run: async () => "ALIVE 1 2\nLEFT 2\n" })).toEqual({ ok: false });
     expect(await listCodexSandboxProcesses({ platform: "win32", run: async () => "garbage" })).toEqual({ ok: false });
@@ -1499,6 +1500,13 @@ describe("S-WIN2d-6: the Windows self-test does not run while a sandbox process 
       expect((await win(d2, { listRun: async () => (++n === 1 ? NONE() : bad()) })).reason).toBe("a Codex sandbox process is running");
       await cleanup(d); await cleanup(d2);
     }
+  });
+
+  it("d2: one failed list is tried once more; a second list that works is used", async () => {
+    const d = tmpDir("w6d3"); let n = 0;
+    const r = await win(d, { listRun: async () => { if (++n === 1) throw new Error("busy"); return "LEFT 0\n"; } });
+    expect(r.reason ?? "").not.toBe("a Codex sandbox process is running");
+    await cleanup(d);
   });
 
   it("e: `unfinished` is not cached: codexSelfTestFor runs the test again at the next call", async () => {
