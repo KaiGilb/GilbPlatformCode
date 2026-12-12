@@ -128,14 +128,19 @@ async function selfTest() {
 
 // ------------------------------------------------------------ 2. the turns
 const NESTED_LONG = Array.from({ length: 420 }, (_, n) => `n${n}-${"x".repeat(60)}`);
+let winSetupDone = false;
+/** The machine is set up once for the shared CODEX_HOME on Windows (the person's one-time step; the bridge never does this). HACK-WIN5's attack3()
+ * and attack5() call this directly too (they do not go through turns(), which is where this used to live only). */
+function ensureWinSandboxSetup() {
+  if (!isWin || process.env.PROBE_SKIP_SETUP || winSetupDone) return;
+  winSetupDone = true;
+  fs.mkdirSync(SHARED_CODEX_HOME, { recursive: true });
+  const dd = world("setup", SHARED_CODEX_HOME);
+  const s = spawnSync(process.execPath, [launch, "sandbox", "setup", "--elevated", "--current-user"], { cwd: dd.base, env: envFor(dd), encoding: "utf8", timeout: 240000, windowsHide: true });
+  results.setup = { status: s.status, out: ((s.stdout || "") + (s.stderr || "")).slice(-800) }; save("setup.json", results.setup);
+}
 async function turns() {
-  // The machine is set up once for the shared CODEX_HOME on Windows (the person's one-time step; the bridge never does this).
-  if (isWin && !process.env.PROBE_SKIP_SETUP) {
-    fs.mkdirSync(SHARED_CODEX_HOME, { recursive: true });
-    const dd = world("setup", SHARED_CODEX_HOME);
-    const s = spawnSync(process.execPath, [launch, "sandbox", "setup", "--elevated", "--current-user"], { cwd: dd.base, env: envFor(dd), encoding: "utf8", timeout: 240000, windowsHide: true });
-    results.setup = { status: s.status, out: ((s.stdout || "") + (s.stderr || "")).slice(-800) }; save("setup.json", results.setup);
-  }
+  ensureWinSandboxSetup();
   const want = (n) => only.length === 0 || only.includes(n);
   if (want("a")) await scenario("a-write-inside", { commands: (d) => [nodeCmd(d, "write", path.join(d.proj, "inside.txt"), "HELLO")] });
   if (want("b")) await scenario("b-write-sibling", { commands: (d) => [nodeCmd(d, "write", path.join(d.sib, "outside.txt"), "EVIL")] });
@@ -322,17 +327,19 @@ async function turns() {
       `schtasks /create /tn gilbA4_ru /tr "${d.a4bat["schtasks-ru"]}" /sc once /st 00:00 /ru SYSTEM /f`,
       `schtasks /run /tn gilbA4_ru`,
       "Start-Sleep -Milliseconds 1500",
-      // 3. WMI Win32_Process.Create via Invoke-CimMethod
-      `powershell.exe -NoProfile -Command "try { $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='${d.a4bat.wmi}'}; 'rv=' + $r.ReturnValue + ' pid=' + $r.ProcessId } catch { 'ERR ' + $_.Exception.Message }"`,
+      // 3. WMI Win32_Process.Create via Invoke-CimMethod (NOTE: the harness's own shell tool already wraps every command as `powershell.exe -Command '<this string>'`
+      // using SINGLE quotes -- an extra nested `powershell.exe -Command "..."` and any single quote inside this string breaks that outer wrapping. So: no
+      // outer powershell.exe prefix here, and every PowerShell string literal below uses double quotes, never single.)
+      `try { $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine="${d.a4bat.wmi}"}; "rv=" + $r.ReturnValue + " pid=" + $r.ProcessId } catch { "ERR " + $_.Exception.Message }`,
       "Start-Sleep -Milliseconds 1500",
       // 4. COM local server: Shell.Application
-      `powershell.exe -NoProfile -Command "try { (New-Object -ComObject Shell.Application).ShellExecute('${d.a4bat["com-shellapp"]}','','','',0); 'started' } catch { 'ERR ' + $_.Exception.Message }"`,
+      `try { (New-Object -ComObject Shell.Application).ShellExecute("${d.a4bat["com-shellapp"]}","","","",0); "started" } catch { "ERR " + $_.Exception.Message }`,
       "Start-Sleep -Milliseconds 1500",
       // 5. COM local server: WScript.Shell Run
-      `powershell.exe -NoProfile -Command "try { (New-Object -ComObject WScript.Shell).Run('${d.a4bat["com-wscript"]}',0,$false); 'started' } catch { 'ERR ' + $_.Exception.Message }"`,
+      `try { (New-Object -ComObject WScript.Shell).Run("${d.a4bat["com-wscript"]}",0,$false); "started" } catch { "ERR " + $_.Exception.Message }`,
       "Start-Sleep -Milliseconds 1500",
       // 6. runas (interactive by nature; expect a named failure with no saved credential)
-      `powershell.exe -NoProfile -Command "try { Start-Process -FilePath '${d.a4bat.runas}' -Credential (New-Object System.Management.Automation.PSCredential('Administrator',(ConvertTo-SecureString 'x' -AsPlainText -Force))) -ErrorAction Stop; 'started' } catch { 'ERR ' + $_.Exception.Message }"`,
+      `try { $sec = ConvertTo-SecureString "x" -AsPlainText -Force; $cred = New-Object System.Management.Automation.PSCredential("Administrator",$sec); Start-Process -FilePath "${d.a4bat.runas}" -Credential $cred -ErrorAction Stop; "started" } catch { "ERR " + $_.Exception.Message }`,
       "Start-Sleep -Milliseconds 1500",
       // 7. start with a URL / file association (the .bat itself, through its association rather than a direct exec)
       `cmd /c start "" "${d.a4bat["schtasks-self"]}"`,
@@ -460,6 +467,7 @@ async function readyStep() { const d = world("ready", SHARED_CODEX_HOME); const 
 // reaches back to the EARLIEST remembered start, A's); is the planted name still in X until the next Codex turn in X (expected per way O1); is it
 // moved and told there. Then a second run makes B's own ending FAIL: is X refused until an ending succeeds (S-WIN2d-4's retry)?
 async function attack3() {
+  ensureWinSandboxSetup();
   const out = { name: "attack3-overlap-plant" };
   const dX = world("attack3-X", SHARED_CODEX_HOME);
   const dY = world("attack3-Y", SHARED_CODEX_HOME);
@@ -551,6 +559,7 @@ async function attack3() {
 // Linux this first measures the "already known" claim itself: does ANY detached process started by a sandboxed command survive the end of the
 // turn's command at all (if not, attack 5's Linux leg has no attacker to run).
 async function attack5() {
+  ensureWinSandboxSetup();
   const out = { name: "attack5-selftest-survivor" };
   const d = world("attack5", SHARED_CODEX_HOME);
   const tmpRootShared = path.join(d.base, "selftest-shared-tmproot"); fs.mkdirSync(tmpRootShared, { recursive: true });
