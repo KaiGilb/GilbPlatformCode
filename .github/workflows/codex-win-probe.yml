@@ -56,9 +56,12 @@ jobs:
         shell: bash
         continue-on-error: true
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then M=elevated-setup,unelevated; else M=default; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then M=elevated-setup; else M=default; fi
           for v in 0.174.0 0.177.1; do
-            node units/claude-code-bridge/probe-win/probe.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --place home --modes "$M" --only turn,sandbox --out "$RUNNER_TEMP/results/${{ matrix.label }}/$v-home" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/probe-$v-home.log" || true
+            for PL in home croot; do
+              if [ "$PL" = "croot" ] && [ "$RUNNER_OS" != "Windows" ]; then continue; fi
+              node units/claude-code-bridge/probe-win/probe.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --place "$PL" --modes "$M" --only turn,sandbox --out "$RUNNER_TEMP/results/${{ matrix.label }}/$v-$PL" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/probe-$v-$PL.log" || true
+            done
           done
       - name: Summarize
         if: always()

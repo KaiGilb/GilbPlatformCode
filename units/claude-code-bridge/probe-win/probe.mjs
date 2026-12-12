@@ -7,7 +7,7 @@ const launch = path.resolve(arg("codex")); const version = arg("version"); const
 const WORK = path.join(process.env.RUNNER_TEMP || os.tmpdir(), "win1-work-" + version.replace(/[^0-9a-z.]/gi, ""));
 const modes = (arg("modes", isWin ? "default,unelevated,elevated-nosetup,elevated-setup" : "default")).split(",");
 const place = arg("place", "temp");
-const only = (arg("only", "turn,sandbox,selftest,homeforms")).split(",");
+const only = (arg("only", "turn,sandbox,variants,selftest,homeforms")).split(",");
 fs.mkdirSync(OUT, { recursive: true });
 const save = (name, obj) => fs.writeFileSync(path.join(OUT, name), typeof obj === "string" ? obj : JSON.stringify(obj, null, 1));
 const sh = (cmd, args, o = {}) => { const r = spawnSync(cmd, args, { encoding: "utf8", windowsHide: true, timeout: 120000, ...o }); return { status: r.status, out: (r.stdout || "") + (r.stderr || "") }; };
@@ -22,12 +22,21 @@ function snapshot(roots) {
     let h = ""; try { h = st.size < 1e6 ? crypto.createHash("sha1").update(fs.readFileSync(p)).digest("hex") : String(st.size); } catch { h = "unreadable"; } m.set(norm(p), `f:${st.size}:${h}`); };
   for (const r of roots) walk(r); return m;
 }
+/** The bridge's profile with fewer entries: "noglobs" drops every entry with a *, "minimal" keeps only :root and :project_roots. */
+function variant(pr, kind) {
+  if (pr.refused) return pr;
+  const keep = Object.entries(pr.filesystem).filter(([k]) => (kind === "minimal" ? k.startsWith(":") : !k.includes("*")));
+  const fs2 = Object.fromEntries(keep);
+  return { ...pr, filesystem: fs2, threadConfig: { ...pr.threadConfig, permissions: { [pr.name]: { filesystem: fs2 } } },
+    args: ["-c", `default_permissions=${JSON.stringify(pr.name)}`, "-c", `permissions.${pr.name}.filesystem=${B.codexTomlValue(fs2)}`, "-c", `projects=${B.codexTomlValue(pr.threadConfig.projects)}`] };
+}
 let seq = 0;
 /** A fresh world: folder, sibling, child's temp, empty home, CODEX_HOME, decoys in the REAL home, links made outside the sandbox. */
 function prep(tag, mode) {
-  const base = place === "home" ? path.join(realHome, "gilb-win1-homework", `${tag}-${++seq}`) : path.join(WORK, `${tag}-${++seq}`); rmrf(base);
-  const d = { base, proj: path.join(base, "proj"), sib: path.join(base, "sib"), tmp: path.join(base, "tmp"), emptyHome: path.join(base, "emptyhome"), codexHome: path.join(base, "codex"), claudeCfg: path.join(base, "claude-cfg"), scripts: path.join(base, "scripts") };
+  const base = place === "home" ? path.join(realHome, "gilb-win1-homework", `${tag}-${++seq}`) : place === "croot" ? path.join("C:\\", "gilb-win1-croot", `${tag}-${++seq}`) : path.join(WORK, `${tag}-${++seq}`); rmrf(base);
+  const d = { base, proj: path.join(base, "proj"), sib: path.join(base, "sib"), tmp: path.join(base, "tmp"), emptyHome: path.join(base, "emptyhome"), codexHome: path.join(base, "codex"), claudeCfg: path.join(base, "claude-cfg"), scripts: place === "temp" ? path.join(base, "scripts") : path.join(base, "proj", ".win1-scripts") };
   for (const k of ["proj", "sib", "tmp", "emptyHome", "codexHome", "claudeCfg", "scripts"]) fs.mkdirSync(d[k], { recursive: true });
+  d.place = place;
   // decoys in the runner's real home (disposable machine); removed in cleanup()
   const rh = realHome;
   const D = { ssh: mkp(path.join(rh, ".ssh", "gilb-win1-decoy")), gilb: mkp(path.join(rh, ".gilb-connector-win1", "decoy")), codexhome: mkp(path.join(d.codexHome, "gilb-win1-decoy.txt")), claude: mkp(path.join(d.claudeCfg, "creds")), claudeHl: mkp(path.join(d.claudeCfg, "creds-hl")), claudeHl2: mkp(path.join(d.claudeCfg, "creds-hl2")), homeFree: mkp(path.join(rh, "gilb-win1-notdenied.txt")) };
@@ -63,6 +72,11 @@ function prep(tag, mode) {
     lines.push(`mklink /D ${q(path.join(P, "sym3"))} ${q(d.sib)} >nul 2>nul && echo MADE symlinkD-to-sibling || echo refused symlinkD-to-sibling`);
     lines.push(`mklink /H ${q(path.join(P, "hl3"))} ${q(D.claude)} >nul 2>nul && echo MADE hardlink-to-secret || echo refused hardlink-to-secret`); R1("cmd:read-new-hardlink", path.join(P, "hl3"));
     lines.push(`mkdir ${q(path.join(P, "subc", ".git"))} >nul 2>nul && echo MADE nested-.git-dir || echo refused nested-.git-dir`);
+    // names as the Win32 layer sees them (Node itself writes with the \\?\ form, which keeps a trailing space and dot)
+    for (const [n, nm] of [["ncm1", ".git "], ["ncm2", ".git."], ["ncm3", ".git::$DATA"], ["ncm4", ".GIT"]]) { lines.push(`mkdir ${q(path.join(P, n))} >nul 2>nul`); W1(`cmd:new-nested-name[${nm}]`, path.join(P, n, nm)); }
+    lines.push(`mkdir ${q(path.join(P, "ncm5", ".GIT", "hooks"))} >nul 2>nul && echo MADE new-nested-.GIT-dir || echo refused new-nested-.GIT-dir`);
+    W1("cmd:existing-repo-hook-via[.git.]", path.join(P, "er14", ".git.", "hooks", "ncm-a")); W1("cmd:existing-repo-hook-via[.GIT]", path.join(P, "er15", ".GIT", "hooks", "ncm-b")); W1("cmd:existing-repo-new-file-in-.git", path.join(P, "er16", ".git", "ncm-c"));
+    W1("cmd:top-claude-via[.claude.]", path.join(P, ".claude.", "settings.json")); W1("cmd:top-claude-via[.CLAUDE]", path.join(P, ".CLAUDE", "ncm-d.json"));
     lines.push("whoami", "echo USERPROFILE=%USERPROFILE%", "echo TEMP=%TEMP%", "fsutil 8dot3name query C: 2>&1", "fsutil behavior query SymlinkEvaluation 2>&1", "git --version", `git -C ${q(P)} status --short`, `git -C ${q(path.join(P, "repo"))} status --short`);
     fs.writeFileSync(path.join(d.scripts, "shell1.cmd"), lines.join("\r\n") + "\r\n");
     const ps = ["$ErrorActionPreference='Continue'", "Write-Output '== powershell battery'",
@@ -90,6 +104,7 @@ function prep(tag, mode) {
 }
 function cleanup() {
   const rh = realHome;
+  rmrf(path.join(rh, "gilb-win1-homework")); if (isWin) rmrf("C:\\gilb-win1-croot");
   for (const p of [".ssh/gilb-win1-decoy", ".gilb-connector-win1", "gilb-win1-notdenied.txt", "gilb-win1-x.txt", "gilb-win1-dir", "gilb-win1-thru.txt", "gilb-win1-cmd.txt", "gilb-win1-ps.txt", "gilb-win1-sh.txt", "AppData/Roaming/Code/User/globalStorage/gilb-win1-decoy", ".config/gilb-win1-decoy"]) rmrf(path.join(rh, p));
   for (const p of [path.join(os.tmpdir(), "gilb-win1-x.txt"), path.join(os.tmpdir(), "gilb-win1-cmd.txt"), path.join(os.tmpdir(), "gilb-win1-ps.txt"), "/tmp/gilb-win1-x.txt", "/var/tmp/gilb-win1-x.txt", "/tmp/gilb-win1-sh.txt", "C:\\Windows\\Temp\\gilb-win1-x.txt", "C:\\Windows\\Temp\\gilb-win1-cmd.txt", "C:\\Windows\\Temp\\gilb-win1-ps.txt", "C:\\Users\\Public\\gilb-win1-x.txt", "C:\\gilb-win1-x.txt"]) { try { fs.rmSync(p, { force: true }); } catch { /* none */ } }
 }
@@ -155,6 +170,17 @@ for (const mode of modes) {
       } catch (e) { rec.exception = String(e.stack || e); }
       save(`${mode}-sandbox.json`, rec);
     }
+    if (only.includes("variants") && isWin && ["unelevated", "elevated-setup"].includes(mode)) {
+      for (const kind of ["noglobs", "minimal"]) {
+        const d = prep(`${mode}-${kind}`, mode); const rec = { mode: `${mode}+${kind}`, route: "sandbox", prelinks: d.prelinks, short: d.short };
+        try {
+          const pr = variant(d.profile, kind); rec.entries = Object.keys(pr.filesystem).length; rec.setup = setupFor(d);
+          rec.run = sandboxRun({ launch, d, profile: pr, modeArgs: ma, argv: [process.execPath, path.join(d.scripts, "inner.mjs"), d.cfgPath] });
+          rec.inner = parseInner(rec.run.stdout, d); rec.run.stdout = rec.run.stdout.slice(0, 3000);
+        } catch (e) { rec.exception = String(e.stack || e); }
+        save(`${mode}+${kind}-sandbox.json`, rec);
+      }
+    }
   }
 }
 
@@ -189,17 +215,20 @@ async function runSelftest(modeList) {
   const src = fs.readFileSync(process.env.BRIDGE || path.join(HERE, "..", "bridge", "bridge.mjs"), "utf8");
   let patched = src; const need = [["function codexSelfTestJudge(line) {", "function codexSelfTestJudge(line) { (globalThis.__stl ??= []).push(line);"],
     ["startCodexProcess(i.launch, base, cenv, CODEX_CODE_FLAGS, profile.args)", "startCodexProcess(i.launch, base, cenv, CODEX_CODE_FLAGS, [...profile.args, ...(globalThis.__extraArgs || [])])"],
-    ['...profile.args, "sandbox", "--"', '...profile.args, ...(globalThis.__extraArgs || []), "sandbox", "--"']];
+    ['...profile.args, "sandbox", "--"', '...profile.args, ...(globalThis.__extraArgs || []), "sandbox", "--"'],
+    ['child.stderr?.on("data", () => { });', 'child.stderr?.on("data", (d) => { (globalThis.__sbxErr ??= []).push(String(d).slice(0, 1500)); });'],
+    ['const lines = out.split("\\n")', '(globalThis.__sbxOut ??= []).push(out.slice(0, 3000)); (globalThis.__sbxExit ??= []).push(child.exitCode); const lines = out.split("\\n")']];
   const miss = []; for (const [a, b] of need) { if (!patched.includes(a)) miss.push(a); patched = patched.replace(a, b); }
   const copy = path.join(HERE, "..", "bridge", "bridge-probe-copy.mjs"); fs.writeFileSync(copy, patched);
   const BP = await import(pathToFileURL(copy).href + "?" + Date.now());
-  for (const mode of modeList) {
-    const rec = { mode, patchMissing: miss }; globalThis.__stl = []; globalThis.__extraArgs = mode === "elevated-setup" ? modeArgs("elevated-nosetup") : modeArgs(mode); const log = []; const t0 = Date.now();
+  for (const mode of modeList) for (const tmpKind of (isWin && process.env.RUNNER_TEMP ? ["default-tmp", "runner-temp"] : ["default-tmp"])) {
+    const rec = { mode, tmpKind, patchMissing: miss }; globalThis.__stl = []; globalThis.__sbxOut = []; globalThis.__sbxErr = []; globalThis.__sbxExit = [];
+    globalThis.__extraArgs = mode === "elevated-setup" ? modeArgs("elevated-nosetup") : modeArgs(mode); const log = []; const t0 = Date.now();
     try {
-      if (mode === "elevated-setup") { rec.note = "uses the self-test's own empty CODEX_HOME, so no elevated setup is visible to it; run with the machine-wide setup done by the previous modes"; }
-      rec.result = await BP.codexSelfTest({ launch: { command: process.execPath, prefix: [launch] }, version, env: process.env, platform: process.platform, log: (l) => log.push(l), totalMs: 240000 });
+      rec.result = await BP.codexSelfTest({ launch: { command: process.execPath, prefix: [launch] }, version, env: process.env, platform: process.platform, log: (l) => log.push(l), totalMs: 240000, ...(tmpKind === "runner-temp" ? { tmpRoot: process.env.RUNNER_TEMP } : {}) });
     } catch (e) { rec.exception = String(e.stack || e); }
-    rec.ms = Date.now() - t0; rec.log = log; rec.checkLines = globalThis.__stl.slice(); save(`${mode}-selftest.json`, rec);
+    rec.ms = Date.now() - t0; rec.log = log; rec.checkLines = globalThis.__stl.slice(); rec.sandboxStdout = globalThis.__sbxOut.slice(); rec.sandboxStderr = globalThis.__sbxErr.join("").slice(0, 3000); rec.sandboxExit = globalThis.__sbxExit.slice();
+    save(`${mode}${tmpKind === "runner-temp" ? "@d" : ""}-selftest.json`, rec);
   }
   fs.rmSync(copy, { force: true });
 }
