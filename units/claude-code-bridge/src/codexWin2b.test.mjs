@@ -44,6 +44,8 @@ import {
   endCodexTurnLeftovers,
   createCodexLeftoverSettler,
   CODEX_LEFTOVERS_MSG,
+  CODEX_LEFTOVERS_STILL_MSG,
+  CODEX_LEFTOVERS_WAIT_MSG,
   ensureCodexTopNames,
   quarantineNewToolNames,
   resetCodexSelfTestCache,
@@ -958,11 +960,11 @@ describe("S-WIN2c 4: leftovers of a turn", () => {
     // two overlapping turns: B ends first (A still running), A ends last
     blocked.length = 0; ends.length = 0; running = 1;
     expect(await st.settle("/b", 500)).toEqual([]); // skipped: remembered
-    expect(st.pending()).toBe(1); expect(blocked).toEqual([]);
+    expect(st.pending()).toBe(2); expect(blocked).toEqual([]); // S-WIN2d-4: "/a" is still in the record after its failed ending
     running = 0;
-    expect(await st.settle("/a", 300)).toEqual([CODEX_LEFTOVERS_MSG]); // A ends last: since = the earliest start (300), failed: both blocked
-    expect(ends.at(-1)).toEqual([300, 0]);
-    expect(blocked.sort()).toEqual(["/a", "/b"]); expect(st.pending()).toBe(0);
+    expect(await st.settle("/a", 300)).toEqual([CODEX_LEFTOVERS_MSG]); // A ends last: since = the earliest failed start (200), failed: both blocked
+    expect(ends.at(-1)).toEqual([200, 0]);
+    expect(blocked.sort()).toEqual(["/a", "/b"]); expect(st.pending()).toBe(2); // a failed ending keeps the record
     // the ending of the earliest start covers the earlier remembered turn
     answer = "ended"; running = 1; await st.settle("/c", 50); running = 0; ends.length = 0; blocked.length = 0;
     expect(await st.settle("/d", 400)).toEqual([]); expect(ends).toEqual([[50, 0]]); expect(blocked).toEqual([]);
@@ -1091,5 +1093,120 @@ describe("S-WIN2d-3 B: a throw from before() shows a plain sentence", () => {
     expect(r.error?.message ?? r.error?.error ?? JSON.stringify(r.error)).toBe(CODEX_GUARD_BROKEN_MSG);
     expect(lines.some((l) => l.includes("codex: the check before a code turn failed (clock broke before)"))).toBe(true);
     expect(fs.existsSync(marker)).toBe(false);
+  });
+});
+
+describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
+  const P = process.platform === "win32" ? "win32" : "linux";
+  const baseOf = (d, folder) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")] });
+  /** A guard and a settler on one quarantine root, bound late as in createBridge. `st` holds the answers and the calls of `end`. */
+  const rig = (d, st, logs = []) => {
+    const root = path.join(d, "q");
+    let settler = null;
+    const guard = createCodexFolderGuard({ platform: P, quarantineRoot: root, log: () => {}, leftovers: () => (settler ? settler.retry() : Promise.resolve("none")), profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }) });
+    settler = createCodexLeftoverSettler({
+      platform: "win32", root, log: (l) => logs.push(l), running: () => st.running,
+      block: (f) => guard.block(f, "leftovers"),
+      end: async (since, others) => { st.calls.push([since, others]); return others > 0 ? "skipped" : st.answer; },
+    });
+    return { guard, settler, root };
+  };
+  const mkSt = (answer = "failed") => ({ answer, running: 0, calls: [] });
+  const setup = (name) => { const d = tmpDir(name); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt")); return { d, folder }; };
+
+  it("a: failed blocks the folder; the next before() with the ending still failing refuses with STILL and keeps the block; then 'ended' refuses once with PENDING; then it runs", async () => {
+    const { d, folder } = setup("w4a"); const st = mkSt("failed"); const { guard, settler } = rig(d, st);
+    st.running = 0;
+    expect(await settler.settle(folder, 1000)).toEqual([CODEX_LEFTOVERS_MSG]);
+    expect(guard.blocked(folder)).toBe(true);
+    st.running = 1; // the turn about to start is counted
+    expect(await guard.before(folder, baseOf(d, folder))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(guard.blocked(folder)).toBe(true);
+    expect(st.calls.at(-1)).toEqual([1000, 0]);
+    st.answer = "ended";
+    expect(await guard.before(folder, baseOf(d, folder))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    expect(guard.blocked(folder)).toBe(false);
+    expect((await guard.before(folder, baseOf(d, folder))).ok).toBe(true);
+    expect(CODEX_LEFTOVERS_STILL_MSG).toBe("Something an earlier Codex code turn in this folder started may still be running, and the bridge could not end it, so this turn was not started. Restart the computer, then send your message again.");
+    expect(CODEX_LEFTOVERS_WAIT_MSG).toBe("The bridge still has to end what an earlier Codex code turn in this folder started, so this turn was not started. Send your message again when your other Codex code turns have finished.");
+    await removeTestDir(d);
+  });
+
+  it("b: the start passed to end on a later settle is the earliest failed start until an 'ended' clears it; after that the later turn's own start", async () => {
+    const { d, folder } = setup("w4b"); const st = mkSt("failed"); const { settler } = rig(d, st);
+    await settler.settle(folder, 1000);
+    await settler.settle(path.join(d, "other"), 5000);
+    expect(st.calls.map((c) => c[0])).toEqual([1000, 1000]);
+    expect(settler.pending()).toBe(2);
+    st.answer = "ended";
+    await settler.settle(path.join(d, "third"), 9000);
+    expect(st.calls.at(-1)[0]).toBe(1000);
+    expect(settler.pending()).toBe(0);
+    await settler.settle(path.join(d, "fourth"), 12000);
+    expect(st.calls.at(-1)[0]).toBe(12000);
+    await removeTestDir(d);
+  });
+
+  it("c: a new settler and guard on the same root read the record and the block and behave as in (a)", async () => {
+    const { d, folder } = setup("w4c"); const st1 = mkSt("failed"); const r1 = rig(d, st1);
+    await r1.settler.settle(folder, 1000);
+    expect(JSON.parse(fs.readFileSync(path.join(r1.root, "leftovers.json"), "utf8"))).toEqual({ since: 1000, folders: [folder] });
+    if (process.platform !== "win32") expect(fs.statSync(path.join(r1.root, "leftovers.json")).mode & 0o777).toBe(0o600);
+    const st2 = mkSt("failed"); st2.running = 1; const r2 = rig(d, st2);
+    expect(r2.settler.pending()).toBe(1);
+    expect(await r2.guard.before(folder, baseOf(d, folder))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(st2.calls).toEqual([[1000, 0]]);
+    st2.answer = "ended";
+    expect(await r2.guard.before(folder, baseOf(d, folder))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    expect((await r2.guard.before(folder, baseOf(d, folder))).ok).toBe(true);
+    expect(JSON.parse(fs.readFileSync(path.join(r2.root, "leftovers.json"), "utf8"))).toEqual({ since: null, folders: [] });
+    await removeTestDir(d);
+  });
+
+  it("d: another turn running at retry() refuses with WAIT, the block stays and end is not called", async () => {
+    const { d, folder } = setup("w4d"); const st = mkSt("failed"); const { guard, settler } = rig(d, st);
+    await settler.settle(folder, 1000);
+    st.calls.length = 0; st.running = 2; // the current turn and one more
+    expect(await guard.before(folder, baseOf(d, folder))).toEqual({ ok: false, error: CODEX_LEFTOVERS_WAIT_MSG });
+    expect(guard.blocked(folder)).toBe(true);
+    expect(st.calls).toEqual([]);
+    await removeTestDir(d);
+  });
+
+  it("e: a block with another reason is not touched by the dep", async () => {
+    const { d, folder } = setup("w4e"); const st = mkSt("failed"); const { guard } = rig(d, st);
+    for (const why of ["after-failed", "time"]) {
+      guard.block(folder, why);
+      expect(await guard.before(folder, baseOf(d, folder))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+      expect(st.calls).toEqual([]);
+    }
+    await removeTestDir(d);
+  });
+
+  it("f: not Windows: end is never remembered, retry says none, no leftovers.json is written", async () => {
+    const d = tmpDir("w4f"); const root = path.join(d, "q"); const calls = [];
+    for (const platform of ["linux", "darwin"]) {
+      const st = createCodexLeftoverSettler({ platform, root, running: () => 1, block: () => {}, end: async (s, o) => { calls.push([s, o]); return "skipped"; } });
+      expect(await st.settle("/x", 1)).toEqual([]);
+      expect(st.pending()).toBe(0);
+      expect(await st.retry()).toBe("none");
+    }
+    const failing = createCodexLeftoverSettler({ platform: "linux", root, running: () => 0, block: () => {}, end: async () => "failed" });
+    await failing.settle("/x", 1);
+    expect(fs.existsSync(path.join(root, "leftovers.json"))).toBe(false);
+    await removeTestDir(d);
+  });
+
+  it("g: a corrupt leftovers.json is read as empty and logged once; a missing one is not logged", async () => {
+    const d = tmpDir("w4g"); const root = path.join(d, "q"); fs.mkdirSync(root, { recursive: true });
+    const logs = [];
+    createCodexLeftoverSettler({ platform: "win32", root, log: (l) => logs.push(l), running: () => 0, block: () => {}, end: async () => "ended" });
+    expect(logs).toEqual([]);
+    fs.writeFileSync(path.join(root, "leftovers.json"), "{not json");
+    const st = createCodexLeftoverSettler({ platform: "win32", root, log: (l) => logs.push(l), running: () => 0, block: () => {}, end: async () => "ended" });
+    expect(st.pending()).toBe(0);
+    expect(await st.retry()).toBe("none");
+    expect(logs).toHaveLength(1);
+    await removeTestDir(d);
   });
 });
