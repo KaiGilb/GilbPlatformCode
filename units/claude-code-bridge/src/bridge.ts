@@ -3820,8 +3820,15 @@ export const CODEX_TOP_MCP_CONTENT = "{\"mcpServers\":{}}\n";
 export const CODEX_SCAN_MAX_ENTRIES = 500_000;
 /** The time one scan may take (ms): twice the Windows estimate for a folder at the entry limit, so a folder that is allowed in still passes on a machine twice as slow as the CI runner. More is refused, not waited for. */
 export const CODEX_SCAN_MAX_MS = 20_000;
-/** The most exact entries (nested tool names) a profile carries. The profile's arguments stay far under the Windows command-line limit, and the person is told to pick a smaller folder above it. */
-export const CODEX_NESTED_MAX_EXACT = 2_000;
+/**
+ * The most exact `read` entries (nested tool names and hard-linked shared files together) one code turn carries, per system. S-WIN2c measured Codex 0.174.0 and 0.177.1 with the entries in the thread config
+ * (thread/start time; the bridge gives thread/start 20 s). Windows: 100 entries 2.2 to 3.5 s, 200 entries 3.9 to 6.4 s, 300 entries 5.9 to 10 s, 500 entries 11 to 20 s (2000 and 5000 timed out), so 200 leaves
+ * three times the margin. macOS: 500 entries 3.8 to 4.1 s, 750 entries 6.7 to 8.3 s, 1000 entries 13 to 16 s, 1500 and more: sandbox-exec cannot compile the profile, so 750. Linux: 1000 entries 1.9 to 5.6 s,
+ * 1500 and more: "Argument list too long" for every command, so 1000 (the measured top, with a margin to the failure at 1500). Writes through every 100th entry were refused at every size.
+ */
+export const CODEX_MAX_EXACT: Readonly<Record<string, number>> = { win32: 200, darwin: 750, linux: 1_000 };
+/** The cap for a system (an unknown system gets the lowest). */
+export function codexMaxExact(platform: string): number { return CODEX_MAX_EXACT[platform] ?? 200; }
 /** The entries looked at inside each denied folder when the denied files are collected for the hard-link check (a denied folder over this is checked only up to it; the check says so in the log). */
 export const CODEX_DENIED_WALK_MAX_ENTRIES = 20_000;
 
@@ -3865,7 +3872,7 @@ export interface CodexScanIn {
   now?: (() => number) | undefined;
   /** Tests: a stat that hands out ids above 2^53. */
   lstat?: ((p: Buffer) => fs.BigIntStats) | undefined;
-  /** The most nested tool names allowed (default {@link CODEX_NESTED_MAX_EXACT}); the measurement of the cap raises it. */
+  /** The most nested tool names allowed (default {@link codexMaxExact}); the measurement of the cap raises it. */
   maxExact?: number | undefined;
 }
 class HardlinkFound extends Error {}
@@ -3935,7 +3942,7 @@ export async function scanCodexFolder(i: CodexScanIn): Promise<CodexScanOutcome>
     throw e;
   }
   if (odd || oddShared) return { ok: false, kind: "odd" };
-  if (nested.length > (i.maxExact ?? CODEX_NESTED_MAX_EXACT)) return { ok: false, kind: "count" };
+  if (nested.length > (i.maxExact ?? codexMaxExact(i.platform))) return { ok: false, kind: "count" };
   // S-WIN2c: a name is shared when the file has more names than the walk found in the folder (`nlink` above the count).
   const shared: string[] = [];
   for (const row of named.values()) if (row.nlink > BigInt(row.names.length)) shared.push(...row.names);
@@ -9797,7 +9804,7 @@ export interface CodexCodeProfileIn {
    * name is refused (the sandbox decides by the path used). Counted with `nestedTools` against the cap. Nothing is added when the list is empty, so a folder without such files gets the same profile as in 0.9.0 on darwin.
    */
   sharedFiles?: readonly string[] | undefined;
-  /** Tests and the measurement of the cap only: the most exact entries (default {@link CODEX_NESTED_MAX_EXACT}). */
+  /** Tests and the measurement of the cap only: the most exact entries (default {@link codexMaxExact}). */
   maxExact?: number | undefined;
 }
 export interface CodexCodeProfile {
@@ -9987,7 +9994,7 @@ export function codexCodeProfile(i: CodexCodeProfileIn): CodexCodeProfile | { re
   const baseTable = { ...fsTable };
   const sharedRels = [...new Set(i.sharedFiles ?? [])];
   const rels = [...new Set([...(exactNested ? (i.nestedTools ?? []) : []), ...sharedRels])];
-  if (rels.length > (i.maxExact ?? CODEX_NESTED_MAX_EXACT)) return { refused: sharedRels.length > 0 ? CODEX_SHARED_FILES_MSG : CODEX_SCAN_TOO_MANY_MSG };
+  if (rels.length > (i.maxExact ?? codexMaxExact(i.platform))) return { refused: sharedRels.length > 0 ? CODEX_SHARED_FILES_MSG : CODEX_SCAN_TOO_MANY_MSG };
   for (const rel of rels) {
     if (ODD.test(rel) || GLOB.test(rel)) return { refused: CODEX_NESTED_ODD_MSG };
     for (const f of folders) { const p = P.join(f, ...rel.split("/")); if (!(p in fsTable)) fsTable[p] = "read"; }
@@ -10815,6 +10822,34 @@ function stopCodexProcess(child: ChildProcess | null | undefined, o: { graceMs?:
   return job;
 }
 
+/**
+ * S-WIN2c item 4a. Windows only: what a code turn's sandboxed command started with `detached: true` is not in the child's process tree (measured by the hostile test on windows-latest and windows-2022, both
+ * Codex versions: it survives the end of the turn and `taskkill /T`, then writes about 20 s later). After the turn, every process that (1) belongs to one of Codex's own sandbox users (user name starts with
+ * "CodexSandbox") and (2) was created at or after the start of THIS turn is ended, but only when no other Codex code turn of this bridge is running (their processes could not be told apart by time).
+ * No other user's process and no process of the person is touched. Linux and macOS: the child's process group and descendants are ended by {@link stopCodexProcess} (measured: a detached process does not survive there).
+ * Limits: a process the person's account may not end is not ended (the answer says so in the log), and a process that starts after this call is only caught by the next turn's check against the last scan.
+ * @returns "ended" when the ending ran, "skipped" when it was not done (not Windows, or another turn is running), "failed" when it could not run.
+ */
+export async function endCodexTurnLeftovers(i: { platform: string; startedAtMs: number; otherTurnsRunning: number; env?: NodeJS.ProcessEnv | undefined; run?: ((file: string, args: string[]) => Promise<void>) | undefined; log?: ((line: string) => void) | undefined; ownerPrefix?: string | undefined }): Promise<"ended" | "skipped" | "failed"> {
+  if (i.platform !== "win32" || i.otherTurnsRunning > 0) return "skipped";
+  const env = i.env ?? process.env;
+  const root = env.SystemRoot || env.SYSTEMROOT || "C:\\Windows";
+  const exe = path.win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const since = new Date(i.startedAtMs - 2_000).toISOString();
+  const prefix = (i.ownerPrefix ?? "CodexSandbox").replace(/[^A-Za-z0-9_.-]/g, "");
+  const script = `$ErrorActionPreference='SilentlyContinue'; $since=[datetime]::Parse('${since}').ToUniversalTime(); Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $since } | ForEach-Object { $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner; if ($o -and $o.User -like '${prefix}*') { Stop-Process -Id $_.ProcessId -Force } }`;
+  const run = i.run ?? ((file: string, args: string[]) => new Promise<void>((resolve, reject) => {
+    try { execFile(file, args, { windowsHide: true, timeout: 20_000 }, (err) => (err ? reject(err) : resolve())); } catch (e) { reject(e); }
+  }));
+  try {
+    await run(exe, ["-NoProfile", "-NonInteractive", "-Command", script]);
+    return "ended";
+  } catch (e) {
+    i.log?.(`codex: the processes left by the turn could not be ended (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`);
+    return "failed";
+  }
+}
+
 function startCodexProcess(launch: { command: string; prefix: string[] }, cwd: string, env: NodeJS.ProcessEnv, flags: readonly string[] = CODEX_CHAT_FLAGS, extraArgs: readonly string[] = []): { rpc: CodexRpc } | { error: string } {
   try {
     const child = spawn(launch.command, [...launch.prefix, "app-server", ...flags, ...CODEX_CHAT_OVERRIDES, ...extraArgs], {
@@ -11045,6 +11080,28 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
       fs.writeFileSync(blockedFile, JSON.stringify(Object.fromEntries(blockedMap())), { mode: 0o600 });
     } catch { /* kept in memory only */ }
   };
+  /**
+   * S-WIN2c item 4b: the nested tool names (rel, kind, id) a folder had when its last code turn's check after the turn finished, kept in a file beside the quarantine. A process of a turn that outlives the
+   * turn (measured on Windows: a detached child) can make one later; the next code turn's scan before the turn finds it as new against this record, moves it out and tells the person.
+   */
+  const lastFile = path.join(d.quarantineRoot, "last-scan.json");
+  let lastNow: Map<string, CodexFolderScan["nested"]> | null = null;
+  const lastMap = (): Map<string, CodexFolderScan["nested"]> => {
+    if (lastNow) return lastNow;
+    lastNow = new Map();
+    try {
+      const j = JSON.parse(fs.readFileSync(lastFile, "utf8")) as unknown;
+      for (const [k, v] of Object.entries(asRecord(j) ?? {})) if (Array.isArray(v)) lastNow.set(k, v.filter((n): n is CodexFolderScan["nested"][number] => !!asRecord(n) && typeof asRecord(n)!.rel === "string" && typeof asRecord(n)!.kind === "string" && typeof asRecord(n)!.id === "string"));
+    } catch { /* none kept */ }
+    return lastNow;
+  };
+  const lastSave = (key: string, nested: CodexFolderScan["nested"]) => {
+    try {
+      lastMap().set(key, nested);
+      fs.mkdirSync(d.quarantineRoot, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(lastFile, JSON.stringify(Object.fromEntries(lastMap())), { mode: 0o600 });
+    } catch { /* kept in memory only */ }
+  };
   /** Folders the Windows top-names note was already given for (once per folder). */
   const topNoted = new Set<string>();
   const caps = () => ({ maxEntries: d.scan?.maxEntries, maxMs: d.scan?.maxMs, now: d.scan?.now, maxExact: d.scan?.maxExact });
@@ -11065,7 +11122,18 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
       const withNotes = (error: string) => (notes.length > 0 ? `${error}\n\n${notes.join(" ")}` : error);
       const { ids, cut } = codexDeniedIds(base.denied, d.platform);
       if (cut > 0) d.log(`codex: ${cut} protected folder(s) were looked at for hard links only up to ${CODEX_DENIED_WALK_MAX_ENTRIES} entries`);
-      const r = await scanCodexFolder({ folder, platform: d.platform, deniedIds: ids, ...caps() });
+      let r = await scanCodexFolder({ folder, platform: d.platform, deniedIds: ids, ...caps() });
+      // S-WIN2c 4b: nested tool names that are new against the record of the last finished check after a turn here (made by a process that outlived that turn) are moved out first. Not on darwin (no nested entries there).
+      const prev = d.platform === "darwin" ? undefined : lastMap().get(key);
+      if (r.ok && prev) {
+        const q = await quarantineNewToolNames({ folder, platform: d.platform, before: { nested: prev, entries: 0, shared: [] }, root: d.quarantineRoot, ...caps() });
+        if (q.ok && q.moved.length > 0) {
+          notes.push(`Tool files that appeared in this folder after the last Codex code turn (a program that kept running after the turn can make them) were moved out of it into the bridge's quarantine folder (${q.dir}): ${listNames(q.moved.map((m) => m.rel))}. Nothing was deleted.`);
+          r = await scanCodexFolder({ folder, platform: d.platform, deniedIds: ids, ...caps() });
+        } else if (q.ok && q.failed.length > 0) {
+          return { ok: false, error: `These new tool files could not be moved out of the folder: ${listNames(q.failed)}, so this turn was not started.` };
+        }
+      }
       if (!r.ok) {
         if (r.kind === "hardlink") return { ok: false, error: withNotes(`${CODEX_HARDLINK_MSG} The file is ${r.rel ?? "in the folder"}.`) };
         if (r.kind === "odd") return { ok: false, error: withNotes(CODEX_NESTED_ODD_MSG) };
@@ -11081,7 +11149,7 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
       }
       // S-WIN2c: the files that are also stored outside the folder are read-only entries on every system; together with the nested tool names they must fit the cap.
       const total = new Set([...(d.platform === "darwin" ? [] : r.scan.nested.map((n) => n.rel)), ...r.scan.shared]).size;
-      if (r.scan.shared.length > 0 && total > (d.scan?.maxExact ?? CODEX_NESTED_MAX_EXACT)) return { ok: false, error: withNotes(CODEX_SHARED_FILES_MSG) };
+      if (r.scan.shared.length > 0 && total > (d.scan?.maxExact ?? codexMaxExact(d.platform))) return { ok: false, error: withNotes(CODEX_SHARED_FILES_MSG) };
       const profile = d.profileFor(folder, r.scan.nested.map((n) => n.rel), r.scan.shared);
       if ("refused" in profile) return { ok: false, error: withNotes(profile.refused) };
       return { ok: true, profile, guard: { folder, scan: r.scan, notes, started: false, child: null } };
@@ -11098,6 +11166,7 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
         const why = r.kind === "unreadable" ? `it could not look inside ${r.rel === undefined || r.rel === "" ? "the folder" : JSON.stringify(r.rel)}` : r.kind === "time" ? "it ran out of time" : "there are too many files";
         return [`The bridge could not finish checking this folder for new tool files after the turn (${why}), so the next Codex code turn here will not start until the check can finish.`];
       }
+      if (r.failed.length === 0) lastSave(key, g.scan.nested);
       if (r.moved.length > 0) out.push(`Tool files made in this folder during the turn were moved out of it into the bridge's quarantine folder (${r.dir}): ${listNames(r.moved.map((m) => m.rel))}. Nothing was deleted.`);
       if (r.failed.length > 0) {
         blockedMap().set(key, `move ${new Date().toISOString()}`);
@@ -14981,6 +15050,8 @@ export function createBridge(opts: BridgeOptions = {}) {
   };
   /** Codex children still alive. A turn drops `turn.child` when it finishes, before the kill has completed, so close waits on this set. */
   const codexLive = new Set<ChildProcess>();
+  /** Codex code turns of this bridge that are running now (a turn's leftovers are ended only when no other one runs). */
+  let codexCodeRunning = 0;
   const watchCodex = (child: ChildProcess) => {
     codexLive.add(child);
     child.on("exit", () => { codexLive.delete(child); });
@@ -15105,10 +15176,16 @@ export function createBridge(opts: BridgeOptions = {}) {
    */
   async function runCodex(turn: Turn, mode: ClaudeMode, prompt: string): Promise<RunClaudeOut> {
     const box: { guard: CodexGuard | null } = { guard: null };
-    const out = await runCodexOnce(turn, mode, prompt, box);
+    const startedAtMs = Date.now();
+    const isCode = turn.code === true;
+    if (isCode) codexCodeRunning++;
+    let out: RunClaudeOut;
+    try { out = await runCodexOnce(turn, mode, prompt, box); } finally { if (isCode) codexCodeRunning--; }
     const g = box.guard;
     if (!g) return out;
     if (g.child) { try { await stopChild(g.child); } catch { /* already gone */ } }
+    // S-WIN2c 4a: what the turn's commands left running is ended BEFORE the walk after the turn.
+    await endCodexTurnLeftovers({ platform: process.platform, startedAtMs, otherTurnsRunning: codexCodeRunning, env: process.env, log });
     let notes: string[] = [];
     try { notes = await codexGuardAfter(g); } catch (e) { log(`codex: the check after a code turn failed (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`); }
     return withCodexNotes(out, [...g.notes, ...notes]);
@@ -15749,11 +15826,15 @@ export function createBridge(opts: BridgeOptions = {}) {
    */
   async function runCodexHelper(turn: Turn, kind: HelperKind, brief: string): Promise<ToolResult> {
     const box: { guard: CodexGuard | null } = { guard: null };
-    const out = await runCodexHelperOnce(turn, kind, brief, box);
+    const helperStartedAtMs = Date.now();
+    codexCodeRunning++;
+    let out: ToolResult;
+    try { out = await runCodexHelperOnce(turn, kind, brief, box); } finally { codexCodeRunning--; }
     const g = box.guard;
     if (!g) return out;
     // S-WIN2b: the coder helper of a code turn gets the same walk after it ends as the turn itself (new nested tool names are moved out and the model's text says so).
     if (g.child) { try { await stopChild(g.child); } catch { /* already gone */ } }
+    await endCodexTurnLeftovers({ platform: process.platform, startedAtMs: helperStartedAtMs, otherTurnsRunning: codexCodeRunning, env: process.env, log });
     let notes: string[] = [];
     try { notes = await codexGuardAfter(g); } catch (e) { log(`codex: the check after a coder helper failed (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`); }
     return notes.length > 0 || g.notes.length > 0 ? { ...out, text: `${out.text}\n\n${[...g.notes, ...notes].join(" ")}` } : out;
