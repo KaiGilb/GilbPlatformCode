@@ -87,9 +87,10 @@ async function start({ platform = "darwin", codexBin = FAKE_CODEX, opts = {} } =
   // S-WIN2d-6: the Windows self-test now lists the sandbox users' processes (PowerShell) before its children, and a loaded runner can start the first one late: wait for it (the readiness child is the first
   // start the stand-in logs), then for three equal looks in a row.
   if (process.platform === "win32") {
-    for (let n = 0; n < 60 && codexBoots() < 2; n++) await delay(500);
+    const codexReady = platform !== "win32" && (await hello()).engines?.find((e) => e.id === "codex")?.ready === true; // the background self-test runs only for a ready Codex and a code platform that is not win32
+    for (let n = 0; codexReady && n < 20 && codexBoots() < 2; n++) await delay(500);
     let last = -1; let same = 0;
-    for (let n = 0; n < 150; n++) { const c = codexBoots(); if (c === last) { if (++same >= 3) break; } else { same = 0; last = c; } await delay(800); }
+    for (let n = 0; n < 12; n++) { const c = codexBoots(); if (c === last) { if (++same >= 3) break; } else { same = 0; last = c; } await delay(800); }
   }
 }
 afterEach(async () => {
