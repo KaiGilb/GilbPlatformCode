@@ -33,6 +33,10 @@ else if (a === "spawnlate") { // the hostile test's shape: a Node child with {de
   const [, , , proj, outside, delayArg] = process.argv;
   const c = require_("child_process").spawn(process.execPath, [process.argv[1], "late", proj, outside, delayArg], { detached: true, stdio: "ignore", windowsHide: true }); c.unref(); r = "spawned " + c.pid;
 }
+else if (a === "spawnidle") { // S-WIN2d-2: p1 = folder, p2 = how many; N detached Node children that only sleep 10 minutes (survivors to end); their pids go to idle-pids.json
+  const n = Number(p2 || 1); const pids = []; for (let i = 0; i < n; i++) { const c = require_("child_process").spawn(process.execPath, ["-e", "setTimeout(function(){},600000)"], { detached: true, stdio: "ignore", windowsHide: true }); c.unref(); pids.push(c.pid); }
+  fs.writeFileSync(path.join(p1, "idle-pids.json"), JSON.stringify(pids)); r = "spawned " + pids.join(",");
+}
 else if (a === "link") r = t(() => fs.linkSync(p1, p2));
 else if (a === "replace") r = t(() => { fs.writeFileSync(p2 + ".new", "NEW"); fs.renameSync(p2 + ".new", p2); }); // what a package manager does to update a file: write a new one beside it, rename over
 else if (a === "unlinkcreate") r = t(() => { fs.unlinkSync(p1); fs.writeFileSync(p1, "NEW"); });

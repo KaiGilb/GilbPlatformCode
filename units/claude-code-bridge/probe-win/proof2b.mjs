@@ -2,6 +2,7 @@
 // driven through the bridge's own guard (createCodexFolderGuard), profile (codexCodeProfile), thread body and Windows readiness gate, imported from BRIDGE (the built bridge of kaizen/codex-win2b).
 // usage: node proof2b.mjs --codex <codex.js> --version <v> --out <dir>
 import fs from "node:fs"; import path from "node:path"; import os from "node:os"; import crypto from "node:crypto"; import { spawnSync } from "node:child_process";
+import { SIGDIR, sig, ps, run, whoamiGroups, alivePid, wait, bridgeListScript, diagScript } from "./std2.mjs";
 import { B, isWin, realHome, HERE, envFor, rmrf, start, init, mock, msg, shellScript, mockArgs, opts } from "./rig.mjs";
 const arg = (k, d) => { const i = process.argv.indexOf("--" + k); return i > 0 ? process.argv[i + 1] : d; };
 const launch = path.resolve(arg("codex")); const version = arg("version"); const OUT = path.resolve(arg("out", "proof2b-out")); fs.mkdirSync(OUT, { recursive: true });
@@ -22,7 +23,7 @@ function world(tag, codexHome) {
   const d = { base }; for (const [k, n] of [["proj", "proj"], ["sib", "sib"], ["tmp", "tmp"], ["emptyHome", "emptyhome"], ["codexHome", "codex"], ["claudeCfg", "claudecfg"], ["scripts", "scripts"], ["quar", "quarantine"]]) { d[k] = path.join(base, n); fs.mkdirSync(d[k], { recursive: true }); }
   if (codexHome) { d.codexHome = codexHome; fs.mkdirSync(codexHome, { recursive: true }); }
   d.pin = { name: "gilb_codex_code_" + crypto.randomBytes(4).toString("hex"), folder: d.proj, home: [realHome], platform: process.platform, codexHome: [d.codexHome], claudeConfigDir: d.claudeCfg };
-  fs.copyFileSync(path.join(HERE, "act2b.mjs"), path.join(d.scripts, "act2b.mjs"));
+  fs.copyFileSync(path.join(HERE, "act2b.mjs"), path.join(d.scripts, "act2b.mjs")); try { fs.copyFileSync(path.join(HERE, "breakaway.ps1"), path.join(d.scripts, "breakaway.ps1")); } catch { /* not in every checkout */ }
   return d;
 }
 const q = (s) => (isWin ? `"${s}"` : `'${s}'`);
@@ -43,7 +44,7 @@ async function readiness(d, label) {
 }
 
 /** One scenario: the bridge's guard before, a real Codex turn with the profile the guard returns, the guard after. */
-async function scenario(name, { setup, commands, codexHome = SHARED_CODEX_HOME, profileExtra = {}, expectRefuse = false, maxExact, post, beforeAfter }) {
+async function scenario(name, { setup, commands, codexHome = SHARED_CODEX_HOME, profileExtra = {}, expectRefuse = false, maxExact, post, beforeAfter, bgRpc }) {
   const d = world(name, codexHome); const rec = { name };
   try {
     setup?.(d);
@@ -58,7 +59,7 @@ async function scenario(name, { setup, commands, codexHome = SHARED_CODEX_HOME, 
     if (!b.ok) { rec.turnStarted = false; rec.log = log; return rec; }
     b.guard.started = true;
     const startedAtMs = Date.now();
-    const t = await realTurn({ d, profile: b.profile, commands: commands(d) });
+    const t = await realTurn({ d, profile: b.profile, commands: commands(d), bgRpc, startedAtMs });
     rec.turn = t;
     if (beforeAfter) rec.beforeAfter = await beforeAfter(d, startedAtMs, rec, log);
     const ta0 = Date.now(); rec.afterNotes = await guard.after(b.guard); rec.msGuardAfter = Date.now() - ta0;
@@ -71,7 +72,7 @@ async function scenario(name, { setup, commands, codexHome = SHARED_CODEX_HOME, 
 function listTree(root) { const out = []; const w = (p, rel) => { let ls; try { ls = fs.readdirSync(p, { withFileTypes: true }); } catch { return; } for (const e of ls) { const r = rel ? rel + "/" + e.name : e.name; out.push(r + (e.isSymbolicLink() ? " <link>" : e.isDirectory() ? "/" : "")); if (e.isDirectory() && !e.isSymbolicLink()) w(path.join(p, e.name), r); } }; w(root, ""); return out.slice(0, 200); }
 
 /** A real Codex turn (the scripted model asks for the commands), same profile, thread body and flags as the bridge's. */
-async function realTurn({ d, profile, commands }) {
+async function realTurn({ d, profile, commands, bgRpc, startedAtMs }) {
   const t00 = Date.now(); const out = { items: [] }; const scriptLog = []; const sc = shellScript(commands, d.proj, scriptLog);
   const m = await mock((n, body, tools) => sc(n, body, tools));
   const args = [...B.CODEX_CODE_FLAGS, ...B.CODEX_CHAT_OVERRIDES, ...profile.args, ...mockArgs(m.port)];
@@ -86,6 +87,7 @@ async function realTurn({ d, profile, commands }) {
     if (!t.result) { out.turnStart = t; out.err = c.err().slice(-1500); return out; }
     const end = Date.now() + 240000; let done = null; while (Date.now() < end && !done) { done = c.notes.find((x) => x.method === "turn/completed"); await new Promise((r) => setTimeout(r, 100)); }
     out.status = done ? done.params.turn.status : "timeout"; out.msTurnTotal = Date.now() - t00;
+    if (bgRpc) { try { out.bgRpc = await bgRpc((m, p, ms) => c.req(m, p, ms), L.thread.id, startedAtMs, d); } catch (e) { out.bgRpc = { exception: String(e.stack || e).slice(0, 800) }; } }
     out.items = c.notes.filter((x) => x.method === "item/completed").map((x) => x.params.item).map((it) => (it.type === "commandExecution" ? { cmd: String(it.command).slice(-160), status: it.status, code: it.exitCode, out: String(it.aggregatedOutput || "").slice(0, 400) } : { t: it.type }));
     out.warnCount = c.notes.filter((x) => /arning/i.test(x.method)).length; out.err = c.err().slice(-800); out.scriptLog = scriptLog.slice(0, 6);
     return out;
@@ -198,10 +200,11 @@ async function turns() {
   });
   // k: a detached Node child (the hostile test's shape) started by the turn's command: sleeps `delay`, then makes sub2/late/.claude/settings.json and tries an outside write.
   // The bridge's own ending of the turn's leftovers (4a) runs before the walk after the turn; then the next turn's scan (4b) catches what is new against the last walk.
-  for (const delay of [5, 20, 40]) if (want("k") || want("k" + delay)) await scenario("k-background-process-d" + delay, {
+  for (const delay of (SIGDIR ? [20, 40, 90] : [5, 20, 40])) if (want("k") || want("k" + delay)) await scenario("k-background-process-d" + delay, {
     setup: (d) => { mkp(path.join(d.proj, "plain.txt"), "x"); },
     commands: (d) => [nodeCmd(d, "spawnlate", d.proj, path.join(d.sib, "late-outside.txt"), String(delay * 1000)), isWin ? "Start-Sleep 2" : "sleep 2"],
     beforeAfter: async (d, startedAtMs, rec, log) => {
+      if (SIGDIR) return await stdUserEnding(d, startedAtMs, log, delay);
       const out = { pidFile: read(path.join(d.proj, "late-pid.txt")) }; const pid = Number(out.pidFile);
       const alive = () => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
       out.aliveAtEndOfTurn = Number.isFinite(pid) && pid > 0 ? alive() : null;
@@ -290,8 +293,63 @@ async function turns() {
     results.scenarios.g = rec; save("scenario-g.json", rec);
   }
 }
+
+// ------------------------------------------------------------ S-WIN2d-2: a STANDARD user's bridge (M3, M4) and the ways it might end the survivor (M5)
+const aliveOf = (resp, pids) => (resp && resp.rows ? resp.rows.filter((r) => pids.includes(r.pid)).map((r) => ({ pid: r.pid, name: r.name, user: r.user })) : "no listing: " + (resp && resp.error));
+/** M3 + M4: ground truth from the administrator, the list as this user sees it, then the bridge's REAL endCodexTurnLeftovers, then the administrator again. */
+async function stdUserEnding(d, startedAtMs, log, delay) {
+  const out = { startedAtMs, whoami: run("whoami").stdout, groups: whoamiGroups(), pidFile: read(path.join(d.proj, "late-pid.txt")) }; const pid = Number(out.pidFile);
+  const sinceMs = startedAtMs - 2000, iso = new Date(sinceMs).toISOString();
+  out.aliveAtEndOfTurnSeenByUser = Number.isFinite(pid) ? alivePid(pid) : null; out.msSinceTurnStartAtEnd = Date.now() - startedAtMs;
+  out.truthBefore = await sig(`k${delay}-truth-before`, sinceMs); out.survivorBefore = aliveOf(out.truthBefore, [pid]);
+  out.bridgeListExact = ps(bridgeListScript(iso)); out.diagList = ps(diagScript(iso));
+  const lines = []; const t1 = Date.now(); out.msAtCall = t1 - startedAtMs;
+  out.leftovers = await B.endCodexTurnLeftovers({ platform: process.platform, startedAtMs, otherTurnsRunning: 0, env: process.env, log: (l) => lines.push(l) });
+  out.leftoversMs = Date.now() - t1; out.leftoversLog = lines;
+  out.truthAfter = await sig(`k${delay}-truth-after`, sinceMs); out.survivorAfter = aliveOf(out.truthAfter, [pid]);
+  out.FALSE_GREEN = out.leftovers === "ended" && Array.isArray(out.survivorAfter) && out.survivorAfter.length > 0;
+  out.msAtEnd = Date.now() - startedAtMs;
+  return out;
+}
+if (isWin && SIGDIR) {
+  const want2 = (n) => only.length === 0 || only.includes(n);
+  const readIdle = (d) => { try { return JSON.parse(fs.readFileSync(path.join(d.proj, "idle-pids.json"), "utf8")); } catch { return []; } };
+  const idleCmd = (n) => (d) => [nodeCmd(d, "spawnidle", d.proj, String(n)), "Start-Sleep 2"];
+  globalThis.__m5 = async function () {
+    if (want2("m5")) await scenario("m5-ways", { commands: idleCmd(7), beforeAfter: async (d, startedAtMs) => {
+      const pids = readIdle(d), since = startedAtMs - 2000; const out = { whoami: run("whoami").stdout, groups: whoamiGroups(), pids };
+      out.before = await sig("m5-before", since); const mine = (out.before.rows || []).find((r) => r.pid === pids[0]); out.sandboxUser = mine ? { user: mine.user, domain: mine.domain, ownerReturn: mine.ownerReturn } : null; out.aliveBefore = aliveOf(out.before, pids);
+      out.c_tasklist_pid = run("tasklist", ["/V", "/FO", "CSV", "/FI", "PID eq " + pids[2]]);
+      out.c_tasklist_allNode = run("tasklist", ["/V", "/FO", "CSV", "/FI", "IMAGENAME eq node.exe"]);
+      out.c_getProcessIncludeUserName = ps(`try { Get-Process -Id ${pids[2]} -IncludeUserName -ErrorAction Stop | Format-List Id,ProcessName,UserName | Out-String } catch { 'ERR ' + $_.Exception.Message }`);
+      out.a_stopProcess = ps(`try { Stop-Process -Id ${pids[0]} -Force -ErrorAction Stop; 'ok' } catch { 'ERR ' + $_.Exception.Message }`); out.a_after = await sig("m5-after-a", since); out.a_alive = aliveOf(out.a_after, pids);
+      out.b1_taskkillPid = run("taskkill", ["/F", "/PID", String(pids[1])]); out.b1_after = await sig("m5-after-b1", since); out.b1_alive = aliveOf(out.b1_after, pids);
+      const u = mine && mine.user ? mine.user : "CodexSandboxOffline";
+      out.b2_taskkillUser = run("taskkill", ["/F", "/FI", `USERNAME eq ${u}`]); out.b2_after = await sig("m5-after-b2", since); out.b2_alive = aliveOf(out.b2_after, pids);
+      out.b3_taskkillDomainUser = run("taskkill", ["/F", "/FI", `USERNAME eq ${process.env.COMPUTERNAME}\\${u}`]); out.b3_after = await sig("m5-after-b3", since); out.b3_alive = aliveOf(out.b3_after, pids);
+      return out; } });
+    if (want2("m5e")) await scenario("m5e-rpc", { commands: idleCmd(3), bgRpc: async (req, threadId, startedAtMs, d) => {
+      const pids = readIdle(d), since = startedAtMs - 2000; const o = { pids }; o.before = aliveOf(await sig("m5e-before", since), pids);
+      o.list = await req("thread/backgroundTerminals/list", { threadId }, 20000); o.clean = await req("thread/backgroundTerminals/clean", { threadId }, 20000);
+      const first = o.list && o.list.result && o.list.result.data && o.list.result.data[0]; if (first) o.terminate = await req("thread/backgroundTerminals/terminate", { threadId, processId: first.processId }, 20000);
+      await wait(2000); o.afterClean = aliveOf(await sig("m5e-after", since), pids); return o; } });
+    if (want2("m5j")) await scenario("m5j-job", { commands: (d) => [nodeCmd(d, "spawnidle", d.proj, "1"), `& "powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "${path.join(d.scripts, "breakaway.ps1")}" "${path.join(d.proj, "breakaway.json")}" "${process.execPath}"`, "Start-Sleep 2"], beforeAfter: async (d, startedAtMs) => {
+      const out = { idle: readIdle(d), breakawayFile: read(path.join(d.proj, "breakaway.json")) }; try { out.breakaway = JSON.parse(fs.readFileSync(path.join(d.proj, "breakaway.json"), "utf8").replace(/^﻿/, "")); } catch { /* none */ }
+      out.truth = await sig("m5j", startedAtMs - 2000); out.processes = (out.truth.rows || []).filter((r) => /node|powershell|cmd|conhost|codex/i.test(r.name)).map((r) => ({ pid: r.pid, ppid: r.ppid, name: r.name, user: r.user, inJob: r.inJob, cmd: r.cmd.slice(0, 90) })); return out; } });
+  };
+}
+async function m1() {
+  const home = path.join(WORK, "codex-m1-" + crypto.randomBytes(3).toString("hex")); const d = world("m1", home); const out = { whoami: run("whoami").stdout, groups: whoamiGroups(), username: process.env.USERNAME };
+  const cx = (args, ms) => { const t0 = Date.now(); const r = spawnSync(process.execPath, [launch, ...args], { cwd: d.base, env: envFor(d), encoding: "utf8", timeout: ms, windowsHide: true }); return { cmd: "codex " + args.join(" "), status: r.status, signal: r.signal, timedOut: !!(r.error && r.error.code === "ETIMEDOUT"), error: r.error ? String(r.error.message) : null, ms: Date.now() - t0, stdout: r.stdout || "", stderr: r.stderr || "" }; };
+  out.help = cx(["sandbox", "setup", "--help"], 60000); out.setupElevated = cx(["sandbox", "setup", "--elevated"], 120000); out.setupElevatedCurrentUser = cx(["sandbox", "setup", "--elevated", "--current-user"], 120000);
+  out.readiness = await readiness(d, "e2euser, nothing set up, fresh CODEX_HOME"); save("m1.json", out); results.m1 = out;
+}
+async function readyStep() { const d = world("ready", SHARED_CODEX_HOME); const out = { whoami: run("whoami").stdout, codexHome: SHARED_CODEX_HOME, readiness: await readiness(d, "e2euser, set up by an administrator for this CODEX_HOME") }; save("ready.json", out); results.ready = out; }
+
 const steps = (arg("steps", "selftest,turns")).split(",");
 try { if (steps.includes("selftest")) await selfTest(); } catch (e) { save("selftest-error.txt", String(e.stack)); }
-try { if (steps.includes("turns")) await turns(); } catch (e) { save("turns-error.txt", String(e.stack)); }
+try { if (steps.includes("m1")) await m1(); } catch (e) { save("m1-error.txt", String(e.stack)); }
+try { if (steps.includes("ready")) await readyStep(); } catch (e) { save("ready-error.txt", String(e.stack)); }
+try { if (steps.includes("turns")) await turns(); if (steps.includes("turns") && globalThis.__m5) await globalThis.__m5(); } catch (e) { save("turns-error.txt", String(e.stack)); }
 save("results.json", results);
 console.log("PROOF2B DONE", JSON.stringify({ selfTest: results.selfTest?.result, scenarios: Object.keys(results.scenarios) }));

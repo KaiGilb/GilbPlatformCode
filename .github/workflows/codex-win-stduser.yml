@@ -1,4 +1,4 @@
-# S-WIN2d MEASURING TOOL (branch kaizen/codex-win-measure only, never landed): real Codex on real Windows, driven as a STANDARD user (local user in the Users group, not an administrator, not elevated).
+# S-WIN2d-2 MEASURING TOOL (branch kaizen/codex-win-measure only, never landed): real Codex on real Windows, driven as a STANDARD user (local user in the group Users only, never an administrator).
 name: codex-win-stduser
 on:
   push:
@@ -19,16 +19,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          ref: kaizen/codex-win2b
+          ref: cf5adc31e72609d414057eaaf9dde4a461a2c79f
           path: win2b-src
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Build the bridge
-        working-directory: units/claude-code-bridge
-        run: |
-          npm ci
-          npm run build:bridge
       - name: Prepare C:\e2e and a standard user
         shell: pwsh
         run: |
@@ -37,50 +32,67 @@ jobs:
           $pw = ConvertTo-SecureString $plain -AsPlainText -Force
           New-LocalUser -Name e2euser -Password $pw -AccountNeverExpires | Out-Null
           Add-LocalGroupMember -Group 'Users' -Member 'e2euser'
-          net user e2euser | Select-String 'Local Group Memberships'
+          net user e2euser
+          Write-Host "bridge source commit: $(git -C win2b-src rev-parse HEAD)"
           $root = 'C:\e2e'
-          New-Item -ItemType Directory -Force "$root\out" | Out-Null
+          New-Item -ItemType Directory -Force "$root\out", "$root\sig" | Out-Null
           Copy-Item -Recurse units\claude-code-bridge\probe-win "$root\probe"
           Copy-Item win2b-src\units\claude-code-bridge\bridge\bridge.mjs "$root\bridge.mjs"
           foreach ($v in '0.174.0','0.177.1') { New-Item -ItemType Directory -Force "$root\codex-$v" | Out-Null; Push-Location "$root\codex-$v"; npm init -y | Out-Null; npm i "@openai/codex@$v" --no-audit --no-fund | Out-Null; Pop-Location }
           icacls $root /grant 'e2euser:(OI)(CI)M' | Out-Null
           [IO.File]::WriteAllText("$env:RUNNER_TEMP\pw.txt", $plain)
           (Get-Command node).Source | Out-File "$env:RUNNER_TEMP\node.txt"
-      - name: Phase 1, as the standard user, nothing set up (the exact answer of setup and readiness, then the turns)
+          whoami /groups | Out-File "$root\out\admin-whoami-groups.txt"
+          Get-ComputerInfo -Property OsName,OsVersion,OsBuildNumber | Out-File "$root\out\os.txt"
+      - name: M1, as the standard user, nothing set up (setup commands, 120 s limit, then the readiness answer)
         shell: pwsh
         continue-on-error: true
         run: |
-          $plain = Get-Content "$env:RUNNER_TEMP\pw.txt" -Raw; $node = (Get-Content "$env:RUNNER_TEMP\node.txt" -Raw).Trim()
-          $pw = ConvertTo-SecureString $plain -AsPlainText -Force; $cred = New-Object System.Management.Automation.PSCredential('.\e2euser', $pw)
+          . C:\e2e\probe\ci-lib.ps1
+          $node = (Get-Content "$env:RUNNER_TEMP\node.txt" -Raw).Trim()
           foreach ($v in '0.174.0','0.177.1') {
-            $bat = "C:\e2e\run1-$v.cmd"
-            @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set RUNNER_TEMP=C:\e2e\tmp1", "mkdir C:\e2e\tmp1 2>nul", "whoami > C:\e2e\out\who1-$v.txt", "whoami /groups >> C:\e2e\out\who1-$v.txt", "`"$node`" C:\e2e\probe\proof2b.mjs --codex C:\e2e\codex-$v\node_modules\@openai\codex\bin\codex.js --version $v --steps turns --only k5,k20 --out C:\e2e\out\phase1-$v > C:\e2e\out\phase1-$v.log 2>&1") | Set-Content $bat -Encoding ascii
-            $p = Start-Process -FilePath cmd.exe -ArgumentList "/c $bat" -Credential $cred -LoadUserProfile -WorkingDirectory C:\e2e -Wait -PassThru
-            Write-Host "phase 1 $v exit $($p.ExitCode)"
+            $bat = "C:\e2e\m1-$v.cmd"
+            @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set RUNNER_TEMP=C:\e2e\tmp-m1", "mkdir C:\e2e\tmp-m1 2>nul", "whoami > C:\e2e\out\who-m1-$v.txt", "whoami /groups >> C:\e2e\out\who-m1-$v.txt", "`"$node`" C:\e2e\probe\proof2b.mjs --codex C:\e2e\codex-$v\node_modules\@openai\codex\bin\codex.js --version $v --steps m1 --out C:\e2e\out\m1-$v > C:\e2e\out\m1-$v.log 2>&1") | Set-Content $bat -Encoding ascii
+            $p = Start-AsUser $bat
+            if (-not $p.WaitForExit(900000)) { Write-Host "m1 $v did not finish in 15 min"; Stop-Process -Id $p.Id -Force }
+            Write-Host "m1 $v exit $($p.ExitCode)"; Get-Content "C:\e2e\out\m1-$v.log" -ErrorAction SilentlyContinue
           }
-      - name: Phase 2, an administrator sets the sandbox up for the user's Codex home, then the user runs the turns
+      - name: M2, an administrator sets the sandbox up FOR the standard user, then M3 to M5 as that user
         shell: pwsh
         continue-on-error: true
         run: |
-          $plain = Get-Content "$env:RUNNER_TEMP\pw.txt" -Raw; $node = (Get-Content "$env:RUNNER_TEMP\node.txt" -Raw).Trim()
-          $pw = ConvertTo-SecureString $plain -AsPlainText -Force; $cred = New-Object System.Management.Automation.PSCredential('.\e2euser', $pw)
+          . C:\e2e\probe\ci-lib.ps1
+          $node = (Get-Content "$env:RUNNER_TEMP\node.txt" -Raw).Trim()
           foreach ($v in '0.174.0','0.177.1') {
-            $home2 = "C:\e2e\codexhome-$v"; New-Item -ItemType Directory -Force $home2 | Out-Null; icacls $home2 /grant 'e2euser:(OI)(CI)M' | Out-Null
-            # the setup is bound to the account that runs it (--current-user): the standard user is made an administrator for the setup only (approval over the shoulder), then taken out again
-            Add-LocalGroupMember -Group 'Administrators' -Member 'e2euser'
-            $sb = "C:\e2e\setup-$v.cmd"
-            @("@echo off", "set CODEX_HOME=$home2", "whoami /groups > C:\e2e\out\who-setup-$v.txt", "`"$node`" C:\e2e\codex-$v\node_modules\@openai\codex\bin\codex.js sandbox setup --elevated --current-user > C:\e2e\out\userSetup-$v.txt 2>&1", "echo exit %ERRORLEVEL% >> C:\e2e\out\userSetup-$v.txt") | Set-Content $sb -Encoding ascii
-            # a filtered token is not elevated (measured: the same error), so the setup runs as the user from an elevated scheduled task (RunLevel Highest)
-            $tn = "e2esetup$($v.Replace('.',''))"
-            schtasks /Create /TN $tn /TR "cmd.exe /c $sb" /SC ONCE /ST 23:59 /RU "$env:COMPUTERNAME\e2euser" /RP $plain /RL HIGHEST /F
-            schtasks /Run /TN $tn
-            $uf = "C:\e2e\out\userSetup-$v.txt"; $t0 = Get-Date; while (((Get-Date) - $t0).TotalSeconds -lt 240) { if ((Test-Path $uf) -and ((Get-Content $uf -Raw) -match 'exit ')) { break }; Start-Sleep 3 }
-            Remove-LocalGroupMember -Group 'Administrators' -Member 'e2euser'
-            Get-Content "C:\e2e\out\userSetup-$v.txt"
-            $bat = "C:\e2e\run2-$v.cmd"
-            @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set RUNNER_TEMP=C:\e2e\tmp2", "set PROBE_CODEX_HOME=$home2", "set PROBE_SKIP_SETUP=1", "mkdir C:\e2e\tmp2 2>nul", "`"$node`" C:\e2e\probe\proof2b.mjs --codex C:\e2e\codex-$v\node_modules\@openai\codex\bin\codex.js --version $v --steps turns --only k5,k20,k40 --out C:\e2e\out\phase2-$v > C:\e2e\out\phase2-$v.log 2>&1") | Set-Content $bat -Encoding ascii
-            $p = Start-Process -FilePath cmd.exe -ArgumentList "/c $bat" -Credential $cred -LoadUserProfile -WorkingDirectory C:\e2e -Wait -PassThru
-            Write-Host "phase 2 $v exit $($p.ExitCode)"
+            $codexjs = "C:\e2e\codex-$v\node_modules\@openai\codex\bin\codex.js"
+            $home2 = "C:\e2e\home-$v"; New-Item -ItemType Directory -Force $home2 | Out-Null; icacls $home2 /grant 'e2euser:(OI)(CI)M' | Out-Null
+            $env:USERPROFILE = 'C:\Users\e2euser'
+            $tries = @(
+              @{ n = 'T1-user-flag'; a = @($codexjs, 'sandbox', 'setup', '--elevated', '--user', 'e2euser', '--codex-home', $home2) },
+              @{ n = 'T2-current-user-as-e2euser-name'; a = @($codexjs, 'sandbox', 'setup', '--elevated', '--current-user'); user = 'e2euser'; home = $home2 }
+            )
+            foreach ($t in $tries) {
+              if (Test-Path "$home2\.sandbox\setup_marker.json") { break }
+              $env:CODEX_HOME = $home2
+              if ($t.user) { $env:USERNAME = $t.user }
+              $o = "C:\e2e\out\adminSetup-$v-$($t.n).txt"
+              $sw = [Diagnostics.Stopwatch]::StartNew()
+              $pr = Start-Process -FilePath $node -ArgumentList $t.a -RedirectStandardOutput $o -RedirectStandardError "$o.err" -PassThru -NoNewWindow
+              if (-not $pr.WaitForExit(240000)) { Write-Host "$($t.n) timed out"; Stop-Process -Id $pr.Id -Force; Add-Content $o 'TIMED OUT 240 s' }
+              Add-Content $o "exit $($pr.ExitCode) after $($sw.Elapsed.TotalSeconds) s; args: $($t.a -join ' ')"
+              Write-Host "---- $v $($t.n)"; Get-Content $o, "$o.err" -ErrorAction SilentlyContinue
+              $env:USERNAME = $env:USERNAME
+            }
+            Remove-Item Env:CODEX_HOME -ErrorAction SilentlyContinue
+            Get-ChildItem -Recurse $home2 -ErrorAction SilentlyContinue | Select-Object -First 60 FullName | Out-File "C:\e2e\out\homeTree-$v.txt"
+            net user | Out-File "C:\e2e\out\netuser-$v.txt"; net localgroup | Select-String 'Codex' | Out-File "C:\e2e\out\localgroups-$v.txt"
+            Remove-Item C:\e2e\sig\* -Force -ErrorAction SilentlyContinue
+            $bat = "C:\e2e\std-$v.cmd"
+            @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set RUNNER_TEMP=C:\e2e\tmp-std-$v", "set PROBE_SIGDIR=C:\e2e\sig", "set PROBE_CODEX_HOME=$home2", "set PROBE_SKIP_SETUP=1", "mkdir C:\e2e\tmp-std-$v 2>nul", "whoami > C:\e2e\out\who-std-$v.txt", "whoami /groups >> C:\e2e\out\who-std-$v.txt", "`"$node`" C:\e2e\probe\proof2b.mjs --codex $codexjs --version $v --steps ready,turns --only k20,k40,k90,m5,m5e,m5j --out C:\e2e\out\std-$v > C:\e2e\out\std-$v.log 2>&1") | Set-Content $bat -Encoding ascii
+            $p = Start-AsUser $bat
+            Serve-Sig $p 1500
+            Write-Host "std $v exit $($p.ExitCode)"; Get-Content "C:\e2e\out\std-$v.log" -ErrorAction SilentlyContinue
+            Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'node|codex' } | Select-Object ProcessId, Name, CreationDate | Out-File "C:\e2e\out\procs-after-$v.txt"
           }
       - name: Upload
         if: always()
