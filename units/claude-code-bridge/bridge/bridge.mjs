@@ -18209,29 +18209,39 @@ function stopCodexProcess(child, o = {}) {
     })();
     return job;
 }
-/**
- * S-WIN2c item 4a, S-WIN2d. Windows only: what a code turn's sandboxed command started with `detached: true` is not in the child's process tree (measured by the hostile test on windows-latest and windows-2022, both
- * Codex versions: it survives the end of the turn and `taskkill /T`, then writes about 20 s later). After the turn, every process that (1) belongs to one of Codex's own sandbox users (user name starts with
- * "CodexSandbox") and (2) was created at or after the start of THIS turn is ended, but only when no other Codex code turn of this bridge is running (their processes could not be told apart by time).
- * No other user's process and no process of the person is touched. The ending is PROVEN, not assumed: after it the processes are listed again (after a wait of `settleMs`, default 2 s); the answer is "ended" only when the list worked
- * and is empty. A list that fails, an ending that fails, or a process still alive is "failed": the walk after the turn cannot be trusted, so the caller blocks the folder.
- * Linux: the sandbox's own process namespace ends with the command (measured: a detached process does not survive), and the child's group and descendants are ended by {@link stopCodexProcess}.
- * macOS: a detached process DOES survive the end of its command and of the turn (measured, 0.174.0 and 0.177.1, 5/20/40 s); it stays sandboxed, and what protects the folder is the seven nested patterns (a nested `.claude`, `.codex`
- * or `.mcp.json` cannot be made at all, so there is no new name to miss); a survivor there can only do what the turn could do to ordinary files. The bridge does not look for it.
- * @returns "ended" when the ending ran and the second list was empty, "skipped" when it was not done (not Windows, or another turn is running: the caller ends it when the last running turn ends), "failed" when it could not be shown.
- */
-export async function endCodexTurnLeftovers(i) {
-    if (i.platform !== "win32" || i.otherTurnsRunning > 0)
-        return "skipped";
+/** S-WIN2d-5: a pid and a creation time as they are kept and sent to PowerShell: digits only (a pid up to 10 digits, ticks up to 20). */
+function validCodexAlive(x) {
+    const r = asRecord(x);
+    if (!r)
+        return null;
+    const pid = r.pid;
+    const created = r.created;
+    if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 || pid > 9_999_999_999)
+        return null;
+    if (typeof created !== "string" || !/^\d{1,20}$/.test(created))
+        return null;
+    return { pid, created };
+}
+/** S-WIN2d-5: reads the script's output strictly: only `ALIVE <pid> <ticks>` lines and a last `LEFT <n>` count; every other line is ignored. null: no usable answer. */
+function parseCodexListing(out) {
+    const lines = String(out ?? "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "");
+    const last = /^LEFT (\d+)$/.exec(lines[lines.length - 1] ?? "");
+    if (!last)
+        return null;
+    const alive = [];
+    for (const l of lines) {
+        const m = /^ALIVE (\d+) (\d+)$/.exec(l);
+        const v = m ? validCodexAlive({ pid: Number(m[1]), created: m[2] }) : null;
+        if (v)
+            alive.push(v);
+    }
+    const left = Number(last[1]);
+    return { left, alive, match: left === alive.length };
+}
+const codexRunPowerShell = (i, script) => {
     const env = i.env ?? process.env;
     const root = env.SystemRoot || env.SYSTEMROOT || "C:\\Windows";
     const exe = path.win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const since = new Date(i.startedAtMs - 2_000).toISOString();
-    const prefix = (i.ownerPrefix ?? "CodexSandbox").replace(/[^A-Za-z0-9_.-]/g, "");
-    const settle = Math.max(0, Math.min(10_000, Math.floor(i.settleMs ?? 2_000)));
-    // The list is made twice with the same filter. A list that raises (no rights, no WMI) stops the script with a non-zero exit, which is "failed". Stop-Process errors are counted by the second list, not trusted.
-    const list = `$ErrorActionPreference='Stop'; $since=[datetime]::Parse('${since}').ToUniversalTime(); function Mine { Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $since } | Where-Object { $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner; $o -and $o.User -like '${prefix}*' } }`;
-    const script = `${list}; foreach ($p in @(Mine)) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { } }; Start-Sleep -Milliseconds ${settle}; $left = @(Mine).Count; Write-Output ("LEFT " + $left)`;
     const run = i.run ?? ((file, args) => new Promise((resolve, reject) => {
         try {
             execFile(file, args, { windowsHide: true, timeout: 30_000 }, (err, out) => (err ? reject(err) : resolve(String(out))));
@@ -18240,22 +18250,87 @@ export async function endCodexTurnLeftovers(i) {
             reject(e);
         }
     }));
+    return run(exe, ["-NoProfile", "-NonInteractive", "-Command", script]);
+};
+export async function endCodexTurnLeftovers(i) {
+    if (i.platform !== "win32" || i.otherTurnsRunning > 0)
+        return { answer: "skipped", alive: [] };
+    const since = new Date(i.startedAtMs - 2_000).toISOString();
+    const prefix = (i.ownerPrefix ?? "CodexSandbox").replace(/[^A-Za-z0-9_.-]/g, "");
+    const settle = Math.max(0, Math.min(10_000, Math.floor(i.settleMs ?? 2_000)));
+    // The list is made twice with the same filter. A list that raises (no rights, no WMI) stops the script with a non-zero exit, which is "failed". Stop-Process errors are counted by the second list, not trusted.
+    // S-WIN2d-5: the second list prints one `ALIVE <pid> <creation ticks>` line per survivor, then `LEFT <n>` as the last line.
+    const list = `$ErrorActionPreference='Stop'; $since=[datetime]::Parse('${since}').ToUniversalTime(); function Mine { Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $since } | Where-Object { $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner; $o -and $o.User -like '${prefix}*' } }`;
+    const script = `${list}; foreach ($p in @(Mine)) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { } }; Start-Sleep -Milliseconds ${settle}; $left = @(Mine); foreach ($p in $left) { Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks) }; Write-Output ("LEFT " + $left.Count)`;
     try {
-        const out = await run(exe, ["-NoProfile", "-NonInteractive", "-Command", script]);
-        const m = /LEFT (\d+)\s*$/.exec(String(out ?? "").trim());
-        if (!m) {
+        const out = await codexRunPowerShell(i, script);
+        const r = parseCodexListing(out);
+        if (!r) {
             i.log?.("codex: the list of the processes left by the turn gave no answer");
-            return "failed";
+            return { answer: "failed", alive: [] };
         }
-        if (Number(m[1]) > 0) {
-            i.log?.(`codex: ${m[1]} process(es) of the turn are still alive after the ending`);
-            return "failed";
+        if (!r.match) {
+            i.log?.(`codex: the list of the processes left by the turn does not match its own count (${r.left} left, ${r.alive.length} named); it is not trusted`);
+            return { answer: "failed", alive: [] };
         }
-        return "ended";
+        if (r.left > 0) {
+            i.log?.(`codex: ${r.left} process(es) of the turn are still alive after the ending`);
+            return { answer: "failed", alive: r.alive };
+        }
+        return { answer: "ended", alive: [] };
     }
     catch (e) {
         i.log?.(`codex: the processes left by the turn could not be ended or listed (${String(e?.message ?? e).slice(0, 120)})`);
-        return "failed";
+        return { answer: "failed", alive: [] };
+    }
+}
+/**
+ * S-WIN2d-5 (way P1). Windows only: ends exactly the processes named by `pids` (pid and creation time), nothing else. A process is stopped only when a process with that pid exists AND its creation time
+ * (UTC ticks) is the one given (a reused pid is never touched) AND its owner's name starts with "CodexSandbox". After `settleMs` (default 2 s) each pair is checked the same way again.
+ * The script is built from integers only: every pid and tick string is validated as digits, anything else is dropped with a log line and no outside string reaches PowerShell.
+ * @returns "ended" with no survivors, or "failed" with the pairs still alive; a list or script failure is "failed" with the given pairs kept as alive. Not Windows: "skipped".
+ */
+export async function endCodexProcesses(i) {
+    if (i.platform !== "win32")
+        return { answer: "skipped", alive: [] };
+    const pairs = [];
+    for (const x of i.pids) {
+        const v = validCodexAlive(x);
+        if (!v) {
+            i.log?.("codex: a stored process of an earlier turn was dropped (it is not a pid and a creation time)");
+            continue;
+        }
+        if (!pairs.some((p) => p.pid === v.pid && p.created === v.created))
+            pairs.push(v);
+    }
+    if (pairs.length === 0)
+        return { answer: "ended", alive: [] };
+    const prefix = (i.ownerPrefix ?? "CodexSandbox").replace(/[^A-Za-z0-9_.-]/g, "");
+    const settle = Math.max(0, Math.min(10_000, Math.floor(i.settleMs ?? 2_000)));
+    const want = pairs.map((p) => `[pscustomobject]@{P=${p.pid};T='${p.created}'}`).join(", ");
+    const script = `$ErrorActionPreference='Stop'; $want=@(${want}); function Mine { foreach ($w in $want) { $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $w.P); if ($p -and $p.CreationDate -and $p.CreationDate.ToUniversalTime().Ticks.ToString() -eq $w.T) { $o = Invoke-CimMethod -InputObject $p -MethodName GetOwner; if ($o -and $o.User -like '${prefix}*') { $p } } } }; foreach ($p in @(Mine)) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { } }; Start-Sleep -Milliseconds ${settle}; $left = @(Mine); foreach ($p in $left) { Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks) }; Write-Output ("LEFT " + $left.Count)`;
+    try {
+        const out = await codexRunPowerShell(i, script);
+        const r = parseCodexListing(out);
+        if (!r) {
+            i.log?.("codex: the check of the stored processes gave no answer");
+            return { answer: "failed", alive: pairs };
+        }
+        if (!r.match) {
+            i.log?.("codex: the check of the stored processes does not match its own count; it is not trusted");
+            return { answer: "failed", alive: pairs };
+        }
+        if (r.left > 0) {
+            // Only pairs that were asked for can stay alive (a line for another process is not trusted as a survivor).
+            const still = r.alive.filter((a) => pairs.some((p) => p.pid === a.pid && p.created === a.created));
+            i.log?.(`codex: ${r.left} stored process(es) of an earlier turn are still alive after the ending`);
+            return { answer: "failed", alive: still.length === r.left ? still : pairs };
+        }
+        return { answer: "ended", alive: [] };
+    }
+    catch (e) {
+        i.log?.(`codex: the stored processes of an earlier turn could not be ended or listed (${String(e?.message ?? e).slice(0, 120)})`);
+        return { answer: "failed", alive: pairs };
     }
 }
 /** S-WIN2d-4: one plain sentence: the bridge could not end what an earlier Codex code turn in this folder started (tried again now), so the turn is not started. */
@@ -18266,21 +18341,31 @@ export const CODEX_LEFTOVERS_WAIT_MSG = "The bridge still has to end what an ear
  * S-WIN2d: ends what a code turn or helper left running (Windows) BEFORE its walk after the turn, and keeps the books for turns that overlap. When another code turn runs, nothing is ended now (its processes cannot be told
  * from this turn's by time): the folder and the turn's start are remembered, and the code turn that ends last (nothing else running) ends everything created since the EARLIEST remembered start, for every remembered folder.
  * A "failed" answer (the list failed or a process is still alive) blocks every folder involved and returns {@link CODEX_LEFTOVERS_MSG}.
- * S-WIN2d-4 (way R1): the record `{ since, folders }` is kept in `leftovers.json` beside `blocked.json`, so a restart does not forget it; after a "failed" answer it keeps the EARLIEST start, and {@link retry}
- * (called by the folder guard at the next code turn in a blocked folder) tries the ending again from that start until it succeeds.
+ * S-WIN2d-4 (way R1): the record is kept in `leftovers.json` beside `blocked.json`, so a restart does not forget it.
+ * S-WIN2d-5 (way P1): the record is `{ since, alive, folders }`. After a "failed" ending that named its survivors, `alive` (exact pid and creation time) is stored and {@link retry} ends only those, with `endAlive`; the time
+ * reach-back `since` is not set from that failure, because it could end the person's own sandboxed commands that started hours later. Only a failure with no named survivor (the list itself failed) falls back to `since`.
+ * {@link retry} (called by the folder guard at the next code turn in a blocked folder) tries again until every call answers "ended".
  * Not Windows: nothing is done, nothing is remembered and no file is written.
  */
 export function createCodexLeftoverSettler(d) {
     const win = d.platform === "win32";
     const file = d.root ? path.join(d.root, "leftovers.json") : null;
-    let record = { since: null, folders: [] };
+    let record = { since: null, alive: [], folders: [] };
+    const sameAlive = (a, b) => a.pid === b.pid && a.created === b.created;
+    const mergeAlive = (more) => { for (const x of more)
+        if (!record.alive.some((y) => sameAlive(x, y)))
+            record.alive.push(x); };
     if (win && file) {
         try {
             const j = asRecord(JSON.parse(fs.readFileSync(file, "utf8")));
             const since = j?.since;
             const folders = j?.folders;
-            if (j && (since === null || typeof since === "number") && Array.isArray(folders))
-                record = { since: since, folders: folders.filter((f) => typeof f === "string") };
+            if (j && (since === null || typeof since === "number") && Array.isArray(folders)) {
+                record = { since: since, alive: [], folders: folders.filter((f) => typeof f === "string") };
+                // A file from before S-WIN2d-5 has no `alive`: it is read as empty. A bad item is dropped.
+                if (Array.isArray(j.alive))
+                    mergeAlive(j.alive.map(validCodexAlive).filter((x) => x !== null));
+            }
             else
                 throw new Error("not a record");
         }
@@ -18298,14 +18383,15 @@ export function createCodexLeftoverSettler(d) {
         }
         catch { /* kept in memory only */ }
     };
-    const clear = () => { const had = record.since !== null || record.folders.length > 0; record = { since: null, folders: [] }; if (had)
+    const empty = () => record.since === null && record.alive.length === 0;
+    const clear = () => { const had = record.since !== null || record.alive.length > 0 || record.folders.length > 0; record = { since: null, alive: [], folders: [] }; if (had)
         save(); };
     return {
         pending: () => record.folders.length,
         async settle(folder, startedAtMs) {
             const since = Math.min(startedAtMs, record.since ?? Infinity);
             const r = await d.end(since, d.running());
-            if (r === "skipped") {
+            if (r.answer === "skipped") {
                 if (win) {
                     if (!record.folders.includes(folder))
                         record.folders.push(folder);
@@ -18314,28 +18400,71 @@ export function createCodexLeftoverSettler(d) {
                 }
                 return [];
             }
-            if (r === "failed") {
+            if (r.answer === "failed") {
                 if (!record.folders.includes(folder))
                     record.folders.push(folder);
                 for (const f of record.folders)
                     d.block(f);
-                record.since = since;
+                if (r.alive.length > 0)
+                    mergeAlive(r.alive); // the exact survivors; `since` is NOT set from this failure (an overlap's own `since` is kept)
+                else
+                    record.since = since; // the list itself failed: no better target is known, so the time reach-back is all there is
                 save();
                 return [CODEX_LEFTOVERS_MSG];
+            }
+            // "ended": the ending reached back to record.since. Survivors stored by an earlier failure are ended by their exact pid and creation time.
+            record.since = null;
+            if (record.alive.length > 0) {
+                const r2 = await d.endAlive(record.alive);
+                if (r2.answer !== "ended") {
+                    record.alive = r2.alive.length > 0 ? r2.alive : record.alive;
+                    if (!record.folders.includes(folder))
+                        record.folders.push(folder);
+                    for (const f of record.folders)
+                        d.block(f);
+                    save();
+                    return [CODEX_LEFTOVERS_MSG];
+                }
             }
             clear();
             return [];
         },
         /** Called from the folder guard's `before()`, where the turn that is about to start is already counted in `running()`: that one is left out. */
         async retry() {
-            if (record.since === null)
+            if (empty())
                 return "none";
             if (d.running() - 1 > 0)
                 return "skipped";
-            const r = await d.end(record.since, 0);
-            if (r === "ended")
+            let ok = true;
+            if (record.alive.length > 0) {
+                const r = await d.endAlive(record.alive);
+                if (r.answer === "ended")
+                    record.alive = [];
+                else {
+                    ok = false;
+                    if (r.alive.length > 0)
+                        record.alive = r.alive;
+                }
+            }
+            if (record.since !== null) {
+                const r = await d.end(record.since, 0);
+                if (r.answer === "ended")
+                    record.since = null;
+                else {
+                    ok = false;
+                    // With named survivors the exact pairs replace the time reach-back; without them (the list failed) the reach-back stays.
+                    if (r.answer === "failed" && r.alive.length > 0) {
+                        mergeAlive(r.alive);
+                        record.since = null;
+                    }
+                }
+            }
+            if (ok) {
                 clear();
-            return r;
+                return "ended";
+            }
+            save();
+            return "failed";
         },
     };
 }
@@ -23007,6 +23136,7 @@ export function createBridge(opts = {}) {
     const codexLeftovers = createCodexLeftoverSettler({
         platform: process.platform, running: () => codexCodeRunning, block: (f) => codexGuardBlock(f, "leftovers"),
         end: (since, others) => endCodexTurnLeftovers({ platform: process.platform, startedAtMs: since, otherTurnsRunning: others, env: process.env, log }),
+        endAlive: (pids) => endCodexProcesses({ platform: process.platform, pids, env: process.env, log }),
         root: codexQuarantineRoot, log,
     });
     codexLeftoversRetry = () => codexLeftovers.retry();

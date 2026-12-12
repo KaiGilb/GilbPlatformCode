@@ -42,6 +42,7 @@ import {
   createBridge,
   createCodexFolderGuard,
   endCodexTurnLeftovers,
+  endCodexProcesses,
   createCodexLeftoverSettler,
   CODEX_LEFTOVERS_MSG,
   CODEX_LEFTOVERS_STILL_MSG,
@@ -915,16 +916,18 @@ describe("S-WIN2b: the README and the release note say what is true", () => {
 });
 
 // ---------------------------------------------------------------- S-WIN2c 4: what the turn left running
+/** S-WIN2d-5: the answer of an ending is `{ answer, alive }`. */
+const E = (answer, alive = []) => ({ answer, alive });
 describe("S-WIN2c 4: leftovers of a turn", () => {
   it("4a: only on Windows, only when no other code turn runs; it ends the sandbox users' processes created since this turn started, lists them again after a wait, and never touches another user's", async () => {
     const calls = [];
     const run = async (file, args) => { calls.push([file, args]); return "LEFT 0\r\n"; };
-    expect(await endCodexTurnLeftovers({ platform: "linux", startedAtMs: Date.now(), otherTurnsRunning: 0, run })).toBe("skipped");
-    expect(await endCodexTurnLeftovers({ platform: "darwin", startedAtMs: Date.now(), otherTurnsRunning: 0, run })).toBe("skipped");
-    expect(await endCodexTurnLeftovers({ platform: "win32", startedAtMs: Date.now(), otherTurnsRunning: 1, run })).toBe("skipped");
+    expect((await endCodexTurnLeftovers({ platform: "linux", startedAtMs: Date.now(), otherTurnsRunning: 0, run })).answer).toBe("skipped");
+    expect((await endCodexTurnLeftovers({ platform: "darwin", startedAtMs: Date.now(), otherTurnsRunning: 0, run })).answer).toBe("skipped");
+    expect((await endCodexTurnLeftovers({ platform: "win32", startedAtMs: Date.now(), otherTurnsRunning: 1, run })).answer).toBe("skipped");
     expect(calls).toHaveLength(0);
     const t0 = Date.parse("2026-12-12T10:00:00Z");
-    expect(await endCodexTurnLeftovers({ platform: "win32", startedAtMs: t0, otherTurnsRunning: 0, env: { SystemRoot: "C:\\Windows" }, run })).toBe("ended");
+    expect((await endCodexTurnLeftovers({ platform: "win32", startedAtMs: t0, otherTurnsRunning: 0, env: { SystemRoot: "C:\\Windows" }, run })).answer).toBe("ended");
     expect(calls).toHaveLength(1);
     expect(calls[0][0]).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
     const script = calls[0][1].join(" ");
@@ -939,8 +942,9 @@ describe("S-WIN2c 4: leftovers of a turn", () => {
   });
   it("4a: 'failed' unless the second list worked and is empty: a process still alive, no answer, a list that raises, a runner that throws", async () => {
     const log = [];
-    const go = (run) => endCodexTurnLeftovers({ platform: "win32", startedAtMs: 1, otherTurnsRunning: 0, run, log: (l) => log.push(l) });
-    expect(await go(async () => "LEFT 1")).toBe("failed");
+    const go = async (run) => (await endCodexTurnLeftovers({ platform: "win32", startedAtMs: 1, otherTurnsRunning: 0, run, log: (l) => log.push(l) })).answer;
+    expect(await go(async () => "LEFT 1")).toBe("failed"); // S-WIN2d-5: no ALIVE line for the one left: not trusted
+    expect(await go(async () => "ALIVE 5 6\nLEFT 1")).toBe("failed");
     expect(await go(async () => "LEFT 12\n")).toBe("failed");
     expect(await go(async () => "")).toBe("failed");
     expect(await go(async () => "garbage")).toBe("failed");
@@ -951,7 +955,7 @@ describe("S-WIN2c 4: leftovers of a turn", () => {
   });
   it("4a: the settler: a failed ending blocks the folder and says so; an overlapping turn is remembered and the last one ends them all (and blocks all when that fails)", async () => {
     const blocked = []; const ends = []; let running = 0; let answer = "ended";
-    const st = createCodexLeftoverSettler({ platform: "win32", running: () => running, block: (f) => blocked.push(f), end: async (since, others) => { ends.push([since, others]); return others > 0 ? "skipped" : answer; } });
+    const st = createCodexLeftoverSettler({ platform: "win32", running: () => running, block: (f) => blocked.push(f), end: async (since, others) => { ends.push([since, others]); return E(others > 0 ? "skipped" : answer); }, endAlive: async () => E("ended") });
     expect(await st.settle("/a", 100)).toEqual([]);
     expect(ends).toEqual([[100, 0]]); expect(blocked).toEqual([]);
     answer = "failed";
@@ -969,7 +973,7 @@ describe("S-WIN2c 4: leftovers of a turn", () => {
     answer = "ended"; running = 1; await st.settle("/c", 50); running = 0; ends.length = 0; blocked.length = 0;
     expect(await st.settle("/d", 400)).toEqual([]); expect(ends).toEqual([[50, 0]]); expect(blocked).toEqual([]);
     // not Windows: nothing remembered
-    const other = createCodexLeftoverSettler({ platform: "linux", running: () => 1, block: () => {}, end: async () => "skipped" });
+    const other = createCodexLeftoverSettler({ platform: "linux", running: () => 1, block: () => {}, end: async () => E("skipped"), endAlive: async () => E("ended") });
     expect(await other.settle("/x", 1)).toEqual([]); expect(other.pending()).toBe(0);
   });
   itNoWin("4a: guard.block marks the folder like a walk that could not finish: the next turn there is refused once, then runs", async () => {
@@ -1107,7 +1111,8 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
     settler = createCodexLeftoverSettler({
       platform: "win32", root, log: (l) => logs.push(l), running: () => st.running,
       block: (f) => guard.block(f, "leftovers"),
-      end: async (since, others) => { st.calls.push([since, others]); return others > 0 ? "skipped" : st.answer; },
+      end: async (since, others) => { st.calls.push([since, others]); return E(others > 0 ? "skipped" : st.answer, others > 0 || st.answer !== "failed" ? [] : (st.survivors ?? [])); },
+      endAlive: async (pids) => { st.aliveCalls = st.aliveCalls ?? []; st.aliveCalls.push(pids); const now = st.stillAlive ? st.stillAlive(pids) : []; return E(now.length ? "failed" : "ended", now); },
     });
     return { guard, settler, root };
   };
@@ -1152,7 +1157,7 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
   it("c: a new settler and guard on the same root read the record and the block and behave as in (a)", async () => {
     const { d, folder } = setup("w4c"); const st1 = mkSt("failed"); const r1 = rig(d, st1);
     await r1.settler.settle(folder, 1000);
-    expect(JSON.parse(fs.readFileSync(path.join(r1.root, "leftovers.json"), "utf8"))).toEqual({ since: 1000, folders: [folder] });
+    expect(JSON.parse(fs.readFileSync(path.join(r1.root, "leftovers.json"), "utf8"))).toEqual({ since: 1000, alive: [], folders: [folder] });
     if (process.platform !== "win32") expect(fs.statSync(path.join(r1.root, "leftovers.json")).mode & 0o777).toBe(0o600);
     const st2 = mkSt("failed"); st2.running = 1; const r2 = rig(d, st2);
     expect(r2.settler.pending()).toBe(1);
@@ -1161,7 +1166,7 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
     st2.answer = "ended";
     expect(bare(await r2.guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
     expect((await r2.guard.before(folder, baseOf(d, folder))).ok).toBe(true);
-    expect(JSON.parse(fs.readFileSync(path.join(r2.root, "leftovers.json"), "utf8"))).toEqual({ since: null, folders: [] });
+    expect(JSON.parse(fs.readFileSync(path.join(r2.root, "leftovers.json"), "utf8"))).toEqual({ since: null, alive: [], folders: [] });
     await removeTestDir(d);
   });
 
@@ -1188,12 +1193,12 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
   it("f: not Windows: end is never remembered, retry says none, no leftovers.json is written", async () => {
     const d = tmpDir("w4f"); const root = path.join(d, "q"); const calls = [];
     for (const platform of ["linux", "darwin"]) {
-      const st = createCodexLeftoverSettler({ platform, root, running: () => 1, block: () => {}, end: async (s, o) => { calls.push([s, o]); return "skipped"; } });
+      const st = createCodexLeftoverSettler({ platform, root, running: () => 1, block: () => {}, end: async (s, o) => { calls.push([s, o]); return E("skipped"); }, endAlive: async () => E("ended") });
       expect(await st.settle("/x", 1)).toEqual([]);
       expect(st.pending()).toBe(0);
       expect(await st.retry()).toBe("none");
     }
-    const failing = createCodexLeftoverSettler({ platform: "linux", root, running: () => 0, block: () => {}, end: async () => "failed" });
+    const failing = createCodexLeftoverSettler({ platform: "linux", root, running: () => 0, block: () => {}, end: async () => E("failed", [{ pid: 4, created: "5" }]), endAlive: async () => E("ended") });
     await failing.settle("/x", 1);
     expect(fs.existsSync(path.join(root, "leftovers.json"))).toBe(false);
     await removeTestDir(d);
@@ -1202,13 +1207,210 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
   it("g: a corrupt leftovers.json is read as empty and logged once; a missing one is not logged", async () => {
     const d = tmpDir("w4g"); const root = path.join(d, "q"); fs.mkdirSync(root, { recursive: true });
     const logs = [];
-    createCodexLeftoverSettler({ platform: "win32", root, log: (l) => logs.push(l), running: () => 0, block: () => {}, end: async () => "ended" });
+    createCodexLeftoverSettler({ platform: "win32", root, log: (l) => logs.push(l), running: () => 0, block: () => {}, end: async () => E("ended"), endAlive: async () => E("ended") });
     expect(logs).toEqual([]);
     fs.writeFileSync(path.join(root, "leftovers.json"), "{not json");
-    const st = createCodexLeftoverSettler({ platform: "win32", root, log: (l) => logs.push(l), running: () => 0, block: () => {}, end: async () => "ended" });
+    const st = createCodexLeftoverSettler({ platform: "win32", root, log: (l) => logs.push(l), running: () => 0, block: () => {}, end: async () => E("ended"), endAlive: async () => E("ended") });
     expect(st.pending()).toBe(0);
     expect(await st.retry()).toBe("none");
     expect(logs).toHaveLength(1);
+    await removeTestDir(d);
+  });
+});
+
+describe("S-WIN2d-5: a retry ends only the processes that were left", () => {
+  const P = process.platform === "win32" ? "win32" : "linux";
+  const A = { pid: 4242, created: "639000000000000001" };
+  const B = { pid: 777, created: "639000000000000002" };
+  const baseOf = (d, folder) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")] });
+  const bare = (r) => (r.ok ? r : { ok: false, error: r.error.split("\n\n")[0] });
+  const setup = (name) => { const d = tmpDir(name); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt")); return { d, folder }; };
+  /** One guard and one settler on one root; `st` scripts the answers and records the calls of `end` and `endAlive`. */
+  const rig = (d, st, logs = []) => {
+    const root = path.join(d, "q");
+    let settler = null;
+    const guard = createCodexFolderGuard({ platform: P, quarantineRoot: root, log: () => {}, leftovers: () => (settler ? settler.retry() : Promise.resolve("none")), profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }) });
+    settler = createCodexLeftoverSettler({
+      platform: "win32", root, log: (l) => logs.push(l), running: () => st.running, block: (f) => guard.block(f, "leftovers"),
+      end: async (since, others) => { st.ends.push([since, others]); return others > 0 ? E("skipped") : st.endAnswer(); },
+      endAlive: async (pids) => { st.aliveCalls.push(pids.map((p) => ({ ...p }))); return st.aliveAnswer(pids); },
+    });
+    return { guard, settler, root };
+  };
+  const mkSt = () => ({ running: 0, ends: [], aliveCalls: [], gone: new Set(), endAnswer: () => E("failed", [A, B]),
+    aliveAnswer(pids) { const left = pids.filter((p) => !this.gone.has(p.pid)); return E(left.length ? "failed" : "ended", left); } });
+
+  it("a: endCodexTurnLeftovers parses ALIVE lines and LEFT n; a count mismatch is 'failed' with alive []; garbage lines are ignored", async () => {
+    const log = [];
+    const go = (out) => endCodexTurnLeftovers({ platform: "win32", startedAtMs: 1, otherTurnsRunning: 0, run: async () => out, log: (l) => log.push(l) });
+    expect(await go("ALIVE 4242 639000000000000001\r\nALIVE 777 639000000000000002\r\nLEFT 2\r\n")).toEqual({ answer: "failed", alive: [A, B] });
+    expect(await go("noise\nALIVE x 5\nALIVE 12 3 4\nALIVE 9 8 x\nALIVE 4242 639000000000000001\nLEFT 1")).toEqual({ answer: "failed", alive: [A] });
+    expect(await go("LEFT 0")).toEqual({ answer: "ended", alive: [] });
+    expect(await go("ALIVE 4242 639000000000000001\nLEFT 2")).toEqual({ answer: "failed", alive: [] }); // fewer lines than the count
+    expect(await go("ALIVE 4242 639000000000000001\nALIVE 777 639000000000000002\nLEFT 1")).toEqual({ answer: "failed", alive: [] }); // more lines than the count
+    expect(await go("ALIVE 4242 639000000000000001\nLEFT 1\ntrailing")).toEqual({ answer: "failed", alive: [] }); // LEFT is not the last line
+    expect(await go("")).toEqual({ answer: "failed", alive: [] });
+    expect(await endCodexTurnLeftovers({ platform: "win32", startedAtMs: 1, otherTurnsRunning: 0, run: async () => { throw new Error("denied"); } })).toEqual({ answer: "failed", alive: [] });
+    expect(await endCodexTurnLeftovers({ platform: "linux", startedAtMs: 1, otherTurnsRunning: 0, run: async () => "x" })).toEqual({ answer: "skipped", alive: [] });
+    expect(log.join(" ")).toContain("does not match its own count");
+    // the script prints the survivors before the count
+    let script = "";
+    await endCodexTurnLeftovers({ platform: "win32", startedAtMs: 1, otherTurnsRunning: 0, run: async (f, a) => { script = a.at(-1); return "LEFT 0"; } });
+    expect(script).toContain('Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks)');
+    expect(script.indexOf("ALIVE ")).toBeLessThan(script.lastIndexOf('Write-Output ("LEFT "'));
+  });
+
+  it("b: endCodexProcesses builds its script from integers only; a bad pid like 1;calc is dropped and logged; the owner and the creation time are checked", async () => {
+    const log = []; const calls = [];
+    const run = async (file, args) => { calls.push([file, args]); return "LEFT 0\r\n"; };
+    const r = await endCodexProcesses({ platform: "win32", pids: [A, { pid: "1;calc", created: "5" }, { pid: 5, created: "1;calc" }, { pid: 6, created: "1".repeat(21) }, { pid: -3, created: "5" }, { pid: 1.5, created: "5" }, B, A], env: { SystemRoot: "C:\\Windows" }, run, log: (l) => log.push(l) });
+    expect(r).toEqual({ answer: "ended", alive: [] });
+    expect(calls).toHaveLength(1);
+    expect(calls[0][0]).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    const script = calls[0][1].at(-1);
+    expect(script).not.toContain("calc");
+    expect(script).toContain("[pscustomobject]@{P=4242;T='639000000000000001'}, [pscustomobject]@{P=777;T='639000000000000002'}"); // each pair once, nothing else
+    expect(script.match(/P=\d+;T='\d+'/g)).toHaveLength(2);
+    expect(script).toContain("-like 'CodexSandbox*'");
+    expect(script).toContain("Ticks.ToString() -eq $w.T");
+    expect(script).toContain("Stop-Process -Id");
+    expect(script).toContain("Start-Sleep -Milliseconds 2000");
+    expect(script).not.toMatch(/SilentlyContinue|taskkill|CreationDate -ge/);
+    expect(log.filter((l) => l.includes("was dropped"))).toHaveLength(5);
+    // not Windows: nothing runs; nothing valid: nothing runs
+    calls.length = 0;
+    expect(await endCodexProcesses({ platform: "linux", pids: [A], run })).toEqual({ answer: "skipped", alive: [] });
+    expect(await endCodexProcesses({ platform: "win32", pids: [{ pid: "x", created: "1" }], run })).toEqual({ answer: "ended", alive: [] });
+    expect(calls).toHaveLength(0);
+    // the answers: a survivor, no answer, a throw
+    expect(await endCodexProcesses({ platform: "win32", pids: [A, B], run: async () => "ALIVE 777 639000000000000002\nLEFT 1" })).toEqual({ answer: "failed", alive: [B] });
+    expect(await endCodexProcesses({ platform: "win32", pids: [A, B], run: async () => "ALIVE 1 2\nLEFT 1" })).toEqual({ answer: "failed", alive: [A, B] }); // a line for a process nobody asked about is not trusted
+    expect(await endCodexProcesses({ platform: "win32", pids: [A, B], run: async () => "garbage" })).toEqual({ answer: "failed", alive: [A, B] });
+    expect(await endCodexProcesses({ platform: "win32", pids: [A, B], run: async () => { throw new Error("denied"); } })).toEqual({ answer: "failed", alive: [A, B] });
+  });
+
+  it("c: a failed settle with two survivors stores them; retry() ends exactly those two and never the time-based end; the folder stays refused while one is alive; ended, then PENDING once, then it runs", async () => {
+    const { d, folder } = setup("w5c"); const st = mkSt(); const { guard, settler, root } = rig(d, st);
+    expect(await settler.settle(folder, 1000)).toEqual([CODEX_LEFTOVERS_MSG]);
+    expect(guard.blocked(folder)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8"))).toEqual({ since: null, alive: [A, B], folders: [folder] }); // no `since` from this failure
+    st.ends.length = 0; st.running = 1;
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(st.aliveCalls).toEqual([[A, B]]);
+    expect(st.ends).toEqual([]); // the time-based end is not called
+    st.gone.add(4242); // one of the two is gone
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(st.aliveCalls.at(-1)).toEqual([A, B]);
+    expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8")).alive).toEqual([B]);
+    expect(guard.blocked(folder)).toBe(true);
+    st.gone.add(777);
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    expect(st.aliveCalls.at(-1)).toEqual([B]);
+    expect(st.ends).toEqual([]);
+    expect(guard.blocked(folder)).toBe(false);
+    expect((await guard.before(folder, baseOf(d, folder))).ok).toBe(true);
+    expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8"))).toEqual({ since: null, alive: [], folders: [] });
+    expect(st.aliveCalls).toHaveLength(3);
+    // a survivor already stored is not stored twice
+    const st2 = mkSt(); const r2 = rig(tmpDir("w5c2"), st2);
+    await r2.settler.settle("/x", 1); await r2.settler.settle("/y", 2);
+    expect(JSON.parse(fs.readFileSync(path.join(r2.root, "leftovers.json"), "utf8")).alive).toEqual([A, B]);
+    await removeTestDir(d);
+  });
+
+  it("c2: a later settle that ends cleanly also ends the stored survivors, and keeps the block when they are still alive", async () => {
+    const { d, folder } = setup("w5c3"); const st = mkSt(); const { guard, settler } = rig(d, st);
+    await settler.settle(folder, 1000);
+    st.endAnswer = () => E("ended");
+    expect(await settler.settle(folder, 5000)).toEqual([CODEX_LEFTOVERS_MSG]); // B and A are still alive
+    expect(guard.blocked(folder)).toBe(true);
+    expect(settler.pending()).toBe(1);
+    st.gone.add(4242); st.gone.add(777);
+    expect(await settler.settle(folder, 6000)).toEqual([]);
+    expect(settler.pending()).toBe(0);
+    expect(guard.blocked(folder)).toBe(true); // the guard's own block stays until its next check; the settler's record is clear
+    await removeTestDir(d);
+  });
+
+  it("d: a failed settle with an empty alive (the list itself failed) falls back to since; retry() calls end(since, 0) and no endAlive", async () => {
+    const { d, folder } = setup("w5d"); const st = mkSt(); st.endAnswer = () => E("failed", []); const { guard, settler, root } = rig(d, st);
+    expect(await settler.settle(folder, 1000)).toEqual([CODEX_LEFTOVERS_MSG]);
+    expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8"))).toEqual({ since: 1000, alive: [], folders: [folder] });
+    st.ends.length = 0; st.running = 1;
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(st.ends).toEqual([[1000, 0]]);
+    expect(st.aliveCalls).toEqual([]);
+    // the retry names survivors this time: the exact pairs replace the reach-back
+    st.endAnswer = () => E("failed", [A]);
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8"))).toEqual({ since: null, alive: [A], folders: [folder] });
+    st.ends.length = 0; st.gone.add(4242);
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    expect(st.ends).toEqual([]);
+    await removeTestDir(d);
+  });
+
+  it("d2: an overlap's since is kept when a failure names survivors; retry ends the survivors and then reaches back from that since", async () => {
+    const { d, folder } = setup("w5d2"); const st = mkSt(); const { settler, root } = rig(d, st);
+    st.running = 1; await settler.settle(folder, 700); // skipped: remembered with since 700
+    st.running = 0;
+    expect(await settler.settle(folder, 900)).toEqual([CODEX_LEFTOVERS_MSG]);
+    expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8"))).toEqual({ since: 700, alive: [A, B], folders: [folder] });
+    st.ends.length = 0; st.running = 1; st.endAnswer = () => E("ended"); st.gone.add(4242); st.gone.add(777);
+    expect(await settler.retry()).toBe("ended");
+    expect(st.aliveCalls.at(-1)).toEqual([A, B]);
+    expect(st.ends).toEqual([[700, 0]]);
+    await removeTestDir(d);
+  });
+
+  it("e: restart: a new settler on the same root reads alive and since", async () => {
+    const { d, folder } = setup("w5e"); const st1 = mkSt(); st1.endAnswer = () => E("failed", [A]); const r1 = rig(d, st1);
+    st1.running = 1; await r1.settler.settle("/other", 300); st1.running = 0;
+    await r1.settler.settle(folder, 1000);
+    const st2 = mkSt(); st2.running = 1; const r2 = rig(d, st2);
+    expect(r2.settler.pending()).toBe(2);
+    st2.endAnswer = () => E("ended");
+    st2.gone.add(4242);
+    expect(await r2.settler.retry()).toBe("ended");
+    expect(st2.aliveCalls).toEqual([[A]]);
+    expect(st2.ends).toEqual([[300, 0]]);
+    expect(JSON.parse(fs.readFileSync(path.join(r2.root, "leftovers.json"), "utf8"))).toEqual({ since: null, alive: [], folders: [] });
+    await removeTestDir(d);
+  });
+
+  it("f: an old leftovers.json without alive is read as alive []; bad items are dropped, good ones kept", async () => {
+    const d = tmpDir("w5f"); const root = path.join(d, "q"); fs.mkdirSync(root, { recursive: true });
+    const mk = () => { const st = mkSt(); st.running = 1; return { st, ...rig(d, st) }; };
+    fs.writeFileSync(path.join(root, "leftovers.json"), JSON.stringify({ since: 500, folders: ["/a"] }));
+    const old = mk();
+    expect(old.settler.pending()).toBe(1);
+    expect(await old.settler.retry()).toBe("failed"); // end(500, 0) answers failed with A and B here
+    expect(old.st.aliveCalls).toEqual([]);
+    expect(old.st.ends).toEqual([[500, 0]]);
+    fs.writeFileSync(path.join(root, "leftovers.json"), JSON.stringify({ since: null, folders: ["/a"], alive: [A, { pid: "1;calc", created: "5" }, { pid: 3, created: "x" }, null, 7, { pid: 5 }, { pid: 0, created: "1" }, { pid: 9, created: "1".repeat(21) }, B] }));
+    const bad = mk(); bad.st.gone.add(4242); bad.st.gone.add(777);
+    expect(await bad.settler.retry()).toBe("ended");
+    expect(bad.st.aliveCalls).toEqual([[A, B]]);
+    fs.writeFileSync(path.join(root, "leftovers.json"), JSON.stringify({ since: null, folders: ["/a"], alive: "nope" }));
+    const none = mk();
+    expect(await none.settler.retry()).toBe("none");
+    await removeTestDir(d);
+  });
+
+  it("g: not Windows: nothing is written, nothing is called", async () => {
+    const d = tmpDir("w5g"); const root = path.join(d, "q"); const calls = [];
+    for (const platform of ["linux", "darwin"]) {
+      const st = createCodexLeftoverSettler({ platform, root, running: () => 1, block: () => calls.push("block"), end: async () => { calls.push("end"); return E("skipped"); }, endAlive: async () => { calls.push("alive"); return E("failed", [A]); } });
+      await st.settle("/x", 1);
+      expect(st.pending()).toBe(0);
+      expect(await st.retry()).toBe("none");
+      const failing = createCodexLeftoverSettler({ platform, root, running: () => 0, block: () => {}, end: async () => E("failed", [A]), endAlive: async () => { calls.push("alive"); return E("failed", [A]); } });
+      await failing.settle("/x", 1);
+    }
+    expect(calls.filter((c) => c === "alive")).toEqual([]);
+    expect(fs.existsSync(path.join(root, "leftovers.json"))).toBe(false);
+    expect(await endCodexProcesses({ platform: "darwin", pids: [A], run: async () => { calls.push("run"); return "LEFT 0"; } })).toEqual({ answer: "skipped", alive: [] });
+    expect(calls).not.toContain("run");
     await removeTestDir(d);
   });
 });
