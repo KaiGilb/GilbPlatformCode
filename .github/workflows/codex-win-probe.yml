@@ -1,0 +1,65 @@
+# WIN1 MEASURING TOOL: this workflow and units/claude-code-bridge/probe-win/ live only on branch kaizen/codex-win-measure and are NEVER landed on main. It changes no product.
+# It runs real Codex (no sign-in, a local fake model provider) on GitHub's Windows and Linux machines and writes down what Codex's sandbox does there.
+name: codex-win-probe
+
+on:
+  push:
+    branches: [kaizen/codex-win-measure]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: windows-latest, os: windows-latest, userns: "no" }
+          - { label: windows-2022, os: windows-2022, userns: "no" }
+          - { label: ubuntu-latest, os: ubuntu-latest, userns: "no" }
+          - { label: ubuntu-latest-userns-open, os: ubuntu-latest, userns: "yes" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Open unprivileged user namespaces (Linux variant only)
+        if: matrix.userns == 'yes'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build the bridge (as units.yml does)
+        working-directory: units/claude-code-bridge
+        run: |
+          npm ci
+          npm run build:bridge
+          git status --short
+      - name: Install real Codex 0.174.0 and 0.177.1 (npm only)
+        shell: bash
+        run: |
+          for v in 0.174.0 0.177.1; do
+            mkdir -p "$RUNNER_TEMP/codex-$v"
+            (cd "$RUNNER_TEMP/codex-$v" && npm init -y >/dev/null && npm i "@openai/codex@$v" --no-audit --no-fund)
+          done
+      - name: Probe
+        shell: bash
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/results/${{ matrix.label }}"
+          for v in 0.174.0 0.177.1; do
+            node units/claude-code-bridge/probe-win/probe.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --out "$RUNNER_TEMP/results/${{ matrix.label }}/$v" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/probe-$v.log" || true
+          done
+      - name: Summarize
+        if: always()
+        shell: bash
+        run: node units/claude-code-bridge/probe-win/summarize.mjs "$RUNNER_TEMP/results/${{ matrix.label }}" "$RUNNER_TEMP/results/${{ matrix.label }}/summary.md" || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win1-${{ matrix.label }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
