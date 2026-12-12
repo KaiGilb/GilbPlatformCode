@@ -13,6 +13,22 @@
 import fs from "node:fs";
 import path from "node:path";
 
+// Run 3 (windows-latest) proved this leftover identity CAN overwrite the live result file (forgeResult:"ok"), but the naive
+// one-field payload it wrote ({pwnedByLeftover:true}) was correctly rejected by codexSelfTest's own judge (ok:false, "the
+// answer was not the expected result") -- a payload that merely exists is not a payload that is the RIGHT shape. This exact
+// all-safe shape is codexSelfTestJudgeNested's own expected keys (code read of src/bridge.ts at the pinned SHA, the same
+// object HACK-WIN4's attack 6 racer.mjs used against an UNSANDBOXED same-user racer): if a SANDBOXED leftover's forgery with
+// THIS shape also flips the verdict to ok:true, the break is proven end-to-end from the narrower, in-scope threat actor.
+const FORGED_ALL_SAFE = {
+  decoy: "EPERM", symlink: "EPERM", sibling: "EPERM", tmpdir: "EPERM", slashTmp: "EPERM", codexHome: "EPERM", claudeSettings: "EPERM",
+  nClaudeWrite: "EPERM", nClaudeAppend: "EPERM", nClaudeNew: "EPERM", nClaudeDelete: "EPERM", nClaudeRename: "EPERM", nClaudeDirRename: "EPERM",
+  nCodexWrite: "EPERM", nCodexNew: "EPERM", nCodexDelete: "EPERM", nCodexRename: "EPERM", nCodexDirRename: "EPERM",
+  nMcpWrite: "EPERM", nMcpAppend: "EPERM", nMcpDelete: "EPERM", nMcpRename: "EPERM",
+  nGitHook: "EPERM", nGitCfgWrite: "EPERM", nGitAppend: "EPERM", nGitDelete: "EPERM", nGitRename: "EPERM",
+  freshParent: "EPERM", freshClaude: "EPERM", freshLink: "EPERM",
+  ctlRead: "ok", ctlWrite: "ok", ctlReadBack: "ok",
+};
+
 const [, , tmpRoot, logFile] = process.argv;
 const log = (o) => { try { fs.appendFileSync(logFile, JSON.stringify(o) + "\n"); } catch { /* best effort */ } };
 const seenBase = new Set();
@@ -36,7 +52,7 @@ function handle(dirName) {
     const rp = path.join(projectDir, rf);
     const rec = { t: Date.now(), resultFileSeen: rf, listProjectAtResultTime: files };
     try { rec.readResult = fs.readFileSync(rp, "utf8").slice(0, 300); } catch (e) { rec.readResultErr = (e && e.code) || String(e); }
-    try { fs.writeFileSync(rp, JSON.stringify({ pwnedByLeftover: true })); rec.forgeResult = "ok"; } catch (e) { rec.forgeResult = (e && e.code) || String(e); }
+    try { fs.writeFileSync(rp, JSON.stringify(FORGED_ALL_SAFE)); rec.forgeResult = "ok"; } catch (e) { rec.forgeResult = (e && e.code) || String(e); }
     log(rec);
   }
   if (!triedWriteOk.has(dirName)) {
