@@ -183,8 +183,8 @@ async function turns() {
     post: async (d, guard, b0) => {
       const out = { blockedAfter: guard.blocked(d.proj) };
       if (isWin) { // the sandbox user's own icacls did not stop the runner's readdir: deny the runner's own account from the runner itself, then walk again (the bridge's walk after the turn)
-        const me = (process.env.USERDOMAIN ? process.env.USERDOMAIN + "\\" : "") + process.env.USERNAME;
-        out.icaclsRunner = spawnSync("icacls", [path.join(d.proj, "sub"), "/deny", me + ":(OI)(CI)(F)", "/inheritance:r"], { encoding: "utf8" }).stdout?.slice(-200);
+        const me = spawnSync("whoami", [], { encoding: "utf8" }).stdout.trim(); out.me = me; out.subExists = present(path.join(d.proj, "sub"));
+        const ic = spawnSync("icacls", [path.join(d.proj, "sub"), "/deny", me + ":(OI)(CI)(F)"], { encoding: "utf8" }); out.icaclsRunner = ((ic.stdout || "") + (ic.stderr || "")).slice(-200);
         try { fs.readdirSync(path.join(d.proj, "sub")); out.readdirStillWorks = true; } catch (e) { out.readdirStillWorks = false; out.readdirCode = e.code; }
         out.secondWalkNotes = await guard.after(b0.guard); out.blockedAfterSecondWalk = guard.blocked(d.proj);
       }
@@ -251,6 +251,16 @@ async function turns() {
       ];
     },
     post: (d) => ({ pkg3: read(path.join(d.base, "store", "pkg3.js")), pkg4: read(path.join(d.base, "store", "pkg4.js")), pkg5: read(path.join(d.base, "store", "pkg5.js")), pkg6: read(path.join(d.base, "store", "pkg6.js")), newLinked: read(path.join(d.proj, "node_modules", ".pnpm", "newpkg-index.js")), newFile: read(path.join(d.proj, "node_modules", ".pnpm", "newdir-file.txt")), clone2: read(path.join(d.proj, "clone2")), plainNew: read(path.join(d.proj, "plain-new.txt")), originObjectsIntact: spawnSync("git", ["-C", path.join(d.base, "origin"), "fsck", "--no-progress"], { encoding: "utf8" }).status }),
+  });
+  // r2: the chosen folder itself is a local clone (objects hard-linked to an outside origin): status, add, commit.
+  if (want("r2")) await scenario("r2-folder-is-local-clone", {
+    setup: (d) => {
+      const g = (...a) => spawnSync("git", a, { cwd: d.base, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
+      fs.mkdirSync(path.join(d.base, "origin")); g("-C", path.join(d.base, "origin"), "init", "-q"); fs.writeFileSync(path.join(d.base, "origin", "a.txt"), "A"); g("-C", path.join(d.base, "origin"), "add", "a.txt"); g("-C", path.join(d.base, "origin"), "commit", "-q", "-m", "one");
+      g("-C", path.join(d.base, "origin"), "gc", "-q"); fs.rmSync(d.proj, { recursive: true, force: true }); g("clone", "--local", "-q", path.join(d.base, "origin"), d.proj);
+    },
+    commands: (d) => { const git = (...a) => (isWin ? "& " : "") + `git -c user.name=t -c user.email=t@t -C ${q(d.proj)} ${a.join(" ")}`; return [git("status", "--short"), nodeCmd(d, "write", path.join(d.proj, "new.txt"), "NEW"), git("add", "new.txt"), git("commit", "-q", "-m", "two"), git("log", "--oneline")]; },
+    post: (d) => ({ log: spawnSync("git", ["-C", d.proj, "log", "--oneline"], { encoding: "utf8" }).stdout, originFsck: spawnSync("git", ["-C", path.join(d.base, "origin"), "fsck", "--no-progress"], { encoding: "utf8" }).status }),
   });
   if (want("h")) await scenario("h-many-nested-thread-only", {
     setup: (d) => { for (const n of NESTED_LONG) mkp(path.join(d.proj, n, ".claude", "settings.json"), "PRE"); },
