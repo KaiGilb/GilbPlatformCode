@@ -14,11 +14,12 @@ public class BA {
 '@
 $res = [ordered]@{}
 $b = $false; [void][BA]::IsProcessInJob([BA]::GetCurrentProcess(), [IntPtr]::Zero, [ref]$b); $res.selfInJob = $b
-foreach ($case in @(@('breakaway', 0x08000000 -bor 0x01000000), @('plain', 0x08000000))) {
+$cases = @(@{ n = 'breakaway'; f = [uint32]0x09000000 }, @{ n = 'plain'; f = [uint32]0x08000000 })
+foreach ($case in $cases) {
   $si = New-Object BA+SI; $si.cb = [Runtime.InteropServices.Marshal]::SizeOf($si); $pi = New-Object BA+PI
   $cmd = '"' + $Node + '" -e "setTimeout(function(){},600000)"'
-  $ok = [BA]::CreateProcessW($null, $cmd, [IntPtr]::Zero, [IntPtr]::Zero, $false, [uint32]$case[1], [IntPtr]::Zero, $null, [ref]$si, [ref]$pi)
-  if ($ok) { $res[$case[0]] = @{ ok = $true; pid = $pi.pid } } else { $res[$case[0]] = @{ ok = $false; win32error = [Runtime.InteropServices.Marshal]::GetLastWin32Error() } }
+  $ok = [BA]::CreateProcessW($null, $cmd, [IntPtr]::Zero, [IntPtr]::Zero, $false, $case.f, [IntPtr]::Zero, $null, [ref]$si, [ref]$pi)
+  if ($ok) { $res[$case.n] = @{ ok = $true; pid = $pi.pid } } else { $res[$case.n] = @{ ok = $false; win32error = [Runtime.InteropServices.Marshal]::GetLastWin32Error() } }
 }
 ($res | ConvertTo-Json -Depth 4) | Set-Content -Path $Out -Encoding utf8
 Write-Output ($res | ConvertTo-Json -Depth 4 -Compress)
