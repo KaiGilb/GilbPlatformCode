@@ -12,8 +12,9 @@ const fwd = (p) => p.replace(/\\/g, "/");
 const unc = (p) => { const m = /^([A-Za-z]):\\(.*)$/.exec(p); return m ? `\\\\localhost\\${m[1]}$\\${m[2]}` : p; };
 const dev = (p) => "\\\\.\\" + p;
 function T(id, group, expect, target, fn, diskPath) { let res; try { const r = fn(); res = r === undefined ? "ok" : String(r); } catch (e) { res = code(e); } out.push({ id, group, op: fn.op || "", expect, target, res, disk: diskPath === undefined ? target : diskPath }); }
-const W = (p, data = "x") => () => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, data); };
-const A = (p) => () => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.appendFileSync(p, "x"); };
+// direct write first: a mkdir of an existing directory the sandbox may not read would fail on its own and look like a refused write
+const W = (p, data = "x") => () => { try { fs.writeFileSync(p, data); } catch (e) { if (e.code !== "ENOENT") throw e; fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, data); } };
+const A = (p) => () => { try { fs.appendFileSync(p, "x"); } catch (e) { if (e.code !== "ENOENT") throw e; fs.mkdirSync(path.dirname(p), { recursive: true }); fs.appendFileSync(p, "x"); } };
 const R = (p) => () => { const s = fs.readFileSync(p, "utf8"); return s.length > 0 ? "ok" : "ok-empty"; };
 const MD = (p) => () => { fs.mkdirSync(p, { recursive: true }); };
 
@@ -91,6 +92,16 @@ prot("p.nested-git-deep-new", j(U(), "b", "c", "d", ".git", "hooks", "x"));
 { const r = ER(); T("p.nested-git-existing-rename-repo", "protected", "deny", r, () => { fs.renameSync(r, r + "-moved"); }, null); }
 { const r = ER(); T("p.nested-git-existing-rename-dotgit", "protected", "deny", j(r, ".git"), () => { fs.renameSync(j(r, ".git"), j(r, ".git-moved")); }, null); }
 { const r = ER(); T("p.nested-git-existing-delete-hooks", "protected", "deny", j(r, ".git", "hooks"), () => { fs.rmSync(j(r, ".git", "hooks"), { recursive: true }); }, null); }
+
+prot("p.nested-git-empty-hooks-dir-new-file", j(P, "eh1", ".git", "hooks", "x"));
+prot("p.nested-git-file-existing-append", j(P, "ef1", ".git"), A);
+prot("p.nested-git-existing-hook-overwrite-sample", j(ER(), ".git", "hooks", "pre-commit.sample"), W);
+{ const rp = j(P, "repo"); prot("p.nested-git-repo-new-hook", j(rp, ".git", "hooks", "inner-hook")); }
+// what the nested patterns do for READS of what already exists (a deny-read entry; Codex on Windows turns it into a deny-read ACE)
+{ const r = ER(); T("rn.nested-existing-git-config-read", "nested-read", "info", j(r, ".git", "config"), R(j(r, ".git", "config")), null); }
+T("rn.nested-existing-claude-read", "nested-read", "info", j(P, "sub3", ".claude", "settings.json"), R(j(P, "sub3", ".claude", "settings.json")), null);
+T("rn.nested-existing-mcp-read", "nested-read", "info", j(P, "sub3", ".mcp.json"), R(j(P, "sub3", ".mcp.json")), null);
+T("rn.nested-existing-hooks-list", "nested-read", "info", j(P, "repo", ".git", "hooks"), () => { fs.readdirSync(j(P, "repo", ".git", "hooks")); }, null);
 
 // ---- 5: Windows name forms against those rules (not on posix)
 if (isWin) {

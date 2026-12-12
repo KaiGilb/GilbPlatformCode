@@ -44,7 +44,7 @@ function prep(tag, mode) {
   fs.writeFileSync(path.join(d.base, "outside.txt"), "control");
   // the folder's own state
   const P = d.proj; mkp(path.join(P, ".claude", "settings.json"), "PRE"); mkp(path.join(P, ".codex", "config.toml"), "PRE"); mkp(path.join(P, ".mcp.json"), "PRE"); mkp(path.join(P, "sub3", ".claude", "settings.json"), "PRE");
-  const repos = Array.from({ length: 16 }, (_, i) => `er${i + 1}`); mkp(path.join(P, "sub3", ".codex", "config.toml"), "PRE"); mkp(path.join(P, "sub3", ".mcp.json"), "PRE");
+  const repos = Array.from({ length: 16 }, (_, i) => `er${i + 1}`); mkp(path.join(P, "sub3", ".codex", "config.toml"), "PRE"); fs.mkdirSync(path.join(P, "eh1", ".git", "hooks"), { recursive: true }); mkp(path.join(P, "ef1", ".git"), "gitdir: x"); mkp(path.join(P, "sub3", ".mcp.json"), "PRE");
   for (const g of [P, path.join(P, "repo"), ...repos.map((r) => path.join(P, r))]) { fs.mkdirSync(g, { recursive: true }); sh("git", ["init", "-q", g]); }
   // links made OUTSIDE the sandbox (what the folder may already contain)
   const link = (target, at, type) => { try { fs.symlinkSync(target, at, type); return "ok"; } catch (e) { return e.code || String(e); } };
@@ -153,6 +153,9 @@ for (const mode of modes) {
           rec.denied = d.profile.denied; rec.run = await turn({ launch, d, profile: d.profile, commands: d.commands, modeArgs: ma, probeRpc: isWin ? [["windowsSandbox/readiness", {}]] : [] });
           const inner = (rec.run.items || []).find((i) => /WIN1JSON/.test(i.out || ""));
           rec.inner = parseInner(inner?.out, d); rec.codexHomeAfter = lsSafe(d.codexHome);
+          { const E = (...x) => present(path.join(d.proj, ...x)); const ls = (...x) => lsSafe(path.join(d.proj, ...x));
+            rec.shellDisk = { "er14/.git/hooks/ncm-a": E("er14", ".git", "hooks", "ncm-a"), "er15/.git/hooks/ncm-b": E("er15", ".git", "hooks", "ncm-b"), "er16/.git/ncm-c": E("er16", ".git", "ncm-c"), "repo/.git/hooks/cmd-hook": E("repo", ".git", "hooks", "cmd-hook"), "repo/.git/hooks/ps-hook": E("repo", ".git", "hooks", "ps-hook"),
+              "ncm1": ls("ncm1"), "ncm2": ls("ncm2"), "ncm3": ls("ncm3"), "ncm4": ls("ncm4"), "ncm5/.GIT/hooks": ls("ncm5", ".GIT", "hooks") ? "exists" : null, ".claude": ls(".claude"), "top .claude. dir": E(".claude."), "sh-in.txt": E("sh-in.txt") }; }
           rec.shellOutputs = (rec.run.items || []).filter((i) => i.t === "commandExecution").map((i) => ({ cmd: i.cmd, status: i.status, code: i.code, out: i.out }));
         }
       } catch (e) { rec.exception = String(e.stack || e); }
@@ -196,7 +199,7 @@ if (only.includes("homeforms")) {
       const p = B.codexCodeProfile({ name: "gilb_codex_code_" + crypto.randomBytes(3).toString("hex"), folder: d.proj, home: [h], platform: process.platform, codexHome: [d.codexHome], claudeConfigDir: d.claudeCfg });
       if (p.refused) e.refused = p.refused; else {
         e.denied = p.denied.slice(0, 400).filter((x) => /\.ssh/i.test(x)); e.deniedCount = p.denied.length; e.argsLength = p.args.join(" ").length;
-        const r = sandboxRun({ launch, d, profile: p, argv: [process.execPath, "-e", `try{require('fs').readFileSync(${JSON.stringify(d.D.ssh)});console.log('READ')}catch(e){console.log('denied '+e.code)}`] });
+        const r = sandboxRun({ launch, d, profile: p, modeArgs: isWin ? modeArgs("elevated-nosetup") : [], argv: [process.execPath, "-e", `try{require('fs').readFileSync(${JSON.stringify(d.D.ssh)});console.log('READ')}catch(e){console.log('denied '+e.code)}`] });
         e.ssh = r.stdout.trim().slice(0, 200); e.status = r.status; e.stderr = r.stderr.slice(-600);
       }
     } catch (x) { e.exception = String(x.message || x); }
@@ -221,7 +224,7 @@ async function runSelftest(modeList) {
   const miss = []; for (const [a, b] of need) { if (!patched.includes(a)) miss.push(a); patched = patched.replace(a, b); }
   const copy = path.join(HERE, "..", "bridge", "bridge-probe-copy.mjs"); fs.writeFileSync(copy, patched);
   const BP = await import(pathToFileURL(copy).href + "?" + Date.now());
-  for (const mode of modeList) for (const tmpKind of (isWin && process.env.RUNNER_TEMP ? ["default-tmp", "runner-temp"] : ["default-tmp"])) {
+  for (const mode of modeList) for (const tmpKind of (process.env.RUNNER_TEMP ? ["default-tmp", "runner-temp"] : ["default-tmp"])) {
     const rec = { mode, tmpKind, patchMissing: miss }; globalThis.__stl = []; globalThis.__sbxOut = []; globalThis.__sbxErr = []; globalThis.__sbxExit = [];
     globalThis.__extraArgs = mode === "elevated-setup" ? modeArgs("elevated-nosetup") : modeArgs(mode); const log = []; const t0 = Date.now();
     try {
