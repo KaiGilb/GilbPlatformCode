@@ -17023,7 +17023,7 @@ export function codexCodeSandboxOk(thread) {
  * S-WIN2b: Codex code turns on Windows need the elevated sandbox, set up once with the person's own administrator approval. The bridge never runs the setup and never calls `windowsSandbox/setupStart`.
  * Said when `windowsSandbox/readiness` is anything but `ready` (notConfigured, updateRequired, an error, no answer in time).
  */
-export const CODEX_WIN_SETUP_MSG = "Codex code turns on Windows need a one-time setup first. Open a terminal and run: codex sandbox setup --elevated, approve the administrator prompt, then send your message again. Chat on Codex works without it.";
+export const CODEX_WIN_SETUP_MSG = "Codex code turns on Windows need a one-time setup first. If your Windows account is an administrator: open PowerShell with \"Run as administrator\", run: codex sandbox setup --elevated --current-user, then send your message again. If it is not: ask an administrator to run: codex sandbox setup --elevated --user <your Windows user name> --codex-home <your Codex folder> (usually the .codex folder in your user folder). Chat on Codex works without it.";
 /** S-WIN2b C: a regular file in the folder has a second name that is a protected file (a hard link): on Windows it also unlocks the original, on every system the link reads. */
 export const CODEX_HARDLINK_MSG = "A file in this folder is a second name for a protected file outside it, so this turn was not started. Remove that file or pick another folder.";
 /** S-WIN2b B2: the scan of the folder (nested tool names, hard links) went over its entry limit, its time limit, or found more tool names than a profile carries. */
@@ -23156,7 +23156,13 @@ export function createBridge(opts = {}) {
                     // S-WIN2b: the folder's own checks (top names on Windows, hard links, the nested tool names as exact entries); the profile is built again with them.
                     let guarded = null;
                     if (codeTurn && firstProfile) {
-                        guarded = await codexGuardBefore(turnCwd, firstProfile);
+                        try {
+                            guarded = await codexGuardBefore(turnCwd, firstProfile);
+                        }
+                        catch (e) {
+                            log(`codex: the check before a code turn failed (${cleanForLog(e instanceof Error ? e.message : String(e)).slice(0, 120)})`);
+                            return resolve({ error: CODEX_GUARD_BROKEN_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                        }
                         if (!guarded.ok)
                             return resolve({ error: guarded.error, sessionId: mode.sessionId, model: "", bridgeRefused: true });
                         box.guard = guarded.guard;
@@ -23966,7 +23972,13 @@ export function createBridge(opts = {}) {
         // S-WIN2b: the same folder checks as the turn's own (top names on Windows, hard links, nested tool names as exact entries).
         let helperGuarded = null;
         if (helperFirst && codeScope) {
-            helperGuarded = await codexGuardBefore(resolveThroughLinks(codeScope.path), helperFirst);
+            try {
+                helperGuarded = await codexGuardBefore(resolveThroughLinks(codeScope.path), helperFirst);
+            }
+            catch (e) {
+                log(`codex: the check before a coder helper failed (${cleanForLog(e instanceof Error ? e.message : String(e)).slice(0, 120)})`);
+                return fail(CODEX_GUARD_BROKEN_MSG);
+            }
             if (!helperGuarded.ok)
                 return fail(helperGuarded.error);
             box.guard = helperGuarded.guard;

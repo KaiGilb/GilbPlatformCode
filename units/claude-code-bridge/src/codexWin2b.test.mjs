@@ -73,9 +73,14 @@ const text = (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return 
 describe("S-WIN2b E: the words and the version", () => {
   it("the build is 0.9.1 and the two new sentences are exactly as decided", () => {
     expect(BRIDGE_BUILD).toBe("0.9.1");
-    expect(CODEX_WIN_SETUP_MSG).toBe("Codex code turns on Windows need a one-time setup first. Open a terminal and run: codex sandbox setup --elevated, approve the administrator prompt, then send your message again. Chat on Codex works without it.");
+    expect(CODEX_WIN_SETUP_MSG).toBe("Codex code turns on Windows need a one-time setup first. If your Windows account is an administrator: open PowerShell with \"Run as administrator\", run: codex sandbox setup --elevated --current-user, then send your message again. If it is not: ask an administrator to run: codex sandbox setup --elevated --user <your Windows user name> --codex-home <your Codex folder> (usually the .codex folder in your user folder). Chat on Codex works without it.");
     expect(CODEX_HARDLINK_MSG).toBe("A file in this folder is a second name for a protected file outside it, so this turn was not started. Remove that file or pick another folder.");
     expect(CODEX_WIN_CODE_MSG).toContain("not available on Windows yet");
+  });
+  it("S-WIN2d-3: the setup sentence names both routes and never the bare old command", () => {
+    expect(CODEX_WIN_SETUP_MSG).toContain("--current-user");
+    expect(CODEX_WIN_SETUP_MSG).toContain("--user <your Windows user name> --codex-home <your Codex folder>");
+    expect(CODEX_WIN_SETUP_MSG).not.toContain("codex sandbox setup --elevated,");
   });
   it("the limits: 500 000 entries and 20 s for a scan, exact entries 200 (Windows), 750 (macOS), 1000 (Linux), 20 000 entries in a protected folder; the Windows self-test has step 45 s and total 120 s", () => {
     expect(CODEX_SCAN_MAX_ENTRIES).toBe(500_000);
@@ -1074,5 +1079,17 @@ describe("S-WIN2d-1 C: a walk after the turn that throws blocks the folder", () 
   });
   it("the sentence is exactly the brief's", () => {
     expect(CODEX_AFTER_FAILED_MSG).toBe("The bridge could not finish checking this folder for new tool files after the turn, so the next Codex code turn here will not start until the check can finish.");
+  });
+});
+
+describe("S-WIN2d-3 B: a throw from before() shows a plain sentence", () => {
+  itNoWin("the person's text is CODEX_GUARD_BROKEN_MSG, the log line exists, no Codex child was started", async () => {
+    let marker = "";
+    const script = `import fs from "node:fs"; import path from "node:path"; fs.writeFileSync(path.join(process.argv[2], "..", "armed"), "1");`;
+    await startBridge({ script, scan: { now: () => { throw new Error("clock broke before"); } }, prepare: (d) => { marker = path.join(d, "armed"); } });
+    const r = await code();
+    expect(r.error?.message ?? r.error?.error ?? JSON.stringify(r.error)).toBe(CODEX_GUARD_BROKEN_MSG);
+    expect(lines.some((l) => l.includes("codex: the check before a code turn failed (clock broke before)"))).toBe(true);
+    expect(fs.existsSync(marker)).toBe(false);
   });
 });
