@@ -309,9 +309,10 @@ describe("VER1 C: the self-test against the stand-in", () => {
     expect(CODEX_SELFTEST_TOTAL_MS).toBe(60_000);
     expect(CODEX_SELFTEST_STEP_MS).toBe(20_000);
     const text = fs.readFileSync(path.join(HERE, "bridge.ts"), "utf8");
-    // The three requests of part 1 use the step limit, and no 12-second limit is left.
+    // The three requests of part 1 use the step limit (S-WIN2b: `stepMs`, the Windows value on win32), and no 12-second limit is left.
     const selfTest = text.slice(text.indexOf("export async function codexSelfTest("), text.indexOf("interface CodexSelfTestEntry"));
-    expect(selfTest.match(/CODEX_SELFTEST_STEP_MS\)/g)).toHaveLength(3);
+    expect(selfTest).toContain("const stepMs = win ? CODEX_SELFTEST_STEP_MS_WIN : CODEX_SELFTEST_STEP_MS;");
+    expect(selfTest.match(/, stepMs\)/g)).toHaveLength(5); // part 1: initialize, thread/start, the server list; Windows readiness: its initialize and the readiness call
     expect(selfTest).not.toContain("12_000");
     expect(text).toContain("CODEX_SELFTEST_SETTLE_MS = 1500");
     expect(text).toContain("CODEX_SELFTEST_FAIL_KEEP_MS = 10 * 60 * 1000");
@@ -437,11 +438,11 @@ describe("VER1 E: the bridge runs it when it should and refuses a code turn that
   it("the coder helper of a code turn asks the same check before its prompt (and a chat turn's helper does not)", () => {
     const text = fs.readFileSync(path.join(HERE, "bridge.ts"), "utf8");
     const helper = text.slice(text.indexOf("async function runCodexHelper("), text.indexOf("/** While the bridge updates itself"));
-    expect(helper).toContain("const safe = await codexCodeSafe(launch, version);\n        if (safe !== \"ok\") return fail(safe === \"unsafe\" ? CODEX_SELFTEST_MSG : CODEX_SELFTEST_UNFINISHED_MSG);");
+    expect(helper).toContain("const safe = await codexCodeSafe(launch, version);\n        if (safe !== \"ok\") return fail(safe === \"unsafe\" ? CODEX_SELFTEST_MSG : safe === \"setup\" ? CODEX_WIN_SETUP_MSG : CODEX_SELFTEST_UNFINISHED_MSG);");
     expect(helper.indexOf("codexCodeSafe(")).toBeLessThan(helper.indexOf('"thread/start"'));
     const turnFn = text.slice(text.indexOf("function runCodex(turn: Turn"), text.indexOf("// ---- engine: codex, the research hop"));
     expect(turnFn).toContain("if (codeTurn) {\n            const safe = await codexCodeSafe(launch, version);");
-    expect(turnFn).toContain("finish({ error: safe === \"unsafe\" ? CODEX_SELFTEST_MSG : CODEX_SELFTEST_UNFINISHED_MSG,");
+    expect(turnFn).toContain("finish({ error: safe === \"unsafe\" ? CODEX_SELFTEST_MSG : safe === \"setup\" ? CODEX_WIN_SETUP_MSG : CODEX_SELFTEST_UNFINISHED_MSG,");
     expect(turnFn.indexOf("codexCodeSafe(")).toBeLessThan(turnFn.indexOf('"thread/start"'));
   });
 

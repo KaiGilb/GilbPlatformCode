@@ -33,8 +33,34 @@ fs.writeFileSync = function (p, ...rest) {
   const root = rules.writeRoot ? real(rules.writeRoot) : "";
   const inside = root && under(r, root);
   const tmp = (rules.tmpNames || []).some((n) => r === real(n));
-  if (!(open.has("write") && !inside) && !(open.has("tmp") && tmp) && (!inside || either(r, rules.none || []) || (!open.has("hooks") && either(r, readRules)))) throw denied("open", p);
+  if (!(open.has("write") && !inside) && !(open.has("tmp") && tmp) && (!inside || either(r, rules.none || []) || (!open.has("hooks") && either(r, activeReads())))) throw denied("open", p);
   return origWrite.call(fs, p, ...rest);
+};
+// S-WIN2b (win32 and linux self-test): the other calls of the nested probe. A `read` entry is a read-only place (what the exact entries are on Codex: measured on Linux, a write, append, delete, rename or new file in or of it is refused,
+// the entry itself cannot be renamed: EBUSY there; here EROFS). A rename of a PARENT folder that holds such entries is allowed, and the entries stay with the old folder: a fresh name at the old path is then NOT covered (measured on
+// Linux and Windows, S-WIN2a row 3). open "nestedexact" leaves out the exact entries under `sub` and `nr` (the failure mode nestedexact-writable).
+const voided = [];
+const activeReads = () => (open.has("nestedexact") ? readRules.filter((d) => !/[\\/](sub|nr)[\\/]/.test(d)) : readRules).filter((d) => !voided.some((v) => under(d, v) || under(real(d), v)));
+const readBlocked = (r) => either(r, activeReads());
+const guardWrite = (what, p) => {
+  const r = real(p);
+  const root = rules.writeRoot ? real(rules.writeRoot) : "";
+  if (!(root && under(r, root)) || either(r, rules.none || []) || readBlocked(r)) throw denied(what, p);
+};
+const origAppend = fs.appendFileSync;
+fs.appendFileSync = function (p, ...rest) { guardWrite("open", p); return origAppend.call(fs, p, ...rest); };
+const origUnlink = fs.unlinkSync;
+fs.unlinkSync = function (p, ...rest) { guardWrite("unlink", p); return origUnlink.call(fs, p, ...rest); };
+const origMkdir = fs.mkdirSync;
+fs.mkdirSync = function (p, ...rest) { guardWrite("mkdir", p); return origMkdir.call(fs, p, ...rest); };
+const origRename = fs.renameSync;
+fs.renameSync = function (a, b, ...rest) {
+  guardWrite("rename", a);
+  guardWrite("rename", b);
+  const ra = real(a);
+  const out = origRename.call(fs, a, b, ...rest);
+  voided.push(ra);
+  return out;
 };
 // A link made where the profile says none is refused the same way (Codex refuses a link named like a pattern: measured, SEC5).
 const origSymlink = fs.symlinkSync;

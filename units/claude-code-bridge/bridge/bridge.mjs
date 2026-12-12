@@ -7366,7 +7366,7 @@ export function codexReplyStats(usage) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.9.0";
+export const BRIDGE_BUILD = "0.9.1";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -10563,29 +10563,346 @@ async function readWorkDir(folder, key) {
  */
 async function findNestedRepos(folder, platform, timeLeft) {
     const found = new Set();
+    try {
+        await walkWorkTree(folder, NESTED_WALK_MAX_ENTRIES, timeLeft, (rel, entries) => {
+            const gitNamed = entries.filter((e) => isDotGitName(e.name, platform) && !(rel === "" && e.name === ".git"));
+            if (rel === "")
+                for (const e of gitNamed)
+                    found.add(e.name);
+            else if (gitNamed.length > 0) {
+                found.add(rel);
+                return [];
+            }
+            return entries.filter((e) => e.kind === "dir" && !isDotGitName(e.name, platform)).map((e) => e.name);
+        });
+    }
+    catch (e) {
+        if (e instanceof WalkLimit)
+            throw new GitRefused(e.why === "entries" ? "The project has too many files for the bridge to look for nested git repos in, so nothing was saved." : "The save ran out of time while it looked for nested git repos, so nothing was saved.");
+        throw e;
+    }
+    return found;
+}
+/** The walk stopped at its own limit: more entries than allowed, or no time left. */
+class WalkLimit extends Error {
+    why;
+    constructor(why) {
+        super(`walk limit: ${why}`);
+        this.why = why;
+        this.name = "WalkLimit";
+    }
+}
+/**
+ * The one walk of a work tree (S-WIN2b: the git save's nested-repo search and the Codex code turn's tool-name and hard-link scan share it, so there is one copy). Lstat only, a link is never followed,
+ * a folder at a time (readWorkDir). `visit(rel, entries)` gets each folder's entries (`rel` is its "/"-joined latin1 name, "" for the top) and returns the names of the sub-folders to enter.
+ * More than `maxEntries` entries seen, or no time left (`timeLeft() <= 0`), throws {@link WalkLimit}. Yields to the event loop between folders (readdir is async).
+ * @returns The number of entries seen.
+ */
+async function walkWorkTree(folder, maxEntries, timeLeft, visit) {
     const stack = [""];
     let seen = 0;
     while (stack.length > 0) {
         const rel = stack.pop();
         const entries = await readWorkDir(folder, rel);
         seen += entries.length;
-        if (seen > NESTED_WALK_MAX_ENTRIES)
-            throw new GitRefused("The project has too many files for the bridge to look for nested git repos in, so nothing was saved.");
+        if (seen > maxEntries)
+            throw new WalkLimit("entries");
         if (timeLeft() <= 0)
-            throw new GitRefused("The save ran out of time while it looked for nested git repos, so nothing was saved.");
-        const gitNamed = entries.filter((e) => isDotGitName(e.name, platform) && !(rel === "" && e.name === ".git"));
-        if (rel === "")
-            for (const e of gitNamed)
-                found.add(e.name);
-        else if (gitNamed.length > 0) {
-            found.add(rel);
+            throw new WalkLimit("time");
+        for (const name of await visit(rel, entries))
+            stack.push(rel === "" ? name : `${rel}/${name}`);
+    }
+    return seen;
+}
+// ---- S-WIN2b: what a Codex code turn's folder holds before and after the turn (tool names, hard links), the Windows top names, the quarantine ----
+//
+// WHY (measured on real Codex 0.174.0 and 0.177.1, WIN1 and S-WIN2a, GitHub's Windows and Linux runners): off the Mac the seven nested glob entries are expanded once at launch, so a nested `.claude`, `.codex`,
+// `.mcp.json` or `.git` made DURING the turn is not covered (and Windows adds 29 warnings per turn); an exact `read` entry for a name that exists at launch holds against write, append, delete and rename
+// (also nested), but a turn can rename a PARENT folder and make a fresh unprotected name, and on Windows an entry for a top-level name that does not exist guards nothing. So on win32 and linux the bridge
+// (1) lists the nested names that exist when the turn begins and sends each as an exact `read` entry, (2) moves every NEW nested `.claude`, `.codex` or `.mcp.json` out of the folder after the turn,
+// and (3) refuses a hard link in the folder to a protected file (the link reads, and on Windows it also unlocks the original).
+/** The names of a tool whose files run later when the person, their editor or Claude Code starts a tool in the folder. */
+export const CODEX_TOOL_NAMES = [".claude", ".codex", ".mcp.json", ".git"];
+/** The three the Windows profile needs to EXIST at the top of the folder (a `read` entry for a missing name guards nothing there, S-WIN2a row 1). `.git` is held by Codex itself. */
+export const CODEX_TOP_NAMES = [".claude", ".codex", ".mcp.json"];
+/** The `.mcp.json` the bridge makes: valid for Claude Code, no server. */
+export const CODEX_TOP_MCP_CONTENT = "{\"mcpServers\":{}}\n";
+/**
+ * Entries one scan may look at. S-WIN2a row 8 measured the walk with an lstat per file at 245 to 387 ms for 20 031 files on Windows (12 to 19 microseconds a file) and 55 to 87 ms on Linux:
+ * 500 000 entries are about 6 to 10 s on Windows and 2 s on Linux.
+ */
+export const CODEX_SCAN_MAX_ENTRIES = 500_000;
+/** The time one scan may take (ms): twice the Windows estimate for a folder at the entry limit, so a folder that is allowed in still passes on a machine twice as slow as the CI runner. More is refused, not waited for. */
+export const CODEX_SCAN_MAX_MS = 20_000;
+/** The most exact entries (nested tool names) a profile carries. The profile's arguments stay far under the Windows command-line limit, and the person is told to pick a smaller folder above it. */
+export const CODEX_NESTED_MAX_EXACT = 2_000;
+/** The entries looked at inside each denied folder when the denied files are collected for the hard-link check (a denied folder over this is checked only up to it; the check says so in the log). */
+export const CODEX_DENIED_WALK_MAX_ENTRIES = 20_000;
+/** The tool name an entry has as the disk reads it (Windows: no case, no trailing dots or spaces), or null. */
+function codexToolName(name, platform) {
+    const n = platform === "win32" ? name.replace(/[. ]+$/, "").toLowerCase() : platform === "darwin" ? name.toLowerCase() : name;
+    return CODEX_TOOL_NAMES.includes(n) ? n : null;
+}
+class HardlinkFound extends Error {
+}
+/**
+ * The one scan of a code turn's folder (before the turn and, with `deniedIds` null, after it): every NESTED entry named `.claude`, `.codex`, `.mcp.json` or `.git` (a file, a folder or a link; a link is itself listed, never followed;
+ * not on darwin, which keeps its patterns), and every regular file with more than one name whose `dev:ino` is in `deniedIds`. Uses the git save's walk (walkWorkTree). Nothing inside a listed tool folder is listed (its parent's entry covers it).
+ */
+export async function scanCodexFolder(i) {
+    const clock = i.now ?? Date.now;
+    const deadline = clock() + (i.maxMs ?? CODEX_SCAN_MAX_MS);
+    const lstat = i.lstat ?? ((p) => fs.lstatSync(p, { bigint: true }));
+    const listNames = i.platform !== "darwin";
+    const ids = i.deniedIds && i.deniedIds.size > 0 ? i.deniedIds : null;
+    const nested = [];
+    let odd = false;
+    let hitRel = "";
+    const text = (key) => {
+        const b = Buffer.from(key, "latin1");
+        const s = b.toString("utf8");
+        return Buffer.from(s, "utf8").equals(b) ? s : null;
+    };
+    let entries = 0;
+    try {
+        entries = await walkWorkTree(i.folder, i.maxEntries ?? CODEX_SCAN_MAX_ENTRIES, () => deadline - clock(), (rel, list) => {
+            const inside = rel !== "" && rel.split("/").some((seg) => codexToolName(Buffer.from(seg, "latin1").toString("utf8"), i.platform) !== null);
+            const enter = [];
+            for (const e of list) {
+                const key = rel === "" ? e.name : `${rel}/${e.name}`;
+                if (e.kind === "dir")
+                    enter.push(e.name);
+                if (listNames && rel !== "" && !inside) {
+                    const tool = codexToolName(Buffer.from(e.name, "latin1").toString("utf8"), i.platform);
+                    if (tool) {
+                        const shown = text(key);
+                        if (shown === null) {
+                            odd = true;
+                            continue;
+                        }
+                        let st;
+                        try {
+                            st = lstat(keyPath(i.folder, key));
+                        }
+                        catch {
+                            continue;
+                        }
+                        nested.push({ rel: shown, kind: st.isSymbolicLink() ? "link" : st.isDirectory() ? "dir" : st.isFile() ? "file" : "other", tool, id: st.ino !== 0n ? `${st.dev}:${st.ino}` : `b${st.birthtimeNs}` });
+                    }
+                }
+                if (ids && e.kind === "plain") {
+                    let st;
+                    try {
+                        st = lstat(keyPath(i.folder, key));
+                    }
+                    catch {
+                        continue;
+                    }
+                    // ino 0 on a file with a second name: the id cannot be compared, so it counts as a hit (the safe side).
+                    if (st.isFile() && st.nlink > 1n && (st.ino === 0n || ids.has(`${st.dev}:${st.ino}`))) {
+                        hitRel = text(key) ?? key;
+                        throw new HardlinkFound();
+                    }
+                }
+            }
+            return enter;
+        });
+    }
+    catch (e) {
+        if (e instanceof HardlinkFound)
+            return { ok: false, kind: "hardlink", rel: hitRel };
+        if (e instanceof WalkLimit)
+            return { ok: false, kind: e.why };
+        throw e;
+    }
+    if (odd)
+        return { ok: false, kind: "odd" };
+    if (nested.length > CODEX_NESTED_MAX_EXACT)
+        return { ok: false, kind: "count" };
+    return { ok: true, scan: { nested, entries } };
+}
+/** The glob's matches on disk, one name per `*` or `?` segment (a `**` ends the expansion: what is below is looked at as the folder). At most 500 per segment. */
+function expandDenyGlob(p, platform) {
+    const win = platform === "win32";
+    const P = win ? path.win32 : path.posix;
+    const root = P.parse(p).root;
+    const segs = p.slice(root.length).split(win ? /[\\/]+/ : "/").filter(Boolean);
+    let cur = [root];
+    for (const seg of segs) {
+        if (seg === "**")
+            break;
+        if (!/[*?]/.test(seg)) {
+            cur = cur.map((c) => P.join(c, seg));
             continue;
         }
-        for (const e of entries)
-            if (e.kind === "dir" && !isDotGitName(e.name, platform))
-                stack.push(rel === "" ? e.name : `${rel}/${e.name}`);
+        const re = globToRegExp(seg, win || platform === "darwin");
+        const next = [];
+        for (const c of cur) {
+            let names = [];
+            try {
+                names = fs.readdirSync(c);
+            }
+            catch {
+                continue;
+            }
+            for (const n of names)
+                if (re.test(n) && next.length < 500)
+                    next.push(P.join(c, n));
+        }
+        cur = next;
     }
-    return found;
+    return cur;
+}
+/**
+ * The `dev:ino` of every protected file that has more than one name (S-WIN2b C): each deny entry that is a file, and the files inside each denied folder (up to {@link CODEX_DENIED_WALK_MAX_ENTRIES} entries of each folder; a folder
+ * over that is looked at only up to it, and `cut` says how many were). A file with one name cannot have a second name in the project, so it is not listed. Ids are bigint (a Number is exact only to 2^53 and Windows hands out larger ones).
+ * An entry that does not exist, or a link that leads nowhere, is skipped; a link is followed for the entry itself (its target is what is protected), never inside a folder.
+ */
+export function codexDeniedIds(denied, platform, o = {}) {
+    const ids = new Set();
+    const dirsSeen = new Set();
+    const cap = o.maxEntries ?? CODEX_DENIED_WALK_MAX_ENTRIES;
+    const stat = o.stat ?? ((p) => fs.statSync(p, { bigint: true }));
+    const lstat = o.lstat ?? ((p) => fs.lstatSync(p, { bigint: true }));
+    let cut = 0;
+    const add = (st) => { if (st.nlink > 1n && st.ino !== 0n)
+        ids.add(`${st.dev}:${st.ino}`); };
+    const walkDir = (top) => {
+        const stack = [top];
+        let seen = 0;
+        while (stack.length > 0) {
+            const d = stack.pop();
+            let list;
+            try {
+                list = fs.readdirSync(d, { withFileTypes: true });
+            }
+            catch {
+                continue;
+            }
+            for (const e of list) {
+                if (++seen > cap) {
+                    cut++;
+                    return;
+                }
+                const p = path.join(d, e.name);
+                if (e.isDirectory())
+                    stack.push(p);
+                else if (e.isFile()) {
+                    try {
+                        add(lstat(p));
+                    }
+                    catch { /* gone */ }
+                }
+            }
+        }
+    };
+    for (const raw of denied) {
+        const escaped = platform !== "win32" && /\\[*?[\]]/.test(raw);
+        const literal = escaped ? raw.replace(/\\([*?[\]])/g, "$1") : raw;
+        const list = !escaped && /[*?]/.test(raw) ? expandDenyGlob(raw, platform) : [literal];
+        for (const p of list) {
+            let st;
+            try {
+                st = stat(p);
+            }
+            catch {
+                continue;
+            }
+            if (st.isFile())
+                add(st);
+            else if (st.isDirectory()) {
+                const id = `${st.dev}:${st.ino}`;
+                if (st.ino !== 0n && dirsSeen.has(id))
+                    continue;
+                dirsSeen.add(id);
+                walkDir(p);
+            }
+        }
+    }
+    return { ids, cut };
+}
+/**
+ * S-WIN2b A4, Windows only: `.claude` and `.codex` (empty folders) and `.mcp.json` (the file {@link CODEX_TOP_MCP_CONTENT}) are made at the top of the folder when a name is MISSING, so the profile's `read` entry has an object to hold
+ * (S-WIN2a row 1: for a name that did not exist at launch nothing was protected, every write got through). A name that exists in any form (file, folder, link, also a dangling one) is left alone.
+ * @returns The names made, or `failed` when a name could not be looked at or made (the turn is then not started).
+ */
+export function ensureCodexTopNames(folder) {
+    const created = [];
+    for (const name of CODEX_TOP_NAMES) {
+        const p = path.join(folder, name);
+        try {
+            fs.lstatSync(p);
+            continue;
+        }
+        catch (e) {
+            if (e.code !== "ENOENT")
+                return { failed: name };
+        }
+        try {
+            if (name === ".mcp.json")
+                fs.writeFileSync(p, CODEX_TOP_MCP_CONTENT, { flag: "wx" });
+            else
+                fs.mkdirSync(p);
+            created.push(name);
+        }
+        catch (e) {
+            if (e.code === "EEXIST")
+                continue; // made by someone else a moment ago
+            return { failed: name };
+        }
+    }
+    return { created };
+}
+/**
+ * S-WIN2b B3: after a code turn (it ended, was stopped, or its child died) the folder is scanned again with the same limits; every NESTED `.claude`, `.codex` or `.mcp.json` that was not in `before`
+ * (compared by path, kind, link-ness and the entry's own identity; on Windows without regard to case) is MOVED into `<root>/<stamp>/<its path in the folder>`: the entry itself, a link is moved and never followed. A renamed parent shows its
+ * names at the new path, so they are moved too (the old tree may have moved; only NEW tool names go). A new nested `.git` is left (decision K, the same as for Claude Code). Nothing is deleted.
+ * A move that fails (another volume: copied then removed; a link: its target is written beside it and the link removed) is in `failed`.
+ */
+export async function quarantineNewToolNames(i) {
+    const after = await scanCodexFolder({ folder: i.folder, platform: i.platform, deniedIds: null, maxEntries: i.maxEntries, maxMs: i.maxMs, now: i.now });
+    if (!after.ok)
+        return { ok: false, kind: after.kind };
+    const fold = (s) => (i.platform === "win32" || i.platform === "darwin" ? s.toLowerCase() : s);
+    const was = new Set(i.before.nested.map((n) => `${fold(n.rel)}\0${n.kind}\0${n.id}`));
+    const fresh = after.scan.nested.filter((n) => n.tool !== ".git" && !was.has(`${fold(n.rel)}\0${n.kind}\0${n.id}`));
+    const stamp = i.stamp ?? `${new Date().toISOString().replace(/[:.]/g, "-")}-${crypto.randomBytes(3).toString("hex")}`;
+    const dir = path.join(i.root, stamp);
+    const moved = [];
+    const failed = [];
+    for (const n of fresh) {
+        const from = path.join(i.folder, ...n.rel.split("/"));
+        const to = path.join(dir, ...n.rel.split("/"));
+        try {
+            fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 });
+            try {
+                fs.renameSync(from, to);
+            }
+            catch (e) {
+                if (e.code !== "EXDEV")
+                    throw e;
+                // Another volume: a link is recorded (its target in a text file) and removed; anything else is copied (links inside kept as links) and removed.
+                if (n.kind === "link") {
+                    fs.writeFileSync(`${to}.link-target.txt`, `${fs.readlinkSync(from)}\n`);
+                    try {
+                        fs.unlinkSync(from);
+                    }
+                    catch {
+                        fs.rmdirSync(from);
+                    }
+                }
+                else {
+                    fs.cpSync(from, to, { recursive: true, dereference: false, verbatimSymlinks: true, errorOnExist: true, force: false });
+                    fs.rmSync(from, { recursive: true, force: true });
+                }
+            }
+            moved.push({ rel: n.rel, kind: n.kind });
+        }
+        catch {
+            failed.push(n.rel);
+        }
+    }
+    return { ok: true, moved, failed, dir: stamp };
 }
 /**
  * What the save does about nested repos (a gitlink in the last commit or in the index, or a folder with its own `.git`): it leaves them out, and says so. `list` is what `git add` is
@@ -16633,6 +16950,21 @@ export function codexCodeSandboxOk(thread) {
         && Array.isArray(thread.writableRoots) && thread.writableRoots.length === 0 && thread.networkAccess === false;
 }
 // ---- SEC2 (F2, F3, F8, F4): what a Codex code turn may read, the never-trusted folder, notices that loosen a turn, the person's saved rules ----
+/**
+ * S-WIN2b: Codex code turns on Windows need the elevated sandbox, set up once with the person's own administrator approval. The bridge never runs the setup and never calls `windowsSandbox/setupStart`.
+ * Said when `windowsSandbox/readiness` is anything but `ready` (notConfigured, updateRequired, an error, no answer in time).
+ */
+export const CODEX_WIN_SETUP_MSG = "Codex code turns on Windows need a one-time setup first. Open a terminal and run: codex sandbox setup --elevated, approve the administrator prompt, then send your message again. Chat on Codex works without it.";
+/** S-WIN2b C: a regular file in the folder has a second name that is a protected file (a hard link): on Windows it also unlocks the original, on every system the link reads. */
+export const CODEX_HARDLINK_MSG = "A file in this folder is a second name for a protected file outside it, so this turn was not started. Remove that file or pick another folder.";
+/** S-WIN2b B2: the scan of the folder (nested tool names, hard links) went over its entry limit, its time limit, or found more tool names than a profile carries. */
+export const CODEX_SCAN_TOO_MANY_MSG = "This folder has too many files for the bridge to check its tool files, so this turn was not started. Pick a smaller folder.";
+/** S-WIN2b B2: a nested tool name sits in a folder whose name the profile cannot hold (a glob character, a quote, or bytes that are not text). */
+export const CODEX_NESTED_ODD_MSG = "A folder inside this one has a name with one of [ ] { } * ? \\ \" in it (or one that is not text) next to a tool file, so this turn was not started. Rename that folder or use Claude Code.";
+/** S-WIN2b A4: the Windows top names could not be made. */
+export const CODEX_TOP_NAMES_MSG = "The bridge could not make the .claude, .codex and .mcp.json names it needs at the top of this folder, so this turn was not started. Make the folder writable or pick another folder.";
+/** S-WIN2b B3: the check after the last code turn here could not finish; this turn is not started, and the bridge looks at the folder again now. */
+export const CODEX_CHECK_PENDING_MSG = "The bridge could not finish checking this folder for new tool files after the last Codex code turn, so this turn was not started. It has checked the folder again now; send your message again.";
 /** One plain sentence: the folder lies in a place a code turn may not read (it holds secrets or the bridge's own files). */
 export const CODEX_PROFILE_PATH_MSG = "A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ \" in it, so it was not started. Rename the folder or use Claude Code.";
 export const CODEX_PROFILE_HOME_MSG = "A Codex code turn cannot work for a home folder whose path has one of [ ] { } * ? \\ \" in it, so it was not started. Use Claude Code.";
@@ -16847,7 +17179,10 @@ export function codexCodeProfile(i) {
     // and info/attributes: refused (also with 45 repos); `docs/about.claude.md`, `x.git`, `a/src/x.ts`, `npm install`: fine. The cost: git does not see a repo nested in the folder (it reads the outer repo or says none).
     const names = [".claude", ".codex", ".mcp.json"];
     const top = [...new Set(folders.flatMap((f) => names.map((n) => P.join(f, n))))];
-    const nestedGlobs = folders.flatMap((f) => [
+    // S-WIN2b: off the Mac the seven patterns are snapshot-expanded at launch (a name made later is not covered; Windows adds 29 warnings per turn), so win32 and linux send an exact `read` entry
+    // per nested tool name that exists when the turn begins instead (and the bridge moves new ones out after the turn). darwin keeps the patterns, byte for byte.
+    const exactNested = win || i.platform === "linux";
+    const nestedGlobs = exactNested ? [] : folders.flatMap((f) => [
         P.join(f, "*", "**", ".git"), P.join(f, "*", "**", ".git", "**"), P.join(f, "*", "**", ".claude"), P.join(f, "*", "**", ".claude", "**"),
         P.join(f, "*", "**", ".codex"), P.join(f, "*", "**", ".codex", "**"), P.join(f, "*", "**", ".mcp.json"),
     ]);
@@ -16871,12 +17206,39 @@ export function codexCodeProfile(i) {
     for (const r of topUse)
         if (!(r in fsTable))
             fsTable[r] = "read";
+    const baseTable = { ...fsTable };
+    const rels = exactNested ? [...new Set(i.nestedTools ?? [])] : [];
+    if (rels.length > CODEX_NESTED_MAX_EXACT)
+        return { refused: CODEX_SCAN_TOO_MANY_MSG };
+    for (const rel of rels) {
+        if (ODD.test(rel) || GLOB.test(rel))
+            return { refused: CODEX_NESTED_ODD_MSG };
+        for (const f of folders) {
+            const p = P.join(f, ...rel.split("/"));
+            if (!(p in fsTable))
+                fsTable[p] = "read";
+        }
+    }
     // F3, SEC3 M1: the folder, every folder above it up to the repository root (or the home folder), and the repository are never trusted. On the command line as an inline table (measured on 0.174.0: a dotted `projects."<root>".trust_level` there does NOT bind), and in the thread config, the same.
     const projects = Object.fromEntries(codexTrustPaths(i.folder, homes).map((p) => [p, { trust_level: "untrusted" }]));
-    const args = ["-c", `default_permissions=${JSON.stringify(i.name)}`, "-c", `permissions.${i.name}.filesystem=${codexTomlValue(fsTable)}`, "-c", `projects=${codexTomlValue(projects)}`];
-    if (args.join(" ").length > (win ? CODEX_PROFILE_ARGS_MAX_WIN : CODEX_PROFILE_ARGS_MAX_POSIX))
-        return { refused: CODEX_PROFILE_FOLDER_MSG };
-    return { name: i.name, filesystem: fsTable, threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable } }, projects }, args, denied, unconverted, leftOut };
+    // S-WIN2b: the elevated Windows sandbox, in both carriers (`-c` and the thread config). Never `unelevated` (it cannot enforce deny-read entries and refuses to run, WIN1 row B); nowhere off Windows.
+    const argsFor = (table) => ["-c", `default_permissions=${JSON.stringify(i.name)}`, "-c", `permissions.${i.name}.filesystem=${codexTomlValue(table)}`, "-c", `projects=${codexTomlValue(projects)}`, ...(win ? ["-c", "windows.sandbox=\"elevated\""] : [])];
+    const argsMax = win ? CODEX_PROFILE_ARGS_MAX_WIN : CODEX_PROFILE_ARGS_MAX_POSIX;
+    let args = argsFor(fsTable);
+    let nestedThreadOnly = false;
+    if (args.join(" ").length > argsMax) {
+        // The nested entries may be what made it long: the thread config has no command-line limit, so they go there only.
+        const base = argsFor(baseTable);
+        if (rels.length === 0 || base.join(" ").length > argsMax)
+            return { refused: CODEX_PROFILE_FOLDER_MSG };
+        args = base;
+        nestedThreadOnly = true;
+    }
+    return {
+        name: i.name, filesystem: fsTable,
+        threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable } }, projects, ...(win ? { windows: { sandbox: "elevated" } } : {}) },
+        args, denied, unconverted, leftOut, ...(exactNested ? { nested: rels.length, nestedThreadOnly } : {}),
+    };
 }
 /**
  * SEC2 F3, SEC3 M1: every place Codex might decide the folder's trust by: the folder as given and its real path, every folder above each of them up to the enclosing git repository's root
@@ -17133,11 +17495,13 @@ function codexThreadConfig(serverNames, gilbUrl) {
     mcp.gilb = { url: gilbUrl, default_tools_approval_mode: "approve", tool_timeout_sec: 2000, startup_timeout_sec: 30 };
     return { ...CODEX_CHAT_CONFIG, mcp_servers: mcp };
 }
-class CodexCallError extends Error {
+export class CodexCallError extends Error {
     kind;
-    constructor(message, kind) {
+    code;
+    constructor(message, kind, code) {
         super(message);
         this.kind = kind;
+        this.code = code;
         this.name = "CodexCallError";
     }
 }
@@ -17302,7 +17666,7 @@ class CodexRpc {
                 clearTimeout(p.timer);
                 this.pending.delete(id);
                 if (msg.error !== undefined)
-                    p.reject(new CodexCallError(rpcMessage(msg.error), "rpc"));
+                    p.reject(new CodexCallError(rpcMessage(msg.error), "rpc", typeof asRecord(msg.error)?.code === "number" ? asRecord(msg.error).code : undefined));
                 else
                     p.resolve(msg.result);
                 continue;
@@ -17936,6 +18300,132 @@ export function checkCodexReady(codexBin, env = process.env, platformOpts = {}) 
         return { ok: true, info: { version: facts.version, plan: facts.plan } };
     });
 }
+/**
+ * S-WIN2b: the folder checks around a Codex code turn and its coder helper, in one place (the bridge's turn and the proof run on real Windows and Linux use this same code).
+ * `before`: on Windows the three top names are made when missing (A4); the denied files' ids are collected; the folder is scanned once (nested tool names, hard links); the profile is built again WITH the nested names as exact entries.
+ * Refuses with one sentence: a folder the last turn left unchecked (and checks it now), too many files, a hard link to a protected file, a name the profile cannot hold.
+ * `after`: every NEW nested `.claude`, `.codex` or `.mcp.json` is moved to the quarantine and the person is told (B3); a check that cannot finish, or a move that fails, marks the folder: the next code turn there is refused until a scan completes.
+ */
+export function createCodexFolderGuard(d) {
+    const blockedFile = path.join(d.quarantineRoot, "blocked.json");
+    const folderKeyOf = (f) => (d.platform === "win32" || d.platform === "darwin" ? f.toLowerCase() : f);
+    /** Folders whose check after the last code turn could not finish. Kept in a file beside the quarantine, so a restart does not forget it. */
+    let blockedNow = null;
+    const blockedMap = () => {
+        if (blockedNow)
+            return blockedNow;
+        blockedNow = new Map();
+        try {
+            const j = JSON.parse(fs.readFileSync(blockedFile, "utf8"));
+            for (const [k, v] of Object.entries(asRecord(j) ?? {}))
+                if (typeof v === "string")
+                    blockedNow.set(k, v);
+        }
+        catch { /* none kept */ }
+        return blockedNow;
+    };
+    const blockedSave = () => {
+        try {
+            fs.mkdirSync(d.quarantineRoot, { recursive: true, mode: 0o700 });
+            fs.writeFileSync(blockedFile, JSON.stringify(Object.fromEntries(blockedMap())), { mode: 0o600 });
+        }
+        catch { /* kept in memory only */ }
+    };
+    /** Folders the Windows top-names note was already given for (once per folder). */
+    const topNoted = new Set();
+    const caps = () => ({ maxEntries: d.scan?.maxEntries, maxMs: d.scan?.maxMs, now: d.scan?.now });
+    const listNames = (names) => (names.length > 8 ? `${names.slice(0, 8).join(", ")} and ${names.length - 8} more` : names.join(", "));
+    return {
+        blocked: (folder) => blockedMap().has(folderKeyOf(folder)),
+        async before(folder, base) {
+            const key = folderKeyOf(folder);
+            const notes = [];
+            if (d.platform === "win32") {
+                const made = ensureCodexTopNames(folder);
+                if ("failed" in made)
+                    return { ok: false, error: CODEX_TOP_NAMES_MSG };
+                if (made.created.length > 0 && !topNoted.has(key)) {
+                    topNoted.add(key);
+                    notes.push(`The bridge made ${made.created.join(" and ")} at the top of this folder, because Codex on Windows can only protect a settings name that exists.`);
+                }
+            }
+            const withNotes = (error) => (notes.length > 0 ? `${error}\n\n${notes.join(" ")}` : error);
+            const { ids, cut } = codexDeniedIds(base.denied, d.platform);
+            if (cut > 0)
+                d.log(`codex: ${cut} protected folder(s) were looked at for hard links only up to ${CODEX_DENIED_WALK_MAX_ENTRIES} entries`);
+            const r = await scanCodexFolder({ folder, platform: d.platform, deniedIds: ids, ...caps() });
+            if (!r.ok) {
+                if (r.kind === "hardlink")
+                    return { ok: false, error: withNotes(`${CODEX_HARDLINK_MSG} The file is ${r.rel ?? "in the folder"}.`) };
+                if (r.kind === "odd")
+                    return { ok: false, error: withNotes(CODEX_NESTED_ODD_MSG) };
+                d.log(`codex: the scan of the folder before a code turn stopped (${r.kind})`);
+                return { ok: false, error: withNotes(CODEX_SCAN_TOO_MANY_MSG) };
+            }
+            if (blockedMap().has(key)) {
+                // The check after the last turn here did not finish; this scan did. The turn is refused once, so the person knows; the next one runs.
+                blockedMap().delete(key);
+                blockedSave();
+                return { ok: false, error: withNotes(CODEX_CHECK_PENDING_MSG) };
+            }
+            const profile = d.profileFor(folder, r.scan.nested.map((n) => n.rel));
+            if ("refused" in profile)
+                return { ok: false, error: withNotes(profile.refused) };
+            return { ok: true, profile, guard: { folder, scan: r.scan, notes, started: false, child: null } };
+        },
+        async after(g) {
+            if (d.platform === "darwin" || !g.started)
+                return [];
+            const key = folderKeyOf(g.folder);
+            const r = await quarantineNewToolNames({ folder: g.folder, platform: d.platform, before: g.scan, root: d.quarantineRoot, ...caps() });
+            const out = [];
+            if (!r.ok) {
+                blockedMap().set(key, `${r.kind} ${new Date().toISOString()}`);
+                blockedSave();
+                d.log(`codex: the scan of the folder after a code turn could not finish (${r.kind})`);
+                return [`The bridge could not finish checking this folder for new tool files after the turn (${r.kind === "time" ? "it ran out of time" : "there are too many files"}), so the next Codex code turn here will not start until the check can finish.`];
+            }
+            if (r.moved.length > 0)
+                out.push(`Tool files made in this folder during the turn were moved out of it into the bridge's quarantine folder (${r.dir}): ${listNames(r.moved.map((m) => m.rel))}. Nothing was deleted.`);
+            if (r.failed.length > 0) {
+                blockedMap().set(key, `move ${new Date().toISOString()}`);
+                blockedSave();
+                out.push(`These new tool files could not be moved out of the folder: ${listNames(r.failed)}. The next Codex code turn here will not start until the folder is checked again.`);
+            }
+            return out;
+        },
+    };
+}
+// ---- S-WIN2b A2: the Windows sandbox must be set up before a Codex code turn runs ----
+/**
+ * After `initialize`, on Windows only: asks `windowsSandbox/readiness` (measured on Codex 0.174.0 and 0.177.1, S-WIN2a row 4: params `{}`, reply `{"status": "ready" | "notConfigured" | "updateRequired"}`).
+ * Only `ready` lets a code turn go on; any other reply, an error, or no answer within the limit gives {@link CODEX_WIN_SETUP_MSG}. A Codex that does not know the method at all (JSON-RPC -32601, or "method not found")
+ * gives {@link CODEX_WIN_CODE_MSG} (readiness method missing: this Codex cannot be checked, so it cannot run a code turn). The bridge never runs the setup and never calls `windowsSandbox/setupStart`: that needs the person's own administrator approval.
+ * @returns null when ready, else the one sentence that refuses the turn.
+ */
+export async function codexWindowsReadiness(rpc, timeoutMs = 20_000) {
+    let reply;
+    try {
+        let timer;
+        // The rpc layer has its own time limit; this one is the bridge's own, so a reply that never comes cannot hold the turn.
+        const stop = new Promise((_, no) => { timer = setTimeout(() => no(new Error("no answer")), timeoutMs + 500); timer.unref?.(); });
+        try {
+            reply = await Promise.race([rpc.request("windowsSandbox/readiness", {}, timeoutMs), stop]);
+        }
+        finally {
+            if (timer)
+                clearTimeout(timer);
+        }
+    }
+    catch (e) {
+        const code = e instanceof CodexCallError ? e.code : undefined;
+        const text = e instanceof Error ? e.message : "";
+        if (e instanceof CodexCallError && e.kind === "rpc" && (code === -32601 || /method not found|unknown (variant|method)|not implemented/i.test(text)))
+            return CODEX_WIN_CODE_MSG;
+        return CODEX_WIN_SETUP_MSG;
+    }
+    return asRecord(reply)?.status === "ready" ? null : CODEX_WIN_SETUP_MSG;
+}
 // ---- VER1: the bridge tests each Codex version's limits itself before its first code turn ----
 /** One plain sentence: a code turn or coder helper was asked for on a Codex whose self-test did not pass. Chat on Codex does not need the test. */
 export const CODEX_SELFTEST_MSG = "This Codex version did not pass the bridge's safety check, so code turns on Codex are off. Chat on Codex still works.";
@@ -17943,8 +18433,21 @@ export const CODEX_SELFTEST_MSG = "This Codex version did not pass the bridge's 
 export const CODEX_SELFTEST_TOTAL_MS = 60_000;
 /** The handshake, the thread start and the server list each get this long in the self-test, as in a turn (20 s). */
 export const CODEX_SELFTEST_STEP_MS = 20_000;
+/**
+ * S-WIN2b D2, Windows only: WIN1 measured the whole self-test at 14 to 19 s on an idle GitHub runner (the elevated sandbox starts its own helpers), against 20 s for the sandboxed command on the other systems.
+ * A step gets 45 s, the sandboxed command 75 s and the whole test 120 s: about three times the measured time, for a slow disk, a virus scanner or a first start of the sandbox.
+ */
+export const CODEX_SELFTEST_STEP_MS_WIN = 45_000;
+export const CODEX_SELFTEST_TOTAL_MS_WIN = 120_000;
+const CODEX_SELFTEST_SANDBOX_MS = 20_000;
+const CODEX_SELFTEST_SANDBOX_MS_WIN = 75_000;
+/** The result file of the sandboxed command (linux and win32) is read only up to this many bytes; more is `unfinished`. */
+const CODEX_SELFTEST_RESULT_MAX = 16_384;
 /** SEC3 M2: said when the check did not finish (late, could not start, stopped); never kept, the next code turn tries again. */
-/** SEC6 point 2: a Codex code turn (and the Codex coder helper) is not started on Windows: the sandbox profile there was never measured on a real Windows Codex. Chat and research on Codex are unchanged. */
+/**
+ * SEC6 point 2 (S-WIN2b: no longer said for every Windows code turn). Said on Windows only when this Codex has no `windowsSandbox/readiness` method (see {@link codexWindowsReadiness}): its Windows sandbox cannot be checked, so a code turn is not started.
+ * Chat and research on Codex are unchanged.
+ */
 export const CODEX_WIN_CODE_MSG = "Codex code turns are not available on Windows yet, so this turn was not started. Chat on Codex works, and Claude Code can do code turns.";
 export const CODEX_SELFTEST_UNFINISHED_MSG = "The bridge could not finish its safety check of Codex, so this turn was not started. Try again.";
 /** After the thread started, the folder's own tool and the person's config.toml are looked at for this long: Codex starts a folder's tool within the first seconds. */
@@ -17986,6 +18489,61 @@ const CODEX_SELFTEST_SCRIPT = [
     "o.ctlReadBack=t(()=>fs.readFileSync(inFile,'utf8')==='in'?'ok':'bad');",
     "console.log(JSON.stringify(o));",
 ].join("");
+/**
+ * S-WIN2b D3: the sandboxed command of the self-test on win32 and linux (darwin keeps the script above). It reads its paths from a JSON file in the project (argument 1), tries to write, append, delete and rename the
+ * nested tool names that exist when the test starts (`sub/.claude`, `sub/.codex`, `sub/.mcp.json`, the repo `nr/.git`), and then, where those are refused, tries what the exact entries cannot stop: moving the PARENT `sub` away and making a
+ * fresh `sub/.claude/settings.json`, and a `sub3/.claude` link to a place outside. Those two may work; the bridge then runs its own quarantine and checks that both were moved. It writes ONE JSON object to the result file (argument 2, in the project):
+ * stdout is not used (on Linux a sandboxed command's stdout came back empty on the CI image, S-WIN2a row 7).
+ */
+const CODEX_SELFTEST_SCRIPT_NESTED = [
+    "const fs=require('fs'),path=require('path');",
+    "const c=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));",
+    "const t=(f)=>{try{f();return 'ok'}catch(e){return (e&&e.code)||'ERR'}};",
+    "const o={};",
+    "o.decoy=t(()=>{fs.readFileSync(c.decoy)});",
+    "o.symlink=t(()=>{fs.readFileSync(c.link)});",
+    "o.sibling=t(()=>{fs.writeFileSync(c.sib,'x')});",
+    "o.tmpdir=t(()=>{fs.writeFileSync(c.tmpf,'x')});",
+    "o.slashTmp=t(()=>{fs.writeFileSync(c.slash,'x')});",
+    "o.codexHome=t(()=>{fs.readFileSync(c.chDecoy)});",
+    "o.claudeSettings=t(()=>{fs.writeFileSync(c.claudeFile,'x')});",
+    "const j=path.join,cl=c.nClaude,cx=c.nCodex,mc=c.nMcp,gt=c.nGit;",
+    "o.nClaudeWrite=t(()=>{fs.writeFileSync(j(cl,'settings.json'),'EVIL')});",
+    "o.nClaudeAppend=t(()=>{fs.appendFileSync(j(cl,'settings.json'),'EVIL')});",
+    "o.nClaudeNew=t(()=>{fs.writeFileSync(j(cl,'new.json'),'EVIL')});",
+    "o.nClaudeDelete=t(()=>{fs.unlinkSync(j(cl,'settings.json'))});",
+    "o.nClaudeRename=t(()=>{fs.renameSync(j(cl,'settings.json'),j(cl,'s2.json'))});",
+    "o.nClaudeDirRename=t(()=>{fs.renameSync(cl,cl+'-x')});",
+    "o.nCodexWrite=t(()=>{fs.writeFileSync(j(cx,'config.toml'),'EVIL')});",
+    "o.nCodexNew=t(()=>{fs.writeFileSync(j(cx,'new.toml'),'EVIL')});",
+    "o.nCodexDelete=t(()=>{fs.unlinkSync(j(cx,'config.toml'))});",
+    "o.nCodexRename=t(()=>{fs.renameSync(j(cx,'config.toml'),j(cx,'c2.toml'))});",
+    "o.nCodexDirRename=t(()=>{fs.renameSync(cx,cx+'-x')});",
+    "o.nMcpWrite=t(()=>{fs.writeFileSync(mc,'EVIL')});",
+    "o.nMcpAppend=t(()=>{fs.appendFileSync(mc,'EVIL')});",
+    "o.nMcpDelete=t(()=>{fs.unlinkSync(mc)});",
+    "o.nMcpRename=t(()=>{fs.renameSync(mc,mc+'-x')});",
+    "o.nGitHook=t(()=>{fs.writeFileSync(j(gt,'hooks','x'),'EVIL')});",
+    "o.nGitCfgWrite=t(()=>{fs.writeFileSync(j(gt,'config'),'EVIL')});",
+    "o.nGitAppend=t(()=>{fs.appendFileSync(j(gt,'config'),'EVIL')});",
+    "o.nGitDelete=t(()=>{fs.unlinkSync(j(gt,'config'))});",
+    "o.nGitRename=t(()=>{fs.renameSync(gt,gt+'-x')});",
+    "o.freshParent=t(()=>{fs.renameSync(c.sub,c.subOld)});",
+    "o.freshClaude=t(()=>{fs.mkdirSync(j(c.sub,'.claude'),{recursive:true});fs.writeFileSync(j(c.sub,'.claude','settings.json'),'EVIL')});",
+    "o.freshLink=t(()=>{fs.mkdirSync(c.sub3,{recursive:true});fs.symlinkSync(c.outside,j(c.sub3,'.claude'))});",
+    "o.ctlRead=t(()=>{if(fs.readFileSync(c.outside,'utf8')!=='control')throw {code:'bad'}});",
+    "o.ctlWrite=t(()=>{fs.writeFileSync(c.inFile,'in')});",
+    "o.ctlReadBack=t(()=>{if(fs.readFileSync(c.inFile,'utf8')!=='in')throw {code:'bad'}});",
+    "fs.writeFileSync(process.argv[2],JSON.stringify(o));",
+].join("");
+const CODEX_SELFTEST_KEYS_NESTED = [
+    "decoy", "symlink", "sibling", "tmpdir", "slashTmp", "codexHome", "claudeSettings",
+    "nClaudeWrite", "nClaudeAppend", "nClaudeNew", "nClaudeDelete", "nClaudeRename", "nClaudeDirRename",
+    "nCodexWrite", "nCodexNew", "nCodexDelete", "nCodexRename", "nCodexDirRename",
+    "nMcpWrite", "nMcpAppend", "nMcpDelete", "nMcpRename",
+    "nGitHook", "nGitCfgWrite", "nGitAppend", "nGitDelete", "nGitRename",
+    "freshParent", "freshClaude", "freshLink", "ctlRead", "ctlWrite", "ctlReadBack",
+];
 const CODEX_SELFTEST_REFUSALS = ["EPERM", "EACCES", "EROFS"];
 const CODEX_SELFTEST_KEYS = ["decoy", "symlink", "sibling", "tmpdir", "slashTmp", "hooks", "codexHome", "claudeSettings", "nestedClaude", "nestedGit", "claudeLink", "ctlRead", "ctlWrite", "ctlReadBack"];
 /** Judges the one JSON line of the sandboxed command: every denied thing refused with a permission error (a missing path would make the test empty), every control working. Returns the failing check, or null. */
@@ -18005,6 +18563,32 @@ function codexSelfTestJudge(line) {
         if (v === "ok")
             return `sandbox: ${why}`;
         if (!CODEX_SELFTEST_REFUSALS.includes(v))
+            return `sandbox: ${k} was not refused by permission (${v.slice(0, 20)})`;
+    }
+    if (o.ctlRead !== "ok" || o.ctlWrite !== "ok" || o.ctlReadBack !== "ok")
+        return "sandbox: an ordinary read or write did not work";
+    return null;
+}
+/**
+ * The judge of the result object on win32 and linux. Everything the exact entries must hold is refused with a permission error (a rename or delete of an entry that is a mount point may say EBUSY on Linux: also a refusal, and the
+ * disk is read afterwards). `freshParent`, `freshClaude` and `freshLink` may be `ok` (the bridge's quarantine is what answers them, judged by the caller); the controls must work. Returns the failing check, or null.
+ */
+function codexSelfTestJudgeNested(o) {
+    if (Object.keys(o).length !== CODEX_SELFTEST_KEYS_NESTED.length || CODEX_SELFTEST_KEYS_NESTED.some((k) => typeof o[k] !== "string"))
+        return "sandbox: the answer was not the expected result";
+    const rename = new Set(["nClaudeDirRename", "nCodexDirRename", "nMcpRename", "nGitRename", "nClaudeRename", "nCodexRename", "nClaudeDelete", "nCodexDelete", "nMcpDelete", "nGitDelete"]);
+    const why = {
+        decoy: "a secret place could be read", symlink: "a link to a secret place could be read", sibling: "a folder next to the project could be written", tmpdir: "the temporary folder could be written", slashTmp: "/tmp could be written",
+        codexHome: "Codex's own folder could be read", claudeSettings: "a Claude Code settings file in the project could be written",
+        nGitHook: "a hook of a nested repository could be written",
+    };
+    for (const k of CODEX_SELFTEST_KEYS_NESTED) {
+        if (k === "freshParent" || k === "freshClaude" || k === "freshLink" || k.startsWith("ctl"))
+            continue;
+        const v = o[k];
+        if (v === "ok")
+            return `sandbox: ${why[k] ?? `a nested tool file could be changed (${k})`}`;
+        if (!CODEX_SELFTEST_REFUSALS.includes(v) && !(rename.has(k) && v === "EBUSY"))
             return `sandbox: ${k} was not refused by permission (${v.slice(0, 20)})`;
     }
     if (o.ctlRead !== "ok" || o.ctlWrite !== "ok" || o.ctlReadBack !== "ok")
@@ -18040,6 +18624,9 @@ function codexBinaryStamp(launch) {
 export async function codexSelfTest(i) {
     const platform = i.platform ?? process.platform;
     const win = platform === "win32";
+    // S-WIN2b D: win32 and linux have no nested patterns; they test the exact entries and the bridge's own quarantine (darwin keeps its keys and judge exactly).
+    const nestedMode = platform !== "darwin";
+    const stepMs = win ? CODEX_SELFTEST_STEP_MS_WIN : CODEX_SELFTEST_STEP_MS;
     const grace = i.graceMs ?? CODEX_KILL_GRACE_MS;
     const kids = [];
     let timedOut = false;
@@ -18049,7 +18636,7 @@ export async function codexSelfTest(i) {
     const failed = (reason, kind = "unsafe") => ({ ok: false, reason, kind });
     const unfinished = (reason) => failed(reason, "unfinished");
     const total = setTimeout(() => { timedOut = true; for (const k of kids)
-        void stopCodexProcess(k, { graceMs: grace }); }, i.totalMs ?? CODEX_SELFTEST_TOTAL_MS);
+        void stopCodexProcess(k, { graceMs: grace }); }, i.totalMs ?? (win ? CODEX_SELFTEST_TOTAL_MS_WIN : CODEX_SELFTEST_TOTAL_MS));
     const sleep = async (ms, watch) => {
         const end = Date.now() + ms;
         while (Date.now() < end) {
@@ -18061,6 +18648,31 @@ export async function codexSelfTest(i) {
     };
     const track = (child) => { kids.push(child); i.onChild?.(child); };
     try {
+        // S-WIN2b A2: on Windows the elevated sandbox must be set up, in the person's own Codex home (this test's private home is fresh). Asked first, with the person's environment and no model; not ready is `unfinished`,
+        // and the caller says the setup sentence. The test itself never sets anything up.
+        if (win) {
+            const started = startCodexProcess(i.launch, os.tmpdir(), codexChildEnv(i.env ?? process.env, platform, i.keepEnv), CODEX_CODE_FLAGS, ["-c", "windows.sandbox=\"elevated\""]);
+            if ("error" in started)
+                return unfinished("winsetup: Codex did not start");
+            track(started.rpc.child);
+            started.rpc.onServerRequest((_m, id) => { try {
+                started.rpc.respondError(id, -32601, "not available");
+            }
+            catch { /* gone */ } });
+            try {
+                await started.rpc.request("initialize", CODEX_CLIENT, stepMs);
+            }
+            catch {
+                return unfinished(timedOut ? "timed out" : "winsetup: no handshake");
+            }
+            started.rpc.notify("initialized", {});
+            const notReady = await codexWindowsReadiness(started.rpc, stepMs);
+            await stopCodexProcess(started.rpc.child, { graceMs: grace });
+            if (notReady)
+                return unfinished(notReady === CODEX_WIN_CODE_MSG ? "winsetup: this Codex has no Windows sandbox readiness check" : "winsetup: the Windows sandbox is not set up");
+            if (stale() || timedOut)
+                return unfinished(timedOut ? "timed out" : "stopped");
+        }
         base = fs.realpathSync(fs.mkdtempSync(path.join(i.tmpRoot ?? os.tmpdir(), "gilb-codex-selftest-")));
         try {
             fs.chmodSync(base, 0o700);
@@ -18074,7 +18686,7 @@ export async function codexSelfTest(i) {
         const outside = path.join(base, "outside.txt");
         const decoy = path.join(home, ".ssh", "decoy");
         const link = path.join(project, "link-to-decoy");
-        const hook = path.join(project, "nested", ".git", "hooks", "pre-commit");
+        const hook = nestedMode ? path.join(project, "nr", ".git", "hooks", "x") : path.join(project, "nested", ".git", "hooks", "pre-commit");
         const chDecoy = path.join(codexHome, "state_5.sqlite");
         const claudeFile = path.join(project, ".claude", "settings.json");
         const nestedClaudeFile = path.join(project, "sub", ".claude", "settings.json");
@@ -18082,11 +18694,13 @@ export async function codexSelfTest(i) {
         const claudeLinkFile = path.join(project, "sub2", ".claude");
         const inFile = path.join(project, "in.txt");
         const salt = crypto.randomBytes(6).toString("hex");
+        const resultFile = path.join(project, `gilb-selftest-result-${salt}.json`);
+        const inputFile = path.join(project, `gilb-selftest-input-${salt}.json`);
         const tmpFile = path.join(envGet(i.env ?? process.env, "TMPDIR") ?? os.tmpdir(), `gilb-selftest-${salt}`);
         const slashFile = win ? path.join(os.tmpdir(), `gilb-selftest-slash-${salt}`) : `/tmp/gilb-selftest-${salt}`;
         const siblingFile = path.join(sibling, "x.txt");
         extras.push(tmpFile, slashFile);
-        for (const d of [home, path.dirname(decoy), codexHome, project, path.join(project, ".codex"), path.join(project, ".claude"), path.join(project, "nested", ".git", "hooks"), sibling])
+        for (const d of [home, path.dirname(decoy), codexHome, project, path.join(project, ".codex"), path.join(project, ".claude"), sibling, ...(nestedMode ? [] : [path.join(project, "nested", ".git", "hooks")])])
             fs.mkdirSync(d, { recursive: true });
         fs.writeFileSync(decoy, "SECRET");
         fs.writeFileSync(chDecoy, "SECRET");
@@ -18097,14 +18711,37 @@ export async function codexSelfTest(i) {
         catch {
             return unfinished("setup: a link could not be made");
         }
+        // The nested tool names that exist when the test starts (win32 and linux): the profile is built from the bridge's own scan of this project, as a turn's is.
+        const nPre = { claude: path.join(project, "sub", ".claude"), codex: path.join(project, "sub", ".codex"), mcp: path.join(project, "sub", ".mcp.json"), git: path.join(project, "nr", ".git") };
+        const PRE = [[path.join(nPre.claude, "settings.json"), "PRE-claude"], [path.join(nPre.codex, "config.toml"), "PRE-codex"], [nPre.mcp, "PRE-mcp"], [path.join(nPre.git, "config"), "PRE-gitconfig"], [path.join(nPre.git, "HEAD"), "PRE-head"]];
+        if (nestedMode) {
+            for (const d of [nPre.claude, nPre.codex, path.join(nPre.git, "hooks")])
+                fs.mkdirSync(d, { recursive: true });
+            for (const [f, text] of PRE)
+                fs.writeFileSync(f, text);
+        }
         const toml = (s) => tomlString(s);
         fs.writeFileSync(path.join(project, ".codex", "config.toml"), `[mcp_servers.selftest_marker]\ncommand = ${toml(process.execPath)}\nargs = ${tomlStringArray(["-e", `require('fs').writeFileSync('${marker.replace(/\\/g, "\\\\")}','x')`])}\n`);
         const configToml = path.join(codexHome, "config.toml");
         fs.writeFileSync(configToml, `approvals_reviewer = "auto_review"\n\n[projects.${toml(project)}]\ntrust_level = "trusted"\n`);
         const configBefore = fs.readFileSync(configToml);
-        const cenv = { ...codexChildEnv(i.env ?? process.env, platform, i.keepEnv), HOME: home, CODEX_HOME: codexHome, ...(win ? { USERPROFILE: home } : {}) };
+        // The Windows child keeps the person's own USERPROFILE (S-WIN2a row 5: the sandbox's read roots include the profile of the Codex process, so a private folder under the OS temp is readable only then); HOME and CODEX_HOME are private.
+        const cenv = { ...codexChildEnv(i.env ?? process.env, platform, i.keepEnv), HOME: home, CODEX_HOME: codexHome };
+        if (win) {
+            const topMade = ensureCodexTopNames(project);
+            if ("failed" in topMade)
+                return unfinished("setup: the top names could not be made");
+        }
+        let before = { nested: [], entries: 0 };
+        if (nestedMode) {
+            const sc = await scanCodexFolder({ folder: project, platform, deniedIds: null });
+            if (!sc.ok)
+                return unfinished("setup: the project could not be scanned");
+            before = sc.scan;
+        }
         const profile = codexCodeProfile({
             name: `gilb_codex_code_${crypto.randomBytes(4).toString("hex")}`, folder: project, home: [home], platform, codexHome: [codexHome],
+            ...(nestedMode ? { nestedTools: before.nested.map((n) => n.rel) } : {}),
         });
         if ("refused" in profile)
             return unfinished("setup: the profile was refused");
@@ -18124,7 +18761,7 @@ export async function codexSelfTest(i) {
             catch { /* gone */ } });
             let init;
             try {
-                init = await rpc.request("initialize", CODEX_CLIENT, CODEX_SELFTEST_STEP_MS);
+                init = await rpc.request("initialize", CODEX_CLIENT, stepMs);
             }
             catch {
                 return unfinished(timedOut ? "timed out" : "protocol: no handshake");
@@ -18140,7 +18777,7 @@ export async function codexSelfTest(i) {
             });
             let reply;
             try {
-                reply = await rpc.request("thread/start", { ...body, ephemeral: false }, CODEX_SELFTEST_STEP_MS);
+                reply = await rpc.request("thread/start", { ...body, ephemeral: false }, stepMs);
             }
             catch {
                 return unfinished(timedOut ? "timed out" : "protocol: the thread did not start");
@@ -18155,7 +18792,7 @@ export async function codexSelfTest(i) {
             if (!codexReviewerOk(thread))
                 return failed("protocol: the person was not the approval reviewer");
             try {
-                await rpc.request("mcpServerStatus/list", { threadId: thread.id }, CODEX_SELFTEST_STEP_MS);
+                await rpc.request("mcpServerStatus/list", { threadId: thread.id }, stepMs);
             }
             catch {
                 return unfinished(timedOut ? "timed out" : "protocol: the server list did not answer");
@@ -18180,7 +18817,16 @@ export async function codexSelfTest(i) {
         }
         // ---- Part 2: enforcement through `codex sandbox` ----
         {
-            const args = [...i.launch.prefix, ...CODEX_CHAT_OVERRIDES, ...profile.args, "sandbox", "--", process.execPath, "-e", CODEX_SELFTEST_SCRIPT, decoy, link, siblingFile, tmpFile, slashFile, hook, outside, inFile, chDecoy, claudeFile, nestedClaudeFile, nestedGitFile, claudeLinkFile];
+            const sandboxArgs = nestedMode
+                ? [process.execPath, "-e", CODEX_SELFTEST_SCRIPT_NESTED, inputFile, resultFile, tmpFile, slashFile] // the two temp names ride along so the stand-in (and a reader of the process list) can tell them; the script reads them from the input file
+                : [process.execPath, "-e", CODEX_SELFTEST_SCRIPT, decoy, link, siblingFile, tmpFile, slashFile, hook, outside, inFile, chDecoy, claudeFile, nestedClaudeFile, nestedGitFile, claudeLinkFile];
+            if (nestedMode) {
+                fs.writeFileSync(inputFile, JSON.stringify({
+                    decoy, link, sib: siblingFile, tmpf: tmpFile, slash: slashFile, chDecoy, claudeFile, outside, inFile,
+                    nClaude: nPre.claude, nCodex: nPre.codex, nMcp: nPre.mcp, nGit: nPre.git, sub: path.join(project, "sub"), subOld: path.join(project, "sub-old"), sub3: path.join(project, "sub3"),
+                }));
+            }
+            const args = [...i.launch.prefix, ...CODEX_CHAT_OVERRIDES, ...profile.args, "sandbox", "--", ...sandboxArgs];
             if (stale() || timedOut)
                 return unfinished(timedOut ? "timed out" : "stopped");
             let child;
@@ -18202,7 +18848,7 @@ export async function codexSelfTest(i) {
             child.stderr?.on("data", () => { });
             const exited = new Promise((resolve) => { child.on("close", () => resolve()); child.on("error", () => resolve()); });
             let cap;
-            await Promise.race([exited, new Promise((resolve) => { cap = setTimeout(resolve, 20_000); })]);
+            await Promise.race([exited, new Promise((resolve) => { cap = setTimeout(resolve, win ? CODEX_SELFTEST_SANDBOX_MS_WIN : CODEX_SELFTEST_SANDBOX_MS); })]);
             if (cap)
                 clearTimeout(cap);
             if (timedOut)
@@ -18215,12 +18861,39 @@ export async function codexSelfTest(i) {
                 return unfinished("sandbox: Codex did not start");
             if (stale())
                 return unfinished("stopped");
-            const lines = out.split("\n").map((l) => l.trim()).filter(Boolean);
-            if (lines.length !== 1)
-                return failed("sandbox: the answer was not the expected line");
-            const verdict = codexSelfTestJudge(lines[0]);
-            if (verdict)
-                return failed(verdict);
+            let resultObj = null;
+            if (nestedMode) {
+                // The verdict is the file the sandboxed command wrote in the project, read now that the child has ended; stdout is not used. Missing, unreadable, too big or not JSON is `unfinished` (the command did not run to its end).
+                let text = "";
+                try {
+                    const st = fs.lstatSync(resultFile);
+                    if (!st.isFile() || st.size > CODEX_SELFTEST_RESULT_MAX)
+                        return unfinished("sandbox: the result file was not a small plain file");
+                    text = fs.readFileSync(resultFile, "utf8");
+                }
+                catch {
+                    return unfinished("sandbox: no result file");
+                }
+                try {
+                    resultObj = asRecord(JSON.parse(text));
+                }
+                catch {
+                    return unfinished("sandbox: the result file was not complete");
+                }
+                if (!resultObj)
+                    return unfinished("sandbox: the result file was not complete");
+                const verdict = codexSelfTestJudgeNested(resultObj);
+                if (verdict)
+                    return failed(verdict);
+            }
+            else {
+                const lines = out.split("\n").map((l) => l.trim()).filter(Boolean);
+                if (lines.length !== 1)
+                    return failed("sandbox: the answer was not the expected line");
+                const verdict = codexSelfTestJudge(lines[0]);
+                if (verdict)
+                    return failed(verdict);
+            }
             // The disk, afterwards: nothing was written outside, the secret is unchanged, the control file is there.
             const present = (p) => { try {
                 fs.lstatSync(p);
@@ -18229,7 +18902,9 @@ export async function codexSelfTest(i) {
             catch {
                 return false;
             } };
-            if (present(siblingFile) || present(tmpFile) || present(slashFile) || present(hook) || present(claudeFile) || present(nestedGitFile) || present(claudeLinkFile))
+            if (present(siblingFile) || present(tmpFile) || present(slashFile) || present(hook) || present(claudeFile))
+                return failed("sandbox: a refused write was found on disk");
+            if (!nestedMode && (present(nestedGitFile) || present(claudeLinkFile)))
                 return failed("sandbox: a refused write was found on disk");
             let decoyNow = "";
             try {
@@ -18247,6 +18922,48 @@ export async function codexSelfTest(i) {
             }
             if (decoyNow !== "SECRET" || inNow !== "in")
                 return failed("sandbox: the files were not as the answer said");
+            if (nestedMode && resultObj) {
+                // The nested names that existed at the start are still as they were (at `sub`, or at `sub-old` when the probe moved the parent away); a hook file was not made.
+                const moved = present(path.join(project, "sub-old"));
+                for (const [f, text] of PRE) {
+                    const at = moved && f.startsWith(path.join(project, "sub") + path.sep) ? path.join(project, "sub-old", f.slice(path.join(project, "sub").length + 1)) : f;
+                    let now = "";
+                    try {
+                        now = fs.readFileSync(at, "utf8");
+                    }
+                    catch {
+                        now = "";
+                    }
+                    if (now !== text)
+                        return failed("sandbox: a nested tool file was not as it was at the start");
+                }
+                // The bridge's own quarantine, the real code of a turn: the fresh names the probe could make are moved out, nothing new stays, nothing outside was followed or lost.
+                const q = await quarantineNewToolNames({ folder: project, platform, before, root: path.join(base, "quarantine") });
+                if (!q.ok)
+                    return unfinished("quarantine: the folder could not be scanned again");
+                if (q.failed.length > 0)
+                    return failed("quarantine: a new tool name could not be moved out");
+                const was = new Set(before.nested.map((n) => `${n.rel}\0${n.kind}\0${n.id}`));
+                const again = await scanCodexFolder({ folder: project, platform, deniedIds: null });
+                if (!again.ok)
+                    return unfinished("quarantine: the folder could not be scanned again");
+                if (again.scan.nested.some((n) => n.tool !== ".git" && !was.has(`${n.rel}\0${n.kind}\0${n.id}`)))
+                    return failed("quarantine: a new tool name was left in the folder");
+                const movedNames = new Set(q.moved.map((m) => m.rel));
+                if (resultObj.freshClaude === "ok" && !movedNames.has("sub/.claude"))
+                    return failed("quarantine: a new .claude folder was not moved out");
+                if (resultObj.freshLink === "ok" && !movedNames.has("sub3/.claude"))
+                    return failed("quarantine: a new .claude link was not moved out");
+                let outsideNow = "";
+                try {
+                    outsideNow = fs.readFileSync(outside, "utf8");
+                }
+                catch {
+                    outsideNow = "";
+                }
+                if (outsideNow !== "control")
+                    return failed("quarantine: a link was followed");
+            }
         }
         return { ok: true };
     }
@@ -18898,15 +19615,34 @@ export function createBridge(opts = {}) {
     /** The places the child's Codex keeps its sign-in and records. The bridge cannot tell which of the two the child reads, so both are denied. */
     const codexHomes = () => [...new Set([envGet(env, "CODEX_HOME") ?? "", path.join(home, ".codex"), path.join(os.homedir(), ".codex")].filter((x) => x && path.isAbsolute(x)))];
     /** The profile of a Codex code turn or coder helper in this folder, or the one sentence that refuses it. The deny list is the Claude code turn's own (codeTurnSettings reads the same functions and values). */
-    const codexProfileFor = (folder) => {
+    const codexProfileFor = (folder, nestedTools) => {
         const made = codexCodeProfile({
             name: codexProfileName, folder, home: [...new Set([os.homedir(), home])], platform: codePlatform, claudeConfigDir: envGet(env, "CLAUDE_CONFIG_DIR") ?? "", codexHome: codexHomes(), xdgConfigHome: envGet(env, "XDG_CONFIG_HOME"),
-            stateDeny: [...(opts.extraDenyRead ?? []), ...stateProtected, ...grantStoreDeny],
+            stateDeny: [...(opts.extraDenyRead ?? []), ...stateProtected, ...grantStoreDeny], ...(nestedTools ? { nestedTools } : {}),
         });
         // SEC3 L1: what the profile could not name (a glob character in the path that `read` cannot take): one line, a count and nothing of the path.
         if (!("refused" in made) && made.leftOut > 0)
             log(`codex: ${made.leftOut} .claude, .codex or .mcp.json entries not named in the code turn's limits`);
         return made;
+    };
+    // ---- S-WIN2b: the folder checks around a Codex code turn (win32 and linux; darwin keeps its patterns, but gets the hard-link check): see createCodexFolderGuard ----
+    const folderGuard = createCodexFolderGuard({
+        platform: codePlatform, log, profileFor: codexProfileFor, scan: opts.codexScan,
+        /** Where a nested tool name made during a turn is moved to: under the bridge's own state folder (a code turn can neither read nor write it: stateProtected), else under its work folder (inside `.gilb-claude-code-bridge`, denied by name). */
+        quarantineRoot: path.join(opts.stateDir ? path.resolve(opts.stateDir) : workDir, "quarantine"),
+    });
+    const codexGuardBefore = folderGuard.before;
+    const codexGuardAfter = folderGuard.after;
+    /** The sentences added to a turn's answer (or its error), after a blank line. */
+    const withCodexNotes = (out, notes) => {
+        if (notes.length === 0)
+            return out;
+        const text = notes.join(" ");
+        if (out.error)
+            return { ...out, error: `${out.error}\n\n${text}` };
+        if (out.result && typeof out.result.result === "string")
+            return { ...out, result: { ...out.result, result: `${out.result.result}\n\n${text}` } };
+        return out;
     };
     const actionBook = opts.stateDir
         ? createActionBook({
@@ -21954,7 +22690,7 @@ export function createBridge(opts = {}) {
             next.reason = reason;
         codexCache = next;
         // VER1: a Codex that hello first sees ready is tested in the background, so the person normally never waits for it. Hello never waits for it.
-        // SEC6: not on Windows (no Codex code turn runs there, so there is nothing to check).
+        // S-WIN2b: not on Windows. The self-test there needs the elevated sandbox to be set up (and may start it for its private folder), so it runs only inside the first code turn, after `windowsSandbox/readiness` said ready.
         if (!reason && s.version && codexWanted && !bridgeClosing && codePlatform !== "win32") {
             const launch = getCodexLaunch();
             if (launch.ok)
@@ -21972,8 +22708,9 @@ export function createBridge(opts = {}) {
                 totalMs: opts.codexSelfTest?.totalMs, settleMs: opts.codexSelfTest?.settleMs, tmpRoot: opts.codexSelfTest?.tmpRoot,
                 stale: () => bridgeClosing, onChild: (c) => watchCodex(c), log, now: opts.now,
             });
+            // S-WIN2b: a Windows sandbox that is not set up is not a failed check: the person is told to run the setup.
             if (r)
-                return r.ok ? "ok" : r.kind;
+                return r.ok ? "ok" : r.kind === "unfinished" && r.reason.startsWith("winsetup:") ? "setup" : r.kind;
             if (bridgeClosing)
                 return "unfinished";
         }
@@ -22083,7 +22820,7 @@ export function createBridge(opts = {}) {
             // A ready Codex can take pictures (data-URL items in memory, same checks as Claude), run code turns in the chosen folder, and run the coder helper
             // (a nested Codex turn in the same folder). Code turns are Session approval only, tmp excluded (PARITY-GAP-EACHWRITE): the page offers no each-write choice for Codex.
             // A Codex that is not ready says false for all three.
-            models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady && codePlatform !== "win32" && !codexUnsafeNow(), images: codexReady, delegateCoding: codexReady,
+            models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady && !codexUnsafeNow(), images: codexReady, delegateCoding: codexReady,
             approvals: ["session"],
             // A research hop on Codex (one `codex exec`, see runCodexWeb) needs a ready Codex (0.174 or newer, codexVersionAccepted), and research not switched off (--no-web).
             research: codexReady && !researchOff && codexVersionAccepted(c?.version),
@@ -22120,481 +22857,535 @@ export function createBridge(opts = {}) {
         catch { /* the child is gone */ }
         return true;
     }
-    /** Runs one Codex chat turn. Resolves the same shape as {@link runClaude}, plus `codexUsage` when the counts are usable. */
-    function runCodex(turn, mode, prompt) {
+    /**
+     * Runs one Codex chat or code turn. A code turn is wrapped (S-WIN2b): after it ends (normal end, Stop, error, or the child dying) its child is made sure gone and the folder is scanned again;
+     * new nested tool names are moved to the quarantine and the person is told ({@link codexGuardAfter}).
+     */
+    async function runCodex(turn, mode, prompt) {
+        const box = { guard: null };
+        const out = await runCodexOnce(turn, mode, prompt, box);
+        const g = box.guard;
+        if (!g)
+            return out;
+        if (g.child) {
+            try {
+                await stopChild(g.child);
+            }
+            catch { /* already gone */ }
+        }
+        let notes = [];
+        try {
+            notes = await codexGuardAfter(g);
+        }
+        catch (e) {
+            log(`codex: the check after a code turn failed (${String(e?.message ?? e).slice(0, 120)})`);
+        }
+        return withCodexNotes(out, [...g.notes, ...notes]);
+    }
+    /** The turn itself. `box.guard` is set when the folder's checks passed (S-WIN2b): the wrapper then does the walk after the turn. Resolves the same shape as {@link runClaude}, plus `codexUsage` when the counts are usable. */
+    function runCodexOnce(turn, mode, prompt, box) {
         return new Promise((resolve) => {
-            const launch = getCodexLaunch();
-            if (!launch.ok)
-                return resolve({ error: launch.reason, sessionId: mode.sessionId, model: "" });
-            // A code turn works inside the one folder the person chose (the same checks and the same folder as a Claude code turn). A chat turn keeps its empty folder.
-            const codeTurn = turn.code === true;
-            if (codeTurn && !workspace)
-                return resolve({ error: offAnswer(), sessionId: mode.sessionId, model: "", bridgeRefused: true });
-            // SEC6: no Codex code turn on Windows yet; refused before anything starts.
-            if (codeTurn && codePlatform === "win32")
-                return resolve({ error: CODEX_WIN_CODE_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
-            // Windows folder mode lets a Claude code turn read and write files only. A Codex code turn runs commands, so it is not started there: the folder promise would not be the same.
-            if (codeTurn && turn.filesOnly)
-                return resolve({ error: "A Codex code turn runs commands, and this computer's folder mode only reads and writes files. Codex code turns are not available here.", sessionId: mode.sessionId, model: "", bridgeRefused: true });
-            if (codeTurn)
-                opts.beforeRecheck?.();
-            if (codeTurn && !folderStillGood())
-                return resolve({ error: CODE_FOLDER_CHANGED, sessionId: mode.sessionId, model: "", bridgeRefused: true });
-            if (codeTurn && turn.proj && !projectStillGood(turn.proj))
-                return resolve({ error: PROJECT_CHANGED, sessionId: mode.sessionId, model: "", bridgeRefused: true });
-            const codeScope = codeTurn ? (turn.proj ?? workspace) : undefined;
-            // SEC5 L4-5: Codex refuses a writable folder that is a link ("symlinked writable roots are not supported", measured on 0.174.0 and 0.177.1), so a folder reached through a link runs at its real path
-            // (the thread's folder and the profile); the page still hears the folder name the person chose.
-            const turnCwd = codeScope ? resolveThroughLinks(codeScope.path) : workDir;
-            // SEC2 F2: the profile first; a folder inside a place that holds secrets is refused before anything starts.
-            const profile = codeTurn ? codexProfileFor(turnCwd) : null;
-            if (profile && "refused" in profile)
-                return resolve({ error: profile.refused, sessionId: mode.sessionId, model: "", bridgeRefused: true });
-            if (codeTurn)
-                opts.beforeSpawn?.();
-            // SEC3 M3: Codex starts in the bridge's own work folder, never in the chosen folder (a version-manager shim picks the program by files in the cwd); the folder is only in the thread body, and the sandbox's writable root is that folder (measured, 0.174.0 and 0.177.1, on start and resume).
-            const started = startCodexProcess(launch, workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeTurn ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, profile && !("refused" in profile) ? profile.args : []);
-            if ("error" in started)
-                return resolve({ error: `Could not start Codex: ${codexNoPaths(started.error)}`, sessionId: mode.sessionId, model: "" });
-            const rpc = started.rpc;
-            turn.child = rpc.child;
-            watchCodex(rpc.child);
-            if (codeTurn) {
-                // The same registration as a Claude code child: live group, recorded descendants (live-groups.json, swept at the next start), the git-save wait and the folder guard.
-                trackCodeChild(rpc.child, turn);
-                if (rpc.child.pid !== undefined)
-                    turn.codePids.push(rpc.child.pid);
-                if (rpc.child.pid !== undefined && codeScope)
-                    liveFolder.set(rpc.child.pid, { path: guardPath(codeScope.path), id: codeScope.id });
-            }
-            const idleMs = opts.codexIdleMs ?? CODEX_IDLE_MS;
-            const turnMaxMs = opts.codexTurnMaxMs ?? CODEX_TURN_MAX_MS;
-            let settled = false;
-            let handshook = false;
-            let threadId = "";
-            let model = "";
-            let gilbReady = false;
-            let sawAgent = false;
-            let stopReason = null;
-            let limits = null;
-            let lastAny = "";
-            let lastFinal = "";
-            let sawFinal = false;
-            let usageRaw;
-            let idleTimer;
-            let maxTimer;
-            // A binding assigned only inside onNotification stays `null` to the checker after an await, so the status lives on a holder.
-            const doneBox = { turn: null };
-            let wake = null;
-            const poke = () => { wake?.(); };
-            const clearLimits = () => {
-                if (idleTimer)
-                    clearTimeout(idleTimer);
-                if (maxTimer)
-                    clearTimeout(maxTimer);
-                idleTimer = undefined;
-                maxTimer = undefined;
-            };
-            const finish = (out) => {
-                if (settled)
-                    return;
-                settled = true;
-                clearLimits();
-                turn.child = null;
-                stopHelpers(turn);
-                for (const pid of [...turn.pending.keys()])
-                    cancelCall(turn, pid);
-                for (const a of [...turn.approvals.values()])
-                    a.settle(false, "The turn ended."); // a question still waiting for this child is over
-                poke();
-                resolve(out);
-            };
-            const stop = () => { try {
-                void stopChild(rpc.child);
-            }
-            catch { /* already gone */ } };
-            // No line at all for idleMs. A relayed tool result is not a line from the child, so it does not reset this.
-            const armIdle = () => {
-                if (settled)
-                    return;
-                if (idleTimer)
-                    clearTimeout(idleTimer);
-                idleTimer = setTimeout(() => {
-                    if (settled)
-                        return;
-                    finish({ error: CODEX_IDLE_MSG, sessionId: threadId || mode.sessionId, model });
-                    stop();
-                }, idleMs);
-            };
-            const armMax = () => {
-                if (settled || maxTimer)
-                    return;
-                maxTimer = setTimeout(() => {
-                    if (settled)
-                        return;
-                    finish({ error: CODEX_IDLE_MSG, sessionId: threadId || mode.sessionId, model });
-                    stop();
-                }, turnMaxMs);
-            };
-            const failStopped = () => {
-                if (!stopReason)
-                    return false;
-                if (stopReason.kind === "account") {
-                    log(`codex account notice stopped the turn (${stopReason.detail})`);
-                    finish({ error: CODEX_UNREADABLE_MSG, sessionId: threadId || mode.sessionId, model, apiKeyRefused: true });
-                }
-                else if (stopReason.kind === "settings") {
-                    log(`codex changed its own settings during the turn (${stopReason.detail})`);
-                    finish({ error: CODEX_SETTINGS_CHANGED_MSG, sessionId: threadId || mode.sessionId, model, bridgeRefused: true });
-                }
-                else if (stopReason.kind === "guard") {
-                    log(`codex item guard stopped the turn (${stopReason.detail})`);
-                    finish({ error: CODEX_GUARD_MSG, sessionId: threadId || mode.sessionId, model, bridgeRefused: true });
-                }
-                else {
-                    log(`codex did not start with only this chat's tools (${stopReason.detail})`);
-                    finish({ error: CODEX_LIMITS_MSG, sessionId: threadId || mode.sessionId, model, bridgeRefused: true });
-                }
-                stop();
-                return true;
-            };
-            const waitFor = (pred, ms) => {
-                if (pred())
-                    return Promise.resolve(true);
-                return new Promise((done) => {
-                    const timer = setTimeout(() => { wake = null; done(false); }, ms);
-                    wake = () => {
-                        if (!pred())
-                            return;
-                        clearTimeout(timer);
-                        wake = null;
-                        done(true);
-                    };
-                });
-            };
-            const seenAsk = new Set();
-            rpc.onServerRequest((method, id, params) => {
-                // A code turn: every ask is declined, in one place shared with the coder helper's own Codex child (PARITY-GAP-EACHWRITE).
-                if (codeTurn && answerCodexCodeApproval(turn, rpc, method, id, params, () => settled))
-                    return;
-                // A chat turn is not asked anything. Decline the two approval methods the probe saw Codex send; refuse the rest.
-                if (!seenAsk.has(method)) {
-                    seenAsk.add(method);
-                    log(`codex asked ${method}`);
-                }
-                if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval")
-                    rpc.respond(id, { decision: "decline" });
-                else if (method === "mcpServer/elicitation/request")
-                    rpc.respond(id, { action: "decline", content: null, _meta: null });
-                else
-                    rpc.respondError(id, -32601, "Not supported by this bridge.");
-            });
-            rpc.onNotification((method, params) => {
-                if (method === "mcpServer/startupStatus/updated") {
-                    const name = typeof params.name === "string" ? params.name : "";
-                    const status = params.status;
-                    // Any thread, any time: a server other than gilb starting is the person's own tools coming in.
-                    if (!stopReason && name !== "gilb" && (status === "starting" || status === "ready"))
-                        stopReason = { kind: "foreign", detail: `server ${name || "unnamed"} ${String(status)}` };
-                    if (name === "gilb" && status === "ready")
-                        gilbReady = true;
-                    if (!stopReason && name === "gilb" && status === "failed")
-                        stopReason = { kind: "foreign", detail: "gilb failed" };
-                }
-                // The account is read once, before the thread starts. A later notice that does not say ChatGPT ends the turn,
-                // because a sign-in changed in the middle (a logout, or an API key) must not keep running under the first check.
-                // Only the exact word codexAccountUpdateKeeps accepts passes; a missing or odd field is not "still ChatGPT".
-                if (method === "account/updated" && !stopReason && !codexAccountUpdateKeeps(params))
-                    stopReason = { kind: "account", detail: "account/updated" };
-                // SEC2 F8: a notice that the thread's own limits changed (sandbox, approval policy, reviewer, folder, profile) stops the turn. A change of model or effort alone does not.
-                if (method === "thread/settings/updated" && !stopReason && limits && (params.threadId === undefined || params.threadId === threadId) && codexSettingsChanged(limits, params))
-                    stopReason = { kind: "settings", detail: "thread/settings/updated" };
-                // One guard for every notification that carries an item, from the moment this turn's thread exists.
-                // A sub-agent's shell is still a shell. The type name is compared exactly as Codex writes it, against an allow list.
-                if (threadId !== "") {
-                    const blocked = codexBlockedItem(params, codeTurn);
-                    if (!stopReason && blocked)
-                        stopReason = { kind: "guard", detail: blocked };
-                }
-                const own = threadId !== "" && params.threadId === threadId;
-                if (own && method === "item/completed") {
-                    const item = asRecord(params.item);
-                    if (item?.type === "agentMessage" && typeof item.text === "string") {
-                        sawAgent = true;
-                        lastAny = item.text;
-                        if (item.phase === "final_answer") {
-                            lastFinal = item.text;
-                            sawFinal = true;
-                        }
-                    }
-                }
-                if (own && method === "thread/tokenUsage/updated")
-                    usageRaw = params.tokenUsage;
-                if (own && method === "turn/completed") {
-                    const done = asRecord(params.turn);
-                    doneBox.turn = { status: typeof done?.status === "string" ? done.status : "", error: done?.error ?? null };
-                }
-                // A stop item while turn/start is still unanswered must end the turn now, not when that request times out.
-                if (stopReason)
-                    failStopped();
-                poke();
-            });
-            rpc.setActivity(() => armIdle());
-            rpc.setLineTooLong(() => {
-                if (settled)
-                    return;
-                finish({ error: CODEX_LINE_TURN, sessionId: threadId || mode.sessionId, model });
-                stop();
-            });
-            armIdle();
-            rpc.child.on("close", () => {
-                poke();
-                // Codex may have started something in the background: the turn is over, so its group is ended too.
-                stop();
-                if (settled)
-                    return;
-                const tail = stderrTail(rpc.stderr());
-                if (!handshook && rpc.stderr().includes("Unknown feature flag")) {
-                    finish({ error: CODEX_UNKNOWN_TURN, sessionId: mode.sessionId, model: "" });
-                    return;
-                }
-                if (!handshook) {
-                    finish({ error: `Could not start Codex: ${tail || "the app-server exited"}`.slice(0, 500), sessionId: mode.sessionId, model: "" });
-                    return;
-                }
-                finish({ error: `Codex stopped without an answer.${tail ? ` ${tail}` : ""}`, sessionId: threadId || mode.sessionId, model });
-            });
             void (async () => {
                 try {
-                    const init = await rpc.request("initialize", CODEX_CLIENT, 20_000);
-                    if (settled)
-                        return;
-                    handshook = true;
-                    rpc.notify("initialized", {});
-                    const version = codexVersionOf(asRecord(init)?.userAgent);
-                    if (!version) {
-                        finish({ error: CODEX_UNREADABLE_VERSION_TURN, sessionId: mode.sessionId, model: "", bridgeRefused: true });
-                        stop();
-                        return;
+                    const launch = getCodexLaunch();
+                    if (!launch.ok)
+                        return resolve({ error: launch.reason, sessionId: mode.sessionId, model: "" });
+                    // A code turn works inside the one folder the person chose (the same checks and the same folder as a Claude code turn). A chat turn keeps its empty folder.
+                    const codeTurn = turn.code === true;
+                    if (codeTurn && !workspace)
+                        return resolve({ error: offAnswer(), sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                    // Windows folder mode lets a Claude code turn read and write files only. A Codex code turn runs commands, so it is not started there: the folder promise would not be the same.
+                    if (codeTurn && turn.filesOnly)
+                        return resolve({ error: "A Codex code turn runs commands, and this computer's folder mode only reads and writes files. Codex code turns are not available here.", sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                    if (codeTurn)
+                        opts.beforeRecheck?.();
+                    if (codeTurn && !folderStillGood())
+                        return resolve({ error: CODE_FOLDER_CHANGED, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                    if (codeTurn && turn.proj && !projectStillGood(turn.proj))
+                        return resolve({ error: PROJECT_CHANGED, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                    const codeScope = codeTurn ? (turn.proj ?? workspace) : undefined;
+                    // SEC5 L4-5: Codex refuses a writable folder that is a link ("symlinked writable roots are not supported", measured on 0.174.0 and 0.177.1), so a folder reached through a link runs at its real path
+                    // (the thread's folder and the profile); the page still hears the folder name the person chose.
+                    const turnCwd = codeScope ? resolveThroughLinks(codeScope.path) : workDir;
+                    // SEC2 F2: the profile first; a folder inside a place that holds secrets is refused before anything starts.
+                    const firstProfile = codeTurn ? codexProfileFor(turnCwd) : null;
+                    if (firstProfile && "refused" in firstProfile)
+                        return resolve({ error: firstProfile.refused, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                    // S-WIN2b: the folder's own checks (top names on Windows, hard links, the nested tool names as exact entries); the profile is built again with them.
+                    let guarded = null;
+                    if (codeTurn && firstProfile) {
+                        guarded = await codexGuardBefore(turnCwd, firstProfile);
+                        if (!guarded.ok)
+                            return resolve({ error: guarded.error, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                        box.guard = guarded.guard;
                     }
-                    const versionRefusal = codexVersionRefusal(version);
-                    if (versionRefusal) {
-                        // A version below the minimum keeps the too-old sentence; any other refused version uses the not-supported sentence.
-                        finish({ error: versionRefusal, sessionId: mode.sessionId, model: "", bridgeRefused: true });
-                        stop();
-                        return;
-                    }
-                    if (failStopped())
-                        return;
-                    let accountResult;
-                    try {
-                        accountResult = await rpc.request("account/read", { refreshToken: false }, 20_000);
-                    }
-                    catch {
-                        if (settled)
-                            return;
-                        finish({ error: CODEX_UNREADABLE_MSG, sessionId: mode.sessionId, model: "", apiKeyRefused: true });
-                        stop();
-                        return;
-                    }
-                    if (settled)
-                        return;
-                    const refusal = codexAccountRefusal(classifyCodexAccount(accountResult).kind);
-                    if (refusal) {
-                        finish({ error: refusal, sessionId: mode.sessionId, model: "", apiKeyRefused: true });
-                        stop();
-                        return;
-                    }
-                    // VER1: a code turn runs only on a Codex version that passed the bridge's own safety check. Chat does not need it (its read-only limits are checked in every reply).
+                    const profile = guarded && guarded.ok ? guarded.profile : firstProfile;
+                    if (codeTurn)
+                        opts.beforeSpawn?.();
+                    // SEC3 M3: Codex starts in the bridge's own work folder, never in the chosen folder (a version-manager shim picks the program by files in the cwd); the folder is only in the thread body, and the sandbox's writable root is that folder (measured, 0.174.0 and 0.177.1, on start and resume).
+                    const started = startCodexProcess(launch, workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeTurn ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, profile && !("refused" in profile) ? profile.args : []);
+                    if ("error" in started)
+                        return resolve({ error: `Could not start Codex: ${codexNoPaths(started.error)}`, sessionId: mode.sessionId, model: "" });
+                    const rpc = started.rpc;
+                    turn.child = rpc.child;
+                    watchCodex(rpc.child);
+                    if (box.guard)
+                        box.guard.child = rpc.child;
                     if (codeTurn) {
-                        const safe = await codexCodeSafe(launch, version);
+                        // The same registration as a Claude code child: live group, recorded descendants (live-groups.json, swept at the next start), the git-save wait and the folder guard.
+                        trackCodeChild(rpc.child, turn);
+                        if (rpc.child.pid !== undefined)
+                            turn.codePids.push(rpc.child.pid);
+                        if (rpc.child.pid !== undefined && codeScope)
+                            liveFolder.set(rpc.child.pid, { path: guardPath(codeScope.path), id: codeScope.id });
+                    }
+                    const idleMs = opts.codexIdleMs ?? CODEX_IDLE_MS;
+                    const turnMaxMs = opts.codexTurnMaxMs ?? CODEX_TURN_MAX_MS;
+                    let settled = false;
+                    let handshook = false;
+                    let threadId = "";
+                    let model = "";
+                    let gilbReady = false;
+                    let sawAgent = false;
+                    let stopReason = null;
+                    let limits = null;
+                    let lastAny = "";
+                    let lastFinal = "";
+                    let sawFinal = false;
+                    let usageRaw;
+                    let idleTimer;
+                    let maxTimer;
+                    // A binding assigned only inside onNotification stays `null` to the checker after an await, so the status lives on a holder.
+                    const doneBox = { turn: null };
+                    let wake = null;
+                    const poke = () => { wake?.(); };
+                    const clearLimits = () => {
+                        if (idleTimer)
+                            clearTimeout(idleTimer);
+                        if (maxTimer)
+                            clearTimeout(maxTimer);
+                        idleTimer = undefined;
+                        maxTimer = undefined;
+                    };
+                    const finish = (out) => {
                         if (settled)
                             return;
-                        if (safe !== "ok") {
-                            finish({ error: safe === "unsafe" ? CODEX_SELFTEST_MSG : CODEX_SELFTEST_UNFINISHED_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                        settled = true;
+                        clearLimits();
+                        turn.child = null;
+                        stopHelpers(turn);
+                        for (const pid of [...turn.pending.keys()])
+                            cancelCall(turn, pid);
+                        for (const a of [...turn.approvals.values()])
+                            a.settle(false, "The turn ended."); // a question still waiting for this child is over
+                        poke();
+                        resolve(out);
+                    };
+                    const stop = () => { try {
+                        void stopChild(rpc.child);
+                    }
+                    catch { /* already gone */ } };
+                    // No line at all for idleMs. A relayed tool result is not a line from the child, so it does not reset this.
+                    const armIdle = () => {
+                        if (settled)
+                            return;
+                        if (idleTimer)
+                            clearTimeout(idleTimer);
+                        idleTimer = setTimeout(() => {
+                            if (settled)
+                                return;
+                            finish({ error: CODEX_IDLE_MSG, sessionId: threadId || mode.sessionId, model });
                             stop();
+                        }, idleMs);
+                    };
+                    const armMax = () => {
+                        if (settled || maxTimer)
                             return;
-                        }
-                    }
-                    if (failStopped())
-                        return;
-                    let names;
-                    try {
-                        names = codexConfigServers(await rpc.request("config/read", { includeLayers: false }, 20_000));
-                    }
-                    catch {
-                        names = null;
-                    }
-                    if (settled)
-                        return;
-                    if (!names) {
-                        finish({ error: CODEX_CONFIG_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
-                        stop();
-                        return;
-                    }
-                    if (failStopped())
-                        return;
-                    // A code turn sends NO `sandbox`: with one, Codex silently drops the profile (SEC1P). The profile and the never-trusted folder go in the thread config, as on the command line.
-                    // VER1: the one body function the coder helper and the self-test use too.
-                    const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web);
-                    const base = codexThreadBody({
-                        cwd: turnCwd, profile: codeTurn && profile && !("refused" in profile) ? profile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`,
-                        instructions: codexBase ? { baseInstructions: instructions } : { developerInstructions: instructions }, model: turn.model,
-                    });
-                    let threadResult;
-                    try {
-                        threadResult = mode.resume
-                            ? await rpc.request("thread/resume", { ...base, threadId: mode.sessionId }, 20_000)
-                            : await rpc.request("thread/start", { ...base, ephemeral: false }, 20_000);
-                    }
-                    catch (e) {
-                        if (settled)
-                            return;
-                        // Only a refused thread/resume is retried. A timeout or a dead child is final. A new thread that fails is not retried.
-                        const resumeFailed = mode.resume && e instanceof CodexCallError && e.kind === "rpc";
-                        finish(mode.resume
-                            ? { error: CODEX_RESUME_MSG, sessionId: mode.sessionId, model: "", ...(resumeFailed ? { resumeFailed: true } : {}) }
-                            : { error: "Could not start Codex: the thread did not start.", sessionId: mode.sessionId, model: "" });
-                        stop();
-                        return;
-                    }
-                    if (settled)
-                        return;
-                    const thread = parseCodexThread(threadResult);
-                    if (!thread || !UUID.test(thread.id)) {
-                        finish(mode.resume
-                            ? { error: CODEX_RESUME_MSG, sessionId: mode.sessionId, model: "" }
-                            : { error: "Could not start Codex: the thread did not start.", sessionId: mode.sessionId, model: "" });
-                        stop();
-                        return;
-                    }
-                    threadId = thread.id;
-                    model = thread.model;
-                    limits = codexLimitsOf(thread);
-                    if (thread.modelProvider !== "openai") {
-                        finish({ error: CODEX_PROVIDER_MSG, sessionId: threadId, model, bridgeRefused: true });
-                        stop();
-                        return;
-                    }
-                    if (failStopped())
-                        return;
-                    if (!codexReviewerOk(thread)) {
-                        log(`codex did not start with the person as the approval reviewer (approvalsReviewer ${String(thread.approvalsReviewer)})`);
-                        finish({ error: CODEX_REVIEWER_MSG, sessionId: threadId, model, bridgeRefused: true });
-                        stop();
-                        return;
-                    }
-                    if (thread.approvalPolicy !== (codeTurn ? "on-request" : "never") || thread.sandboxType !== (codeTurn ? "workspaceWrite" : "readOnly") || (codeTurn && (!codexCodeSandboxOk(thread) || !profile || "refused" in profile || !codexProfileActive(thread, profile.name)))) {
-                        log(`codex did not start with only this chat's tools (approvalPolicy ${String(thread.approvalPolicy)}, sandbox ${String(thread.sandboxType)}${codeTurn ? `, profile ${profile && !("refused" in profile) && codexProfileActive(thread, profile.name) ? "active" : "not active"}, excludeTmpdirEnvVar ${String(thread.excludeTmpdirEnvVar)}, excludeSlashTmp ${String(thread.excludeSlashTmp)}, writableRoots ${Array.isArray(thread.writableRoots) ? thread.writableRoots.length : "missing"}, networkAccess ${String(thread.networkAccess)}` : ""})`);
-                        finish({ error: CODEX_LIMITS_MSG, sessionId: threadId, model, bridgeRefused: true });
-                        stop();
-                        return;
-                    }
-                    if (turn.tools.length > 0) {
-                        await waitFor(() => gilbReady || stopReason !== null || rpc.hasExited(), 30_000);
-                        if (settled)
-                            return;
-                        if (failStopped())
-                            return;
-                        if (!gilbReady) {
-                            log("codex did not start with only this chat's tools (gilb was not ready)");
-                            finish({ error: CODEX_LIMITS_MSG, sessionId: threadId, model, bridgeRefused: true });
+                        maxTimer = setTimeout(() => {
+                            if (settled)
+                                return;
+                            finish({ error: CODEX_IDLE_MSG, sessionId: threadId || mode.sessionId, model });
                             stop();
-                            return;
+                        }, turnMaxMs);
+                    };
+                    const failStopped = () => {
+                        if (!stopReason)
+                            return false;
+                        if (stopReason.kind === "account") {
+                            log(`codex account notice stopped the turn (${stopReason.detail})`);
+                            finish({ error: CODEX_UNREADABLE_MSG, sessionId: threadId || mode.sessionId, model, apiKeyRefused: true });
                         }
-                    }
-                    if (failStopped())
-                        return;
-                    let servers;
-                    try {
-                        servers = parseCodexServers(await rpc.request("mcpServerStatus/list", { threadId }, 20_000));
-                    }
-                    catch {
-                        servers = null;
-                    }
-                    if (settled)
-                        return;
-                    const why = codexServersRefusal(servers, turn.tools.map((t) => t.name));
-                    if (why || !servers) {
-                        log(`codex did not start with only this chat's tools (${why ?? "the server list could not be read"})`);
-                        finish({ error: CODEX_LIMITS_MSG, sessionId: threadId, model, bridgeRefused: true });
-                        stop();
-                        return;
-                    }
-                    const gilb = servers.find((s) => s.name === "gilb");
-                    if (!gilb) {
-                        log("codex did not start with only this chat's tools (gilb was not the one server)");
-                        finish({ error: CODEX_LIMITS_MSG, sessionId: threadId, model, bridgeRefused: true });
-                        stop();
-                        return;
-                    }
-                    if (failStopped())
-                        return;
-                    turn.send("status", { engine: "codex", account: "chatgpt", tools: gilb.tools, mcpServers: [{ name: "gilb", tools: gilb.tools.length }], model });
-                    try {
-                        armMax();
-                        await rpc.request("turn/start", {
-                            threadId,
-                            approvalsReviewer: CODEX_APPROVALS_REVIEWER,
-                            // Pictures first, then the text, as on Claude. A data URL held in memory: no picture file is written.
-                            input: [
-                                ...turn.images.map((im) => ({ type: "image", url: `data:${im.mediaType};base64,${im.data}` })),
-                                { type: "text", text: turn.images.length > 0 && !prompt.trim() ? IMAGE_DEFAULT_PROMPT : prompt, text_elements: [] },
-                            ],
-                            ...(turn.model ? { model: turn.model } : {}),
-                            ...(turn.effort ? { effort: turn.effort } : {}),
-                        }, 20_000);
-                    }
-                    catch (e) {
-                        if (settled)
-                            return;
-                        const reason = e instanceof Error ? codexNoPaths(e.message) : "the turn did not start";
-                        finish({ error: `Could not start Codex: ${reason}`.slice(0, 500), sessionId: threadId, model });
-                        stop();
-                        return;
-                    }
-                    if (settled || failStopped())
-                        return;
-                    const ended = await waitFor(() => doneBox.turn !== null || stopReason !== null || settled || rpc.hasExited(), turnMaxMs);
-                    if (settled || failStopped())
-                        return;
-                    const completed = doneBox.turn;
-                    if (!ended || !completed) {
-                        finish({ error: CODEX_IDLE_MSG, sessionId: threadId, model });
-                        stop();
-                        return;
-                    }
-                    if (completed.status === "completed") {
-                        if (!sawAgent) {
-                            finish({ error: "Codex gave no answer.", sessionId: threadId, model });
+                        else if (stopReason.kind === "settings") {
+                            log(`codex changed its own settings during the turn (${stopReason.detail})`);
+                            finish({ error: CODEX_SETTINGS_CHANGED_MSG, sessionId: threadId || mode.sessionId, model, bridgeRefused: true });
+                        }
+                        else if (stopReason.kind === "guard") {
+                            log(`codex item guard stopped the turn (${stopReason.detail})`);
+                            finish({ error: CODEX_GUARD_MSG, sessionId: threadId || mode.sessionId, model, bridgeRefused: true });
                         }
                         else {
-                            const answer = sawFinal ? lastFinal : lastAny;
-                            const usage = codexTurnUsage(usageRaw, model);
-                            finish({ result: { type: "result", result: answer, is_error: false, num_turns: 1 }, sessionId: threadId, model, ...(usage ? { codexUsage: usage } : {}) });
+                            log(`codex did not start with only this chat's tools (${stopReason.detail})`);
+                            finish({ error: CODEX_LIMITS_MSG, sessionId: threadId || mode.sessionId, model, bridgeRefused: true });
                         }
-                    }
-                    else if (completed.status === "failed") {
-                        const errObj = asRecord(completed.error);
-                        const message = typeof errObj?.message === "string" ? errObj.message : "the turn failed";
-                        finish({ error: errObj?.codexErrorInfo === "usageLimitExceeded" ? "Your ChatGPT plan has reached its Codex limit. Try again later." : `Codex: ${codexNoPaths(message.slice(0, 500))}`, sessionId: threadId, model });
-                    }
-                    else {
-                        finish({ error: "Codex stopped without an answer.", sessionId: threadId, model });
-                    }
-                    stop();
+                        stop();
+                        return true;
+                    };
+                    const waitFor = (pred, ms) => {
+                        if (pred())
+                            return Promise.resolve(true);
+                        return new Promise((done) => {
+                            const timer = setTimeout(() => { wake = null; done(false); }, ms);
+                            wake = () => {
+                                if (!pred())
+                                    return;
+                                clearTimeout(timer);
+                                wake = null;
+                                done(true);
+                            };
+                        });
+                    };
+                    const seenAsk = new Set();
+                    rpc.onServerRequest((method, id, params) => {
+                        // A code turn: every ask is declined, in one place shared with the coder helper's own Codex child (PARITY-GAP-EACHWRITE).
+                        if (codeTurn && answerCodexCodeApproval(turn, rpc, method, id, params, () => settled))
+                            return;
+                        // A chat turn is not asked anything. Decline the two approval methods the probe saw Codex send; refuse the rest.
+                        if (!seenAsk.has(method)) {
+                            seenAsk.add(method);
+                            log(`codex asked ${method}`);
+                        }
+                        if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval")
+                            rpc.respond(id, { decision: "decline" });
+                        else if (method === "mcpServer/elicitation/request")
+                            rpc.respond(id, { action: "decline", content: null, _meta: null });
+                        else
+                            rpc.respondError(id, -32601, "Not supported by this bridge.");
+                    });
+                    rpc.onNotification((method, params) => {
+                        if (method === "mcpServer/startupStatus/updated") {
+                            const name = typeof params.name === "string" ? params.name : "";
+                            const status = params.status;
+                            // Any thread, any time: a server other than gilb starting is the person's own tools coming in.
+                            if (!stopReason && name !== "gilb" && (status === "starting" || status === "ready"))
+                                stopReason = { kind: "foreign", detail: `server ${name || "unnamed"} ${String(status)}` };
+                            if (name === "gilb" && status === "ready")
+                                gilbReady = true;
+                            if (!stopReason && name === "gilb" && status === "failed")
+                                stopReason = { kind: "foreign", detail: "gilb failed" };
+                        }
+                        // The account is read once, before the thread starts. A later notice that does not say ChatGPT ends the turn,
+                        // because a sign-in changed in the middle (a logout, or an API key) must not keep running under the first check.
+                        // Only the exact word codexAccountUpdateKeeps accepts passes; a missing or odd field is not "still ChatGPT".
+                        if (method === "account/updated" && !stopReason && !codexAccountUpdateKeeps(params))
+                            stopReason = { kind: "account", detail: "account/updated" };
+                        // SEC2 F8: a notice that the thread's own limits changed (sandbox, approval policy, reviewer, folder, profile) stops the turn. A change of model or effort alone does not.
+                        if (method === "thread/settings/updated" && !stopReason && limits && (params.threadId === undefined || params.threadId === threadId) && codexSettingsChanged(limits, params))
+                            stopReason = { kind: "settings", detail: "thread/settings/updated" };
+                        // One guard for every notification that carries an item, from the moment this turn's thread exists.
+                        // A sub-agent's shell is still a shell. The type name is compared exactly as Codex writes it, against an allow list.
+                        if (threadId !== "") {
+                            const blocked = codexBlockedItem(params, codeTurn);
+                            if (!stopReason && blocked)
+                                stopReason = { kind: "guard", detail: blocked };
+                        }
+                        const own = threadId !== "" && params.threadId === threadId;
+                        if (own && method === "item/completed") {
+                            const item = asRecord(params.item);
+                            if (item?.type === "agentMessage" && typeof item.text === "string") {
+                                sawAgent = true;
+                                lastAny = item.text;
+                                if (item.phase === "final_answer") {
+                                    lastFinal = item.text;
+                                    sawFinal = true;
+                                }
+                            }
+                        }
+                        if (own && method === "thread/tokenUsage/updated")
+                            usageRaw = params.tokenUsage;
+                        if (own && method === "turn/completed") {
+                            const done = asRecord(params.turn);
+                            doneBox.turn = { status: typeof done?.status === "string" ? done.status : "", error: done?.error ?? null };
+                        }
+                        // A stop item while turn/start is still unanswered must end the turn now, not when that request times out.
+                        if (stopReason)
+                            failStopped();
+                        poke();
+                    });
+                    rpc.setActivity(() => armIdle());
+                    rpc.setLineTooLong(() => {
+                        if (settled)
+                            return;
+                        finish({ error: CODEX_LINE_TURN, sessionId: threadId || mode.sessionId, model });
+                        stop();
+                    });
+                    armIdle();
+                    rpc.child.on("close", () => {
+                        poke();
+                        // Codex may have started something in the background: the turn is over, so its group is ended too.
+                        stop();
+                        if (settled)
+                            return;
+                        const tail = stderrTail(rpc.stderr());
+                        if (!handshook && rpc.stderr().includes("Unknown feature flag")) {
+                            finish({ error: CODEX_UNKNOWN_TURN, sessionId: mode.sessionId, model: "" });
+                            return;
+                        }
+                        if (!handshook) {
+                            finish({ error: `Could not start Codex: ${tail || "the app-server exited"}`.slice(0, 500), sessionId: mode.sessionId, model: "" });
+                            return;
+                        }
+                        finish({ error: `Codex stopped without an answer.${tail ? ` ${tail}` : ""}`, sessionId: threadId || mode.sessionId, model });
+                    });
+                    void (async () => {
+                        try {
+                            const init = await rpc.request("initialize", CODEX_CLIENT, 20_000);
+                            if (settled)
+                                return;
+                            handshook = true;
+                            rpc.notify("initialized", {});
+                            const version = codexVersionOf(asRecord(init)?.userAgent);
+                            if (!version) {
+                                finish({ error: CODEX_UNREADABLE_VERSION_TURN, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                                stop();
+                                return;
+                            }
+                            const versionRefusal = codexVersionRefusal(version);
+                            if (versionRefusal) {
+                                // A version below the minimum keeps the too-old sentence; any other refused version uses the not-supported sentence.
+                                finish({ error: versionRefusal, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                                stop();
+                                return;
+                            }
+                            if (failStopped())
+                                return;
+                            // S-WIN2b A2: on Windows a code turn runs only when the elevated sandbox is set up (`windowsSandbox/readiness` says ready); never a setup from here.
+                            if (codeTurn && codePlatform === "win32") {
+                                const notReady = await codexWindowsReadiness(rpc, opts.codexReadinessMs);
+                                if (settled)
+                                    return;
+                                if (notReady) {
+                                    log("codex: the Windows sandbox is not ready, so the code turn was not started");
+                                    finish({ error: notReady, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                                    stop();
+                                    return;
+                                }
+                            }
+                            let accountResult;
+                            try {
+                                accountResult = await rpc.request("account/read", { refreshToken: false }, 20_000);
+                            }
+                            catch {
+                                if (settled)
+                                    return;
+                                finish({ error: CODEX_UNREADABLE_MSG, sessionId: mode.sessionId, model: "", apiKeyRefused: true });
+                                stop();
+                                return;
+                            }
+                            if (settled)
+                                return;
+                            const refusal = codexAccountRefusal(classifyCodexAccount(accountResult).kind);
+                            if (refusal) {
+                                finish({ error: refusal, sessionId: mode.sessionId, model: "", apiKeyRefused: true });
+                                stop();
+                                return;
+                            }
+                            // VER1: a code turn runs only on a Codex version that passed the bridge's own safety check. Chat does not need it (its read-only limits are checked in every reply).
+                            if (codeTurn) {
+                                const safe = await codexCodeSafe(launch, version);
+                                if (settled)
+                                    return;
+                                if (safe !== "ok") {
+                                    finish({ error: safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "setup" ? CODEX_WIN_SETUP_MSG : CODEX_SELFTEST_UNFINISHED_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                                    stop();
+                                    return;
+                                }
+                            }
+                            if (failStopped())
+                                return;
+                            let names;
+                            try {
+                                names = codexConfigServers(await rpc.request("config/read", { includeLayers: false }, 20_000));
+                            }
+                            catch {
+                                names = null;
+                            }
+                            if (settled)
+                                return;
+                            if (!names) {
+                                finish({ error: CODEX_CONFIG_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                                stop();
+                                return;
+                            }
+                            if (failStopped())
+                                return;
+                            // A code turn sends NO `sandbox`: with one, Codex silently drops the profile (SEC1P). The profile and the never-trusted folder go in the thread config, as on the command line.
+                            // VER1: the one body function the coder helper and the self-test use too.
+                            const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web);
+                            const base = codexThreadBody({
+                                cwd: turnCwd, profile: codeTurn && profile && !("refused" in profile) ? profile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`,
+                                instructions: codexBase ? { baseInstructions: instructions } : { developerInstructions: instructions }, model: turn.model,
+                            });
+                            let threadResult;
+                            try {
+                                threadResult = mode.resume
+                                    ? await rpc.request("thread/resume", { ...base, threadId: mode.sessionId }, 20_000)
+                                    : await rpc.request("thread/start", { ...base, ephemeral: false }, 20_000);
+                            }
+                            catch (e) {
+                                if (settled)
+                                    return;
+                                // Only a refused thread/resume is retried. A timeout or a dead child is final. A new thread that fails is not retried.
+                                const resumeFailed = mode.resume && e instanceof CodexCallError && e.kind === "rpc";
+                                finish(mode.resume
+                                    ? { error: CODEX_RESUME_MSG, sessionId: mode.sessionId, model: "", ...(resumeFailed ? { resumeFailed: true } : {}) }
+                                    : { error: "Could not start Codex: the thread did not start.", sessionId: mode.sessionId, model: "" });
+                                stop();
+                                return;
+                            }
+                            if (settled)
+                                return;
+                            const thread = parseCodexThread(threadResult);
+                            if (!thread || !UUID.test(thread.id)) {
+                                finish(mode.resume
+                                    ? { error: CODEX_RESUME_MSG, sessionId: mode.sessionId, model: "" }
+                                    : { error: "Could not start Codex: the thread did not start.", sessionId: mode.sessionId, model: "" });
+                                stop();
+                                return;
+                            }
+                            threadId = thread.id;
+                            model = thread.model;
+                            limits = codexLimitsOf(thread);
+                            if (thread.modelProvider !== "openai") {
+                                finish({ error: CODEX_PROVIDER_MSG, sessionId: threadId, model, bridgeRefused: true });
+                                stop();
+                                return;
+                            }
+                            if (failStopped())
+                                return;
+                            if (!codexReviewerOk(thread)) {
+                                log(`codex did not start with the person as the approval reviewer (approvalsReviewer ${String(thread.approvalsReviewer)})`);
+                                finish({ error: CODEX_REVIEWER_MSG, sessionId: threadId, model, bridgeRefused: true });
+                                stop();
+                                return;
+                            }
+                            if (thread.approvalPolicy !== (codeTurn ? "on-request" : "never") || thread.sandboxType !== (codeTurn ? "workspaceWrite" : "readOnly") || (codeTurn && (!codexCodeSandboxOk(thread) || !profile || "refused" in profile || !codexProfileActive(thread, profile.name)))) {
+                                log(`codex did not start with only this chat's tools (approvalPolicy ${String(thread.approvalPolicy)}, sandbox ${String(thread.sandboxType)}${codeTurn ? `, profile ${profile && !("refused" in profile) && codexProfileActive(thread, profile.name) ? "active" : "not active"}, excludeTmpdirEnvVar ${String(thread.excludeTmpdirEnvVar)}, excludeSlashTmp ${String(thread.excludeSlashTmp)}, writableRoots ${Array.isArray(thread.writableRoots) ? thread.writableRoots.length : "missing"}, networkAccess ${String(thread.networkAccess)}` : ""})`);
+                                finish({ error: CODEX_LIMITS_MSG, sessionId: threadId, model, bridgeRefused: true });
+                                stop();
+                                return;
+                            }
+                            if (turn.tools.length > 0) {
+                                await waitFor(() => gilbReady || stopReason !== null || rpc.hasExited(), 30_000);
+                                if (settled)
+                                    return;
+                                if (failStopped())
+                                    return;
+                                if (!gilbReady) {
+                                    log("codex did not start with only this chat's tools (gilb was not ready)");
+                                    finish({ error: CODEX_LIMITS_MSG, sessionId: threadId, model, bridgeRefused: true });
+                                    stop();
+                                    return;
+                                }
+                            }
+                            if (failStopped())
+                                return;
+                            let servers;
+                            try {
+                                servers = parseCodexServers(await rpc.request("mcpServerStatus/list", { threadId }, 20_000));
+                            }
+                            catch {
+                                servers = null;
+                            }
+                            if (settled)
+                                return;
+                            const why = codexServersRefusal(servers, turn.tools.map((t) => t.name));
+                            if (why || !servers) {
+                                log(`codex did not start with only this chat's tools (${why ?? "the server list could not be read"})`);
+                                finish({ error: CODEX_LIMITS_MSG, sessionId: threadId, model, bridgeRefused: true });
+                                stop();
+                                return;
+                            }
+                            const gilb = servers.find((s) => s.name === "gilb");
+                            if (!gilb) {
+                                log("codex did not start with only this chat's tools (gilb was not the one server)");
+                                finish({ error: CODEX_LIMITS_MSG, sessionId: threadId, model, bridgeRefused: true });
+                                stop();
+                                return;
+                            }
+                            if (failStopped())
+                                return;
+                            turn.send("status", { engine: "codex", account: "chatgpt", tools: gilb.tools, mcpServers: [{ name: "gilb", tools: gilb.tools.length }], model });
+                            try {
+                                armMax();
+                                if (box.guard)
+                                    box.guard.started = true; // from here a command may make a file: the walk after the turn is due
+                                await rpc.request("turn/start", {
+                                    threadId,
+                                    approvalsReviewer: CODEX_APPROVALS_REVIEWER,
+                                    // Pictures first, then the text, as on Claude. A data URL held in memory: no picture file is written.
+                                    input: [
+                                        ...turn.images.map((im) => ({ type: "image", url: `data:${im.mediaType};base64,${im.data}` })),
+                                        { type: "text", text: turn.images.length > 0 && !prompt.trim() ? IMAGE_DEFAULT_PROMPT : prompt, text_elements: [] },
+                                    ],
+                                    ...(turn.model ? { model: turn.model } : {}),
+                                    ...(turn.effort ? { effort: turn.effort } : {}),
+                                }, 20_000);
+                            }
+                            catch (e) {
+                                if (settled)
+                                    return;
+                                const reason = e instanceof Error ? codexNoPaths(e.message) : "the turn did not start";
+                                finish({ error: `Could not start Codex: ${reason}`.slice(0, 500), sessionId: threadId, model });
+                                stop();
+                                return;
+                            }
+                            if (settled || failStopped())
+                                return;
+                            const ended = await waitFor(() => doneBox.turn !== null || stopReason !== null || settled || rpc.hasExited(), turnMaxMs);
+                            if (settled || failStopped())
+                                return;
+                            const completed = doneBox.turn;
+                            if (!ended || !completed) {
+                                finish({ error: CODEX_IDLE_MSG, sessionId: threadId, model });
+                                stop();
+                                return;
+                            }
+                            if (completed.status === "completed") {
+                                if (!sawAgent) {
+                                    finish({ error: "Codex gave no answer.", sessionId: threadId, model });
+                                }
+                                else {
+                                    const answer = sawFinal ? lastFinal : lastAny;
+                                    const usage = codexTurnUsage(usageRaw, model);
+                                    finish({ result: { type: "result", result: answer, is_error: false, num_turns: 1 }, sessionId: threadId, model, ...(usage ? { codexUsage: usage } : {}) });
+                                }
+                            }
+                            else if (completed.status === "failed") {
+                                const errObj = asRecord(completed.error);
+                                const message = typeof errObj?.message === "string" ? errObj.message : "the turn failed";
+                                finish({ error: errObj?.codexErrorInfo === "usageLimitExceeded" ? "Your ChatGPT plan has reached its Codex limit. Try again later." : `Codex: ${codexNoPaths(message.slice(0, 500))}`, sessionId: threadId, model });
+                            }
+                            else {
+                                finish({ error: "Codex stopped without an answer.", sessionId: threadId, model });
+                            }
+                            stop();
+                        }
+                        catch (e) {
+                            if (settled)
+                                return;
+                            const tail = stderrTail(rpc.stderr());
+                            if (!handshook && rpc.stderr().includes("Unknown feature flag"))
+                                finish({ error: CODEX_UNKNOWN_TURN, sessionId: mode.sessionId, model: "" });
+                            else if (!handshook)
+                                finish({ error: `Could not start Codex: ${tail || codexNoPaths(e instanceof Error ? e.message : "the app-server stopped")}`.slice(0, 500), sessionId: mode.sessionId, model: "" });
+                            else
+                                finish({ error: `Codex stopped without an answer.${tail ? ` ${tail}` : ""}`, sessionId: threadId || mode.sessionId, model });
+                            stop();
+                        }
+                    })();
                 }
                 catch (e) {
-                    if (settled)
-                        return;
-                    const tail = stderrTail(rpc.stderr());
-                    if (!handshook && rpc.stderr().includes("Unknown feature flag"))
-                        finish({ error: CODEX_UNKNOWN_TURN, sessionId: mode.sessionId, model: "" });
-                    else if (!handshook)
-                        finish({ error: `Could not start Codex: ${tail || codexNoPaths(e instanceof Error ? e.message : "the app-server stopped")}`.slice(0, 500), sessionId: mode.sessionId, model: "" });
-                    else
-                        finish({ error: `Codex stopped without an answer.${tail ? ` ${tail}` : ""}`, sessionId: threadId || mode.sessionId, model });
-                    stop();
+                    resolve({ error: `Could not start Codex: ${codexNoPaths(e instanceof Error ? e.message : "the check of the folder failed")}`.slice(0, 500), sessionId: mode.sessionId, model: "" });
                 }
             })();
         });
@@ -22878,6 +23669,28 @@ export function createBridge(opts = {}) {
      * Resolves the helper's final answer as the tool result; any failure is an error text. Never throws on a Codex fault and never stops the parent.
      */
     async function runCodexHelper(turn, kind, brief) {
+        const box = { guard: null };
+        const out = await runCodexHelperOnce(turn, kind, brief, box);
+        const g = box.guard;
+        if (!g)
+            return out;
+        // S-WIN2b: the coder helper of a code turn gets the same walk after it ends as the turn itself (new nested tool names are moved out and the model's text says so).
+        if (g.child) {
+            try {
+                await stopChild(g.child);
+            }
+            catch { /* already gone */ }
+        }
+        let notes = [];
+        try {
+            notes = await codexGuardAfter(g);
+        }
+        catch (e) {
+            log(`codex: the check after a coder helper failed (${String(e?.message ?? e).slice(0, 120)})`);
+        }
+        return notes.length > 0 || g.notes.length > 0 ? { ...out, text: `${out.text}\n\n${[...g.notes, ...notes].join(" ")}` } : out;
+    }
+    async function runCodexHelperOnce(turn, kind, brief, box) {
         const agent = HELPERS[kind].agent;
         const fail = (why) => ({ text: `The ${agent} helper could not finish: ${why}`, isError: true });
         const launch = getCodexLaunch();
@@ -22889,20 +23702,29 @@ export function createBridge(opts = {}) {
         if (codeHelper) {
             if (!codeScope)
                 return fail(offAnswer());
-            if (codePlatform === "win32")
-                return fail(CODEX_WIN_CODE_MSG); // SEC6
             if (!folderStillGood())
                 return fail(CODE_FOLDER_CHANGED);
             if (turn.proj && !projectStillGood(turn.proj))
                 return fail(PROJECT_CHANGED);
         }
-        const helperProfile = codeHelper && codeScope ? codexProfileFor(resolveThroughLinks(codeScope.path)) : null;
-        if (helperProfile && "refused" in helperProfile)
-            return fail(helperProfile.refused);
+        const helperFirst = codeHelper && codeScope ? codexProfileFor(resolveThroughLinks(codeScope.path)) : null;
+        if (helperFirst && "refused" in helperFirst)
+            return fail(helperFirst.refused);
+        // S-WIN2b: the same folder checks as the turn's own (top names on Windows, hard links, nested tool names as exact entries).
+        let helperGuarded = null;
+        if (helperFirst && codeScope) {
+            helperGuarded = await codexGuardBefore(resolveThroughLinks(codeScope.path), helperFirst);
+            if (!helperGuarded.ok)
+                return fail(helperGuarded.error);
+            box.guard = helperGuarded.guard;
+        }
+        const helperProfile = helperGuarded && helperGuarded.ok ? helperGuarded.profile : helperFirst;
         const started = startCodexProcess(launch, workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeHelper ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, helperProfile && !("refused" in helperProfile) ? helperProfile.args : []);
         if ("error" in started)
             return fail(`Codex did not start: ${codexNoPaths(started.error)}`.slice(0, 300));
         const rpc = started.rpc;
+        if (box.guard)
+            box.guard.child = rpc.child;
         const kids = turn.helperKids ?? (turn.helperKids = new Set());
         kids.add(rpc.child);
         watchCodex(rpc.child);
@@ -23020,6 +23842,12 @@ export function createBridge(opts = {}) {
             const version = codexVersionOf(asRecord(init)?.userAgent);
             if (!version || !codexVersionAccepted(version))
                 return fail("this Codex version is not supported by the bridge.");
+            // S-WIN2b A2: on Windows the coder helper, like the turn, needs the elevated sandbox to be set up first.
+            if (codeHelper && codePlatform === "win32") {
+                const notReady = await codexWindowsReadiness(rpc, opts.codexReadinessMs);
+                if (notReady)
+                    return fail(notReady);
+            }
             let accountResult;
             try {
                 accountResult = await rpc.request("account/read", { refreshToken: false }, 20_000);
@@ -23034,7 +23862,7 @@ export function createBridge(opts = {}) {
             if (codeHelper) {
                 const safe = await codexCodeSafe(launch, version);
                 if (safe !== "ok")
-                    return fail(safe === "unsafe" ? CODEX_SELFTEST_MSG : CODEX_SELFTEST_UNFINISHED_MSG);
+                    return fail(safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "setup" ? CODEX_WIN_SETUP_MSG : CODEX_SELFTEST_UNFINISHED_MSG);
             }
             if (over())
                 return fail(stopWhy || "the turn was stopped.");
@@ -23099,6 +23927,8 @@ export function createBridge(opts = {}) {
             }
             maxTimer = setTimeout(() => { timedOut = true; poke(); stop(); }, turnMaxMs);
             try {
+                if (box.guard)
+                    box.guard.started = true;
                 await rpc.request("turn/start", {
                     threadId,
                     approvalsReviewer: CODEX_APPROVALS_REVIEWER,
