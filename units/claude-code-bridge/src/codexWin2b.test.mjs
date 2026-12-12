@@ -43,6 +43,9 @@ import {
   createCodexFolderGuard,
   endCodexTurnLeftovers,
   endCodexProcesses,
+  listCodexSandboxProcesses,
+  createCodexGate,
+  CODEX_PART2_WAIT_MS,
   createCodexLeftoverSettler,
   CODEX_LEFTOVERS_MSG,
   CODEX_LEFTOVERS_STILL_MSG,
@@ -1412,5 +1415,146 @@ describe("S-WIN2d-5: a retry ends only the processes that were left", () => {
     expect(await endCodexProcesses({ platform: "darwin", pids: [A], run: async () => { calls.push("run"); return "LEFT 0"; } })).toEqual({ answer: "skipped", alive: [] });
     expect(calls).not.toContain("run");
     await removeTestDir(d);
+  });
+});
+
+describe("S-WIN2d-6: the Windows self-test does not run while a sandbox process can write its result", () => {
+  const ST_LAUNCH = { command: process.execPath, prefix: [FAKE_CODEX] };
+  const NONE = async () => "LEFT 0\n";
+  const SOME = async () => "ALIVE 4242 639000000000000001\nLEFT 1\n";
+  const sandboxStarts = (log) => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === "boot" && r.argv.includes("sandbox") && r.argv.includes("--")) : []);
+  /** The self-test on a faked win32 with the stand-in; `over` replaces any input. */
+  const win = (d, over = {}, envOver = {}) => codexSelfTest({
+    launch: ST_LAUNCH, version: "0.174.0", settleMs: 80, platform: "win32", tmpRoot: d,
+    env: { PATH: process.env.PATH, TMPDIR: d, ...envOver }, keepEnv: ["FAKE_CODEX_SELFTEST", "FAKE_CODEX_SELFTEST_LOG", "FAKE_CODEX_WIN_READINESS", "FAKE_CODEX_VERSION"], ...over,
+  });
+  const cleanup = async (d) => { resetCodexSelfTestCache(); await removeTestDir(d); };
+
+  it("listCodexSandboxProcesses: the script has the owner filter and no creation-time filter and no stop; it parses strictly; other systems never run it", async () => {
+    const seen = [];
+    const ok = await listCodexSandboxProcesses({ platform: "win32", run: async (f, a) => { seen.push(a[a.length - 1]); return "noise\nALIVE 4242 639000000000000001\nALIVE 9 5\nLEFT 2\n"; } });
+    expect(ok).toEqual({ ok: true, alive: [{ pid: 4242, created: "639000000000000001" }, { pid: 9, created: "5" }] });
+    expect(seen[0]).toContain("-like 'CodexSandbox*'");
+    expect(seen[0]).not.toMatch(/CreationDate\.ToUniversalTime\(\) -ge|Stop-Process|\$since/);
+    expect(await listCodexSandboxProcesses({ platform: "win32", run: async () => "ALIVE 1 2\nLEFT 2\n" })).toEqual({ ok: false });
+    expect(await listCodexSandboxProcesses({ platform: "win32", run: async () => "garbage" })).toEqual({ ok: false });
+    expect(await listCodexSandboxProcesses({ platform: "win32", run: async () => { throw new Error("no rights"); } })).toEqual({ ok: false });
+    expect(await listCodexSandboxProcesses({ platform: "win32", run: NONE })).toEqual({ ok: true, alive: [] });
+    const calls = [];
+    for (const platform of ["linux", "darwin"]) expect(await listCodexSandboxProcesses({ platform, run: async () => { calls.push(1); return "LEFT 9"; } })).toEqual({ ok: true, alive: [] });
+    expect(calls).toEqual([]);
+  });
+
+  it("a: a listed sandbox process before Part 2 is `unfinished` with that reason, and no sandboxed command is started", async () => {
+    const d = tmpDir("w6a"); const log = path.join(d, "st.log"); const logs = [];
+    const r = await win(d, { listRun: SOME, log: (l) => logs.push(l) }, { FAKE_CODEX_SELFTEST_LOG: log });
+    expect(r).toEqual({ ok: false, reason: "a Codex sandbox process is running", kind: "unfinished" });
+    expect(sandboxStarts(log)).toEqual([]);
+    expect(logs.join("\n")).toContain("1 Codex sandbox process(es)");
+    expect(logs.join("\n")).not.toContain("4242");
+    await cleanup(d);
+  });
+
+  it("b: a process that appears at the second list discards the result: `unfinished`, where the same run with an empty second list is judged (the stand-in's verdict on win32 is unsafe)", async () => {
+    const d = tmpDir("w6b"); const log = path.join(d, "st.log");
+    let n = 0;
+    const second = async () => (++n >= 2 ? SOME() : NONE());
+    const r = await win(d, { listRun: second }, { FAKE_CODEX_SELFTEST_LOG: log });
+    expect(sandboxStarts(log)).toHaveLength(1);
+    expect(r).toEqual({ ok: false, reason: "a Codex sandbox process is running", kind: "unfinished" });
+    const d2 = tmpDir("w6b2");
+    const judged = await win(d2, { listRun: NONE });
+    expect(judged.kind).toBe("unsafe");
+    await cleanup(d); await cleanup(d2);
+  });
+
+  it("c: busy() above 0 before Part 2, and after the command, are both `unfinished` with the busy reason; busy is not asked off Windows", async () => {
+    const d = tmpDir("w6c"); const log = path.join(d, "st.log");
+    expect(await win(d, { listRun: NONE, busy: () => 1 }, { FAKE_CODEX_SELFTEST_LOG: log })).toEqual({ ok: false, reason: "another Codex code turn is running", kind: "unfinished" });
+    expect(sandboxStarts(log)).toEqual([]);
+    const d2 = tmpDir("w6c2"); const log2 = path.join(d2, "st.log");
+    let busy = 0;
+    const after = await win(d2, { listRun: async () => { const o = await NONE(); return o; }, busy: () => busy }, { FAKE_CODEX_SELFTEST_LOG: log2 });
+    expect(after.reason).not.toBe("another Codex code turn is running");
+    // busy turns on once the sandboxed command has started
+    const d3 = tmpDir("w6c3"); const log3 = path.join(d3, "st.log");
+    const late = await win(d3, { listRun: NONE, busy: () => (sandboxStarts(log3).length > 0 ? 1 : 0) }, { FAKE_CODEX_SELFTEST_LOG: log3 });
+    expect(sandboxStarts(log3)).toHaveLength(1);
+    expect(late).toEqual({ ok: false, reason: "another Codex code turn is running", kind: "unfinished" });
+    let asked = 0;
+    const lin = tmpDir("w6c4");
+    expect((await codexSelfTest({ launch: ST_LAUNCH, version: "0.174.0", settleMs: 80, platform: "linux", tmpRoot: lin, env: { PATH: process.env.PATH, TMPDIR: lin }, keepEnv: [], busy: () => { asked++; return 5; }, listRun: async () => { asked++; return "LEFT 3"; }, hold: () => { asked++; return () => {}; } })).ok).toBe(true);
+    expect(asked).toBe(0);
+    await cleanup(d); await cleanup(d2); await cleanup(d3); await cleanup(lin);
+  });
+
+  it("d: a list that fails (raises, no answer, count mismatch) is `unfinished` with the sandbox-process reason, before and after", async () => {
+    for (const bad of [async () => { throw new Error("no WMI"); }, async () => "", async () => "ALIVE 1 2\nLEFT 3\n"]) {
+      const d = tmpDir("w6d"); const log = path.join(d, "st.log");
+      expect(await win(d, { listRun: bad }, { FAKE_CODEX_SELFTEST_LOG: log })).toEqual({ ok: false, reason: "a Codex sandbox process is running", kind: "unfinished" });
+      expect(sandboxStarts(log)).toEqual([]);
+      const d2 = tmpDir("w6d2"); let n = 0;
+      expect((await win(d2, { listRun: async () => (++n === 1 ? NONE() : bad()) })).reason).toBe("a Codex sandbox process is running");
+      await cleanup(d); await cleanup(d2);
+    }
+  });
+
+  it("e: `unfinished` is not cached: codexSelfTestFor runs the test again at the next call", async () => {
+    const { codexSelfTestFor } = await import("../bridge/bridge.mjs");
+    const d = tmpDir("w6e"); const logs = []; let lists = 0;
+    const input = { launch: ST_LAUNCH, version: "0.174.0", settleMs: 80, platform: "win32", tmpRoot: d, env: { PATH: process.env.PATH, TMPDIR: d }, keepEnv: [], listRun: async () => { lists++; return SOME(); }, log: (l) => logs.push(l) };
+    const one = await codexSelfTestFor(input);
+    const two = await codexSelfTestFor(input);
+    expect(one.kind).toBe("unfinished");
+    expect(two.kind).toBe("unfinished");
+    expect(lists).toBe(2);
+    expect(logs.filter((l) => l.startsWith("codex self-test did not finish"))).toHaveLength(2);
+    await cleanup(d);
+  });
+
+  it("g: the slot is taken after the last busy look and before the command, kept through the second look, and released at the end, also when the run is `unfinished`", async () => {
+    const d = tmpDir("w6g"); const log = path.join(d, "st.log"); const ev = [];
+    await win(d, { listRun: async () => { ev.push("list"); return NONE(); }, busy: () => { ev.push("busy"); return 0; }, hold: () => { ev.push("hold"); return () => ev.push("release"); } }, { FAKE_CODEX_SELFTEST_LOG: log });
+    const h = ev.indexOf("hold");
+    expect(h).toBeGreaterThan(-1);
+    expect(ev.slice(0, h)).toEqual(["busy", "list", "busy"]); // busy, list, busy, then the slot with no wait between
+    expect(ev.indexOf("list", h)).toBeGreaterThan(h); // the second look is after the hold
+    expect(ev.at(-1)).toBe("release");
+    expect(ev.filter((e) => e === "release")).toHaveLength(1);
+    const d2 = tmpDir("w6g2"); const ev2 = [];
+    await win(d2, { listRun: SOME, hold: () => { ev2.push("hold"); return () => ev2.push("release"); } });
+    expect(ev2).toEqual([]); // blocked before the slot: nothing taken
+    await cleanup(d); await cleanup(d2);
+  });
+
+  it("g: createCodexGate: a turn waits while a slot is held and is counted when it is released; the wait ends with false at the limit and when the bridge closes; busy counts only those that passed", async () => {
+    expect(CODEX_PART2_WAIT_MS).toBe(120_000);
+    const g = createCodexGate({ maxWaitMs: 5000 });
+    expect(g.busy()).toBe(0);
+    const release = g.take();
+    let passed = null;
+    const p = g.pass().then((v) => { passed = v; return v; });
+    await delay(60);
+    expect(passed).toBe(null);
+    expect(g.busy()).toBe(0); // a waiting turn is not busy
+    release(); release(); // a second release changes nothing
+    expect(await p).toBe(true);
+    expect(g.busy()).toBe(1);
+    g.leave();
+    expect(g.busy()).toBe(0);
+    g.leave();
+    expect(g.busy()).toBe(0);
+    const slow = createCodexGate({ maxWaitMs: 120 });
+    const r2 = slow.take();
+    expect(await slow.pass()).toBe(false);
+    expect(slow.busy()).toBe(0);
+    r2();
+    let closing = false;
+    const c = createCodexGate({ maxWaitMs: 5000, closing: () => closing });
+    const r3 = c.take(); const r4 = c.take();
+    const cp = c.pass();
+    closing = true; r3(); // another slot is still held: the wake finds the bridge closing
+    expect(await cp).toBe(false);
+    r4();
   });
 });

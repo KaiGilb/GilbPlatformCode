@@ -10934,6 +10934,58 @@ export async function endCodexProcesses(i: { platform: string; pids: CodexAlive[
   }
 }
 
+/**
+ * S-WIN2d-6 (way F2). Windows only: lists every process whose owner's name starts with "CodexSandbox" (the users of Codex's sandbox), with NO creation-time filter and NO stop. It prints `ALIVE <pid> <ticks>` per process
+ * and `LEFT <n>` last; the answer is read as strictly as in {@link endCodexTurnLeftovers} (the count must match the lines). Other systems: `{ ok: true, alive: [] }` (Linux: a sandboxed process does not survive its command, measured by HACK-WIN5).
+ * Why: on Windows the project of the self-test is a writable root of the sandbox, so any process of those users could write the self-test's result file. The self-test runs its sandboxed part only when none exists.
+ * @returns `{ ok: true, alive }`, or `{ ok: false }` on any failure (the caller then does not run).
+ */
+export async function listCodexSandboxProcesses(i: { platform: string; env?: NodeJS.ProcessEnv | undefined; run?: ((file: string, args: string[]) => Promise<string>) | undefined; log?: ((line: string) => void) | undefined; ownerPrefix?: string | undefined }): Promise<{ ok: true; alive: CodexAlive[] } | { ok: false }> {
+  if (i.platform !== "win32") return { ok: true, alive: [] };
+  const prefix = (i.ownerPrefix ?? "CodexSandbox").replace(/[^A-Za-z0-9_.-]/g, "");
+  const script = `$ErrorActionPreference='Stop'; $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | Where-Object { $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner; $o -and $o.User -like '${prefix}*' }); foreach ($p in $left) { Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks) }; Write-Output ("LEFT " + $left.Count)`;
+  try {
+    const out = await codexRunPowerShell(i, script);
+    const r = parseCodexListing(out);
+    if (!r) { i.log?.("codex: the list of the Codex sandbox processes gave no answer"); return { ok: false }; }
+    if (!r.match) { i.log?.(`codex: the list of the Codex sandbox processes does not match its own count (${r.left} left, ${r.alive.length} named); it is not trusted`); return { ok: false }; }
+    return { ok: true, alive: r.alive };
+  } catch (e) {
+    i.log?.(`codex: the Codex sandbox processes could not be listed (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`);
+    return { ok: false };
+  }
+}
+
+/**
+ * S-WIN2d-6: the books of the self-test gate. `busy()`: code turns and coder helpers that passed the gate and have not left. `take()`: a Windows self-test takes the Part 2 slot (returns the release); while a slot is held,
+ * `pass()` waits (at most `maxWaitMs`, default {@link CODEX_PART2_WAIT_MS}) and answers false when the wait ran out or the bridge is closing. `pass()` counts the caller in with no await between the last look at the slot and the count,
+ * and `take()` is called by the self-test with no await after its last `busy()` look, so a turn and Part 2 can never both be past that point. `leave()` is called once by each caller that got true.
+ */
+export function createCodexGate(d: { closing?: (() => boolean) | undefined; maxWaitMs?: number | undefined }): { busy(): number; take(): () => void; pass(): Promise<boolean>; leave(): void } {
+  let past = 0;
+  let holds = 0;
+  let waiters: (() => void)[] = [];
+  return {
+    busy: () => past,
+    take: () => {
+      holds++;
+      let done = false;
+      return () => { if (done) return; done = true; holds--; const w = waiters; waiters = []; for (const f of w) f(); };
+    },
+    pass: async () => {
+      const end = Date.now() + (d.maxWaitMs ?? CODEX_PART2_WAIT_MS);
+      while (holds > 0) {
+        const left = end - Date.now();
+        if (left <= 0 || d.closing?.() === true) return false;
+        await new Promise<void>((resolve) => { const t = setTimeout(resolve, left); waiters.push(() => { clearTimeout(t); resolve(); }); });
+      }
+      past++;
+      return true;
+    },
+    leave: () => { past = Math.max(0, past - 1); },
+  };
+}
+
 /** S-WIN2d-4: one plain sentence: the bridge could not end what an earlier Codex code turn in this folder started (tried again now), so the turn is not started. */
 export const CODEX_LEFTOVERS_STILL_MSG = "Something an earlier Codex code turn in this folder started may still be running, and the bridge could not end it, so this turn was not started. Restart the computer, then send your message again.";
 /** S-WIN2d-4: the retry was not made because another Codex code turn of this bridge runs. */
@@ -11438,6 +11490,8 @@ export const CODEX_WIN_CODE_MSG = "Codex code turns are not available on Windows
 export const CODEX_SELFTEST_UNFINISHED_MSG = "The bridge could not finish its safety check of Codex, so this turn was not started. Try again.";
 /** After the thread started, the folder's own tool and the person's config.toml are looked at for this long: Codex starts a folder's tool within the first seconds. */
 export const CODEX_SELFTEST_SETTLE_MS = 1500;
+/** S-WIN2d-6: how long a code turn that passed its self-test gate waits while a Windows self-test's sandboxed part runs, then it answers "not finished". */
+export const CODEX_PART2_WAIT_MS = 120_000;
 /** A failed self-test is kept this long, then tried again. A pass is kept for the life of the process. */
 export const CODEX_SELFTEST_FAIL_KEEP_MS = 10 * 60 * 1000;
 
@@ -11469,6 +11523,12 @@ export interface CodexSelfTestIn {
   log?: ((line: string) => void) | undefined;
   /** Where the private folder is made. Default the system temp folder. */
   tmpRoot?: string | undefined;
+  /** S-WIN2d-6 (Windows): the number of Codex code turns and coder helpers of this bridge that are past their self-test gate (their Codex may run commands). Part 2 does not run while it is above 0. */
+  busy?: (() => number) | undefined;
+  /** S-WIN2d-6 (Windows): takes the slot that keeps code turns from passing their gate while Part 2 runs; returns the release. Called right before the sandboxed command, with no wait between the last `busy` look and this call. */
+  hold?: (() => () => void) | undefined;
+  /** Tests only (S-WIN2d-6): the PowerShell runner of {@link listCodexSandboxProcesses}. */
+  listRun?: ((file: string, args: string[]) => Promise<string>) | undefined;
 }
 
 /** The one thread body of a Codex thread: the turn, the coder helper and the self-test all build it here, so they cannot drift. `profile` null is a read-only chat thread. */
@@ -11646,6 +11706,17 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
     return true;
   };
   const track = (child: ChildProcess) => { kids.push(child); i.onChild?.(child); };
+  let releaseHold: (() => void) | null = null;
+  /** S-WIN2d-6: Windows only. null when the sandboxed part may run (or its result may be trusted); else the reason it is "not finished". */
+  const part2Blocked = async (): Promise<string | null> => {
+    if (!win) return null;
+    if ((i.busy?.() ?? 0) > 0) return "another Codex code turn is running";
+    const l = await listCodexSandboxProcesses({ platform, env: i.env, run: i.listRun, log: i.log });
+    if (!l.ok) return "a Codex sandbox process is running";
+    if (l.alive.length > 0) { i.log?.(`codex self-test: ${l.alive.length} Codex sandbox process(es) are running`); return "a Codex sandbox process is running"; }
+    if ((i.busy?.() ?? 0) > 0) return "another Codex code turn is running";
+    return null;
+  };
   try {
     // S-WIN2b A2: on Windows the elevated sandbox must be set up, in the person's own Codex home (this test's private home is fresh). Asked first, with the person's environment and no model; not ready is `unfinished`,
     // and the caller says the setup sentence. The test itself never sets anything up.
@@ -11766,6 +11837,11 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
       }
       const args = [...i.launch.prefix, ...CODEX_CHAT_OVERRIDES, ...profile.args, "sandbox", "--", ...sandboxArgs];
       if (stale() || timedOut) return unfinished(timedOut ? "timed out" : "stopped");
+      // S-WIN2d-6: on Windows the sandboxed part runs only when no process of Codex's sandbox users exists and no code turn is past its gate; the slot is taken with no wait after the last look.
+      const blockedBefore = await part2Blocked();
+      if (blockedBefore) return unfinished(blockedBefore);
+      if (stale() || timedOut) return unfinished(timedOut ? "timed out" : "stopped");
+      if (win && i.hold) releaseHold = i.hold(); // no await since the last busy look in part2Blocked
       let child: ChildProcess;
       try {
         child = spawn(i.launch.command, args, { cwd: project, env: cenv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...(win ? {} : { detached: true }) });
@@ -11795,6 +11871,10 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
           if (!st.isFile() || st.size > CODEX_SELFTEST_RESULT_MAX) return unfinished("sandbox: the result file was not a small plain file");
           text = fs.readFileSync(resultFile, "utf8");
         } catch { return unfinished("sandbox: no result file"); }
+        // S-WIN2d-6: the same two looks again before the file is judged; a process of the sandbox users could have written it.
+        const blockedAfter = await part2Blocked();
+        if (blockedAfter) return unfinished(blockedAfter);
+        if (stale()) return unfinished("stopped");
         try { resultObj = asRecord(JSON.parse(text)); } catch { return unfinished("sandbox: the result file was not complete"); }
         if (!resultObj) return unfinished("sandbox: the result file was not complete");
         const verdict = codexSelfTestJudgeNested(resultObj);
@@ -11844,6 +11924,7 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
     return unfinished(timedOut ? "timed out" : "the check could not run");
   } finally {
     clearTimeout(total);
+    if (releaseHold) { try { (releaseHold as () => void)(); } catch { /* none */ } releaseHold = null; }
     await Promise.all(kids.map((k) => stopCodexProcess(k, { graceMs: grace })));
     for (const f of extras) { try { fs.rmSync(f, { force: true }); } catch { /* not there */ } }
     if (base) { try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* the temp folder goes with the next sweep of the system */ } }
@@ -15255,6 +15336,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         launch, version, env, platform: opts.platformOpts?.platform, keepEnv: opts.platformOpts?.codexKeepEnv, graceMs: opts.killGraceMs,
         totalMs: opts.codexSelfTest?.totalMs, settleMs: opts.codexSelfTest?.settleMs, tmpRoot: opts.codexSelfTest?.tmpRoot,
         stale: () => bridgeClosing, onChild: (c) => watchCodex(c), log, now: opts.now,
+        busy: codexGate.busy, hold: takeCodexPart2Slot,
       });
       // S-WIN2b: a Windows sandbox that is not set up is not a failed check: the person is told to run the setup.
       if (r) return r.ok ? "ok" : r.kind === "unfinished" && r.reason.startsWith("winsetup:") ? "setup" : r.kind;
@@ -15262,6 +15344,14 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     return "unfinished";
   };
+  /**
+   * S-WIN2d-6: Codex code turns and coder helpers of this bridge that are PAST their self-test gate (the gate said "ok"), until they end ({@link createCodexGate}). Not {@link codexCodeRunning}: that one also counts
+   * a turn that is still waiting on a self-test, and the self-test of that very turn must not see it as busy. The Windows self-test's Part 2 does not run while this is above 0.
+   */
+  const codexGate = createCodexGate({ closing: () => bridgeClosing });
+  const takeCodexPart2Slot = codexGate.take;
+  const passCodexGate = codexGate.pass;
+  const leaveCodexGate = codexGate.leave;
   /** Codex children still alive. A turn drops `turn.child` when it finishes, before the kill has completed, so close waits on this set. */
   const codexLive = new Set<ChildProcess>();
   /** Codex code turns of this bridge that are running now (a turn's leftovers are ended only when no other one runs). */
@@ -15397,12 +15487,12 @@ export function createBridge(opts: BridgeOptions = {}) {
    * new nested tool names are moved to the quarantine and the person is told ({@link codexGuardAfter}).
    */
   async function runCodex(turn: Turn, mode: ClaudeMode, prompt: string): Promise<RunClaudeOut> {
-    const box: { guard: CodexGuard | null } = { guard: null };
+    const box: { guard: CodexGuard | null; past?: boolean } = { guard: null };
     const startedAtMs = Date.now();
     const isCode = turn.code === true;
     if (isCode) codexCodeRunning++;
     let out: RunClaudeOut;
-    try { out = await runCodexOnce(turn, mode, prompt, box); } finally { if (isCode) codexCodeRunning--; }
+    try { out = await runCodexOnce(turn, mode, prompt, box); } finally { if (isCode) codexCodeRunning--; if (box.past) { box.past = false; leaveCodexGate(); } }
     const g = box.guard;
     if (!g) return out;
     if (g.child) { try { await stopChild(g.child); } catch { /* already gone */ } }
@@ -15414,7 +15504,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   }
 
   /** The turn itself. `box.guard` is set when the folder's checks passed (S-WIN2b): the wrapper then does the walk after the turn. Resolves the same shape as {@link runClaude}, plus `codexUsage` when the counts are usable. */
-  function runCodexOnce(turn: Turn, mode: ClaudeMode, prompt: string, box: { guard: CodexGuard | null }): Promise<RunClaudeOut> {
+  function runCodexOnce(turn: Turn, mode: ClaudeMode, prompt: string, box: { guard: CodexGuard | null; past?: boolean }): Promise<RunClaudeOut> {
     return new Promise((resolve) => { void (async () => { try {
       const launch = getCodexLaunch();
       if (!launch.ok) return resolve({ error: launch.reason, sessionId: mode.sessionId, model: "" });
@@ -15669,6 +15759,15 @@ export function createBridge(opts: BridgeOptions = {}) {
             if (settled) return;
             if (safe !== "ok") {
               finish({ error: safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "setup" ? CODEX_WIN_SETUP_MSG : CODEX_SELFTEST_UNFINISHED_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+              stop();
+              return;
+            }
+            // S-WIN2d-6: past the gate only when no Windows self-test is in its sandboxed part; counted until the turn ends.
+            const passed = await passCodexGate();
+            if (passed) box.past = true;
+            if (settled) return;
+            if (!passed) {
+              finish({ error: CODEX_SELFTEST_UNFINISHED_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
               stop();
               return;
             }
@@ -16052,11 +16151,11 @@ export function createBridge(opts: BridgeOptions = {}) {
    * Resolves the helper's final answer as the tool result; any failure is an error text. Never throws on a Codex fault and never stops the parent.
    */
   async function runCodexHelper(turn: Turn, kind: HelperKind, brief: string): Promise<ToolResult> {
-    const box: { guard: CodexGuard | null } = { guard: null };
+    const box: { guard: CodexGuard | null; past?: boolean } = { guard: null };
     const helperStartedAtMs = Date.now();
     codexCodeRunning++;
     let out: ToolResult;
-    try { out = await runCodexHelperOnce(turn, kind, brief, box); } finally { codexCodeRunning--; }
+    try { out = await runCodexHelperOnce(turn, kind, brief, box); } finally { codexCodeRunning--; if (box.past) { box.past = false; leaveCodexGate(); } }
     const g = box.guard;
     if (!g) return out;
     // S-WIN2b: the coder helper of a code turn gets the same walk after it ends as the turn itself (new nested tool names are moved out and the model's text says so).
@@ -16067,7 +16166,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     return notes.length > 0 || g.notes.length > 0 ? { ...out, text: `${out.text}\n\n${[...g.notes, ...notes].join(" ")}` } : out;
   }
 
-  async function runCodexHelperOnce(turn: Turn, kind: HelperKind, brief: string, box: { guard: CodexGuard | null }): Promise<ToolResult> {
+  async function runCodexHelperOnce(turn: Turn, kind: HelperKind, brief: string, box: { guard: CodexGuard | null; past?: boolean }): Promise<ToolResult> {
     const agent = HELPERS[kind].agent;
     const fail = (why: string): ToolResult => ({ text: `The ${agent} helper could not finish: ${why}`, isError: true });
     const launch = getCodexLaunch();
@@ -16202,6 +16301,10 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (codeHelper) {
         const safe = await codexCodeSafe(launch, version);
         if (safe !== "ok") return fail(safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "setup" ? CODEX_WIN_SETUP_MSG : CODEX_SELFTEST_UNFINISHED_MSG);
+        // S-WIN2d-6: as the turn: past the gate only when no Windows self-test is in its sandboxed part; counted until the helper ends.
+        const passed = await passCodexGate();
+        if (passed) box.past = true;
+        else return fail(CODEX_SELFTEST_UNFINISHED_MSG);
       }
       if (over()) return fail(stopWhy || "the turn was stopped.");
       let names: string[] | null;
