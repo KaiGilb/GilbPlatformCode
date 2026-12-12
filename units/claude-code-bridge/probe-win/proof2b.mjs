@@ -85,7 +85,7 @@ async function realTurn({ d, profile, commands, bgRpc, startedAtMs }) {
     out.msThreadStart = Date.now() - t00; const L = th.result; out.activeProfile = L.activePermissionProfile?.id === profile.name; out.sandboxType = L.sandbox?.type; out.bridgeChecks = { sandboxOk: B.codexCodeSandboxOk({ sandboxType: L.sandbox?.type, ...L.sandbox }), profileActive: L.activePermissionProfile?.id === profile.name };
     const t = await c.req("turn/start", { threadId: L.thread.id, approvalsReviewer: "user", input: [{ type: "text", text: "go", text_elements: [] }] });
     if (!t.result) { out.turnStart = t; out.err = c.err().slice(-1500); return out; }
-    const end = Date.now() + 240000; let done = null; while (Date.now() < end && !done) { done = c.notes.find((x) => x.method === "turn/completed"); await new Promise((r) => setTimeout(r, 100)); }
+    const end = Date.now() + Number(process.env.PROBE_TURN_MS || 240000); let done = null; while (Date.now() < end && !done) { done = c.notes.find((x) => x.method === "turn/completed"); await new Promise((r) => setTimeout(r, 100)); }
     out.status = done ? done.params.turn.status : "timeout"; out.msTurnTotal = Date.now() - t00;
     if (bgRpc) { try { out.bgRpc = await bgRpc((m, p, ms) => c.req(m, p, ms), L.thread.id, startedAtMs, d); } catch (e) { out.bgRpc = { exception: String(e.stack || e).slice(0, 800) }; } }
     out.items = c.notes.filter((x) => x.method === "item/completed").map((x) => x.params.item).map((it) => (it.type === "commandExecution" ? { cmd: String(it.command).slice(-160), status: it.status, code: it.exitCode, out: String(it.aggregatedOutput || "").slice(0, 400) } : { t: it.type }));

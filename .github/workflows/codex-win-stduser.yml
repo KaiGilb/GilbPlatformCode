@@ -88,10 +88,12 @@ jobs:
             net user | Out-File "C:\e2e\out\netuser-$v.txt"; net localgroup | Select-String 'Codex' | Out-File "C:\e2e\out\localgroups-$v.txt"
             Remove-Item C:\e2e\sig\* -Force -ErrorAction SilentlyContinue
             $bat = "C:\e2e\std-$v.cmd"
-            @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set RUNNER_TEMP=C:\e2e\tmp-std-$v", "set PROBE_SIGDIR=C:\e2e\sig", "set PROBE_CODEX_HOME=$home2", "set PROBE_SKIP_SETUP=1", "mkdir C:\e2e\tmp-std-$v 2>nul", "whoami > C:\e2e\out\who-std-$v.txt", "whoami /groups >> C:\e2e\out\who-std-$v.txt", "`"$node`" C:\e2e\probe\proof2b.mjs --codex $codexjs --version $v --steps ready,turns --only k20,k40,k90,m5,m5e,m5j --out C:\e2e\out\std-$v > C:\e2e\out\std-$v.log 2>&1") | Set-Content $bat -Encoding ascii
+            @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set RUNNER_TEMP=C:\e2e\tmp-std-$v", "set PROBE_SIGDIR=C:\e2e\sig", "set PROBE_NOPROXY=1", "set PROBE_TURN_MS=100000", "set PROBE_CODEX_HOME=$home2", "set PROBE_SKIP_SETUP=1", "mkdir C:\e2e\tmp-std-$v 2>nul", "whoami > C:\e2e\out\who-std-$v.txt", "whoami /groups >> C:\e2e\out\who-std-$v.txt", "`"$node`" C:\e2e\probe\proof2b.mjs --codex $codexjs --version $v --steps ready,turns --only k20,k40,k90,m5,m5e,m5j --out C:\e2e\out\std-$v > C:\e2e\out\std-$v.log 2>&1") | Set-Content $bat -Encoding ascii
             $p = Start-AsUser $bat
-            Serve-Sig $p 1500
+            Serve-Sig $p 1200
             Write-Host "std $v exit $($p.ExitCode)"; Get-Content "C:\e2e\out\std-$v.log" -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force "C:\e2e\out\sandboxlogs-$v" | Out-Null
+            Copy-Item "$home2\.sandbox\*" "C:\e2e\out\sandboxlogs-$v" -ErrorAction SilentlyContinue
             Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'node|codex' } | Select-Object ProcessId, Name, CreationDate | Out-File "C:\e2e\out\procs-after-$v.txt"
           }
       - name: Upload

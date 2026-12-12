@@ -8,7 +8,7 @@ export const opts = { realProfile: false };
 export function envFor(d, extra = {}) {
   const base = B.codexChildEnv(process.env, process.platform);
   const e = { ...base, HOME: d.emptyHome, CODEX_HOME: d.codexHome, TMPDIR: d.tmp, ...(isWin ? { USERPROFILE: d.emptyHome, TEMP: d.tmp, TMP: d.tmp } : {}),
-    HTTPS_PROXY: "http://127.0.0.1:9", HTTP_PROXY: "http://127.0.0.1:9", ALL_PROXY: "http://127.0.0.1:9", NO_PROXY: "127.0.0.1,localhost" };
+    ...(process.env.PROBE_NOPROXY ? {} : { HTTPS_PROXY: "http://127.0.0.1:9", HTTP_PROXY: "http://127.0.0.1:9", ALL_PROXY: "http://127.0.0.1:9", NO_PROXY: "127.0.0.1,localhost" }) };
   if (opts.realProfile) { e.HOME = realHome; if (isWin) e.USERPROFILE = realHome; }
   return { ...e, ...extra };
 }
