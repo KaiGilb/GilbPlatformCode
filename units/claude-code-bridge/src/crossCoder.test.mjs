@@ -84,7 +84,13 @@ async function start({ platform = "darwin", codexBin = FAKE_CODEX, opts = {} } =
   // The probe of Codex settles before the first turn.
   await until(async () => (await hello()).engines?.find((e) => e.id === "codex" && !e.checking));
   // S-WIN2b: on a real Windows host the background self-test (it now asks readiness first) still starts stand-in children after the probe; wait until they are done, so a refusal below counts only its own.
-  if (process.platform === "win32") { let last = -1; for (let n = 0; n < 150; n++) { const c = codexBoots(); if (c === last) break; last = c; await delay(800); } }
+  // S-WIN2d-6: the Windows self-test now lists the sandbox users' processes (PowerShell) before its children, and a loaded runner can start the first one late: wait for it (the readiness child is the first
+  // start the stand-in logs), then for three equal looks in a row.
+  if (process.platform === "win32") {
+    for (let n = 0; n < 60 && codexBoots() < 2; n++) await delay(500);
+    let last = -1; let same = 0;
+    for (let n = 0; n < 150; n++) { const c = codexBoots(); if (c === last) { if (++same >= 3) break; } else { same = 0; last = c; } await delay(800); }
+  }
 }
 afterEach(async () => {
   await bridge?.close();
