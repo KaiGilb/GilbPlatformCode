@@ -72,8 +72,7 @@ jobs:
             @("@echo off", "set CODEX_HOME=$home2", "whoami /groups > C:\e2e\out\who-setup-$v.txt", "`"$node`" C:\e2e\codex-$v\node_modules\@openai\codex\bin\codex.js sandbox setup --elevated --current-user > C:\e2e\out\userSetup-$v.txt 2>&1", "echo exit %ERRORLEVEL% >> C:\e2e\out\userSetup-$v.txt") | Set-Content $sb -Encoding ascii
             # a filtered token is not elevated (measured: the same error), so the setup runs as the user from an elevated scheduled task (RunLevel Highest)
             $act = New-ScheduledTaskAction -Execute cmd.exe -Argument "/c $sb"
-            $pr = New-ScheduledTaskPrincipal -UserId '.\e2euser' -LogonType Password -RunLevel Highest
-            Register-ScheduledTask -TaskName "e2esetup$($v.Replace('.',''))" -Action $act -Principal $pr -User '.\e2euser' -Password $plain -RunLevel Highest -Force | Out-Null
+            Register-ScheduledTask -TaskName "e2esetup$($v.Replace('.',''))" -Action $act -User '.\e2euser' -Password $plain -RunLevel Highest -Force | Out-Null
             Start-ScheduledTask -TaskName "e2esetup$($v.Replace('.',''))"
             $t0 = Get-Date; while (((Get-Date) - $t0).TotalSeconds -lt 240 -and -not (Select-String -Path "C:\e2e\out\userSetup-$v.txt" -Pattern '^exit' -Quiet -ErrorAction SilentlyContinue)) { Start-Sleep 3 }
             Remove-LocalGroupMember -Group 'Administrators' -Member 'e2euser'
