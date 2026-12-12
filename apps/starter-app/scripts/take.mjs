@@ -1,16 +1,19 @@
 #!/usr/bin/env node
 // Takes the starter for a new app: copies this folder to a new one, points its units at this library, and renames it.
 //
-//   node <library>/apps/starter-app/scripts/take.mjs <new-app-folder> --id <app-id> --name "<App name>" [--suffix <vault-suffix>] [--port <port>]
+//   node <library>/apps/starter-app/scripts/take.mjs <new-app-folder> --id <app-id> --name "<App name>" [--suffix <vault-suffix>] [--port <port>] [--no-update-check]
 //
 //   --id      lower-case letters, digits and hyphens: the app's short id (storage keys, package name)
 //   --name    the app's name as people read it (sign-in card, header, sign-in email)
 //   --suffix  added to a person's own name to name their vault for the app; default: the id without hyphens
 //   --port    the app's own dev port; without it the starter's port is kept and you must change it before you run two apps
+//   --no-update-check  take the starter as this clone has it, without asking GitHub whether the clone is current (offline work, at your own risk)
 //
-// It writes only inside <new-app-folder>, which must not exist yet or must be empty. It installs nothing and asks no
-// server anything. Exit 0 = taken, 1 = refused (it says why), 2 = called wrong.
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+// It writes only inside <new-app-folder>, which must not exist yet or must be empty. It installs nothing. Before it
+// copies, it asks GitHub (read only, `git ls-remote`) which commit main is at and refuses a library clone older than
+// that; it writes nothing into the library. `--no-update-check` skips the check. Exit 0 = taken, 1 = refused (it says why), 2 = called wrong.
+import { spawnSync } from "node:child_process";
+import { cpSync, realpathSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -25,6 +28,44 @@ const TAKE_START = "<!-- take: from here to the next take mark is for the librar
 const TAKE_END = "<!-- take: end -->";
 
 export class TakeError extends Error {}
+
+/** The library on GitHub: the one a new app must be taken from the latest main of. */
+export const LIBRARY_URL = "https://github.com/KaiGilb/GilbPlatformCode.git";
+
+const runGit = (args) => spawnSync("git", args, { encoding: "utf8", timeout: 30000 });
+
+/**
+ * Checks that the library clone holds GitHub's main, asking GitHub read only (`git ls-remote`). Writes nothing into the clone.
+ *
+ * @param {string} root the library folder (the clone's top)
+ * @param {{ url?: string, git?: (args: string[]) => { status: number | null, stdout?: string, stderr?: string } }} [o]
+ * @returns {{ head: string, main: string }}
+ * @throws {TakeError} when the folder is not a clone, GitHub cannot be reached, or the clone is older than main
+ */
+export function checkLibraryCurrent(root, { url = LIBRARY_URL, git = runGit } = {}) {
+  const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+  const top = git(["-C", root, "rev-parse", "--show-toplevel"]);
+  const topPath = top.status === 0 ? String(top.stdout ?? "").trim() : "";
+  if (!topPath || real(topPath) !== real(root)) {
+    throw new TakeError(`Cannot check that this library is current: ${root} is not a git clone. Take a fresh clone (git clone ${LIBRARY_URL}) and run take.mjs from it, or pass --no-update-check to take the starter as it is.`);
+  }
+  const headRun = git(["-C", root, "rev-parse", "HEAD"]);
+  const head = String(headRun.stdout ?? "").trim();
+  if (headRun.status !== 0 || !/^[0-9a-f]{40}$/.test(head)) throw new TakeError(`Cannot check that this library is current: ${root} has no commit to read. Take a fresh clone (git clone ${LIBRARY_URL}) and run take.mjs from it, or pass --no-update-check to take the starter as it is.`);
+  const remote = git(["ls-remote", url, "refs/heads/main"]);
+  const main = remote.status === 0 ? (String(remote.stdout ?? "").match(/^([0-9a-f]{40})\s/m) ?? [])[1] : undefined;
+  if (!main) {
+    const why = String(remote.stderr ?? remote.error?.message ?? "").split("\n").find((l) => l.trim())?.trim() || "no answer";
+    throw new TakeError(`Cannot reach GitHub to check that this library is current (${why}). Connect and run take.mjs again, or pass --no-update-check to take the starter as it is.`);
+  }
+  if (head === main) return { head, main };
+  if (git(["-C", root, "cat-file", "-e", `${main}^{commit}`]).status === 0 && git(["-C", root, "merge-base", "--is-ancestor", main, "HEAD"]).status === 0) return { head, main };
+  throw new TakeError(
+    `This library clone is older than GitHub main: it is at ${head.slice(0, 8)}, main is at ${main.slice(0, 8)}. A new app taken from it would miss what was added since, such as the connection to the App Style Studio. Update the clone, then run take.mjs again:\n` +
+      `  git -C "${root}" fetch ${url} main && git -C "${root}" merge --ff-only FETCH_HEAD\n` +
+      `If the merge refuses (local changes, or a branch of your own), take a fresh clone instead: git clone ${LIBRARY_URL}`,
+  );
+}
 
 /**
  * Checks what was asked for.
@@ -153,11 +194,12 @@ export function take(target, options, from = {}) {
   return { target: dest, files, options: o, unitsPath };
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const out = { target: undefined, options: {} };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a.startsWith("--")) {
+    if (a === "--no-update-check") out.noUpdateCheck = true;
+    else if (a.startsWith("--")) {
       const key = a.slice(2);
       if (!["id", "name", "suffix", "port"].includes(key) || argv[i + 1] === undefined) return null;
       out.options[key] = argv[++i];
@@ -167,13 +209,19 @@ function parseArgs(argv) {
   return out.target === undefined ? null : out;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href) {
   const args = parseArgs(process.argv.slice(2));
   if (!args) {
-    console.error('usage: node take.mjs <new-app-folder> --id <app-id> --name "<App name>" [--suffix <vault-suffix>] [--port <port>]');
+    console.error('usage: node take.mjs <new-app-folder> --id <app-id> --name "<App name>" [--suffix <vault-suffix>] [--port <port>] [--no-update-check]');
     process.exit(2);
   }
   try {
+    const library = resolve(STARTER, "..", "..");
+    if (args.noUpdateCheck) {
+      const head = runGit(["-C", library, "rev-parse", "HEAD"]);
+      const sha = head.status === 0 ? String(head.stdout).trim().slice(0, 8) : "";
+      console.error(`Not checked against GitHub main (--no-update-check): this library is at ${sha || "an unknown commit"}. A new app taken from it may miss what was added since.`);
+    } else checkLibraryCurrent(library);
     const done = take(args.target, args.options);
     console.log(`Took the starter as "${done.options.name}" (${done.options.id}) into ${done.target}: ${done.files.length} files.`);
     console.log(`Its units are installed from ${done.unitsPath} (this library). Keep the library where it is, or change those paths in package.json.`);
