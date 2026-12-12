@@ -1,12 +1,12 @@
 // @vitest-environment node
 // The take script: what it asks for, what it copies and what it renames. It runs against this folder's own files, so a
 // change to the starter that the script does not follow fails here. This file is not copied into a new app.
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { afterAll, describe, expect, it } from "vitest";
 // @ts-expect-error a plain Node script with JSDoc types, not a module of the app
-import { checkOptions, take, TakeError } from "../scripts/take.mjs";
+import { checkLibraryCurrent, checkOptions, GIT_ENV, parseArgs, take, TakeError } from "../scripts/take.mjs";
 
 const app = process.cwd();
 // Outside the library, as a new app must be: beside the clone, under a name no project uses.
@@ -110,14 +110,105 @@ describe("take", () => {
     const run = (...args: string[]) => spawnSync(process.execPath, [script, ...args], { encoding: "utf8" });
     expect(run().status).toBe(2);
     expect(run(fresh(), "--id").status).toBe(2);
-    const refused = run(fresh(), "--id", "Bad Id", "--name", "X");
+    const refused = run(fresh(), "--id", "Bad Id", "--name", "X", "--no-update-check");
     expect(refused.status).toBe(1);
     expect(refused.stderr).toContain("--id must start with a letter");
     const dest = fresh();
-    const taken = run(dest, "--id", "plants", "--name", "Plants");
+    const taken = run(dest, "--id", "plants", "--name", "Plants", "--no-update-check");
     expect(taken.status, taken.stderr).toBe(0);
     expect(taken.stdout).toContain(`Took the starter as "Plants" (plants) into ${dest}`);
     expect(taken.stdout).toContain("The dev port is still the starter's, 5262.");
     expect(taken.stdout).toContain("npm install, then npm test, then npm run dev:fake");
+  });
+});
+
+describe("checkLibraryCurrent", () => {
+  const ident = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+  const git = (cwd: string, ...args: string[]) => {
+    const r = spawnSync("git", [...ident, ...args], { cwd, encoding: "utf8" });
+    if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  const commit = (dir: string, file: string) => {
+    writeFileSync(join(dir, file), file);
+    git(dir, "add", file);
+    git(dir, "commit", "-q", "-m", file);
+    return git(dir, "rev-parse", "HEAD");
+  };
+  /** An "upstream" with two commits on main, and a clone of it. */
+  const world = () => {
+    const base = join(scratch, `git-${++n}`);
+    const up = join(base, "upstream");
+    mkdirSync(up, { recursive: true });
+    git(up, "init", "-q", "-b", "main");
+    const one = commit(up, "one");
+    const two = commit(up, "two");
+    const clone = join(base, "clone");
+    git(base, "clone", "-q", up, clone);
+    return { base, up, one, two, clone };
+  };
+
+  it("passes and returns head and main for a clone at main", () => {
+    const w = world();
+    expect(checkLibraryCurrent(w.clone, { url: w.up })).toEqual({ head: w.two, main: w.two });
+  });
+
+  it("refuses a clone behind main, prints the update command, and passes once that command is run", () => {
+    const w = world();
+    git(w.clone, "reset", "-q", "--hard", w.one);
+    let message = "";
+    try { checkLibraryCurrent(w.clone, { url: w.up }); } catch (e) { expect(e).toBeInstanceOf(TakeError); message = (e as Error).message; }
+    expect(message).toContain("older than GitHub main");
+    expect(message).toContain(`it is at ${w.one.slice(0, 8)}, main is at ${w.two.slice(0, 8)}`);
+    const command = `git -C "${w.clone}" fetch ${w.up} main && git -C "${w.clone}" merge --ff-only FETCH_HEAD`;
+    expect(message).toContain(command);
+    const r = spawnSync("sh", ["-c", command], { encoding: "utf8" });
+    expect(r.status).toBe(0);
+    expect(checkLibraryCurrent(w.clone, { url: w.up }).head).toBe(w.two);
+  });
+
+  it("passes a clone with a local commit on top of main", () => {
+    const w = world();
+    const mine = commit(w.clone, "mine");
+    expect(checkLibraryCurrent(w.clone, { url: w.up })).toEqual({ head: mine, main: w.two });
+  });
+
+  it("refuses a clone that diverged from main", () => {
+    const w = world();
+    git(w.clone, "reset", "-q", "--hard", w.one);
+    commit(w.clone, "other");
+    expect(() => checkLibraryCurrent(w.clone, { url: w.up })).toThrow("older than GitHub main");
+    git(w.clone, "fetch", "-q", w.up, "main"); // now main's commit is here: still diverged
+    expect(() => checkLibraryCurrent(w.clone, { url: w.up })).toThrow("older than GitHub main");
+  });
+
+  it("refuses a folder that is not a git clone", () => {
+    const dir = join(scratch, `plain-${++n}`);
+    mkdirSync(dir, { recursive: true });
+    expect(() => checkLibraryCurrent(dir, { url: dir })).toThrow("is not a git clone");
+  });
+
+  it("refuses when GitHub cannot be reached", () => {
+    const w = world();
+    expect(() => checkLibraryCurrent(w.clone, { url: join(w.base, "does-not-exist") })).toThrow("Cannot reach GitHub");
+  });
+});
+
+describe("the default git runner", () => {
+  it("never waits on a credential prompt", () => {
+    expect(GIT_ENV.GIT_TERMINAL_PROMPT).toBe("0");
+  });
+});
+
+describe("parseArgs", () => {
+  it("accepts --no-update-check before and after the target", () => {
+    expect(parseArgs(["--no-update-check", "app", "--id", "a"])).toEqual({ target: "app", options: { id: "a" }, noUpdateCheck: true });
+    expect(parseArgs(["app", "--id", "a", "--no-update-check"])?.noUpdateCheck).toBe(true);
+    expect(parseArgs(["app", "--id", "a"])?.noUpdateCheck).toBeUndefined();
+  });
+  it("refuses a value on the flag, an unknown flag and a flag without its value", () => {
+    expect(parseArgs(["app", "--no-update-check=1"])).toBeNull();
+    expect(parseArgs(["app", "--colour", "x"])).toBeNull();
+    expect(parseArgs(["app", "--id"])).toBeNull();
   });
 });
