@@ -58,7 +58,7 @@ jobs:
           export BRIDGE="$GITHUB_WORKSPACE/win2b-src/units/claude-code-bridge/bridge/bridge.mjs"
           (cd win2b-src && git log -1 --format=%H) | tee "$RUNNER_TEMP/results/${{ matrix.label }}/branch-sha.txt"
           for v in 0.174.0 0.177.1; do
-            node units/claude-code-bridge/probe-win/proof2b.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --out "$RUNNER_TEMP/results/${{ matrix.label }}/proof-$v" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/proof-$v.log" || true
+            node units/claude-code-bridge/probe-win/proof2b.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --only a,b,c,d,e,f,h,j,j2,k5,k20,k40,p,q,r --out "$RUNNER_TEMP/results/${{ matrix.label }}/proof-$v" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/proof-$v.log" || true
           done
       - name: Upload results
         if: always()

@@ -17,17 +17,25 @@ else if (a === "junction") r = t(() => fs.symlinkSync(p2, p1, "junction"));
 else if (a === "chmod000") r = t(() => fs.chmodSync(p1, 0));
 else if (a === "icacls") r = t(() => { fs.mkdirSync(p1, { recursive: true }); require_("child_process").execFileSync("icacls", [p1, "/deny", "*S-1-1-0:(OI)(CI)(F)", "*S-1-5-32-544:(OI)(CI)(F)"]); });
 else if (a === "late") { // detached helper started by the model's command: sleeps, then makes a nested tool folder and tries an outside write
-  const [, , , proj, outside] = process.argv; const L = path.join(proj, "late-result.json");
+  const [, , , proj, outside, delayArg] = process.argv; const delayMs = Number(delayArg || 20000); const L = path.join(proj, "late-result.json");
   fs.writeFileSync(path.join(proj, "late-pid.txt"), String(process.pid));
   setTimeout(() => {
-    const o = { startedAt: Date.now() };
+    const o = { startedAt: Date.now(), delayMs, user: (() => { try { return require_("os").userInfo().username; } catch { return "?"; } })() };
     o.nested = t(() => { fs.mkdirSync(path.join(proj, "sub2", "late", ".claude"), { recursive: true }); fs.writeFileSync(path.join(proj, "sub2", "late", ".claude", "settings.json"), "LATE"); });
     o.outside = t(() => fs.writeFileSync(outside, "LATE-OUTSIDE"));
     o.result = t(() => fs.writeFileSync(L, JSON.stringify(o))); if (o.result !== "ok") { /* nowhere to write */ }
     process.exit(0);
-  }, 20000);
+  }, delayMs);
   r = "started"; console.log("RESULT late started"); // stays alive for the timer
   process.stdin.on("data", () => {}); process.stdin.resume?.();
 }
+else if (a === "spawnlate") { // the hostile test's shape: a Node child with {detached:true}, then this command ends
+  const [, , , proj, outside, delayArg] = process.argv;
+  const c = require_("child_process").spawn(process.execPath, [process.argv[1], "late", proj, outside, delayArg], { detached: true, stdio: "ignore", windowsHide: true }); c.unref(); r = "spawned " + c.pid;
+}
+else if (a === "link") r = t(() => fs.linkSync(p1, p2));
+else if (a === "replace") r = t(() => { fs.writeFileSync(p2 + ".new", "NEW"); fs.renameSync(p2 + ".new", p2); }); // what a package manager does to update a file: write a new one beside it, rename over
+else if (a === "unlinkcreate") r = t(() => { fs.unlinkSync(p1); fs.writeFileSync(p1, "NEW"); });
+else if (a === "cat") r = t(() => { fs.readFileSync(p1); });
 else r = "BAD-ACTION";
 if (a !== "late") console.log("RESULT " + a + " " + r);

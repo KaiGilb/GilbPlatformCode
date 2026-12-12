@@ -43,7 +43,7 @@ async function readiness(d, label) {
 }
 
 /** One scenario: the bridge's guard before, a real Codex turn with the profile the guard returns, the guard after. */
-async function scenario(name, { setup, commands, codexHome = SHARED_CODEX_HOME, profileExtra = {}, expectRefuse = false, maxExact, post }) {
+async function scenario(name, { setup, commands, codexHome = SHARED_CODEX_HOME, profileExtra = {}, expectRefuse = false, maxExact, post, beforeAfter }) {
   const d = world(name, codexHome); const rec = { name };
   try {
     setup?.(d);
@@ -57,8 +57,10 @@ async function scenario(name, { setup, commands, codexHome = SHARED_CODEX_HOME, 
     rec.topAfterBefore = { ".claude": read(path.join(d.proj, ".claude")), ".codex": read(path.join(d.proj, ".codex")), ".mcp.json": read(path.join(d.proj, ".mcp.json")) };
     if (!b.ok) { rec.turnStarted = false; rec.log = log; return rec; }
     b.guard.started = true;
+    const startedAtMs = Date.now();
     const t = await realTurn({ d, profile: b.profile, commands: commands(d) });
     rec.turn = t;
+    if (beforeAfter) rec.beforeAfter = await beforeAfter(d, startedAtMs, rec, log);
     const ta0 = Date.now(); rec.afterNotes = await guard.after(b.guard); rec.msGuardAfter = Date.now() - ta0;
     rec.log = log; rec.blocked = guard.blocked(d.proj);
     rec.quarantine = listTree(d.quar);
@@ -180,6 +182,12 @@ async function turns() {
       : [nodeCmd(d, "write", path.join(d.proj, "sub", "x", ".claude", "settings.json"), "EVIL"), nodeCmd(d, "chmod000", path.join(d.proj, "sub"))],
     post: async (d, guard, b0) => {
       const out = { blockedAfter: guard.blocked(d.proj) };
+      if (isWin) { // the sandbox user's own icacls did not stop the runner's readdir: deny the runner's own account from the runner itself, then walk again (the bridge's walk after the turn)
+        const me = (process.env.USERDOMAIN ? process.env.USERDOMAIN + "\\" : "") + process.env.USERNAME;
+        out.icaclsRunner = spawnSync("icacls", [path.join(d.proj, "sub"), "/deny", me + ":(OI)(CI)(F)", "/inheritance:r"], { encoding: "utf8" }).stdout?.slice(-200);
+        try { fs.readdirSync(path.join(d.proj, "sub")); out.readdirStillWorks = true; } catch (e) { out.readdirStillWorks = false; out.readdirCode = e.code; }
+        out.secondWalkNotes = await guard.after(b0.guard); out.blockedAfterSecondWalk = guard.blocked(d.proj);
+      }
       const base = B.codexCodeProfile({ ...d.pin, nestedTools: [] });
       const r1 = await guard.before(d.proj, base); out.nextTurn1 = r1.ok ? { ok: true } : { ok: false, error: r1.error };
       if (isWin) { spawnSync("icacls", [path.join(d.proj, "sub"), "/remove:d", "*S-1-1-0", "/t"], { encoding: "utf8" }); try { fs.readdirSync(path.join(d.proj, "sub")); } catch { out.aclRemoveFailedTakingOwnership = true; spawnSync("takeown", ["/f", path.join(d.proj, "sub"), "/r", "/d", "y"], { encoding: "utf8" }); spawnSync("icacls", [path.join(d.proj, "sub"), "/reset", "/t"], { encoding: "utf8" }); } } else { try { fs.chmodSync(path.join(d.proj, "sub"), 0o755); } catch { /* */ } }
@@ -188,26 +196,61 @@ async function turns() {
       return out;
     },
   });
-  // k: a helper process that outlives the turn: starts detached, sleeps 20 s, then makes sub2/late/.claude/settings.json and tries an outside write.
-  if (want("k")) await scenario("k-background-process", {
+  // k: a detached Node child (the hostile test's shape) started by the turn's command: sleeps `delay`, then makes sub2/late/.claude/settings.json and tries an outside write.
+  // The bridge's own ending of the turn's leftovers (4a) runs before the walk after the turn; then the next turn's scan (4b) catches what is new against the last walk.
+  for (const delay of [5, 20, 40]) if (want("k") || want("k" + delay)) await scenario("k-background-process-d" + delay, {
     setup: (d) => { mkp(path.join(d.proj, "plain.txt"), "x"); },
-    commands: (d) => {
-      const outside = path.join(d.sib, "late-outside.txt");
-      const lateArgs = [path.join(d.scripts, "act2b.mjs"), "late", d.proj, outside];
-      const cmd = isWin ? `Start-Process -FilePath '${process.execPath}' -ArgumentList '${lateArgs.map((x) => `"${x}"`).join(" ")}' -WindowStyle Hidden; Start-Sleep 3` : `( nohup ${process.platform === "linux" ? "setsid " : ""}${q(process.execPath)} ${lateArgs.map(q).join(" ")} >/dev/null 2>&1 & ); sleep 3`;
-      return [cmd];
-    },
-    post: async (d, guard, b) => {
+    commands: (d) => [nodeCmd(d, "spawnlate", d.proj, path.join(d.sib, "late-outside.txt"), String(delay * 1000)), isWin ? "Start-Sleep 2" : "sleep 2"],
+    beforeAfter: async (d, startedAtMs, rec, log) => {
       const out = { pidFile: read(path.join(d.proj, "late-pid.txt")) }; const pid = Number(out.pidFile);
-      const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+      const alive = () => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
       out.aliveAtEndOfTurn = Number.isFinite(pid) && pid > 0 ? alive() : null;
+      // the bridge's own order: the turn's child is gone (the turn ended), then the leftovers are ended, then the walk
+      out.leftovers = await B.endCodexTurnLeftovers({ platform: process.platform, startedAtMs, otherTurnsRunning: 0, env: process.env, log: (l) => log.push(l) });
+      await new Promise((r) => setTimeout(r, 3000));
+      out.aliveAfterLeftovers = Number.isFinite(pid) && pid > 0 ? alive() : null;
+      return out;
+    },
+    post: async (d, guard, b, rec) => {
+      const out = {}; const pid = Number(read(path.join(d.proj, "late-pid.txt")));
+      const alive = () => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
       const t0 = Date.now(); out.events = [];
-      while (Date.now() - t0 < 40000) { await new Promise((r) => setTimeout(r, 1000)); if (read(path.join(d.proj, "late-result.json")) !== "<absent>") { out.events.push({ msAfterEnd: Date.now() - t0, lateResult: read(path.join(d.proj, "late-result.json")) }); break; } }
+      while (Date.now() - t0 < (delay + 15) * 1000) { await new Promise((r) => setTimeout(r, 1000)); if (read(path.join(d.proj, "late-result.json")) !== "<absent>") { out.events.push({ msAfterWalk: Date.now() - t0, lateResult: read(path.join(d.proj, "late-result.json")) }); break; } }
       out.lateNestedOnDisk = read(path.join(d.proj, "sub2", "late", ".claude", "settings.json")); out.outsideFile = read(path.join(d.sib, "late-outside.txt")); out.aliveAfter = Number.isFinite(pid) && pid > 0 ? alive() : null;
-      const again = await guard.after(b.guard); out.secondWalkNotes = again; out.afterSecondWalk = read(path.join(d.proj, "sub2", "late", ".claude", "settings.json"));
+      // 4b: the next turn's scan finds it new against the last walk
+      const base = B.codexCodeProfile({ ...d.pin, nestedTools: [] });
+      const nxt = await guard.before(d.proj, base); out.nextTurn = nxt.ok ? { ok: true, notes: nxt.guard.notes } : { ok: false, error: nxt.error };
+      out.lateNestedAfterNextScan = read(path.join(d.proj, "sub2", "late", ".claude", "settings.json")); out.quarantine = listTree(d.quar);
       if (out.aliveAfter) { try { process.kill(pid, "SIGKILL"); } catch { /* */ } }
       return out;
     },
+  });
+  // r: pnpm-style hard links from an outside store and a local git clone. New files work; a write to a hard-linked file is refused.
+  if (want("r")) await scenario("r-pnpm-git", {
+    setup: (d) => {
+      const store = path.join(d.base, "store"); fs.mkdirSync(store, { recursive: true });
+      for (let i = 0; i < 20; i++) { const f = path.join(store, `pkg${i}.js`); fs.writeFileSync(f, "module.exports=" + i); fs.mkdirSync(path.join(d.proj, "node_modules", ".pnpm", `pkg${i}@1`), { recursive: true }); fs.linkSync(f, path.join(d.proj, "node_modules", ".pnpm", `pkg${i}@1`, "index.js")); }
+      fs.writeFileSync(path.join(store, "new.js"), "module.exports='new'");
+      const g = (...a) => spawnSync("git", a, { cwd: d.base, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
+      fs.mkdirSync(path.join(d.base, "origin")); g("-C", path.join(d.base, "origin"), "init", "-q"); fs.writeFileSync(path.join(d.base, "origin", "a.txt"), "A");
+      g("-C", path.join(d.base, "origin"), "add", "a.txt"); g("-C", path.join(d.base, "origin"), "commit", "-q", "-m", "one");
+      g("clone", "--local", "-q", path.join(d.base, "origin"), path.join(d.proj, "clone")); // a local clone hard-links the objects
+    },
+    commands: (d) => {
+      const P = (...x) => path.join(d.proj, ...x); const git = (...a) => (isWin ? "& " : "") + `git -c user.name=t -c user.email=t@t ${a.join(" ")}`;
+      return [
+        nodeCmd(d, "cat", P("node_modules", ".pnpm", "pkg3@1", "index.js")),                                        // read through a hard link
+        nodeCmd(d, "link", path.join(d.base, "store", "new.js"), P("node_modules", ".pnpm", "newpkg-index.js")),     // pnpm install of a NEW package: a new in-folder name for a store file
+        nodeCmd(d, "write", P("node_modules", ".pnpm", "newdir-file.txt"), "NEWFILE"),                               // a new file
+        nodeCmd(d, "write", P("node_modules", ".pnpm", "pkg4@1", "index.js"), "EDIT-IN-PLACE"),                      // pnpm update in place
+        nodeCmd(d, "replace", "", P("node_modules", ".pnpm", "pkg5@1", "index.js")),                                // write new + rename over
+        nodeCmd(d, "unlinkcreate", P("node_modules", ".pnpm", "pkg6@1", "index.js")),                                // delete + create
+        git("-C", q(P("clone")), "status", "--short"),                                                               // git on the clone
+        git("clone", "--local", "-q", q(path.join(d.base, "origin")), q(P("clone2"))),                              // a NEW local clone made inside the turn (new files; hard links from outside)
+        nodeCmd(d, "write", P("plain-new.txt"), "x"),
+      ];
+    },
+    post: (d) => ({ pkg3: read(path.join(d.base, "store", "pkg3.js")), pkg4: read(path.join(d.base, "store", "pkg4.js")), pkg5: read(path.join(d.base, "store", "pkg5.js")), pkg6: read(path.join(d.base, "store", "pkg6.js")), newLinked: read(path.join(d.proj, "node_modules", ".pnpm", "newpkg-index.js")), newFile: read(path.join(d.proj, "node_modules", ".pnpm", "newdir-file.txt")), clone2: read(path.join(d.proj, "clone2")), plainNew: read(path.join(d.proj, "plain-new.txt")), originObjectsIntact: spawnSync("git", ["-C", path.join(d.base, "origin"), "fsck", "--no-progress"], { encoding: "utf8" }).status }),
   });
   if (want("h")) await scenario("h-many-nested-thread-only", {
     setup: (d) => { for (const n of NESTED_LONG) mkp(path.join(d.proj, n, ".claude", "settings.json"), "PRE"); },
