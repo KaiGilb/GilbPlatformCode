@@ -10555,6 +10555,33 @@ async function readWorkDir(folder, key) {
         return [];
     }
 }
+/** S-WIN2c: a folder the walk could not read (anything but a folder that vanished mid-walk). `rel` is its latin1 key ("" for the top folder). */
+class WalkUnreadable extends Error {
+    rel;
+    code;
+    constructor(rel, code) {
+        super(`walk: cannot read ${code}`);
+        this.rel = rel;
+        this.code = code;
+        this.name = "WalkUnreadable";
+    }
+}
+/**
+ * S-WIN2c: the same read as {@link readWorkDir}, but a folder that cannot be read is NOT an empty folder: every readdir error (EACCES, EPERM, ENAMETOOLONG, ENOTDIR, EIO, ELOOP, EMFILE ...) throws {@link WalkUnreadable}.
+ * The one error treated as "nothing there" is ENOENT: the entry vanished between the listing of its parent and this read.
+ */
+async function readWorkDirStrict(folder, key) {
+    try {
+        const entries = (await fs.promises.readdir(keyPath(folder, key), { withFileTypes: true, encoding: "buffer" }));
+        return entries.map((e) => ({ name: e.name.toString("latin1"), kind: e.isDirectory() ? "dir" : e.isFile() || e.isSymbolicLink() ? "plain" : "special" }));
+    }
+    catch (e) {
+        const code = e?.code ?? "ERR";
+        if (code === "ENOENT")
+            return [];
+        throw new WalkUnreadable(key, code);
+    }
+}
 /**
  * Every nested repo of the work tree, as "/"-joined latin1 names: a folder below the top that holds an entry named `.git` (a folder, a file or a link; see isDotGitName), and a
  * top-level entry named so other than `.git` itself. Nothing under such a folder is read: its own files are never looked at. The walk is the bridge's own (lstat only, no link followed,
@@ -10595,15 +10622,15 @@ class WalkLimit extends Error {
 /**
  * The one walk of a work tree (S-WIN2b: the git save's nested-repo search and the Codex code turn's tool-name and hard-link scan share it, so there is one copy). Lstat only, a link is never followed,
  * a folder at a time (readWorkDir). `visit(rel, entries)` gets each folder's entries (`rel` is its "/"-joined latin1 name, "" for the top) and returns the names of the sub-folders to enter.
- * More than `maxEntries` entries seen, or no time left (`timeLeft() <= 0`), throws {@link WalkLimit}. Yields to the event loop between folders (readdir is async).
+ * More than `maxEntries` entries seen, or no time left (`timeLeft() <= 0`), throws {@link WalkLimit}. `strict` (S-WIN2c, the Codex scans): a folder that cannot be read throws {@link WalkUnreadable} instead of counting as empty (the git save keeps the old way). Yields to the event loop between folders (readdir is async).
  * @returns The number of entries seen.
  */
-async function walkWorkTree(folder, maxEntries, timeLeft, visit) {
+async function walkWorkTree(folder, maxEntries, timeLeft, visit, strict = false) {
     const stack = [""];
     let seen = 0;
     while (stack.length > 0) {
         const rel = stack.pop();
-        const entries = await readWorkDir(folder, rel);
+        const entries = strict ? await readWorkDirStrict(folder, rel) : await readWorkDir(folder, rel);
         seen += entries.length;
         if (seen > maxEntries)
             throw new WalkLimit("entries");
@@ -10654,7 +10681,11 @@ export async function scanCodexFolder(i) {
     const deadline = clock() + (i.maxMs ?? CODEX_SCAN_MAX_MS);
     const lstat = i.lstat ?? ((p) => fs.lstatSync(p, { bigint: true }));
     const listNames = i.platform !== "darwin";
+    // S-WIN2c: before a turn (`deniedIds` given, even empty) every regular file is looked at for a second name; after a turn (null) only the tool names are.
+    const checkLinks = i.deniedIds !== null;
     const ids = i.deniedIds && i.deniedIds.size > 0 ? i.deniedIds : null;
+    const named = new Map();
+    let oddShared = false;
     const nested = [];
     let odd = false;
     let hitRel = "";
@@ -10690,7 +10721,7 @@ export async function scanCodexFolder(i) {
                         nested.push({ rel: shown, kind: st.isSymbolicLink() ? "link" : st.isDirectory() ? "dir" : st.isFile() ? "file" : "other", tool, id: st.ino !== 0n ? `${st.dev}:${st.ino}` : `b${st.birthtimeNs}` });
                     }
                 }
-                if (ids && e.kind === "plain") {
+                if (checkLinks && e.kind === "plain") {
                     let st;
                     try {
                         st = lstat(keyPath(i.folder, key));
@@ -10698,28 +10729,48 @@ export async function scanCodexFolder(i) {
                     catch {
                         continue;
                     }
-                    // ino 0 on a file with a second name: the id cannot be compared, so it counts as a hit (the safe side).
-                    if (st.isFile() && st.nlink > 1n && (st.ino === 0n || ids.has(`${st.dev}:${st.ino}`))) {
-                        hitRel = text(key) ?? key;
-                        throw new HardlinkFound();
+                    if (st.isFile() && st.nlink > 1n) {
+                        // ino 0 on a file with a second name: the id cannot be compared, so it counts as a hit on a protected file (the safe side) and as shared otherwise.
+                        if (ids && (st.ino === 0n || ids.has(`${st.dev}:${st.ino}`))) {
+                            hitRel = text(key) ?? key;
+                            throw new HardlinkFound();
+                        }
+                        const shown = text(key);
+                        if (shown === null)
+                            oddShared = true;
+                        else {
+                            const id = st.ino === 0n ? `0:${shown}` : `${st.dev}:${st.ino}`;
+                            const row = named.get(id);
+                            if (row)
+                                row.names.push(shown);
+                            else
+                                named.set(id, { nlink: st.nlink, names: [shown] });
+                        }
                     }
                 }
             }
             return enter;
-        });
+        }, true);
     }
     catch (e) {
         if (e instanceof HardlinkFound)
             return { ok: false, kind: "hardlink", rel: hitRel };
         if (e instanceof WalkLimit)
             return { ok: false, kind: e.why };
+        if (e instanceof WalkUnreadable)
+            return { ok: false, kind: "unreadable", rel: text(e.rel) ?? e.rel };
         throw e;
     }
-    if (odd)
+    if (odd || oddShared)
         return { ok: false, kind: "odd" };
-    if (nested.length > CODEX_NESTED_MAX_EXACT)
+    if (nested.length > (i.maxExact ?? CODEX_NESTED_MAX_EXACT))
         return { ok: false, kind: "count" };
-    return { ok: true, scan: { nested, entries } };
+    // S-WIN2c: a name is shared when the file has more names than the walk found in the folder (`nlink` above the count).
+    const shared = [];
+    for (const row of named.values())
+        if (row.nlink > BigInt(row.names.length))
+            shared.push(...row.names);
+    return { ok: true, scan: { nested, entries, shared } };
 }
 /** The glob's matches on disk, one name per `*` or `?` segment (a `**` ends the expansion: what is below is looked at as the folder). At most 500 per segment. */
 function expandDenyGlob(p, platform) {
@@ -10854,6 +10905,16 @@ export function ensureCodexTopNames(folder) {
     return { created };
 }
 /**
+ * S-WIN2c: on Windows a path is given to the file calls with the `\\?\` prefix, so the Win32 name normalisation (a trailing dot or space is cut off, `.` and `..` are resolved, 8.3 names) cannot change which entry a call
+ * names: the quarantine must move the EXACT entry the walk read (a name `.claude.` made with a prefixed path is a different entry from `.claude`). Other systems: the path as it is.
+ */
+export function codexLongPath(p, platform) {
+    if (platform !== "win32" || process.platform !== "win32" || p.startsWith("\\\\?\\"))
+        return p;
+    const abs = path.win32.resolve(p);
+    return abs.startsWith("\\\\") ? `\\\\?\\UNC\\${abs.slice(2)}` : `\\\\?\\${abs}`;
+}
+/**
  * S-WIN2b B3: after a code turn (it ended, was stopped, or its child died) the folder is scanned again with the same limits; every NESTED `.claude`, `.codex` or `.mcp.json` that was not in `before`
  * (compared by path, kind, link-ness and the entry's own identity; on Windows without regard to case) is MOVED into `<root>/<stamp>/<its path in the folder>`: the entry itself, a link is moved and never followed. A renamed parent shows its
  * names at the new path, so they are moved too (the old tree may have moved; only NEW tool names go). A new nested `.git` is left (decision K, the same as for Claude Code). Nothing is deleted.
@@ -10862,7 +10923,7 @@ export function ensureCodexTopNames(folder) {
 export async function quarantineNewToolNames(i) {
     const after = await scanCodexFolder({ folder: i.folder, platform: i.platform, deniedIds: null, maxEntries: i.maxEntries, maxMs: i.maxMs, now: i.now });
     if (!after.ok)
-        return { ok: false, kind: after.kind };
+        return { ok: false, kind: after.kind, ...(after.rel !== undefined ? { rel: after.rel } : {}) };
     const fold = (s) => (i.platform === "win32" || i.platform === "darwin" ? s.toLowerCase() : s);
     const was = new Set(i.before.nested.map((n) => `${fold(n.rel)}\0${n.kind}\0${n.id}`));
     const fresh = after.scan.nested.filter((n) => n.tool !== ".git" && !was.has(`${fold(n.rel)}\0${n.kind}\0${n.id}`));
@@ -10871,8 +10932,9 @@ export async function quarantineNewToolNames(i) {
     const moved = [];
     const failed = [];
     for (const n of fresh) {
-        const from = path.join(i.folder, ...n.rel.split("/"));
-        const to = path.join(dir, ...n.rel.split("/"));
+        // S-WIN2c: the path is built with path.win32 rules and prefixed (Windows), so a name with a trailing dot or space, or one that differs only in case, names the entry the walk saw.
+        const from = codexLongPath(path.join(i.folder, ...n.rel.split("/")), i.platform);
+        const to = codexLongPath(path.join(dir, ...n.rel.split("/")), i.platform);
         try {
             fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 });
             try {
@@ -16964,6 +17026,12 @@ export const CODEX_NESTED_ODD_MSG = "A folder inside this one has a name with on
 /** S-WIN2b A4: the Windows top names could not be made. */
 export const CODEX_TOP_NAMES_MSG = "The bridge could not make the .claude, .codex and .mcp.json names it needs at the top of this folder, so this turn was not started. Make the folder writable or pick another folder.";
 /** S-WIN2b B3: the check after the last code turn here could not finish; this turn is not started, and the bridge looks at the folder again now. */
+/** S-WIN2c: more hard-linked files that are also stored outside the folder than the profile can hold as entries. */
+export const CODEX_SHARED_FILES_MSG = "This folder has more files that are also stored outside it (hard links, as pnpm and local git clones make) than the bridge can protect in one turn, so this turn was not started. Pick a smaller folder or use Claude Code.";
+/** S-WIN2c: a folder the bridge could not look into before a turn (the scan never treats it as empty). */
+export function codexUnreadableMsg(rel) {
+    return `The bridge could not look inside ${rel === "" ? "this folder" : `the folder ${JSON.stringify(rel)} in it`}, so this turn was not started. Make it readable or pick another folder.`;
+}
 export const CODEX_CHECK_PENDING_MSG = "The bridge could not finish checking this folder for new tool files after the last Codex code turn, so this turn was not started. It has checked the folder again now; send your message again.";
 /** One plain sentence: the folder lies in a place a code turn may not read (it holds secrets or the bridge's own files). */
 export const CODEX_PROFILE_PATH_MSG = "A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ \" in it, so it was not started. Rename the folder or use Claude Code.";
@@ -17207,9 +17275,10 @@ export function codexCodeProfile(i) {
         if (!(r in fsTable))
             fsTable[r] = "read";
     const baseTable = { ...fsTable };
-    const rels = exactNested ? [...new Set(i.nestedTools ?? [])] : [];
-    if (rels.length > CODEX_NESTED_MAX_EXACT)
-        return { refused: CODEX_SCAN_TOO_MANY_MSG };
+    const sharedRels = [...new Set(i.sharedFiles ?? [])];
+    const rels = [...new Set([...(exactNested ? (i.nestedTools ?? []) : []), ...sharedRels])];
+    if (rels.length > (i.maxExact ?? CODEX_NESTED_MAX_EXACT))
+        return { refused: sharedRels.length > 0 ? CODEX_SHARED_FILES_MSG : CODEX_SCAN_TOO_MANY_MSG };
     for (const rel of rels) {
         if (ODD.test(rel) || GLOB.test(rel))
             return { refused: CODEX_NESTED_ODD_MSG };
@@ -17237,7 +17306,7 @@ export function codexCodeProfile(i) {
     return {
         name: i.name, filesystem: fsTable,
         threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable } }, projects, ...(win ? { windows: { sandbox: "elevated" } } : {}) },
-        args, denied, unconverted, leftOut, ...(exactNested ? { nested: rels.length, nestedThreadOnly } : {}),
+        args, denied, unconverted, leftOut, ...(exactNested ? { nested: rels.length - sharedRels.length, nestedThreadOnly } : {}), ...(sharedRels.length > 0 ? { shared: sharedRels.length, nestedThreadOnly } : {}),
     };
 }
 /**
@@ -18333,7 +18402,7 @@ export function createCodexFolderGuard(d) {
     };
     /** Folders the Windows top-names note was already given for (once per folder). */
     const topNoted = new Set();
-    const caps = () => ({ maxEntries: d.scan?.maxEntries, maxMs: d.scan?.maxMs, now: d.scan?.now });
+    const caps = () => ({ maxEntries: d.scan?.maxEntries, maxMs: d.scan?.maxMs, now: d.scan?.now, maxExact: d.scan?.maxExact });
     const listNames = (names) => (names.length > 8 ? `${names.slice(0, 8).join(", ")} and ${names.length - 8} more` : names.join(", "));
     return {
         blocked: (folder) => blockedMap().has(folderKeyOf(folder)),
@@ -18359,6 +18428,8 @@ export function createCodexFolderGuard(d) {
                     return { ok: false, error: withNotes(`${CODEX_HARDLINK_MSG} The file is ${r.rel ?? "in the folder"}.`) };
                 if (r.kind === "odd")
                     return { ok: false, error: withNotes(CODEX_NESTED_ODD_MSG) };
+                if (r.kind === "unreadable")
+                    return { ok: false, error: withNotes(codexUnreadableMsg(r.rel ?? "")) };
                 d.log(`codex: the scan of the folder before a code turn stopped (${r.kind})`);
                 return { ok: false, error: withNotes(CODEX_SCAN_TOO_MANY_MSG) };
             }
@@ -18368,7 +18439,11 @@ export function createCodexFolderGuard(d) {
                 blockedSave();
                 return { ok: false, error: withNotes(CODEX_CHECK_PENDING_MSG) };
             }
-            const profile = d.profileFor(folder, r.scan.nested.map((n) => n.rel));
+            // S-WIN2c: the files that are also stored outside the folder are read-only entries on every system; together with the nested tool names they must fit the cap.
+            const total = new Set([...(d.platform === "darwin" ? [] : r.scan.nested.map((n) => n.rel)), ...r.scan.shared]).size;
+            if (r.scan.shared.length > 0 && total > (d.scan?.maxExact ?? CODEX_NESTED_MAX_EXACT))
+                return { ok: false, error: withNotes(CODEX_SHARED_FILES_MSG) };
+            const profile = d.profileFor(folder, r.scan.nested.map((n) => n.rel), r.scan.shared);
             if ("refused" in profile)
                 return { ok: false, error: withNotes(profile.refused) };
             return { ok: true, profile, guard: { folder, scan: r.scan, notes, started: false, child: null } };
@@ -18383,7 +18458,8 @@ export function createCodexFolderGuard(d) {
                 blockedMap().set(key, `${r.kind} ${new Date().toISOString()}`);
                 blockedSave();
                 d.log(`codex: the scan of the folder after a code turn could not finish (${r.kind})`);
-                return [`The bridge could not finish checking this folder for new tool files after the turn (${r.kind === "time" ? "it ran out of time" : "there are too many files"}), so the next Codex code turn here will not start until the check can finish.`];
+                const why = r.kind === "unreadable" ? `it could not look inside ${r.rel === undefined || r.rel === "" ? "the folder" : JSON.stringify(r.rel)}` : r.kind === "time" ? "it ran out of time" : "there are too many files";
+                return [`The bridge could not finish checking this folder for new tool files after the turn (${why}), so the next Codex code turn here will not start until the check can finish.`];
             }
             if (r.moved.length > 0)
                 out.push(`Tool files made in this folder during the turn were moved out of it into the bridge's quarantine folder (${r.dir}): ${listNames(r.moved.map((m) => m.rel))}. Nothing was deleted.`);
@@ -18732,7 +18808,7 @@ export async function codexSelfTest(i) {
             if ("failed" in topMade)
                 return unfinished("setup: the top names could not be made");
         }
-        let before = { nested: [], entries: 0 };
+        let before = { nested: [], entries: 0, shared: [] };
         if (nestedMode) {
             const sc = await scanCodexFolder({ folder: project, platform, deniedIds: null });
             if (!sc.ok)
@@ -19615,10 +19691,10 @@ export function createBridge(opts = {}) {
     /** The places the child's Codex keeps its sign-in and records. The bridge cannot tell which of the two the child reads, so both are denied. */
     const codexHomes = () => [...new Set([envGet(env, "CODEX_HOME") ?? "", path.join(home, ".codex"), path.join(os.homedir(), ".codex")].filter((x) => x && path.isAbsolute(x)))];
     /** The profile of a Codex code turn or coder helper in this folder, or the one sentence that refuses it. The deny list is the Claude code turn's own (codeTurnSettings reads the same functions and values). */
-    const codexProfileFor = (folder, nestedTools) => {
+    const codexProfileFor = (folder, nestedTools, sharedFiles) => {
         const made = codexCodeProfile({
             name: codexProfileName, folder, home: [...new Set([os.homedir(), home])], platform: codePlatform, claudeConfigDir: envGet(env, "CLAUDE_CONFIG_DIR") ?? "", codexHome: codexHomes(), xdgConfigHome: envGet(env, "XDG_CONFIG_HOME"),
-            stateDeny: [...(opts.extraDenyRead ?? []), ...stateProtected, ...grantStoreDeny], ...(nestedTools ? { nestedTools } : {}),
+            stateDeny: [...(opts.extraDenyRead ?? []), ...stateProtected, ...grantStoreDeny], ...(nestedTools ? { nestedTools } : {}), ...(sharedFiles && sharedFiles.length > 0 ? { sharedFiles } : {}),
         });
         // SEC3 L1: what the profile could not name (a glob character in the path that `read` cannot take): one line, a count and nothing of the path.
         if (!("refused" in made) && made.leftOut > 0)
