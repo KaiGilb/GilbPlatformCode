@@ -266,7 +266,7 @@ describe("the brief gate (a chat turn's ask_agent_research call)", () => {
   it("the flag that lets a web turn open is set in one place only (the gate)", () => {
     const built = fs.readFileSync(path.join(HERE, "..", "bridge", "bridge.mjs"), "utf8");
     expect(built.match(/research: true/g)).toHaveLength(1);
-    expect(built.match(/RESEARCH_TOOL_NAME, JSON\.stringify\(gate\.brief\), id, true\)/g)).toHaveLength(1);
+    expect(built.match(/RESEARCH_TOOL_NAME, JSON\.stringify\(gate\.brief\), id, true, space\)/g)).toHaveLength(1);
   });
 });
 

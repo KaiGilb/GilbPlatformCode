@@ -77,7 +77,7 @@ function timeLineBlock() {
 export const SETTING_GRANTS_MARKER = "/* inlined from src/settingGrants.ts by build-bridge.mjs; do not edit */";
 const SETTING_GRANTS_IMPORT = /^import \{([^}]*)\} from "\.\/settingGrants\.js";[ \t]*\n/m;
 // zlib joined the list for signCommit.ts (it unpacks the vendored tarball in memory with gunzipSync); bridge.ts imports it, so it is in scope in the built file.
-const SETTING_GRANTS_KEEP = new Set(["node:fs", "node:path", "node:crypto", "node:zlib", "node:http", "node:child_process", "node:dns", "node:https", "node:net"]); // http and child_process: renderPdf.ts (0.5.2); bridge.ts has both in scope. dns, https, net (and zlib, crypto): researchWeb.ts, whose named imports are rewritten to destructuring of hoisted default imports (see settingGrantsBlock); its type-only imports are dropped by the transpile
+const SETTING_GRANTS_KEEP = new Set(["node:fs", "node:path", "node:crypto", "node:zlib", "node:http", "node:child_process", "node:dns", "node:https", "node:net", "node:os"]); // http and child_process: renderPdf.ts (0.5.2); bridge.ts has both in scope. dns, https, net (and zlib, crypto): researchWeb.ts, whose named imports are rewritten to destructuring of hoisted default imports (see settingGrantsBlock); its type-only imports are dropped by the transpile
 
 /**
  * src/approvedActions.ts is inlined the same way, right after settingGrants (it uses plainFileCheck, which is then already in the built file's scope, so its
@@ -132,10 +132,10 @@ function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_G
       return "";
     }
     if (!SETTING_GRANTS_KEEP.has(from)) throw new Error(`setting grants inline: ${srcName}.ts imports "${from}", which the build cannot inline (only fs, path, crypto, zlib, http, child_process, dns, https, net)`);
-    if (srcName === "researchWeb") {
-      // researchWeb.ts uses named imports (createHash, request as httpRequest, ...) that bridge.ts does not have in scope. Each becomes a destructuring of a
-      // hoisted default import with a private name, so no name leaks into the bridge's scope and the copied connector code stays byte-identical.
-      const alias = "__rw_" + from.replace(/^node:/, "").replace(/\W/g, "_");
+    if (srcName === "researchWeb" || srcName === "codexWeb") {
+      // researchWeb.ts and codexWeb.ts use named imports (createHash, request as httpRequest, appendFileSync, ...) that bridge.ts does not have in scope. Each becomes a destructuring of a
+      // hoisted default import with a private name, so no name leaks into the bridge's scope and the copied connector code stays byte-identical. Each file has its own alias prefix.
+      const alias = (srcName === "codexWeb" ? "__cw_" : "__rw_") + from.replace(/^node:/, "").replace(/\W/g, "_");
       hoisted.add(`import ${alias} from "${from}";`);
       const parts = (imported ?? "").split(",").map((x) => x.trim()).filter(Boolean).map((x) => x.replace(/^(\S+)\s+as\s+(\S+)$/, "$1: $2"));
       return parts.length ? `const { ${parts.join(", ")} } = ${alias};\n` : "";
@@ -216,6 +216,12 @@ export function buildAll() {
       if (!rwm || js.split('from "./researchWeb.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./researchWeb.js"`);
       const rwNames = rwm[1].split(",").map((x) => x.trim()).filter(Boolean);
       js = js.replace(rwRe, () => settingGrantsBlock(rwNames, "researchWeb", signMarker("researchWeb"), []) + "\n");
+      // codexWeb.ts (Chat.CodexConnect step 4, W1a): the Codex research hop's argv, hook, guard log and reader, copied from the connector, inlined the same way.
+      const cwRe = /^import \{([^}]*)\} from "\.\/codexWeb\.js";[ \t]*\n/m;
+      const cwm = cwRe.exec(js);
+      if (!cwm || js.split('from "./codexWeb.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./codexWeb.js"`);
+      const cwNames = cwm[1].split(",").map((x) => x.trim()).filter(Boolean);
+      js = js.replace(cwRe, () => settingGrantsBlock(cwNames, "codexWeb", signMarker("codexWeb"), []) + "\n");
     }
     if (t.from === "src/bridge.ts") {
       const im = INJECTOR_IMPORT.exec(js);

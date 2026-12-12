@@ -1,6 +1,6 @@
 {
   "name": "@kaigilb/gilbplatformcode-claude-code-connect",
-  "version": "0.1.16",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "The Connect-Claude-Code button and badge for an app: pairs the page with the person's own Claude Code through a client the host builds, and shows the connection state. View only.",
@@ -12,12 +12,14 @@
     "src"
   ],
   "scripts": {
+    "pretest": "node ./scripts/refresh-client-copy.mjs",
+    "refresh:client": "node ./scripts/refresh-client-copy.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
   },
   "peerDependencies": {
-    "@kaigilb/gilbplatformcode-claude-code-client": "^0.1.6 || ^0.2.0 || ^0.3.0 || ^0.4.0 || ^0.5.0",
+    "@kaigilb/gilbplatformcode-claude-code-client": "^0.1.6 || ^0.2.0 || ^0.3.0 || ^0.4.0 || ^0.5.0 || ^0.6.0",
     "react": "^19.0.0"
   },
   "devDependencies": {

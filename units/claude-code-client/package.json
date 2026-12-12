@@ -1,6 +1,6 @@
 {
   "name": "@kaigilb/gilbplatformcode-claude-code-client",
-  "version": "0.5.7",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "The page side of the person's own Claude Code as an app's agent: pairs with the local bridge, runs a chat turn, and relays the tool calls to the host's platform as the signed-in person.",
@@ -11,6 +11,8 @@
     "src"
   ],
   "scripts": {
+    "pretest": "node ./scripts/refresh-bridge-copy.mjs",
+    "refresh:bridge": "node ./scripts/refresh-bridge-copy.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"

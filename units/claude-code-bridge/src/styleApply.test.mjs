@@ -254,11 +254,11 @@ describe("undo", () => {
 });
 
 describe("hello", () => {
-  it("the paired hello carries styleApply: true and the build is 0.8.7; the unpaired one has no flag", async () => {
+  it("the paired hello carries styleApply: true and the build is 0.9.0; the unpaired one has no flag", async () => {
     await start();
     const paired = await (await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } })).json();
     expect(paired.styleApply).toBe(true);
-    expect(paired.build).toBe("0.8.7");
+    expect(paired.build).toBe("0.9.0");
     expect("styleApply" in (await (await fetch(`${base}/v1/hello`)).json())).toBe(false);
   });
 });

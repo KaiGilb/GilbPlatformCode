@@ -160,7 +160,10 @@ export interface ClaudeCodeReply {
   role: "assistant";
   content: string;
   model: string;
-  payer: "person-claude-code";
+  /** Who pays: the person's Claude subscription, or their ChatGPT subscription when the turn ran on Codex. */
+  payer: "person-claude-code" | "person-codex";
+  /** Set only when the turn ran on Codex. A Claude turn leaves it out, so an older reader sees the same reply. */
+  engine?: "codex";
   /** True when the turn ended because its tool rounds were used up. Absent otherwise. The page sends {@link BUDGET_SPENT_CONTINUE} to go on. */
   budgetSpent?: boolean;
   /** Code mode only: "files-only" when the turn could not run commands (Windows). Absent for a full code turn and for chat. */
@@ -169,8 +172,8 @@ export interface ClaudeCodeReply {
   access?: "computer";
   /** Code turn only: the project the turn ran in. Absent for a turn in the code folder itself and for chat. */
   project?: string;
-  /** The effort the turn ran with, when one was asked for (bridge 0.3.5). */
-  effort?: Effort;
+  /** The effort the turn ran with, when one was asked for (bridge 0.3.5). A Codex turn may also name {@link CodexEffort}. */
+  effort?: Effort | CodexEffort;
   /** Code turn only (bridge 0.3.5): whether the turn was set to hand coding jobs to a coder subagent (bridge 0.5.9: true when the turn had a coding helper). */
   delegateCoding?: boolean;
   /** The models this turn's helpers ran on (bridge 0.5.9): one entry per job kind the person gave a model. Absent when the turn had none, and on an older bridge. */
@@ -336,20 +339,55 @@ const FULL_MODEL = /^claude-[a-z0-9][a-z0-9.-]{0,62}$/;
 /** The job kinds a person can give a model to (bridge 0.5.9): the AI hands each kind of job to a helper on that model. `coding` is for code turns only. */
 export const HELPER_KINDS = ["coding", "writing", "reading"] as const;
 export type HelperKind = (typeof HELPER_KINDS)[number];
-/** The model the person chose for each kind of job; a kind left out has no helper. */
-export type HelperMap = Partial<Record<HelperKind, string>>;
+/** A coding helper on a named engine (MX2a). A plain model string means the turn's own engine, as it always has. */
+export interface HelperCoder {
+  engine: BridgeEngineId;
+  model: string;
+}
+/** The model the person chose for each kind of job; a kind left out has no helper. `coding` may name the other engine (bridge with `crossCoder` in its hello). */
+export type HelperMap = Partial<Record<Exclude<HelperKind, "coding">, string>> & { coding?: string | HelperCoder };
+/** A helper map whose coding is a plain model string: what a same-engine turn sends. */
+type PlainHelperMap = Partial<Record<HelperKind, string>>;
+/**
+ * The refusals for a coding helper on the other engine (MX2a). KEEP IN STEP with the CROSS_CODER_* constants in units/claude-code-bridge/src/bridge.ts
+ * (the bridge checks again); crossCoder.drift.test.ts compares the two files.
+ */
+export const CROSS_CODER_UNKNOWN = "Unknown AI for the coding helper.";
+export const CROSS_CODER_NOT_CODE = "A coding helper from the other AI needs a code turn in a folder.";
+export const CROSS_CODER_NOT_READY = "The coding helper's AI is not ready on this computer.";
+export const CROSS_CODER_MODEL = "That model is not offered by the coding helper's AI.";
+export const CROSS_CODER_FILES_ONLY = "A coding helper from the other AI cannot run in files-only mode.";
+export const CROSS_CODER_EACH_WRITE = "Codex can be the coding helper only when the folder is allowed for the session, not change by change.";
+export const CROSS_CODER_NOT_YET = "This bridge cannot yet run the coding helper on the other AI.";
 /** The helper agents' names in a reply's `helpersRan`: coding runs as `coder`, writing as `writer`, reading as `reader`. */
 export const HELPER_AGENTS = ["coder", "writer", "reader"] as const;
 export type HelperAgent = (typeof HELPER_AGENTS)[number];
 const modelOk = (m: unknown): m is string => typeof m === "string" && ((MODEL_ALIASES as readonly string[]).includes(m) || FULL_MODEL.test(m));
 /** The bridge's checks on a `helpers` value, again (the bridge also checks): the same sentences. `mode` is the turn's mode. Returns the map in the kinds' order. */
-function checkHelpers(raw: unknown, mode: string | undefined): HelperMap {
+function checkHelpers(raw: unknown, mode: string | undefined, engine: BridgeEngineId = "claude"): HelperMap {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw) || Object.keys(raw).some((k) => !(HELPER_KINDS as readonly string[]).includes(k))) throw new ClaudeCodeBridgeError(400, "helpers must be an object with coding, writing and reading.");
   const out: HelperMap = {};
   for (const k of HELPER_KINDS) {
     const v = (raw as Record<string, unknown>)[k];
     if (v === undefined) continue;
-    if (!modelOk(v)) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
+    // MX2a: coding may be { engine, model }. The engine is checked first, then (for the other engine) that this is a code turn; the model of the OTHER engine is checked against its hello entry later.
+    if (k === "coding" && typeof v === "object" && v !== null && !Array.isArray(v)) {
+      const c = v as Record<string, unknown>;
+      if (Object.keys(c).some((x) => x !== "engine" && x !== "model") || (c.engine !== "claude" && c.engine !== "codex")) throw new ClaudeCodeBridgeError(400, CROSS_CODER_UNKNOWN);
+      if (c.engine !== engine) {
+        if (mode !== "code") throw new ClaudeCodeBridgeError(400, CROSS_CODER_NOT_CODE);
+        out.coding = { engine: c.engine, model: c.model as string };
+        continue;
+      }
+      // The turn's own engine: the same checks, and from here on it is the plain model string.
+      const codexShaped = typeof c.model === "string" && CODEX_MODEL.test(c.model) && !c.model.startsWith("claude-");
+      if (!(modelOk(c.model) || (engine === "codex" && codexShaped))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
+      if (mode !== "code") throw new ClaudeCodeBridgeError(400, "helpers.coding is only for code turns.");
+      out.coding = c.model as string;
+      continue;
+    }
+    // Codex: a Codex-shaped id (the test checkRoleModels uses), or a Claude choice the page may still hold (sendTurn then leaves it out).
+    if (!(modelOk(v) || (engine === "codex" && typeof v === "string" && CODEX_MODEL.test(v) && !v.startsWith("claude-")))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
     if (k === "coding" && mode !== "code") throw new ClaudeCodeBridgeError(400, "helpers.coding is only for code turns.");
     out[k] = v;
   }
@@ -359,7 +397,7 @@ function checkHelpers(raw: unknown, mode: string | undefined): HelperMap {
 export type RoleModels = Record<string, string>;
 const ROLE_KEY = /^[A-Za-z][A-Za-z0-9._-]*$/;
 /** The checks on `roleModels`, with plain sentences. Returns an own-entries copy, so a later lookup never meets an inherited key. */
-function checkRoleModels(raw: unknown): RoleModels {
+function checkRoleModels(raw: unknown, engine: BridgeEngineId = "claude"): RoleModels {
   const proto = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? Object.getPrototypeOf(raw) : 0;
   if (proto !== Object.prototype && proto !== null) throw new ClaudeCodeBridgeError(400, "roleModels must be an object of role names and models.");
   const entries = Object.entries(raw as Record<string, unknown>);
@@ -367,8 +405,9 @@ function checkRoleModels(raw: unknown): RoleModels {
   const out: RoleModels = {};
   for (const [k, v] of entries) {
     if (k.length === 0 || k.length > 80 || !ROLE_KEY.test(k)) throw new ClaudeCodeBridgeError(400, "A role name in roleModels is not valid.");
-    if (!modelOk(v)) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
-    out[k] = v;
+    // Same checks for both engines; a Codex turn also takes a Codex model shape (the hello's Codex list decides later which of them are sent).
+    if (!(modelOk(v) || (engine === "codex" && typeof v === "string" && CODEX_MODEL.test(v) && !v.startsWith("claude-")))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
+    out[k] = v as string;
   }
   return out;
 }
@@ -379,6 +418,11 @@ function readHelpers(raw: unknown): HelperMap | undefined {
   for (const k of HELPER_KINDS) {
     const v = Object.prototype.hasOwnProperty.call(raw, k) ? (raw as Record<string, unknown>)[k] : undefined;
     if (modelOk(v)) out[k] = v;
+    else if (k === "coding" && typeof v === "object" && v !== null && !Array.isArray(v)) {
+      // MX2a: a reply may name a coder on the other engine; kept only when both parts are well formed.
+      const c = v as Record<string, unknown>;
+      if ((c.engine === "claude" || c.engine === "codex") && typeof c.model === "string" && (CODEX_MODEL.test(c.model) || FULL_MODEL.test(c.model))) out.coding = { engine: c.engine, model: c.model };
+    }
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -391,6 +435,67 @@ function readHelpersRan(raw: unknown): Partial<Record<HelperAgent, number>> | un
     if (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 1e9) out[a] = v;
   }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Which engine a turn runs on. Leaving it out means Claude Code. */
+export type BridgeEngineId = "claude" | "codex";
+
+/**
+ * Efforts a Codex turn may name. Claude's {@link EFFORTS} is a separate list and does not include `ultra`.
+ * Spec: Chat.CodexConnect.PagePart.Units — Codex efforts.
+ */
+export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
+/** The sentence the bridge answers (HTTP 400, code EngineNoEachWrite) to a Codex code turn that asks for "each-write" approval (PARITY-GAP-EACHWRITE). The client throws it before any request. */
+/**
+ * SEC1 F11: a bridge older than 0.4.0 (for example 0.8.6 of main) ignores the `engine` key and runs Claude, while the page says Codex (and Claude's plan pays). So a Codex turn is
+ * sent only when the hello this client reads lists a Codex entry in `engines`; no hello, a failed hello and a hello without that entry all refuse, before any request that starts work.
+ */
+export const CODEX_NOT_READY_ON_BRIDGE = "Codex is not ready on your bridge yet. Check that the bridge is running and up to date, then try again.";
+export const CODEX_NO_EACH_WRITE = "Codex cannot ask before each change yet: an approved Codex command would run outside your folder. Choose Session approval for Codex, or use Claude Code to be asked each time.";
+/** One effort from {@link CODEX_EFFORTS}. */
+export type CodexEffort = (typeof CODEX_EFFORTS)[number];
+/** A Codex model id: a short lowercase name, and not a Claude model id. */
+const CODEX_MODEL = /^[a-z0-9][a-z0-9.-]{0,62}$/;
+
+/** One model in a hello `engines` entry. `default` and `efforts` are set on Codex models; Claude models carry id and label. */
+export interface BridgeEngineModel {
+  id: string;
+  label: string;
+  default?: boolean;
+  efforts?: string[];
+}
+
+/**
+ * One entry of `engines` on a paired `GET /v1/hello` (bridge 0.4.0).
+ * Claude is ready, with code turns, pictures and delegateCoding. Codex adds install, version, account and a reason when it is not ready.
+ * Spec: Chat.CodexConnect.PagePart.Units — hello engines.
+ */
+export interface BridgeEngine {
+  id: BridgeEngineId;
+  name: string;
+  ready: boolean;
+  billing: "claude-subscription" | "chatgpt-subscription";
+  models: BridgeEngineModel[];
+  efforts: string[];
+  codeTurns: boolean;
+  images: boolean;
+  delegateCoding: boolean;
+  /** The approval modes this engine's code turns accept. Always present on a parsed entry: the page never has to guess. Codex is `["session"]` only (PARITY-GAP-EACHWRITE). */
+  approvals: ("session" | "each-write")[];
+  /** Codex only: the `codex` command was found. */
+  installed?: boolean;
+  /** Codex only: the version read from Codex, or null when there is none. */
+  version?: string | null;
+  /** Codex only: this bridge can drive that version. */
+  supported?: boolean;
+  /** Codex only: the sign-in Codex reported. */
+  account?: "chatgpt" | "apiKey" | "none" | "other" | "unknown";
+  /** Codex only: a probe is still running, so `ready` may change. */
+  checking?: true;
+  /** Codex only: one sentence when Codex is not ready. */
+  reason?: string;
+  /** Codex only: this bridge can run a research hop on Codex (bridge with the Codex web run). Read only when it is a boolean; absent means no research. */
+  research?: boolean;
 }
 /** What the bridge's `/v1/hello` says the page may choose from (bridge 0.3.5). Absent on an older bridge. */
 export interface BridgeOptions {
@@ -787,8 +892,10 @@ export interface SendClaudeCodeOpts {
   /**
    * Told, for the turn and for each hand-off's nested turn, what the CLI itself says it runs with. `apiKeySource` is
    * "none" on a subscription; the bridge stops any run that says otherwise.
+   * A Codex status adds `engine: "codex"` and `account`, and `apiKeySource` is null (Codex has no Claude credential).
+   * A Claude status is exactly these three fields, with no `engine` and no `account`.
    */
-  onBridgeStatus?: (status: { nested: boolean; apiKeySource: string | null; model: string }) => void;
+  onBridgeStatus?: (status: { nested: boolean; apiKeySource: string | null; model: string; engine?: BridgeEngineId; account?: string }) => void;
   /**
    * "code" runs the turn in the folder the bridge was started with (`--workspace`): Claude Code may read, edit and run commands there.
    * Default "chat" (no tools). A hand-off's nested turn is always a chat turn.
@@ -809,8 +916,17 @@ export interface SendClaudeCodeOpts {
    * Chat and code turns. Anything else throws a ClaudeCodeBridgeError (400, "That model is not allowed.") before any request. A hand-off inherits it.
    */
   model?: string;
-  /** The effort the person chose (bridge 0.3.5): `low`, `medium`, `high`, `xhigh` or `max`. Anything else throws (400, "That effort is not allowed."). A hand-off inherits it. */
-  effort?: Effort;
+  /**
+   * The effort the person chose (bridge 0.3.5): `low`, `medium`, `high`, `xhigh` or `max` for Claude, and also `ultra` for Codex.
+   * Anything else throws (400, "That effort is not allowed."). A hand-off inherits it.
+   */
+  effort?: Effort | CodexEffort;
+  /**
+   * Which engine runs this turn (bridge 0.4.0). Default `"claude"`. A Claude turn sends no `engine` key, so an older bridge sees today's body.
+   * Anything other than `"claude"` or `"codex"` throws (400, "That engine is not known.") before any request.
+   * Spec: Chat.CodexConnect.PagePart.Units — the turn's engine.
+   */
+  engine?: BridgeEngineId;
   /**
    * Code turns only (bridge 0.3.5): the model hands coding jobs to a Sonnet subagent and checks its work. With mode "chat" this throws
    * (400, "delegateCoding is only for code turns.") before any request.
@@ -899,7 +1015,7 @@ export interface ClaudeCodeClient {
   /** True when a bridge answers on this computer. Does not need the secret. */
   probe(): Promise<boolean>;
   /** The same check as probe(), plus the build `/v1/hello` reports. An older bridge sends none, so `build` is null. */
-  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; styleApply?: true; liveTurns?: true; toolClaims?: true; webHop?: 1; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true; limits?: PlanLimits }>;
+  bridgeInfo(): Promise<{ reachable: boolean; build: string | null; codeTurns: boolean; workspace: boolean; codeMode: CodeMode | null; access: "folder" | "computer" | null; options?: BridgeOptions; update?: BridgeUpdateInfo; openFolder?: true; styleApply?: true; liveTurns?: true; toolClaims?: true; webHop?: 1; accessChangeable?: true; accessSource?: "flag" | "file" | "default"; accessSaveFailed?: true; limits?: PlanLimits; engines?: BridgeEngine[]; crossCoder?: string[] }>;
   /**
    * Updates the bridge from the app (`POST /v1/update`, bridge 0.3.16; needs the pairing; goes through the relay when open).
    * `{ check: true }` only asks: `{ check, current, latest, available }`. Otherwise the bridge downloads, checks our signature and
@@ -1006,7 +1122,7 @@ export interface ClaudeCodeClient {
    * the bridge passes only the newest message on, so a host that puts context in front of the first message knows it would
    * not reach the agent. The one owner of the resume rule (a kept session that covers the thread before this message).
    */
-  sessionWillResume(thread: string, messageCount: number, opts?: { mode?: "chat" | "code"; project?: string | null }): boolean;
+  sessionWillResume(thread: string, messageCount: number, opts?: { mode?: "chat" | "code"; project?: string | null; engine?: BridgeEngineId }): boolean;
   /**
    * The turns running on the bridge for this pairing (`POST /v1/turns`, bridge 0.3.2), so a page that lost track of one (a reload)
    * can learn it. An older bridge without the route -> []. Needs the pairing; goes through the relay when open.
@@ -1204,6 +1320,8 @@ const HAND_OFF_FAILED_NEXT =
 export const PLATFORM_NO_ANSWER = "The platform gave no answer. The call may or may not have run. Check the result on the platform before you repeat it.";
 /** The text of a nested turn whose stream ended with no answer (cut off); a hand-off that ends this way may have done part of its work. */
 const STREAM_CUT = "Claude Code returned no answer.";
+/** The same, for a turn that ran on Codex. */
+const STREAM_CUT_CODEX = "Codex returned no answer.";
 /** What the AI is told when a hand-off's nested turn was cut off after it started: the Agent may have done part of its work. */
 const HAND_OFF_CUT_OFF = "The Agent's run was cut off. The Agent may have done part of its work. Check the result on the platform before you repeat it.";
 /** Statuses that a gateway or proxy sends when it got no answer from the platform; with no JSON error body of the platform's own they mean "outcome unknown". */
@@ -1219,7 +1337,7 @@ interface BridgeTurnOut {
   codeMode?: "files-only";
   access?: "computer";
   project?: string;
-  effort?: Effort;
+  effort?: Effort | CodexEffort;
   delegateCoding?: boolean;
   helpers?: HelperMap;
   helpersRan?: Partial<Record<HelperAgent, number>>;
@@ -1401,6 +1519,111 @@ function defaultErrorText(status: number, body: unknown, fallback: string): stri
   return `${fallback} (HTTP ${status}).`;
 }
 
+const ENGINE_NAME_MAX = 40;
+const ENGINE_REASON_MAX = 300;
+const ENGINE_VERSION_MAX = 20;
+const ENGINE_LABEL_MAX = 60;
+const ENGINE_MODELS_MAX = 50;
+const CODEX_ACCOUNTS = ["chatgpt", "apiKey", "none", "other", "unknown"] as const;
+
+/** A string within the bound, or null when it is missing or too long. A too-long string drops the whole entry. */
+function boundedText(v: unknown, max: number): string | null {
+  if (typeof v !== "string" || v.length > max) return null;
+  return v;
+}
+
+/**
+ * One hello `engines` entry, or null when it is malformed.
+ * A bad id, a model id off that engine's rule, more than 50 models, an effort off the list, or a string over its bound drops the entry.
+ * Spec: Chat.CodexConnect.PagePart.Units — keep only a well-formed engine entry.
+ */
+function readEngineEntry(raw: unknown): BridgeEngine | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (o.id !== "claude" && o.id !== "codex") return null;
+  const name = boundedText(o.name, ENGINE_NAME_MAX);
+  if (name === null || typeof o.ready !== "boolean") return null;
+  if (typeof o.codeTurns !== "boolean" || typeof o.images !== "boolean" || typeof o.delegateCoding !== "boolean") return null;
+  const codex = o.id === "codex";
+  if (o.billing !== (codex ? "chatgpt-subscription" : "claude-subscription")) return null;
+  const effortOk = (e: string) => (codex ? (CODEX_EFFORTS as readonly string[]) : (EFFORTS as readonly string[])).includes(e);
+  const idOk = (id: string) => (codex ? CODEX_MODEL.test(id) && !id.startsWith("claude-") : (MODEL_ALIASES as readonly string[]).includes(id) || FULL_MODEL.test(id));
+  if (!Array.isArray(o.models) || o.models.length > ENGINE_MODELS_MAX || !Array.isArray(o.efforts)) return null;
+  const models: BridgeEngineModel[] = [];
+  for (const item of o.models) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const m = item as Record<string, unknown>;
+    if (typeof m.id !== "string" || !idOk(m.id)) return null;
+    const label = boundedText(m.label, ENGINE_LABEL_MAX);
+    if (label === null) return null;
+    const model: BridgeEngineModel = { id: m.id, label };
+    if (m.default !== undefined) {
+      if (typeof m.default !== "boolean") return null;
+      model.default = m.default;
+    }
+    if (m.efforts !== undefined) {
+      if (!Array.isArray(m.efforts) || m.efforts.some((e) => typeof e !== "string" || !effortOk(e))) return null;
+      model.efforts = m.efforts as string[];
+    }
+    models.push(model);
+  }
+  if (o.efforts.some((e) => typeof e !== "string" || !effortOk(e))) return null;
+  if (o.reason !== undefined && boundedText(o.reason, ENGINE_REASON_MAX) === null) return null;
+  if (o.checking !== undefined && o.checking !== true) return null;
+  // `approvals`, when sent, must be a non-empty list of "session" / "each-write" with no repeats, else the entry is dropped.
+  // Absent: Claude has both modes today. A Codex entry without the field comes from a bridge older than step 3d; if that bridge runs Codex code turns at all, it is unsafe
+  // (an accepted ask runs outside the folder), so it is read as Session only.
+  let approvals: ("session" | "each-write")[];
+  if (o.approvals === undefined) approvals = codex ? ["session"] : ["session", "each-write"];
+  else {
+    if (!Array.isArray(o.approvals) || o.approvals.length === 0 || o.approvals.some((a) => a !== "session" && a !== "each-write") || new Set(o.approvals).size !== o.approvals.length) return null;
+    approvals = [...(o.approvals as ("session" | "each-write")[])];
+  }
+  const shared = {
+    name,
+    ready: o.ready,
+    models,
+    efforts: o.efforts as string[],
+    codeTurns: o.codeTurns,
+    images: o.images,
+    delegateCoding: o.delegateCoding,
+    approvals,
+    ...(o.checking === true ? { checking: true as const } : {}),
+    ...(typeof o.reason === "string" ? { reason: o.reason } : {}),
+  };
+  if (!codex) return { id: "claude", billing: "claude-subscription", ...shared };
+  if (typeof o.installed !== "boolean" || typeof o.supported !== "boolean") return null;
+  if (!(o.version === null || boundedText(o.version, ENGINE_VERSION_MAX) !== null)) return null;
+  if (typeof o.account !== "string" || !(CODEX_ACCOUNTS as readonly string[]).includes(o.account)) return null;
+  return {
+    id: "codex",
+    billing: "chatgpt-subscription",
+    installed: o.installed,
+    version: o.version as string | null,
+    supported: o.supported,
+    account: o.account as BridgeEngine["account"],
+    ...(typeof o.research === "boolean" ? { research: o.research } : {}),
+    ...shared,
+  };
+}
+
+/**
+ * The hello's `engines`, or undefined when the hello has no array (an older bridge, or an unpaired hello).
+ * One entry per id, first valid one wins. Never throws.
+ */
+function readEngines(raw: unknown): BridgeEngine[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: BridgeEngine[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const entry = readEngineEntry(item);
+    if (!entry || seen.has(entry.id)) continue;
+    seen.add(entry.id);
+    out.push(entry);
+  }
+  return out;
+}
+
 /**
  * Builds the page-side client for ONE signed-in principal. Make a new one when the principal changes.
  *
@@ -1442,10 +1665,16 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
    * The storage key of a kept session, with the turn's mode and its cleaned project (the one place both are worked out).
    * Each component is encoded, so project "alpha" with thread "notes" can never be the key of no project with thread "alpha/notes".
    */
-  const sessionKey = (thread: string, mode?: string, project?: string | null): { key: string; codeMode: boolean; project: string } => {
+  const sessionKey = (thread: string, mode?: string, project?: string | null, engine?: BridgeEngineId): { key: string; codeMode: boolean; project: string } => {
     const codeMode = mode === "code";
     const proj = codeMode && typeof project === "string" && project ? project : "";
-    const key = codeMode ? `${sessionPrefix}mode-code/${proj ? `${encodeURIComponent(proj)}/` : ""}${encodeURIComponent(thread)}` : `${sessionPrefix}${thread}`;
+    // A Codex chat session is stored apart from the Claude session of the same thread. Claude keys stay as they are.
+    // Spec: Chat.CodexConnect.PagePart.Units — sessions per engine.
+    const key = codeMode
+      ? `${sessionPrefix}mode-code/${proj ? `${encodeURIComponent(proj)}/` : ""}${encodeURIComponent(thread)}`
+      : engine === "codex"
+        ? `${sessionPrefix}engine-codex/${encodeURIComponent(thread)}`
+        : `${sessionPrefix}${thread}`;
     return { key, codeMode, project: proj };
   };
   /** The kept session that covers the thread before this message (`messageCount` messages), or undefined. Throws on bad JSON. */
@@ -1458,12 +1687,34 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
   const sessionPrefix = `${ns}.claude-code-session.${principal}.`;
 
   const DROPPED_REQUEST = "The bridge on this computer is running, but it dropped this request. It may have been too large. Try again with less.";
-  const notRunning = () => {
+  // A Codex turn names Codex. Every other call, including a Claude turn, keeps the bridge sentence byte for byte.
+  const notRunning = (engine?: "codex") => {
     const cmd = typeof config.startCommand === "function" ? config.startCommand() : config.startCommand;
+    if (engine === "codex") {
+      return cmd
+        ? `Codex cannot be reached: the bridge is not running on this computer. Start it in Terminal with: ${cmd}`
+        : "Codex cannot be reached: the bridge is not running on this computer.";
+    }
     return cmd
       ? `The Claude Code bridge is not reachable on this computer. Start it in Terminal with: ${cmd}\n${OTHER_TABS_TEXT}`
       : `The Claude Code bridge is not reachable on this computer. Start it with the command shown under Connect > Claude Code.\n${OTHER_TABS_TEXT}`;
   };
+
+  /**
+   * SEC1 F11: throws unless a fresh hello lists a Codex entry. A hello that cannot be read refuses too: with the Codex "bridge is not running" sentence (status 0, UX-3c: it names the
+   * start command), exactly what the turn's own request would have said; a hello that was read but has no Codex entry (an older bridge) with CODEX_NOT_READY_ON_BRIDGE.
+   */
+  async function requireCodexOnBridge() {
+    const info = await client.bridgeInfo();
+    if (!info.reachable) throw new ClaudeCodeBridgeError(0, notRunning("codex"));
+    // SEC3 L4: a hello with none of the paired part (`engines`, `update`, `styleApply`) was answered to a page the bridge does not know. The cause is the pairing, so the Codex turn says what the Claude turn says.
+    if (info.engines === undefined && info.update === undefined && info.styleApply !== true) {
+      if (!client.load()) throw new ClaudeCodeBridgeError(401, "Claude Code is not connected. Press Connect.");
+      throw bridgeForgotUs();
+    }
+    if (!info.engines?.some((e) => e.id === "codex")) throw new ClaudeCodeBridgeError(400, CODEX_NOT_READY_ON_BRIDGE);
+    return info;
+  }
 
   // ---- The transport: ONE function every bridge call goes through, with two routes. -------------------------------------
   const bridgeOrigin = new URL(bridgeUrl).origin;
@@ -1482,6 +1733,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     onEnd(): void;
     onRes(status: number, contentType: string, body: string): void;
     fail(err: Error): void;
+    /** The sentence for a bridge that cannot be reached. A Codex turn names Codex; every other request keeps the bridge sentence. */
+    unreachable(): string;
   }
   let relayWindow: Window | null = null;
   let relayStateNow: RelayState = "closed";
@@ -1557,12 +1810,12 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       const h = m.headers && typeof m.headers === "object" ? (m.headers as Record<string, unknown>) : {};
       r.onRes(Number(m.status), typeof h["content-type"] === "string" ? h["content-type"] : "", typeof m.body === "string" ? m.body : "");
     } else if (m.type === "gilb-bridge-err") {
-      r.fail(m.message === "aborted" ? new DOMException("aborted", "AbortError") : new ClaudeCodeBridgeError(0, notRunning()));
+      r.fail(m.message === "aborted" ? new DOMException("aborted", "AbortError") : new ClaudeCodeBridgeError(0, r.unreachable()));
     }
   }
 
   /** One request through the relay window. Resolves at the head with a Response whose body is fed by the window's messages. */
-  function relayRequest(path: string, init: RequestInit, headTimeoutMs: number = RELAY_HEAD_TIMEOUT_MS): Promise<Response> {
+  function relayRequest(path: string, init: RequestInit, headTimeoutMs: number = RELAY_HEAD_TIMEOUT_MS, engine?: "codex"): Promise<Response> {
     const signal = init.signal ?? undefined;
     if (signal?.aborted) return Promise.reject(new DOMException("aborted", "AbortError"));
     const headers: Record<string, string> = {};
@@ -1600,7 +1853,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       };
       const headTimer = setTimeout(() => {
         abortRemote();
-        fail(new ClaudeCodeBridgeError(0, notRunning()));
+        fail(new ClaudeCodeBridgeError(0, notRunning(engine)));
       }, headTimeoutMs);
       signal?.addEventListener("abort", onAbort, { once: true });
       const stream = new ReadableStream<Uint8Array>({
@@ -1623,7 +1876,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
             headSeen = true;
             if (nullBody) controller?.close();
           } catch {
-            fail(new ClaudeCodeBridgeError(0, notRunning()));
+            fail(new ClaudeCodeBridgeError(0, notRunning(engine)));
           }
         },
         onChunk(text) {
@@ -1654,6 +1907,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           }
         },
         fail,
+        unreachable: () => notRunning(engine),
       });
       postRelay({ type: "gilb-bridge-req", id, path, method: init.method ?? "GET", headers, ...(typeof init.body === "string" ? { body: init.body } : {}) });
     });
@@ -1663,8 +1917,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
    * THE one way to reach the bridge. The relay window open: the request goes through it, never also direct. Otherwise it is a
    * direct fetch. `keepalive` has no meaning through the relay (the window sends it), so it is dropped there.
    */
-  function bridgeRequest(path: string, init: RequestInit, headTimeoutMs?: number): Promise<Response> {
-    if (relayStateNow === "open" && relayWindow !== null) return relayRequest(path, init, headTimeoutMs);
+  function bridgeRequest(path: string, init: RequestInit, headTimeoutMs?: number, engine?: "codex"): Promise<Response> {
+    if (relayStateNow === "open" && relayWindow !== null) return relayRequest(path, init, headTimeoutMs, engine);
     return countedDirect(() => fetch(`${bridgeUrl}${path}`, init));
   }
 
@@ -1753,9 +2007,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     return new Response(counting, { status: res.status, statusText: res.statusText, headers: res.headers });
   }
 
-  async function bridgeFetch(path: string, init: RequestInit, headTimeoutMs?: number): Promise<Response> {
+  async function bridgeFetch(path: string, init: RequestInit, headTimeoutMs?: number, engine?: "codex"): Promise<Response> {
     try {
-      return await bridgeRequest(path, init, headTimeoutMs);
+      return await bridgeRequest(path, init, headTimeoutMs, engine);
     } catch (e) {
       if (init.signal?.aborted) throw new ClaudeCodeBridgeError(499, DISCONNECTED);
       if (e instanceof ClaudeCodeBridgeError) throw e;
@@ -1766,7 +2020,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       const held = relayStateNow !== "open" ? directInFlight : 0;
       if (relayStateNow !== "open" && (await bridgeAnswersHello())) throw new ClaudeCodeBridgeError(0, DROPPED_REQUEST);
       if (held >= BUSY_AT) throw new ClaudeCodeBridgeError(0, BRIDGE_BUSY_TEXT);
-      throw new ClaudeCodeBridgeError(0, notRunning());
+      throw new ClaudeCodeBridgeError(0, notRunning(engine));
     }
   }
 
@@ -1974,7 +2228,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
      * itself (sendTurn), so the principal needs no check; an attaching page (own false) must see that the context is its own principal's, and claims nothing when it cannot.
      */
     claim?: { pageId: string; own: boolean };
-    onStatus?: (data: { apiKeySource: string | null; model: string }) => void;
+    onStatus?: (data: { apiKeySource: string | null; model: string; engine?: "codex"; account?: string }) => void;
+    /** The engine this turn runs on (default Claude). A Codex turn gets Codex's words for a bridge that cannot be reached, its efforts and its error sentences. */
+    engine?: BridgeEngineId;
     /** A hand-off or a platform tool answer spent the turn's tool rounds. */
     onBudget?: () => void;
     /** A live sendTurn: the first message with content goes here (it resolves the call); every later message is a `reply` event. Without it, every message of a live turn is a `reply` event. */
@@ -2028,6 +2284,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     const opts = { onEvent: a.onEvent, onApproval: a.onApproval };
     const onStatus = a.onStatus;
     const onTool = a.onTool;
+    const engine: BridgeEngineId = a.engine === "codex" ? "codex" : "claude";
+    const unreachable = engine === "codex" ? "codex" as const : undefined;
     /** The hash of the principal the bridge says holds this job's tool context (the `tool_principal` frame of an attach), "" until it is known. */
     let toolPrincipal = "";
     /** The call ids this session has taken: a call handed twice (a replay and the bridge's hand-over of an unclaimed call) is handled once. */
@@ -2098,7 +2356,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
             // (grace, cancel, or already answered by an earlier try whose reply was lost): dropped quietly, the job goes on. A one-shot turn posts once, as before.
             let back = a.claim
               ? await postUntilDefinite("/v1/tool-result", resultBody, secret, ctl.signal)
-              : await bridgeFetch("/v1/tool-result", { signal: ctl.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: resultBody });
+              : await bridgeFetch("/v1/tool-result", { signal: ctl.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: resultBody }, undefined, unreachable);
             if (back === null) return;
             // 0.5.3: the bridge says the answer is too large (413): the model gets a short tool error for the same call and the turn goes on, instead of a dead hand-off.
             if (back.status === 413) {
@@ -2113,7 +2371,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
               });
               back = a.claim
                 ? await postUntilDefinite("/v1/tool-result", errBody, secret, ctl.signal)
-                : await bridgeFetch("/v1/tool-result", { signal: ctl.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: errBody });
+                : await bridgeFetch("/v1/tool-result", { signal: ctl.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: errBody }, undefined, unreachable);
               if (back === null) return;
             }
             if (a.claim && (back.status === 404 || back.status === 409)) {
@@ -2174,7 +2432,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
             const decision = JSON.stringify({ turnId, id: req.id, allow, ...(allow && scope ? { scope } : {}) });
             const back = live
               ? await postUntilDefinite("/v1/approval", decision, secret, stop.signal)
-              : await bridgeFetch("/v1/approval", { signal: stop.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: decision });
+              : await bridgeFetch("/v1/approval", { signal: stop.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: decision }, undefined, unreachable);
             if (back === null) return;
             if (back.status === 401) throw bridgeForgotUs();
             // 404 or 409: the question timed out or was answered already; nothing more to do.
@@ -2193,7 +2451,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
             const denial = JSON.stringify({ turnId, id, allow: false });
             const back = live
               ? await postUntilDefinite("/v1/approval", denial, secret, stop.signal)
-              : await bridgeFetch("/v1/approval", { signal: stop.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: denial });
+              : await bridgeFetch("/v1/approval", { signal: stop.signal, method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: denial }, undefined, unreachable);
             if (back === null) return;
             if (back.status === 401) throw bridgeForgotUs();
           } catch (err) {
@@ -2214,7 +2472,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         ...(data.codeMode === "files-only" ? { codeMode: "files-only" as const } : {}),
         ...(data.access === "computer" ? { access: "computer" as const } : {}),
         ...(typeof data.project === "string" && data.project ? { project: data.project } : {}),
-        ...(typeof data.effort === "string" && (EFFORTS as readonly string[]).includes(data.effort) ? { effort: data.effort as Effort } : {}),
+        ...(typeof data.effort === "string" && (engine === "codex" ? (CODEX_EFFORTS as readonly string[]) : (EFFORTS as readonly string[])).includes(data.effort) ? { effort: data.effort as Effort | CodexEffort } : {}),
         ...(typeof data.delegateCoding === "boolean" ? { delegateCoding: data.delegateCoding } : {}),
         ...(readHelpers(data.helpers) ? { helpers: readHelpers(data.helpers)! } : {}),
         ...(readHelpersRan(data.helpersRan) ? { helpersRan: readHelpersRan(data.helpersRan)! } : {}),
@@ -2245,7 +2503,11 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         else if (!live) turnId = "";
         if (announceStart) opts.onEvent?.({ event: "start", data: { ok: true } });
       } else if (ev.event === "status") {
-        onStatus?.({ apiKeySource: typeof data.apiKeySource === "string" ? data.apiKeySource : null, model: typeof data.model === "string" ? data.model : "" });
+        const model = typeof data.model === "string" ? data.model : "";
+        // Codex names its engine and the ChatGPT account. Claude keeps the object it has always sent: no new keys.
+        // Spec: Chat.CodexConnect.PagePart.Units — onBridgeStatus per engine.
+        if (data.engine === "codex") onStatus?.({ apiKeySource: null, model, engine: "codex", account: typeof data.account === "string" ? data.account : "" });
+        else onStatus?.({ apiKeySource: typeof data.apiKeySource === "string" ? data.apiKeySource : null, model });
       } else if (ev.event === "tool_principal") {
         // A live turn's attach tells whose tool context the bridge holds (a hash). Not a numbered event; only a string is taken.
         if (isStr(data.principalHash)) toolPrincipal = data.principalHash;
@@ -2293,7 +2555,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           }
         }
       } else if (ev.event === "error") {
-        streamError = typeof data.message === "string" ? data.message : "Claude Code could not answer.";
+        // The bridge's own sentence is kept. Only the fallback names the engine: the connection texts stay about the bridge.
+        streamError = typeof data.message === "string" ? data.message : `${engine === "codex" ? "Codex" : "Claude Code"} could not answer.`;
       } else if (announceStart && ev.event === "bg_status") {
         const tasks = data.tasks;
         if (isCount(data.running) && Number.isInteger(data.running) && Array.isArray(tasks) && tasks.length <= BG_TASKS_MAX && tasks.every((t) => t && typeof t === "object" && isStr((t as { id?: unknown }).id) && isStr((t as { description?: unknown }).description) && (t as { description: string }).description.length <= BG_TEXT_MAX)) {
@@ -2542,13 +2805,17 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
   };
 
   /** What a turn's runtime reads from the app: its events, its questions, the texts a tool answer slips in, and the bridge's status. */
-  type RuntimeOpts = Pick<SendClaudeCodeOpts, "onEvent" | "onApproval" | "takeSlipped" | "onBridgeStatus"> & { roleModels?: RoleModels };
+  type RuntimeOpts = Pick<SendClaudeCodeOpts, "onEvent" | "onApproval" | "takeSlipped" | "onBridgeStatus" | "engine"> & { roleModels?: RoleModels };
   /**
    * The ONE tool runner of a turn: it reads a turn from the bridge (streamBridgeTurn, for the person's turn and for a hand-off's nested turn) and runs a tool call
    * on GilbPlatform as the person (callTool, runHop). sendTurn and attachTurn both build one, so a page that re-attached after a reload runs a call exactly as the page
    * that started the turn does (before this, attachTurn answered every call with an error). `keepOpen` is what a live sendTurn tells when its reading ends.
    */
   function makeTurnRuntime(conn: { secret: string }, opts: RuntimeOpts, signal: AbortSignal, keepOpen: (ended: Promise<void>) => void) {
+    /** The engine this turn runs on. A hand-off's nested turn stays on it. An attach has none, so it is Claude. */
+    const engine: BridgeEngineId = opts.engine === "codex" ? "codex" : "claude";
+    // The same words for the turn, its tool answers and its hand-off: a Codex turn stays a Codex turn.
+    const unreachable = engine === "codex" ? "codex" as const : undefined;
     /** Set when this person turn, or a hand-off inside it, ran out of tool rounds. The reply carries it. */
     let turnBudgetSpent = false;
     /** This turn listed ask_agent_research for the model (set once by runTurn, before the bridge turn starts). Only then does a call of it ask the platform for a research hop. */
@@ -2564,7 +2831,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       body: Record<string, unknown>,
       onTool: (name: string, args: string, bridgeTurnId: string, sig: AbortSignal, callId: string, claimed?: ClaimedCall) => Promise<{ result: string; isError: boolean }>,
       announceStart: boolean,
-      onStatus?: (data: { apiKeySource: string | null; model: string }) => void,
+      onStatus?: (data: { apiKeySource: string | null; model: string; engine?: "codex"; account?: string }) => void,
       turnSignal: AbortSignal = signal,
       live = false,
       firstHook?: (turnId: string, seq: number | undefined, sessionId: string | undefined) => void,
@@ -2573,7 +2840,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       const clientRef = live ? newClientRef() : "";
       /** Asks the bridge to stop a live turn (closing its stream only detaches). It names the turn by its id, or by clientRef while the id is not known. */
       const postCancel = (id: string) =>
-        void bridgeFetch("/v1/turn/cancel", { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify(id === "" ? { clientRef } : { turnId: id }) }).then((r) => void r.body?.cancel().catch(() => undefined), () => undefined);
+        void bridgeFetch("/v1/turn/cancel", { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": conn.secret }, body: JSON.stringify(id === "" ? { clientRef } : { turnId: id }) }, undefined, unreachable).then((r) => void r.body?.cancel().catch(() => undefined), () => undefined);
       let res: Response;
       try {
         res = await bridgeFetch("/v1/turn", {
@@ -2581,7 +2848,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           method: "POST",
           headers: { "content-type": "application/json", "x-bridge-secret": conn.secret },
           body: JSON.stringify(live ? { ...body, clientRef } : body),
-        });
+        }, undefined, unreachable);
       } catch (e) {
         // WHY: the page stopped before the bridge's answer arrived. The bridge may already be running the turn, and the page has no turn id to name: the clientRef is all it has.
         if (live && turnSignal.aborted) postCancel("");
@@ -2603,7 +2870,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       }
 
       if (!live) {
-        const session = makeTurnSession({ secret: conn.secret, turnSignal, announceStart, live: false, turnId: "", ...(opts.onEvent ? { onEvent: opts.onEvent } : {}), ...(opts.onApproval ? { onApproval: opts.onApproval } : {}), onTool, ...(onStatus ? { onStatus } : {}), onBudget: () => { turnBudgetSpent = true; } });
+        const session = makeTurnSession({ secret: conn.secret, turnSignal, announceStart, live: false, turnId: "", engine, ...(opts.onEvent ? { onEvent: opts.onEvent } : {}), ...(opts.onApproval ? { onApproval: opts.onApproval } : {}), onTool, ...(onStatus ? { onStatus } : {}), onBudget: () => { turnBudgetSpent = true; } });
         const rd = await session.consume(res);
         // The turn is over. A turn that failed or was left stops its handlers and drops their answers; one that ended with
         // its answer waits for the handlers still running, so an answer the bridge cannot take is still reported.
@@ -2614,7 +2881,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         if (rd) throw rd.error;
         if (session.streamError) throw new ClaudeCodeBridgeError(502, session.streamError);
         const out = session.out;
-        if (!out) throw new ClaudeCodeBridgeError(502, STREAM_CUT);
+        if (!out) throw new ClaudeCodeBridgeError(502, engine === "codex" ? STREAM_CUT_CODEX : STREAM_CUT);
         // The person's turn also picks up a hand-off, or a platform tool answer, that spent the budget.
         if (session.spent || (announceStart && turnBudgetSpent)) out.budgetSpent = true;
         return out;
@@ -2636,7 +2903,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           }
         };
         const session: TurnSession = makeTurnSession({
-          secret: conn.secret, turnSignal, announceStart, live: true, turnId: "",
+          secret: conn.secret, turnSignal, announceStart, live: true, turnId: "", engine,
           // The page that starts the turn claims its calls too (one tool runner for sendTurn and attachTurn); it posted the context itself, so its principal needs no check.
           claim: { pageId, own: true },
           ...(opts.onEvent ? { onEvent: opts.onEvent } : {}), ...(opts.onApproval ? { onApproval: opts.onApproval } : {}), onTool, ...(onStatus ? { onStatus } : {}),
@@ -2828,10 +3095,15 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       try {
         tookPlace = await takeHandOff(sig);
         if (!tookPlace) throw new DOMException("aborted", "AbortError");
+        // SEC1 F11: a nested turn of a Codex turn is checked against a fresh hello too: it never runs on Claude.
+        if (engine === "codex") await requireCodexOnBridge();
+        // No engine key: the bridge runs a hand-off on its parent's engine, and refuses one that names a different engine.
+        // Spec: Chat.CodexConnect.PagePart.Units — a hand-off stays on its turn's engine.
         const nestedBody: Record<string, unknown> = { prompt: hop.task, system: hop.system, tools: hop.tools, parentTurnId };
         if (typeof callId === "string" && callId !== "") nestedBody.parentCallId = callId;
         if (research) nestedBody.web = 1;
         // A role the page named runs on the page's model for it (an OWN key, exact match); every other hand-off carries no model and inherits its parent's.
+        // On Codex the map was cut in sendTurn to models the hello lists for Codex, so a Claude name never gets here.
         if (opts.roleModels && typeof hop.role === "string" && Object.prototype.hasOwnProperty.call(opts.roleModels, hop.role)) nestedBody.model = opts.roleModels[hop.role];
         const done = await streamBridgeTurn(
           nestedBody,
@@ -2848,7 +3120,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         await closeHop();
         // Refused before it started (the bridge said no, or could not be reached) keeps today's text. A Stop stays as it was.
         // A report the bridge itself sent ("took too long", a CLI error) is a definite answer and stays as it was; a stream that broke, ended with no answer, or a page that was unloading is a cut-off.
-        const cutOff = !sig.aborted && (!(err instanceof ClaudeCodeBridgeError) || err.message === STREAM_CUT);
+        const cutOff = !sig.aborted && (!(err instanceof ClaudeCodeBridgeError) || (err.message === STREAM_CUT || err.message === STREAM_CUT_CODEX));
         return {
           result: JSON.stringify({
             error: cutOff ? HAND_OFF_CUT_OFF : "the Agent's run failed",
@@ -2871,18 +3143,86 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     const last = messages[messages.length - 1];
     if (!last || last.role !== "user") throw new ClaudeCodePlatformError(400, "Write a message first.");
     // The person's choices are checked before anything goes out (the bridge checks them again).
-    if (opts.model !== undefined && !(typeof opts.model === "string" && ((MODEL_ALIASES as readonly string[]).includes(opts.model) || FULL_MODEL.test(opts.model)))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
-    if (opts.effort !== undefined && !(typeof opts.effort === "string" && (EFFORTS as readonly string[]).includes(opts.effort))) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");
-    if (opts.delegateCoding !== undefined && typeof opts.delegateCoding !== "boolean") throw new ClaudeCodeBridgeError(400, "delegateCoding must be true or false.");
-    if (opts.delegateCoding === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "delegateCoding is only for code turns.");
-    const helpers = opts.helpers !== undefined ? checkHelpers(opts.helpers, opts.mode) : undefined;
-    const roleModels = opts.roleModels !== undefined ? checkRoleModels(opts.roleModels) : undefined;
+    // Absent means Claude, and that path is the checks this client has always made.
+    // Spec: Chat.CodexConnect.PagePart.Units — refuse a Codex turn the bridge would refuse, before any request.
+    // Read as unknown: a page can pass a value the type forbids, and that must be refused here, not sent.
+    const asked = (opts as { engine?: unknown }).engine;
+    if (asked !== undefined && asked !== "claude" && asked !== "codex") throw new ClaudeCodeBridgeError(400, "That engine is not known.");
+    const engine: BridgeEngineId = asked === "codex" ? "codex" : "claude";
+    if (engine === "codex") {
+      if (opts.model !== undefined && !(typeof opts.model === "string" && CODEX_MODEL.test(opts.model) && !opts.model.startsWith("claude-"))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
+      if (opts.effort !== undefined && !(typeof opts.effort === "string" && (CODEX_EFFORTS as readonly string[]).includes(opts.effort))) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");
+      if (opts.delegateCoding !== undefined && typeof opts.delegateCoding !== "boolean") throw new ClaudeCodeBridgeError(400, "delegateCoding must be true or false.");
+      // A code turn on Codex is allowed: it runs in the bridge's chosen folder (workspace-write). With no folder the bridge refuses it with its own sentence (409).
+      // delegateCoding on a code turn is the coder sub-agent (a nested Codex turn in the same folder); on any other turn it is still refused.
+      if (opts.delegateCoding === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "delegateCoding is only for Claude Code.");
+      // PARITY-GAP-EACHWRITE: an approved Codex command would run outside the folder, so a Codex code turn is Session approval only.
+      if (opts.mode === "code" && opts.approval === "each-write") throw new ClaudeCodeBridgeError(400, CODEX_NO_EACH_WRITE);
+      // Pictures on Codex pass the same checks as on Claude.
+      checkImages(opts.images);
+    } else {
+      if (opts.model !== undefined && !(typeof opts.model === "string" && ((MODEL_ALIASES as readonly string[]).includes(opts.model) || FULL_MODEL.test(opts.model)))) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
+      if (opts.effort !== undefined && !(typeof opts.effort === "string" && (EFFORTS as readonly string[]).includes(opts.effort))) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");
+      if (opts.delegateCoding !== undefined && typeof opts.delegateCoding !== "boolean") throw new ClaudeCodeBridgeError(400, "delegateCoding must be true or false.");
+      if (opts.delegateCoding === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "delegateCoding is only for code turns.");
+      checkImages(opts.images);
+    }
+    // Shapes main checks for every engine. A Codex turn then keeps only what the hello lists for Codex (see below).
+    const helpersChecked = opts.helpers !== undefined ? checkHelpers(opts.helpers, opts.mode, engine) : undefined;
+    // MX2a: a coding helper on the OTHER engine is held apart (`crossCoding`), so every line below that works on the turn's own helpers is exactly as before.
+    let crossCoding: HelperCoder | undefined;
+    let helpersAsked: PlainHelperMap | undefined;
+    if (helpersChecked) {
+      helpersAsked = {};
+      for (const k of HELPER_KINDS) {
+        const v = helpersChecked[k];
+        if (v === undefined) continue;
+        if (typeof v === "object") crossCoding = v;
+        else helpersAsked[k] = v;
+      }
+    }
+    const roleModelsAsked = opts.roleModels !== undefined ? checkRoleModels(opts.roleModels, engine) : undefined;
+    // SEC1 F11: a Codex turn needs a bridge whose own hello lists Codex. After the checks of the person's choices (they send nothing), before any request that starts work.
+    const codexHello = engine === "codex" ? await requireCodexOnBridge() : undefined;
+    let helpers: PlainHelperMap | undefined = engine === "codex" ? undefined : helpersAsked;
+    let roleModels = roleModelsAsked;
+    if (engine === "codex") {
+      // A Codex turn sends a model (a role's, or a helper's) only when the bridge's hello lists it for Codex. A Claude name, or a model the hello does not list (or no list), is not sent.
+      // The hello is read once for both. A hand-off's nested turn is built apart (runHop) and never carries helpers.
+      const wantHelpers = !!helpersAsked && Object.keys(helpersAsked).length > 0;
+      const wantRoles = !!roleModelsAsked && Object.keys(roleModelsAsked).length > 0;
+      const info = wantHelpers || wantRoles ? codexHello : undefined;
+      const listed = new Set((info?.engines?.find((e) => e.id === "codex")?.models ?? []).map((m) => m.id));
+      const sendable = (m: string) => listed.has(m) && !m.startsWith("claude-");
+      roleModels = wantRoles ? Object.fromEntries(Object.entries(roleModelsAsked!).filter(([, m]) => sendable(m))) : undefined;
+      // A code turn keeps only the coder; a chat turn keeps the writer and the reader (the bridge refuses the rest).
+      const kinds: readonly HelperKind[] = opts.mode === "code" ? ["coding"] : ["writing", "reading"];
+      const kept: PlainHelperMap = {};
+      for (const k of kinds) {
+        const m = helpersAsked?.[k];
+        if (m !== undefined && sendable(m)) kept[k] = m;
+      }
+      if (Object.keys(kept).length > 0) helpers = kept;
+    }
+    // A Codex code turn whose coder was asked for but has no listed Codex model runs the coder on the turn's own model: `delegateCoding: true`, never a model sent to Codex.
+    // PARITY-GAP-ROLE: a role or helper whose model the hello does not list for Codex is not sent, and no replacement is guessed.
+    const codexCoder = engine === "codex" && opts.mode === "code" && !helpers?.coding && !crossCoding && (opts.delegateCoding === true || helpersAsked?.coding !== undefined);
+    // A coding helper on the other engine: refused here, before any request, unless the hello lists the pair. Order: not ready, model, files-only, each-write, not yet.
+    if (crossCoding) {
+      const info = await client.bridgeInfo();
+      const entry = info.reachable ? info.engines?.find((e) => e.id === crossCoding!.engine) : undefined;
+      if (!entry || !(entry.ready && entry.codeTurns && entry.delegateCoding)) throw new ClaudeCodeBridgeError(400, CROSS_CODER_NOT_READY);
+      if (!(typeof crossCoding.model === "string" && entry.models.some((m) => m.id === crossCoding!.model))) throw new ClaudeCodeBridgeError(400, CROSS_CODER_MODEL);
+      if (info.codeMode === "files-only") throw new ClaudeCodeBridgeError(400, CROSS_CODER_FILES_ONLY);
+      if (crossCoding.engine === "codex" && opts.approval === "each-write") throw new ClaudeCodeBridgeError(400, CROSS_CODER_EACH_WRITE);
+      if (!(info.crossCoder ?? []).includes(`${engine}>${crossCoding.engine}`)) throw new ClaudeCodeBridgeError(400, CROSS_CODER_NOT_YET);
+    }
     if (opts.live !== undefined && typeof opts.live !== "boolean") throw new ClaudeCodeBridgeError(400, "live must be true or false.");
     if (opts.live === true && opts.mode !== "code") throw new ClaudeCodeBridgeError(400, "live is only for code turns.");
-    checkImages(opts.images);
     // Helpers are sent only to a bridge that lists them in its hello (an older bridge ignores unknown fields, so the person's choice would be dropped without a word). A hello that fails is not
     // "too old": the turn's own POST then reports the real problem.
-    if (helpers && Object.keys(helpers).length > 0) {
+    // A Codex turn is not asked this: a hello with a Codex entry is a Codex helper bridge, and Claude's `options.helpers` says nothing about it.
+    if (engine !== "codex" && helpers && Object.keys(helpers).length > 0) {
       const info = await client.bridgeInfo();
       if (info.reachable && !info.options?.helpers) throw new ClaudeCodeBridgeError(400, "This bridge is too old for helpers. Update the bridge.");
     }
@@ -2896,6 +3236,15 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     if (agentEntry) turnFields.agentEntry = agentEntry;
     else if (opts.agent?.trim()) turnFields.agent = opts.agent.trim();
     const rt = makeTurnRuntime(conn, roleModels ? { ...opts, roleModels } : opts, signal, keepOpen);
+    // What goes in `helpers`: the turn's own helpers, as ever; with a coder on the other engine (only reached when the hello listed the pair) coding is its { engine, model }.
+    let sendHelpers: HelperMap | undefined = helpers;
+    if (crossCoding) {
+      sendHelpers = {};
+      for (const k of HELPER_KINDS) {
+        if (k === "coding") sendHelpers.coding = crossCoding;
+        else if (helpers?.[k] !== undefined) sendHelpers[k] = helpers[k];
+      }
+    }
 
     // 1. What makes this the platform's agent: the composed prompt and the tools.
     const ctxRes = await postPlatform(contextUrl, turnFields, signal);
@@ -2916,7 +3265,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
 
     // 2. The turn, on the person's computer. A session is reused only when it already covers the thread before this message.
     // A code session lives in the bridge's code folder, a chat session in its empty one: they are never resumed into each other.
-    const { key: skey, codeMode, project } = sessionKey(opts.thread, opts.mode, opts.project);
+    const { key: skey, codeMode, project } = sessionKey(opts.thread, opts.mode, opts.project, engine);
     let sessionId: string | undefined;
     try {
       sessionId = keptSessionFor(skey, messages.length);
@@ -2927,18 +3276,23 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     // D10: a live turn is asked for only of a bridge that says it can hold the tool calls (`liveTurns` AND `toolClaims`); any other bridge runs the turn one-shot, as 0.4.3 did.
     // WHY a fresh /v1/hello here and not a remembered answer: it is one local GET per live turn, and a bridge that updated itself or was swapped since an earlier answer would
     // otherwise be given a `live: true` it cannot serve (its calls would never be claimable). A hello that fails counts as "not live"; the turn's own POST then reports the real problem.
-    let live = codeMode && opts.live === true;
+    // A live (background) turn is a Claude Code feature: a Codex code turn always runs one-shot.
+    let live = codeMode && opts.live === true && engine !== "codex";
     if (live) {
       const info = await client.bridgeInfo();
       live = info.reachable && info.liveTurns === true && info.toolClaims === true;
     }
     // The research hand-off: listed for the model only when the platform offered it THIS turn, this turn's fresh hello says the bridge can run a web hop (`webHop` literally 1),
     // this is a chat turn (not code, not live) and the page can show the person the question card (`onApproval`: the bridge asks before any search). Never listed twice.
-    let tools: unknown[] = ctx.tools;
+    // A Claude turn is offered it when the hello's `webHop` is 1. A Codex chat turn is offered it only when this turn's fresh hello has the Codex entry with `research === true`
+    // (the bridge can run the hop on Codex, billed to the person's ChatGPT subscription); the hop runs on its parent's engine. A research tool the platform put in the list itself
+    // is taken out for Codex when Codex research is not available (Chat.CodexConnect, step 4, W1b).
+    let tools: unknown[] = engine === "codex" ? ctx.tools.filter((t) => !(isPlainObj(t) && t.name === RESEARCH_TOOL_NAME)) : ctx.tools;
     const offer = readResearchOffer(ctx.research);
     if (offer && !codeMode && !live && typeof opts.onApproval === "function" && !ctx.tools.some((t) => isPlainObj(t) && t.name === RESEARCH_TOOL_NAME)) {
       const info = await client.bridgeInfo();
-      if (info.reachable && info.webHop === 1) {
+      const canResearch = engine === "codex" ? info.reachable && info.engines?.find((e) => e.id === "codex")?.research === true : info.reachable && info.webHop === 1;
+      if (canResearch) {
         tools = [...ctx.tools, offer];
         rt.setResearchListed();
       }
@@ -2954,14 +3308,16 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         ...(opts.model !== undefined ? { model: opts.model } : {}),
         ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
         ...(opts.images && opts.images.length > 0 ? { images: opts.images.map((im) => ({ mediaType: im.mediaType, data: im.data })) } : {}),
-        ...(codeMode && opts.delegateCoding !== undefined ? { delegateCoding: opts.delegateCoding } : {}),
+        ...(codeMode && !(engine === "codex" && helpers?.coding) && (opts.delegateCoding !== undefined || codexCoder) ? { delegateCoding: opts.delegateCoding === true || codexCoder ? true : opts.delegateCoding } : {}),
         ...(codeMode && opts.gitIdentity ? { gitIdentity: opts.gitIdentity } : {}),
-        ...(helpers && Object.keys(helpers).length > 0 ? { helpers } : {}),
+        ...(sendHelpers && Object.keys(sendHelpers).length > 0 ? { helpers: sendHelpers } : {}),
         // Built field by field, never spread from opts.client: a page cannot add keys the bridge did not ask for.
         ...(opts.client?.preview === true ? { client: { preview: true } } : {}),
         // Only the person's own code turn is live: a hand-off's nested body (above, in runHop) never carries it.
         // The tool context goes with it (D1): what a platform call needs, so any page that re-attaches can run a call. It holds no token: the page signs every request as the person.
         ...(live ? { live: true, pageId, toolContext: { principal, fields: toolFields(turnFields), userText: String(turnFields.userText) } } : {}),
+        // Only a Codex turn names the engine. A Claude turn must stay byte for byte what an older bridge already accepts.
+        ...(engine === "codex" ? { engine: "codex" as const } : {}),
       },
       // The live turn's calls are claimed (D3) and run with the fields from the claim's answer; a one-shot turn runs them with its own.
       (name, args, bridgeTurnId, toolSig, callId, claimed) => rt.callTool(claimed ? claimed.fields : turnFields, name, args, undefined, bridgeTurnId, toolSig, callId, undefined, claimed ? bridgeTurnId : undefined),
@@ -2989,7 +3345,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       role: "assistant",
       content: out.content,
       model: out.model,
-      payer: "person-claude-code",
+      payer: engine === "codex" ? "person-codex" : "person-claude-code",
+      ...(engine === "codex" ? { engine: "codex" as const } : {}),
       ...(out.budgetSpent ? { budgetSpent: true } : {}),
       ...(out.codeMode ? { codeMode: out.codeMode } : {}),
       ...(out.access ? { access: out.access } : {}),
@@ -3049,7 +3406,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         const conn = client.load();
         const res = await bridgeRequest("/v1/hello", { method: "GET", ...(conn ? { headers: { "x-bridge-secret": conn.secret } } : {}) });
         if (!res.ok) return { reachable: false, build: null, codeTurns: false, workspace: false, codeMode: null, access: null };
-        const body = (await res.json()) as { bridge?: unknown; build?: unknown; codeTurns?: unknown; workspace?: unknown; codeMode?: unknown; access?: unknown; options?: unknown; update?: unknown; openFolder?: unknown; styleApply?: unknown; liveTurns?: unknown; toolClaims?: unknown; webHop?: unknown; accessChangeable?: unknown; accessSource?: unknown; accessSaveFailed?: unknown; limits?: unknown };
+        const body = (await res.json()) as { bridge?: unknown; build?: unknown; codeTurns?: unknown; workspace?: unknown; codeMode?: unknown; access?: unknown; options?: unknown; update?: unknown; openFolder?: unknown; styleApply?: unknown; liveTurns?: unknown; toolClaims?: unknown; webHop?: unknown; accessChangeable?: unknown; accessSource?: unknown; accessSaveFailed?: unknown; limits?: unknown; engines?: unknown };
         // Self-update (bridge 0.3.16): four booleans, or absent (an older bridge).
         const up = body.update && typeof body.update === "object" ? (body.update as Record<string, unknown>) : null;
         const update = up && typeof up.supported === "boolean" && typeof up.supervised === "boolean" && typeof up.canWrite === "boolean" && typeof up.busy === "boolean" ? { supported: up.supported, supervised: up.supervised, canWrite: up.canWrite, busy: up.busy } : null;
@@ -3068,6 +3425,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         // Git save (bridge 0.3.22) and push (bridge 0.8.2): { save: true } is needed; push is true only when the bridge says the literal true. A push that is false, absent or any other value is false: an older bridge must never look able to push.
         const gt = o && typeof o === "object" && o.git && typeof o.git === "object" ? (o.git as { save?: unknown; push?: unknown }) : null;
         const git = gt && gt.save === true ? { save: true as const, push: gt.push === true } : null;
+        // Present only when the hello holds an array. A bad entry is dropped; the rest of this object is unchanged.
+        const engines = readEngines(body.engines);
         // Keep only the values runTurn would send: a model that is an alias or a full name, an effort that is one of the five.
         const keep = (v: unknown, ok: (x: string) => boolean) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && ok(x)) : null);
         const models = o && typeof o === "object" ? keep(o.models, (x) => (MODEL_ALIASES as readonly string[]).includes(x) || FULL_MODEL.test(x)) : null;
@@ -3107,6 +3466,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           ...((models && efforts) || web || approvals
             ? { options: { models: models ?? [], efforts: efforts ?? [], delegateCoding: o!.delegateCoding === true, ...(helpersOpt ? { helpers: helpersOpt } : {}), ...(images ? { images } : {}), ...(web ? { web } : {}), ...(approvals ? { approvals } : {}), ...(git ? { git } : {}) } }
             : {}),
+          ...(engines ? { engines } : {}),
+          // MX2a: the "<main>><coder>" pairs the bridge can run. Only well-formed pairs are kept; an older bridge has no such field, and the client reads that as none.
+          ...(Array.isArray((body as { crossCoder?: unknown }).crossCoder) ? { crossCoder: ((body as { crossCoder: unknown[] }).crossCoder).filter((x): x is string => typeof x === "string" && /^(claude>codex|codex>claude)$/.test(x)) } : {}),
         };
       } catch {
         return { reachable: false, build: null, codeTurns: false, workspace: false, codeMode: null, access: null };
@@ -3391,6 +3753,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           s.removeItem(storageKey);
           for (let i = s.length - 1; i >= 0; i--) {
             const k = s.key(i);
+            // The prefix covers Claude keys and `engine-codex/` keys, so one disconnect forgets both engines.
             if (k && k.startsWith(sessionPrefix)) s.removeItem(k);
           }
         }
@@ -3485,7 +3848,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
 
     sessionWillResume(thread, messageCount, opts) {
       try {
-        return keptSessionFor(sessionKey(thread, opts?.mode, opts?.project).key, messageCount) !== undefined;
+        return keptSessionFor(sessionKey(thread, opts?.mode, opts?.project, opts?.engine).key, messageCount) !== undefined;
       } catch {
         return false;
       }

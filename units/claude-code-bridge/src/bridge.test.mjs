@@ -660,6 +660,7 @@ describe("a turn", () => {
     expect(after("--permission-mode")).toBe("manual"); // 0.5.8: the bridge's approval tool answers (WebFetch is asked of the person)
     expect(argv).toContain("--restricted");
     expect(after("--system-prompt")).toBe("You are the GilbPlatform agent.");
+    expect(after("--system-prompt")).not.toContain("Hands off to"); // E12: the Codex sentence is never added to Claude's prompt
     expect(argv).toContain("--session-id");
     expect(argv).not.toContain("--model"); // Claude Code's own default
     expect(fs.realpathSync(cwd)).toBe(fs.realpathSync(path.join(dir, "work")));
@@ -1423,7 +1424,7 @@ describe("hello reports the build", () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     delete body.openFolder; // 0.3.18: true or absent depending on this computer; covered in openFolder.test.mjs
-    expect(body).toEqual({ bridge: "gilb-claude-code-bridge", version: "1", build: "0.8.7", billing: "claude-subscription", relay: true, codeTurns: true, workspace: false, codeMode: null, access: null, options: { models: ["opus", "sonnet", "haiku", "fable"], efforts: ["low", "medium", "high", "xhigh", "max"], delegateCoding: true, helpers: { coding: ["opus", "sonnet", "haiku", "fable"], writing: ["opus", "sonnet", "haiku", "fable"], reading: ["opus", "sonnet", "haiku", "fable"] }, images: { maxCount: 4, maxBytes: 5242880, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] }, git: { save: true, push: true } } });
+    expect(body).toEqual({ bridge: "gilb-claude-code-bridge", version: "1", build: "0.9.0", billing: "claude-subscription", relay: true, codeTurns: true, workspace: false, codeMode: null, access: null, options: { models: ["opus", "sonnet", "haiku", "fable"], efforts: ["low", "medium", "high", "xhigh", "max"], delegateCoding: true, helpers: { coding: ["opus", "sonnet", "haiku", "fable"], writing: ["opus", "sonnet", "haiku", "fable"], reading: ["opus", "sonnet", "haiku", "fable"] }, images: { maxCount: 4, maxBytes: 5242880, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] }, git: { save: true, push: true } } });
     expect(body.build).toBe(pkg.version);
     expect(body.build).toBe(BRIDGE_BUILD);
   });

@@ -123,3 +123,54 @@ describe("a hand-off with roleModels", () => {
     expect(statuses.filter((s: any) => s.nested)).toEqual([{ nested: true, apiKeySource: "none", model: statusOf }]);
   });
 });
+
+// Chat.CodexConnect step 3b-2: on a Codex turn a role's model is sent only when the hello lists it for Codex. A Claude name is never sent (PARITY-GAP-ROLE: the hand-off runs on the Codex default).
+describe("a hand-off with roleModels on a Codex turn", () => {
+  const CODEX_ENGINES = [
+    { id: "claude", name: "Claude Code", ready: true, billing: "claude-subscription", models: [{ id: "opus", label: "opus" }], efforts: ["low"], codeTurns: true, images: true, delegateCoding: true },
+    { id: "codex", name: "Codex", ready: true, billing: "chatgpt-subscription", models: [{ id: "gpt-fake-a", label: "A", default: true }, { id: "gpt-fake-b", label: "B" }], efforts: ["low"], codeTurns: false, images: false, delegateCoding: false, installed: true, version: "1.0.0", supported: true, account: "chatgpt" },
+  ];
+  function stubCodex(roleModelsHello: unknown[] = CODEX_ENGINES) {
+    stub({ call: "run_named_role", hop: hopOf("Agent.Writing") });
+    const inner = (globalThis as any).fetch as (u: string, i?: RequestInit) => Promise<Response>;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${BRIDGE}/v1/hello`) return json(200, { bridge: "gilb-claude-code-bridge", build: "0.5.9", webHop: 1, engines: roleModelsHello });
+      return inner(url, init);
+    });
+  }
+  it("a listed Codex model reaches the nested body", async () => {
+    stubCodex();
+    await run(mk(), { engine: "codex", roleModels: { "Agent.Writing": "gpt-fake-b" } });
+    expect(nested()[0]!.model).toBe("gpt-fake-b");
+  });
+  it("a Claude model name for the role is not sent: no model in the body", async () => {
+    stubCodex();
+    await run(mk(), { engine: "codex", roleModels: { "Agent.Writing": "opus" } });
+    expect(nested()).toHaveLength(1);
+    expect(nested()[0]).not.toHaveProperty("model");
+    await run(mk(), { engine: "codex", roleModels: { "Agent.Writing": "claude-opus-5-5" } });
+    expect(nested()[1]).not.toHaveProperty("model");
+  });
+  it("a Codex-shaped model the hello does not list, or a hello with no Codex list, is not sent", async () => {
+    stubCodex();
+    await run(mk(), { engine: "codex", roleModels: { "Agent.Writing": "gpt-unlisted" } });
+    expect(nested()[0]).not.toHaveProperty("model");
+    // SEC1 F11: a hello with no Codex entry refuses the Codex turn; a Codex entry that lists no models runs it with no model sent.
+    stubCodex([CODEX_ENGINES[0]]);
+    await expect(run(mk(), { engine: "codex", roleModels: { "Agent.Writing": "gpt-fake-a" } })).rejects.toMatchObject({ status: 400, message: expect.stringContaining("Codex is not ready on your bridge") });
+    stubCodex([CODEX_ENGINES[0], { ...CODEX_ENGINES[1], models: [] }]);
+    await run(mk(), { engine: "codex", roleModels: { "Agent.Writing": "gpt-fake-a" } });
+    expect(nested()[0]).not.toHaveProperty("model");
+  });
+  it("Codex still refuses a value that is neither a Claude nor a Codex model", async () => {
+    stubCodex();
+    await expect(run(mk(), { engine: "codex", roleModels: { "Agent.Writing": "Not A Model!" } })).rejects.toMatchObject({ status: 400, message: "That model is not allowed." });
+  });
+  it("Claude is unchanged: a Codex model name is still refused, a Claude one still sent", async () => {
+    stub({ call: "run_named_role", hop: hopOf("Agent.Writing") });
+    await expect(run(mk(), { roleModels: { "Agent.Writing": "gpt-fake-a" } })).rejects.toMatchObject({ status: 400, message: "That model is not allowed." });
+    stub({ call: "run_named_role", hop: hopOf("Agent.Writing") });
+    await run(mk(), { roleModels: { "Agent.Writing": "opus" } });
+    expect(nested()[0]!.model).toBe("opus");
+  });
+});

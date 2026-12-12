@@ -640,7 +640,7 @@ describe.skipIf(WIN)("the crash net of a bridge started as a program (REAL child
     port = await freePort();
     out = "";
     err = "";
-    child = spawn(process.execPath, [BUILT, "--port", String(port), "--state-dir", state, "--workspace", ws, "--claude", wrapper], {
+    child = spawn(process.execPath, [BUILT, "--port", String(port), "--state-dir", state, "--workspace", ws, "--claude", wrapper, "--codex", "/no/such"], {
       env: { ...process.env, HOME: pdir, BGLONG_TRIGGER: trigger, NODE_OPTIONS: `--import ${pathToFileURL(PRELOAD).href}` },
       stdio: ["ignore", "pipe", "pipe"],
     });
