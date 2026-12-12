@@ -418,7 +418,7 @@ describe("VER1 E: the bridge runs it when it should and refuses a code turn that
     expect(before).toBe(1);
   });
 
-  (process.platform === "win32" ? it.skip : it).each([["marker"], ["reviewer"], ["sandbox-missing"], ["hooks-writable"], ["profile-drop"]])("mode %s: the code turn is refused before the prompt with the one sentence, the log says which check, chat still works", async (mode) => {
+  (process.platform === "win32" ? it.skip : it).each([["marker"], ["reviewer"], ...(process.platform === "linux" ? [] : [["sandbox-missing"]]) /* S-WIN2b: on Linux a missing result file is `unfinished` (codexWin2b.test.mjs), not unsafe */, ["hooks-writable"], ["profile-drop"]])("mode %s: the code turn is refused before the prompt with the one sentence, the log says which check, chat still works", async (mode) => {
     await startBridge({ env: { FAKE_CODEX_SELFTEST: mode } });
     expect(SENTENCE).toBe(CODEX_SELFTEST_MSG);
     const r = await code();
