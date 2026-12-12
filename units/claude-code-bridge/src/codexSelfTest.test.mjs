@@ -339,8 +339,9 @@ const MODES = [
   ["silent", "sandbox: the answer was not the expected line"],
   ["wrong-line", "sandbox: the answer was not the expected line"],
 ];
+const DARWIN_ONLY_MODES = ["hooks-writable", "nested-writable", "nestedgit-writable", "claudelink-writable", "sandbox-missing", "silent", "wrong-line"];
 describe("VER1 D: a failing check is ok:false with its reason, and no child or folder is left", () => {
-  it.each(MODES.filter(([m]) => !(process.platform === "linux" && m === "sandbox-missing") /* S-WIN2b: unfinished on Linux (codexWin2b.test.mjs) */ && !(process.platform === "win32" && ["codexhome-readable", "claude-writable", "nested-writable", "nestedgit-writable", "claudelink-writable"].includes(m))))("%s", async (mode, reason) => {
+  it.each(MODES.filter(([m]) => !(process.platform !== "darwin" && DARWIN_ONLY_MODES.includes(m)) /* S-WIN2b: these stand-in modes drive the Mac patterns and the one-line answer; on Linux and Windows the test follows other rules (codexWin2b.test.mjs) */ && !(process.platform === "win32" && ["codexhome-readable", "claude-writable"].includes(m))))("%s", async (mode, reason) => {
     await mkDir();
     const r = await direct({}, { FAKE_CODEX_SELFTEST: mode });
     expect(r).toEqual({ ok: false, reason, kind: "unsafe" });

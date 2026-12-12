@@ -83,6 +83,8 @@ async function start({ platform = "darwin", codexBin = FAKE_CODEX, opts = {} } =
   secret = (await res.json()).secret;
   // The probe of Codex settles before the first turn.
   await until(async () => (await hello()).engines?.find((e) => e.id === "codex" && !e.checking));
+  // S-WIN2b: on a real Windows host the background self-test (it now asks readiness first) still starts stand-in children after the probe; wait until they are done, so a refusal below counts only its own.
+  if (process.platform === "win32") { let last = -1; for (let n = 0; n < 150; n++) { const c = codexBoots(); if (c === last) break; last = c; await delay(800); } }
 }
 afterEach(async () => {
   await bridge?.close();

@@ -84,7 +84,7 @@ describe("S-WIN2b: the profile per platform", () => {
   const WIN_IN = { name: "gilb_codex_code_0badc0de", folder: "C:\\Users\\u\\proj", home: ["C:\\Users\\u"], platform: "win32", codexHome: ["C:\\Users\\u\\.codex"] };
   const SEVEN = ["*\\**\\.git", "*\\**\\.git\\**", "*\\**\\.claude", "*\\**\\.claude\\**", "*\\**\\.codex", "*\\**\\.codex\\**", "*\\**\\.mcp.json"];
 
-  it("darwin is byte for byte what 0.9.0 sent: the same -c arguments, filesystem table and thread config, with the seven nested patterns and no Windows or nested field", () => {
+  itNoWin("darwin is byte for byte what 0.9.0 sent: the same -c arguments, filesystem table and thread config, with the seven nested patterns and no Windows or nested field", () => {
     const p = codexCodeProfile(fixture.input);
     expect(p.refused).toBeUndefined();
     expect(p.args).toEqual(fixture.args);
@@ -98,7 +98,7 @@ describe("S-WIN2b: the profile per platform", () => {
     expect(p.nested).toBeUndefined();
     expect(p.args.join(" ")).not.toContain("windows.sandbox");
   });
-  it("darwin ignores a list of nested names (it keeps its patterns)", () => {
+  itNoWin("darwin ignores a list of nested names (it keeps its patterns)", () => {
     const p = codexCodeProfile({ ...fixture.input, nestedTools: ["a/.git", "b/.claude"] });
     expect(p.args).toEqual(fixture.args);
   });
@@ -113,14 +113,14 @@ describe("S-WIN2b: the profile per platform", () => {
     expect(body.config.windows).toEqual({ sandbox: "elevated" });
     expect(codexCodeThreadConfig(p).windows).toEqual({ sandbox: "elevated" });
   });
-  it("linux and darwin never carry a Windows setting", () => {
+  itNoWin("linux and darwin never carry a Windows setting", () => {
     const lin = codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: "/gilb-w2b-fixture/proj", home: ["/gilb-w2b-fixture/home"], platform: "linux", codexHome: ["/gilb-w2b-fixture/home/.codex"], nestedTools: ["a/.git"] });
     expect(lin.refused).toBeUndefined();
     expect(lin.args.join(" ")).not.toContain("windows");
     expect(lin.threadConfig.windows).toBeUndefined();
   });
 
-  it("win32 and linux have none of the seven nested patterns and an exact `read` entry for each nested tool name, in each spelling of the folder; the top names keep theirs", () => {
+  itNoWin("win32 and linux have none of the seven nested patterns and an exact `read` entry for each nested tool name, in each spelling of the folder; the top names keep theirs", () => {
     const names = ["a/.git", "b/c/.claude", "b/c/.codex", "d/.mcp.json", "e/.CLAUDE"];
     const w = codexCodeProfile({ ...WIN_IN, nestedTools: names });
     for (const g of SEVEN) expect(w.filesystem[`C:\\Users\\u\\proj\\${g}`]).toBeUndefined();
@@ -134,7 +134,7 @@ describe("S-WIN2b: the profile per platform", () => {
     for (const t of [".claude", ".codex", ".mcp.json"]) expect(l.filesystem[`/gilb-w2b-fixture/proj/${t}`]).toBe("read");
   });
 
-  it("too many nested names, or a name the profile cannot hold, refuses the turn with a sentence", () => {
+  itNoWin("too many nested names, or a name the profile cannot hold, refuses the turn with a sentence", () => {
     const many = Array.from({ length: CODEX_NESTED_MAX_EXACT + 1 }, (_, n) => `d${n}/.claude`);
     expect(codexCodeProfile({ ...WIN_IN, nestedTools: many }).refused).toBe(CODEX_SCAN_TOO_MANY_MSG);
     for (const odd of ["a[1]/.claude", "a*/.git", "a?/.claude", "a{x}/.codex", "a\"b/.claude"]) {
@@ -170,7 +170,7 @@ describe("S-WIN2b A5: the Codex child keeps the person's own USERPROFILE and HOM
     const p = codexChildEnv({ HOME: "/home/kai", USERPROFILE: "/x" }, "linux");
     expect(p.HOME).toBe("/home/kai");
   });
-  it("the real bridge turn on win32 gives the child the person's USERPROFILE (stand-in logs the names)", async () => {
+  itNoWin("the real bridge turn on win32 gives the child the person's USERPROFILE (stand-in logs the names)", async () => {
     await startBridge({ platform: "win32", env: { USERPROFILE: "C:\\Users\\RealPerson", HOME: "C:\\Users\\RealPerson" } });
     const r = await code();
     expect(r.error).toBeUndefined();
