@@ -204,7 +204,7 @@ jobs:
           Remove-Item Env:CODEX_HOME -ErrorAction SilentlyContinue
           Remove-Item C:\e2e\sig\* -Force -ErrorAction SilentlyContinue
           $bat = "C:\e2e\std-$v.cmd"
-          @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set RUNNER_TEMP=C:\e2e\tmp-std-$v", "set PROBE_SIGDIR=C:\e2e\sig", "set PROBE_NOPROXY=1", "set PROBE_TURN_MS=100000", "set PROBE_CODEX_HOME=$home2", "set PROBE_SKIP_SETUP=1", "mkdir C:\e2e\tmp-std-$v 2>nul", "whoami > C:\e2e\out\who-std-$v.txt", "whoami /groups >> C:\e2e\out\who-std-$v.txt", "`"$node`" C:\e2e\probe\hack6.mjs --codex $codexjs --version $v --steps ${{ matrix.items }} --out C:\e2e\out\std-$v > C:\e2e\out\std-$v.log 2>&1") | Set-Content $bat -Encoding ascii
+          @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set RUNNER_TEMP=C:\e2e\tmp-std-$v", "set PROBE_SIGDIR=C:\e2e\sig", "set PROBE_NOPROXY=1", "set PROBE_TURN_MS=100000", "set PROBE_CODEX_HOME=$home2", "set PROBE_SKIP_SETUP=1", "set TEMP=C:\Users\e2euser\AppData\Local\Temp", "set TMP=C:\Users\e2euser\AppData\Local\Temp", "mkdir C:\Users\e2euser\AppData\Local\Temp 2>nul", "mkdir C:\e2e\tmp-std-$v 2>nul", "whoami > C:\e2e\out\who-std-$v.txt", "whoami /groups >> C:\e2e\out\who-std-$v.txt", "`"$node`" C:\e2e\probe\hack6.mjs --codex $codexjs --version $v --steps ${{ matrix.items }} --out C:\e2e\out\std-$v > C:\e2e\out\std-$v.log 2>&1") | Set-Content $bat -Encoding ascii
           $p = Start-AsUser $bat
           Serve-Sig $p 3000
           Write-Host "std $v exit $($p.ExitCode)"; Get-Content "C:\e2e\out\std-$v.log" -ErrorAction SilentlyContinue
