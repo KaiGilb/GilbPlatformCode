@@ -106,6 +106,15 @@ async function selfTest() {
   try { result = await B.codexSelfTest({ launch: { command: process.execPath, prefix: [launch] }, version, env: process.env, platform: process.platform, log: (l) => log.push(l), totalMs: isWin ? B.CODEX_SELFTEST_TOTAL_MS_WIN : undefined }); } catch (e) { exc = String(e.stack || e); }
   results.selfTest = { result, exc, ms: Date.now() - t0, log };
   save("selftest.json", results.selfTest);
+  // The same test again on a copy of the built bridge that also writes down the per-check answers of the sandboxed command (the result object the judge reads).
+  try {
+    const src = fs.readFileSync(process.env.BRIDGE, "utf8"); const mark = "function codexSelfTestJudgeNested(o) {";
+    if (!src.includes(mark)) throw new Error("judge not found in the built bridge");
+    const copy = path.join(WORK, "bridge-checks-copy.mjs"); fs.writeFileSync(copy, src.replace(mark, mark + " (globalThis.__checks ??= []).push(JSON.parse(JSON.stringify(o)));"));
+    const { pathToFileURL } = await import("node:url"); const BP = await import(pathToFileURL(copy).href); globalThis.__checks = [];
+    const t1 = Date.now(); const r2 = await BP.codexSelfTest({ launch: { command: process.execPath, prefix: [launch] }, version, env: process.env, platform: process.platform, log: () => {}, totalMs: isWin ? B.CODEX_SELFTEST_TOTAL_MS_WIN : undefined });
+    results.selfTestChecks = { result: r2, ms: Date.now() - t1, checks: globalThis.__checks }; save("selftest-checks.json", results.selfTestChecks);
+  } catch (e) { save("selftest-checks-error.txt", String(e.stack || e)); }
 }
 
 // ------------------------------------------------------------ 2. the turns
