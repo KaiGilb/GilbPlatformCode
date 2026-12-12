@@ -23,6 +23,7 @@ jobs:
           - { label: windows-2022, os: windows-2022, userns: "no" }
           - { label: ubuntu-latest, os: ubuntu-latest, userns: "no" }
           - { label: ubuntu-latest-userns-open, os: ubuntu-latest, userns: "yes" }
+          - { label: macos-latest, os: macos-latest, userns: "no" }
     steps:
       - uses: actions/checkout@v4
       - name: Check out the branch under test (bridge 0.9.1)

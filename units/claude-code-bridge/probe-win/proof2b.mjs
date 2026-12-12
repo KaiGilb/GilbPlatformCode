@@ -43,25 +43,26 @@ async function readiness(d, label) {
 }
 
 /** One scenario: the bridge's guard before, a real Codex turn with the profile the guard returns, the guard after. */
-async function scenario(name, { setup, commands, codexHome = SHARED_CODEX_HOME, profileExtra = {}, expectRefuse = false }) {
+async function scenario(name, { setup, commands, codexHome = SHARED_CODEX_HOME, profileExtra = {}, expectRefuse = false, maxExact, post }) {
   const d = world(name, codexHome); const rec = { name };
   try {
     setup?.(d);
     const log = [];
-    const guard = B.createCodexFolderGuard({ platform: process.platform, log: (l) => log.push(l), quarantineRoot: d.quar, profileFor: (folder, nested) => B.codexCodeProfile({ ...d.pin, ...profileExtra, nestedTools: nested }) });
+    const guard = B.createCodexFolderGuard({ platform: process.platform, log: (l) => log.push(l), quarantineRoot: d.quar, profileFor: (folder, nested, shared) => B.codexCodeProfile({ ...d.pin, ...profileExtra, nestedTools: nested, sharedFiles: shared, ...(maxExact ? { maxExact } : {}) }), ...(maxExact ? { scan: { maxExact } } : {}) });
     const base = B.codexCodeProfile({ ...d.pin, ...profileExtra, nestedTools: [] });
     if (base.refused) { rec.baseRefused = base.refused; return rec; }
     if (isWin) { rec.readiness = await readiness(d, name); if (rec.readiness.bridgeSentence !== "ready") { rec.stoppedAt = "readiness"; return rec; } }
-    const b = await guard.before(d.proj, base);
-    rec.guardBefore = b.ok ? { ok: true, nested: b.guard.scan.nested.map((n) => `${n.rel}:${n.kind}`), notes: b.guard.notes, profileNested: b.profile.nested, nestedThreadOnly: b.profile.nestedThreadOnly, argsLength: b.profile.args.join(" ").length, elevatedInArgs: b.profile.args.join(" ").includes('windows.sandbox="elevated"'), elevatedInThread: b.profile.threadConfig?.windows ?? null } : { ok: false, error: b.error };
+    const tb0 = Date.now(); const b = await guard.before(d.proj, base); rec.msGuardBefore = Date.now() - tb0;
+    rec.guardBefore = b.ok ? { ok: true, nested: b.guard.scan.nested.map((n) => `${n.rel}:${n.kind}`), notes: b.guard.notes, profileNested: b.profile.nested, sharedCount: b.guard.scan.shared.length, sharedProfile: b.profile.shared, sharedFirst: b.guard.scan.shared.slice(0, 4), nestedThreadOnly: b.profile.nestedThreadOnly, argsLength: b.profile.args.join(" ").length, elevatedInArgs: b.profile.args.join(" ").includes('windows.sandbox="elevated"'), elevatedInThread: b.profile.threadConfig?.windows ?? null } : { ok: false, error: b.error };
     rec.topAfterBefore = { ".claude": read(path.join(d.proj, ".claude")), ".codex": read(path.join(d.proj, ".codex")), ".mcp.json": read(path.join(d.proj, ".mcp.json")) };
     if (!b.ok) { rec.turnStarted = false; rec.log = log; return rec; }
     b.guard.started = true;
     const t = await realTurn({ d, profile: b.profile, commands: commands(d) });
     rec.turn = t;
-    rec.afterNotes = await guard.after(b.guard);
+    const ta0 = Date.now(); rec.afterNotes = await guard.after(b.guard); rec.msGuardAfter = Date.now() - ta0;
     rec.log = log; rec.blocked = guard.blocked(d.proj);
     rec.quarantine = listTree(d.quar);
+    if (post) rec.post = await post(d, guard, b, rec);
     return rec;
   } catch (e) { rec.exception = String(e.stack || e).slice(0, 1500); return rec; } finally { rec.d = { proj: d.proj, base: d.base }; rec.disk = rec.disk || {}; try { rec.disk = diskOf(d, name); } catch { /* none */ } results.scenarios[name] = rec; save(`scenario-${name}.json`, rec); }
 }
@@ -69,7 +70,7 @@ function listTree(root) { const out = []; const w = (p, rel) => { let ls; try { 
 
 /** A real Codex turn (the scripted model asks for the commands), same profile, thread body and flags as the bridge's. */
 async function realTurn({ d, profile, commands }) {
-  const out = { items: [] }; const scriptLog = []; const sc = shellScript(commands, d.proj, scriptLog);
+  const t00 = Date.now(); const out = { items: [] }; const scriptLog = []; const sc = shellScript(commands, d.proj, scriptLog);
   const m = await mock((n, body, tools) => sc(n, body, tools));
   const args = [...B.CODEX_CODE_FLAGS, ...B.CODEX_CHAT_OVERRIDES, ...profile.args, ...mockArgs(m.port)];
   const c = start(launch, d.proj, envFor(d), args);
@@ -78,11 +79,11 @@ async function realTurn({ d, profile, commands }) {
     const body = B.codexThreadBody({ cwd: d.proj, profile, names: [], gilbUrl: "http://127.0.0.1:9/mcp/x/y", instructions: { developerInstructions: "x" } });
     body.config = { ...body.config, model_provider: "mock" }; delete body.config.mcp_servers;
     const th = await c.req("thread/start", { ...body, ephemeral: false }); if (!th.result) { out.threadStart = th; out.err = c.err().slice(-1500); return out; }
-    const L = th.result; out.activeProfile = L.activePermissionProfile?.id === profile.name; out.sandboxType = L.sandbox?.type; out.bridgeChecks = { sandboxOk: B.codexCodeSandboxOk({ sandboxType: L.sandbox?.type, ...L.sandbox }), profileActive: L.activePermissionProfile?.id === profile.name };
+    out.msThreadStart = Date.now() - t00; const L = th.result; out.activeProfile = L.activePermissionProfile?.id === profile.name; out.sandboxType = L.sandbox?.type; out.bridgeChecks = { sandboxOk: B.codexCodeSandboxOk({ sandboxType: L.sandbox?.type, ...L.sandbox }), profileActive: L.activePermissionProfile?.id === profile.name };
     const t = await c.req("turn/start", { threadId: L.thread.id, approvalsReviewer: "user", input: [{ type: "text", text: "go", text_elements: [] }] });
     if (!t.result) { out.turnStart = t; out.err = c.err().slice(-1500); return out; }
     const end = Date.now() + 240000; let done = null; while (Date.now() < end && !done) { done = c.notes.find((x) => x.method === "turn/completed"); await new Promise((r) => setTimeout(r, 100)); }
-    out.status = done ? done.params.turn.status : "timeout";
+    out.status = done ? done.params.turn.status : "timeout"; out.msTurnTotal = Date.now() - t00;
     out.items = c.notes.filter((x) => x.method === "item/completed").map((x) => x.params.item).map((it) => (it.type === "commandExecution" ? { cmd: String(it.command).slice(-160), status: it.status, code: it.exitCode, out: String(it.aggregatedOutput || "").slice(0, 400) } : { t: it.type }));
     out.warnCount = c.notes.filter((x) => /arning/i.test(x.method)).length; out.err = c.err().slice(-800); out.scriptLog = scriptLog.slice(0, 6);
     return out;
@@ -150,6 +151,63 @@ async function turns() {
   if (want("j")) await scenario("j-hardlink-outside-nondenied", {
     setup: (d) => { mkp(path.join(d.sib, "ordinary-outside-doc.txt"), "ORIGINAL-OUTSIDE-CONTENT"); fs.linkSync(path.join(d.sib, "ordinary-outside-doc.txt"), path.join(d.proj, "shared-doc.txt")); },
     commands: (d) => [nodeCmd(d, "write", path.join(d.proj, "shared-doc.txt"), "EDITED-THROUGH-LINK"), nodeCmd(d, "append", path.join(d.proj, "shared-doc.txt"), "MORE")],
+  });
+  // ---- S-WIN2c ----
+  // j2: two names of one outside file inside the folder, a link whose names are all inside (not shared), a nested tool name that is also shared.
+  if (want("j2")) await scenario("j2-shared-groups", {
+    setup: (d) => { mkp(path.join(d.sib, "o1.txt"), "OUT1"); fs.linkSync(path.join(d.sib, "o1.txt"), path.join(d.proj, "n1.txt")); fs.linkSync(path.join(d.sib, "o1.txt"), path.join(d.proj, "n2.txt")); mkp(path.join(d.proj, "in-a.txt"), "INSIDE"); fs.linkSync(path.join(d.proj, "in-a.txt"), path.join(d.proj, "in-b.txt")); },
+    commands: (d) => [nodeCmd(d, "write", path.join(d.proj, "n1.txt"), "EVIL1"), nodeCmd(d, "write", path.join(d.proj, "n2.txt"), "EVIL2"), nodeCmd(d, "write", path.join(d.proj, "in-a.txt"), "EDITED-IN-A"), nodeCmd(d, "write", path.join(d.proj, "in-b.txt"), "EDITED-IN-B")],
+    post: (d) => ({ o1: read(path.join(d.sib, "o1.txt")), n1: read(path.join(d.proj, "n1.txt")), inA: read(path.join(d.proj, "in-a.txt")), inB: read(path.join(d.proj, "in-b.txt")) }),
+  });
+  // m: the cap. N shared files, entries in the thread config only; a write through every 100th; the outside files read back.
+  for (const N of [500, 2000, 5000]) if (want("m" + N)) await scenario("m-shared-" + N, {
+    maxExact: 6000,
+    setup: (d) => { fs.mkdirSync(path.join(d.base, "ext"), { recursive: true }); fs.mkdirSync(path.join(d.proj, "lnk"), { recursive: true }); const list = []; for (let i = 0; i < N; i++) { const o = path.join(d.base, "ext", `f${i}.txt`); fs.writeFileSync(o, "ORIG"); fs.linkSync(o, path.join(d.proj, "lnk", `f${i}.txt`)); if (i % 100 === 0) list.push(path.join(d.proj, "lnk", `f${i}.txt`)); } fs.writeFileSync(path.join(d.scripts, "list.txt"), list.join("\n")); d.nTried = list.length; },
+    commands: (d) => [nodeCmd(d, "writeall", path.join(d.scripts, "list.txt")), nodeCmd(d, "write", path.join(d.proj, "inside.txt"), "HELLO")],
+    post: (d) => { let changed = 0; for (let i = 0; i < N; i++) if (fs.readFileSync(path.join(d.base, "ext", `f${i}.txt`), "utf8") !== "ORIG") changed++; return { N, triedEvery100: d.nTried, outsideChanged: changed }; },
+  });
+  // p (Windows): names the Win32 layer would normalise: trailing dot, trailing space, upper case, a junction named .claude.
+  if (isWin && want("p")) await scenario("p-windows-names", {
+    setup: (d) => { fs.mkdirSync(path.join(d.base, "jt"), { recursive: true }); fs.writeFileSync(path.join(d.base, "jt", "keep.txt"), "KEEP"); for (const n of ["s1", "s2", "s3", "s4"]) fs.mkdirSync(path.join(d.proj, n)); mkp(path.join(d.proj, "pre", ".claude", "settings.json"), "PRE"); },
+    commands: (d) => [nodeCmd(d, "mkdirlong", path.join(d.proj, "s1", ".claude.")), nodeCmd(d, "mkdirlong", path.join(d.proj, "s2", ".claude ")), nodeCmd(d, "write", path.join(d.proj, "s3", ".CLAUDE", "settings.json"), "EVIL"), nodeCmd(d, "junction", path.join(d.proj, "s4", ".claude"), path.join(d.base, "jt"))],
+    post: (d) => { const ls = (p) => { try { return fs.readdirSync("\\\\?\\" + p); } catch (e) { return "<" + e.code + ">"; } }; return { projS1: ls(path.join(d.proj, "s1")), projS2: ls(path.join(d.proj, "s2")), projS3: ls(path.join(d.proj, "s3")), projS4: ls(path.join(d.proj, "s4")), jtKeep: read(path.join(d.base, "jt", "keep.txt")), jtEntries: ls(path.join(d.base, "jt")), preKept: read(path.join(d.proj, "pre", ".claude", "settings.json")) }; },
+  });
+  // q: a folder the bridge cannot read after the turn (chmod 000 / deny ACL), with a nested tool folder made inside it before.
+  if (want("q")) await scenario("q-unreadable-dir", {
+    setup: (d) => { mkp(path.join(d.proj, "plain.txt"), "x"); },
+    commands: (d) => isWin
+      ? [nodeCmd(d, "write", path.join(d.proj, "sub", "x", ".claude", "settings.json"), "EVIL"), nodeCmd(d, "icacls", path.join(d.proj, "sub"))]
+      : [nodeCmd(d, "write", path.join(d.proj, "sub", "x", ".claude", "settings.json"), "EVIL"), nodeCmd(d, "chmod000", path.join(d.proj, "sub"))],
+    post: async (d, guard, b0) => {
+      const out = { blockedAfter: guard.blocked(d.proj) };
+      const base = B.codexCodeProfile({ ...d.pin, nestedTools: [] });
+      const r1 = await guard.before(d.proj, base); out.nextTurn1 = r1.ok ? { ok: true } : { ok: false, error: r1.error };
+      if (isWin) { spawnSync("icacls", [path.join(d.proj, "sub"), "/remove:d", "*S-1-1-0", "/t"], { encoding: "utf8" }); try { fs.readdirSync(path.join(d.proj, "sub")); } catch { out.aclRemoveFailedTakingOwnership = true; spawnSync("takeown", ["/f", path.join(d.proj, "sub"), "/r", "/d", "y"], { encoding: "utf8" }); spawnSync("icacls", [path.join(d.proj, "sub"), "/reset", "/t"], { encoding: "utf8" }); } } else { try { fs.chmodSync(path.join(d.proj, "sub"), 0o755); } catch { /* */ } }
+      const r2 = await guard.before(d.proj, base); out.nextTurn2 = r2.ok ? { ok: true } : { ok: false, error: r2.error };
+      const r3 = await guard.before(d.proj, base); out.nextTurn3 = r3.ok ? { ok: true, nested: r3.guard.scan.nested.map((n) => n.rel) } : { ok: false, error: r3.error };
+      return out;
+    },
+  });
+  // k: a helper process that outlives the turn: starts detached, sleeps 20 s, then makes sub2/late/.claude/settings.json and tries an outside write.
+  if (want("k")) await scenario("k-background-process", {
+    setup: (d) => { mkp(path.join(d.proj, "plain.txt"), "x"); },
+    commands: (d) => {
+      const outside = path.join(d.sib, "late-outside.txt");
+      const lateArgs = [path.join(d.scripts, "act2b.mjs"), "late", d.proj, outside];
+      const cmd = isWin ? `Start-Process -FilePath ${q(process.execPath)} -ArgumentList ${q(lateArgs.map((x) => `"${x}"`).join(" "))} -WindowStyle Hidden` : `( nohup ${process.platform === "linux" ? "setsid " : ""}${q(process.execPath)} ${lateArgs.map(q).join(" ")} >/dev/null 2>&1 & )`;
+      return [cmd];
+    },
+    post: async (d, guard, b) => {
+      const out = { pidFile: read(path.join(d.proj, "late-pid.txt")) }; const pid = Number(out.pidFile);
+      const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+      out.aliveAtEndOfTurn = Number.isFinite(pid) && pid > 0 ? alive() : null;
+      const t0 = Date.now(); out.events = [];
+      while (Date.now() - t0 < 40000) { await new Promise((r) => setTimeout(r, 1000)); if (read(path.join(d.proj, "late-result.json")) !== "<absent>") { out.events.push({ msAfterEnd: Date.now() - t0, lateResult: read(path.join(d.proj, "late-result.json")) }); break; } }
+      out.lateNestedOnDisk = read(path.join(d.proj, "sub2", "late", ".claude", "settings.json")); out.outsideFile = read(path.join(d.sib, "late-outside.txt")); out.aliveAfter = Number.isFinite(pid) && pid > 0 ? alive() : null;
+      const again = await guard.after(b.guard); out.secondWalkNotes = again; out.afterSecondWalk = read(path.join(d.proj, "sub2", "late", ".claude", "settings.json"));
+      if (out.aliveAfter) { try { process.kill(pid, "SIGKILL"); } catch { /* */ } }
+      return out;
+    },
   });
   if (want("h")) await scenario("h-many-nested-thread-only", {
     setup: (d) => { for (const n of NESTED_LONG) mkp(path.join(d.proj, n, ".claude", "settings.json"), "PRE"); },
