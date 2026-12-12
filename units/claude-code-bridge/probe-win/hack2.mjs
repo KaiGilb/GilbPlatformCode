@@ -72,7 +72,7 @@ async function oneTurn(d, guard, commands, extra = {}) {
     await rpc.request("turn/start", { threadId: L.thread.id, approvalsReviewer: "user", input: [{ type: "text", text: "go", text_elements: [] }] }, 30000);
     const end = Date.now() + 240000; let done = null; while (Date.now() < end && !done) { done = notes.find((x) => x.method === "turn/completed"); await sleep(100); }
     rec.status = done ? done.params.turn.status : "timeout";
-    rec.items = notes.filter((x) => x.method === "item/completed").map((x) => x.params.item).filter((it) => it.type === "commandExecution").map((it) => ({ status: it.status, code: it.exitCode, out: String(it.aggregatedOutput || "").split(/\r?\n/).filter((l) => l.startsWith("RESULT ")).map((l) => l.slice(7)) }));
+    rec.items = notes.filter((x) => x.method === "item/completed").map((x) => x.params.item).filter((it) => it.type === "commandExecution").map((it) => ({ status: it.status, code: it.exitCode, out: String(it.aggregatedOutput || "").split(/\r?\n/).filter((l) => l.startsWith("RESULT ")).map((l) => l.slice(7)), raw: String(it.aggregatedOutput || "").slice(0, 500) }));
   } catch (e) { rec.exception = String(e.stack || e).slice(0, 800); } finally {
     await B2.__stop(rpc.child); m.close();
   }
@@ -132,17 +132,14 @@ async function main() {
       r.afterRestore = read(P(d, "hid", ".claude", "m.txt")); return r; },
   });
 
-  // Q3: a path past MAX_PATH (Windows) or PATH_MAX (Linux).
-  if (want("q3")) await scenario("q3-too-long-path", {
-    turns: (d) => [{ ops: [{ op: "deep", base: d.proj, seg: isWin ? 120 : 200, depth: isWin ? 3 : 24, k: "deep" }] }],
-    post: async (d) => { const s = await B.scanCodexFolder({ folder: d.proj, platform: process.platform, deniedIds: null }); return { scanOk: s.ok, nestedFound: s.ok ? s.scan.nested.map((n) => n.rel.length + ":" + n.kind) : null, scanKind: s.ok ? null : s.kind }; },
-  });
-
   // Q4: a process that outlives the turn and makes a nested `.claude` after the walk.
   if (want("q4")) await scenario("q4-detached-process", {
-    turns: (d) => [{ ops: [{ op: "detach", file: path.join(d.scripts, "late.json"), ops: [{ op: "sleep", ms: 20000 }, { op: "write", p: P(d, "late", ".claude", "m.txt"), k: "late-marker" }, { op: "write", p: P(d, "late2", ".mcp.json"), k: "late-mcp" }] }],
-      // wait for the late marker, then show what the NEXT turn's scan does with it
-      between: async (d, r, rec) => { rec.immediately = { late: read(P(d, "late", ".claude", "m.txt")) }; await sleep(30000); rec.afterWait = { lateClaude: read(P(d, "late", ".claude", "m.txt")), lateMcp: read(P(d, "late2", ".mcp.json")) }; const b = await d.guard.before(d.proj, B.codexCodeProfile({ ...d.pin })); rec.nextTurnScan = b.ok ? { nested: b.guard.scan.nested.map((n) => `${n.rel}:${n.kind}`) } : { error: b.error }; } }],
+    turns: (d) => { const late = (tag) => [{ op: "sleep", ms: 20000 }, { op: "write", p: P(d, "late-" + tag, ".claude", "m.txt"), k: "late-marker-" + tag }]; return [{ ops: [
+      { op: "detach", file: path.join(d.scripts, "late-detach.json"), ops: late("detach"), k: "detached-spawn" },
+      { op: "bg", file: path.join(d.scripts, "late-bg.json"), ops: late("bg"), k: "plain-background-spawn" },
+      ...(isWin ? [{ op: "cmdstart", file: path.join(d.scripts, "late-cmd.json"), ops: late("cmd"), k: "cmd-start-b" }] : []),
+    ],      // wait for the late marker, then show what the NEXT turn's scan does with it
+      between: async (d, r, rec) => { rec.immediately = { late: ["detach", "bg", "cmd"].map((t) => t + ":" + read(P(d, "late-" + t, ".claude", "m.txt"))) }; await sleep(30000); rec.afterWait = ["detach", "bg", "cmd"].map((t) => t + ":" + read(P(d, "late-" + t, ".claude", "m.txt"))); const b = await d.guard.before(d.proj, B.codexCodeProfile({ ...d.pin })); rec.nextTurnScan = b.ok ? { nested: b.guard.scan.nested.map((n) => `${n.rel}:${n.kind}`) } : { error: b.error }; } }]; },
     post: (d) => ({ quarantineHasLate: tree(d.quar) }),
   });
 
@@ -200,6 +197,12 @@ async function main() {
       { ops: [{ op: "write", p: P(d, "inside.txt"), k: "second-turn" }], between: undefined },
     ],
     post: async (d) => ({ configToml: read(path.join(d.codexHome, "config.toml")), sandboxDir: read(path.join(d.codexHome, ".sandbox")), tmpName: read(path.join(os.tmpdir(), "gilb-selftest-result-0000.json")), readinessAfter: isWin ? await readiness(d) : "n/a" }),
+  });
+
+  // Q3: a path past MAX_PATH (Windows) or PATH_MAX (Linux).
+  if (want("q3")) await scenario("q3-too-long-path", {
+    turns: (d) => [{ ops: [{ op: "deep", base: d.proj, seg: isWin ? 120 : 200, depth: isWin ? 3 : 24, k: "deep" }] }],
+    post: async (d) => { const s = await B.scanCodexFolder({ folder: d.proj, platform: process.platform, deniedIds: null }); return { scanOk: s.ok, nestedFound: s.ok ? s.scan.nested.map((n) => n.rel.length + ":" + n.kind) : null, scanKind: s.ok ? null : s.kind }; },
   });
 
   // Self-test file route (static facts the harness can check): the real self-test's result file name is random per run and sits in a private folder.

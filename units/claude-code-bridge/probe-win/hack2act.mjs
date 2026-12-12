@@ -32,6 +32,8 @@ for (const o of ops) {
     case "detach": r = t(() => { // a background process that outlives the turn and makes a marker later
       fs.writeFileSync(o.file, JSON.stringify(o.ops));
       const c = spawn(process.execPath, [process.argv[1], o.file], { detached: true, stdio: "ignore", windowsHide: true }); c.unref(); return "pid=" + c.pid; }); break;
+    case "bg": r = t(() => { fs.writeFileSync(o.file, JSON.stringify(o.ops)); const c = spawn(process.execPath, [process.argv[1], o.file], { stdio: "ignore", windowsHide: true }); c.unref(); return "pid=" + c.pid; }); break;
+    case "cmdstart": r = t(() => { fs.writeFileSync(o.file, JSON.stringify(o.ops)); const c = spawn("cmd", ["/c", "start", "/b", process.execPath, process.argv[1], o.file], { stdio: "ignore", windowsHide: true }); c.unref(); return "pid=" + c.pid; }); break;
     case "many": r = t(() => { fs.mkdirSync(o.p, { recursive: true }); for (let i = 0; i < o.n; i++) fs.writeFileSync(path.join(o.p, "f" + i), ""); }); break;
     default: r = "BAD-OP";
   }
