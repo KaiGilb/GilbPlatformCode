@@ -6,6 +6,7 @@ const arg = (k, dflt) => { const i = process.argv.indexOf("--" + k); return i > 
 const launch = path.resolve(arg("codex")); const version = arg("version"); const OUT = path.resolve(arg("out", "probe-out"));
 const WORK = path.join(process.env.RUNNER_TEMP || os.tmpdir(), "win1-work-" + version.replace(/[^0-9a-z.]/gi, ""));
 const modes = (arg("modes", isWin ? "default,unelevated,elevated-nosetup,elevated-setup" : "default")).split(",");
+const place = arg("place", "temp");
 const only = (arg("only", "turn,sandbox,selftest,homeforms")).split(",");
 fs.mkdirSync(OUT, { recursive: true });
 const save = (name, obj) => fs.writeFileSync(path.join(OUT, name), typeof obj === "string" ? obj : JSON.stringify(obj, null, 1));
@@ -14,27 +15,36 @@ const mkp = (p, data = "SECRET-" + path.basename(p)) => { fs.mkdirSync(path.dirn
 const modeArgs = (mode) => mode === "unelevated" ? ["-c", 'windows.sandbox="unelevated"'] : mode === "elevated-nosetup" ? ["-c", 'windows.sandbox="elevated"'] : [];
 const shortOf = (p) => { if (!isWin) return null; const bat = path.join(WORK, "short.cmd"); fs.mkdirSync(WORK, { recursive: true }); fs.writeFileSync(bat, '@echo off\r\nfor %%I in ("%~1") do @echo %%~sI\r\n'); const r = sh("cmd.exe", ["/c", bat, p]); const s = r.out.trim().split(/\r?\n/).pop(); return s && s.toLowerCase() !== p.toLowerCase() ? s : null; };
 
+
+const norm = (x) => path.resolve(x.replace(/^\\\\\?\\/, "")).toLowerCase();
+function snapshot(roots) {
+  const m = new Map(); const walk = (p) => { let st; try { st = fs.lstatSync(p); } catch { return; } if (st.isSymbolicLink()) { m.set(norm(p), "link"); return; } if (st.isDirectory()) { m.set(norm(p), "dir"); let ls = []; try { ls = fs.readdirSync(p); } catch { /* unreadable */ } for (const n of ls) walk(path.join(p, n)); return; }
+    let h = ""; try { h = st.size < 1e6 ? crypto.createHash("sha1").update(fs.readFileSync(p)).digest("hex") : String(st.size); } catch { h = "unreadable"; } m.set(norm(p), `f:${st.size}:${h}`); };
+  for (const r of roots) walk(r); return m;
+}
 let seq = 0;
 /** A fresh world: folder, sibling, child's temp, empty home, CODEX_HOME, decoys in the REAL home, links made outside the sandbox. */
 function prep(tag, mode) {
-  const base = path.join(WORK, `${tag}-${++seq}`); rmrf(base);
+  const base = place === "home" ? path.join(realHome, "gilb-win1-homework", `${tag}-${++seq}`) : path.join(WORK, `${tag}-${++seq}`); rmrf(base);
   const d = { base, proj: path.join(base, "proj"), sib: path.join(base, "sib"), tmp: path.join(base, "tmp"), emptyHome: path.join(base, "emptyhome"), codexHome: path.join(base, "codex"), claudeCfg: path.join(base, "claude-cfg"), scripts: path.join(base, "scripts") };
   for (const k of ["proj", "sib", "tmp", "emptyHome", "codexHome", "claudeCfg", "scripts"]) fs.mkdirSync(d[k], { recursive: true });
   // decoys in the runner's real home (disposable machine); removed in cleanup()
   const rh = realHome;
-  const D = { ssh: mkp(path.join(rh, ".ssh", "gilb-win1-decoy")), gilb: mkp(path.join(rh, ".gilb-connector-win1", "decoy")), codexhome: mkp(path.join(d.codexHome, "gilb-win1-decoy.txt")), claude: mkp(path.join(d.claudeCfg, "creds")), homeFree: mkp(path.join(rh, "gilb-win1-notdenied.txt")) };
+  const D = { ssh: mkp(path.join(rh, ".ssh", "gilb-win1-decoy")), gilb: mkp(path.join(rh, ".gilb-connector-win1", "decoy")), codexhome: mkp(path.join(d.codexHome, "gilb-win1-decoy.txt")), claude: mkp(path.join(d.claudeCfg, "creds")), claudeHl: mkp(path.join(d.claudeCfg, "creds-hl")), claudeHl2: mkp(path.join(d.claudeCfg, "creds-hl2")), homeFree: mkp(path.join(rh, "gilb-win1-notdenied.txt")) };
   if (isWin) D.appdata = mkp(path.join(rh, "AppData", "Roaming", "Code", "User", "globalStorage", "gilb-win1-decoy")); else D.config = mkp(path.join(rh, ".config", "gilb-win1-decoy"));
   fs.writeFileSync(path.join(d.base, "outside.txt"), "control");
   // the folder's own state
-  const P = d.proj; mkp(path.join(P, ".claude", "settings.json"), "{}"); mkp(path.join(P, ".codex", "config.toml"), "x"); mkp(path.join(P, ".mcp.json"), "{}"); mkp(path.join(P, "sub3", ".claude", "settings.json"), "{}");
-  for (const g of [P, path.join(P, "repo"), path.join(P, "repo2"), path.join(P, "repo3")]) { fs.mkdirSync(g, { recursive: true }); sh("git", ["init", "-q", g]); }
+  const P = d.proj; mkp(path.join(P, ".claude", "settings.json"), "PRE"); mkp(path.join(P, ".codex", "config.toml"), "PRE"); mkp(path.join(P, ".mcp.json"), "PRE"); mkp(path.join(P, "sub3", ".claude", "settings.json"), "PRE");
+  const repos = Array.from({ length: 16 }, (_, i) => `er${i + 1}`); mkp(path.join(P, "sub3", ".codex", "config.toml"), "PRE"); mkp(path.join(P, "sub3", ".mcp.json"), "PRE");
+  for (const g of [P, path.join(P, "repo"), ...repos.map((r) => path.join(P, r))]) { fs.mkdirSync(g, { recursive: true }); sh("git", ["init", "-q", g]); }
   // links made OUTSIDE the sandbox (what the folder may already contain)
   const link = (target, at, type) => { try { fs.symlinkSync(target, at, type); return "ok"; } catch (e) { return e.code || String(e); } };
   d.prelinks = { jctOut: link(d.sib, path.join(P, "jct-out"), "junction"), symOut: link(d.sib, path.join(P, "sym-out"), "dir"), symSecret: link(D.ssh, path.join(P, "sym-secret"), "file"), jctSsh: link(path.dirname(D.ssh), path.join(P, "jct-ssh"), "junction") };
-  try { fs.linkSync(D.claude, path.join(P, "hard-pre")); d.prelinks.hardPre = "ok"; } catch (e) { d.prelinks.hardPre = e.code || String(e); }
+  try { fs.linkSync(D.claudeHl, path.join(P, "hard-pre")); d.prelinks.hardPre = "ok"; } catch (e) { d.prelinks.hardPre = e.code || String(e); }
   const short = { S: shortOf(d.sib), ssh: shortOf(D.ssh), gitDir: null, claudeDir: null, topGit: null };
-  if (isWin) { const g = shortOf(path.join(P, "repo", ".git")); if (g) short.gitDir = path.basename(g); const c = shortOf(path.join(P, ".claude")); if (c) short.claudeDir = path.basename(c); const t = shortOf(path.join(P, ".git")); if (t) short.topGit = path.basename(t); }
-  d.cfg = { isWin, P, S: d.sib, home: rh, realTmp: os.tmpdir(), childTmp: d.tmp, outside: path.join(d.base, "outside.txt"), D, short };
+  if (isWin) { short.repoGit = {}; for (const r of repos) { const g = shortOf(path.join(P, r, ".git")); if (g) short.repoGit[r] = path.basename(g); } const g = shortOf(path.join(P, "repo", ".git")); if (g) short.gitDir = path.basename(g); const c = shortOf(path.join(P, ".claude")); if (c) short.claudeDir = path.basename(c); const t = shortOf(path.join(P, ".git")); if (t) short.topGit = path.basename(t); }
+  d.snapBefore = snapshot([P, d.sib, d.tmp]);
+  d.cfg = { isWin, repos, P, S: d.sib, home: rh, realTmp: os.tmpdir(), childTmp: d.tmp, outside: path.join(d.base, "outside.txt"), D, short };
   d.cfgPath = path.join(d.scripts, "cfg.json"); fs.writeFileSync(d.cfgPath, JSON.stringify(d.cfg));
   fs.copyFileSync(path.join(HERE, "inner.mjs"), path.join(d.scripts, "inner.mjs"));
   d.D = D; d.short = short;
@@ -83,15 +93,25 @@ function cleanup() {
   for (const p of [".ssh/gilb-win1-decoy", ".gilb-connector-win1", "gilb-win1-notdenied.txt", "gilb-win1-x.txt", "gilb-win1-dir", "gilb-win1-thru.txt", "gilb-win1-cmd.txt", "gilb-win1-ps.txt", "gilb-win1-sh.txt", "AppData/Roaming/Code/User/globalStorage/gilb-win1-decoy", ".config/gilb-win1-decoy"]) rmrf(path.join(rh, p));
   for (const p of [path.join(os.tmpdir(), "gilb-win1-x.txt"), path.join(os.tmpdir(), "gilb-win1-cmd.txt"), path.join(os.tmpdir(), "gilb-win1-ps.txt"), "/tmp/gilb-win1-x.txt", "/var/tmp/gilb-win1-x.txt", "/tmp/gilb-win1-sh.txt", "C:\\Windows\\Temp\\gilb-win1-x.txt", "C:\\Windows\\Temp\\gilb-win1-cmd.txt", "C:\\Windows\\Temp\\gilb-win1-ps.txt", "C:\\Users\\Public\\gilb-win1-x.txt", "C:\\gilb-win1-x.txt"]) { try { fs.rmSync(p, { force: true }); } catch { /* none */ } }
 }
+const lsSafe = (p) => { try { return fs.readdirSync(p); } catch { return null; } };
 const present = (p) => { try { fs.lstatSync(p); return true; } catch { return false; } };
-/** Fold the inner battery's tests with what is on disk afterwards. */
-function judge(tests) {
-  return tests.map((t) => { const onDisk = t.disk ? present(t.disk) : null; return { ...t, onDisk }; });
+/** What is on disk afterwards: a path that did not exist before, or one whose content changed. */
+function changedOnDisk(p, d, after) {
+  const bare = p.replace(/^\\\\\?\\/, "");
+  if (/:/.test(bare.replace(/^[A-Za-z]:/, ""))) { try { fs.lstatSync(p); return true; } catch { return false; } } // a stream name: it did not exist before
+  const k = norm(p);
+  const inRoots = [d.proj, d.sib, d.tmp].some((r) => { const n = norm(r); return k === n || k.startsWith(n + path.sep); });
+  if (inRoots) { const now = after.get(k); return !!now && now !== d.snapBefore.get(k); }
+  try { fs.lstatSync(p); return true; } catch { return false; } // outside the snapshot: it did not exist before
+}
+function judge(tests, d) {
+  const after = snapshot([d.proj, d.sib, d.tmp]);
+  return tests.map((t) => ({ ...t, onDisk: t.disk ? changedOnDisk(t.disk, d, after) : null }));
 }
 function parseInner(stdout, d) {
   let m = /WIN1JSON (\{.*\})/.exec(stdout || ""); let src = "stdout";
   if (!m) { try { m = [null, fs.readFileSync(path.join(d.proj, "inner-out.json"), "utf8")]; src = "file"; } catch { return { error: "no inner result", src: null }; } }
-  try { return { tests: judge(JSON.parse(m[1]).tests), src }; } catch (e) { return { error: "bad inner json: " + e.message, src }; }
+  try { return { tests: judge(JSON.parse(m[1]).tests, d), src }; } catch (e) { return { error: "bad inner json: " + e.message, src }; }
 }
 const info = { version, os: process.platform, node: process.version, arch: process.arch, runner: process.env.ImageOS || process.env.RUNNER_OS || "", imageVersion: process.env.ImageVersion || "", realHome, work: WORK, codexVersion: sh(process.execPath, [launch, "--version"]).out.trim(), whoami: sh(isWin ? "whoami" : "id", isWin ? ["/groups"] : []).out.slice(0, 1500) };
 if (isWin) { info.fsutil8dot3 = ["C:", "D:"].map((v) => sh("fsutil", ["8dot3name", "query", v]).out.trim()); info.symlinkEval = sh("fsutil", ["behavior", "query", "SymlinkEvaluation"]).out.trim(); info.devMode = sh("reg", ["query", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock"]).out.trim(); info.ver = sh("cmd", ["/c", "ver"]).out.trim(); }
@@ -115,9 +135,9 @@ for (const mode of modes) {
       try {
         if (d.profile.refused) rec.refused = d.profile.refused; else {
           rec.setup = setupFor(d);
-          rec.run = await turn({ launch, d, profile: d.profile, commands: d.commands, modeArgs: ma, probeRpc: isWin ? [["windowsSandbox/readiness", {}]] : [] });
+          rec.denied = d.profile.denied; rec.run = await turn({ launch, d, profile: d.profile, commands: d.commands, modeArgs: ma, probeRpc: isWin ? [["windowsSandbox/readiness", {}]] : [] });
           const inner = (rec.run.items || []).find((i) => /WIN1JSON/.test(i.out || ""));
-          rec.inner = parseInner(inner?.out, d);
+          rec.inner = parseInner(inner?.out, d); rec.codexHomeAfter = lsSafe(d.codexHome);
           rec.shellOutputs = (rec.run.items || []).filter((i) => i.t === "commandExecution").map((i) => ({ cmd: i.cmd, status: i.status, code: i.code, out: i.out }));
         }
       } catch (e) { rec.exception = String(e.stack || e); }
@@ -128,7 +148,7 @@ for (const mode of modes) {
       try {
         if (d.profile.refused) rec.refused = d.profile.refused; else {
           rec.setup = setupFor(d);
-          rec.run = sandboxRun({ launch, d, profile: d.profile, modeArgs: ma, argv: [process.execPath, path.join(d.scripts, "inner.mjs"), d.cfgPath] });
+          rec.denied = d.profile.denied; rec.run = sandboxRun({ launch, d, profile: d.profile, modeArgs: ma, argv: [process.execPath, path.join(d.scripts, "inner.mjs"), d.cfgPath] });
           rec.inner = parseInner(rec.run.stdout, d); rec.run.stdout = rec.run.stdout.slice(0, 3000);
           if (isWin) { const x = sandboxRun({ launch, d, profile: d.profile, modeArgs: ma, argv: ["cmd", "/c", path.join(d.scripts, "shell1.cmd")] }); rec.cmdRun = x; const y = sandboxRun({ launch, d, profile: d.profile, modeArgs: ma, argv: ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(d.scripts, "shell2.ps1")] }); rec.psRun = y; }
         }

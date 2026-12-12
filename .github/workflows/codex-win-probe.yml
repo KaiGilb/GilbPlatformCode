@@ -52,6 +52,14 @@ jobs:
           for v in 0.174.0 0.177.1; do
             node units/claude-code-bridge/probe-win/probe.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --out "$RUNNER_TEMP/results/${{ matrix.label }}/$v" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/probe-$v.log" || true
           done
+      - name: Probe with the folder inside the user profile (the usual place for a person's project)
+        shell: bash
+        continue-on-error: true
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then M=elevated-setup,unelevated; else M=default; fi
+          for v in 0.174.0 0.177.1; do
+            node units/claude-code-bridge/probe-win/probe.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --place home --modes "$M" --only turn,sandbox --out "$RUNNER_TEMP/results/${{ matrix.label }}/$v-home" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/probe-$v-home.log" || true
+          done
       - name: Summarize
         if: always()
         shell: bash

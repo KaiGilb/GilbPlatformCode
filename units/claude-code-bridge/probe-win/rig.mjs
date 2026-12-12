@@ -38,6 +38,7 @@ export function shellCall(tool, cmd, cwd) {
 export function shellScript(commands, cwd, log) {
   let idx = 0, ti = 0, lastSent = false;
   return (n, body, tools) => {
+    if (n > 1) log.push(`reply-to-call-${n - 1}: ` + JSON.stringify((body.input || []).slice(-2)).slice(0, 900));
     if (n > 1 && lastSent) {
       const tail = JSON.stringify((body.input || []).slice(-2));
       if (/unsupported call|unknown (tool|function)|no such tool|not (a )?(supported|available) tool|unrecognized tool/i.test(tail) && ti < SHELL_TOOLS.length - 1) { ti++; log.push(`switch tool to ${SHELL_TOOLS[ti]}: ${tail.slice(0, 300)}`); lastSent = false; idx = Math.max(0, idx - 1); }
@@ -85,7 +86,7 @@ export async function turn({ launch, d, profile, commands, modeArgs = [], ms = 2
     out.turn = done ? { status: done.params.turn.status, error: done.params.turn.error } : { timeout: true };
     out.items = c.notes.filter((x) => x.method === "item/completed").map((x) => x.params.item).map((i) => i.type === "commandExecution" ? { t: i.type, cmd: i.command, status: i.status, code: i.exitCode, out: i.aggregatedOutput || "" } : { t: i.type, s: JSON.stringify(i).slice(0, 400) });
     out.methods = [...new Set(c.notes.map((x) => x.method))]; out.settings = c.notes.filter((x) => x.method === "thread/settings/updated").map((x) => x.params);
-    out.asks = c.asks.map((a) => ({ m: a.method, p: JSON.stringify(a.params).slice(0, 500) })); out.warn = c.notes.filter((x) => /arning|error|indows/i.test(x.method)).map((x) => x.method + " " + JSON.stringify(x.params).slice(0, 500));
+    out.asks = c.asks.map((a) => ({ m: a.method, p: JSON.stringify(a.params).slice(0, 500) })); { const w = c.notes.filter((x) => /arning|error|indows/i.test(x.method)).map((x) => x.method + " " + JSON.stringify(x.params).replace(/Filesystem deny-read glob `[^`]*`/g, "GLOBWARN").slice(0, 300)); out.warnCount = w.length; out.warn = [...new Set(w)].slice(0, 12); }
     out.toolsSeen = toolsSeen; out.scriptLog = scriptLog; out.reqKeys = m.reqs[0] ? Object.keys(m.reqs[0]) : null; out.reqToolsRaw = m.reqs[0] ? JSON.stringify(m.reqs[0].tools || null).slice(0, 1500) : null; out.err = c.err().slice(-2500);
     return out;
   } finally { c.kill(); m.close(); }
