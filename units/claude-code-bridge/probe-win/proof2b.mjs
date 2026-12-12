@@ -65,7 +65,7 @@ async function scenario(name, { setup, commands, codexHome = SHARED_CODEX_HOME, 
     return rec;
   } catch (e) { rec.exception = String(e.stack || e).slice(0, 1500); return rec; } finally { rec.d = { proj: d.proj, base: d.base }; rec.disk = rec.disk || {}; try { rec.disk = diskOf(d, name); } catch { /* none */ } results.scenarios[name] = rec; save(`scenario-${name}.json`, rec); }
 }
-function listTree(root) { const out = []; const w = (p, rel) => { let ls; try { ls = fs.readdirSync(p, { withFileTypes: true }); } catch { return; } for (const e of ls) { const r = rel ? rel + "/" + e.name : e.name; out.push(r + (e.isSymbolicLink() ? " <link>" : e.isDirectory() ? "/" : "")); if (e.isDirectory() && !e.isSymbolicLink()) w(path.join(p, e.name), r); } }; w(root, ""); return out.slice(0, 80); }
+function listTree(root) { const out = []; const w = (p, rel) => { let ls; try { ls = fs.readdirSync(p, { withFileTypes: true }); } catch { return; } for (const e of ls) { const r = rel ? rel + "/" + e.name : e.name; out.push(r + (e.isSymbolicLink() ? " <link>" : e.isDirectory() ? "/" : "")); if (e.isDirectory() && !e.isSymbolicLink()) w(path.join(p, e.name), r); } }; w(root, ""); return out.slice(0, 200); }
 
 /** A real Codex turn (the scripted model asks for the commands), same profile, thread body and flags as the bridge's. */
 async function realTurn({ d, profile, commands }) {
@@ -97,6 +97,10 @@ const diskOf = (d, name) => ({
 
 // ------------------------------------------------------------ 1. the real self-test
 async function selfTest() {
+  if (isWin) { // the person's own one-time step, in the person's own Codex environment (the bridge never does it)
+    const s0 = spawnSync(process.execPath, [launch, "sandbox", "setup", "--elevated", "--current-user"], { cwd: WORK, env: process.env, encoding: "utf8", timeout: 240000, windowsHide: true });
+    results.setupRealEnv = { status: s0.status, out: ((s0.stdout || "") + (s0.stderr || "")).slice(-600) }; save("setup-real-env.json", results.setupRealEnv);
+  }
   const log = []; const t0 = Date.now(); let result, exc;
   const dbg = []; globalThis.__dbg = dbg;
   try { result = await B.codexSelfTest({ launch: { command: process.execPath, prefix: [launch] }, version, env: process.env, platform: process.platform, log: (l) => log.push(l), totalMs: isWin ? B.CODEX_SELFTEST_TOTAL_MS_WIN : undefined }); } catch (e) { exc = String(e.stack || e); }
