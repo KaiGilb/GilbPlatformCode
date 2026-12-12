@@ -1111,6 +1111,8 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
     });
     return { guard, settler, root };
   };
+  /** The refusal without the once-per-folder top-names note that Windows adds. */
+  const bare = (r) => (r.ok ? r : { ok: false, error: r.error.split("\n\n")[0] });
   const mkSt = (answer = "failed") => ({ answer, running: 0, calls: [] });
   const setup = (name) => { const d = tmpDir(name); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt")); return { d, folder }; };
 
@@ -1120,11 +1122,11 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
     expect(await settler.settle(folder, 1000)).toEqual([CODEX_LEFTOVERS_MSG]);
     expect(guard.blocked(folder)).toBe(true);
     st.running = 1; // the turn about to start is counted
-    expect(await guard.before(folder, baseOf(d, folder))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
     expect(guard.blocked(folder)).toBe(true);
     expect(st.calls.at(-1)).toEqual([1000, 0]);
     st.answer = "ended";
-    expect(await guard.before(folder, baseOf(d, folder))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
     expect(guard.blocked(folder)).toBe(false);
     expect((await guard.before(folder, baseOf(d, folder))).ok).toBe(true);
     expect(CODEX_LEFTOVERS_STILL_MSG).toBe("Something an earlier Codex code turn in this folder started may still be running, and the bridge could not end it, so this turn was not started. Restart the computer, then send your message again.");
@@ -1154,10 +1156,10 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
     if (process.platform !== "win32") expect(fs.statSync(path.join(r1.root, "leftovers.json")).mode & 0o777).toBe(0o600);
     const st2 = mkSt("failed"); st2.running = 1; const r2 = rig(d, st2);
     expect(r2.settler.pending()).toBe(1);
-    expect(await r2.guard.before(folder, baseOf(d, folder))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(bare(await r2.guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
     expect(st2.calls).toEqual([[1000, 0]]);
     st2.answer = "ended";
-    expect(await r2.guard.before(folder, baseOf(d, folder))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    expect(bare(await r2.guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
     expect((await r2.guard.before(folder, baseOf(d, folder))).ok).toBe(true);
     expect(JSON.parse(fs.readFileSync(path.join(r2.root, "leftovers.json"), "utf8"))).toEqual({ since: null, folders: [] });
     await removeTestDir(d);
@@ -1167,7 +1169,7 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
     const { d, folder } = setup("w4d"); const st = mkSt("failed"); const { guard, settler } = rig(d, st);
     await settler.settle(folder, 1000);
     st.calls.length = 0; st.running = 2; // the current turn and one more
-    expect(await guard.before(folder, baseOf(d, folder))).toEqual({ ok: false, error: CODEX_LEFTOVERS_WAIT_MSG });
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_WAIT_MSG });
     expect(guard.blocked(folder)).toBe(true);
     expect(st.calls).toEqual([]);
     await removeTestDir(d);
@@ -1177,7 +1179,7 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
     const { d, folder } = setup("w4e"); const st = mkSt("failed"); const { guard } = rig(d, st);
     for (const why of ["after-failed", "time"]) {
       guard.block(folder, why);
-      expect(await guard.before(folder, baseOf(d, folder))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+      expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
       expect(st.calls).toEqual([]);
     }
     await removeTestDir(d);
