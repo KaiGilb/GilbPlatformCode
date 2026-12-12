@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [windows-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Check out the branch under test (bridge 0.9.1), pinned
@@ -41,6 +41,12 @@ jobs:
           cd "$RUNNER_TEMP/codex-0.177.1"
           npm init -y >/dev/null
           npm i @openai/codex@0.177.1 --no-audit --no-fund
+      - name: Windows one-time elevated sandbox setup (codexSelfTest's early readiness check reads the real CODEX_HOME, not a per-trial temp one; the CI runner is already an administrator, so --current-user works here)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          CODEXBIN="$RUNNER_TEMP/codex-0.177.1/node_modules/@openai/codex/bin/codex.js"
+          node "$CODEXBIN" sandbox setup --elevated --current-user
       - name: Attack 6 - self-test result-file race (10 trials)
         shell: bash
         continue-on-error: true
