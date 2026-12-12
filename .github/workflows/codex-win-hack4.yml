@@ -1,0 +1,61 @@
+# HACK-WIN4: hostile re-check (probe branch kaizen/codex-win-hack4 only, never landed, no product code change).
+# Under test: GilbPlatformCode PR #395, branch kaizen/codex-win2b, pinned to 934f63b2b17d42fce0a06a539a002cdaf3f751cb.
+# See /Users/kaigilb/Developer/.sonnet-runs/codexchat/HACKWIN4.md for the brief.
+name: codex-win-hack4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  attack6-selftest-race:
+    name: attack 6 self-test race (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the branch under test (bridge 0.9.1), pinned
+        uses: actions/checkout@v4
+        with:
+          ref: 934f63b2b17d42fce0a06a539a002cdaf3f751cb
+          repository: KaiGilb/GilbPlatformCode
+          path: win2b-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Confirm the pin
+        shell: bash
+        run: (cd win2b-src && git log -1 --format=%H) | tee pin-sha.txt
+      - name: Install real Codex 0.177.1 (npm only)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/codex-0.177.1"
+          cd "$RUNNER_TEMP/codex-0.177.1"
+          npm init -y >/dev/null
+          npm i @openai/codex@0.177.1 --no-audit --no-fund
+      - name: Attack 6 - self-test result-file race (10 trials)
+        shell: bash
+        continue-on-error: true
+        env:
+          BRIDGE: ${{ github.workspace }}/win2b-src/units/claude-code-bridge/bridge/bridge.mjs
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          CODEXBIN="$RUNNER_TEMP/codex-0.177.1/node_modules/@openai/codex/bin/codex.js"
+          if [ "$RUNNER_OS" = "Windows" ]; then PLAT=win32; else PLAT=linux; fi
+          node units/claude-code-bridge/probe-win/selftest-race.mjs \
+            --codex "$CODEXBIN" --version 0.177.1 --platform "$PLAT" --trials 10 \
+            --out "$RUNNER_TEMP/results/selftest-race" 2>&1 | tee "$RUNNER_TEMP/results/selftest-race.log"
+          cp pin-sha.txt "$RUNNER_TEMP/results/" || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hackwin4-attack6-${{ matrix.os }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
