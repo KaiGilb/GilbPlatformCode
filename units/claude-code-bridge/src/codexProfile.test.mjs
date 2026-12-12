@@ -47,6 +47,8 @@ const NAME = /^gilb_codex_code_[0-9a-f]{8}$/;
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 /** The profile functions follow the platform they are told: on a Windows host the pure tests say win32, so paths are joined the way that host joins them. */
 const WIN = process.platform === "win32";
+/** SEC6: Codex code turns are off on Windows, and the stand-in runs these under a posix profile, which a Windows host path (backslashes) is refused by. They run on Apple and Linux. */
+const itNoWin = WIN ? it.skip : it;
 const PLATFORM = WIN ? "win32" : "darwin";
 const real = (p) => fs.realpathSync.native(p);
 
@@ -260,7 +262,7 @@ describe("SEC2 C: codexSettingsChanged (pure)", () => {
 
 // ---------------------------------------------------------------- the bridge with the stand-in
 describe("SEC2 A: a Codex code turn and its coder helper start under the profile", () => {
-  it("a code turn sends no sandbox, the profile in the thread config, the never-trusted folder, the same -c on the command line; the reply is checked", async () => {
+  itNoWin("a code turn sends no sandbox, the profile in the thread config, the never-trusted folder, the same -c on the command line; the reply is checked", async () => {
     await startBridge();
     const r = await code();
     expect(r.error).toBeUndefined();
@@ -302,7 +304,7 @@ describe("SEC2 A: a Codex code turn and its coder helper start under the profile
     expect(boot.argv.some((a) => a.startsWith("default_permissions") || a.startsWith("permissions."))).toBe(false);
   });
 
-  it("the name is the same for every turn of one bridge start, and differs between starts", async () => {
+  itNoWin("the name is the same for every turn of one bridge start, and differs between starts", async () => {
     await startBridge();
     await code();
     await code();
@@ -317,7 +319,7 @@ describe("SEC2 A: a Codex code turn and its coder helper start under the profile
     expect(rpcs("thread/start").at(-1).params.config.default_permissions).not.toBe(first);
   });
 
-  it("a resumed code turn carries the same profile and folder, and no sandbox", async () => {
+  itNoWin("a resumed code turn carries the same profile and folder, and no sandbox", async () => {
     await startBridge();
     const first = await code({ prompt: "one" });
     await code({ prompt: "two", sessionId: first.message.sessionId });
@@ -330,7 +332,7 @@ describe("SEC2 A: a Codex code turn and its coder helper start under the profile
     expect(resume.approvalsReviewer).toBe("user");
   });
 
-  it("an existing git repo under the folder (or at its top) has no entry of its own: the nested ones are the .git patterns, the top one is Codex's own (SEC5 way N)", async () => {
+  itNoWin("an existing git repo under the folder (or at its top) has no entry of its own: the nested ones are the .git patterns, the top one is Codex's own (SEC5 way N)", async () => {
     await startBridge({ prepare: (d) => { fs.mkdirSync(path.join(d, "MyCode", "nested", ".git"), { recursive: true }); fs.mkdirSync(path.join(d, "MyCode", ".git")); } });
     await code();
     const p = rpcs("thread/start").at(-1).params;
@@ -341,7 +343,7 @@ describe("SEC2 A: a Codex code turn and its coder helper start under the profile
     expect(filesystem[path.join(codeFolder, "*", "**", ".git", "**")]).toBe("none");
   });
 
-  it("the coder helper starts under the same profile on its own command line, with no sandbox", async () => {
+  itNoWin("the coder helper starts under the same profile on its own command line, with no sandbox", async () => {
     await startBridge();
     const call = `HELPERCALLS:${Buffer.from(JSON.stringify([{ kind: HELPERS.coding.agent, brief: "write-this" }])).toString("base64")}`;
     const r = await code({ helpers: { coding: "gpt-fake-a" }, prompt: call, tools: [{ name: "probe_a", description: "d", inputSchema: { type: "object", properties: {} } }] });
@@ -359,14 +361,14 @@ describe("SEC2 A: a Codex code turn and its coder helper start under the profile
   });
 
   for (const [what, env] of [["no profile", { FAKE_CODEX_PROFILE: "drop" }], ["another profile", { FAKE_CODEX_PROFILE: "other" }]]) {
-    it(`a code turn whose reply shows ${what} is refused with the limits sentence before the prompt, and the child is stopped`, async () => {
+    itNoWin(`a code turn whose reply shows ${what} is refused with the limits sentence before the prompt, and the child is stopped`, async () => {
       await startBridge({ env });
       const r = await code();
       expect(r.error).toEqual({ message: LIMITS });
       expect(rpcs("turn/start")).toHaveLength(0);
       expect(lines.some((l) => l.includes("did not start with only this chat's tools") && l.includes("profile not active"))).toBe(true);
     });
-    it(`a coder helper whose reply shows ${what} fails with the limits sentence and the main turn goes on`, async () => {
+    itNoWin(`a coder helper whose reply shows ${what} fails with the limits sentence and the main turn goes on`, async () => {
       await startBridge({ env: { ...env, FAKE_CODEX_PROFILE: `${env.FAKE_CODEX_PROFILE}-helper` } });
       // the main turn needs its own profile, so only the helper is wrong: the stand-in's switch is read by name
       const call = `HELPERCALLS:${Buffer.from(JSON.stringify([{ kind: HELPERS.coding.agent, brief: "x" }])).toString("base64")}`;
@@ -418,7 +420,7 @@ describe("SEC2 B: the folder's own Codex settings do not run", () => {
     child.kill();
   });
 
-  it("a code turn in a folder with .codex/config.toml: the MCP marker is untouched and the person's config.toml is not written, on start and on resume, for the turn and the coder", async () => {
+  itNoWin("a code turn in a folder with .codex/config.toml: the MCP marker is untouched and the person's config.toml is not written, on start and on resume, for the turn and the coder", async () => {
     await startBridge({ prepare: withFolderConfig });
     const first = await code({ prompt: "one" });
     expect(first.error).toBeUndefined();
@@ -430,7 +432,7 @@ describe("SEC2 B: the folder's own Codex settings do not run", () => {
     expect(rows().filter((x) => x.event === "folder-mcp-run")).toEqual([]);
   });
 
-  it("a subfolder of a git repo: the repo's root is named untrusted too", async () => {
+  itNoWin("a subfolder of a git repo: the repo's root is named untrusted too", async () => {
     await startBridge({ prepare: (d) => { fs.mkdirSync(path.join(d, "repo", ".git"), { recursive: true }); fs.mkdirSync(path.join(d, "repo", "app")); }, workspaceRel: "repo/app" });
     const r = await code();
     expect(r.error).toBeUndefined();
@@ -439,7 +441,7 @@ describe("SEC2 B: the folder's own Codex settings do not run", () => {
     for (const v of Object.values(projects)) expect(v).toEqual({ trust_level: "untrusted" });
   });
 
-  it("a configWarning notice does not break the turn, and no path from it reaches the page", async () => {
+  itNoWin("a configWarning notice does not break the turn, and no path from it reaches the page", async () => {
     await startBridge({ prepare: withFolderConfig });
     const r = await code();
     expect(r.error).toBeUndefined();
@@ -466,7 +468,7 @@ describe("SEC2 C: thread/settings/updated", () => {
     ["approvalsReviewer left out", { approvalsReviewer: "__omit" }],
   ];
   for (const [what, patch] of loosening) {
-    it(`a code turn: ${what} stops the turn with the one sentence and ends Codex`, async () => {
+    itNoWin(`a code turn: ${what} stops the turn with the one sentence and ends Codex`, async () => {
       await startBridge();
       const r = await code({ prompt: notice(patch) });
       expect(r.error.message).toContain(CODEX_SETTINGS_CHANGED_MSG);
@@ -481,7 +483,7 @@ describe("SEC2 C: thread/settings/updated", () => {
     expect(r.error.message).toContain(CODEX_SETTINGS_CHANGED_MSG);
     expect(r.message).toBeUndefined();
   });
-  it("a change of model, effort and summary alone, and a notice that repeats the limits, does not stop the turn", async () => {
+  itNoWin("a change of model, effort and summary alone, and a notice that repeats the limits, does not stop the turn", async () => {
     await startBridge();
     const a = await code({ prompt: notice({ model: "gpt-other", effort: "high", summary: "concise" }) });
     expect(a.error).toBeUndefined();
@@ -491,7 +493,7 @@ describe("SEC2 C: thread/settings/updated", () => {
     const c = await turn({ engine: "codex", prompt: notice({ model: "gpt-other" }) });
     expect(c.message.content).toBe("after the notice");
   });
-  it("a coder helper is stopped by it too, and the helper's text is the sentence", async () => {
+  itNoWin("a coder helper is stopped by it too, and the helper's text is the sentence", async () => {
     await startBridge();
     const call = `HELPERCALLS:${Buffer.from(JSON.stringify([{ kind: HELPERS.coding.agent, brief: notice({ approvalPolicy: "never" }) }])).toString("base64")}`;
     const r = await code({ helpers: { coding: "gpt-fake-a" }, prompt: call, tools: [{ name: "probe_a", description: "d", inputSchema: { type: "object", properties: {} } }] });
@@ -815,7 +817,7 @@ describe.skipIf(WIN)("SEC3 L1: a path with glob characters (a backslash escape i
 });
 
 describe("SEC5 way N: no cap on repos, no scan: 45 repos are covered by the same seven patterns", () => {
-  it("45 nested repos: a turn starts, the thread config has no entry for any of them, and no line is logged", async () => {
+  itNoWin("45 nested repos: a turn starts, the thread config has no entry for any of them, and no line is logged", async () => {
     await startBridge({ prepare: (d) => { for (let i = 0; i < 45; i++) fs.mkdirSync(path.join(d, "MyCode", `r${i}`, ".git"), { recursive: true }); } });
     const r = await code();
     expect(r.error).toBeUndefined();
@@ -834,7 +836,7 @@ describe("SEC5 way N: no cap on repos, no scan: 45 repos are covered by the same
 });
 
 describe("SEC3 F4: the saved always-allow words are gone", () => {
-  it("no rule line in the log (a rule of the person's changes nothing: measured, real Codex 0.174.0 to 0.177.1), and the function and the note are not exported", async () => {
+  itNoWin("no rule line in the log (a rule of the person's changes nothing: measured, real Codex 0.174.0 to 0.177.1), and the function and the note are not exported", async () => {
     expect(bridgeModule.codexSavedAllowRules).toBeUndefined();
     expect(bridgeModule.CODEX_SAVED_RULES_NOTE).toBeUndefined();
     await startBridge({ prepare: (d) => { fs.mkdirSync(path.join(d, "codex-home", "rules"), { recursive: true }); fs.writeFileSync(path.join(d, "codex-home", "rules", "default.rules"), 'prefix_rule(pattern=["touch"], decision="allow")\n'); } });
@@ -861,7 +863,7 @@ describe("SEC3 L3: Windows paths with doubled backslashes", () => {
 });
 
 describe("SEC3 M3: Codex starts in the bridge's own work folder; the chosen folder is only in the thread body", () => {
-  it("the code turn, its resume and the coder helper start in the work folder and say the folder as cwd in the thread", async () => {
+  itNoWin("the code turn, its resume and the coder helper start in the work folder and say the folder as cwd in the thread", async () => {
     await startBridge();
     const first = await code({ prompt: "one" });
     await code({ prompt: "two", sessionId: first.message.sessionId });

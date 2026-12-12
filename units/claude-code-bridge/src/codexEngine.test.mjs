@@ -6,6 +6,8 @@
  * Anything the live app-server was not measured to do is marked as a guess in fake-codex.mjs.
  */
 import { afterEach, describe, expect, it, test, vi } from "vitest";
+// SEC6: Codex code turns are off on Windows, and a code turn here needs the profile of a posix path (the stand-in cannot be run as posix on a Windows host), so these tests run on Apple and Linux; the Windows-only tests are in the SEC6 block.
+const itNoWin = process.platform === "win32" ? it.skip : it;
 
 // The harness default test timeout: vitest.config.ts TEST_TIMEOUT_MS, 5 s, or 15 s on the Windows runner (dbc284b9: a loaded windows-latest run made ordinary tests take
 // 6.5 to 8.6 s). The constant is not exported, so it is read from the config object; the line below then replaces the timeout for this file only. Every wait in this file
@@ -586,7 +588,7 @@ describe("a Codex chat turn", () => {
     });
   }
 
-  it("E12: the Hands off to sentence is in a chat turn, a code turn and a nested hand-off turn, once each, after the existing text", async () => {
+  itNoWin("E12: the Hands off to sentence is in a chat turn, a code turn and a nested hand-off turn, once each, after the existing text", async () => {
     const HANDS_OFF = 'When your instructions say "Hands off to" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.';
     const count = (text) => text.split(HANDS_OFF).length - 1;
     expect(CODEX_CHAT_SENTENCE.endsWith(` ${HANDS_OFF}`)).toBe(true);
@@ -904,7 +906,7 @@ describe("a bridge that was not given a Codex binary", () => {
 });
 
 describe("hello engines", () => {
-  it("an unpaired hello has no engines, and a paired hello lists both once Codex is ready", async () => {
+  itNoWin("an unpaired hello has no engines, and a paired hello lists both once Codex is ready", async () => {
     // Proves: engines is paired-only, and the ready Codex row carries the stand-in's two models.
     await startBridge();
     const unpaired = await (await fetch(`${base}/v1/hello`)).json();
@@ -2611,7 +2613,7 @@ describe("p1-r14 close() with both engines live", () => {
 
 // Spec: Chat.CodexConnect step 3c (Part 3, C1) — a code turn on Codex works inside the chosen folder only; chat turns stay read-only.
 describe("Codex code turns (step 3c)", () => {
-  it("a code turn with a folder starts the thread workspace-write, on-request, with the folder as cwd, and the shell flags are on", async () => {
+  itNoWin("a code turn with a folder starts the thread workspace-write, on-request, with the folder as cwd, and the shell flags are on", async () => {
     // Spec: Folder.Bounded parity — test a.
     await startBridge({ code: {} });
     const r = await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
@@ -2630,7 +2632,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(disabled).toHaveLength(17);
   });
 
-  it("a code turn's instructions carry the in-folder sentence and not the gilb-tools-only sentence; a chat turn the reverse", async () => {
+  itNoWin("a code turn's instructions carry the in-folder sentence and not the gilb-tools-only sentence; a chat turn the reverse", async () => {
     // Spec: E1 tests a and b.
     await startBridge({ code: {} });
     await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
@@ -2658,7 +2660,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(boot.argv.filter((x, i) => boot.argv[i - 1] === "--disable")).toHaveLength(20);
   });
 
-  it("S2 d: a code turn's thread/start (as the fake received it) carries both tmp excludes, keeps the gilb server, and the reported bound is accepted", async () => {
+  itNoWin("S2 d: a code turn's thread/start (as the fake received it) carries both tmp excludes, keeps the gilb server, and the reported bound is accepted", async () => {
     await startBridge({ code: {} });
     const r = await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
     expect(r.error).toBeUndefined();
@@ -2684,7 +2686,7 @@ describe("Codex code turns (step 3c)", () => {
     ["a non-empty writableRoots", { FAKE_CODEX_WRITABLE_ROOTS: "1" }],
     ["no networkAccess field", { FAKE_CODEX_NO_NETWORK_FIELD: "1" }],
   ]) {
-    it(`S2 f: a code turn whose reply shows ${name} ends with the limits sentence, bridgeRefused, the child stopped, no turn started`, async () => {
+    itNoWin(`S2 f: a code turn whose reply shows ${name} ends with the limits sentence, bridgeRefused, the child stopped, no turn started`, async () => {
       await startBridge({ code: {}, env });
       const r = await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
       expect(r.error).toEqual({ message: LIMITS });
@@ -2705,7 +2707,7 @@ describe("Codex code turns (step 3c)", () => {
     for (const bad of [{ sandboxType: "readOnly" }, { excludeTmpdirEnvVar: false }, { excludeSlashTmp: false }, { writableRoots: ["/x"] }, { writableRoots: null }, { networkAccess: true }]) expect(codexCodeSandboxOk({ ...good, ...bad })).toBe(false);
   });
 
-  it("S2 h: EachWrite on a Codex code turn is refused with 400 EngineNoEachWrite before any child starts; a bad approval value still gets the generic sentence; Session still runs", async () => {
+  itNoWin("S2 h: EachWrite on a Codex code turn is refused with 400 EngineNoEachWrite before any child starts; a bad approval value still gets the generic sentence; Session still runs", async () => {
     await startBridge({ code: {} });
     const bootsBefore = rows().filter((x) => x.event === "boot").length;
     const r = await turn(secret, { engine: "codex", mode: "code", approval: "each-write", prompt: "x" });
@@ -2737,7 +2739,7 @@ describe("Codex code turns (step 3c)", () => {
     await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
   });
 
-  it("S2 j: the hello's Codex entry offers only Session approval; the Claude entry has exactly its earlier keys and no approvals field", async () => {
+  itNoWin("S2 j: the hello's Codex entry offers only Session approval; the Claude entry has exactly its earlier keys and no approvals field", async () => {
     await startBridge();
     await waitCodex();
     const h = await (await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } })).json();
@@ -2786,7 +2788,7 @@ describe("Codex code turns (step 3c)", () => {
   const codeBody = (prompt, approval) => ({ engine: "codex", mode: "code", prompt, ...(approval ? { approval } : {}) });
 
   // ---- Chat.CodexConnect step 3d (P6): a Codex code turn stays inside the folder: every ask is declined, tmp is excluded and checked, EachWrite is refused (PARITY-GAP-EACHWRITE) ----
-  it("S2 a: a Codex code turn in Session mode: a command ask is declined, no card reaches the page, the decline is logged with the kind only", async () => {
+  itNoWin("S2 a: a Codex code turn in Session mode: a command ask is declined, no card reaches the page, the decline is logged with the kind only", async () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVAL", "session"), () => true);
     expect(r.error).toBeUndefined();
@@ -2799,7 +2801,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(logged[0]).not.toContain("notes0");
   });
 
-  it("S2 b: a file-change ask in a code turn is declined too, with no card", async () => {
+  itNoWin("S2 b: a file-change ask in a code turn is declined too, with no card", async () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVALFILE"), () => true);
     expect(askedOf(r)).toHaveLength(0);
@@ -2807,7 +2809,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(lines.filter((l) => l.includes("declined item/fileChange/requestApproval"))).toHaveLength(1);
   });
 
-  it("P4a d: Session mode (the default): nothing is asked; a request is declined, and a second one too (no grant kept)", async () => {
+  itNoWin("P4a d: Session mode (the default): nothing is asked; a request is declined, and a second one too (no grant kept)", async () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVAL2"), () => true);
     expect(askedOf(r)).toHaveLength(0);
@@ -2825,7 +2827,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(askedOf(chat)).toHaveLength(0);
   });
 
-  it("the guard lets a code turn's commandExecution and fileChange items pass and still stops a chat turn's", async () => {
+  itNoWin("the guard lets a code turn's commandExecution and fileChange items pass and still stops a chat turn's", async () => {
     // Spec: test d.
     await startBridge({ code: {} });
     const items = b64([
@@ -2854,7 +2856,7 @@ describe("Codex code turns (step 3c)", () => {
     expect((await codeWhenFree({ engine: "codex", mode: "code", prompt: `ITEMS:${odd}` })).error).toEqual({ message: GUARD });
   });
 
-  it("Codex 0.167.2 is refused with the new sentence, before any thread; 0.174.0 and 0.174.5 are driven", async () => {
+  itNoWin("Codex 0.167.2 is refused with the new sentence, before any thread; 0.174.0 and 0.174.5 are driven", async () => {
     // Spec: test e. The stand-in's version switch is FAKE_CODEX_VERSION.
     await startBridge({ code: {}, env: { FAKE_CODEX_VERSION: "0.167.2" } });
     const old = await turn(secret, { engine: "codex", mode: "code", prompt: "x" });
@@ -2904,7 +2906,7 @@ describe("Codex code turns (step 3c)", () => {
   const coderCall = (brief) => helperCall({ kind: CODER, brief });
   const endCode = async (live) => { live.close(); await api(secret, "/v1/turn/cancel", { turnId: live.turnId }); await until(() => rpcs("thread/start").every((x) => !alive(x.pid))); await delay(300); };
 
-  it("E3: the agent prompt goes as baseInstructions (never developerInstructions) on a chat turn and a code turn, and again on thread/resume (the nested hand-off turn is pinned in the hand-off test)", async () => {
+  itNoWin("E3: the agent prompt goes as baseInstructions (never developerInstructions) on a chat turn and a code turn, and again on thread/resume (the nested hand-off turn is pinned in the hand-off test)", async () => {
     // Spec: S-E3 — the text is the old developerInstructions text; the two keys are never both sent.
     await startBridge({ code: {} });
     await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
@@ -2922,7 +2924,7 @@ describe("Codex code turns (step 3c)", () => {
     expect("developerInstructions" in resumed).toBe(false);
   });
 
-  it("E3: a helper's thread keeps its own developerInstructions, exactly as before, and gets no baseInstructions; the code sandbox config is unchanged", async () => {
+  itNoWin("E3: a helper's thread keeps its own developerInstructions, exactly as before, and gets no baseInstructions; the code sandbox config is unchanged", async () => {
     // Snapshot of the helper texts taken from the code before E3 (codexHelperInstructions).
     await startBridge({ code: {} });
     await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
@@ -2946,7 +2948,7 @@ describe("Codex code turns (step 3c)", () => {
   const answerCall = (parent, call, result) => api(secret, "/v1/tool-result", { turnId: parent.turnId, id: call.id, result, isError: false });
   const diagLines = (kind) => lines.filter((l) => l.startsWith(`diag turn-${kind} `));
 
-  it("DIAG a: the default sends developerInstructions and no baseInstructions, on a chat turn, a code turn and thread/resume", async () => {
+  itNoWin("DIAG a: the default sends developerInstructions and no baseInstructions, on a chat turn, a code turn and thread/resume", async () => {
     await startBridge({ code: {}, opts: DEFAULT_OPTS });
     await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
@@ -2973,7 +2975,7 @@ describe("Codex code turns (step 3c)", () => {
     expect("developerInstructions" in resumed).toBe(false);
   });
 
-  it("DIAG c: in the default mode the coder helper and the nested hand-off turn are as before E3 too", async () => {
+  itNoWin("DIAG c: in the default mode the coder helper and the nested hand-off turn are as before E3 too", async () => {
     await startBridge({ code: {}, opts: DEFAULT_OPTS });
     await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
     const [mainRow, helperRow] = startRows();
@@ -3113,7 +3115,7 @@ describe("Codex code turns (step 3c)", () => {
     parent.close();
   });
 
-  it("E6: a Codex main chat turn and a main code turn carry the hand-off sentence once, in both instruction modes; a hand-off turn, the coder helper and Claude do not", async () => {
+  itNoWin("E6: a Codex main chat turn and a main code turn carry the hand-off sentence once, in both instruction modes; a hand-off turn, the coder helper and Claude do not", async () => {
     const count = (t) => t.split(CODEX_MAIN_HANDOFF_SENTENCE).length - 1;
     expect(CODEX_MAIN_HANDOFF_SENTENCE).toBe("When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person word for word and in its own form, with its questions; do not reformat, shorten or summarise it, and add at most one line of your own if the person needs it. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.");
     expect(CODEX_MAIN_HANDOFF_SENTENCE).toContain("word for word and in its own form");
@@ -3145,7 +3147,7 @@ describe("Codex code turns (step 3c)", () => {
     }
   });
 
-  it("E7: a Codex nested hand-off turn ends with the depth sentence once, in both instruction modes; main turns, the coder helper and Claude's nested turn do not carry it", async () => {
+  itNoWin("E7: a Codex nested hand-off turn ends with the depth sentence once, in both instruction modes; main turns, the coder helper and Claude's nested turn do not carry it", async () => {
     const count = (t) => t.split(CODEX_AGENT_DEPTH_SENTENCE).length - 1;
     expect(CODEX_AGENT_DEPTH_SENTENCE).toContain("Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match.");
     expect(CODEX_AGENT_DEPTH_SENTENCE).toContain("Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty.");
@@ -3382,7 +3384,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(BridgeAll.diagToolName("a".repeat(100)).length).toBe(64);
   });
 
-  it("E3: the turn-stop line names the engine right after the reason", async () => {
+  itNoWin("E3: the turn-stop line names the engine right after the reason", async () => {
     await startBridge({ code: {} });
     const live = await openTurn(secret, { engine: "codex", mode: "code", prompt: "WAITFOREVER" });
     await until(() => live.turnId && rpcs("turn/start").length === 1);
@@ -3391,7 +3393,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(lines.filter((l) => l.startsWith("turn-stop "))[0]).toMatch(new RegExp(`^turn-stop reason=cancel engine=codex turn=${live.turnId} pid=\\d+ descendants=\\d+ turnAgeMs=\\d+$`));
   });
 
-  it("C2 a: a Codex code turn with the coder offers start_helper (coder only) with the page's tools, and the start check passes", async () => {
+  itNoWin("C2 a: a Codex code turn with the coder offers start_helper (coder only) with the page's tools, and the start check passes", async () => {
     await startBridge({ code: {} });
     const live = await openTurn(secret, { ...CODER_BODY, helpers: { coding: "gpt-fake-a", writing: "gpt-fake-a", reading: "gpt-fake-b" }, prompt: "WAITFOREVER", tools: [spec("probe_a")] });
     await until(() => live.turnId && rpcs("turn/start").length === 1);
@@ -3409,7 +3411,7 @@ describe("Codex code turns (step 3c)", () => {
     await endCode(live);
   });
 
-  it("C2 b: start_helper coder runs a nested Codex turn in the folder: workspace-write, on-request, the coder instructions, the turn's flags; its answer is the tool text", async () => {
+  itNoWin("C2 b: start_helper coder runs a nested Codex turn in the folder: workspace-write, on-request, the coder instructions, the turn's flags; its answer is the tool text", async () => {
     await startBridge({ code: {} });
     const r = await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
     expect(r.error).toBeUndefined();
@@ -3431,7 +3433,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(rpcs("turn/start").map((x) => x.params.input[0].text).at(-1)).toBe("write-this");
   });
 
-  it("C2 b2: delegateCoding on a code turn is the coder on the turn's own model; a failed coder answers the model with an error text and the turn finishes", async () => {
+  itNoWin("C2 b2: delegateCoding on a code turn is the coder on the turn's own model; a failed coder answers the model with an error text and the turn finishes", async () => {
     await startBridge({ code: {} });
     const r = await turn(secret, { engine: "codex", mode: "code", model: "gpt-fake-b", delegateCoding: true, prompt: helperCall({ kind: CODER, brief: "FAILTURN" }, { kind: CODER, brief: "ok" }) });
     expect(r.error).toBeUndefined();
@@ -3441,7 +3443,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(startRows().slice(1).map((x) => x.params.model)).toEqual(["gpt-fake-b", "gpt-fake-b"]);
   });
 
-  it("C2 c: a writer or reader call on a code turn is refused with a clear text; writing or reading alone offers no start_helper", async () => {
+  itNoWin("C2 c: a writer or reader call on a code turn is refused with a clear text; writing or reading alone offers no start_helper", async () => {
     await startBridge({ code: {} });
     const r = await turn(secret, { ...CODER_BODY, helpers: { coding: "gpt-fake-a", writing: "gpt-fake-a" }, prompt: helperCall({ kind: HELPERS.writing.agent, brief: "x" }, { kind: HELPERS.reading.agent, brief: "y" }) });
     expect(r.error).toBeUndefined();
@@ -3455,7 +3457,7 @@ describe("Codex code turns (step 3c)", () => {
     await endCode(none);
   });
 
-  it("C2 d: the coder's own tool list has no start_helper, and a start_helper call there is refused", async () => {
+  itNoWin("C2 d: the coder's own tool list has no start_helper, and a start_helper call there is refused", async () => {
     await startBridge({ code: {} });
     const live = await openTurn(secret, { ...CODER_BODY, prompt: coderCall("WAITFOREVER"), tools: [spec("probe_a")] });
     await until(() => startRows().length === 2 && rpcs("turn/start").length === 2);
@@ -3469,7 +3471,7 @@ describe("Codex code turns (step 3c)", () => {
     await endCode(live);
   });
 
-  it("C2 e (S2): the coder's approval request is declined with no card, and the coder's own thread/start carries the tmp excludes", async () => {
+  itNoWin("C2 e (S2): the coder's approval request is declined with no card, and the coder's own thread/start carries the tmp excludes", async () => {
     await startBridge({ code: {} });
     const session = await approvingCodex({ ...CODER_BODY, prompt: coderCall("ASKAPPROVAL") }, () => true);
     expect(askedOf(session)).toHaveLength(0);
@@ -3479,7 +3481,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(helperRow.params.config.mcp_servers.gilb.url).toContain("/mcp/");
   });
 
-  it("S2 c: a coder helper whose thread reports excludeSlashTmp false fails with the limits sentence, and the main turn goes on", async () => {
+  itNoWin("S2 c: a coder helper whose thread reports excludeSlashTmp false fails with the limits sentence, and the main turn goes on", async () => {
     await startBridge({ code: {}, env: { FAKE_CODEX_SLASHTMP_OPEN: "helper" } });
     const r = await turn(secret, { ...CODER_BODY, prompt: coderCall("x") });
     expect(r.error).toBeUndefined();
@@ -3488,7 +3490,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(rpcs("turn/start")).toHaveLength(1); // only the main turn ever started a turn
   });
 
-  it("C2 f: stopping the parent turn stops the coder's Codex child", async () => {
+  itNoWin("C2 f: stopping the parent turn stops the coder's Codex child", async () => {
     await startBridge({ code: {} });
     const live = await openTurn(secret, { ...CODER_BODY, prompt: coderCall("WAITFOREVER") });
     await until(() => live.turnId && startRows().length === 2 && rpcs("turn/start").length === 2);
@@ -3534,7 +3536,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(lines.join("\n")).not.toContain(a.data);
   });
 
-  it("a code turn with two pictures sends both image items first, in order, then the text", async () => {
+  itNoWin("a code turn with two pictures sends both image items first, in order, then the text", async () => {
     await startBridge({ code: {} });
     await waitCodex();
     const r = await turn(secret, { engine: "codex", mode: "code", prompt: "look at these", images: [pic(), pic(5)] });
@@ -3704,7 +3706,7 @@ describe("SEC1 F1 approvalsReviewer is user on every thread, and read back", () 
     }
   });
 
-  it("a hand-off helper and a coder helper send it too, on their thread/start and turn/start", async () => {
+  itNoWin("a hand-off helper and a coder helper send it too, on their thread/start and turn/start", async () => {
     await startBridge({ code: {} });
     await turn(secret, { engine: "codex", helpers: { reading: "gpt-fake-b" }, prompt: helperCall({ kind: READER, brief: "read-this" }), tools: [spec("probe_a")] });
     const prev = rpcs("thread/start").at(-1);
@@ -3747,7 +3749,7 @@ describe("SEC1 F1 approvalsReviewer is user on every thread, and read back", () 
     expect(rpcs("turn/start")).toHaveLength(1); // only the main turn started a turn
   });
 
-  it("the hacker's attack: the person's config says auto_review, the bridge sent user, the reply says user: the ask reaches the bridge, is declined, and no outside file appears", async () => {
+  itNoWin("the hacker's attack: the person's config says auto_review, the bridge sent user, the reply says user: the ask reaches the bridge, is declined, and no outside file appears", async () => {
     const outside = path.join(os.tmpdir(), `sec1-outside-${process.pid}-${Date.now()}`);
     try {
       await startBridge({ code: {}, env: { FAKE_CODEX_CONFIG_REVIEWER: "auto_review", FAKE_CODEX_OUTSIDE_FILE: outside } });
@@ -3896,7 +3898,19 @@ describe("SEC6 point 2: Codex code turns are not available on Windows yet (chat 
     expect(lines.some((l) => l.startsWith("codex self-test"))).toBe(false);
   });
 
-  it("on darwin hello still says codeTurns true", async () => {
+  // The real-host twin of the first test: on a Windows runner the bridge gets the real platform, with no faking. The suiteHermetic count wants no skipped test in this file, so on other hosts it ends at once (the faked-platform test above covers them).
+  it("on a real Windows host a Codex code turn is refused with CODEX_WIN_CODE_MSG and no Codex child starts", async () => {
+    if (process.platform !== "win32") return;
+    await startBridge({ code: { platform: process.platform } });
+    await waitCodex();
+    const before = rows().filter((r) => r.event === "boot").length;
+    const r = await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
+    expect(r.error?.message).toBe(BridgeAll.CODEX_WIN_CODE_MSG);
+    expect(rows().filter((x) => x.event === "boot").length).toBe(before);
+    expect(rpcs("thread/start")).toHaveLength(0);
+  });
+
+  itNoWin("on darwin hello still says codeTurns true", async () => {
     await startBridge({ code: {} });
     expect((await waitCodex()).codeTurns).toBe(true);
   });

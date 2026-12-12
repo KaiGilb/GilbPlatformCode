@@ -5,6 +5,8 @@
  * Codex 0.174.0 to 0.177.1 did when measured (VER1P, SEC2); FAKE_CODEX_SELFTEST names one failure mode for the self-test's own children only.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+// SEC6: Codex code turns are off on Windows, and the self-test runs a posix sandbox, so these tests run on Apple and Linux.
+const itNoWin = process.platform === "win32" ? it.skip : it;
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -159,7 +161,7 @@ describe("VER1 A: one version rule", () => {
     { v: "0.178.0-alpha.1", ready: false, reason: UNREAD_HELLO },
     { v: "x", ready: false, reason: UNREAD_HELLO },
   ];
-  it.each(TABLE)("hello and a code turn on Codex $v", async (row) => {
+  (process.platform === "win32" ? it.skip : it).each(TABLE)("hello and a code turn on Codex $v", async (row) => {
     await startBridge({ env: { FAKE_CODEX_VERSION: row.v } });
     const c = await waitCodex();
     if (row.ready) {
@@ -190,7 +192,7 @@ describe("VER1 A: one version rule", () => {
 
 // ---------------------------------------------------------------- B. the thread body
 describe("VER1 B: one thread body for the turn, the coder helper and the self-test", () => {
-  it("codexThreadBody: a code body has the profile and no sandbox; a chat body is read-only", () => {
+  itNoWin("codexThreadBody: a code body has the profile and no sandbox; a chat body is read-only", () => {
     const folder = real(fs.mkdtempSync(path.join(os.tmpdir(), "ver1-body-")));
     const profile = codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(folder, "h")], platform: "darwin", codexHome: [path.join(folder, "c")] });
     const codeBody = codexThreadBody({ cwd: folder, profile, names: ["Person"], gilbUrl: "http://127.0.0.1:1/mcp/a/b", instructions: { developerInstructions: "x" }, model: "m" });
@@ -210,7 +212,7 @@ describe("VER1 B: one thread body for the turn, the coder helper and the self-te
     fs.rmSync(folder, { recursive: true, force: true });
   });
 
-  it("the turn, the coder helper and the self-test all build their thread body with that one function (and the self-test's body has the keys of the turn's)", async () => {
+  itNoWin("the turn, the coder helper and the self-test all build their thread body with that one function (and the self-test's body has the keys of the turn's)", async () => {
     const text = fs.readFileSync(path.join(HERE, "bridge.ts"), "utf8");
     expect(text.match(/= codexThreadBody\(\{/g)).toHaveLength(3);
     expect(text.match(/\bcodexThreadConfig\(/g)).toHaveLength(2); // its definition and the one use inside codexThreadBody
@@ -230,7 +232,7 @@ describe("VER1 B: one thread body for the turn, the coder helper and the self-te
 
 // ---------------------------------------------------------------- C. the self-test itself
 describe("VER1 C: the self-test against the stand-in", () => {
-  it("passes, with no sign-in and no model turn, in an empty home, and leaves nothing behind", async () => {
+  itNoWin("passes, with no sign-in and no model turn, in an empty home, and leaves nothing behind", async () => {
     await mkDir();
     const personHome = path.join(dir, "person-codex");
     fs.mkdirSync(personHome);
@@ -261,7 +263,7 @@ describe("VER1 C: the self-test against the stand-in", () => {
     expect(st().filter((x) => x.event === "boot").every((x) => !alive(x.pid))).toBe(true);
   });
 
-  it("the private folder is made with mode 0700", async () => {
+  itNoWin("the private folder is made with mode 0700", async () => {
     await mkDir();
     // Watch the folder while the test runs (the stand-in's thread/start is the moment it exists with everything in it).
     let mode = null;
@@ -274,7 +276,7 @@ describe("VER1 C: the self-test against the stand-in", () => {
     if (process.platform !== "win32") expect(mode).toBe(0o700);
   });
 
-  it("parallel callers share one run, a pass is kept, and the key is the version", async () => {
+  itNoWin("parallel callers share one run, a pass is kept, and the key is the version", async () => {
     await mkDir();
     resetCodexSelfTestCache();
     const mk = (version) => ({ launch: { command: process.execPath, prefix: [FAKE_CODEX] }, version, settleMs: 100, tmpRoot: path.join(dir, "selftmp"), env: { PATH: process.env.PATH, FAKE_CODEX_SELFTEST_LOG: stLog, FAKE_CODEX_VERSION: version }, keepEnv: ["FAKE_CODEX_SELFTEST_LOG", "FAKE_CODEX_VERSION"] });
@@ -288,7 +290,7 @@ describe("VER1 C: the self-test against the stand-in", () => {
     expect(appServerBoots()).toHaveLength(2);
   });
 
-  it("the key follows the binary: a changed file (size or time) is tested again", async () => {
+  itNoWin("the key follows the binary: a changed file (size or time) is tested again", async () => {
     await mkDir();
     resetCodexSelfTestCache();
     const copy = path.join(dir, "codex-copy");
@@ -337,7 +339,7 @@ const MODES = [
   ["wrong-line", "sandbox: the answer was not the expected line"],
 ];
 describe("VER1 D: a failing check is ok:false with its reason, and no child or folder is left", () => {
-  it.each(MODES)("%s", async (mode, reason) => {
+  it.each(MODES.filter(([m]) => !(process.platform === "win32" && ["codexhome-readable", "claude-writable", "nested-writable", "nestedgit-writable", "claudelink-writable"].includes(m))))("%s", async (mode, reason) => {
     await mkDir();
     const r = await direct({}, { FAKE_CODEX_SELFTEST: mode });
     expect(r).toEqual({ ok: false, reason, kind: "unsafe" });
@@ -380,7 +382,7 @@ describe("VER1 D: a failing check is ok:false with its reason, and no child or f
     expect(r).toEqual({ ok: false, reason: "protocol: the version differed from the turn's", kind: "unsafe" });
   });
 
-  it("the stand-in's switches for a turn do not reach the self-test child (only its version and its own mode)", async () => {
+  itNoWin("the stand-in's switches for a turn do not reach the self-test child (only its version and its own mode)", async () => {
     await mkDir();
     const r = await direct({ keepEnv: ["FAKE_CODEX_SELFTEST_LOG", "FAKE_CODEX_PROFILE", "FAKE_CODEX_REVIEWER", "FAKE_CODEX_IGNORE_TERM"] }, { FAKE_CODEX_PROFILE: "drop", FAKE_CODEX_REVIEWER: "auto_review", FAKE_CODEX_IGNORE_TERM: "1" });
     expect(r).toEqual({ ok: true });
@@ -404,7 +406,7 @@ describe("VER1 E: the bridge runs it when it should and refuses a code turn that
     expect(main().filter((x) => x.event === "boot").every((x) => !alive(x.pid))).toBe(true);
   });
 
-  it("a person normally never waits: after hello, the code turn finds the pass kept", async () => {
+  itNoWin("a person normally never waits: after hello, the code turn finds the pass kept", async () => {
     await startBridge();
     await waitCodex();
     await until(() => lines.some((l) => l.startsWith("codex self-test passed")));
@@ -415,7 +417,7 @@ describe("VER1 E: the bridge runs it when it should and refuses a code turn that
     expect(before).toBe(1);
   });
 
-  it.each([["marker"], ["reviewer"], ["sandbox-missing"], ["hooks-writable"], ["profile-drop"]])("mode %s: the code turn is refused before the prompt with the one sentence, the log says which check, chat still works", async (mode) => {
+  (process.platform === "win32" ? it.skip : it).each([["marker"], ["reviewer"], ["sandbox-missing"], ["hooks-writable"], ["profile-drop"]])("mode %s: the code turn is refused before the prompt with the one sentence, the log says which check, chat still works", async (mode) => {
     await startBridge({ env: { FAKE_CODEX_SELFTEST: mode } });
     expect(SENTENCE).toBe(CODEX_SELFTEST_MSG);
     const r = await code();
@@ -443,7 +445,7 @@ describe("VER1 E: the bridge runs it when it should and refuses a code turn that
     expect(turnFn.indexOf("codexCodeSafe(")).toBeLessThan(turnFn.indexOf('"thread/start"'));
   });
 
-  it("a failure is kept for 10 minutes, then tried again", async () => {
+  itNoWin("a failure is kept for 10 minutes, then tried again", async () => {
     await startBridge({ env: { FAKE_CODEX_SELFTEST: "marker" }, fakeClock: true });
     const r1 = await code();
     expect(r1.error).toEqual({ message: SENTENCE });
@@ -461,7 +463,7 @@ describe("VER1 E: the bridge runs it when it should and refuses a code turn that
     expect(appServerBoots()).toHaveLength(boots + 1);
   });
 
-  it("a Codex that updates itself while the bridge runs is tested again before its first code turn", async () => {
+  itNoWin("a Codex that updates itself while the bridge runs is tested again before its first code turn", async () => {
     await startBridge({ env: { FAKE_CODEX_VERSION: "0.174.0" } });
     expect((await code()).error).toBeUndefined();
     expect(appServerBoots()).toHaveLength(1);
@@ -493,7 +495,7 @@ describe("SEC3 M2: unsafe is kept 10 minutes and turns hello's codeTurns off; no
     expect(text.slice(text.indexOf("export async function codexSelfTest("), text.indexOf("interface CodexSelfTestEntry"))).not.toMatch(/request\([^)]*, 12_000\)/);
   });
 
-  it("not finished (a hung start): the code turn says the Try again sentence, nothing is kept, the next code turn runs the check again and passes", async () => {
+  itNoWin("not finished (a hung start): the code turn says the Try again sentence, nothing is kept, the next code turn runs the check again and passes", async () => {
     await startBridge({ env: { FAKE_CODEX_SELFTEST: "hang" }, selfTest: { totalMs: 1500 } });
     expect(UNFINISHED).toBe(CODEX_SELFTEST_UNFINISHED_MSG);
     const r1 = await code();
@@ -509,7 +511,7 @@ describe("SEC3 M2: unsafe is kept 10 minutes and turns hello's codeTurns off; no
     expect(appServerBoots().length).toBeGreaterThan(boots); // it was run again at once, not kept for 10 minutes
   });
 
-  it("not finished does not turn hello's codeTurns off; unsafe does, for as long as it is kept, then hello says true again", async () => {
+  itNoWin("not finished does not turn hello's codeTurns off; unsafe does, for as long as it is kept, then hello says true again", async () => {
     await startBridge({ env: { FAKE_CODEX_SELFTEST: "hang" }, selfTest: { totalMs: 1200 }, fakeClock: true });
     await waitCodex();
     await until(() => lines.some((l) => l.startsWith("codex self-test did not finish")));
@@ -528,7 +530,7 @@ describe("SEC3 M2: unsafe is kept 10 minutes and turns hello's codeTurns off; no
     expect((await codexEntry()).codeTurns).toBe(true);
   });
 
-  it("codexSelfTestUnsafe: false with no answer, and with a pass", async () => {
+  itNoWin("codexSelfTestUnsafe: false with no answer, and with a pass", async () => {
     await mkDir();
     resetCodexSelfTestCache();
     const mk = () => ({ launch: { command: process.execPath, prefix: [FAKE_CODEX] }, version: "0.174.0" });
