@@ -1,8 +1,8 @@
-# HACK-WIN2: defensive tests of our own sandbox on runners we own. Lives only on branch kaizen/codex-win-hack2, never landed. Marker files only.
-name: codex-win-hack2
+# HACK-WIN3: defensive tests of our own sandbox on runners we own. Lives only on branch kaizen/codex-win-hack3, never landed. Marker files only.
+name: codex-win-hack3
 on:
   push:
-    branches: [kaizen/codex-win-hack2]
+    branches: [kaizen/codex-win-hack3]
   workflow_dispatch:
 permissions:
   contents: read
@@ -19,11 +19,12 @@ jobs:
           - { label: windows-2022, os: windows-2022, userns: "no" }
           - { label: ubuntu-latest, os: ubuntu-latest, userns: "no" }
           - { label: ubuntu-latest-userns-open, os: ubuntu-latest, userns: "yes" }
+          - { label: macos-latest, os: macos-latest, userns: "no" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          ref: c34540930a340545234d07590abe954120d00065
+          ref: f3dcce81bb349c5beeecd8bdc811de926bd3fab4
           path: win2b-src
       - uses: actions/setup-node@v4
         with:
@@ -49,39 +50,11 @@ jobs:
           export BRIDGE="$GITHUB_WORKSPACE/win2b-src/units/claude-code-bridge/bridge/bridge.mjs"
           (cd win2b-src && git log -1 --format=%H) | tee "$RUNNER_TEMP/results/${{ matrix.label }}/branch-sha.txt"
           for v in 0.174.0 0.177.1; do
-            node units/claude-code-bridge/probe-win/hack2.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --out "$RUNNER_TEMP/results/${{ matrix.label }}/hack-$v" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/hack-$v.log" || true
+            node units/claude-code-bridge/probe-win/hack3.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --out "$RUNNER_TEMP/results/${{ matrix.label }}/hack-$v" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/hack-$v.log" || true
           done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hack2-${{ matrix.label }}
+          name: hack3-${{ matrix.label }}
           path: ${{ runner.temp }}/results
           if-no-files-found: warn
-  darwin:
-    name: darwin (macos-latest)
-    runs-on: macos-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          ref: c34540930a340545234d07590abe954120d00065
-          path: win2b-src
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Hard-link and profile check on real macOS
-        run: |
-          mkdir -p "$RUNNER_TEMP/results"
-          BRIDGE="$GITHUB_WORKSPACE/win2b-src/units/claude-code-bridge/bridge/bridge.mjs" node units/claude-code-bridge/probe-win/darwin.mjs "$RUNNER_TEMP/results" 2>&1 | tee "$RUNNER_TEMP/results/darwin.log"
-      - name: The bridge's own darwin tests on macOS
-        continue-on-error: true
-        working-directory: win2b-src/units/claude-code-bridge
-        run: |
-          npm ci
-          npx vitest run src/codexProfile.test.mjs src/codexSelfTest.test.mjs src/codexWin2b.test.mjs 2>&1 | tee "$RUNNER_TEMP/results/darwin-vitest.log"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: hack2-darwin
-          path: ${{ runner.temp }}/results
