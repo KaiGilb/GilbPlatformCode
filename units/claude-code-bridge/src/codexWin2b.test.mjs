@@ -501,7 +501,7 @@ describe("S-WIN2c 1: a file in the folder with a name outside it is a shared fil
     await removeTestDir(d);
   });
 
-  it("the profile gives every shared name an exact read entry on darwin, linux and win32, and nothing else changes without them (darwin keeps the 0.9.0 bytes)", () => {
+  itNoWin("the profile gives every shared name an exact read entry on darwin (the 0.9.0 bytes stay without them; the fixture holds posix paths)", () => {
     const fixture = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile090Darwin.json"), "utf8"));
     const none = codexCodeProfile({ ...fixture.input, sharedFiles: [] });
     expect(JSON.stringify(none.filesystem)).toBe(JSON.stringify(fixture.filesystem));
@@ -512,6 +512,8 @@ describe("S-WIN2c 1: a file in the folder with a name outside it is a shared fil
     expect(p.filesystem[`${fixture.input.folder}/n2.txt`]).toBe("read");
     const want = { ...fixture.filesystem, [`${fixture.input.folder}/lnk/f1.txt`]: "read", [`${fixture.input.folder}/n2.txt`]: "read" };
     expect(Object.keys(p.filesystem).sort()).toEqual(Object.keys(want).sort());
+  });
+  it("the profile gives every shared name an exact read entry on win32 too, listed once with a tool name", () => {
     const w = codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: "C:\\Users\\u\\proj", home: ["C:\\Users\\u"], platform: "win32", codexHome: ["C:\\Users\\u\\.codex"], nestedTools: ["a/.claude"], sharedFiles: ["a/.claude", "x/y.txt"] });
     expect(w.filesystem["C:\\Users\\u\\proj\\x\\y.txt"]).toBe("read");
     expect(w.shared).toBe(2);
