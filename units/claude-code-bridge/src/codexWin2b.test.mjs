@@ -12,7 +12,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   BRIDGE_BUILD,
+  CODEX_AFTER_FAILED_MSG,
   CODEX_CHECK_PENDING_MSG,
+  CODEX_GUARD_BROKEN_MSG,
   CODEX_DENIED_WALK_MAX_ENTRIES,
   CODEX_HARDLINK_MSG,
   CODEX_MAX_EXACT,
@@ -997,8 +999,9 @@ describe("S-WIN2c 4: leftovers of a turn", () => {
 });
 
 describe("S-WIN2d: each reason the walk after a turn could not finish has its own sentence", () => {
-  const mk = (d, scan) => createCodexFolderGuard({ platform: "linux", quarantineRoot: path.join(d, "q"), log: () => {}, scan, profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }) });
-  const baseOf = (d, folder) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")] });
+  const P = process.platform === "win32" ? "win32" : "linux";
+  const mk = (d, scan) => createCodexFolderGuard({ platform: P, quarantineRoot: path.join(d, "q"), log: () => {}, scan, profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }) });
+  const baseOf = (d, folder) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")] });
   const run = async (name, act, scan = {}, expectIn, cleanup = () => {}) => {
     const d = tmpDir(name); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
     const caps = { ...scan }; const g = mk(d, caps);
@@ -1021,17 +1024,55 @@ describe("S-WIN2d: each reason the walk after a turn could not finish has its ow
   });
   it("too many entries: the sentence says so (entry limit lowered after the first walk)", async () => {
     const d = tmpDir("ent"); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
-    const caps = {}; const g = mk(d, caps); const b = await g.before(folder, baseOf(d, folder)); b.guard.started = true;
+    const caps = {}; const g = mk(d, caps); const b = await g.before(folder, baseOf(d, folder)); expect(b.ok).toBe(true); b.guard.started = true;
     for (let n = 0; n < 30; n++) put(path.join(folder, `f${n}.txt`)); caps.maxEntries = 10;
     expect((await g.after(b.guard))[0]).toContain("there are too many files");
     await removeTestDir(d);
   });
   it("out of time: the sentence says so", async () => {
     const d = tmpDir("tim"); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
-    const caps = {}; const g = mk(d, caps); const b = await g.before(folder, baseOf(d, folder)); b.guard.started = true;
+    const caps = {}; const g = mk(d, caps); const b = await g.before(folder, baseOf(d, folder)); expect(b.ok).toBe(true); b.guard.started = true;
     for (let n = 0; n < 30; n++) put(path.join(folder, `d${n}`, "f.txt")); let t = 0; caps.now = () => (t += 10_000); caps.maxMs = 15_000;
     const n = (await g.after(b.guard))[0];
     expect(n).toContain("it ran out of time"); expect(n).not.toContain("too many files");
     await removeTestDir(d);
+  });
+});
+
+describe("S-WIN2d-1 B: before() refuses a broken base", () => {
+  const P = process.platform === "win32" ? "win32" : "linux";
+  const mk = (d) => createCodexFolderGuard({ platform: P, quarantineRoot: path.join(d, "q"), log: () => {}, profileFor: () => ({ refused: "never used" }) });
+  it("a base that is a refusal gives that sentence, not a crash", async () => {
+    const d = tmpDir("b1"); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
+    expect(await mk(d).before(folder, { refused: "X" })).toEqual({ ok: false, error: "X" });
+    await removeTestDir(d);
+  });
+  it("a base without a list of protected files gives CODEX_GUARD_BROKEN_MSG", async () => {
+    const d = tmpDir("b2"); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
+    expect(await mk(d).before(folder, {})).toEqual({ ok: false, error: CODEX_GUARD_BROKEN_MSG });
+    expect(await mk(d).before(folder, { denied: "x" })).toEqual({ ok: false, error: CODEX_GUARD_BROKEN_MSG });
+    expect(CODEX_GUARD_BROKEN_MSG).toBe("The bridge could not prepare its check of this folder, so this turn was not started. Try again; if it happens again, use Claude Code for this folder.");
+    await removeTestDir(d);
+  });
+});
+
+describe("S-WIN2d-1 C: a walk after the turn that throws blocks the folder", () => {
+  // The walk after the turn throws (the clock of the scan raises once the turn has made its marker); the walk before it does not.
+  itNoWin("the answer carries the sentence, the folder is blocked, the next turn there is refused once", async () => {
+    let marker = "";
+    const script = `import fs from "node:fs"; import path from "node:path"; fs.writeFileSync(path.join(process.argv[2], "..", "armed"), "1");`;
+    await startBridge({ script, scan: { now: () => { if (marker && fs.existsSync(marker)) throw new Error("clock broke"); return Date.now(); } }, prepare: (d) => { marker = path.join(d, "armed"); } });
+    const r = await code();
+    expect(r.error).toBeUndefined();
+    expect(r.message.content).toContain(CODEX_AFTER_FAILED_MSG);
+    expect(lines.some((l) => l.includes("codex: the check after a code turn failed (clock broke)"))).toBe(true);
+    fs.rmSync(marker);
+    const r2 = await code();
+    expect(r2.error?.message ?? r2.error?.error ?? JSON.stringify(r2.error)).toContain(CODEX_CHECK_PENDING_MSG);
+    const r3 = await code();
+    expect(r3.error).toBeUndefined();
+  });
+  it("the sentence is exactly the brief's", () => {
+    expect(CODEX_AFTER_FAILED_MSG).toBe("The bridge could not finish checking this folder for new tool files after the turn, so the next Codex code turn here will not start until the check can finish.");
   });
 });

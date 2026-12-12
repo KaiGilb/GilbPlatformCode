@@ -17032,6 +17032,10 @@ export const CODEX_SCAN_TOO_MANY_MSG = "This folder has too many files for the b
 export const CODEX_NESTED_ODD_MSG = "A folder inside this one has a name with one of [ ] { } * ? \\ \" in it (or one that is not text) next to a tool file, so this turn was not started. Rename that folder or use Claude Code.";
 /** S-WIN2b A4: the Windows top names could not be made. */
 export const CODEX_TOP_NAMES_MSG = "The bridge could not make the .claude, .codex and .mcp.json names it needs at the top of this folder, so this turn was not started. Make the folder writable or pick another folder.";
+/** S-WIN2d-1 B: the base profile handed to the folder check had no list of protected files, so the check could not be made. */
+export const CODEX_GUARD_BROKEN_MSG = "The bridge could not prepare its check of this folder, so this turn was not started. Try again; if it happens again, use Claude Code for this folder.";
+/** S-WIN2d-1 C: the walk after a code turn threw; the folder is blocked. */
+export const CODEX_AFTER_FAILED_MSG = "The bridge could not finish checking this folder for new tool files after the turn, so the next Codex code turn here will not start until the check can finish.";
 /** S-WIN2b B3: the check after the last code turn here could not finish; this turn is not started, and the bridge looks at the folder again now. */
 /** S-WIN2c: more hard-linked files that are also stored outside the folder than the profile can hold as entries. */
 /** S-WIN2d: said after a Windows code turn when the bridge could not show that nothing the turn started is still running. */
@@ -18522,6 +18526,12 @@ export function createCodexFolderGuard(d) {
         blocked: (folder) => blockedMap().has(folderKeyOf(folder)),
         block(folder, why) { blockedMap().set(folderKeyOf(folder), `${why} ${new Date().toISOString()}`); blockedSave(); },
         async before(folder, base) {
+            // S-WIN2d-1 B: a refused or broken base profile is refused here, never read as if it had a list.
+            const refusedBase = base.refused;
+            if (typeof refusedBase === "string")
+                return { ok: false, error: refusedBase };
+            if (!Array.isArray(base.denied))
+                return { ok: false, error: CODEX_GUARD_BROKEN_MSG };
             const key = folderKeyOf(folder);
             const notes = [];
             if (d.platform === "win32") {
@@ -23109,6 +23119,8 @@ export function createBridge(opts = {}) {
         }
         catch (e) {
             log(`codex: the check after a code turn failed (${String(e?.message ?? e).slice(0, 120)})`);
+            codexGuardBlock(g.folder, "after-failed");
+            notes = [...leftNotes, CODEX_AFTER_FAILED_MSG];
         }
         return withCodexNotes(out, [...g.notes, ...notes]);
     }
@@ -23926,6 +23938,8 @@ export function createBridge(opts = {}) {
         }
         catch (e) {
             log(`codex: the check after a coder helper failed (${String(e?.message ?? e).slice(0, 120)})`);
+            codexGuardBlock(g.folder, "after-failed");
+            notes = [...leftNotes, CODEX_AFTER_FAILED_MSG];
         }
         return notes.length > 0 || g.notes.length > 0 ? { ...out, text: `${out.text}\n\n${[...g.notes, ...notes].join(" ")}` } : out;
     }
