@@ -65,7 +65,11 @@ jobs:
           $node = (Get-Content "$env:RUNNER_TEMP\node.txt" -Raw).Trim()
           foreach ($v in '0.174.0','0.177.1') {
             $codexjs = "C:\e2e\codex-$v\node_modules\@openai\codex\bin\codex.js"
-            $home2 = "C:\e2e\home-$v"; New-Item -ItemType Directory -Force $home2 | Out-Null; icacls $home2 /grant 'e2euser:(OI)(CI)M' | Out-Null
+            $home2 = "C:\e2e\home-$v"
+            # the user makes its own CODEX_HOME (so the user owns it and may change its ACL, as Codex's refresh must); the administrator then sets the sandbox up for it
+            Set-Content "C:\e2e\mkhome-$v.cmd" "@echo off`r`nmkdir $home2" -Encoding ascii
+            $pm = Start-AsUser "C:\e2e\mkhome-$v.cmd"; [void]$pm.WaitForExit(60000)
+            icacls $home2 | Out-File "C:\e2e\out\home-owner-$v.txt"; (Get-Acl $home2).Owner | Add-Content "C:\e2e\out\home-owner-$v.txt"
             $env:USERPROFILE = 'C:\Users\e2euser'
             $tries = @(
               @{ n = 'T1-user-flag'; a = @($codexjs, 'sandbox', 'setup', '--elevated', '--user', 'e2euser', '--codex-home', $home2) },
