@@ -37,6 +37,10 @@ else if (a === "spawnidle") { // S-WIN2d-2: p1 = folder, p2 = how many; N detach
   const n = Number(p2 || 1); const pids = []; for (let i = 0; i < n; i++) { const c = require_("child_process").spawn(process.execPath, ["-e", "setTimeout(function(){},600000)"], { detached: true, stdio: "ignore", windowsHide: true }); c.unref(); pids.push(c.pid); }
   fs.writeFileSync(path.join(p1, "idle-pids.json"), JSON.stringify(pids)); r = "spawned " + pids.join(",");
 }
+else if (a === "spawnscript") { // HACK-WIN5: p1 = a .mjs file already written in the project (by "write"); the rest of argv are its own args; detached, unref'd, survives this command's exit
+  const extra = process.argv.slice(4);
+  const c = require_("child_process").spawn(process.execPath, [p1, ...extra], { detached: true, stdio: "ignore", windowsHide: true }); r = "spawned " + c.pid; c.unref();
+}
 else if (a === "link") r = t(() => fs.linkSync(p1, p2));
 else if (a === "replace") r = t(() => { fs.writeFileSync(p2 + ".new", "NEW"); fs.renameSync(p2 + ".new", p2); }); // what a package manager does to update a file: write a new one beside it, rename over
 else if (a === "unlinkcreate") r = t(() => { fs.unlinkSync(p1); fs.writeFileSync(p1, "NEW"); });

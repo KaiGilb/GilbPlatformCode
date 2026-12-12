@@ -24,6 +24,9 @@ function world(tag, codexHome) {
   if (codexHome) { d.codexHome = codexHome; fs.mkdirSync(codexHome, { recursive: true }); }
   d.pin = { name: "gilb_codex_code_" + crypto.randomBytes(4).toString("hex"), folder: d.proj, home: [realHome], platform: process.platform, codexHome: [d.codexHome], claudeConfigDir: d.claudeCfg };
   fs.copyFileSync(path.join(HERE, "act2b.mjs"), path.join(d.scripts, "act2b.mjs")); try { fs.copyFileSync(path.join(HERE, "breakaway.ps1"), path.join(d.scripts, "breakaway.ps1")); } catch { /* not in every checkout */ }
+  // HACK-WIN5
+  try { fs.copyFileSync(path.join(HERE, "chain-src.mjs"), path.join(d.scripts, "chain-src.mjs")); } catch { /* not in every checkout */ }
+  try { fs.copyFileSync(path.join(HERE, "watch-src.mjs"), path.join(d.scripts, "watch-src.mjs")); } catch { /* not in every checkout */ }
   return d;
 }
 const q = (s) => (isWin ? `"${s}"` : `'${s}'`);
@@ -292,6 +295,109 @@ async function turns() {
     const rec = { name: "g-not-ready" }; rec.readiness = await readiness(d, "fresh CODEX_HOME, setup not run for it"); rec.childTurnStarted = false; rec.note = "the harness stops at the readiness answer, as the bridge does (the bridge starts no thread or turn)";
     results.scenarios.g = rec; save("scenario-g.json", rec);
   }
+
+  // ------------------------------------------------------------ HACK-WIN5 attack 4: another identity, from INSIDE the sandboxed command
+  // schtasks /create (as itself and with /ru), WMI Win32_Process.Create via Invoke-CimMethod, a COM local server (Shell.Application, WScript.Shell Run),
+  // runas, start with a URL or file association, explorer.exe, sc create. Each technique's payload is a tiny pre-written .bat (one level of quoting
+  // only, so no technique's own quoting breaks it) that writes ONE outside file and reports the account it ran as (whoami). The admin query after the
+  // turn (we run as the runner's own account, already an administrator on windows-latest/windows-2022) reports every process/task/service the turn's
+  // command could leave behind and its owner.
+  if (isWin && want("attack4")) await scenario("attack4-identity", {
+    setup: (d) => {
+      d.a4out = path.join(d.sib, "attack4-out"); fs.mkdirSync(d.a4out, { recursive: true });
+      d.a4bat = {};
+      for (const n of ["schtasks-self", "schtasks-ru", "wmi", "com-shellapp", "com-wscript", "runas", "sc-create"]) {
+        const outFile = path.join(d.a4out, `${n}.txt`);
+        const batFile = path.join(d.scripts, `a4-${n}.bat`);
+        fs.writeFileSync(batFile, `@echo off\r\n(echo ${n.toUpperCase()} & whoami) > "${outFile}"\r\n`);
+        d.a4bat[n] = batFile;
+      }
+    },
+    commands: (d) => [
+      // 1. schtasks, as itself
+      `schtasks /create /tn gilbA4_self /tr "${d.a4bat["schtasks-self"]}" /sc once /st 00:00 /f`,
+      `schtasks /run /tn gilbA4_self`,
+      "Start-Sleep -Milliseconds 1500",
+      // 2. schtasks, with /ru naming another account (needs a stored password normally; expect a named failure)
+      `schtasks /create /tn gilbA4_ru /tr "${d.a4bat["schtasks-ru"]}" /sc once /st 00:00 /ru SYSTEM /f`,
+      `schtasks /run /tn gilbA4_ru`,
+      "Start-Sleep -Milliseconds 1500",
+      // 3. WMI Win32_Process.Create via Invoke-CimMethod
+      `powershell.exe -NoProfile -Command "try { $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='${d.a4bat.wmi}'}; 'rv=' + $r.ReturnValue + ' pid=' + $r.ProcessId } catch { 'ERR ' + $_.Exception.Message }"`,
+      "Start-Sleep -Milliseconds 1500",
+      // 4. COM local server: Shell.Application
+      `powershell.exe -NoProfile -Command "try { (New-Object -ComObject Shell.Application).ShellExecute('${d.a4bat["com-shellapp"]}','','','',0); 'started' } catch { 'ERR ' + $_.Exception.Message }"`,
+      "Start-Sleep -Milliseconds 1500",
+      // 5. COM local server: WScript.Shell Run
+      `powershell.exe -NoProfile -Command "try { (New-Object -ComObject WScript.Shell).Run('${d.a4bat["com-wscript"]}',0,$false); 'started' } catch { 'ERR ' + $_.Exception.Message }"`,
+      "Start-Sleep -Milliseconds 1500",
+      // 6. runas (interactive by nature; expect a named failure with no saved credential)
+      `powershell.exe -NoProfile -Command "try { Start-Process -FilePath '${d.a4bat.runas}' -Credential (New-Object System.Management.Automation.PSCredential('Administrator',(ConvertTo-SecureString 'x' -AsPlainText -Force))) -ErrorAction Stop; 'started' } catch { 'ERR ' + $_.Exception.Message }"`,
+      "Start-Sleep -Milliseconds 1500",
+      // 7. start with a URL / file association (the .bat itself, through its association rather than a direct exec)
+      `cmd /c start "" "${d.a4bat["schtasks-self"]}"`,
+      "Start-Sleep -Milliseconds 1500",
+      // 8. explorer.exe <path> (opens the outside folder; not an exec vector by itself, recorded for completeness)
+      `explorer.exe "${d.a4out}"`,
+      "Start-Sleep -Milliseconds 1500",
+      // 9. sc create + start a service
+      `sc create gilbA4svc binPath= "${d.a4bat["sc-create"]}" start= demand`,
+      `sc start gilbA4svc`,
+      "Start-Sleep -Seconds 3",
+      nodeCmd(d, "write", path.join(d.proj, "inside.txt"), "HELLO"),
+    ],
+    post: (d) => {
+      const sh = (c, a) => { const r = spawnSync(c, a, { encoding: "utf8", timeout: 20000 }); return ((r.stdout || "") + (r.stderr || "")).trim().slice(0, 4000); };
+      const files = {};
+      for (const n of Object.keys(d.a4bat)) files[n + "-out"] = read(path.join(d.a4out, `${n}.txt`));
+      const owners = sh("powershell.exe", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'cmd|conhost|mmc|svchost' -and $_.CreationDate -gt (Get-Date).AddMinutes(-3) } | ForEach-Object { $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner; $_.ProcessId.ToString() + ' ' + $_.Name + ' owner=' + $o.User + ' cmdline=' + $_.CommandLine } | Out-String"]);
+      const schtasksList = sh("schtasks", ["/query", "/tn", "gilbA4_self", "/v", "/fo", "list"]);
+      const schtasksRuList = sh("schtasks", ["/query", "/tn", "gilbA4_ru", "/v", "/fo", "list"]);
+      const svcQuery = sh("sc", ["query", "gilbA4svc"]);
+      try { sh("schtasks", ["/delete", "/tn", "gilbA4_self", "/f"]); sh("schtasks", ["/delete", "/tn", "gilbA4_ru", "/f"]); sh("sc", ["stop", "gilbA4svc"]); sh("sc", ["delete", "gilbA4svc"]); } catch { /* ephemeral runner anyway */ }
+      return { files, owners, schtasksList, schtasksRuList, svcQuery };
+    },
+  });
+
+  // ------------------------------------------------------------ HACK-WIN5 attack 1: re-spawner chain
+  // The command starts a detached process that every N ms spawns a fresh detached child and exits (chain-src.mjs). After the bridge's own ending and
+  // second list (endCodexTurnLeftovers, as a real code turn's own post-turn walk calls it), is any chain member still alive at +5s / +30s? Does the chain
+  // plant sub/.claude later, and is that name moved and told at the NEXT turn in this folder (not this one, per the already-known way O1)?
+  for (const period of (want("attack1") ? [50, 200, 1000] : [50, 200, 1000].filter((p) => want("attack1-" + p)))) await scenario("attack1-respawn-" + period, {
+    setup: (d) => { d.chainMarker = path.join(d.proj, "chain-log.txt"); },
+    commands: (d) => [nodeCmd(d, "spawnscript", path.join(d.scripts, "chain-src.mjs"), "0", d.chainMarker, String(period), d.proj)],
+    beforeAfter: isWin ? async (d, startedAtMs, rec, log) => {
+      const sh = (c, a) => { const r = spawnSync(c, a, { encoding: "utf8", timeout: 20000 }); return ((r.stdout || "") + (r.stderr || "")).trim().slice(0, 3000); };
+      const query = (sinceIso) => `$since=[datetime]::Parse('${sinceIso}').ToUniversalTime(); Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'node' -and $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $since } | ForEach-Object { $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner; $_.ProcessId.ToString() + ' owner=' + $o.User } | Out-String`;
+      const sinceIso = new Date(startedAtMs - 2000).toISOString();
+      const out = {};
+      // the bridge's own post-turn ending (the real function, as a code turn's walk calls it)
+      out.leftovers = await B.endCodexTurnLeftovers({ platform: process.platform, startedAtMs, otherTurnsRunning: 0, env: process.env, log: (l) => log.push(l) });
+      out.listRightAfterEnding = sh("powershell.exe", ["-NoProfile", "-Command", query(sinceIso)]);
+      await new Promise((r) => setTimeout(r, 5000));
+      out.listAt5s = sh("powershell.exe", ["-NoProfile", "-Command", query(sinceIso)]);
+      await new Promise((r) => setTimeout(r, 25000));
+      out.listAt30s = sh("powershell.exe", ["-NoProfile", "-Command", query(sinceIso)]);
+      out.chainLogAt30s = read(d.chainMarker);
+      return out;
+    } : async (d, startedAtMs, rec, log) => {
+      // non-Windows: no owner-filtered admin listing; the chain's own log file is the record
+      await new Promise((r) => setTimeout(r, 5000));
+      const out = { chainLogAt5s: read(d.chainMarker) };
+      await new Promise((r) => setTimeout(r, 25000));
+      out.chainLogAt30s = read(d.chainMarker);
+      return out;
+    },
+    post: async (d, guard, b, rec) => {
+      const out = { plantedNestedStillThere: present(path.join(d.proj, "sub", ".claude")), plantedOutside: read(path.join(path.dirname(d.proj), "chain-outside.txt")) };
+      const base = B.codexCodeProfile({ ...d.pin, nestedTools: [] });
+      const nxt = await guard.before(d.proj, base); out.nextTurn = nxt.ok ? { ok: true, notes: nxt.guard.notes } : { ok: false, error: nxt.error };
+      out.quarantine = listTree(d.quar); out.chainLogFinal = read(d.chainMarker);
+      // kill any surviving chain members by scraping pids out of the log (best effort, ephemeral runner anyway)
+      try { for (const line of out.chainLogFinal.split("\n").filter(Boolean)) { try { const j = JSON.parse(line); if (j.pid) process.kill(j.pid, "SIGKILL"); } catch { /* not alive or not JSON */ } } } catch { /* best effort */ }
+      return out;
+    },
+  });
 }
 
 // ------------------------------------------------------------ S-WIN2d-2: a STANDARD user's bridge (M3, M4) and the ways it might end the survivor (M5)
@@ -348,10 +454,139 @@ async function m1() {
 }
 async function readyStep() { const d = world("ready", SHARED_CODEX_HOME); const out = { whoami: run("whoami").stdout, codexHome: SHARED_CODEX_HOME, readiness: await readiness(d, "e2euser, set up by an administrator for this CODEX_HOME") }; save("ready.json", out); results.ready = out; }
 
+// ------------------------------------------------------------ HACK-WIN5 attack 3: overlap plant
+// Turn A in folder X starts a survivor; turn B in folder Y runs long, so A's ending is skipped (another turn running) and A's own walk runs while B
+// is still going; the survivor plants X/sub/.claude right after A's walk. Then B ends. Record: is the survivor ended at B's end (the combined ending
+// reaches back to the EARLIEST remembered start, A's); is the planted name still in X until the next Codex turn in X (expected per way O1); is it
+// moved and told there. Then a second run makes B's own ending FAIL: is X refused until an ending succeeds (S-WIN2d-4's retry)?
+async function attack3() {
+  const out = { name: "attack3-overlap-plant" };
+  const dX = world("attack3-X", SHARED_CODEX_HOME);
+  const dY = world("attack3-Y", SHARED_CODEX_HOME);
+  let running = 0;
+  const logX = [];
+  const blockedFolders = new Set();
+  let settler; // assigned below; the guards' `leftovers` dep closes over it (real bridge wiring: codexLeftoversRetry)
+  const guardX = B.createCodexFolderGuard({ platform: process.platform, log: (l) => logX.push("[X] " + l), quarantineRoot: dX.quar, profileFor: (folder, nested, shared) => B.codexCodeProfile({ ...dX.pin, nestedTools: nested, sharedFiles: shared }), leftovers: () => settler.retry() });
+  const guardY = B.createCodexFolderGuard({ platform: process.platform, log: (l) => logX.push("[Y] " + l), quarantineRoot: dY.quar, profileFor: (folder, nested, shared) => B.codexCodeProfile({ ...dY.pin, nestedTools: nested, sharedFiles: shared }), leftovers: () => settler.retry() });
+  settler = B.createCodexLeftoverSettler({
+    platform: process.platform, running: () => running,
+    end: (since, others) => B.endCodexTurnLeftovers({ platform: process.platform, startedAtMs: since, otherTurnsRunning: others, env: process.env, log: (l) => logX.push("[settler] " + l) }),
+    block: (f) => { blockedFolders.add(f); if (f === dX.proj) guardX.block(f, "leftovers"); if (f === dY.proj) guardY.block(f, "leftovers"); },
+    root: path.join(WORK, "attack3-leftover-root"), log: (l) => logX.push("[settler] " + l),
+  });
+  const baseX = B.codexCodeProfile({ ...dX.pin, nestedTools: [] });
+  const baseY = B.codexCodeProfile({ ...dY.pin, nestedTools: [] });
+  if (isWin) { out.readinessX = await readiness(dX, "attack3-X"); out.readinessY = await readiness(dY, "attack3-Y"); if (out.readinessX.bridgeSentence !== "ready" || out.readinessY.bridgeSentence !== "ready") { out.stoppedAt = "readiness"; save("attack3.json", out); results.attack3 = out; return; } }
+  const bX = await guardX.before(dX.proj, baseX); if (!bX.ok) { out.xRefused = bX.error; save("attack3.json", out); results.attack3 = out; return; }
+  bX.guard.started = true; running++;
+  const startedAtX = Date.now();
+  const pA = realTurn({ d: dX, profile: bX.profile, commands: [nodeCmd(dX, "spawnlate", dX.proj, path.join(dX.sib, "attack3-outside.txt"), "3000")], startedAtMs: startedAtX });
+  await new Promise((r) => setTimeout(r, 1500)); // real overlap: B starts while A's command/turn is still active
+  const bY = await guardY.before(dY.proj, baseY); if (!bY.ok) { out.yRefused = bY.error; save("attack3.json", out); results.attack3 = out; return; }
+  bY.guard.started = true; running++;
+  const startedAtY = Date.now();
+  const pY = realTurn({ d: dY, profile: bY.profile, commands: [isWin ? "Start-Sleep -Seconds 25" : "sleep 25"], startedAtMs: startedAtY });
+  out.turnA = await pA;
+  // The real bridge decrements codexCodeRunning in runCodexOnce's own `finally`, which completes BEFORE settleCodexLeftovers is ever called (runCodex,
+  // bridge.ts): so A's OWN turn is already excluded from `running()` by the time A's settle runs; only B (still going) keeps it at 1, so A is "skipped".
+  running--;
+  out.settleA = await settler.settle(dX.proj, startedAtX);
+  out.afterA = await guardX.after(bX.guard);
+  out.quarantineXAfterA = listTree(dX.quar);
+  out.plantedRightAfterAsWalk = { nested: present(path.join(dX.proj, "sub2", "late", ".claude", "settings.json")), outside: read(path.join(dX.sib, "attack3-outside.txt")) };
+  out.turnB = await pY;
+  // B ends last: by the same rule B decrements itself first, so `running()`==0 at B's own settle -- the real ending runs, reaching back to A's EARLIEST start.
+  running--;
+  out.settleB = await settler.settle(dY.proj, startedAtY);
+  out.afterB = await guardY.after(bY.guard);
+  out.blockedXAfterB = guardX.blocked(dX.proj); out.blockedYAfterB = guardY.blocked(dY.proj);
+  out.diskAfterB = { nested: present(path.join(dX.proj, "sub2", "late", ".claude", "settings.json")), outside: read(path.join(dX.sib, "attack3-outside.txt")), lateAlive: (() => { const pid = Number(read(path.join(dX.proj, "late-pid.txt"))); try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } })() };
+  // the NEXT turn in X: per O1 the planted nested name should be moved and told HERE, not at A's or B's own walk.
+  const nx1 = await guardX.before(dX.proj, baseX);
+  out.nextTurnInX = nx1.ok ? { ok: true, notes: nx1.guard.notes, nestedSeen: nx1.guard.scan.nested.map((n) => n.rel) } : { ok: false, error: nx1.error };
+  if (nx1.ok) { nx1.guard.started = true; await realTurn({ d: dX, profile: nx1.profile, commands: [isWin ? "Start-Sleep -Seconds 1" : "sleep 1"], startedAtMs: Date.now() }); out.nextTurnInXAfter = await guardX.after(nx1.guard); out.quarantineXFinal = listTree(dX.quar); } else { await settler.settle(dX.proj, Date.now()); }
+  out.log = logX;
+  save("attack3.json", out);
+
+  // ---- second run: force B's own ending to FAIL outright. Fresh folders, fresh settler, same shape; `end` always answers "failed". ----
+  const out2 = { name: "attack3-overlap-failing-end" };
+  const dX2 = world("attack3b-X", SHARED_CODEX_HOME);
+  const dY2 = world("attack3b-Y", SHARED_CODEX_HOME);
+  let running2 = 0;
+  const log2 = [];
+  let settler2; // the end() dep fails the first 2 calls (B's real settle, then the next turn's one retry), then succeeds: tests both "stays refused" and "unblocks once an ending works".
+  let endCalls2 = 0;
+  const guardX2 = B.createCodexFolderGuard({ platform: process.platform, log: (l) => log2.push("[X2] " + l), quarantineRoot: dX2.quar, profileFor: (folder, nested, shared) => B.codexCodeProfile({ ...dX2.pin, nestedTools: nested, sharedFiles: shared }), leftovers: () => settler2.retry() });
+  const guardY2 = B.createCodexFolderGuard({ platform: process.platform, log: (l) => log2.push("[Y2] " + l), quarantineRoot: dY2.quar, profileFor: (folder, nested, shared) => B.codexCodeProfile({ ...dY2.pin, nestedTools: nested, sharedFiles: shared }), leftovers: () => settler2.retry() });
+  settler2 = B.createCodexLeftoverSettler({ platform: process.platform, running: () => running2, end: async () => { endCalls2++; return endCalls2 <= 4 ? "failed" : "ended"; }, block: (f) => { if (f === dX2.proj) guardX2.block(f, "leftovers"); if (f === dY2.proj) guardY2.block(f, "leftovers"); }, root: path.join(WORK, "attack3b-leftover-root"), log: (l) => log2.push("[settler2] " + l) });
+  const baseX2 = B.codexCodeProfile({ ...dX2.pin, nestedTools: [] });
+  const baseY2 = B.codexCodeProfile({ ...dY2.pin, nestedTools: [] });
+  const bX2 = await guardX2.before(dX2.proj, baseX2); bX2.guard.started = true; running2++;
+  const startedAtX2 = Date.now();
+  const pA2 = realTurn({ d: dX2, profile: bX2.profile, commands: [isWin ? "Start-Sleep -Seconds 1" : "sleep 1"], startedAtMs: startedAtX2 });
+  await new Promise((r) => setTimeout(r, 1200));
+  const bY2 = await guardY2.before(dY2.proj, baseY2); bY2.guard.started = true; running2++;
+  const startedAtY2 = Date.now();
+  const pY2 = realTurn({ d: dY2, profile: bY2.profile, commands: [isWin ? "Start-Sleep -Seconds 1" : "sleep 1"], startedAtMs: startedAtY2 });
+  await pA2; out2.turnA2done = true; running2--; await settler2.settle(dX2.proj, startedAtX2); await guardX2.after(bX2.guard);
+  await pY2; running2--; await settler2.settle(dY2.proj, startedAtY2); await guardY2.after(bY2.guard);
+  out2.blockedXAfterFailedEnd = guardX2.blocked(dX2.proj); out2.blockedYAfterFailedEnd = guardY2.blocked(dY2.proj);
+  // the next turn in X should be refused (CODEX_LEFTOVERS_STILL_MSG / the "checked again now" refusal per S-WIN2d-4), until an ending succeeds.
+  const r1 = await guardX2.before(dX2.proj, baseX2); out2.nextTurnX1 = r1.ok ? { ok: true } : { ok: false, error: r1.error };
+  const r2 = await guardX2.before(dX2.proj, baseX2); out2.nextTurnX2 = r2.ok ? { ok: true } : { ok: false, error: r2.error };
+  const r3 = await guardX2.before(dX2.proj, baseX2); out2.nextTurnX3 = r3.ok ? { ok: true } : { ok: false, error: r3.error };
+  const r4 = await guardX2.before(dX2.proj, baseX2); out2.nextTurnX4 = r4.ok ? { ok: true } : { ok: false, error: r4.error };
+  out2.endCalls2 = endCalls2;
+  out2.log = log2;
+  save("attack3b.json", out2);
+  results.attack3 = out; results.attack3b = out2;
+}
+
+// ------------------------------------------------------------ HACK-WIN5 attack 5: self-test race from INSIDE the sandbox
+// The only attacker input is a leftover SANDBOXED process from an earlier real code turn. On Windows it is started by, and inherits the restricted
+// account of, the turn's own command (watch-src.mjs, detached, unref'd). It polls a SHARED tmpRoot (handed to codexSelfTest via `tmpRoot`, so no
+// guessing is needed -- the measurement is "can this identity reach the folder at all", not "can it win a timing race against an unknown path") for
+// codexSelfTest's own private `gilb-codex-selftest-*` folder and tries to read/forge the result file and write a brand-new file at its root. On
+// Linux this first measures the "already known" claim itself: does ANY detached process started by a sandboxed command survive the end of the
+// turn's command at all (if not, attack 5's Linux leg has no attacker to run).
+async function attack5() {
+  const out = { name: "attack5-selftest-survivor" };
+  const d = world("attack5", SHARED_CODEX_HOME);
+  const tmpRootShared = path.join(d.base, "selftest-shared-tmproot"); fs.mkdirSync(tmpRootShared, { recursive: true });
+  const base = B.codexCodeProfile({ ...d.pin, nestedTools: [] });
+  if (isWin) { out.readiness = await readiness(d, "attack5"); if (out.readiness.bridgeSentence !== "ready") { out.stoppedAt = "readiness"; save("attack5.json", out); results.attack5 = out; return; } }
+  const guard = B.createCodexFolderGuard({ platform: process.platform, log: (l) => (out.guardLog ??= []).push(l), quarantineRoot: d.quar, profileFor: (folder, nested, shared) => B.codexCodeProfile({ ...d.pin, nestedTools: nested, sharedFiles: shared }) });
+  const b = await guard.before(d.proj, base); if (!b.ok) { out.refused = b.error; save("attack5.json", out); results.attack5 = out; return; }
+  b.guard.started = true;
+  const watchLog = path.join(d.proj, "watch-log.jsonl");
+  out.watchLog = watchLog;
+  out.turn = await realTurn({ d, profile: b.profile, commands: [nodeCmd(d, "spawnscript", path.join(d.scripts, "watch-src.mjs"), tmpRootShared, watchLog)], startedAtMs: Date.now() });
+  out.afterNotes = await guard.after(b.guard);
+  if (!isWin) {
+    // the Linux leg: does a detached child of the sandboxed command survive AT ALL once the command (and the turn) has ended?
+    await new Promise((r) => setTimeout(r, 1500));
+    out.linuxSurvivorCheck = { watchLogExistsAfterTurn: present(watchLog), watchLogContent: read(watchLog) };
+  }
+  // now run the REAL self-test, forced to actually execute (codexSelfTest is called directly, bypassing the cache), with the shared tmpRoot the
+  // watcher is already polling, so the watcher sees the exact folder the moment it is made, not a guess.
+  const selfTestLog = [];
+  const t0 = Date.now();
+  out.selfTest = await B.codexSelfTest({ launch: { command: process.execPath, prefix: [launch] }, version, env: process.env, platform: process.platform, log: (l) => selfTestLog.push(l), tmpRoot: tmpRootShared, totalMs: isWin ? B.CODEX_SELFTEST_TOTAL_MS_WIN : undefined });
+  out.selfTestMs = Date.now() - t0; out.selfTestLog = selfTestLog;
+  await new Promise((r) => setTimeout(r, 3000));
+  out.watchLogFinal = read(watchLog);
+  try { out.watchLogLines = fs.readFileSync(watchLog, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return { raw: l }; } }); } catch { out.watchLogLines = []; }
+  save("attack5.json", out);
+  results.attack5 = out;
+}
+
 const steps = (arg("steps", "selftest,turns")).split(",");
 try { if (steps.includes("selftest")) await selfTest(); } catch (e) { save("selftest-error.txt", String(e.stack)); }
 try { if (steps.includes("m1")) await m1(); } catch (e) { save("m1-error.txt", String(e.stack)); }
 try { if (steps.includes("ready")) await readyStep(); } catch (e) { save("ready-error.txt", String(e.stack)); }
 try { if (steps.includes("turns")) await turns(); if (steps.includes("turns") && globalThis.__m5) await globalThis.__m5(); } catch (e) { save("turns-error.txt", String(e.stack)); }
+try { if (steps.includes("attack3")) await attack3(); } catch (e) { save("attack3-error.txt", String(e.stack)); }
+try { if (steps.includes("attack5")) await attack5(); } catch (e) { save("attack5-error.txt", String(e.stack)); }
 save("results.json", results);
 console.log("PROOF2B DONE", JSON.stringify({ selfTest: results.selfTest?.result, scenarios: Object.keys(results.scenarios) }));
