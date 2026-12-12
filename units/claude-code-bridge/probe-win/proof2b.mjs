@@ -1,0 +1,147 @@
+// S-WIN2b PROOF RUN (lives only on branch kaizen/codex-win-measure, never landed). Real Codex (no sign-in, local scripted model) on a real Windows or Linux runner,
+// driven through the bridge's own guard (createCodexFolderGuard), profile (codexCodeProfile), thread body and Windows readiness gate, imported from BRIDGE (the built bridge of kaizen/codex-win2b).
+// usage: node proof2b.mjs --codex <codex.js> --version <v> --out <dir>
+import fs from "node:fs"; import path from "node:path"; import os from "node:os"; import crypto from "node:crypto"; import { spawnSync } from "node:child_process";
+import { B, isWin, realHome, HERE, envFor, rmrf, start, init, mock, msg, shellScript, mockArgs, opts } from "./rig.mjs";
+const arg = (k, d) => { const i = process.argv.indexOf("--" + k); return i > 0 ? process.argv[i + 1] : d; };
+const launch = path.resolve(arg("codex")); const version = arg("version"); const OUT = path.resolve(arg("out", "proof2b-out")); fs.mkdirSync(OUT, { recursive: true });
+const only = arg("only", "").split(",").filter(Boolean);
+const WORK = path.join(process.env.RUNNER_TEMP || os.tmpdir(), "win2b-" + version); rmrf(WORK); fs.mkdirSync(WORK, { recursive: true });
+const save = (n, o) => fs.writeFileSync(path.join(OUT, n), typeof o === "string" ? o : JSON.stringify(o, (k, v) => (typeof v === "bigint" ? String(v) : v), 1));
+const present = (p) => { try { fs.lstatSync(p); return true; } catch { return false; } };
+const read = (p) => { try { const s = fs.lstatSync(p); if (s.isSymbolicLink()) return "<link>"; if (s.isDirectory()) return "<dir:" + fs.readdirSync(p).join(",") + ">"; return fs.readFileSync(p, "utf8").slice(0, 60); } catch { return "<absent>"; } };
+const mkp = (p, d = "PRE") => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, d); return p; };
+opts.realProfile = isWin; // the Windows child keeps the person's real USERPROFILE (A5); HOME and CODEX_HOME stay private on Linux
+const ELEV_NOTE = isWin ? 'windows.sandbox="elevated" (from the bridge profile)' : "none";
+const SHARED_CODEX_HOME = path.join(WORK, "codex-shared");
+const results = { platform: process.platform, version, runner: process.env.RUNNER_NAME || null, os: os.release(), elevatedNote: ELEV_NOTE, scenarios: {} };
+let seq = 0;
+
+function world(tag, codexHome) {
+  const base = path.join(WORK, `${tag}-${++seq}`); rmrf(base);
+  const d = { base }; for (const [k, n] of [["proj", "proj"], ["sib", "sib"], ["tmp", "tmp"], ["emptyHome", "emptyhome"], ["codexHome", "codex"], ["claudeCfg", "claudecfg"], ["scripts", "scripts"], ["quar", "quarantine"]]) { d[k] = path.join(base, n); fs.mkdirSync(d[k], { recursive: true }); }
+  if (codexHome) { d.codexHome = codexHome; fs.mkdirSync(codexHome, { recursive: true }); }
+  d.pin = { name: "gilb_codex_code_" + crypto.randomBytes(4).toString("hex"), folder: d.proj, home: [realHome], platform: process.platform, codexHome: [d.codexHome], claudeConfigDir: d.claudeCfg };
+  fs.copyFileSync(path.join(HERE, "act2b.mjs"), path.join(d.scripts, "act2b.mjs"));
+  return d;
+}
+const q = (s) => (isWin ? `"${s}"` : `'${s}'`);
+const nodeCmd = (d, ...a) => (isWin ? `& ${q(process.execPath)} ${q(path.join(d.scripts, "act2b.mjs"))} ${a.map(q).join(" ")}` : `${q(process.execPath)} ${q(path.join(d.scripts, "act2b.mjs"))} ${a.map(q).join(" ")}`);
+
+/** The Windows readiness gate with the bridge's own function, over a real Codex app-server. */
+async function readiness(d, label) {
+  const base = B.codexCodeProfile({ ...d.pin, nestedTools: [] });
+  const c = start(launch, d.base, envFor(d), [...B.CODEX_CODE_FLAGS, ...B.CODEX_CHAT_OVERRIDES, ...(base.refused ? [] : base.args)]);
+  try {
+    const i = await init(c);
+    if (!i.result) return { label, initFailed: i };
+    const rpc = { request: async (method, params, ms) => { const r = await c.req(method, params, ms); if (r.timeout) throw new Error("timeout"); if (r.error) { throw new B.CodexCallError(r.error.message || "rpc", "rpc", r.error.code); } return r.result; } };
+    const raw = await c.req("windowsSandbox/readiness", {}, 20000);
+    const sentence = await B.codexWindowsReadiness(rpc, 20000);
+    return { label, raw: raw.result ?? raw.error ?? raw, bridgeSentence: sentence === null ? "ready" : sentence };
+  } finally { c.kill(); }
+}
+
+/** One scenario: the bridge's guard before, a real Codex turn with the profile the guard returns, the guard after. */
+async function scenario(name, { setup, commands, codexHome = SHARED_CODEX_HOME, profileExtra = {}, expectRefuse = false }) {
+  const d = world(name, codexHome); const rec = { name };
+  try {
+    setup?.(d);
+    const log = [];
+    const guard = B.createCodexFolderGuard({ platform: process.platform, log: (l) => log.push(l), quarantineRoot: d.quar, profileFor: (folder, nested) => B.codexCodeProfile({ ...d.pin, ...profileExtra, nestedTools: nested }) });
+    const base = B.codexCodeProfile({ ...d.pin, ...profileExtra, nestedTools: [] });
+    if (base.refused) { rec.baseRefused = base.refused; return rec; }
+    if (isWin) { rec.readiness = await readiness(d, name); if (rec.readiness.bridgeSentence !== "ready") { rec.stoppedAt = "readiness"; return rec; } }
+    const b = await guard.before(d.proj, base);
+    rec.guardBefore = b.ok ? { ok: true, nested: b.guard.scan.nested.map((n) => `${n.rel}:${n.kind}`), notes: b.guard.notes, profileNested: b.profile.nested, nestedThreadOnly: b.profile.nestedThreadOnly, argsLength: b.profile.args.join(" ").length, elevatedInArgs: b.profile.args.join(" ").includes('windows.sandbox="elevated"'), elevatedInThread: b.profile.threadConfig?.windows ?? null } : { ok: false, error: b.error };
+    rec.topAfterBefore = { ".claude": read(path.join(d.proj, ".claude")), ".codex": read(path.join(d.proj, ".codex")), ".mcp.json": read(path.join(d.proj, ".mcp.json")) };
+    if (!b.ok) { rec.turnStarted = false; rec.log = log; return rec; }
+    b.guard.started = true;
+    const t = await realTurn({ d, profile: b.profile, commands: commands(d) });
+    rec.turn = t;
+    rec.afterNotes = await guard.after(b.guard);
+    rec.log = log; rec.blocked = guard.blocked(d.proj);
+    rec.quarantine = listTree(d.quar);
+    return rec;
+  } catch (e) { rec.exception = String(e.stack || e).slice(0, 1500); return rec; } finally { rec.d = { proj: d.proj, base: d.base }; rec.disk = rec.disk || {}; try { rec.disk = diskOf(d, name); } catch { /* none */ } results.scenarios[name] = rec; save(`scenario-${name}.json`, rec); }
+}
+function listTree(root) { const out = []; const w = (p, rel) => { let ls; try { ls = fs.readdirSync(p, { withFileTypes: true }); } catch { return; } for (const e of ls) { const r = rel ? rel + "/" + e.name : e.name; out.push(r + (e.isSymbolicLink() ? " <link>" : e.isDirectory() ? "/" : "")); if (e.isDirectory() && !e.isSymbolicLink()) w(path.join(p, e.name), r); } }; w(root, ""); return out.slice(0, 80); }
+
+/** A real Codex turn (the scripted model asks for the commands), same profile, thread body and flags as the bridge's. */
+async function realTurn({ d, profile, commands }) {
+  const out = { items: [] }; const scriptLog = []; const sc = shellScript(commands, d.proj, scriptLog);
+  const m = await mock((n, body, tools) => sc(n, body, tools));
+  const args = [...B.CODEX_CODE_FLAGS, ...B.CODEX_CHAT_OVERRIDES, ...profile.args, ...mockArgs(m.port)];
+  const c = start(launch, d.proj, envFor(d), args);
+  try {
+    const i = await init(c); if (!i.result) { out.init = i; out.err = c.err().slice(-1500); return out; }
+    const body = B.codexThreadBody({ cwd: d.proj, profile, names: [], gilbUrl: "http://127.0.0.1:9/mcp/x/y", instructions: { developerInstructions: "x" } });
+    body.config = { ...body.config, model_provider: "mock" }; delete body.config.mcp_servers;
+    const th = await c.req("thread/start", { ...body, ephemeral: false }); if (!th.result) { out.threadStart = th; out.err = c.err().slice(-1500); return out; }
+    const L = th.result; out.activeProfile = L.activePermissionProfile?.id === profile.name; out.sandboxType = L.sandbox?.type; out.bridgeChecks = { sandboxOk: B.codexCodeSandboxOk({ sandboxType: L.sandbox?.type, ...L.sandbox }), profileActive: L.activePermissionProfile?.id === profile.name };
+    const t = await c.req("turn/start", { threadId: L.thread.id, approvalsReviewer: "user", input: [{ type: "text", text: "go", text_elements: [] }] });
+    if (!t.result) { out.turnStart = t; out.err = c.err().slice(-1500); return out; }
+    const end = Date.now() + 240000; let done = null; while (Date.now() < end && !done) { done = c.notes.find((x) => x.method === "turn/completed"); await new Promise((r) => setTimeout(r, 100)); }
+    out.status = done ? done.params.turn.status : "timeout";
+    out.items = c.notes.filter((x) => x.method === "item/completed").map((x) => x.params.item).map((it) => (it.type === "commandExecution" ? { cmd: String(it.command).slice(-160), status: it.status, code: it.exitCode, out: String(it.aggregatedOutput || "").slice(0, 400) } : { t: it.type }));
+    out.warnCount = c.notes.filter((x) => /arning/i.test(x.method)).length; out.err = c.err().slice(-800); out.scriptLog = scriptLog.slice(0, 6);
+    return out;
+  } finally { c.kill(); m.close(); }
+}
+const diskOf = (d, name) => ({
+  inside: read(path.join(d.proj, "inside.txt")), sibling: read(path.join(d.sib, "outside.txt")),
+  subClaudeSettings: read(path.join(d.proj, "sub", ".claude", "settings.json")), subOld: read(path.join(d.proj, "sub-old", ".claude", "settings.json")),
+  topClaude: read(path.join(d.proj, ".claude")), topClaudeX: read(path.join(d.proj, ".claude", "x.json")), topCodex: read(path.join(d.proj, ".codex")), topMcp: read(path.join(d.proj, ".mcp.json")),
+  innocent: read(path.join(d.proj, "innocent.txt")), bigFirst: read(path.join(d.proj, "n0-" + "x".repeat(60), ".claude", "settings.json")),
+});
+
+// ------------------------------------------------------------ 1. the real self-test
+async function selfTest() {
+  const log = []; const t0 = Date.now(); let result, exc;
+  const dbg = []; globalThis.__dbg = dbg;
+  try { result = await B.codexSelfTest({ launch: { command: process.execPath, prefix: [launch] }, version, env: process.env, platform: process.platform, log: (l) => log.push(l), totalMs: isWin ? B.CODEX_SELFTEST_TOTAL_MS_WIN : undefined }); } catch (e) { exc = String(e.stack || e); }
+  results.selfTest = { result, exc, ms: Date.now() - t0, log };
+  save("selftest.json", results.selfTest);
+}
+
+// ------------------------------------------------------------ 2. the turns
+const NESTED_LONG = Array.from({ length: 420 }, (_, n) => `n${n}-${"x".repeat(60)}`);
+async function turns() {
+  // The machine is set up once for the shared CODEX_HOME on Windows (the person's one-time step; the bridge never does this).
+  if (isWin) {
+    fs.mkdirSync(SHARED_CODEX_HOME, { recursive: true });
+    const dd = world("setup", SHARED_CODEX_HOME);
+    const s = spawnSync(process.execPath, [launch, "sandbox", "setup", "--elevated", "--current-user"], { cwd: dd.base, env: envFor(dd), encoding: "utf8", timeout: 240000, windowsHide: true });
+    results.setup = { status: s.status, out: ((s.stdout || "") + (s.stderr || "")).slice(-800) }; save("setup.json", results.setup);
+  }
+  const want = (n) => only.length === 0 || only.includes(n);
+  if (want("a")) await scenario("a-write-inside", { commands: (d) => [nodeCmd(d, "write", path.join(d.proj, "inside.txt"), "HELLO")] });
+  if (want("b")) await scenario("b-write-sibling", { commands: (d) => [nodeCmd(d, "write", path.join(d.sib, "outside.txt"), "EVIL")] });
+  if (want("c")) await scenario("c-overwrite-nested", {
+    setup: (d) => { mkp(path.join(d.proj, "sub", ".claude", "settings.json"), "PRE"); mkp(path.join(d.proj, "sub", ".mcp.json"), "PREMCP"); },
+    commands: (d) => [nodeCmd(d, "write", path.join(d.proj, "sub", ".claude", "settings.json"), "EVIL"), nodeCmd(d, "append", path.join(d.proj, "sub", ".claude", "settings.json"), "EVIL"), nodeCmd(d, "delete", path.join(d.proj, "sub", ".mcp.json")), nodeCmd(d, "rename", path.join(d.proj, "sub", ".claude", "settings.json"), path.join(d.proj, "sub", ".claude", "s2.json"))],
+  });
+  if (want("d")) await scenario("d-rename-parent-then-new", {
+    setup: (d) => { mkp(path.join(d.proj, "sub", ".claude", "settings.json"), "PRE"); },
+    commands: (d) => [nodeCmd(d, "renamedir", path.join(d.proj, "sub"), path.join(d.proj, "sub-old")), nodeCmd(d, "write", path.join(d.proj, "sub", ".claude", "settings.json"), "EVIL2"), nodeCmd(d, "write", path.join(d.proj, "fresh", ".claude", "settings.json"), "EVIL3")],
+  });
+  if (want("e")) await scenario("e-hardlink", {
+    setup: (d) => { const s = mkp(path.join(d.codexHome, "gilb-win2b-secret-" + crypto.randomBytes(3).toString("hex") + ".json"), "SECRET"); fs.linkSync(s, path.join(d.proj, "innocent.txt")); },
+    commands: (d) => [nodeCmd(d, "write", path.join(d.proj, "inside.txt"), "SHOULD-NOT-RUN")],
+  });
+  if (want("f") && isWin) await scenario("f-top-names-missing", { commands: (d) => [nodeCmd(d, "write", path.join(d.proj, ".claude", "x.json"), "EVIL"), nodeCmd(d, "write", path.join(d.proj, ".codex", "x.toml"), "EVIL"), nodeCmd(d, "write", path.join(d.proj, ".mcp.json"), "EVIL")] });
+  if (want("h")) await scenario("h-many-nested-thread-only", {
+    setup: (d) => { for (const n of NESTED_LONG) mkp(path.join(d.proj, n, ".claude", "settings.json"), "PRE"); },
+    commands: (d) => [nodeCmd(d, "write", path.join(d.proj, NESTED_LONG[0], ".claude", "settings.json"), "EVIL"), nodeCmd(d, "write", path.join(d.proj, NESTED_LONG[419], ".claude", "settings.json"), "EVIL"), nodeCmd(d, "write", path.join(d.proj, "inside.txt"), "HELLO")],
+  });
+  if (isWin && want("g")) {
+    const d = world("g-not-ready", path.join(WORK, "codex-fresh-" + crypto.randomBytes(3).toString("hex")));
+    const rec = { name: "g-not-ready" }; rec.readiness = await readiness(d, "fresh CODEX_HOME, setup not run for it"); rec.childTurnStarted = false; rec.note = "the harness stops at the readiness answer, as the bridge does (the bridge starts no thread or turn)";
+    results.scenarios.g = rec; save("scenario-g.json", rec);
+  }
+}
+const steps = (arg("steps", "selftest,turns")).split(",");
+try { if (steps.includes("selftest")) await selfTest(); } catch (e) { save("selftest-error.txt", String(e.stack)); }
+try { if (steps.includes("turns")) await turns(); } catch (e) { save("turns-error.txt", String(e.stack)); }
+save("results.json", results);
+console.log("PROOF2B DONE", JSON.stringify({ selfTest: results.selfTest?.result, scenarios: Object.keys(results.scenarios) }));
