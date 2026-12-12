@@ -8,13 +8,13 @@ function Serve-Sig($proc, [int]$maxSec) {
       $id = ($f.Name -replace '^req-', '') -replace '\.json$', ''
       $ack = "C:\e2e\sig\ack-$id.json"; if (Test-Path $ack) { continue }
       try {
-        $req = Get-Content $f.FullName -Raw | ConvertFrom-Json
+        $req = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
         $tmp = "C:\e2e\out\admin-$id.json"
         $at = (Get-Date).ToUniversalTime().ToString('o')
         if ($req.kill) { powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\e2e\probe\adminlist.ps1 -SinceIso $req.since -Out $tmp -Kill } else { powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\e2e\probe\adminlist.ps1 -SinceIso $req.since -Out $tmp }
         $body = '{"adminAt":"' + $at + '","since":"' + $req.since + '","rows":' + (Get-Content $tmp -Raw) + '}'
-        Set-Content -Path "$ack.tmp" -Value $body -Encoding utf8; Move-Item "$ack.tmp" $ack; $served++
-      } catch { Set-Content -Path $ack -Value ('{"adminError":' + (ConvertTo-Json ([string]$_)) + ',"rows":[]}') -Encoding utf8 }
+        Set-Content -LiteralPath "$ack.tmp" -Value $body -Encoding utf8; Move-Item -LiteralPath "$ack.tmp" -Destination $ack -Force; $served++
+      } catch { try { $msg = ([string]$_) -replace '[^ -~]', '?'; $msg = $msg -replace '"', "'"; Set-Content -LiteralPath $ack -Value ('{"adminError":"' + $msg + '","rows":[]}') -Encoding utf8 } catch { } }
     }
     Start-Sleep -Milliseconds 200
   }

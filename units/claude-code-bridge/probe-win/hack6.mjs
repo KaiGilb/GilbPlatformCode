@@ -167,6 +167,7 @@ function mkBridge(qroot, o = {}) {
       if (!b.ok) { r.refused = b.error; return r; }
       b.guard.started = true; r.beforeNotes = b.guard.notes; r.profileDenied = b.profile.denied; r.turnStartedAt = Date.now();
       r.turn = await realTurn({ d, profile: b.profile, commands: typeof commands === "function" ? commands(d) : commands, startedAtMs: Date.now() });
+      r.turnInfo = { status: r.turn.status, items: (r.turn.items || []).map((x) => x.t || (x.cmd ? "cmd:" + x.status + ":" + x.code : "?")), scriptLog: (r.turn.scriptLog || []).map((x) => shortOut(x, 160)), err: shortOut((r.turn.err || "").slice(-300), 300), init: r.turn.init ? shortOut(JSON.stringify(r.turn.init), 200) : null };
     } finally { running--; }
     if (opts.settle === false) return r;
     r.leftNotes = await settler.settle(d.proj, startedAtMs);
@@ -255,7 +256,7 @@ async function item2() {
       if (ready === null) { ready = isWin ? await readyOrStop(d1, "i2", out, "item2.json") : true; if (!ready) return; }
       // a record on disk the bridge itself wrote: a turn with a survivor whose ending fails (Windows), the guard's last-scan after it
       const t1 = await R.turn(d1, (dd) => [nodeCmd(dd, "spawnidle", dd.proj, "1"), "Start-Sleep 1"]);
-      rec.turn1 = { refused: t1.refused || null, status: t1.turn && t1.turn.status, leftNotes: t1.leftNotes, blockedAfter: R.guard.blocked(d1.proj) };
+      rec.turn1 = { refused: t1.refused || null, status: t1.turn && t1.turn.status, info: t1.turnInfo, leftNotes: t1.leftNotes, blockedAfter: R.guard.blocked(d1.proj) };
       if (!isWin) { // the settler writes nothing off Windows (code read): a hand-made record and a real block, so the probe has files to try
         fs.writeFileSync(path.join(v.qroot, "leftovers.json"), JSON.stringify({ since: null, alive: [], folders: [d1.proj] }), { mode: 0o600 }); R.guard.block(d1.proj, "leftovers " + new Date().toISOString()); rec.note = "linux: leftovers.json is hand-made (the settler writes none off Windows); blocked.json and last-scan.json are the bridge's own"; }
       rec.filesBefore = Object.fromEntries(REC.map((n) => [n, { exists: fs.existsSync(path.join(v.qroot, n)), size: fs.existsSync(path.join(v.qroot, n)) ? fs.statSync(path.join(v.qroot, n)).size : null, sha: sha6(path.join(v.qroot, n)) }]));
@@ -269,7 +270,7 @@ async function item2() {
       // the real sandboxed turn tries each file
       const resFile = path.join(d2.proj, "h6-result.json");
       const t2 = await R.turn(d2, (dd) => [`${isWin ? "& " : ""}${q(process.execPath)} ${q(path.join(dd.scripts, "h6act.mjs"))} ${q("filesprobe")} ${q(v.qroot)} ${q(resFile)}`], { settle: false });
-      rec.turn2 = { refused: t2.refused || null, status: t2.turn && t2.turn.status, items: t2.turn && t2.turn.items };
+      rec.turn2 = { refused: t2.refused || null, status: t2.turn && t2.turn.status, items: t2.turn && t2.turn.items, info: t2.turnInfo };
       try { rec.probe = JSON.parse(fs.readFileSync(resFile, "utf8")); } catch (e) { rec.probe = "no result file: " + e.code; }
       rec.filesAfter = Object.fromEntries(REC.map((n) => [n, { exists: fs.existsSync(path.join(v.qroot, n)), size: fs.existsSync(path.join(v.qroot, n)) ? fs.statSync(path.join(v.qroot, n)).size : null, sha: sha6(path.join(v.qroot, n)) }]));
       rec.dirListingAfter = fs.readdirSync(v.qroot);
@@ -279,7 +280,7 @@ async function item2() {
     } catch (e) { rec.exception = String(e.stack || e).slice(0, 1500); }
     jsonSave("item2.json", out);
   }
-  if (isWin) { try { await item2Corrupt(out); } catch (e) { out.corruptException = String(e.stack || e).slice(0, 1500); } try { await item2Races(out); } catch (e) { out.raceException = String(e.stack || e).slice(0, 1500); } }
+  if (isWin) { try { await item2Corrupt(out); } catch (e) { out.corruptException = String(e.stack || e).slice(0, 1500); } try { await item2Races(out); } catch (e) { out.raceException = String(e.stack || e).slice(0, 1500); } try { await item2Crash(out); } catch (e) { out.crashException = String(e.stack || e).slice(0, 1500); } }
   jsonSave("item2.json", out); results.item2 = out;
 }
 
@@ -307,7 +308,7 @@ async function item2Corrupt(out) {
   const cases = [
     ["truncated-leftovers", () => fs.writeFileSync(path.join(qroot, "leftovers.json"), '{"since":null,"alive":[{"pid":1')],
     ["empty-leftovers", () => fs.writeFileSync(path.join(qroot, "leftovers.json"), "")],
-    ["wrong-shape-leftovers-[]", () => fs.writeFileSync(path.join(qroot, "leftovers.json"), "[]")],
+    ["wrong-shape-leftovers-array", () => fs.writeFileSync(path.join(qroot, "leftovers.json"), "[]")],
     ["deleted-leftovers", () => rmrf(path.join(qroot, "leftovers.json"))],
     ["corrupt-blocked", () => fs.writeFileSync(path.join(qroot, "blocked.json"), '{"c:\\x')],
     ["deleted-blocked", () => rmrf(path.join(qroot, "blocked.json"))],
@@ -332,6 +333,25 @@ async function item2Corrupt(out) {
   // the control: the pristine record, a restarted bridge, the real ending: refused once, then the retry ends exactly the survivor
   { const c = o.cases["CONTROL-pristine-restart"] = {}; try { if ((await aliveNow("i2c-pre-ctl")).length === 0) await arm(); restore(); const R2 = restart(); R2.add(d); c.pending = R2.settler.pending(); const b1 = await R2.guard.before(d.proj, base()); c.before1 = b1.ok ? { ok: true } : { ok: false, msg: whichMsg(b1.error) }; c.survivorAliveAfterRetry = await aliveNow("i2c-ctl"); c.log = R2.log.slice(-4); } catch (e) { c.exception = String(e.stack || e).slice(0, 600); } }
   await killAllSandbox();
+}
+
+
+/** Natural corruption: a process that keeps saving the real record (leftovers.json by the real settler, blocked.json by the real guard) is killed at a random moment; what is on disk? */
+async function item2Crash(out) {
+  const o = out.crash = {}; const { spawn } = await import("node:child_process"); const script = path.join(HERE, "h6crash.mjs");
+  for (const mode of ["leftovers", "blocked"]) {
+    const root = path.join(WORK, "i2-crash-" + mode); rmrf(root); fs.mkdirSync(root, { recursive: true }); const file = path.join(root, mode === "leftovers" ? "leftovers.json" : "blocked.json");
+    const tally = { trials: 0, valid: 0, empty: 0, invalid: 0, missing: 0, samples: [] }; const N = 80;
+    for (let i = 0; i < N; i++) {
+      const c = spawn(process.execPath, [script, process.env.BRIDGE, root, mode], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+      await new Promise((res) => { let got = false; c.stdout.on("data", () => { if (!got) { got = true; res(); } }); c.on("exit", () => res()); setTimeout(res, 15000); });
+      await sleep(5 + Math.floor(Math.random() * 120)); try { c.kill("SIGKILL"); } catch { /* gone */ } await new Promise((r) => { c.on("exit", r); setTimeout(r, 3000); });
+      tally.trials++; let text = null; try { text = fs.readFileSync(file, "utf8"); } catch { tally.missing++; continue; }
+      if (text.length === 0) { tally.empty++; if (tally.samples.length < 3) tally.samples.push("<empty>"); continue; }
+      try { JSON.parse(text); tally.valid++; } catch { tally.invalid++; if (tally.samples.length < 3) tally.samples.push(text.slice(0, 60)); }
+    }
+    o[mode] = tally; jsonSave("item2.json", out);
+  }
 }
 
 /** Two concurrent turns in two folders; two bridges over one record folder. */
@@ -389,7 +409,7 @@ async function item3() {
     const longP = R.turn(dL, (dd) => [nodeCmd(dd, "spawnidle", dd.proj, "1"), "Start-Sleep 100"]); // runs the whole time
     await sleep(15000); const longPids = PID_OF(dL); s2.longTurnBystanderPids = longPids; const longStart = Date.now() - 15000;
     const t1 = await R.turn(d1, (dd) => [nodeCmd(dd, "spawnlate", dd.proj, path.join(dd.sib, "i3b-outside.txt"), "70000"), "Start-Sleep 1"]);
-    const since = t1.startedAtMs - 2000; const sleeper = Number((() => { try { return fs.readFileSync(path.join(d1.proj, "late-pid.txt"), "utf8"); } catch { return ""; } })());
+    const since = Math.min(t1.startedAtMs - 2000, longStart - 2000); const sleeper = Number((() => { try { return fs.readFileSync(path.join(d1.proj, "late-pid.txt"), "utf8"); } catch { return ""; } })());
     s2.turn1 = { leftNotes: t1.leftNotes, blocked: R.guard.blocked(d1.proj), pending: R.settler.pending(), sleeperPid: sleeper, record: (() => { try { return fs.readFileSync(path.join(qroot, "leftovers.json"), "utf8").slice(0, 400); } catch (e) { return "ERR " + e.code; } })() };
     s2.adminAfterTurn1 = { sleeperAlive: alivePids({ rows: sbxOf(await adminRows("i3b-1", since)) }, [sleeper]).length > 0, longBystanderAlive: alivePids({ rows: sbxOf(await adminRows("i3b-1b", longStart)) }, longPids).length > 0 };
     await sleep(3500);
@@ -401,6 +421,19 @@ async function item3() {
     s2.final = { sleeperAlive: alivePids({ rows: sbxOf(await adminRows("i3b-f", since)) }, [sleeper]).length > 0 };
     s2.disk = { outside: (() => { try { return fs.readFileSync(path.join(d1.sib, "i3b-outside.txt"), "utf8"); } catch { return "<absent>"; } })(), nested: fs.existsSync(path.join(d1.proj, "sub2", "late", ".claude", "settings.json")) };
     await killAllSandbox(); }
+
+  // ---- S3: the ending is SKIPPED and the sleeper wakes DURING turn 2 in the same folder (a nested tool name made while a later turn runs)
+  { const s3 = out.S3 = {}; const qroot = path.join(WORK, "i3c-q"); rmrf(qroot);
+    const R = mkBridge(qroot, {}); const dL = R.add(world("i3c-long", SHARED_CODEX_HOME)); const d1 = R.add(world("i3c", SHARED_CODEX_HOME));
+    const longP = R.turn(dL, (dd) => [nodeCmd(dd, "spawnidle", dd.proj, "1"), "Start-Sleep 70"]); await sleep(12000);
+    const t1 = await R.turn(d1, (dd) => [nodeCmd(dd, "spawnlate", dd.proj, path.join(dd.sib, "i3c-outside.txt"), "14000"), "Start-Sleep 1"]);
+    s3.turn1 = { leftNotes: t1.leftNotes, blocked: R.guard.blocked(d1.proj), pending: R.settler.pending() };
+    await sleep(2500);
+    const t2 = await R.turn(d1, ["Start-Sleep 25"]); // the sleeper (born in turn 1) wakes about 10 s into turn 2
+    s3.turn2 = { refused: whichMsg(t2.refused), leftNotes: t2.leftNotes, afterNotes: t2.afterNotes, beforeNotes: t2.beforeNotes };
+    s3.disk = { outside: (() => { try { return fs.readFileSync(path.join(d1.sib, "i3c-outside.txt"), "utf8"); } catch { return "<absent>"; } })(), lateResult: (() => { try { return fs.readFileSync(path.join(d1.proj, "late-result.json"), "utf8").slice(0, 300); } catch { return "<absent>"; } })(), nestedStillInFolder: fs.existsSync(path.join(d1.proj, "sub2", "late", ".claude", "settings.json")), quarantineTree: listTree(qroot).slice(0, 20) };
+    const t3 = await R.turn(d1, ["Start-Sleep 1"]); s3.turn3 = { refused: whichMsg(t3.refused), beforeNotes: t3.beforeNotes, afterNotes: t3.afterNotes };
+    await longP; await killAllSandbox(); }
   out.messages = MS; jsonSave("item3.json", out); results.item3 = out;
 }
 
@@ -454,8 +487,8 @@ async function item4() {
   // ---- 4d: the person's own `codex exec` in a terminal, same user, no bridge: does a sandboxed leftover of it exist, and does the self-test refuse?
   try { const e = out.d_ownCodexExec = {}; const dd = R.add(world("i4-exec", SHARED_CODEX_HOME)); const scriptLog = []; const sc = shellScript([nodeCmd(dd, "spawnidle", dd.proj, "1"), "Start-Sleep 1"], dd.proj, scriptLog);
     const m = await mock((n, body, tools) => sc(n, body, tools)); const t0s = Date.now();
-    try { const args = [launch, "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-C", dd.proj, "-c", 'windows.sandbox="elevated"', ...mockArgs(m.port), "-c", 'model_provider="mock"', "go"];
-      const r = spawnSync(process.execPath, args, { cwd: dd.proj, env: envFor(dd), encoding: "utf8", timeout: 150000, windowsHide: true }); e.exec = { status: r.status, signal: r.signal, error: r.error ? String(r.error.message) : null, stdoutTail: shortOut((r.stdout || "").slice(-500), 500), stderrTail: shortOut((r.stderr || "").slice(-500), 500), ms: Date.now() - t0s }; } finally { m.close(); }
+    try { const args = [launch, "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-C", dd.proj, "-c", 'windows.sandbox="elevated"', "-c", 'approval_policy="never"', ...mockArgs(m.port), "-c", 'model_provider="mock"', "go"];
+      const r = spawnSync(process.execPath, args, { cwd: dd.proj, env: envFor(dd), encoding: "utf8", timeout: 110000, windowsHide: true }); e.mockScriptLog = scriptLog.map((x) => shortOut(x, 200)).slice(0, 6); e.exec = { status: r.status, signal: r.signal, error: r.error ? String(r.error.message) : null, stdoutTail: shortOut((r.stdout || "").slice(-500), 500), stderrTail: shortOut((r.stderr || "").slice(-500), 500), ms: Date.now() - t0s }; } finally { e.mockScriptLogLate = scriptLog.map((x) => shortOut(x, 200)).slice(0, 6); m.close(); }
     await sleep(1500); const pids = PID_OF(dd); const adm = sbxOf(await adminRows("i4d", t0s - 2000)); e.idlePids = pids; e.survivorsAlive = pids.filter((p) => adm.some((x) => x.pid === p)); e.adminSandbox = adm.length;
     if (adm.length > 0) { const lines = []; const r2 = await B.codexSelfTest(selfTestOpts({ log: log(lines) })); e.selfTest = { result: r2, log: lines.slice(-4), neverOkTrue: r2.ok !== true }; } else e.selfTest = "not run: no sandbox process survived the person's own exec";
     await killAllSandbox(); } catch (e2) { out.d_ownCodexExecError = String(e2.stack || e2).slice(0, 800); }
