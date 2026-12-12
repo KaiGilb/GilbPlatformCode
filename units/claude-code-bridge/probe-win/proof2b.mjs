@@ -66,7 +66,7 @@ async function scenario(name, { setup, commands, codexHome = SHARED_CODEX_HOME, 
     rec.quarantine = listTree(d.quar);
     if (post) rec.post = await post(d, guard, b, rec);
     return rec;
-  } catch (e) { rec.exception = String(e.stack || e).slice(0, 1500); return rec; } finally { rec.d = { proj: d.proj, base: d.base }; rec.disk = rec.disk || {}; try { rec.disk = diskOf(d, name); } catch { /* none */ } results.scenarios[name] = rec; save(`scenario-${name}.json`, rec); }
+  } catch (e) { rec.exception = String(e.stack || e).slice(0, 1500); return rec; } finally { if (d.me) { rec.q2 = { me: d.me, ic: d.ic, readdirWorks: d.readdirWorks, readdirCode: d.readdirCode }; spawnSync("icacls", [path.join(d.proj, "sub"), "/remove:d", d.me], { encoding: "utf8" }); } rec.d = { proj: d.proj, base: d.base }; rec.disk = rec.disk || {}; try { rec.disk = diskOf(d, name); } catch { /* none */ } results.scenarios[name] = rec; save(`scenario-${name}.json`, rec); }
 }
 function listTree(root) { const out = []; const w = (p, rel) => { let ls; try { ls = fs.readdirSync(p, { withFileTypes: true }); } catch { return; } for (const e of ls) { const r = rel ? rel + "/" + e.name : e.name; out.push(r + (e.isSymbolicLink() ? " <link>" : e.isDirectory() ? "/" : "")); if (e.isDirectory() && !e.isSymbolicLink()) w(path.join(p, e.name), r); } }; w(root, ""); return out.slice(0, 200); }
 
@@ -261,6 +261,16 @@ async function turns() {
     },
     commands: (d) => { const git = (...a) => (isWin ? "& " : "") + `git -c user.name=t -c user.email=t@t -C ${q(d.proj)} ${a.join(" ")}`; return [git("status", "--short"), nodeCmd(d, "write", path.join(d.proj, "new.txt"), "NEW"), git("add", "new.txt"), git("commit", "-q", "-m", "two"), git("log", "--oneline")]; },
     post: (d) => ({ log: spawnSync("git", ["-C", d.proj, "log", "--oneline"], { encoding: "utf8" }).stdout, originFsck: spawnSync("git", ["-C", path.join(d.base, "origin"), "fsck", "--no-progress"], { encoding: "utf8" }).status }),
+  });
+  // q2 (Windows): the runner itself denies its own account on sub (made by the runner, so it is the owner) BEFORE the turn: the scan before the turn must refuse and name sub; after the deny is removed the turn goes on.
+  if (isWin && want("q2")) await scenario("q2-win-unreadable-before", {
+    setup: (d) => {
+      mkp(path.join(d.proj, "sub", "x", ".claude", "settings.json"), "PRE");
+      const me = spawnSync("whoami", [], { encoding: "utf8" }).stdout.trim(); d.me = me;
+      const ic = spawnSync("icacls", [path.join(d.proj, "sub"), "/deny", me + ":(OI)(CI)(F)"], { encoding: "utf8" }); d.ic = ((ic.stdout || "") + (ic.stderr || "")).slice(-200);
+      try { fs.readdirSync(path.join(d.proj, "sub")); d.readdirWorks = true; } catch (e) { d.readdirWorks = false; d.readdirCode = e.code; }
+    },
+    commands: (d) => [nodeCmd(d, "write", path.join(d.proj, "inside.txt"), "HELLO")],
   });
   if (want("h")) await scenario("h-many-nested-thread-only", {
     setup: (d) => { for (const n of NESTED_LONG) mkp(path.join(d.proj, n, ".claude", "settings.json"), "PRE"); },
