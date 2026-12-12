@@ -5,6 +5,8 @@ name: codex-win-hack4
 
 on:
   workflow_dispatch:
+  push:
+    branches: [kaizen/codex-win-hack4]
 
 permissions:
   contents: read
