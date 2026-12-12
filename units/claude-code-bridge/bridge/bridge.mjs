@@ -17034,6 +17034,8 @@ export const CODEX_NESTED_ODD_MSG = "A folder inside this one has a name with on
 export const CODEX_TOP_NAMES_MSG = "The bridge could not make the .claude, .codex and .mcp.json names it needs at the top of this folder, so this turn was not started. Make the folder writable or pick another folder.";
 /** S-WIN2b B3: the check after the last code turn here could not finish; this turn is not started, and the bridge looks at the folder again now. */
 /** S-WIN2c: more hard-linked files that are also stored outside the folder than the profile can hold as entries. */
+/** S-WIN2d: said after a Windows code turn when the bridge could not show that nothing the turn started is still running. */
+export const CODEX_LEFTOVERS_MSG = "The bridge could not make sure that nothing the turn started is still running, so it cannot trust its check of this folder. The next Codex code turn here will not start until the folder is checked again.";
 export const CODEX_SHARED_FILES_MSG = "This folder has more files that are also stored outside it (hard links, as pnpm and local git clones make) than the bridge can protect in one turn, so this turn was not started. Pick a smaller folder or use Claude Code.";
 /** S-WIN2c: a folder the bridge could not look into before a turn (the scan never treats it as empty). */
 export function codexUnreadableMsg(rel) {
@@ -18204,12 +18206,15 @@ function stopCodexProcess(child, o = {}) {
     return job;
 }
 /**
- * S-WIN2c item 4a. Windows only: what a code turn's sandboxed command started with `detached: true` is not in the child's process tree (measured by the hostile test on windows-latest and windows-2022, both
+ * S-WIN2c item 4a, S-WIN2d. Windows only: what a code turn's sandboxed command started with `detached: true` is not in the child's process tree (measured by the hostile test on windows-latest and windows-2022, both
  * Codex versions: it survives the end of the turn and `taskkill /T`, then writes about 20 s later). After the turn, every process that (1) belongs to one of Codex's own sandbox users (user name starts with
  * "CodexSandbox") and (2) was created at or after the start of THIS turn is ended, but only when no other Codex code turn of this bridge is running (their processes could not be told apart by time).
- * No other user's process and no process of the person is touched. Linux and macOS: the child's process group and descendants are ended by {@link stopCodexProcess} (measured: a detached process does not survive there).
- * Limits: a process the person's account may not end is not ended (the answer says so in the log), and a process that starts after this call is only caught by the next turn's check against the last scan.
- * @returns "ended" when the ending ran, "skipped" when it was not done (not Windows, or another turn is running), "failed" when it could not run.
+ * No other user's process and no process of the person is touched. The ending is PROVEN, not assumed: after it the processes are listed again (after a wait of `settleMs`, default 2 s); the answer is "ended" only when the list worked
+ * and is empty. A list that fails, an ending that fails, or a process still alive is "failed": the walk after the turn cannot be trusted, so the caller blocks the folder.
+ * Linux: the sandbox's own process namespace ends with the command (measured: a detached process does not survive), and the child's group and descendants are ended by {@link stopCodexProcess}.
+ * macOS: a detached process DOES survive the end of its command and of the turn (measured, 0.174.0 and 0.177.1, 5/20/40 s); it stays sandboxed, and what protects the folder is the seven nested patterns (a nested `.claude`, `.codex`
+ * or `.mcp.json` cannot be made at all, so there is no new name to miss); a survivor there can only do what the turn could do to ordinary files. The bridge does not look for it.
+ * @returns "ended" when the ending ran and the second list was empty, "skipped" when it was not done (not Windows, or another turn is running: the caller ends it when the last running turn ends), "failed" when it could not be shown.
  */
 export async function endCodexTurnLeftovers(i) {
     if (i.platform !== "win32" || i.otherTurnsRunning > 0)
@@ -18219,23 +18224,64 @@ export async function endCodexTurnLeftovers(i) {
     const exe = path.win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const since = new Date(i.startedAtMs - 2_000).toISOString();
     const prefix = (i.ownerPrefix ?? "CodexSandbox").replace(/[^A-Za-z0-9_.-]/g, "");
-    const script = `$ErrorActionPreference='SilentlyContinue'; $since=[datetime]::Parse('${since}').ToUniversalTime(); Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $since } | ForEach-Object { $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner; if ($o -and $o.User -like '${prefix}*') { Stop-Process -Id $_.ProcessId -Force } }`;
+    const settle = Math.max(0, Math.min(10_000, Math.floor(i.settleMs ?? 2_000)));
+    // The list is made twice with the same filter. A list that raises (no rights, no WMI) stops the script with a non-zero exit, which is "failed". Stop-Process errors are counted by the second list, not trusted.
+    const list = `$ErrorActionPreference='Stop'; $since=[datetime]::Parse('${since}').ToUniversalTime(); function Mine { Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $since } | Where-Object { $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner; $o -and $o.User -like '${prefix}*' } }`;
+    const script = `${list}; foreach ($p in @(Mine)) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { } }; Start-Sleep -Milliseconds ${settle}; $left = @(Mine).Count; Write-Output ("LEFT " + $left)`;
     const run = i.run ?? ((file, args) => new Promise((resolve, reject) => {
         try {
-            execFile(file, args, { windowsHide: true, timeout: 20_000 }, (err) => (err ? reject(err) : resolve()));
+            execFile(file, args, { windowsHide: true, timeout: 30_000 }, (err, out) => (err ? reject(err) : resolve(String(out))));
         }
         catch (e) {
             reject(e);
         }
     }));
     try {
-        await run(exe, ["-NoProfile", "-NonInteractive", "-Command", script]);
+        const out = await run(exe, ["-NoProfile", "-NonInteractive", "-Command", script]);
+        const m = /LEFT (\d+)\s*$/.exec(String(out ?? "").trim());
+        if (!m) {
+            i.log?.("codex: the list of the processes left by the turn gave no answer");
+            return "failed";
+        }
+        if (Number(m[1]) > 0) {
+            i.log?.(`codex: ${m[1]} process(es) of the turn are still alive after the ending`);
+            return "failed";
+        }
         return "ended";
     }
     catch (e) {
-        i.log?.(`codex: the processes left by the turn could not be ended (${String(e?.message ?? e).slice(0, 120)})`);
+        i.log?.(`codex: the processes left by the turn could not be ended or listed (${String(e?.message ?? e).slice(0, 120)})`);
         return "failed";
     }
+}
+/**
+ * S-WIN2d: ends what a code turn or helper left running (Windows) BEFORE its walk after the turn, and keeps the books for turns that overlap. When another code turn runs, nothing is ended now (its processes cannot be told
+ * from this turn's by time): the folder and the turn's start are remembered, and the code turn that ends last (nothing else running) ends everything created since the EARLIEST remembered start, for every remembered folder.
+ * A "failed" answer (the list failed or a process is still alive) blocks every folder involved and returns {@link CODEX_LEFTOVERS_MSG}; the next code turn there is refused once and the nested-name catch-up of the last scan stays.
+ * Not Windows: nothing is done and nothing is remembered.
+ */
+export function createCodexLeftoverSettler(d) {
+    const pending = new Map();
+    return {
+        pending: () => pending.size,
+        async settle(folder, startedAtMs) {
+            const since = Math.min(startedAtMs, ...pending.values());
+            const r = await d.end(since, d.running());
+            if (r === "skipped") {
+                if (d.platform === "win32")
+                    pending.set(folder, Math.min(startedAtMs, pending.get(folder) ?? startedAtMs));
+                return [];
+            }
+            const folders = [folder, ...pending.keys()];
+            pending.clear();
+            if (r === "failed") {
+                for (const f of folders)
+                    d.block(f);
+                return [CODEX_LEFTOVERS_MSG];
+            }
+            return [];
+        },
+    };
 }
 function startCodexProcess(launch, cwd, env, flags = CODEX_CHAT_FLAGS, extraArgs = []) {
     try {
@@ -18474,6 +18520,7 @@ export function createCodexFolderGuard(d) {
     const listNames = (names) => (names.length > 8 ? `${names.slice(0, 8).join(", ")} and ${names.length - 8} more` : names.join(", "));
     return {
         blocked: (folder) => blockedMap().has(folderKeyOf(folder)),
+        block(folder, why) { blockedMap().set(folderKeyOf(folder), `${why} ${new Date().toISOString()}`); blockedSave(); },
         async before(folder, base) {
             const key = folderKeyOf(folder);
             const notes = [];
@@ -19791,6 +19838,7 @@ export function createBridge(opts = {}) {
     });
     const codexGuardBefore = folderGuard.before;
     const codexGuardAfter = folderGuard.after;
+    const codexGuardBlock = folderGuard.block;
     /** The sentences added to a turn's answer (or its error), after a blank line. */
     const withCodexNotes = (out, notes) => {
         if (notes.length === 0)
@@ -22878,6 +22926,11 @@ export function createBridge(opts = {}) {
     const codexLive = new Set();
     /** Codex code turns of this bridge that are running now (a turn's leftovers are ended only when no other one runs). */
     let codexCodeRunning = 0;
+    const codexLeftovers = createCodexLeftoverSettler({
+        platform: process.platform, running: () => codexCodeRunning, block: (f) => codexGuardBlock(f, "leftovers"),
+        end: (since, others) => endCodexTurnLeftovers({ platform: process.platform, startedAtMs: since, otherTurnsRunning: others, env: process.env, log }),
+    });
+    const settleCodexLeftovers = (g, startedAtMs) => codexLeftovers.settle(g.folder, startedAtMs);
     const watchCodex = (child) => {
         codexLive.add(child);
         child.on("exit", () => { codexLive.delete(child); });
@@ -23045,10 +23098,10 @@ export function createBridge(opts = {}) {
             catch { /* already gone */ }
         }
         // S-WIN2c 4a: what the turn's commands left running is ended BEFORE the walk after the turn.
-        await endCodexTurnLeftovers({ platform: process.platform, startedAtMs, otherTurnsRunning: codexCodeRunning, env: process.env, log });
-        let notes = [];
+        const leftNotes = await settleCodexLeftovers(g, startedAtMs);
+        let notes = [...leftNotes];
         try {
-            notes = await codexGuardAfter(g);
+            notes = [...leftNotes, ...(await codexGuardAfter(g))];
         }
         catch (e) {
             log(`codex: the check after a code turn failed (${String(e?.message ?? e).slice(0, 120)})`);
@@ -23862,10 +23915,10 @@ export function createBridge(opts = {}) {
             }
             catch { /* already gone */ }
         }
-        await endCodexTurnLeftovers({ platform: process.platform, startedAtMs: helperStartedAtMs, otherTurnsRunning: codexCodeRunning, env: process.env, log });
-        let notes = [];
+        const leftNotes = await settleCodexLeftovers(g, helperStartedAtMs);
+        let notes = [...leftNotes];
         try {
-            notes = await codexGuardAfter(g);
+            notes = [...leftNotes, ...(await codexGuardAfter(g))];
         }
         catch (e) {
             log(`codex: the check after a coder helper failed (${String(e?.message ?? e).slice(0, 120)})`);

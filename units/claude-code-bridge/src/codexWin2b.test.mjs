@@ -40,6 +40,8 @@ import {
   createBridge,
   createCodexFolderGuard,
   endCodexTurnLeftovers,
+  createCodexLeftoverSettler,
+  CODEX_LEFTOVERS_MSG,
   ensureCodexTopNames,
   quarantineNewToolNames,
   resetCodexSelfTestCache,
@@ -666,7 +668,8 @@ async function turn(extra) {
   return { status: 200, events, message: events.find((e) => e[0] === "message")?.[1], error: events.find((e) => e[0] === "error")?.[1] };
 }
 const settle = async () => { for (let i = 0; i < 400 && rows().some((x) => x.event === "boot" && alive(x.pid)); i++) await delay(25); };
-const code = async (extra = {}) => { await settle(); return turn({ engine: "codex", mode: "code", prompt: "write it", ...extra }); };
+// The answer of a turn can reach the test a moment before the bridge frees the code-turn slot (the walk after the turn runs in between): a 429 CodeTurnRunning is waited out, not an answer.
+const code = async (extra = {}) => { await settle(); let r; for (let i = 0; i < 60; i++) { r = await turn({ engine: "codex", mode: "code", prompt: "write it", ...extra }); if (r?.status !== 429 || r?.json?.code !== "CodeTurnRunning") break; await delay(100); } return r; };
 /** The thread/start's profile table (the filesystem entries the turn was given). */
 const threadFs = () => { const st = rpcs("thread/start").at(-1); const perms = st?.params?.config?.permissions ?? {}; return Object.values(perms)[0]?.filesystem ?? null; };
 
@@ -904,9 +907,9 @@ describe("S-WIN2b: the README and the release note say what is true", () => {
 
 // ---------------------------------------------------------------- S-WIN2c 4: what the turn left running
 describe("S-WIN2c 4: leftovers of a turn", () => {
-  it("4a: only on Windows, only when no other code turn runs; it asks PowerShell for the sandbox users' processes created since this turn started, and never another user's", async () => {
+  it("4a: only on Windows, only when no other code turn runs; it ends the sandbox users' processes created since this turn started, lists them again after a wait, and never touches another user's", async () => {
     const calls = [];
-    const run = async (file, args) => { calls.push([file, args]); };
+    const run = async (file, args) => { calls.push([file, args]); return "LEFT 0\r\n"; };
     expect(await endCodexTurnLeftovers({ platform: "linux", startedAtMs: Date.now(), otherTurnsRunning: 0, run })).toBe("skipped");
     expect(await endCodexTurnLeftovers({ platform: "darwin", startedAtMs: Date.now(), otherTurnsRunning: 0, run })).toBe("skipped");
     expect(await endCodexTurnLeftovers({ platform: "win32", startedAtMs: Date.now(), otherTurnsRunning: 1, run })).toBe("skipped");
@@ -919,13 +922,57 @@ describe("S-WIN2c 4: leftovers of a turn", () => {
     expect(script).toContain("2026-12-12T09:59:58.000Z"); // two seconds before the turn started
     expect(script).toContain("-like 'CodexSandbox*'");
     expect(script).toContain("Stop-Process -Id");
-    expect(script).not.toMatch(/taskkill|\/IM/);
+    expect(script).toContain("Start-Sleep -Milliseconds 2000"); // the settle wait
+    expect(script).toMatch(/Write-Output \("LEFT "/);
+    expect(script).not.toMatch(/SilentlyContinue|taskkill/);
+    // the second list is the same filter as the first
+    expect(script.match(/Mine/g).length).toBeGreaterThanOrEqual(3);
   });
-  it("4a: a runner that fails gives 'failed' and a log line, never a throw", async () => {
+  it("4a: 'failed' unless the second list worked and is empty: a process still alive, no answer, a list that raises, a runner that throws", async () => {
     const log = [];
-    const r = await endCodexTurnLeftovers({ platform: "win32", startedAtMs: 1, otherTurnsRunning: 0, run: async () => { throw new Error("denied"); }, log: (l) => log.push(l) });
-    expect(r).toBe("failed");
-    expect(log.join(" ")).toContain("could not be ended");
+    const go = (run) => endCodexTurnLeftovers({ platform: "win32", startedAtMs: 1, otherTurnsRunning: 0, run, log: (l) => log.push(l) });
+    expect(await go(async () => "LEFT 1")).toBe("failed");
+    expect(await go(async () => "LEFT 12\n")).toBe("failed");
+    expect(await go(async () => "")).toBe("failed");
+    expect(await go(async () => "garbage")).toBe("failed");
+    expect(await go(async () => { throw new Error("denied"); })).toBe("failed");
+    expect(await go(async () => "LEFT 0")).toBe("ended");
+    expect(log.join(" ")).toContain("still alive");
+    expect(log.join(" ")).toContain("could not be ended or listed");
+  });
+  it("4a: the settler: a failed ending blocks the folder and says so; an overlapping turn is remembered and the last one ends them all (and blocks all when that fails)", async () => {
+    const blocked = []; const ends = []; let running = 0; let answer = "ended";
+    const st = createCodexLeftoverSettler({ platform: "win32", running: () => running, block: (f) => blocked.push(f), end: async (since, others) => { ends.push([since, others]); return others > 0 ? "skipped" : answer; } });
+    expect(await st.settle("/a", 100)).toEqual([]);
+    expect(ends).toEqual([[100, 0]]); expect(blocked).toEqual([]);
+    answer = "failed";
+    expect(await st.settle("/a", 200)).toEqual([CODEX_LEFTOVERS_MSG]);
+    expect(blocked).toEqual(["/a"]);
+    // two overlapping turns: B ends first (A still running), A ends last
+    blocked.length = 0; ends.length = 0; running = 1;
+    expect(await st.settle("/b", 500)).toEqual([]); // skipped: remembered
+    expect(st.pending()).toBe(1); expect(blocked).toEqual([]);
+    running = 0;
+    expect(await st.settle("/a", 300)).toEqual([CODEX_LEFTOVERS_MSG]); // A ends last: since = the earliest start (300), failed: both blocked
+    expect(ends.at(-1)).toEqual([300, 0]);
+    expect(blocked.sort()).toEqual(["/a", "/b"]); expect(st.pending()).toBe(0);
+    // the ending of the earliest start covers the earlier remembered turn
+    answer = "ended"; running = 1; await st.settle("/c", 50); running = 0; ends.length = 0; blocked.length = 0;
+    expect(await st.settle("/d", 400)).toEqual([]); expect(ends).toEqual([[50, 0]]); expect(blocked).toEqual([]);
+    // not Windows: nothing remembered
+    const other = createCodexLeftoverSettler({ platform: "linux", running: () => 1, block: () => {}, end: async () => "skipped" });
+    expect(await other.settle("/x", 1)).toEqual([]); expect(other.pending()).toBe(0);
+  });
+  itNoWin("4a: guard.block marks the folder like a walk that could not finish: the next turn there is refused once, then runs", async () => {
+    const d = tmpDir("blk"); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
+    const g = createCodexFolderGuard({ platform: "linux", quarantineRoot: path.join(d, "q"), log: () => {}, profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }) });
+    const base = codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")] });
+    g.block(folder, "leftovers");
+    expect(g.blocked(folder)).toBe(true);
+    expect(await g.before(folder, base)).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    expect((await g.before(folder, base)).ok).toBe(true);
+    expect(CODEX_LEFTOVERS_MSG).toBe("The bridge could not make sure that nothing the turn started is still running, so it cannot trust its check of this folder. The next Codex code turn here will not start until the folder is checked again.");
+    await removeTestDir(d);
   });
   itNoWin("4b: a nested tool name that appears between two turns is moved out by the next turn's scan and the person is told; a restarted guard remembers; a name that was there is kept", async () => {
     const d = tmpDir("last"); const folder = path.join(d, "proj"); const q = path.join(d, "q");
