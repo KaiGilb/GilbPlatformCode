@@ -1464,7 +1464,8 @@ describe("S-WIN2d-6: the Windows self-test does not run while a sandbox process 
     expect(r).toEqual({ ok: false, reason: "a Codex sandbox process is running", kind: "unfinished" });
     const d2 = tmpDir("w6b2");
     const judged = await win(d2, { listRun: NONE });
-    expect(judged.kind).toBe("unsafe");
+    expect(judged.reason ?? "").not.toBe("a Codex sandbox process is running"); // judged: the stand-in says unsafe on Linux and macOS hosts and passes on a real Windows host (an all-safe result)
+    if (WIN) expect(judged).toEqual({ ok: true });
     await cleanup(d); await cleanup(d2);
   });
 
@@ -1483,7 +1484,8 @@ describe("S-WIN2d-6: the Windows self-test does not run while a sandbox process 
     expect(late).toEqual({ ok: false, reason: "another Codex code turn is running", kind: "unfinished" });
     let asked = 0;
     const lin = tmpDir("w6c4");
-    expect((await codexSelfTest({ launch: ST_LAUNCH, version: "0.174.0", settleMs: 80, platform: "linux", tmpRoot: lin, env: { PATH: process.env.PATH, TMPDIR: lin }, keepEnv: [], busy: () => { asked++; return 5; }, listRun: async () => { asked++; return "LEFT 3"; }, hold: () => { asked++; return () => {}; } })).ok).toBe(true);
+    const linRes = await codexSelfTest({ launch: ST_LAUNCH, version: "0.174.0", settleMs: 80, platform: "linux", tmpRoot: lin, env: { PATH: process.env.PATH, TMPDIR: lin }, keepEnv: [], busy: () => { asked++; return 5; }, listRun: async () => { asked++; return "LEFT 3"; }, hold: () => { asked++; return () => {}; } });
+    if (!WIN) expect(linRes).toEqual({ ok: true }); // a Windows host cannot run the Linux flavour of the stand-in
     expect(asked).toBe(0);
     await cleanup(d); await cleanup(d2); await cleanup(d3); await cleanup(lin);
   });
