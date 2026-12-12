@@ -995,3 +995,43 @@ describe("S-WIN2c 4: leftovers of a turn", () => {
     await removeTestDir(d);
   });
 });
+
+describe("S-WIN2d: each reason the walk after a turn could not finish has its own sentence", () => {
+  const mk = (d, scan) => createCodexFolderGuard({ platform: "linux", quarantineRoot: path.join(d, "q"), log: () => {}, scan, profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }) });
+  const baseOf = (d, folder) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")] });
+  const run = async (name, act, scan = {}, expectIn, cleanup = () => {}) => {
+    const d = tmpDir(name); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
+    const caps = { ...scan }; const g = mk(d, caps);
+    const b = await g.before(folder, baseOf(d, folder)); expect(b.ok).toBe(true); b.guard.started = true;
+    act(folder, caps);
+    const notes = await g.after(b.guard);
+    expect(g.blocked(folder)).toBe(true);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain(expectIn);
+    expect(notes[0]).not.toMatch(name === "toomany" ? /NEVER/ : /too many files/);
+    expect(notes[0]).toContain("the next Codex code turn here will not start until the check can finish");
+    cleanup(folder); await removeTestDir(d);
+  };
+  // macOS and Windows refuse a name that is not text; Linux keeps the bytes.
+  (process.platform === "linux" ? it : it.skip)("a name that is not text next to a tool file: its own sentence, not 'too many files'", async () => {
+    await run("odd", (folder) => { const bad = Buffer.concat([Buffer.from(path.join(folder, "bad")), Buffer.from([0xff, 0xfe])]); fs.mkdirSync(bad); fs.mkdirSync(Buffer.concat([bad, Buffer.from("/.claude")])); }, {}, "not text");
+  });
+  itNoWin("an unreadable folder: the sentence names its path", async () => {
+    await run("unr", (folder) => { const sub = path.join(folder, "sub"); put(path.join(sub, "f.txt")); fs.chmodSync(sub, 0); }, {}, "it could not look inside \"sub\"", (folder) => fs.chmodSync(path.join(folder, "sub"), 0o755));
+  });
+  it("too many entries: the sentence says so (entry limit lowered after the first walk)", async () => {
+    const d = tmpDir("ent"); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
+    const caps = {}; const g = mk(d, caps); const b = await g.before(folder, baseOf(d, folder)); b.guard.started = true;
+    for (let n = 0; n < 30; n++) put(path.join(folder, `f${n}.txt`)); caps.maxEntries = 10;
+    expect((await g.after(b.guard))[0]).toContain("there are too many files");
+    await removeTestDir(d);
+  });
+  it("out of time: the sentence says so", async () => {
+    const d = tmpDir("tim"); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
+    const caps = {}; const g = mk(d, caps); const b = await g.before(folder, baseOf(d, folder)); b.guard.started = true;
+    for (let n = 0; n < 30; n++) put(path.join(folder, `d${n}`, "f.txt")); let t = 0; caps.now = () => (t += 10_000); caps.maxMs = 15_000;
+    const n = (await g.after(b.guard))[0];
+    expect(n).toContain("it ran out of time"); expect(n).not.toContain("too many files");
+    await removeTestDir(d);
+  });
+});

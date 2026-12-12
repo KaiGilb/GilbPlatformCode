@@ -18585,7 +18585,11 @@ export function createCodexFolderGuard(d) {
                 blockedMap().set(key, `${r.kind} ${new Date().toISOString()}`);
                 blockedSave();
                 d.log(`codex: the scan of the folder after a code turn could not finish (${r.kind})`);
-                const why = r.kind === "unreadable" ? `it could not look inside ${r.rel === undefined || r.rel === "" ? "the folder" : JSON.stringify(r.rel)}` : r.kind === "time" ? "it ran out of time" : "there are too many files";
+                // S-WIN2d: each kind that stopped the walk has its own plain sentence (one used to say "too many files" for all but two).
+                const why = r.kind === "unreadable" ? `it could not look inside ${r.rel === undefined || r.rel === "" ? "the folder" : JSON.stringify(r.rel)}`
+                    : r.kind === "time" ? "it ran out of time"
+                        : r.kind === "odd" ? "a folder in it has a name that is not text, or has one of [ ] { } * ? \\ \" in it, next to a tool file"
+                            : "there are too many files";
                 return [`The bridge could not finish checking this folder for new tool files after the turn (${why}), so the next Codex code turn here will not start until the check can finish.`];
             }
             if (r.failed.length === 0)
