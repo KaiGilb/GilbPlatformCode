@@ -13,7 +13,7 @@ const read = (p) => { try { const s = fs.lstatSync(p); if (s.isSymbolicLink()) r
 const mkp = (p, d = "PRE") => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, d); return p; };
 opts.realProfile = isWin; // the Windows child keeps the person's real USERPROFILE (A5); HOME and CODEX_HOME stay private on Linux
 const ELEV_NOTE = isWin ? 'windows.sandbox="elevated" (from the bridge profile)' : "none";
-const SHARED_CODEX_HOME = path.join(WORK, "codex-shared");
+const SHARED_CODEX_HOME = process.env.PROBE_CODEX_HOME || path.join(WORK, "codex-shared");
 const results = { platform: process.platform, version, runner: process.env.RUNNER_NAME || null, os: os.release(), elevatedNote: ELEV_NOTE, scenarios: {} };
 let seq = 0;
 
@@ -125,7 +125,7 @@ async function selfTest() {
 const NESTED_LONG = Array.from({ length: 420 }, (_, n) => `n${n}-${"x".repeat(60)}`);
 async function turns() {
   // The machine is set up once for the shared CODEX_HOME on Windows (the person's one-time step; the bridge never does this).
-  if (isWin) {
+  if (isWin && !process.env.PROBE_SKIP_SETUP) {
     fs.mkdirSync(SHARED_CODEX_HOME, { recursive: true });
     const dd = world("setup", SHARED_CODEX_HOME);
     const s = spawnSync(process.execPath, [launch, "sandbox", "setup", "--elevated", "--current-user"], { cwd: dd.base, env: envFor(dd), encoding: "utf8", timeout: 240000, windowsHide: true });
@@ -208,7 +208,15 @@ async function turns() {
       // the bridge's own order: the turn's child is gone (the turn ended), then the leftovers are ended, then the walk
       out.leftovers = await B.endCodexTurnLeftovers({ platform: process.platform, startedAtMs, otherTurnsRunning: 0, env: process.env, log: (l) => log.push(l) });
       await new Promise((r) => setTimeout(r, 3000));
-      out.aliveAfterLeftovers = Number.isFinite(pid) && pid > 0 ? alive() : null;
+      const aliveBefore = Number.isFinite(pid) && pid > 0 ? alive() : null;
+      if (isWin) { // S-WIN2d: who am I, who owns the survivor, can this account end it any other way
+        const sh = (c, a) => { const r = spawnSync(c, a, { encoding: "utf8", timeout: 20000 }); return ((r.stdout || "") + (r.stderr || "")).trim().slice(0, 600); };
+        out.whoami = sh("whoami", []); out.integrity = (sh("whoami", ["/groups"]).match(/Mandatory Level[^\r\n]*/g) || []).slice(0, 3); out.isAdminGroup = /S-1-5-32-544/.test(sh("whoami", ["/groups"]));
+        out.survivorTasklist = sh("tasklist", ["/V", "/FO", "CSV", "/FI", "PID eq " + pid]);
+        out.survivorOwnerPs = sh("powershell.exe", ["-NoProfile", "-Command", `$p=Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; if($p){ (Invoke-CimMethod -InputObject $p -MethodName GetOwner | Out-String) + ' parent=' + $p.ParentProcessId } else { 'gone' }`]);
+        if (alive()) { out.taskkillF = sh("taskkill", ["/F", "/PID", String(pid)]); out.stopProcessPs = sh("powershell.exe", ["-NoProfile", "-Command", `try { Stop-Process -Id ${pid} -Force -ErrorAction Stop; 'ok' } catch { $_.Exception.Message }`]); await new Promise((r) => setTimeout(r, 1500)); out.aliveAfterOtherWays = alive(); }
+      }
+      out.aliveAfterLeftovers = aliveBefore;
       return out;
     },
     post: async (d, guard, b, rec) => {

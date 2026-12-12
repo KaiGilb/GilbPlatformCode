@@ -3,8 +3,6 @@
 name: codex-win-probe-2b
 
 on:
-  push:
-    branches: [kaizen/codex-win-measure]
   workflow_dispatch:
 
 permissions:

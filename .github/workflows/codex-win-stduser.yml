@@ -1,0 +1,84 @@
+# S-WIN2d MEASURING TOOL (branch kaizen/codex-win-measure only, never landed): real Codex on real Windows, driven as a STANDARD user (local user in the Users group, not an administrator, not elevated).
+name: codex-win-stduser
+on:
+  push:
+    branches: [kaizen/codex-win-measure]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stduser:
+    name: standard user (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: kaizen/codex-win2b
+          path: win2b-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the bridge
+        working-directory: units/claude-code-bridge
+        run: |
+          npm ci
+          npm run build:bridge
+      - name: Prepare C:\e2e and a standard user
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $plain = 'E2e-' + [guid]::NewGuid().ToString('N') + '!aA1'
+          $pw = ConvertTo-SecureString $plain -AsPlainText -Force
+          New-LocalUser -Name e2euser -Password $pw -AccountNeverExpires | Out-Null
+          Add-LocalGroupMember -Group 'Users' -Member 'e2euser'
+          net user e2euser | Select-String 'Local Group Memberships'
+          $root = 'C:\e2e'
+          New-Item -ItemType Directory -Force "$root\out" | Out-Null
+          Copy-Item -Recurse units\claude-code-bridge\probe-win "$root\probe"
+          Copy-Item win2b-src\units\claude-code-bridge\bridge\bridge.mjs "$root\bridge.mjs"
+          foreach ($v in '0.174.0','0.177.1') { New-Item -ItemType Directory -Force "$root\codex-$v" | Out-Null; Push-Location "$root\codex-$v"; npm init -y | Out-Null; npm i "@openai/codex@$v" --no-audit --no-fund | Out-Null; Pop-Location }
+          icacls $root /grant 'e2euser:(OI)(CI)M' | Out-Null
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP\pw.txt", $plain)
+          (Get-Command node).Source | Out-File "$env:RUNNER_TEMP\node.txt"
+      - name: Phase 1, as the standard user, nothing set up (the exact answer of setup and readiness, then the turns)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $plain = Get-Content "$env:RUNNER_TEMP\pw.txt" -Raw; $node = (Get-Content "$env:RUNNER_TEMP\node.txt" -Raw).Trim()
+          $pw = ConvertTo-SecureString $plain -AsPlainText -Force; $cred = New-Object System.Management.Automation.PSCredential('.\e2euser', $pw)
+          foreach ($v in '0.174.0','0.177.1') {
+            $bat = "C:\e2e\run1-$v.cmd"
+            @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set RUNNER_TEMP=C:\e2e\tmp1", "mkdir C:\e2e\tmp1 2>nul", "whoami > C:\e2e\out\who1-$v.txt", "whoami /groups >> C:\e2e\out\who1-$v.txt", "`"$node`" C:\e2e\probe\proof2b.mjs --codex C:\e2e\codex-$v\node_modules\@openai\codex\bin\codex.js --version $v --steps turns --only k5,k20 --out C:\e2e\out\phase1-$v > C:\e2e\out\phase1-$v.log 2>&1") | Set-Content $bat -Encoding ascii
+            $p = Start-Process -FilePath cmd.exe -ArgumentList "/c $bat" -Credential $cred -LoadUserProfile -WorkingDirectory C:\e2e -Wait -PassThru
+            Write-Host "phase 1 $v exit $($p.ExitCode)"
+          }
+      - name: Phase 2, an administrator sets the sandbox up for the user's Codex home, then the user runs the turns
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $plain = Get-Content "$env:RUNNER_TEMP\pw.txt" -Raw; $node = (Get-Content "$env:RUNNER_TEMP\node.txt" -Raw).Trim()
+          $pw = ConvertTo-SecureString $plain -AsPlainText -Force; $cred = New-Object System.Management.Automation.PSCredential('.\e2euser', $pw)
+          foreach ($v in '0.174.0','0.177.1') {
+            $home2 = "C:\e2e\codexhome-$v"; New-Item -ItemType Directory -Force $home2 | Out-Null; icacls $home2 /grant 'e2euser:(OI)(CI)M' | Out-Null
+            $env:CODEX_HOME = $home2; $env:USERPROFILE = 'C:\Users\e2euser'; $env:HOME = 'C:\Users\e2euser'
+            $s = & $node "C:\e2e\codex-$v\node_modules\@openai\codex\bin\codex.js" sandbox setup --elevated --current-user 2>&1 | Out-String
+            Write-Host "admin setup for e2euser ($v): exit $LASTEXITCODE`n$s"; $s | Out-File "C:\e2e\out\adminsetup-$v.txt"
+            Remove-Item Env:CODEX_HOME, Env:USERPROFILE, Env:HOME -ErrorAction SilentlyContinue
+            $bat = "C:\e2e\run2-$v.cmd"
+            @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set RUNNER_TEMP=C:\e2e\tmp2", "set PROBE_CODEX_HOME=$home2", "set PROBE_SKIP_SETUP=1", "mkdir C:\e2e\tmp2 2>nul", "`"$node`" C:\e2e\probe\proof2b.mjs --codex C:\e2e\codex-$v\node_modules\@openai\codex\bin\codex.js --version $v --steps turns --only k5,k20,k40 --out C:\e2e\out\phase2-$v > C:\e2e\out\phase2-$v.log 2>&1") | Set-Content $bat -Encoding ascii
+            $p = Start-Process -FilePath cmd.exe -ArgumentList "/c $bat" -Credential $cred -LoadUserProfile -WorkingDirectory C:\e2e -Wait -PassThru
+            Write-Host "phase 2 $v exit $($p.ExitCode)"
+          }
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stduser-${{ matrix.os }}
+          path: C:\e2e\out
+          if-no-files-found: warn
