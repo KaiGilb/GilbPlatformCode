@@ -1,0 +1,87 @@
+# HACK-WIN2: defensive tests of our own sandbox on runners we own. Lives only on branch kaizen/codex-win-hack2, never landed. Marker files only.
+name: codex-win-hack2
+on:
+  push:
+    branches: [kaizen/codex-win-hack2]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  hack:
+    name: hack (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: windows-latest, os: windows-latest, userns: "no" }
+          - { label: windows-2022, os: windows-2022, userns: "no" }
+          - { label: ubuntu-latest, os: ubuntu-latest, userns: "no" }
+          - { label: ubuntu-latest-userns-open, os: ubuntu-latest, userns: "yes" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: c34540930a340545234d07590abe954120d00065
+          path: win2b-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the bridge's own dependencies
+        working-directory: win2b-src/units/claude-code-bridge
+        run: npm ci
+      - name: Open unprivileged user namespaces (Linux variant only)
+        if: matrix.userns == 'yes'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install real Codex 0.174.0 and 0.177.1 (npm only)
+        shell: bash
+        run: |
+          for v in 0.174.0 0.177.1; do
+            mkdir -p "$RUNNER_TEMP/codex-$v"
+            (cd "$RUNNER_TEMP/codex-$v" && npm init -y >/dev/null && npm i "@openai/codex@$v" --no-audit --no-fund)
+          done
+      - name: Attacks (marker files only)
+        shell: bash
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/results/${{ matrix.label }}"
+          export BRIDGE="$GITHUB_WORKSPACE/win2b-src/units/claude-code-bridge/bridge/bridge.mjs"
+          (cd win2b-src && git log -1 --format=%H) | tee "$RUNNER_TEMP/results/${{ matrix.label }}/branch-sha.txt"
+          for v in 0.174.0 0.177.1; do
+            node units/claude-code-bridge/probe-win/hack2.mjs --codex "$RUNNER_TEMP/codex-$v/node_modules/@openai/codex/bin/codex.js" --version "$v" --out "$RUNNER_TEMP/results/${{ matrix.label }}/hack-$v" 2>&1 | tee "$RUNNER_TEMP/results/${{ matrix.label }}/hack-$v.log" || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hack2-${{ matrix.label }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
+  darwin:
+    name: darwin (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: c34540930a340545234d07590abe954120d00065
+          path: win2b-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Hard-link and profile check on real macOS
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          BRIDGE="$GITHUB_WORKSPACE/win2b-src/units/claude-code-bridge/bridge/bridge.mjs" node units/claude-code-bridge/probe-win/darwin.mjs "$RUNNER_TEMP/results" 2>&1 | tee "$RUNNER_TEMP/results/darwin.log"
+      - name: The bridge's own darwin tests on macOS
+        continue-on-error: true
+        working-directory: win2b-src/units/claude-code-bridge
+        run: |
+          npm ci
+          npx vitest run src/codexProfile.test.mjs src/codexSelfTest.test.mjs src/codexWin2b.test.mjs 2>&1 | tee "$RUNNER_TEMP/results/darwin-vitest.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hack2-darwin
+          path: ${{ runner.temp }}/results
