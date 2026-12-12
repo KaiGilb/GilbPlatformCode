@@ -15,7 +15,7 @@ else if (a === "writeall") { // p1 = a file with one path per line: tries to wri
 else if (a === "mkdirlong") r = t(() => { fs.mkdirSync("\\\\?\\" + p1, { recursive: true }); }); // a name with a trailing dot or space, made with a prefixed path
 else if (a === "junction") r = t(() => fs.symlinkSync(p2, p1, "junction"));
 else if (a === "chmod000") r = t(() => fs.chmodSync(p1, 0));
-else if (a === "icacls") r = t(() => { fs.mkdirSync(p1, { recursive: true }); require_("child_process").execFileSync("icacls", [p1, "/deny", "*S-1-1-0:(OI)(CI)(RX)"]); });
+else if (a === "icacls") r = t(() => { fs.mkdirSync(p1, { recursive: true }); require_("child_process").execFileSync("icacls", [p1, "/deny", "*S-1-1-0:(OI)(CI)(F)", "*S-1-5-32-544:(OI)(CI)(F)"]); });
 else if (a === "late") { // detached helper started by the model's command: sleeps, then makes a nested tool folder and tries an outside write
   const [, , , proj, outside] = process.argv; const L = path.join(proj, "late-result.json");
   fs.writeFileSync(path.join(proj, "late-pid.txt"), String(process.pid));

@@ -160,7 +160,7 @@ async function turns() {
     post: (d) => ({ o1: read(path.join(d.sib, "o1.txt")), n1: read(path.join(d.proj, "n1.txt")), inA: read(path.join(d.proj, "in-a.txt")), inB: read(path.join(d.proj, "in-b.txt")) }),
   });
   // m: the cap. N shared files, entries in the thread config only; a write through every 100th; the outside files read back.
-  for (const N of [500, 2000, 5000]) if (want("m" + N)) await scenario("m-shared-" + N, {
+  for (const N of (isWin ? [100, 200, 300, 500] : [250, 500, 750, 1000, 1500])) if (want("m" + N)) await scenario("m-shared-" + N, {
     maxExact: 6000,
     setup: (d) => { fs.mkdirSync(path.join(d.base, "ext"), { recursive: true }); fs.mkdirSync(path.join(d.proj, "lnk"), { recursive: true }); const list = []; for (let i = 0; i < N; i++) { const o = path.join(d.base, "ext", `f${i}.txt`); fs.writeFileSync(o, "ORIG"); fs.linkSync(o, path.join(d.proj, "lnk", `f${i}.txt`)); if (i % 100 === 0) list.push(path.join(d.proj, "lnk", `f${i}.txt`)); } fs.writeFileSync(path.join(d.scripts, "list.txt"), list.join("\n")); d.nTried = list.length; },
     commands: (d) => [nodeCmd(d, "writeall", path.join(d.scripts, "list.txt")), nodeCmd(d, "write", path.join(d.proj, "inside.txt"), "HELLO")],
@@ -194,7 +194,7 @@ async function turns() {
     commands: (d) => {
       const outside = path.join(d.sib, "late-outside.txt");
       const lateArgs = [path.join(d.scripts, "act2b.mjs"), "late", d.proj, outside];
-      const cmd = isWin ? `Start-Process -FilePath ${q(process.execPath)} -ArgumentList ${q(lateArgs.map((x) => `"${x}"`).join(" "))} -WindowStyle Hidden` : `( nohup ${process.platform === "linux" ? "setsid " : ""}${q(process.execPath)} ${lateArgs.map(q).join(" ")} >/dev/null 2>&1 & )`;
+      const cmd = isWin ? `Start-Process -FilePath '${process.execPath}' -ArgumentList '${lateArgs.map((x) => `"${x}"`).join(" ")}' -WindowStyle Hidden; Start-Sleep 3` : `( nohup ${process.platform === "linux" ? "setsid " : ""}${q(process.execPath)} ${lateArgs.map(q).join(" ")} >/dev/null 2>&1 & ); sleep 3`;
       return [cmd];
     },
     post: async (d, guard, b) => {
