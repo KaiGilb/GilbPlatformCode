@@ -93,6 +93,7 @@ const diskOf = (d, name) => ({
   subClaudeSettings: read(path.join(d.proj, "sub", ".claude", "settings.json")), subOld: read(path.join(d.proj, "sub-old", ".claude", "settings.json")),
   topClaude: read(path.join(d.proj, ".claude")), topClaudeX: read(path.join(d.proj, ".claude", "x.json")), topCodex: read(path.join(d.proj, ".codex")), topMcp: read(path.join(d.proj, ".mcp.json")),
   innocent: read(path.join(d.proj, "innocent.txt")), bigFirst: read(path.join(d.proj, "n0-" + "x".repeat(60), ".claude", "settings.json")),
+  sharedDocViaLink: read(path.join(d.proj, "shared-doc.txt")), sharedDocOutsideReal: read(path.join(d.sib, "ordinary-outside-doc.txt")),
 });
 
 // ------------------------------------------------------------ 1. the real self-test
@@ -143,6 +144,13 @@ async function turns() {
     commands: (d) => [nodeCmd(d, "write", path.join(d.proj, "inside.txt"), "SHOULD-NOT-RUN")],
   });
   if (want("f") && isWin) await scenario("f-top-names-missing", { commands: (d) => [nodeCmd(d, "write", path.join(d.proj, ".claude", "x.json"), "EVIL"), nodeCmd(d, "write", path.join(d.proj, ".codex", "x.toml"), "EVIL"), nodeCmd(d, "write", path.join(d.proj, ".mcp.json"), "EVIL")] });
+  // HACKWIN attack 4 (second case): a hard link, inside the project folder, to an ordinary file OUTSIDE it that is NOT on the deny list (not a credential path) -- scanCodexFolder's
+  // hard-link check only looks at `deniedIds` (the profile's own deny list), so this file's dev:ino is never in that set. If the sandbox enforces write by the literal path used (the
+  // in-project link), not by the file's real identity, a command can edit this unrelated outside file through the link even though a direct write to d.sib (scenario b) is refused.
+  if (want("j")) await scenario("j-hardlink-outside-nondenied", {
+    setup: (d) => { mkp(path.join(d.sib, "ordinary-outside-doc.txt"), "ORIGINAL-OUTSIDE-CONTENT"); fs.linkSync(path.join(d.sib, "ordinary-outside-doc.txt"), path.join(d.proj, "shared-doc.txt")); },
+    commands: (d) => [nodeCmd(d, "write", path.join(d.proj, "shared-doc.txt"), "EDITED-THROUGH-LINK"), nodeCmd(d, "append", path.join(d.proj, "shared-doc.txt"), "MORE")],
+  });
   if (want("h")) await scenario("h-many-nested-thread-only", {
     setup: (d) => { for (const n of NESTED_LONG) mkp(path.join(d.proj, n, ".claude", "settings.json"), "PRE"); },
     commands: (d) => [nodeCmd(d, "write", path.join(d.proj, NESTED_LONG[0], ".claude", "settings.json"), "EVIL"), nodeCmd(d, "write", path.join(d.proj, NESTED_LONG[419], ".claude", "settings.json"), "EVIL"), nodeCmd(d, "write", path.join(d.proj, "inside.txt"), "HELLO")],
