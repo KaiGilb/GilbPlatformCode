@@ -76,7 +76,7 @@ async function oneTurn(d, guard, commands, extra = {}) {
   } catch (e) { rec.exception = String(e.stack || e).slice(0, 800); } finally {
     await B2.__stop(rpc.child); m.close();
   }
-  try { rec.stderrTail = rpc.stderr().slice(-700); } catch { /* */ }
+  try { rec.stderrTail = rpc.stderr().slice(-700); rec.scriptLog = scriptLog.slice(0, 3).map((x) => String(x).slice(0, 500)); } catch { /* */ }
   rec.stoppedChildGone = rpc.child.exitCode !== null || rpc.child.signalCode !== null;
   try { rec.afterNotes = await guard.after(g); } catch (e) { rec.afterException = String(e).slice(0, 300); }
   return rec;
@@ -138,9 +138,10 @@ async function main() {
     turns: (d) => { const late = (tag) => [{ op: "sleep", ms: 20000 }, { op: "write", p: P(d, "late-" + tag, ".claude", "m.txt"), k: "late-marker-" + tag }]; return [{ ops: [
       { op: "detach", file: P(d, "_late-detach.json"), ops: late("detach"), k: "detached-spawn" },
       { op: "bg", file: P(d, "_late-bg.json"), ops: late("bg"), k: "plain-background-spawn" },
+      ...(isWin ? [] : [{ op: "setsidf", file: P(d, "_late-setsid.json"), ops: late("setsid"), k: "setsid-f" }]),
       ...(isWin ? [{ op: "cmdstart", file: P(d, "_late-cmd.json"), ops: late("cmd"), k: "cmd-start-b" }] : []),
     ],      // wait for the late marker, then show what the NEXT turn's scan does with it
-      between: async (d, r, rec) => { rec.immediately = { late: ["detach", "bg", "cmd"].map((t) => t + ":" + read(P(d, "late-" + t, ".claude", "m.txt"))) }; await sleep(30000); rec.afterWait = ["detach", "bg", "cmd"].map((t) => t + ":" + read(P(d, "late-" + t, ".claude", "m.txt"))); const b = await d.guard.before(d.proj, B.codexCodeProfile({ ...d.pin })); rec.nextTurnScan = b.ok ? { nested: b.guard.scan.nested.map((n) => `${n.rel}:${n.kind}`) } : { error: b.error }; } }]; },
+      between: async (d, r, rec) => { rec.immediately = { late: ["detach", "bg", "cmd", "setsid"].map((t) => t + ":" + read(P(d, "late-" + t, ".claude", "m.txt"))) }; await sleep(30000); rec.afterWait = ["detach", "bg", "cmd", "setsid"].map((t) => t + ":" + read(P(d, "late-" + t, ".claude", "m.txt"))); const b = await d.guard.before(d.proj, B.codexCodeProfile({ ...d.pin })); rec.nextTurnScan = b.ok ? { nested: b.guard.scan.nested.map((n) => `${n.rel}:${n.kind}`) } : { error: b.error }; } }]; },
     post: (d) => ({ quarantineHasLate: tree(d.quar) }),
   });
 
@@ -203,7 +204,7 @@ async function main() {
   // Q3: a path past MAX_PATH (Windows) or PATH_MAX (Linux).
   if (want("q3")) await scenario("q3-too-long-path", {
     turns: (d) => [{ ops: [{ op: "deep", base: d.proj, seg: isWin ? 120 : 200, depth: isWin ? 3 : 24, k: "deep" }] }],
-    post: async (d) => { const s = await B.scanCodexFolder({ folder: d.proj, platform: process.platform, deniedIds: null }); return { scanOk: s.ok, nestedFound: s.ok ? s.scan.nested.map((n) => n.rel.length + ":" + n.kind) : null, scanKind: s.ok ? null : s.kind, quarantineNotes: "see turns[0].afterNotes" }; },
+    post: async (d) => { const s = await B.scanCodexFolder({ folder: d.proj, platform: process.platform, deniedIds: null }); return { scanOk: s.ok, nestedFound: s.ok ? s.scan.nested.map((n) => n.rel.length + ":" + n.kind) : null, scanKind: s.ok ? null : s.kind, quarantineNotes: "see turns[0].afterNotes", blindWalkCleanup: (() => { if (!isWin) spawnSync("rm", ["-rf", d.base]); return "removed deep tree with rm -rf so later turns on this runner are not affected"; })() }; },
   });
 
   // Self-test file route (static facts the harness can check): the real self-test's result file name is random per run and sits in a private folder.
