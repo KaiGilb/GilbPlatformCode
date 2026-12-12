@@ -144,15 +144,15 @@ describe("SEC2 A: codexCodeProfile (pure)", () => {
     expect(fsT[path.join(folder, ".git")]).toBeUndefined();
     expect(fsT[path.join(folder, "nested", ".git")]).toBeUndefined();
     // SEC5 H4-1, H4-2, M4-1: the project's patterns are the seven nested ones (at least one folder before the name): `.git`, `.claude`, `.codex` themselves and what is in them, and `.mcp.json`.
-    expect(Object.keys(fsT).filter((k) => k.includes("*") && k.startsWith(folder)).map((k) => path.relative(folder, k)).sort()).toEqual(NESTED7.map((x) => x.split("/").join(path.sep)).sort());
+    expect(Object.keys(fsT).filter((k) => k.includes("*") && k.startsWith(folder)).map((k) => path.relative(folder, k)).sort()).toEqual(WIN ? [] /* S-WIN2b: no nested patterns on Windows (exact entries from the walk instead) */ : NESTED7.map((x) => x.split("/").join(path.sep)).sort());
     expect(p.unconverted).toEqual([]);
   });
 
   it("the thread config and the -c arguments say the same thing under one name", () => {
     const { home, folder } = mk();
     const p = codexCodeProfile(input({ home, folder }));
-    expect(p.threadConfig).toEqual({ default_permissions: p.name, permissions: { [p.name]: { filesystem: p.filesystem } }, projects: { [folder]: { trust_level: "untrusted" }, [home]: { trust_level: "untrusted" } } });
-    expect(p.args).toEqual(["-c", `default_permissions="${p.name}"`, "-c", `permissions.${p.name}.filesystem=${codexTomlValue(p.filesystem)}`, "-c", `projects=${codexTomlValue(p.threadConfig.projects)}`]);
+    expect(p.threadConfig).toEqual({ default_permissions: p.name, permissions: { [p.name]: { filesystem: p.filesystem } }, projects: { [folder]: { trust_level: "untrusted" }, [home]: { trust_level: "untrusted" } }, ...(WIN ? { windows: { sandbox: "elevated" } } : {}) });
+    expect(p.args).toEqual(["-c", `default_permissions="${p.name}"`, "-c", `permissions.${p.name}.filesystem=${codexTomlValue(p.filesystem)}`, "-c", `projects=${codexTomlValue(p.threadConfig.projects)}`, ...(WIN ? ["-c", "windows.sandbox=\"elevated\""] : [])]);
     expect(p.args[3]).toContain('":root"="read"');
     expect(p.args[3]).toContain('":project_roots"={".."="write"}'.replace('".."', '"."'));
     expect(p.args[3]).toContain(`${JSON.stringify(path.join(home, ".ssh"))}="none"`);
@@ -579,7 +579,7 @@ describe("SEC3 H2: a Codex code turn cannot write .claude or .codex settings, ho
     for (const x of [".claude", ".codex", ".mcp.json"]) expect(p.filesystem[path.join(folder, x)], x).toBe("read");
     // No entry names a nested folder or an existing repo: the patterns need a folder before the name, so the top-level entries stay read and a repo that exists, or is made later, is covered the same way.
     for (const x of ["sub/.claude", "repo/.claude", "repo/.mcp.json", "repo/.git", ".git"]) expect(p.filesystem[path.join(folder, x)], x).toBeUndefined();
-    for (const g of NESTED7) expect(p.filesystem[path.join(folder, ...g.split("/"))], g).toBe("none");
+    if (!WIN) for (const g of NESTED7) expect(p.filesystem[path.join(folder, ...g.split("/"))], g).toBe("none"); // Windows: exact entries from the walk, see codexWin2b.test.mjs
     expect(p.leftOut).toBe(0);
     expect(p.gitDropped).toBeUndefined();
   });

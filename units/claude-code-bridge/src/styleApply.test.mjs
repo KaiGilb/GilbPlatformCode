@@ -258,7 +258,7 @@ describe("hello", () => {
     await start();
     const paired = await (await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } })).json();
     expect(paired.styleApply).toBe(true);
-    expect(paired.build).toBe("0.9.0");
+    expect(paired.build).toBe("0.9.1");
     expect("styleApply" in (await (await fetch(`${base}/v1/hello`)).json())).toBe(false);
   });
 });

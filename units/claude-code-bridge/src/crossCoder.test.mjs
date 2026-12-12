@@ -83,6 +83,8 @@ async function start({ platform = "darwin", codexBin = FAKE_CODEX, opts = {} } =
   secret = (await res.json()).secret;
   // The probe of Codex settles before the first turn.
   await until(async () => (await hello()).engines?.find((e) => e.id === "codex" && !e.checking));
+  // S-WIN2b: on a real Windows host the background self-test (it now asks readiness first) still starts stand-in children after the probe; wait until they are done, so a refusal below counts only its own.
+  if (process.platform === "win32") { let last = -1; for (let n = 0; n < 150; n++) { const c = codexBoots(); if (c === last) break; last = c; await delay(800); } }
 }
 afterEach(async () => {
   await bridge?.close();
@@ -171,9 +173,9 @@ describe("MX2a refusals, Claude main with a Codex coder", () => {
     await refused(body({ engine: "codex" }), SENTENCES.MODEL);
   });
 
-  it("CROSS_CODER_FILES_ONLY: a computer whose folder mode only reads and writes files (SEC6: a Codex coder there is already not ready, since Codex code turns are off on Windows)", async () => {
+  it("CROSS_CODER_FILES_ONLY: a computer whose folder mode only reads and writes files (S-WIN2b: a Codex coder is ready on Windows now, so files-only is the answer)", async () => {
     await start({ platform: "win32" });
-    await refused(body(codexCoder), SENTENCES.NOT_READY);
+    await refused(body(codexCoder), SENTENCES.FILES_ONLY);
   });
 
   it("CROSS_CODER_EACH_WRITE: approval change by change with a Codex coder", async () => {
@@ -189,9 +191,9 @@ describe("MX2a refusals, Claude main with a Codex coder", () => {
 
   it("the checks run in the order: unknown, not code, not ready, model, files-only, each-write, not yet", async () => {
     await start({ platform: "win32" });
-    // SEC6: on Windows a Codex coder is not ready (codeTurns false), and that check comes before files-only, the model and each-write.
-    await refused(body(codexCoder, { approval: "each-write" }), SENTENCES.NOT_READY);
-    await refused(body({ engine: "codex", model: "gpt-not-listed" }, { approval: "each-write" }), SENTENCES.NOT_READY);
+    // S-WIN2b: a Codex coder is ready on Windows (codeTurns true): the model check comes first, then files-only, which comes before each-write.
+    await refused(body(codexCoder, { approval: "each-write" }), SENTENCES.FILES_ONLY);
+    await refused(body({ engine: "codex", model: "gpt-not-listed" }, { approval: "each-write" }), SENTENCES.MODEL);
     // not code AND a bad model: not code comes first.
     await refused({ helpers: { coding: { engine: "codex", model: "gpt-not-listed" } } }, SENTENCES.NOT_CODE);
     // unknown AND not code: unknown comes first.

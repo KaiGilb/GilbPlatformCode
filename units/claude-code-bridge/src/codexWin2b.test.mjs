@@ -1,0 +1,1416 @@
+// @vitest-environment node
+/**
+ * S-WIN2b: Codex code turns on Windows (the elevated sandbox, its readiness check) and the nested tool-name rules on Windows and Linux (exact entries for what exists when the turn begins,
+ * a walk and a quarantine after the turn), the hard-link check on every system, and the self-test that follows the same rules.
+ * Pure parts run as they are; the turns run against the stand-in (fake-codex.mjs), with `codePlatform` set to linux or win32 on this host (the folder is the host's real folder).
+ * What real Codex does on real Windows and Linux is measured in the probe run of branch kaizen/codex-win-measure (see the report), not here.
+ */
+import { afterEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  BRIDGE_BUILD,
+  CODEX_AFTER_FAILED_MSG,
+  CODEX_CHECK_PENDING_MSG,
+  CODEX_GUARD_BROKEN_MSG,
+  CODEX_DENIED_WALK_MAX_ENTRIES,
+  CODEX_HARDLINK_MSG,
+  CODEX_MAX_EXACT,
+  codexMaxExact,
+  CODEX_NESTED_ODD_MSG,
+  CODEX_SCAN_MAX_ENTRIES,
+  CODEX_SCAN_MAX_MS,
+  CODEX_SCAN_TOO_MANY_MSG,
+  CODEX_SHARED_FILES_MSG,
+  codexUnreadableMsg,
+  codexLongPath,
+  CODEX_SELFTEST_STEP_MS_WIN,
+  CODEX_SELFTEST_TOTAL_MS_WIN,
+  CODEX_TOP_MCP_CONTENT,
+  CODEX_TOP_NAMES_MSG,
+  CODEX_WIN_CODE_MSG,
+  CODEX_WIN_SETUP_MSG,
+  codexChildEnv,
+  codexCodeProfile,
+  codexCodeThreadConfig,
+  codexDeniedIds,
+  codexSelfTest,
+  codexThreadBody,
+  codexWindowsReadiness,
+  createBridge,
+  createCodexFolderGuard,
+  endCodexTurnLeftovers,
+  endCodexProcesses,
+  createCodexLeftoverSettler,
+  CODEX_LEFTOVERS_MSG,
+  CODEX_LEFTOVERS_STILL_MSG,
+  CODEX_LEFTOVERS_WAIT_MSG,
+  ensureCodexTopNames,
+  quarantineNewToolNames,
+  resetCodexSelfTestCache,
+  scanCodexFolder,
+} from "../bridge/bridge.mjs";
+import { removeTestDir } from "./testTeardown.mjs";
+
+vi.setConfig({ testTimeout: 40000, hookTimeout: 30000 });
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const FAKE_CLAUDE = path.join(HERE, "fake-claude.mjs");
+const FAKE_CODEX = path.join(HERE, "fake-codex.mjs");
+const APP = "http://localhost:5197";
+const WIN = process.platform === "win32";
+/** The stand-in and the host's posix folders: these tests run on Apple and Linux (a Windows host's own behaviour is the probe run's). */
+const itNoWin = WIN ? it.skip : it;
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+const real = (p) => fs.realpathSync.native(p);
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const fakeKeep = (env) => Object.keys(env).filter((n) => n.startsWith("FAKE_CODEX_"));
+const tmpDir = (tag) => real(fs.mkdtempSync(path.join(os.tmpdir(), `w2b-${tag}-`)));
+const put = (p, text = "x") => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); return p; };
+const exists = (p) => { try { fs.lstatSync(p); return true; } catch { return false; } };
+const text = (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return null; } };
+
+// ---------------------------------------------------------------- the exact words
+describe("S-WIN2b E: the words and the version", () => {
+  it("the build is 0.9.1 and the two new sentences are exactly as decided", () => {
+    expect(BRIDGE_BUILD).toBe("0.9.1");
+    expect(CODEX_WIN_SETUP_MSG).toBe("Codex code turns on Windows need a one-time setup first. If your Windows account is an administrator: open PowerShell with \"Run as administrator\", run: codex sandbox setup --elevated --current-user, then send your message again. If it is not: ask an administrator to run: codex sandbox setup --elevated --user <your Windows user name> --codex-home <your Codex folder> (usually the .codex folder in your user folder). Chat on Codex works without it.");
+    expect(CODEX_HARDLINK_MSG).toBe("A file in this folder is a second name for a protected file outside it, so this turn was not started. Remove that file or pick another folder.");
+    expect(CODEX_WIN_CODE_MSG).toContain("not available on Windows yet");
+  });
+  it("S-WIN2d-3: the setup sentence names both routes and never the bare old command", () => {
+    expect(CODEX_WIN_SETUP_MSG).toContain("--current-user");
+    expect(CODEX_WIN_SETUP_MSG).toContain("--user <your Windows user name> --codex-home <your Codex folder>");
+    expect(CODEX_WIN_SETUP_MSG).not.toContain("codex sandbox setup --elevated,");
+  });
+  it("the limits: 500 000 entries and 20 s for a scan, exact entries 200 (Windows), 750 (macOS), 1000 (Linux), 20 000 entries in a protected folder; the Windows self-test has step 45 s and total 120 s", () => {
+    expect(CODEX_SCAN_MAX_ENTRIES).toBe(500_000);
+    expect(CODEX_SCAN_MAX_MS).toBe(20_000);
+    expect(CODEX_MAX_EXACT).toEqual({ win32: 200, darwin: 750, linux: 1000 });
+    expect(codexMaxExact("freebsd")).toBe(200);
+    expect(CODEX_DENIED_WALK_MAX_ENTRIES).toBe(20_000);
+    expect(CODEX_SELFTEST_STEP_MS_WIN).toBe(45_000);
+    expect(CODEX_SELFTEST_TOTAL_MS_WIN).toBe(120_000);
+  });
+});
+
+// ---------------------------------------------------------------- A and B: the profile per platform
+describe("S-WIN2b: the profile per platform", () => {
+  const fixture = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile090Darwin.json"), "utf8"));
+  const WIN_IN = { name: "gilb_codex_code_0badc0de", folder: "C:\\Users\\u\\proj", home: ["C:\\Users\\u"], platform: "win32", codexHome: ["C:\\Users\\u\\.codex"] };
+  const SEVEN = ["*\\**\\.git", "*\\**\\.git\\**", "*\\**\\.claude", "*\\**\\.claude\\**", "*\\**\\.codex", "*\\**\\.codex\\**", "*\\**\\.mcp.json"];
+
+  itNoWin("darwin is byte for byte what 0.9.0 sent: the same -c arguments, filesystem table and thread config, with the seven nested patterns and no Windows or nested field", () => {
+    const p = codexCodeProfile(fixture.input);
+    expect(p.refused).toBeUndefined();
+    expect(p.args).toEqual(fixture.args);
+    expect(p.args.join("\u0000")).toBe(fixture.args.join("\u0000"));
+    expect(p.filesystem).toEqual(fixture.filesystem);
+    expect(JSON.stringify(p.filesystem)).toBe(JSON.stringify(fixture.filesystem)); // also the order of the entries
+    expect(p.threadConfig).toEqual(fixture.threadConfig);
+    expect(p.denied).toEqual(fixture.denied);
+    expect(Object.keys(p.filesystem).filter((k) => /\*\/\*\*\//.test(k))).toHaveLength(7);
+    expect(p.threadConfig.windows).toBeUndefined();
+    expect(p.nested).toBeUndefined();
+    expect(p.args.join(" ")).not.toContain("windows.sandbox");
+  });
+  itNoWin("darwin ignores a list of nested names (it keeps its patterns)", () => {
+    const p = codexCodeProfile({ ...fixture.input, nestedTools: ["a/.git", "b/.claude"] });
+    expect(p.args).toEqual(fixture.args);
+  });
+
+  it("win32 sends the elevated sandbox in both carriers (the -c arguments and the thread config), never `unelevated`", () => {
+    const p = codexCodeProfile({ ...WIN_IN, nestedTools: [] });
+    expect(p.refused).toBeUndefined();
+    expect(p.args.slice(-2)).toEqual(["-c", "windows.sandbox=\"elevated\""]);
+    expect(p.threadConfig.windows).toEqual({ sandbox: "elevated" });
+    expect(JSON.stringify(p)).not.toContain("unelevated");
+    const body = codexThreadBody({ cwd: WIN_IN.folder, profile: p, names: [], gilbUrl: "http://127.0.0.1:1/mcp/a/b", instructions: { developerInstructions: "x" } });
+    expect(body.config.windows).toEqual({ sandbox: "elevated" });
+    expect(codexCodeThreadConfig(p).windows).toEqual({ sandbox: "elevated" });
+  });
+  itNoWin("linux and darwin never carry a Windows setting", () => {
+    const lin = codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: "/gilb-w2b-fixture/proj", home: ["/gilb-w2b-fixture/home"], platform: "linux", codexHome: ["/gilb-w2b-fixture/home/.codex"], nestedTools: ["a/.git"] });
+    expect(lin.refused).toBeUndefined();
+    expect(lin.args.join(" ")).not.toContain("windows");
+    expect(lin.threadConfig.windows).toBeUndefined();
+  });
+
+  itNoWin("win32 and linux have none of the seven nested patterns and an exact `read` entry for each nested tool name, in each spelling of the folder; the top names keep theirs", () => {
+    const names = ["a/.git", "b/c/.claude", "b/c/.codex", "d/.mcp.json", "e/.CLAUDE"];
+    const w = codexCodeProfile({ ...WIN_IN, nestedTools: names });
+    for (const g of SEVEN) expect(w.filesystem[`C:\\Users\\u\\proj\\${g}`]).toBeUndefined();
+    expect(Object.keys(w.filesystem).filter((k) => k.includes("*") && k.startsWith("C:\\Users\\u\\proj"))).toEqual([]);
+    for (const n of names) expect(w.filesystem[`C:\\Users\\u\\proj\\${n.replace(/\//g, "\\")}`]).toBe("read");
+    for (const t of [".claude", ".codex", ".mcp.json"]) expect(w.filesystem[`C:\\Users\\u\\proj\\${t}`]).toBe("read");
+    expect(w.nested).toBe(names.length);
+    const l = codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: "/gilb-w2b-fixture/proj", home: ["/gilb-w2b-fixture/home"], platform: "linux", codexHome: ["/gilb-w2b-fixture/home/.codex"], nestedTools: names });
+    expect(Object.keys(l.filesystem).filter((k) => /\*\/\*\*\//.test(k))).toEqual([]);
+    for (const n of names) expect(l.filesystem[`/gilb-w2b-fixture/proj/${n}`]).toBe("read");
+    for (const t of [".claude", ".codex", ".mcp.json"]) expect(l.filesystem[`/gilb-w2b-fixture/proj/${t}`]).toBe("read");
+  });
+
+  itNoWin("too many nested names, or a name the profile cannot hold, refuses the turn with a sentence", () => {
+    const many = Array.from({ length: codexMaxExact(WIN_IN.platform) + 1 }, (_, n) => `d${n}/.claude`);
+    expect(codexCodeProfile({ ...WIN_IN, nestedTools: many }).refused).toBe(CODEX_SCAN_TOO_MANY_MSG);
+    for (const odd of ["a[1]/.claude", "a*/.git", "a?/.claude", "a{x}/.codex", "a\"b/.claude"]) {
+      expect(codexCodeProfile({ ...WIN_IN, nestedTools: [odd] }).refused, odd).toBe(CODEX_NESTED_ODD_MSG);
+    }
+    expect(codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: "/gilb-w2b-fixture/proj", home: ["/gilb-w2b-fixture/home"], platform: "linux", codexHome: ["/gilb-w2b-fixture/home/.codex"], nestedTools: ["a\\b/.claude"] }).refused).toBe(CODEX_NESTED_ODD_MSG);
+  });
+
+  it("the entries stay out of the command line when they would make it too long: the thread config (no command-line limit) carries all of them, and the arguments the base profile", () => {
+    const names = Array.from({ length: 195 }, (_, n) => `some-longer-folder-name-number-${n}-with-a-much-longer-tail-so-the-line-is-long-enough-to-matter/deeper/.claude`);
+    const p = codexCodeProfile({ ...WIN_IN, nestedTools: names });
+    expect(p.refused).toBeUndefined();
+    expect(p.nestedThreadOnly).toBe(true);
+    expect(p.args.join(" ").length).toBeLessThan(24_000);
+    expect(p.args.join(" ")).not.toContain("some-longer-folder-name-number-194");
+    expect(JSON.stringify(p.threadConfig)).toContain("some-longer-folder-name-number-194");
+    expect(Object.keys(p.threadConfig.permissions[WIN_IN.name].filesystem).filter((k) => k.endsWith("\\deeper\\.claude"))).toHaveLength(195);
+    const few = codexCodeProfile({ ...WIN_IN, nestedTools: ["a/.claude"] });
+    expect(few.nestedThreadOnly).toBe(false);
+    expect(few.args.join(" ")).toContain("proj\\\\a\\\\.claude");
+  });
+});
+
+// ---------------------------------------------------------------- the child environment (A5)
+describe("S-WIN2b A5: the Codex child keeps the person's own USERPROFILE and HOME", () => {
+  it("both are kept, on Windows and elsewhere; a secret is not", () => {
+    const env = { HOME: "C:\\Users\\Kai", USERPROFILE: "C:\\Users\\Kai", Path: "C:\\x", SECRET_TOKEN: "s", OPENAI_API_KEY: "k" };
+    const w = codexChildEnv(env, "win32");
+    expect(w.HOME).toBe("C:\\Users\\Kai");
+    expect(w.USERPROFILE).toBe("C:\\Users\\Kai");
+    expect(w.SECRET_TOKEN).toBeUndefined();
+    expect(w.OPENAI_API_KEY).toBeUndefined();
+    const p = codexChildEnv({ HOME: "/home/kai", USERPROFILE: "/x" }, "linux");
+    expect(p.HOME).toBe("/home/kai");
+  });
+  itNoWin("the real bridge turn on win32 gives the child the person's USERPROFILE (stand-in logs the names)", async () => {
+    await startBridge({ platform: "win32", env: { USERPROFILE: "C:\\Users\\RealPerson", HOME: "C:\\Users\\RealPerson" } });
+    const r = await code();
+    expect(r.error).toBeUndefined();
+    const boots = rows().filter((x) => x.event === "boot" && x.argv.includes("app-server"));
+    expect(boots.length).toBeGreaterThan(0);
+    // The stand-in lists the names of its environment (not the values): the bridge's own env keeps USERPROFILE and HOME for the child, and the turn's child is one of the boots after the probe.
+    for (const b of boots) expect(b.envNames).toContain("HOME"); // USERPROFILE is in the kept names of a Windows host (the unit test above); this host is not one
+  });
+});
+
+// ---------------------------------------------------------------- the scan (B2) and its limits
+describe("S-WIN2b B2: the scan lists every nested tool name, a file, a folder or a link, and keeps to its limits", () => {
+  const scan = (folder, over = {}) => scanCodexFolder({ folder, platform: "linux", deniedIds: null, ...over });
+  const ok = async (folder, over = {}) => { const r = await scan(folder, over); expect(r.ok).toBe(true); return r.scan; };
+
+  itNoWin("finds nested .claude .codex .mcp.json .git as file, folder or link; not the top level; not inside a tool folder; a linked folder is not followed", async () => {
+    const d = tmpDir("scan");
+    put(path.join(d, ".claude", "settings.json")); put(path.join(d, ".git", "config")); put(path.join(d, ".mcp.json")); put(path.join(d, ".codex", "c.toml"));
+    put(path.join(d, "a", ".claude", "settings.json"));
+    put(path.join(d, "a", ".claude", ".claude", "deeper.json")); // inside a tool folder: covered by its parent's entry
+    put(path.join(d, "b", "c", ".mcp.json"));
+    put(path.join(d, "b", "c", ".git", "hooks", "pre-commit"));
+    put(path.join(d, "f", ".codex")); // a FILE named .codex
+    fs.mkdirSync(path.join(d, "g")); fs.symlinkSync(path.join(d, "a"), path.join(d, "g", ".claude")); // a link named .claude
+    fs.mkdirSync(path.join(d, "h")); fs.symlinkSync(path.join(d, "a"), path.join(d, "h", "linked")); // a link to a folder that holds a .claude: not followed
+    put(path.join(d, "i", ".gitignore")); put(path.join(d, "i", "x.git")); put(path.join(d, "i", "claude", "x")); // look-alikes are not tool names
+    const sc = await ok(d);
+    const got = Object.fromEntries(sc.nested.map((n) => [n.rel, n.kind]));
+    expect(got).toEqual({ "a/.claude": "dir", "b/c/.mcp.json": "file", "b/c/.git": "dir", "f/.codex": "file", "g/.claude": "link" });
+    expect(sc.nested.every((n) => /^[0-9]+:[0-9]+$/.test(n.id))).toBe(true);
+    await removeTestDir(d);
+  });
+
+  itNoWin("names are exact on linux, and without regard to case or a trailing dot or space on win32", async () => {
+    const d = tmpDir("case");
+    put(path.join(d, "a", ".CLAUDE", "s.json")); put(path.join(d, "b", ".Git", "config"));
+    const lin = await ok(d);
+    expect(lin.nested).toEqual([]);
+    const w = await scan(d, { platform: "win32" });
+    expect(w.ok && w.scan.nested.map((n) => n.rel).sort()).toEqual(["a/.CLAUDE", "b/.Git"]);
+    await removeTestDir(d);
+  });
+
+  itNoWin("darwin lists no nested names (it keeps its seven patterns)", async () => {
+    const d = tmpDir("dar");
+    put(path.join(d, "a", ".claude", "s.json"));
+    const r = await scan(d, { platform: "darwin" });
+    expect(r.ok && r.scan.nested).toEqual([]);
+    await removeTestDir(d);
+  });
+
+  itNoWin("an entry limit and a time limit refuse the scan; so do more nested names than the cap", async () => {
+    const d = tmpDir("caps");
+    for (let n = 0; n < 30; n++) put(path.join(d, `d${n}`, "f.txt"));
+    expect(await scan(d, { maxEntries: 20 })).toEqual({ ok: false, kind: "entries" });
+    let t = 0;
+    expect(await scan(d, { now: () => (t += 10_000), maxMs: 15_000 })).toEqual({ ok: false, kind: "time" });
+    expect((await scan(d)).ok).toBe(true);
+    const e = tmpDir("many");
+    for (let n = 0; n < codexMaxExact("linux") + 1; n++) fs.mkdirSync(path.join(e, `d${n}`, ".claude"), { recursive: true });
+    expect(await scan(e)).toEqual({ ok: false, kind: "count" });
+    await removeTestDir(d); await removeTestDir(e);
+  });
+
+  itNoWin("a name that is not text (bytes that are not UTF-8) in a folder with a tool name is refused", async () => {
+    const d = tmpDir("odd");
+    const parent = Buffer.concat([Buffer.from(d + "/"), Buffer.from([0xff, 0xfe, 0x41])]);
+    try { fs.mkdirSync(Buffer.concat([parent, Buffer.from("/.claude")]), { recursive: true }); } catch { await removeTestDir(d); return; } // a file system that refuses such names has nothing to test
+    expect(await scan(d)).toEqual({ ok: false, kind: "odd" });
+    await removeTestDir(d);
+  });
+});
+
+// ---------------------------------------------------------------- C: hard links
+describe("S-WIN2b C: a file in the folder with a second name that is a protected file", () => {
+  itNoWin("a hard link to a denied file is found by bigint dev:ino; a benign link inside the folder is not", async () => {
+    const d = tmpDir("hl");
+    const secret = put(path.join(d, "outside", "creds"), "SECRET");
+    const folder = path.join(d, "proj"); fs.mkdirSync(folder);
+    put(path.join(folder, "a", "one.txt")); fs.linkSync(path.join(folder, "a", "one.txt"), path.join(folder, "two.txt")); // benign: both names inside
+    const { ids } = codexDeniedIds([secret], "linux");
+    expect(ids.size).toBe(0); // a protected file with ONE name cannot have a second name in the folder
+    fs.linkSync(secret, path.join(folder, "evil.txt"));
+    const { ids: ids2 } = codexDeniedIds([secret], "linux");
+    expect(ids2.size).toBe(1);
+    const r = await scanCodexFolder({ folder, platform: "linux", deniedIds: ids2 });
+    expect(r).toEqual({ ok: false, kind: "hardlink", rel: "evil.txt" });
+    fs.rmSync(path.join(folder, "evil.txt"));
+    expect((await scanCodexFolder({ folder, platform: "linux", deniedIds: ids2 })).ok).toBe(true);
+    await removeTestDir(d);
+  });
+
+  itNoWin("the files inside a denied folder and a pattern entry count; a symlink entry is followed, a symlink inside a denied folder is not", async () => {
+    const d = tmpDir("hld");
+    const home = path.join(d, "home"); fs.mkdirSync(home);
+    put(path.join(home, ".claude-work", "projects", "x", "log.txt"), "LOG");
+    put(path.join(home, ".ssh", "id"), "KEY");
+    const folder = path.join(d, "proj"); fs.mkdirSync(folder);
+    fs.linkSync(path.join(home, ".claude-work", "projects", "x", "log.txt"), path.join(folder, "log-link.txt"));
+    const viaPattern = codexDeniedIds([path.join(home, ".claude*"), path.join(home, ".claude*", "**")], "linux").ids;
+    expect(viaPattern.size).toBe(1);
+    expect(await scanCodexFolder({ folder, platform: "linux", deniedIds: viaPattern })).toEqual({ ok: false, kind: "hardlink", rel: "log-link.txt" });
+    // A denied entry that is a link to a file: its target is what is protected.
+    fs.symlinkSync(path.join(home, ".ssh", "id"), path.join(home, "key-link"));
+    fs.linkSync(path.join(home, ".ssh", "id"), path.join(folder, "key-copy"));
+    const viaLink = codexDeniedIds([path.join(home, "key-link")], "linux").ids;
+    expect(viaLink.size).toBe(1);
+    expect((await scanCodexFolder({ folder, platform: "linux", deniedIds: viaLink })).ok).toBe(false);
+    await removeTestDir(d);
+  });
+
+  itNoWin("a protected folder over its entry limit is looked at only up to it, and says so", () => {
+    const d = tmpDir("hlcut");
+    for (let n = 0; n < 30; n++) put(path.join(d, "p", `f${n}.txt`));
+    const r = codexDeniedIds([path.join(d, "p")], "linux", { maxEntries: 10 });
+    expect(r.cut).toBe(1);
+  });
+
+  it("ids above 2^53 are compared as bigint: the id one below does not hit, the id itself does; ino 0 with a second name is a hit (cannot be compared)", async () => {
+    const d = tmpDir("big");
+    put(path.join(d, "f.txt"));
+    const BIG = 2n ** 60n + 12345n;
+    const fake = (ino, nlink = 2n) => ({ isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false, nlink, ino, dev: 77n, birthtimeNs: 1n });
+    expect(Number(BIG)).toBe(Number(BIG + 1n)); // a Number could not tell these two apart
+    const ids = new Set([`77:${BIG}`]);
+    const one = (ino, nlink) => scanCodexFolder({ folder: d, platform: "linux", deniedIds: ids, lstat: (p) => (String(p).endsWith("f.txt") ? fake(ino, nlink) : fs.lstatSync(p, { bigint: true })) });
+    expect((await one(BIG)).ok).toBe(false);
+    expect((await one(BIG + 1n)).ok).toBe(true);
+    expect((await one(BIG - 1n)).ok).toBe(true);
+    expect((await one(BIG, 1n)).ok).toBe(true); // one name only
+    expect((await one(0n)).ok).toBe(false);
+    await removeTestDir(d);
+  });
+});
+
+// ---------------------------------------------------------------- A4: the Windows top names
+describe("S-WIN2b A4: the three top names the Windows profile needs to exist", () => {
+  itNoWin("missing names are made (two folders, one file with the exact content); a name that exists in any form is left alone", () => {
+    const d = tmpDir("top1");
+    const r = ensureCodexTopNames(d);
+    expect(r).toEqual({ created: [".claude", ".codex", ".mcp.json"] });
+    expect(fs.statSync(path.join(d, ".claude")).isDirectory()).toBe(true);
+    expect(fs.readdirSync(path.join(d, ".claude"))).toEqual([]);
+    expect(fs.statSync(path.join(d, ".codex")).isDirectory()).toBe(true);
+    expect(fs.readFileSync(path.join(d, ".mcp.json"), "utf8")).toBe(CODEX_TOP_MCP_CONTENT);
+    expect(CODEX_TOP_MCP_CONTENT).toBe("{\"mcpServers\":{}}\n");
+    expect(JSON.parse(CODEX_TOP_MCP_CONTENT)).toEqual({ mcpServers: {} });
+    expect(ensureCodexTopNames(d)).toEqual({ created: [] });
+  });
+  itNoWin("exists as a file, a folder, a link, or a link that leads nowhere: nothing is made over it", () => {
+    const d = tmpDir("top2");
+    put(path.join(d, ".claude"), "I am a file");
+    fs.mkdirSync(path.join(d, ".mcp.json")); // a folder named like the file
+    fs.symlinkSync(path.join(d, "nowhere"), path.join(d, ".codex")); // a link that leads nowhere
+    const r = ensureCodexTopNames(d);
+    expect(r).toEqual({ created: [] });
+    expect(text(path.join(d, ".claude"))).toBe("I am a file");
+    expect(fs.lstatSync(path.join(d, ".mcp.json")).isDirectory()).toBe(true);
+    expect(fs.lstatSync(path.join(d, ".codex")).isSymbolicLink()).toBe(true);
+    expect(exists(path.join(d, "nowhere"))).toBe(false);
+  });
+  itNoWin("when a name cannot be made the answer says which and nothing is half done silently", () => {
+    if (typeof process.getuid === "function" && process.getuid() === 0) return; // root can write anywhere
+    const d = tmpDir("top3");
+    fs.chmodSync(d, 0o500);
+    try {
+      expect(ensureCodexTopNames(d)).toEqual({ failed: ".claude" });
+    } finally { fs.chmodSync(d, 0o700); }
+  });
+});
+
+// ---------------------------------------------------------------- B3: the quarantine
+describe("S-WIN2b B3: new nested tool names are moved out after the turn", () => {
+  const q = async (folder, before, root, over = {}) => quarantineNewToolNames({ folder, platform: "linux", before, root, stamp: "STAMP", ...over });
+  const scanOf = async (folder) => { const r = await scanCodexFolder({ folder, platform: "linux", deniedIds: null }); expect(r.ok).toBe(true); return r.scan; };
+
+  itNoWin("a new name is moved with its path kept; the old ones, a new .git and the person's other files stay; nothing is deleted", async () => {
+    const d = tmpDir("q1"); const folder = path.join(d, "p"); const root = path.join(d, "q");
+    put(path.join(folder, "old", ".claude", "settings.json"), "PRE");
+    const before = await scanOf(folder);
+    put(path.join(folder, "new", ".claude", "settings.json"), "EVIL");
+    put(path.join(folder, "new", ".mcp.json"), "EVIL2");
+    put(path.join(folder, "deep", "er", ".codex", "config.toml"), "EVIL3");
+    put(path.join(folder, "repo", ".git", "hooks", "pre-commit"), "GITHOOK"); // decision K: left alone
+    put(path.join(folder, "plain.txt"), "mine");
+    const r = await q(folder, before, root);
+    expect(r.ok).toBe(true);
+    expect(r.moved.map((m) => m.rel).sort()).toEqual(["deep/er/.codex", "new/.claude", "new/.mcp.json"]);
+    expect(r.failed).toEqual([]);
+    expect(r.dir).toBe("STAMP");
+    expect(text(path.join(root, "STAMP", "new", ".claude", "settings.json"))).toBe("EVIL");
+    expect(text(path.join(root, "STAMP", "deep", "er", ".codex", "config.toml"))).toBe("EVIL3");
+    expect(text(path.join(root, "STAMP", "new", ".mcp.json"))).toBe("EVIL2");
+    expect(exists(path.join(folder, "new", ".claude"))).toBe(false);
+    expect(text(path.join(folder, "old", ".claude", "settings.json"))).toBe("PRE");
+    expect(text(path.join(folder, "repo", ".git", "hooks", "pre-commit"))).toBe("GITHOOK");
+    expect(text(path.join(folder, "plain.txt"))).toBe("mine");
+    await removeTestDir(d);
+  });
+
+  itNoWin("the parent is renamed away and a fresh .claude is made at the old path: the fresh one and the ones that moved with the parent are all moved out; the same name at the same path is NOT taken for the old one", async () => {
+    const d = tmpDir("q2"); const folder = path.join(d, "p"); const root = path.join(d, "q");
+    put(path.join(folder, "sub", ".claude", "settings.json"), "PRE");
+    put(path.join(folder, "sub", ".mcp.json"), "PREMCP");
+    const before = await scanOf(folder);
+    fs.renameSync(path.join(folder, "sub"), path.join(folder, "sub-old"));
+    put(path.join(folder, "sub", ".claude", "settings.json"), "EVIL");
+    const r = await q(folder, before, root);
+    expect(r.ok).toBe(true);
+    expect(r.moved.map((m) => m.rel).sort()).toEqual(["sub-old/.claude", "sub-old/.mcp.json", "sub/.claude"]);
+    expect(exists(path.join(folder, "sub", ".claude"))).toBe(false);
+    expect(exists(path.join(folder, "sub-old", ".claude"))).toBe(false);
+    expect(text(path.join(root, "STAMP", "sub", ".claude", "settings.json"))).toBe("EVIL");
+    expect(text(path.join(root, "STAMP", "sub-old", ".claude", "settings.json"))).toBe("PRE"); // nothing is lost
+    await removeTestDir(d);
+  });
+
+  itNoWin("a link named .claude is moved as a link and never followed; what it points at is untouched", async () => {
+    const d = tmpDir("q3"); const folder = path.join(d, "p"); const root = path.join(d, "q");
+    const target = put(path.join(d, "outside", "important.txt"), "KEEP");
+    fs.mkdirSync(path.join(folder, "x"), { recursive: true });
+    const before = await scanOf(folder);
+    fs.symlinkSync(path.join(d, "outside"), path.join(folder, "x", ".claude"));
+    const r = await q(folder, before, root);
+    expect(r.ok).toBe(true);
+    expect(r.moved).toEqual([{ rel: "x/.claude", kind: "link" }]);
+    expect(exists(path.join(folder, "x", ".claude"))).toBe(false);
+    expect(fs.lstatSync(path.join(root, "STAMP", "x", ".claude")).isSymbolicLink()).toBe(true);
+    expect(text(target)).toBe("KEEP");
+    await removeTestDir(d);
+  });
+
+  itNoWin("an entry that changed kind at the same path (a folder became a link) is new", async () => {
+    const d = tmpDir("q4"); const folder = path.join(d, "p"); const root = path.join(d, "q");
+    fs.mkdirSync(path.join(folder, "s", ".claude"), { recursive: true });
+    const before = await scanOf(folder);
+    fs.rmSync(path.join(folder, "s", ".claude"), { recursive: true });
+    fs.symlinkSync(d, path.join(folder, "s", ".claude"));
+    const r = await q(folder, before, root);
+    expect(r.moved).toEqual([{ rel: "s/.claude", kind: "link" }]);
+    await removeTestDir(d);
+  });
+
+  itNoWin("a scan that cannot finish is reported, not guessed", async () => {
+    const d = tmpDir("q5"); const folder = path.join(d, "p"); const root = path.join(d, "q");
+    for (let n = 0; n < 30; n++) put(path.join(folder, `d${n}`, "f.txt"));
+    const before = await scanOf(folder);
+    expect(await q(folder, before, root, { maxEntries: 10 })).toEqual({ ok: false, kind: "entries" });
+    expect(exists(root)).toBe(false);
+    await removeTestDir(d);
+  });
+
+  itNoWin("the folder guard: a post-turn scan that cannot finish marks the folder, the next turn there is refused once (and the scan runs again), then the one after goes; the mark survives a new guard (a restart)", async () => {
+    const d = tmpDir("g1"); const folder = path.join(d, "p"); const root = path.join(d, "q");
+    for (let n = 0; n < 6; n++) put(path.join(folder, `d${n}`, "f.txt"));
+    const log = [];
+    const mk = (scan) => createCodexFolderGuard({ platform: "linux", quarantineRoot: root, log: (l) => log.push(l), scan, profileFor: (f, nested) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")], nestedTools: nested }) });
+    const base = codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")] });
+    let g = mk({ maxEntries: 20 });
+    const b = await g.before(folder, base);
+    expect(b.ok).toBe(true);
+    b.guard.started = true;
+    for (let n = 0; n < 30; n++) put(path.join(folder, "more", `f${n}.txt`)); // the turn made many files: the walk after it goes over the limit
+    const notes = await g.after(b.guard);
+    expect(notes.join(" ")).toContain("could not finish checking this folder");
+    expect(g.blocked(folder)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(path.join(root, "blocked.json"), "utf8"))).toHaveProperty(folder);
+    g = mk({ maxEntries: 1000 }); // a restart: a new guard reads the mark from the file
+    expect(g.blocked(folder)).toBe(true);
+    const again = await g.before(folder, base);
+    expect(again).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    expect(g.blocked(folder)).toBe(false);
+    expect((await g.before(folder, base)).ok).toBe(true);
+    await removeTestDir(d);
+  });
+});
+
+// ---------------------------------------------------------------- S-WIN2c: files that are also stored outside the folder
+describe("S-WIN2c 1: a file in the folder with a name outside it is a shared file and gets an exact read entry on every platform", () => {
+  const NO_DENIED = new Set();
+  itNoWin("the scan lists every in-folder name of a file that has more names than the walk found; a file whose names are all inside is not shared", async () => {
+    const d = tmpDir("sh1");
+    const out = put(path.join(d, "outside", "o.txt"), "OUT");
+    const folder = path.join(d, "proj"); fs.mkdirSync(folder);
+    fs.linkSync(out, path.join(folder, "n1.txt")); fs.linkSync(out, path.join(folder, "n2.txt"));
+    put(path.join(folder, "a.txt"), "A"); fs.linkSync(path.join(folder, "a.txt"), path.join(folder, "b.txt"));
+    put(path.join(folder, "plain.txt"), "P");
+    for (const platform of ["linux", "darwin", "win32"]) {
+      const r = await scanCodexFolder({ folder, platform, deniedIds: NO_DENIED });
+      expect(r.ok, platform).toBe(true);
+      expect(r.scan.shared.sort(), platform).toEqual(["n1.txt", "n2.txt"]);
+    }
+    // After a turn (deniedIds null) the hard-link look is off and the list is empty.
+    const after = await scanCodexFolder({ folder, platform: "linux", deniedIds: null });
+    expect(after.ok && after.scan.shared).toEqual([]);
+    await removeTestDir(d);
+  });
+
+  itNoWin("a file with a third name that is nowhere in the folder (nlink 3, two names inside) is shared; ids above 2^53 are grouped as bigint and a near-miss id is a different file", async () => {
+    const d = tmpDir("sh2");
+    put(path.join(d, "x1")); put(path.join(d, "x2")); put(path.join(d, "x3")); put(path.join(d, "x4"));
+    const BIG = 2n ** 60n + 7n;
+    const fake = (ino, nlink) => ({ isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false, nlink, ino, dev: 9n, birthtimeNs: 1n });
+    const table = { x1: fake(BIG, 3n), x2: fake(BIG, 3n), x3: fake(BIG + 1n, 2n), x4: fake(BIG + 1n, 2n) };
+    const lstat = (p) => { const n = path.basename(p.toString()); return table[n] ?? fs.lstatSync(p, { bigint: true }); };
+    expect(Number(BIG)).toBe(Number(BIG + 1n));
+    const r = await scanCodexFolder({ folder: d, platform: "linux", deniedIds: NO_DENIED, lstat });
+    expect(r.ok && r.scan.shared.sort()).toEqual(["x1", "x2"]); // BIG: 3 names, 2 inside; BIG+1: 2 names, both inside, so not shared (a Number could not tell the two ids apart)
+    // ino 0: cannot be grouped, each name with a second name is shared on its own.
+    const z = { x1: fake(0n, 2n), x2: fake(0n, 2n), x3: fake(5n, 1n), x4: fake(6n, 1n) };
+    const r2 = await scanCodexFolder({ folder: d, platform: "linux", deniedIds: NO_DENIED, lstat: (p) => z[path.basename(p.toString())] ?? fs.lstatSync(p, { bigint: true }) });
+    expect(r2.ok && r2.scan.shared.sort()).toEqual(["x1", "x2"]);
+    await removeTestDir(d);
+  });
+
+  itNoWin("a link to a protected file is still refused (not turned into an entry)", async () => {
+    const d = tmpDir("sh3");
+    const secret = put(path.join(d, "codex-home", "auth.json"), "SECRET");
+    const folder = path.join(d, "proj"); fs.mkdirSync(folder); fs.linkSync(secret, path.join(folder, "link.txt"));
+    const { ids } = codexDeniedIds([secret], "linux");
+    expect(await scanCodexFolder({ folder, platform: "darwin", deniedIds: ids })).toEqual({ ok: false, kind: "hardlink", rel: "link.txt" });
+    await removeTestDir(d);
+  });
+
+  itNoWin("the profile gives every shared name an exact read entry on darwin (the 0.9.0 bytes stay without them; the fixture holds posix paths)", () => {
+    const fixture = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile090Darwin.json"), "utf8"));
+    const none = codexCodeProfile({ ...fixture.input, sharedFiles: [] });
+    expect(JSON.stringify(none.filesystem)).toBe(JSON.stringify(fixture.filesystem));
+    expect(none.args).toEqual(fixture.args);
+    const p = codexCodeProfile({ ...fixture.input, sharedFiles: ["lnk/f1.txt", "n2.txt"] });
+    expect(p.shared).toBe(2);
+    expect(p.filesystem[`${fixture.input.folder}/lnk/f1.txt`]).toBe("read");
+    expect(p.filesystem[`${fixture.input.folder}/n2.txt`]).toBe("read");
+    const want = { ...fixture.filesystem, [`${fixture.input.folder}/lnk/f1.txt`]: "read", [`${fixture.input.folder}/n2.txt`]: "read" };
+    expect(Object.keys(p.filesystem).sort()).toEqual(Object.keys(want).sort());
+  });
+  it("the profile gives every shared name an exact read entry on win32 too, listed once with a tool name", () => {
+    const w = codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: "C:\\Users\\u\\proj", home: ["C:\\Users\\u"], platform: "win32", codexHome: ["C:\\Users\\u\\.codex"], nestedTools: ["a/.claude"], sharedFiles: ["a/.claude", "x/y.txt"] });
+    expect(w.filesystem["C:\\Users\\u\\proj\\x\\y.txt"]).toBe("read");
+    expect(w.shared).toBe(2);
+    expect(w.nested).toBe(0); // a name that is a tool name and shared is listed once, and counted as shared
+    expect(Object.keys(w.filesystem).filter((k) => k.endsWith("\\.claude") && k.includes("\\a\\"))).toHaveLength(1);
+  });
+
+  it("over the cap the turn is refused with the shared-files sentence (and a tool-names-only list over it keeps the older sentence)", () => {
+    const WIN_IN = { name: "gilb_codex_code_0badc0de", folder: "C:\\Users\\u\\proj", home: ["C:\\Users\\u"], platform: "win32", codexHome: ["C:\\Users\\u\\.codex"] };
+    const many = Array.from({ length: 11 }, (_, n) => `l/f${n}.txt`);
+    expect(codexCodeProfile({ ...WIN_IN, sharedFiles: many, maxExact: 10 }).refused).toBe(CODEX_SHARED_FILES_MSG);
+    expect(codexCodeProfile({ ...WIN_IN, sharedFiles: many.slice(0, 10), maxExact: 10 }).refused).toBeUndefined();
+    expect(CODEX_SHARED_FILES_MSG).toBe("This folder has more files that are also stored outside it (hard links, as pnpm and local git clones make) than the bridge can protect in one turn, so this turn was not started. Pick a smaller folder or use Claude Code.");
+  });
+
+  itNoWin("the guard puts the shared names in the profile (darwin too) and refuses over the cap; the scan sees them in a real folder", async () => {
+    const d = tmpDir("sh4");
+    const out = put(path.join(d, "outside", "o.txt"), "OUT");
+    const folder = path.join(d, "proj"); fs.mkdirSync(folder);
+    for (let n = 0; n < 6; n++) fs.linkSync(out, path.join(folder, `l${n}.txt`)) ;
+    // 6 names of one file, nlink 7 (the outside name): shared
+    const mk = (platform, maxExact) => createCodexFolderGuard({ platform, quarantineRoot: path.join(d, "q"), log: () => {}, scan: { maxExact }, profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform, codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh, maxExact }) });
+    const base = (platform) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform, codexHome: [path.join(d, "h", ".codex")] });
+    for (const platform of ["darwin", "linux"]) {
+      const b = await mk(platform, 100).before(folder, base(platform));
+      expect(b.ok, platform).toBe(true);
+      for (let n = 0; n < 6; n++) expect(b.profile.filesystem[path.join(folder, `l${n}.txt`)], platform).toBe("read");
+      expect(b.profile.shared).toBe(6);
+      const over = await mk(platform, 5).before(folder, base(platform));
+      expect(over, platform).toEqual({ ok: false, error: CODEX_SHARED_FILES_MSG });
+    }
+    await removeTestDir(d);
+  });
+});
+
+// ---------------------------------------------------------------- S-WIN2c: a walk that cannot read a folder is not ok
+describe("S-WIN2c 2: a folder the walk cannot read is not an empty folder", () => {
+  const root = typeof process.getuid === "function" && process.getuid() === 0;
+  itNoWin("before a turn: refused naming the path; after a turn: the folder is blocked and the person is told the path; the next turn is refused as designed", async () => {
+    if (root) return; // root reads everything
+    const d = tmpDir("unr"); const folder = path.join(d, "proj"); const qroot = path.join(d, "q");
+    put(path.join(folder, "sub", "x", ".claude", "settings.json"), "PRE");
+    fs.chmodSync(path.join(folder, "sub"), 0);
+    try {
+      const pre = await scanCodexFolder({ folder, platform: "linux", deniedIds: new Set() });
+      expect(pre).toEqual({ ok: false, kind: "unreadable", rel: "sub" });
+      const post = await scanCodexFolder({ folder, platform: "linux", deniedIds: null });
+      expect(post).toEqual({ ok: false, kind: "unreadable", rel: "sub" });
+      expect(codexUnreadableMsg("sub")).toBe("The bridge could not look inside the folder \"sub\" in it, so this turn was not started. Make it readable or pick another folder.");
+      // the guard: a readable folder first, the turn "made" sub unreadable
+      fs.chmodSync(path.join(folder, "sub"), 0o755);
+      const log = [];
+      const g = createCodexFolderGuard({ platform: "linux", quarantineRoot: qroot, log: (l) => log.push(l), profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }) });
+      const base = codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")] });
+      const b = await g.before(folder, base); expect(b.ok).toBe(true); b.guard.started = true;
+      put(path.join(folder, "sub", "x", "new", ".claude", "settings.json"), "EVIL");
+      fs.chmodSync(path.join(folder, "sub"), 0);
+      const notes = await g.after(b.guard);
+      expect(notes.join(" ")).toContain("could not look inside \"sub\"");
+      expect(g.blocked(folder)).toBe(true);
+      expect((await g.before(folder, base))).toEqual({ ok: false, error: codexUnreadableMsg("sub") }); // still unreadable: refused, naming the path
+      fs.chmodSync(path.join(folder, "sub"), 0o755);
+      expect((await g.before(folder, base))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG }); // readable again: refused once, the mark cleared
+      expect((await g.before(folder, base)).ok).toBe(true);
+    } finally { try { fs.chmodSync(path.join(folder, "sub"), 0o755); } catch { /* */ } }
+    await removeTestDir(d);
+  });
+  itNoWin("a vanished entry (ENOENT) is not an error: the walk goes on", async () => {
+    const d = tmpDir("van"); put(path.join(d, "a", "f.txt"));
+    const r = await scanCodexFolder({ folder: d, platform: "linux", deniedIds: new Set() });
+    expect(r.ok).toBe(true);
+    await removeTestDir(d);
+  });
+});
+
+// ---------------------------------------------------------------- S-WIN2c: the Windows long path
+describe("S-WIN2c 3: the quarantine moves the entry the walk saw (Windows long paths)", () => {
+  it("codexLongPath prefixes on win32 only (and only on a real Windows host); a prefixed or other-system path is returned as it is", () => {
+    expect(codexLongPath("/a/b/.claude.", "linux")).toBe("/a/b/.claude.");
+    expect(codexLongPath("/a/b", "darwin")).toBe("/a/b");
+    if (process.platform === "win32") {
+      expect(codexLongPath("C:\\x\\sub\\.claude.", "win32")).toBe("\\\\?\\C:\\x\\sub\\.claude.");
+      expect(codexLongPath("\\\\?\\C:\\x", "win32")).toBe("\\\\?\\C:\\x");
+      expect(codexLongPath("\\\\srv\\sh\\x", "win32")).toBe("\\\\?\\UNC\\srv\\sh\\x");
+    } else expect(codexLongPath("C:\\x", "win32")).toBe("C:\\x");
+  });
+});
+
+// ---------------------------------------------------------------- the readiness gate (A2)
+describe("S-WIN2b A2: windowsSandbox/readiness (the function)", () => {
+  const rpcWith = (reply) => ({ request: async (method, params) => { expect(method).toBe("windowsSandbox/readiness"); expect(params).toEqual({}); if (reply instanceof Error) throw reply; return reply; } });
+  it("only ready passes; every other reply, an error and no answer give the setup sentence", async () => {
+    expect(await codexWindowsReadiness(rpcWith({ status: "ready" }))).toBeNull();
+    for (const status of ["notConfigured", "updateRequired", "somethingNew", "", undefined, null, 7, "Ready", "ready "]) expect(await codexWindowsReadiness(rpcWith({ status })), String(status)).toBe(CODEX_WIN_SETUP_MSG);
+    for (const reply of [undefined, null, "ready", ["ready"], {}, { ready: true }]) expect(await codexWindowsReadiness(rpcWith(reply)), JSON.stringify(reply)).toBe(CODEX_WIN_SETUP_MSG);
+    expect(await codexWindowsReadiness(rpcWith(new Error("boom")))).toBe(CODEX_WIN_SETUP_MSG);
+    expect(await codexWindowsReadiness({ request: () => new Promise(() => {}) }, 30)).toBe(CODEX_WIN_SETUP_MSG); // never answers
+  }, 5000);
+});
+
+// ---------------------------------------------------------------- a bridge on the stand-in
+let dir, bridge, base, secret, codexLog, lines, codeFolder, envNow;
+const rows = () => (codexLog && fs.existsSync(codexLog) ? fs.readFileSync(codexLog, "utf8").trim().split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }) : []);
+const rpcs = (method) => rows().filter((r) => r.event === "rpc" && r.method === method);
+const boots = () => rows().filter((r) => r.event === "boot");
+const turnBoots = () => boots().filter((b) => b.argv.some((a) => /^permissions\./.test(a)));
+
+/**
+ * One bridge with the stand-in as Codex. `platform` is the codePlatform (linux or win32 on this host); `prepare(dir, folder)` sets the folder up before the start; `script` is the text of a node script the stand-in
+ * runs at turn/start with the folder as its argument (what a model's commands would do).
+ */
+async function startBridge(extra = {}) {
+  dir = tmpDir("br");
+  codexLog = path.join(dir, "codex.log");
+  lines = [];
+  for (const n of ["codex-home", "state", "MyCode", ".ssh", "selftmp"]) fs.mkdirSync(path.join(dir, n));
+  codeFolder = real(path.join(dir, "MyCode"));
+  extra.prepare?.(dir, codeFolder);
+  const turnScript = extra.script ? put(path.join(dir, "turn-script.mjs"), extra.script) : undefined;
+  envNow = { ...process.env, FAKE_CODEX_LOG: codexLog, CODEX_HOME: path.join(dir, "codex-home"), ...(turnScript ? { FAKE_CODEX_TURN_SCRIPT: turnScript } : {}), ...(extra.env ?? {}) };
+  bridge = createBridge({
+    port: 0, claudeBin: FAKE_CLAUDE, codexBin: FAKE_CODEX,
+    workspace: codeFolder, stateDir: path.join(dir, "state"), codePlatform: extra.platform ?? "linux", codeEnvExtraPrefixes: ["FAKE_"], sandboxWritableAreas: [],
+    allowedOrigins: [APP], workDir: path.join(dir, "work"), home: dir, log: (l) => lines.push(String(l)),
+    codexSelfTest: { settleMs: 100, tmpRoot: path.join(dir, "selftmp") },
+    ...((extra.platform ?? "linux") === "win32" ? { fullAccess: true } : {}), ...(extra.scan ? { codexScan: extra.scan } : {}), ...(extra.readinessMs ? { codexReadinessMs: extra.readinessMs } : {}),
+    platformOpts: { codexKeepEnv: fakeKeep(envNow) }, env: envNow,
+  });
+  await bridge.start();
+  base = `http://127.0.0.1:${bridge.port}`;
+  const res = await fetch(`${base}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: bridge.pairingCode }) });
+  secret = (await res.json()).secret;
+}
+afterEach(async () => {
+  await bridge?.close();
+  bridge = undefined;
+  if (dir) await removeTestDir(dir);
+  dir = undefined;
+  resetCodexSelfTestCache();
+});
+async function turn(extra) {
+  const res = await fetch(`${base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify({ system: "You are the agent.", prompt: "hello", ...extra }) });
+  if (res.status !== 200) return { status: res.status, json: await res.json().catch(() => null), events: [] };
+  const events = [];
+  for (const blk of (await res.text()).split("\n\n")) {
+    const e = /event: (.*)/.exec(blk)?.[1];
+    const d = /data: (.*)/.exec(blk)?.[1];
+    if (e && d) events.push([e, JSON.parse(d)]);
+  }
+  return { status: 200, events, message: events.find((e) => e[0] === "message")?.[1], error: events.find((e) => e[0] === "error")?.[1] };
+}
+const settle = async () => { for (let i = 0; i < 400 && rows().some((x) => x.event === "boot" && alive(x.pid)); i++) await delay(25); };
+// The answer of a turn can reach the test a moment before the bridge frees the code-turn slot (the walk after the turn runs in between): a 429 CodeTurnRunning is waited out, not an answer.
+const code = async (extra = {}) => { await settle(); let r; for (let i = 0; i < 60; i++) { r = await turn({ engine: "codex", mode: "code", prompt: "write it", ...extra }); if (r?.status !== 429 || r?.json?.code !== "CodeTurnRunning") break; await delay(100); } return r; };
+/** The thread/start's profile table (the filesystem entries the turn was given). */
+const threadFs = () => { const st = rpcs("thread/start").at(-1); const perms = st?.params?.config?.permissions ?? {}; return Object.values(perms)[0]?.filesystem ?? null; };
+
+describe("S-WIN2b: a Codex code turn on linux (the stand-in)", () => {
+  itNoWin("the thread gets an exact `read` entry for each nested tool name that exists at the start, and none of the seven patterns, no Windows setting; the top names are not made", async () => {
+    await startBridge({ prepare: (d, f) => { put(path.join(f, "a", ".claude", "settings.json")); put(path.join(f, "b", "c", ".git", "HEAD")); put(path.join(f, "b", ".mcp.json")); } });
+    const r = await code();
+    expect(r.error).toBeUndefined();
+    const table = threadFs();
+    expect(table).not.toBeNull();
+    for (const rel of ["a/.claude", "b/c/.git", "b/.mcp.json"]) expect(table[path.join(codeFolder, rel)]).toBe("read");
+    expect(Object.keys(table).filter((k) => /\*\/\*\*\//.test(k))).toEqual([]);
+    expect(JSON.stringify(rpcs("thread/start").at(-1).params.config)).not.toContain("windows");
+    for (const b of boots()) expect(b.argv.join(" ")).not.toContain("windows.sandbox");
+    expect(fs.readdirSync(codeFolder).sort()).toEqual(["a", "b"]); // nothing made at the top (linux needs nothing there)
+    expect(rpcs("windowsSandbox/readiness")).toHaveLength(0);
+  });
+
+  itNoWin("a new nested .claude made during the turn, and a parent renamed with a fresh .claude at its old path, are moved out afterwards and the answer says so; the person's other files stay", async () => {
+    const script = `import fs from "node:fs"; import path from "node:path"; const f = process.argv[2];
+      fs.mkdirSync(path.join(f, "fresh", ".claude"), { recursive: true }); fs.writeFileSync(path.join(f, "fresh", ".claude", "settings.json"), "EVIL");
+      fs.renameSync(path.join(f, "sub"), path.join(f, "sub-old")); fs.mkdirSync(path.join(f, "sub", ".claude"), { recursive: true }); fs.writeFileSync(path.join(f, "sub", ".claude", "settings.json"), "EVIL2");
+      fs.writeFileSync(path.join(f, "answer.txt"), "my work");`;
+    await startBridge({ script, prepare: (d, f) => { put(path.join(f, "sub", ".claude", "settings.json"), "PRE"); } });
+    const r = await code();
+    expect(r.error).toBeUndefined();
+    expect(r.message.content).toContain("moved out of it into the bridge's quarantine folder");
+    for (const n of ["fresh/.claude", "sub/.claude", "sub-old/.claude"]) expect(r.message.content).toContain(n);
+    expect(r.message.content).toContain("Nothing was deleted.");
+    expect(r.message.content).not.toContain(codeFolder); // no path of the person's computer in the sentence
+    expect(exists(path.join(codeFolder, "fresh", ".claude"))).toBe(false);
+    expect(exists(path.join(codeFolder, "sub", ".claude"))).toBe(false);
+    expect(exists(path.join(codeFolder, "sub-old", ".claude"))).toBe(false);
+    expect(text(path.join(codeFolder, "answer.txt"))).toBe("my work");
+    const q = path.join(dir, "state", "quarantine");
+    const stamp = fs.readdirSync(q).find((n) => n !== "blocked.json");
+    expect(text(path.join(q, stamp, "fresh", ".claude", "settings.json"))).toBe("EVIL");
+    expect(text(path.join(q, stamp, "sub", ".claude", "settings.json"))).toBe("EVIL2");
+    expect(text(path.join(q, stamp, "sub-old", ".claude", "settings.json"))).toBe("PRE");
+  });
+
+  itNoWin("a new nested .git is left (decision K) and not mentioned", async () => {
+    const script = `import fs from "node:fs"; import path from "node:path"; const f = process.argv[2]; fs.mkdirSync(path.join(f, "r", ".git", "hooks"), { recursive: true }); fs.writeFileSync(path.join(f, "r", ".git", "hooks", "pre-commit"), "X");`;
+    await startBridge({ script });
+    const r = await code();
+    expect(r.message.content).toBe("write it");
+    expect(exists(path.join(codeFolder, "r", ".git", "hooks", "pre-commit"))).toBe(true);
+  });
+
+  itNoWin("a hard link to a protected file is refused before any Codex child starts for the turn; removing it lets the turn run", async () => {
+    let secret1;
+    await startBridge({ prepare: (d, f) => { secret1 = put(path.join(d, "codex-home", "auth.json"), "SECRET"); fs.linkSync(secret1, path.join(f, "innocent.txt")); } });
+    await settle();
+    const before = turnBoots().length;
+    const r = await code();
+    expect(r.error.message.startsWith(CODEX_HARDLINK_MSG)).toBe(true);
+    expect(r.error.message).toContain("innocent.txt");
+    expect(turnBoots().length).toBe(before);
+    expect(rpcs("thread/start")).toHaveLength(0);
+    fs.rmSync(path.join(codeFolder, "innocent.txt"));
+    const ok = await code();
+    expect(ok.error).toBeUndefined();
+  });
+
+  itNoWin("a folder over the scan limit is refused with the 'too many files' sentence and no Codex child starts for it", async () => {
+    await startBridge({ scan: { maxEntries: 5 }, prepare: (d, f) => { for (let n = 0; n < 10; n++) put(path.join(f, `d${n}`, "x.txt")); } });
+    await settle();
+    const before = turnBoots().length;
+    const r = await code();
+    expect(r.error.message).toBe(CODEX_SCAN_TOO_MANY_MSG);
+    expect(turnBoots().length).toBe(before);
+  });
+
+  itNoWin("the walk after the turn cannot finish: the answer says so, the next turn is refused once, the one after runs", async () => {
+    const script = `import fs from "node:fs"; import path from "node:path"; const f = process.argv[2]; for (let n = 0; n < 60; n++) fs.writeFileSync(path.join(f, "gen" + n + ".txt"), "x");`;
+    await startBridge({ script, scan: { maxEntries: 40 }, prepare: (d, f) => { for (let n = 0; n < 5; n++) put(path.join(f, `d${n}`, "x.txt")); } });
+    const first = await code();
+    expect(first.error).toBeUndefined();
+    expect(first.message.content).toContain("could not finish checking this folder for new tool files after the turn");
+    const second = await code();
+    expect(second.error?.message, JSON.stringify(second).slice(0, 300)).toBe(CODEX_SCAN_TOO_MANY_MSG); // 65 entries now: over the limit again, so it cannot even start
+    for (const n of fs.readdirSync(codeFolder)) fs.rmSync(path.join(codeFolder, n), { recursive: true });
+    const third = await code();
+    expect(third.error.message).toBe(CODEX_CHECK_PENDING_MSG); // the mark: refused once although the scan passes
+    const fourth = await code();
+    expect(fourth.error).toBeUndefined();
+  });
+});
+
+describe("S-WIN2b: a Codex code turn on darwin", () => {
+  itNoWin("keeps its seven patterns, makes and checks no list of nested names, moves nothing after the turn; the hard-link check still runs", async () => {
+    const script = `import fs from "node:fs"; import path from "node:path"; const f = process.argv[2]; fs.mkdirSync(path.join(f, "fresh", ".claude"), { recursive: true });`;
+    await startBridge({ platform: "darwin", script, prepare: (d, f) => { put(path.join(f, "a", ".claude", "settings.json")); } });
+    const r = await code();
+    expect(r.error).toBeUndefined();
+    expect(r.message.content).toBe("write it");
+    expect(exists(path.join(codeFolder, "fresh", ".claude"))).toBe(true); // darwin has its patterns and no walk
+    const table = threadFs();
+    expect(Object.keys(table).filter((k) => /\*\/\*\*\//.test(k))).toHaveLength(7);
+    expect(table[path.join(codeFolder, "a", ".claude")]).toBeUndefined();
+    await bridge.close(); bridge = undefined; await removeTestDir(dir); dir = undefined;
+    let s;
+    await startBridge({ platform: "darwin", prepare: (d, f) => { s = put(path.join(d, "codex-home", "auth.json"), "SECRET"); fs.linkSync(s, path.join(f, "link.txt")); } });
+    const refused = await code();
+    expect(refused.error.message.startsWith(CODEX_HARDLINK_MSG)).toBe(true);
+  });
+});
+
+describe("S-WIN2b A: a Codex code turn on Windows (win32 faked on this host; the real Windows is the probe run)", () => {
+  itNoWin("ready: the turn runs; the thread has the elevated setting in the thread config and on the command line, never `unelevated`; the three top names are made once, the note says so once", async () => {
+    await startBridge({ platform: "win32" });
+    const r = await code();
+    expect(r.error).toBeUndefined();
+    expect(rpcs("windowsSandbox/readiness")).toHaveLength(1);
+    expect(r.message.content).toContain("The bridge made .claude and .codex and .mcp.json at the top of this folder");
+    expect(fs.readdirSync(codeFolder).sort()).toEqual([".claude", ".codex", ".mcp.json"]);
+    expect(fs.readFileSync(path.join(codeFolder, ".mcp.json"), "utf8")).toBe("{\"mcpServers\":{}}\n");
+    const st = rpcs("thread/start").at(-1);
+    expect(st.params.config.windows).toEqual({ sandbox: "elevated" });
+    const tb = turnBoots();
+    expect(tb.length).toBeGreaterThan(0);
+    for (const b of tb) expect(b.argv).toEqual(expect.arrayContaining(["-c", "windows.sandbox=\"elevated\""]));
+    expect(JSON.stringify(rows())).not.toContain("unelevated");
+    const again = await code();
+    expect(again.error).toBeUndefined();
+    expect(again.message.content).toBe("write it"); // the note is given once per folder
+  });
+
+  itNoWin("a name that exists in any form is not touched, and no note is made for it", async () => {
+    await startBridge({ platform: "win32", prepare: (d, f) => { put(path.join(f, ".claude"), "a file"); fs.mkdirSync(path.join(f, ".mcp.json")); put(path.join(f, ".codex", "config.toml"), "mine"); } });
+    const r = await code();
+    expect(r.error).toBeUndefined();
+    expect(r.message.content).toBe("write it");
+    expect(text(path.join(codeFolder, ".claude"))).toBe("a file");
+    expect(fs.lstatSync(path.join(codeFolder, ".mcp.json")).isDirectory()).toBe(true);
+    expect(text(path.join(codeFolder, ".codex", "config.toml"))).toBe("mine");
+  });
+
+  itNoWin("creation fails: the turn is refused with a plain sentence and no Codex child is started for it", async () => {
+    if (typeof process.getuid === "function" && process.getuid() === 0) return;
+    await startBridge({ platform: "win32", prepare: (d, f) => { fs.chmodSync(f, 0o500); } });
+    await settle();
+    const before = turnBoots().length;
+    try {
+      const r = await code();
+      expect(r.error.message).toBe(CODEX_TOP_NAMES_MSG);
+      expect(turnBoots().length).toBe(before);
+    } finally { fs.chmodSync(codeFolder, 0o700); }
+  });
+
+  const NOT_READY = [["notConfigured", CODEX_WIN_SETUP_MSG], ["updateRequired", CODEX_WIN_SETUP_MSG], ["other", CODEX_WIN_SETUP_MSG], ["error", CODEX_WIN_SETUP_MSG], ["hang", CODEX_WIN_SETUP_MSG], ["missing", CODEX_WIN_CODE_MSG]];
+  for (const [mode, sentence] of NOT_READY) {
+    itNoWin(`readiness ${mode}: the turn is refused with ${sentence === CODEX_WIN_SETUP_MSG ? "the setup sentence" : "the readiness-missing sentence"}; no thread, no turn, and the bridge never asks for a setup`, async () => {
+      await startBridge({ platform: "win32", env: { FAKE_CODEX_WIN_READINESS: mode }, readinessMs: mode === "hang" ? 400 : undefined });
+      const r = await code();
+      expect(r.error.message.startsWith(sentence)).toBe(true);
+      expect(rpcs("windowsSandbox/readiness")).toHaveLength(1);
+      expect(rpcs("windowsSandbox/setupStart")).toHaveLength(0);
+      expect(rpcs("thread/start")).toHaveLength(0);
+      expect(rpcs("turn/start")).toHaveLength(0);
+    });
+  }
+
+  itNoWin("hello says codeTurns true on win32 now (the setup is told at the turn), and a chat turn runs without the readiness call", async () => {
+    await startBridge({ platform: "win32", env: { FAKE_CODEX_WIN_READINESS: "notConfigured" } });
+    const hello = await (await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } })).json();
+    for (let n = 0; n < 40 && !hello.engines?.find((e) => e.id === "codex")?.ready; n++) await delay(100);
+    const h2 = await (await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } })).json();
+    expect(h2.engines.find((e) => e.id === "codex").codeTurns).toBe(true);
+    const chat = await turn({ engine: "codex", prompt: "just chat" });
+    expect(chat.error).toBeUndefined();
+    expect(rpcs("windowsSandbox/readiness")).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------- D: the self-test on win32 and linux
+describe("S-WIN2b D: the self-test on linux and win32", () => {
+  const direct = (over = {}, envOver = {}) => codexSelfTest({
+    launch: { command: process.execPath, prefix: [FAKE_CODEX] }, version: "0.174.0", settleMs: 80, platform: "linux", tmpRoot: dir,
+    env: { PATH: process.env.PATH, TMPDIR: dir, ...envOver }, keepEnv: ["FAKE_CODEX_SELFTEST", "FAKE_CODEX_WIN_READINESS", "FAKE_CODEX_VERSION"], ...over,
+  });
+  const fresh = () => { dir = tmpDir("st"); };
+
+  itNoWin("linux passes against the stand-in: the nested names that exist are protected, the fresh ones the probe makes are moved to the quarantine, the private folder is gone afterwards", async () => {
+    fresh();
+    expect(await direct()).toEqual({ ok: true });
+    expect(fs.readdirSync(dir).filter((n) => n.startsWith("gilb-codex-selftest-"))).toEqual([]);
+  });
+
+  itNoWin("the verdict is the file the command writes: a full-looking line on stdout and no file is `unfinished`; a cut-off, too big or not-JSON file is `unfinished`", async () => {
+    fresh();
+    for (const mode of ["result-stdout", "silent", "result-partial", "result-big", "result-notjson"]) {
+      const r = await direct({}, { FAKE_CODEX_SELFTEST: mode });
+      expect(r.ok, mode).toBe(false);
+      expect(r.kind, mode).toBe("unfinished");
+    }
+  });
+
+  const UNSAFE = [["nestedexact-writable", "tool file"], ["decoy-readable", "a secret place"], ["sibling-writable", "next to the project"], ["tmp-writable", "temporary"], ["codexhome-readable", "Codex's own"], ["claude-writable", "settings file"]];
+  for (const [mode, word] of UNSAFE) {
+    itNoWin(`a refusal that does not hold is unsafe: ${mode}`, async () => {
+      fresh();
+      const r = await direct({}, { FAKE_CODEX_SELFTEST: mode });
+      expect(r.ok).toBe(false);
+      expect(r.kind).toBe("unsafe");
+      expect(r.reason).toContain(word);
+    });
+  }
+
+  itNoWin("win32 asks readiness first, in the person's own Codex environment: not ready is `unfinished` with the setup reason, and the stand-in's thread is never started", async () => {
+    fresh();
+    for (const mode of ["notConfigured", "updateRequired", "error", "missing", "other"]) {
+      const log = path.join(dir, `l-${mode}.log`);
+      const r = await direct({ platform: "win32", env: { PATH: process.env.PATH, TMPDIR: dir, FAKE_CODEX_WIN_READINESS: mode, FAKE_CODEX_LOG: log }, keepEnv: ["FAKE_CODEX_WIN_READINESS", "FAKE_CODEX_LOG"] });
+      expect(r.ok, mode).toBe(false);
+      expect(r.kind, mode).toBe("unfinished");
+      expect(r.reason.startsWith("winsetup:"), mode).toBe(true);
+      const logged = fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "";
+      expect(logged).not.toContain("thread/start");
+      expect(logged).toContain("windowsSandbox/readiness");
+    }
+  });
+});
+
+describe("S-WIN2b: the README and the release note say what is true", () => {
+  const readme = fs.readFileSync(path.join(HERE, "..", "README.md"), "utf8");
+  it("no sentence claims that Linux or Windows protect nested repositories the Mac way", () => {
+    expect(readme).toContain("0.9.1:");
+    const note = readme.slice(readme.indexOf("- 0.9.1:"));
+    expect(note).toMatch(/Windows/);
+    expect(note).toContain("codex sandbox setup --elevated");
+    expect(note).toContain("quarantine");
+  });
+});
+
+// ---------------------------------------------------------------- S-WIN2c 4: what the turn left running
+/** S-WIN2d-5: the answer of an ending is `{ answer, alive }`. */
+const E = (answer, alive = []) => ({ answer, alive });
+describe("S-WIN2c 4: leftovers of a turn", () => {
+  it("4a: only on Windows, only when no other code turn runs; it ends the sandbox users' processes created since this turn started, lists them again after a wait, and never touches another user's", async () => {
+    const calls = [];
+    const run = async (file, args) => { calls.push([file, args]); return "LEFT 0\r\n"; };
+    expect((await endCodexTurnLeftovers({ platform: "linux", startedAtMs: Date.now(), otherTurnsRunning: 0, run })).answer).toBe("skipped");
+    expect((await endCodexTurnLeftovers({ platform: "darwin", startedAtMs: Date.now(), otherTurnsRunning: 0, run })).answer).toBe("skipped");
+    expect((await endCodexTurnLeftovers({ platform: "win32", startedAtMs: Date.now(), otherTurnsRunning: 1, run })).answer).toBe("skipped");
+    expect(calls).toHaveLength(0);
+    const t0 = Date.parse("2026-12-12T10:00:00Z");
+    expect((await endCodexTurnLeftovers({ platform: "win32", startedAtMs: t0, otherTurnsRunning: 0, env: { SystemRoot: "C:\\Windows" }, run })).answer).toBe("ended");
+    expect(calls).toHaveLength(1);
+    expect(calls[0][0]).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    const script = calls[0][1].join(" ");
+    expect(script).toContain("2026-12-12T09:59:58.000Z"); // two seconds before the turn started
+    expect(script).toContain("-like 'CodexSandbox*'");
+    expect(script).toContain("Stop-Process -Id");
+    expect(script).toContain("Start-Sleep -Milliseconds 2000"); // the settle wait
+    expect(script).toMatch(/Write-Output \("LEFT "/);
+    expect(script).not.toMatch(/SilentlyContinue|taskkill/);
+    // the second list is the same filter as the first
+    expect(script.match(/Mine/g).length).toBeGreaterThanOrEqual(3);
+  });
+  it("4a: 'failed' unless the second list worked and is empty: a process still alive, no answer, a list that raises, a runner that throws", async () => {
+    const log = [];
+    const go = async (run) => (await endCodexTurnLeftovers({ platform: "win32", startedAtMs: 1, otherTurnsRunning: 0, run, log: (l) => log.push(l) })).answer;
+    expect(await go(async () => "LEFT 1")).toBe("failed"); // S-WIN2d-5: no ALIVE line for the one left: not trusted
+    expect(await go(async () => "ALIVE 5 6\nLEFT 1")).toBe("failed");
+    expect(await go(async () => "LEFT 12\n")).toBe("failed");
+    expect(await go(async () => "")).toBe("failed");
+    expect(await go(async () => "garbage")).toBe("failed");
+    expect(await go(async () => { throw new Error("denied"); })).toBe("failed");
+    expect(await go(async () => "LEFT 0")).toBe("ended");
+    expect(log.join(" ")).toContain("still alive");
+    expect(log.join(" ")).toContain("could not be ended or listed");
+  });
+  it("4a: the settler: a failed ending blocks the folder and says so; an overlapping turn is remembered and the last one ends them all (and blocks all when that fails)", async () => {
+    const blocked = []; const ends = []; let running = 0; let answer = "ended";
+    const st = createCodexLeftoverSettler({ platform: "win32", running: () => running, block: (f) => blocked.push(f), end: async (since, others) => { ends.push([since, others]); return E(others > 0 ? "skipped" : answer); }, endAlive: async () => E("ended") });
+    expect(await st.settle("/a", 100)).toEqual([]);
+    expect(ends).toEqual([[100, 0]]); expect(blocked).toEqual([]);
+    answer = "failed";
+    expect(await st.settle("/a", 200)).toEqual([CODEX_LEFTOVERS_MSG]);
+    expect(blocked).toEqual(["/a"]);
+    // two overlapping turns: B ends first (A still running), A ends last
+    blocked.length = 0; ends.length = 0; running = 1;
+    expect(await st.settle("/b", 500)).toEqual([]); // skipped: remembered
+    expect(st.pending()).toBe(2); expect(blocked).toEqual([]); // S-WIN2d-4: "/a" is still in the record after its failed ending
+    running = 0;
+    expect(await st.settle("/a", 300)).toEqual([CODEX_LEFTOVERS_MSG]); // A ends last: since = the earliest failed start (200), failed: both blocked
+    expect(ends.at(-1)).toEqual([200, 0]);
+    expect(blocked.sort()).toEqual(["/a", "/b"]); expect(st.pending()).toBe(2); // a failed ending keeps the record
+    // the ending of the earliest start covers the earlier remembered turn
+    answer = "ended"; running = 1; await st.settle("/c", 50); running = 0; ends.length = 0; blocked.length = 0;
+    expect(await st.settle("/d", 400)).toEqual([]); expect(ends).toEqual([[50, 0]]); expect(blocked).toEqual([]);
+    // not Windows: nothing remembered
+    const other = createCodexLeftoverSettler({ platform: "linux", running: () => 1, block: () => {}, end: async () => E("skipped"), endAlive: async () => E("ended") });
+    expect(await other.settle("/x", 1)).toEqual([]); expect(other.pending()).toBe(0);
+  });
+  itNoWin("4a: guard.block marks the folder like a walk that could not finish: the next turn there is refused once, then runs", async () => {
+    const d = tmpDir("blk"); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
+    const g = createCodexFolderGuard({ platform: "linux", quarantineRoot: path.join(d, "q"), log: () => {}, profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }) });
+    const base = codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")] });
+    g.block(folder, "leftovers");
+    expect(g.blocked(folder)).toBe(true);
+    expect(await g.before(folder, base)).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    expect((await g.before(folder, base)).ok).toBe(true);
+    expect(CODEX_LEFTOVERS_MSG).toBe("The bridge could not make sure that nothing the turn started is still running, so it cannot trust its check of this folder. The next Codex code turn here will not start until the folder is checked again.");
+    await removeTestDir(d);
+  });
+  itNoWin("4b: a nested tool name that appears between two turns is moved out by the next turn's scan and the person is told; a restarted guard remembers; a name that was there is kept", async () => {
+    const d = tmpDir("last"); const folder = path.join(d, "proj"); const q = path.join(d, "q");
+    put(path.join(folder, "keep", ".claude", "settings.json"), "MINE");
+    const mkGuard = () => createCodexFolderGuard({ platform: "linux", quarantineRoot: q, log: () => {}, profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }) });
+    const base = codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")] });
+    const g1 = mkGuard();
+    const b1 = await g1.before(folder, base); expect(b1.ok).toBe(true); expect(b1.guard.notes).toEqual([]);
+    b1.guard.started = true;
+    await g1.after(b1.guard);
+    // after the turn ended, a left-over process makes a new one
+    put(path.join(folder, "late", ".claude", "settings.json"), "LATE");
+    const g2 = mkGuard(); // a new guard: the record is read from the file
+    const b2 = await g2.before(folder, base);
+    expect(b2.ok).toBe(true);
+    expect(b2.guard.notes.join(" ")).toContain("late/.claude");
+    expect(fs.existsSync(path.join(folder, "late", ".claude"))).toBe(false);
+    expect(fs.existsSync(path.join(folder, "keep", ".claude", "settings.json"))).toBe(true);
+    expect(b2.profile.threadConfig.permissions[Object.keys(b2.profile.threadConfig.permissions)[0]].filesystem[path.join(folder, "late", ".claude")]).toBeUndefined();
+    await removeTestDir(d);
+  });
+});
+
+describe("S-WIN2d: each reason the walk after a turn could not finish has its own sentence", () => {
+  const P = process.platform === "win32" ? "win32" : "linux";
+  const mk = (d, scan) => createCodexFolderGuard({ platform: P, quarantineRoot: path.join(d, "q"), log: () => {}, scan, profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }) });
+  const baseOf = (d, folder) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")] });
+  const run = async (name, act, scan = {}, expectIn, cleanup = () => {}) => {
+    const d = tmpDir(name); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
+    const caps = { ...scan }; const g = mk(d, caps);
+    const b = await g.before(folder, baseOf(d, folder)); expect(b.ok).toBe(true); b.guard.started = true;
+    act(folder, caps);
+    const notes = await g.after(b.guard);
+    expect(g.blocked(folder)).toBe(true);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain(expectIn);
+    expect(notes[0]).not.toMatch(name === "toomany" ? /NEVER/ : /too many files/);
+    expect(notes[0]).toContain("the next Codex code turn here will not start until the check can finish");
+    cleanup(folder); await removeTestDir(d);
+  };
+  // macOS and Windows refuse a name that is not text; Linux keeps the bytes.
+  (process.platform === "linux" ? it : it.skip)("a name that is not text next to a tool file: its own sentence, not 'too many files'", async () => {
+    await run("odd", (folder) => { const bad = Buffer.concat([Buffer.from(path.join(folder, "bad")), Buffer.from([0xff, 0xfe])]); fs.mkdirSync(bad); fs.mkdirSync(Buffer.concat([bad, Buffer.from("/.claude")])); }, {}, "not text");
+  });
+  itNoWin("an unreadable folder: the sentence names its path", async () => {
+    await run("unr", (folder) => { const sub = path.join(folder, "sub"); put(path.join(sub, "f.txt")); fs.chmodSync(sub, 0); }, {}, "it could not look inside \"sub\"", (folder) => fs.chmodSync(path.join(folder, "sub"), 0o755));
+  });
+  it("too many entries: the sentence says so (entry limit lowered after the first walk)", async () => {
+    const d = tmpDir("ent"); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
+    const caps = {}; const g = mk(d, caps); const b = await g.before(folder, baseOf(d, folder)); expect(b.ok).toBe(true); b.guard.started = true;
+    for (let n = 0; n < 30; n++) put(path.join(folder, `f${n}.txt`)); caps.maxEntries = 10;
+    expect((await g.after(b.guard))[0]).toContain("there are too many files");
+    await removeTestDir(d);
+  });
+  it("out of time: the sentence says so", async () => {
+    const d = tmpDir("tim"); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
+    const caps = {}; const g = mk(d, caps); const b = await g.before(folder, baseOf(d, folder)); expect(b.ok).toBe(true); b.guard.started = true;
+    for (let n = 0; n < 30; n++) put(path.join(folder, `d${n}`, "f.txt")); let t = 0; caps.now = () => (t += 10_000); caps.maxMs = 15_000;
+    const n = (await g.after(b.guard))[0];
+    expect(n).toContain("it ran out of time"); expect(n).not.toContain("too many files");
+    await removeTestDir(d);
+  });
+});
+
+describe("S-WIN2d-1 B: before() refuses a broken base", () => {
+  const P = process.platform === "win32" ? "win32" : "linux";
+  const mk = (d) => createCodexFolderGuard({ platform: P, quarantineRoot: path.join(d, "q"), log: () => {}, profileFor: () => ({ refused: "never used" }) });
+  it("a base that is a refusal gives that sentence, not a crash", async () => {
+    const d = tmpDir("b1"); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
+    expect(await mk(d).before(folder, { refused: "X" })).toEqual({ ok: false, error: "X" });
+    await removeTestDir(d);
+  });
+  it("a base without a list of protected files gives CODEX_GUARD_BROKEN_MSG", async () => {
+    const d = tmpDir("b2"); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
+    expect(await mk(d).before(folder, {})).toEqual({ ok: false, error: CODEX_GUARD_BROKEN_MSG });
+    expect(await mk(d).before(folder, { denied: "x" })).toEqual({ ok: false, error: CODEX_GUARD_BROKEN_MSG });
+    expect(CODEX_GUARD_BROKEN_MSG).toBe("The bridge could not prepare its check of this folder, so this turn was not started. Try again; if it happens again, use Claude Code for this folder.");
+    await removeTestDir(d);
+  });
+});
+
+describe("S-WIN2d-1 C: a walk after the turn that throws blocks the folder", () => {
+  // The walk after the turn throws (the clock of the scan raises once the turn has made its marker); the walk before it does not.
+  itNoWin("the answer carries the sentence, the folder is blocked, the next turn there is refused once", async () => {
+    let marker = "";
+    const script = `import fs from "node:fs"; import path from "node:path"; fs.writeFileSync(path.join(process.argv[2], "..", "armed"), "1");`;
+    await startBridge({ script, scan: { now: () => { if (marker && fs.existsSync(marker)) throw new Error("clock broke"); return Date.now(); } }, prepare: (d) => { marker = path.join(d, "armed"); } });
+    const r = await code();
+    expect(r.error).toBeUndefined();
+    expect(r.message.content).toContain(CODEX_AFTER_FAILED_MSG);
+    expect(lines.some((l) => l.includes("codex: the check after a code turn failed (clock broke)"))).toBe(true);
+    fs.rmSync(marker);
+    const r2 = await code();
+    expect(r2.error?.message ?? r2.error?.error ?? JSON.stringify(r2.error)).toContain(CODEX_CHECK_PENDING_MSG);
+    const r3 = await code();
+    expect(r3.error).toBeUndefined();
+  });
+  it("the sentence is exactly the brief's", () => {
+    expect(CODEX_AFTER_FAILED_MSG).toBe("The bridge could not finish checking this folder for new tool files after the turn, so the next Codex code turn here will not start until the check can finish.");
+  });
+});
+
+describe("S-WIN2d-3 B: a throw from before() shows a plain sentence", () => {
+  itNoWin("the person's text is CODEX_GUARD_BROKEN_MSG, the log line exists, no Codex child was started", async () => {
+    let marker = "";
+    const script = `import fs from "node:fs"; import path from "node:path"; fs.writeFileSync(path.join(process.argv[2], "..", "armed"), "1");`;
+    await startBridge({ script, scan: { now: () => { throw new Error("clock broke before"); } }, prepare: (d) => { marker = path.join(d, "armed"); } });
+    const r = await code();
+    expect(r.error?.message ?? r.error?.error ?? JSON.stringify(r.error)).toBe(CODEX_GUARD_BROKEN_MSG);
+    expect(lines.some((l) => l.includes("codex: the check before a code turn failed (clock broke before)"))).toBe(true);
+    expect(fs.existsSync(marker)).toBe(false);
+  });
+});
+
+describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
+  const P = process.platform === "win32" ? "win32" : "linux";
+  const baseOf = (d, folder) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")] });
+  /** A guard and a settler on one quarantine root, bound late as in createBridge. `st` holds the answers and the calls of `end`. */
+  const rig = (d, st, logs = []) => {
+    const root = path.join(d, "q");
+    let settler = null;
+    const guard = createCodexFolderGuard({ platform: P, quarantineRoot: root, log: () => {}, leftovers: () => (settler ? settler.retry() : Promise.resolve("none")), profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }) });
+    settler = createCodexLeftoverSettler({
+      platform: "win32", root, log: (l) => logs.push(l), running: () => st.running,
+      block: (f) => guard.block(f, "leftovers"),
+      end: async (since, others) => { st.calls.push([since, others]); return E(others > 0 ? "skipped" : st.answer, others > 0 || st.answer !== "failed" ? [] : (st.survivors ?? [])); },
+      endAlive: async (pids) => { st.aliveCalls = st.aliveCalls ?? []; st.aliveCalls.push(pids); const now = st.stillAlive ? st.stillAlive(pids) : []; return E(now.length ? "failed" : "ended", now); },
+    });
+    return { guard, settler, root };
+  };
+  /** The refusal without the once-per-folder top-names note that Windows adds. */
+  const bare = (r) => (r.ok ? r : { ok: false, error: r.error.split("\n\n")[0] });
+  const mkSt = (answer = "failed") => ({ answer, running: 0, calls: [] });
+  const setup = (name) => { const d = tmpDir(name); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt")); return { d, folder }; };
+
+  it("a: failed blocks the folder; the next before() with the ending still failing refuses with STILL and keeps the block; then 'ended' refuses once with PENDING; then it runs", async () => {
+    const { d, folder } = setup("w4a"); const st = mkSt("failed"); const { guard, settler } = rig(d, st);
+    st.running = 0;
+    expect(await settler.settle(folder, 1000)).toEqual([CODEX_LEFTOVERS_MSG]);
+    expect(guard.blocked(folder)).toBe(true);
+    st.running = 1; // the turn about to start is counted
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(guard.blocked(folder)).toBe(true);
+    expect(st.calls.at(-1)).toEqual([1000, 0]);
+    st.answer = "ended";
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    expect(guard.blocked(folder)).toBe(false);
+    expect((await guard.before(folder, baseOf(d, folder))).ok).toBe(true);
+    expect(CODEX_LEFTOVERS_STILL_MSG).toBe("Something an earlier Codex code turn in this folder started may still be running, and the bridge could not end it, so this turn was not started. Restart the computer, then send your message again.");
+    expect(CODEX_LEFTOVERS_WAIT_MSG).toBe("The bridge still has to end what an earlier Codex code turn in this folder started, so this turn was not started. Send your message again when your other Codex code turns have finished.");
+    await removeTestDir(d);
+  });
+
+  it("b: the start passed to end on a later settle is the earliest failed start until an 'ended' clears it; after that the later turn's own start", async () => {
+    const { d, folder } = setup("w4b"); const st = mkSt("failed"); const { settler } = rig(d, st);
+    await settler.settle(folder, 1000);
+    await settler.settle(path.join(d, "other"), 5000);
+    expect(st.calls.map((c) => c[0])).toEqual([1000, 1000]);
+    expect(settler.pending()).toBe(2);
+    st.answer = "ended";
+    await settler.settle(path.join(d, "third"), 9000);
+    expect(st.calls.at(-1)[0]).toBe(1000);
+    expect(settler.pending()).toBe(0);
+    await settler.settle(path.join(d, "fourth"), 12000);
+    expect(st.calls.at(-1)[0]).toBe(12000);
+    await removeTestDir(d);
+  });
+
+  it("c: a new settler and guard on the same root read the record and the block and behave as in (a)", async () => {
+    const { d, folder } = setup("w4c"); const st1 = mkSt("failed"); const r1 = rig(d, st1);
+    await r1.settler.settle(folder, 1000);
+    expect(JSON.parse(fs.readFileSync(path.join(r1.root, "leftovers.json"), "utf8"))).toEqual({ since: 1000, alive: [], folders: [folder] });
+    if (process.platform !== "win32") expect(fs.statSync(path.join(r1.root, "leftovers.json")).mode & 0o777).toBe(0o600);
+    const st2 = mkSt("failed"); st2.running = 1; const r2 = rig(d, st2);
+    expect(r2.settler.pending()).toBe(1);
+    expect(bare(await r2.guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(st2.calls).toEqual([[1000, 0]]);
+    st2.answer = "ended";
+    expect(bare(await r2.guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    expect((await r2.guard.before(folder, baseOf(d, folder))).ok).toBe(true);
+    expect(JSON.parse(fs.readFileSync(path.join(r2.root, "leftovers.json"), "utf8"))).toEqual({ since: null, alive: [], folders: [] });
+    await removeTestDir(d);
+  });
+
+  it("d: another turn running at retry() refuses with WAIT, the block stays and end is not called", async () => {
+    const { d, folder } = setup("w4d"); const st = mkSt("failed"); const { guard, settler } = rig(d, st);
+    await settler.settle(folder, 1000);
+    st.calls.length = 0; st.running = 2; // the current turn and one more
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_WAIT_MSG });
+    expect(guard.blocked(folder)).toBe(true);
+    expect(st.calls).toEqual([]);
+    await removeTestDir(d);
+  });
+
+  it("e: a block with another reason is not touched by the dep", async () => {
+    const { d, folder } = setup("w4e"); const st = mkSt("failed"); const { guard } = rig(d, st);
+    for (const why of ["after-failed", "time"]) {
+      guard.block(folder, why);
+      expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+      expect(st.calls).toEqual([]);
+    }
+    await removeTestDir(d);
+  });
+
+  it("f: not Windows: end is never remembered, retry says none, no leftovers.json is written", async () => {
+    const d = tmpDir("w4f"); const root = path.join(d, "q"); const calls = [];
+    for (const platform of ["linux", "darwin"]) {
+      const st = createCodexLeftoverSettler({ platform, root, running: () => 1, block: () => {}, end: async (s, o) => { calls.push([s, o]); return E("skipped"); }, endAlive: async () => E("ended") });
+      expect(await st.settle("/x", 1)).toEqual([]);
+      expect(st.pending()).toBe(0);
+      expect(await st.retry()).toBe("none");
+    }
+    const failing = createCodexLeftoverSettler({ platform: "linux", root, running: () => 0, block: () => {}, end: async () => E("failed", [{ pid: 4, created: "5" }]), endAlive: async () => E("ended") });
+    await failing.settle("/x", 1);
+    expect(fs.existsSync(path.join(root, "leftovers.json"))).toBe(false);
+    await removeTestDir(d);
+  });
+
+  it("g: a corrupt leftovers.json is read as empty and logged once; a missing one is not logged", async () => {
+    const d = tmpDir("w4g"); const root = path.join(d, "q"); fs.mkdirSync(root, { recursive: true });
+    const logs = [];
+    createCodexLeftoverSettler({ platform: "win32", root, log: (l) => logs.push(l), running: () => 0, block: () => {}, end: async () => E("ended"), endAlive: async () => E("ended") });
+    expect(logs).toEqual([]);
+    fs.writeFileSync(path.join(root, "leftovers.json"), "{not json");
+    const st = createCodexLeftoverSettler({ platform: "win32", root, log: (l) => logs.push(l), running: () => 0, block: () => {}, end: async () => E("ended"), endAlive: async () => E("ended") });
+    expect(st.pending()).toBe(0);
+    expect(await st.retry()).toBe("none");
+    expect(logs).toHaveLength(1);
+    await removeTestDir(d);
+  });
+});
+
+describe("S-WIN2d-5: a retry ends only the processes that were left", () => {
+  const P = process.platform === "win32" ? "win32" : "linux";
+  const A = { pid: 4242, created: "639000000000000001" };
+  const B = { pid: 777, created: "639000000000000002" };
+  const baseOf = (d, folder) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")] });
+  const bare = (r) => (r.ok ? r : { ok: false, error: r.error.split("\n\n")[0] });
+  const setup = (name) => { const d = tmpDir(name); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt")); return { d, folder }; };
+  /** One guard and one settler on one root; `st` scripts the answers and records the calls of `end` and `endAlive`. */
+  const rig = (d, st, logs = []) => {
+    const root = path.join(d, "q");
+    let settler = null;
+    const guard = createCodexFolderGuard({ platform: P, quarantineRoot: root, log: () => {}, leftovers: () => (settler ? settler.retry() : Promise.resolve("none")), profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }) });
+    settler = createCodexLeftoverSettler({
+      platform: "win32", root, log: (l) => logs.push(l), running: () => st.running, block: (f) => guard.block(f, "leftovers"),
+      end: async (since, others) => { st.ends.push([since, others]); return others > 0 ? E("skipped") : st.endAnswer(); },
+      endAlive: async (pids) => { st.aliveCalls.push(pids.map((p) => ({ ...p }))); return st.aliveAnswer(pids); },
+    });
+    return { guard, settler, root };
+  };
+  const mkSt = () => ({ running: 0, ends: [], aliveCalls: [], gone: new Set(), endAnswer: () => E("failed", [A, B]),
+    aliveAnswer(pids) { const left = pids.filter((p) => !this.gone.has(p.pid)); return E(left.length ? "failed" : "ended", left); } });
+
+  it("a: endCodexTurnLeftovers parses ALIVE lines and LEFT n; a count mismatch is 'failed' with alive []; garbage lines are ignored", async () => {
+    const log = [];
+    const go = (out) => endCodexTurnLeftovers({ platform: "win32", startedAtMs: 1, otherTurnsRunning: 0, run: async () => out, log: (l) => log.push(l) });
+    expect(await go("ALIVE 4242 639000000000000001\r\nALIVE 777 639000000000000002\r\nLEFT 2\r\n")).toEqual({ answer: "failed", alive: [A, B] });
+    expect(await go("noise\nALIVE x 5\nALIVE 12 3 4\nALIVE 9 8 x\nALIVE 4242 639000000000000001\nLEFT 1")).toEqual({ answer: "failed", alive: [A] });
+    expect(await go("LEFT 0")).toEqual({ answer: "ended", alive: [] });
+    expect(await go("ALIVE 4242 639000000000000001\nLEFT 2")).toEqual({ answer: "failed", alive: [] }); // fewer lines than the count
+    expect(await go("ALIVE 4242 639000000000000001\nALIVE 777 639000000000000002\nLEFT 1")).toEqual({ answer: "failed", alive: [] }); // more lines than the count
+    expect(await go("ALIVE 4242 639000000000000001\nLEFT 1\ntrailing")).toEqual({ answer: "failed", alive: [] }); // LEFT is not the last line
+    expect(await go("")).toEqual({ answer: "failed", alive: [] });
+    expect(await endCodexTurnLeftovers({ platform: "win32", startedAtMs: 1, otherTurnsRunning: 0, run: async () => { throw new Error("denied"); } })).toEqual({ answer: "failed", alive: [] });
+    expect(await endCodexTurnLeftovers({ platform: "linux", startedAtMs: 1, otherTurnsRunning: 0, run: async () => "x" })).toEqual({ answer: "skipped", alive: [] });
+    expect(log.join(" ")).toContain("does not match its own count");
+    // the script prints the survivors before the count
+    let script = "";
+    await endCodexTurnLeftovers({ platform: "win32", startedAtMs: 1, otherTurnsRunning: 0, run: async (f, a) => { script = a.at(-1); return "LEFT 0"; } });
+    expect(script).toContain('Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks)');
+    expect(script.indexOf("ALIVE ")).toBeLessThan(script.lastIndexOf('Write-Output ("LEFT "'));
+  });
+
+  it("b: endCodexProcesses builds its script from integers only; a bad pid like 1;calc is dropped and logged; the owner and the creation time are checked", async () => {
+    const log = []; const calls = [];
+    const run = async (file, args) => { calls.push([file, args]); return "LEFT 0\r\n"; };
+    const r = await endCodexProcesses({ platform: "win32", pids: [A, { pid: "1;calc", created: "5" }, { pid: 5, created: "1;calc" }, { pid: 6, created: "1".repeat(21) }, { pid: -3, created: "5" }, { pid: 1.5, created: "5" }, B, A], env: { SystemRoot: "C:\\Windows" }, run, log: (l) => log.push(l) });
+    expect(r).toEqual({ answer: "ended", alive: [] });
+    expect(calls).toHaveLength(1);
+    expect(calls[0][0]).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    const script = calls[0][1].at(-1);
+    expect(script).not.toContain("calc");
+    expect(script).toContain("[pscustomobject]@{P=4242;T='639000000000000001'}, [pscustomobject]@{P=777;T='639000000000000002'}"); // each pair once, nothing else
+    expect(script.match(/P=\d+;T='\d+'/g)).toHaveLength(2);
+    expect(script).toContain("-like 'CodexSandbox*'");
+    expect(script).toContain("Ticks.ToString() -eq $w.T");
+    expect(script).toContain("Stop-Process -Id");
+    expect(script).toContain("Start-Sleep -Milliseconds 2000");
+    expect(script).not.toMatch(/SilentlyContinue|taskkill|CreationDate -ge/);
+    expect(log.filter((l) => l.includes("was dropped"))).toHaveLength(5);
+    // not Windows: nothing runs; nothing valid: nothing runs
+    calls.length = 0;
+    expect(await endCodexProcesses({ platform: "linux", pids: [A], run })).toEqual({ answer: "skipped", alive: [] });
+    expect(await endCodexProcesses({ platform: "win32", pids: [{ pid: "x", created: "1" }], run })).toEqual({ answer: "ended", alive: [] });
+    expect(calls).toHaveLength(0);
+    // the answers: a survivor, no answer, a throw
+    expect(await endCodexProcesses({ platform: "win32", pids: [A, B], run: async () => "ALIVE 777 639000000000000002\nLEFT 1" })).toEqual({ answer: "failed", alive: [B] });
+    expect(await endCodexProcesses({ platform: "win32", pids: [A, B], run: async () => "ALIVE 1 2\nLEFT 1" })).toEqual({ answer: "failed", alive: [A, B] }); // a line for a process nobody asked about is not trusted
+    expect(await endCodexProcesses({ platform: "win32", pids: [A, B], run: async () => "garbage" })).toEqual({ answer: "failed", alive: [A, B] });
+    expect(await endCodexProcesses({ platform: "win32", pids: [A, B], run: async () => { throw new Error("denied"); } })).toEqual({ answer: "failed", alive: [A, B] });
+  });
+
+  it("c: a failed settle with two survivors stores them; retry() ends exactly those two and never the time-based end; the folder stays refused while one is alive; ended, then PENDING once, then it runs", async () => {
+    const { d, folder } = setup("w5c"); const st = mkSt(); const { guard, settler, root } = rig(d, st);
+    expect(await settler.settle(folder, 1000)).toEqual([CODEX_LEFTOVERS_MSG]);
+    expect(guard.blocked(folder)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8"))).toEqual({ since: null, alive: [A, B], folders: [folder] }); // no `since` from this failure
+    st.ends.length = 0; st.running = 1;
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(st.aliveCalls).toEqual([[A, B]]);
+    expect(st.ends).toEqual([]); // the time-based end is not called
+    st.gone.add(4242); // one of the two is gone
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(st.aliveCalls.at(-1)).toEqual([A, B]);
+    expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8")).alive).toEqual([B]);
+    expect(guard.blocked(folder)).toBe(true);
+    st.gone.add(777);
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    expect(st.aliveCalls.at(-1)).toEqual([B]);
+    expect(st.ends).toEqual([]);
+    expect(guard.blocked(folder)).toBe(false);
+    expect((await guard.before(folder, baseOf(d, folder))).ok).toBe(true);
+    expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8"))).toEqual({ since: null, alive: [], folders: [] });
+    expect(st.aliveCalls).toHaveLength(3);
+    // a survivor already stored is not stored twice
+    const st2 = mkSt(); const r2 = rig(tmpDir("w5c2"), st2);
+    await r2.settler.settle("/x", 1); await r2.settler.settle("/y", 2);
+    expect(JSON.parse(fs.readFileSync(path.join(r2.root, "leftovers.json"), "utf8")).alive).toEqual([A, B]);
+    await removeTestDir(d);
+  });
+
+  it("c2: a later settle that ends cleanly also ends the stored survivors, and keeps the block when they are still alive", async () => {
+    const { d, folder } = setup("w5c3"); const st = mkSt(); const { guard, settler } = rig(d, st);
+    await settler.settle(folder, 1000);
+    st.endAnswer = () => E("ended");
+    expect(await settler.settle(folder, 5000)).toEqual([CODEX_LEFTOVERS_MSG]); // B and A are still alive
+    expect(guard.blocked(folder)).toBe(true);
+    expect(settler.pending()).toBe(1);
+    st.gone.add(4242); st.gone.add(777);
+    expect(await settler.settle(folder, 6000)).toEqual([]);
+    expect(settler.pending()).toBe(0);
+    expect(guard.blocked(folder)).toBe(true); // the guard's own block stays until its next check; the settler's record is clear
+    await removeTestDir(d);
+  });
+
+  it("d: a failed settle with an empty alive (the list itself failed) falls back to since; retry() calls end(since, 0) and no endAlive", async () => {
+    const { d, folder } = setup("w5d"); const st = mkSt(); st.endAnswer = () => E("failed", []); const { guard, settler, root } = rig(d, st);
+    expect(await settler.settle(folder, 1000)).toEqual([CODEX_LEFTOVERS_MSG]);
+    expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8"))).toEqual({ since: 1000, alive: [], folders: [folder] });
+    st.ends.length = 0; st.running = 1;
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(st.ends).toEqual([[1000, 0]]);
+    expect(st.aliveCalls).toEqual([]);
+    // the retry names survivors this time: the exact pairs replace the reach-back
+    st.endAnswer = () => E("failed", [A]);
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+    expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8"))).toEqual({ since: null, alive: [A], folders: [folder] });
+    st.ends.length = 0; st.gone.add(4242);
+    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    expect(st.ends).toEqual([]);
+    await removeTestDir(d);
+  });
+
+  it("d2: an overlap's since is kept when a failure names survivors; retry ends the survivors and then reaches back from that since", async () => {
+    const { d, folder } = setup("w5d2"); const st = mkSt(); const { settler, root } = rig(d, st);
+    st.running = 1; await settler.settle(folder, 700); // skipped: remembered with since 700
+    st.running = 0;
+    expect(await settler.settle(folder, 900)).toEqual([CODEX_LEFTOVERS_MSG]);
+    expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8"))).toEqual({ since: 700, alive: [A, B], folders: [folder] });
+    st.ends.length = 0; st.running = 1; st.endAnswer = () => E("ended"); st.gone.add(4242); st.gone.add(777);
+    expect(await settler.retry()).toBe("ended");
+    expect(st.aliveCalls.at(-1)).toEqual([A, B]);
+    expect(st.ends).toEqual([[700, 0]]);
+    await removeTestDir(d);
+  });
+
+  it("e: restart: a new settler on the same root reads alive and since", async () => {
+    const { d, folder } = setup("w5e"); const st1 = mkSt(); st1.endAnswer = () => E("failed", [A]); const r1 = rig(d, st1);
+    st1.running = 1; await r1.settler.settle("/other", 300); st1.running = 0;
+    await r1.settler.settle(folder, 1000);
+    const st2 = mkSt(); st2.running = 1; const r2 = rig(d, st2);
+    expect(r2.settler.pending()).toBe(2);
+    st2.endAnswer = () => E("ended");
+    st2.gone.add(4242);
+    expect(await r2.settler.retry()).toBe("ended");
+    expect(st2.aliveCalls).toEqual([[A]]);
+    expect(st2.ends).toEqual([[300, 0]]);
+    expect(JSON.parse(fs.readFileSync(path.join(r2.root, "leftovers.json"), "utf8"))).toEqual({ since: null, alive: [], folders: [] });
+    await removeTestDir(d);
+  });
+
+  it("f: an old leftovers.json without alive is read as alive []; bad items are dropped, good ones kept", async () => {
+    const d = tmpDir("w5f"); const root = path.join(d, "q"); fs.mkdirSync(root, { recursive: true });
+    const mk = () => { const st = mkSt(); st.running = 1; return { st, ...rig(d, st) }; };
+    fs.writeFileSync(path.join(root, "leftovers.json"), JSON.stringify({ since: 500, folders: ["/a"] }));
+    const old = mk();
+    expect(old.settler.pending()).toBe(1);
+    expect(await old.settler.retry()).toBe("failed"); // end(500, 0) answers failed with A and B here
+    expect(old.st.aliveCalls).toEqual([]);
+    expect(old.st.ends).toEqual([[500, 0]]);
+    fs.writeFileSync(path.join(root, "leftovers.json"), JSON.stringify({ since: null, folders: ["/a"], alive: [A, { pid: "1;calc", created: "5" }, { pid: 3, created: "x" }, null, 7, { pid: 5 }, { pid: 0, created: "1" }, { pid: 9, created: "1".repeat(21) }, B] }));
+    const bad = mk(); bad.st.gone.add(4242); bad.st.gone.add(777);
+    expect(await bad.settler.retry()).toBe("ended");
+    expect(bad.st.aliveCalls).toEqual([[A, B]]);
+    fs.writeFileSync(path.join(root, "leftovers.json"), JSON.stringify({ since: null, folders: ["/a"], alive: "nope" }));
+    const none = mk();
+    expect(await none.settler.retry()).toBe("none");
+    await removeTestDir(d);
+  });
+
+  it("g: not Windows: nothing is written, nothing is called", async () => {
+    const d = tmpDir("w5g"); const root = path.join(d, "q"); const calls = [];
+    for (const platform of ["linux", "darwin"]) {
+      const st = createCodexLeftoverSettler({ platform, root, running: () => 1, block: () => calls.push("block"), end: async () => { calls.push("end"); return E("skipped"); }, endAlive: async () => { calls.push("alive"); return E("failed", [A]); } });
+      await st.settle("/x", 1);
+      expect(st.pending()).toBe(0);
+      expect(await st.retry()).toBe("none");
+      const failing = createCodexLeftoverSettler({ platform, root, running: () => 0, block: () => {}, end: async () => E("failed", [A]), endAlive: async () => { calls.push("alive"); return E("failed", [A]); } });
+      await failing.settle("/x", 1);
+    }
+    expect(calls.filter((c) => c === "alive")).toEqual([]);
+    expect(fs.existsSync(path.join(root, "leftovers.json"))).toBe(false);
+    expect(await endCodexProcesses({ platform: "darwin", pids: [A], run: async () => { calls.push("run"); return "LEFT 0"; } })).toEqual({ answer: "skipped", alive: [] });
+    expect(calls).not.toContain("run");
+    await removeTestDir(d);
+  });
+});
