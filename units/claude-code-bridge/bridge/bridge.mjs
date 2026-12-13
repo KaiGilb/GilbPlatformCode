@@ -16388,14 +16388,55 @@ export const CODEX_CHAT_CONFIG = {
     // The same four OTEL values as the process overrides. Whether real Codex takes a nested `otel` table in a thread config is UNPROVEN.
     otel: { exporter: "none", trace_exporter: "none", metrics_exporter: "none", log_user_prompt: false },
 };
+/** CB1b: the "Hands off to" clause, one text for the Codex sentences and for the test-only Claude switch. */
+export const STANDARDS_CLAUSE = "When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.";
+/** CB1b (test only): the sign-off sentence `--claude-instructions=sign` adds to a Claude main agent turn. */
+export const CLAUDE_SIGN_SENTENCE = "Sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
 /** Appended to the page's system text. Sub-agents cannot be switched off in Codex 0.167.2, so the model is told to hand off instead. */
-export const CODEX_CHAT_SENTENCE = "Use only the gilb tools. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.";
+export const CODEX_CHAT_SENTENCE = `Use only the gilb tools. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. ${STANDARDS_CLAUSE}`;
 /** A Codex code turn is told this instead of CODEX_CHAT_SENTENCE: the shell is on (it writes files through it), the folder is the only reach. Still no other agents of its own. */
-export const CODEX_CODE_SENTENCE = "You may read and change files and run commands ONLY inside the chosen folder, and the gilb tools are also available. Do not try to reach any other folder. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.";
+export const CODEX_CODE_SENTENCE = `You may read and change files and run commands ONLY inside the chosen folder, and the gilb tools are also available. Do not try to reach any other folder. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. ${STANDARDS_CLAUSE}`;
 /** E6: one more sentence for a Codex MAIN agent turn only (no parentTurnId; not a hand-off turn, the coder helper or the web hop): hand off at once, and give the answer back whole. */
 export const CODEX_MAIN_HANDOFF_SENTENCE = "When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person word for word and in its own form, with its questions; do not reformat, shorten or summarise it, and add at most one line of your own if the person needs it. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
 /** E7: the last sentence of a Codex NESTED hand-off turn only (a turn with a parent, started by run_named_role or ask_agent_concept; not a main turn, the coder helper or the web hop): fill in every field, mark estimates, ask about them. */
 export const CODEX_AGENT_DEPTH_SENTENCE = "Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.";
+/** `page`/absent: all false. A comma list of sign, codex, append: those true. Anything else (including an empty value or `page` inside a list): null. */
+export function parseClaudeInstructions(v) {
+    const none = { sign: false, codex: false, append: false };
+    if (v === undefined || v === "page")
+        return none;
+    const out = { ...none };
+    for (const part of v.split(",")) {
+        if (part !== "sign" && part !== "codex" && part !== "append")
+            return null;
+        out[part] = true;
+    }
+    return out;
+}
+/**
+ * CB1b (test only): the system text of a Claude AGENT turn (it has system text and is not a research hop: a main turn or a hand-off turn) under `--claude-instructions`,
+ * the way it is put in the arguments (`append`: Claude Code keeps its own prompt and gets the text appended), and the `instr=` label. Any other turn: unchanged.
+ */
+export function claudeAgentSystem(system, ci, mainTurn, handOffTurn) {
+    const agent = !!system && (mainTurn || handOffTurn);
+    if (!agent)
+        return { system, append: false, tag: "claude-system" };
+    let add = "";
+    let kind = "";
+    if (mainTurn && ci.codex) {
+        add = `${STANDARDS_CLAUSE} ${CODEX_MAIN_HANDOFF_SENTENCE}`;
+        kind = "+codex";
+    }
+    else if (mainTurn && ci.sign) {
+        add = CLAUDE_SIGN_SENTENCE;
+        kind = "+sign";
+    }
+    else if (handOffTurn && ci.codex) {
+        add = `${STANDARDS_CLAUSE} ${CODEX_AGENT_DEPTH_SENTENCE}`;
+        kind = "+codex";
+    }
+    return { system: add ? `${system}\n\n${add}` : system, append: ci.append, tag: `${ci.append ? "claude-append" : "claude-system"}${kind}` };
+}
 /** Efforts a Codex turn may name. Claude's list is separate and does not include `ultra`. */
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const CODEX_MODEL_RE = /^[a-z0-9][a-z0-9.-]{0,62}$/;
@@ -19341,14 +19382,18 @@ export function createBridge(opts = {}) {
      */
     /** E3 switch: `base` sends a Codex agent turn's system text as baseInstructions, the default `developer` as developerInstructions (the way before E3). */
     const codexBase = opts.codexInstructions === "base";
+    /** CB1b (test only): `--claude-instructions`. An unreadable value is the same as `page` here (main() refuses it before the bridge is made). */
+    const claudeInstr = parseClaudeInstructions(opts.claudeInstructions) ?? { sign: false, codex: false, append: false };
+    const claudeSys = (turn) => claudeAgentSystem(turn.system, claudeInstr, !turn.parent && !turn.web, !!turn.parent && !turn.web);
     const diagOn = opts.diag === true;
     /** `--diag`: the one start line of a turn. What the model is told and offered, in lengths, a head of 80 characters and tool names; never a prompt, an argument or a result. */
     const diagStart = (turn) => {
         if (!diagOn || turn.diag)
             return;
         const codex = turn.engine === "codex";
-        const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
-        const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
+        const cs = codex ? undefined : claudeSys(turn);
+        const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web) : turn.code ? cs.system : [cs.system, ...helperSentences(turn.helpers)].join("\n\n");
+        const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : cs.tag;
         const asking = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
         let tools = "";
         try {
@@ -19362,7 +19407,7 @@ export function createBridge(opts = {}) {
         const agentField = turn.parent ? ` agent=${agentName} taskLen=${taskLen}` : "";
         if (opts.diagDump && /^[0-9a-f]+$/.test(String(turn.id))) {
             try {
-                const head = [`engine: ${turn.engine}`, `parent: ${turn.parent ? turn.parent.id : "-"}`, `agent: ${turn.parent ? agentName : "-"}`, `taskLen: ${turn.parent ? taskLen : "-"}`, `sysLen: ${text.length}`, `model: ${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"}`, `effort: ${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"}`].join("\n");
+                const head = [`engine: ${turn.engine}`, `parent: ${turn.parent ? turn.parent.id : "-"}`, `agent: ${turn.parent ? agentName : "-"}`, `taskLen: ${turn.parent ? taskLen : "-"}`, `sysLen: ${text.length}`, `model: ${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"}`, `effort: ${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"}`, `instr: ${instr}`, `startedAt: ${new Date(turn.diag.startedAt).toISOString()}`].join("\n");
                 const body = `${head}\n${parentCall && parentCall.diagTaskText !== undefined ? `--- task ---\n${parentCall.diagTaskText}\n` : ""}--- system ---\n${text}\n`;
                 const file = path.join(opts.diagDump, `${turn.id}.txt`);
                 fs.writeFileSync(file, body, { mode: 0o600 });
@@ -19404,7 +19449,7 @@ export function createBridge(opts = {}) {
         turn.diag = undefined;
         if (d.dumpFile && d.reads) {
             try {
-                fs.appendFileSync(d.dumpFile, `--- reads ---\n${d.reads.map((l) => `${l}\n`).join("")}`, { mode: 0o600 });
+                fs.appendFileSync(d.dumpFile, `--- reads ---\n${d.reads.map((l) => `${l}\n`).join("")}--- reply ---\n${d.reply ?? ""}\n`, { mode: 0o600 });
             }
             catch { /* a dump that cannot be written never stops the turn */ }
         }
@@ -21283,7 +21328,7 @@ export function createBridge(opts = {}) {
             "--permission-prompts", "host",
             "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
             "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...gitGlobs([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny, hasHelpers(turn.helpers)), "computer") : { permissions: { ...(hasHelpers(turn.helpers) ? { ask: [...HELPER_ASK_RULES] } : {}), deny: [...(hasHelpers(turn.helpers) ? HELPER_DENY_RULES : []), ...fileToolDenyRules(protectOpts(turn).places, process.platform)], disableBypassPermissionsMode: "disable" } }),
-            "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.helpers, "\n\n", turn.preview)}`,
+            "--append-system-prompt", `${claudeSys(turn).system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.helpers, "\n\n", turn.preview)}`,
             "--system-prompt-snapshot", "off",
         ];
         if (mode.resume)
@@ -21301,6 +21346,8 @@ export function createBridge(opts = {}) {
     function claudeArgs(turn, mode) {
         const mcp = { mcpServers: { gilb: { type: "http", url: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}` } } };
         const filesOnly = turn.filesOnly;
+        const sys = claudeSys(turn); // CB1b (test only): the system text with what `--claude-instructions` adds; `sysAppend`: Claude Code keeps its own prompt and gets it appended
+        const sysAppend = sys.append;
         if (turn.code && turn.computer) {
             const a = computerArgs(turn, mode, mcp);
             if (turn.images.length > 0 || turn.live)
@@ -21322,11 +21369,11 @@ export function createBridge(opts = {}) {
             "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
             "--disable-slash-commands",
             "--settings", JSON.stringify(withGrants(turn, codeTurnSettings(os.homedir(), codePlatform, [...(opts.extraDenyRead ?? []), ...stateProtected], turn.approval, envGet(env, "CLAUDE_CONFIG_DIR") ?? "", hasHelpers(turn.helpers), grantStoreDeny, turn.proj ? [turn.proj.path] : workspace ? [workspace.path] : []), "folder")),
-            "--system-prompt", turn.system,
+            ...(sysAppend ? [] : ["--system-prompt", sys.system]),
             "--system-prompt-snapshot", "off",
-            "--append-system-prompt", turn.proj
+            "--append-system-prompt", `${sysAppend ? `${sys.system}\n\n` : ""}${turn.proj
                 ? `You are working in the project folder "${turn.proj.name}" inside the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this project folder." : "Read, write and run commands only inside this project folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${PROJECT_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval)}`} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview)}`
-                : `You are working in the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this folder." : "Read, write and run commands only inside this folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${OWN_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval)}`} ${APP_FOLDER_SENTENCE} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview)}`,
+                : `You are working in the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this folder." : "Read, write and run commands only inside this folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${OWN_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval)}`} ${APP_FOLDER_SENTENCE} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview)}`}`,
         ] : [
             "-p",
             "--output-format", "stream-json",
@@ -21347,8 +21394,9 @@ export function createBridge(opts = {}) {
             // permission rules and any apiKeyHelper do not apply to a pane turn. It also removes code-running tools.
             "--restricted",
             // 0.5.9: a plan turn with helpers tells the main model about them after the page's own text; without helpers the text is the page's, untouched.
-            "--system-prompt", [turn.system, ...helperSentences(turn.helpers)].join("\n\n"),
+            ...(sysAppend ? [] : ["--system-prompt", [sys.system, ...helperSentences(turn.helpers)].join("\n\n")]),
             "--system-prompt-snapshot", "off",
+            ...(sysAppend ? ["--append-system-prompt", [sys.system, ...helperSentences(turn.helpers)].join("\n\n")] : []),
         ];
         if (mode.resume)
             args.push("--resume", mode.sessionId);
@@ -23525,8 +23573,11 @@ export function createBridge(opts = {}) {
                 return;
             w.answered = true;
             const webContent = JSON.stringify(findingsForChat("Agent.Research", w.slot.last, w.store));
-            if (turn.diag)
+            if (turn.diag) {
                 turn.diag.outLen = webContent.length;
+                if (turn.diag.dumpFile)
+                    turn.diag.reply = webContent;
+            }
             send("message", {
                 role: "assistant",
                 content: webContent,
@@ -23738,8 +23789,12 @@ export function createBridge(opts = {}) {
                 send("error", { message: `${turn.engine === "codex" ? "Codex" : "Claude Code"}: ${String(result.result ?? "the turn failed").slice(0, 500)}` });
                 return;
             }
-            if (turn.diag)
-                turn.diag.outLen = String(result.result ?? "").length; // --diag: the length of the answer text the turn returns (the last one of a live turn)
+            if (turn.diag) {
+                const text = String(result.result ?? "");
+                turn.diag.outLen = text.length;
+                if (turn.diag.dumpFile)
+                    turn.diag.reply = text;
+            } // --diag: the length of the answer text the turn returns (the last one of a live turn)
             if (turn.engine === "codex") {
                 // Usage is only for the person's turn. It was already checked inside runCodex. A hand-off's message leaves it out.
                 const usage = parent ? undefined : codexUsage;
@@ -26549,6 +26604,8 @@ export function parseCli(argv) {
         noWeb: argv.includes("--no-web"),
         /** `--codex-instructions=developer|base` (or with a space): the first value given, "" when the flag has no value, undefined when absent. main() refuses anything but developer or base. */
         codexInstructions: ((all) => all[0])(valAll("--codex-instructions")),
+        /** CB1b, test only: `--claude-instructions=<list>`: the first value given, "" when the flag has no value, undefined when absent. main() refuses anything but page or a list of sign, codex, append. */
+        claudeInstructions: ((all) => all[0])(valAll("--claude-instructions")),
         /** `--diag`: a start line and an end line in the log for every turn. */
         diag: argv.includes("--diag"),
         /** `--diag-dump <dir>` (or `=dir`): the first value given, "" when the flag has no value, undefined when absent. main() refuses it without `--diag` or when the folder does not exist. */
@@ -26789,6 +26846,8 @@ export async function serviceInstall(opts, deps) {
         args.push("--no-web");
     if (opts.codexInstructions)
         args.push(`--codex-instructions=${opts.codexInstructions}`);
+    if (opts.claudeInstructions)
+        args.push(`--claude-instructions=${opts.claudeInstructions}`);
     if (opts.diag)
         args.push("--diag");
     const stateBad = stateDirProblem(f.stateDir, opts.workspace, home, platform);
@@ -27235,6 +27294,8 @@ async function installWindows(opts, deps, ctx) {
         base.push("--no-web");
     if (opts.codexInstructions)
         base.push(`--codex-instructions=${opts.codexInstructions}`);
+    if (opts.claudeInstructions)
+        base.push(`--claude-instructions=${opts.claudeInstructions}`);
     if (opts.diag)
         base.push("--diag");
     const stateBadW = stateDirProblem(f.stateDir, opts.workspace, home, "win32");
@@ -27524,6 +27585,8 @@ export async function runSupervisor(cli, io = {}) {
         childArgs.push("--no-web");
     if (cli.codexInstructions)
         childArgs.push(`--codex-instructions=${cli.codexInstructions}`);
+    if (cli.claudeInstructions)
+        childArgs.push(`--claude-instructions=${cli.claudeInstructions}`);
     if (cli.diag)
         childArgs.push("--diag");
     if (cli.diagDump)
@@ -27629,7 +27692,7 @@ async function main() {
     }
     const cli = parseCli(argv);
     if (cli.mode === "help") {
-        console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--diag [--diag-dump DIR]] [--access folder]
+        console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--claude-instructions page|sign,codex,append (test only)] [--diag [--diag-dump DIR]] [--access folder]
        node bridge.mjs --install | --uninstall | --status | --code | --unpair-all | --access-reset   (${process.platform === "win32" ? "Windows: starts at login with no window, through a per-user Run entry" : "macOS: an always-on LaunchAgent"}; add --label L to use another label)
        node bridge.mjs --selftest   prints the build number and exits (the app's update uses it to check a new file)
        node bridge.mjs --rollback   puts the previous bridge file (kept as <file>.prev by an update) back; restart the bridge after it
@@ -27639,14 +27702,18 @@ async function main() {
         return;
     }
     // A misspelled option (--allow-orgin) must not be quietly ignored: the bridge would start without what the person asked for.
-    const KNOWN = new Set(["--port", "--claude", "--codex", "--allow-origin", "--state-dir", "--workspace", "--full-access", "--no-web", "--codex-instructions", "--diag", "--diag-dump", "--access", "--label", "--install", "--uninstall", "--status", "--code", "--unpair-all", "--access-reset", "--supervise", "--selftest", "--rollback", "--help", "-h"]);
+    const KNOWN = new Set(["--port", "--claude", "--codex", "--allow-origin", "--state-dir", "--workspace", "--full-access", "--no-web", "--codex-instructions", "--claude-instructions", "--diag", "--diag-dump", "--access", "--label", "--install", "--uninstall", "--status", "--code", "--unpair-all", "--access-reset", "--supervise", "--selftest", "--rollback", "--help", "-h"]);
     const unknown = argv.filter((a) => a.startsWith("-") && !KNOWN.has(a.split("=")[0]));
     if (unknown.length > 0) {
-        console.error(`Unknown option: ${unknown.join(" ")}\nOptions: --port, --claude, --codex, --allow-origin, --state-dir, --workspace, --full-access, --no-web, --codex-instructions, --diag, --diag-dump, --access, --label, --install, --uninstall, --status, --code, --unpair-all, --access-reset, --selftest, --rollback, --help`);
+        console.error(`Unknown option: ${unknown.join(" ")}\nOptions: --port, --claude, --codex, --allow-origin, --state-dir, --workspace, --full-access, --no-web, --codex-instructions, --claude-instructions, --diag, --diag-dump, --access, --label, --install, --uninstall, --status, --code, --unpair-all, --access-reset, --selftest, --rollback, --help`);
         process.exit(2);
     }
     if (cli.codexInstructions !== undefined && cli.codexInstructions !== "developer" && cli.codexInstructions !== "base") {
         console.error("--codex-instructions must be developer or base.");
+        process.exit(2);
+    }
+    if (cli.claudeInstructions !== undefined && parseClaudeInstructions(cli.claudeInstructions) === null) {
+        console.error("--claude-instructions must be page, or a comma list of sign, codex and append.");
         process.exit(2);
     }
     if (cli.diagDump !== undefined) {
@@ -27766,7 +27833,7 @@ async function main() {
     // bind must not overwrite the running one's token or status). Readable by this user only. `--code` uses it.
     const controlToken = crypto.randomBytes(32).toString("hex");
     installCrashNet({ log: (l) => console.log(`  ${l}`), secrets: () => [controlToken] }); // one stray socket error must not end every running job
-    const bridge = createBridge({ port, claudeBin, ...codexBinOption(cli), ...(login.ok ? {} : { claudeNotReady: login.reason }), controlToken, allowedOrigins, pairingsFile: f.pairingsFile, workDir: path.join(f.stateDir, "work"), workspace, fullAccess: cli.fullAccess, workspaceFile: path.join(f.stateDir, "workspace.json"), label: cli.label, stateDir: f.stateDir, noWeb: cli.noWeb, ...(cli.codexInstructions ? { codexInstructions: cli.codexInstructions } : {}), diag: cli.diag, ...(cli.diagDump ? { diagDump: path.resolve(cli.diagDump) } : {}), log: (l) => console.log(`  ${l}`) });
+    const bridge = createBridge({ port, claudeBin, ...codexBinOption(cli), ...(login.ok ? {} : { claudeNotReady: login.reason }), controlToken, allowedOrigins, pairingsFile: f.pairingsFile, workDir: path.join(f.stateDir, "work"), workspace, fullAccess: cli.fullAccess, workspaceFile: path.join(f.stateDir, "workspace.json"), label: cli.label, stateDir: f.stateDir, noWeb: cli.noWeb, ...(cli.codexInstructions ? { codexInstructions: cli.codexInstructions } : {}), ...(cli.claudeInstructions ? { claudeInstructions: cli.claudeInstructions } : {}), diag: cli.diag, ...(cli.diagDump ? { diagDump: path.resolve(cli.diagDump) } : {}), log: (l) => console.log(`  ${l}`) });
     try {
         await bridge.start();
     }
@@ -27819,7 +27886,7 @@ ${billingText}
                 API keys are removed from every Claude Code and Codex run; none is ever used.
 ${claudeLine}
 ${codexLine}
-  Codex instructions: ${cli.codexInstructions === "base" ? "base" : cli.codexInstructions === "developer" ? "developer" : "developer (default)"}${cli.diag ? "\n  Diagnostics: on (diag turn-start / turn-end lines in the log)" : ""}
+  Codex instructions: ${cli.codexInstructions === "base" ? "base" : cli.codexInstructions === "developer" ? "developer" : "developer (default)"}${`\n  Claude instructions: ${cli.claudeInstructions ?? "page (default)"}`}${cli.diag ? "\n  Diagnostics: on (diag turn-start / turn-end lines in the log)" : ""}
 ${bridge.access === "computer" ? `  ${platform === "win32" ? FULL_ACCESS_NOTICE_WINDOWS : FULL_ACCESS_NOTICE}\n` : cli.fullAccess ? `  ${FULL_ACCESS_SAVED_FOLDER_NOTICE}\n` : ""}${bridge.workspacePath ? `  Code folder:  ${bridge.workspacePath}  (${bridge.access === "computer" ? "the start folder of a code turn; full computer access is on" : platform === "win32" ? "a code turn may read and edit files only there; it cannot run commands on Windows" : "a code turn may read, edit and run commands only there"})\n` : ""}
   Allowed apps: ${allowedOrigins.join(", ")}
                 (any other web page is refused; add one with --allow-origin)

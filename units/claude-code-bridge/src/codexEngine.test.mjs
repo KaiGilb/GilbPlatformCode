@@ -39,6 +39,8 @@ import {
   CODEX_CODE_SENTENCE,
   CODEX_MAIN_HANDOFF_SENTENCE,
   CODEX_AGENT_DEPTH_SENTENCE,
+  STANDARDS_CLAUSE,
+  CLAUDE_SIGN_SENTENCE,
   diagReadLine,
   CODEX_BUILTIN_MCP_TOOLS,
   CODEX_EFFORTS,
@@ -3262,8 +3264,11 @@ describe("Codex code turns (step 3c)", () => {
         const file = path.join(dir, `${child.turnId}.txt`);
         await until(() => fs.existsSync(file) && fs.readFileSync(file, "utf8").includes("--- reads ---"));
         const text = fs.readFileSync(file, "utf8");
-        expect(text.slice(text.indexOf("--- reads ---"))).toBe("--- reads ---\nrec/one\nrec/two parts=false from=3\nlist t:Thing alpha\n");
-        expect(text).not.toContain("SECRET-RESULT");
+        // CB1b: the reply section follows the reads; the tool results themselves are never in the dump (the stand-in's final text happens to repeat the last one).
+        const kept = text.slice(0, text.indexOf("--- reply ---"));
+        expect(kept.slice(kept.indexOf("--- reads ---"))).toBe("--- reads ---\nrec/one\nrec/two parts=false from=3\nlist t:Thing alpha\n");
+        expect(kept).not.toContain("SECRET-RESULT");
+        expect(text.slice(text.indexOf("--- reply ---"))).toMatch(/^--- reply ---\n[^\n]*\n$/);
         if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600); // Windows has no POSIX modes (reports 0o666)
         await answerCall(parent, call, "ROLE-ANSWER");
         parent.close();
@@ -3305,13 +3310,13 @@ describe("Codex code turns (step 3c)", () => {
           if (process.platform !== "win32") expect(fs.statSync(path.join(dir, f)).mode & 0o777).toBe(0o600); // Windows has no POSIX modes (reports 0o666)
         }
         const main = fs.readFileSync(path.join(dir, `${parent.turnId}.txt`), "utf8");
-        expect(main).toMatch(new RegExp(`^engine: ${engine}\nparent: -\nagent: -\ntaskLen: -\nsysLen: \\d+\nmodel: -\neffort: -\n--- system ---\n`));
+        expect(main).toMatch(new RegExp(`^engine: ${engine}\nparent: -\nagent: -\ntaskLen: -\nsysLen: \\d+\nmodel: -\neffort: -\ninstr: ${engine === "codex" ? "base" : "claude-system"}\nstartedAt: \\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z\n--- system ---\n`));
         expect(main).toContain("You are the main agent.");
         expect(main).not.toContain("--- task ---");
         expect(main).not.toContain("the-job-text");
         const nestedFile = files.find((f) => f !== `${parent.turnId}.txt`);
         const nested = fs.readFileSync(path.join(dir, nestedFile), "utf8");
-        expect(nested).toMatch(new RegExp(`^engine: ${engine}\nparent: ${parent.turnId}\nagent: Agent.Role\ntaskLen: 12\nsysLen: \\d+\nmodel: -\neffort: -\n--- task ---\nthe-job-text\n--- system ---\n`));
+        expect(nested).toMatch(new RegExp(`^engine: ${engine}\nparent: ${parent.turnId}\nagent: Agent.Role\ntaskLen: 12\nsysLen: \\d+\nmodel: -\neffort: -\ninstr: ${engine === "codex" ? "base" : "claude-system"}\nstartedAt: \\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z\n--- task ---\nthe-job-text\n--- system ---\n`));
         expect(nested).toContain("You are the hop agent.");
         expect(nested).not.toContain("ROLE-ANSWER");
         expect(nested).not.toContain("handoff-body");
@@ -3335,6 +3340,102 @@ describe("Codex code turns (step 3c)", () => {
     } finally {
       await removeTestDir(dir2);
     }
+  });
+
+  it("CB1b: with --diag-dump the dump keeps instr, the start time and the final reply of a Claude main turn and a Codex hand-off turn; without it, no file and no reply kept", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
+    try {
+      await startBridge({ opts: { diag: true, diagDump: dir } });
+      const t0 = Date.now();
+      const claude = await turn(secret, { engine: "claude", system: "You are the agent.", prompt: "hello" });
+      const claudeId = claude.events.find((e) => e[0] === "start")[1].turnId;
+      await until(() => /--- reply ---/.test(fs.existsSync(path.join(dir, `${claudeId}.txt`)) ? fs.readFileSync(path.join(dir, `${claudeId}.txt`), "utf8") : ""));
+      const c = fs.readFileSync(path.join(dir, `${claudeId}.txt`), "utf8");
+      expect(c).toMatch(/\neffort: -\ninstr: claude-system\nstartedAt: (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\n--- system ---\n/);
+      const at = Date.parse(/startedAt: (\S+)/.exec(c)[1]);
+      expect(at).toBeGreaterThanOrEqual(t0 - 1000);
+      expect(at).toBeLessThanOrEqual(Date.now() + 1000);
+      expect(c.endsWith("--- reads ---\n--- reply ---\necho: hello\n")).toBe(true);
+      expect(diagLines("start").at(-1)).toContain(" instr=claude-system sysLen=18 ");
+      // A Codex hand-off turn.
+      const { parent, call } = await parentAsking("run_named_role");
+      await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+      await until(() => fs.readdirSync(dir).filter((f) => f !== `${claudeId}.txt` && f !== `${parent.turnId}.txt`).length === 1);
+      const nestedFile = fs.readdirSync(dir).find((f) => f !== `${claudeId}.txt` && f !== `${parent.turnId}.txt`);
+      await until(() => fs.readFileSync(path.join(dir, nestedFile), "utf8").includes("--- reply ---"));
+      const n = fs.readFileSync(path.join(dir, nestedFile), "utf8");
+      expect(n).toMatch(/\ninstr: base\nstartedAt: \d{4}-/);
+      expect(n.endsWith("--- reads ---\n--- reply ---\nhandoff-body\n")).toBe(true);
+      await answerCall(parent, call, "ROLE-ANSWER");
+      await until(() => parent.events.some((e) => e[0] === "message" || e[0] === "error"));
+      await until(() => fs.readFileSync(path.join(dir, `${parent.turnId}.txt`), "utf8").includes("--- reply ---"));
+      expect(fs.readFileSync(path.join(dir, `${parent.turnId}.txt`), "utf8").endsWith("--- reads ---\n--- reply ---\nROLE-ANSWER\n")).toBe(true);
+      parent.close();
+    } finally {
+      await removeTestDir(dir);
+    }
+    // Without --diag-dump: no file (the diag lines are as they were).
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
+    try {
+      await startBridge({ opts: { diag: true } });
+      const last = await turn(secret, { engine: "claude", system: "S1", prompt: "hello" });
+      const id = last.events.find((e) => e[0] === "start")[1].turnId;
+      await until(() => diagLines("end").filter((l) => l.includes(` turn=${id} `)).length === 1);
+      expect(diagLines("end").find((l) => l.includes(` turn=${id} `))).toMatch(/^diag turn-end engine=claude turn=\S+ ms=\d+ outLen=11 calls=0 handoffs=0 seq=$/);
+      expect(fs.readdirSync(dir2)).toEqual([]);
+    } finally {
+      await removeTestDir(dir2);
+    }
+  });
+
+  it("CB1b: --claude-instructions puts what applied to each Claude turn in instr= and the dump; sysLen counts the added sentence", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
+    try {
+      await startBridge({ opts: { diag: true, diagDump: dir, claudeInstructions: "append,codex" } });
+      const parent = await openTurn(secret, { engine: "claude", system: "You are the main agent.", prompt: "WAITFOREVER" });
+      await until(() => diagLines("start").length === 1);
+      await turn(secret, { engine: "claude", parentTurnId: parent.turnId, system: "You are the hop agent.", prompt: "handoff-body" });
+      await until(() => diagLines("start").length === 2);
+      const main = diagLines("start")[0];
+      const hop = diagLines("start")[1];
+      const mainSys = `You are the main agent.\n\n${STANDARDS_CLAUSE} ${CODEX_MAIN_HANDOFF_SENTENCE}`;
+      const hopSys = `You are the hop agent.\n\n${STANDARDS_CLAUSE} ${CODEX_AGENT_DEPTH_SENTENCE}`;
+      expect(main).toContain(` instr=claude-append+codex sysLen=${mainSys.length} `);
+      expect(hop).toContain(` instr=claude-append+codex sysLen=${hopSys.length} `);
+      expect(fs.readFileSync(path.join(dir, `${parent.turnId}.txt`), "utf8")).toContain(`instr: claude-append+codex\n`);
+      expect(fs.readFileSync(path.join(dir, `${parent.turnId}.txt`), "utf8")).toContain(`--- system ---\n${mainSys}\n`);
+      parent.close();
+    } finally {
+      await removeTestDir(dir);
+    }
+    // sign: a main turn is told, a hand-off turn is not and says claude-system.
+    await startBridge({ opts: { diag: true, claudeInstructions: "sign" } });
+    const parent = await openTurn(secret, { engine: "claude", system: "M", prompt: "WAITFOREVER" });
+    await until(() => diagLines("start").length === 1);
+    await turn(secret, { engine: "claude", parentTurnId: parent.turnId, system: "H", prompt: "handoff-body" });
+    await until(() => diagLines("start").length === 2);
+    expect(diagLines("start")[0]).toContain(` instr=claude-system+sign sysLen=${`M\n\n${CLAUDE_SIGN_SENTENCE}`.length} `);
+    expect(diagLines("start")[1]).toContain(" instr=claude-system sysLen=1 ");
+    parent.close();
+  });
+
+  itNoWin("CB1b: a Codex turn's instructions are the same under every --claude-instructions value", async () => {
+    const seen = [];
+    for (const v of [undefined, "page", "sign", "codex", "append", "append,codex", "sign,codex"]) {
+      await startBridge({ opts: { ...(v === undefined ? {} : { claudeInstructions: v }) } });
+      await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+      const { parent, call } = await parentAsking("run_named_role");
+      await turn(secret, { parentTurnId: parent.turnId, parentCallId: call.id, system: "You are the hop agent.", prompt: "handoff-body", tools: HOP_TOOLS });
+      const got = startRows().map((r) => r.params.baseInstructions);
+      expect(got[0]).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+      expect(got.at(-1)).toBe(`You are the hop agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_AGENT_DEPTH_SENTENCE}`);
+      seen.push(got);
+      await answerCall(parent, call, "ROLE-ANSWER");
+      parent.close();
+      await bridge.close();
+      bridge = undefined;
+    }
+    for (const g of seen) expect(g).toEqual(seen[0]);
   });
 
   it("DIAG m: --diag-dump is parsed; without --diag or with a missing folder the bridge refuses to start", async () => {

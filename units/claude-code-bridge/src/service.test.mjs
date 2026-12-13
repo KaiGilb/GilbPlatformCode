@@ -113,6 +113,14 @@ describe("--install, --uninstall", () => {
     expect(x).toMatch(/<string>--workspace<\/string>\s*<string>\/Users\/p\/MyCode<\/string>/);
   });
 
+  it("--install carries --claude-instructions (CB1b, test only) into the LaunchAgent, like --codex-instructions; absent, it is not there", async () => {
+    await serviceInstall(parseCli(["--install", "--claude", FAKE, "--claude-instructions=append,codex"]), deps());
+    const file = path.join(home, "Library", "LaunchAgents", "com.gilb.claude-code-bridge.plist");
+    expect(fs.readFileSync(file, "utf8")).toMatch(/<string>--claude-instructions=append,codex<\/string>/);
+    await serviceInstall(parseCli(["--install", "--claude", FAKE]), deps());
+    expect(fs.readFileSync(file, "utf8")).not.toContain("--claude-instructions");
+  });
+
   it("--install --full-access saves full access once (access.json) and keeps the flag OUT of the LaunchAgent; a plain --install keeps the saved mode", async () => {
     const plist = path.join(home, "Library", "LaunchAgents", "com.gilb.claude-code-bridge.plist");
     const accessJson = path.join(home, ".gilb-claude-code-bridge", "access.json");

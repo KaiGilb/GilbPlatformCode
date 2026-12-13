@@ -21,8 +21,8 @@ const NAMED_FILES = ["src/accessSwitch.test.mjs", "src/windowsService.test.mjs",
 // How many tests each named file has. The guard fails when a run is short, long, empty, or has a skip.
 const EXPECTED_TESTS = {
   "src/accessSwitch.test.mjs": 37,
-  "src/windowsService.test.mjs": 42,
-  "src/codexEngine.test.mjs": 273,
+  "src/windowsService.test.mjs": 43,
+  "src/codexEngine.test.mjs": 276,
 };
 
 function shQuote(s) {

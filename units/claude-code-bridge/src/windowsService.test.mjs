@@ -133,6 +133,14 @@ describe("--install on Windows", () => {
     expect(js).toContain(`sh.Run(${JSON.stringify(cmd)}, 0, false);`);
   });
 
+  it("carries --claude-instructions (CB1b, test only) into the launcher command", async () => {
+    const w = world();
+    const out = await install(w, ["--claude-instructions=append,codex"]);
+    expect(out.ok).toBe(true);
+    const js = decode(Buffer.from(w.files.get(`${LOCAL}\\start-com.gilb.claude-code-bridge.js`.toLowerCase())));
+    expect(js).toContain("--claude-instructions=append,codex");
+  });
+
   it("saves full access in access.json and keeps --full-access OUT of the launcher command; a plain install keeps the saved mode", async () => {
     const w = world();
     const out = await install(w, ["--workspace", "C:\\Users\\Anna Maria\\MyCode", "--full-access"]);
