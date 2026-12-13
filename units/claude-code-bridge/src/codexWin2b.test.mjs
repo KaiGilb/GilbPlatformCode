@@ -57,6 +57,8 @@ import {
   quarantineNewToolNames,
   resetCodexSelfTestCache,
   scanCodexFolder,
+  writeFileAtomicSync,
+  resolveThroughLinks,
 } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 
@@ -1714,5 +1716,259 @@ describe("S-WIN2d-7a", () => {
       for (let n = 0; n < 20; n++) answers.push((await endCodexTurnLeftovers({ platform: "win32", startedAtMs: Date.now() - 60_000, otherTurnsRunning: 0, settleMs: 0 })).answer);
     } finally { stop = true; await churn; }
     expect(answers.filter((a) => a !== "ended")).toEqual([]);
+  });
+});
+
+describe("S-WIN2d-7b", () => {
+  const P = process.platform === "win32" ? "win32" : "linux";
+  const TICKS0 = 621355968000000000n;
+  const ticksOf = (ms) => String(BigInt(ms) * 10000n + TICKS0);
+  const baseOf = (d, folder) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")] });
+  const bare = (r) => (r.ok ? r : { ok: false, error: r.error.split("\n\n")[0] });
+  const keyOf = (folder) => (P === "win32" ? folder.toLowerCase() : folder);
+  const setup = (name) => { const d = tmpDir(name); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt")); return { d, folder, root: path.join(d, "q") }; };
+  const SURVIVOR = { pid: 4242, created: "1" };
+  /** A guard and a settler (platform win32 for the settler, as in the other rigs) over one quarantine root. `st`: `list` (the fake process list), `stillAlive` (the exact survivors), `listCalls`. */
+  const rig = (root, d, st, over = {}) => {
+    let settler = null;
+    st.listCalls = st.listCalls ?? 0;
+    const guard = createCodexFolderGuard({
+      platform: P, quarantineRoot: root, log: (l) => (st.logs ??= []).push(l),
+      leftovers: (f) => (settler ? settler.retry(f) : Promise.resolve("none")),
+      listSandbox: async () => { st.listCalls++; return st.list(); },
+      pendingFolders: () => (settler ? settler.pendingFolders() : { folders: [], since: null }),
+      profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: P, codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }),
+      ...over,
+    });
+    settler = createCodexLeftoverSettler({
+      platform: st.settlerPlatform ?? "win32", root, running: () => 1, block: (f) => guard.block(f, "leftovers"), log: () => {},
+      end: async () => E("failed", st.named === false ? [] : [SURVIVOR]),
+      endAlive: async (pids) => { const now = st.stillAlive ? st.stillAlive(pids) : []; return E(now.length ? "failed" : "ended", now); },
+    });
+    return { guard, settler };
+  };
+  /** The blocked folder as the first bridge leaves it, then the record is damaged by `damage(root)` and a second bridge starts over the same root. */
+  const crashed = async (name, damage, listOf) => {
+    const { d, folder, root } = setup(name);
+    const st = { list: async () => ({ ok: true, alive: [] }), stillAlive: () => [SURVIVOR] };
+    const first = rig(root, d, st);
+    expect(await first.settler.settle(folder, 1000)).toEqual([CODEX_LEFTOVERS_MSG]);
+    expect(first.guard.blocked(folder)).toBe(true);
+    const blockedAt = Date.parse(JSON.parse(fs.readFileSync(path.join(root, "blocked.json"), "utf8"))[keyOf(folder)].split(" ")[1]);
+    damage(root);
+    const st2 = { list: async () => listOf(blockedAt), stillAlive: () => [SURVIVOR], logs: [] };
+    const second = rig(root, d, st2);
+    return { d, folder, root, st2, guard: second.guard, settler: second.settler, blockedAt };
+  };
+  const damages = {
+    truncated: (root) => fs.writeFileSync(path.join(root, "leftovers.json"), '{"since":null,"al'),
+    empty: (root) => fs.writeFileSync(path.join(root, "leftovers.json"), ""),
+    "[]": (root) => fs.writeFileSync(path.join(root, "leftovers.json"), "[]"),
+    deleted: (root) => fs.rmSync(path.join(root, "leftovers.json")),
+  };
+
+  it("R1: the helper leaves the old file whole when the rename throws, deletes its temp file, and the guard and settler keep the state in memory", async () => {
+    const { d, folder, root } = setup("r1");
+    try {
+      fs.mkdirSync(root, { recursive: true });
+      const file = path.join(root, "x.json");
+      fs.writeFileSync(file, "OLD");
+      let sleeps = 0;
+      const eperm = () => { throw Object.assign(new Error("EPERM"), { code: "EPERM" }); };
+      expect(writeFileAtomicSync(file, "NEW", { rename: eperm, sleep: () => { sleeps++; } })).toBe(false);
+      expect(sleeps).toBe(5); // 5 retries, 20 ms apart
+      expect(fs.readFileSync(file, "utf8")).toBe("OLD");
+      expect(fs.readdirSync(root).filter((n) => n.includes(".tmp-"))).toEqual([]);
+      sleeps = 0;
+      expect(writeFileAtomicSync(file, "NEW", { rename: () => { throw Object.assign(new Error("EIO"), { code: "EIO" }); }, sleep: () => { sleeps++; } })).toBe(false);
+      expect(sleeps).toBe(0); // only EPERM, EBUSY and EACCES are tried again
+      // a rename that works on the third try
+      let n = 0;
+      expect(writeFileAtomicSync(file, "NEW", { rename: (a, b) => { if (++n < 3) eperm(); fs.renameSync(a, b); }, sleep: () => {} })).toBe(true);
+      expect(fs.readFileSync(file, "utf8")).toBe("NEW");
+      // the guard: a failing write keeps the block in memory; the file is not touched
+      const failing = () => false;
+      const { guard, settler } = rig(root, d, { list: async () => ({ ok: true, alive: [] }), stillAlive: () => [SURVIVOR] }, { writeFile: failing });
+      guard.block(folder, "leftovers");
+      expect(guard.blocked(folder)).toBe(true);
+      expect(exists(path.join(root, "blocked.json"))).toBe(false);
+      expect(settler.pending()).toBe(0);
+    } finally { await removeTestDir(d); }
+  });
+
+  it("R1b: a temp file left by a crash is never read and is deleted by the next write of that file; a successful write leaves no temp file", async () => {
+    const { d, folder, root } = setup("r1b");
+    try {
+      fs.mkdirSync(root, { recursive: true });
+      fs.writeFileSync(path.join(root, "blocked.json.tmp-1-deadbeef"), JSON.stringify({ [keyOf(folder)]: "leftovers 2026-01-01T00:00:00.000Z" }));
+      const { guard } = rig(root, d, { list: async () => ({ ok: true, alive: [] }) });
+      expect(guard.blocked(folder)).toBe(false); // the temp file is ignored on read
+      guard.block(folder, "move");
+      expect(fs.readdirSync(root).filter((n) => n.includes(".tmp-"))).toEqual([]);
+      expect(JSON.parse(fs.readFileSync(path.join(root, "blocked.json"), "utf8"))[keyOf(folder)]).toMatch(/^move /);
+    } finally { await removeTestDir(d); }
+  });
+
+  for (const [name, damage] of Object.entries(damages)) {
+    it(`R2 (${name}): a lost leftovers.json with a leftovers block and a process older than the block: refused STILL on two asks in a row, the block stays`, async () => {
+      const c = await crashed(`r2-${name.replace(/\W/g, "x")}`, damage, (at) => ({ ok: true, alive: [{ pid: 1, created: ticksOf(at - 5000) }, { pid: 2, created: ticksOf(at + 60_000) }] }));
+      try {
+        for (let i = 0; i < 2; i++) {
+          expect(bare(await c.guard.before(c.folder, baseOf(c.d, c.folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+          expect(c.guard.blocked(c.folder)).toBe(true);
+        }
+        expect(c.st2.listCalls).toBe(2);
+        expect(c.st2.logs.join("\n")).toContain("1 Codex sandbox process(es) are older than the block");
+        expect(c.st2.logs.join("\n")).not.toContain("4242"); // no pids in the log
+      } finally { await removeTestDir(c.d); }
+    });
+    it(`R3 (${name}): the same with only processes created after the block: refused once with PENDING, then the next ask runs`, async () => {
+      const c = await crashed(`r3-${name.replace(/\W/g, "x")}`, damage, (at) => ({ ok: true, alive: [{ pid: 2, created: ticksOf(at + 60_000) }] }));
+      try {
+        expect(bare(await c.guard.before(c.folder, baseOf(c.d, c.folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+        expect(c.guard.blocked(c.folder)).toBe(false);
+        expect((await c.guard.before(c.folder, baseOf(c.d, c.folder))).ok).toBe(true);
+      } finally { await removeTestDir(c.d); }
+    });
+  }
+
+  it("R2b: a process created at the block time plus 2 s is old; one created later is not", async () => {
+    const edge = async (extra) => {
+      const c = await crashed("r2b", damages.empty, (at) => ({ ok: true, alive: [{ pid: 1, created: ticksOf(at + extra) }] }));
+      try { return bare(await c.guard.before(c.folder, baseOf(c.d, c.folder))).error; } finally { await removeTestDir(c.d); }
+    };
+    expect(await edge(2000)).toBe(CODEX_LEFTOVERS_STILL_MSG);
+    expect(await edge(2001)).toBe(CODEX_CHECK_PENDING_MSG);
+  });
+
+  it("R4: the list fails (or throws): STILL and the block stays", async () => {
+    for (const bad of [async () => ({ ok: false }), async () => { throw new Error("powershell"); }]) {
+      const c = await crashed("r4", damages.deleted, () => ({ ok: false }));
+      try {
+        c.st2.list = bad;
+        for (let i = 0; i < 2; i++) {
+          expect(bare(await c.guard.before(c.folder, baseOf(c.d, c.folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+          expect(c.guard.blocked(c.folder)).toBe(true);
+        }
+      } finally { await removeTestDir(c.d); }
+    }
+  });
+
+  it("R5 (B2): blocked.json deleted or corrupt while leftovers.json names the folder with a failed survivor: the first ask is refused, never ok", async () => {
+    for (const how of ["deleted", "corrupt", "empty object"]) {
+      const { d, folder, root } = setup("r5");
+      try {
+        const st = { list: async () => ({ ok: true, alive: [] }), stillAlive: () => [SURVIVOR] };
+        const first = rig(root, d, st);
+        await first.settler.settle(folder, 1000);
+        const bf = path.join(root, "blocked.json");
+        if (how === "deleted") fs.rmSync(bf); else fs.writeFileSync(bf, how === "corrupt" ? "{not json" : "{}");
+        const st2 = { list: async () => ({ ok: true, alive: [] }), stillAlive: () => [SURVIVOR], logs: [] };
+        const second = rig(root, d, st2);
+        expect(second.guard.blocked(folder)).toBe(false); // the file lost it; the union puts it back at the first before()
+        const r1 = bare(await second.guard.before(folder, baseOf(d, folder)));
+        expect(r1).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+        expect(second.guard.blocked(folder)).toBe(true);
+        expect(JSON.parse(fs.readFileSync(bf, "utf8"))[keyOf(folder)]).toMatch(/^leftovers \d{4}-/);
+        expect(bare(await second.guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+        expect(st2.logs.join("\n")).toContain("1 folder(s) named in the leftovers record were blocked again");
+        expect(st2.listCalls).toBe(0); // the record is intact: the survivor is ended by its exact pair, never listed by time
+      } finally { await removeTestDir(d); }
+    }
+  });
+
+  it("R6: a valid empty record with the folder not blocked: unchanged, the turn runs and nothing is listed", async () => {
+    const { d, folder, root } = setup("r6");
+    try {
+      fs.mkdirSync(root, { recursive: true });
+      fs.writeFileSync(path.join(root, "leftovers.json"), JSON.stringify({ since: null, alive: [], folders: [] }));
+      const st = { list: async () => { throw new Error("must not be called"); } };
+      const { guard } = rig(root, d, st);
+      expect((await guard.before(folder, baseOf(d, folder))).ok).toBe(true);
+      expect(st.listCalls).toBe(0);
+    } finally { await removeTestDir(d); }
+  });
+
+  it("R6b: a folder this run cleared from the record is not 'lost': a second folder blocked with it opens with PENDING and no list", async () => {
+    const { d, folder, root } = setup("r6b");
+    const other = path.join(d, "proj2"); put(path.join(other, "b.txt"));
+    try {
+      const st = { list: async () => { throw new Error("must not be called"); }, stillAlive: () => [SURVIVOR] };
+      const { guard, settler } = rig(root, d, st);
+      await settler.settle(folder, 1000);
+      await settler.settle(other, 1100);
+      expect(guard.blocked(folder) && guard.blocked(other)).toBe(true);
+      st.stillAlive = () => []; // the survivors are gone now
+      expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+      expect(bare(await guard.before(other, baseOf(d, other)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+      expect(st.listCalls).toBe(0);
+      expect((await guard.before(other, baseOf(d, other))).ok).toBe(true);
+    } finally { await removeTestDir(d); }
+  });
+
+  it("R7: an old block value with no time (and a lost record): any listed process keeps the folder blocked; an empty list opens it", async () => {
+    for (const value of ["leftovers", "leftovers ", "leftovers not-a-time"]) {
+      const { d, folder, root } = setup("r7");
+      try {
+        fs.mkdirSync(root, { recursive: true });
+        fs.writeFileSync(path.join(root, "blocked.json"), JSON.stringify({ [keyOf(folder)]: value }));
+        const st = { list: async () => ({ ok: true, alive: [{ pid: 9, created: ticksOf(Date.now() + 3_600_000) }] }) };
+        const { guard } = rig(root, d, st);
+        expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+        expect(guard.blocked(folder)).toBe(true);
+        st.list = async () => ({ ok: true, alive: [] });
+        expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+        expect((await guard.before(folder, baseOf(d, folder))).ok).toBe(true);
+      } finally { await removeTestDir(d); }
+    }
+  });
+
+  it("R8: not Windows: the settler names nothing, answers 'none', and no process is listed; a block with another reason is unchanged", async () => {
+    const { d, folder, root } = setup("r8");
+    try {
+      const st = { settlerPlatform: "linux", list: async () => { throw new Error("must not be called"); } };
+      const { guard, settler } = rig(root, d, st);
+      expect(await settler.retry(folder)).toBe("none");
+      expect(settler.pendingFolders()).toEqual({ folders: [], since: null });
+      guard.block(folder, "leftovers");
+      expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+      guard.block(folder, "time");
+      expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+      expect(st.listCalls).toBe(0);
+      expect(exists(path.join(root, "leftovers.json"))).toBe(false);
+    } finally { await removeTestDir(d); }
+  });
+
+  it("R9a: a folder is keyed by its real name on Windows (injected realpath): the short name of a blocked folder is blocked, and any spelling of the case", async () => {
+    const d = tmpDir("r9a");
+    try {
+      const longName = "C:\\Users\\Some Person\\Project";
+      const real8 = (p) => p.replace(/^c:\\users\\somepe~1/i, "C:\\Users\\Some Person");
+      const g = createCodexFolderGuard({ platform: "win32", quarantineRoot: path.join(d, "q"), log: () => {}, profileFor: () => ({ refused: "never used" }), realpath: real8 });
+      g.block(longName, "leftovers");
+      expect(g.blocked("C:\\Users\\SOMEPE~1\\Project")).toBe(true);
+      expect(g.blocked("c:\\users\\some person\\project")).toBe(true);
+      expect(g.blocked("C:\\Users\\Other\\Project")).toBe(false);
+      // a path that cannot be resolved keeps its own spelling
+      const g2 = createCodexFolderGuard({ platform: "win32", quarantineRoot: path.join(d, "q2"), log: () => {}, profileFor: () => ({ refused: "never used" }), realpath: () => { throw new Error("ENOENT"); } });
+      g2.block("C:\\Gone", "leftovers");
+      expect(g2.blocked("c:\\gone")).toBe(true);
+    } finally { await removeTestDir(d); }
+  });
+
+  (WIN ? it : it.skip)("R9 (Windows): the 8.3 short name of a blocked folder is blocked (real realpath); resolveThroughLinks alone does not turn it into the long name", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const d = tmpDir("r9");
+    try {
+      const longDir = path.join(d, "A Long Folder Name For Short Names");
+      fs.mkdirSync(longDir, { recursive: true });
+      let short = "";
+      try { short = String(execFileSync("cmd.exe", ["/c", `for %I in ("${longDir}") do @echo %~sI`], { encoding: "utf8" })).trim(); } catch { short = ""; }
+      if (!short || short.toLowerCase() === longDir.toLowerCase()) { console.log(`R9: no 8.3 short name on this volume (${path.parse(longDir).root}); skipped`); return; }
+      console.log(`R9: resolveThroughLinks(short) === resolveThroughLinks(long): ${resolveThroughLinks(short) === resolveThroughLinks(longDir)}`);
+      const g = createCodexFolderGuard({ platform: "win32", quarantineRoot: path.join(d, "q"), log: () => {}, profileFor: () => ({ refused: "never used" }) });
+      g.block(resolveThroughLinks(longDir), "leftovers");
+      expect(g.blocked(resolveThroughLinks(short))).toBe(true);
+    } finally { await removeTestDir(d); }
   });
 });

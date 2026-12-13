@@ -18447,6 +18447,65 @@ export function createCodexGate(d) {
 export const CODEX_LEFTOVERS_STILL_MSG = "Something an earlier Codex code turn in this folder started may still be running, and the bridge could not end it, so this turn was not started. Restart the computer, then send your message again.";
 /** S-WIN2d-4: the retry was not made because another Codex code turn of this bridge runs. */
 export const CODEX_LEFTOVERS_WAIT_MSG = "The bridge still has to end what an earlier Codex code turn in this folder started, so this turn was not started. Send your message again when your other Codex code turns have finished.";
+/** S-WIN2d-7b: the .NET tick count (100 ns, UTC) at 1970-01-01, to turn the creation ticks of a process into a Unix time. */
+const DOTNET_EPOCH_TICKS = 621355968000000000n;
+/**
+ * S-WIN2d-7b (way D1, B3): writes a small record file so that a kill at any moment leaves the old file or the new one, never an empty one. The text goes to `<file>.tmp-<pid>-<8 hex>` in the same folder (mode 0o600),
+ * is flushed (fsync, best effort: a power cut must not leave an empty file either), and is renamed over the file. On Windows a rename can fail with EPERM, EBUSY or EACCES while another program holds the file open
+ * (a virus scanner): it is tried again up to 5 times, 20 ms apart. If it still fails, the temp file is deleted and `false` is returned (the caller keeps the state in memory, as before).
+ * A temp file left by a crash is never read (other name) and is deleted the next time this function writes that file.
+ * @returns true when the file now holds the text.
+ */
+export function writeFileAtomicSync(file, text, io = {}) {
+    const dir = path.dirname(file);
+    const base = path.basename(file);
+    const mine = `${base}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+    const tmp = path.join(dir, mine);
+    try {
+        try {
+            for (const n of fs.readdirSync(dir))
+                if (n.startsWith(`${base}.tmp-`) && n !== mine) {
+                    try {
+                        fs.rmSync(path.join(dir, n), { force: true });
+                    }
+                    catch { /* the next write tries again */ }
+                }
+        }
+        catch { /* no folder listing: the write itself tells */ }
+        const fd = fs.openSync(tmp, "wx", 0o600);
+        try {
+            fs.writeFileSync(fd, text);
+            try {
+                fs.fsyncSync(fd);
+            }
+            catch { /* best effort */ }
+        }
+        finally {
+            fs.closeSync(fd);
+        }
+        const rename = io.rename ?? ((a, b) => fs.renameSync(a, b));
+        const sleep = io.sleep ?? sleepSync;
+        for (let retry = 0;; retry++) {
+            try {
+                rename(tmp, file);
+                return true;
+            }
+            catch (e) {
+                const code = e?.code;
+                if (retry >= 5 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES"))
+                    throw e;
+                sleep(20);
+            }
+        }
+    }
+    catch {
+        try {
+            fs.rmSync(tmp, { force: true });
+        }
+        catch { /* a leftover temp is deleted by the next write */ }
+        return false;
+    }
+}
 /**
  * S-WIN2d: ends what a code turn or helper left running (Windows) BEFORE its walk after the turn, and keeps the books for turns that overlap. When another code turn runs, nothing is ended now (its processes cannot be told
  * from this turn's by time): the folder and the turn's start are remembered, and the code turn that ends last (nothing else running) ends everything created since the EARLIEST remembered start, for every remembered folder.
@@ -18459,12 +18518,18 @@ export const CODEX_LEFTOVERS_WAIT_MSG = "The bridge still has to end what an ear
  */
 export function createCodexLeftoverSettler(d) {
     const win = d.platform === "win32";
+    const writeFile = d.writeFile ?? writeFileAtomicSync;
     const file = d.root ? path.join(d.root, "leftovers.json") : null;
     let record = { since: null, alive: [], folders: [] };
     const sameAlive = (a, b) => a.pid === b.pid && a.created === b.created;
     const mergeAlive = (more) => { for (const x of more)
         if (!record.alive.some((y) => sameAlive(x, y)))
             record.alive.push(x); };
+    /** S-WIN2d-7b (B1): true when the file at start exists but cannot be read as a record (empty, cut off, wrong shape). A missing file is not this: it is told by the folder not being in the record. */
+    let recordLost = false;
+    /** S-WIN2d-7b: folders (lower case) whose survivors this run ended and cleared from the record: a block that outlives that is not a lost record. */
+    const clearedFolders = new Set();
+    const folderKey = (f) => f.toLowerCase();
     if (win && file) {
         try {
             const j = asRecord(JSON.parse(fs.readFileSync(file, "utf8")));
@@ -18480,8 +18545,10 @@ export function createCodexLeftoverSettler(d) {
                 throw new Error("not a record");
         }
         catch (e) {
-            if (e?.code !== "ENOENT")
+            if (e?.code !== "ENOENT") {
+                recordLost = true;
                 d.log?.("codex: the record of what a Codex code turn left running could not be read; it is taken as empty");
+            }
         }
     }
     const save = () => {
@@ -18489,30 +18556,37 @@ export function createCodexLeftoverSettler(d) {
             return;
         try {
             fs.mkdirSync(d.root, { recursive: true, mode: 0o700 });
-            fs.writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+            writeFile(file, JSON.stringify(record)); // atomic (S-WIN2d-7b); a failed write keeps the record in memory only
         }
         catch { /* kept in memory only */ }
     };
     const empty = () => record.since === null && record.alive.length === 0;
-    const clear = () => { const had = record.since !== null || record.alive.length > 0 || record.folders.length > 0; record = { since: null, alive: [], folders: [] }; if (had)
-        save(); };
+    const clear = () => {
+        const had = record.since !== null || record.alive.length > 0 || record.folders.length > 0;
+        for (const f of record.folders)
+            clearedFolders.add(folderKey(f));
+        record = { since: null, alive: [], folders: [] };
+        if (had)
+            save();
+    };
+    const addFolder = (folder) => { clearedFolders.delete(folderKey(folder)); if (!record.folders.includes(folder))
+        record.folders.push(folder); };
     return {
         pending: () => record.folders.length,
+        pendingFolders: () => ({ folders: win ? [...record.folders] : [], since: record.since }),
         async settle(folder, startedAtMs) {
             const since = Math.min(startedAtMs, record.since ?? Infinity);
             const r = await d.end(since, d.running());
             if (r.answer === "skipped") {
                 if (win) {
-                    if (!record.folders.includes(folder))
-                        record.folders.push(folder);
+                    addFolder(folder);
                     record.since = since;
                     save();
                 }
                 return [];
             }
             if (r.answer === "failed") {
-                if (!record.folders.includes(folder))
-                    record.folders.push(folder);
+                addFolder(folder);
                 for (const f of record.folders)
                     d.block(f);
                 if (r.alive.length > 0)
@@ -18528,8 +18602,7 @@ export function createCodexLeftoverSettler(d) {
                 const r2 = await d.endAlive(record.alive);
                 if (r2.answer !== "ended") {
                     record.alive = r2.alive.length > 0 ? r2.alive : record.alive;
-                    if (!record.folders.includes(folder))
-                        record.folders.push(folder);
+                    addFolder(folder);
                     for (const f of record.folders)
                         d.block(f);
                     save();
@@ -18540,9 +18613,18 @@ export function createCodexLeftoverSettler(d) {
             return [];
         },
         /** Called from the folder guard's `before()`, where the turn that is about to start is already counted in `running()`: that one is left out. */
-        async retry() {
-            if (empty())
+        async retry(folder) {
+            if (empty()) {
+                // S-WIN2d-7b (B1): a folder blocked for leftovers while the record is empty. An empty record that this run made (the folder's survivors were ended) is "none". When the file could not be read at start, or does not
+                // name the folder, the bridge does not know whether the leftovers are gone: "lost" (the folder guard then decides). Callers that pass no folder get the old answer.
+                if (!win || folder === undefined)
+                    return "none";
+                if (clearedFolders.delete(folderKey(folder)))
+                    return "none";
+                if (recordLost || !record.folders.some((f) => folderKey(f) === folderKey(folder)))
+                    return "lost";
                 return "none";
+            }
             if (d.running() - 1 > 0)
                 return "skipped";
             let ok = true;
@@ -18759,7 +18841,18 @@ export function checkCodexReady(codexBin, env = process.env, platformOpts = {}) 
  */
 export function createCodexFolderGuard(d) {
     const blockedFile = path.join(d.quarantineRoot, "blocked.json");
-    const folderKeyOf = (f) => (d.platform === "win32" || d.platform === "darwin" ? f.toLowerCase() : f);
+    const writeFile = d.writeFile ?? writeFileAtomicSync;
+    // S-WIN2d-7b (B8): on Windows a folder is keyed by its real name (the long name, the disk's own spelling), so an 8.3 short name of a blocked folder is blocked too. A folder that cannot be resolved keeps its own spelling.
+    const realpath = d.realpath ?? (process.platform === "win32" ? (p) => fs.realpathSync.native(p) : null);
+    const folderKeyOf = (f) => {
+        if (d.platform === "win32" && realpath) {
+            try {
+                f = realpath(f);
+            }
+            catch { /* not there (yet): its own spelling */ }
+        }
+        return d.platform === "win32" || d.platform === "darwin" ? f.toLowerCase() : f;
+    };
     /** Folders whose check after the last code turn could not finish. Kept in a file beside the quarantine, so a restart does not forget it. */
     let blockedNow = null;
     const blockedMap = () => {
@@ -18778,7 +18871,7 @@ export function createCodexFolderGuard(d) {
     const blockedSave = () => {
         try {
             fs.mkdirSync(d.quarantineRoot, { recursive: true, mode: 0o700 });
-            fs.writeFileSync(blockedFile, JSON.stringify(Object.fromEntries(blockedMap())), { mode: 0o600 });
+            writeFile(blockedFile, JSON.stringify(Object.fromEntries(blockedMap()))); // atomic (S-WIN2d-7b); a failed write keeps the state in memory only
         }
         catch { /* kept in memory only */ }
     };
@@ -18805,9 +18898,54 @@ export function createCodexFolderGuard(d) {
         try {
             lastMap().set(key, nested);
             fs.mkdirSync(d.quarantineRoot, { recursive: true, mode: 0o700 });
-            fs.writeFileSync(lastFile, JSON.stringify(Object.fromEntries(lastMap())), { mode: 0o600 });
+            writeFile(lastFile, JSON.stringify(Object.fromEntries(lastMap()))); // atomic (S-WIN2d-7b)
         }
         catch { /* kept in memory only */ }
+    };
+    /**
+     * S-WIN2d-7b (B2, union): a folder the leftovers record names counts as blocked for leftovers, even when `blocked.json` lost it (deleted, corrupt, or written by another bridge). It is put back with the reason `leftovers` and
+     * the time `since` of the record (now when there is none), and saved. One log line, a count only.
+     */
+    const unionPending = () => {
+        const p = d.pendingFolders?.();
+        if (!p || p.folders.length === 0)
+            return;
+        let added = 0;
+        for (const f of p.folders) {
+            const k = folderKeyOf(f);
+            if (!blockedMap().has(k)) {
+                blockedMap().set(k, `leftovers ${new Date(p.since ?? Date.now()).toISOString()}`);
+                added++;
+            }
+        }
+        if (added > 0) {
+            blockedSave();
+            d.log(`codex: ${added} folder(s) named in the leftovers record were blocked again (the blocked list had lost them)`);
+        }
+    };
+    /**
+     * S-WIN2d-7b (B1): the leftovers record was lost, so the bridge does not know what is still running. Nothing is guessed and nothing is ended. The folder stays blocked while any Codex sandbox process is alive that was created
+     * at or before the block time plus 2 s (a block with no readable time: every listed process keeps it; a process whose creation time cannot be read counts as older); a list that fails keeps it too. Way P1 stands: no process is ended by its time.
+     * @returns true when the folder must stay blocked.
+     */
+    const lostKeepsBlock = async (reason) => {
+        const t = Date.parse(reason.slice("leftovers".length).trim());
+        const noTime = !Number.isFinite(t); // an old block value with no time: every listed process counts as older (the brief's "time 0": any process keeps the block)
+        const blockedAt = noTime ? 0 : t;
+        let l;
+        try {
+            l = d.listSandbox ? await d.listSandbox() : { ok: false };
+        }
+        catch {
+            l = { ok: false };
+        }
+        if (!l.ok) {
+            d.log("codex: the leftovers record of a blocked folder was lost and the Codex sandbox processes could not be listed, so the folder stays blocked");
+            return true;
+        }
+        const old = noTime ? l.alive.length : l.alive.filter((a) => !/^[0-9]{1,20}$/.test(a.created) || Number((BigInt(a.created) - DOTNET_EPOCH_TICKS) / 10000n) <= blockedAt + 2000).length;
+        d.log(`codex: the leftovers record of a blocked folder was lost; ${old} Codex sandbox process(es) are older than the block${old > 0 ? ", so the folder stays blocked" : ""}`);
+        return old > 0;
     };
     /** Folders the Windows top-names note was already given for (once per folder). */
     const topNoted = new Set();
@@ -18861,14 +18999,18 @@ export function createCodexFolderGuard(d) {
                 d.log(`codex: the scan of the folder before a code turn stopped (${r.kind})`);
                 return { ok: false, error: withNotes(CODEX_SCAN_TOO_MANY_MSG) };
             }
+            unionPending();
             if (blockedMap().has(key)) {
                 // S-WIN2d-4: a block set because an ending failed stays until the ending is made again and works.
-                if (d.leftovers && (blockedMap().get(key) ?? "").startsWith("leftovers ")) {
-                    const again = await d.leftovers();
+                const reason = blockedMap().get(key) ?? "";
+                if (d.leftovers && (reason === "leftovers" || reason.startsWith("leftovers "))) {
+                    const again = await d.leftovers(folder);
                     if (again === "failed")
                         return { ok: false, error: withNotes(CODEX_LEFTOVERS_STILL_MSG) };
                     if (again === "skipped")
                         return { ok: false, error: withNotes(CODEX_LEFTOVERS_WAIT_MSG) };
+                    if (again === "lost" && (await lostKeepsBlock(reason)))
+                        return { ok: false, error: withNotes(CODEX_LEFTOVERS_STILL_MSG) };
                 }
                 // The check after the last turn here did not finish; this scan did. The turn is refused once, so the person knows; the next one runs.
                 blockedMap().delete(key);
@@ -20190,10 +20332,13 @@ export function createBridge(opts = {}) {
     // ---- S-WIN2b: the folder checks around a Codex code turn (win32 and linux; darwin keeps its patterns, but gets the hard-link check): see createCodexFolderGuard ----
     // S-WIN2d-4: the guard retries through the settler and the settler blocks through the guard; the settler is made further down and set here.
     let codexLeftoversRetry = null;
+    let codexLeftoversPending = null;
     const codexQuarantineRoot = path.join(opts.stateDir ? path.resolve(opts.stateDir) : workDir, "quarantine");
     const folderGuard = createCodexFolderGuard({
         platform: codePlatform, log, profileFor: codexProfileFor, scan: opts.codexScan,
-        leftovers: () => (codexLeftoversRetry ? codexLeftoversRetry() : Promise.resolve("none")),
+        leftovers: (folder) => (codexLeftoversRetry ? codexLeftoversRetry(folder) : Promise.resolve("none")),
+        listSandbox: () => listCodexSandboxProcesses({ platform: process.platform, env: process.env, log }),
+        pendingFolders: () => (codexLeftoversPending ? codexLeftoversPending() : { folders: [], since: null }),
         /** Where a nested tool name made during a turn is moved to: under the bridge's own state folder (a code turn can neither read nor write it: stateProtected), else under its work folder (inside `.gilb-claude-code-bridge`, denied by name). */
         quarantineRoot: codexQuarantineRoot,
     });
@@ -23302,7 +23447,8 @@ export function createBridge(opts = {}) {
         endAlive: (pids) => endCodexProcesses({ platform: process.platform, pids, env: process.env, log }),
         root: codexQuarantineRoot, log,
     });
-    codexLeftoversRetry = () => codexLeftovers.retry();
+    codexLeftoversRetry = (folder) => codexLeftovers.retry(folder);
+    codexLeftoversPending = () => codexLeftovers.pendingFolders();
     const settleCodexLeftovers = (g, startedAtMs) => codexLeftovers.settle(g.folder, startedAtMs);
     const watchCodex = (child) => {
         codexLive.add(child);
