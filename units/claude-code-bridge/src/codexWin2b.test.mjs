@@ -1579,7 +1579,7 @@ describe("S-WIN2d-7a", () => {
   const has = (p, k) => p.denied.includes(k);
   const BRIDGE = ".gilb-claude-code-bridge";
 
-  it("A1 (a): no folder exists: no overlap, and the profile keeps its patterns", async () => {
+  itNoWin("A1 (a): no folder exists: no overlap, and the profile keeps its patterns", async () => {
     const home = tmpDir("a1a");
     try {
       const p = linux(home);
@@ -1590,7 +1590,7 @@ describe("S-WIN2d-7a", () => {
     } finally { await removeTestDir(home); }
   });
 
-  it("A1 (b): ~/.claude, the bridge's state folder and ~/.gilb-connector exist with a file inside: no overlap; the three stay denied as literals", async () => {
+  itNoWin("A1 (b): ~/.claude, the bridge's state folder and ~/.gilb-connector exist with a file inside: no overlap; the three stay denied as literals", async () => {
     const home = tmpDir("a1b");
     try {
       for (const d of [".claude", BRIDGE, ".gilb-connector"]) put(path.join(home, d, "x.json"));
@@ -1606,7 +1606,7 @@ describe("S-WIN2d-7a", () => {
     } finally { await removeTestDir(home); }
   });
 
-  it("A1 (c): a custom state folder passed through stateDeny is covered too", async () => {
+  itNoWin("A1 (c): a custom state folder passed through stateDeny is covered too", async () => {
     const home = tmpDir("a1c");
     try {
       put(path.join(home, ".gilb-mystate", "access-limits.json"));
@@ -1620,7 +1620,7 @@ describe("S-WIN2d-7a", () => {
     } finally { await removeTestDir(home); }
   });
 
-  it("A1 (d): ~/.config and ~/.ssh exist: no overlap (they had no pattern); both stay literals", async () => {
+  itNoWin("A1 (d): ~/.config and ~/.ssh exist: no overlap (they had no pattern); both stay literals", async () => {
     const home = tmpDir("a1d");
     try {
       put(path.join(home, ".config", "x.json")); put(path.join(home, ".ssh", "known_hosts"));
@@ -1641,7 +1641,7 @@ describe("S-WIN2d-7a", () => {
     expect(bad.map((x) => x.pattern).sort()).toEqual(["/h/.claude*", "/h/.claude*/**"]);
   });
 
-  it("A2: with ~/.claude a folder the profile has no .claude* but has .claude-* and .claude.*; with it absent .claude* stays", async () => {
+  itNoWin("A2: with ~/.claude a folder the profile has no .claude* but has .claude-* and .claude.*; with it absent .claude* stays", async () => {
     const home = tmpDir("a2");
     try {
       const absent = linux(home);
@@ -1658,15 +1658,19 @@ describe("S-WIN2d-7a", () => {
     } finally { await removeTestDir(home); }
   });
 
-  it("A3: darwin and win32 profiles are byte for byte what the pin (4b08bb1e) made for the same inputs, with or without the folders", async () => {
+  // The Linux and darwin profiles are built from posix folders (a Windows host's own behaviour is the probe run's); the win32 one is built on any host.
+  itNoWin("A3: the darwin profile is byte for byte what the pin (4b08bb1e) made for the same input", () => {
     const snap = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile0901PinMacWin.json"), "utf8"));
-    for (const k of ["darwin", "win32"]) expect(JSON.stringify(codexCodeProfile(snap[k].input))).toBe(JSON.stringify(snap[k].profile));
-    // the list per platform: only linux got new names
-    expect(codexExtraDeny("darwin")).not.toContain(".gilb-connector");
+    expect(JSON.stringify(codexCodeProfile(snap.darwin.input))).toBe(JSON.stringify(snap.darwin.profile));
+    expect(codexExtraDeny("darwin")).not.toContain(".gilb-connector"); // only linux got new names
+  });
+  it("A3: the win32 profile is byte for byte what the pin (4b08bb1e) made for the same input", () => {
+    const snap = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile0901PinMacWin.json"), "utf8"));
+    expect(JSON.stringify(codexCodeProfile(snap.win32.input))).toBe(JSON.stringify(snap.win32.profile));
     expect(codexExtraDeny("win32")).not.toContain(".claude-*");
   });
 
-  it("A4: ~/.gilb-connector is a Linux literal (not on darwin or win32)", async () => {
+  itNoWin("A4: ~/.gilb-connector is a Linux literal (not on darwin or win32)", async () => {
     const home = tmpDir("a4");
     try {
       const p = linux(home);
