@@ -1963,7 +1963,7 @@ describe("S-WIN2d-7b", () => {
     const readdir = (d) => tree[d.replace(/\\/g, "/")] ?? [];
     expect(codexLongNames("/PROGRA~1/SOMETO~1/x.txt", { readdir, ino: id })).toBe(path.join("/", "Program Files", "Some Tool", "x.txt"));
     expect(codexLongNames("/Users/NOBODY~1", { readdir, ino: id })).toBe(path.join("/", "Users", "NOBODY~1")); // unreadable: own spelling
-    expect(codexLongNames("/Users", { readdir: () => { throw new Error("must not list"); }, ino: id })).toBe("/Users"); // no short-name look: nothing is read
+    expect(codexLongNames("/Users", { readdir: () => { throw new Error("must not list"); }, ino: id })).toBe(path.join("/", "Users")); // no short-name look: nothing is read
   });
   itNoWin("R9c: codexLongNames with real folders (a link stands for the short name: same identity)", async () => {
     const d = tmpDir("r9c");
@@ -1981,10 +1981,11 @@ describe("S-WIN2d-7b", () => {
       const longDir = path.join(d, "A Long Folder Name For Short Names");
       fs.mkdirSync(longDir, { recursive: true });
       let short = "";
-      try { short = String(execFileSync("cmd.exe", ["/c", `for %I in ("${longDir}") do @echo %~sI`], { encoding: "utf8" })).trim(); } catch { short = ""; }
-      if (!short || short.toLowerCase() === longDir.toLowerCase()) { console.log(`R9: no 8.3 short name on this volume (${path.parse(longDir).root}); skipped`); return; }
+      try { short = String(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(New-Object -ComObject Scripting.FileSystemObject).GetFolder('${longDir}').ShortPath`], { encoding: "utf8" })).trim(); } catch (e) { console.log(`R9: the short name could not be made (${String(e?.message ?? e).slice(0, 100)})`); short = ""; }
+      if (!short || short.toLowerCase() === longDir.toLowerCase()) { console.log(`R9: no 8.3 short name on this volume (${path.parse(longDir).root}) [short=${JSON.stringify(short)}]; skipped`); return; }
       console.log(`R9: resolveThroughLinks(short) === resolveThroughLinks(long): ${resolveThroughLinks(short) === resolveThroughLinks(longDir)}`);
-      console.log(`R9: realpath.native(short) === long: ${fs.realpathSync.native(short).toLowerCase() === longDir.toLowerCase()}; codexLongNames(realpath.native(short)) === long: ${codexLongNames(fs.realpathSync.native(short)).toLowerCase() === longDir.toLowerCase()}`);
+      const rp = (p) => { try { return fs.realpathSync.native(p); } catch (e) { return `ERR ${e?.code}`; } };
+      console.log(`R9: short=${short}; realpath.native(short) === long: ${rp(short).toLowerCase() === longDir.toLowerCase()}; codexLongNames(realpath.native(short)) === long: ${codexLongNames(rp(short)).toLowerCase() === longDir.toLowerCase()}`);
       const g = createCodexFolderGuard({ platform: "win32", quarantineRoot: path.join(d, "q"), log: () => {}, profileFor: () => ({ refused: "never used" }) });
       g.block(resolveThroughLinks(longDir), "leftovers");
       expect(g.blocked(resolveThroughLinks(short))).toBe(true);
