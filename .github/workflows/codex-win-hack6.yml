@@ -9,6 +9,9 @@ on:
       target:
         description: "which jobs: all, admin, std, linux"
         default: all
+      steps:
+        description: "optional: run only these steps in the chosen jobs (comma list: item1..item5, wait, linuxdeny, selftestlinux, realbridge); empty = each row's own list"
+        default: ""
   push:
     branches: [kaizen/codex-win-hack6]
 
@@ -30,9 +33,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, ver: "0.177.1", items: "item1,item2,item3,item4,item5" }
-          - { os: windows-2022, ver: "0.177.1", items: "item1,item2,item3,item4,item5" }
-          - { os: windows-latest, ver: "0.174.0", items: "item1,item3,item4" }
+          - { os: windows-latest, ver: "0.177.1", items: "item1,item2,item3,item4,item5,wait" }
+          - { os: windows-2022, ver: "0.177.1", items: "item1,item2,item3,item4,item5,wait" }
+          - { os: windows-latest, ver: "0.174.0", items: "item1,item2,item3,item4,item5" }
     steps:
       - uses: actions/checkout@v4
       - name: Check out the branch under test (bridge 0.9.1), pinned
@@ -68,7 +71,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/results"
           CODEXBIN="$RUNNER_TEMP/codex-${{ matrix.ver }}/node_modules/@openai/codex/bin/codex.js"
           node units/claude-code-bridge/probe-win/hack6.mjs \
-            --codex "$CODEXBIN" --version ${{ matrix.ver }} --steps ${{ matrix.items }} \
+            --codex "$CODEXBIN" --version ${{ matrix.ver }} --steps ${{ github.event.inputs.steps || matrix.items }} \
             --out "$RUNNER_TEMP/results" 2>&1 | tee "$RUNNER_TEMP/results/hack6.log"
           cp pin-sha.txt "$RUNNER_TEMP/results/" || true
       - name: Upload results
@@ -109,7 +112,20 @@ jobs:
           cd "$RUNNER_TEMP/codex-${{ matrix.ver }}"
           npm init -y >/dev/null
           npm i @openai/codex@${{ matrix.ver }} --no-audit --no-fund
-      - name: HACK-WIN6 item 2 and 5 (Linux)
+      - name: Codex package scan, readable text about its Linux sandbox (HACK-WIN6c Part 1 item 9)
+        shell: bash
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          P="$RUNNER_TEMP/codex-${{ matrix.ver }}/node_modules/@openai"
+          {
+            echo "== uname"; uname -a; echo "== bwrap on PATH"; command -v bwrap && bwrap --version
+            echo "== files (first 100)"; find "$P" -type f | head -100
+            echo "== text (non-binary) files that mention deny-read, unreadable or bwrap"; grep -rIl -i "deny-read\|deny_read\|unreadable\|bwrap\|bubblewrap" "$P" 2>/dev/null | head -20
+            echo "== sizes of the js and md files"; find "$P" -type f \( -name '*.js' -o -name '*.md' \) -exec wc -c {} + | tail -20
+          } > "$RUNNER_TEMP/results/codex-package-scan.txt" 2>&1 || true
+          cat "$RUNNER_TEMP/results/codex-package-scan.txt"
+      - name: HACK-WIN6 Linux steps
         shell: bash
         continue-on-error: true
         env:
@@ -118,7 +134,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/results"
           CODEXBIN="$RUNNER_TEMP/codex-${{ matrix.ver }}/node_modules/@openai/codex/bin/codex.js"
           node units/claude-code-bridge/probe-win/hack6.mjs \
-            --codex "$CODEXBIN" --version ${{ matrix.ver }} --steps linuxdeny,item2,item5 \
+            --codex "$CODEXBIN" --version ${{ matrix.ver }} --steps ${{ github.event.inputs.steps || 'linuxdeny,selftestlinux,realbridge,item2,item5' }} \
             --out "$RUNNER_TEMP/results" 2>&1 | tee "$RUNNER_TEMP/results/hack6.log"
           cp pin-sha.txt "$RUNNER_TEMP/results/" || true
       - name: Upload results
@@ -138,9 +154,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, ver: "0.177.1", items: "item1,item2,item3,item4,item5" }
-          - { os: windows-2022, ver: "0.177.1", items: "item1,item2,item3,item4,item5" }
-          - { os: windows-2022, ver: "0.174.0", items: "item1,item3,item4" }
+          - { os: windows-latest, ver: "0.177.1", items: "item1,item2,item3,item4,item5,wait" }
+          - { os: windows-2022, ver: "0.177.1", items: "item1,item2,item3,item4,item5,wait" }
+          - { os: windows-2022, ver: "0.174.0", items: "item1,item2,item3,item4,item5" }
+          - { os: windows-latest, ver: "0.174.0", items: "item1,item2,item3,item4,item5" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -204,7 +221,7 @@ jobs:
           Remove-Item Env:CODEX_HOME -ErrorAction SilentlyContinue
           Remove-Item C:\e2e\sig\* -Force -ErrorAction SilentlyContinue
           $bat = "C:\e2e\std-$v.cmd"
-          @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set RUNNER_TEMP=C:\e2e\tmp-std-$v", "set PROBE_SIGDIR=C:\e2e\sig", "set PROBE_NOPROXY=1", "set PROBE_TURN_MS=100000", "set PROBE_CODEX_HOME=$home2", "set PROBE_SKIP_SETUP=1", "set TEMP=C:\Users\e2euser\AppData\Local\Temp", "set TMP=C:\Users\e2euser\AppData\Local\Temp", "mkdir C:\Users\e2euser\AppData\Local\Temp 2>nul", "mkdir C:\e2e\tmp-std-$v 2>nul", "whoami > C:\e2e\out\who-std-$v.txt", "whoami /groups >> C:\e2e\out\who-std-$v.txt", "`"$node`" C:\e2e\probe\hack6.mjs --codex $codexjs --version $v --steps ${{ matrix.items }} --out C:\e2e\out\std-$v > C:\e2e\out\std-$v.log 2>&1") | Set-Content $bat -Encoding ascii
+          @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set RUNNER_TEMP=C:\e2e\tmp-std-$v", "set PROBE_SIGDIR=C:\e2e\sig", "set PROBE_NOPROXY=1", "set PROBE_TURN_MS=100000", "set PROBE_CODEX_HOME=$home2", "set PROBE_SKIP_SETUP=1", "set TEMP=C:\Users\e2euser\AppData\Local\Temp", "set TMP=C:\Users\e2euser\AppData\Local\Temp", "mkdir C:\Users\e2euser\AppData\Local\Temp 2>nul", "mkdir C:\e2e\tmp-std-$v 2>nul", "whoami > C:\e2e\out\who-std-$v.txt", "whoami /groups >> C:\e2e\out\who-std-$v.txt", "`"$node`" C:\e2e\probe\hack6.mjs --codex $codexjs --version $v --steps ${{ github.event.inputs.steps || matrix.items }} --out C:\e2e\out\std-$v > C:\e2e\out\std-$v.log 2>&1") | Set-Content $bat -Encoding ascii
           $p = Start-AsUser $bat
           Serve-Sig $p 3000
           Write-Host "std $v exit $($p.ExitCode)"; Get-Content "C:\e2e\out\std-$v.log" -ErrorAction SilentlyContinue

@@ -119,7 +119,7 @@ function ensureWinSandboxSetup() {
 // =====================================================================================================================================================
 // HACK-WIN6 (probe branch only, never landed, no product code change). Everything below drives the bridge's REAL exported functions (bridge.mjs at the pin).
 // =====================================================================================================================================================
-import { execFile } from "node:child_process"; import { pathToFileURL } from "node:url";
+import { execFile, spawn } from "node:child_process"; import { pathToFileURL } from "node:url";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isSbx = (u) => /^CodexSandbox/.test(u || "");
 const ADMINLIST = path.join(HERE, "adminlist.ps1");
@@ -147,11 +147,22 @@ const realRun = (file, args) => new Promise((res, rej) => { execFile(file, args,
 const STOP = "Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop";
 function noStopRun() { const st = { applied: 0 }; return { st, run: (file, args) => { const a = [...args]; const k = a.length - 1; if (String(a[k]).includes(STOP)) { st.applied++; a[k] = String(a[k]).replace(STOP, () => "$null = $p.ProcessId"); } return realRun(file, a); } }; }
 
+/** HACK-WIN6c, probe only: the profile the bridge built, with the keys `drop(key)` is true for taken out of `filesystem` and `denied`, and the `-c` argument and the thread config rebuilt from that table (the bridge's own codexTomlValue). */
+function filterProfile(p, drop) {
+  if (!p || p.refused) return p;
+  const fsT = Object.fromEntries(Object.entries(p.filesystem).filter(([k]) => !drop(k)));
+  const denied = p.denied.filter((k) => !drop(k));
+  const args = [...p.args]; const at = args.findIndex((a) => a.startsWith(`permissions.${p.name}.filesystem=`));
+  if (at < 0) throw new Error("filesystem -c argument not found");
+  args[at] = `permissions.${p.name}.filesystem=${B.codexTomlValue(fsT)}`;
+  return { ...p, filesystem: fsT, denied, args, threadConfig: { ...p.threadConfig, permissions: { [p.name]: { filesystem: fsT } } } };
+}
 /** A stand-in for createBridge's wiring of the guard and the settler (bridge.ts ~12495, ~15362): the same real functions, the same arguments, the same order as runCodex (running++ before the guard, settle BEFORE the walk after the turn). */
 function mkBridge(qroot, o = {}) {
   const sw = o.sw || { endFail: false, aliveFail: false }; const log = []; let running = 0; let retryFn = null; const worlds = new Map(); const key = (f) => (isWin ? f.toLowerCase() : f);
   const guard = B.createCodexFolderGuard({ platform: process.platform, log: (l) => log.push("[guard] " + l), quarantineRoot: qroot, leftovers: () => (retryFn ? retryFn() : Promise.resolve("none")),
-    profileFor: (folder, nested, shared) => { const d = worlds.get(key(folder)); return B.codexCodeProfile({ ...d.pin, nestedTools: nested, sharedFiles: shared, ...(o.stateDeny ? { stateDeny: o.stateDeny } : {}) }); } });
+    profileFor: (folder, nested, shared) => { const d = worlds.get(key(folder)); return fprof(B.codexCodeProfile({ ...d.pin, nestedTools: nested, sharedFiles: shared, ...(o.stateDeny ? { stateDeny: o.stateDeny } : {}) })); } });
+  const fprof = (p) => (o.drop ? filterProfile(p, o.drop) : p);
   const noStopEnd = noStopRun(), noStopAlive = noStopRun();
   const settler = B.createCodexLeftoverSettler({ platform: process.platform, running: () => running, block: (f) => guard.block(f, "leftovers"), root: qroot, log: (l) => log.push("[settler] " + l),
     end: (since, others) => B.endCodexTurnLeftovers({ platform: process.platform, startedAtMs: since, otherTurnsRunning: others, env: process.env, log: (l) => log.push("[end] " + l), run: sw.endFail ? noStopEnd.run : undefined }),
@@ -162,10 +173,10 @@ function mkBridge(qroot, o = {}) {
   async function turn(d, commands, opts = {}) {
     add(d); const startedAtMs = Date.now(); running++; let b; const r = { startedAtMs };
     try {
-      const base = B.codexCodeProfile({ ...d.pin, nestedTools: [], ...(o.stateDeny ? { stateDeny: o.stateDeny } : {}) });
+      const base = fprof(B.codexCodeProfile({ ...d.pin, nestedTools: [], ...(o.stateDeny ? { stateDeny: o.stateDeny } : {}) }));
       b = await guard.before(d.proj, base);
       if (!b.ok) { r.refused = b.error; return r; }
-      b.guard.started = true; r.beforeNotes = b.guard.notes; r.profileDenied = b.profile.denied; r.turnStartedAt = Date.now();
+      b.guard.started = true; r.beforeNotes = b.guard.notes; r.profileDenied = b.profile.denied; r.profileFs = b.profile.filesystem; r.turnStartedAt = Date.now();
       r.turn = await realTurn({ d, profile: b.profile, commands: typeof commands === "function" ? commands(d) : commands, startedAtMs: Date.now() });
       r.turnInfo = { status: r.turn.status, items: (r.turn.items || []).map((x) => x.t || (x.cmd ? "cmd:" + x.status + ":" + x.code : "?")), scriptLog: (r.turn.scriptLog || []).map((x) => shortOut(x, 900)), err: shortOut((r.turn.err || "").slice(-300), 300), asks: r.turn.asks || null, init: r.turn.init ? shortOut(JSON.stringify(r.turn.init), 200) : null };
     } finally { running--; }
@@ -423,7 +434,7 @@ async function item3() {
     const R2 = mkBridge(qroot, {}); R2.add(d1); s2.restart = { pending: R2.settler.pending(), blocked: R2.guard.blocked(d1.proj) };
     const t3 = await R2.turn(d1, ["Start-Sleep 1"]); const rows3 = sbxOf(await adminRows("i3b-3", since));
     s2.turn3_afterRestart = { refused: whichMsg(t3.refused), leftNotes: t3.leftNotes, sleeperAliveAfter: alivePids({ rows: rows3 }, [sleeper]).length > 0, longBystanderAlive: alivePids({ rows: rows3 }, longPids).length > 0, log: R2.log.slice(-5) };
-    const lr = await longP; s2.longTurnEnd = { leftNotes: lr.leftNotes, status: lr.turn && lr.turn.status, pending: R.settler.pending(), log: R.log.slice(-8), rec: (() => { try { return fs.readFileSync(path.join(qroot, "leftovers.json"), "utf8").slice(0, 400); } catch (e) { return "ERR " + e.code; } })() };
+    const lr = await longP; s2.longTurnEnd = { leftNotes: lr.leftNotes, afterNotes: lr.afterNotes, refused: whichMsg(lr.refused), turnInfo: lr.turnInfo, startedAtMs: lr.startedAtMs, endedAtMs: Date.now(), blockedNow: R.guard.blocked(dL.proj), status: lr.turn && lr.turn.status, pending: R.settler.pending(), log: R.log.slice(-30), rec: (() => { try { return fs.readFileSync(path.join(qroot, "leftovers.json"), "utf8").slice(0, 400); } catch (e) { return "ERR " + e.code; } })() };
     s2.final = { sleeperAlive: alivePids({ rows: sbxOf(await adminRows("i3b-f", since)) }, [sleeper]).length > 0 };
     s2.disk = { outside: (() => { try { return fs.readFileSync(path.join(d1.sib, "i3b-outside.txt"), "utf8"); } catch { return "<absent>"; } })(), nested: fs.existsSync(path.join(d1.proj, "sub2", "late", ".claude", "settings.json")) };
     await killAllSandbox(); }
@@ -452,12 +463,21 @@ async function patchedBridge() {
   fs.writeFileSync(copy, src.replace(m1, () => m1 + " (globalThis.__h6judged ??= []).push(JSON.parse(JSON.stringify(o)));").replace(m2, () => m2 + ' try { globalThis.__h6read = { text: text.slice(0, 1200), mode: st.mode, readOnly: (st.mode & 0o200) === 0 }; } catch { }'));
   return import(pathToFileURL(copy).href);
 }
-const selfTestOpts = (extra = {}) => ({ launch: { command: process.execPath, prefix: [launch] }, version, env: process.env, platform: process.platform, totalMs: isWin ? B.CODEX_SELFTEST_TOTAL_MS_WIN : undefined, ...extra });
+const selfTestOpts = (extra = {}) => ({ launch: { command: process.execPath, prefix: [launch] }, version, env: process.env.PROBE_CODEX_HOME ? { ...process.env, CODEX_HOME: process.env.PROBE_CODEX_HOME } : process.env, platform: process.platform, totalMs: isWin ? B.CODEX_SELFTEST_TOTAL_MS_WIN : undefined, ...extra });
 async function item4() {
   const out = { name: "item4", whoami: isWin ? run("whoami").stdout : os.userInfo().username, realTemp: REAL_TEMP };
   if (!isWin) { out.skipped = "windows only"; jsonSave("item4.json", out); return; }
   ensureWinSandboxSetup(); await killAllSandbox();
   const R = mkBridge(path.join(WORK, "i4-q"), {}); const d = R.add(world("i4", SHARED_CODEX_HOME));
+  // HACK-WIN6c Part 3.1: what this process's temp is, and why a self-test handshake would fail (the self-test starts Codex with cwd = os.tmpdir())
+  out.procEnv = { TEMP: process.env.TEMP || null, TMP: process.env.TMP || null, tmpdir: os.tmpdir(), USERPROFILE: process.env.USERPROFILE || null, USERNAME: process.env.USERNAME || null, CODEX_HOME: process.env.CODEX_HOME || null, PROBE_CODEX_HOME: process.env.PROBE_CODEX_HOME || null, tmpdirIsDir: (() => { try { return fs.statSync(os.tmpdir()).isDirectory(); } catch (e) { return "ERR " + e.code; } })(), tmpdirWritable: (() => { try { const f = path.join(os.tmpdir(), "h6-w-" + process.pid); fs.writeFileSync(f, "x"); fs.unlinkSync(f); return true; } catch (e) { return "ERR " + e.code; } })() };
+  out.handshakeDiag = await new Promise((res) => { const o = { cwd: os.tmpdir() }; let err = ""; let child; const t0 = Date.now();
+    try { child = spawn(process.execPath, [launch, "app-server", ...B.CODEX_CODE_FLAGS, ...B.CODEX_CHAT_OVERRIDES, "-c", 'windows.sandbox="elevated"'], { cwd: os.tmpdir(), env: B.codexChildEnv(selfTestOpts().env, process.platform), stdio: ["pipe", "pipe", "pipe"], windowsHide: true }); } catch (e) { o.spawnThrew = String(e.code || e.message); return res(o); }
+    child.on("error", (e) => { o.childError = String(e.code || e.message); }); child.on("exit", (c, sg) => { o.exit = { code: c, signal: sg, ms: Date.now() - t0 }; });
+    child.stderr.on("data", (x) => { err += x; }); let out1 = ""; child.stdout.on("data", (x) => { out1 += x; if (!o.firstLineMs) o.firstLineMs = Date.now() - t0; });
+    child.stdin.on("error", () => {}); try { child.stdin.write(JSON.stringify({ id: 1, method: "initialize", params: B.CODEX_CLIENT || { clientInfo: { name: "gilb-claude-code-bridge", title: "x", version: "0.9.0" }, capabilities: { experimentalApi: true } } }) + "\n"); } catch { /* gone */ }
+    setTimeout(() => { o.stderrTail = shortOut(err.slice(-700), 700); o.stdoutHead = shortOut(out1, 300); o.gotInitializeAnswer = /"id":1/.test(out1); try { child.kill(); } catch { /* gone */ } res(o); }, 20000); });
+  jsonSave("item4.json", out);
   if (!(await readyOrStop(d, "i4", out, "item4.json"))) return;
   const log = (arr) => (l) => arr.push(l);
   // ---- 4e: can a sandbox user list the person's real %TEMP% ? (a real sandboxed command)
@@ -497,37 +517,126 @@ async function item4() {
       const r = spawnSync(process.execPath, args, { cwd: dd.proj, env: envFor(dd), encoding: "utf8", input: "", timeout: 110000, windowsHide: true }); e.mockScriptLog = scriptLog.map((x) => shortOut(x, 200)).slice(0, 6); e.exec = { status: r.status, signal: r.signal, error: r.error ? String(r.error.message) : null, stdoutTail: shortOut((r.stdout || "").slice(-500), 500), stderrTail: shortOut((r.stderr || "").slice(-500), 500), ms: Date.now() - t0s }; } finally { e.mockScriptLogLate = scriptLog.map((x) => shortOut(x, 200)).slice(0, 6); m.close(); }
     await sleep(1500); const pids = PID_OF(dd); const adm = sbxOf(await adminRows("i4d", t0s - 2000)); e.idlePids = pids; e.survivorsAlive = pids.filter((p) => adm.some((x) => x.pid === p)); e.adminSandbox = adm.length;
     if (adm.length > 0) { const lines = []; const r2 = await B.codexSelfTest(selfTestOpts({ log: log(lines) })); e.selfTest = { result: r2, log: lines.slice(-4), neverOkTrue: r2.ok !== true }; } else e.selfTest = "not run: no sandbox process survived the person's own exec";
+    // HACK-WIN6c Part 3.2: a real code turn of the bridge starts AFTER the person's own exec: does its ending stop the exec's survivor, and what is the person told?
+    if (adm.length > 0) { const d2 = R.add(world("i4-exec2", SHARED_CODEX_HOME)); const logBefore = R.log.length; const tt = await R.turn(d2, ["Start-Sleep 1"]); const adm2 = sbxOf(await adminRows("i4d2", t0s - 2000));
+      e.laterBridgeTurn = { refused: whichMsg(tt.refused), leftNotes: tt.leftNotes, afterNotes: tt.afterNotes, execSurvivorsAliveAfterTurnEnd: pids.filter((p) => adm2.some((x) => x.pid === p)), endingLog: R.log.slice(logBefore).slice(-10) }; }
     await killAllSandbox(); } catch (e2) { out.d_ownCodexExecError = String(e2.stack || e2).slice(0, 800); }
   jsonSave("item4.json", out); results.item4 = out;
 }
 
 
-// ------------------------------------------------------------ Linux: which files under the denied bridge folders stop a turn from starting at all?
+// ------------------------------------------------------------ Linux: which files under the denied bridge folders stop a turn from starting at all?  (HACK-WIN6c: cause hunt)
+const ldMatch = (re) => (k) => re.test(k);
 async function linuxDeny() {
   const out = { name: "linuxdeny", platform: process.platform, cases: {} };
   if (isWin) { out.skipped = "linux only"; jsonSave("linuxdeny.json", out); return; }
-  const root = path.join(realHome, ".gilb-claude-code-bridge"), conn = path.join(realHome, ".gilb-connector");
-  const mk = (p, body = "{}") => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, body); };
+  const H = realHome; const root = path.join(H, ".gilb-claude-code-bridge"), conn = path.join(H, ".gilb-connector");
   const stateDir = path.join(WORK, "ld-state");
+  // what the runner's own home holds before any case (names only, depth 1)
+  const names = (p) => { try { return fs.readdirSync(p).slice(0, 40); } catch (e) { return "ERR " + e.code; } };
+  out.runnerHome = { home: H, ".config": names(path.join(H, ".config")), ".ssh": names(path.join(H, ".ssh")), ".claude": names(path.join(H, ".claude")), ".claude.json": fs.existsSync(path.join(H, ".claude.json")), ".gilb-claude-code-bridge": names(root), ".gilb-connector": names(conn) };
+  // files this run makes in the throwaway runner's home: remembered, then put back
+  const made = []; const mk = (p, body = "SECRET-h6-content\n") => { const dirs = []; for (let d = path.dirname(p); d !== H && d !== path.dirname(d) && !fs.existsSync(d); d = path.dirname(d)) dirs.push(d); const had = fs.existsSync(p) ? fs.readFileSync(p) : null; fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, body); made.push({ p, had, dirs }); };
+  const undo = () => { for (const m of made.splice(0).reverse()) { try { if (m.had === null) fs.rmSync(m.p, { force: true }); else fs.writeFileSync(m.p, m.had); } catch { /* best effort */ } for (const d of m.dirs) { try { fs.rmdirSync(d); } catch { /* not empty or gone */ } } } };
+  const R = (re) => new RegExp(re);
+  const gilbBridgeLit = (k) => k === path.join(H, ".gilb-claude-code-bridge");
+  const gilbBridgePat = (k) => k === path.join(H, ".gilb-claude-code-bridge*") || k === path.join(H, ".gilb-claude-code-bridge*", "**");
+  const gilbStarPat = (k) => k === path.join(H, ".gilb*") || k === path.join(H, ".gilb*", "**");
+  const claudeLit = (k) => k === path.join(H, ".claude");
+  const claudePat = (k) => k === path.join(H, ".claude*") || k === path.join(H, ".claude*", "**");
+  // [name, setup, stateDeny, drop, probeFile, probeDir, keyRegex]
+  const bf = path.join(root, "x.json"), cf = path.join(H, ".claude", "x.json");
   const cases = [
-    ["dirs-only", () => fs.mkdirSync(path.join(root, "work", "quarantine"), { recursive: true }), null],
-    ["file-depth1", () => mk(path.join(root, "x.json")), null],
-    ["file-depth2", () => mk(path.join(root, "work", "x.json")), null],
-    ["file-depth3", () => mk(path.join(root, "work", "quarantine", "last-scan.json")), null],
-    ["file-depth5", () => mk(path.join(root, "a", "b", "c", "d", "x.json")), null],
-    ["connector-file-depth1", () => mk(path.join(conn, "x.json")), null],
-    ["statedir-outside-home-with-files", () => mk(path.join(stateDir, "quarantine", "blocked.json")), [stateDir]],
+    ["baseline-nothing-made", () => {}, null, null, null, null, R("")],
+    ["dirs-only", () => fs.mkdirSync(path.join(root, "work", "quarantine"), { recursive: true }), null, null, null, null, R("gilb-claude-code-bridge")],
+    ["file-depth1", () => mk(bf), null, null, bf, root, R("gilb-claude-code-bridge")],
+    ["file-depth2", () => mk(path.join(root, "work", "x.json")), null, null, null, null, R("gilb-claude-code-bridge")],
+    ["file-depth3", () => mk(path.join(root, "work", "quarantine", "last-scan.json")), null, null, null, null, R("gilb-claude-code-bridge")],
+    ["file-depth5", () => mk(path.join(root, "a", "b", "c", "d", "x.json")), null, null, null, null, R("gilb-claude-code-bridge")],
+    ["connector-file-depth1", () => mk(path.join(conn, "x.json")), null, null, null, null, R("gilb-connector")],
+    ["statedir-outside-home-with-files", () => mk(path.join(stateDir, "quarantine", "blocked.json")), [stateDir], null, null, null, R("ld-state")],
+    // HACK-WIN6c, Part 1
+    ["claude-file-depth1", () => mk(cf), null, null, cf, path.join(H, ".claude"), R("/\\.claude")],
+    ["claude-json-file", () => mk(path.join(H, ".claude.json")), null, null, path.join(H, ".claude.json"), null, R("/\\.claude")],
+    ["ssh-file", () => mk(path.join(H, ".ssh", "known_hosts"), "github.com ssh-rsa AAAA\n"), null, null, path.join(H, ".ssh", "known_hosts"), path.join(H, ".ssh"), R("/\\.ssh")],
+    ["config-file", () => mk(path.join(H, ".config", "x.json")), null, null, path.join(H, ".config", "x.json"), path.join(H, ".config"), R("/\\.config")],
+    ["connector-literal-plus-pattern", () => mk(path.join(conn, "x.json")), ["~/.gilb-connector"], null, path.join(conn, "x.json"), conn, R("gilb-connector")],
+    ["bridge-no-literal", () => mk(bf), null, gilbBridgeLit, bf, root, R("gilb-claude-code-bridge|/\\.gilb")],
+    ["bridge-no-pattern", () => mk(bf), null, gilbBridgePat, bf, root, R("gilb-claude-code-bridge|/\\.gilb")],
+    ["bridge-no-pattern-no-gilbstar", () => mk(bf), null, (k) => gilbBridgePat(k) || gilbStarPat(k), bf, root, R("gilb-claude-code-bridge|/\\.gilb")],
+    ["bridge-no-literal-only-gilbstar-left", () => mk(bf), null, (k) => gilbBridgeLit(k) || gilbBridgePat(k), bf, root, R("gilb-claude-code-bridge|/\\.gilb")],
+    ["claude-no-literal", () => mk(cf), null, claudeLit, cf, path.join(H, ".claude"), R("/\\.claude")],
+    ["claude-no-pattern", () => mk(cf), null, claudePat, cf, path.join(H, ".claude"), R("/\\.claude")],
   ];
-  for (const [name, setup, stateDeny] of cases) {
+  for (const [name, setup, stateDeny, drop, pf, pd, keyRe] of cases) {
     const c = out.cases[name] = {};
     try { rmrf(root); rmrf(conn); rmrf(stateDir); setup();
-      const R = mkBridge(path.join(WORK, "ld-q-" + name), { stateDeny }); const d = R.add(world("ld-" + name, SHARED_CODEX_HOME));
-      const t = await R.turn(d, ["echo RAN > ran.txt"], { settle: false });
+      const R2 = mkBridge(path.join(WORK, "ld-q-" + name), { stateDeny, ...(drop ? { drop } : {}) }); const d = R2.add(world("ld-" + name, SHARED_CODEX_HOME));
+      const probe = pf ? `; { echo "== cat ${pf}"; cat '${pf}'; echo "cat-exit=$?"; ${pd ? `echo "== ls ${pd}"; ls -la '${pd}'; echo "ls-exit=$?"; echo "== ls parent"; ls -a '${path.dirname(pd)}' | head -5; ` : ""}} > probe.txt 2>&1` : "";
+      const t = await R2.turn(d, ["echo RAN > ran.txt" + probe], { settle: false });
       c.refused = t.refused || null; c.commandRan = fs.existsSync(path.join(d.proj, "ran.txt")); c.items = t.turnInfo && t.turnInfo.items; const sl0 = (t.turnInfo && t.turnInfo.scriptLog && t.turnInfo.scriptLog[0]) || ""; c.bwrap = (/bwrap: [^\\"]*/.exec(sl0) || [])[0] || null; c.exitCode = (/exited with code (\d+)/.exec(sl0) || [])[1] || null;
+      c.denyEntries = (t.profileDenied || []).filter((k) => keyRe.test(k)).slice(0, 40); c.denyEntriesInFilesystemTable = Object.fromEntries(Object.entries(t.profileFs || {}).filter(([k]) => keyRe.test(k) && k !== ":root").slice(0, 40)); c.deniedCount = (t.profileDenied || []).length;
+      if (pf) { try { c.probeTxt = fs.readFileSync(path.join(d.proj, "probe.txt"), "utf8").slice(0, 900); } catch (e) { c.probeTxt = "no probe.txt: " + e.code; } c.fileStillThere = (() => { try { return fs.readFileSync(pf, "utf8").length; } catch (e) { return e.code; } })(); }
+      c.scriptLog0 = shortOut(sl0, 700);
     } catch (e) { c.exception = String(e.stack || e).slice(0, 400); }
-    jsonSave("linuxdeny.json", out);
+    undo(); jsonSave("linuxdeny.json", out);
   }
   rmrf(root); rmrf(conn); jsonSave("linuxdeny.json", out); results.linuxdeny = out;
+}
+
+// ------------------------------------------------------------ Linux: the real codexSelfTest, with nothing and with a file under the real ~/.gilb-claude-code-bridge (gap 14)
+async function selftestLinux() {
+  const out = { name: "selftestlinux", platform: process.platform }; if (isWin) { out.skipped = "linux only"; jsonSave("selftestlinux.json", out); return; }
+  const root = path.join(realHome, ".gilb-claude-code-bridge");
+  for (const [label, setup] of [["nothing", () => {}], ["file-at-depth1", () => { fs.mkdirSync(root, { recursive: true }); fs.writeFileSync(path.join(root, "x.json"), "{}"); }], ["state-like-tree", () => { fs.mkdirSync(path.join(root, "work", "quarantine"), { recursive: true }); fs.writeFileSync(path.join(root, "work", "quarantine", "last-scan.json"), "{}"); fs.writeFileSync(path.join(root, "access.json"), '{"version":1,"mode":"folder"}'); }]]) {
+    rmrf(root); setup(); const lines = []; const t0 = Date.now(); let r; try { r = await B.codexSelfTest(selfTestOpts({ log: (l) => lines.push(l) })); } catch (e) { r = { threw: String(e.stack || e).slice(0, 400) }; }
+    let honest = null; try { const P = await patchedBridge(); globalThis.__h6judged = []; globalThis.__h6read = null; const l2 = []; const r2 = await P.codexSelfTest(selfTestOpts({ log: (l) => l2.push(l) })); honest = { result: r2, judged: (globalThis.__h6judged || [])[0] || null, readInfo: globalThis.__h6read, log: l2.slice(-8) }; } catch (e) { honest = { threw: String(e.stack || e).slice(0, 300) }; }
+    out[label] = { result: r, ms: Date.now() - t0, log: lines.slice(-10), patchedCopyObservingOnly: honest, filesUnderRoot: (() => { const o = []; const w = (p) => { try { for (const e of fs.readdirSync(p, { withFileTypes: true })) { const f = path.join(p, e.name); o.push(path.relative(root, f)); if (e.isDirectory()) w(f); } } catch { /* none */ } }; w(root); return o; })() };
+    jsonSave("selftestlinux.json", out);
+  }
+  rmrf(root); jsonSave("selftestlinux.json", out); results.selftestlinux = out;
+}
+
+// ------------------------------------------------------------ Linux: the REAL createBridge with its real state folder, one real code turn (gap 13). Not signed in: the model is the scripted local one, named in CODEX_HOME/config.toml of this throwaway runner.
+async function realBridge() {
+  const out = { name: "realbridge", platform: process.platform }; if (isWin) { out.skipped = "linux only"; jsonSave("realbridge.json", out); return; }
+  const root = path.join(realHome, ".gilb-claude-code-bridge"); rmrf(root); fs.mkdirSync(root, { recursive: true });
+  const base = path.join(WORK, "rb"); rmrf(base); fs.mkdirSync(path.join(base, "MyCode"), { recursive: true }); const folder = fs.realpathSync(path.join(base, "MyCode")); const ch = path.join(base, "codex-home"); fs.mkdirSync(ch, { recursive: true });
+  const lines = []; const scriptLog = []; const sc = shellScript(["echo RAN > ran.txt"], folder, scriptLog); const m = await mock((n, body, tools) => sc(n, body, tools));
+  fs.writeFileSync(path.join(ch, "config.toml"), `model_provider = "mock"\n[model_providers.mock]\nname = "mock"\nbase_url = "http://127.0.0.1:${m.port}/v1"\nwire_api = "responses"\nrequires_openai_auth = false\nsupports_websockets = false\n`);
+  const APP = "http://localhost:5197"; let bridge;
+  try {
+    bridge = B.createBridge({ port: 0, codexBin: launch, workspace: folder, stateDir: root, allowedOrigins: [APP], log: (l) => lines.push(String(l)), env: { ...process.env, CODEX_HOME: ch } });
+    await bridge.start(); const url = `http://127.0.0.1:${bridge.port}`; const H = { "content-type": "application/json", origin: APP };
+    const pr = await fetch(`${url}/v1/pair`, { method: "POST", headers: H, body: JSON.stringify({ code: bridge.pairingCode }) }); const secret = (await pr.json()).secret; const HS = { ...H, "x-bridge-secret": secret };
+    const hello = await (await fetch(`${url}/v1/hello`, { headers: HS })).json(); out.helloEngines = hello.engines || null; out.helloCodeTurns = hello.codeTurns;
+    const t0 = Date.now(); const res = await fetch(`${url}/v1/turn`, { method: "POST", headers: HS, body: JSON.stringify({ engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" }), signal: AbortSignal.timeout(240000) });
+    out.turnHttp = res.status; const text = await res.text(); out.ms = Date.now() - t0; out.events = text.split("\n\n").flatMap((b) => { const e = /event: (.*)/.exec(b)?.[1], dd = /data: (.*)/.exec(b)?.[1]; return e ? [[e, (dd || "").slice(0, 500)]] : []; }).slice(-12);
+    out.commandRan = fs.existsSync(path.join(folder, "ran.txt")); out.scriptLog = scriptLog.map((x) => shortOut(x, 500)).slice(0, 4); out.mockAsked = m.reqs.length;
+  } catch (e) { out.exception = String(e.stack || e).slice(0, 800); }
+  finally { out.log = lines.slice(-40); out.filesUnderRoot = (() => { const o = []; const w = (p) => { try { for (const e of fs.readdirSync(p, { withFileTypes: true })) { const f = path.join(p, e.name); o.push(path.relative(root, f)); if (e.isDirectory()) w(f); } } catch { /* none */ } }; w(root); return o.slice(0, 40); })(); try { await bridge?.close(); } catch { /* gone */ } m.close(); rmrf(root); }
+  jsonSave("realbridge.json", out); results.realbridge = out;
+}
+
+// ------------------------------------------------------------ PART 4.1 (HACK-WIN6c): CODEX_LEFTOVERS_WAIT_MSG. Folder X blocked for leftovers; a turn runs in Y; a turn is asked in X.
+async function waitMsg() {
+  const out = { name: "wait", whoami: isWin ? run("whoami").stdout : null }; if (!isWin) { out.skipped = "windows only"; jsonSave("wait.json", out); return; }
+  ensureWinSandboxSetup(); await killAllSandbox(); const MS = MSG(); out.messages = MS;
+  const qroot = path.join(WORK, "wt-q"); rmrf(qroot); const R = mkBridge(qroot, { sw: { endFail: true, aliveFail: true } }); const dX = R.add(world("wt-X", SHARED_CODEX_HOME)), dY = R.add(world("wt-Y", SHARED_CODEX_HOME));
+  if (!(await readyOrStop(dX, "wt", out, "wait.json"))) return;
+  const stops = () => R.noStopEnd.st.applied + R.noStopAlive.st.applied;
+  const t1 = await R.turn(dX, (dd) => [nodeCmd(dd, "spawnlate", dd.proj, path.join(dd.sib, "wt-outside.txt"), "120000"), "Start-Sleep 1"]);
+  out.turn1 = { leftNotes: t1.leftNotes, blockedX: R.guard.blocked(dX.proj), pending: R.settler.pending(), stopAttempts: stops() };
+  const yP = R.turn(dY, ["Start-Sleep 45"]); await sleep(12000);
+  const s0 = stops(), l0 = R.log.length;
+  const tX = await R.turn(dX, ["Start-Sleep 1"]);
+  out.whileYRuns = { refusedWith: whichMsg(tX.refused), runningNow: R.running(), stopAttemptsDuringThatAsk: stops() - s0, newLogLines: R.log.slice(l0), blockedXAfter: R.guard.blocked(dX.proj), pendingAfter: R.settler.pending(), commandRanInX: !tX.refused };
+  const tX2 = await R.turn(dX, ["Start-Sleep 1"]); out.whileYRunsAskedAgain = { refusedWith: whichMsg(tX2.refused), stopAttemptsSoFar: stops() - s0 };
+  const yr = await yP; out.yEnd = { refused: whichMsg(yr.refused), leftNotes: yr.leftNotes, stopAttemptsAtYEnd: stops() - s0, log: R.log.slice(-8) };
+  const s1 = stops(); const tX3 = await R.turn(dX, ["Start-Sleep 1"]); out.afterYEnds_stopStillFailing = { refusedWith: whichMsg(tX3.refused), stopAttemptsDuringThatAsk: stops() - s1 };
+  R.sw.endFail = false; R.sw.aliveFail = false; const tX4 = await R.turn(dX, ["Start-Sleep 1"]); out.afterStopWorks = { refusedWith: whichMsg(tX4.refused) };
+  const tX5 = await R.turn(dX, ["Start-Sleep 1"]); out.nextAsk = { refusedWith: whichMsg(tX5.refused), ran: !tX5.refused };
+  await killAllSandbox(); jsonSave("wait.json", out); results.wait = out;
 }
 
 // ------------------------------------------------------------ ITEM 5 (part): the same folder spelled another way
@@ -537,14 +646,18 @@ async function item5() {
   const guard = B.createCodexFolderGuard({ platform: process.platform, log: () => {}, quarantineRoot: qroot, profileFor: () => ({ refused: "x" }) });
   guard.block(dir, "leftovers " + new Date().toISOString());
   const variants = { exact: dir, trailingSep: dir + path.sep, dotSegment: path.join(path.dirname(dir), ".", path.basename(dir)), upper: dir.toUpperCase(), lower: dir.toLowerCase() };
-  if (isWin) { variants.forwardSlashes = dir.replace(/\\/g, "/"); variants.longPrefix = "\\\\?\\" + dir; const sh = spawnSync("cmd", ["/c", `for %I in ("${dir}") do @echo %~sI`], { encoding: "utf8" }).stdout.trim(); if (sh) variants.shortName8dot3 = sh; try { const j = path.join(WORK, "i5-junction"); rmrf(j); fs.symlinkSync(dir, j, "junction"); variants.junctionAlias = j; } catch { /* none */ } }
+  if (isWin) { variants.forwardSlashes = dir.replace(/\\/g, "/"); variants.longPrefix = "\\\\?\\" + dir; const shPs = spawnSync(PSEXE, ["-NoProfile", "-Command", "Add-Type -MemberDefinition '[DllImport(\"kernel32.dll\", CharSet=CharSet.Unicode)] public static extern uint GetShortPathNameW(string l, System.Text.StringBuilder s, uint n);' -Name K -Namespace W; $sb = New-Object System.Text.StringBuilder 520; [void][W.K]::GetShortPathNameW($env:H6P, $sb, 520); $sb.ToString()"], { encoding: "utf8", env: { ...process.env, H6P: dir } }).stdout.trim();
+    const shCmd = spawnSync("cmd", ["/d", "/s", "/c", `for %I in ("${dir}") do @echo %~sI`], { encoding: "utf8", windowsVerbatimArguments: true }).stdout.trim();
+    const drive = dir.slice(0, 2); const f8 = spawnSync("fsutil", ["8dot3name", "query", drive], { encoding: "utf8" }); out.fsutil8dot3 = shortOut((f8.stdout || "") + (f8.stderr || ""), 400);
+    out.shortNameSpellings = { win32GetShortPathNameW: shPs, cmdFor: shCmd, longDir: dir, psDiffersFromLong: !!shPs && shPs.toLowerCase() !== dir.toLowerCase(), cmdDiffersFromLong: !!shCmd && shCmd.toLowerCase() !== dir.toLowerCase() };
+    const sh = shPs || shCmd; if (sh) variants.shortName8dot3 = sh; try { const j = path.join(WORK, "i5-junction"); rmrf(j); fs.symlinkSync(dir, j, "junction"); variants.junctionAlias = j; } catch { /* none */ } }
   else { try { const j = path.join(WORK, "i5-symlink"); rmrf(j); fs.symlinkSync(dir, j); variants.symlinkAlias = j; } catch { /* none */ } }
   out.blockedSeenFor = Object.fromEntries(Object.entries(variants).map(([k, v]) => [k, { spelling: v, blocked: guard.blocked(v) }]));
   jsonSave("item5.json", out); results.item5 = out;
 }
 
 const steps6 = (arg("steps", "item1,item2,item3,item4,item5,linuxdeny")).split(",");
-for (const [name, fn] of [["item1", item1], ["item2", item2], ["item3", item3], ["item4", item4], ["item5", item5], ["linuxdeny", linuxDeny]]) {
+for (const [name, fn] of [["item1", item1], ["item2", item2], ["item3", item3], ["item4", item4], ["item5", item5], ["wait", waitMsg], ["linuxdeny", linuxDeny], ["selftestlinux", selftestLinux], ["realbridge", realBridge]]) {
   if (!steps6.includes(name)) continue;
   try { await fn(); } catch (e) { jsonSave(name + "-error.txt", String(e.stack || e)); console.log(name + " ERROR " + String(e.stack || e).slice(0, 400)); }
   try { await killAllSandbox(); } catch { /* best effort */ }
