@@ -17,6 +17,7 @@ import {
   STANDARDS_CLAUSE,
   CLAUDE_SIGN_SENTENCE,
   CLAUDE_STD_SENTENCE,
+  CLAUDE_CHECK_SENTENCE,
   CODEX_CHAT_SENTENCE,
   CODEX_CODE_SENTENCE,
   CODEX_MAIN_HANDOFF_SENTENCE,
@@ -146,7 +147,7 @@ async function computerCode(o) {
 }
 const KINDS = { paneMain, paneHand, folderCode, computerCode };
 
-const FLAGS = ["sign", "codex", "append", "append,codex", "sign,codex", "std", "codex,std", "sign,std", "append,codex,std"];
+const FLAGS = ["sign", "codex", "append", "append,codex", "sign,codex", "std", "codex,std", "sign,std", "append,codex,std", "check", "codex,std,check", "append,codex,std,check", "sign,check"];
 /** What each flag adds to the system text of a main turn and of a hand-off turn, and whether it goes through --append-system-prompt. */
 const expectAdd = (flag, kind) => {
   const parts = flag.split(",");
@@ -155,6 +156,7 @@ const expectAdd = (flag, kind) => {
   if (hand) add = parts.includes("codex") ? HAND_CODEX : "";
   else add = parts.includes("codex") ? MAIN_CODEX : parts.includes("sign") ? CLAUDE_SIGN_SENTENCE : "";
   if (!hand && parts.includes("std")) add = add ? `${add} ${CLAUDE_STD_SENTENCE}` : CLAUDE_STD_SENTENCE;
+  if (parts.includes("check")) add = add ? `${add} ${CLAUDE_CHECK_SENTENCE}` : CLAUDE_CHECK_SENTENCE;
   return { sys: add ? `${S}\n\n${add}` : S, append: parts.includes("append") };
 };
 
@@ -162,6 +164,7 @@ describe("CB1b constants", () => {
   it("the Codex sentences are byte for byte what they were, built from STANDARDS_CLAUSE", () => {
     expect(STANDARDS_CLAUSE).toBe('When your instructions say "Hands off to" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.');
     expect(CLAUDE_STD_SENTENCE).toBe("When the person asks what a term or method of your standards means or how it works (for example Value, Scale, Status, Tolerable, Goal, Meter, VKT, VDT or Stakeholder), and no agent fits, find the standard that defines it with find_standard, read it with read_record, and answer from that standard over what you know yourself.");
+    expect(CLAUDE_CHECK_SENTENCE).toBe("Before you send your answer, read the rules your standards give for how to write it (how to ask a question, the parts of a message, how to end and sign it) if you have not read them in this turn, check your answer against them rule by rule, and fix every line that breaks one.");
     expect(CLAUDE_SIGN_SENTENCE).toBe("Sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.");
     expect(CODEX_CHAT_SENTENCE).toBe("Use only the gilb tools. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.");
     expect(CODEX_CODE_SENTENCE).toBe("You may read and change files and run commands ONLY inside the chosen folder, and the gilb tools are also available. Do not try to reach any other folder. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.");
@@ -170,15 +173,19 @@ describe("CB1b constants", () => {
 
 describe("parseClaudeInstructions and claudeAgentSystem", () => {
   it("accepts page and lists of sign, codex, append; refuses the rest", () => {
-    expect(parseClaudeInstructions(undefined)).toEqual({ sign: false, codex: false, append: false, std: false });
-    expect(parseClaudeInstructions("page")).toEqual({ sign: false, codex: false, append: false, std: false });
-    expect(parseClaudeInstructions("append,codex")).toEqual({ sign: false, codex: true, append: true, std: false });
-    expect(parseClaudeInstructions("sign,codex,append")).toEqual({ sign: true, codex: true, append: true, std: false });
-    expect(parseClaudeInstructions("std")).toEqual({ sign: false, codex: false, append: false, std: true });
-    expect(parseClaudeInstructions("codex,std")).toEqual({ sign: false, codex: true, append: false, std: true });
-    expect(parseClaudeInstructions("sign,std")).toEqual({ sign: true, codex: false, append: false, std: true });
-    expect(parseClaudeInstructions("append,codex,std")).toEqual({ sign: false, codex: true, append: true, std: true });
-    for (const bad of ["page,std", "std,page", "std,", "Std", "foo", "sign,foo", "page,sign", "sign,", ",sign", "Sign"]) expect(parseClaudeInstructions(bad)).toBeNull();
+    expect(parseClaudeInstructions(undefined)).toEqual({ sign: false, codex: false, append: false, std: false, check: false });
+    expect(parseClaudeInstructions("page")).toEqual({ sign: false, codex: false, append: false, std: false, check: false });
+    expect(parseClaudeInstructions("append,codex")).toEqual({ sign: false, codex: true, append: true, std: false, check: false });
+    expect(parseClaudeInstructions("sign,codex,append")).toEqual({ sign: true, codex: true, append: true, std: false, check: false });
+    expect(parseClaudeInstructions("std")).toEqual({ sign: false, codex: false, append: false, std: true, check: false });
+    expect(parseClaudeInstructions("codex,std")).toEqual({ sign: false, codex: true, append: false, std: true, check: false });
+    expect(parseClaudeInstructions("sign,std")).toEqual({ sign: true, codex: false, append: false, std: true, check: false });
+    expect(parseClaudeInstructions("append,codex,std")).toEqual({ sign: false, codex: true, append: true, std: true, check: false });
+    expect(parseClaudeInstructions("check")).toEqual({ sign: false, codex: false, append: false, std: false, check: true });
+    expect(parseClaudeInstructions("codex,std,check")).toEqual({ sign: false, codex: true, append: false, std: true, check: true });
+    expect(parseClaudeInstructions("append,codex,std,check")).toEqual({ sign: false, codex: true, append: true, std: true, check: true });
+    expect(parseClaudeInstructions("sign,check")).toEqual({ sign: true, codex: false, append: false, std: false, check: true });
+    for (const bad of ["page,check", "check,page", "check,", "Check", "page,std", "std,page", "std,", "Std", "foo", "sign,foo", "page,sign", "sign,", ",sign", "Sign"]) expect(parseClaudeInstructions(bad)).toBeNull();
   });
   it("labels the turn by what applied to it", () => {
     const f = (v, main, hand) => claudeAgentSystem(S, parseClaudeInstructions(v), main, hand).tag;
@@ -201,6 +208,15 @@ describe("parseClaudeInstructions and claudeAgentSystem", () => {
     expect(f("codex,std", false, true)).toBe(f("codex", false, true));
     expect(f("append,std", false, true)).toBe("claude-append");
     expect(f("std", false, false)).toBe("claude-system");
+    expect(f("check", true, false)).toBe("claude-system+check");
+    expect(f("check", false, true)).toBe("claude-system+check");
+    expect(f("codex,std,check", true, false)).toBe("claude-system+codex+std+check");
+    expect(f("codex,std,check", false, true)).toBe("claude-system+codex+check");
+    expect(f("append,codex,std,check", true, false)).toBe("claude-append+codex+std+check");
+    expect(f("append,codex,std,check", false, true)).toBe("claude-append+codex+check");
+    expect(f("sign,check", true, false)).toBe("claude-system+sign+check");
+    expect(f("sign,check", false, true)).toBe("claude-system+check");
+    expect(f("check", false, false)).toBe("claude-system"); // a web hop (neither): never changed
     expect(f("append", false, false)).toBe("claude-system"); // a web hop (neither): never changed
     expect(claudeAgentSystem("", parseClaudeInstructions("codex"), true, false)).toEqual({ system: "", append: false, tag: "claude-system" });
     expect(claudeAgentSystem("", parseClaudeInstructions("std"), true, false)).toEqual({ system: "", append: false, tag: "claude-system" });
@@ -219,6 +235,30 @@ describe("parseClaudeInstructions and claudeAgentSystem", () => {
     expect(g("page", true, false)).toEqual({ system: S, append: false, tag: "claude-system" });
     expect(g("page", false, true)).toEqual({ system: S, append: false, tag: "claude-system" });
     expect(g("page", false, false)).toEqual({ system: S, append: false, tag: "claude-system" });
+  });
+});
+
+describe("CB9a check: exact text and tag", () => {
+  const g = (v, main, hand) => claudeAgentSystem(S, parseClaudeInstructions(v), main, hand);
+  it("main turn", () => {
+    expect(g("check", true, false)).toEqual({ system: `${S}\n\n${CLAUDE_CHECK_SENTENCE}`, append: false, tag: "claude-system+check" });
+    expect(g("codex,std,check", true, false)).toEqual({ system: `${S}\n\n${STANDARDS_CLAUSE} ${CODEX_MAIN_HANDOFF_SENTENCE} ${CLAUDE_STD_SENTENCE} ${CLAUDE_CHECK_SENTENCE}`, append: false, tag: "claude-system+codex+std+check" });
+    expect(g("append,codex,std,check", true, false)).toEqual({ system: `${S}\n\n${STANDARDS_CLAUSE} ${CODEX_MAIN_HANDOFF_SENTENCE} ${CLAUDE_STD_SENTENCE} ${CLAUDE_CHECK_SENTENCE}`, append: true, tag: "claude-append+codex+std+check" });
+    expect(g("sign,check", true, false)).toEqual({ system: `${S}\n\n${CLAUDE_SIGN_SENTENCE} ${CLAUDE_CHECK_SENTENCE}`, append: false, tag: "claude-system+sign+check" });
+  });
+  it("hand-off turn", () => {
+    expect(g("check", false, true)).toEqual({ system: `${S}\n\n${CLAUDE_CHECK_SENTENCE}`, append: false, tag: "claude-system+check" });
+    expect(g("codex,std,check", false, true)).toEqual({ system: `${S}\n\n${STANDARDS_CLAUSE} ${CODEX_AGENT_DEPTH_SENTENCE} ${CLAUDE_CHECK_SENTENCE}`, append: false, tag: "claude-system+codex+check" });
+    expect(g("append,codex,std,check", false, true)).toEqual({ system: `${S}\n\n${STANDARDS_CLAUSE} ${CODEX_AGENT_DEPTH_SENTENCE} ${CLAUDE_CHECK_SENTENCE}`, append: true, tag: "claude-append+codex+check" });
+    expect(g("sign,check", false, true)).toEqual({ system: `${S}\n\n${CLAUDE_CHECK_SENTENCE}`, append: false, tag: "claude-system+check" });
+  });
+  it("page is unchanged for main, hand-off and web hop; a turn with no system text or no role is unchanged", () => {
+    expect(g("page", true, false)).toEqual({ system: S, append: false, tag: "claude-system" });
+    expect(g("page", false, true)).toEqual({ system: S, append: false, tag: "claude-system" });
+    expect(g("page", false, false)).toEqual({ system: S, append: false, tag: "claude-system" });
+    expect(g("check", false, false)).toEqual({ system: S, append: false, tag: "claude-system" });
+    expect(claudeAgentSystem("", parseClaudeInstructions("check"), true, false)).toEqual({ system: "", append: false, tag: "claude-system" });
+    expect(claudeAgentSystem("", parseClaudeInstructions("check"), false, true)).toEqual({ system: "", append: false, tag: "claude-system" });
   });
 });
 
@@ -297,6 +337,10 @@ describe("the flag values change the system text arguments and nothing else", ()
       "codex,std": `You are the agent.\n\n${STANDARDS_CLAUSE} ${CODEX_MAIN_HANDOFF_SENTENCE} ${CLAUDE_STD_SENTENCE}`,
       "sign,std": `You are the agent.\n\n${CLAUDE_SIGN_SENTENCE} ${CLAUDE_STD_SENTENCE}`,
       "append,codex,std": `You are the agent.\n\n${STANDARDS_CLAUSE} ${CODEX_MAIN_HANDOFF_SENTENCE} ${CLAUDE_STD_SENTENCE}`,
+      check: `You are the agent.\n\n${CLAUDE_CHECK_SENTENCE}`,
+      "codex,std,check": `You are the agent.\n\n${STANDARDS_CLAUSE} ${CODEX_MAIN_HANDOFF_SENTENCE} ${CLAUDE_STD_SENTENCE} ${CLAUDE_CHECK_SENTENCE}`,
+      "append,codex,std,check": `You are the agent.\n\n${STANDARDS_CLAUSE} ${CODEX_MAIN_HANDOFF_SENTENCE} ${CLAUDE_STD_SENTENCE} ${CLAUDE_CHECK_SENTENCE}`,
+      "sign,check": `You are the agent.\n\n${CLAUDE_SIGN_SENTENCE} ${CLAUDE_CHECK_SENTENCE}`,
     };
     for (const [flag, want] of Object.entries(lit)) {
       const a = await paneMain({ claudeInstructions: flag });
@@ -322,10 +366,10 @@ describe("the flag on the command line", () => {
   });
 
   it("main() refuses foo, an empty value and page inside a list, with one line", () => {
-    for (const flags of [["--claude-instructions=foo"], ["--claude-instructions="], ["--claude-instructions=page,sign"], ["--claude-instructions=page,std"]]) {
+    for (const flags of [["--claude-instructions=foo"], ["--claude-instructions="], ["--claude-instructions=page,sign"], ["--claude-instructions=page,std"], ["--claude-instructions=page,check"]]) {
       const r = spawnSync(process.execPath, [BUILT, ...flags, "--claude", FAKE_CLAUDE, "--codex", "/no/such", "--port", "0"], { encoding: "utf8", timeout: 15000 });
       expect(r.status).toBe(2);
-      expect(String(r.stderr).trim().split("\n")).toEqual(["--claude-instructions must be page, or a comma list of sign, codex, append and std."]);
+      expect(String(r.stderr).trim().split("\n")).toEqual(["--claude-instructions must be page, or a comma list of sign, codex, append, std and check."]);
     }
   });
 
@@ -353,5 +397,6 @@ describe("the flag on the command line", () => {
     expect(await runBanner([])).toEqual(["  Claude instructions: page (default)"]);
     expect(await runBanner(["--claude-instructions=append,codex"])).toEqual(["  Claude instructions: append,codex"]);
     expect(await runBanner(["--claude-instructions=sign,std"])).toEqual(["  Claude instructions: sign,std"]);
+    expect(await runBanner(["--claude-instructions=codex,std,check"])).toEqual(["  Claude instructions: codex,std,check"]);
   });
 });
