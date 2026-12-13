@@ -16392,6 +16392,8 @@ export const CODEX_CHAT_CONFIG = {
 export const STANDARDS_CLAUSE = "When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.";
 /** CB1b (test only): the sign-off sentence `--claude-instructions=sign` adds to a Claude main agent turn. */
 export const CLAUDE_SIGN_SENTENCE = "Sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
+/** CB8a (test only): the one main-turn sentence `--claude-instructions=std` adds: answer a method or term question from the standard. */
+export const CLAUDE_STD_SENTENCE = "When the person asks what a term or method of your standards means or how it works (for example Value, Scale, Status, Tolerable, Goal, Meter, VKT, VDT or Stakeholder), and no agent fits, find the standard that defines it with find_standard, read it with read_record, and answer from that standard over what you know yourself.";
 /** Appended to the page's system text. Sub-agents cannot be switched off in Codex 0.167.2, so the model is told to hand off instead. */
 export const CODEX_CHAT_SENTENCE = `Use only the gilb tools. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. ${STANDARDS_CLAUSE}`;
 /** A Codex code turn is told this instead of CODEX_CHAT_SENTENCE: the shell is on (it writes files through it), the folder is the only reach. Still no other agents of its own. */
@@ -16400,14 +16402,14 @@ export const CODEX_CODE_SENTENCE = `You may read and change files and run comman
 export const CODEX_MAIN_HANDOFF_SENTENCE = "When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person word for word and in its own form, with its questions; do not reformat, shorten or summarise it, and add at most one line of your own if the person needs it. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
 /** E7: the last sentence of a Codex NESTED hand-off turn only (a turn with a parent, started by run_named_role or ask_agent_concept; not a main turn, the coder helper or the web hop): fill in every field, mark estimates, ask about them. */
 export const CODEX_AGENT_DEPTH_SENTENCE = "Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.";
-/** `page`/absent: all false. A comma list of sign, codex, append: those true. Anything else (including an empty value or `page` inside a list): null. */
+/** `page`/absent: all false. A comma list of sign, codex, append, std: those true. Anything else (including an empty value or `page` inside a list): null. */
 export function parseClaudeInstructions(v) {
-    const none = { sign: false, codex: false, append: false };
+    const none = { sign: false, codex: false, append: false, std: false };
     if (v === undefined || v === "page")
         return none;
     const out = { ...none };
     for (const part of v.split(",")) {
-        if (part !== "sign" && part !== "codex" && part !== "append")
+        if (part !== "sign" && part !== "codex" && part !== "append" && part !== "std")
             return null;
         out[part] = true;
     }
@@ -16434,6 +16436,10 @@ export function claudeAgentSystem(system, ci, mainTurn, handOffTurn) {
     else if (handOffTurn && ci.codex) {
         add = `${STANDARDS_CLAUSE} ${CODEX_AGENT_DEPTH_SENTENCE}`;
         kind = "+codex";
+    }
+    if (mainTurn && ci.std) {
+        add = add ? `${add} ${CLAUDE_STD_SENTENCE}` : CLAUDE_STD_SENTENCE;
+        kind += "+std";
     }
     return { system: add ? `${system}\n\n${add}` : system, append: ci.append, tag: `${ci.append ? "claude-append" : "claude-system"}${kind}` };
 }
@@ -19383,7 +19389,7 @@ export function createBridge(opts = {}) {
     /** E3 switch: `base` sends a Codex agent turn's system text as baseInstructions, the default `developer` as developerInstructions (the way before E3). */
     const codexBase = opts.codexInstructions === "base";
     /** CB1b (test only): `--claude-instructions`. An unreadable value is the same as `page` here (main() refuses it before the bridge is made). */
-    const claudeInstr = parseClaudeInstructions(opts.claudeInstructions) ?? { sign: false, codex: false, append: false };
+    const claudeInstr = parseClaudeInstructions(opts.claudeInstructions) ?? { sign: false, codex: false, append: false, std: false };
     const claudeSys = (turn) => claudeAgentSystem(turn.system, claudeInstr, !turn.parent && !turn.web, !!turn.parent && !turn.web);
     const diagOn = opts.diag === true;
     /** `--diag`: the one start line of a turn. What the model is told and offered, in lengths, a head of 80 characters and tool names; never a prompt, an argument or a result. */
@@ -26604,7 +26610,7 @@ export function parseCli(argv) {
         noWeb: argv.includes("--no-web"),
         /** `--codex-instructions=developer|base` (or with a space): the first value given, "" when the flag has no value, undefined when absent. main() refuses anything but developer or base. */
         codexInstructions: ((all) => all[0])(valAll("--codex-instructions")),
-        /** CB1b, test only: `--claude-instructions=<list>`: the first value given, "" when the flag has no value, undefined when absent. main() refuses anything but page or a list of sign, codex, append. */
+        /** CB1b, test only: `--claude-instructions=<list>`: the first value given, "" when the flag has no value, undefined when absent. main() refuses anything but page or a list of sign, codex, append, std. */
         claudeInstructions: ((all) => all[0])(valAll("--claude-instructions")),
         /** `--diag`: a start line and an end line in the log for every turn. */
         diag: argv.includes("--diag"),
@@ -27692,7 +27698,7 @@ async function main() {
     }
     const cli = parseCli(argv);
     if (cli.mode === "help") {
-        console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--claude-instructions page|sign,codex,append (test only)] [--diag [--diag-dump DIR]] [--access folder]
+        console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--claude-instructions page|sign,codex,append,std (test only)] [--diag [--diag-dump DIR]] [--access folder]
        node bridge.mjs --install | --uninstall | --status | --code | --unpair-all | --access-reset   (${process.platform === "win32" ? "Windows: starts at login with no window, through a per-user Run entry" : "macOS: an always-on LaunchAgent"}; add --label L to use another label)
        node bridge.mjs --selftest   prints the build number and exits (the app's update uses it to check a new file)
        node bridge.mjs --rollback   puts the previous bridge file (kept as <file>.prev by an update) back; restart the bridge after it
@@ -27713,7 +27719,7 @@ async function main() {
         process.exit(2);
     }
     if (cli.claudeInstructions !== undefined && parseClaudeInstructions(cli.claudeInstructions) === null) {
-        console.error("--claude-instructions must be page, or a comma list of sign, codex and append.");
+        console.error("--claude-instructions must be page, or a comma list of sign, codex, append and std.");
         process.exit(2);
     }
     if (cli.diagDump !== undefined) {
