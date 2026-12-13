@@ -17092,6 +17092,11 @@ export function codexExtraDeny(platform) {
         const app = "Library/Application Support";
         list.push("Library/Cookies", "Library/Keychains", `${app}/Claude`, `${app}/Slack`, `${app}/discord`, `${app}/BraveSoftware`, `${app}/Microsoft Edge`, `${app}/Arc`, `${app}/Vivaldi`, `${app}/com.operasoftware.Opera`, `${app}/Code/User/globalStorage`, `${app}/Cursor/User/globalStorage`, `${app}/com.vercel.cli`, "Library/Preferences/.wrangler", "Library/Group Containers/*1password*", "Library/Group Containers/*1password*/**", "Library/Containers/*1password*", "Library/Containers/*1password*/**", "Library/Group Containers/*agilebits*", "Library/Group Containers/*agilebits*/**", "Library/Containers/com.agilebits*", "Library/Containers/com.agilebits*/**");
     }
+    if (platform === "linux") {
+        // S-WIN2d-7a (HACK-WIN6 B4): `.claude*` and `.gilb*` cannot sit beside a literal for the same folder on Linux (see {@link codexDenyOverlaps}); codexCodeProfile drops them for a folder that exists.
+        // The siblings of `.claude` come back as two patterns that do not match its own name, and `~/.gilb-connector` is a literal so it stays unlistable once `.gilb*` is dropped for it.
+        list.push(".claude-*", ".claude-*/**", ".claude.*", ".claude.*/**", ".gilb-connector");
+    }
     if (platform === "win32") {
         list.push("AppData/Local/BraveSoftware", "AppData/Local/Microsoft/Edge", "AppData/Local/Vivaldi", "AppData/Roaming/Opera Software", "AppData/Roaming/Code/User/globalStorage", "AppData/Roaming/Cursor/User/globalStorage", "AppData/Roaming/com.vercel.cli");
     }
@@ -17116,6 +17121,28 @@ function globToRegExp(g, ci) {
             r += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
     }
     return new RegExp(`^${r}$`, ci ? "i" : "");
+}
+/**
+ * S-WIN2d-7a (HACK-WIN6 B4, Linux). Every (literal, pattern) pair where the pattern matches a literal that is a folder (per `isDir`) or a path inside it.
+ * Why: in Codex's Linux sandbox (bwrap) a folder denied both as a literal and through a pattern fails as soon as it holds a file: `Can't create file at <file>: Read-only file system`
+ * (or `Can't mkdir parents for ...`), the command never runs and the turn ends with no refusal. A literal alone refuses read and list; a pattern alone refuses read only. A literal that is a FILE does not overlap (measured).
+ * `ci` is the case folding of the profile's platform. Pure: the caller says what is a folder.
+ */
+export function codexDenyOverlapPairs(lits, pats, isDir, ci = false) {
+    const out = [];
+    const dirs = lits.filter((l) => isDir(l));
+    for (const g of pats) {
+        const re = globToRegExp(g, ci);
+        for (const d of dirs)
+            if (re.test(d) || re.test(`${d}/x`))
+                out.push({ literal: d, pattern: g });
+    }
+    return out;
+}
+/** The same check over a finished profile's deny keys (a key with an unescaped `*` is a pattern, the rest are literals). A Linux profile must return none. */
+export function codexDenyOverlaps(profile, isDir, ci = false) {
+    const isPat = (k) => /(^|[^\\])\*/.test(k);
+    return codexDenyOverlapPairs(profile.denied.filter((k) => !isPat(k)), profile.denied.filter(isPat), isDir, ci);
 }
 /**
  * SEC2 F2, SEC3: the permission profile of a Codex code turn and of its coder helper, from the SAME places a Claude code turn's denyRead covers
@@ -17237,6 +17264,19 @@ export function codexCodeProfile(i) {
     const inside = (child, parent) => { const c = key(child); const q = key(parent); return c === q || c.startsWith(q.endsWith(P.sep) ? q : q + P.sep); };
     const realFolder = realOf(i.folder);
     const folders = [...new Set([i.folder, realFolder])];
+    // S-WIN2d-7a (HACK-WIN6 B4): on Linux a pattern that matches a literal that exists as a folder is not sent anywhere (not in `pats`, the keys, the filesystem table, the `-c` argument, the thread config).
+    if (i.platform === "linux") {
+        const isDir = (p) => fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() === true;
+        const drop = new Set(codexDenyOverlapPairs(lits, pats, isDir, ci).map((x) => x.pattern));
+        if (drop.size > 0) {
+            for (let n = pats.length - 1; n >= 0; n--)
+                if (drop.has(pats[n]))
+                    pats.splice(n, 1);
+            for (let n = denied.length - 1; n >= 0; n--)
+                if (drop.has(denied[n]))
+                    denied.splice(n, 1);
+        }
+    }
     const patRes = pats.map((g) => globToRegExp(g, ci));
     const folderBad = folders.some((f) => {
         if (lits.some((d) => inside(f, d)))
@@ -18222,6 +18262,14 @@ function validCodexAlive(x) {
         return null;
     return { pid, created };
 }
+/**
+ * S-WIN2d-7a (HACK-WIN6 B10, Windows). The PowerShell that sets `$o` to the owner of the process in `v` (a variable holding a Win32_Process, `$q` or `$p`; never `$_`, which is the error inside a catch).
+ * A process that exits between the list and the question makes `GetOwner` throw `Not found` (HRESULT 0x80041002): that is "not ours" (`$o = $null`), and it is thrown again only while `Get-Process -Id` still finds the process.
+ * The script keeps `$ErrorActionPreference='Stop'` everywhere else, so a real list failure still fails the whole script.
+ */
+export function codexOwnerPs(v) {
+    return `try { $o = Invoke-CimMethod -InputObject ${v} -MethodName GetOwner } catch { if (Get-Process -Id ${v}.ProcessId -ErrorAction SilentlyContinue) { throw }; $o = $null }`;
+}
 /** S-WIN2d-5: reads the script's output strictly: only `ALIVE <pid> <ticks>` lines and a last `LEFT <n>` count; every other line is ignored. null: no usable answer. */
 function parseCodexListing(out) {
     const lines = String(out ?? "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "");
@@ -18260,7 +18308,7 @@ export async function endCodexTurnLeftovers(i) {
     const settle = Math.max(0, Math.min(10_000, Math.floor(i.settleMs ?? 2_000)));
     // The list is made twice with the same filter. A list that raises (no rights, no WMI) stops the script with a non-zero exit, which is "failed". Stop-Process errors are counted by the second list, not trusted.
     // S-WIN2d-5: the second list prints one `ALIVE <pid> <creation ticks>` line per survivor, then `LEFT <n>` as the last line.
-    const list = `$ErrorActionPreference='Stop'; $since=[datetime]::Parse('${since}').ToUniversalTime(); function Mine { Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $since } | Where-Object { $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner; $o -and $o.User -like '${prefix}*' } }`;
+    const list = `$ErrorActionPreference='Stop'; $since=[datetime]::Parse('${since}').ToUniversalTime(); function Mine { Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $since } | Where-Object { $q = $_; ${codexOwnerPs("$q")}; $o -and $o.User -like '${prefix}*' } }`;
     const script = `${list}; foreach ($p in @(Mine)) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { } }; Start-Sleep -Milliseconds ${settle}; $left = @(Mine); foreach ($p in $left) { Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks) }; Write-Output ("LEFT " + $left.Count)`;
     try {
         const out = await codexRunPowerShell(i, script);
@@ -18308,7 +18356,7 @@ export async function endCodexProcesses(i) {
     const prefix = (i.ownerPrefix ?? "CodexSandbox").replace(/[^A-Za-z0-9_.-]/g, "");
     const settle = Math.max(0, Math.min(10_000, Math.floor(i.settleMs ?? 2_000)));
     const want = pairs.map((p) => `[pscustomobject]@{P=${p.pid};T='${p.created}'}`).join(", ");
-    const script = `$ErrorActionPreference='Stop'; $want=@(${want}); function Mine { foreach ($w in $want) { $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $w.P); if ($p -and $p.CreationDate -and $p.CreationDate.ToUniversalTime().Ticks.ToString() -eq $w.T) { $o = Invoke-CimMethod -InputObject $p -MethodName GetOwner; if ($o -and $o.User -like '${prefix}*') { $p } } } }; foreach ($p in @(Mine)) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { } }; Start-Sleep -Milliseconds ${settle}; $left = @(Mine); foreach ($p in $left) { Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks) }; Write-Output ("LEFT " + $left.Count)`;
+    const script = `$ErrorActionPreference='Stop'; $want=@(${want}); function Mine { foreach ($w in $want) { $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $w.P); if ($p -and $p.CreationDate -and $p.CreationDate.ToUniversalTime().Ticks.ToString() -eq $w.T) { ${codexOwnerPs("$p")}; if ($o -and $o.User -like '${prefix}*') { $p } } } }; foreach ($p in @(Mine)) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { } }; Start-Sleep -Milliseconds ${settle}; $left = @(Mine); foreach ($p in $left) { Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks) }; Write-Output ("LEFT " + $left.Count)`;
     try {
         const out = await codexRunPowerShell(i, script);
         const r = parseCodexListing(out);
@@ -18344,7 +18392,7 @@ export async function listCodexSandboxProcesses(i) {
     if (i.platform !== "win32")
         return { ok: true, alive: [] };
     const prefix = (i.ownerPrefix ?? "CodexSandbox").replace(/[^A-Za-z0-9_.-]/g, "");
-    const script = `$ErrorActionPreference='Stop'; $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | Where-Object { $q = $_; try { $o = Invoke-CimMethod -InputObject $q -MethodName GetOwner } catch { if (Get-Process -Id $q.ProcessId -ErrorAction SilentlyContinue) { throw }; $o = $null }; $o -and $o.User -like '${prefix}*' }); foreach ($p in $left) { Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks) }; Write-Output ("LEFT " + $left.Count)`;
+    const script = `$ErrorActionPreference='Stop'; $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | Where-Object { $q = $_; ${codexOwnerPs("$q")}; $o -and $o.User -like '${prefix}*' }); foreach ($p in $left) { Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks) }; Write-Output ("LEFT " + $left.Count)`;
     try {
         const out = await codexRunPowerShell(i, script);
         const r = parseCodexListing(out);

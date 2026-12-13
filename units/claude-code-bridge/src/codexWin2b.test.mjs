@@ -35,6 +35,9 @@ import {
   codexChildEnv,
   codexCodeProfile,
   codexCodeThreadConfig,
+  codexDenyOverlaps,
+  codexExtraDeny,
+  codexOwnerPs,
   codexDeniedIds,
   codexSelfTest,
   codexThreadBody,
@@ -939,7 +942,7 @@ describe("S-WIN2c 4: leftovers of a turn", () => {
     expect(script).toContain("Stop-Process -Id");
     expect(script).toContain("Start-Sleep -Milliseconds 2000"); // the settle wait
     expect(script).toMatch(/Write-Output \("LEFT "/);
-    expect(script).not.toMatch(/SilentlyContinue|taskkill/);
+    expect(script.replaceAll(codexOwnerPs("$p"), "").replaceAll(codexOwnerPs("$q"), "")).not.toMatch(/SilentlyContinue|taskkill/); // S-WIN2d-7a: the only SilentlyContinue is the one inside the owner guard
     // the second list is the same filter as the first
     expect(script.match(/Mine/g).length).toBeGreaterThanOrEqual(3);
   });
@@ -1278,7 +1281,7 @@ describe("S-WIN2d-5: a retry ends only the processes that were left", () => {
     expect(script).toContain("Ticks.ToString() -eq $w.T");
     expect(script).toContain("Stop-Process -Id");
     expect(script).toContain("Start-Sleep -Milliseconds 2000");
-    expect(script).not.toMatch(/SilentlyContinue|taskkill|CreationDate -ge/);
+    expect(script.replaceAll(codexOwnerPs("$p"), "").replaceAll(codexOwnerPs("$q"), "")).not.toMatch(/SilentlyContinue|taskkill|CreationDate -ge/); // S-WIN2d-7a: the only SilentlyContinue is the one inside the owner guard
     expect(log.filter((l) => l.includes("was dropped"))).toHaveLength(5);
     // not Windows: nothing runs; nothing valid: nothing runs
     calls.length = 0;
@@ -1566,5 +1569,146 @@ describe("S-WIN2d-6: the Windows self-test does not run while a sandbox process 
     closing = true; r3(); // another slot is still held: the wake finds the bridge closing
     expect(await cp).toBe(false);
     r4();
+  });
+});
+
+// ---------------------------------------------------------------- S-WIN2d-7a
+describe("S-WIN2d-7a", () => {
+  const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
+  const linux = (home, over = {}) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: path.join(home, "proj"), home: [home], platform: "linux", codexHome: [path.join(home, ".codex")], ...over });
+  const has = (p, k) => p.denied.includes(k);
+  const BRIDGE = ".gilb-claude-code-bridge";
+
+  it("A1 (a): no folder exists: no overlap, and the profile keeps its patterns", async () => {
+    const home = tmpDir("a1a");
+    try {
+      const p = linux(home);
+      expect(p.refused).toBeUndefined();
+      expect(codexDenyOverlaps(p, isDir)).toEqual([]);
+      expect(has(p, path.join(home, ".claude*"))).toBe(true);
+      expect(has(p, path.join(home, ".gilb*"))).toBe(true);
+    } finally { await removeTestDir(home); }
+  });
+
+  it("A1 (b): ~/.claude, the bridge's state folder and ~/.gilb-connector exist with a file inside: no overlap; the three stay denied as literals", async () => {
+    const home = tmpDir("a1b");
+    try {
+      for (const d of [".claude", BRIDGE, ".gilb-connector"]) put(path.join(home, d, "x.json"));
+      const p = linux(home);
+      expect(p.refused).toBeUndefined();
+      expect(codexDenyOverlaps(p, isDir)).toEqual([]);
+      for (const d of [".claude", BRIDGE, ".gilb-connector"]) { expect(has(p, path.join(home, d))).toBe(true); expect(p.filesystem[path.join(home, d)]).toBe("none"); }
+      // the patterns that matched them are gone from every carrier
+      const gone = [".claude*", ".claude*/**", `${BRIDGE}*`, `${BRIDGE}*/**`, ".gilb*", ".gilb*/**", ".gilb-connector*", ".gilb-connector*/**"].map((g) => path.join(home, g));
+      for (const g of gone) { expect(has(p, g)).toBe(false); expect(g in p.filesystem).toBe(false); expect(g in p.threadConfig.permissions[p.name].filesystem).toBe(false); }
+      const sent = p.args.join("\u0000") + JSON.stringify(p.threadConfig);
+      for (const bit of [".claude*", ".gilb*", `${BRIDGE}*`, ".gilb-connector*"]) expect(sent).not.toContain(bit);
+    } finally { await removeTestDir(home); }
+  });
+
+  it("A1 (c): a custom state folder passed through stateDeny is covered too", async () => {
+    const home = tmpDir("a1c");
+    try {
+      put(path.join(home, ".gilb-mystate", "access-limits.json"));
+      const p = linux(home, { stateDeny: [path.join(home, ".gilb-mystate")] });
+      expect(codexDenyOverlaps(p, isDir)).toEqual([]);
+      expect(has(p, path.join(home, ".gilb-mystate"))).toBe(true);
+      expect(has(p, path.join(home, ".gilb*"))).toBe(false);
+      // a state-folder pattern the bridge itself sends is dropped by the same rule when it matches an existing literal folder
+      const q = linux(home, { stateDeny: [path.join(home, ".gilb-mystate"), path.join(home, ".gilb-mystate*")] });
+      expect(codexDenyOverlaps(q, isDir)).toEqual([]);
+    } finally { await removeTestDir(home); }
+  });
+
+  it("A1 (d): ~/.config and ~/.ssh exist: no overlap (they had no pattern); both stay literals", async () => {
+    const home = tmpDir("a1d");
+    try {
+      put(path.join(home, ".config", "x.json")); put(path.join(home, ".ssh", "known_hosts"));
+      const p = linux(home);
+      expect(codexDenyOverlaps(p, isDir)).toEqual([]);
+      expect(has(p, path.join(home, ".config"))).toBe(true);
+      expect(has(p, path.join(home, ".ssh"))).toBe(true);
+      // every other literal of the Linux list, made as a folder with a file, still leaves no overlap
+      const all = linux(home).denied.filter((k) => !k.includes("*"));
+      for (const k of all) if (k.startsWith(home + "/")) put(path.join(k, "f"));
+      expect(codexDenyOverlaps(linux(home), isDir)).toEqual([]);
+    } finally { await removeTestDir(home); }
+  });
+
+  it("A1: the guard sees an overlap when there is one (a pattern over an existing literal folder)", () => {
+    const only = (k) => k === "/h/.claude" || k === "/h/.claude*" || k === "/h/.claude*/**" || k === "/h/.claude-*";
+    const bad = codexDenyOverlaps({ denied: ["/h/.claude", "/h/.claude*", "/h/.claude*/**", "/h/.claude-*", "/h/.claude.json"] }, only);
+    expect(bad.map((x) => x.pattern).sort()).toEqual(["/h/.claude*", "/h/.claude*/**"]);
+  });
+
+  it("A2: with ~/.claude a folder the profile has no .claude* but has .claude-* and .claude.*; with it absent .claude* stays", async () => {
+    const home = tmpDir("a2");
+    try {
+      const absent = linux(home);
+      expect(has(absent, path.join(home, ".claude*"))).toBe(true);
+      expect(has(absent, path.join(home, ".claude-*"))).toBe(true);
+      put(path.join(home, ".claude", "x.json"));
+      const p = linux(home);
+      for (const g of [".claude*", ".claude*/**"]) expect(has(p, path.join(home, g))).toBe(false);
+      for (const g of [".claude-*", ".claude-*/**", ".claude.*", ".claude.*/**"]) { expect(has(p, path.join(home, g))).toBe(true); expect(p.filesystem[path.join(home, g)]).toBe("none"); }
+      expect(has(p, path.join(home, ".claude.json"))).toBe(true); // a FILE literal beside the pattern is not an overlap (measured)
+      // a project folder in a sibling is still refused
+      expect(linux(home, { folder: path.join(home, ".claude-other", "p") }).refused).toBeDefined();
+      expect(linux(home, { folder: path.join(home, ".claude", "p") }).refused).toBeDefined();
+    } finally { await removeTestDir(home); }
+  });
+
+  it("A3: darwin and win32 profiles are byte for byte what the pin (4b08bb1e) made for the same inputs, with or without the folders", async () => {
+    const snap = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile0901PinMacWin.json"), "utf8"));
+    for (const k of ["darwin", "win32"]) expect(JSON.stringify(codexCodeProfile(snap[k].input))).toBe(JSON.stringify(snap[k].profile));
+    // the list per platform: only linux got new names
+    expect(codexExtraDeny("darwin")).not.toContain(".gilb-connector");
+    expect(codexExtraDeny("win32")).not.toContain(".claude-*");
+  });
+
+  it("A4: ~/.gilb-connector is a Linux literal (not on darwin or win32)", async () => {
+    const home = tmpDir("a4");
+    try {
+      const p = linux(home);
+      expect(p.denied).toContain(path.join(home, ".gilb-connector"));
+      expect(p.filesystem[path.join(home, ".gilb-connector")]).toBe("none");
+      expect(codexExtraDeny("linux")).toContain(".gilb-connector");
+      expect(codexExtraDeny("darwin")).not.toContain(".gilb-connector");
+    } finally { await removeTestDir(home); }
+  });
+
+  it("B1: every Windows script that asks for a process owner catches a process that is gone; the fragment is the one in the source, and no other GetOwner of a process exists", () => {
+    const frag = codexOwnerPs("$q");
+    expect(frag).toBe("try { $o = Invoke-CimMethod -InputObject $q -MethodName GetOwner } catch { if (Get-Process -Id $q.ProcessId -ErrorAction SilentlyContinue) { throw }; $o = $null }");
+    const src = fs.readFileSync(path.join(HERE, "bridge.ts"), "utf8");
+    expect(src.match(/Invoke-CimMethod/g)).toHaveLength(1); // only inside codexOwnerPs: a new script must use it
+    expect(src.match(/-MethodName GetOwner/g)).toHaveLength(1);
+  });
+
+  it("B1: the three built scripts contain the guard and no bare GetOwner; `Stop` stays", async () => {
+    const seen = [];
+    const run = async (f, a) => { seen.push(a[a.length - 1]); return "LEFT 0\n"; };
+    await endCodexTurnLeftovers({ platform: "win32", startedAtMs: Date.now(), otherTurnsRunning: 0, run, settleMs: 0 });
+    await endCodexProcesses({ platform: "win32", pids: [{ pid: 4242, created: "639000000000000001" }], run, settleMs: 0 });
+    await listCodexSandboxProcesses({ platform: "win32", run });
+    expect(seen).toHaveLength(3);
+    for (const sc of seen) {
+      expect(sc).toContain("$ErrorActionPreference='Stop'");
+      const calls = sc.match(/Invoke-CimMethod[^;}]*GetOwner/g) ?? [];
+      expect(calls.length).toBeGreaterThan(0);
+      const guarded = sc.match(/try \{ \$o = Invoke-CimMethod -InputObject \$(q|p) -MethodName GetOwner \} catch \{ if \(Get-Process -Id \$\1\.ProcessId -ErrorAction SilentlyContinue\) \{ throw \}; \$o = \$null \}/g) ?? [];
+      expect(guarded).toHaveLength(calls.length);
+    }
+  });
+
+  (WIN ? it : it.skip)("B2 (Windows): 20 listings of the real ending while short-lived processes start and exit never answer `failed`", async () => {
+    const { spawn } = await import("node:child_process");
+    let stop = false;
+    const churn = (async () => { while (!stop) { await new Promise((r) => { const c = spawn("cmd", ["/c", "exit"], { windowsHide: true, stdio: "ignore" }); c.on("exit", r); c.on("error", r); }); } })();
+    const answers = [];
+    try {
+      for (let n = 0; n < 20; n++) answers.push((await endCodexTurnLeftovers({ platform: "win32", startedAtMs: Date.now() - 60_000, otherTurnsRunning: 0, settleMs: 0 })).answer);
+    } finally { stop = true; await churn; }
+    expect(answers.filter((a) => a !== "ended")).toEqual([]);
   });
 });
