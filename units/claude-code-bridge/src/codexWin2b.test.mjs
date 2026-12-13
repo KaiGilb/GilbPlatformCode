@@ -58,6 +58,7 @@ import {
   resetCodexSelfTestCache,
   scanCodexFolder,
   writeFileAtomicSync,
+  codexLongNames,
   resolveThroughLinks,
 } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
@@ -1956,6 +1957,23 @@ describe("S-WIN2d-7b", () => {
     } finally { await removeTestDir(d); }
   });
 
+  it("R9b: codexLongNames replaces an 8.3 name by the entry with the same identity, left to right, and keeps what it cannot read (injected folder listing)", () => {
+    const tree = { "/": ["Program Files", "PROGRA~1", "Users"], "/Program Files": ["Some Tool", "SOMETO~1"], "/Users": [] };
+    const id = (p) => { const k = p.replace(/\\/g, "/"); const m = { "/PROGRA~1": 7n, "/Program Files": 7n, "/Program Files/SOMETO~1": 9n, "/Program Files/Some Tool": 9n, "/Users": 3n }; if (!(k in m)) throw new Error("ENOENT"); return m[k]; };
+    const readdir = (d) => tree[d.replace(/\\/g, "/")] ?? [];
+    expect(codexLongNames("/PROGRA~1/SOMETO~1/x.txt", { readdir, ino: id })).toBe(path.join("/", "Program Files", "Some Tool", "x.txt"));
+    expect(codexLongNames("/Users/NOBODY~1", { readdir, ino: id })).toBe(path.join("/", "Users", "NOBODY~1")); // unreadable: own spelling
+    expect(codexLongNames("/Users", { readdir: () => { throw new Error("must not list"); }, ino: id })).toBe("/Users"); // no short-name look: nothing is read
+  });
+  itNoWin("R9c: codexLongNames with real folders (a link stands for the short name: same identity)", async () => {
+    const d = tmpDir("r9c");
+    try {
+      fs.mkdirSync(path.join(d, "Some_Long_Folder", "sub"), { recursive: true });
+      fs.symlinkSync(path.join(d, "Some_Long_Folder"), path.join(d, "SOME_L~1"));
+      expect(codexLongNames(path.join(d, "SOME_L~1", "sub"))).toBe(path.join(d, "Some_Long_Folder", "sub"));
+    } finally { await removeTestDir(d); }
+  });
+
   (WIN ? it : it.skip)("R9 (Windows): the 8.3 short name of a blocked folder is blocked (real realpath); resolveThroughLinks alone does not turn it into the long name", async () => {
     const { execFileSync } = await import("node:child_process");
     const d = tmpDir("r9");
@@ -1966,6 +1984,7 @@ describe("S-WIN2d-7b", () => {
       try { short = String(execFileSync("cmd.exe", ["/c", `for %I in ("${longDir}") do @echo %~sI`], { encoding: "utf8" })).trim(); } catch { short = ""; }
       if (!short || short.toLowerCase() === longDir.toLowerCase()) { console.log(`R9: no 8.3 short name on this volume (${path.parse(longDir).root}); skipped`); return; }
       console.log(`R9: resolveThroughLinks(short) === resolveThroughLinks(long): ${resolveThroughLinks(short) === resolveThroughLinks(longDir)}`);
+      console.log(`R9: realpath.native(short) === long: ${fs.realpathSync.native(short).toLowerCase() === longDir.toLowerCase()}; codexLongNames(realpath.native(short)) === long: ${codexLongNames(fs.realpathSync.native(short)).toLowerCase() === longDir.toLowerCase()}`);
       const g = createCodexFolderGuard({ platform: "win32", quarantineRoot: path.join(d, "q"), log: () => {}, profileFor: () => ({ refused: "never used" }) });
       g.block(resolveThroughLinks(longDir), "leftovers");
       expect(g.blocked(resolveThroughLinks(short))).toBe(true);

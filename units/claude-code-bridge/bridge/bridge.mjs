@@ -18447,6 +18447,43 @@ export function createCodexGate(d) {
 export const CODEX_LEFTOVERS_STILL_MSG = "Something an earlier Codex code turn in this folder started may still be running, and the bridge could not end it, so this turn was not started. Restart the computer, then send your message again.";
 /** S-WIN2d-4: the retry was not made because another Codex code turn of this bridge runs. */
 export const CODEX_LEFTOVERS_WAIT_MSG = "The bridge still has to end what an earlier Codex code turn in this folder started, so this turn was not started. Send your message again when your other Codex code turns have finished.";
+/**
+ * S-WIN2d-7b (B8): the path with every 8.3 short name in it (a name with `~<digit>`) replaced by the long name of the same file. `fs.realpathSync.native` does NOT do this (measured on the Windows runners: the short and the
+ * long spelling of one folder came out different). A name is replaced only by an entry of the same folder with the same file identity (`ino`) that is not itself a short-name-looking name; anything that cannot be read keeps its
+ * spelling. `io` is for tests.
+ */
+export function codexLongNames(p, io = {}) {
+    const readdir = io.readdir ?? ((d) => fs.readdirSync(d));
+    const ino = io.ino ?? ((x) => fs.statSync(x, { bigint: true }).ino);
+    const root = path.parse(p).root;
+    let cur = root;
+    for (const name of p.slice(root.length).split(/[\\/]+/).filter((n) => n !== "")) {
+        let use = name;
+        if (/~[0-9]/.test(name)) {
+            try {
+                const want = ino(path.join(cur, name));
+                if (want !== 0n) {
+                    for (const e of readdir(cur)) {
+                        if (e === name || /~[0-9]/.test(e))
+                            continue;
+                        let id = null;
+                        try {
+                            id = ino(path.join(cur, e));
+                        }
+                        catch { /* unreadable: not this one */ }
+                        if (id === want) {
+                            use = e;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { /* keeps its spelling */ }
+        }
+        cur = path.join(cur, use);
+    }
+    return cur;
+}
 /** S-WIN2d-7b: the .NET tick count (100 ns, UTC) at 1970-01-01, to turn the creation ticks of a process into a Unix time. */
 const DOTNET_EPOCH_TICKS = 621355968000000000n;
 /**
@@ -18843,7 +18880,7 @@ export function createCodexFolderGuard(d) {
     const blockedFile = path.join(d.quarantineRoot, "blocked.json");
     const writeFile = d.writeFile ?? writeFileAtomicSync;
     // S-WIN2d-7b (B8): on Windows a folder is keyed by its real name (the long name, the disk's own spelling), so an 8.3 short name of a blocked folder is blocked too. A folder that cannot be resolved keeps its own spelling.
-    const realpath = d.realpath ?? (process.platform === "win32" ? (p) => fs.realpathSync.native(p) : null);
+    const realpath = d.realpath ?? (process.platform === "win32" ? (p) => codexLongNames(fs.realpathSync.native(p)) : null);
     const folderKeyOf = (f) => {
         if (d.platform === "win32" && realpath) {
             try {
