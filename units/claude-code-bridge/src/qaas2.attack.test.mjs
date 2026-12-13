@@ -474,10 +474,13 @@ D("QAAS3 MED-3: one bridge per state folder", () => {
     await startBridge({ workspace: ws() });
     expect(JSON.parse(fs.readFileSync(path.join(stateDir, "bridge.lock"), "utf8")).pid).toBe(process.pid);
     await bridges.pop().close();
-    // a lock with no start time, older than a minute, whose pid is alive (here: this test's parent, standing for a recycled pid) is stale too
+    // S-WIN2d-7b-2: a lock with no start time and a LIVE pid (here: this test's parent) is never stale, however old (the 60 s rule is gone: on Windows it let a second bridge take a live first bridge's lock); a dead pid with no start is stale
     fs.writeFileSync(path.join(stateDir, "bridge.lock"), JSON.stringify({ pid: process.ppid, start: "" }));
     const old = new Date(Date.now() - 120_000);
     fs.utimesSync(path.join(stateDir, "bridge.lock"), old, old);
+    await expect(createBridge({ port: 0, claudeBin: FAKE, allowedOrigins: [APP], workDir: path.join(dir, "w3"), home, stateDir, workspace: ws() }).start()).rejects.toThrow(/--state-dir/);
+    expect(JSON.parse(fs.readFileSync(path.join(stateDir, "bridge.lock"), "utf8")).pid).toBe(process.ppid);
+    fs.writeFileSync(path.join(stateDir, "bridge.lock"), JSON.stringify({ pid: 2147483000, start: "" }));
     await startBridge({ workspace: ws() });
     expect(JSON.parse(fs.readFileSync(path.join(stateDir, "bridge.lock"), "utf8")).pid).toBe(process.pid);
   });

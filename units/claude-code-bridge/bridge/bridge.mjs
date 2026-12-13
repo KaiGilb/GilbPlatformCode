@@ -18525,7 +18525,7 @@ export function createCodexLeftoverSettler(d) {
     const mergeAlive = (more) => { for (const x of more)
         if (!record.alive.some((y) => sameAlive(x, y)))
             record.alive.push(x); };
-    /** S-WIN2d-7b (B1): true when the file at start exists but cannot be read as a record (empty, cut off, wrong shape). A missing file is not this: it is told by the folder not being in the record. */
+    /** S-WIN2d-7b (B1): true when the file at start exists but cannot be read as a record (empty, cut off, wrong shape). Since 7b-2 it only sets the log line; "lost" is decided per folder in {@link retry}. */
     let recordLost = false;
     /** S-WIN2d-7b: folders (lower case) whose survivors this run ended and cleared from the record: a block that outlives that is not a lost record. */
     const clearedFolders = new Set();
@@ -18614,17 +18614,17 @@ export function createCodexLeftoverSettler(d) {
         },
         /** Called from the folder guard's `before()`, where the turn that is about to start is already counted in `running()`: that one is left out. */
         async retry(folder) {
-            if (empty()) {
-                // S-WIN2d-7b (B1): a folder blocked for leftovers while the record is empty. An empty record that this run made (the folder's survivors were ended) is "none". When the file could not be read at start, or does not
-                // name the folder, the bridge does not know whether the leftovers are gone: "lost" (the folder guard then decides). Callers that pass no folder get the old answer.
-                if (!win || folder === undefined)
+            // S-WIN2d-7b-2 (B1, B7): "lost" is decided per folder, before anything else, and nothing else is done for this call. A folder the record does not name and this run did not clear: the bridge does not know whether its
+            // leftovers are gone (the file was lost, or another writer replaced it), so the folder guard decides ("lost"). A folder this run cleared (its survivors were ended): "none", once. Callers that pass no folder get the old behaviour.
+            if (win && folder !== undefined) {
+                const k = folderKey(folder);
+                if (clearedFolders.delete(k))
                     return "none";
-                if (clearedFolders.delete(folderKey(folder)))
-                    return "none";
-                if (recordLost || !record.folders.some((f) => folderKey(f) === folderKey(folder)))
+                if (!record.folders.some((f) => folderKey(f) === k))
                     return "lost";
-                return "none";
             }
+            if (empty())
+                return "none";
             if (d.running() - 1 > 0)
                 return "skipped";
             let ok = true;
@@ -18904,7 +18904,7 @@ export function createCodexFolderGuard(d) {
     };
     /**
      * S-WIN2d-7b (B2, union): a folder the leftovers record names counts as blocked for leftovers, even when `blocked.json` lost it (deleted, corrupt, or written by another bridge). It is put back with the reason `leftovers` and
-     * the time `since` of the record (now when there is none), and saved. One log line, a count only.
+     * the time NOW (S-WIN2d-7b-2; 7b used the record's `since`, the start of the failed turn): if the record is lost later, every sandbox process older than the re-add then keeps the block (fail closed). Saved. One log line, a count only.
      */
     const unionPending = () => {
         const p = d.pendingFolders?.();
@@ -18914,7 +18914,7 @@ export function createCodexFolderGuard(d) {
         for (const f of p.folders) {
             const k = folderKeyOf(f);
             if (!blockedMap().has(k)) {
-                blockedMap().set(k, `leftovers ${new Date(p.since ?? Date.now()).toISOString()}`);
+                blockedMap().set(k, `leftovers ${new Date(Date.now()).toISOString()}`);
                 added++;
             }
         }
@@ -27904,10 +27904,10 @@ export function createBridge(opts = {}) {
             }
             catch { /* a damaged lock is stale */ }
             const pidOk = typeof owner.pid === "number" && Number.isInteger(owner.pid) && owner.pid !== process.pid;
+            // S-WIN2d-7b-2 (B7 at the root): only a dead pid, or a start time that no longer matches the live process with that pid, makes a lock stale. A lock whose start is still empty and whose pid is alive is NEVER stale (7b and
+            // earlier dropped it after 60 s, which on Windows, where the start was never written, let a second bridge take a live first bridge's lock). The price: a bridge that died before it wrote its start, whose pid another program
+            // now has, makes the next bridge refuse (naming --state-dir) until that program ends or the lock file is deleted. That needs a death within seconds of the start and a pid reuse: rare. Kai-Zen accepts it over two bridges.
             let ownerAlive = pidOk && pidAliveNow(owner.pid);
-            // A lock with no start time that is older than a minute was left by a bridge that died before it could add one: its pid may belong to something else now.
-            if (ownerAlive && owner.start === "" && Date.now() - (fs.statSync(lockFile, { throwIfNoEntry: false })?.mtimeMs ?? 0) > 60_000)
-                ownerAlive = false;
             if (ownerAlive && typeof owner.start === "string" && owner.start !== "") {
                 const rows = await procList(); // only when there is a live owner to tell apart from a recycled pid
                 if (rows !== null && rows.find((r) => r.pid === owner.pid)?.start !== owner.start)
@@ -27922,29 +27922,42 @@ export function createBridge(opts = {}) {
         }
         throw new Error(`could not lock the state folder ${opts.stateDir}`);
     }
-    /** Adds this process's start time to the lock, off the start-up path. */
+    /** The start time this bridge wrote into its own lock ("" until it did). {@link releaseLock} deletes the lock only while the file still holds this pid and this start. */
+    let lockStart = "";
+    /**
+     * Adds this process's start time to the lock, off the start-up path (after the port is open). S-WIN2d-7b-2: on Windows too (7b and earlier skipped it there: "no PowerShell for it", a slow list; the listener is open by now,
+     * so a slow list costs nothing). The start is the one `procList` gives, the same list and the same format that {@link takeLock} compares with, so the writer and the check agree by construction.
+     */
     function recordLockStart() {
-        if (!lockFile || !lockHeld || platform === "win32")
-            return; // Windows: no PowerShell for it; the pid alone holds the lock (a lock with no start time goes stale after a minute)
+        if (!lockFile || !lockHeld)
+            return;
         void procList().then((rows) => {
             const mine = rows?.find((r) => r.pid === process.pid)?.start;
-            if (mine && lockHeld) {
-                try {
-                    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, start: mine }), { mode: 0o600 });
-                }
-                catch { /* the pid alone still holds the lock */ }
+            if (!mine || !lockHeld)
+                return;
+            try {
+                const now = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+                if (now.pid !== process.pid || now.start !== "")
+                    return; // not our lock any more: left alone
+                if (writeFileAtomicSync(lockFile, JSON.stringify({ pid: process.pid, start: mine })))
+                    lockStart = mine;
             }
+            catch { /* the pid alone still holds the lock */ }
         }, () => { });
     }
     const releaseLock = () => {
         if (lockHeld && lockFile) {
             HELD_LOCKS.delete(lockFile);
+            // Only our own lock: the file must still hold this pid and this start (a lock another bridge took is never removed; a lock we cannot read is left).
             try {
-                fs.rmSync(lockFile, { force: true });
+                const now = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+                if (now.pid === process.pid && (typeof now.start === "string" ? now.start : "") === lockStart)
+                    fs.rmSync(lockFile, { force: true });
             }
-            catch { /* stale: the next start replaces it */ }
+            catch { /* gone, or not ours to judge: the next start replaces a stale one */ }
         }
         lockHeld = false;
+        lockStart = "";
     };
     /**
      * A stopped code turn still saves its changes (its handler runs the git save after the child is gone), and each git of that save runs with the

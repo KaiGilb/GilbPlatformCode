@@ -58,6 +58,7 @@ import {
   resetCodexSelfTestCache,
   scanCodexFolder,
   writeFileAtomicSync,
+  listProcs,
   resolveThroughLinks,
 } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
@@ -1937,6 +1938,112 @@ describe("S-WIN2d-7b", () => {
       expect(st.listCalls).toBe(0);
       expect(exists(path.join(root, "leftovers.json"))).toBe(false);
     } finally { await removeTestDir(d); }
+  });
+
+  it("R11: the record holds Z; X is blocked for leftovers and not in it: an ask in X answers lost, Z's survivor is not ended by it; an old process keeps X blocked, none opens it", async () => {
+    const { d, folder, root } = setup("r11");
+    const other = path.join(d, "projz"); put(path.join(other, "z.txt"));
+    try {
+      const st = { endCalls: 0, list: async () => ({ ok: true, alive: [] }) };
+      st.stillAlive = () => { st.endCalls++; return [SURVIVOR]; };
+      const { guard, settler } = rig(root, d, st);
+      await settler.settle(other, 1000); // Z: blocked, in the record with a survivor
+      guard.block(folder, "leftovers"); // X: blocked for leftovers, not in the record
+      const at = Date.parse(JSON.parse(fs.readFileSync(path.join(root, "blocked.json"), "utf8"))[keyOf(folder)].split(" ")[1]);
+      expect(await settler.retry(folder)).toBe("lost");
+      expect(st.endCalls).toBe(0);
+      st.list = async () => ({ ok: true, alive: [{ pid: 1, created: ticksOf(at - 5000) }] });
+      expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
+      expect(guard.blocked(folder)).toBe(true);
+      expect(st.endCalls).toBe(0); // Z's survivor was not touched by X's ask
+      st.list = async () => ({ ok: true, alive: [{ pid: 2, created: ticksOf(at + 60_000) }] });
+      expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+      expect(st.endCalls).toBe(0);
+      expect(settler.pending()).toBe(1); // Z is still in the record
+    } finally { await removeTestDir(d); }
+  });
+
+  it("R12: the union puts a folder back with the block time now; if the record is then lost, a process created between the record's since and now keeps the block", async () => {
+    const { d, folder, root } = setup("r12");
+    try {
+      const since = Date.now() - 600_000;
+      const first = rig(root, d, { list: async () => ({ ok: true, alive: [] }), named: false });
+      await first.settler.settle(folder, since); // the list failed: no named survivor, the record keeps `since`
+      expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8")).since).toBe(since);
+      fs.rmSync(path.join(root, "blocked.json")); // blocked.json lost, the record is intact
+      const t0 = Date.now();
+      const st2 = { list: async () => ({ ok: true, alive: [] }), named: false, logs: [] };
+      const second = rig(root, d, st2);
+      expect(bare(await second.guard.before(folder, baseOf(d, folder))).error).toBe(CODEX_LEFTOVERS_STILL_MSG); // the intact record: its ending fails
+      const reAdded = Date.parse(JSON.parse(fs.readFileSync(path.join(root, "blocked.json"), "utf8"))[keyOf(folder)].split(" ")[1]);
+      expect(reAdded).toBeGreaterThanOrEqual(t0 - 1000); // now, not `since`
+      fs.rmSync(path.join(root, "leftovers.json")); // and now the record is lost too
+      const st3 = { list: async () => ({ ok: true, alive: [{ pid: 3, created: ticksOf(since + 10_000) }] }), logs: [] };
+      const third = rig(root, d, st3);
+      expect(bare(await third.guard.before(folder, baseOf(d, folder))).error).toBe(CODEX_LEFTOVERS_STILL_MSG); // created after `since`, before the re-add: old
+      expect(third.guard.blocked(folder)).toBe(true);
+    } finally { await removeTestDir(d); }
+  });
+
+  /** A bridge with a state folder; `procList` is injected, so the start it writes is known. */
+  const lockRig = (d, extra = {}) => createBridge({ port: 0, claudeBin: FAKE_CLAUDE, codexBin: FAKE_CODEX, allowedOrigins: [APP], workDir: path.join(d, "work" + Math.random().toString(36).slice(2, 6)), home: d, stateDir: path.join(d, "state"), log: () => {}, ...extra });
+  const lockOf = (d) => JSON.parse(fs.readFileSync(path.join(d, "state", "bridge.lock"), "utf8"));
+  const until = async (f, ms = 20000) => { const end = Date.now() + ms; while (Date.now() < end) { if (f()) return true; await delay(25); } return false; };
+  const startOf = (d) => { try { return lockOf(d).start; } catch { return null; } };
+
+  it("L1: a lock with an empty start and a live pid is never stale (also after 60 s); a second bridge refuses and names --state-dir, the lock is left", async () => {
+    const d = tmpDir("l1"); let b2;
+    try {
+      fs.mkdirSync(path.join(d, "state"), { recursive: true, mode: 0o700 });
+      const lock = path.join(d, "state", "bridge.lock");
+      fs.writeFileSync(lock, JSON.stringify({ pid: process.ppid, start: "" }));
+      const old = new Date(Date.now() - 3_600_000); fs.utimesSync(lock, old, old);
+      b2 = lockRig(d);
+      await expect(b2.start()).rejects.toThrow(/--state-dir/);
+      expect(lockOf(d)).toEqual({ pid: process.ppid, start: "" });
+    } finally { await b2?.close().catch(() => {}); await removeTestDir(d); }
+  });
+
+  it("L2: a lock with a dead pid is stale (empty start, or a start); the bridge takes it, writes its start, and removes its lock on close", async () => {
+    for (const start of ["", "x"]) {
+      const d = tmpDir("l2"); let b;
+      try {
+        fs.mkdirSync(path.join(d, "state"), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(path.join(d, "state", "bridge.lock"), JSON.stringify({ pid: 2147483000, start }));
+        b = lockRig(d, { procList: async () => [{ pid: process.pid, ppid: 1, start: "S-MINE" }] });
+        await b.start();
+        expect(lockOf(d).pid).toBe(process.pid);
+        expect(await until(() => startOf(d) === "S-MINE")).toBe(true); // the start is written after the port is open, with the list's own format
+        await b.close(); b = undefined;
+        expect(exists(path.join(d, "state", "bridge.lock"))).toBe(false);
+      } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
+    }
+  });
+
+  it("L3: releaseLock leaves the file when it does not hold this bridge's pid and start (another bridge's lock, or a changed start)", async () => {
+    for (const other of [{ pid: 2147483001, start: "THEIRS" }, { pid: process.pid, start: "NOT-MINE" }, { pid: process.pid, start: "" }]) {
+      const d = tmpDir("l3"); let b;
+      try {
+        b = lockRig(d, { procList: async () => [{ pid: process.pid, ppid: 1, start: "S-MINE" }] });
+        await b.start();
+        expect(await until(() => startOf(d) === "S-MINE")).toBe(true);
+        fs.writeFileSync(path.join(d, "state", "bridge.lock"), JSON.stringify(other)); // someone else's lock now
+        await b.close(); b = undefined;
+        expect(lockOf(d)).toEqual(other);
+      } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
+    }
+  });
+
+  (WIN ? it : it.skip)("L4 (Windows): after start the lock holds a non-empty start in the same format as the process list (real PowerShell)", async () => {
+    const d = tmpDir("l4"); let b;
+    try {
+      b = lockRig(d);
+      await b.start();
+      expect(await until(() => !!startOf(d), 90000)).toBe(true);
+      const mine = (await listProcs("win32"))?.find((r) => r.pid === process.pid)?.start;
+      expect(startOf(d)).toBe(mine);
+      expect(startOf(d)).not.toBe("");
+    } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
   });
 
   it("R9a: a folder is keyed by its real name on Windows (injected realpath): the short name of a blocked folder is blocked, and any spelling of the case", async () => {
