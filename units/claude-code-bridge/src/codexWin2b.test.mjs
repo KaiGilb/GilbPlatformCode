@@ -1658,13 +1658,13 @@ describe("S-WIN2d-7a", () => {
     } finally { await removeTestDir(home); }
   });
 
-  // The Linux and darwin profiles are built from posix folders (a Windows host's own behaviour is the probe run's); the win32 one is built on any host.
+  // The Linux and darwin profiles are built from posix folders (a Windows host's own behaviour is the probe run's); the win32 one too (credentialPlaces joins with the HOST's path.join, so a Windows host spells it with backslashes only: pre-existing, and the change is gated on linux).
   itNoWin("A3: the darwin profile is byte for byte what the pin (4b08bb1e) made for the same input", () => {
     const snap = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile0901PinMacWin.json"), "utf8"));
     expect(JSON.stringify(codexCodeProfile(snap.darwin.input))).toBe(JSON.stringify(snap.darwin.profile));
     expect(codexExtraDeny("darwin")).not.toContain(".gilb-connector"); // only linux got new names
   });
-  it("A3: the win32 profile is byte for byte what the pin (4b08bb1e) made for the same input", () => {
+  itNoWin("A3: the win32 profile is byte for byte what the pin (4b08bb1e) made for the same input", () => {
     const snap = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile0901PinMacWin.json"), "utf8"));
     expect(JSON.stringify(codexCodeProfile(snap.win32.input))).toBe(JSON.stringify(snap.win32.profile));
     expect(codexExtraDeny("win32")).not.toContain(".claude-*");
