@@ -9165,6 +9165,8 @@ export const CLAUDE_STD_SENTENCE = "When the person asks what a term or method o
 export const CLAUDE_CHECK_SENTENCE = "Before you send your answer, read the rules your standards give for how to write it (how to ask a question, the parts of a message, how to end and sign it) if you have not read them in this turn, check your answer against them rule by rule, and fix every line that breaks one.";
 /** CB10a (test only): the text of the RuleSet GilbPlatform.FollowRules as written on 2026-12-13 (jackfruit, read back with no key), which --claude-instructions=rules puts on every Claude agent turn, the way the platform's loader will. */
 export const CLAUDE_FOLLOWRULES_TEXT = "GilbPlatform.FollowRules (rules for every agent, on every turn):\n1. GilbPlatform.FollowRules.ReadFirst: When a step hands off to a standard, read that standard with the GilbPlatform tools before you act on that step, and follow it over your own habits. Before you write a question to a person, read the rules your standards give for a question, and write it as they say.\n2. GilbPlatform.FollowRules.HandOffFirst: When an agent fits the request, hand off to it at once, before you read its standards yourself.\n3. GilbPlatform.FollowRules.Relay: When a hand-off returns, give its answer to the person word for word and in its own form. Do not reformat, shorten or summarise it, except: leave out any option it added for a free answer, and ask its questions in the question form your standards give. Add at most one line of your own, only if the person needs it, and put it before the answer. Sign as GilbPlatform.SignOff.Name says.\n4. GilbPlatform.FollowRules.FillTemplate: Fill in every field that the template or rule your steps name lists for what you write. Leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line: keep its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate; do not leave it empty. Before you answer, check your draft against that template or rule, field by field: each field holds only what the rule says, in the form it gives. Fix what does not match. Mark each part you estimated as an assumption. End by asking the person about those parts, as your standards allow.\n5. GilbPlatform.FollowRules.Terms: When the person asks what a term or method of your standards means or how it works (for example Value, Scale, Status, Tolerable, Goal, Meter, VKT, VDT or Stakeholder), and no agent fits, find the standard that defines it with find_standard. Read it with read_record. Answer from that standard over what you know yourself.";
+/** CB10c (test only): CLAUDE_FOLLOWRULES_TEXT plus the text of each standard its rules hand off to, one level deep (way H1); --claude-instructions=rulesfull. */
+export const CLAUDE_FOLLOWRULES_FULL_TEXT = "GilbPlatform.FollowRules (rules for every agent, on every turn):\n1. GilbPlatform.FollowRules.ReadFirst: When a step hands off to a standard, read that standard with the GilbPlatform tools before you act on that step, and follow it over your own habits. Before you write a question to a person, read the rules your standards give for a question, and write it as they say.\n2. GilbPlatform.FollowRules.HandOffFirst: When an agent fits the request, hand off to it at once, before you read its standards yourself.\n3. GilbPlatform.FollowRules.Relay: When a hand-off returns, give its answer to the person word for word and in its own form. Do not reformat, shorten or summarise it, except: leave out any option it added for a free answer, and ask its questions in the question form your standards give. Add at most one line of your own, only if the person needs it, and put it before the answer. Sign as GilbPlatform.SignOff.Name says.\n4. GilbPlatform.FollowRules.FillTemplate: Fill in every field that the template or rule your steps name lists for what you write. Leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line: keep its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate; do not leave it empty. Before you answer, check your draft against that template or rule, field by field: each field holds only what the rule says, in the form it gives. Fix what does not match. Mark each part you estimated as an assumption. End by asking the person about those parts, as your standards allow.\n5. GilbPlatform.FollowRules.Terms: When the person asks what a term or method of your standards means or how it works (for example Value, Scale, Status, Tolerable, Goal, Meter, VKT, VDT or Stakeholder), and no agent fits, find the standard that defines it with find_standard. Read it with read_record. Answer from that standard over what you know yourself.\n\nWhat these rules hand off to:\nGilbPlatform.SignOff.Name (from rule 3): End the message with the tag of the agent standard you run, alone on the last line. Never its title, and never the tag of this sign-off. No brackets. No punctuation after the name. Sign only a tag you loaded, or one a hand-off gave back to you. If you loaded no standard, the last line is [No agent — GilbPlatform assistant]. If another agent did the work through a hand-off, put the tag its answer ends with alone on the line above yours: first the specialist, then the agent the person is talking to. Nothing stands between the two tags (GilbPlatform.FollowRules.Relay). Example of the last lines of a right ending: \"Agent.Outcome.Product\", then \"Kai-Zen\".";
 /** Appended to the page's system text. Sub-agents cannot be switched off in Codex 0.167.2, so the model is told to hand off instead. */
 export const CODEX_CHAT_SENTENCE = `Use only the gilb tools. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. ${STANDARDS_CLAUSE}`;
 /** A Codex code turn is told this instead of CODEX_CHAT_SENTENCE: the shell is on (it writes files through it), the folder is the only reach. Still no other agents of its own. */
@@ -9174,16 +9176,17 @@ export const CODEX_MAIN_HANDOFF_SENTENCE = "When an agent fits the request, hand
 /** E7: the last sentence of a Codex NESTED hand-off turn only (a turn with a parent, started by run_named_role or ask_agent_concept; not a main turn, the coder helper or the web hop): fill in every field, mark estimates, ask about them. */
 export const CODEX_AGENT_DEPTH_SENTENCE = "Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.";
 /** CB1b (test only): what `--claude-instructions` asks for. `page` (or no flag) is all false: Claude's arguments are the ones of every release. */
-export type ClaudeInstr = { sign: boolean; codex: boolean; append: boolean; std: boolean; check: boolean; rules: boolean };
-/** `page`/absent: all false. A comma list of sign, codex, append, std, check, rules: those true. Anything else (including an empty value or `page` inside a list): null. */
+export type ClaudeInstr = { sign: boolean; codex: boolean; append: boolean; std: boolean; check: boolean; rules: boolean; rulesfull: boolean };
+/** `page`/absent: all false. A comma list of sign, codex, append, std, check, rules, rulesfull (not rules and rulesfull together): those true. Anything else (including an empty value or `page` inside a list): null. */
 export function parseClaudeInstructions(v: string | undefined): ClaudeInstr | null {
-  const none: ClaudeInstr = { sign: false, codex: false, append: false, std: false, check: false, rules: false };
+  const none: ClaudeInstr = { sign: false, codex: false, append: false, std: false, check: false, rules: false, rulesfull: false };
   if (v === undefined || v === "page") return none;
   const out: ClaudeInstr = { ...none };
   for (const part of v.split(",")) {
-    if (part !== "sign" && part !== "codex" && part !== "append" && part !== "std" && part !== "check" && part !== "rules") return null;
+    if (part !== "sign" && part !== "codex" && part !== "append" && part !== "std" && part !== "check" && part !== "rules" && part !== "rulesfull") return null;
     out[part] = true;
   }
+  if (out.rules && out.rulesfull) return null;
   return out;
 }
 /**
@@ -9201,6 +9204,7 @@ export function claudeAgentSystem(system: string, ci: ClaudeInstr, mainTurn: boo
   if (mainTurn && ci.std) { add = add ? `${add} ${CLAUDE_STD_SENTENCE}` : CLAUDE_STD_SENTENCE; kind += "+std"; }
   if (ci.check) { add = add ? `${add} ${CLAUDE_CHECK_SENTENCE}` : CLAUDE_CHECK_SENTENCE; kind += "+check"; }
   if (ci.rules) { add = add ? `${add}\n\n${CLAUDE_FOLLOWRULES_TEXT}` : CLAUDE_FOLLOWRULES_TEXT; kind += "+rules"; }
+  if (ci.rulesfull) { add = add ? `${add}\n\n${CLAUDE_FOLLOWRULES_FULL_TEXT}` : CLAUDE_FOLLOWRULES_FULL_TEXT; kind += "+rulesfull"; }
   return { system: add ? `${system}\n\n${add}` : system, append: ci.append, tag: `${ci.append ? "claude-append" : "claude-system"}${kind}` };
 }
 /** Efforts a Codex turn may name. Claude's list is separate and does not include `ultra`. */
@@ -11110,7 +11114,7 @@ export interface BridgeOptions {
    * (`baseInstructions`, E3). The coder/other helper threads and the web hop are the same in both. Command line: `--codex-instructions=developer|base`.
    */
   codexInstructions?: "developer" | "base" | undefined;
-  /** CB1b, test only: what a Claude agent turn's system text gets. `page` (default), or a comma list of `sign`, `codex`, `append`, `std`, `check`, `rules`. Command line: `--claude-instructions=<list>`. */
+  /** CB1b, test only: what a Claude agent turn's system text gets. `page` (default), or a comma list of `sign`, `codex`, `append`, `std`, `check`, `rules`, `rulesfull`. Command line: `--claude-instructions=<list>`. */
   claudeInstructions?: string | undefined;
   /** `--diag`: one `diag turn-start` and one `diag turn-end` log line for every turn (ids, counts and tool names only; never an argument, a result or a prompt). Default off. */
   diag?: boolean | undefined;
@@ -12033,7 +12037,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** E3 switch: `base` sends a Codex agent turn's system text as baseInstructions, the default `developer` as developerInstructions (the way before E3). */
   const codexBase = opts.codexInstructions === "base";
   /** CB1b (test only): `--claude-instructions`. An unreadable value is the same as `page` here (main() refuses it before the bridge is made). */
-  const claudeInstr: ClaudeInstr = parseClaudeInstructions(opts.claudeInstructions) ?? { sign: false, codex: false, append: false, std: false, check: false, rules: false };
+  const claudeInstr: ClaudeInstr = parseClaudeInstructions(opts.claudeInstructions) ?? { sign: false, codex: false, append: false, std: false, check: false, rules: false, rulesfull: false };
   const claudeSys = (turn: Turn) => claudeAgentSystem(turn.system, claudeInstr, !turn.parent && !turn.web, !!turn.parent && !turn.web);
   const diagOn = opts.diag === true;
   /** `--diag`: the one start line of a turn. What the model is told and offered, in lengths, a head of 80 characters and tool names; never a prompt, an argument or a result. */
@@ -18040,7 +18044,7 @@ export function parseCli(argv: string[]) {
     noWeb: argv.includes("--no-web"),
     /** `--codex-instructions=developer|base` (or with a space): the first value given, "" when the flag has no value, undefined when absent. main() refuses anything but developer or base. */
     codexInstructions: ((all) => all[0])(valAll("--codex-instructions")),
-    /** CB1b, test only: `--claude-instructions=<list>`: the first value given, "" when the flag has no value, undefined when absent. main() refuses anything but page or a list of sign, codex, append, std, check, rules. */
+    /** CB1b, test only: `--claude-instructions=<list>`: the first value given, "" when the flag has no value, undefined when absent. main() refuses anything but page or a list of sign, codex, append, std, check, rules, rulesfull. */
     claudeInstructions: ((all) => all[0])(valAll("--claude-instructions")),
     /** `--diag`: a start line and an end line in the log for every turn. */
     diag: argv.includes("--diag"),
@@ -19078,7 +19082,7 @@ async function main() {
   }
   const cli = parseCli(argv);
   if (cli.mode === "help") {
-    console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--claude-instructions page|sign,codex,append,std,check,rules (test only)] [--diag [--diag-dump DIR]] [--access folder]
+    console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--claude-instructions page|sign,codex,append,std,check,rules,rulesfull (test only)] [--diag [--diag-dump DIR]] [--access folder]
        node bridge.mjs --install | --uninstall | --status | --code | --unpair-all | --access-reset   (${process.platform === "win32" ? "Windows: starts at login with no window, through a per-user Run entry" : "macOS: an always-on LaunchAgent"}; add --label L to use another label)
        node bridge.mjs --selftest   prints the build number and exits (the app's update uses it to check a new file)
        node bridge.mjs --rollback   puts the previous bridge file (kept as <file>.prev by an update) back; restart the bridge after it
@@ -19099,7 +19103,7 @@ async function main() {
     process.exit(2);
   }
   if (cli.claudeInstructions !== undefined && parseClaudeInstructions(cli.claudeInstructions) === null) {
-    console.error("--claude-instructions must be page, or a comma list of sign, codex, append, std, check and rules.");
+    console.error("--claude-instructions must be page, or a comma list of sign, codex, append, std, check, rules and rulesfull; use rules or rulesfull, not both.");
     process.exit(2);
   }
   if (cli.diagDump !== undefined) {

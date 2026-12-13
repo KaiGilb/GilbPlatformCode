@@ -3421,7 +3421,7 @@ describe("Codex code turns (step 3c)", () => {
 
   itNoWin("CB1b: a Codex turn's instructions are the same under every --claude-instructions value", async () => {
     const seen = [];
-    for (const v of [undefined, "page", "sign", "codex", "append", "append,codex", "sign,codex", "std", "codex,std", "sign,std", "append,codex,std", "check", "codex,std,check", "append,codex,std,check", "sign,check", "rules", "codex,std,rules", "append,rules"]) {
+    for (const v of [undefined, "page", "sign", "codex", "append", "append,codex", "sign,codex", "std", "codex,std", "sign,std", "append,codex,std", "check", "codex,std,check", "append,codex,std,check", "sign,check", "rules", "codex,std,rules", "append,rules", "rulesfull", "codex,std,rulesfull", "append,rulesfull"]) {
       await startBridge({ opts: { ...(v === undefined ? {} : { claudeInstructions: v }) } });
       await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
       const { parent, call } = await parentAsking("run_named_role");
