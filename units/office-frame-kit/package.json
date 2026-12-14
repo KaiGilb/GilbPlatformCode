@@ -1,0 +1,33 @@
+{
+  "name": "@kaigilb/gilbplatformcode-office-frame-kit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The shared base of the sealed-frame Office viewers: the host contract, a resolver that lets the viewer fetch only the files it was handed (Worker, XHR, WebSocket and EventSource refused), a zip pre-pass that caps what a document may unpack, and the scrolling frame that Word and PowerPoint share.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./host": "./src/host.ts",
+    "./shim": "./src/shim.ts",
+    "./resolver": "./src/resolver.ts",
+    "./prepass": "./src/prepass.ts",
+    "./scrollFrame": "./src/scrollFrame.ts",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "fflate": "0.8.4",
+    "typescript": "^5.9.2",
+    "vitest": "^2.1.9"
+  },
+  "peerDependencies": {
+    "fflate": "^0.8.4"
+  }
+}
