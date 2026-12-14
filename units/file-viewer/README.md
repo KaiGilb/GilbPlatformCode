@@ -55,17 +55,20 @@ export default defineConfig({
         word: frame("word-frame", "word.ts"),
         excel: frame("excel-frame", "excel.ts"),
         powerpoint: frame("powerpoint-frame", "powerpoint.ts"),
-        markdown: frame("markdown-frame", "markdown.ts"), // arriving: the Markdown frame unit
-        pdf: frame("pdf-frame", "pdf.ts"), // arriving: the PDF frame unit
-        svg: frame("svg-frame", "svg.ts"), // arriving: the SVG frame unit
+        markdown: frame("markdown-frame", "markdown.ts"),
+        pdf: frame("pdf-frame", "pdf.ts"),
+        svg: frame("svg-frame", "svg.ts"),
       },
-      workers: { svg: frame("svg-frame", "svg.worker.ts") },
+      workers: {
+        markdown: frame("markdown-frame", "markdown.worker.ts"),
+        svg: frame("svg-frame", "svg.worker.ts"),
+      },
     }),
   ],
 });
 ```
 
-`word-frame`, `excel-frame` and `powerpoint-frame` are on main; `markdown-frame`, `pdf-frame` and `svg-frame` arrive in a later batch, and their names are the planned ones. A viewer you leave out has no entry in the module: the viewer for that kind fails with the frame's own line ("The app can't show this file.") and Download still works. Add the module's declaration (`virtual-fileview-frames.d.ts` in `sealed-frame/src`) to your `vite-env.d.ts`. `fileview-frames-plugin`'s README has the plugin's other options and its licence notes.
+All six frame units are in this library. Keep `entries` and `workers` together: when `workers` is given, a viewer whose worker is not named in it has no worker (Markdown and SVG each need theirs). A viewer you leave out has no entry in the module: the viewer for that kind fails with the frame's own line ("The app can't show this file.") and Download still works. Add the module's declaration (`virtual-fileview-frames.d.ts` in `sealed-frame/src`) to your `vite-env.d.ts`. `fileview-frames-plugin`'s README has the plugin's other options and its licence notes.
 
 ### Styling
 
