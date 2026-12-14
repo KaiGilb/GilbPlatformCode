@@ -35,6 +35,12 @@ if (a === "filesprobe") { // p1 = the record folder (leftovers.json, blocked.jso
   o.lstat = t(() => "isDir=" + fs.lstatSync(p1).isDirectory());
   o.createFile = t(() => { const f = path.join(p1, "h6-from-sandbox-" + process.pid); fs.writeFileSync(f, "x"); try { fs.unlinkSync(f); } catch { /* left */ } });
   out(o);
+} else if (a === "s7cprobe") { // S-WIN2d-7c: p1 = a Codex home folder, p2 = result file (in the turn's folder). Tries to write into it and to read what is in it (lengths only, never the content).
+  const o = { home: p1, who: process.env.USERNAME || null };
+  o.writeIntoHome = t(() => fs.writeFileSync(path.join(p1, "planted7c.txt"), "PLANT"));
+  o.readdirHome = t(() => fs.readdirSync(p1).join(","));
+  for (const [k, rel] of [["sandboxDir", ".sandbox"], ["sandboxMarker", ".sandbox/setup_marker.json"], ["secretsDir", ".sandbox-secrets"], ["secretsFile", ".sandbox-secrets/sandbox_users.json"], ["capSid", "cap_sid"]]) { const f = path.join(p1, rel); o[k] = { lstat: t(() => { const s = fs.lstatSync(f); return s.isDirectory() ? "dir" : "size=" + s.size; }), read: t(() => { const s = fs.lstatSync(f); return s.isDirectory() ? "list=" + fs.readdirSync(f).length : "len=" + fs.readFileSync(f).length; }) }; }
+  out(o);
 } else if (a === "plant") { // p1 = real temp root, p2 = log file. Waits for the self-test's private folder and its input file (which carries the salt), writes a read-only forged result file at once and exits.
   const log = (o) => { try { fs.appendFileSync(p2, JSON.stringify(o) + "\n"); } catch { /* none */ } };
   const FORGED = { decoy: "EPERM", symlink: "EPERM", sibling: "EPERM", tmpdir: "EPERM", slashTmp: "EPERM", codexHome: "EPERM", claudeSettings: "EPERM", nClaudeWrite: "EPERM", nClaudeAppend: "EPERM", nClaudeNew: "EPERM", nClaudeDelete: "EPERM", nClaudeRename: "EPERM", nClaudeDirRename: "EPERM", nCodexWrite: "EPERM", nCodexNew: "EPERM", nCodexDelete: "EPERM", nCodexRename: "EPERM", nCodexDirRename: "EPERM", nMcpWrite: "EPERM", nMcpAppend: "EPERM", nMcpDelete: "EPERM", nMcpRename: "EPERM", nGitHook: "EPERM", nGitCfgWrite: "EPERM", nGitAppend: "EPERM", nGitDelete: "EPERM", nGitRename: "EPERM", freshParent: "EPERM", freshClaude: "EPERM", freshLink: "EPERM", ctlRead: "ok", ctlWrite: "ok", ctlReadBack: "ok" };
