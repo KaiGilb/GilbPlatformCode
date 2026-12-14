@@ -46,11 +46,11 @@ function filesUnder(dir, from = dir) {
 }
 
 /** Throws one clear line per shipped file that no npm row and no "bundled inside" row accounts for (a part cannot ship without its licence on the page). */
-export function checkShippedFiles({ root, outDir, list, originals }) {
+export function checkShippedFiles({ root, outDir, list, originals, ownGenerated = [] }) {
   const packageNames = new Set(list.map((p) => p.name));
-  const bad = uncoveredFiles({ files: filesUnder(outDir), originals, packageNames, rows: vendoredEntries(root), root, packageOf: packageNameOf });
+  const bad = uncoveredFiles({ files: filesUnder(outDir), originals, packageNames, rows: vendoredEntries(root), root, packageOf: packageNameOf, ownGenerated });
   if (bad.length === 0) return;
-  const lines = bad.map((f) => `licences: ${f} ships in dist/ but no licence row accounts for it. Add the npm package it comes from to the build, or a row for it in scripts/licences-bundled.mjs (name, licence, text file, covers).`);
+  const lines = bad.map((f) => `licences: ${f} ships in dist/ but no licence row accounts for it. Add the npm package it comes from to the build, or name it in the plugin's \`ownGenerated\` option if your build makes it.`);
   throw new Error(`\n${lines.join("\n")}\n`);
 }
 
@@ -88,8 +88,8 @@ function serveLicences(env, req, res, next) {
 }
 
 export function licencesPlugin(options = {}) {
-  const { firstParty = FIRST_PARTY } = options;
-  const env = { root: process.cwd(), base: "/", outDir: "", build: false, test: false, list: [], originals: new Map(), firstParty };
+  const { firstParty = FIRST_PARTY, ownGenerated = [] } = options;
+  const env = { root: process.cwd(), base: "/", outDir: "", build: false, test: false, list: [], originals: new Map(), firstParty, ownGenerated };
   return {
     name: "licences",
     config(_c, e) {
@@ -108,7 +108,7 @@ export function licencesPlugin(options = {}) {
     writeBundle() {
       if (env.build && !env.test) {
         try {
-          checkShippedFiles({ root: env.root, outDir: env.outDir, list: env.list, originals: env.originals });
+          checkShippedFiles({ root: env.root, outDir: env.outDir, list: env.list, originals: env.originals, ownGenerated: env.ownGenerated });
         } catch (e) {
           console.error(e.message);
           throw e;

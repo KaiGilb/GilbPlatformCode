@@ -6,8 +6,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fileviewFrames } from "@kaigilb/gilbplatformcode-fileview-frames-plugin";
 import { addPackage, buildApp, makeAppRoot, setEntry, unitDir } from "../test/appRoot.mjs";
 import * as entry from "./index.mjs";
+import { OWN_GENERATED, uncoveredFiles } from "./licences-bundled.mjs";
 import { ALLOWED, collectPackages, FIRST_PARTY, licenceAllowed, MPL_ONLY, noteBrowserFiles, notedFiles } from "./licences-collect.mjs";
-import { browserPackages, licencesPlugin } from "./vite-plugin-licences.mjs";
+import { browserPackages, checkShippedFiles, licencesPlugin } from "./vite-plugin-licences.mjs";
 
 // The source app's regex for its own packages (the value the app passes as `firstParty`).
 const APP_FIRST_PARTY = /^(@kaigilb\/gilbplatformcode-|gilb-(stakeholders|stakeholders-ui|signin|photo)$)/;
@@ -87,6 +88,63 @@ describe("the allow-lists are the source app's, unchanged", () => {
     expect(licenceAllowed("MPL-2.0", "LibreOffice preset shapes")).toBe(true);
     expect(licenceAllowed("MPL-2.0", "resvg")).toBe(false);
     expect(licenceAllowed("MPL-2.0", "")).toBe(false);
+  });
+});
+
+describe("ownGenerated: the host's own build files", () => {
+  const APP_OWN = [/^dist-manifest\.json$/, /^claude-code-bridge\.json$/];
+  const dist = (...files) => {
+    const out = path.join(root, "dist-own");
+    rmSync(out, { recursive: true, force: true });
+    mkdirSync(path.join(out, "assets"), { recursive: true });
+    for (const f of files) writeFileSync(path.join(out, f), "x");
+    return out;
+  };
+  const check = (outDir, ownGenerated) => checkShippedFiles({ root, outDir, list: [], originals: new Map(), ...(ownGenerated ? { ownGenerated } : {}) });
+  it("the default list holds only the general and plugin-made patterns, in order", () => {
+    expect(OWN_GENERATED.map(String)).toEqual([String(/^assets\/fileview-[a-z]+-LICENSE\.txt$/), String(/^assets\/fileview-[a-z]+-lazy-[0-9a-f]{10}\.json$/), String(/^(?:version|licences)\.json$/), String(/^manifest\.webmanifest$/)]);
+  });
+  it("without the option a dist with claude-code-bridge.json or dist-manifest.json fails the check, naming the option", () => {
+    expect(() => check(dist("claude-code-bridge.json"))).toThrow(/licences: claude-code-bridge\.json ships in dist\/ but no licence row accounts for it\. Add the npm package it comes from to the build, or name it in the plugin's `ownGenerated` option if your build makes it\./);
+    expect(() => check(dist("dist-manifest.json"))).toThrow(/dist-manifest\.json ships/);
+  });
+  it("with the app's two patterns the app's old behaviour is exact", () => {
+    expect(() => check(dist("claude-code-bridge.json", "dist-manifest.json", "version.json", "licences.json", "manifest.webmanifest"), APP_OWN)).not.toThrow();
+    expect(() => check(dist("other.json"), APP_OWN)).toThrow(/other\.json ships/);
+  });
+  it("a consumer's pattern passes its file, and only its file", () => {
+    expect(() => check(dist("acme-build.json"), [/^acme-build\.json$/])).not.toThrow();
+    expect(() => check(dist("acme-build.json", "x.json"), [/^acme-build\.json$/])).toThrow(/x\.json ships/);
+  });
+  it("the option adds to the plugin's own list, never replaces it", () => {
+    const files = ["assets/fileview-pdf-LICENSE.txt", "assets/fileview-pdf-lazy-0123456789.json", "version.json", "licences.json", "manifest.webmanifest"];
+    expect(() => check(dist(...files))).not.toThrow();
+    expect(() => check(dist(...files), [/^acme-build\.json$/])).not.toThrow();
+    expect(uncoveredFiles({ files: ["a.json"], originals: new Map(), packageNames: new Set(), rows: [], root, packageOf: () => null, ownGenerated: [/^a\.json$/] })).toEqual([]);
+  });
+  it("licencesPlugin({ ownGenerated }) hands it to the build check", () => {
+    const saved = process.env.VITEST;
+    delete process.env.VITEST;
+    try {
+      const run = (options) => {
+        const out = dist("claude-code-bridge.json");
+        const p = licencesPlugin(options);
+        p.config({}, { command: "build" });
+        p.configResolved({ root, base: "/", build: { outDir: out } });
+        p.writeBundle();
+      };
+      const quiet = console.error;
+      console.error = () => {};
+      try {
+        expect(() => run()).toThrow(/claude-code-bridge\.json ships/);
+        expect(() => run({ ownGenerated: [] })).toThrow(/claude-code-bridge\.json ships/);
+      } finally {
+        console.error = quiet;
+      }
+      expect(() => run({ ownGenerated: APP_OWN })).not.toThrow();
+    } finally {
+      if (saved !== undefined) process.env.VITEST = saved;
+    }
   });
 });
 

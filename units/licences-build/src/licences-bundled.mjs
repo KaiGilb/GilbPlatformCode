@@ -101,9 +101,7 @@ export const OWN_GENERATED = [
   /^assets\/fileview-[a-z]+-LICENSE\.txt$/,
   /^assets\/fileview-[a-z]+-lazy-[0-9a-f]{10}\.json$/,
   /^(?:version|licences)\.json$/,
-  /^dist-manifest\.json$/,
-  // Written by the host's own build plugins (a bridge manifest, a PWA manifest).
-  /^claude-code-bridge\.json$/,
+  // Written by a build plugin (a PWA manifest).
   /^manifest\.webmanifest$/,
 ];
 
@@ -112,13 +110,13 @@ const CODE_OR_PAGE = /\.(?:m?js|css|html|map)$/;
 /**
  * The non-code files of dist/ that no row accounts for. A file is accounted for when
  *  - it was made from a file of an npm package that has a row (`originals`: the bundler's own record of the source of each asset), or
- *  - a row's `covers` names it, or it is one of OWN_GENERATED, or it is a file of our own `public/` folder.
+ *  - a row's `covers` names it, or it is one of OWN_GENERATED (or of the host's `ownGenerated`), or it is a file of our own `public/` folder.
  * `files`: paths from dist/ with `/`; `originals`: path -> source file ids; `packageNames`: the npm packages listed; `rows`: every row with a `covers`.
  */
-export function uncoveredFiles({ files, originals, packageNames, rows, root, packageOf }) {
+export function uncoveredFiles({ files, originals, packageNames, rows, root, packageOf, ownGenerated = [] }) {
   return files.filter((f) => {
     if (CODE_OR_PAGE.test(f)) return false;
-    if (OWN_GENERATED.some((re) => re.test(f))) return false;
+    if ([...OWN_GENERATED, ...ownGenerated].some((re) => re.test(f))) return false;
     if (rows.some((r) => r.covers && r.covers.test(f))) return false;
     if ((originals.get(f) ?? []).some((id) => packageNames.has(packageOf(id)))) return false;
     return !existsSync(path.join(root, "public", f));

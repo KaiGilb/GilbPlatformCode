@@ -23,4 +23,5 @@ export function uncoveredFiles(args: {
   rows: { covers?: RegExp | null | undefined }[];
   root: string;
   packageOf: (id: string) => string | null;
+  ownGenerated?: RegExp[];
 }): string[];

@@ -55,6 +55,8 @@ export default defineConfig({
 licencesPlugin({ firstParty: /^(@acme\/|acme-)/ })
 ```
 
+**The host's own build files.** A non-code file your build writes that is not from `public/` needs a name, or the build fails on it: `licencesPlugin({ ownGenerated: [/^build-info\.json$/] })`. The patterns are added to the plugin's own list.
+
 **The page.** `licences-page` fetches `<base>licences.json`.
 
 **Files the plugin expects under the Vite root** (see "What the host must supply").
@@ -66,6 +68,7 @@ Options (all optional; `licencesPlugin()` has the library's default):
 | Option | Type and default | What it does |
 | --- | --- | --- |
 | `firstParty` | `RegExp`, `/^@kaigilb\/gilbplatformcode-/` | A package whose name matches is the host's own and is left off the list (and so off the licence check). |
+| `ownGenerated` | `RegExp[]`, `[]` | Patterns, on the path from `dist/`, of non-code files the host's build makes. Added to `OWN_GENERATED`, never replacing it. |
 
 Exports of the unit's entry: `licencesPlugin(options?)`, `noteBrowserFiles(ids)`. Further, under their own paths: `./plugin` (`LICENCES_FILE`, `vendoredEntries`, `checkShippedFiles`, `browserPackages`), `./collect` (`ALLOWED`, `MPL_ONLY`, `FIRST_PARTY`, `collectPackages`, `checkLicences`, `licencesJson`, `licenceAllowed`, `readPackage`, `packageDirOf`, `noteBrowserFiles`, `notedFiles`), `./bundled` (`BUNDLED`, `OWN_GENERATED`, `sectionOf`, `uncoveredFiles`).
 
@@ -76,8 +79,10 @@ Changed signatures against the source (each new parameter is last, with the defa
 | `licencesPlugin` | `licencesPlugin()` | `licencesPlugin(options = {})` |
 | `collectPackages` | `(ids, root, vendored = [])` | `(ids, root, vendored = [], firstParty = FIRST_PARTY)` |
 | `browserPackages` | `(root, bundleIds)` | `(root, bundleIds, firstParty = FIRST_PARTY)` |
+| `checkShippedFiles` | `({ root, outDir, list, originals })` | `({ root, outDir, list, originals, ownGenerated = [] })` |
+| `uncoveredFiles` | `({ files, originals, packageNames, rows, root, packageOf })` | `({ files, originals, packageNames, rows, root, packageOf, ownGenerated = [] })` |
 
-`FIRST_PARTY` was a private constant of `licences-collect.mjs`; it is exported now, with a shorter default (see "Where it came from"). `emitLicences` and `serveLicences` (not exported) read the option from the plugin's `env` object. Every other function reads no `FIRST_PARTY`, so none else changed.
+`FIRST_PARTY` was a private constant of `licences-collect.mjs`; it is exported now, with a shorter default (see "Where it came from"). `emitLicences` and `serveLicences` (not exported) read `firstParty` from the plugin's `env` object, and `writeBundle` reads `ownGenerated` from it. Every other function reads no `FIRST_PARTY`, so none else changed.
 
 The plugin's `BUNDLED` rows' `covers` patterns name the frames plugin's output files (`assets/fileview-pdf-jbig2-<hash>.wasm`, `assets/fileview-pdf-<name>.bcmap`, `assets/fileview-word-docx_parser_bg-<hash>.wasm` and the others). They fit a consumer who uses `fileview-frames-plugin`; a consumer who builds those files another way gets a build failure naming each file until a row covers it.
 
@@ -87,7 +92,7 @@ The plugin's `BUNDLED` rows' `covers` patterns name the frames plugin's output f
 - Under the Vite root: `src/fileview-frames/notices/resvg-MPL-2.0.txt` (the MPL-2.0 text; resvg's row and the LibreOffice row both read it) and `vendor/fonts/liberation-2.1.5/LICENSE` (the Liberation Sans licence). They are the same two files the frames plugin reads.
 - In `node_modules`: `@resvg/resvg-wasm`, `pdfjs-dist` and `@silurus/ooxml` (versions above), and every package the build bundles.
 - Optionally `firstParty`, the regular expression for the host's own private packages.
-- The host's own generated non-code files that no row names (a manifest another plugin writes) need a row, or to sit in `public/`; `OWN_GENERATED` accepts the frames plugin's own notices and lazy lists and five files of the source app's own build, listed in "Wrong readings".
+- Optionally `ownGenerated`: patterns for the non-code files the host's own build writes (a manifest another plugin makes). A file of `public/` needs none. The plugin accepts without a row its own list (`OWN_GENERATED`: the frames plugin's notices and lazy lists, `version.json`, `licences.json`, `manifest.webmanifest`).
 
 ## Do not
 
@@ -101,16 +106,14 @@ The plugin's `BUNDLED` rows' `covers` patterns name the frames plugin's output f
 
 Kept as the source has them (RuleGhsKeepQuirks); each is for the source app's owner.
 
-1. `OWN_GENERATED` accepts, besides the frames plugin's own notices and lazy lists, five files of the source app's own build: `version.json` (and `licences.json`), `dist-manifest.json`, `claude-code-bridge.json` and `manifest.webmanifest`. They are accounted for without a row. A host whose other plugins write other non-code files (not from `public/`) gets a build failure for each, and the unit has no option to add a name.
-2. The error `checkShippedFiles` throws tells the reader to add "a row for it in scripts/licences-bundled.mjs". In this unit the file is `src/licences-bundled.mjs`, inside the package.
-3. The paths `src/fileview-frames/notices/resvg-MPL-2.0.txt` and `vendor/fonts/liberation-2.1.5/LICENSE` are fixed, whatever the frames plugin's `framesDir` and `fontsDir` options are. A host that does not use the SVG viewer still needs both files: `vendoredEntries` reads them on every build, and the build throws when they are missing.
-4. `vendoredEntries` reads `@resvg/resvg-wasm` and `pdfjs-dist` (and `BUNDLED` reads `@silurus/ooxml`) on every build, even when the host ships no viewer that uses them.
-5. The resvg row's text begins "CHANGED BY GILBAPP": the notice comes from the frames plugin's `modificationNotice()`, which names the source app (its own README lists this).
-6. The licence check reads `license`, `license.type` or `licenses[].type`; a package whose licence is only in a file (`SEE LICENSE IN ...`) fails the build.
-7. In dev (`vite`, not `vite build`) the list is made from `package.json`'s `dependencies` only, not from what the page imports.
-8. Under vitest (`process.env.VITEST` set) the plugin emits nothing and checks nothing.
-9. `noteBrowserFiles` fills a registry that is never emptied in the process; a watch build run again in the same process keeps the files of the earlier build.
-10. A `firstParty` regular expression with the `g` or `y` flag is stateful in `RegExp.prototype.test`, so some names would be skipped; the default has no flag. Pass one without.
+1. The paths `src/fileview-frames/notices/resvg-MPL-2.0.txt` and `vendor/fonts/liberation-2.1.5/LICENSE` are fixed, whatever the frames plugin's `framesDir` and `fontsDir` options are. A host that does not use the SVG viewer still needs both files: `vendoredEntries` reads them on every build, and the build throws when they are missing.
+2. `vendoredEntries` reads `@resvg/resvg-wasm` and `pdfjs-dist` (and `BUNDLED` reads `@silurus/ooxml`) on every build, even when the host ships no viewer that uses them.
+3. The resvg row's text begins "CHANGED BY GILBAPP": the notice comes from the frames plugin's `modificationNotice()`, which names the source app (its own README lists this).
+4. The licence check reads `license`, `license.type` or `licenses[].type`; a package whose licence is only in a file (`SEE LICENSE IN ...`) fails the build.
+5. In dev (`vite`, not `vite build`) the list is made from `package.json`'s `dependencies` only, not from what the page imports.
+6. Under vitest (`process.env.VITEST` set) the plugin emits nothing and checks nothing.
+7. `noteBrowserFiles` fills a registry that is never emptied in the process; a watch build run again in the same process keeps the files of the earlier build.
+8. A `firstParty` regular expression with the `g` or `y` flag is stateful in `RegExp.prototype.test`, so some names would be skipped; the default has no flag. Pass one without.
 
 ## Where it came from
 
@@ -129,12 +132,14 @@ Named changes to the three source files, and only these:
 2. **The host's own packages are an option.** `licences-collect.mjs` line 18, `FIRST_PARTY = /^(@kaigilb\/gilbplatformcode-|gilb-(stakeholders|stakeholders-ui|signin|photo)$)/`, named the source app's own packages. It becomes `export const FIRST_PARTY = /^@kaigilb\/gilbplatformcode-/` (the library's own units, not the host's), read through the new last parameter `firstParty` of `collectPackages`, passed on by `browserPackages` and, through the plugin's `env` object, by the dev server's list and the build's `emitLicences`; the plugin takes it as `licencesPlugin(options = {})`. With `licencesPlugin({ firstParty: /^(@kaigilb\/gilbplatformcode-|gilb-(stakeholders|stakeholders-ui|signin|photo)$)/ })` the behaviour is exactly the app's; a test pins it, in a real build too.
 3. **Comments.** Batch and round tags (B19, QA round 5, B20 Part 2) are taken out of comments, and "the app's" becomes "the host's" in four of them. The dates and the owner's decisions in the comments of `ALLOWED` and `MPL_ONLY` (Kai, 2026-12-12 and 2026-12-13) stay. `ALLOWED`, `MPL_ONLY` and `BUNDLED` (rows, evidence, covers patterns) are as the source has them.
 
+4. **`ownGenerated` (named change 8).** `OWN_GENERATED` (licences-bundled.mjs lines 100 to 108) held `/^dist-manifest\.json$/` and `/^claude-code-bridge\.json$/`, files of the source app's own build. They leave the default; it keeps `assets/fileview-*-LICENSE.txt`, `assets/fileview-*-lazy-<hash>.json`, `^(?:version|licences)\.json$` and `^manifest\.webmanifest$`, in that order. `licencesPlugin({ ownGenerated })` (an array of RegExp, default `[]`) is added to `OWN_GENERATED`, never replacing it, through the new last property `ownGenerated = []` of the arguments of `uncoveredFiles` and `checkShippedFiles` and the plugin's `env`. The source app's call is `licencesPlugin({ firstParty: <its regex>, ownGenerated: [/^dist-manifest\.json$/, /^claude-code-bridge\.json$/] })`; a test pins it. The `checkShippedFiles` error line ends "Add the npm package it comes from to the build, or name it in the plugin's `ownGenerated` option if your build makes it." (it named `scripts/licences-bundled.mjs`).
+
 New files: `src/index.mjs`, `src/index.d.mts`, `src/vite-plugin-licences.d.mts`, `src/licences-collect.d.mts`, `src/licences-bundled.d.mts` (types only; the source has none), `src/options.test.mjs`, `src/types.test.ts`, `src/hostAgnostic.test.ts`, `test/appRoot.mjs`, `test/buildApp.mjs`, `.npmrc` (`install-links=true`, as `markdown-frame` has it, for the `file:` dependency), `test/fixtures/` (the MPL-2.0 text, the Liberation Sans OFL licence and four faces for the wiring test, a made-up viewer entry), `scripts/check-host-agnostic.mjs`.
 
 ## Tests
 
-`npx vitest run`: 50 tests in 5 files, with Vitest 2.1.9 and Vite 8.1.4.
+`npx vitest run`: 56 tests in 5 files, with Vitest 2.1.9 and Vite 8.1.4.
 
 - **Ported** (the app's two test files): `licences-collect.test.mjs` 19, `vite-plugin-licences.test.mjs` 4. The expectations are the app's. They read the app's own root, its `package.json`, `node_modules` and its built `dist/`; here a made-up app folder is made per test file (`test/appRoot.mjs`): the MPL text and the Liberation licence from `test/fixtures/`, links to the real `@resvg/resvg-wasm`, `pdfjs-dist` and `@silurus/ooxml`, a made-up package named `react` (MIT) that its one script imports, a `public/favicon.ico`, and a real Vite build of it in its own process (`test/buildApp.mjs`) that makes the `dist/` the two dist tests read (the source skipped them when the app was not built). Changes in the ported tests, and only these: the made-up app folder in place of the app's root; the plugin's `./resvg-memory-cap.mjs` and `./vite-plugin-fileview-frames.mjs` imported from the frames plugin's package; `scripts/licences-collect.mjs` read as `src/licences-collect.mjs`; the one `collectPackages` call whose expectation leaves `gilb-stakeholders` out passes the app's regular expression as `firstParty`; batch tags taken out of the test names; the dev-server test and the dist tests use the made-up folder.
-- **Added** (`options.test.mjs` 17, `types.test.ts` 2, `hostAgnostic.test.ts` 8): the allow-lists `ALLOWED` and `MPL_ONLY` pinned and the copyleft ids near them refused; `firstParty` default and the app's regex, unit by unit, in the dev server's list and in real builds (a host's own package with no licence fails with the default and passes with the app's regex); a licence outside the list and a shipped file no row accounts for fail a real build; `noteBrowserFiles` is exported with the signature the frames plugin calls (one list of strings); the frames plugin's production build, with `onBrowserFiles: noteBrowserFiles`, hands over files and the list then holds resvg and Liberation Sans; the plugin is assignable to Vite's `Plugin`; the host-agnostic check passes on the shipped source and fails on each planted fault.
+- **Added** (`options.test.mjs` 23, `types.test.ts` 2, `hostAgnostic.test.ts` 8): `ownGenerated` (the default list pinned; without the option `claude-code-bridge.json` and `dist-manifest.json` fail; the app's two patterns restore the app's behaviour; a consumer pattern passes its file; the plugin's own files pass; the option reaches the build check); the allow-lists `ALLOWED` and `MPL_ONLY` pinned and the copyleft ids near them refused; `firstParty` default and the app's regex, unit by unit, in the dev server's list and in real builds (a host's own package with no licence fails with the default and passes with the app's regex); a licence outside the list and a shipped file no row accounts for fail a real build; `noteBrowserFiles` is exported with the signature the frames plugin calls (one list of strings); the frames plugin's production build, with `onBrowserFiles: noteBrowserFiles`, hands over files and the list then holds resvg and Liberation Sans; the plugin is assignable to Vite's `Plugin`; the host-agnostic check passes on the shipped source and fails on each planted fault.
 - **Left out:** none of the two files.

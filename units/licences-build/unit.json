@@ -48,6 +48,7 @@
     "the frames plugin as a package: vite-plugin-licences.mjs line 8 `import { modificationNotice } from \"./resvg-memory-cap.mjs\"` becomes an import from \"@kaigilb/gilbplatformcode-fileview-frames-plugin\"; the three files still import each other relatively",
     "the host's own packages are an option: licences-collect.mjs line 18 `const FIRST_PARTY = /^(@kaigilb\\/gilbplatformcode-|gilb-(stakeholders|stakeholders-ui|signin|photo)$)/` becomes `export const FIRST_PARTY = /^@kaigilb\\/gilbplatformcode-/`; collectPackages(ids, root, vendored = []) to (ids, root, vendored = [], firstParty = FIRST_PARTY), reading `firstParty.test(p.name)`; browserPackages(root, bundleIds) to (root, bundleIds, firstParty = FIRST_PARTY); licencesPlugin() to licencesPlugin(options = {}) with `const { firstParty = FIRST_PARTY } = options` and `firstParty` in the plugin's env object, read by emitLicences (line 66) and serveLicences (line 87); FIRST_PARTY is also imported in vite-plugin-licences.mjs; with the app's old regex as `firstParty` the behaviour is the app's",
     "comments only: batch and round tags (B19, QA round 5, B20 Part 2) out; \"the app's\" to \"the host's\" in four comments; the comment on FIRST_PARTY rewritten; the dates and the owner's decisions in the comments of ALLOWED and MPL_ONLY kept; ALLOWED, MPL_ONLY and BUNDLED unchanged",
+    "ownGenerated (named change 8): OWN_GENERATED (licences-bundled.mjs lines 100 to 108) loses `/^dist-manifest\\.json$/` and `/^claude-code-bridge\\.json$/` and the comment on them becomes \"Written by a build plugin (a PWA manifest).\"; uncoveredFiles({ files, originals, packageNames, rows, root, packageOf }) to uncoveredFiles({ ..., ownGenerated = [] }) testing [...OWN_GENERATED, ...ownGenerated]; checkShippedFiles({ root, outDir, list, originals }) to ({ ..., ownGenerated = [] }) passing it on; licencesPlugin({ firstParty, ownGenerated = [] }) puts it in env, read by writeBundle; the error line (line 53) ends \"..., or name it in the plugin's `ownGenerated` option if your build makes it.\" in place of \"..., or a row for it in scripts/licences-bundled.mjs (name, licence, text file, covers).\"",
     "ported tests: a made-up app folder (test/appRoot.mjs, with a real Vite build of it for the two dist tests) in place of the app's root and dist/; ./resvg-memory-cap.mjs and ./vite-plugin-fileview-frames.mjs imported from the frames plugin's package; scripts/licences-collect.mjs read as src/licences-collect.mjs; the collectPackages call that leaves gilb-stakeholders out passes the app's regex as firstParty; batch tags out of the test names"
   ],
   "newFiles": [
@@ -79,6 +80,10 @@
     {
       "member": "onBrowserFiles (the frames plugin's option, given noteBrowserFiles)",
       "replaces": "scripts/vite-plugin-fileview-frames.mjs line 19 import of noteBrowserFiles from ./licences-collect.mjs; this unit exports noteBrowserFiles (scripts/licences-collect.mjs:22) for it"
+    },
+    {
+      "member": "ownGenerated",
+      "replaces": "scripts/licences-bundled.mjs:103 and :106 (dist-manifest.json and claude-code-bridge.json in OWN_GENERATED, the source app's own build files)"
     }
   ],
   "library": {
