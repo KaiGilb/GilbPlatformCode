@@ -74,6 +74,9 @@ const FAKE_CLAUDE = path.join(HERE, "fake-claude.mjs");
 const FAKE_CODEX = path.join(HERE, "fake-codex.mjs");
 const APP = "http://localhost:5197";
 const WIN = process.platform === "win32";
+// L4 times real PowerShell and needs a quiet machine. On CI it runs only in its own workflow step (GILB_L4_ALONE=1);
+// in "All the other test files" it is skipped. Off CI on Windows (a developer run) it always runs.
+const L4_RUNS = WIN && (!process.env.CI || process.env.GILB_L4_ALONE === "1");
 /** The stand-in and the host's posix folders: these tests run on Apple and Linux (a Windows host's own behaviour is the probe run's). */
 const itNoWin = WIN ? it.skip : it;
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2316,7 +2319,7 @@ describe("S-WIN2d-7b", () => {
     } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
   });
 
-  (WIN ? it : it.skip)("L4 (Windows): after start the lock holds a non-empty start in the same format as the process list (real PowerShell)", async () => {
+  (L4_RUNS ? it : it.skip)("L4 (Windows): after start the lock holds a non-empty start in the same format as the process list (real PowerShell)", async () => {
     const d = tmpDir("l4"); let b;
     try {
       b = lockRig(d);
@@ -2325,12 +2328,15 @@ describe("S-WIN2d-7b", () => {
       const appeared = await until(() => !!startOf(d), 150000);
       const took = Date.now() - t0;
       if (!appeared) {
-        const t1 = Date.now();
-        const rows = await listProcs("win32");
-        const listMs = Date.now() - t1;
+        let rows = null; const dtries = [];
+        for (let k = 0; k < 3 && rows === null; k++) {
+          const t1 = Date.now();
+          rows = await listProcs("win32");
+          dtries.push(`try ${k + 1}: ${Date.now() - t1} ms ${rows === null ? "null" : `${rows.length} rows`}`);
+        }
         let raw = "";
         try { raw = fs.readFileSync(path.join(d, "state", "bridge.lock"), "utf8"); } catch (e) { raw = `unreadable: ${e?.code ?? e}`; }
-        const msg = `L4: the start did not appear in ${took} ms; lock=${raw}; listProcs(win32) took ${listMs} ms, rows=${rows === null ? "null" : rows.length}, held process.pid=${!!rows?.some((r) => r.pid === process.pid)}`;
+        const msg = `L4: the start did not appear in ${took} ms; lock=${raw}; listProcs(win32) ${dtries.join("; ")}, held process.pid=${!!rows?.some((r) => r.pid === process.pid)}`;
         console.log(msg);
         throw new Error(msg);
       }

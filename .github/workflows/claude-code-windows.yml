@@ -48,6 +48,12 @@ jobs:
       # can never be left out of both steps.
       - name: Preview tests alone (the race test needs a quiet machine)
         run: npx vitest run src/preview.test.mjs
+      # L4 (codexWin2b.test.mjs) times real PowerShell and needs a quiet machine like the preview race test: on CI the test skips itself unless GILB_L4_ALONE=1, so
+      # "All the other test files" skips it and this step runs only it. Off CI on Windows it always runs.
+      - name: Lock start test alone (needs a quiet machine)
+        env:
+          GILB_L4_ALONE: "1"
+        run: npx vitest run src/codexWin2b.test.mjs -t "L4 .Windows."
       - name: All the other test files
         run: npx vitest run --exclude src/preview.test.mjs
       - name: End to end on Windows (real bridge process, pair, one turn, Stop)
