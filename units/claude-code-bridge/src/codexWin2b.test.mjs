@@ -2248,6 +2248,24 @@ describe("S-WIN2d-7b", () => {
     } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
   });
 
+  it("L8 (7b-5): the lock's start-time write asks the process list for 60 s; listProcs without a limit still asks its runner for 20 s", async () => {
+    const d = tmpDir("l8"); let b; const asked = [];
+    try {
+      b = lockRig(d, { procList: async (limitMs) => { asked.push(limitMs); return [{ pid: process.pid, ppid: 1, start: "S-MINE" }]; } });
+      await b.start();
+      expect(await until(() => startOf(d) === "S-MINE")).toBe(true);
+      expect(asked).toContain(60000); // the start-time write
+      expect(asked.filter((x) => x === 60000)).toHaveLength(1);
+      expect(asked.filter((x) => x !== 60000).every((x) => x === undefined)).toBe(true); // every other caller passes no limit (the 20 s default)
+    } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
+    const limits = [];
+    const run = async (file, args, env, limitMs) => { limits.push(limitMs); return "[]"; };
+    await listProcs("win32", { SystemRoot: "C:\\Windows" }, run);
+    await listProcs("win32", { SystemRoot: "C:\\Windows" }, run, 60000);
+    await listProcs("darwin", {}, async (f, a, e, limitMs) => { limits.push(limitMs); return ""; });
+    expect(limits).toEqual([20000, 60000, 20000]);
+  });
+
   (WIN ? it : it.skip)("L4 (Windows): after start the lock holds a non-empty start in the same format as the process list (real PowerShell)", async () => {
     const d = tmpDir("l4"); let b;
     try {

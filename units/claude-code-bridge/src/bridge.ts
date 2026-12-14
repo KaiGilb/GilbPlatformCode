@@ -1632,6 +1632,8 @@ export const WINDOWS_PROC_SCRIPT = "Get-CimInstance Win32_Process | Select-Objec
 const CLOSE_GRACE_MS = 250;
 /** S-WIN2d-8a: waits before each retry of the lock's start-time write (see recordLockStart). */
 const LOCK_START_RETRY_MS = [5000, 15000, 30000, 60000];
+/** S-WIN2d-7b-5: the time limit of the process list that the lock's start-time write asks for (the default is 20 s; on a slow Windows runner that was not enough, run 49358575964). */
+export const LOCK_START_LIST_LIMIT_MS = 60000;
 /** How long close() lets the code turns finish their git save before it ends the git processes that are left. */
 export const GIT_CLOSE_WAIT_MS = 5000;
 /**
@@ -1640,18 +1642,20 @@ export const GIT_CLOSE_WAIT_MS = 5000;
  * stop must not wait that long. The look is still taken, because it finds processes that left the tree; it just cannot hold the stop.
  */
 const SNAPSHOT_CAP_MS = 1500;
-type ListRun = (file: string, args: string[], env: NodeJS.ProcessEnv) => Promise<string | null>;
-const realListRun: ListRun = (file, args, env) =>
+/** The process list's own time limit unless a caller asks for another (S-WIN2d-7b-5: only the lock's start-time write asks for 60 s). */
+const LIST_LIMIT_MS = 20000;
+type ListRun = (file: string, args: string[], env: NodeJS.ProcessEnv, limitMs?: number) => Promise<string | null>;
+const realListRun: ListRun = (file, args, env, limitMs = LIST_LIMIT_MS) =>
   new Promise((resolve) => {
-    execFile(file, args, { timeout: 20000, maxBuffer: 64 * 1024 * 1024, env, windowsHide: true }, (err, stdout) => resolve(err ? null : String(stdout)));
+    execFile(file, args, { timeout: limitMs, maxBuffer: 64 * 1024 * 1024, env, windowsHide: true }, (err, stdout) => resolve(err ? null : String(stdout)));
   });
 /** All live processes by absolute program and a minimal environment. Null: it could not be read. */
-export async function listProcs(platform: string, env: NodeJS.ProcessEnv = process.env, run: ListRun = realListRun): Promise<ProcRow[] | null> {
+export async function listProcs(platform: string, env: NodeJS.ProcessEnv = process.env, run: ListRun = realListRun, limitMs: number = LIST_LIMIT_MS): Promise<ProcRow[] | null> {
   if (platform === "win32") {
-    const out = await run(windowsPowerShell(env), ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PROC_SCRIPT], dialogEnv("win32", env));
+    const out = await run(windowsPowerShell(env), ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PROC_SCRIPT], dialogEnv("win32", env), limitMs);
     return out === null ? null : parseWinProcs(out);
   }
-  const out = await run("/bin/ps", ["-A", "-o", "pid=,ppid=,lstart="], { PATH: "/usr/bin:/bin", LC_ALL: "C" });
+  const out = await run("/bin/ps", ["-A", "-o", "pid=,ppid=,lstart="], { PATH: "/usr/bin:/bin", LC_ALL: "C" }, limitMs);
   return out === null ? null : parsePs(out);
 }
 /** The same list, synchronously (for the exit hook). Null: unreadable, or Windows. */
@@ -12309,7 +12313,7 @@ export interface BridgeOptions {
   /** TEST-ONLY: the longest a Codex turn may run after `turn/start` (default {@link CODEX_TURN_MAX_MS}). */
   codexTurnMaxMs?: number | undefined;
   /** TEST-ONLY: replaces the process list (default: ps on macOS, /proc on Linux, PowerShell on Windows). */
-  procList?: (() => Promise<ProcRow[] | null>) | undefined;
+  procList?: ((limitMs?: number) => Promise<ProcRow[] | null>) | undefined;
   /** S-WIN2d-8a: waits (ms) before each retry of the lock's start-time write when the process list gave nothing; default 5 s, 15 s, 30 s, 60 s. Tests make it short. */
   lockStartRetryMs?: number[] | undefined;
   /** S-WIN2d-8a: the text of `whoami /groups /fo csv /nh` (null = the command failed). Tests only; the default runs the real command on Windows. */
@@ -13410,7 +13414,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** Recorded processes a stop could not end (pid -> start time). ON stays refused while one is alive and still matches. */
   const residual = new Map<number, string>();
   for (const [pid, start] of opts.residualSeed ?? []) residual.set(pid, start);
-  const procList: () => Promise<ProcRow[] | null> = opts.procList ?? (() => listProcs(platform, env));
+  const procList: (limitMs?: number) => Promise<ProcRow[] | null> = opts.procList ?? ((limitMs) => listProcs(platform, env, undefined, limitMs));
   const liveFile = opts.stateDir ? path.join(opts.stateDir, "live-groups.json") : null;
   // Git save (GitHubSync Step 1): the per-folder switch (default off since 0.8.6) and the bridge's own git folder, both outside any code folder.
   const gitSyncFile = opts.stateDir ? path.join(opts.stateDir, "git-sync.json") : null;
@@ -19231,7 +19235,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     const delays = opts.lockStartRetryMs ?? LOCK_START_RETRY_MS;
     const attempt = (tryNo: number): void => {
       if (!lockHeld) return;
-      void procList().then((rows) => {
+      void procList(LOCK_START_LIST_LIMIT_MS).then((rows) => { // S-WIN2d-7b-5: the only caller with 60 s; every other procList() call keeps the 20 s default
         if (!lockHeld) return; // released while the list ran: nothing is written
         const mine = rows?.find((r) => r.pid === process.pid)?.start;
         if (!mine) {

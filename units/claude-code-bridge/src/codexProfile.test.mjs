@@ -384,7 +384,8 @@ describe("SEC2 A: a Codex code turn and its coder helper start under the profile
     const r = await code();
     expect(r.error).toEqual({ message: CODEX_PROFILE_FOLDER_MSG });
     expect(rpcs("thread/start")).toHaveLength(0);
-    expect(rows().filter((x) => x.event === "boot")).toHaveLength(0);
+    // S-WIN2d-7b-5: only a boot of a code turn carries default_permissions; the bridge's own background Codex probe boot is not a turn and is not counted
+    expect(rows().filter((x) => x.event === "boot" && x.argv.some((a) => a.startsWith("default_permissions")))).toHaveLength(0);
   });
 });
 
