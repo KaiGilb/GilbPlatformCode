@@ -78,6 +78,7 @@ Kept as the source has them (the extraction fixes nothing); each is for the sour
 - `ZOOM_STEPS` and `FIT_MAX_SCALE` are defined in `src/pdf.ts` and again, with the same values, in `office-frame-kit`'s `host.ts`: two copies, not one shared setting. A change to one does not reach the other.
 - "It is tested in a real browser here." It is not: the source's proof is a real-browser script that is not ported. Here the tests read the source and check `tameCss`.
 - "The safety test runs PDF.js." It does not: it reads `src/pdf.ts` as text and checks the option lines, so it catches an edit of the source, not a PDF.js release that changes what an option means. Moving to another PDF.js version needs the real-browser proof again.
+- The build's licence file is incomplete (UNPROVEN: read from the plugin's source, not built here). The plugin writes only the Liberation and Foxit licence texts into `fileview-pdf-LICENSE.txt`. It does not write the cmaps (Adobe) text, the PDFium BSD text for JBIG2, the OpenJPEG BSD text, or the Mozilla notices; a consumer must ship those from `pdfjs-dist` (`cmaps/LICENSE`, `wasm/LICENSE_*`).
 - "`tameCss` removes every picture." It removes the ones PDF.js's CSS points at with `url(images/...)`; a `data:` picture or a `#fragment` reference is kept on purpose.
 
 ## Where it came from
