@@ -377,7 +377,8 @@ async function codexAccount() {
   const STANDARD = "Codex code turns on Windows need an administrator account for now. Chat on Codex works, and Claude Code can do code turns.";
   const standard = process.argv.includes("--expect-standard-user");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "e2e-codex-acct-"));
-  const folder = path.join(dir, "MyCode");
+  // The code folder may not be inside AppData (the bridge refuses it): it goes directly under the profile folder.
+  const folder = path.join(os.homedir(), `e2e-codex-acct-${path.basename(dir)}`);
   fs.mkdirSync(folder);
   const env = { ...process.env, FAKE_CODEX_LOG: path.join(dir, "codex.log") };
   const port = 47881;
@@ -409,7 +410,7 @@ async function codexAccount() {
   } finally {
     child.kill();
     await sleep(500);
-    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* a handle may still be open */ }
+    for (const d of [dir, folder]) { try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* a handle may still be open */ } }
   }
 }
 
