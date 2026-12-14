@@ -1,0 +1,151 @@
+{
+  "schema": 1,
+  "unit": "units/svg-note",
+  "package": "@kaigilb/gilbplatformcode-svg-note",
+  "version": "0.1.0",
+  "purpose": "Reads an SVG's text and says what the resvg renderer will not draw (unapplied CSS, animation, script, foreignObject, characters Liberation Sans lacks, other fonts), which Liberation faces it needs, and strips `requiredFeatures` so resvg draws like a browser.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      {
+        "path": "src/lib/fileview/svgNote.ts",
+        "lines": [
+          1,
+          24
+        ],
+        "to": "src/svgNote.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgCss.ts",
+        "lines": [
+          1,
+          357
+        ],
+        "to": "src/svgCss.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgText.ts",
+        "lines": [
+          1,
+          212
+        ],
+        "to": "src/svgText.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgWords.ts",
+        "lines": [
+          1,
+          90
+        ],
+        "to": "src/svgWords.ts"
+      },
+      {
+        "path": "src/lib/fileview/liberationCoverage.ts",
+        "lines": [
+          1,
+          3
+        ],
+        "to": "src/liberationCoverage.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgFaces.ts",
+        "lines": [
+          1,
+          163
+        ],
+        "to": "src/svgFaces.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgRequiredFeatures.ts",
+        "lines": [
+          1,
+          66
+        ],
+        "to": "src/svgRequiredFeatures.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgCss.test.ts",
+        "lines": null,
+        "to": "src/svgCss.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgFaces.test.ts",
+        "lines": null,
+        "to": "src/svgFaces.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgNote.test.ts",
+        "lines": null,
+        "to": "src/svgNote.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgRequiredFeatures.test.ts",
+        "lines": null,
+        "to": "src/svgRequiredFeatures.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgText.test.ts",
+        "lines": null,
+        "to": "src/svgText.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgWords.test.ts",
+        "lines": null,
+        "to": "src/svgWords.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgScan.timing.test.ts",
+        "lines": null,
+        "to": "src/svgScan.timing.test.ts"
+      },
+      {
+        "path": "scripts/build-liberation-coverage.mjs",
+        "lines": [
+          1,
+          78
+        ],
+        "to": "scripts/build-liberation-coverage.mjs"
+      },
+      {
+        "path": "scripts/liberation-coverage.test.ts",
+        "lines": null,
+        "to": "scripts/liberation-coverage.test.ts"
+      },
+      {
+        "path": "vendor/fonts/liberation-2.1.5/LiberationSans-Regular.ttf",
+        "lines": null,
+        "to": "test/fixtures/fonts/LiberationSans-Regular.ttf"
+      },
+      {
+        "path": "vendor/fonts/liberation-2.1.5/LICENSE",
+        "lines": null,
+        "to": "test/fixtures/fonts/LICENSE"
+      }
+    ]
+  },
+  "namedChanges": [
+    "`svgText.ts` line 6: `from \"./svgDataUrls\"` is `from \"@kaigilb/gilbplatformcode-svg-xml-kit\"` (the only import that leaves the unit)",
+    "`svgWords.ts` line 4: `SVG_UNREADABLE = \"GilbApp can't read this picture.\"` is `\"The app can't read this picture.\"` (a unit names no host)",
+    "`scripts/build-liberation-coverage.mjs` lines 9-10: `FONT` is `test/fixtures/fonts/LiberationSans-Regular.ttf` (was `vendor/fonts/liberation-2.1.5/LiberationSans-Regular.ttf`) and `OUT` is `src/liberationCoverage.ts` (was `src/lib/fileview/liberationCoverage.ts`); the header text the script writes is unchanged, so `src/liberationCoverage.ts` is byte-identical to the app's",
+    "comments only: internal batch, round and case tags (B18 to B20c, o09, kz-check and _tmp paths) are removed from the code files, the tests' comments and two test titles, and the paths in the comments of the script and its test name the unit's files",
+    "tests (same inputs and expectations): `svgScan.timing.test.ts` takes `unescapeXml` from the svg-xml-kit package and `boundSvg` from the svg-bound package (dev dependencies), and the `utf8Of (UTF-16)` row of its FUNCTIONS table and its import are left out: `utf8Of` is the app's `useFileViewPhase`, not a unit; `scripts/liberation-coverage.test.ts` imports `../src/liberationCoverage`",
+    "left out: nothing else; LiberationSans-Bold, -Italic and -BoldItalic are not copied (no test here reads them)"
+  ],
+  "newFiles": [
+    "src/index.ts",
+    "src/svgNoteUnit.test.ts",
+    "src/hostAgnostic.test.ts",
+    "scripts/check-host-agnostic.mjs",
+    ".npmrc",
+    "tsconfig.json",
+    "vitest.config.ts"
+  ],
+  "host": [],
+  "library": {
+    "admitted": true,
+    "tag": "t:TBD.svgNote",
+    "title": "SVG draw-gap check (resvg)",
+    "note": "Reads an SVG's text and says what resvg will not draw and which Liberation faces to fetch; it does not draw, clean or repair an SVG."
+  }
+}

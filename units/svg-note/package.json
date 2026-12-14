@@ -1,0 +1,29 @@
+{
+  "name": "@kaigilb/gilbplatformcode-svg-note",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Reads an SVG's text and says what the resvg renderer will not draw (unapplied CSS, animation, script, foreignObject, characters Liberation Sans lacks, other fonts), which Liberation faces it needs, and strips `requiredFeatures` so resvg draws like a browser.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
+  },
+  "devDependencies": {
+    "@kaigilb/gilbplatformcode-picture-bound": "file:../picture-bound",
+    "@kaigilb/gilbplatformcode-svg-bound": "file:../svg-bound",
+    "@kaigilb/gilbplatformcode-svg-xml-kit": "file:../svg-xml-kit",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.2",
+    "vitest": "^2.1.9"
+  },
+  "peerDependencies": {
+    "@kaigilb/gilbplatformcode-svg-xml-kit": "^0.1.0"
+  }
+}
