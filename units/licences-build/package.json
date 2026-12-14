@@ -1,0 +1,50 @@
+{
+  "name": "@kaigilb/gilbplatformcode-licences-build",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A Vite plugin that lists every open-source package and bundled part that reaches the browser with its licence text, fails the build on a licence outside the allow-list or on a shipped file no row accounts for, and writes licences.json — with rows for the parts the file viewer ships (pdf.js decoders and cmaps, Office parser crates and Unicode tables, LibreOffice shapes, resvg).",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.mts",
+      "default": "./src/index.mjs"
+    },
+    "./plugin": {
+      "types": "./src/vite-plugin-licences.d.mts",
+      "default": "./src/vite-plugin-licences.mjs"
+    },
+    "./collect": {
+      "types": "./src/licences-collect.d.mts",
+      "default": "./src/licences-collect.mjs"
+    },
+    "./bundled": {
+      "types": "./src/licences-bundled.d.mts",
+      "default": "./src/licences-bundled.mjs"
+    }
+  },
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": "^20.19.0 || >=22.13.0"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
+  },
+  "devDependencies": {
+    "@kaigilb/gilbplatformcode-fileview-frames-plugin": "file:../fileview-frames-plugin",
+    "@resvg/resvg-wasm": "2.6.2",
+    "@silurus/ooxml": "0.91.2",
+    "@types/node": "^22.0.0",
+    "pdfjs-dist": "6.5.438",
+    "typescript": "^5.9.2",
+    "vite": "8.1.4",
+    "vitest": "^2.1.9"
+  },
+  "peerDependencies": {
+    "@kaigilb/gilbplatformcode-fileview-frames-plugin": "^0.1.0",
+    "vite": "^8.1.1"
+  }
+}
