@@ -1,0 +1,51 @@
+{
+  "name": "@kaigilb/gilbplatformcode-file-viewer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shows a file in the page safely: text and pictures in place; Markdown, SVG, PDF, Word, Excel and PowerPoint each in a sealed, network-less frame; with zoom, find, paging, full window and download. You give it a host that reads the file's bytes.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
+  },
+  "peerDependencies": {
+    "@kaigilb/gilbplatformcode-class-merge": "^0.1.0",
+    "@kaigilb/gilbplatformcode-file-view-image": "^0.1.0",
+    "@kaigilb/gilbplatformcode-open-popups": "^0.1.0",
+    "@kaigilb/gilbplatformcode-picture-bound": "^0.1.0",
+    "@kaigilb/gilbplatformcode-sealed-frame": "^0.1.0",
+    "@kaigilb/gilbplatformcode-sheet-history": "^0.1.0",
+    "@kaigilb/gilbplatformcode-svg-note": "^0.1.0",
+    "@kaigilb/gilbplatformcode-svg-xml-kit": "^0.1.0",
+    "@kaigilb/gilbplatformcode-text-view": "^0.1.0",
+    "react": "^19.0.0"
+  },
+  "devDependencies": {
+    "@kaigilb/gilbplatformcode-class-merge": "file:../class-merge",
+    "@kaigilb/gilbplatformcode-file-view-image": "file:../file-view-image",
+    "@kaigilb/gilbplatformcode-open-popups": "file:../open-popups",
+    "@kaigilb/gilbplatformcode-picture-bound": "file:../picture-bound",
+    "@kaigilb/gilbplatformcode-sealed-frame": "file:../sealed-frame",
+    "@kaigilb/gilbplatformcode-sheet-history": "file:../sheet-history",
+    "@kaigilb/gilbplatformcode-svg-note": "file:../svg-note",
+    "@kaigilb/gilbplatformcode-svg-xml-kit": "file:../svg-xml-kit",
+    "@kaigilb/gilbplatformcode-text-view": "file:../text-view",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "jsdom": "^25.0.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.9.2",
+    "vitest": "^2.1.9"
+  }
+}

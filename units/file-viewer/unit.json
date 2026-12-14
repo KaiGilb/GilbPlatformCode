@@ -1,0 +1,319 @@
+{
+  "schema": 1,
+  "unit": "units/file-viewer",
+  "package": "@kaigilb/gilbplatformcode-file-viewer",
+  "version": "0.1.0",
+  "purpose": "Shows a file in the page safely: text and pictures in place; Markdown, SVG, PDF, Word, Excel and PowerPoint each in a sealed, network-less frame; with zoom, find, paging, full window and download.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      {
+        "path": "src/components/fileview/FileView.tsx",
+        "lines": [
+          1,
+          69
+        ],
+        "to": "src/FileView.tsx"
+      },
+      {
+        "path": "src/components/fileview/FileViewBody.tsx",
+        "lines": [
+          1,
+          118
+        ],
+        "to": "src/FileViewBody.tsx"
+      },
+      {
+        "path": "src/components/fileview/FileViewOpen.tsx",
+        "lines": [
+          1,
+          103
+        ],
+        "to": "src/FileViewOpen.tsx"
+      },
+      {
+        "path": "src/components/fileview/FileViewToolbar.tsx",
+        "lines": [
+          1,
+          192
+        ],
+        "to": "src/FileViewToolbar.tsx"
+      },
+      {
+        "path": "src/components/fileview/FileViewControls.tsx",
+        "lines": [
+          1,
+          51
+        ],
+        "to": "src/FileViewControls.tsx"
+      },
+      {
+        "path": "src/components/fileview/FileViewLine.tsx",
+        "lines": [
+          1,
+          22
+        ],
+        "to": "src/FileViewLine.tsx"
+      },
+      {
+        "path": "src/components/fileview/FileViewLinkRow.tsx",
+        "lines": [
+          1,
+          26
+        ],
+        "to": "src/FileViewLinkRow.tsx"
+      },
+      {
+        "path": "src/components/fileview/useFileViewPhase.ts",
+        "lines": [
+          1,
+          135
+        ],
+        "to": "src/useFileViewPhase.ts"
+      },
+      {
+        "path": "src/components/fileview/useDownload.ts",
+        "lines": [
+          1,
+          23
+        ],
+        "to": "src/useDownload.ts"
+      },
+      {
+        "path": "src/components/fileview/useFrameSession.ts",
+        "lines": [
+          1,
+          23
+        ],
+        "to": "src/useFrameSession.ts"
+      },
+      {
+        "path": "src/components/fileview/fileViewWords.ts",
+        "lines": [
+          1,
+          81
+        ],
+        "to": "src/fileViewWords.ts"
+      },
+      {
+        "path": "src/components/fileview/useFinder.ts",
+        "lines": [
+          1,
+          127
+        ],
+        "to": "src/useFinder.ts"
+      },
+      {
+        "path": "src/components/fileview/FindControls.tsx",
+        "lines": [
+          1,
+          35
+        ],
+        "to": "src/FindControls.tsx"
+      },
+      {
+        "path": "src/components/fileview/usePaging.ts",
+        "lines": [
+          1,
+          57
+        ],
+        "to": "src/usePaging.ts"
+      },
+      {
+        "path": "src/components/fileview/PageBox.tsx",
+        "lines": [
+          1,
+          44
+        ],
+        "to": "src/PageBox.tsx"
+      },
+      {
+        "path": "src/components/fileview/useFullWindow.ts",
+        "lines": [
+          1,
+          83
+        ],
+        "to": "src/useFullWindow.ts"
+      },
+      {
+        "path": "src/lib/fileview/kind.ts",
+        "lines": [
+          1,
+          91
+        ],
+        "to": "src/kind.ts"
+      },
+      {
+        "path": "src/lib/fileview/textFind.ts",
+        "lines": [
+          1,
+          15
+        ],
+        "to": "src/textFind.ts"
+      },
+      {
+        "path": "src/lib/fileview/fileBytesCache.ts",
+        "lines": [
+          1,
+          55
+        ],
+        "to": "src/fileBytesCache.ts"
+      },
+      {
+        "path": "src/lib/format.ts",
+        "lines": [
+          3,
+          14
+        ],
+        "to": "src/formatBytes.ts"
+      },
+      {
+        "path": "src/lib/base/files.ts",
+        "lines": [
+          356,
+          366
+        ],
+        "to": "src/host.ts"
+      },
+      {
+        "path": "src/lib/base/files.ts",
+        "lines": [
+          414,
+          417
+        ],
+        "to": "src/host.ts"
+      },
+      {
+        "path": "src/components/fileview/FileView.test.tsx",
+        "lines": null,
+        "to": "src/FileView.test.tsx"
+      },
+      {
+        "path": "src/components/fileview/FileView.b7.test.tsx",
+        "lines": null,
+        "to": "src/FileView.b7.test.tsx"
+      },
+      {
+        "path": "src/components/fileview/FileView.qa2.test.tsx",
+        "lines": null,
+        "to": "src/FileView.qa2.test.tsx"
+      },
+      {
+        "path": "src/components/fileview/FileView.svg.test.tsx",
+        "lines": null,
+        "to": "src/FileView.svg.test.tsx"
+      },
+      {
+        "path": "src/lib/fileview/kind.test.ts",
+        "lines": null,
+        "to": "src/kind.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/fileBytesCache.test.ts",
+        "lines": null,
+        "to": "src/fileBytesCache.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/plainShapes.testkit.ts",
+        "lines": null,
+        "to": "test/plainShapes.testkit.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgScan.timing.test.ts",
+        "lines": [
+          8,
+          9
+        ],
+        "to": "src/utf8Of.timing.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgScan.timing.test.ts",
+        "lines": [
+          20,
+          22
+        ],
+        "to": "src/utf8Of.timing.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgScan.timing.test.ts",
+        "lines": [
+          24,
+          24
+        ],
+        "to": "src/utf8Of.timing.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgScan.timing.test.ts",
+        "lines": [
+          26,
+          102
+        ],
+        "to": "src/utf8Of.timing.test.ts"
+      },
+      {
+        "path": "src/lib/base/files.ts",
+        "lines": [
+          372,
+          393
+        ],
+        "to": "test/fakeHost.tsx"
+      }
+    ]
+  },
+  "namedChanges": [
+    "host seam (README, Where it came from, change 1): `useFileViewPhase.ts:44` `downloadFileOutcome(file.id, file.entityUri ?? null, { maxBytes: MAX_VIEW_BYTES })` to `host.readFile(file, { maxBytes: MAX_VIEW_BYTES })`, with `fetchOutcome(file)` to `fetchOutcome(file, host)`, `loadPhase(want, live)` to `loadPhase(want, live, host)`, `failedPhase(outcome, file, key)` to `failedPhase(outcome, file, key, host)` and `const host = useFileViewHost();` as the first line of `useFileViewPhase`; `useFileViewPhase.ts:38` `fileFetchMessage(outcome, file.name)` to `host.fetchMessage(outcome, file.name)`; `useDownload.ts:13` `downloadFileToDisk(file.id, file.name, file.entityUri ?? null)` to `host.saveFile(file)`; `useDownload.ts:14` `fileFetchMessage(outcome, file.name)` to `host.fetchMessage(outcome, file.name)`, `const host = useFileViewHost();` as the first line of `useDownload`, and its dependencies `[file.id, file.name, file.entityUri]` to `[file, host]`",
+    "`VaultFile` to `ViewFile` (FileView.tsx:40, FileViewBody.tsx:21, FileViewOpen.tsx:20, useDownload.ts:6, useFileViewPhase.ts:26, 30, 34, 41); the type and its two constants come from `src/host.ts`",
+    "paths: `frameProtocol` and `./SealedFrame` to the sealed-frame package; `decodeText` to the text-view package; `./TextView` (lazy) to the text-view package; `./ImageView` (lazy) and `./useImageZoom` to the file-view-image package; `svgNote` and `svgWords` to the svg-note package; `svgSize` to the svg-xml-kit package; `plainImage` to the picture-bound package; `../../lib/cn` to the class-merge package; `../ui/layers` to the open-popups package; `../records/useSheetHistory` to the sheet-history package; `../../lib/format` to `./formatBytes`; `kind`, `textFind`, `fileBytesCache` to `./...`; `lazy(() => import(\"./SealedFrame\"))` to the sealed-frame package",
+    "useFinder.ts:8 `export type TextMarks = { starts: number[]; length: number; at: number };` to `export type { TextMarks } from \"<text-view>\";`, with `import type { TextMarks } from \"<text-view>\";` added for the file's own use of the type",
+    "words (fileViewWords.ts, lines 6, 17, 35, 39, 44, 49, 56-59, 61 of the source): every \"GilbApp\" in a sentence a person reads to \"the app\" (\"The app\" at the start of a sentence): CANNOT, UNREADABLE, OWN_WORDS.pdf/word/excel/powerpoint.unreadable, FRAME_WORDS.broken/failed/unreadable/locked/updated",
+    "comments: cycle, batch and agent tags taken out; fileBytesCache.ts line 4 names the host's clearFileBytes call where it named the app's file",
+    "src/formatBytes.ts: a named copy of the app's `formatBytes` (format.ts lines 3-14); the library's `format` unit differs on NaN and negative sizes",
+    "tests (same inputs and expectations): the two `vi.mock`s of the app's file calls replaced by the fake host of `test/fakeHost.tsx` (`render` wraps the tree in the provider; `outcomeMock` is `readFile`, `diskMock` is `saveFile`); the argument checks of the two host calls (FileView.test.tsx three lines, FileView.svg.test.tsx one line) take the file where they took id, name and entityUri; `mk()` and `pdf()` drop `storedWith` and `typeUri`; \"GilbApp can't\" to \"The app can't\" in 15 expectations and one title; paths; titles and comments lose their tags; `test/setup.ts` (new, slim) with `Blob.prototype.arrayBuffer` and `URL.createObjectURL` for jsdom 25; `test/virtualFileviewFrames.ts` names the six viewers with the source dev server's address"
+  ],
+  "newFiles": [
+    "src/host.ts",
+    "src/index.ts",
+    "src/formatBytes.ts",
+    "src/rawImport.d.ts",
+    "src/virtual-fileview-frames.d.ts",
+    "src/host.test.tsx",
+    "src/exports.test.ts",
+    "src/example.test.tsx",
+    "src/hostAgnostic.test.ts",
+    "test/exampleHost.tsx",
+    "test/fakeHost.tsx",
+    "test/setup.ts",
+    "test/virtualFileviewFrames.ts",
+    "scripts/check-host-agnostic.mjs",
+    ".npmrc"
+  ],
+  "host": [
+    {
+      "member": "readFile",
+      "replaces": "src/components/fileview/useFileViewPhase.ts:44",
+      "was": "downloadFileOutcome(file.id, file.entityUri ?? null, { maxBytes: MAX_VIEW_BYTES })"
+    },
+    {
+      "member": "saveFile",
+      "replaces": "src/components/fileview/useDownload.ts:13",
+      "was": "downloadFileToDisk(file.id, file.name, file.entityUri ?? null)"
+    },
+    {
+      "member": "fetchMessage",
+      "replaces": "src/components/fileview/useFileViewPhase.ts:38",
+      "was": "fileFetchMessage(outcome, file.name)"
+    },
+    {
+      "member": "fetchMessage",
+      "replaces": "src/components/fileview/useDownload.ts:14",
+      "was": "fileFetchMessage(outcome, file.name)"
+    }
+  ],
+  "library": {
+    "admitted": true,
+    "tag": "t:TBD.fileViewer",
+    "title": "File viewer (safe, in-page, sealed frames)",
+    "note": "The whole file viewer: one component, FileView, with the host that reads the bytes; it draws text and pictures in the page and the six document kinds in sealed frames. For one part alone take text-view, file-view-image or sealed-frame."
+  }
+}
