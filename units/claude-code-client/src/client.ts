@@ -496,6 +496,11 @@ export interface BridgeEngine {
   reason?: string;
   /** Codex only: this bridge can run a research hop on Codex (bridge with the Codex web run). Read only when it is a boolean; absent means no research. */
   research?: boolean;
+  /**
+   * Bridge 0.9.1 on Windows (S-WIN2d-8a): this engine's code turns also run when the computer's folder mode is files-only (Codex runs in its own folder-bound Windows sandbox; Claude's folder mode there is files-only).
+   * Present and true only when the hello says exactly `true`; absent means false, so an older bridge keeps today's behaviour (no Codex code turn in a files-only folder mode).
+   */
+  codeInFilesOnly?: true;
 }
 /** What the bridge's `/v1/hello` says the page may choose from (bridge 0.3.5). Absent on an older bridge. */
 export interface BridgeOptions {
@@ -1590,6 +1595,7 @@ function readEngineEntry(raw: unknown): BridgeEngine | null {
     approvals,
     ...(o.checking === true ? { checking: true as const } : {}),
     ...(typeof o.reason === "string" ? { reason: o.reason } : {}),
+    ...(o.codeInFilesOnly === true ? { codeInFilesOnly: true as const } : {}),
   };
   if (!codex) return { id: "claude", billing: "claude-subscription", ...shared };
   if (typeof o.installed !== "boolean" || typeof o.supported !== "boolean") return null;

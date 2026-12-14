@@ -17025,7 +17025,57 @@ export function codexCodeSandboxOk(thread) {
  * S-WIN2b: Codex code turns on Windows need the elevated sandbox, set up once with the person's own administrator approval. The bridge never runs the setup and never calls `windowsSandbox/setupStart`.
  * Said when `windowsSandbox/readiness` is anything but `ready` (notConfigured, updateRequired, an error, no answer in time).
  */
-export const CODEX_WIN_SETUP_MSG = "Codex code turns on Windows need a one-time setup first. If your Windows account is an administrator: open PowerShell with \"Run as administrator\", run: codex sandbox setup --elevated --current-user, then send your message again. If it is not: ask an administrator to run: codex sandbox setup --elevated --user <your Windows user name> --codex-home <your Codex folder> (usually the .codex folder in your user folder). Chat on Codex works without it.";
+export const CODEX_WIN_SETUP_MSG = "Codex code turns on Windows need a one-time setup first. Open PowerShell with \"Run as administrator\", run: codex sandbox setup --elevated --current-user, then send your message again. Chat on Codex works without it.";
+/** S-WIN2d-8a (M0): this Windows account is a standard one (not in the local Administrators group). The one-time sandbox setup needs an administrator, so a Codex code turn is refused up front; standard accounts are planned. */
+export const CODEX_WIN_STANDARD_MSG = "Codex code turns on Windows need an administrator account for now. Chat on Codex works, and Claude Code can do code turns.";
+/** The SID of the local Administrators group. */
+const WIN_ADMINS_SID = "S-1-5-32-544";
+/**
+ * S-WIN2d-8a (M0): reads `whoami /groups /fo csv /nh`. One row per group: "name","type","SID","attributes". "admin": some row has the SID S-1-5-32-544, also when its attributes say "Group used for deny only"
+ * (an administrator under UAC has it that way). "standard": rows were read, none has that SID. "unknown": no output, or nothing that reads as rows with a SID (the caller then keeps today's behaviour).
+ */
+export function parseWhoamiGroups(text) {
+    if (typeof text !== "string" || text.trim() === "")
+        return "unknown";
+    let rows = 0;
+    for (const line of text.split(/\r?\n/)) {
+        if (line.trim() === "")
+            continue;
+        const cells = [];
+        let cur = "", quoted = false;
+        for (let k = 0; k < line.length; k++) {
+            const ch = line[k];
+            if (quoted) {
+                if (ch === '"') {
+                    if (line[k + 1] === '"') {
+                        cur += '"';
+                        k++;
+                    }
+                    else
+                        quoted = false;
+                }
+                else
+                    cur += ch;
+            }
+            else if (ch === '"')
+                quoted = true;
+            else if (ch === ",") {
+                cells.push(cur);
+                cur = "";
+            }
+            else
+                cur += ch;
+        }
+        cells.push(cur);
+        const sid = cells[2]?.trim();
+        if (sid === undefined || !/^S-1-\d+(-\d+)*$/i.test(sid))
+            continue;
+        rows++;
+        if (sid.toUpperCase() === WIN_ADMINS_SID)
+            return "admin";
+    }
+    return rows > 0 ? "standard" : "unknown";
+}
 /** S-WIN2b C: a regular file in the folder has a second name that is a protected file (a hard link): on Windows it also unlocks the original, on every system the link reads. */
 export const CODEX_HARDLINK_MSG = "A file in this folder is a second name for a protected file outside it, so this turn was not started. Remove that file or pick another folder.";
 /** S-WIN2b B2: the scan of the folder (nested tool names, hard links) went over its entry limit, its time limit, or found more tool names than a profile carries. */
@@ -23542,6 +23592,40 @@ export function createBridge(opts = {}) {
     }
     /** SEC3 M2: this Codex has a kept `unsafe` self-test answer (hello then says `codeTurns: false`). Looks only at what is known; hello never starts the check. */
     const codexUnsafeNow = () => (codexLaunchMemo?.ok ? codexSelfTestUnsafe({ launch: codexLaunchMemo, version: codexCache?.version ?? null, now: opts.now }) : false);
+    // ---- S-WIN2d-8a (M0): a Windows standard account cannot do the one-time sandbox setup, so Codex code turns are not offered to it ----
+    let winAdminKnown = null;
+    let winAdminProbe = null;
+    /** Asked once, off the start-up path (after the port is open), and kept for the bridge's life. Off Windows, or when the command fails, times out or cannot be read: "unknown" (today's behaviour, no new refusal). */
+    const winAdmin = () => {
+        if (codePlatform !== "win32")
+            return Promise.resolve("unknown");
+        winAdminProbe ??= (async () => {
+            let state = "unknown";
+            let why = "";
+            try {
+                const run = opts.winGroups ?? (process.platform === "win32" ? () => new Promise((resolve) => {
+                    const root = envGet(env, "SystemRoot") ?? envGet(env, "windir") ?? "C:\\Windows";
+                    execFile(path.win32.join(root, "System32", "whoami.exe"), ["/groups", "/fo", "csv", "/nh"], { timeout: 10_000, windowsHide: true, maxBuffer: 1024 * 1024, shell: false }, (err, stdout) => resolve(err ? null : String(stdout)));
+                }) : null);
+                if (run) {
+                    const out = await run();
+                    state = parseWhoamiGroups(out);
+                    why = out === null ? "the command failed or timed out" : "its answer could not be read";
+                }
+                else
+                    why = "not run here";
+            }
+            catch {
+                why = "the command failed";
+            }
+            if (state === "unknown")
+                log(`codex: could not tell whether this Windows account is an administrator (${why}); Codex code turns stay as they are`);
+            winAdminKnown = state;
+            return state;
+        })();
+        return winAdminProbe;
+    };
+    const winStandardNow = () => codePlatform === "win32" && winAdminKnown === "standard";
     function enginesHello() {
         const c = codexCache;
         const installed = codexWanted && (c?.installed ?? false);
@@ -23554,7 +23638,7 @@ export function createBridge(opts = {}) {
             // A ready Codex can take pictures (data-URL items in memory, same checks as Claude), run code turns in the chosen folder, and run the coder helper
             // (a nested Codex turn in the same folder). Code turns are Session approval only, tmp excluded (PARITY-GAP-EACHWRITE): the page offers no each-write choice for Codex.
             // A Codex that is not ready says false for all three.
-            models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady && !codexUnsafeNow(), images: codexReady, delegateCoding: codexReady,
+            models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady && !codexUnsafeNow() && !winStandardNow(), ...(codePlatform === "win32" && codexReady && !codexUnsafeNow() && !winStandardNow() ? { codeInFilesOnly: true } : {}), images: codexReady, delegateCoding: codexReady,
             approvals: ["session"],
             // A research hop on Codex (one `codex exec`, see runCodexWeb) needs a ready Codex (0.174 or newer, codexVersionAccepted), and research not switched off (--no-web).
             research: codexReady && !researchOff && codexVersionAccepted(c?.version),
@@ -23645,10 +23729,15 @@ export function createBridge(opts = {}) {
                         return resolve({ error: launch.reason, sessionId: mode.sessionId, model: "" });
                     // A code turn works inside the one folder the person chose (the same checks and the same folder as a Claude code turn). A chat turn keeps its empty folder.
                     const codeTurn = turn.code === true;
+                    // S-WIN2d-8a (M0): a Windows standard account gets one clear sentence, before anything runs (an unknown answer keeps today's behaviour).
+                    if (codeTurn && codePlatform === "win32" && (await winAdmin()) === "standard")
+                        return resolve({ error: CODEX_WIN_STANDARD_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
                     if (codeTurn && !workspace)
                         return resolve({ error: offAnswer(), sessionId: mode.sessionId, model: "", bridgeRefused: true });
-                    // Windows folder mode lets a Claude code turn read and write files only. A Codex code turn runs commands, so it is not started there: the folder promise would not be the same.
-                    if (codeTurn && turn.filesOnly)
+                    // S-WIN2d-8a (G1): on Windows, folder mode is files-only for CLAUDE (no OS sandbox there). A Codex code turn is not bound by that: it runs in Codex's own elevated Windows sandbox, bounded to the chosen folder,
+                    // with the one folder-bound profile (codexProfileFor takes no access mode), after the same folder checks, the readiness check and the self-test below. So it is not refused for `filesOnly` on win32.
+                    // Guard for any other platform (where filesOnly cannot be true today): refused as before.
+                    if (codeTurn && turn.filesOnly && codePlatform !== "win32")
                         return resolve({ error: "A Codex code turn runs commands, and this computer's folder mode only reads and writes files. Codex code turns are not available here.", sessionId: mode.sessionId, model: "", bridgeRefused: true });
                     if (codeTurn)
                         opts.beforeRecheck?.();
@@ -24484,6 +24573,8 @@ export function createBridge(opts = {}) {
         // The coder of a Codex code turn works in the turn's own folder (workspace-write, on-request, the code flags); every other helper is read-only in the empty chat folder.
         const codeHelper = turn.code === true && kind === "coding";
         const codeScope = codeHelper ? (turn.proj ?? workspace) : null;
+        if (codeHelper && codePlatform === "win32" && (await winAdmin()) === "standard")
+            return fail(CODEX_WIN_STANDARD_MSG);
         if (codeHelper) {
             if (!codeScope)
                 return fail(offAnswer());
@@ -25272,7 +25363,7 @@ export function createBridge(opts = {}) {
             if (!anyObject)
                 return;
             // A process that survived the stop of an earlier turn and is still alive could change the folder or .git while git runs (FN4).
-            if (residual.size > 0 && !(platform === "win32" && !turn.computer)) {
+            if (residual.size > 0 && !(platform === "win32" && !turn.computer && turn.engine !== "codex")) { // a Codex code turn runs commands on Windows too (8a), so its leftovers are looked for
                 const rows = await procList();
                 if (!rows || stillMatching([...residual], rows).length > 0) {
                     const reason = "A process left from an earlier turn is still running, so the changes made outside the chat were not saved.";
@@ -25321,7 +25412,7 @@ export function createBridge(opts = {}) {
             // Nothing of the turn may still run while the bridge's git does: it could change .git between the checks and git.
             // This looks only at THIS turn's own processes. What stops a second writer in the same .git is not this check: the busy guard (held until the save has finished) and the private
             // git dir `git add` runs in. Windows outside computer mode is files-only (no command tool), so the turn starts no process of its own; the look (a PowerShell start, seconds) is skipped there.
-            const alive = platform === "win32" && !turn.computer ? null : await turnProcsStillAlive(turn.codePids);
+            const alive = platform === "win32" && !turn.computer && turn.engine !== "codex" ? null : await turnProcsStillAlive(turn.codePids);
             if (alive) {
                 if (noChangeSeen)
                     return; // nothing was seen to save: no error for a process that still runs
@@ -28100,6 +28191,7 @@ export function createBridge(opts = {}) {
                         // The folder is ours and so is the port: stop exactly what an earlier run recorded.
                         sweepLeftovers().then(() => resolve(port), () => resolve(port));
                         recordLockStart();
+                        void winAdmin(); // S-WIN2d-8a: asked once, off the start-up path
                         // Hello never waits for this. It asks Codex, once, who is signed in and which models it has.
                         startCodexProbe();
                     });

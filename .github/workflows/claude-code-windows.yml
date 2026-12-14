@@ -81,6 +81,7 @@ jobs:
           New-Item -ItemType Directory -Force "$root\bridge", "$root\src", "$root\scripts" | Out-Null
           Copy-Item bridge\bridge.mjs "$root\bridge\"
           Copy-Item src\fake-claude.mjs "$root\src\"
+          Copy-Item src\fake-codex.mjs "$root\src\"
           Copy-Item scripts\windows-service-e2e.mjs "$root\scripts\"
           icacls $root /grant 'e2euser:(OI)(CI)M' | Out-Null
           $node = (Get-Command node).Source

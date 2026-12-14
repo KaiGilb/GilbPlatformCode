@@ -32,6 +32,8 @@ import {
   CODEX_TOP_NAMES_MSG,
   CODEX_WIN_CODE_MSG,
   CODEX_WIN_SETUP_MSG,
+  CODEX_WIN_STANDARD_MSG,
+  parseWhoamiGroups,
   codexChildEnv,
   codexCodeProfile,
   codexCodeThreadConfig,
@@ -85,13 +87,14 @@ const text = (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return 
 describe("S-WIN2b E: the words and the version", () => {
   it("the build is 0.9.1 and the two new sentences are exactly as decided", () => {
     expect(BRIDGE_BUILD).toBe("0.9.1");
-    expect(CODEX_WIN_SETUP_MSG).toBe("Codex code turns on Windows need a one-time setup first. If your Windows account is an administrator: open PowerShell with \"Run as administrator\", run: codex sandbox setup --elevated --current-user, then send your message again. If it is not: ask an administrator to run: codex sandbox setup --elevated --user <your Windows user name> --codex-home <your Codex folder> (usually the .codex folder in your user folder). Chat on Codex works without it.");
+    expect(CODEX_WIN_SETUP_MSG).toBe("Codex code turns on Windows need a one-time setup first. Open PowerShell with \"Run as administrator\", run: codex sandbox setup --elevated --current-user, then send your message again. Chat on Codex works without it.");
+    expect(CODEX_WIN_STANDARD_MSG).toBe("Codex code turns on Windows need an administrator account for now. Chat on Codex works, and Claude Code can do code turns.");
     expect(CODEX_HARDLINK_MSG).toBe("A file in this folder is a second name for a protected file outside it, so this turn was not started. Remove that file or pick another folder.");
     expect(CODEX_WIN_CODE_MSG).toContain("not available on Windows yet");
   });
-  it("S-WIN2d-3: the setup sentence names both routes and never the bare old command", () => {
+  it("S-WIN2d-3 (changed in 8a): the setup sentence names the administrator route only (a standard account never reaches it) and never the bare old command", () => {
     expect(CODEX_WIN_SETUP_MSG).toContain("--current-user");
-    expect(CODEX_WIN_SETUP_MSG).toContain("--user <your Windows user name> --codex-home <your Codex folder>");
+    expect(CODEX_WIN_SETUP_MSG).not.toContain("--user <your Windows user name>");
     expect(CODEX_WIN_SETUP_MSG).not.toContain("codex sandbox setup --elevated,");
   });
   it("the limits: 500 000 entries and 20 s for a scan, exact entries 200 (Windows), 750 (macOS), 1000 (Linux), 20 000 entries in a protected folder; the Windows self-test has step 45 s and total 120 s", () => {
@@ -656,11 +659,11 @@ async function startBridge(extra = {}) {
   const turnScript = extra.script ? put(path.join(dir, "turn-script.mjs"), extra.script) : undefined;
   envNow = { ...process.env, FAKE_CODEX_LOG: codexLog, CODEX_HOME: path.join(dir, "codex-home"), ...(turnScript ? { FAKE_CODEX_TURN_SCRIPT: turnScript } : {}), ...(extra.env ?? {}) };
   bridge = createBridge({
-    port: 0, claudeBin: FAKE_CLAUDE, codexBin: FAKE_CODEX,
+    port: 0, claudeBin: FAKE_CLAUDE, codexBin: extra.codexBin ?? FAKE_CODEX,
     workspace: codeFolder, stateDir: path.join(dir, "state"), codePlatform: extra.platform ?? "linux", codeEnvExtraPrefixes: ["FAKE_"], sandboxWritableAreas: [],
     allowedOrigins: [APP], workDir: path.join(dir, "work"), home: dir, log: (l) => lines.push(String(l)),
     codexSelfTest: { settleMs: 100, tmpRoot: path.join(dir, "selftmp") },
-    ...((extra.platform ?? "linux") === "win32" ? { fullAccess: true } : {}), ...(extra.scan ? { codexScan: extra.scan } : {}), ...(extra.readinessMs ? { codexReadinessMs: extra.readinessMs } : {}),
+    ...((extra.platform ?? "linux") === "win32" && !extra.filesOnly ? { fullAccess: true } : {}), ...(extra.winGroups ? { winGroups: extra.winGroups } : {}), ...(extra.scan ? { codexScan: extra.scan } : {}), ...(extra.readinessMs ? { codexReadinessMs: extra.readinessMs } : {}),
     platformOpts: { codexKeepEnv: fakeKeep(envNow) }, env: envNow,
   });
   await bridge.start();
@@ -861,6 +864,179 @@ describe("S-WIN2b A: a Codex code turn on Windows (win32 faked on this host; the
     const chat = await turn({ engine: "codex", prompt: "just chat" });
     expect(chat.error).toBeUndefined();
     expect(rpcs("windowsSandbox/readiness")).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------- S-WIN2d-8a G1: a Codex code turn in Windows folder mode (files-only for Claude)
+describe("S-WIN2d-8a G1: on Windows a Codex code turn runs in the chosen folder although Claude's folder mode is files-only", () => {
+  const helloOf = async () => (await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } })).json();
+  const codexEntryOf = async () => { let h; for (let n = 0; n < 60; n++) { h = await helloOf(); if (h.engines?.find((e) => e.id === "codex")?.ready) break; await delay(100); } return h.engines.find((e) => e.id === "codex"); };
+  const norm = (x) => JSON.parse(JSON.stringify(x).replace(/w2b-br-[A-Za-z0-9]+/g, "<D>").replace(/gilb_codex_code_[0-9a-f]+/g, "<N>"));
+  const tableNorm = () => norm(threadFs());
+
+  itNoWin("(a) win32 + files-only folder mode: the Codex code turn starts, with the readiness call, the elevated sandbox and the folder-bound profile", async () => {
+    await startBridge({ platform: "win32", filesOnly: true });
+    expect((await helloOf()).codeMode).toBe("files-only"); // Claude's folder mode on this bridge is files-only
+    const r = await code();
+    expect(r.error).toBeUndefined();
+    expect(r.message.content).toContain("The bridge made .claude and .codex and .mcp.json at the top of this folder");
+    expect(rpcs("windowsSandbox/readiness")).toHaveLength(1);
+    expect(rpcs("windowsSandbox/setupStart")).toHaveLength(0);
+    expect(rpcs("thread/start")).toHaveLength(1);
+    expect(rpcs("thread/start").at(-1).params.config.windows).toEqual({ sandbox: "elevated" });
+    expect(rpcs("thread/start").at(-1).params.cwd).toBe(codeFolder);
+    for (const b of turnBoots()) expect(b.argv).toEqual(expect.arrayContaining(["-c", "windows.sandbox=\"elevated\""]));
+    expect(JSON.stringify(rows())).not.toContain("unelevated");
+  });
+
+  itNoWin("(a) the profile is the same one computer mode gets: nothing in it depends on the access mode", async () => {
+    await startBridge({ platform: "win32", filesOnly: true });
+    expect((await code()).error).toBeUndefined();
+    const filesOnlyTable = tableNorm();
+    const filesOnlyArgs = turnBoots().map((b) => b.argv.filter((a) => /^(permissions|default_permissions|projects)/.test(a) || /^windows\./.test(a)).join(" ").replace(/w2b-br-[A-Za-z0-9]+/g, "<D>").replace(/gilb_codex_code_[0-9a-f]+/g, "<N>"));
+    await bridge.close(); bridge = undefined; await removeTestDir(dir); dir = undefined;
+    await startBridge({ platform: "win32" }); // computer mode
+    expect((await code()).error).toBeUndefined();
+    expect(tableNorm()).toEqual(filesOnlyTable);
+    const computerArgs = turnBoots().map((b) => b.argv.filter((a) => /^(permissions|default_permissions|projects)/.test(a) || /^windows\./.test(a)).join(" ").replace(/w2b-br-[A-Za-z0-9]+/g, "<D>").replace(/gilb_codex_code_[0-9a-f]+/g, "<N>"));
+    expect(computerArgs).toEqual(filesOnlyArgs);
+  });
+
+  itNoWin("(a) a sandbox that is not ready still answers the setup sentence in files-only, and nothing starts", async () => {
+    await startBridge({ platform: "win32", filesOnly: true, env: { FAKE_CODEX_WIN_READINESS: "notConfigured" } });
+    const r = await code();
+    expect(r.error.message.startsWith(CODEX_WIN_SETUP_MSG)).toBe(true);
+    expect(rpcs("thread/start")).toHaveLength(0);
+    expect(rpcs("turn/start")).toHaveLength(0);
+  });
+
+  itNoWin("(a) the folder checks still run: a folder swapped for a link is refused before Codex starts (no readiness call)", async () => {
+    await startBridge({ platform: "win32", filesOnly: true });
+    await settle();
+    fs.renameSync(codeFolder, codeFolder + "-moved");
+    fs.symlinkSync(codeFolder + "-moved", codeFolder); // the chosen folder is now a link to another place
+    const r = await code();
+    expect(r.error?.message ?? r.json?.error).toMatch(/code folder/i); // refused at the door or in the turn: "The code folder changed on disk. Choose it again."
+    expect(rpcs("windowsSandbox/readiness")).toHaveLength(0);
+    expect(rpcs("thread/start")).toHaveLength(0);
+  });
+
+  itNoWin("(b) linux and darwin are unchanged: hello has no codeInFilesOnly, and a code turn runs as before", async () => {
+    for (const platform of ["linux", "darwin"]) {
+      await startBridge({ platform });
+      const e = await codexEntryOf();
+      expect(e.codeTurns).toBe(true);
+      expect(e).not.toHaveProperty("codeInFilesOnly");
+      expect((await code()).error).toBeUndefined();
+      await bridge.close(); bridge = undefined; await removeTestDir(dir); dir = undefined;
+    }
+  });
+
+  itNoWin("(c) hello on win32 has codeInFilesOnly: true with code turns (files-only and computer mode alike), and not when Codex code turns are off", async () => {
+    await startBridge({ platform: "win32", filesOnly: true });
+    const e = await codexEntryOf();
+    expect(e.codeTurns).toBe(true);
+    expect(e.codeInFilesOnly).toBe(true);
+    await bridge.close(); bridge = undefined; await removeTestDir(dir); dir = undefined;
+    await startBridge({ platform: "win32" });
+    expect((await codexEntryOf()).codeInFilesOnly).toBe(true);
+    await bridge.close(); bridge = undefined; await removeTestDir(dir); dir = undefined;
+    await startBridge({ platform: "win32", filesOnly: true, codexBin: path.join(os.tmpdir(), "no-such-codex-" + Math.random().toString(36).slice(2)) });
+    const h = await helloOf();
+    const off = h.engines.find((x) => x.id === "codex");
+    expect(off.codeTurns).toBe(false);
+    expect(off).not.toHaveProperty("codeInFilesOnly");
+  });
+
+  itNoWin("(d) a Claude code turn on win32 is still files-only (hello says so, no Codex starts for it)", async () => {
+    await startBridge({ platform: "win32", filesOnly: true });
+    expect((await helloOf()).codeMode).toBe("files-only");
+    const r = await turn({ mode: "code", prompt: "claude code" });
+    expect(r.error).toBeUndefined();
+    expect(r.message.engine ?? "claude").not.toBe("codex");
+    expect(rpcs("thread/start")).toHaveLength(0);
+    expect(rpcs("windowsSandbox/readiness")).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------- S-WIN2d-8a M0: a Windows standard account gets one clear sentence
+describe("S-WIN2d-8a M0: Windows standard accounts", () => {
+  const ROW = (name, type, sid, attrs) => `"${name}","${type}","${sid}","${attrs}"`;
+  const CSV = (...rows) => rows.join("\r\n") + "\r\n";
+  const EVERYONE = ROW("Everyone", "Well-known group", "S-1-1-0", "Mandatory group, Enabled by default, Enabled group");
+  const USERS = ROW("BUILTIN\\Users", "Alias", "S-1-5-32-545", "Mandatory group, Enabled by default, Enabled group");
+  const ADMIN_ON = ROW("BUILTIN\\Administrators", "Alias", "S-1-5-32-544", "Mandatory group, Enabled by default, Enabled group, Group owner");
+  const ADMIN_DENY = ROW("BUILTIN\\Administrators", "Alias", "S-1-5-32-544", "Group used for deny only");
+  const LOW = ROW("Mandatory Label\\Medium Mandatory Level", "Label", "S-1-16-8192", "Mandatory group, Enabled by default, Enabled group");
+
+  it("the parser: the SID enabled = admin; deny only = admin; absent = standard; empty, junk and no SID rows = unknown", () => {
+    expect(parseWhoamiGroups(CSV(EVERYONE, USERS, ADMIN_ON, LOW))).toBe("admin");
+    expect(parseWhoamiGroups(CSV(EVERYONE, ADMIN_DENY, LOW))).toBe("admin");
+    expect(parseWhoamiGroups(CSV(EVERYONE, USERS, LOW))).toBe("standard");
+    expect(parseWhoamiGroups(CSV(EVERYONE, ROW("BUILTIN\\Administrators", "Alias", "S-1-5-32-5440", "x")))).toBe("standard"); // a longer SID is not the group
+    expect(parseWhoamiGroups("")).toBe("unknown");
+    expect(parseWhoamiGroups("  \r\n")).toBe("unknown");
+    expect(parseWhoamiGroups("ERROR: Access is denied.\r\n")).toBe("unknown");
+    expect(parseWhoamiGroups(null)).toBe("unknown");
+    expect(parseWhoamiGroups(undefined)).toBe("unknown");
+    expect(parseWhoamiGroups(CSV(ROW("a", "b", "not-a-sid", "c")))).toBe("unknown");
+  });
+
+  const hello = async () => (await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } })).json();
+  const codexEntry = async () => { let h; for (let n = 0; n < 60; n++) { h = await hello(); if (h.engines?.find((e) => e.id === "codex")?.ready) break; await delay(100); } return h.engines.find((e) => e.id === "codex"); };
+  const asking = (text) => { const st = { calls: 0 }; st.fn = async () => { st.calls++; if (text instanceof Error) throw text; return text; }; return st; };
+
+  for (const filesOnly of [false, true]) {
+    itNoWin(`a standard account (${filesOnly ? "files-only" : "computer mode"}): hello says codeTurns false for Codex (no codeInFilesOnly), a Codex code turn is refused with the exact sentence, and nothing starts; chat on Codex runs`, async () => {
+      const w = asking(CSV(EVERYONE, USERS, LOW));
+      await startBridge({ platform: "win32", filesOnly, winGroups: w.fn });
+      const e = await codexEntry();
+      expect(e.codeTurns).toBe(false);
+      expect(e).not.toHaveProperty("codeInFilesOnly");
+      const r = await code();
+      expect(r.error.message).toBe(CODEX_WIN_STANDARD_MSG);
+      expect(rpcs("windowsSandbox/readiness")).toHaveLength(0);
+      expect(rpcs("thread/start")).toHaveLength(0);
+      expect(turnBoots()).toHaveLength(0);
+      const chat = await turn({ engine: "codex", prompt: "just chat" });
+      expect(chat.error).toBeUndefined();
+      expect(w.calls).toBe(1); // asked once, kept for the bridge's life
+    });
+  }
+
+  itNoWin("an administrator (the SID enabled, or deny only): unchanged, codeTurns true and the turn runs", async () => {
+    for (const body of [CSV(EVERYONE, ADMIN_ON), CSV(EVERYONE, ADMIN_DENY)]) {
+      await startBridge({ platform: "win32", winGroups: asking(body).fn });
+      expect((await codexEntry()).codeTurns).toBe(true);
+      expect((await code()).error).toBeUndefined();
+      await bridge.close(); bridge = undefined; await removeTestDir(dir); dir = undefined;
+    }
+  });
+
+  itNoWin("unknown (empty, an error text, a failed or throwing command): unchanged, and one line is logged", async () => {
+    for (const w of [asking(""), asking("ERROR: nope"), asking(null), asking(new Error("boom"))]) {
+      await startBridge({ platform: "win32", winGroups: w.fn });
+      expect((await codexEntry()).codeTurns).toBe(true);
+      expect((await code()).error).toBeUndefined();
+      expect(lines.filter((l) => /could not tell whether this Windows account is an administrator/.test(l))).toHaveLength(1);
+      await bridge.close(); bridge = undefined; await removeTestDir(dir); dir = undefined;
+    }
+  });
+
+  itNoWin("off Windows the command is never asked", async () => {
+    const w = asking(CSV(EVERYONE));
+    await startBridge({ platform: "linux", winGroups: w.fn });
+    expect((await codexEntry()).codeTurns).toBe(true);
+    expect((await code()).error).toBeUndefined();
+    expect(w.calls).toBe(0);
+  });
+
+  itNoWin("a Claude code turn is unchanged on a standard account", async () => {
+    await startBridge({ platform: "win32", filesOnly: true, winGroups: asking(CSV(EVERYONE, USERS)).fn });
+    await codexEntry();
+    const r = await turn({ mode: "code", prompt: "claude code" });
+    expect(r.error).toBeUndefined();
+    expect(rpcs("thread/start")).toHaveLength(0);
   });
 });
 

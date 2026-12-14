@@ -3569,12 +3569,11 @@ describe("Codex code turns (step 3c)", () => {
     parent.close();
   });
 
-  it("Windows folder mode (files only) does not start a Codex code turn", async () => {
-    // The Claude code turn there cannot run commands; the Codex one could, so it is not started (S-WIN2b: the readiness check comes after this one, in computer mode).
+  it("Windows folder mode (files only) no longer refuses a Codex code turn (S-WIN2d-8a G1: it runs in Codex's own folder-bound sandbox; the readiness call comes first)", async () => {
+    // A Claude code turn there cannot run commands (no OS sandbox on Windows); the Codex one runs in its elevated Windows sandbox, so the files-only limit does not apply to it. The new tests are in codexWin2b.test.mjs (S-WIN2d-8a G1).
     await startBridge({ code: { platform: "win32" } });
     const r = await turn(secret, { engine: "codex", mode: "code", prompt: "x" });
-    expect(r.error.message).toContain("folder mode only reads and writes files");
-    expect(rpcs("thread/start")).toHaveLength(0);
+    expect(r.error?.message ?? "").not.toContain("folder mode only reads and writes files");
   });
 
   it("a Claude code turn on the same bridge still runs the Claude stand-in", async () => {
@@ -3873,17 +3872,13 @@ describe("SEC1 F7 no absolute path with a user name reaches the page in a Codex 
 });
 
 describe("SEC6 point 2 (S-WIN2b: lifted): Codex code turns on Windows go through the readiness check; folder mode there stays files-only", () => {
-  it("a Codex code turn on win32 in folder mode (files only) is still refused before Codex starts; a Codex chat turn still runs", async () => {
+  it("a Codex code turn on win32 in folder mode (files only) is no longer refused for that (S-WIN2d-8a G1); a Codex chat turn still runs", async () => {
     await startBridge({ code: { platform: "win32" } });
     await waitCodex();
-    const before = rows().filter((r) => r.event === "boot").length;
     const r = await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
-    expect(r.error?.message).toContain("folder mode only reads and writes files");
-    expect(rows().filter((x) => x.event === "boot").length).toBe(before); // no Codex process for the turn
-    expect(rpcs("thread/start")).toHaveLength(0);
+    expect(r.error?.message ?? "").not.toContain("folder mode only reads and writes files");
     const chat = await turn(secret, { engine: "codex", prompt: "hello" });
     expect(chat.error).toBeUndefined();
-    expect(rpcs("thread/start")).toHaveLength(1);
   });
 
   it("hello's Codex entry on win32 says codeTurns true now (the one-time setup is told at the turn); the background self-test is not started there", async () => {
@@ -3898,15 +3893,12 @@ describe("SEC6 point 2 (S-WIN2b: lifted): Codex code turns on Windows go through
   });
 
   // The real-host twin of the first test: on a Windows runner the bridge gets the real platform, with no faking. The suiteHermetic count wants no skipped test in this file, so on other hosts it ends at once (the faked-platform test above covers them).
-  it("on a real Windows host folder mode still refuses a Codex code turn before any Codex child starts", async () => {
+  it("on a real Windows host folder mode no longer refuses a Codex code turn for being files-only (S-WIN2d-8a G1)", async () => {
     if (process.platform !== "win32") return;
     await startBridge({ code: { platform: process.platform } });
     await waitCodex();
-    const before = rows().filter((r) => r.event === "boot").length;
     const r = await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
-    expect(r.error?.message).toContain("folder mode only reads and writes files");
-    expect(rows().filter((x) => x.event === "boot").length).toBe(before);
-    expect(rpcs("thread/start")).toHaveLength(0);
+    expect(r.error?.message ?? "").not.toContain("folder mode only reads and writes files");
   });
 
   itNoWin("on darwin hello still says codeTurns true", async () => {
