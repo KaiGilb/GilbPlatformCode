@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "unit": "units/picture-bound",
+  "package": "@kaigilb/gilbplatformcode-picture-bound",
+  "version": "0.1.0",
+  "purpose": "Reads a picture's size, frame count and bit depth from its own bytes, without decoding it, and refuses a picture that would cost more than 49 million pixels (weighted by bit depth) to decode.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      { "path": "src/lib/fileview/imageSize.ts", "lines": [1, 204], "to": "src/imageSize.ts" },
+      { "path": "src/lib/fileview/rasterScan.ts", "lines": [1, 116], "to": "src/rasterScan.ts" },
+      { "path": "src/lib/fileview/plainImage.ts", "lines": [1, 70], "to": "src/plainImage.ts" },
+      { "path": "src/lib/fileview/plainShapes.testkit.ts", "lines": [1, 72], "to": "test/plainShapes.testkit.ts" },
+      { "path": "src/lib/fileview/imageSize.test.ts", "lines": null, "to": "src/imageSize.test.ts" },
+      { "path": "src/lib/fileview/imageSize.plain.test.ts", "lines": null, "to": "src/imageSize.plain.test.ts" },
+      { "path": "src/lib/fileview/plainImage.test.ts", "lines": null, "to": "src/plainImage.test.ts" },
+      { "path": "src/lib/fileview/__fixtures__/heic/photo-320x200.heic", "lines": null, "to": "test/__fixtures__/heic/photo-320x200.heic" },
+      { "path": "src/lib/fileview/__fixtures__/bmp/os2-dib16-100x100.bmp", "lines": null, "to": "test/__fixtures__/bmp/os2-dib16-100x100.bmp" }
+    ]
+  },
+  "namedChanges": [
+    "code: none; with comments and blank lines stripped the three source files are the app's, and the dead exports `MAX_PICTURE_PIXELS` and `tooManyPixels` (imageSize.ts lines 8 and 201) stay exported, kept from the app, unused there",
+    "comments only: internal batch, round and measurement-file tags (B20 to B24b, Part 0, round 9 F1, b23/..., b24/...) are removed from the comments of the four source files, and `plain viewer` and `ImageView` are reworded; the measurements stay",
+    "tests (same inputs and expectations): the tests sit in `src/` and the helper and fixtures under `test/`, so three paths change: `./plainShapes.testkit` to `../test/plainShapes.testkit`, `__fixtures__/heic` to `../test/__fixtures__/heic`, `__fixtures__` to `../test/__fixtures__`; test titles and comments lose the same internal tags; two titles that name where the HEIC files came from now say `sips from a 320 x 200 JPEG` and `sips, from a made-up 1100 x 300 picture`",
+    "the grid HEIC fixture (test/__fixtures__/heic/grid-1100x300.heic) is a made-up picture made the same way (sips, 1100 x 300, 512 tiles); the app's own fixture shows a private document and is not shared"
+  ],
+  "newFiles": [
+    "src/index.ts",
+    "src/pictureBound.test.ts",
+    "src/hostAgnostic.test.ts",
+    "scripts/check-host-agnostic.mjs",
+    "test/__fixtures__/heic/grid-1100x300.heic"
+  ],
+  "host": [],
+  "library": { "admitted": true, "tag": "t:TBD.pictureBound", "title": "Picture size bound (decode-cost check)", "note": "Reads a picture's size, frames and bit depth from its bytes and refuses one that costs too much to decode; it never decodes or shows a picture." }
+}
