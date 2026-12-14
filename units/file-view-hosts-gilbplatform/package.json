@@ -1,0 +1,53 @@
+{
+  "name": "@kaigilb/gilbplatformcode-file-view-hosts-gilbplatform",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The file viewer's host for GilbPlatform vaults: reads a file's bytes from the vault that holds it (signed, bounded, every failure named), saves it to disk, and words each outcome.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
+  },
+  "peerDependencies": {
+    "@kaigilb/gilbplatformcode-base-origin": "^0.2.0",
+    "@kaigilb/gilbplatformcode-file-viewer": "^0.1.0",
+    "@kaigilb/gilbplatformcode-lws-records": "^0.4.0",
+    "@kaigilb/gilbplatformcode-lws-session-bridge": "^0.1.0",
+    "@kaigilb/gilbplatformcode-vault-origin-rule": "^0.1.0"
+  },
+  "devDependencies": {
+    "@kaigilb/gilbplatformcode-base-origin": "file:../base-origin",
+    "@kaigilb/gilbplatformcode-class-merge": "file:../class-merge",
+    "@kaigilb/gilbplatformcode-file-view-image": "file:../file-view-image",
+    "@kaigilb/gilbplatformcode-file-viewer": "file:../file-viewer",
+    "@kaigilb/gilbplatformcode-lws-records": "file:../lws-records",
+    "@kaigilb/gilbplatformcode-lws-session-bridge": "file:../lws-session-bridge",
+    "@kaigilb/gilbplatformcode-open-popups": "file:../open-popups",
+    "@kaigilb/gilbplatformcode-picture-bound": "file:../picture-bound",
+    "@kaigilb/gilbplatformcode-record-types": "file:../record-types",
+    "@kaigilb/gilbplatformcode-sealed-frame": "file:../sealed-frame",
+    "@kaigilb/gilbplatformcode-sheet-history": "file:../sheet-history",
+    "@kaigilb/gilbplatformcode-signin": "file:../signin",
+    "@kaigilb/gilbplatformcode-svg-note": "file:../svg-note",
+    "@kaigilb/gilbplatformcode-svg-xml-kit": "file:../svg-xml-kit",
+    "@kaigilb/gilbplatformcode-text-view": "file:../text-view",
+    "@kaigilb/gilbplatformcode-vault-origin-rule": "file:../vault-origin-rule",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "jsdom": "^25.0.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.9.2",
+    "vitest": "^2.1.9"
+  }
+}

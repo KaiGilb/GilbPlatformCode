@@ -1,0 +1,54 @@
+/* Tailwind v4, as file-viewer's README ("Styling") sets it: the units draw with utility classes over CSS variables and ship no sheet. This file sits
+   outside src/ and is linked from index.html. */
+@import "tailwindcss";
+
+/* The installed units' sources. With install-links=true they are real copies in node_modules, which Tailwind does not scan on its own. */
+@source "../node_modules/@kaigilb/*/src/**/*.{ts,tsx}";
+@source not "../node_modules/@kaigilb/*/src/**/*.test.{ts,tsx}";
+
+/* The variables the viewer and the units it draws read (file-viewer, text-view, file-view-image, sealed-frame, licences-page), light theme only. */
+:root {
+  --paper: #f7f5f0;
+  --paper-2: #efece4;
+  --ink: #26231f;
+  --surface: #ffffff;
+  --surface-sunken: #f0ede6;
+  --ink-soft: #55504a;
+  --ink-faint: #7a746c;
+  --line: #d9d4c9;
+  --line-2: #cbc5b8;
+  --accent: #2f5d8a;
+  --accent-ink: #1f4466;
+  --accent-soft: #dce8f3;
+  --sel: #e6e1d5;
+  --focus: #2f5d8a;
+  --bad-ink: #a5432c;
+  --r-sm: 6px;
+  --r-md: 10px;
+}
+
+* {
+  box-sizing: border-box;
+}
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+}
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 15px;
+  line-height: 1.45;
+}
+a {
+  color: var(--accent-ink);
+}
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

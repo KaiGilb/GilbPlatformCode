@@ -1,0 +1,42 @@
+[
+  {
+    "name": "hello.txt",
+    "mediaType": "text/plain",
+    "byteSize": 110
+  },
+  {
+    "name": "notes.md",
+    "mediaType": "text/markdown",
+    "byteSize": 367
+  },
+  {
+    "name": "shapes.svg",
+    "mediaType": "image/svg+xml",
+    "byteSize": 464
+  },
+  {
+    "name": "photo.png",
+    "mediaType": "image/png",
+    "byteSize": 3739
+  },
+  {
+    "name": "report.pdf",
+    "mediaType": "application/pdf",
+    "byteSize": 607
+  },
+  {
+    "name": "letter.docx",
+    "mediaType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "byteSize": 1032
+  },
+  {
+    "name": "budget.xlsx",
+    "mediaType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "byteSize": 2023
+  },
+  {
+    "name": "slides.pptx",
+    "mediaType": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "byteSize": 4410
+  }
+]
