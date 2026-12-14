@@ -1,0 +1,29 @@
+{
+  "name": "@kaigilb/gilbplatformcode-word-frame",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shows a Word (.docx) file inside a sealed frame: pages drawn on canvas with selectable, findable text, no web fonts, no network.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
+  },
+  "devDependencies": {
+    "@kaigilb/gilbplatformcode-office-frame-kit": "file:../office-frame-kit",
+    "@silurus/ooxml": "0.91.2",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.2",
+    "vitest": "^2.1.9"
+  },
+  "peerDependencies": {
+    "@kaigilb/gilbplatformcode-office-frame-kit": "^0.1.0",
+    "@silurus/ooxml": "^0.91.2"
+  }
+}

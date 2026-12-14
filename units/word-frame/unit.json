@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "unit": "units/word-frame",
+  "package": "@kaigilb/gilbplatformcode-word-frame",
+  "version": "0.1.0",
+  "purpose": "Shows a Word (.docx) file inside a sealed frame: pages drawn on canvas with selectable, findable text, no web fonts, no network.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      {
+        "path": "src/fileview-frames/word.ts",
+        "lines": [
+          1,
+          48
+        ],
+        "to": "src/word.ts"
+      },
+      {
+        "path": "src/fileview-frames/word.test.ts",
+        "lines": null,
+        "to": "src/word.test.ts"
+      }
+    ]
+  },
+  "namedChanges": [
+    "imports (lines 7, 9, 10): `\"./office/shim\"` to `\"@kaigilb/gilbplatformcode-office-frame-kit/shim\"`; `\"./office/scrollFrame\"` to `\"@kaigilb/gilbplatformcode-office-frame-kit/scrollFrame\"`; `\"./office/host\"` to `\"@kaigilb/gilbplatformcode-office-frame-kit/host\"`; the order is unchanged and the shim import stays the first import",
+    "comments only (lines 3 and 6): `./office/resolver.ts` and `./office/scrollFrame.ts` read `office-frame-kit's resolver.ts` and `office-frame-kit's scrollFrame.ts`",
+    "test word.test.ts: the kit's sources are read from the installed kit (createRequire resolve of the kit's package.json, then src/) and not from ./office/; the expected shim specifier is the kit's `/shim`; the expected list of the shared files is host.ts, index.ts, prepass.ts, resolver.ts, scrollFrame.ts, shim.ts (was host, prepass, resolver, scrollFrame, shim, xlsxSheets: xlsxSheets.ts is in excel-frame, index.ts is the kit's new entry)",
+    "with comments stripped, word.ts is token for token the app's except the three import lines"
+  ],
+  "newFiles": [
+    "src/index.ts",
+    "src/frame.test.ts",
+    "src/hostAgnostic.test.ts",
+    "scripts/check-host-agnostic.mjs",
+    ".npmrc"
+  ],
+  "host": [],
+  "library": {
+    "admitted": true,
+    "tag": "t:TBD.wordFrame",
+    "title": "Word file viewer (sealed frame)",
+    "note": "Draws a .docx inside a sealed frame with silurus's wasm parser: pages on canvas, selectable and findable text, no web fonts, no network. It is the frame's viewer file, not the file viewer's toolbar or door."
+  }
+}
