@@ -79,6 +79,10 @@ Made by `scripts/make-samples.mjs`, byte for byte the same each run (fixed zip t
 
 Everything below was written but not run against a real vault or a real sign-in. The dates are for the dispatcher to fill in.
 
+The live sign-in is now restored on page load (`ready` from `configureLiveApp`), so choosing a vault keeps the person signed in. Not yet run live.
+
+The Licences link works in live mode too: `/licences` shows the licences page with no sign-in. Under `dev:live` the dev server makes `licences.json` from `package.json`'s dependencies; after `build:live` the file is written to `dist-live/`.
+
 - sign-in at `https://id.gilb.com` (`SignInCard` wired through a `SignInAuth` made by hand), and whether the sign-in admits `http://localhost:5251`: not run;
 - the vault list after sign-in and the `?vault=` choice (`canReadVault`): not run;
 - the file list of a real vault (`listVaultFilesPage`, the "Show more files" paging, rows with no name, media type or size): not run;
