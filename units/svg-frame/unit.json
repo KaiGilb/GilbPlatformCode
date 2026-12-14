@@ -1,0 +1,165 @@
+{
+  "schema": 1,
+  "unit": "units/svg-frame",
+  "package": "@kaigilb/gilbplatformcode-svg-frame",
+  "version": "0.1.0",
+  "purpose": "Shows an SVG file inside a sealed frame, drawn to pixels by resvg-wasm in a worker (no script, no network, no browser SVG engine): bounded input, Liberation Sans fonts, 5 s and 16 M-pixel caps, and a note when parts are not drawn.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      {
+        "path": "src/fileview-frames/svg.ts",
+        "lines": [
+          1,
+          224
+        ],
+        "to": "src/svg.ts"
+      },
+      {
+        "path": "src/fileview-frames/svg.worker.ts",
+        "lines": [
+          1,
+          68
+        ],
+        "to": "src/svg.worker.ts"
+      },
+      {
+        "path": "src/fileview-frames/svg.pixels.ts",
+        "lines": [
+          1,
+          15
+        ],
+        "to": "src/svg.pixels.ts"
+      },
+      {
+        "path": "src/fileview-frames/svgRender.resvg.ts",
+        "lines": [
+          1,
+          120
+        ],
+        "to": "src/svgRender.resvg.ts"
+      },
+      {
+        "path": "src/fileview-frames/svgTrap.testkit.ts",
+        "lines": [
+          1,
+          19
+        ],
+        "to": "test/svgTrap.testkit.ts"
+      },
+      {
+        "path": "src/fileview-frames/notices/resvg-MPL-2.0.txt",
+        "lines": null,
+        "to": "notices/resvg-MPL-2.0.txt"
+      },
+      {
+        "path": "src/fileview-frames/svg.test.ts",
+        "lines": null,
+        "to": "src/svg.test.ts"
+      },
+      {
+        "path": "src/fileview-frames/svg.worker.test.ts",
+        "lines": null,
+        "to": "src/svg.worker.test.ts"
+      },
+      {
+        "path": "src/fileview-frames/svg.worker.fresh.test.ts",
+        "lines": null,
+        "to": "src/svg.worker.fresh.test.ts"
+      },
+      {
+        "path": "src/fileview-frames/svg.worker.trap.test.ts",
+        "lines": null,
+        "to": "src/svg.worker.trap.test.ts"
+      },
+      {
+        "path": "src/fileview-frames/svg.pixels.test.ts",
+        "lines": null,
+        "to": "src/svg.pixels.test.ts"
+      },
+      {
+        "path": "src/fileview-frames/svgRender.real.test.ts",
+        "lines": null,
+        "to": "src/svgRender.real.test.ts"
+      },
+      {
+        "path": "src/fileview-frames/svgRender.trap.test.ts",
+        "lines": null,
+        "to": "src/svgRender.trap.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/svgBounds.belt.test.ts",
+        "lines": null,
+        "to": "src/svgBounds.belt.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/plainShapes.testkit.ts",
+        "lines": [
+          1,
+          72
+        ],
+        "to": "test/plainShapes.testkit.ts"
+      },
+      {
+        "path": "scripts/meter/fileview-belt-render.mjs",
+        "lines": null,
+        "to": "test/belt-render.mjs"
+      },
+      {
+        "path": "src/lib/fileview/__fixtures__/belt/",
+        "lines": null,
+        "to": "test/fixtures/belt/"
+      },
+      {
+        "path": "vendor/fonts/liberation-2.1.5/LiberationSans-Regular.ttf",
+        "lines": null,
+        "to": "test/fixtures/fonts/LiberationSans-Regular.ttf"
+      },
+      {
+        "path": "vendor/fonts/liberation-2.1.5/LiberationSans-Bold.ttf",
+        "lines": null,
+        "to": "test/fixtures/fonts/LiberationSans-Bold.ttf"
+      },
+      {
+        "path": "vendor/fonts/liberation-2.1.5/LiberationSans-Italic.ttf",
+        "lines": null,
+        "to": "test/fixtures/fonts/LiberationSans-Italic.ttf"
+      },
+      {
+        "path": "vendor/fonts/liberation-2.1.5/LiberationSans-BoldItalic.ttf",
+        "lines": null,
+        "to": "test/fixtures/fonts/LiberationSans-BoldItalic.ttf"
+      },
+      {
+        "path": "vendor/fonts/liberation-2.1.5/LICENSE",
+        "lines": null,
+        "to": "test/fixtures/fonts/LICENSE"
+      }
+    ]
+  },
+  "namedChanges": [
+    "imports: svg.ts lines 6-8 (`../lib/fileview/svgFaces` and `svgWords` to `@kaigilb/gilbplatformcode-svg-note`, `svgSize` to `@kaigilb/gilbplatformcode-svg-xml-kit`); svg.worker.ts lines 5-8 (`svgBounds` to `@kaigilb/gilbplatformcode-svg-bound`, `svgFaces` and `svgRequiredFeatures` to svg-note, `svgSize` to svg-xml-kit); svgRender.resvg.ts line 7 (`svgSize` to svg-xml-kit); svgTrap.testkit.ts line 5 (`../../scripts/resvg-memory-cap.mjs` to `@kaigilb/gilbplatformcode-fileview-frames-plugin/resvg-memory-cap`); the order of imports is unchanged",
+    "tests: the same imports of svgSize, svgCss, svgRequiredFeatures, svgText and the memory cap name the packages; tests that use the testkit import `../test/svgTrap.testkit` (the testkit sits in test/, not in the shipped src/); fonts are read from `test/fixtures/fonts/` instead of `vendor/fonts/liberation-2.1.5/` and the root they read files from is the unit folder (`path.resolve(__dirname, \"..\")`) instead of the app's (`\"../..\"`)",
+    "svgBounds.belt.test.ts: imports `./plainImage`, `./plainShapes.testkit`, `./svgBounds` to `@kaigilb/gilbplatformcode-picture-bound`, `../test/plainShapes.testkit`, `@kaigilb/gilbplatformcode-svg-bound`; the machine path `BASE` and the default list of four tester folders are removed; fixtures read from `../test/fixtures/belt`; the child script is `../test/belt-render.mjs`; a fixture's label is still `__fixtures__/belt/<name>`",
+    "test/belt-render.mjs: ROOT is the unit folder (`\"..\"`) instead of the app's (`\"../..\"`); no other change",
+    "test environment: the app runs every test file in jsdom with a setup file and globals: true; here vitest.config.ts sets environment jsdom, no setup file, no globals; files marked `@vitest-environment node` keep it",
+    "with comments stripped, the four src files are token for token the app's except the import lines named above; the comments are unchanged"
+  ],
+  "newFiles": [
+    "src/index.ts",
+    "src/frame.test.ts",
+    "src/hostAgnostic.test.ts",
+    "src/svg.worker.guards.test.ts",
+    "scripts/check-host-agnostic.mjs",
+    "vitest.config.ts",
+    ".npmrc"
+  ],
+  "host": [],
+  "library": {
+    "admitted": true,
+    "tag": "t:TBD.svgFrame",
+    "title": "SVG file viewer (sealed frame, resvg)",
+    "note": "Draws an SVG inside a sealed frame with resvg-wasm in a worker: bounded input, Liberation Sans fonts, time and pixel caps, no script and no network. It is the frame's viewer file, not the file viewer's toolbar or door."
+  }
+}
