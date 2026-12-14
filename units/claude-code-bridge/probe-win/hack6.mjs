@@ -689,8 +689,72 @@ async function item5() {
   jsonSave("item5.json", out); results.item5 = out;
 }
 
+
+// ------------------------------------------------------------ S-WIN2d-7c part 1 (probe branch kaizen/codex-7c-probe only, never landed): why does a standard user's self-test not start a thread (B9)?
+const IS_ADMIN = isWin && /S-1-16-12288/.test(run("whoami", ["/groups"]).stdout || "");
+const SRC_HOME = process.env.PROBE_CODEX_HOME || path.join(os.homedir(), ".codex");
+const lsHome = (root, depth = 4) => { const out = []; const w = (p, rel, dp) => { let ls; try { ls = fs.readdirSync(p, { withFileTypes: true }); } catch (e) { out.push({ rel: rel || ".", err: e.code }); return; } for (const e of ls) { const r = rel ? rel + "/" + e.name : e.name; let st = null; try { st = fs.lstatSync(path.join(p, e.name)); } catch { /* gone */ } out.push({ rel: r + (e.isDirectory() ? "/" : ""), size: st ? st.size : null, mtimeMs: st ? Math.round(st.mtimeMs) : null }); if (e.isDirectory() && !e.isSymbolicLink() && dp < depth) w(path.join(p, e.name), r, dp + 1); } }; w(root, "", 0); return out.slice(0, 400); };
+const diffHome = (a, b) => { const A = new Map(a.map((x) => [x.rel, x])), Bm = new Map(b.map((x) => [x.rel, x])); return { added: [...Bm.keys()].filter((k) => !A.has(k)), removed: [...A.keys()].filter((k) => !Bm.has(k)), changed: [...Bm.keys()].filter((k) => A.has(k) && (A.get(k).size !== Bm.get(k).size || A.get(k).mtimeMs !== Bm.get(k).mtimeMs)).map((k) => ({ rel: k, sizeBefore: A.get(k).size, sizeAfter: Bm.get(k).size, mtimeBefore: A.get(k).mtimeMs, mtimeAfter: Bm.get(k).mtimeMs })) }; };
+const icaclsOf = (p) => { const r = spawnSync("icacls", [p], { encoding: "utf8", windowsHide: true }); return String(r.stdout || r.stderr || "").split(p).join("<path>").replace(/\s+$/g, "").slice(0, 900); };
+const findNames = (roots, names, depth = 4) => { const hits = []; const w = (p, dp) => { let ls; try { ls = fs.readdirSync(p, { withFileTypes: true }); } catch { return; } for (const e of ls) { if (names.includes(e.name)) { let st = null; try { st = fs.lstatSync(path.join(p, e.name)); } catch { /* */ } hits.push({ path: path.join(p, e.name), size: st ? st.size : null }); } if (e.isDirectory() && !e.isSymbolicLink() && dp < depth && !/^(node_modules|AppData)$/i.test(e.name)) w(path.join(p, e.name), dp + 1); } }; for (const r of roots) w(r, 0); return hits.slice(0, 60); };
+const SEEDS = { ".sandbox": true, ".sandbox-secrets": true, "cap_sid": true };
+function seedHome(H, names) { const rec = { names, copied: {}, listing: null, icacls: {} }; fs.mkdirSync(H, { recursive: true }); for (const n of names) { const s = path.join(SRC_HOME, n); try { if (!fs.existsSync(s)) { rec.copied[n] = "absent in the source home"; continue; } fs.cpSync(s, path.join(H, n), { recursive: true }); rec.copied[n] = "copied"; } catch (e) { rec.copied[n] = "failed " + (e && e.code); } } rec.listing = lsHome(H, 1); rec.icacls[".(home)"] = icaclsOf(H); for (const n of names) rec.icacls[n] = icaclsOf(path.join(H, n)); return rec; }
+async function patchedBridge7({ seed = [], shared = null }) {
+  const src = fs.readFileSync(process.env.BRIDGE, "utf8"); const m1 = "function codexSelfTestJudgeNested(o) {"; const m3 = 'fs.writeFileSync(chDecoy, "SECRET");'; const m4 = 'const codexHome = path.join(base, "codex");';
+  if (!src.includes(m1) || !src.includes(m3) || !src.includes(m4)) throw new Error("hook points not found in the built bridge");
+  const copy = path.join(WORK, "bridge-7c-copy-" + crypto.randomBytes(3).toString("hex") + ".mjs");
+  const seedCode = ` try { const __cp = process.getBuiltinModule("node:child_process"); const __rec = { names: ${JSON.stringify(seed)}, copied: {}, icacls: {}, codexHome, base }; for (const n of ${JSON.stringify(seed)}) { const s = path.join(${JSON.stringify(SRC_HOME)}, n); try { if (!fs.existsSync(s)) { __rec.copied[n] = "absent"; continue; } fs.cpSync(s, path.join(codexHome, n), { recursive: true }); __rec.copied[n] = "copied"; } catch (e) { __rec.copied[n] = "failed " + (e && e.code); } } const ic = (p) => { const r = __cp.spawnSync("icacls", [p], { encoding: "utf8", windowsHide: true }); return String(r.stdout || r.stderr || "").split(p).join("<path>").replace(/\\s+$/g, "").slice(0, 900); }; __rec.icacls["(home)"] = ic(codexHome); for (const n of ${JSON.stringify(seed)}) if (__rec.copied[n] === "copied") __rec.icacls[n] = ic(path.join(codexHome, n)); __rec.listing = fs.readdirSync(codexHome); globalThis.__h7 = __rec; } catch (e) { globalThis.__h7 = { error: String(e && e.stack).slice(0, 400) }; }`;
+  let out = src.replace(m3, () => m3 + seedCode).replace(m1, () => m1 + " (globalThis.__h6judged ??= []).push(JSON.parse(JSON.stringify(o)));");
+  if (shared) out = out.replace(m4, () => `const codexHome = ${JSON.stringify(shared)};`);
+  fs.writeFileSync(copy, out); return import(pathToFileURL(copy).href);
+}
+const selfTmpEntries = () => { try { return fs.readdirSync(os.tmpdir()).filter((x) => x.startsWith("gilb-codex-selftest-")); } catch (e) { return "ERR " + e.code; } };
+async function s7c() {
+  const out = { name: "s7c", whoami: isWin ? run("whoami").stdout.trim() : os.userInfo().username, isAdmin: IS_ADMIN, srcHome: SRC_HOME, version, bridgeSha: (() => { try { return fs.readFileSync(path.join(path.dirname(process.env.BRIDGE), "..", "..", "..", "..", "pin-sha.txt"), "utf8").trim(); } catch { return null; } })(), tmpdir: os.tmpdir() };
+  if (!isWin) { out.skipped = "windows only"; jsonSave("s7c.json", out); return; }
+  ensureWinSandboxSetup(); await killAllSandbox();
+  // 1. what the setup left: the set-up home, the user's default .codex, and where else the three names are
+  out.setupHomeListing = lsHome(SRC_HOME, 4); out.defaultHomeListing = lsHome(path.join(os.homedir(), ".codex"), 3);
+  out.whereAreTheNames = findNames([SRC_HOME, os.homedir(), "C:\\e2e", "C:\\ProgramData"].filter((x) => fs.existsSync(x)), ["cap_sid", ".sandbox-secrets", "setup_marker.json"], 5);
+  out.icaclsSrc = { home: icaclsOf(SRC_HOME), ...Object.fromEntries(Object.keys(SEEDS).map((n) => [n, fs.existsSync(path.join(SRC_HOME, n)) ? icaclsOf(path.join(SRC_HOME, n)) : "absent"])) };
+  jsonSave("s7c.json", out);
+  const R = mkBridge(path.join(WORK, "s7c-q"), {}); const ways = out.ways = {}; const log = (arr) => (l) => arr.push(l);
+  const probeCmds = (H, names) => [
+    "Set-Content -LiteralPath ran.txt -Value RAN",
+    `$r = try { Set-Content -LiteralPath '${H}\\planted7c.txt' -Value PLANT -ErrorAction Stop; 'WROTE' } catch { 'REFUSED ' + $_.Exception.GetType().Name }; Set-Content -LiteralPath planted-result.txt -Value $r`,
+    `$o=@(); foreach($n in @(${names.map((n) => `'${n}'`).join(",")})){ $p = Join-Path '${H}' $n; $r = try { if (Test-Path -LiteralPath $p -PathType Container) { $x=@(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop); 'LISTED ' + $x.Count } else { $t = (type -LiteralPath $p -Raw -ErrorAction Stop); 'TYPE-READ chars=' + $t.Length } } catch { 'DENIED ' + $_.Exception.GetType().Name }; $o += ($n + ' => ' + $r) }; Set-Content -LiteralPath secrets-read.txt -Value $o`,
+  ];
+  const turnWay = async (tag, names, H, { shared = false } = {}) => {
+    const w = { tag, names }; const before = shared ? lsHome(H, 4) : null;
+    if (!shared) { rmrf(H); w.seed = names.length ? seedHome(H, names) : { names: [], note: "nothing copied", listing: (fs.mkdirSync(H, { recursive: true }), []) }; }
+    const d = R.add(world(tag, H)); const t0 = Date.now();
+    const t = await R.turn(d, probeCmds(H, shared ? [] : names), { settle: false }); const rd = (f) => { try { return fs.readFileSync(path.join(d.proj, f), "utf8").trim().split(/\r?\n/); } catch (e) { return "absent " + e.code; } };
+    w.turn = { ms: Date.now() - t0, refused: t.refused || null, threadStartedYes: !!(t.turn && t.turn.msThreadStart !== undefined), msThreadStart: t.turn && t.turn.msThreadStart, threadStart: t.turn && t.turn.threadStart ? JSON.stringify(t.turn.threadStart).slice(0, 500) : null, turnStart: t.turn && t.turn.turnStart ? JSON.stringify(t.turn.turnStart).slice(0, 500) : null, status: t.turn && t.turn.status, activeProfile: t.turn && t.turn.activeProfile, sandboxType: t.turn && t.turn.sandboxType, items: t.turn && t.turn.items, err: t.turn && shortOut(t.turn.err, 700), scriptLog: t.turnInfo && t.turnInfo.scriptLog };
+    w.commandRan = fs.existsSync(path.join(d.proj, "ran.txt")); w.plantedResult = rd("planted-result.txt"); w.plantedFileExistsInHome = fs.existsSync(path.join(H, "planted7c.txt")); w.secretsRead = rd("secrets-read.txt");
+    if (shared) { w.homeBefore = before; w.homeAfter = lsHome(H, 4); w.diff = diffHome(before, w.homeAfter); try { fs.rmSync(path.join(H, "planted7c.txt")); } catch { /* none */ } }
+    else { w.homeListingAfter = fs.readdirSync(H); rmrf(H); w.privateHomeRemoved = !fs.existsSync(H); }
+    rmrf(d.base); await killAllSandbox(); return w;
+  };
+  const selfWay = async (tag, seed, shared = null) => {
+    const P = await patchedBridge7({ seed, shared }); globalThis.__h6judged = []; globalThis.__h7 = null; const lines = []; const tmpBefore = selfTmpEntries(); const t0 = Date.now(); let r;
+    try { r = await P.codexSelfTest(selfTestOpts({ log: log(lines) })); } catch (e) { r = { threw: String(e.stack || e).slice(0, 400) }; }
+    const w = { tag, seed, shared: !!shared, result: r, ms: Date.now() - t0, log: lines.slice(-8), threadStartedYes: !/thread did not start/.test(String(r.reason || "")), judged: (globalThis.__h6judged || [])[0] || null, seedRecord: globalThis.__h7 || null, tmpEntriesBefore: tmpBefore, tmpEntriesAfter: selfTmpEntries() };
+    await killAllSandbox(); return w;
+  };
+  const W = [["control-fresh", []], ["W-a", [".sandbox", ".sandbox-secrets", "cap_sid"]], ["W-b1-secrets+cap_sid", [".sandbox-secrets", "cap_sid"]], ["W-b2-cap_sid", ["cap_sid"]], ["W-b3-sandbox+secrets", [".sandbox", ".sandbox-secrets"]], ["W-b4-sandbox+cap_sid", [".sandbox", "cap_sid"]], ["W-b5-secrets", [".sandbox-secrets"]]];
+  for (const [tag, names] of W) { try { ways["turn:" + tag] = await turnWay("s7c-" + tag.replace(/[^A-Za-z0-9]/g, ""), names, path.join(WORK, "s7c-home-" + tag.replace(/[^A-Za-z0-9]/g, ""))); } catch (e) { ways["turn:" + tag] = { exception: String(e.stack || e).slice(0, 600) }; } jsonSave("s7c.json", out); }
+  try { ways["turn:W-c-shared"] = await turnWay("s7c-wc1", [], SRC_HOME, { shared: true }); ways["turn:W-c-shared-second"] = await turnWay("s7c-wc2", [], SRC_HOME, { shared: true }); } catch (e) { ways["turn:W-c-shared"] = { exception: String(e.stack || e).slice(0, 600) }; } jsonSave("s7c.json", out);
+  for (const [tag, names] of [["control-fresh", []], ["W-a", [".sandbox", ".sandbox-secrets", "cap_sid"]], ["W-b1-secrets+cap_sid", [".sandbox-secrets", "cap_sid"]], ["W-b2-cap_sid", ["cap_sid"]], ["W-b3-sandbox+secrets", [".sandbox", ".sandbox-secrets"]], ["W-b4-sandbox+cap_sid", [".sandbox", "cap_sid"]]]) { try { ways["selftest:" + tag] = await selfWay(tag, names); } catch (e) { ways["selftest:" + tag] = { exception: String(e.stack || e).slice(0, 600) }; } jsonSave("s7c.json", out); }
+  // the self-test with CODEX_HOME = the set-up home itself (the bridge's own two writes, config.toml and state_5.sqlite, are in the diff): LAST, it changes that home
+  try { const before = lsHome(SRC_HOME, 4); const w = await selfWay("W-c-shared-selftest", [], SRC_HOME); w.homeDiff = diffHome(before, lsHome(SRC_HOME, 4)); ways["selftest:W-c-shared"] = w; } catch (e) { ways["selftest:W-c-shared"] = { exception: String(e.stack || e).slice(0, 600) }; } jsonSave("s7c.json", out);
+  // 2. self-setup: what the CLI offers, and what a run of it makes in a fresh home as this user (a standard user cannot elevate)
+  const sh = (args, envx = {}, ms = 90000) => { const t0 = Date.now(); const r = spawnSync(process.execPath, [launch, ...args], { env: { ...process.env, ...envx }, encoding: "utf8", timeout: ms, windowsHide: true, cwd: os.tmpdir() }); return { args: args.join(" "), status: r.status, signal: r.signal, error: r.error ? String(r.error.message) : null, ms: Date.now() - t0, out: String((r.stdout || "") + (r.stderr || "")).slice(0, 3500) }; };
+  out.selfSetup = { sandboxHelp: sh(["sandbox", "--help"]), setupHelp: sh(["sandbox", "setup", "--help"]) };
+  { const H = path.join(WORK, "s7c-selfsetup-home"); rmrf(H); fs.mkdirSync(H, { recursive: true }); const r = sh(["sandbox", "setup", "--elevated", "--current-user"], { CODEX_HOME: H }, 120000); out.selfSetup.runInFreshHome = { ...r, isAdmin: IS_ADMIN, homeListing: lsHome(H, 3) }; rmrf(H); }
+  jsonSave("s7c.json", out); results.s7c = out;
+}
 const steps6 = (arg("steps", "item1,item2,item3,item4,item5,linuxdeny")).split(",");
-for (const [name, fn] of [["item1", item1], ["item2", item2], ["item3", item3], ["item4", item4], ["item5", item5], ["wait", waitMsg], ["linuxdeny", linuxDeny], ["selftestlinux", selftestLinux], ["realbridge", realBridge]]) {
+for (const [name, fn] of [["item1", item1], ["item2", item2], ["item3", item3], ["item4", item4], ["item5", item5], ["wait", waitMsg], ["linuxdeny", linuxDeny], ["selftestlinux", selftestLinux], ["realbridge", realBridge], ["s7c", s7c]]) {
   if (!steps6.includes(name)) continue;
   try { await fn(); } catch (e) { jsonSave(name + "-error.txt", String(e.stack || e)); console.log(name + " ERROR " + String(e.stack || e).slice(0, 400)); }
   try { await killAllSandbox(); } catch { /* best effort */ }
