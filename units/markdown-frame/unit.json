@@ -1,0 +1,106 @@
+{
+  "schema": 1,
+  "unit": "units/markdown-frame",
+  "package": "@kaigilb/gilbplatformcode-markdown-frame",
+  "version": "0.1.0",
+  "purpose": "Shows a Markdown file inside a sealed frame: parsed in a worker (GitHub-flavoured), built into the page by an allow-list (no HTML from the file, no script), front matter as a table, find, safe links; 2 MiB cap.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      {
+        "path": "src/fileview-frames/markdown.ts",
+        "lines": [
+          1,
+          139
+        ],
+        "to": "src/markdown.ts"
+      },
+      {
+        "path": "src/fileview-frames/markdown.worker.ts",
+        "lines": [
+          1,
+          22
+        ],
+        "to": "src/markdown.worker.ts"
+      },
+      {
+        "path": "src/lib/fileview/mdCore.ts",
+        "lines": [
+          1,
+          168
+        ],
+        "to": "src/mdCore.ts"
+      },
+      {
+        "path": "src/lib/fileview/mdDom.ts",
+        "lines": [
+          1,
+          237
+        ],
+        "to": "src/mdDom.ts"
+      },
+      {
+        "path": "src/lib/fileview/mdFind.ts",
+        "lines": [
+          1,
+          127
+        ],
+        "to": "src/mdFind.ts"
+      },
+      {
+        "path": "src/lib/fileview/mdParse.ts",
+        "lines": [
+          1,
+          55
+        ],
+        "to": "src/mdParse.ts"
+      },
+      {
+        "path": "src/lib/fileview/mdRender.ts",
+        "lines": [
+          1,
+          20
+        ],
+        "to": "test/mdRender.ts"
+      },
+      {
+        "path": "src/fileview-frames/markdown.test.ts",
+        "lines": null,
+        "to": "src/markdown.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/mdDom.test.ts",
+        "lines": null,
+        "to": "src/mdDom.test.ts"
+      },
+      {
+        "path": "src/lib/fileview/mdFind.test.ts",
+        "lines": null,
+        "to": "src/mdFind.test.ts"
+      }
+    ]
+  },
+  "namedChanges": [
+    "imports: markdown.ts line 7 `\"../lib/fileview/decodeText\"` to `\"@kaigilb/gilbplatformcode-text-view/decodeText\"`; lines 8, 9, 10 `\"../lib/fileview/mdDom\"`, `\"../lib/fileview/mdFind\"`, `\"../lib/fileview/mdCore\"` to `\"./mdDom\"`, `\"./mdFind\"`, `\"./mdCore\"`; markdown.worker.ts line 3 `\"../lib/fileview/mdParse\"` to `\"./mdParse\"`; mdDom.ts line 3 `\"./frameProtocol\"` to `\"@kaigilb/gilbplatformcode-sealed-frame/frameProtocol\"`",
+    "mdRender.ts is not part of the shipped source (the app uses it only in tests): it is a copy in test/mdRender.ts with its two imports `\"./mdParse\"` and `\"./mdDom\"` read `\"../src/mdParse\"` and `\"../src/mdDom\"`; outside `files`",
+    "tests: markdown.test.ts imports mdRender from `\"../test/mdRender\"` and mdCore from `\"./mdCore\"`; mdFind.test.ts imports mdRender from `\"../test/mdRender\"` and loses the round tag `B7 C3: ` in its first comment; mdDom.test.ts is unchanged; every expectation is the app's",
+    "with comments stripped, the six source files are token for token the app's except the six import lines named above"
+  ],
+  "newFiles": [
+    "src/index.ts",
+    "src/frame.test.ts",
+    "src/safety.test.ts",
+    "src/bundle.test.ts",
+    "src/hostAgnostic.test.ts",
+    "scripts/check-host-agnostic.mjs",
+    ".npmrc"
+  ],
+  "host": [],
+  "library": {
+    "admitted": true,
+    "tag": "t:TBD.markdownFrame",
+    "title": "Markdown file viewer (sealed frame)",
+    "note": "Draws a Markdown file inside a sealed frame: parsed in a worker, built into the page by an allow-list with no HTML from the file, front matter as a table, find, safe links. It is the frame's viewer file, not the file viewer's toolbar or door; the 2 MiB size limit is the door's."
+  }
+}

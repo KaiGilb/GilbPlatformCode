@@ -40,6 +40,8 @@ Put this line in your app's own `.npmrc` so the unit is installed as a copy and 
 install-links=true
 ```
 
+Code that runs inside a frame (a viewer file) imports protocol constants such as `MAX_LINK_CHARS` from `@kaigilb/gilbplatformcode-sealed-frame/frameProtocol`, never from the entry: the entry imports React and `virtual:fileview-frames`, and a viewer bundle must have neither.
+
 The package ships TypeScript source (`src/`) and six plain `.js` files (`src/frame/`) that run inside the frame. Your bundler compiles the TypeScript and must read the six files as text: `frameHtml.ts` imports each as `./frame/<name>.js?raw` (Vite does this out of the box; another bundler needs the same `?raw` rule). Add `src/virtual-fileview-frames.d.ts`'s declaration to your types (it is in the package; `tsc` picks it up when the unit's `src` is included).
 
 ## Examples
@@ -131,6 +133,10 @@ Copied word for word from the source app's file-viewer README (the seal-proof ro
 - Firefox and WebKit, rows r11a and r11b: viewer code that loops forever freezes the whole page (frames share the page's process there). Only process isolation stops it. Our own viewers do their heavy work in a Worker.
 - `chromium-shell` (Playwright's headless shell, a stripped Chromium build that is a seal-proof test target only; no person runs it), rows r11a and r11b: the same freeze as Firefox and WebKit, because that build has no site isolation for frames. Full Chromium (new headless mode, what a person runs) passes both rows. Same reason, same answer: only process isolation stops hostile viewer code that loops forever.
 
+## Changes in 0.1.1
+
+- `package.json` `exports` gained `"./frameProtocol": "./src/frameProtocol.ts"`. `frameProtocol.ts` imports nothing, so the subpath carries no React and no `virtual:` module. One test (`src/frameProtocolSubpath.test.ts`) pins it. No source file changed.
+
 ## Where it came from
 
 The GilbApp file viewer, source repo `KaiGilb/GilbApp`, commit `e45779dfba74085f10844e122e00acb6f3b41230`:
@@ -160,6 +166,6 @@ New files: `src/index.ts`, `src/virtual-fileview-frames.d.ts` (the declaration, 
 
 ## Tests
 
-128 tests in 8 files (`npx vitest run`). Ported verbatim (path and fixture changes above only): `SealedFrame.test.tsx` 18, `frameCsp.test.ts` 3, `frameHtml.test.ts` 3, `frameProtocol.test.ts` 69 (6 `describe` blocks that run a table of cases), `frameLoader.test.ts` 5, `frameLoader.parallel.test.ts` 4. Added: `exports.test.ts` 10 (every export), `security.test.tsx` 16 (the exact CSP string copied from the source by script, the sandbox attribute and no `allow-same-origin`, the limits, `credentials: "omit"`, the source check, the hash of each frame file, the lockdown script, the ready limit). Left out: every test of the source app that goes through the app's whole file page or its stubbed network (`FileView*.test.tsx`, `TextView.test.tsx`); the real-browser seal proof (above).
+132 tests in 9 files (`npx vitest run`; 0.1.1 added `frameProtocolSubpath.test.ts`, 4). Ported verbatim (path and fixture changes above only): `SealedFrame.test.tsx` 18, `frameCsp.test.ts` 3, `frameHtml.test.ts` 3, `frameProtocol.test.ts` 69 (6 `describe` blocks that run a table of cases), `frameLoader.test.ts` 5, `frameLoader.parallel.test.ts` 4. Added: `exports.test.ts` 10 (every export), `security.test.tsx` 16 (the exact CSP string copied from the source by script, the sandbox attribute and no `allow-same-origin`, the limits, `credentials: "omit"`, the source check, the hash of each frame file, the lockdown script, the ready limit). Left out: every test of the source app that goes through the app's whole file page or its stubbed network (`FileView*.test.tsx`, `TextView.test.tsx`); the real-browser seal proof (above).
 
 The dispatcher's own mutation checks are the ones that count.
