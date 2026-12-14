@@ -10,10 +10,11 @@ import type { VaultListItem } from "@kaigilb/gilbplatformcode-vault-list";
 import { App } from "./App";
 import { ID_ORIGIN, PLATFORM_ORIGIN } from "./setup";
 import { VaultGate } from "./vaultChoice";
+import { LiveRoot, type SignedIn } from "./LiveRoot";
 
 // dev:live: units address each vault at its own host (apex base origin); sign-in and the vault list stay on the
 // identity host. NOT RUN against a live platform by the coder. See the README, "Not yet proven live".
-const { credential } = configureLiveApp({ platformOrigin: PLATFORM_ORIGIN, idOrigin: ID_ORIGIN, systemVaultHosts: [] });
+const { credential, ready } = configureLiveApp({ platformOrigin: PLATFORM_ORIGIN, idOrigin: ID_ORIGIN, systemVaultHosts: [] });
 
 const signInApp: SignInApp = {
   id: "file-viewer-example",
@@ -33,12 +34,6 @@ const auth: SignInAuth = {
   checkName: async (name) => ({ available: false, reserved: false, name }),
   completeNamedVault: async () => undefined,
 };
-
-interface SignedIn {
-  vaults: VaultListItem[];
-  /** Set when the vault list could not be read, or is only partial. */
-  vaultsProblem?: string;
-}
 
 async function readSignIn(): Promise<SignedIn> {
   const who = await credential.getSession();
@@ -72,24 +67,18 @@ function VaultFiles({ vault, name, onSignOut }: { vault: VaultListItem; name: st
 }
 
 function Root() {
-  const [signedIn, setSignedIn] = useState<SignedIn | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const signOut = () => {
-    void credential.invalidate(true);
-    setSignedIn(null);
-  };
-  if (!signedIn) {
-    return (
-      <>
-        <SignInCard app={signInApp} auth={auth} onSignedIn={() => void readSignIn().then(setSignedIn, (e: Error) => setError(e.message))} />
-        {error ? <p role="alert">{error}</p> : null}
-      </>
-    );
-  }
   return (
-    <VaultGate vaults={signedIn.vaults} problem={signedIn.vaultsProblem} search={window.location.search} onSignOut={signOut}>
-      {(vault, name) => <VaultFiles vault={vault} name={name} onSignOut={signOut} />}
-    </VaultGate>
+    <LiveRoot
+      ready={ready}
+      readSignIn={readSignIn}
+      signOut={() => void credential.invalidate(true)}
+      renderSignIn={(onSignedIn) => <SignInCard app={signInApp} auth={auth} onSignedIn={onSignedIn} />}
+      renderVaults={(signedIn, signOut) => (
+        <VaultGate vaults={signedIn.vaults} problem={signedIn.vaultsProblem} search={window.location.search} onSignOut={signOut}>
+          {(vault, name) => <VaultFiles vault={vault} name={name} onSignOut={signOut} />}
+        </VaultGate>
+      )}
+    />
   );
 }
 
