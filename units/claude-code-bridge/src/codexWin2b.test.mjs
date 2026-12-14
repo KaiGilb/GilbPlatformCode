@@ -2039,12 +2039,25 @@ describe("S-WIN2d-7b", () => {
     try {
       b = lockRig(d);
       await b.start();
-      expect(await until(() => !!startOf(d), 90000)).toBe(true);
+      const t0 = Date.now();
+      const appeared = await until(() => !!startOf(d), 90000);
+      const took = Date.now() - t0;
+      if (!appeared) {
+        const t1 = Date.now();
+        const rows = await listProcs("win32");
+        const listMs = Date.now() - t1;
+        let raw = "";
+        try { raw = fs.readFileSync(path.join(d, "state", "bridge.lock"), "utf8"); } catch (e) { raw = `unreadable: ${e?.code ?? e}`; }
+        const msg = `L4: the start did not appear in ${took} ms; lock=${raw}; listProcs(win32) took ${listMs} ms, rows=${rows === null ? "null" : rows.length}, held process.pid=${!!rows?.some((r) => r.pid === process.pid)}`;
+        console.log(msg);
+        throw new Error(msg);
+      }
+      console.log(`L4: the start appeared after ${took} ms`);
       const mine = (await listProcs("win32"))?.find((r) => r.pid === process.pid)?.start;
       expect(startOf(d)).toBe(mine);
       expect(startOf(d)).not.toBe("");
     } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
-  });
+  }, 120000);
 
   it("R9a: a folder is keyed by its real name on Windows (injected realpath): the short name of a blocked folder is blocked, and any spelling of the case", async () => {
     const d = tmpDir("r9a");
