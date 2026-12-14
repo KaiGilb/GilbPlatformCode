@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "unit": "units/fileview-frames-plugin",
+  "package": "@kaigilb/gilbplatformcode-fileview-frames-plugin",
+  "version": "0.1.0",
+  "purpose": "A Vite plugin that builds each file viewer into one self-contained script for a sealed frame, packs its wasm, worker and font files with their sha256, caps resvg's wasm memory, and serves the list as the module `virtual:fileview-frames`.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      { "path": "scripts/vite-plugin-fileview-frames.mjs", "lines": [1, 385], "to": "src/vite-plugin-fileview-frames.mjs" },
+      { "path": "scripts/resvg-memory-cap.mjs", "lines": [1, 156], "to": "src/resvg-memory-cap.mjs" },
+      { "path": "scripts/resvg-memory-cap.d.mts", "lines": [1, 6], "to": "src/resvg-memory-cap.d.mts" },
+      { "path": "scripts/vite-plugin-fileview-frames.test.mjs", "lines": null, "to": "src/vite-plugin-fileview-frames.test.mjs" },
+      { "path": "scripts/vite-plugin-fileview-frames.test.ts", "lines": null, "to": "src/vite-plugin-fileview-frames.test.ts" },
+      { "path": "scripts/resvg-memory-cap.test.mjs", "lines": null, "to": "src/resvg-memory-cap.test.mjs" }
+    ]
+  },
+  "namedChanges": [
+    "host seam (options): `fileviewFrames()` (line 348) to `fileviewFrames(options = {})` with framesDir (default \"src/fileview-frames\"), entries, workers, fontsDir (default \"vendor/fonts/liberation-2.1.5/\"), onBrowserFiles; listFrameEntries(root) to (root, framesDir = FRAMES_DIR, entries = null); workerEntry(root, viewer) to (root, viewer, framesDir = FRAMES_DIR, workers = null); lazyFiles(root, viewer) to (root, viewer, fontsDir = LIBERATION_DIR); buildFrameEntry(root, entry, mode, format) to (root, entry, mode, format, onBrowserFiles = undefined); the options reach the internal functions through the plugin's env object; LIBERATION_FILES, NOTICE_FILES and LAZY_DIRS become the functions liberationFiles(dir), noticeFiles(dir), lazyDirs(dir) (same bodies, LIBERATION_DIR read as dir) and keep their names as those functions called with the default; withSlash adds a closing slash to fontsDir",
+    "no licences script: the import of noteBrowserFiles from ./licences-collect.mjs (line 19) is removed; its calls at line 163 (noteChunk, reached from buildFrameEntry line 152) and line 231 (emitViewer) become onBrowserFiles?.(...) with the same arguments",
+    "the app's name in two licence-file texts: \"GilbApp SVG viewer: licences of\" to \"SVG viewer: licences of\" and \"GilbApp PDF viewer: licences of\" to \"PDF viewer: licences of\" (lines 59 and 69)",
+    "ported tests: the made-up app folder (test/appRoot.mjs) in place of the app's root; scripts/resvg-memory-cap.mjs read as src/resvg-memory-cap.mjs; viewer builds expect more than 20 characters not 1000 (tiny fixtures); the Liberation path check looks at the path under the root; in the .ts test a cast on load, a tuple type, and the @ts-expect-error comment reworded"
+  ],
+  "newFiles": [
+    "src/index.mjs",
+    "src/index.d.mts",
+    "src/vite-plugin-fileview-frames.d.mts",
+    "src/options.test.mjs",
+    "src/types.test.ts",
+    "test/appRoot.mjs",
+    "test/fixtures/frames/markdown.ts",
+    "test/fixtures/frames/markdown.worker.ts",
+    "test/fixtures/frames/pdf.ts",
+    "test/fixtures/frames/svg.ts",
+    "test/fixtures/frames/svg.worker.ts",
+    "test/fixtures/frames/excel.ts",
+    "test/fixtures/frames/powerpoint.ts",
+    "test/fixtures/frames/word.ts",
+    "test/fixtures/frames/notices/resvg-MPL-2.0.txt",
+    "test/fixtures/fonts/LICENSE",
+    "test/fixtures/fonts/LiberationSans-Regular.ttf",
+    "test/fixtures/fonts/LiberationSans-Bold.ttf",
+    "test/fixtures/fonts/LiberationSans-Italic.ttf",
+    "test/fixtures/fonts/LiberationSans-BoldItalic.ttf",
+    "scripts/check-host-agnostic.mjs"
+  ],
+  "host": [
+    {
+      "member": "onBrowserFiles",
+      "replaces": "scripts/vite-plugin-fileview-frames.mjs noteBrowserFiles from ./licences-collect.mjs: line 19 (import, removed), line 163 (noteChunk, the module ids of a production chunk), line 231 (the viewer's copied files and lazy folders)"
+    }
+  ],
+  "library": {
+    "admitted": true,
+    "tag": "t:TBD.fileviewFramesPlugin",
+    "title": "File viewer build plugin (Vite)",
+    "note": "Vite 8 plugin, Node only: builds each viewer into one script, packs wasm, worker and font files with sha256, caps resvg's wasm memory (MPL-2.0 modification, notice included), and serves virtual:fileview-frames for the sealed frame."
+  }
+}
