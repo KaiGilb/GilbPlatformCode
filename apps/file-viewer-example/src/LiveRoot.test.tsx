@@ -3,10 +3,13 @@ import { describe, expect, it, vi } from "vitest";
 import { LiveRoot, type SignedIn } from "./LiveRoot";
 
 const signedIn: SignedIn = { vaults: [] };
-function mount(ready: Promise<unknown>, readSignIn: () => Promise<SignedIn>) {
+function mount(ready: Promise<unknown>, readSignIn: () => Promise<SignedIn>, path = "/") {
   return render(
     <LiveRoot
       ready={ready}
+      path={path}
+      licencesPath="/licences"
+      licences={<p data-testid="licences">licences</p>}
       readSignIn={readSignIn}
       signOut={vi.fn()}
       renderSignIn={() => <p data-testid="card">sign in</p>}
@@ -40,5 +43,16 @@ describe("LiveRoot", () => {
     mount(Promise.resolve({ any: "session" }), () => Promise.reject(new Error("vault list failed")));
     await waitFor(() => expect(screen.getByTestId("card")).toBeTruthy());
     expect(screen.getByRole("alert").textContent).toBe("vault list failed");
+  });
+  it("shows the licences page at /licences, with no checking line and no card", () => {
+    mount(new Promise(() => {}), () => Promise.resolve(signedIn), "/licences");
+    expect(screen.getByTestId("licences")).toBeTruthy();
+    expect(screen.queryByTestId("signin-checking")).toBeNull();
+    expect(screen.queryByTestId("card")).toBeNull();
+  });
+  it("shows the licences page at /licences/ and when nothing is stored", async () => {
+    mount(Promise.resolve(null), () => Promise.resolve(signedIn), "/licences/");
+    expect(screen.getByTestId("licences")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId("card")).toBeNull());
   });
 });

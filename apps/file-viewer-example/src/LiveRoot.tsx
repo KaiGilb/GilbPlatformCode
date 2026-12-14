@@ -15,10 +15,14 @@ export interface LiveRootProps {
   /** The sign-in card; `onSignedIn` is called when the person has signed in. */
   renderSignIn: (onSignedIn: () => void) => ReactNode;
   renderVaults: (signedIn: SignedIn, signOut: () => void) => ReactNode;
+  /** The address bar's path. At `licencesPath` the `licences` page shows, with no sign-in. */
+  path?: string;
+  licencesPath?: string;
+  licences?: ReactNode;
 }
 
 /** Waits for the stored sign-in, then shows the vaults, or the sign-in card. */
-export function LiveRoot({ ready, readSignIn, signOut, renderSignIn, renderVaults }: LiveRootProps) {
+export function LiveRoot({ ready, readSignIn, signOut, renderSignIn, renderVaults, path, licencesPath, licences }: LiveRootProps) {
   const [signedIn, setSignedIn] = useState<SignedIn | null>(null);
   const [checking, setChecking] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -57,6 +61,7 @@ export function LiveRoot({ ready, readSignIn, signOut, renderSignIn, renderVault
     signOut();
     setSignedIn(null);
   };
+  if (licences && licencesPath && path !== undefined && path.replace(/\/+$/, "") === licencesPath) return <>{licences}</>;
   if (checking) return <p data-testid="signin-checking">Checking your sign-in…</p>;
   if (!signedIn) {
     return (

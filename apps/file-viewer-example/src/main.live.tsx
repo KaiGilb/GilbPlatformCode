@@ -7,7 +7,8 @@ import { listVaultFilesPage } from "@kaigilb/gilbplatformcode-lws-vault-sets";
 import { gilbPlatformFileViewHost } from "@kaigilb/gilbplatformcode-file-view-hosts-gilbplatform";
 import type { ViewFile } from "@kaigilb/gilbplatformcode-file-viewer";
 import type { VaultListItem } from "@kaigilb/gilbplatformcode-vault-list";
-import { App } from "./App";
+import { App, LICENCES_PATH } from "./App";
+import { OpenSourceLicencesPage } from "@kaigilb/gilbplatformcode-licences-page";
 import { ID_ORIGIN, PLATFORM_ORIGIN } from "./setup";
 import { VaultGate } from "./vaultChoice";
 import { LiveRoot, type SignedIn } from "./LiveRoot";
@@ -70,6 +71,13 @@ function Root() {
   return (
     <LiveRoot
       ready={ready}
+      path={window.location.pathname}
+      licencesPath={LICENCES_PATH}
+      licences={
+        <div className="mx-auto max-w-3xl p-4">
+          <OpenSourceLicencesPage back={<a href="/" data-testid="licences-back">Back to the files</a>} />
+        </div>
+      }
       readSignIn={readSignIn}
       signOut={() => void credential.invalidate(true)}
       renderSignIn={(onSignedIn) => <SignInCard app={signInApp} auth={auth} onSignedIn={onSignedIn} />}
