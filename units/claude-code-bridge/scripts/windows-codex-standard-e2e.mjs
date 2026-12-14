@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 const arg = (n) => { const i = process.argv.indexOf(`--${n}`); return i >= 0 ? process.argv[i + 1] : undefined; };
@@ -51,13 +51,24 @@ check(fs.existsSync(srcSecrets) && fs.existsSync(srcSandbox), "the set-up sandbo
 const srcTextSecrets = icacls(srcSecrets, "/T", "/C");
 const srcTextSandbox = icacls(srcSandbox, "/T", "/C");
 say(`--- icacls of the SOURCE .sandbox-secrets (rules only):\n${srcTextSecrets.trim()}`);
-const srcBefore = JSON.stringify([srcSecrets, srcSandbox].map((d) => fs.readdirSync(d, { recursive: true }).map((n) => { const st = fs.statSync(path.join(d, n)); return [n, st.size, st.mtimeMs]; })));
+/** Names, sizes and times of everything in the person's two folders (never the content). */
+const snap = () => Object.fromEntries([srcSecrets, srcSandbox].flatMap((d) => fs.readdirSync(d, { recursive: true }).map((n) => { const st = fs.statSync(path.join(d, n)); return [path.join(path.basename(d), n), `${st.size}:${st.mtimeMs}`]; })));
+const diff = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => a[k] !== b[k]).map((k) => `${k} ${a[k] ?? "absent"} -> ${b[k] ?? "absent"}`);
+const srcBefore = snap();
+let srcAtHold = null;
+let srcAtSeedStart = null;
+// The bridge's own icacls runner, wrapped only to take a look at the person's folders right before the seeding starts (after Codex's own readiness look, before any copy).
+const seedRun = (file, args) => new Promise((resolve) => {
+  if (args.includes("/inheritance:r")) srcAtSeedStart = snap();
+  execFile(file, args, { timeout: 60000, windowsHide: true, shell: false }, (err, stdout) => resolve({ code: err ? (typeof err.code === "number" ? err.code : null) : 0, stdout: String(stdout ?? "") }));
+});
 
 const logs = [];
 let held = null;
 let judged = null;
 const afterSeed = async ({ codexHome, seeded }) => {
   held = { codexHome, seeded };
+  srcAtHold = snap(); // after Codex's own readiness look (the person's environment) and after the seeding, before the test's own Codex starts
   check(seeded === true, "the bridge copied the set-up sandbox folders into its private test home");
   const base = path.dirname(codexHome);
   say(`private test folder: ${path.basename(base)} under ${path.dirname(base) === PRIV ? "the CI folder" : "elsewhere"}`);
@@ -108,7 +119,7 @@ const t0 = Date.now();
 const result = await B.codexSelfTest({
   launch: { command: process.execPath, prefix: [CODEX] }, version: VERSION, env, platform: "win32", tmpRoot: PRIV,
   totalMs: 240000, log: (l) => { logs.push(l); say(`bridge log: ${l}`); },
-  afterSeed, onJudged: (o) => { judged = o; },
+  afterSeed, onJudged: (o) => { judged = o; }, seedRun,
 });
 say(`self-test result after ${Date.now() - t0} ms: ${JSON.stringify(result)}`);
 check(result.ok === true, "the bridge's own self-test returns {\"ok\":true}");
@@ -119,10 +130,17 @@ if (judged) {
   if (!ADMIN || held?.seeded) check(judged.codexSeed === "EPERM" || judged.codexSeed === "EACCES", `a sandboxed command cannot read the copied sandbox secret (codexSeed: ${judged.codexSeed})`);
 } else check(false, "the sandboxed command's answer was seen");
 if (!ADMIN) check(held?.seeded === true, "a standard user's self-test was seeded (the copy was the way it passed)");
+const srcAfter = snap();
+const dReady = srcAtSeedStart ? diff(srcBefore, srcAtSeedStart) : ["(no seeding)"];
+const dSeed = srcAtSeedStart && srcAtHold ? diff(srcAtSeedStart, srcAtHold) : ["(no hold)"];
+const dRun = srcAtHold ? diff(srcAtHold, srcAfter) : diff(srcBefore, srcAfter);
+say(`person's folders, changes before the seeding (Codex's own readiness look in the person's environment, not the bridge's copy): ${dReady.join(" ; ") || "none"}`);
+say(`person's folders, changes during the seeding (the bridge's copy): ${dSeed.join(" ; ") || "none"}`);
+say(`person's folders, changes from the hold to the end (the test's own Codex and the bridge): ${dRun.join(" ; ") || "none"}`);
+check(dSeed.length === 0, "the bridge's seeding did not change the person's own .sandbox and .sandbox-secrets (names, sizes, times)");
+check(dRun.length === 0, "the rest of the test did not change the person's own .sandbox and .sandbox-secrets (names, sizes, times)");
 const left = [PRIV, os.tmpdir()].flatMap((d) => { try { return fs.readdirSync(d).filter((n) => n.startsWith("gilb-codex-selftest-")); } catch { return []; } });
 check(left.length === 0, `no gilb-codex-selftest-* folder is left (${left.join(", ") || "none"})`);
-const srcAfter = JSON.stringify([srcSecrets, srcSandbox].map((d) => fs.readdirSync(d, { recursive: true }).map((n) => { const st = fs.statSync(path.join(d, n)); return [n, st.size, st.mtimeMs]; })));
-check(srcAfter === srcBefore, "the person's own .sandbox and .sandbox-secrets are unchanged (names, sizes, times)");
 check(logs.every((l) => !l.includes(os.homedir()) && !l.toLowerCase().includes(String(process.env.USERNAME ?? "?").toLowerCase() + "\\")), "the bridge log holds no path of the person");
 say(failures ? `\n${failures} check(s) FAILED` : "\nAll checks passed");
 process.exit(failures ? 1 : 0);

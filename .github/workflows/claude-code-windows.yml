@@ -127,6 +127,13 @@ jobs:
             $c = New-Object System.Management.Automation.PSCredential(".\$user", $pw)
             Start-Process -FilePath $file -ArgumentList $a -Credential $c -LoadUserProfile -WorkingDirectory $root -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err"
           }
+          # Start-Process -Credential hands the child the CALLING user's environment block (the runner's temp and profile); a person's own session has its own. The batch file sets the user's own, as the earlier jobs' harness does.
+          function Start-NodeAsUser([string]$user, [string[]]$nodeArgs, [string]$out) {
+            $bat = "$root\run-$user.cmd"
+            $quoted = ($nodeArgs | ForEach-Object { '"' + $_ + '"' }) -join ' '
+            @('@echo off', "set USERNAME=$user", 'set USERDOMAIN=%COMPUTERNAME%', "set USERPROFILE=C:\Users\$user", "set HOMEPATH=\Users\$user", "set APPDATA=C:\Users\$user\AppData\Roaming", "set LOCALAPPDATA=C:\Users\$user\AppData\Local", "set TEMP=C:\Users\$user\AppData\Local\Temp", "set TMP=C:\Users\$user\AppData\Local\Temp", "mkdir C:\Users\$user\AppData\Local\Temp 2>nul", "`"$node`" $quoted > `"$out`" 2>&1") | Set-Content $bat -Encoding ascii
+            Start-AsUser $user 'cmd.exe' @('/c', $bat) "$root\out\wrapper-$user.txt"
+          }
           $node = (Get-Content "$root\node.txt" -Raw).Trim()
           $codexjs = "$root\codex\node_modules\@openai\codex\bin\codex.js"
           # e2euser makes its own Codex folder (so it owns it); the administrator sets the sandbox up for that user and folder
@@ -138,20 +145,20 @@ jobs:
           Remove-Item Env:USERPROFILE
           Write-Host "--- the person's Codex home after the setup (names only)"; Get-ChildItem -Force "$root\home" | Select-Object -ExpandProperty Name
           # 1. as the standard user, the second standard user tries the copies while the test is held
-          $p = Start-AsUser 'e2euser' $node @("$root\bin\windows-codex-standard-e2e.mjs", '--bridge', "$root\bin\bridge.mjs", '--codex', $codexjs, '--version', '0.177.1', '--home', "$root\home", '--priv', "$root\priv", '--sig', "$root\sig", '--other') "$root\out\std.txt"
+          $p = Start-NodeAsUser 'e2euser' @("$root\bin\windows-codex-standard-e2e.mjs", '--bridge', "$root\bin\bridge.mjs", '--codex', $codexjs, '--version', '0.177.1', '--home', "$root\home", '--priv', "$root\priv", '--sig', "$root\sig", '--other') "$root\out\std.txt"
           $t0 = Get-Date
           $didOther = $false
           while (-not $p.HasExited -and ((Get-Date) - $t0).TotalSeconds -lt 600) {
             if (-not $didOther -and (Test-Path "$root\sig\seeded.json")) {
               $didOther = $true
-              $o = Start-AsUser 'e2eother' $node @("$root\bin\windows-codex-other-e2e.mjs", "$root\sig") "$root\out\other.txt"
+              $o = Start-NodeAsUser 'e2eother' @("$root\bin\windows-codex-other-e2e.mjs", "$root\sig") "$root\out\other.txt"
               [void]$o.WaitForExit(120000)
-              Write-Host "e2eother probe exit: $($o.ExitCode)"; Get-Content "$root\out\other.txt", "$root\out\other.txt.err" -ErrorAction SilentlyContinue
+              Write-Host "e2eother probe exit: $($o.ExitCode)"; Get-Content "$root\out\other.txt", "$root\out\wrapper-e2eother.txt.err" -ErrorAction SilentlyContinue
             }
             Start-Sleep -Milliseconds 300
           }
           if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; Write-Host 'standard-user run did not end in 600 s' }
-          Write-Host '=== standard user (e2euser) ==='; Get-Content "$root\out\std.txt", "$root\out\std.txt.err" -ErrorAction SilentlyContinue
+          Write-Host '=== standard user (e2euser) ==='; Get-Content "$root\out\std.txt", "$root\out\wrapper-e2euser.txt.err" -ErrorAction SilentlyContinue
           $p.WaitForExit(); $stdExit = $p.ExitCode
           Write-Host "standard user exit code: $stdExit"
           # 2. the runner's administrator: its own set-up, the same test, unchanged pass
