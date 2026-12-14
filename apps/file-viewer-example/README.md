@@ -16,7 +16,7 @@ A one-screen React 19 + Vite app, "File viewer". It lists files and shows the on
 npm ci
 npm run dev:fake        # http://localhost:5283  made-up files from public/samples/
 npm run dev:live        # http://localhost:5251/?vault=<name>   a real vault; see "Not yet proven live"
-npm test                # 53 tests, jsdom
+npm test                # 60 tests, jsdom
 npm run typecheck
 npm run build           # tsc, then vite build --mode fake (runs the licence check)
 npm run build:live      # tsc, then vite build --mode live into dist-live/
@@ -31,7 +31,7 @@ What a person types in live mode: an email address, then the code that arrives b
 ### Ports
 
 - `dev:fake` is 5283: the next number of web block 3 (5280 to 5299) that the port map lists free. No other app here uses it. The vault port map has no row for it yet: the dispatcher records it.
-- `dev:live` is 5251, as `pictures-example` does. 5251 is the canonical port of another app in the map (MyNetBase), and `pictures-example` itself uses 5301 and 5251, neither of which is in the map. UNPROVEN: that production's sign-in admits `http://localhost:5251`. Not run.
+- `dev:live` is 5251, as `pictures-example` does. 5251 is the canonical port of another app in the map (MyNetBase), and `pictures-example` itself uses 5301 and 5251, neither of which is in the map. Production's sign-in admits `http://localhost:5251`: proven 2026-12-14 (signed in as a test user, all eight sample kinds opened from his vault).
 - Both use `strictPort`, so a busy port stops the server and does not move it.
 
 ## Where the files come from
@@ -72,7 +72,7 @@ Made by `scripts/make-samples.mjs`, byte for byte the same each run (fixed zip t
 
 ## Proof (what was run)
 
-- `npm test`: 53 tests in 5 files: the app over every sample and every refused state, the fake host, the samples (each is the type it says), the Vite settings, and the host-name rule. A mutant that removes the `FileViewHostContext.Provider` makes the App tests fail with `file-viewer: wrap the app in <FileViewHostContext.Provider value={host}>`.
+- `npm test`: 60 tests in 6 files: the live start-up (`LiveRoot`), the app over every sample and every refused state, the fake host, the samples (each is the type it says), the Vite settings, and the host-name rule. A mutant that removes the `FileViewHostContext.Provider` makes the App tests fail with `file-viewer: wrap the app in <FileViewHostContext.Provider value={host}>`.
 - `npm run typecheck`, `npm run build`, `npm run check:host-agnostic`: exit 0.
 - `node scripts/browser-proof.mjs <out-dir>` against `dev:fake`: headless Chrome (the `browser-proof` unit; this repository has no Playwright) opens each of the 8 samples. Text must hold its words, the picture must have drawn (`naturalWidth > 0`), a frame must have `sandbox="allow-scripts"` and a real size, and the view must show no refusal sentence. A screenshot is kept per file. Chrome is started with every host but localhost refused, and the proof asserts that no resource outside the base address was loaded and that the page logged no error. The inside of a sealed frame cannot be read from the page, so the proof of what a frame drew is the screenshot, read by a person.
 
