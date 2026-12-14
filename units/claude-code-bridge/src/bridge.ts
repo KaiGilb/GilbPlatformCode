@@ -1630,6 +1630,8 @@ export const WINDOWS_PROC_SCRIPT = "Get-CimInstance Win32_Process | Select-Objec
  * timeout (3 to 4 s; runs 46020685013 and 46020700133). 250 ms is a grace for a response that is finishing its last write.
  */
 const CLOSE_GRACE_MS = 250;
+/** S-WIN2d-8a: waits before each retry of the lock's start-time write (see recordLockStart). */
+const LOCK_START_RETRY_MS = [5000, 15000, 30000, 60000];
 /** How long close() lets the code turns finish their git save before it ends the git processes that are left. */
 export const GIT_CLOSE_WAIT_MS = 5000;
 /**
@@ -12278,6 +12280,8 @@ export interface BridgeOptions {
   codexTurnMaxMs?: number | undefined;
   /** TEST-ONLY: replaces the process list (default: ps on macOS, /proc on Linux, PowerShell on Windows). */
   procList?: (() => Promise<ProcRow[] | null>) | undefined;
+  /** S-WIN2d-8a: waits (ms) before each retry of the lock's start-time write when the process list gave nothing; default 5 s, 15 s, 30 s, 60 s. Tests make it short. */
+  lockStartRetryMs?: number[] | undefined;
   /** TEST-ONLY: awaited right after the post-Allow scan, where a slow process list would leave a gap (a test switches to folder in it). */
   afterAllowScan?: (() => Promise<void>) | undefined;
   /** TEST-ONLY: replaces the synchronous process list of the exit hook. */
@@ -19163,17 +19167,35 @@ export function createBridge(opts: BridgeOptions = {}) {
    */
   function recordLockStart() {
     if (!lockFile || !lockHeld) return;
-    void procList().then((rows) => {
-      const mine = rows?.find((r) => r.pid === process.pid)?.start;
-      if (!mine || !lockHeld) return;
-      try {
-        const now = JSON.parse(fs.readFileSync(lockFile, "utf8")) as { pid?: unknown; start?: unknown };
-        if (now.pid !== process.pid || now.start !== "") return; // not our lock any more: left alone
-        if (writeFileAtomicSync(lockFile, JSON.stringify({ pid: process.pid, start: mine }))) lockStart = mine;
-      } catch { /* the pid alone still holds the lock */ }
-    }, () => {});
+    const delays = opts.lockStartRetryMs ?? LOCK_START_RETRY_MS;
+    const attempt = (tryNo: number): void => {
+      if (!lockHeld) return;
+      void procList().then((rows) => {
+        if (!lockHeld) return; // released while the list ran: nothing is written
+        const mine = rows?.find((r) => r.pid === process.pid)?.start;
+        if (!mine) {
+          // S-WIN2d-8a (7b-4): a slow first list (Windows: 20 s limit, rows null) gets four more tries, each with procList's own limit. The timers never keep the process alive; releaseLock clears them.
+          if (tryNo < delays.length) {
+            lockStartTimer = setTimeout(() => { lockStartTimer = null; attempt(tryNo + 1); }, delays[tryNo]);
+            lockStartTimer.unref?.();
+          } else log(`lock: the start time could not be read after ${delays.length + 1} tries; the lock stays pid-only (a live pid with an empty start is never stale, so a second bridge is still refused)`);
+          return;
+        }
+        try {
+          const now = JSON.parse(fs.readFileSync(lockFile, "utf8")) as { pid?: unknown; start?: unknown };
+          if (now.pid !== process.pid || now.start !== "") return; // not our lock any more: left alone
+          if (writeFileAtomicSync(lockFile, JSON.stringify({ pid: process.pid, start: mine }))) {
+            lockStart = mine;
+            if (tryNo > 0) log(`lock: the start time was written on try ${tryNo + 1}`);
+          }
+        } catch { /* the pid alone still holds the lock */ }
+      }, () => {});
+    };
+    attempt(0);
   }
+  let lockStartTimer: ReturnType<typeof setTimeout> | null = null;
   const releaseLock = () => {
+    if (lockStartTimer) { clearTimeout(lockStartTimer); lockStartTimer = null; }
     if (lockHeld && lockFile) {
       HELD_LOCKS.delete(lockFile);
       // Only our own lock: the file must still hold this pid and this start (a lock another bridge took is never removed; a lock we cannot read is left).

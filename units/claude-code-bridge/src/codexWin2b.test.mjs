@@ -2034,13 +2034,51 @@ describe("S-WIN2d-7b", () => {
     }
   });
 
+  it("L5 (7b-4): a list that answers null twice, then the row: the start is written on the third try, and one line says which", async () => {
+    const d = tmpDir("l5"); let b; const lines = []; let calls = 0;
+    try {
+      b = lockRig(d, { lockStartRetryMs: [30, 30, 30, 30], log: (m) => lines.push(String(m)), procList: async () => (++calls <= 2 ? null : [{ pid: process.pid, ppid: 1, start: "S-LATE" }]) });
+      await b.start();
+      expect(await until(() => startOf(d) === "S-LATE", 5000)).toBe(true);
+      expect(calls).toBe(3);
+      expect(lines.some((l) => /start time was written on try 3/.test(l))).toBe(true);
+    } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
+  });
+
+  it("L6 (7b-4): a list that always answers null: four retries, then the timers stop; nothing is written, one line says so", async () => {
+    const d = tmpDir("l6"); let b; const lines = []; let calls = 0;
+    try {
+      b = lockRig(d, { lockStartRetryMs: [20, 20, 20, 20], log: (m) => lines.push(String(m)), procList: async () => { calls++; return null; } });
+      await b.start();
+      expect(await until(() => lines.some((l) => /could not be read after 5 tries/.test(l)), 5000)).toBe(true);
+      await delay(150);
+      expect(calls).toBe(5); // the first try and four retries, no more
+      expect(lockOf(d)).toEqual({ pid: process.pid, start: "" });
+    } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
+  });
+
+  it("L7 (7b-4): releaseLock during a pending retry: the timer is cleared, nothing is written after the release", async () => {
+    const d = tmpDir("l7"); let b; let calls = 0;
+    try {
+      b = lockRig(d, { lockStartRetryMs: [150, 150, 150, 150], procList: async () => { calls++; return [{ pid: process.pid, ppid: 1, start: calls === 1 ? "" : "S-AFTER" }]; } });
+      await b.start();
+      expect(await until(() => calls >= 1, 3000)).toBe(true);
+      await delay(30); // the first answer had no start: a retry is pending
+      await b.close(); b = undefined;
+      const seen = calls;
+      await delay(500);
+      expect(calls).toBe(seen);
+      expect(exists(path.join(d, "state", "bridge.lock"))).toBe(false);
+    } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
+  });
+
   (WIN ? it : it.skip)("L4 (Windows): after start the lock holds a non-empty start in the same format as the process list (real PowerShell)", async () => {
     const d = tmpDir("l4"); let b;
     try {
       b = lockRig(d);
       await b.start();
       const t0 = Date.now();
-      const appeared = await until(() => !!startOf(d), 90000);
+      const appeared = await until(() => !!startOf(d), 150000);
       const took = Date.now() - t0;
       if (!appeared) {
         const t1 = Date.now();
@@ -2057,7 +2095,7 @@ describe("S-WIN2d-7b", () => {
       expect(startOf(d)).toBe(mine);
       expect(startOf(d)).not.toBe("");
     } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
-  }, 120000);
+  }, 180000);
 
   it("R9a: a folder is keyed by its real name on Windows (injected realpath): the short name of a blocked folder is blocked, and any spelling of the case", async () => {
     const d = tmpDir("r9a");
