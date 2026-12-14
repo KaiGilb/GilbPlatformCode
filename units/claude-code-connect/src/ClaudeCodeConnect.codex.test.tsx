@@ -223,6 +223,22 @@ describe("ClaudeCodeConnect codex", () => {
       expect(onConnected).not.toHaveBeenCalled();
     });
 
+    test("engines with no Codex entry says the list cannot be read, not out of date", async () => {
+      // Spec: Chat.CodexConnect.PagePart.Units — S-CODEX-EFF-1: "out of date" only when the hello has no engines array.
+      const user = userEvent.setup();
+      const claudeOnly = { ...codexEngine(), id: "claude", billing: "claude-subscription", name: "Claude Code" } as unknown as BridgeEngine;
+      const c = codexClient(() => hello([claudeOnly]));
+      const onConnected = vi.fn();
+      render(<ClaudeCodeConnect engine="codex" relayBrowser={false} client={c} commands={commands} onConnected={onConnected} />);
+      await user.click(screen.getByRole("button", { name: /I've started it/ }));
+      await user.type(await screen.findByLabelText("Pairing code"), "K7F-29Q");
+      await user.click(screen.getByRole("button", { name: "Pair" }));
+      const state = await screen.findByTestId("codex-state");
+      expect(state).toHaveTextContent("Codex sent a model list this page cannot read. Update GilbApp's page (reload it), and if it stays, tell us.");
+      expect(state).not.toHaveTextContent("out of date");
+      expect(onConnected).not.toHaveBeenCalled();
+    });
+
     test("already paired at mount shows the paired line and no code box", async () => {
       // Spec: Chat.CodexConnect.PagePart.Units — steps 2 and 3 are replaced when already paired.
       const c = codexClient(() => hello([codexEngine({ ready: false, reason: "Codex is not signed in." })]));

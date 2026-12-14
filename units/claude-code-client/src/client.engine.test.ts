@@ -426,12 +426,11 @@ describe("sendTurn engines", () => {
       }
     });
 
-    test("drops a wrong id, a model id with a space, 60 models, and a reason of 400 characters", async () => {
+    test("drops a wrong id and a reason of 400 characters; a bad model is skipped and 60 models are cut to 50", async () => {
       // Spec: Chat.CodexConnect.PagePart.Units — a malformed engine entry is dropped, and the rest of bridgeInfo stays.
       const sixty = Array.from({ length: 60 }, (_, i) => ({ id: `m${i}`, label: "L" }));
       const cases: { engines: unknown[]; keepCodex: boolean }[] = [
-        { engines: [{ id: "nope", name: "Nope" }, claudeEntry(), codexEntry({ models: [{ id: "bad id", label: "Bad" }] }), codexEntry()], keepCodex: true },
-        { engines: [claudeEntry(), codexEntry({ models: sixty })], keepCodex: false },
+        { engines: [{ id: "nope", name: "Nope" }, claudeEntry(), codexEntry()], keepCodex: true },
         { engines: [claudeEntry(), codexEntry({ reason: "r".repeat(400), ready: false })], keepCodex: false },
       ];
       for (const c of cases) {
@@ -448,6 +447,42 @@ describe("sendTurn engines", () => {
       const plain = await client.bridgeInfo();
       expect(plain).not.toHaveProperty("engines");
       expect(plain).toEqual({ reachable: true, build: "0.4.0", codeTurns: true, workspace: false, codeMode: null, access: "folder" });
+    });
+
+    test("an unknown Codex effort or a bad model does not hide Codex (the real gpt-6.3-astra line)", async () => {
+      // Spec: Chat.CodexConnect.PagePart.Units — S-CODEX-EFF-1. Measured on a Windows PC: Codex 0.177.4 lists `persistent`.
+      const read = async (engines: unknown[]) => {
+        hello = { ...hello, engines };
+        return (await client.bridgeInfo()).engines ?? [];
+      };
+      const codexOf = (list: BridgeEngine[]) => list.find((e) => e.id === "codex");
+      const astra = { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] };
+      const list = await read([claudeEntry(), codexEntry({ models: [astra, { id: "gpt-fake-a", label: "A", default: true, efforts: ["low"] }], efforts: ["low", "persistent", 7, "ultra"] })]);
+      const codex = codexOf(list);
+      expect(codex).toBeDefined();
+      expect(codex?.models.map((m) => m.id)).toEqual(["gpt-6.3-astra", "gpt-fake-a"]);
+      expect(codex?.models[0]?.efforts).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+      expect(codex?.efforts).toEqual(["low", "ultra"]);
+
+      // A model with a bad id, a long label, a non-boolean default, or a non-object is skipped; the others stay.
+      const mixed = await read([
+        claudeEntry(),
+        codexEntry({ models: [{ id: "bad id", label: "B" }, { id: "gpt-x", label: "L".repeat(61) }, { id: "gpt-y", label: "Y", default: "yes" }, "junk", { id: "gpt-ok", label: "OK" }] }),
+      ]);
+      expect(codexOf(mixed)?.models.map((m) => m.id)).toEqual(["gpt-ok"]);
+
+      // A model whose efforts are all unknown is kept with no `efforts` field (the page then uses the entry's own list).
+      const empty = await read([claudeEntry(), codexEntry({ models: [{ id: "gpt-p", label: "P", efforts: ["persistent"] }] })]);
+      expect(codexOf(empty)?.models).toEqual([{ id: "gpt-p", label: "P" }]);
+
+      // A malformed core field still drops the entry.
+      for (const bad of [{ ready: "yes" }, { billing: "other" }, { codeTurns: 1 }, { efforts: "low" }, { models: "x" }, { account: "nope" }]) {
+        expect(codexOf(await read([claudeEntry(), codexEntry(bad)])), JSON.stringify(bad)).toBeUndefined();
+      }
+
+      // Past 50 models only the first 50 are kept.
+      const sixty = Array.from({ length: 60 }, (_, i) => ({ id: `m${i}`, label: "L" }));
+      expect(codexOf(await read([claudeEntry(), codexEntry({ models: sixty })]))?.models).toHaveLength(50);
     });
   });
 });
