@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "unit": "units/file-view-image",
+  "package": "@kaigilb/gilbplatformcode-file-view-image",
+  "version": "0.1.0",
+  "purpose": "Shows a picture from a blob: URL in a plain <img> (nothing in it runs): fit or actual size, click to toggle, drag to move, given up after 20 s without decoding; with zoom steps.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      {
+        "path": "src/components/fileview/ImageView.tsx",
+        "lines": [
+          1,
+          167
+        ],
+        "to": "src/ImageView.tsx"
+      },
+      {
+        "path": "src/components/fileview/useImageZoom.ts",
+        "lines": [
+          1,
+          17
+        ],
+        "to": "src/useImageZoom.ts"
+      }
+    ]
+  },
+  "namedChanges": [],
+  "newFiles": [
+    "src/index.ts",
+    "src/ImageView.test.tsx",
+    "src/useImageZoom.test.tsx",
+    "scripts/check-host-agnostic.mjs"
+  ],
+  "host": [],
+  "library": {
+    "admitted": true,
+    "tag": "t:TBD.fileViewImage",
+    "title": "Picture view (fit, zoom, drag)",
+    "note": "A picture from a blob: URL in a plain img, drawn in the page. It holds no toolbar and no size check, and is not the full-screen picture viewer or image-displayable."
+  }
+}

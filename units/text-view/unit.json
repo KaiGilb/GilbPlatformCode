@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "unit": "units/text-view",
+  "package": "@kaigilb/gilbplatformcode-text-view",
+  "version": "0.1.0",
+  "purpose": "Shows a plain-text file in the page fast, even when large: cut into pieces as you scroll, wrap on or off, find hits marked and scrolled to; with `decodeText` to turn file bytes into text (BOM, UTF-8, windows-1252).",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      {
+        "path": "src/components/fileview/TextView.tsx",
+        "lines": [
+          1,
+          126
+        ],
+        "to": "src/TextView.tsx"
+      },
+      {
+        "path": "src/lib/fileview/decodeText.ts",
+        "lines": [
+          1,
+          21
+        ],
+        "to": "src/decodeText.ts"
+      },
+      {
+        "path": "src/components/fileview/useFinder.ts",
+        "lines": [
+          8,
+          8
+        ],
+        "to": "src/textMarks.ts"
+      },
+      {
+        "path": "src/components/fileview/TextView.test.tsx",
+        "lines": null,
+        "to": "src/TextView.test.tsx"
+      },
+      {
+        "path": "src/lib/fileview/decodeText.test.ts",
+        "lines": null,
+        "to": "src/decodeText.test.ts"
+      }
+    ]
+  },
+  "namedChanges": [
+    "TextView.tsx:2 `import type { TextMarks } from \"./useFinder\";` to `import type { TextMarks } from \"./textMarks\";` (the type moves to the unit that owns it; the entry exports it; the engine imports it from here)"
+  ],
+  "newFiles": [
+    "src/index.ts",
+    "src/textMarks.ts",
+    "src/exports.test.ts",
+    "scripts/check-host-agnostic.mjs"
+  ],
+  "host": [],
+  "library": {
+    "admitted": true,
+    "tag": "t:TBD.textView",
+    "title": "Text file view (large files, find marks)",
+    "note": "Plain text drawn in the page (not in the sealed frame), cut into pieces when large, with hit marks and decodeText (bytes to text). It holds no find box, paging control or toolbar."
+  }
+}
