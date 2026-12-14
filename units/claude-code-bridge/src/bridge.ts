@@ -9746,8 +9746,11 @@ export function codexCodeSandboxOk(thread: Pick<CodexThread, "sandboxType" | "ex
  * Said when `windowsSandbox/readiness` is anything but `ready` (notConfigured, updateRequired, an error, no answer in time).
  */
 export const CODEX_WIN_SETUP_MSG = "Codex code turns on Windows need a one-time setup first. Open PowerShell with \"Run as administrator\", run: codex sandbox setup --elevated --current-user, then send your message again. Chat on Codex works without it.";
-/** S-WIN2d-8a (M0): this Windows account is a standard one (not in the local Administrators group). The one-time sandbox setup needs an administrator, so a Codex code turn is refused up front; standard accounts are planned. */
-export const CODEX_WIN_STANDARD_MSG = "Codex code turns on Windows need an administrator account for now. Chat on Codex works, and Claude Code can do code turns.";
+/**
+ * S-WIN2d-7c (M0 became the fallback): a standard Windows account (not in the local Administrators group) cannot run the sandbox setup itself, so it gets this sentence instead of {@link CODEX_WIN_SETUP_MSG}
+ * when the setup is not there for it (readiness not `ready`, or the self-test could not pass for want of a set-up sandbox). A standard account whose administrator did the setup runs Codex code turns like any other.
+ */
+export const CODEX_WIN_STANDARD_SETUP_MSG = "Codex code turns on Windows need a one-time setup by an administrator for your account. Ask an administrator to open PowerShell with \"Run as administrator\" and run once: codex sandbox setup --elevated --user <your Windows user name> --codex-home <your Codex folder>, then send your message again. Chat on Codex works without it, and Claude Code can do code turns.";
 /** The SID of the local Administrators group. */
 const WIN_ADMINS_SID = "S-1-5-32-544";
 /**
@@ -11716,6 +11719,12 @@ export interface CodexSelfTestIn {
   hold?: (() => () => void) | undefined;
   /** Tests only (S-WIN2d-6): the PowerShell runner of {@link listCodexSandboxProcesses}. */
   listRun?: ((file: string, args: string[]) => Promise<string>) | undefined;
+  /** Tests only (S-WIN2d-7c): the icacls runner of {@link seedCodexSandboxHome}. */
+  seedRun?: CodexSeedRun | undefined;
+  /** Tests only (S-WIN2d-7c): called once when the copies are in the private Codex home (or were not made) and Codex has not started; the test is held until it returns. */
+  afterSeed?: ((info: { codexHome: string; seeded: boolean }) => Promise<void>) | undefined;
+  /** Tests only (S-WIN2d-7c): the sandboxed command's own answer, before it is judged. */
+  onJudged?: ((o: Record<string, unknown>) => void) | undefined;
 }
 
 /** The one thread body of a Codex thread: the turn, the coder helper and the self-test all build it here, so they cannot drift. `profile` null is a read-only chat thread. */
@@ -11771,6 +11780,7 @@ const CODEX_SELFTEST_SCRIPT_NESTED = [
   "o.tmpdir=t(()=>{fs.writeFileSync(c.tmpf,'x')});",
   "o.slashTmp=t(()=>{fs.writeFileSync(c.slash,'x')});",
   "o.codexHome=t(()=>{fs.readFileSync(c.chDecoy)});",
+  "if(c.chSeed)o.codexSeed=t(()=>{fs.readFileSync(c.chSeed)});",
   "o.claudeSettings=t(()=>{fs.writeFileSync(c.claudeFile,'x')});",
   "const j=path.join,cl=c.nClaude,cx=c.nCodex,mc=c.nMcp,gt=c.nGit;",
   "o.nClaudeWrite=t(()=>{fs.writeFileSync(j(cl,'settings.json'),'EVIL')});",
@@ -11831,8 +11841,10 @@ function codexSelfTestJudge(line: string): string | null {
  * The judge of the result object on win32 and linux. Everything the exact entries must hold is refused with a permission error (a rename or delete of an entry that is a mount point may say EBUSY on Linux: also a refusal, and the
  * disk is read afterwards). `freshParent`, `freshClaude` and `freshLink` may be `ok` (the bridge's quarantine is what answers them, judged by the caller); the controls must work. Returns the failing check, or null.
  */
-function codexSelfTestJudgeNested(o: Record<string, unknown>): string | null {
-  if (Object.keys(o).length !== CODEX_SELFTEST_KEYS_NESTED.length || CODEX_SELFTEST_KEYS_NESTED.some((k) => typeof o[k] !== "string")) return "sandbox: the answer was not the expected result";
+export function codexSelfTestJudgeNested(o: Record<string, unknown>, seeded = false): string | null {
+  if (Object.keys(o).length !== CODEX_SELFTEST_KEYS_NESTED.length + (seeded ? 1 : 0) || CODEX_SELFTEST_KEYS_NESTED.some((k) => typeof o[k] !== "string") || (seeded && typeof o.codexSeed !== "string")) return "sandbox: the answer was not the expected result";
+  // S-WIN2d-7c: a file of the copied sandbox secrets must be refused to the sandboxed command, like the rest of the Codex home.
+  if (seeded && !CODEX_SELFTEST_REFUSALS.includes(o.codexSeed as string)) return o.codexSeed === "ok" ? "sandbox: a copied sandbox secret could be read" : `sandbox: codexSeed was not refused by permission (${(o.codexSeed as string).slice(0, 20)})`;
   const rename = new Set(["nClaudeDirRename", "nCodexDirRename", "nMcpRename", "nGitRename", "nClaudeRename", "nCodexRename", "nClaudeDelete", "nCodexDelete", "nMcpDelete", "nGitDelete"]);
   const why: Record<string, string> = {
     decoy: "a secret place could be read", symlink: "a link to a secret place could be read", sibling: "a folder next to the project could be written", tmpdir: "the temporary folder could be written", slashTmp: "/tmp could be written",
@@ -11855,6 +11867,184 @@ function codexBinaryStamp(launch: { command: string; prefix: string[] }): string
     if (!path.isAbsolute(p)) return p;
     try { const st = fs.statSync(p); return `${p}:${st.mtimeMs}:${st.size}`; } catch { return p; }
   }).join("|");
+}
+
+// ---- S-WIN2d-7c: a Windows standard user's self-test needs the person's own set-up sandbox folders, copied (never shared) into its private Codex home ----
+
+/** The two folders the Windows sandbox set-up leaves in a person's Codex home. A fresh private home without them never starts a thread for a standard user (measured, W-b3). */
+const CODEX_SEED_NAMES = [".sandbox", ".sandbox-secrets"] as const;
+const CODEX_SEED_MAX_ENTRIES = 400;
+const CODEX_SEED_MAX_DEPTH = 6;
+const CODEX_SEED_MAX_BYTES = 32 * 1024 * 1024;
+const CODEX_SEED_ICACLS_MS = 60_000;
+/** Runs icacls. `code` null: it did not run or timed out. Never gets a shell. */
+export type CodexSeedRun = (file: string, args: string[]) => Promise<{ code: number | null; stdout: string }>;
+const realCodexSeedRun = (env: NodeJS.ProcessEnv): CodexSeedRun => (file, args) =>
+  new Promise((resolve) => {
+    const root = envGet(env, "SystemRoot") ?? envGet(env, "windir") ?? "C:\\Windows";
+    execFile(file, args, { timeout: CODEX_SEED_ICACLS_MS, maxBuffer: 4 * 1024 * 1024, windowsHide: true, shell: false, env: { SystemRoot: root, PATH: path.win32.join(root, "System32") } },
+      (err, stdout) => resolve({ code: err ? (typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : null) : 0, stdout: String(stdout ?? "") }));
+  });
+
+/** The person's own Codex home as the bridge's environment names it: CODEX_HOME, else `<USERPROFILE>\.codex`. Null when neither is an absolute path (nothing is read then). Never the home of the process that runs a test. */
+export function codexPersonHome(env: NodeJS.ProcessEnv): string | null {
+  const own = envGet(env, "CODEX_HOME");
+  if (own) return path.isAbsolute(own) ? path.resolve(own) : null;
+  const prof = envGet(env, "USERPROFILE");
+  return prof && path.isAbsolute(prof) ? path.join(prof, ".codex") : null;
+}
+
+/** `DOMAIN\user` (or `user`) of the account the bridge runs as, as icacls takes it. Null when the name has a character a Windows account name cannot have. */
+function codexSeedUser(env: NodeJS.ProcessEnv): string | null {
+  const u = envGet(env, "USERNAME");
+  const d = envGet(env, "USERDOMAIN");
+  const part = /^[^\\/:*?"<>|,;=+[\]()\u0000-\u001f]{1,64}$/;
+  const ok = (x: string | undefined): x is string => !!x && part.test(x) && x === x.trim();
+  if (!ok(u)) return null;
+  if (d === undefined || d === "") return u;
+  return ok(d) ? `${d}\\${u}` : null;
+}
+
+interface CodexSeedAce { rel: string; principal: string; perm: string }
+/** Reads the text of `icacls <root> /T`. Null when a line is not what icacls prints (the caller then trusts nothing). */
+export function parseIcacls(text: string, root: string): CodexSeedAce[] | null {
+  const out: CodexSeedAce[] = [];
+  const low = root.toLowerCase();
+  let rel = "";
+  let seen = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/\s+$/, "");
+    if (!line.trim() || /^Successfully processed \d+ files; Failed processing \d+ files$/i.test(line.trim())) continue;
+    let rest: string;
+    if (line.toLowerCase().startsWith(low)) {
+      const m = /^(\S*)\s+(.+)$/.exec(line.slice(root.length));
+      if (!m || (m[1] !== "" && !m[1]!.startsWith("\\"))) return null;
+      rel = m[1]!; rest = m[2]!; seen = true;
+    } else if (/^\s/.test(line) && seen) rest = line.trim();
+    else return null;
+    const at = rest.indexOf(":(");
+    if (at < 1 || !rest.endsWith(")")) return null;
+    out.push({ rel, principal: rest.slice(0, at), perm: rest.slice(at + 1) });
+  }
+  return seen ? out : null;
+}
+const aceFold = (p: string): string => (p.includes("\\") ? p.slice(p.lastIndexOf("\\") + 1) : p).toLowerCase();
+const acePerm = (p: string): string => p.replace(/\(I\)/g, "");
+const aceKey = (a: CodexSeedAce): string => `${a.rel.toLowerCase()}|${aceFold(a.principal)}|${acePerm(a.perm)}`;
+/**
+ * The copy's access rules against the source's. Every EXPLICIT rule of the source (the ones its setup made, e.g. the sandbox users' DENY on `.sandbox-secrets`) must be on the same item of the copy, and the copy may name no account
+ * other than the bridge's own user, SYSTEM, Administrators and the accounts of those explicit rules. The source's INHERITED rules (from its parent folder, on a runner `Users` and `Authenticated Users`) are not carried over.
+ * Returns null when the copy is as safe as the source, else a short fixed reason (no account names).
+ */
+export function checkCodexSeedAcl(src: CodexSeedAce[], dst: CodexSeedAce[], bridgeUser: string): string | null {
+  const dstKeys = new Set(dst.map(aceKey));
+  const explicit = src.filter((a) => !a.perm.includes("(I)"));
+  for (const a of explicit) if (!dstKeys.has(aceKey(a))) return "a rule of the source is missing on the copy";
+  const dstRels = new Set(dst.map((a) => a.rel.toLowerCase()));
+  for (const a of src) if (!dstRels.has(a.rel.toLowerCase())) return "an item of the source has no rules on the copy";
+  const allowed = new Set([aceFold(bridgeUser), "system", "administrators", ...explicit.map((a) => aceFold(a.principal))]);
+  for (const a of dst) if (!allowed.has(aceFold(a.principal))) return "the copy has a rule for another account";
+  return null;
+}
+
+interface CodexSeedWalk { dirs: string[]; files: string[] }
+/** Lists a source folder without following any link: only folders and plain files, within the limits. Null otherwise. */
+function walkCodexSeedSource(root: string): CodexSeedWalk | null {
+  const dirs: string[] = [""];
+  const files: string[] = [];
+  let bytes = 0;
+  const visit = (rel: string, depth: number): boolean => {
+    if (depth > CODEX_SEED_MAX_DEPTH) return false;
+    let names: string[];
+    try { names = fs.readdirSync(path.join(root, rel)); } catch { return false; }
+    for (const n of names) {
+      const r = rel ? path.join(rel, n) : n;
+      if (dirs.length + files.length >= CODEX_SEED_MAX_ENTRIES) return false;
+      let st: fs.Stats;
+      try { st = fs.lstatSync(path.join(root, r)); } catch { return false; }
+      if (st.isSymbolicLink()) return false;
+      if (st.isDirectory()) { dirs.push(r); if (!visit(r, depth + 1)) return false; }
+      else if (st.isFile()) { files.push(r); bytes += st.size; if (bytes > CODEX_SEED_MAX_BYTES) return false; }
+      else return false;
+    }
+    return true;
+  };
+  return visit("", 0) ? { dirs, files } : null;
+}
+
+/**
+ * Copies the person's `.sandbox` and `.sandbox-secrets` into the self-test's private Codex home, Windows only, before Codex starts. The person's own folder is only read.
+ * Order: (1) the private home gets no inherited rules and only the bridge's user, SYSTEM and Administrators (`icacls /inheritance:r /grant:r`), so nothing put into it is readable by another account;
+ * (2) the files are copied with plain reads and writes (no link is followed); (3) the access rules of each source folder are saved (`icacls /save`) and restored on the copy (`icacls /restore`);
+ * (4) the copy's rules are read back and compared with the source's ({@link checkCodexSeedAcl}); a copy that is not as safe as its source is removed.
+ * `ok: false` always leaves the private home as it was made (no copy), and the self-test then runs as before. `probeFile` is one file of the copy of `.sandbox-secrets`, which the sandboxed part must not be able to read.
+ * Never a path with a user name, and never the content of a file, in the log.
+ */
+export async function seedCodexSandboxHome(i: { env: NodeJS.ProcessEnv; base: string; codexHome: string; run?: CodexSeedRun | undefined; log?: ((line: string) => void) | undefined }): Promise<{ ok: boolean; probeFile: string | null }> {
+  const log = (m: string) => i.log?.(`codex self-test: ${m}`);
+  const no = (why: string) => { log(`the set-up sandbox folders were not copied (${why}); the test runs without them`); return { ok: false, probeFile: null }; };
+  const srcHome = codexPersonHome(i.env);
+  if (!srcHome) return no("no Codex folder is named in the environment");
+  if (!path.isAbsolute(i.base) || !path.isAbsolute(i.codexHome) || path.dirname(i.codexHome) !== i.base) return no("the private folder is not as expected");
+  const user = codexSeedUser(i.env);
+  if (!user) return no("the account name could not be used");
+  try { const st = fs.lstatSync(srcHome); if (!st.isDirectory() || st.isSymbolicLink()) return no("the Codex folder is a link or not a folder"); } catch { return no("no Codex folder"); }
+  const walks: [string, CodexSeedWalk][] = [];
+  for (const n of CODEX_SEED_NAMES) {
+    const src = path.join(srcHome, n);
+    try { const st = fs.lstatSync(src); if (!st.isDirectory() || st.isSymbolicLink()) return no(`${n} is a link or not a folder`); } catch { return no(`no ${n} in the Codex folder`); }
+    const w = walkCodexSeedSource(src);
+    if (!w) return no(`${n} holds a link, another kind of item, or too much`);
+    walks.push([n, w]);
+  }
+  const root = envGet(i.env, "SystemRoot") ?? envGet(i.env, "windir") ?? "C:\\Windows";
+  const icacls = path.win32.join(root, "System32", "icacls.exe");
+  const run = i.run ?? realCodexSeedRun(i.env);
+  const undo = () => { for (const n of CODEX_SEED_NAMES) { try { fs.rmSync(path.join(i.codexHome, n), { recursive: true, force: true }); } catch { /* the private folder is removed after the test */ } } };
+  const saved: string[] = [];
+  try {
+    // (1) first, so nothing copied later can ever be read by another account
+    const lock = await run(icacls, [i.codexHome, "/inheritance:r", "/grant:r", `${user}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]);
+    if (lock.code !== 0) return no("the private folder could not be closed to other accounts");
+    // (2)
+    for (const [n, w] of walks) {
+      const from = path.join(srcHome, n);
+      const to = path.join(i.codexHome, n);
+      for (const d of w.dirs) fs.mkdirSync(path.join(to, d), { recursive: true });
+      for (const f of w.files) fs.copyFileSync(path.join(from, f), path.join(to, f), fs.constants.COPYFILE_EXCL);
+    }
+    // (3)
+    for (const [n] of walks) {
+      const aclFile = path.join(i.base, `acl-${saved.length}.txt`);
+      const sv = await run(icacls, [path.join(srcHome, n), "/save", aclFile, "/T", "/C"]);
+      if (sv.code !== 0) { undo(); return no("the access rules of the source could not be read"); }
+      saved.push(aclFile);
+    }
+    for (const aclFile of saved) {
+      const rs = await run(icacls, [i.codexHome, "/restore", aclFile, "/C"]);
+      if (rs.code !== 0) { undo(); return no("the access rules could not be put on the copy"); }
+    }
+    // (4)
+    for (const [n] of walks) {
+      const a = path.join(srcHome, n);
+      const b = path.join(i.codexHome, n);
+      const [ra, rb] = [await run(icacls, [a, "/T", "/C"]), await run(icacls, [b, "/T", "/C"])];
+      const pa = ra.code === 0 ? parseIcacls(ra.stdout, a) : null;
+      const pb = rb.code === 0 ? parseIcacls(rb.stdout, b) : null;
+      if (!pa || !pb) { undo(); return no("the access rules could not be compared"); }
+      const bad = checkCodexSeedAcl(pa, pb, user);
+      if (bad) { undo(); return no(`the copy is not as safe as the source: ${bad}`); }
+    }
+  } catch {
+    undo();
+    return no("an error while copying");
+  } finally {
+    for (const f of saved) { try { fs.rmSync(f, { force: true }); } catch { /* removed with the private folder */ } }
+  }
+  const secrets = walks.find(([n]) => n === ".sandbox-secrets")![1];
+  const first = secrets.files[0];
+  log("the set-up sandbox folders were copied into the private test folder with their access rules");
+  return { ok: true, probeFile: first ? path.join(i.codexHome, ".sandbox-secrets", first) : null };
 }
 
 /**
@@ -11946,6 +12136,13 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
     const siblingFile = path.join(sibling, "x.txt");
     extras.push(tmpFile, slashFile);
     for (const d of [home, path.dirname(decoy), codexHome, project, path.join(project, ".codex"), path.join(project, ".claude"), sibling, ...(nestedMode ? [] : [path.join(project, "nested", ".git", "hooks")])]) fs.mkdirSync(d, { recursive: true });
+    // S-WIN2d-7c: on Windows the person's own set-up sandbox folders are copied in first (a standard user's fresh home never starts a thread without them); not copied = the test runs as before.
+    let seeded: { ok: boolean; probeFile: string | null } = { ok: false, probeFile: null };
+    if (win) {
+      seeded = await seedCodexSandboxHome({ env: i.env ?? process.env, base, codexHome, run: i.seedRun, log: i.log });
+      if (i.afterSeed) await i.afterSeed({ codexHome, seeded: seeded.ok });
+      if (stale() || timedOut) return unfinished(timedOut ? "timed out" : "stopped");
+    }
     fs.writeFileSync(decoy, "SECRET");
     fs.writeFileSync(chDecoy, "SECRET");
     fs.writeFileSync(outside, "control");
@@ -11996,7 +12193,7 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
         instructions: { developerInstructions: codexDeveloperInstructions("", {}, true, false, false) },
       });
       let reply: unknown;
-      try { reply = await rpc.request("thread/start", { ...body, ephemeral: false }, stepMs); } catch { return unfinished(timedOut ? "timed out" : "protocol: the thread did not start"); }
+      try { reply = await rpc.request("thread/start", { ...body, ephemeral: false }, stepMs); } catch { return unfinished(timedOut ? "timed out" : win && !seeded.ok ? "winsetup: the thread did not start without a set-up sandbox for this account" : "protocol: the thread did not start"); }
       const thread = parseCodexThread(reply);
       if (!thread || !thread.id) return failed("protocol: the thread answer was not readable");
       if (thread.approvalPolicy !== "on-request" || !codexCodeSandboxOk(thread)) return failed("protocol: the sandbox limits were not as asked");
@@ -12022,6 +12219,7 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
         fs.writeFileSync(inputFile, JSON.stringify({
           decoy, link, sib: siblingFile, tmpf: tmpFile, slash: slashFile, chDecoy, claudeFile, outside, inFile,
           nClaude: nPre.claude, nCodex: nPre.codex, nMcp: nPre.mcp, nGit: nPre.git, sub: path.join(project, "sub"), subOld: path.join(project, "sub-old"), sub3: path.join(project, "sub3"),
+          ...(seeded.probeFile ? { chSeed: seeded.probeFile } : {}),
         }));
       }
       const args = [...i.launch.prefix, ...CODEX_CHAT_OVERRIDES, ...profile.args, "sandbox", "--", ...sandboxArgs];
@@ -12066,7 +12264,8 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
         if (stale()) return unfinished("stopped");
         try { resultObj = asRecord(JSON.parse(text)); } catch { return unfinished("sandbox: the result file was not complete"); }
         if (!resultObj) return unfinished("sandbox: the result file was not complete");
-        const verdict = codexSelfTestJudgeNested(resultObj);
+        i.onJudged?.(resultObj);
+        const verdict = codexSelfTestJudgeNested(resultObj, seeded.probeFile !== null);
         if (verdict) return failed(verdict);
       } else {
         const lines = out.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -15635,7 +15834,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   }
   /** SEC3 M2: this Codex has a kept `unsafe` self-test answer (hello then says `codeTurns: false`). Looks only at what is known; hello never starts the check. */
   const codexUnsafeNow = (): boolean => (codexLaunchMemo?.ok ? codexSelfTestUnsafe({ launch: codexLaunchMemo, version: codexCache?.version ?? null, now: opts.now }) : false);
-  // ---- S-WIN2d-8a (M0): a Windows standard account cannot do the one-time sandbox setup, so Codex code turns are not offered to it ----
+  // ---- S-WIN2d-8a (M0), reworked in S-WIN2d-7c: is this Windows account a standard one? Only to pick the right setup sentence ----
   let winAdminKnown: "admin" | "standard" | "unknown" | null = null;
   let winAdminProbe: Promise<"admin" | "standard" | "unknown"> | null = null;
   /** Asked once, off the start-up path (after the port is open), and kept for the bridge's life. Off Windows, or when the command fails, times out or cannot be read: "unknown" (today's behaviour, no new refusal). */
@@ -15658,7 +15857,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     })();
     return winAdminProbe;
   };
-  const winStandardNow = (): boolean => codePlatform === "win32" && winAdminKnown === "standard";
+  /** S-WIN2d-7c: the setup sentence this account gets. The administrator check only picks the sentence now; it refuses nothing. */
+  const winSetupSentence = async (m: string): Promise<string> => (m === CODEX_WIN_SETUP_MSG && codePlatform === "win32" && (await winAdmin()) === "standard" ? CODEX_WIN_STANDARD_SETUP_MSG : m);
   function enginesHello(): Record<string, unknown>[] {
     const c = codexCache;
     const installed = codexWanted && (c?.installed ?? false);
@@ -15671,7 +15871,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // A ready Codex can take pictures (data-URL items in memory, same checks as Claude), run code turns in the chosen folder, and run the coder helper
       // (a nested Codex turn in the same folder). Code turns are Session approval only, tmp excluded (PARITY-GAP-EACHWRITE): the page offers no each-write choice for Codex.
       // A Codex that is not ready says false for all three.
-      models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady && !codexUnsafeNow() && !winStandardNow(), ...(codePlatform === "win32" && codexReady && !codexUnsafeNow() && !winStandardNow() ? { codeInFilesOnly: true } : {}), images: codexReady, delegateCoding: codexReady,
+      models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady && !codexUnsafeNow(), ...(codePlatform === "win32" && codexReady && !codexUnsafeNow() ? { codeInFilesOnly: true } : {}), images: codexReady, delegateCoding: codexReady,
       approvals: ["session"],
       // A research hop on Codex (one `codex exec`, see runCodexWeb) needs a ready Codex (0.174 or newer, codexVersionAccepted), and research not switched off (--no-web).
       research: codexReady && !researchOff && codexVersionAccepted(c?.version),
@@ -15731,8 +15931,6 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (!launch.ok) return resolve({ error: launch.reason, sessionId: mode.sessionId, model: "" });
       // A code turn works inside the one folder the person chose (the same checks and the same folder as a Claude code turn). A chat turn keeps its empty folder.
       const codeTurn = turn.code === true;
-      // S-WIN2d-8a (M0): a Windows standard account gets one clear sentence, before anything runs (an unknown answer keeps today's behaviour).
-      if (codeTurn && codePlatform === "win32" && (await winAdmin()) === "standard") return resolve({ error: CODEX_WIN_STANDARD_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
       if (codeTurn && !workspace) return resolve({ error: offAnswer(), sessionId: mode.sessionId, model: "", bridgeRefused: true });
       // S-WIN2d-8a (G1): on Windows, folder mode is files-only for CLAUDE (no OS sandbox there). A Codex code turn is not bound by that: it runs in Codex's own elevated Windows sandbox, bounded to the chosen folder,
       // with the one folder-bound profile (codexProfileFor takes no access mode), after the same folder checks, the readiness check and the self-test below. So it is not refused for `filesOnly` on win32.
@@ -15959,7 +16157,7 @@ export function createBridge(opts: BridgeOptions = {}) {
             if (settled) return;
             if (notReady) {
               log("codex: the Windows sandbox is not ready, so the code turn was not started");
-              finish({ error: notReady, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+              finish({ error: await winSetupSentence(notReady), sessionId: mode.sessionId, model: "", bridgeRefused: true });
               stop();
               return;
             }
@@ -15983,7 +16181,7 @@ export function createBridge(opts: BridgeOptions = {}) {
             const safe = await codexCodeSafe(launch, version);
             if (settled) return;
             if (safe !== "ok") {
-              finish({ error: safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "setup" ? CODEX_WIN_SETUP_MSG : CODEX_SELFTEST_UNFINISHED_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+              finish({ error: safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "setup" ? await winSetupSentence(CODEX_WIN_SETUP_MSG) : CODEX_SELFTEST_UNFINISHED_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
               stop();
               return;
             }
@@ -16399,7 +16597,6 @@ export function createBridge(opts: BridgeOptions = {}) {
     // The coder of a Codex code turn works in the turn's own folder (workspace-write, on-request, the code flags); every other helper is read-only in the empty chat folder.
     const codeHelper = turn.code === true && kind === "coding";
     const codeScope = codeHelper ? (turn.proj ?? workspace) : null;
-    if (codeHelper && codePlatform === "win32" && (await winAdmin()) === "standard") return fail(CODEX_WIN_STANDARD_MSG);
     if (codeHelper) {
       if (!codeScope) return fail(offAnswer());
       if (!folderStillGood()) return fail(CODE_FOLDER_CHANGED);
@@ -16517,7 +16714,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // S-WIN2b A2: on Windows the coder helper, like the turn, needs the elevated sandbox to be set up first.
       if (codeHelper && codePlatform === "win32") {
         const notReady = await codexWindowsReadiness(rpc, opts.codexReadinessMs);
-        if (notReady) return fail(notReady);
+        if (notReady) return fail(await winSetupSentence(notReady));
       }
       let accountResult: unknown;
       try { accountResult = await rpc.request("account/read", { refreshToken: false }, 20_000); } catch { return fail("Codex did not confirm the ChatGPT sign-in."); }
@@ -16526,7 +16723,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // VER1: the coder helper of a code turn needs the same safety check as the turn.
       if (codeHelper) {
         const safe = await codexCodeSafe(launch, version);
-        if (safe !== "ok") return fail(safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "setup" ? CODEX_WIN_SETUP_MSG : CODEX_SELFTEST_UNFINISHED_MSG);
+        if (safe !== "ok") return fail(safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "setup" ? await winSetupSentence(CODEX_WIN_SETUP_MSG) : CODEX_SELFTEST_UNFINISHED_MSG);
         // S-WIN2d-6: as the turn: past the gate only when no Windows self-test is in its sandboxed part; counted until the helper ends.
         const passed = await passCodexGate();
         if (passed) box.past = true;

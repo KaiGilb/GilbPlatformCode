@@ -746,6 +746,8 @@ async function onRequest(id, method, params) {
   }
   // VER1 self-test failure mode: the thread never starts.
   if (SELFTEST_MODE === "hang" && method === "thread/start") return;
+  // S-WIN2d-7c: the thread does not start (answers an error at once), as a fresh private home does for a standard Windows user.
+  if (SELFTEST_MODE === "thread-error" && method === "thread/start") { respondError(id, 1, "no sandbox"); return; }
   if (method === "thread/start" || method === "thread/resume") {
     const tid = method === "thread/resume" ? String(params.threadId) : crypto.randomUUID();
     const gilbUrl = params.config?.mcp_servers?.gilb?.url ?? "";

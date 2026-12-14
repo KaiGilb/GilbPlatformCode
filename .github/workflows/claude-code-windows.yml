@@ -94,6 +94,75 @@ jobs:
           Write-Host "exit code: $($p.ExitCode)"
           if ($p.ExitCode -ne 0) { exit 1 }
 
+  # S-WIN2d-7c: the bridge's own Codex self-test with REAL Codex, as a standard user (the bridge copies the person's set-up sandbox folders into its private test home, with the same access rules, closed to other accounts),
+  # and as the runner's administrator (unchanged). A second standard account (e2eother) tries to read the copies while the test is held. Real icacls, real Codex 0.177.1; no sign-in and no model turn.
+  windows-codex-standard-user:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Keep LF line ends
+        working-directory: .
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Two standard users, real Codex, and an administrator's one-time sandbox setup for e2euser
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $plain = 'E2e-' + [guid]::NewGuid().ToString('N') + '!aA1'
+          $pw = ConvertTo-SecureString $plain -AsPlainText -Force
+          foreach ($u in 'e2euser', 'e2eother') { New-LocalUser -Name $u -Password $pw -AccountNeverExpires | Out-Null; Add-LocalGroupMember -Group 'Users' -Member $u }
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP\pw.txt", $plain)
+          $root = 'C:\e2e'
+          New-Item -ItemType Directory -Force "$root\bin", "$root\out", "$root\sig", "$root\priv", "$root\priv-admin" | Out-Null
+          Copy-Item bridge\bridge.mjs "$root\bin\"
+          Copy-Item scripts\windows-codex-standard-e2e.mjs, scripts\windows-codex-other-e2e.mjs "$root\bin\"
+          icacls $root /grant 'e2euser:(OI)(CI)M' 'e2eother:(OI)(CI)M' | Out-Null
+          New-Item -ItemType Directory -Force "$root\codex" | Out-Null
+          Push-Location "$root\codex"; npm init -y | Out-Null; npm i @openai/codex@0.177.1 --no-audit --no-fund | Out-Null; Pop-Location
+          (Get-Command node).Source | Out-File "$root\node.txt" -Encoding ascii
+          function Start-AsUser([string]$user, [string]$file, [string[]]$a, [string]$out) {
+            $c = New-Object System.Management.Automation.PSCredential(".\$user", $pw)
+            Start-Process -FilePath $file -ArgumentList $a -Credential $c -LoadUserProfile -WorkingDirectory $root -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+          }
+          $node = (Get-Content "$root\node.txt" -Raw).Trim()
+          $codexjs = "$root\codex\node_modules\@openai\codex\bin\codex.js"
+          # e2euser makes its own Codex folder (so it owns it); the administrator sets the sandbox up for that user and folder
+          $pm = Start-AsUser 'e2euser' 'cmd.exe' @('/c', "mkdir $root\home") "$root\out\mkhome.txt"; [void]$pm.WaitForExit(120000)
+          $env:USERPROFILE = 'C:\Users\e2euser'
+          $s = Start-Process -FilePath $node -ArgumentList @($codexjs, 'sandbox', 'setup', '--elevated', '--user', 'e2euser', '--codex-home', "$root\home") -PassThru -NoNewWindow -Wait -RedirectStandardOutput "$root\out\setup-user.txt" -RedirectStandardError "$root\out\setup-user.err"
+          Write-Host "setup for e2euser: exit $($s.ExitCode)"; Get-Content "$root\out\setup-user.txt", "$root\out\setup-user.err" -ErrorAction SilentlyContinue
+          if ($s.ExitCode -ne 0) { exit 1 }
+          Remove-Item Env:USERPROFILE
+          Write-Host "--- the person's Codex home after the setup (names only)"; Get-ChildItem -Force "$root\home" | Select-Object -ExpandProperty Name
+          # 1. as the standard user, the second standard user tries the copies while the test is held
+          $p = Start-AsUser 'e2euser' $node @("$root\bin\windows-codex-standard-e2e.mjs", '--bridge', "$root\bin\bridge.mjs", '--codex', $codexjs, '--version', '0.177.1', '--home', "$root\home", '--priv', "$root\priv", '--sig', "$root\sig", '--other') "$root\out\std.txt"
+          $t0 = Get-Date
+          $didOther = $false
+          while (-not $p.HasExited -and ((Get-Date) - $t0).TotalSeconds -lt 600) {
+            if (-not $didOther -and (Test-Path "$root\sig\seeded.json")) {
+              $didOther = $true
+              $o = Start-AsUser 'e2eother' $node @("$root\bin\windows-codex-other-e2e.mjs", "$root\sig") "$root\out\other.txt"
+              [void]$o.WaitForExit(120000)
+              Write-Host "e2eother probe exit: $($o.ExitCode)"; Get-Content "$root\out\other.txt", "$root\out\other.txt.err" -ErrorAction SilentlyContinue
+            }
+            Start-Sleep -Milliseconds 300
+          }
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; Write-Host 'standard-user run did not end in 600 s' }
+          Write-Host '=== standard user (e2euser) ==='; Get-Content "$root\out\std.txt", "$root\out\std.txt.err" -ErrorAction SilentlyContinue
+          $p.WaitForExit(); $stdExit = $p.ExitCode
+          Write-Host "standard user exit code: $stdExit"
+          # 2. the runner's administrator: its own set-up, the same test, unchanged pass
+          $adminHome = 'C:\Users\runneradmin\.codex'
+          $a = Start-Process -FilePath $node -ArgumentList @($codexjs, 'sandbox', 'setup', '--elevated', '--current-user') -PassThru -NoNewWindow -Wait -RedirectStandardOutput "$root\out\setup-admin.txt" -RedirectStandardError "$root\out\setup-admin.err"
+          Write-Host "setup for the administrator: exit $($a.ExitCode)"
+          $adm = Start-Process -FilePath $node -ArgumentList @("$root\bin\windows-codex-standard-e2e.mjs", '--bridge', "$root\bin\bridge.mjs", '--codex', $codexjs, '--version', '0.177.1', '--home', $adminHome, '--priv', "$root\priv-admin", '--sig', "$root\sig", '--admin') -PassThru -NoNewWindow -Wait -RedirectStandardOutput "$root\out\admin.txt" -RedirectStandardError "$root\out\admin.err"
+          Write-Host '=== administrator (runner) ==='; Get-Content "$root\out\admin.txt", "$root\out\admin.err" -ErrorAction SilentlyContinue
+          Write-Host "administrator exit code: $($adm.ExitCode)"
+          if ($stdExit -ne 0 -or $adm.ExitCode -ne 0) { exit 1 }
+
   macos:
     runs-on: macos-latest
     steps:

@@ -439,11 +439,11 @@ describe("VER1 E: the bridge runs it when it should and refuses a code turn that
   it("the coder helper of a code turn asks the same check before its prompt (and a chat turn's helper does not)", () => {
     const text = fs.readFileSync(path.join(HERE, "bridge.ts"), "utf8");
     const helper = text.slice(text.indexOf("async function runCodexHelper("), text.indexOf("/** While the bridge updates itself"));
-    expect(helper).toContain("const safe = await codexCodeSafe(launch, version);\n        if (safe !== \"ok\") return fail(safe === \"unsafe\" ? CODEX_SELFTEST_MSG : safe === \"setup\" ? CODEX_WIN_SETUP_MSG : CODEX_SELFTEST_UNFINISHED_MSG);");
+    expect(helper).toContain("const safe = await codexCodeSafe(launch, version);\n        if (safe !== \"ok\") return fail(safe === \"unsafe\" ? CODEX_SELFTEST_MSG : safe === \"setup\" ? await winSetupSentence(CODEX_WIN_SETUP_MSG) : CODEX_SELFTEST_UNFINISHED_MSG);");
     expect(helper.indexOf("codexCodeSafe(")).toBeLessThan(helper.indexOf('"thread/start"'));
     const turnFn = text.slice(text.indexOf("function runCodex(turn: Turn"), text.indexOf("// ---- engine: codex, the research hop"));
     expect(turnFn).toContain("if (codeTurn) {\n            const safe = await codexCodeSafe(launch, version);");
-    expect(turnFn).toContain("finish({ error: safe === \"unsafe\" ? CODEX_SELFTEST_MSG : safe === \"setup\" ? CODEX_WIN_SETUP_MSG : CODEX_SELFTEST_UNFINISHED_MSG,");
+    expect(turnFn).toContain("finish({ error: safe === \"unsafe\" ? CODEX_SELFTEST_MSG : safe === \"setup\" ? await winSetupSentence(CODEX_WIN_SETUP_MSG) : CODEX_SELFTEST_UNFINISHED_MSG,");
     expect(turnFn.indexOf("codexCodeSafe(")).toBeLessThan(turnFn.indexOf('"thread/start"'));
   });
 

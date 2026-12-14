@@ -32,7 +32,7 @@ import {
   CODEX_TOP_NAMES_MSG,
   CODEX_WIN_CODE_MSG,
   CODEX_WIN_SETUP_MSG,
-  CODEX_WIN_STANDARD_MSG,
+  CODEX_WIN_STANDARD_SETUP_MSG,
   parseWhoamiGroups,
   codexChildEnv,
   codexCodeProfile,
@@ -88,13 +88,16 @@ describe("S-WIN2b E: the words and the version", () => {
   it("the build is 0.9.1 and the two new sentences are exactly as decided", () => {
     expect(BRIDGE_BUILD).toBe("0.9.1");
     expect(CODEX_WIN_SETUP_MSG).toBe("Codex code turns on Windows need a one-time setup first. Open PowerShell with \"Run as administrator\", run: codex sandbox setup --elevated --current-user, then send your message again. Chat on Codex works without it.");
-    expect(CODEX_WIN_STANDARD_MSG).toBe("Codex code turns on Windows need an administrator account for now. Chat on Codex works, and Claude Code can do code turns.");
+    expect(CODEX_WIN_STANDARD_SETUP_MSG).toBe("Codex code turns on Windows need a one-time setup by an administrator for your account. Ask an administrator to open PowerShell with \"Run as administrator\" and run once: codex sandbox setup --elevated --user <your Windows user name> --codex-home <your Codex folder>, then send your message again. Chat on Codex works without it, and Claude Code can do code turns.");
     expect(CODEX_HARDLINK_MSG).toBe("A file in this folder is a second name for a protected file outside it, so this turn was not started. Remove that file or pick another folder.");
     expect(CODEX_WIN_CODE_MSG).toContain("not available on Windows yet");
   });
-  it("S-WIN2d-3 (changed in 8a): the setup sentence names the administrator route only (a standard account never reaches it) and never the bare old command", () => {
+  it("S-WIN2d-3 (changed in 8a and 7c): the setup sentence for an administrator names --current-user only; the standard account's names --user and --codex-home; neither has the bare old command", () => {
     expect(CODEX_WIN_SETUP_MSG).toContain("--current-user");
     expect(CODEX_WIN_SETUP_MSG).not.toContain("--user <your Windows user name>");
+    expect(CODEX_WIN_STANDARD_SETUP_MSG).not.toContain("--current-user");
+    expect(CODEX_WIN_STANDARD_SETUP_MSG).toContain("codex sandbox setup --elevated --user <your Windows user name> --codex-home <your Codex folder>");
+    expect(CODEX_WIN_STANDARD_SETUP_MSG).not.toContain("codex sandbox setup --elevated,");
     expect(CODEX_WIN_SETUP_MSG).not.toContain("codex sandbox setup --elevated,");
   });
   it("the limits: 500 000 entries and 20 s for a scan, exact entries 200 (Windows), 750 (macOS), 1000 (Linux), 20 000 entries in a protected folder; the Windows self-test has step 45 s and total 120 s", () => {
@@ -987,22 +990,34 @@ describe("S-WIN2d-8a M0: Windows standard accounts", () => {
   const asking = (text) => { const st = { calls: 0 }; st.fn = async () => { st.calls++; if (text instanceof Error) throw text; return text; }; return st; };
 
   for (const filesOnly of [false, true]) {
-    itNoWin(`a standard account (${filesOnly ? "files-only" : "computer mode"}): hello says codeTurns false for Codex (no codeInFilesOnly), a Codex code turn is refused with the exact sentence, and nothing starts; chat on Codex runs`, async () => {
+    itNoWin(`a standard account (${filesOnly ? "files-only" : "computer mode"}) whose sandbox is set up (7c): hello offers Codex code turns, a code turn is NOT refused up front and runs like an administrator's; the group list is asked once`, async () => {
       const w = asking(CSV(EVERYONE, USERS, LOW));
       await startBridge({ platform: "win32", filesOnly, winGroups: w.fn });
       const e = await codexEntry();
-      expect(e.codeTurns).toBe(false);
-      expect(e).not.toHaveProperty("codeInFilesOnly");
+      expect(e.codeTurns).toBe(true);
+      expect(e.codeInFilesOnly).toBe(true);
       const r = await code();
-      expect(r.error.message).toBe(CODEX_WIN_STANDARD_MSG);
-      expect(rpcs("windowsSandbox/readiness")).toHaveLength(0);
-      expect(rpcs("thread/start")).toHaveLength(0);
-      expect(turnBoots()).toHaveLength(0);
-      const chat = await turn({ engine: "codex", prompt: "just chat" });
-      expect(chat.error).toBeUndefined();
-      expect(w.calls).toBe(1); // asked once, kept for the bridge's life
+      expect(r.error).toBeUndefined();
+      expect(rpcs("windowsSandbox/readiness")).toHaveLength(1);
+      expect(rpcs("thread/start").length).toBeGreaterThan(0);
+      expect(w.calls).toBeLessThanOrEqual(1); // asked at most once, kept for the bridge's life (it only picks the setup sentence now)
     });
   }
+
+  itNoWin("a standard account whose sandbox is NOT set up (7c fallback): the code turn says the standard-account setup sentence; an administrator, an unknown account and a failed command say the old one; chat runs", async () => {
+    const cases = [[CSV(EVERYONE, USERS, LOW), CODEX_WIN_STANDARD_SETUP_MSG], [CSV(EVERYONE, ADMIN_ON), CODEX_WIN_SETUP_MSG], ["", CODEX_WIN_SETUP_MSG], [null, CODEX_WIN_SETUP_MSG]];
+    for (const [groups, sentence] of cases) {
+      await startBridge({ platform: "win32", winGroups: asking(groups).fn, env: { FAKE_CODEX_WIN_READINESS: "notConfigured" } });
+      await codexEntry();
+      const r = await code();
+      expect(r.error.message.startsWith(sentence)).toBe(true); // the bridge may add its notice about the top names after it
+      expect(r.error.message.includes("--user <your Windows user name>")).toBe(sentence === CODEX_WIN_STANDARD_SETUP_MSG);
+      expect(rpcs("thread/start")).toHaveLength(0);
+      expect(rpcs("turn/start")).toHaveLength(0);
+      expect((await turn({ engine: "codex", prompt: "just chat" })).error).toBeUndefined();
+      await bridge.close(); bridge = undefined; await removeTestDir(dir); dir = undefined;
+    }
+  });
 
   itNoWin("an administrator (the SID enabled, or deny only): unchanged, codeTurns true and the turn runs", async () => {
     for (const body of [CSV(EVERYONE, ADMIN_ON), CSV(EVERYONE, ADMIN_DENY)]) {
