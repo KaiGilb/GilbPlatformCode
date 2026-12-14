@@ -1,0 +1,44 @@
+{
+  "name": "@kaigilb/gilbplatformcode-fileview-frames-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A Vite plugin that builds each file viewer into one self-contained script for a sealed frame, packs its wasm, worker and font files with their sha256, caps resvg's wasm memory, and serves the list as the module `virtual:fileview-frames`.",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.mts",
+      "default": "./src/index.mjs"
+    },
+    "./plugin": {
+      "types": "./src/vite-plugin-fileview-frames.d.mts",
+      "default": "./src/vite-plugin-fileview-frames.mjs"
+    },
+    "./resvg-memory-cap": {
+      "types": "./src/resvg-memory-cap.d.mts",
+      "default": "./src/resvg-memory-cap.mjs"
+    }
+  },
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": "^20.19.0 || >=22.13.0"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
+  },
+  "devDependencies": {
+    "@resvg/resvg-wasm": "2.6.2",
+    "@silurus/ooxml": "0.91.2",
+    "@types/node": "^22.0.0",
+    "pdfjs-dist": "6.5.438",
+    "typescript": "^5.9.2",
+    "vite": "8.1.4",
+    "vitest": "4.1.10"
+  },
+  "peerDependencies": {
+    "vite": "^8.1.1"
+  }
+}
