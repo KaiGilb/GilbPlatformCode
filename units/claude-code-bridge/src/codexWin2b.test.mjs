@@ -61,6 +61,8 @@ import {
   scanCodexFolder,
   writeFileAtomicSync,
   listProcs,
+  ownProcStart,
+  parseWinProcs,
   resolveThroughLinks,
 } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
@@ -2263,22 +2265,55 @@ describe("S-WIN2d-7b", () => {
     } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
   });
 
-  it("L8 (7b-5): the lock's start-time write asks the process list for 60 s; listProcs without a limit still asks its runner for 20 s", async () => {
-    const d = tmpDir("l8"); let b; const asked = [];
+  it("L8 (7b-6): on Windows the lock's start comes from a query for the bridge's own pid alone; the full list is not asked; null is retried as in 8a", async () => {
+    const d = tmpDir("l8"); let b; let calls = 0;
     try {
-      b = lockRig(d, { procList: async (limitMs) => { asked.push(limitMs); return [{ pid: process.pid, ppid: 1, start: "S-MINE" }]; } });
+      b = lockRig(d, { lockStartRetryMs: [30, 30, 30, 30], ownProcStart: async () => (++calls <= 1 ? null : "S-OWN"), });
       await b.start();
-      expect(await until(() => startOf(d) === "S-MINE")).toBe(true);
-      expect(asked).toContain(60000); // the start-time write
-      expect(asked.filter((x) => x === 60000)).toHaveLength(1);
-      expect(asked.filter((x) => x !== 60000).every((x) => x === undefined)).toBe(true); // every other caller passes no limit (the 20 s default)
+      expect(await until(() => startOf(d) === "S-OWN", 5000)).toBe(true);
+      expect(calls).toBe(2);
     } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
-    const limits = [];
-    const run = async (file, args, env, limitMs) => { limits.push(limitMs); return "[]"; };
-    await listProcs("win32", { SystemRoot: "C:\\Windows" }, run);
-    await listProcs("win32", { SystemRoot: "C:\\Windows" }, run, 60000);
-    await listProcs("darwin", {}, async (f, a, e, limitMs) => { limits.push(limitMs); return ""; });
-    expect(limits).toEqual([20000, 60000, 20000]);
+  });
+
+  it("L9 (7b-6): ownProcStart asks for this pid only (-Filter with the pid, one array), on Windows only; a bad pid asks nothing; the list and its limit are as before 7b-5", async () => {
+    const calls = [];
+    const row = '[{"ProcessId":4242,"ParentProcessId":1,"CreationDate":"2026-12-14T10:00:00.0000000Z"}]';
+    const run = async (file, args, env) => { calls.push({ file, args, env }); return row; };
+    expect(await ownProcStart("win32", { SystemRoot: "C:\\Windows" }, run, 4242)).toBe("2026-12-14T10:00:00.0000000Z");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].args.slice(0, 3)).toEqual(["-NoProfile", "-NonInteractive", "-Command"]);
+    expect(calls[0].args[3]).toContain("-Filter 'ProcessId=4242'");
+    expect(calls[0].args[3]).toContain("ConvertTo-Json -Compress -InputObject @(");
+    expect(calls[0].args[3].match(/ProcessId=/g)).toHaveLength(1);
+    for (const bad of [NaN, -1, 0, 1.5, 4242.5, Number.MAX_SAFE_INTEGER + 2, "1; calc", "4242 or 1=1"]) {
+      calls.length = 0;
+      expect(await ownProcStart("win32", {}, run, bad)).toBeNull();
+      expect(calls).toHaveLength(0);
+    }
+    calls.length = 0;
+    expect(await ownProcStart("darwin", {}, run, 4242)).toBeNull();
+    expect(await ownProcStart("linux", {}, run, 4242)).toBeNull();
+    expect(calls).toHaveLength(0);
+    expect(await ownProcStart("win32", {}, async () => null, 4242)).toBeNull(); // unreadable: null, so the caller retries
+    expect(await ownProcStart("win32", {}, async () => "[]", 4242)).toBeNull(); // no row
+    expect(await ownProcStart("win32", {}, async () => row, 7)).toBeNull(); // a row of another pid is never taken
+    // the same parser reads a one-item array and a bare object alike
+    expect(parseWinProcs(row)).toEqual([{ pid: 4242, ppid: 1, start: "2026-12-14T10:00:00.0000000Z" }]);
+    expect(parseWinProcs(row.slice(1, -1))).toEqual([{ pid: 4242, ppid: 1, start: "2026-12-14T10:00:00.0000000Z" }]);
+    // listProcs: every list has the 20 s runner limit again and takes no limit argument
+    const runs = [];
+    await listProcs("win32", { SystemRoot: "C:\\Windows" }, async (...a) => { runs.push(a.length); return "[]"; });
+    await listProcs("darwin", {}, async (...a) => { runs.push(a.length); return ""; });
+    expect(runs).toEqual([3, 3]);
+  });
+
+  it("L10 (7b-6): with a list injected (what macOS and Linux use) the lock's start still comes from the list", async () => {
+    const d = tmpDir("l10"); let b;
+    try {
+      b = lockRig(d, { procList: async () => [{ pid: process.pid, ppid: 1, start: "S-LIST" }] });
+      await b.start();
+      expect(await until(() => startOf(d) === "S-LIST")).toBe(true);
+    } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
   });
 
   (WIN ? it : it.skip)("L4 (Windows): after start the lock holds a non-empty start in the same format as the process list (real PowerShell)", async () => {
@@ -2300,7 +2335,16 @@ describe("S-WIN2d-7b", () => {
         throw new Error(msg);
       }
       console.log(`L4: the start appeared after ${took} ms`);
-      const mine = (await listProcs("win32"))?.find((r) => r.pid === process.pid)?.start;
+      // The test's own full list may be slow on a loaded runner: up to 3 tries (null = again), each with the normal limit.
+      let mine; const tries = [];
+      for (let k = 0; k < 3 && mine === undefined; k++) {
+        const t2 = Date.now();
+        const all = await listProcs("win32");
+        tries.push(`try ${k + 1}: ${Date.now() - t2} ms ${all === null ? "null" : `${all.length} rows`}`);
+        if (all !== null) mine = all.find((r) => r.pid === process.pid)?.start ?? "";
+      }
+      console.log(`L4: the full list: ${tries.join("; ")}`);
+      if (mine === undefined) throw new Error(`L4: the full process list answered null on all 3 tries (each with the normal 20 s limit): ${tries.join("; ")}`);
       expect(startOf(d)).toBe(mine);
       expect(startOf(d)).not.toBe("");
     } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
