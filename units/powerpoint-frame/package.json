@@ -1,0 +1,30 @@
+{
+  "name": "@kaigilb/gilbplatformcode-powerpoint-frame",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shows a PowerPoint (.pptx) file inside a sealed frame: slides drawn on canvas, media playback off, no network.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
+  },
+  "devDependencies": {
+    "@kaigilb/gilbplatformcode-office-frame-kit": "file:../office-frame-kit",
+    "@silurus/ooxml": "0.91.2",
+    "@types/node": "^22.0.0",
+    "jsdom": "29.1.1",
+    "typescript": "^5.9.2",
+    "vitest": "^2.1.9"
+  },
+  "peerDependencies": {
+    "@kaigilb/gilbplatformcode-office-frame-kit": "^0.1.0",
+    "@silurus/ooxml": "^0.91.2"
+  }
+}

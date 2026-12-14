@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "unit": "units/office-frame-kit",
+  "package": "@kaigilb/gilbplatformcode-office-frame-kit",
+  "version": "0.1.0",
+  "purpose": "The shared base of the sealed-frame Office viewers: the host contract, a resolver that lets the viewer fetch only the files it was handed (Worker, XHR, WebSocket and EventSource refused), a zip pre-pass that caps what a document may unpack, and the scrolling frame that Word and PowerPoint share.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      {
+        "path": "src/fileview-frames/office/host.ts",
+        "lines": [
+          1,
+          48
+        ],
+        "to": "src/host.ts"
+      },
+      {
+        "path": "src/fileview-frames/office/shim.ts",
+        "lines": [
+          1,
+          5
+        ],
+        "to": "src/shim.ts"
+      },
+      {
+        "path": "src/fileview-frames/office/resolver.ts",
+        "lines": [
+          1,
+          144
+        ],
+        "to": "src/resolver.ts"
+      },
+      {
+        "path": "src/fileview-frames/office/prepass.ts",
+        "lines": [
+          1,
+          178
+        ],
+        "to": "src/prepass.ts"
+      },
+      {
+        "path": "src/fileview-frames/office/scrollFrame.ts",
+        "lines": [
+          1,
+          280
+        ],
+        "to": "src/scrollFrame.ts"
+      },
+      {
+        "path": "src/fileview-frames/office/host.test.ts",
+        "lines": null,
+        "to": "src/host.test.ts"
+      },
+      {
+        "path": "src/fileview-frames/office/resolver.test.ts",
+        "lines": null,
+        "to": "src/resolver.test.ts"
+      },
+      {
+        "path": "src/fileview-frames/office/prepass.test.ts",
+        "lines": null,
+        "to": "src/prepass.test.ts"
+      }
+    ]
+  },
+  "namedChanges": [
+    "no change to the code: the five source files and the three tests are byte for byte the app's (copied with cp)",
+    "the pre-pass, resolver and host tests run in Node here (vitest `environment: node`); the app ran them under its global jsdom default; they use only fflate, TextDecoder, atob and fakes"
+  ],
+  "newFiles": [
+    "src/index.ts",
+    "src/exports.test.ts",
+    "src/limits.test.ts",
+    "src/hostAgnostic.test.ts",
+    "scripts/check-host-agnostic.mjs"
+  ],
+  "host": [],
+  "library": {
+    "admitted": false
+  }
+}
