@@ -22,7 +22,7 @@ It is the engine and the entry point in one unit: one component, `FileView`, and
 
 - Not a file list, an uploader or a file's detail page. It shows one file it is given.
 - Not the viewers. The Markdown, SVG, PDF, Word, Excel and PowerPoint code runs in the sealed frame and comes from the frame units; this unit holds none of it, only the frame that runs it (`sealed-frame`) and the controls.
-- Not the file reads. It never fetches: the host does, through `readFile` and `saveFile`. A unit that is the host for GilbPlatform is `file-view-hosts-gilbplatform` (coming).
+- Not the file reads. It never fetches: the host does, through `readFile` and `saveFile`. The host for GilbPlatform vaults is the unit `file-view-hosts-gilbplatform`: it reads a file's bytes from the vault that holds it, saves it to disk, and words each outcome.
 - Not the picture viewer for a person's photo or the full-screen picture viewer (`picture-viewer`, `vault-picture-viewer`), and not `file-download-outcome` (an older unit that holds a download's outcome; this unit takes a host instead).
 - Not a printer or an editor. A file is shown, found in, paged and downloaded; nothing is changed.
 
@@ -30,11 +30,23 @@ It is the engine and the entry point in one unit: one component, `FileView`, and
 
 Package: `@kaigilb/gilbplatformcode-file-viewer`
 
-From a clone of this repository, `node scripts/peers.mjs units/file-viewer` prints the install line:
+The quickest start is the example app `apps/file-viewer-example` in this repository. From a clone, in that folder:
+
+```sh
+npm ci
+npm run dev:fake        # http://localhost:5283  made-up files from public/samples/
+npm run dev:live        # http://localhost:5251/?vault=<name>   a real vault
+```
+
+`dev:fake` lists eight sample kinds (text, Markdown, SVG, picture, PDF, Word, Excel, PowerPoint) and shows each in the viewer, with nothing leaving the page. `npm run dev:live` signs in to GilbPlatform (an email address, then the code sent by email) and opens the files of a vault the person can read. `npm run seal-proof -- <playwright-folder> <out.md>` proves in real browsers that the sealed frame reaches nothing. Its `vite.config.ts` and `src/main.live.tsx` are the wiring to copy.
+
+To take the unit into your own app, from a clone of this repository, `node scripts/peers.mjs units/file-viewer` prints the install line:
 
 ```sh
 npm install --install-links react@^19.0.0 <path-to-the-library>/units/class-merge <path-to-the-library>/units/file-view-image <path-to-the-library>/units/open-popups <path-to-the-library>/units/picture-bound <path-to-the-library>/units/sealed-frame <path-to-the-library>/units/sheet-history <path-to-the-library>/units/svg-xml-kit <path-to-the-library>/units/svg-note <path-to-the-library>/units/text-view <path-to-the-library>/units/file-viewer
 ```
+
+`<path-to-the-library>` is the folder of your clone of this repository (for example `../GilbPlatformCode`).
 
 Put `install-links=true` in your app's `.npmrc`, so the units are installed as copies with their own dependencies (`class-merge` brings `clsx` and `tailwind-merge`). The package ships TypeScript source (`src/`); your bundler compiles it. React 19 is a peer. Run one copy of each unit: `sealed-frame`, `open-popups`, `sheet-history` and `file-viewer` itself hold module state (the loaded frames, the stack of open layers, the history entries, the kept bytes), and two installed copies are two sets.
 
@@ -235,4 +247,4 @@ Also found as / not the same as:
 - `picture-viewer` and `vault-picture-viewer` show a person's picture on its own (a profile photo, a full-screen picture); this unit shows any file, a picture among them, with a toolbar.
 - `file-download-outcome` downloads a vault file by GET `/files/<id>` and reports what happened as a value; it is an older unit, stale for this purpose, and this unit takes a host (`FileViewHost`) instead of importing it. Your host may be built on it.
 - `file-view-image`, `text-view`, `sealed-frame`, `svg-note`, `svg-xml-kit` and `picture-bound` are the parts it draws with; `fileview-frames-plugin` builds the frames. They are separate units, each taken alone.
-- `file-view-hosts-gilbplatform` (coming) is the host for GilbPlatform; until then give a host as above.
+- `file-view-hosts-gilbplatform` is the host for GilbPlatform vaults: it reads a file's bytes from the vault (signed, bounded, every failure named), saves it to disk, and words each outcome. Read its README first; for another backend give a host as above.
