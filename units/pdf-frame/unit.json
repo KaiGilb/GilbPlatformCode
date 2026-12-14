@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "unit": "units/pdf-frame",
+  "package": "@kaigilb/gilbplatformcode-pdf-frame",
+  "version": "0.1.0",
+  "purpose": "Shows a PDF inside a sealed frame with pdf.js, locked down: no eval, no XFA, no scripting, no network range/stream fetches, image and canvas pixel caps.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      {
+        "path": "src/fileview-frames/pdf.ts",
+        "lines": [
+          1,
+          349
+        ],
+        "to": "src/pdf.ts"
+      },
+      {
+        "path": "src/lib/fileview/pdfCss.ts",
+        "lines": [
+          1,
+          6
+        ],
+        "to": "src/pdfCss.ts"
+      },
+      {
+        "path": "src/lib/fileview/pdfCss.test.ts",
+        "lines": null,
+        "to": "src/pdfCss.test.ts"
+      }
+    ]
+  },
+  "namedChanges": [
+    "import (pdf.ts line 9): `\"../lib/fileview/pdfCss\"` to `\"./pdfCss\"`",
+    "test pdfCss.test.ts line 16: the real PDF.js CSS is read from the installed package, `\"pdfjs-dist/web/pdf_viewer.css?raw\"`, where it was `\"../../../node_modules/pdfjs-dist/web/pdf_viewer.css?raw\"`; every expectation is the app's",
+    "with comments stripped, pdf.ts is token for token the app's except the one import path; pdfCss.ts is the app's"
+  ],
+  "newFiles": [
+    "src/index.ts",
+    "src/rawImport.d.ts",
+    "src/frame.test.ts",
+    "src/safety.test.ts",
+    "src/hostAgnostic.test.ts",
+    "scripts/check-host-agnostic.mjs",
+    ".npmrc"
+  ],
+  "host": [],
+  "library": {
+    "admitted": true,
+    "tag": "t:TBD.pdfFrame",
+    "title": "PDF file viewer (sealed frame, pdf.js)",
+    "note": "Draws a PDF inside a sealed frame with pdf.js's page viewer: text layer, find, zoom, links asked of the app; eval, XFA, scripting, streaming, range and auto-fetch off, picture and canvas pixel caps. It is the frame's viewer file, not the file viewer's toolbar or door."
+  }
+}
