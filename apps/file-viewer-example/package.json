@@ -14,6 +14,7 @@
     "build:live": "tsc --noEmit && vite build --mode live --outDir dist-live",
     "samples": "node scripts/make-samples.mjs",
     "browser-proof": "node scripts/browser-proof.mjs",
+    "seal-proof": "node scripts/seal-proof/seal-proof.mjs",
     "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
   },
   "dependencies": {

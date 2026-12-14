@@ -16,13 +16,14 @@ A one-screen React 19 + Vite app, "File viewer". It lists files and shows the on
 npm ci
 npm run dev:fake        # http://localhost:5283  made-up files from public/samples/
 npm run dev:live        # http://localhost:5251/?vault=<name>   a real vault; see "Not yet proven live"
-npm test                # 53 tests, jsdom
+npm test                # 60 tests, jsdom
 npm run typecheck
 npm run build           # tsc, then vite build --mode fake (runs the licence check)
 npm run build:live      # tsc, then vite build --mode live into dist-live/
 npm run samples         # writes public/samples/ again (script: scripts/make-samples.mjs)
 npm run check:host-agnostic
 npm run browser-proof -- <out-dir> [url-base]   # needs dev:fake running; see Proof
+npm run seal-proof -- <playwright-folder> <out.md>   # real browsers; see Seal proof
 ```
 
 What a person types in live mode: an email address, then the code that arrives by email. Nothing else. After sign-in the app lists the vaults the person can read; `?vault=<short name>` picks one, otherwise a link per vault is shown. The list of files is `lws-vault-sets` `listVaultFilesPage(vaultId, offset)`, 50 to 200 files a page; "Show more files" asks for the next page. A listing row with no name, media type or size shows an empty name, an empty media type and 0 bytes, and `FileView` then goes by the file's own bytes.
@@ -30,7 +31,7 @@ What a person types in live mode: an email address, then the code that arrives b
 ### Ports
 
 - `dev:fake` is 5283: the next number of web block 3 (5280 to 5299) that the port map lists free. No other app here uses it. The vault port map has no row for it yet: the dispatcher records it.
-- `dev:live` is 5251, as `pictures-example` does. 5251 is the canonical port of another app in the map (MyNetBase), and `pictures-example` itself uses 5301 and 5251, neither of which is in the map. UNPROVEN: that production's sign-in admits `http://localhost:5251`. Not run.
+- `dev:live` is 5251, as `pictures-example` does. 5251 is the canonical port of another app in the map (MyNetBase), and `pictures-example` itself uses 5301 and 5251, neither of which is in the map. Production's sign-in admits `http://localhost:5251`: proven 2026-12-14 (signed in as a test user, all eight sample kinds opened from his vault).
 - Both use `strictPort`, so a busy port stops the server and does not move it.
 
 ## Where the files come from
@@ -71,9 +72,22 @@ Made by `scripts/make-samples.mjs`, byte for byte the same each run (fixed zip t
 
 ## Proof (what was run)
 
-- `npm test`: 53 tests in 5 files: the app over every sample and every refused state, the fake host, the samples (each is the type it says), the Vite settings, and the host-name rule. A mutant that removes the `FileViewHostContext.Provider` makes the App tests fail with `file-viewer: wrap the app in <FileViewHostContext.Provider value={host}>`.
+- `npm test`: 60 tests in 6 files: the live start-up (`LiveRoot`), the app over every sample and every refused state, the fake host, the samples (each is the type it says), the Vite settings, and the host-name rule. A mutant that removes the `FileViewHostContext.Provider` makes the App tests fail with `file-viewer: wrap the app in <FileViewHostContext.Provider value={host}>`.
 - `npm run typecheck`, `npm run build`, `npm run check:host-agnostic`: exit 0.
 - `node scripts/browser-proof.mjs <out-dir>` against `dev:fake`: headless Chrome (the `browser-proof` unit; this repository has no Playwright) opens each of the 8 samples. Text must hold its words, the picture must have drawn (`naturalWidth > 0`), a frame must have `sandbox="allow-scripts"` and a real size, and the view must show no refusal sentence. A screenshot is kept per file. Chrome is started with every host but localhost refused, and the proof asserts that no resource outside the base address was loaded and that the page logged no error. The inside of a sealed frame cannot be read from the page, so the proof of what a frame drew is the screenshot, read by a person.
+
+## Seal proof
+
+`npm run seal-proof` proves in real browsers that a sealed viewer frame reaches nothing. It runs hostile viewer code (rows r1 to r13, plus the hostile Markdown note rows) inside the library's own `SealedFrame` and `FileView`, on a probe page that holds a cookie, a localStorage key, a sessionStorage key and a global. It counts every HTTP request, TCP connection and UDP packet that reaches a collector on 127.0.0.1, and every request the app's own server gets for a `__hostile` address. Each attempt is one row, PASS or FAIL. A FAIL is a finding, except the ones listed under "Known residuals" in `units/sealed-frame/README.md`.
+
+```
+npm run seal-proof -- <playwright-folder> <out.md> [--browsers=chromium,firefox,webkit,chromium-shell] [--rows=r1,r3,md] [--cap-mb=2048]
+```
+
+- `<playwright-folder>` is any folder that holds `node_modules/playwright`. This app does not depend on Playwright, so `npm ci` here downloads no browser.
+- The four browsers (the default) are Chromium (new headless mode), Firefox, WebKit and Playwright's Chromium headless shell. They must already be installed (`npx playwright install` for the Playwright version in that folder); the proof does not install them. Playwright finds them by revision, so use a Playwright version whose browser revisions are the ones installed.
+- `<out.md>` gets the result table: one section per browser, the totals, and the FAIL rows. A full run takes several minutes; row 12 (memory) uses up to `--cap-mb` of memory.
+- The files: `scripts/seal-proof/` (the proof, its helpers, and the Vite config that runs this app's own `vite.config.ts` with HMR off and a log of `__hostile` requests) and `dev/` (the probe page and the hostile viewer code). Nothing in `src/` imports `dev/`, and the build does not reach it.
 
 ## Not yet proven live
 
