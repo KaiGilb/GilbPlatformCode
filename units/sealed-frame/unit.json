@@ -2,7 +2,7 @@
   "schema": 1,
   "unit": "units/sealed-frame",
   "package": "@kaigilb/gilbplatformcode-sealed-frame",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "purpose": "Shows untrusted content in a sealed iframe that cannot reach the page, the sign-in or the network: an opaque-origin sandbox with a strict CSP and lockdown script, a typed message protocol, a watchdog and flood limit, and assets loaded only when their sha256 matches.",
   "source": {
     "repo": "KaiGilb/GilbApp",
@@ -135,6 +135,7 @@
     ]
   },
   "namedChanges": [
+    "0.1.1: package.json `exports` gained `\"./frameProtocol\": \"./src/frameProtocol.ts\"`, so frame-side code can take the protocol constants without the entry (which imports React and `virtual:fileview-frames`); no source file changed",
     "paths: relative imports for the flat layout: SealedFrame.tsx and frameSession.ts `\"../../lib/fileview/X\"` to `\"./X\"`; frameHtml.ts each `\"./frameX.js?raw\"` to `\"./frame/frameX.js?raw\"`; SealedFrame.test.tsx `\"../../lib/fileview/frameLoader\"` to `\"./frameLoader\"`",
     "frameLoader.ts:9 `super(\"GilbApp has been updated. Reload the page.\")` to `super(\"The app has been updated. Reload the page.\")` (the app's name is a host literal)",
     "SealedFrame.test.tsx: the fixture page `<title>GilbApp</title>` to `<title>App</title>` (host-agnostic; the title has no effect on the test)"
@@ -144,6 +145,7 @@
     "src/virtual-fileview-frames.d.ts",
     "src/rawImport.d.ts",
     "src/exports.test.ts",
+    "src/frameProtocolSubpath.test.ts",
     "src/security.test.tsx",
     "test/virtualFileviewFrames.ts",
     "scripts/check-host-agnostic.mjs"
