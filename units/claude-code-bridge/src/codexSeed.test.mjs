@@ -97,8 +97,7 @@ function icaclsRunner(src, calls, opts = {}) {
   return async (file, args) => {
     calls.push({ file, args });
     if (args.includes("/inheritance:r")) return { code: opts.lockCode ?? 0, stdout: "" };
-    if (args.includes("/save")) return { code: opts.saveCode ?? 0, stdout: "" };
-    if (args.includes("/restore")) return { code: opts.restoreCode ?? 0, stdout: "" };
+    if (args.includes("/grant:r") || args.includes("/deny")) return { code: opts.applyCode ?? 0, stdout: "" };
     const root = args[0];
     const isSrc = root.startsWith(src);
     const walk = [];
@@ -106,7 +105,7 @@ function icaclsRunner(src, calls, opts = {}) {
     visit("");
     const secrets = path.basename(root) === ".sandbox-secrets";
     const aces = secrets ? (isSrc ? SRC_SECRETS : (opts.dstSecrets ?? DST_SECRETS)) : (isSrc ? SRC_SANDBOX : DST_SANDBOX);
-    return { code: 0, stdout: icaclsText(root, walk.map((rel) => ({ rel: rel ? `\\${rel}` : "", aces }))) };
+    return { code: 0, stdout: icaclsText(root, walk.map((rel) => ({ rel: rel ? `\\${rel}` : "", aces: rel ? [`${BOX}\\e2euser:(I)(F)`] : aces }))) };
   };
 }
 
@@ -134,7 +133,7 @@ function rig(opts = {}) {
 }
 
 describe("S-WIN2d-7c: seedCodexSandboxHome", () => {
-  it("closes the private home first (no inheritance; the user, SYSTEM and Administrators only), then copies, then saves and restores the rules and reads them back; every call is icacls by absolute path with an argument list", async () => {
+  it("closes the private home first (no inheritance; the user, SYSTEM and Administrators only), then copies, then reads the source's rules and puts the explicit ones on the copy item by item, then reads the copy back; every call is icacls by absolute path with an argument list", async () => {
     const r = rig();
     const out = await r.seed();
     expect(out.ok).toBe(true);
@@ -142,24 +141,35 @@ describe("S-WIN2d-7c: seedCodexSandboxHome", () => {
     const icacls = path.win32.join("C:\\Windows", "System32", "icacls.exe");
     expect(r.calls.every((c) => c.file === icacls && Array.isArray(c.args))).toBe(true);
     expect(r.calls[0].args).toEqual([r.codexHome, "/inheritance:r", "/grant:r", `${BOX}\\e2euser:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]);
-    const saves = r.calls.filter((c) => c.args.includes("/save"));
-    expect(saves.map((c) => c.args[0])).toEqual([path.join(r.src, ".sandbox"), path.join(r.src, ".sandbox-secrets")]);
-    expect(saves.every((c) => c.args.includes("/T") && c.args.includes("/C") && path.dirname(c.args[2]) === r.base)).toBe(true);
-    const restores = r.calls.filter((c) => c.args.includes("/restore"));
-    expect(restores).toHaveLength(2);
-    expect(restores.every((c) => c.args[0] === r.codexHome && c.args[3] === "/C")).toBe(true);
-    const idx = (f) => r.calls.findIndex(f);
-    expect(idx((c) => c.args.includes("/inheritance:r"))).toBe(0);
-    expect(idx((c) => c.args.includes("/restore"))).toBeGreaterThan(r.calls.map((c) => c.args.includes("/save")).lastIndexOf(true));
-    expect(r.calls.slice(-4).every((c) => c.args.length === 3 && c.args[1] === "/T" && c.args[2] === "/C")).toBe(true); // read back: source and copy, each folder
+    const sandbox = path.join(r.src, ".sandbox"), secrets = path.join(r.src, ".sandbox-secrets");
+    const dSandbox = path.join(r.codexHome, ".sandbox"), dSecrets = path.join(r.codexHome, ".sandbox-secrets");
+    const T = ["/T", "/C"];
+    expect(r.calls.slice(1).map((c) => c.args)).toEqual([
+      [sandbox, ...T],
+      [dSandbox, "/grant:r", `${BOX}\\CodexSandboxUsers:(OI)(CI)(M)`, "/grant:r", "NT AUTHORITY\\SYSTEM:(OI)(CI)(M)", "/grant:r", "BUILTIN\\Administrators:(OI)(CI)(M)", "/grant:r", `${BOX}\\e2euser:(OI)(CI)(RX,W)`],
+      [secrets, ...T],
+      [dSecrets, "/grant:r", "NT AUTHORITY\\SYSTEM:(OI)(CI)(M)", "/grant:r", "BUILTIN\\Administrators:(OI)(CI)(M)", "/grant:r", `${BOX}\\e2euser:(OI)(CI)(RX,W)`, "/deny", `${BOX}\\CodexSandboxUsers:(OI)(CI)(M)`],
+      [dSandbox, ...T],
+      [dSecrets, ...T],
+    ]);
     // the copies hold the same bytes
     expect(fs.readFileSync(path.join(r.codexHome, ".sandbox-secrets", "sandbox_users.json"), "utf8")).toBe("NOT-A-REAL-SECRET");
     expect(fs.readFileSync(path.join(r.codexHome, ".sandbox", "sandbox-1.log"), "utf8")).toBe("log line");
     expect(out.probeFile).toBe(path.join(r.codexHome, ".sandbox-secrets", "sandbox_users.json"));
-    // only those two folders: no .sandbox-bin, no config.toml, no cap_sid; the saved rules files are gone
+    // only those two folders: no .sandbox-bin, no config.toml, no cap_sid
     expect(fs.readdirSync(r.codexHome).sort()).toEqual([".sandbox", ".sandbox-secrets"]);
-    expect(fs.readdirSync(r.base).filter((n) => n.startsWith("acl-"))).toEqual([]);
     expect(r.logs).toEqual(["codex self-test: the set-up sandbox folders were copied into the private test folder with their access rules"]);
+  });
+
+  it("a rule that is not what icacls can take as an argument (an odd account name or right) stops the copy; the denies come last, the inherited rules of the source are never applied", async () => {
+    const r = rig({ dstSecrets: DST_SECRETS });
+    const bad = icaclsRunner(r.src, r.calls, {});
+    const run = async (f, a) => { const o = await bad(f, a); if (a.length === 3 && a[0].startsWith(r.src) && path.basename(a[0]) === ".sandbox") o.stdout = o.stdout.replace("(OI)(CI)(M)", "(OI)(CI)(M;x)"); return o; };
+    const logs = [];
+    const out = await seedCodexSandboxHome({ env: r.env, base: r.base, codexHome: r.codexHome, run, log: (l) => logs.push(l) });
+    expect(out.ok).toBe(false); // the read of the source could not be understood (not a rule icacls prints)
+    expect(fs.readdirSync(r.codexHome)).toEqual([]);
+    expect(r.calls.some((c) => c.args.includes("/grant:r") && c.args.some((x) => /\(I\)/.test(x)))).toBe(false);
   });
 
   it("the person's own Codex home is only read: no write, make, copy-to, delete or rename names a path inside it, and nothing in it changed", async () => {
@@ -189,8 +199,8 @@ describe("S-WIN2d-7c: seedCodexSandboxHome", () => {
     expect(r.logs[0]).toContain("the copy is not as safe as the source");
   });
 
-  it("each failing step stops the copy: the closing of the home (nothing copied at all and no other call), the saving, the restoring; the home is left empty and one line says so", async () => {
-    for (const opt of [{ lockCode: 5 }, { saveCode: 5 }, { restoreCode: 5 }]) {
+  it("each failing step stops the copy: the closing of the home (nothing copied at all and no other call), the putting of the rules on the copy; the home is left empty and one line says so", async () => {
+    for (const opt of [{ lockCode: 5 }, { applyCode: 5 }]) {
       const r = rig(opt);
       const out = await r.seed();
       expect(out.ok).toBe(false);

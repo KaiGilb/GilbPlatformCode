@@ -11877,6 +11877,9 @@ const CODEX_SEED_MAX_ENTRIES = 400;
 const CODEX_SEED_MAX_DEPTH = 6;
 const CODEX_SEED_MAX_BYTES = 32 * 1024 * 1024;
 const CODEX_SEED_ICACLS_MS = 60_000;
+/** What an account name and a rule may look like when they are handed to icacls (an argument, never a shell string). */
+const CODEX_SEED_PRINCIPAL = /^[^\\/:*?"<>|,;=+[\]()\u0000-\u001f]{1,64}(\\[^\\/:*?"<>|,;=+[\]()\u0000-\u001f]{1,64})?$/;
+const CODEX_SEED_PERM = /^(\((OI|CI|IO|NP|DENY|[A-Z]{1,3}(,[A-Z]{1,3})*)\))+$/;
 /** Runs icacls. `code` null: it did not run or timed out. Never gets a shell. */
 export type CodexSeedRun = (file: string, args: string[]) => Promise<{ code: number | null; stdout: string }>;
 const realCodexSeedRun = (env: NodeJS.ProcessEnv): CodexSeedRun => (file, args) =>
@@ -11975,7 +11978,7 @@ function walkCodexSeedSource(root: string): CodexSeedWalk | null {
 /**
  * Copies the person's `.sandbox` and `.sandbox-secrets` into the self-test's private Codex home, Windows only, before Codex starts. The person's own folder is only read.
  * Order: (1) the private home gets no inherited rules and only the bridge's user, SYSTEM and Administrators (`icacls /inheritance:r /grant:r`), so nothing put into it is readable by another account;
- * (2) the files are copied with plain reads and writes (no link is followed); (3) the access rules of each source folder are saved (`icacls /save`) and restored on the copy (`icacls /restore`);
+ * (2) the files are copied with plain reads and writes (no link is followed); (3) the source's explicit access rules are read (`icacls <folder> /T`) and put on the same items of the copy (`icacls <item> /grant:r ... /deny ...`);
  * (4) the copy's rules are read back and compared with the source's ({@link checkCodexSeedAcl}); a copy that is not as safe as its source is removed.
  * `ok: false` always leaves the private home as it was made (no copy), and the self-test then runs as before. `probeFile` is one file of the copy of `.sandbox-secrets`, which the sandboxed part must not be able to read.
  * Never a path with a user name, and never the content of a file, in the log.
@@ -12001,7 +12004,6 @@ export async function seedCodexSandboxHome(i: { env: NodeJS.ProcessEnv; base: st
   const icacls = path.win32.join(root, "System32", "icacls.exe");
   const run = i.run ?? realCodexSeedRun(i.env);
   const undo = () => { for (const n of CODEX_SEED_NAMES) { try { fs.rmSync(path.join(i.codexHome, n), { recursive: true, force: true }); } catch { /* the private folder is removed after the test */ } } };
-  const saved: string[] = [];
   try {
     // (1) first, so nothing copied later can ever be read by another account
     const lock = await run(icacls, [i.codexHome, "/inheritance:r", "/grant:r", `${user}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]);
@@ -12013,33 +12015,44 @@ export async function seedCodexSandboxHome(i: { env: NodeJS.ProcessEnv; base: st
       for (const d of w.dirs) fs.mkdirSync(path.join(to, d), { recursive: true });
       for (const f of w.files) fs.copyFileSync(path.join(from, f), path.join(to, f), fs.constants.COPYFILE_EXCL);
     }
-    // (3)
+    // (3) the explicit access rules of the source, put on the same items of the copy one `icacls` call per item (grants, then denies). Not `icacls /restore`: a standard account cannot restore what a saved
+    //     descriptor says (measured on the CI runner: the restore failed for e2euser and worked for an administrator), but it can set rules on the files it made.
+    const parsed: [string, CodexSeedAce[]][] = [];
     for (const [n] of walks) {
-      const aclFile = path.join(i.base, `acl-${saved.length}.txt`);
-      const sv = await run(icacls, [path.join(srcHome, n), "/save", aclFile, "/T", "/C"]);
-      if (sv.code !== 0) { undo(); return no("the access rules of the source could not be read"); }
-      saved.push(aclFile);
-    }
-    for (const aclFile of saved) {
-      const rs = await run(icacls, [i.codexHome, "/restore", aclFile, "/C"]);
-      if (rs.code !== 0) { undo(); return no("the access rules could not be put on the copy"); }
+      const from = path.join(srcHome, n);
+      const rs = await run(icacls, [from, "/T", "/C"]);
+      const pa = rs.code === 0 ? parseIcacls(rs.stdout, from) : null;
+      if (!pa) { undo(); return no("the access rules of the source could not be read"); }
+      parsed.push([n, pa]);
+      const items = new Map<string, CodexSeedAce[]>();
+      for (const a of pa) if (!a.perm.includes("(I)")) items.set(a.rel, [...(items.get(a.rel) ?? []), a]);
+      for (const [rel, aces] of items) {
+        const target = rel === "" ? path.join(i.codexHome, n) : path.join(i.codexHome, n, rel.slice(1));
+        const args: string[] = [target];
+        const denies: string[] = [];
+        for (const a of aces) {
+          if (!CODEX_SEED_PRINCIPAL.test(a.principal) || !CODEX_SEED_PERM.test(a.perm)) { undo(); return no("a rule of the source could not be copied as it is"); }
+          const deny = a.perm.includes("(DENY)");
+          const spec = `${a.principal}:${a.perm.replace("(DENY)", "")}`;
+          if (deny) denies.push(spec); else args.push("/grant:r", spec);
+        }
+        for (const d of denies) args.push("/deny", d);
+        const put = await run(icacls, args);
+        if (put.code !== 0) { undo(); return no("the access rules could not be put on the copy"); }
+      }
     }
     // (4)
-    for (const [n] of walks) {
-      const a = path.join(srcHome, n);
+    for (const [n, pa] of parsed) {
       const b = path.join(i.codexHome, n);
-      const [ra, rb] = [await run(icacls, [a, "/T", "/C"]), await run(icacls, [b, "/T", "/C"])];
-      const pa = ra.code === 0 ? parseIcacls(ra.stdout, a) : null;
+      const rb = await run(icacls, [b, "/T", "/C"]);
       const pb = rb.code === 0 ? parseIcacls(rb.stdout, b) : null;
-      if (!pa || !pb) { undo(); return no("the access rules could not be compared"); }
+      if (!pb) { undo(); return no("the access rules could not be compared"); }
       const bad = checkCodexSeedAcl(pa, pb, user);
       if (bad) { undo(); return no(`the copy is not as safe as the source: ${bad}`); }
     }
   } catch {
     undo();
     return no("an error while copying");
-  } finally {
-    for (const f of saved) { try { fs.rmSync(f, { force: true }); } catch { /* removed with the private folder */ } }
   }
   const secrets = walks.find(([n]) => n === ".sandbox-secrets")![1];
   const first = secrets.files[0];
