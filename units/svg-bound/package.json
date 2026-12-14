@@ -1,0 +1,29 @@
+{
+  "name": "@kaigilb/gilbplatformcode-svg-bound",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Checks an SVG file before it is drawn and refuses one whose embedded pictures, nesting, entity expansion or frames would cost too much: at most 50 million pixels per embedded picture, 100 million in all, nesting 4 deep.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
+  },
+  "devDependencies": {
+    "@kaigilb/gilbplatformcode-picture-bound": "file:../picture-bound",
+    "@kaigilb/gilbplatformcode-svg-xml-kit": "file:../svg-xml-kit",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.2",
+    "vitest": "^2.1.9"
+  },
+  "peerDependencies": {
+    "@kaigilb/gilbplatformcode-picture-bound": "^0.1.0",
+    "@kaigilb/gilbplatformcode-svg-xml-kit": "^0.1.0"
+  }
+}

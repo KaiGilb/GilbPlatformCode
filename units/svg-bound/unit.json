@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "unit": "units/svg-bound",
+  "package": "@kaigilb/gilbplatformcode-svg-bound",
+  "version": "0.1.0",
+  "purpose": "Checks an SVG file before it is drawn and refuses one whose embedded pictures, nesting, entity expansion or frames would cost too much: at most 50 million pixels per embedded picture, 100 million in all, nesting 4 deep.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      { "path": "src/lib/fileview/svgBounds.ts", "lines": [1, 198], "to": "src/svgBounds.ts" },
+      { "path": "src/lib/fileview/svgBounds.test.ts", "lines": null, "to": "src/svgBounds.test.ts" },
+      { "path": "src/lib/fileview/svgBounds.raster.test.ts", "lines": null, "to": "src/svgBounds.raster.test.ts" },
+      { "path": "src/lib/fileview/svgBounds.whitespace.test.ts", "lines": null, "to": "src/svgBounds.whitespace.test.ts" },
+      { "path": "src/lib/fileview/__fixtures__/belt/b21-png-exactly-50000000px-allowed-edge.svg", "lines": null, "to": "test/__fixtures__/belt/b21-png-exactly-50000000px-allowed-edge.svg" },
+      { "path": "src/lib/fileview/__fixtures__/belt/b21-two-png-49.9MP-allowed.svg", "lines": null, "to": "test/__fixtures__/belt/b21-two-png-49.9MP-allowed.svg" },
+      { "path": "src/lib/fileview/__fixtures__/belt/b21-two-png-exactly-50MP-100MP-allowed-edge.svg", "lines": null, "to": "test/__fixtures__/belt/b21-two-png-exactly-50MP-100MP-allowed-edge.svg" },
+      { "path": "src/lib/fileview/__fixtures__/belt/qa6-h25-png-exactly-100000000px-allowed-edge.svg", "lines": null, "to": "test/__fixtures__/belt/qa6-h25-png-exactly-100000000px-allowed-edge.svg" },
+      { "path": "src/lib/fileview/__fixtures__/belt/qa6-h26-two-png-99MP-198MP-allowed.svg", "lines": null, "to": "test/__fixtures__/belt/qa6-h26-two-png-99MP-198MP-allowed.svg" }
+    ]
+  },
+  "namedChanges": [
+    "the five imports of svgBounds.ts (lines 11-15) name packages: `./svgDataUrls`, `./svgEntities` and `./svgSize` are `@kaigilb/gilbplatformcode-svg-xml-kit`; `./imageSize` and `./rasterScan` are `@kaigilb/gilbplatformcode-picture-bound`; nothing else in the code changed (with comments stripped it is token-for-token the app's)",
+    "comments only: internal batch, round and case tags (B20 to B21, QA round 7, h10 to h19) are removed from svgBounds.ts and from the tests' comments and titles; the file names of other units' files in comments are reworded",
+    "tests (same inputs and expectations): the imports of `./imageSize`, `./svgEntities`, `./svgSize` and `./rasterScan` are the packages', and the fixtures are read from `../test/__fixtures__/belt` because the tests sit in `src/` and the fixtures under `test/`",
+    "left out: svgBounds.belt.test.ts (needs the real resvg renderer and the app's belt script; moves to the svg-frame batch; names a machine path) and svgScan.timing.test.ts (imports svg-note units and app code; moves to the svg-note batch)"
+  ],
+  "newFiles": [
+    "src/index.ts",
+    "src/svgBound.test.ts",
+    "src/hostAgnostic.test.ts",
+    "scripts/check-host-agnostic.mjs",
+    ".npmrc"
+  ],
+  "host": [],
+  "library": { "admitted": true, "tag": "t:TBD.svgBound", "title": "SVG safety bound (embedded pictures and nesting)", "note": "Checks an SVG's bytes before drawing and refuses one that costs too much; it does not draw, clean or repair an SVG." }
+}
