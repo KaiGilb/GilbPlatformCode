@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "unit": "units/svg-xml-kit",
+  "package": "@kaigilb/gilbplatformcode-svg-xml-kit",
+  "version": "0.1.0",
+  "purpose": "The small SVG and XML helpers the SVG bound and the SVG viewer share: draw-size fitting, data: URL scanning and decoding, and an XML entity-expansion check.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      { "path": "src/lib/fileview/svgSize.ts", "lines": [1, 46], "to": "src/svgSize.ts" },
+      { "path": "src/lib/fileview/svgDataUrls.ts", "lines": [1, 162], "to": "src/svgDataUrls.ts" },
+      { "path": "src/lib/fileview/svgEntities.ts", "lines": [1, 160], "to": "src/svgEntities.ts" },
+      { "path": "src/lib/fileview/svgSize.test.ts", "lines": null, "to": "src/svgSize.test.ts" }
+    ]
+  },
+  "namedChanges": [
+    "svgDataUrls.ts line 1, comment only: \"the bounds (svgBounds.ts) look at what they hold\" reads \"the SVG bound looks at what they hold\"",
+    "svgDataUrls.ts lines 3, 88 and 115, comments only: the internal round tags \"B18 Part 0\", \"B20 Part 0\" and \"B20c Part 0\" are removed from the \"measured\" notes",
+    "the code of the three source files is unchanged: with comments and blank lines stripped it is identical to the source"
+  ],
+  "newFiles": [
+    "src/index.ts",
+    "src/svgXmlKit.test.ts",
+    "src/hostAgnostic.test.ts",
+    "scripts/check-host-agnostic.mjs"
+  ],
+  "host": [],
+  "library": { "admitted": false }
+}
