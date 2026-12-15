@@ -73,6 +73,12 @@ export async function makeFixture(o = {}) {
       return null;
     }
   };
+  /** The remote as it was at first: no ref, no object (the same bare folder, made again). */
+  fx.resetRemote = () => {
+    fs.rmSync(bare, { recursive: true, force: true });
+    plainGit(root, ["init", "-q", "--bare", "-b", "main", bare]);
+    plainGit(bare, ["config", "http.receivepack", "true"]);
+  };
   fx.remoteBranches = () => plainGit(bare, ["for-each-ref", "--format=%(refname:short)"]).split("\n").filter(Boolean);
   fx.close = async () => {
     await mock.close().catch(() => {});
