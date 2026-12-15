@@ -163,7 +163,7 @@ function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_G
  * needs no name that bridge.ts happens to have in scope. Any other import fails the build.
  */
 export const WIN_PUSH_MARKER = "/* inlined from src/winPush/ by build-bridge.mjs; do not edit */";
-export const WIN_PUSH_FILES = ["wire"];
+export const WIN_PUSH_FILES = ["fail", "wire", "proxy", "http"];
 const WIN_PUSH_IMPORT = /^import \{([^}]*)\} from "\.\/winPush\/index\.js";[ \t]*\n/m;
 
 /** One transpiled winPush file without imports and exports; the node: imports it had are added to `decls` (a Set, so two files that need `fs` declare it once) and `hoist`. */
