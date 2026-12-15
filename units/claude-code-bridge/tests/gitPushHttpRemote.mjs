@@ -8,6 +8,10 @@
  * that GitHub answers 401 for a wrong token and git then fails with the words of PUSH_CLASSIFIERS' "auth" row is what THIS server and a real git do together, not what GitHub does.
  *
  * Listens on 127.0.0.1 only, on a port the system chooses. No GitHub, no network beyond this computer.
+ *
+ * Step.WinInProcessPush (PR2): this file moved here from src/ (Rule_Code_testing.FileLocation) and gained `override`: a test's own answer for a request, to stand in for what the real
+ * http-backend does not do (a 3xx, a 413, a login page, a stall, a result that is too large). Those answers are WRAPPER BEHAVIOUR: GUESSES about what GitHub does, not measured on GitHub
+ * (Rule_Code_testing.FakePlatform). What the real http-backend answers (the advertisement, the report-status of a real receive-pack) is git's own.
  */
 import fs from "node:fs";
 import http from "node:http";
@@ -26,9 +30,10 @@ export function gitHttpBackendMissing() {
 }
 
 /**
- * @param {{ root: string; token: string; onRequest?: (req: { method: string; url: string; authorization: string | null }) => void }} o
+ * @param {{ root: string; token: string; onRequest?: (req: { method: string; url: string; authorization: string | null }) => void; override?: (req: { method: string; url: string; authorization: string | null; body: Buffer }) => undefined | "stall" | { status: number; headers?: Record<string, string>; body?: Buffer | string } }} o
  *   `root`: the folder that holds <owner>/<name>.git (bare repositories; `http.receivepack` is set by the test). `token`: the one the server accepts.
- * @returns {Promise<{ url: string; seen: { method: string; url: string; authorization: string | null; status: number }[]; setToken: (t: string) => void; close: () => Promise<void> }>}
+ *   `override`: asked first for every request; "stall" holds the request open without an answer until the server closes, an object is sent as it is, undefined lets the real path run.
+ * @returns {Promise<{ url: string; seen: { method: string; url: string; authorization: string | null; status: number; bodyLength: number; contentType: string | null; contentLength: string | null; closed?: boolean }[]; setToken: (t: string) => void; close: () => Promise<void> }>}
  */
 export async function startMockGitHttpRemote(o) {
   let token = o.token;
@@ -41,8 +46,23 @@ export async function startMockGitHttpRemote(o) {
     req.on("end", () => {
       const body = Buffer.concat(chunks);
       const authorization = typeof req.headers.authorization === "string" ? req.headers.authorization : null;
-      const row = { method: req.method, url: req.url, authorization, status: 0 };
+      const row = { method: req.method, url: req.url, authorization, status: 0, bodyLength: body.length, contentType: req.headers["content-type"] ?? null, contentLength: req.headers["content-length"] ?? null };
       seen.push(row);
+      const fake = o.override?.({ method: req.method, url: req.url, authorization, body });
+      if (fake === "stall") {
+        row.status = -1;
+        // `closed`: the client's connection ended before any answer (a test of the time limit reads it).
+        res.on("close", () => {
+          row.closed = true;
+        });
+        return;
+      }
+      if (fake) {
+        row.status = fake.status;
+        res.writeHead(fake.status, fake.headers ?? {});
+        res.end(fake.body);
+        return;
+      }
       try {
         o.onRequest?.({ method: req.method, url: req.url, authorization });
       } catch {

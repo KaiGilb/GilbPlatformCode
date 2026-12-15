@@ -60,6 +60,18 @@ function needBranchRef(field: string, ref: unknown): string {
 }
 
 /**
+ * Throws, naming the field "content-type", unless the Content-Type header value is `want` (a parameter such as charset and the letter case do not count).
+ * A sign-in page or a proxy answer in place of git's answer is the usual cause.
+ *
+ * @param {string | undefined} got - The header value, or undefined when there was none
+ * @param {string} want - The media type the answer must have
+ * @returns {void}
+ */
+export function needContentType(got: string | undefined, want: string): void {
+  if ((got ?? "").split(";")[0]?.trim().toLowerCase() !== want) throw new WinPushWireError("content-type", `is not ${want} (got ${shown(got ?? "")}); a sign-in page or a proxy answer is the usual cause`);
+}
+
+/**
  * One pkt-line: four hex characters for the length (including themselves), then the data.
  *
  * @param {Buffer | string} data - The line's data (at most 65516 bytes)
@@ -124,8 +136,7 @@ export interface Advertisement {
  * @returns {Advertisement} The branches and capabilities
  */
 export function parseAdvertisement(r: { contentType: string | undefined; body: Buffer }): Advertisement {
-  const type = (r.contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-  if (type !== ADVERT_TYPE) throw new WinPushWireError("content-type", `is not ${ADVERT_TYPE} (got ${shown(r.contentType ?? "")}); a sign-in page or a proxy answer is the usual cause`);
+  needContentType(r.contentType, ADVERT_TYPE);
   const pkts = decodePkts(r.body, "info/refs");
   const first = pkts[0];
   if (!first || first.flush || first.data.toString("utf8") !== SERVICE_LINE) throw new WinPushWireError("service line", `the body does not start with "${SERVICE_LINE.trim()}"`);
