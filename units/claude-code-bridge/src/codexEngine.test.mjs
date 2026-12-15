@@ -3990,4 +3990,23 @@ describe("S-HELPEFF-1 helper efforts", () => {
     expect(lines.some((l) => /codex reading helper: effort low -> none/.test(l))).toBe(true);
     expect(lines.some((l) => l.includes("r2"))).toBe(false);
   });
+
+  it("S-HELPEFF-2: a model the bridge holds no row for still gets the asked effort", async () => {
+    // No model list held (the list call fails): ultra goes to Codex as asked, as before S-HELPEFF-1.
+    await startBridge({ env: { FAKE_CODEX_MODELS: "error" } });
+    await waitCodex();
+    const r1 = await turn(secret, { engine: "codex", effort: "ultra", prompt: "hello" });
+    expect(r1.error).toBeUndefined();
+    expect(efforts()).toEqual(["ultra"]);
+    expect(lines.some((l) => /codex main turn: effort ultra ->/.test(l))).toBe(false);
+  });
+
+  it("S-HELPEFF-2: a known Luna row (low to max) clamps ultra to max", async () => {
+    await startBridge({ env: { FAKE_CODEX_MODELS: "luna" } });
+    await waitCodex();
+    const r1 = await turn(secret, { engine: "codex", model: "gpt-6-luna", effort: "ultra", prompt: "hello" });
+    expect(r1.error).toBeUndefined();
+    expect(efforts()).toEqual(["max"]);
+    expect(lines.some((l) => /codex main turn: effort ultra -> max/.test(l))).toBe(true);
+  });
 });

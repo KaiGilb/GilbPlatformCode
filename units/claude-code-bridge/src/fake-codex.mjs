@@ -716,10 +716,16 @@ async function onRequest(id, method, params) {
     return;
   }
   if (method === "model/list") {
+    // S-HELPEFF-2: FAKE_CODEX_MODELS=error answers a JSON-RPC error (no list is held); =luna adds gpt-6-luna (low..max, no ultra).
+    if (process.env.FAKE_CODEX_MODELS === "error") { respondError(id, -32000, "no list"); return; }
+    const luna = process.env.FAKE_CODEX_MODELS === "luna"
+      ? [{ id: "gpt-6-luna", displayName: "Luna", isDefault: false, supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"].map((reasoningEffort) => ({ reasoningEffort })) }]
+      : [];
     respond(id, {
       data: [
         { id: "gpt-fake-a", displayName: "Fake A", isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] },
         { id: "gpt-fake-b", displayName: "Fake B", isDefault: false, supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
+        ...luna,
       ],
     });
     return;

@@ -15898,12 +15898,14 @@ export function createBridge(opts: BridgeOptions = {}) {
   }
   /**
    * S-HELPEFF-1: the effort to send to a Codex model, clamped to that model's own list from the cached model/list (see {@link clampEffort}). An empty `model` means Codex's default model.
-   * One log line when it differs from what was asked (the kind, from, to; no prompt text). No list or nothing at or below: none is sent (the model's default).
+   * One log line when it differs from what was asked (the kind, from, to; no prompt text). No row or no list for the model: the asked effort is sent unchanged. A known list with nothing at or below: none is sent (the model's default).
    */
   function codexEffortFor(model: string, asked: string, what: string): string | undefined {
     if (!asked) return undefined;
     const row = codexCache?.models.find((m) => (model ? m.id === model : m.default));
-    const sent = clampEffort(asked, row?.efforts);
+    // A model the bridge holds no row (or no effort list) for: the asked effort goes unchanged, as before S-HELPEFF-1. Clamp only when the row and its list are known.
+    if (!row?.efforts || row.efforts.length === 0) return asked;
+    const sent = clampEffort(asked, row.efforts);
     if (sent !== asked) log(`codex ${what}: effort ${asked} -> ${sent ?? "none (the model's default)"}`);
     return sent;
   }
