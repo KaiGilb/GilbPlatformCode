@@ -7123,6 +7123,765 @@ function reasonSentence(r, what) {
 
 return { isReleaseAuthority, relayProof, relayWindowCheck, relayMac, relayMacInput, createNonceCache, releaseFor, reasonSentence, RELAY_TS_WINDOW_MS, RELAY_TS_FUTURE_MS, NONCE_TTL_MS };
 })();
+// Step.WinInProcessPush: the Windows push done in-process (src/winPush/, inlined by scripts/build-bridge.mjs). pushOnce calls it on win32.
+import __wp_net from "node:net";
+import __wp_fs from "node:fs";
+import __wp_http from "node:http";
+import __wp_https from "node:https";
+import __wp_tls from "node:tls";
+import __wp_path from "node:path";
+import __wp_child_process from "node:child_process";
+import __wp_stream from "node:stream";
+const { runWinPush, winPushApplies } = (() => { /* inlined from src/winPush/ by build-bridge.mjs; do not edit */
+const net = __wp_net;
+const fs = __wp_fs;
+const http = __wp_http;
+const https = __wp_https;
+const tls = __wp_tls;
+const path = __wp_path;
+const { spawn } = __wp_child_process;
+const { pipeline, Transform } = __wp_stream;
+/**
+ * The failure of the in-process push, in the outcome classes the bridge's push result already has (Step.WinInProcessPush).
+ * Its text is written by this module from fixed words and a status or error code; it never holds the server's text, a header or a URL, so no token can be in it.
+ */
+/** A push step that failed: the class, whether a later try may differ, and whether the step was stopped from outside (the time limit) rather than failing by itself. */
+class WinPushFail extends Error {
+    code;
+    retry;
+    stopped;
+    constructor(code, retry, message, stopped = false) {
+        super(message);
+        this.name = "WinPushFail";
+        this.code = code;
+        this.retry = retry;
+        this.stopped = stopped;
+    }
+}
+
+/**
+ * The wire words of git's smart-http push (receive-pack), parsed and written at the edge.
+ * Step.WinInProcessPush, PR1: pkt-line, the info/refs advertisement, side-band and report-status. No network and no process here: bytes in, typed values out.
+ * WHY at the edge (Rule_Code_fail-loud.Edge): every byte below comes from a server, so each parser fails with an error that names the field it could not read.
+ */
+/** An answer a parser refused. `field` names the part of the answer that was wrong (the error text starts with it too). */
+class WinPushWireError extends Error {
+    field;
+    constructor(field, problem) {
+        super(`${field}: ${problem}`);
+        this.name = "WinPushWireError";
+        this.field = field;
+    }
+}
+/** 40 zeros: the "old" of a branch that does not exist yet (an empty remote, or a new branch). */
+const ZERO_SHA = "0".repeat(40);
+const SHA = /^[0-9a-f]{40}$/;
+/** refs/heads/ and then only letters, digits, dot, dash, underscore and slash: no quote, space, semicolon or control character can pass. */
+const BRANCH_REF = /^refs\/heads\/[A-Za-z0-9._/-]{1,200}$/;
+const AGENT = /^[A-Za-z0-9._/-]{1,64}$/;
+/** The largest pkt-line git writes: 4 length characters and 65516 bytes of data. */
+const PKT_MAX = 65520;
+const SERVICE_LINE = "# service=git-receive-pack\n";
+const ADVERT_TYPE = "application/x-git-receive-pack-advertisement";
+/** The only capabilities this client sends, and so the ones the server must have advertised. */
+const WANTED_CAPS = ["report-status", "side-band-64k"];
+/** The text of an outside value that is safe to put in an error: printable ASCII only, short. */
+function shown(v) {
+    return JSON.stringify(v.replace(/[^\x20-\x7e]/g, "?").slice(0, 60));
+}
+/**
+ * True when `sha` is exactly 40 lowercase hex characters.
+ *
+ * @param {unknown} sha - A value to test
+ * @returns {boolean} Whether it may go to git's stdin or into a command line
+ */
+function isSha(sha) {
+    return typeof sha === "string" && SHA.test(sha);
+}
+/** Throws (naming `field`) unless `sha` is 40 lowercase hex: an option line such as "--all" must never reach git's stdin. */
+function needSha(field, sha) {
+    if (!isSha(sha))
+        throw new WinPushWireError(field, `is not 40 lowercase hex characters (${typeof sha === "string" ? shown(sha) : typeof sha})`);
+    return sha;
+}
+/** Throws (naming `field`) unless `ref` is refs/heads/ plus safe characters, with no "..", no "//" and no ending in "/", "." or ".lock". */
+function needBranchRef(field, ref) {
+    if (typeof ref !== "string" || !BRANCH_REF.test(ref) || ref.includes("..") || ref.includes("//") || /(?:\/|\.|\.lock)$/.test(ref)) {
+        throw new WinPushWireError(field, `is not refs/heads/ plus safe characters (${typeof ref === "string" ? shown(ref) : typeof ref})`);
+    }
+    return ref;
+}
+/**
+ * Throws, naming the field "content-type", unless the Content-Type header value is `want` (a parameter such as charset and the letter case do not count).
+ * A sign-in page or a proxy answer in place of git's answer is the usual cause.
+ *
+ * @param {string | undefined} got - The header value, or undefined when there was none
+ * @param {string} want - The media type the answer must have
+ * @returns {void}
+ */
+function needContentType(got, want) {
+    if ((got ?? "").split(";")[0]?.trim().toLowerCase() !== want)
+        throw new WinPushWireError("content-type", `is not ${want} (got ${shown(got ?? "")}); a sign-in page or a proxy answer is the usual cause`);
+}
+/**
+ * One pkt-line: four hex characters for the length (including themselves), then the data.
+ *
+ * @param {Buffer | string} data - The line's data (at most 65516 bytes)
+ * @returns {Buffer} The encoded line
+ */
+function encodePkt(data) {
+    const body = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+    if (body.length + 4 > PKT_MAX)
+        throw new WinPushWireError("pkt-line", `data of ${body.length} bytes is longer than ${PKT_MAX - 4}`);
+    return Buffer.concat([Buffer.from((body.length + 4).toString(16).padStart(4, "0"), "latin1"), body]);
+}
+/** The flush packet. */
+const FLUSH_PKT = Buffer.from("0000", "latin1");
+/**
+ * Splits a body into pkt-lines. Throws, naming `field`, for a length that is not 4 hex characters, is 1 to 3 (delim and end packets are protocol v2, never asked for here),
+ * or runs past the end of the body.
+ *
+ * @param {Buffer} buf - The whole body
+ * @param {string} field - The part of the answer this body is, for the error text
+ * @returns {Pkt[]} The lines in order
+ */
+function decodePkts(buf, field) {
+    const out = [];
+    let i = 0;
+    while (i < buf.length) {
+        const head = buf.subarray(i, i + 4).toString("latin1");
+        if (!/^[0-9a-f]{4}$/.test(head))
+            throw new WinPushWireError(field, `pkt-line length at byte ${i} is not 4 hex characters`);
+        const len = parseInt(head, 16);
+        if (len === 0) {
+            out.push({ flush: true });
+            i += 4;
+            continue;
+        }
+        if (len < 4)
+            throw new WinPushWireError(field, `pkt-line length ${len} at byte ${i} is not a flush or a data line`);
+        if (i + len > buf.length)
+            throw new WinPushWireError(field, `pkt-line at byte ${i} says ${len} bytes but the body ends sooner`);
+        out.push({ data: buf.subarray(i + 4, i + len) });
+        i += len;
+    }
+    return out;
+}
+/** The text of a data line without its one final line feed. */
+function lineText(p) {
+    const t = p.toString("utf8");
+    return t.endsWith("\n") ? t.slice(0, -1) : t;
+}
+/**
+ * Reads the answer to GET info/refs?service=git-receive-pack. An empty remote lists no refs, only "<40 zeros> capabilities^{}" and the capabilities: that is no refs, not an error.
+ * Fails loud (a login page is the usual cause of the first two): the content type, the "# service=git-receive-pack" line, a line's id or ref, the capabilities.
+ * Refuses object-format=sha256 (GitHub does not take it) and a server without report-status or side-band-64k (the only ones this client sends).
+ *
+ * @param {{ contentType: string | undefined; body: Buffer }} r - The Content-Type header value and the body
+ * @returns {Advertisement} The branches and capabilities
+ */
+function parseAdvertisement(r) {
+    needContentType(r.contentType, ADVERT_TYPE);
+    const pkts = decodePkts(r.body, "info/refs");
+    const first = pkts[0];
+    if (!first || first.flush || first.data.toString("utf8") !== SERVICE_LINE)
+        throw new WinPushWireError("service line", `the body does not start with "${SERVICE_LINE.trim()}"`);
+    if (pkts[1]?.flush !== true)
+        throw new WinPushWireError("service line", "is not followed by a flush");
+    const refs = new Map();
+    let capabilities;
+    let ended = false;
+    for (const p of pkts.slice(2)) {
+        if (p.flush) {
+            ended = true;
+            break;
+        }
+        const text = lineText(p.data);
+        const nul = text.indexOf("\0");
+        const entry = nul < 0 ? text : text.slice(0, nul);
+        if (capabilities === undefined) {
+            if (nul < 0)
+                throw new WinPushWireError("capabilities", "the first ref line has none");
+            capabilities = text.slice(nul + 1).split(" ").filter((c) => c !== "");
+        }
+        const space = entry.indexOf(" ");
+        const sha = space < 0 ? "" : entry.slice(0, space);
+        const ref = space < 0 ? "" : entry.slice(space + 1);
+        if (!isSha(sha))
+            throw new WinPushWireError("ref id", `is not 40 lowercase hex characters (${shown(sha)})`);
+        // The empty-remote line ("<40 zeros> capabilities^{}") is no branch, so this filter leaves it out too.
+        if (BRANCH_REF.test(ref))
+            refs.set(ref, sha);
+    }
+    if (!ended)
+        throw new WinPushWireError("info/refs", "the list of refs does not end with a flush");
+    if (capabilities === undefined)
+        throw new WinPushWireError("capabilities", "the server sent no ref line, so no capabilities");
+    const format = capabilities.find((c) => c.startsWith("object-format="));
+    if (format !== undefined && format !== "object-format=sha1")
+        throw new WinPushWireError("object-format", `the server uses ${shown(format)}, not sha1; this client pushes SHA-1 history only`);
+    for (const want of WANTED_CAPS)
+        if (!capabilities.includes(want))
+            throw new WinPushWireError("capabilities", `the server did not advertise ${want}`);
+    return { refs, capabilities };
+}
+/**
+ * The command and the flush that start a receive-pack request (the pack follows). One ref, never a delete: `newSha` must be a real id, `oldSha` is ZERO_SHA for a new branch.
+ * Sends only the capabilities parseAdvertisement checked, and an agent name.
+ *
+ * @param {{ oldSha: string; newSha: string; ref: string; agent: string }} c - Both ids (40 lowercase hex), the branch ref and the agent name
+ * @returns {Buffer} "<old> <new> <ref>\0 report-status side-band-64k agent=<agent>" as a pkt-line, then a flush
+ */
+function encodeUpdateCommand(c) {
+    needSha("old id", c.oldSha);
+    needSha("new id", c.newSha);
+    if (c.newSha === ZERO_SHA)
+        throw new WinPushWireError("new id", "is all zeros, which would delete the branch");
+    needBranchRef("ref", c.ref);
+    if (!AGENT.test(c.agent))
+        throw new WinPushWireError("agent", "is not letters, digits, dot, dash, underscore and slash");
+    return Buffer.concat([encodePkt(`${c.oldSha} ${c.newSha} ${c.ref}\0 ${WANTED_CAPS.join(" ")} agent=${c.agent}`), FLUSH_PKT]);
+}
+/**
+ * What goes to `git pack-objects --revs` on stdin: "<new>\n", and "^<old>\n" when the remote's tip is known. LF only: a CR gives "bad revision '<sha>?'" (REAL, Git for Windows 2.56.1).
+ * Both ids are checked here, so an option line such as "--all" never reaches git.
+ *
+ * @param {string} newSha - The commit to push (40 lowercase hex)
+ * @param {string | undefined} oldSha - The remote tip to leave out (40 lowercase hex), or undefined for a new branch
+ * @returns {string} The stdin text
+ */
+function revsInput(newSha, oldSha) {
+    needSha("new id", newSha);
+    return `${newSha}\n${oldSha === undefined ? "" : `^${needSha("old id", oldSha)}\n`}`;
+}
+/**
+ * Splits a side-band-64k answer by band: 1 is data, 2 is progress text, 3 is a fatal error. Anything else, or a line without its band byte, fails loud.
+ *
+ * @param {Buffer} body - The receive-pack answer
+ * @returns {SideBand} The three streams
+ */
+function parseSideBand(body) {
+    const data = [];
+    let progress = "";
+    let fatal;
+    for (const p of decodePkts(body, "side-band")) {
+        if (p.flush)
+            break;
+        const band = p.data[0];
+        if (band === undefined)
+            throw new WinPushWireError("side-band", "a line has no band byte");
+        const rest = p.data.subarray(1);
+        if (band === 1)
+            data.push(rest);
+        else if (band === 2)
+            progress += rest.toString("utf8");
+        else if (band === 3)
+            fatal = (fatal ?? "") + rest.toString("utf8");
+        else
+            throw new WinPushWireError("side-band", `band ${band} is not 1, 2 or 3`);
+    }
+    return { data: Buffer.concat(data), progress, fatal };
+}
+/**
+ * Reads report-status: "unpack ok" (or "unpack <error>"), then "ok <ref>" or "ng <ref> <reason>" for each ref, then a flush. Fails loud on any other shape.
+ *
+ * @param {Buffer} data - Band 1 of the answer (see parseSideBand)
+ * @returns {ReportStatus} The unpack result and one entry per ref
+ */
+function parseReportStatus(data) {
+    const pkts = decodePkts(data, "report-status");
+    const head = pkts[0];
+    const unpackLine = head && !head.flush ? lineText(head.data) : "";
+    if (!unpackLine.startsWith("unpack ") || unpackLine.length === 7)
+        throw new WinPushWireError("unpack", "the first line is not 'unpack <status>'");
+    const refs = [];
+    let ended = false;
+    for (const p of pkts.slice(1)) {
+        if (p.flush) {
+            ended = true;
+            break;
+        }
+        const m = /^(ok|ng) (\S+)(?: (.*))?$/s.exec(lineText(p.data));
+        if (!m)
+            throw new WinPushWireError("command-status", "a line is neither 'ok <ref>' nor 'ng <ref> <reason>'");
+        const ref = m[2] ?? "";
+        refs.push(m[1] === "ok" ? { ref, ok: true } : { ref, ok: false, reason: m[3] ?? "" });
+    }
+    if (!ended)
+        throw new WinPushWireError("command-status", "the list does not end with a flush");
+    if (refs.length === 0)
+        throw new WinPushWireError("command-status", "the server reported no ref");
+    return { unpack: unpackLine.slice(7), refs };
+}
+
+/**
+ * The proxy of the in-process push (Step.WinInProcessPush): which proxy a URL goes through, and an HTTP CONNECT tunnel to the target.
+ * WHY its own: Node's own http and https never read HTTP(S)_PROXY, and git did (the bridge hands git the four PUSH_PROXY_NAMES). A proxy URL may hold a password: it is
+ * used only for the Proxy-Authorization header and appears in no error text.
+ */
+const HEADER_MAX = 16 * 1024;
+/** The first of `names` that holds a value. */
+function firstOf(env, names) {
+    for (const n of names)
+        if (env?.[n] !== undefined && env[n] !== "")
+            return env[n];
+    return undefined;
+}
+/**
+ * True when NO_PROXY names the host: "*", the host itself, or a domain it ends with (a leading dot or "*." is allowed). ASSUMPTION: this is curl's rule as remembered, not measured.
+ *
+ * @param {string} host - The target host name
+ * @param {string | undefined} list - The NO_PROXY value (comma separated)
+ * @returns {boolean} Whether the host goes direct
+ */
+function bypassed(host, list) {
+    const h = host.toLowerCase();
+    return (list ?? "").split(",").map((e) => e.trim().toLowerCase().replace(/^\*?\./, "")).some((e) => e === "*" || (e !== "" && (h === e || h.endsWith(`.${e}`))));
+}
+/**
+ * The proxy a request to `target` goes through, or undefined for a direct request. Lowercase names are read before upper case (ASSUMPTION: curl's order, not measured).
+ * Throws a WinPushFail (unknown, no retry, no value in its text) when the setting is not an http address: an https proxy is not supported.
+ *
+ * @param {URL} target - The URL of the request
+ * @param {ProxyEnv} env - The settings the bridge read at start
+ * @returns {URL | undefined} The proxy URL
+ */
+function proxyFor(target, env) {
+    const raw = firstOf(env, ["https_proxy", "HTTPS_PROXY"]);
+    if (raw === undefined || bypassed(target.hostname, firstOf(env, ["no_proxy", "NO_PROXY"])))
+        return undefined;
+    let proxy;
+    try {
+        proxy = new URL(raw.includes("://") ? raw : `http://${raw}`);
+    }
+    catch {
+        // dropped on purpose: the setting's text is never repeated (it may hold a password); the error below says only that it is not usable
+        proxy = undefined;
+    }
+    if (!proxy || proxy.protocol !== "http:" || proxy.hostname === "")
+        throw new WinPushFail("unknown", false, "The proxy setting is not an http address, so nothing was pushed.");
+    return proxy;
+}
+/**
+ * Opens a TCP connection to the proxy and asks it for a tunnel to host:port. The returned socket is connected to the target; the caller speaks TLS (or, for a test, http) over it.
+ *
+ * @param {URL} proxy - From proxyFor
+ * @param {string} host - The target host (from a parsed URL, so no space or line break)
+ * @param {number} port - The target port
+ * @param {AbortSignal} signal - The push's time limit; an abort closes the socket
+ * @returns {Promise<net.Socket>} The tunnel
+ */
+function connectThroughProxy(proxy, host, port, signal) {
+    return new Promise((resolve, reject) => {
+        const user = decodeURIComponent(proxy.username);
+        const pass = decodeURIComponent(proxy.password);
+        if (/[\r\n]/.test(user + pass))
+            return reject(new WinPushFail("unknown", false, "The proxy login holds a line break, so nothing was pushed."));
+        if (signal.aborted)
+            return reject(new WinPushFail("network", true, "The push was stopped.", true));
+        const sock = net.connect({ host: proxy.hostname.replace(/^\[|\]$/g, ""), port: Number(proxy.port || 80) });
+        let head = Buffer.alloc(0);
+        const end = (e) => {
+            signal.removeEventListener("abort", onAbort);
+            sock.destroy();
+            reject(e);
+        };
+        const onAbort = () => end(new WinPushFail("network", true, "The push was stopped.", true));
+        signal.addEventListener("abort", onAbort, { once: true });
+        sock.once("error", (e) => end(new WinPushFail("network", true, `The proxy could not be reached (${e.code ?? "error"}).`)));
+        sock.once("connect", () => {
+            const auth = user !== "" || pass !== "" ? `Proxy-Authorization: Basic ${Buffer.from(`${user}:${pass}`, "utf8").toString("base64")}\r\n` : "";
+            sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${auth}\r\n`);
+        });
+        const onData = (chunk) => {
+            head = Buffer.concat([head, chunk]);
+            const at = head.indexOf("\r\n\r\n");
+            if (at < 0)
+                return head.length > HEADER_MAX ? end(new WinPushFail("unknown", false, "The proxy answer has no end of header.")) : undefined;
+            sock.off("data", onData);
+            signal.removeEventListener("abort", onAbort);
+            const status = /^HTTP\/1\.[01] (\d{3})/.exec(head.subarray(0, at).toString("latin1"))?.[1];
+            if (status !== "200")
+                return end(new WinPushFail(status !== undefined && status.startsWith("5") ? "network" : "unknown", status !== undefined && status.startsWith("5"), `The proxy refused the tunnel (${status ?? "no status"}).`));
+            // Nothing after the header is kept: the target speaks only after the client has (TLS and http both), so no byte of it can be in this packet.
+            sock.removeAllListeners("error");
+            // dropped on purpose: once the tunnel is handed over, the request that uses it reports a failed socket
+            sock.on("error", () => { });
+            resolve(sock);
+        };
+        sock.on("data", onData);
+    });
+}
+
+/**
+ * The http side of the in-process push (Step.WinInProcessPush, PR2): GET info/refs, and POST git-receive-pack with a body made of a few bytes and a file.
+ * Only node:https (and node:http for 127.0.0.1 and ::1, a test's loopback). TLS is never switched off: no certificate-check option is set and no environment switch is read here.
+ * Every answer is judged where it enters: the status, the redirect (refused, never followed), the content type, the size. The token is only in the Authorization header string
+ * the caller passes in; it goes to the one request and into no error text.
+ */
+/** The most of an info/refs answer that is read. ASSUMPTION (the brief's): a real list of refs is far smaller. */
+const ADVERT_MAX_BYTES = 16 * 1024 * 1024;
+/** The most of a receive-pack answer that is read. ASSUMPTION (the brief's). */
+const RESULT_MAX_BYTES = 1024 * 1024;
+const AGENT_HEADER = "gilb-claude-code-bridge";
+const RESULT_TYPE = "application/x-git-receive-pack-result";
+/** Node's names for a certificate the system does not trust: a retry cannot help, and TLS stays on. */
+const CERT_CODES = /^(CERT_|DEPTH_ZERO_|UNABLE_TO_|SELF_SIGNED_|ERR_TLS_CERT|HOSTNAME_MISMATCH)/;
+const stopped = () => new WinPushFail("network", true, "The push was stopped.", true);
+/** The URL of the push, checked: https, or http on this computer's own address; no login, query or fragment in it. */
+function parseBase(baseUrl) {
+    let u;
+    try {
+        u = new URL(baseUrl);
+    }
+    catch {
+        // dropped on purpose: the text is not repeated
+        u = undefined;
+    }
+    const loopback = u !== undefined && u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "[::1]");
+    if (!u || (u.protocol !== "https:" && !loopback) || u.username !== "" || u.password !== "" || u.search !== "" || u.hash !== "") {
+        throw new WinPushFail("unknown", false, "The push address is not an https address, so nothing was pushed.");
+    }
+    return u;
+}
+/** The class of a status that is not 200. */
+function statusFail(status) {
+    const said = `The server answered ${status}.`;
+    if (status === 401 || status === 403)
+        return new WinPushFail("auth", false, said);
+    if (status === 404)
+        return new WinPushFail("link-broken", false, said);
+    if (status === 413)
+        return new WinPushFail("too-large", false, said);
+    if (status === 429)
+        return new WinPushFail("rate-limited", true, said);
+    if (status >= 500)
+        return new WinPushFail("network", true, said);
+    return new WinPushFail("unknown", false, said);
+}
+/** The class of a socket error: a certificate Node does not trust is no retry; any other is the network. Only the error CODE is quoted, never its message. */
+function errorFail(e, signal) {
+    if (e instanceof WinPushFail)
+        return e;
+    if (signal.aborted)
+        return stopped();
+    const code = String(e?.code ?? "error");
+    return CERT_CODES.test(code) ? new WinPushFail("unknown", false, `The server's certificate is not trusted (${code}).`) : new WinPushFail("network", true, `The server could not be reached (${code}).`);
+}
+/** One request, one answer: the 200 body (at most `maxBytes`) and its content type. */
+async function send(ctx, o) {
+    const base = parseBase(ctx.baseUrl);
+    const url = new URL(`${base.href.replace(/\/+$/, "")}${o.path}`);
+    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    // An already aborted signal needs no check here: node refuses to start the request and errorFail reports it as stopped.
+    const proxy = proxyFor(url, ctx.proxy);
+    const tunnel = proxy ? await connectThroughProxy(proxy, host, port, ctx.signal) : undefined;
+    const length = o.body === undefined ? undefined : o.body.head.length + (o.body.file?.size ?? 0);
+    const headers = { authorization: ctx.authorization, "user-agent": AGENT_HEADER, ...o.headers, ...(length !== undefined ? { "content-length": String(length) } : {}) };
+    return new Promise((resolve, reject) => {
+        let file;
+        const fail = (e) => {
+            file?.destroy();
+            reject(errorFail(e, ctx.signal));
+        };
+        // `createConnection` hands the request the tunnel (wrapped in TLS for https); without a proxy a fresh agent opens the socket.
+        const connection = tunnel ? { createConnection: () => (url.protocol === "https:" ? tls.connect({ socket: tunnel, servername: host }) : tunnel) } : { agent: false };
+        const req = (url.protocol === "https:" ? https : http).request({ method: o.method, hostname: host, port, path: url.pathname + url.search, headers, signal: ctx.signal, ...connection });
+        // `on`, not `once`: a request ended by our own destroy may still report an error, and that must not reach the process as unhandled.
+        req.on("error", fail);
+        req.once("response", (res) => {
+            const status = res.statusCode ?? 0;
+            const refuse = (e) => {
+                res.destroy();
+                fail(e);
+            };
+            // A redirect is never followed: it would carry the token to a place the URL rule never checked. The Location is not read.
+            if (status >= 300 && status < 400)
+                return refuse(new WinPushFail("unknown", false, "redirect refused"));
+            if (status !== 200)
+                return refuse(statusFail(status));
+            const chunks = [];
+            let total = 0;
+            let done = false;
+            res.on("data", (c) => {
+                total += c.length;
+                if (total > o.maxBytes)
+                    return refuse(new WinPushFail("unknown", false, `The server's answer is longer than ${o.maxBytes} bytes.`));
+                chunks.push(c);
+            });
+            res.once("end", () => {
+                done = true;
+                resolve({ contentType: res.headers["content-type"], body: Buffer.concat(chunks) });
+            });
+            res.on("error", fail);
+            res.once("close", () => done || fail(new WinPushFail("network", true, "The connection closed before the answer was complete.")));
+        });
+        if (o.body === undefined)
+            return void req.end();
+        req.write(o.body.head);
+        if (o.body.file === undefined)
+            return void req.end();
+        file = fs.createReadStream(o.body.file.path);
+        file.on("error", () => fail(new WinPushFail("unknown", false, "The pack file could not be read.")));
+        file.pipe(req);
+    });
+}
+/**
+ * GET <base>/info/refs?service=git-receive-pack, with the Authorization header set here, and the answer parsed (parseAdvertisement).
+ * Throws a WinPushFail for the status, a redirect, an answer over ADVERT_MAX_BYTES, the network, the time limit; a WinPushWireError for an answer that is not git's.
+ *
+ * @param {HttpCtx} ctx - The URL, the header value, the time limit and the proxy settings
+ * @param {number} maxBytes - The answer's size limit (default ADVERT_MAX_BYTES; a test passes a small one)
+ * @returns {Promise<Advertisement>} The server's branches and capabilities
+ */
+async function getAdvertisement(ctx, maxBytes = ADVERT_MAX_BYTES) {
+    const r = await send(ctx, { method: "GET", path: "/info/refs?service=git-receive-pack", headers: { accept: "application/x-git-receive-pack-advertisement" }, maxBytes });
+    return parseAdvertisement({ contentType: r.contentType, body: r.body });
+}
+/**
+ * POST <base>/git-receive-pack with `head` (the command and flush) and then the pack file, with a Content-Length that is known before the first byte is sent.
+ * Throws as getAdvertisement does, and a WinPushWireError when the answer's content type is not git's result.
+ *
+ * @param {HttpCtx} ctx - As for getAdvertisement
+ * @param {{ head: Buffer; file?: { path: string; size: number } }} body - The bytes before the file, and the file when there is one
+ * @param {number} maxBytes - The answer's size limit (default RESULT_MAX_BYTES)
+ * @returns {Promise<Buffer>} The answer's body (side-band data: give it to parseSideBand)
+ */
+async function postReceivePack(ctx, body, maxBytes = RESULT_MAX_BYTES) {
+    const r = await send(ctx, { method: "POST", path: "/git-receive-pack", headers: { "content-type": "application/x-git-receive-pack-request", accept: RESULT_TYPE }, maxBytes, body });
+    needContentType(r.contentType, RESULT_TYPE);
+    return r.body;
+}
+
+/**
+ * The pack of the in-process push (Step.WinInProcessPush, PR3): `git pack-objects --stdout --revs` run by the bridge, its output written to a file in a fresh private folder.
+ * WHY a file and not memory: the size is then known before any network write (a Content-Length, and a refusal over the cap that sends nothing), and a pack-objects that fails
+ * halfway never leaves a half-sent request. The file holds only what goes to the server (never the token); the folder is removed in every case.
+ */
+/** The most a pack may weigh before the push is refused without sending: 2 GiB. ASSUMPTION (from memory of GitHub's limit): the server's answer is the truth, and its refusal is mapped too. */
+const PUSH_MAX_PACK_BYTES = 2147483648;
+/** What is kept of pack-objects's stderr. */
+const STDERR_MAX = 8 * 1024;
+/**
+ * Runs pack-objects and spools its stdout to `<tmpRoot>/spool-XXXX/pack` (folder from fs.mkdtemp, file mode 0600; Windows ignores the mode).
+ * Counts the bytes while writing: over the cap the child is killed and the push is too-large. Throws a WinPushFail (too-large, a git that failed or could not start, stopped by the signal)
+ * after removing the folder; a WinPushWireError for an id that is not 40 lowercase hex, before any process is started.
+ *
+ * @param {PackOptions} o - The git, the commits, the cap and the signal
+ * @returns {Promise<PackFile>} The pack on disk; the caller calls dispose() in a `finally`
+ */
+async function spoolPack(o) {
+    // --- Validate the ids before anything starts: the text is what git's stdin gets ---
+    const input = revsInput(o.newSha, o.oldSha);
+    const max = o.maxBytes ?? PUSH_MAX_PACK_BYTES;
+    const dir = await fs.promises.mkdtemp(path.join(o.tmpRoot, "spool-"));
+    const file = path.join(dir, "pack");
+    const dispose = () => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    try {
+        const size = await new Promise((resolve, reject) => runPack(o, input, file, max, resolve, reject));
+        return { path: file, size, dispose };
+    }
+    catch (e) {
+        await dispose().catch(() => undefined);
+        throw e;
+    }
+}
+/** Starts pack-objects and settles once: the pack's size when git exits 0 and the file is closed, else the failure. */
+function runPack(o, input, file, max, resolve, reject) {
+    // An aborted signal starts nothing.
+    if (o.signal.aborted)
+        return reject(new WinPushFail("network", true, "The push was stopped.", true));
+    const argv = [...o.args, "pack-objects", "--stdout", "--revs", "-q", ...(o.thin ? ["--thin"] : [])];
+    // Never a shell: the program and an args array. windowsHide: no console window on a person's screen.
+    const child = (o.spawnFn ?? spawn)(o.bin, argv, { cwd: o.cwd, env: o.env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    o.children?.add(child);
+    let size = 0;
+    let over = false;
+    let code;
+    let written = false;
+    let err = "";
+    let settled = false;
+    const settle = (f) => {
+        if (settled)
+            return;
+        settled = true;
+        o.signal.removeEventListener("abort", onAbort);
+        o.children?.delete(child);
+        f();
+    };
+    const check = () => {
+        if (code === undefined || !written)
+            return;
+        if (code === 0)
+            return settle(() => resolve(size));
+        settle(() => reject(new WinPushFail("unknown", false, `git pack-objects ended with ${code === null ? "a signal" : `exit ${code}`}: ${err.trim().slice(0, 300)}`)));
+    };
+    const stop = (e) => {
+        child.kill();
+        settle(() => reject(e));
+    };
+    const onAbort = () => stop(new WinPushFail("network", true, "The push was stopped.", true));
+    o.signal.addEventListener("abort", onAbort, { once: true });
+    const counter = new Transform({
+        transform(chunk, _enc, cb) {
+            size += chunk.length;
+            if (size > max) {
+                over = true;
+                return cb(new Error("over the cap"));
+            }
+            cb(null, chunk);
+        },
+    });
+    // `wx`: the file is new; mode 0600: only this user reads it.
+    pipeline(child.stdout, counter, fs.createWriteStream(file, { flags: "wx", mode: 0o600 }), (e) => {
+        if (over)
+            return stop(new WinPushFail("too-large", false, `The pack is larger than ${max} bytes, so nothing was sent.`));
+        if (e)
+            return stop(new WinPushFail("unknown", false, "The pack could not be written to disk."));
+        written = true;
+        check();
+    });
+    child.stderr.on("data", (c) => {
+        if (err.length < STDERR_MAX)
+            err += c.toString("utf8").slice(0, STDERR_MAX - err.length);
+    });
+    // dropped on purpose: git may end without reading all of its input; its exit code says what happened
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(input);
+    child.once("error", (e) => stop(new WinPushFail("unknown", false, `git could not be started (${e.code ?? "error"}).`)));
+    child.once("close", (c) => {
+        code = c;
+        check();
+    });
+}
+
+/**
+ * The in-process push (Step.WinInProcessPush, PR4): what pushOnce does on Windows instead of `git push`. The bridge itself reads the remote's refs (GET info/refs), has git make the pack
+ * (`pack-objects`), and sends it (POST git-receive-pack), with the Authorization header set in Node. git never gets the token: it is in no environment value, no argument, no file.
+ * Same contract as the git path: fast-forward only (a branch that is not one is skipped, so main falls back to gilb/sync-<date>), no force, one ref, one commit; the whole-run limit
+ * (deadlineAt, minStartMs); the classes auth, link-broken, network, rate-limited, too-large, rejected, unknown.
+ */
+const DEADLINE_TEXT = "The push ran out of its time and was stopped; it is tried again later.";
+const REAL_CLOCK = { now: () => Date.now(), setTimer: (fn, ms) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); } };
+/**
+ * True when the in-process push takes this push: Windows, and an https remote (or the test's loopback http one). A file: remote has no token, so it stays on `git push`.
+ *
+ * @param {NodeJS.Platform} platform - The platform of the push (a parameter, so a test does not patch process.platform)
+ * @param {string} url - The push URL
+ * @returns {boolean} Whether runWinPush does this push
+ */
+function winPushApplies(platform, url) {
+    return platform === "win32" && /^(?:https:\/\/|http:\/\/127\.0\.0\.1[:/])/.test(url);
+}
+/** Runs one small git check through the bridge's runner; throws unknown when it could not run. Gives the exit code. */
+async function gitCode(i, args, ms) {
+    const r = await i.run({ bin: i.git.bin, args: [...i.git.args, ...args], env: i.git.env, cwd: i.git.cwd, timeoutMs: ms, children: i.git.children });
+    if (r.timedOut || r.error !== undefined || r.code === null)
+        throw new WinPushFail("unknown", false, "git could not check the remote's last commit.");
+    return r.code;
+}
+/** True when the remote tip `old` is in the local repo and is an ancestor of the commit. Not here: no (the branch is not a fast-forward). Exit codes other than 0 and 1 are unknown. */
+async function isFastForward(i, old, ms) {
+    const known = await gitCode(i, ["rev-parse", "--verify", "--quiet", `${old}^{commit}`], ms);
+    if (known === 1)
+        return false;
+    if (known !== 0)
+        throw new WinPushFail("unknown", false, `git could not look up the remote's last commit (exit ${known}).`);
+    const anc = await gitCode(i, ["merge-base", "--is-ancestor", old, i.sha], ms);
+    if (anc !== 0 && anc !== 1)
+        throw new WinPushFail("unknown", false, `git could not compare the remote's last commit (exit ${anc}).`);
+    return anc === 0;
+}
+/** Reads the server's answer for `ref`: nothing on ok, else the failure it describes (too-large when the bridge's classifier says so, else rejected with the server's reason). */
+function verdict(i, ref, answer) {
+    const side = parseSideBand(answer);
+    const said = (reason) => `${reason}\n${side.progress}\n${side.fatal ?? ""}`;
+    if (side.fatal !== undefined)
+        throw new WinPushFail(i.isTooLarge(said("")) ? "too-large" : "unknown", false, `The server stopped the push: ${side.fatal.trim()}`);
+    const report = parseReportStatus(side.data);
+    if (report.unpack !== "ok")
+        throw new WinPushFail(i.isTooLarge(said(report.unpack)) ? "too-large" : "rejected", false, `The server could not unpack the push: ${report.unpack}`);
+    const mine = report.refs.find((r) => r.ref === ref);
+    if (!mine)
+        throw new WinPushWireError("command-status", `the server did not report ${ref}`);
+    if (mine.ok)
+        return;
+    const reason = mine.reason ?? "";
+    const more = side.progress.split(/\r?\n/).filter((l) => l.trim() !== "").slice(0, 3).join(" / ");
+    throw new WinPushFail(i.isTooLarge(said(reason)) ? "too-large" : "rejected", false, `The server refused ${ref}: ${reason}${more === "" ? "" : ` (${more})`}`);
+}
+/** One branch: skip (non-ff) or push it. Throws a WinPushFail or WinPushWireError for any failure. */
+async function pushBranch(i, ctx, adv, branch, ms) {
+    const ref = `refs/heads/${branch}`;
+    const old = adv.refs.get(ref);
+    // The remote already holds this commit on this branch: git says "up to date" and exits 0.
+    if (old === i.sha)
+        return "pushed";
+    // A branch that is not on the remote is new (old = 40 zeros): no fast-forward check, no fallback. One that is must be an ancestor of the commit, and known here.
+    if (old !== undefined && !(await isFastForward(i, old, ms)))
+        return "non-ff";
+    const pack = await spoolPack({ ...i.git, newSha: i.sha, oldSha: old, thin: old !== undefined, signal: ctx.signal, maxBytes: i.test?.maxPackBytes, spawnFn: i.test?.spawnFn });
+    try {
+        const head = encodeUpdateCommand({ oldSha: old ?? ZERO_SHA, newSha: i.sha, ref, agent: i.agent });
+        verdict(i, ref, await postReceivePack(ctx, { head, file: { path: pack.path, size: pack.size } }));
+    }
+    finally {
+        await pack.dispose();
+    }
+    return "pushed";
+}
+/**
+ * Pushes `sha` to the first branch of `branches` it can reach by fast-forward, the way the git path does. Never throws: every failure is a result.
+ * Each branch gets its own time window of at most perGitMs and what is left of deadlineAt; none is started with less than minStartMs left.
+ *
+ * @param {WinPushInput} i - The URL, the token, the commit, the branches, the git to run and the limits
+ * @returns {Promise<WinPushResult>} pushed on which branch, or the class of the failure
+ */
+async function runWinPush(i) {
+    const clock = i.test?.clock ?? REAL_CLOCK;
+    const authorization = `Basic ${Buffer.from(`x-access-token:${i.token}`, "utf8").toString("base64")}`;
+    let tries = 0;
+    let bounded = false;
+    const failed = (code, retry, detail, deadline = false) => ({ pushed: false, code, retry, detail, tries, ...(deadline ? { deadline: true } : {}) });
+    let adv;
+    try {
+        for (const branch of i.branches) {
+            // --- The whole-run limit: this branch gets what is left of it, and is not started for less than the minimum ---
+            const left = i.deadlineAt === undefined ? Infinity : i.deadlineAt - clock.now();
+            if (left < i.minStartMs)
+                return failed("network", true, DEADLINE_TEXT, true);
+            const ms = Math.min(i.perGitMs, left);
+            bounded = ms < i.perGitMs;
+            tries++;
+            const ac = new AbortController();
+            const cancel = clock.setTimer(() => ac.abort(), ms);
+            try {
+                const ctx = { baseUrl: i.url, authorization, signal: ac.signal, proxy: i.proxy };
+                adv ??= await getAdvertisement(ctx);
+                if ((await pushBranch(i, ctx, adv, branch, ms)) === "pushed")
+                    return { pushed: true, branch, tries };
+            }
+            finally {
+                cancel();
+            }
+        }
+        return failed("unknown", false, "main and every gilb/sync branch of today hold other history on GitHub, so nothing was pushed.");
+    }
+    catch (e) {
+        // A step stopped by its window: by the whole-run limit when the window was cut short by it, else the usual per-push limit.
+        if (e instanceof WinPushFail && e.stopped)
+            return bounded ? failed("network", true, DEADLINE_TEXT, true) : failed("network", true, "The push took too long and was stopped.");
+        if (e instanceof WinPushFail)
+            return failed(e.code, e.retry, e.message);
+        if (e instanceof WinPushWireError)
+            return failed("unknown", false, e.message);
+        return failed("unknown", false, `The push failed: ${e instanceof Error ? e.message : "an error"}`);
+    }
+}
+
+return { runWinPush, winPushApplies };
+})();
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 // research hand-off logic (src/researchWeb.ts): re-exported for the tests
 // Codex research hop (src/codexWeb.ts, copied from the connector's C4): re-exported for the tests
@@ -14034,7 +14793,7 @@ async function saveOnce(o, retried) {
 // withGitPath for the kept-out PATH, makePrivateAddGitDir, endGitTree, redactSecrets, withoutAbsolutePaths); a module of its own would have to import them back
 // from this file (an import cycle the one-file build cannot inline).
 // The three rules everything below serves: (1) the token is in no environment value of the git child on macOS and Linux (it goes through file descriptor 3 to a helper of the bridge's own;
-// on Windows it is still in one environment value), and nowhere else either (not argv, not the URL, not a file, not a log, not a result); (2) the push goes where pushRemoteUrl says and nowhere else, whatever the project's own .git/config holds, because git is
+// on Windows git is never given it: src/winPush/ sends the push itself), and nowhere else either (not argv, not the URL, not a file, not a log, not a result); (2) the push goes where pushRemoteUrl says and nowhere else, whatever the project's own .git/config holds, because git is
 // started in a private git dir whose config the bridge wrote (the project's config, hooks, remotes and url.insteadOf are never read) with only the project's
 // objects lent to it; (3) history on GitHub is only ever added to: no force, no `+`, no delete, no fetch.
 // ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -14117,7 +14876,7 @@ export function pushProxyEnv(env) {
 export const PUSH_FD_HELPER = '!f() { test "$1" = get || exit 0; while IFS= read -r l <&3; do printf "%s\\n" "$l"; done; }; f';
 /**
  * What git's credential helper may read from file descriptor 3 (see PushGitCall.credential): on POSIX with an https or loopback http URL, the login as git's helper protocol wants it.
- * Undefined for a file: URL (git asks for nothing) and on Windows (the token stays in the child's environment there, see pushChildConfig).
+ * Undefined for a file: URL (git asks for nothing) and on Windows (git is given no token there: the push is done in-process, src/winPush/).
  */
 export function pushCredential(o) {
     if (o.platform === "win32")
@@ -14127,9 +14886,9 @@ export function pushCredential(o) {
     return `username=x-access-token\npassword=${o.token}\n`;
 }
 /**
- * The config the push child gets through GIT_CONFIG_COUNT, in order.
- * POSIX: the token is in none of it. A credential helper of the bridge's own (PUSH_FD_HELPER), bound to this one origin, reads the login from file descriptor 3 when git asks.
- * Windows: the first entry holds the token (git there passes no fd 3 to its children).
+ * The config the push child gets through GIT_CONFIG_COUNT, in order. The token is in none of it, on any platform.
+ * POSIX: a credential helper of the bridge's own (PUSH_FD_HELPER), bound to this one origin, reads the login from file descriptor 3 when git asks.
+ * Windows: no helper: git there does no network (the push is done in-process, src/winPush/); only a file: remote still goes through `git push`, and it asks for nothing.
  */
 export function pushChildConfig(o) {
     // TEST-ONLY `allowLoopbackHttp`: plain http, and only to this computer's own address and a port (pushOnce's `remoteHttpBase`). Nothing else ever gets http.
@@ -14138,13 +14897,6 @@ export function pushChildConfig(o) {
         throw new Error("The push URL is neither https nor a local test folder.");
     const win = (o.platform ?? process.platform) === "win32";
     return [
-        ...(win
-            ? [
-                // Windows: git there passes no fd 3 to its children, so the token is still in the child's environment. Owed: Step.TokenOutOfEnv, P.Sec.CredentialIsolation.
-                // Bound to this one URL: git sends the header only to requests under it, so no other host ever sees it. Basic with the user x-access-token is how GitHub takes an installation token over git's https.
-                [`http.${o.remoteUrl}.extraHeader`, `Authorization: Basic ${Buffer.from(`x-access-token:${o.token}`, "utf8").toString("base64")}`],
-            ]
-            : []),
         // No helper of the person's is asked and none can store the token (the person's keychain stays as it was).
         ["credential.helper", ""],
         // POSIX: the bridge's own helper, for this one origin only. It reads the login from fd 3 (runPushGit), so the token is in no variable, argument or file. A file: remote asks for nothing.
@@ -14161,7 +14913,7 @@ export function pushChildConfig(o) {
 }
 /**
  * The environment of the push child: a NEW one from an allowlist, never the bridge's with things taken out (a name nobody thought of then stays out by default).
- * Throws when it is given nothing usable. On POSIX the token is in no value (it goes to git through file descriptor 3, see pushCredential); on Windows it is in exactly one (GIT_CONFIG_VALUE_0).
+ * Throws when it is given nothing usable. The token is in no value on any platform (on POSIX it goes to git through file descriptor 3, see pushCredential; on Windows git is given none, see src/winPush/). It is only checked here.
  * HOME, USERPROFILE and XDG_CONFIG_HOME are the bridge's empty folder; the system and global git config are off (GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL = the null device, which
  * on Windows is the bridge's own empty file because Git for Windows cannot open `\\.\nul`); TLS checking is never switched off (no GIT_SSL_* and no SSL_CERT_* is passed or set).
  *
@@ -14194,7 +14946,7 @@ export function pushChildEnv(o) {
         if (typeof v === "string" && v !== "")
             out[name] = v;
     }
-    const config = pushChildConfig({ token: o.token, remoteUrl: o.remoteUrl, hooksPath, allowLoopbackHttp: o.allowLoopbackHttp, platform: o.platform });
+    const config = pushChildConfig({ remoteUrl: o.remoteUrl, hooksPath, allowLoopbackHttp: o.allowLoopbackHttp, platform: o.platform });
     Object.assign(out, {
         // Every place git and curl look for the person's own settings and logins now leads to the bridge's empty folder.
         HOME: o.home,
@@ -14328,7 +15080,7 @@ export const runPushGit = (c) => new Promise((resolve) => {
 export const PUSH_CLASSIFIERS = [
     { cls: "non-ff", retry: false, where: "out", match: /^!\t[^\t\n]*\t\[rejected\] \((?:non-fast-forward|fetch first)\)/m, proof: "REAL", sample: "!\t<sha>:refs/heads/main\t[rejected] (fetch first)" }, // also REAL: "[rejected] (non-fast-forward)", when the pushed commit is an ancestor of the remote's
     { cls: "non-ff", retry: false, where: "out", match: /^!\t[^\t\n]*\t\[remote rejected\] \((?:non-fast-forward|fetch first)\)/m, proof: "LEAD", sample: "!\t<sha>:refs/heads/main\t[remote rejected] (non-fast-forward)" },
-    { cls: "too-large", retry: false, where: "any", match: /\bGH001\b|exceeds GitHub's file size limit|file too large/i, proof: "LEAD", sample: "remote: error: GH001: Large files detected. You may want to try Git Large File Storage" },
+    { cls: "too-large", retry: false, where: "any", match: /\bGH001\b|exceeds GitHub's file size limit|file too large|pack exceeds maximum allowed size/i, proof: "LEAD", sample: "remote: error: GH001: Large files detected. You may want to try Git Large File Storage" },
     { cls: "rejected", retry: false, where: "any", match: /\bGH013\b|GITHUB PUSH PROTECTION|Push cannot contain secrets/i, proof: "LEAD", sample: "remote: error: GH013: Repository rule violations found for refs/heads/main." },
     { cls: "rate-limited", retry: true, where: "any", match: /returned error: 429|secondary rate limit|rate limit exceeded|too many requests/i, proof: "LEAD", sample: "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 429" },
     { cls: "auth", retry: false, where: "any", match: /Authentication failed|could not read Username|could not read Password|terminal prompts disabled|returned error: 40[13]|Invalid username or (?:password|token)|Permission to \S+ denied/i, proof: "LEAD", sample: "fatal: Authentication failed for 'https://github.com/o/r.git/'" },
@@ -14338,6 +15090,11 @@ export const PUSH_CLASSIFIERS = [
     // Any other refusal by the remote's own checks (a protected branch, a repository rule): GitHub said no, and a retry would get the same answer.
     { cls: "rejected", retry: false, where: "out", match: /^!\t[^\t\n]*\t\[remote rejected\]/m, proof: "REAL", sample: "!\t<sha>:refs/heads/main\t[remote rejected] (pre-receive hook declined)" },
 ];
+/** True when git's or the server's words say the push was too large: the same row of PUSH_CLASSIFIERS the git path reads, asked as a yes or no (src/winPush/ uses it). */
+function pushTextTooLarge(text) {
+    const c = classifyPush({ code: 1, stdout: text, stderr: "" });
+    return c.kind === "error" && c.code === "too-large";
+}
 /**
  * What one finished git push was. `pushed` only when git exited 0 and --porcelain lists no refused ref (REAL: "*\t<sha>:refs/heads/main\t[new branch]",
  * " \t<sha>:refs/heads/main\t<old>..<new>" and "=\t<sha>:refs/heads/main\t[up to date]", each followed by "Done"). A push that was stopped for its time limit
@@ -14383,6 +15140,12 @@ function pushDetailOf(r) {
         .filter((l) => l !== "" && !/^hint:|^To |^Done$/.test(l))
         .slice(0, 6)
         .join(" / ");
+}
+/** The PushResult of an in-process push (src/winPush/): pushed with its timing, the usual out-of-time answer, or the failure through `fail` (which scrubs the text). Its own function so pushOnce grows by one `if`. */
+function winPushResult(w, t0, fail, outOfTime) {
+    if (w.pushed)
+        return { pushed: true, branch: w.branch, ms: Date.now() - t0, tries: w.tries };
+    return w.deadline ? outOfTime() : fail(w.code, w.detail, w.retry);
 }
 /**
  * Pushes one saved commit to the linked repository: `git push --porcelain --no-verify <url> <sha>:refs/heads/main`, never forced. Never throws.
@@ -14471,6 +15234,12 @@ export async function pushOnce(o) {
             branches.push(`gilb/sync-${day}-${n}`);
         const perGit = o.timeoutMs ?? PUSH_TIMEOUT_MS;
         const outOfTime = () => ({ pushed: false, code: "network", retry: true, detail: "The push ran out of its time and was stopped; it is tried again later.", ms: Date.now() - t0, tries, deadline: true });
+        // Windows (https or the test's loopback http): the bridge sends the push itself, and git is never given the token (src/winPush/). A file: remote has no token and stays on git push.
+        if (winPushApplies(platform, url)) {
+            const w = await runWinPush({ url, token: o.token, sha: o.sha, branches, git: { bin, args: hard, env, cwd: o.privateDir, children: o.children, tmpRoot: pushDir }, run, perGitMs: perGit, deadlineAt: o.deadlineAt, minStartMs: o.minStartMs ?? PUSH_MIN_START_MS, proxy: o.proxy, isTooLarge: pushTextTooLarge, agent: `gilb-claude-code-bridge/${BRIDGE_BUILD}`, test: o.winPush });
+            tries = w.tries;
+            return winPushResult(w, t0, fail, outOfTime);
+        }
         for (const branch of branches) {
             // --- The whole-run limit: this git gets what is left of it, and is not started for less than the minimum ---
             const left = o.deadlineAt === undefined ? Infinity : o.deadlineAt - Date.now();

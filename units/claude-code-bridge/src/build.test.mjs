@@ -146,6 +146,15 @@ describe("the inlined winPush block", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+  // Spec: Step.WinInProcessPush — the built bridge holds the module's block once, with its node: imports hoisted under private names, and no import left that a person's computer cannot resolve.
+  it("the built bridge.mjs holds the block once, opens it with the marker, and has no ./winPush import left", () => {
+    // Wrong reading: only src/ is looked at, and the built file still imports "./winPush/index.js", which does not exist next to it.
+    const built = fs.readFileSync(path.join(unit, "bridge/bridge.mjs"), "utf8");
+    expect(built.split(WIN_PUSH_MARKER).length - 1).toBe(1);
+    expect(built).not.toMatch(/from "\.\/winPush\//);
+    expect(built).toMatch(/^const \{ runWinPush, winPushApplies \} = \(\(\) => \{ /m);
+    for (const m of ["net", "fs", "http", "https", "tls", "path", "child_process", "stream"]) expect(built, m).toContain(`import __wp_${m} from "node:${m}";`);
+  });
   it("the real folder builds as a block (every file of it is in WIN_PUSH_FILES)", () => {
     expect(winPushBlock([])).toContain(WIN_PUSH_MARKER);
     expect(WIN_PUSH_FILES).toContain("wire");

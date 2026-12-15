@@ -70,6 +70,9 @@ import { CODEX_WEB_SERVER, CODEX_DISABLE_FEATURES, CODEX_WEB_VERSION_PREFIX, cod
 import type { HookLogRecord, HopProgress } from "./codexWeb.js";
 import { createNonceCache, relayWindowCheck, relayProof, releaseFor } from "./releaseAuthority.js";
 import type { ReleasePairing, ReleaseReq, ReleaseResult, ReleaseWho } from "./releaseAuthority.js";
+// Step.WinInProcessPush: the Windows push done in-process (src/winPush/, inlined by scripts/build-bridge.mjs). pushOnce calls it on win32.
+import { runWinPush, winPushApplies } from "./winPush/index.js";
+import type { WinPushTest } from "./winPush/index.js";
 // Setting grants (0.4.1): the allow-list and its checks are exported so the tests (and the app's tooling) use the very code the bridge runs.
 // research hand-off logic (src/researchWeb.ts): re-exported for the tests
 // Codex research hop (src/codexWeb.ts, copied from the connector's C4): re-exported for the tests
@@ -6890,7 +6893,7 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
 // withGitPath for the kept-out PATH, makePrivateAddGitDir, endGitTree, redactSecrets, withoutAbsolutePaths); a module of its own would have to import them back
 // from this file (an import cycle the one-file build cannot inline).
 // The three rules everything below serves: (1) the token is in no environment value of the git child on macOS and Linux (it goes through file descriptor 3 to a helper of the bridge's own;
-// on Windows it is still in one environment value), and nowhere else either (not argv, not the URL, not a file, not a log, not a result); (2) the push goes where pushRemoteUrl says and nowhere else, whatever the project's own .git/config holds, because git is
+// on Windows git is never given it: src/winPush/ sends the push itself), and nowhere else either (not argv, not the URL, not a file, not a log, not a result); (2) the push goes where pushRemoteUrl says and nowhere else, whatever the project's own .git/config holds, because git is
 // started in a private git dir whose config the bridge wrote (the project's config, hooks, remotes and url.insteadOf are never read) with only the project's
 // objects lent to it; (3) history on GitHub is only ever added to: no force, no `+`, no delete, no fetch.
 // ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -6995,7 +6998,7 @@ export interface PushChildEnvOptions {
 export const PUSH_FD_HELPER = '!f() { test "$1" = get || exit 0; while IFS= read -r l <&3; do printf "%s\\n" "$l"; done; }; f';
 /**
  * What git's credential helper may read from file descriptor 3 (see PushGitCall.credential): on POSIX with an https or loopback http URL, the login as git's helper protocol wants it.
- * Undefined for a file: URL (git asks for nothing) and on Windows (the token stays in the child's environment there, see pushChildConfig).
+ * Undefined for a file: URL (git asks for nothing) and on Windows (git is given no token there: the push is done in-process, src/winPush/).
  */
 export function pushCredential(o: { token: string; remoteUrl: string; platform: NodeJS.Platform }): string | undefined {
   if (o.platform === "win32") return undefined;
@@ -7003,23 +7006,16 @@ export function pushCredential(o: { token: string; remoteUrl: string; platform: 
   return `username=x-access-token\npassword=${o.token}\n`;
 }
 /**
- * The config the push child gets through GIT_CONFIG_COUNT, in order.
- * POSIX: the token is in none of it. A credential helper of the bridge's own (PUSH_FD_HELPER), bound to this one origin, reads the login from file descriptor 3 when git asks.
- * Windows: the first entry holds the token (git there passes no fd 3 to its children).
+ * The config the push child gets through GIT_CONFIG_COUNT, in order. The token is in none of it, on any platform.
+ * POSIX: a credential helper of the bridge's own (PUSH_FD_HELPER), bound to this one origin, reads the login from file descriptor 3 when git asks.
+ * Windows: no helper: git there does no network (the push is done in-process, src/winPush/); only a file: remote still goes through `git push`, and it asks for nothing.
  */
-export function pushChildConfig(o: { token: string; remoteUrl: string; hooksPath: string; allowLoopbackHttp?: boolean | undefined; platform?: NodeJS.Platform | undefined }): [string, string][] {
+export function pushChildConfig(o: { remoteUrl: string; hooksPath: string; allowLoopbackHttp?: boolean | undefined; platform?: NodeJS.Platform | undefined }): [string, string][] {
   // TEST-ONLY `allowLoopbackHttp`: plain http, and only to this computer's own address and a port (pushOnce's `remoteHttpBase`). Nothing else ever gets http.
   const scheme = /^(https|file):\/\//.exec(o.remoteUrl)?.[1] ?? (o.allowLoopbackHttp === true && PUSH_LOOPBACK_HTTP_URL.test(o.remoteUrl) ? "http" : undefined);
   if (!scheme) throw new Error("The push URL is neither https nor a local test folder.");
   const win = (o.platform ?? process.platform) === "win32";
   return [
-    ...(win
-      ? [
-          // Windows: git there passes no fd 3 to its children, so the token is still in the child's environment. Owed: Step.TokenOutOfEnv, P.Sec.CredentialIsolation.
-          // Bound to this one URL: git sends the header only to requests under it, so no other host ever sees it. Basic with the user x-access-token is how GitHub takes an installation token over git's https.
-          [`http.${o.remoteUrl}.extraHeader`, `Authorization: Basic ${Buffer.from(`x-access-token:${o.token}`, "utf8").toString("base64")}`] as [string, string],
-        ]
-      : []),
     // No helper of the person's is asked and none can store the token (the person's keychain stays as it was).
     ["credential.helper", ""],
     // POSIX: the bridge's own helper, for this one origin only. It reads the login from fd 3 (runPushGit), so the token is in no variable, argument or file. A file: remote asks for nothing.
@@ -7036,7 +7032,7 @@ export function pushChildConfig(o: { token: string; remoteUrl: string; hooksPath
 }
 /**
  * The environment of the push child: a NEW one from an allowlist, never the bridge's with things taken out (a name nobody thought of then stays out by default).
- * Throws when it is given nothing usable. On POSIX the token is in no value (it goes to git through file descriptor 3, see pushCredential); on Windows it is in exactly one (GIT_CONFIG_VALUE_0).
+ * Throws when it is given nothing usable. The token is in no value on any platform (on POSIX it goes to git through file descriptor 3, see pushCredential; on Windows git is given none, see src/winPush/). It is only checked here.
  * HOME, USERPROFILE and XDG_CONFIG_HOME are the bridge's empty folder; the system and global git config are off (GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL = the null device, which
  * on Windows is the bridge's own empty file because Git for Windows cannot open `\\.\nul`); TLS checking is never switched off (no GIT_SSL_* and no SSL_CERT_* is passed or set).
  *
@@ -7063,7 +7059,7 @@ export function pushChildEnv(o: PushChildEnvOptions): NodeJS.ProcessEnv {
     const v = o.proxy?.[name];
     if (typeof v === "string" && v !== "") out[name] = v;
   }
-  const config = pushChildConfig({ token: o.token, remoteUrl: o.remoteUrl, hooksPath, allowLoopbackHttp: o.allowLoopbackHttp, platform: o.platform });
+  const config = pushChildConfig({ remoteUrl: o.remoteUrl, hooksPath, allowLoopbackHttp: o.allowLoopbackHttp, platform: o.platform });
   Object.assign(out, {
     // Every place git and curl look for the person's own settings and logins now leads to the bridge's empty folder.
     HOME: o.home,
@@ -7216,7 +7212,7 @@ export type PushClass = { kind: "pushed" } | { kind: "non-ff" } | { kind: "error
 export const PUSH_CLASSIFIERS: readonly { cls: PushCode | "non-ff"; retry: boolean; where: "out" | "any"; match: RegExp; proof: "REAL" | "LEAD"; sample: string }[] = [
   { cls: "non-ff", retry: false, where: "out", match: /^!\t[^\t\n]*\t\[rejected\] \((?:non-fast-forward|fetch first)\)/m, proof: "REAL", sample: "!\t<sha>:refs/heads/main\t[rejected] (fetch first)" }, // also REAL: "[rejected] (non-fast-forward)", when the pushed commit is an ancestor of the remote's
   { cls: "non-ff", retry: false, where: "out", match: /^!\t[^\t\n]*\t\[remote rejected\] \((?:non-fast-forward|fetch first)\)/m, proof: "LEAD", sample: "!\t<sha>:refs/heads/main\t[remote rejected] (non-fast-forward)" },
-  { cls: "too-large", retry: false, where: "any", match: /\bGH001\b|exceeds GitHub's file size limit|file too large/i, proof: "LEAD", sample: "remote: error: GH001: Large files detected. You may want to try Git Large File Storage" },
+  { cls: "too-large", retry: false, where: "any", match: /\bGH001\b|exceeds GitHub's file size limit|file too large|pack exceeds maximum allowed size/i, proof: "LEAD", sample: "remote: error: GH001: Large files detected. You may want to try Git Large File Storage" },
   { cls: "rejected", retry: false, where: "any", match: /\bGH013\b|GITHUB PUSH PROTECTION|Push cannot contain secrets/i, proof: "LEAD", sample: "remote: error: GH013: Repository rule violations found for refs/heads/main." },
   { cls: "rate-limited", retry: true, where: "any", match: /returned error: 429|secondary rate limit|rate limit exceeded|too many requests/i, proof: "LEAD", sample: "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 429" },
   { cls: "auth", retry: false, where: "any", match: /Authentication failed|could not read Username|could not read Password|terminal prompts disabled|returned error: 40[13]|Invalid username or (?:password|token)|Permission to \S+ denied/i, proof: "LEAD", sample: "fatal: Authentication failed for 'https://github.com/o/r.git/'" },
@@ -7226,6 +7222,11 @@ export const PUSH_CLASSIFIERS: readonly { cls: PushCode | "non-ff"; retry: boole
   // Any other refusal by the remote's own checks (a protected branch, a repository rule): GitHub said no, and a retry would get the same answer.
   { cls: "rejected", retry: false, where: "out", match: /^!\t[^\t\n]*\t\[remote rejected\]/m, proof: "REAL", sample: "!\t<sha>:refs/heads/main\t[remote rejected] (pre-receive hook declined)" },
 ];
+/** True when git's or the server's words say the push was too large: the same row of PUSH_CLASSIFIERS the git path reads, asked as a yes or no (src/winPush/ uses it). */
+function pushTextTooLarge(text: string): boolean {
+  const c = classifyPush({ code: 1, stdout: text, stderr: "" });
+  return c.kind === "error" && c.code === "too-large";
+}
 /**
  * What one finished git push was. `pushed` only when git exited 0 and --porcelain lists no refused ref (REAL: "*\t<sha>:refs/heads/main\t[new branch]",
  * " \t<sha>:refs/heads/main\t<old>..<new>" and "=\t<sha>:refs/heads/main\t[up to date]", each followed by "Done"). A push that was stopped for its time limit
@@ -7267,6 +7268,12 @@ function pushDetailOf(r: PushGitEnd): string {
     .join(" / ");
 }
 
+/** The PushResult of an in-process push (src/winPush/): pushed with its timing, the usual out-of-time answer, or the failure through `fail` (which scrubs the text). Its own function so pushOnce grows by one `if`. */
+function winPushResult(w: Awaited<ReturnType<typeof runWinPush>>, t0: number, fail: (code: PushCode, detail: string, retry?: boolean) => PushResult, outOfTime: () => PushResult): PushResult {
+  if (w.pushed) return { pushed: true, branch: w.branch, ms: Date.now() - t0, tries: w.tries };
+  return w.deadline ? outOfTime() : fail(w.code, w.detail, w.retry);
+}
+
 export interface PushOnceOptions {
   /** The project's folder (its .git holds the saved commit). */
   folder: string;
@@ -7303,6 +7310,8 @@ export interface PushOnceOptions {
   deadlineAt?: number | undefined;
   /** TEST-ONLY: instead of PUSH_MIN_START_MS. */
   minStartMs?: number | undefined;
+  /** TEST-ONLY: a fake clock, a small pack cap and a spy on spawn for the in-process push on win32 (src/winPush/). */
+  winPush?: WinPushTest | undefined;
   children?: Set<ChildProcess> | undefined;
   log?: ((line: string) => void) | undefined;
 }
@@ -7390,6 +7399,12 @@ export async function pushOnce(o: PushOnceOptions): Promise<PushResult> {
     for (let n = 2; n <= PUSH_SYNC_BRANCH_CAP; n++) branches.push(`gilb/sync-${day}-${n}`);
     const perGit = o.timeoutMs ?? PUSH_TIMEOUT_MS;
     const outOfTime = (): PushResult => ({ pushed: false, code: "network", retry: true, detail: "The push ran out of its time and was stopped; it is tried again later.", ms: Date.now() - t0, tries, deadline: true });
+    // Windows (https or the test's loopback http): the bridge sends the push itself, and git is never given the token (src/winPush/). A file: remote has no token and stays on git push.
+    if (winPushApplies(platform, url)) {
+      const w = await runWinPush({ url, token: o.token, sha: o.sha, branches, git: { bin, args: hard, env, cwd: o.privateDir, children: o.children, tmpRoot: pushDir }, run, perGitMs: perGit, deadlineAt: o.deadlineAt, minStartMs: o.minStartMs ?? PUSH_MIN_START_MS, proxy: o.proxy, isTooLarge: pushTextTooLarge, agent: `gilb-claude-code-bridge/${BRIDGE_BUILD}`, test: o.winPush });
+      tries = w.tries;
+      return winPushResult(w, t0, fail, outOfTime);
+    }
     for (const branch of branches) {
       // --- The whole-run limit: this git gets what is left of it, and is not started for less than the minimum ---
       const left = o.deadlineAt === undefined ? Infinity : o.deadlineAt - Date.now();

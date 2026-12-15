@@ -177,18 +177,21 @@ describe("the address rule is not widened by the http test seam", () => {
     expect(Object.keys(pairs).filter((k) => k.startsWith("credential.http://"))).toEqual(["credential.http://127.0.0.1:5000.helper"]);
     expect(pairs["credential.http://127.0.0.1:5000.helper"]).toBe(B.PUSH_FD_HELPER);
     expect(Object.values(pairs).some((v) => v.includes(cfg.token))).toBe(false);
-    // Windows keeps the header as it was: the token is in the one header, bound to this one URL.
+    // Spec: Step.WinInProcessPush — on Windows git is given no token and no helper: no header key, no helper for the origin (the push of an http(s) remote is done in-process, src/winPush/).
+    // (This replaces "Windows keeps the header as it was": the token in the one extraHeader value.)
     const wpairs = B.pushChildConfig({ ...cfg, allowLoopbackHttp: true, platform: "win32" });
-    expect(wpairs[0][0]).toBe(`http.${url}.extraHeader`);
+    expect(wpairs.filter(([k]) => /extraHeader/.test(k))).toEqual([]);
     expect(wpairs.filter(([k]) => k.startsWith("credential.http://"))).toEqual([]);
+    expect(wpairs.some(([, v]) => v.includes(cfg.token))).toBe(false);
+    expect(wpairs.map(([k]) => k)).toEqual(["credential.helper", "core.askPass", "core.hooksPath", "http.followRedirects", "protocol.allow", "protocol.http.allow", "push.recurseSubmodules"]);
   });
 });
 
 describe.skipIf(gitHttpBackendMissing())("a push over http to a mock GitHub (MOCK: see the head of this file)", () => {
   // Spec: Step.PushGitHub.4b3.P5 — the server saw the Basic header with the token; the push went through a real http transport to a real bare repository; and the token string is in
   // no argv, no remote URL, no .git/config, no file of the push folders (looked at WHILE the push runs, from the server's own handler), no event, answer or log line; it is in the git
-  // child's environment at all on POSIX (git gets it through its credential helper from file descriptor 3, after a first request that carries no login); on win32 it is in GIT_CONFIG_VALUE_0 only,
-  // as the Basic header of every request.
+  // child's environment at all on POSIX (git gets it through its credential helper from file descriptor 3, after a first request that carries no login); on win32 git is never started for the push (it is done in-process, src/winPush/), the token is
+  // in no git environment, and the server sees the Basic header on every request (the GET and the POST).
   it("the server sees the Basic header; the token is nowhere else", async () => {
     const T = token("CANARY5");
     const remote = await startRemote(T, () => scan());
@@ -217,19 +220,16 @@ describe.skipIf(gitHttpBackendMissing())("a push over http to a mock GitHub (MOC
     }
     expect(mock.seen.some((r) => r.method === "POST" && /git-receive-pack$/.test(r.url))).toBe(true);
     expect(Buffer.from(mock.seen[win ? 0 : 1].authorization.slice("Basic ".length), "base64").toString("utf8")).toBe(`x-access-token:${T}`);
-    // --- POSIX: the token is in no environment value and no argument; it is only in what fd 3 was given. win32: it is in the one environment value GIT_CONFIG_VALUE_0 ---
-    expect(g.calls).toHaveLength(1);
-    const c = g.calls[0];
-    const argv = [c.bin, ...c.args, c.cwd];
-    for (const a of argv) expect(holds(a, T)).toBe(false);
-    const url = c.args.find((a) => a.startsWith("http://"));
-    expect(url).toBe(`${mock.url}/octo/demo.git`);
-    expect(holds(url, T)).toBe(false);
-    expect(Object.entries(c.env).filter(([, v]) => typeof v === "string" && holds(v, T)).map(([k]) => k)).toEqual(win ? ["GIT_CONFIG_VALUE_0"] : []);
-    if (win) {
-      expect(c.env.GIT_CONFIG_VALUE_0).toBe(`Authorization: ${basic(T)}`);
-      expect(c.credential).toBeUndefined();
-    } else {
+    // --- POSIX: the token is in no environment value and no argument; it is only in what fd 3 was given. win32: no `git push` ran at all (in-process push; a first push to an empty remote asks git nothing through the runner) ---
+    if (win) expect(g.calls).toHaveLength(0);
+    else expect(g.calls).toHaveLength(1);
+    for (const c of g.calls) {
+      const argv = [c.bin, ...c.args, c.cwd];
+      for (const a of argv) expect(holds(a, T)).toBe(false);
+      const url = c.args.find((a) => a.startsWith("http://"));
+      expect(url).toBe(`${mock.url}/octo/demo.git`);
+      expect(holds(url, T)).toBe(false);
+      expect(Object.entries(c.env).filter(([, v]) => typeof v === "string" && holds(v, T)).map(([k]) => k)).toEqual([]);
       expect(Object.keys(c.env).filter((k) => /^GIT_CONFIG_(KEY|VALUE)_/.test(k)).some((k) => /extraHeader|Authorization/i.test(c.env[k]))).toBe(false);
       // Positive control: the token did reach git, through the credential the call carries.
       expect(c.credential).toBe(`username=x-access-token\npassword=${T}\n`);
@@ -273,7 +273,8 @@ describe.skipIf(gitHttpBackendMissing())("a push over http to a mock GitHub (MOC
     expect(g.remoteMain()).toBe(saved.commit);
     expect(mock.seen.filter((r) => r.authorization === basic(RIGHT)).every((r) => r.status === 200)).toBe(true);
     expect(t.of("git_push_token_request")).toHaveLength(1);
-    expect(g.calls).toHaveLength(2);
+    // win32: the in-process push asks git nothing for a first push (no tip to compare), so the runner saw no call; POSIX: one `git push` each.
+    expect(g.calls).toHaveLength(win ? 0 : 2);
     // Neither token is in the argv of either git or in any file.
     for (const a of g.calls.flatMap((c) => [c.bin, ...c.args, c.cwd])) expect(holds(a, WRONG) || holds(a, RIGHT)).toBe(false);
     for (const f of [...filesUnder(g.dir), ...filesUnder(remote.root)]) {

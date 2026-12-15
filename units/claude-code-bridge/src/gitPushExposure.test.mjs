@@ -328,14 +328,18 @@ describe.skipIf(win || gitHttpBackendMissing())("the push token seen from outsid
     const pj = project();
     const control = controlChild(CONTROL);
     expect(control.pid).toBeGreaterThan(0);
-    // The old environment is the one pushChildEnv builds for win32 (the header is the first config value). Run here against the same held server.
+    // The old shape is this test's own now (Step.WinInProcessPush: the bridge no longer builds it for win32): the bridge's env for a win32 push (no helper, no token) plus the token
+    // as git's http.<url>.extraHeader config value, appended here. It stays the positive control for what A1 looks for. Run here against the same held server.
     // The empty file and the hooks place are this test's own; the home is a Windows-looking absolute path (pushChildEnv judges it by win32 rules) that means nothing to git here.
     const dir = tmp("push-expo-");
     const nul = path.join(dir, "empty");
     fs.writeFileSync(nul, "");
     const url = `${remote.url}/octo/demo.git`;
-    const env = B.pushChildEnv({ token: T, remoteUrl: url, parentEnv: process.env, home: "C:\\old-shape-home", gitDir: path.join(pj.folder, ".git"), workTree: pj.folder, platform: "win32", nul, hooksPath: "/dev/null", allowLoopbackHttp: true });
-    expect(env.GIT_CONFIG_VALUE_0).toBe(`Authorization: ${basic(T)}`);
+    const bridgeEnv = B.pushChildEnv({ token: T, remoteUrl: url, parentEnv: process.env, home: "C:\\old-shape-home", gitDir: path.join(pj.folder, ".git"), workTree: pj.folder, platform: "win32", nul, hooksPath: "/dev/null", allowLoopbackHttp: true });
+    expect(Object.values(bridgeEnv).some((v) => String(v).includes(T) || String(v).includes(Buffer.from(`x-access-token:${T}`).toString("base64")))).toBe(false);
+    const at = Number(bridgeEnv.GIT_CONFIG_COUNT);
+    const env = { ...bridgeEnv, GIT_CONFIG_COUNT: String(at + 1), [`GIT_CONFIG_KEY_${at}`]: `http.${url}.extraHeader`, [`GIT_CONFIG_VALUE_${at}`]: `Authorization: ${basic(T)}` };
+    expect(env[`GIT_CONFIG_VALUE_${at}`]).toBe(`Authorization: ${basic(T)}`);
     env.HOME = dir; // win32's USERPROFILE/HOME mean nothing here; git reads HOME on this system (an empty folder)
     const calls = [];
     const p = B.runPushGit({ bin: "git", args: ["push", "--porcelain", "--no-verify", url, `${pj.sha}:refs/heads/main`], env, cwd: dir, timeoutMs: 30000 });
