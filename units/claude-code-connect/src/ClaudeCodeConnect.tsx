@@ -106,19 +106,21 @@ export function isPairingCode(text: string): boolean {
 
 /** An older bridge sends no `engines`, so Codex cannot be confirmed. */
 const CODEX_OUT_OF_DATE = "Your bridge is out of date. Update it to use Codex.";
+/** The hello has an `engines` array but no Codex entry the page can read (a model list it cannot parse). */
+const CODEX_UNREADABLE = "Codex sent a model list this page cannot read. Update GilbApp's page (reload it), and if it stays, tell us.";
 /** The hello's codex entry is still probing and gave no sentence of its own. */
 const CODEX_CHECKING = "Checking Codex on your computer…";
 
 /**
  * Reads the codex entry of a paired hello.
- * A missing entry is treated as an older bridge: the page has no sentence it can trust.
+ * No `engines` array at all is an older bridge. An array with no usable Codex entry is a list the page cannot read.
  * Spec: Chat.CodexConnect.PagePart.Units — codex readiness.
  */
 function codexVerdict(info: { engines?: BridgeEngine[] }): { ready: true } | { ready: false; text: string } {
   const engines = info.engines;
   if (!engines) return { ready: false, text: CODEX_OUT_OF_DATE };
   const entry = engines.find((e) => e.id === "codex");
-  if (!entry) return { ready: false, text: CODEX_OUT_OF_DATE };
+  if (!entry) return { ready: false, text: CODEX_UNREADABLE };
   if (entry.ready) return { ready: true };
   if (entry.checking && !entry.reason) return { ready: false, text: CODEX_CHECKING };
   return { ready: false, text: entry.reason ?? "" };

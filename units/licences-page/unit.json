@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "unit": "units/licences-page",
+  "package": "@kaigilb/gilbplatformcode-licences-page",
+  "version": "0.1.0",
+  "purpose": "An 'Open-source licences' page that loads licences.json and lists each part with its version, licence and full text.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      {
+        "path": "src/components/licences/OpenSourceLicencesPage.tsx",
+        "lines": [
+          1,
+          102
+        ],
+        "to": "src/OpenSourceLicencesPage.tsx"
+      },
+      {
+        "path": "src/components/licences/OpenSourceLicencesPage.test.tsx",
+        "lines": null,
+        "to": "src/OpenSourceLicencesPage.test.tsx"
+      }
+    ]
+  },
+  "namedChanges": [
+    "LICENCES_LINE (line 22) \"GilbApp uses these open-source parts. Each is used as its makers publish it.\" to \"This app uses these open-source parts. Each is used as its makers publish it.\"",
+    "no router: `import { Link } from \"react-router-dom\"` (line 2) removed; `import { useEffect, useState } from \"react\"` gains `type ReactNode`; `<Link to=\"/\" ...>Back to GilbApp</Link>` (lines 90 to 92) becomes `{back}`; LicencesView({ load }: { load: Load }) to LicencesView({ load, back }: { load: Load; back?: ReactNode }); OpenSourceLicencesPage() to OpenSourceLicencesPage({ back, url }: { back?: ReactNode; url?: string }) passing `back` on",
+    "the address is a prop: LICENCES_URL (line 20) stays; useLicences() to useLicences(url: string = LICENCES_URL), fetching `url` (line 33) with the effect's dependency list [] changed to [url]; OpenSourceLicencesPage passes its `url` prop",
+    "comments only: the two comments that named the source app's script paths (lines 4 and 19) name the licences-build unit",
+    "ported test: no MemoryRouter around the page; the LICENCES_LINE expectation reads \"This app uses ...\"; `calls[0]?.[0]` for the unit's stricter tsconfig; the sixth test (\"the page is its own chunk\", which reads the app's App.tsx) left out; the app's test setup (jest-dom matchers, cleanup) is test-setup.ts"
+  ],
+  "newFiles": [
+    "src/index.ts",
+    "src/props.test.tsx",
+    "src/hostAgnostic.test.ts",
+    "test-setup.ts",
+    "scripts/check-host-agnostic.mjs"
+  ],
+  "host": [
+    {
+      "member": "back",
+      "replaces": "src/components/licences/OpenSourceLicencesPage.tsx:90 <Link to=\"/\"> Back to GilbApp (and the react-router-dom import at line 2)"
+    },
+    {
+      "member": "url",
+      "replaces": "src/components/licences/OpenSourceLicencesPage.tsx:33 fetch(LICENCES_URL, ...) (an optional address; the default is LICENCES_URL, line 20)"
+    }
+  ],
+  "library": {
+    "admitted": true,
+    "tag": "t:TBD.licencesPage",
+    "title": "Open-source licences page",
+    "note": "Fetches licences.json (written by licences-build) and lists each part with version, licence, source link and full text; an optional back element, an optional address; no router."
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "unit": "units/excel-frame",
+  "package": "@kaigilb/gilbplatformcode-excel-frame",
+  "version": "0.1.0",
+  "purpose": "Shows an Excel (.xlsx) file inside a sealed frame: sheet tabs, oversize or broken sheets replaced by a blank with a note, no network.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      {
+        "path": "src/fileview-frames/excel.ts",
+        "lines": [
+          1,
+          449
+        ],
+        "to": "src/excel.ts"
+      },
+      {
+        "path": "src/fileview-frames/office/xlsxSheets.ts",
+        "lines": [
+          1,
+          190
+        ],
+        "to": "src/xlsxSheets.ts"
+      },
+      {
+        "path": "src/fileview-frames/excel.test.ts",
+        "lines": null,
+        "to": "src/excel.test.ts"
+      },
+      {
+        "path": "src/fileview-frames/excel.arrows.test.ts",
+        "lines": null,
+        "to": "src/excel.arrows.test.ts"
+      },
+      {
+        "path": "src/fileview-frames/office/xlsxSheets.test.ts",
+        "lines": null,
+        "to": "src/xlsxSheets.test.ts"
+      }
+    ]
+  },
+  "namedChanges": [
+    "imports (lines 9, 11, 12, 13, 14): `\"./office/shim\"`, `\"./office/prepass\"`, `\"./office/host\"` and `\"./office/scrollFrame\"` to the same names under `@kaigilb/gilbplatformcode-office-frame-kit/`; `\"./office/xlsxSheets\"` to `\"./xlsxSheets\"`; the order is unchanged and the shim import stays the first import",
+    "excel.ts line 19: `export const BAD_SHEET = \"GilbApp can't show this sheet.\";` to `export const BAD_SHEET = \"The app can't show this sheet.\";` (the app's name is a host literal; same as sealed-frame's frameLoader.ts)",
+    "comments only (lines 3 and 8): `./office/resolver.ts` reads `office-frame-kit's resolver.ts` and `./office/xlsxSheets.ts` reads `./xlsxSheets.ts`; excel.arrows.test.ts line 1 loses the round tag \"B7 C5: \"",
+    "tests: excel.test.ts vi.mock of `./office/shim` and the type import of `./office/host` name the kit's `/shim` and `/host`, and the expected shim specifier is the kit's `/shim`; xlsxSheets.test.ts is unchanged",
+    "with comments stripped, excel.ts is token for token the app's except the five import lines and the BAD_SHEET string; xlsxSheets.ts is the app's"
+  ],
+  "newFiles": [
+    "src/index.ts",
+    "src/rawImport.d.ts",
+    "src/frame.test.ts",
+    "src/hostAgnostic.test.ts",
+    "scripts/check-host-agnostic.mjs",
+    ".npmrc"
+  ],
+  "host": [],
+  "library": {
+    "admitted": true,
+    "tag": "t:TBD.excelFrame",
+    "title": "Excel file viewer (sealed frame)",
+    "note": "Draws an .xlsx inside a sealed frame with silurus's wasm parser: the grid on canvas with sheet tabs and Find; a sheet over the limits or refused is replaced by a blank with a note. No macros run, no formula is calculated, no network. It is the frame's viewer file, not the file viewer's toolbar or door."
+  }
+}

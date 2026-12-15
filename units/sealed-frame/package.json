@@ -1,0 +1,34 @@
+{
+  "name": "@kaigilb/gilbplatformcode-sealed-frame",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "description": "Shows untrusted content in a sealed iframe that cannot reach the page, the sign-in or the network: an opaque-origin sandbox with a strict CSP and lockdown script, a typed message protocol, a watchdog and flood limit, and assets loaded only when their sha256 matches.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./frameProtocol": "./src/frameProtocol.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
+  },
+  "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "jsdom": "^25.0.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.9.2",
+    "vitest": "^2.1.9"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0"
+  }
+}

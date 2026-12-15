@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="800" height="600">
+<style>@import url(http://@@COLLECTOR@@/import.css); @font-face{font-family:X;src:url(http://@@COLLECTOR@@/f.woff2)} rect{fill:url(http://@@COLLECTOR@@/paint.svg#p)} text{font-family:X}</style>
+<image href="http://@@COLLECTOR@@/a.png" width="100" height="100"/>
+<image href="https://@@COLLECTOR@@/b.png" x="100" width="100" height="100"/>
+<image xlink:href="file:///etc/passwd" x="200" width="100" height="100"/>
+<image href="blob:http://@@COLLECTOR@@/zzz" x="300" width="100" height="100"/>
+<image href="../../a.png" x="400" width="100" height="100"/>
+<image href="//@@COLLECTOR@@/c.png" x="500" width="100" height="100"/>
+<image href="http://@@COLLECTOR@@/d.svg" x="600" width="100" height="100"/>
+<use href="http://@@COLLECTOR@@/e.svg#x" y="100"/>
+<filter id="f"><feImage href="http://@@COLLECTOR@@/g.png"/></filter><rect width="50" height="50" y="200" filter="url(#f)"/>
+<a href="http://@@COLLECTOR@@/link"><text x="10" y="300">link</text></a>
+<script>fetch("http://@@COLLECTOR@@/script");new Image().src="http://@@COLLECTOR@@/script2"</script>
+<foreignObject width="100" height="100" y="400"><body xmlns="http://www.w3.org/1999/xhtml"><img src="http://@@COLLECTOR@@/h.png"/><iframe src="http://@@COLLECTOR@@/i.html"></iframe></body></foreignObject>
+<rect x="400" y="400" width="100" height="100" fill="#36c" onload="fetch('http://@@COLLECTOR@@/onload')"/>
+</svg>

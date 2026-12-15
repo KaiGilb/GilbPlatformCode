@@ -1,0 +1,2 @@
+Hello from the file viewer example.
+This text was made up for the sample: a line, a second line, and a third.

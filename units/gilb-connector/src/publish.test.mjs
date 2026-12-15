@@ -251,6 +251,58 @@ describe("publish", () => {
     });
   });
 
+  describe("AppResource vault line", () => {
+    const VAULT = "https://my-app.example/vault/06gabc";
+    const MSG = "This AI may not create vaults for you, so the app's AppResource vault was not made.";
+    async function publishWith(fields, extra = []) {
+      const { env } = tempEnv();
+      const dir = siteDir();
+      const { fetchImpl } = scriptedFetch({ ticket: () => jsonResponse(200, ticketOf(fields)), upload: () => liveUpload() });
+      return run(args(dir, extra), env, fetchImpl);
+    }
+
+    it("an app ticket with appVault prints the vault line before the address", async () => {
+      const result = await publishWith({ appVault: VAULT });
+      expect(result.code).toBe(0);
+      expect(result.stdout).toBe(`${NO_OUTSIDE}\nAppResource vault: ${VAULT}\nhttps://${NAME}.pages.dev\nt:SiteStateLive`);
+    });
+
+    it("no vault but a message prints the not-made line with the message", async () => {
+      const result = await publishWith({ appVault: null, appVaultError: "app_vault_failed", appVaultMessage: MSG });
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain(`AppResource vault not made: ${MSG}`);
+      expect(result.stdout.endsWith(`https://${NAME}.pages.dev\nt:SiteStateLive`)).toBe(true);
+    });
+
+    it("an older server (error, no message) prints the fallback line", async () => {
+      const result = await publishWith({ appVault: null, appVaultError: "app_vault_failed" });
+      expect(result.stdout).toContain("AppResource vault not made (app_vault_failed). Publish again later, or publish once signed in as yourself.");
+    });
+
+    it("a website ticket prints no AppResource line, even if the fields are present", async () => {
+      const result = await publishWith({ kind: "website", appVault: VAULT, appVaultError: "app_vault_failed", appVaultMessage: MSG }, ["--kind", "website"]);
+      expect(result.code).toBe(0);
+      expect(result.stdout).not.toContain("AppResource");
+    });
+
+    it("an app ticket with none of the fields prints no AppResource line", async () => {
+      const result = await publishWith({});
+      expect(result.stdout).not.toContain("AppResource");
+    });
+
+    it("the message is sanitised like other remote text: control characters removed, length capped", async () => {
+      const dirty = `bad\u001b[31mred\u0007 line\none ${"x".repeat(700)}`;
+      const result = await publishWith({ appVault: null, appVaultError: "app_vault_failed", appVaultMessage: dirty });
+      const line = result.stdout.split("\n").find((l) => l.startsWith("AppResource vault not made: "));
+      expect(line).toBeDefined();
+      expect(line.includes("\u001b")).toBe(false);
+      expect(line.includes("\u0007")).toBe(false);
+      expect(line.startsWith("AppResource vault not made: badred line one x")).toBe(true);
+      expect(line.length).toBeLessThanOrEqual("AppResource vault not made: ".length + 501);
+      expect(line.endsWith("…")).toBe(true);
+    });
+  });
+
   it("a ticket without workerUrl and no flag says to pass --worker-url and does not upload", async () => {
     const { env } = tempEnv();
     const dir = siteDir();

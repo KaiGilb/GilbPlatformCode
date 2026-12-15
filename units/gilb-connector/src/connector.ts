@@ -37,7 +37,7 @@ import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { domainToASCII, fileURLToPath, pathToFileURL } from "node:url";
 import type { ChildProcess } from "node:child_process";
 
-export const CONNECTOR_VERSION = "0.6.13";
+export const CONNECTOR_VERSION = "0.6.14";
 export const DEFAULT_AGENT = "Kai-Zen";
 /** The identity door. A proof for any other host is refused, so this is the default. */
 export const DEFAULT_ORIGIN = "https://id.gilb.com";
@@ -6589,6 +6589,9 @@ interface TicketAnswer {
   maxFiles: number;
   maxBytes: number;
   workerUrl?: string;
+  appVault?: string;
+  appVaultMessage?: string;
+  appVaultError?: boolean;
 }
 
 interface PublishArgs {
@@ -7946,7 +7949,24 @@ async function requestPublishTicket(
     if (typeof workerRaw !== "string") throw new PublishUsageError("The upload address is not a workers.dev host.");
     answer.workerUrl = workerRaw;
   }
+  // The app's AppResource vault (kind app only). Strings are kept raw here and made safe where they are printed.
+  if (kind === "app") {
+    if (typeof parsed.appVault === "string" && parsed.appVault !== "") answer.appVault = parsed.appVault;
+    if (typeof parsed.appVaultMessage === "string" && parsed.appVaultMessage !== "") answer.appVaultMessage = parsed.appVaultMessage;
+    if (parsed.appVaultError !== undefined && parsed.appVaultError !== null && parsed.appVaultError !== "") answer.appVaultError = true;
+  }
   return answer;
+}
+
+/** The one publish line about the app's AppResource vault, or "" when the ticket said nothing about it. */
+function appResourceLine(ticket: TicketAnswer, secrets: readonly string[]): string {
+  if (ticket.kind !== "app") return "";
+  const vault = safeRemoteText(ticket.appVault, secrets);
+  if (vault !== "") return `AppResource vault: ${vault}`;
+  const message = safeRemoteText(ticket.appVaultMessage, secrets);
+  if (message !== "") return `AppResource vault not made: ${message}`;
+  if (ticket.appVaultError === true) return "AppResource vault not made (app_vault_failed). Publish again later, or publish once signed in as yourself.";
+  return "";
 }
 
 function headerMap(headers: Headers): Record<string, string> {
@@ -8169,8 +8189,10 @@ async function runPublish(
   // Decision: the retry wraps the ticket AND the upload, because a ticket is spent by the attempt that used it.
   // Spec: one retry at most, never after an admit, never on a 4xx (friction item, publish retry, 2026-11-20).
   let uploaded: { status: number; json: unknown; headers: Record<string, string> };
+  let vaultLine = "";
   for (let attempt = 1; ; attempt += 1) {
     const ticket = await requestPublishTicket(cred, args.origin, { kind: args.kind, siteName: args.name }, io.fetchImpl, secrets);
+    vaultLine = appResourceLine(ticket, secrets);
     try {
       checkPublishLimits(collected.files, { maxFiles: ticket.maxFiles, maxBytes: ticket.maxBytes });
     } catch (err) {
@@ -8212,6 +8234,7 @@ async function runPublish(
   } else if (declared) {
     io.stdout(`WARNING: this site declares outside hosts in ${SITE_DECLARATION_FILE}, but the platform that answered does not know outside hosts yet, so the live site still blocks them.`);
   }
+  if (vaultLine !== "") io.stdout(vaultLine);
   io.stdout(pagesAddress(args.name));
   io.stdout(live.siteState);
   return 0;

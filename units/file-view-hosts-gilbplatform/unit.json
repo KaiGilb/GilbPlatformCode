@@ -1,0 +1,126 @@
+{
+  "schema": 1,
+  "unit": "units/file-view-hosts-gilbplatform",
+  "package": "@kaigilb/gilbplatformcode-file-view-hosts-gilbplatform",
+  "version": "0.1.0",
+  "purpose": "The file viewer's host for GilbPlatform vaults: reads a file's bytes from the vault that holds it (signed, bounded, every failure named), saves it to disk, and words each outcome.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      {
+        "path": "src/lib/base/config.ts",
+        "lines": [
+          688,
+          689
+        ],
+        "to": "src/readFile.ts"
+      },
+      {
+        "path": "src/lib/base/files.ts",
+        "lines": [
+          148,
+          152
+        ],
+        "to": "src/readFile.ts"
+      },
+      {
+        "path": "src/lib/base/files.ts",
+        "lines": [
+          419,
+          472
+        ],
+        "to": "src/readFile.ts"
+      },
+      {
+        "path": "src/lib/base/files.ts",
+        "lines": [
+          395,
+          413
+        ],
+        "to": "src/readFile.ts"
+      },
+      {
+        "path": "src/lib/base/files.ts",
+        "lines": [
+          474,
+          552
+        ],
+        "to": "src/readFile.ts"
+      },
+      {
+        "path": "src/lib/base/files.ts",
+        "lines": [
+          368,
+          393
+        ],
+        "to": "src/fetchMessage.ts"
+      },
+      {
+        "path": "src/lib/base/fileHooks.ts",
+        "lines": [
+          425,
+          460
+        ],
+        "to": "src/saveFile.ts"
+      },
+      {
+        "path": "src/lib/base/downloadFileOutcome.c161.test.ts",
+        "lines": null,
+        "to": "src/readFile.addressing.test.ts"
+      },
+      {
+        "path": "src/lib/base/files.legs.test.ts",
+        "lines": null,
+        "to": "src/readFile.legs.test.ts"
+      },
+      {
+        "path": "src/lib/base/files.b7stream.test.ts",
+        "lines": null,
+        "to": "src/readFile.stream.test.ts"
+      },
+      {
+        "path": "src/lib/base/files.qa2.test.ts",
+        "lines": null,
+        "to": "src/readFile.noDpop.test.ts"
+      },
+      {
+        "path": "src/lib/base/files.s9fix.test.ts",
+        "lines": null,
+        "to": "src/readFile.bound.test.ts"
+      }
+    ]
+  },
+  "namedChanges": [
+    "`BASE_ORIGIN` is `baseOrigin()` (readFile.ts, `vaultAddressed` in downloadFileOutcome); `authHeadersFor(url, method)` is `bearerHeaderFor(url, method)` (readFile.ts, `authHeader`)",
+    "imports: `vaultOriginOf` from vault-origin-rule, `baseOrigin` from base-origin, `NotSignedInError`, `bearerHeaderFor`, `dpopReadAuth` from lws-session-bridge, `serverReasonOrNull` from lws-records, `FileFetchOutcome`, `FILE_TOO_LARGE`, `FILE_EMPTY_BODY` from file-viewer (the two constants and the type are imported, not copied a second time)",
+    "comments: internal cycle tags, an agent name, a person name, and two hosts taken out",
+    "tests (same inputs and expectations): the source's dpop and token module mocks are the credential seam set with `setLwsAuth` (test/authHost.ts), hosts are `example.test`; readFile.legs.test.ts mocks the seam as the source did and uses a vault host foreign to the platform origin; its `print` test is left out"
+  ],
+  "newFiles": [
+    "src/host.ts",
+    "src/index.ts",
+    "src/host.test.ts",
+    "src/host.read.test.ts",
+    "src/saveFile.test.ts",
+    "src/fetchMessage.test.ts",
+    "src/exports.test.ts",
+    "src/example.test.tsx",
+    "src/hostAgnostic.test.ts",
+    "src/rawImport.d.ts",
+    "src/virtual-fileview-frames.d.ts",
+    "test/example.tsx",
+    "test/authHost.ts",
+    "test/setup.ts",
+    "test/virtualFileviewFrames.ts",
+    "scripts/check-host-agnostic.mjs",
+    ".npmrc"
+  ],
+  "host": [],
+  "library": {
+    "admitted": true,
+    "tag": "t:TBD.fileViewHostsGilbplatform",
+    "title": "File viewer host for GilbPlatform vaults",
+    "note": "The host that makes file-viewer read a file from the GilbPlatform vault that holds it, save it, and word each outcome. Take it with file-viewer; it sets nothing, so set the platform origin and the session first."
+  }
+}

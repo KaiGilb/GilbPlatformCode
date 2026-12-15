@@ -1,0 +1,40 @@
+{
+  "name": "@kaigilb/gilbplatformcode-markdown-frame",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shows a Markdown file inside a sealed frame: parsed in a worker (GitHub-flavoured), built into the page by an allow-list (no HTML from the file, no script), front matter as a table, find, safe links; 2 MiB cap.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check:host-agnostic": "node ./scripts/check-host-agnostic.mjs"
+  },
+  "devDependencies": {
+    "@kaigilb/gilbplatformcode-fileview-frames-plugin": "file:../fileview-frames-plugin",
+    "@kaigilb/gilbplatformcode-sealed-frame": "file:../sealed-frame",
+    "@kaigilb/gilbplatformcode-text-view": "file:../text-view",
+    "@types/node": "^22.0.0",
+    "jsdom": "29.1.1",
+    "remark-gfm": "4.0.1",
+    "remark-parse": "11.0.0",
+    "remark-rehype": "11.1.2",
+    "typescript": "^5.9.2",
+    "unified": "11.0.5",
+    "vite": "8.1.4",
+    "vitest": "^2.1.9"
+  },
+  "peerDependencies": {
+    "@kaigilb/gilbplatformcode-sealed-frame": "^0.1.1",
+    "@kaigilb/gilbplatformcode-text-view": "^0.1.0",
+    "remark-gfm": "^4.0.1",
+    "remark-parse": "^11.0.0",
+    "remark-rehype": "^11.1.2",
+    "unified": "^11.0.5"
+  }
+}

@@ -1550,7 +1550,8 @@ function boundedText(v: unknown, max: number): string | null {
 
 /**
  * One hello `engines` entry, or null when it is malformed.
- * A bad id, a model id off that engine's rule, more than 50 models, an effort off the list, or a string over its bound drops the entry.
+ * A bad core field (id, name, ready, billing, flags, approvals, reason, checking, Codex fields) drops the entry.
+ * An effort off the engine's list is dropped, a malformed model is skipped, and models past 50 are ignored; none of these drops the entry.
  * Spec: Chat.CodexConnect.PagePart.Units — keep only a well-formed engine entry.
  */
 function readEngineEntry(raw: unknown): BridgeEngine | null {
@@ -1564,26 +1565,30 @@ function readEngineEntry(raw: unknown): BridgeEngine | null {
   if (o.billing !== (codex ? "chatgpt-subscription" : "claude-subscription")) return null;
   const effortOk = (e: string) => (codex ? (CODEX_EFFORTS as readonly string[]) : (EFFORTS as readonly string[])).includes(e);
   const idOk = (id: string) => (codex ? CODEX_MODEL.test(id) && !id.startsWith("claude-") : (MODEL_ALIASES as readonly string[]).includes(id) || FULL_MODEL.test(id));
-  if (!Array.isArray(o.models) || o.models.length > ENGINE_MODELS_MAX || !Array.isArray(o.efforts)) return null;
+  if (!Array.isArray(o.models) || !Array.isArray(o.efforts)) return null;
+  // An effort off the engine's list is dropped (never offered, never sent); it does not fail the entry.
+  const keepEfforts = (list: unknown[]): string[] => list.filter((e): e is string => typeof e === "string" && effortOk(e));
   const models: BridgeEngineModel[] = [];
-  for (const item of o.models) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+  // A malformed model is skipped, the rest stay. Past ENGINE_MODELS_MAX models only the first ENGINE_MODELS_MAX are read.
+  for (const item of o.models.slice(0, ENGINE_MODELS_MAX)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const m = item as Record<string, unknown>;
-    if (typeof m.id !== "string" || !idOk(m.id)) return null;
+    if (typeof m.id !== "string" || !idOk(m.id)) continue;
     const label = boundedText(m.label, ENGINE_LABEL_MAX);
-    if (label === null) return null;
+    if (label === null) continue;
     const model: BridgeEngineModel = { id: m.id, label };
     if (m.default !== undefined) {
-      if (typeof m.default !== "boolean") return null;
+      if (typeof m.default !== "boolean") continue;
       model.default = m.default;
     }
-    if (m.efforts !== undefined) {
-      if (!Array.isArray(m.efforts) || m.efforts.some((e) => typeof e !== "string" || !effortOk(e))) return null;
-      model.efforts = m.efforts as string[];
+    // A model whose efforts all fall away is kept with no `efforts` field: the page then uses the entry's own list (engineEfforts in GilbApp).
+    if (Array.isArray(m.efforts)) {
+      const kept = keepEfforts(m.efforts);
+      if (kept.length > 0) model.efforts = kept;
     }
     models.push(model);
   }
-  if (o.efforts.some((e) => typeof e !== "string" || !effortOk(e))) return null;
+  const entryEfforts = keepEfforts(o.efforts);
   if (o.reason !== undefined && boundedText(o.reason, ENGINE_REASON_MAX) === null) return null;
   if (o.checking !== undefined && o.checking !== true) return null;
   // `approvals`, when sent, must be a non-empty list of "session" / "each-write" with no repeats, else the entry is dropped.
@@ -1599,7 +1604,7 @@ function readEngineEntry(raw: unknown): BridgeEngine | null {
     name,
     ready: o.ready,
     models,
-    efforts: o.efforts as string[],
+    efforts: entryEfforts,
     codeTurns: o.codeTurns,
     images: o.images,
     delegateCoding: o.delegateCoding,

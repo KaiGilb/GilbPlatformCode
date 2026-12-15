@@ -22,6 +22,8 @@ npm run dev:fake
 
 **Choose the port.** Any localhost port that nothing listens on and no other project of yours uses: `lsof -nP -iTCP:<port> -sTCP:LISTEN` prints nothing for a free one. `take.mjs` refuses 5197 and 5251 (Gilb's own) and 5173 and 8787 (tool defaults that collide between projects). Without `--port` the new app keeps the starter's own 5262: change it in `vite.config.ts` before you run it beside the starter or another taken app.
 
+`take.mjs` first checks that the clone is at GitHub's main (it asks GitHub read only, with `git ls-remote`, and writes nothing into the clone) and refuses an older clone, printing the command that updates it. `--no-update-check` skips the check, for offline work, at your own risk.
+
 `take.mjs` copies this folder to `my-app` (which must not exist yet and must be outside the library), and renames it:
 
 | It sets | Where | From |

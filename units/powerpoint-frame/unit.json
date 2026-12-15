@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "unit": "units/powerpoint-frame",
+  "package": "@kaigilb/gilbplatformcode-powerpoint-frame",
+  "version": "0.1.0",
+  "purpose": "Shows a PowerPoint (.pptx) file inside a sealed frame: slides drawn on canvas, media playback off, no network.",
+  "source": {
+    "repo": "KaiGilb/GilbApp",
+    "commit": "e45779dfba74085f10844e122e00acb6f3b41230",
+    "files": [
+      {
+        "path": "src/fileview-frames/powerpoint.ts",
+        "lines": [
+          1,
+          50
+        ],
+        "to": "src/powerpoint.ts"
+      },
+      {
+        "path": "src/fileview-frames/powerpoint.test.ts",
+        "lines": null,
+        "to": "src/powerpoint.test.ts"
+      }
+    ]
+  },
+  "namedChanges": [
+    "imports (lines 8, 10, 11): `\"./office/shim\"`, `\"./office/scrollFrame\"` and `\"./office/host\"` to the same names under `@kaigilb/gilbplatformcode-office-frame-kit/`; the order is unchanged and the shim import stays the first import",
+    "comments only (lines 3, 5 and 7): `./office/resolver.ts` and `./office/scrollFrame.ts` read `office-frame-kit's resolver.ts` and `office-frame-kit's scrollFrame.ts`; line 5 loses \"(see the B5 hand-back)\", an internal round tag",
+    "test powerpoint.test.ts: vi.mock of `./office/shim` and the type import of `./office/host` name the kit's `/shim` and `/host`; the test that reads office/scrollFrame.ts (line 170) reads it from the installed kit (createRequire resolve of the kit's package.json, then src/scrollFrame.ts); the expected shim specifier is the kit's `/shim`",
+    "with comments stripped, powerpoint.ts is token for token the app's except the three import lines"
+  ],
+  "newFiles": [
+    "src/index.ts",
+    "src/frame.test.ts",
+    "src/hostAgnostic.test.ts",
+    "scripts/check-host-agnostic.mjs",
+    ".npmrc"
+  ],
+  "host": [],
+  "library": {
+    "admitted": true,
+    "tag": "t:TBD.powerpointFrame",
+    "title": "PowerPoint file viewer (sealed frame)",
+    "note": "Draws a .pptx inside a sealed frame with silurus's wasm parser: slides on canvas, selectable text, media playback off, no network. It is the frame's viewer file, not the file viewer's toolbar or door."
+  }
+}
