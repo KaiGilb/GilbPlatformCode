@@ -5,7 +5,9 @@
 // What is REAL (git's own answer from the real http-backend): the advertisement, report-status, "unpack ..." and "ng ..." lines, the hook's text on side-band 2. What is a GUESS (wrapper behaviour,
 // not measured on GitHub; Rule_Code_testing.RuleTestFakePlatform): 401 for a wrong token, 403, a redirect, the 413 status, and the words "pack exceeds maximum allowed size" and "GH001" in an answer.
 // The "accepted", "non-ff", "empty remote" and "deadline" cases are in push.test.mjs (same fixture); this file holds the rest of the list, so the two files together are the A list.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+// A harness wait, not a Value: these tests run real git and git http-backend (many processes each), as the other real-process files of this unit do (closeGitSave, bgLong). At machine load 45 the 5 s default cut tests that pass alone; a real hang still fails.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
