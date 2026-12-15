@@ -8795,17 +8795,62 @@ function codeTurnTail(helpers, sep, preview = false) {
     return `${sep}${GIT_SENTENCE}${sep}${CODER_STANDARDS_SENTENCE}${helperSentences(helpers).map((x) => `${sep}${x}`).join("")}${preview ? `${sep}${PREVIEW_SENTENCE}` : ""}`;
 }
 /** `--agents` for a turn: one entry per chosen kind, with the model the person chose for it. */
-export function helperAgents(helpers, turn) {
+export function helperAgents(helpers, turn, efforts = {}, mainEffort = "") {
     const out = {};
     for (const k of helperKindsOf(helpers)) {
         const h = HELPERS[k];
         const agent = { description: h.description, prompt: h.prompt, model: helpers[k] };
+        // Claude Code's subagent definition takes `effort` (measured 2026-12-15, S-HELPEFF-1 Part 0): the kind's own effort, else the main turn's.
+        const eff = efforts[k] ?? (mainEffort || undefined);
+        if (eff !== undefined)
+            agent.effort = eff;
         const tools = h.tools(turn);
         if (tools)
             agent.tools = tools;
         out[h.agent] = agent;
     }
     return JSON.stringify(out);
+}
+/**
+ * `helperEfforts` of a request: an object with only the three kind names, each value an effort string in `allowed` (the engine's own list).
+ * Same shape rules as {@link parseHelpers}. Absent is an empty map.
+ */
+function parseHelperEfforts(body, allowed) {
+    const raw = body.helperEfforts;
+    const out = {};
+    if (raw === undefined)
+        return { helperEfforts: out };
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw) || Object.keys(raw).some((k) => !HELPER_KINDS.includes(k)))
+        return { error: "helperEfforts must be an object with coding, writing and reading." };
+    for (const k of HELPER_KINDS) {
+        const v = raw[k];
+        if (v === undefined)
+            continue;
+        if (typeof v !== "string" || !allowed.includes(v))
+            return { error: "That effort is not allowed." };
+        out[k] = v;
+    }
+    return { helperEfforts: out };
+}
+/** Keep an effort only for a kind that has a helper. */
+const helperEffortsFor = (e, helpers) => Object.fromEntries(HELPER_KINDS.filter((k) => e[k] !== undefined && helpers[k] !== undefined).map((k) => [k, e[k]]));
+const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"];
+/**
+ * The effort to send for a model: the asked effort if the model supports it, else the highest supported effort not above it (order low < medium < high < xhigh < max < ultra),
+ * else undefined (send none: the model's default). A model with no list (or an empty one) gets none.
+ */
+export function clampEffort(asked, supported) {
+    if (!asked || !supported || supported.length === 0)
+        return undefined;
+    if (supported.includes(asked))
+        return asked;
+    const at = EFFORT_ORDER.indexOf(asked);
+    if (at < 0)
+        return undefined;
+    for (let i = at - 1; i >= 0; i--)
+        if (supported.includes(EFFORT_ORDER[i]))
+            return EFFORT_ORDER[i];
+    return undefined;
 }
 /** The hello's `options.helpers`: the models a page may name for each kind. */
 const helperOptions = () => ({ coding: [...MODEL_ALIASES], writing: [...MODEL_ALIASES], reading: [...MODEL_ALIASES] });
@@ -16975,7 +17020,7 @@ function codexHelloReason(s) {
     return codexAccountRefusal(s.account) ?? undefined;
 }
 /** Models from `model/list`, or null when the answer is not a list. */
-function parseCodexModels(result) {
+export function parseCodexModels(result) {
     const data = asRecord(result)?.data;
     if (!Array.isArray(data))
         return null;
@@ -16984,15 +17029,21 @@ function parseCodexModels(result) {
         const r = asRecord(row);
         if (!r || typeof r.id !== "string")
             continue;
+        // EFF-2: a model whose id the client would refuse, or whose label is over 60, is dropped here, so an older page is safe too.
+        if (!/^[a-z0-9][a-z0-9.-]{0,62}$/.test(r.id))
+            continue;
         const efforts = [];
         if (Array.isArray(r.supportedReasoningEfforts)) {
             for (const e of r.supportedReasoningEfforts) {
                 const effort = asRecord(e)?.reasoningEffort;
-                if (typeof effort === "string")
+                if (typeof effort === "string" && CODEX_EFFORTS.includes(effort) && !efforts.includes(effort))
                     efforts.push(effort);
             }
         }
-        models.push({ id: r.id, label: typeof r.displayName === "string" ? r.displayName : r.id, default: r.isDefault === true, efforts });
+        const label = typeof r.displayName === "string" ? r.displayName : r.id;
+        if (label.length > 60)
+            continue;
+        models.push({ id: r.id, label, default: r.isDefault === true, efforts });
     }
     return models;
 }
@@ -23096,7 +23147,7 @@ export function createBridge(opts = {}) {
         if (turn.effort)
             args.push("--effort", turn.effort);
         if (hasHelpers(turn.helpers))
-            args.push("--agents", helperAgents(turn.helpers, "computer"));
+            args.push("--agents", helperAgents(turn.helpers, "computer", turn.helperEfforts, turn.effort));
         return args;
     }
     function claudeArgs(turn, mode) {
@@ -23160,7 +23211,7 @@ export function createBridge(opts = {}) {
         if (turn.effort)
             args.push("--effort", turn.effort);
         if (hasHelpers(turn.helpers))
-            args.push("--agents", helperAgents(turn.helpers, !turn.code ? "plan" : filesOnly ? "files-only" : "folder"));
+            args.push("--agents", helperAgents(turn.helpers, !turn.code ? "plan" : filesOnly ? "files-only" : "folder", turn.helperEfforts, turn.effort));
         // A plan turn has no settings of its own; with helpers it gets exactly the ask and the deny (see HELPER_ASK_RULES). A code turn's settings carry them above.
         if (!turn.code && hasHelpers(turn.helpers))
             args.push("--settings", JSON.stringify({ permissions: { ask: [...HELPER_ASK_RULES], deny: [...HELPER_DENY_RULES] } }));
@@ -23887,6 +23938,19 @@ export function createBridge(opts = {}) {
             return codexCache.models.some((row) => row.id === m);
         return true;
     }
+    /**
+     * S-HELPEFF-1: the effort to send to a Codex model, clamped to that model's own list from the cached model/list (see {@link clampEffort}). An empty `model` means Codex's default model.
+     * One log line when it differs from what was asked (the kind, from, to; no prompt text). No list or nothing at or below: none is sent (the model's default).
+     */
+    function codexEffortFor(model, asked, what) {
+        if (!asked)
+            return undefined;
+        const row = codexCache?.models.find((m) => (model ? m.id === model : m.default));
+        const sent = clampEffort(asked, row?.efforts);
+        if (sent !== asked)
+            log(`codex ${what}: effort ${asked} -> ${sent ?? "none (the model's default)"}`);
+        return sent;
+    }
     /** MX2a: the "<main>><coder>" pairs this bridge can run. None yet (batches MX2b and later fill it); an older bridge has no such field and a client reads that as none. */
     function crossCoderPairs() {
         return [];
@@ -23941,6 +24005,8 @@ export function createBridge(opts = {}) {
             // (a nested Codex turn in the same folder). Code turns are Session approval only, tmp excluded (PARITY-GAP-EACHWRITE): the page offers no each-write choice for Codex.
             // A Codex that is not ready says false for all three.
             models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady && !codexUnsafeNow(), ...(codePlatform === "win32" && codexReady && !codexUnsafeNow() ? { codeInFilesOnly: true } : {}), images: codexReady, delegateCoding: codexReady,
+            // S-HELPEFF-1: a helper turn is sent its kind's effort, clamped to the helper model's own list. Only a ready Codex says so.
+            ...(codexReady ? { helperEfforts: true } : {}),
             approvals: ["session"],
             // A research hop on Codex (one `codex exec`, see runCodexWeb) needs a ready Codex (0.174 or newer, codexVersionAccepted), and research not switched off (--no-web).
             research: codexReady && !researchOff && codexVersionAccepted(c?.version),
@@ -23953,7 +24019,7 @@ export function createBridge(opts = {}) {
         else if (c?.reason)
             codex.reason = c.reason;
         // Absent claudeNotReady: this object is the one hello has always returned. No `reason` key is added.
-        const claude = { id: "claude", name: "Claude Code", ready: true, billing: "claude-subscription", models: MODEL_ALIASES.map((id) => ({ id, label: id })), efforts: [...EFFORTS], codeTurns: true, images: true, delegateCoding: true };
+        const claude = { id: "claude", name: "Claude Code", ready: true, billing: "claude-subscription", models: MODEL_ALIASES.map((id) => ({ id, label: id })), efforts: [...EFFORTS], codeTurns: true, images: true, delegateCoding: true, helperEfforts: true }; // S-HELPEFF-1: each subagent's `effort` is set in --agents (measured on Claude Code 2.1.347)
         if (opts.claudeNotReady) {
             claude.ready = false;
             claude.reason = opts.claudeNotReady;
@@ -24477,6 +24543,7 @@ export function createBridge(opts = {}) {
                                 armMax();
                                 if (box.guard)
                                     box.guard.started = true; // from here a command may make a file: the walk after the turn is due
+                                const sentEffort = codexEffortFor(turn.model, turn.effort, "main turn");
                                 await rpc.request("turn/start", {
                                     threadId,
                                     approvalsReviewer: CODEX_APPROVALS_REVIEWER,
@@ -24486,7 +24553,7 @@ export function createBridge(opts = {}) {
                                         { type: "text", text: turn.images.length > 0 && !prompt.trim() ? IMAGE_DEFAULT_PROMPT : prompt, text_elements: [] },
                                     ],
                                     ...(turn.model ? { model: turn.model } : {}),
-                                    ...(turn.effort ? { effort: turn.effort } : {}),
+                                    ...(sentEffort ? { effort: sentEffort } : {}),
                                 }, 20_000);
                             }
                             catch (e) {
@@ -25065,6 +25132,7 @@ export function createBridge(opts = {}) {
             turn.helperMcpToken ??= crypto.randomBytes(24).toString("hex");
             const helperTools = turn.tools.filter((t) => t.name !== HELPER_TOOL_NAME).map((t) => t.name);
             const model = typeof turn.helpers[kind] === "string" && codexModelAllowed(turn.helpers[kind]) ? turn.helpers[kind] : turn.model;
+            const helperEffort = codexEffortFor(model, turn.helperEfforts?.[kind] ?? turn.effort, `${kind} helper`);
             const helperBody = codexThreadBody({
                 cwd: codeScope ? resolveThroughLinks(codeScope.path) : workDir, profile: codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? helperProfile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`,
                 instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper) }, model,
@@ -25119,7 +25187,7 @@ export function createBridge(opts = {}) {
                     approvalsReviewer: CODEX_APPROVALS_REVIEWER,
                     input: [{ type: "text", text: brief, text_elements: [] }],
                     ...(model ? { model } : {}),
-                    ...(turn.effort ? { effort: turn.effort } : {}),
+                    ...(helperEffort ? { effort: helperEffort } : {}),
                 }, 20_000);
             }
             catch (e) {
@@ -25231,6 +25299,7 @@ export function createBridge(opts = {}) {
             }
         }
         let parsedHelpers;
+        let parsedEfforts;
         if (engine === "codex") {
             // Codex checks, in this order, after the shape checks and before any child. Claude's model list does not apply here.
             // The research web turn of a Codex parent runs one `codex exec` (runCodexWeb); the parent checks further down are the same as for Claude.
@@ -25255,6 +25324,9 @@ export function createBridge(opts = {}) {
             parsedHelpers = parseCodexHelpersWith(body, typeof body.parentTurnId === "string" && body.parentTurnId !== "", codexModelAllowed, body.mode === "code");
             if ("error" in parsedHelpers)
                 return json(res, 400, { error: parsedHelpers.error });
+            parsedEfforts = parseHelperEfforts(body, CODEX_EFFORTS);
+            if ("error" in parsedEfforts)
+                return json(res, 400, { error: parsedEfforts.error });
         }
         else {
             // The model and the effort the person chose (chat and code turns); delegateCoding is for code turns only.
@@ -25266,6 +25338,9 @@ export function createBridge(opts = {}) {
             parsedHelpers = parseHelpers(body, body.mode === "code" ? "code" : isWeb || (typeof body.parentTurnId === "string" && body.parentTurnId) ? "other" : "plan");
             if ("error" in parsedHelpers)
                 return json(res, 400, { error: parsedHelpers.error });
+            parsedEfforts = parseHelperEfforts(body, EFFORTS);
+            if ("error" in parsedEfforts)
+                return json(res, 400, { error: parsedEfforts.error });
             if (body.delegateCoding !== undefined && (typeof body.delegateCoding !== "boolean" || (body.mode !== "code" && body.delegateCoding)))
                 return json(res, 400, { error: typeof body.delegateCoding === "boolean" ? "delegateCoding is only for code turns." : BAD_REQUEST });
         }
@@ -25417,6 +25492,7 @@ export function createBridge(opts = {}) {
         const model = typeof body.model === "string" ? body.model : parent ? parent.model : "";
         const effort = typeof body.effort === "string" ? body.effort : parent ? parent.effort : "";
         const helpers = parsedHelpers.helpers;
+        const helperEfforts = parsedEfforts && "helperEfforts" in parsedEfforts ? helperEffortsFor(parsedEfforts.helperEfforts, helpers) : {};
         const client = body.client;
         const preview = isCode && typeof client === "object" && client !== null && client.preview === true;
         const resumeId = !parent && typeof body.sessionId === "string" && UUID.test(body.sessionId) ? body.sessionId : "";
@@ -25449,6 +25525,7 @@ export function createBridge(opts = {}) {
             model,
             effort,
             helpers,
+            ...(Object.keys(helperEfforts).length > 0 ? { helperEfforts } : {}),
             preview,
             pending: new Map(),
             closed: false,

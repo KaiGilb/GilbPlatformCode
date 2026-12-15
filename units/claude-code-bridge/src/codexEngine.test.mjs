@@ -54,6 +54,9 @@ import {
   CODER_STANDARDS_SENTENCE,
   HELPER_TOOL_NAME,
   MAX_HELPERS_AT_ONCE,
+  helperAgents,
+  clampEffort,
+  parseCodexModels,
 } from "../bridge/bridge.mjs";
 import * as BridgeAll from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
@@ -432,7 +435,8 @@ describe("a Codex chat turn", () => {
     expect(p.config.mcp_servers.gilb.default_tools_approval_mode).toBe("approve");
     expect(p.config.mcp_servers.gilb.tool_timeout_sec).toBe(2000);
     expect(p.effort).toBeUndefined();
-    expect(rpcs("turn/start")[0].params.effort).toBe("ultra");
+    // S-HELPEFF-1: the default model (gpt-fake-a) lists low and high, so ultra is clamped to high.
+    expect(rpcs("turn/start")[0].params.effort).toBe("high");
   });
 
   it("an unknown engine is 400 and each Codex refusal uses its sentence", async () => {
@@ -2748,7 +2752,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(codex.codeTurns).toBe(true);
     expect(codex.delegateCoding).toBe(true);
     const claude = h.engines.find((e) => e.id === "claude");
-    expect(Object.keys(claude).sort()).toEqual(["billing", "codeTurns", "delegateCoding", "efforts", "id", "images", "models", "name", "ready"]);
+    expect(Object.keys(claude).sort()).toEqual(["billing", "codeTurns", "delegateCoding", "efforts", "helperEfforts", "id", "images", "models", "name", "ready"]);
   });
 
   /** Plays the page: reads the stream as it comes and answers each approval_request with decide(request) (true, false, or undefined for no answer). */
@@ -3904,5 +3908,86 @@ describe("SEC6 point 2 (S-WIN2b: lifted): Codex code turns on Windows go through
   itNoWin("on darwin hello still says codeTurns true", async () => {
     await startBridge({ code: {} });
     expect((await waitCodex()).codeTurns).toBe(true);
+  });
+});
+
+// ---- S-HELPEFF-1: an effort per helper kind, clamped to the helper model's own list ----
+describe("S-HELPEFF-1 helper efforts", () => {
+  const helperCall = (...calls) => `HELPERCALLS:${Buffer.from(JSON.stringify(calls)).toString("base64")}`;
+  // The stand-in lists gpt-fake-a (low, high; the default) and gpt-fake-b (medium).
+  const BODY = { engine: "codex", helpers: { writing: "gpt-fake-a", reading: "gpt-fake-b" } };
+  const efforts = () => rpcs("turn/start").map((r) => r.params.effort);
+
+  it("clampEffort: ultra on a model without ultra gives the highest supported one below; nothing at or below, or no list, gives none; persistent is never sent", () => {
+    expect(clampEffort("ultra", ["low", "medium", "high", "xhigh", "max"])).toBe("max");
+    expect(clampEffort("high", ["low", "high"])).toBe("high");
+    expect(clampEffort("xhigh", ["low", "high"])).toBe("high");
+    expect(clampEffort("low", ["medium"])).toBeUndefined();
+    expect(clampEffort("high", [])).toBeUndefined();
+    expect(clampEffort("high", undefined)).toBeUndefined();
+    expect(clampEffort(undefined, ["low"])).toBeUndefined();
+    expect(clampEffort("persistent", ["low", "persistent"])).toBe("persistent"); // only a supported ask passes; the request check never lets it in
+    expect(clampEffort("ultra", ["low", "persistent"])).toBe("low");
+  });
+
+  it("parseCodexModels drops efforts outside CODEX_EFFORTS and a model the client would refuse (the real astra line)", () => {
+    const row = (id, displayName, efforts) => ({ id, displayName, isDefault: false, supportedReasoningEfforts: efforts.map((reasoningEffort) => ({ reasoningEffort })) });
+    const got = parseCodexModels({ data: [
+      row("gpt-6.3-astra", "Astra", "low,medium,high,xhigh,max,ultra,persistent".split(",")),
+      row("Bad_ID", "Bad", ["low"]),
+      row("gpt-ok", "x".repeat(61), ["low"]),
+      row("gpt-ok2", "Fine", ["low", "low", "none"]),
+    ] });
+    expect(got.map((m) => m.id)).toEqual(["gpt-6.3-astra", "gpt-ok2"]);
+    expect(got[0].efforts).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(got[1].efforts).toEqual(["low"]);
+  });
+
+  it("Claude agents JSON: effort is the kind's own, else the main turn's, else absent", () => {
+    const withBoth = JSON.parse(helperAgents({ writing: "opus", reading: "haiku" }, "plan", { writing: "high" }, "medium"));
+    expect(withBoth[HELPERS.writing.agent].effort).toBe("high");
+    expect(withBoth[HELPERS.reading.agent].effort).toBe("medium");
+    const none = JSON.parse(helperAgents({ writing: "opus" }, "plan"));
+    expect("effort" in none[HELPERS.writing.agent]).toBe(false);
+  });
+
+  it("hello says helperEfforts true for a ready Codex and for Claude; the engine row is not true when Codex is not ready", async () => {
+    await startBridge();
+    const codex = await waitCodex();
+    expect(codex.helperEfforts).toBe(true);
+    const hello = await (await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } })).json();
+    expect(hello.engines.find((e) => e.id === "claude").helperEfforts).toBe(true);
+  });
+
+  it("helperEfforts is validated like helpers", async () => {
+    await startBridge();
+    await waitCodex();
+    const refuse = async (extra, engine = "codex") => (await turn(secret, { engine, ...extra })).json;
+    expect(await refuse({ helpers: BODY.helpers, helperEfforts: { speaking: "low" } })).toEqual({ error: "helperEfforts must be an object with coding, writing and reading." });
+    expect(await refuse({ helpers: BODY.helpers, helperEfforts: [] })).toEqual({ error: "helperEfforts must be an object with coding, writing and reading." });
+    expect(await refuse({ helpers: BODY.helpers, helperEfforts: { writing: 3 } })).toEqual({ error: "That effort is not allowed." });
+    expect(await refuse({ helpers: BODY.helpers, helperEfforts: { writing: "persistent" } })).toEqual({ error: "That effort is not allowed." });
+    expect(await refuse({ helpers: { writing: "sonnet" }, helperEfforts: { writing: "ultra" } }, "claude")).toEqual({ error: "That effort is not allowed." });
+    expect(rpcs("turn/start")).toHaveLength(0);
+  });
+
+  it("a Codex helper sends its kind's effort, falls back to the main effort, and both are clamped to the model's own list", async () => {
+    await startBridge();
+    await waitCodex();
+    // Main at ultra on the default model (low, high) gives high; the writer (fake-a) has its own low.
+    const r1 = await turn(secret, { ...BODY, effort: "ultra", helperEfforts: { writing: "low" }, prompt: helperCall({ kind: HELPERS.writing.agent, brief: "w1" }) });
+    expect(r1.error).toBeUndefined();
+    expect(efforts()).toEqual(["high", "low"]);
+    // No own effort: the main one (ultra), clamped on the writer's model (high).
+    const r2 = await turn(secret, { ...BODY, effort: "ultra", prompt: helperCall({ kind: HELPERS.writing.agent, brief: "w2" }) });
+    expect(r2.error).toBeUndefined();
+    expect(efforts().slice(2)).toEqual(["high", "high"]);
+    // The reader (fake-b: medium only): high is clamped to medium; low has nothing at or below, so none is sent.
+    await turn(secret, { ...BODY, effort: "high", prompt: helperCall({ kind: HELPERS.reading.agent, brief: "r1" }) });
+    await turn(secret, { ...BODY, effort: "low", prompt: helperCall({ kind: HELPERS.reading.agent, brief: "r2" }) });
+    expect(efforts().slice(4)).toEqual(["high", "medium", "low", undefined]);
+    // The clamp is logged without the prompt.
+    expect(lines.some((l) => /codex reading helper: effort low -> none/.test(l))).toBe(true);
+    expect(lines.some((l) => l.includes("r2"))).toBe(false);
   });
 });

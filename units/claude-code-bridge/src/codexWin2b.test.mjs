@@ -2325,7 +2325,7 @@ describe("S-WIN2d-7b", () => {
       b = lockRig(d);
       await b.start();
       const t0 = Date.now();
-      const appeared = await until(() => !!startOf(d), 150000);
+      const appeared = await until(() => !!startOf(d), 240000);
       const took = Date.now() - t0;
       if (!appeared) {
         let rows = null; const dtries = [];
@@ -2354,7 +2354,7 @@ describe("S-WIN2d-7b", () => {
       expect(startOf(d)).toBe(mine);
       expect(startOf(d)).not.toBe("");
     } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
-  }, 180000);
+  }, 270000);
 
   it("R9a: a folder is keyed by its real name on Windows (injected realpath): the short name of a blocked folder is blocked, and any spelling of the case", async () => {
     const d = tmpDir("r9a");

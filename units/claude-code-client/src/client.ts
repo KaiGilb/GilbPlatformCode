@@ -501,6 +501,11 @@ export interface BridgeEngine {
    * Present and true only when the hello says exactly `true`; absent means false, so an older bridge keeps today's behaviour (no Codex code turn in a files-only folder mode).
    */
   codeInFilesOnly?: true;
+  /**
+   * Bridge 0.9.1 (S-HELPEFF-1): this engine applies an effort per helper kind (`helperEfforts` in a turn). Present and true only when the hello says exactly `true`;
+   * absent means false, so an older bridge is never sent `helperEfforts`.
+   */
+  helperEfforts?: true;
 }
 /** What the bridge's `/v1/hello` says the page may choose from (bridge 0.3.5). Absent on an older bridge. */
 export interface BridgeOptions {
@@ -947,6 +952,12 @@ export interface SendClaudeCodeOpts {
    * `delegateCoding: true` is the same as `helpers: { coding: "sonnet" }`; when both are given, `helpers.coding` wins. A hand-off's nested turn never carries helpers.
    */
   helpers?: HelperMap;
+  /**
+   * An effort for each kind of helper (bridge 0.9.1, S-HELPEFF-1): `{ coding?, writing?, reading? }`, each an effort the turn's engine knows (like `effort`). Sent only for a kind that has a helper,
+   * and only when the bridge's hello says that engine applies one (`engines[].helperEfforts === true`); otherwise it is left out and the helpers keep their default.
+   * A bad shape or an effort the engine does not know throws a ClaudeCodeBridgeError (400) before any request.
+   */
+  helperEfforts?: Partial<Record<HelperKind, string>>;
   /**
    * A model per hand-off role (client 0.4.10): `{ "Agent.Writing": "fable" }` = agent role tag -> model (an alias or a full `claude-...` name, like `model`). A hand-off to a
    * platform agent whose role is an OWN key of this map (exact match, case counts) runs on that model; any other hand-off inherits the turn's model as before. The research hand-off too.
@@ -1596,6 +1607,7 @@ function readEngineEntry(raw: unknown): BridgeEngine | null {
     ...(o.checking === true ? { checking: true as const } : {}),
     ...(typeof o.reason === "string" ? { reason: o.reason } : {}),
     ...(o.codeInFilesOnly === true ? { codeInFilesOnly: true as const } : {}),
+    ...(o.helperEfforts === true ? { helperEfforts: true as const } : {}),
   };
   if (!codex) return { id: "claude", billing: "claude-subscription", ...shared };
   if (typeof o.installed !== "boolean" || typeof o.supported !== "boolean") return null;
@@ -3175,6 +3187,20 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     }
     // Shapes main checks for every engine. A Codex turn then keeps only what the hello lists for Codex (see below).
     const helpersChecked = opts.helpers !== undefined ? checkHelpers(opts.helpers, opts.mode, engine) : undefined;
+    // S-HELPEFF-1: the effort per helper kind is checked now; whether it is sent waits for the hello.
+    let helperEffortsAsked: Partial<Record<HelperKind, string>> | undefined;
+    if (opts.helperEfforts !== undefined) {
+      const raw: unknown = opts.helperEfforts;
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw) || Object.keys(raw).some((k) => !(HELPER_KINDS as readonly string[]).includes(k))) throw new ClaudeCodeBridgeError(400, "helperEfforts must be an object with coding, writing and reading.");
+      const known: readonly string[] = engine === "codex" ? CODEX_EFFORTS : EFFORTS;
+      helperEffortsAsked = {};
+      for (const k of HELPER_KINDS) {
+        const v = (raw as Record<string, unknown>)[k];
+        if (v === undefined) continue;
+        if (typeof v !== "string" || !known.includes(v)) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");
+        helperEffortsAsked[k] = v;
+      }
+    }
     // MX2a: a coding helper on the OTHER engine is held apart (`crossCoding`), so every line below that works on the turn's own helpers is exactly as before.
     let crossCoding: HelperCoder | undefined;
     let helpersAsked: PlainHelperMap | undefined;
@@ -3231,6 +3257,15 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     if (engine !== "codex" && helpers && Object.keys(helpers).length > 0) {
       const info = await client.bridgeInfo();
       if (info.reachable && !info.options?.helpers) throw new ClaudeCodeBridgeError(400, "This bridge is too old for helpers. Update the bridge.");
+    }
+    // S-HELPEFF-1: sent only for a kind that is sent a helper, and only when this engine's hello entry says exactly `true`.
+    let sendEfforts: Partial<Record<HelperKind, string>> | undefined;
+    if (helperEffortsAsked && Object.keys(helperEffortsAsked).length > 0 && helpers && Object.keys(helpers).length > 0) {
+      const info = engine === "codex" ? codexHello : await client.bridgeInfo();
+      if (info?.engines?.find((e) => e.id === engine)?.helperEfforts === true) {
+        const kept = Object.fromEntries(HELPER_KINDS.filter((k) => helperEffortsAsked![k] !== undefined && helpers![k] !== undefined).map((k) => [k, helperEffortsAsked![k]]));
+        if (Object.keys(kept).length > 0) sendEfforts = kept;
+      }
     }
     const conn = client.load();
     if (!conn) throw new ClaudeCodeBridgeError(401, "Claude Code is not connected. Press Connect.");
@@ -3317,6 +3352,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         ...(codeMode && !(engine === "codex" && helpers?.coding) && (opts.delegateCoding !== undefined || codexCoder) ? { delegateCoding: opts.delegateCoding === true || codexCoder ? true : opts.delegateCoding } : {}),
         ...(codeMode && opts.gitIdentity ? { gitIdentity: opts.gitIdentity } : {}),
         ...(sendHelpers && Object.keys(sendHelpers).length > 0 ? { helpers: sendHelpers } : {}),
+        ...(sendEfforts ? { helperEfforts: sendEfforts } : {}),
         // Built field by field, never spread from opts.client: a page cannot add keys the bridge did not ask for.
         ...(opts.client?.preview === true ? { client: { preview: true } } : {}),
         // Only the person's own code turn is live: a hand-off's nested body (above, in runHop) never carries it.
