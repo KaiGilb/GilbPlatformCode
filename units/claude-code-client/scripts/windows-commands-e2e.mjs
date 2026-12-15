@@ -72,8 +72,8 @@ const server = http.createServer((req, res) => {
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const origin = `http://127.0.0.1:${server.address().port}`;
-const good = bridgeCommands({ origin, basePath: "/app/", allowOrigin: origin }).windows;
-const missing = bridgeCommands({ origin, basePath: "/missing/", allowOrigin: origin }).windows;
+const good = bridgeCommands({ origin, basePath: "/app/", allowOrigin: origin, appId: "gilbapp" }).windows;
+const missing = bridgeCommands({ origin, basePath: "/missing/", allowOrigin: origin, appId: "gilbapp" }).windows;
 console.log(`shell: ${EXE}   server: ${origin}\ninstall: ${good.install}\nstart:   ${good.start}\ncode:    ${good.code}`);
 
 const encoded = (cmd) => Buffer.from(cmd, "utf16le").toString("base64");
