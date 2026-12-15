@@ -27,12 +27,17 @@ async function toCodeBox(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe("bridgeCommands", () => {
-  it("builds the one-off, the always-on and the code command from the app's own origin", () => {
-    expect(commands.start).toBe(
-      "curl -fsSL https://app.example.com/claude-code-bridge.mjs -o ~/.gilb-claude-code-bridge.mjs && node ~/.gilb-claude-code-bridge.mjs --allow-origin https://app.example.com",
+  it("builds the one-off, the always-on and the code command from the app's own origin, for the app's own bridge (not GilbApp's)", () => {
+    const own = bridgeCommands({ origin: "https://app.example.com", basePath: "/", allowOrigin: "https://app.example.com", appId: "example" });
+    const port = own.identity.port;
+    expect(own.start).toBe(
+      `curl -fsSL https://app.example.com/claude-code-bridge.mjs -o ~/.example-claude-code-bridge.mjs && node ~/.example-claude-code-bridge.mjs --port ${port} --state-dir ~/.example-claude-code-bridge --allow-origin https://app.example.com`,
     );
-    expect(commands.install).toBe(`${commands.start.replace(/ --allow-origin .*$/, "")} --install --allow-origin https://app.example.com`);
-    expect(commands.code).toBe("node ~/.gilb-claude-code-bridge.mjs --code");
+    expect(own.code).toBe(`node ~/.example-claude-code-bridge.mjs --code --port ${port} --state-dir ~/.example-claude-code-bridge`);
+    expect(own.install).toContain("--install");
+    expect(own.install).not.toContain(".gilb-claude-code-bridge");
+    // The unit's own `commands` (an origin and allowOrigin, no appId) is an app of its own too: it never runs on GilbApp's file.
+    expect(commands.start).not.toContain(".gilb-claude-code-bridge");
   });
 
   it("without allowOrigin there is no flag (an app the bridge already lists)", () => {

@@ -188,14 +188,71 @@ GilbPlatform's `/context` answer may carry `research: { v: 1, tool: { name: "ask
 - `principal`: who is signed in. An empty principal is "nobody": nothing connects.
 - `platformOrigin`: the platform the two routes live on.
 - `getAuthHeaders(method, url)`: the headers (DPoP proof and authorization) for ONE request. Called per request, so a proof is bound to that method and URL.
-- `bridgeUrl`: REQUIRED. The bridge's loopback URL on the person's computer, as the bridge unit's README gives it (the bridge listens on its default port 47821 unless started with `--port`). There is no default; leaving it out is a type error and `createClaudeCodeClient` throws `bridgeUrl is required`.
+- `bridgeUrl`: REQUIRED. The bridge's loopback URL on the person's computer, as the bridge unit's README gives it. GilbApp's bridge listens on its default port 47821; any other app runs its own bridge on its own port (`bridgeCommands(...).identity.port`, see "One bridge per app"), and its `bridgeUrl` has that port. There is no default; leaving it out is a type error and `createClaudeCodeClient` throws `bridgeUrl is required`.
 - `invalidateAuth?`: called on a 401 so the host can drop its cached proof before the one retry.
 - `storage?`: where the pairing secret is kept (default `localStorage`).
 - `storageNamespace?`: the key prefix (default `gilb`). Pass the namespace your app already uses if people are already connected.
 - `startCommand?`: the command told to the person when no bridge answers; a string or a function.
 - `onBridgeWait?`: told `{ waiting: true, text }` when a request to the bridge has waited 5 s for a free connection, and `{ waiting: false, text: "" }` when none waits any more. Show the text quietly; the request is never cut.
 - `errorText?`: turns a failed platform response into a sentence.
-- For `bridgeCommands`: the app's origin, where it serves the bridge file from, and `allowOrigin` (REQUIRED in practice: the bridge ships with no allowed origins, so without it the bridge refuses the page).
+- For `bridgeCommands`: the app's origin, where it serves the bridge file from, `allowOrigin` (REQUIRED in practice: the bridge ships with no allowed origins, so without it the bridge refuses the page) and the app's own `appId`.
+
+## One bridge per app (0.6.2)
+
+Every app runs its OWN bridge on the person's computer, beside GilbApp's and every other app's. Before 0.6.2 `bridgeCommands` gave every app GilbApp's file (`~/.gilb-claude-code-bridge.mjs`), port 47821, state folder and login-item label, so one app's Connect command replaced GilbApp's bridge and fought it for the port (TestBot, 2026-12-15).
+
+```ts
+const commands = bridgeCommands({ origin: location.origin, basePath: "/", allowOrigin: location.origin, appId: "myapp" });
+const client = createClaudeCodeClient({ principal, platformOrigin, getAuthHeaders, bridgeUrl: `http://127.0.0.1:${commands.identity.port}` });
+```
+
+`appId` is the app's short id: lower-case letters, digits and hyphens, 1 to 32, starting with a letter. Pass the same id in every build of the app. From it the library makes the app's own values (shown for `myapp`):
+
+| Value | For `myapp` | GilbApp (`appId: "gilbapp"`, or no `appId` and no `allowOrigin`) |
+|---|---|---|
+| bridge file | `~/.myapp-claude-code-bridge.mjs` | `~/.gilb-claude-code-bridge.mjs` |
+| state folder | `~/.myapp-claude-code-bridge` | `~/.gilb-claude-code-bridge` |
+| login-item label (also names its plist and log file) | `com.gilb.myapp-claude-code-bridge` | `com.gilb.claude-code-bridge` |
+| port | one from 47900 to 48899, from the id; the same id always gives the same port | 47821 |
+
+The app's lines carry `--port`, `--state-dir` (and `--label` with `--install`), so the bridge runs on them; the bridge already takes these flags. The result's `identity` has them all (`appId`, `fileName`, `port`, `stateDirName`, `label`, `localPath`); give the client `bridgeUrl: http://127.0.0.1:<identity.port>`. `bridgeIdentity(opts)` gives the same without the lines.
+
+- An app that passes `allowOrigin` and no `appId` gets an id from the origin's host (`https://app.example.com` is `app-example-com`), so it never lands on GilbApp's bridge. Say the `appId` anyway: the host id changes with the host (a dev port is a second bridge).
+- `fileName`, `port`, `stateDirName` and `label` may each be given to override one value. A value equal to GilbApp's is refused (`The fileName of the "myapp" bridge is GilbApp's own ...`) and so is a value that is not a plain name, so nothing can carry shell syntax into the pasted line.
+- **GilbApp is unchanged.** GilbApp calls `bridgeCommands({ origin, basePath })` with no `appId` and no `allowOrigin`: its lines are exactly the ones it had (no `--port`, `--state-dir` or `--label`). `commands.test.ts` pins GilbApp's file, port, state folder, label and all six pasted lines, and pins that they are the bridge's own defaults (`DEFAULT_PORT`, `DEFAULT_LABEL`, the state folder in `bridge.ts`). `GILBAPP_APP_ID` and `GILBAPP_BRIDGE` are exported.
+- Known gap (bridge unit): the bridge keeps its sign area (`.gilb-claude-code-bridge-sign`, used only to sign GilbApp's own bridge release) beside the state folder's parent, not under the app's own name. An app that never offers signing is not touched by it.
+
+## Run an agent from your app's AppResource vault (0.6.2)
+
+**What the vault is.** Every app on GilbPlatform has one AppResource vault (a vault that represents `t:AppResourceSet`; the app's first publish prints its address). The app's agents are `t:Procedure` records in it, with their steps. An app does not load them itself: it names the agent, and the platform composes the turn from it.
+
+**Who may use the agent.** The platform loads the agent's steps AS the signed-in person, so the person must be able to read the whole vault. The app's owner decides who with the platform tool `set_app_agent_access`: `public` (anyone), `signed-in` (every signed-in person) or `people` (the named ones); `private` takes it back. The owner does not call it by hand: the owner's AI calls it, only after the owner's own yes to a question that says the next thing plainly. **The agent's text is sent to each user's own AI** (their Claude Code on their own computer), so it leaves the vault. Do not put in an agent text you would not show everyone the choice reaches.
+
+**The five lines** (a signed-in person, `client` made as above, `platformFetch` from the `platform-fetch` unit):
+
+```ts
+import { findAppAgent, agentRefusalOf } from "@kaigilb/gilbplatformcode-claude-code-client";
+import { platformFetch } from "@kaigilb/gilbplatformcode-platform-fetch";
+
+const agentEntry = await findAppAgent({ fetch: platformFetch(), appVault: APP_VAULT, name: "Agent.MyApp" });
+const reply = await client.sendTurn([{ role: "user", content: text }], { thread: "my-agent", agentEntry });
+// on a refusal: show agentRefusalOf(error) ?? error.message
+```
+
+`findAppAgent({ fetch, appVault, name, signal? })` lists the `t:Procedure` records of the vault (every page, as the person, read only) and returns the record address of the one whose tag (else title) is `name`: the exact name, else ignoring case. It never guesses: no match, two matches, or a list it could not read to its end is an error. It takes the app's own authenticated `fetch` (the unit has no sign-in of its own) and `appVault` (your app's setting, the vault's address). Cache the address for the page; the agent's record does not move.
+
+`sendTurn` sends `agentEntry` to the platform, which re-checks the pick as the person before anything runs. What can come back, and what to show:
+
+| Where | Error (`message`) | Means | What the app does |
+|---|---|---|---|
+| `findAppAgent` | `AppAgentError` `reason: "forbidden"`: "You may not read this app's agent. Its owner has to make the agent available to you ..." | The owner has not made the agents available to this person (403). | Say so; the person asks the owner. Do not retry. |
+| `findAppAgent` | `reason: "not-found"`: "No agent called ... The agents you can see are: ..." | Wrong name, or the person sees no Procedure. | A developer fault: fix the name. |
+| `findAppAgent` | `reason: "ambiguous"` / `"unreadable"` | Two agents with one name; or the vault did not answer or the list did not end. | Show the sentence. |
+| `sendTurn` | `ClaudeCodePlatformError` 400, `code: "NotYourAgent"`: "that agent's steps could not be read as you: its owner must share the whole vault, not only the agent" | The person can read the agent's record but not the rest of the vault. | Tell the owner: share the whole vault (`set_app_agent_access`), not only the agent. |
+| `sendTurn` | 400 `NotYourAgent`: "that record could not be read as you" | The person cannot read that record at all. | The owner has not shared the vault with this person. |
+| `sendTurn` | 400 `NotYourAgent`: "that Procedure has no valid agent name" | The Procedure has no valid tag or title. | Developer fault. |
+
+The platform's sentence is never swallowed: `sendTurn` throws it as the error's `message` (with `status` 400 and `code`), and `agentRefusalOf(error)` returns it only for this refusal (else `null`), so an app can show it as its own line. A person whose vault read is refused must see that line, not a spinner. The starter app has the example: a button that runs the app's agent by name and shows the error on the page.
 
 ## Do not
 
@@ -228,3 +285,4 @@ Changelog: 0.5.5 (as client 0.4.12; bridge 0.8.4, no bridge change): a page keep
 Changelog: 0.5.6 (as client 0.4.13; bridge 0.8.5): `applyStyle({ project, sheet, app? })` and `undoStyle({ project, app? })` call the bridge's new `/v1/style/apply` and `/v1/style/undo` (both also in `BRIDGE_POST_PATHS`), so a saved style sheet is written into the project's starter app at once and can be taken back; they never throw and answer `{ ok: true, ... }` or `{ ok: false, reason, apps?, url? }`; `bridgeInfo().styleApply` is `true` when the bridge has the routes.
 Changelog: 0.5.7 (bridge 0.8.6): no code change; the doc of `gitSync` changes. The bridge's git save is now OFF for a project until the person turns it on, so `gitSync({ project })` answers `sync: false` for a project never chosen, and `gitSync({ project, sync: true })` is what turns save on. A choice made either way is kept.
 Changelog: 0.6.1: one unknown Codex effort or one malformed model no longer hides Codex. In the hello's `engines`, an effort the page does not know (such as `persistent`) is dropped, a malformed model is skipped, and models past 50 are ignored; a malformed core field of the entry still drops it. 0.6.0 (bridge 0.9.0): brings the Codex-in-chat line into main. `sendTurn` takes `engine: "codex"` (a Claude turn sends no `engine` key, so the body is as before) and the Codex efforts (`ultra` too); `bridgeInfo()` reads the hello's `engines` list (each entry has `approvals`; Codex is `["session"]` only); a Codex turn keeps only the helpers and role models the hello lists, and `helpers.coding` may be `{ engine, model }` for the other engine when the hello's `crossCoder` lists the pair; "ask before each change" on Codex throws `CODEX_NO_EACH_WRITE` before any request; a Codex status carries `engine` and `account`. A Claude turn is unchanged. A Codex turn (`engine: "codex"`, also its nested hand-off turns) is sent only when the hello this client reads lists a Codex entry in `engines`: a bridge without one (such as 0.8.6, which ignores `engine` and would run Claude) makes `sendTurn` throw "Codex is not ready on your bridge yet. Check that the bridge is running and up to date, then try again." (`CODEX_NOT_READY_ON_BRIDGE`) before any request that starts work, and a hello that cannot be read throws the Codex "bridge is not running" sentence; a turn with no `engine` or `claude` asks for no hello and is unchanged.
+Changelog: 0.6.2: an app runs its own agent by name, and each app gets its own bridge. New `findAppAgent({ fetch, appVault, name })` (the record address of the named Procedure in the app's AppResource vault, for `sendTurn`'s `agentEntry`), `AppAgentError`, `agentRefusalOf(error)` (the platform's `NotYourAgent` reason as a sentence) and `NOT_YOUR_AGENT`. `bridgeCommands` takes `appId` (and `fileName`, `port`, `stateDirName`, `label`) and makes the app's own bridge file, state folder, login-item label and port, with `--port`, `--state-dir` and `--label` in its lines; its result has `identity`; new `bridgeIdentity`, `GILBAPP_BRIDGE`, `GILBAPP_APP_ID`. GilbApp's call (no `appId`, no `allowOrigin`) gives exactly the lines it had. CHANGED for other apps: an app that gives `allowOrigin` and no `appId` no longer gets GilbApp's file, port, folder and label; it gets an id made from its origin's host. Bridge: no change.
