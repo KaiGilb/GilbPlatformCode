@@ -21,12 +21,17 @@ import { execFileSync, spawn } from "node:child_process";
 
 /** True when this git has no `git http-backend` (its CGI program): the one reason the test about the http remote is skipped. */
 export function gitHttpBackendMissing() {
+  let missing = true;
   try {
     const exec = execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim();
-    return !fs.existsSync(path.join(exec, process.platform === "win32" ? "git-http-backend.exe" : "git-http-backend"));
-  } catch {
-    return true;
+    missing = !fs.existsSync(path.join(exec, process.platform === "win32" ? "git-http-backend.exe" : "git-http-backend"));
+  } catch (err) {
+    // dropped on purpose: no git at all counts as "missing"; on CI that is refused just below, with this error as the cause.
+    if (process.env.CI) throw new Error("git --exec-path failed on CI: the http-backend tests must run there.", { cause: err });
   }
+  // On CI a skip would read as green with nothing tested (Step.WinInProcessPush is proven on Windows only there): refuse instead.
+  if (missing && process.env.CI) throw new Error("git-http-backend is missing on this CI runner: the http-backend tests must run there, not skip.");
+  return missing;
 }
 
 /**
