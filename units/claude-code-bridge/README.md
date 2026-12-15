@@ -95,6 +95,12 @@ In tests, `@kaigilb/gilbplatformcode-claude-code-bridge/fake-claude.mjs` is a st
 - The page side that pairs with the bridge and relays tool calls. Not in this unit.
 - A person with Node 18 or newer and Claude Code or Codex signed in with a subscription.
 
+## One bridge per app
+
+The bridge's own defaults are GilbApp's: file `~/.gilb-claude-code-bridge.mjs`, port 47821, state folder `~/.gilb-claude-code-bridge`, login-item label `com.gilb.claude-code-bridge`. Any other app must run its OWN copy on its own values, or its Connect command replaces GilbApp's bridge and fights it for the port. The bridge already takes what is needed: `--port <n>`, `--state-dir <folder>` and `--label <label>` (`--install` writes all three into the login item, and derives the plist `~/Library/LaunchAgents/<label>.plist` and the log `~/Library/Logs/<label>.log` from the label). The commands the person pastes come from `bridgeCommands` in `claude-code-client` (0.6.2), which makes these values from the app's `appId`: see that README, "One bridge per app". The page's client then needs `bridgeUrl` with the same port.
+
+Known gap: the bridge's sign area (`.gilb-claude-code-bridge-sign`, used only to sign GilbApp's own bridge release) sits next to the state folder's parent, so an app's bridge with a state folder in the home folder shares GilbApp's sign-area name. It is only used when a build offers signing, which no other app's does. A fix (the sign area named from the state folder) is a bridge change and is not in this release.
+
 ## Windows
 
 What works (0.1.9): one bridge session in a PowerShell window, and Always On (below).

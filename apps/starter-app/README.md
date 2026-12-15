@@ -50,6 +50,8 @@ The units are installed as copies from that clone (`install-links=true` in `.npm
 2. **`styleSheetUrl` in `src/settings.ts`**, when you have chosen a style in the App Style Studio: the address it shows after Save. Until then `public/style.tokens.json` (the platform's default style) is the app's style; you may edit that file.
 3. **`public/icon.svg`**, the page icon.
 
+4. **The Agent section, if the app has an agent** (`src/agent/`). It is the example of running the app's own agent by name from its AppResource vault, on the person's own Claude Code: a text box, a button, the answer, and the error on the page. Set `appVault` (the vault the first publish printed) and `name` (the agent's tag) in `src/agent/agentSettings.ts`. The owner's AI makes the agent available to users with `set_app_agent_access`, after the owner's yes; the agent's text is sent to each user's own AI. The code is `findAppAgent` plus `sendTurn` with `agentEntry` (the `claude-code-client` README, "Run an agent from your app's AppResource vault") and the app's own bridge (`appId` is the app's `appId` setting, so the bridge never replaces GilbApp's). No agent: delete the `agent` line in `src/sections.tsx` and the `src/agent/` folder.
+
 ## Run it
 
 | Command | What it runs |

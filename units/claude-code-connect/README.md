@@ -89,8 +89,9 @@ import { createClaudeCodeClient, bridgeCommands } from "@kaigilb/gilbplatformcod
 import { ClaudeCodeConnect, ClaudeCodeBadge } from "@kaigilb/gilbplatformcode-claude-code-connect";
 import "@kaigilb/gilbplatformcode-claude-code-connect/claude-code.css";
 
-const client = createClaudeCodeClient({ principal, platformOrigin, bridgeUrl, getAuthHeaders });
-const commands = bridgeCommands({ origin: location.origin, basePath: "/", allowOrigin: location.origin });
+// appId: the app's own short id. It gives the app its own bridge file, port, state folder and label, beside GilbApp's (client README, "One bridge per app").
+const commands = bridgeCommands({ origin: location.origin, basePath: "/", allowOrigin: location.origin, appId: "myapp" });
+const client = createClaudeCodeClient({ principal, platformOrigin, bridgeUrl: `http://127.0.0.1:${commands.identity.port}`, getAuthHeaders });
 
 <ClaudeCodeConnect client={client} commands={commands} onConnected={(r) => setConnected(r.connected)} />;
 <ClaudeCodeBadge onDisconnect={() => client.disconnect()} />;
