@@ -159,8 +159,8 @@ function filterProfile(p, drop, add = []) {
 }
 /** A stand-in for createBridge's wiring of the guard and the settler (bridge.ts ~12495, ~15362): the same real functions, the same arguments, the same order as runCodex (running++ before the guard, settle BEFORE the walk after the turn). */
 function mkBridge(qroot, o = {}) {
-  const sw = o.sw || { endFail: false, aliveFail: false }; const log = []; let running = 0; let retryFn = null; const worlds = new Map(); const key = (f) => (isWin ? f.toLowerCase() : f);
-  const guard = B.createCodexFolderGuard({ platform: process.platform, log: (l) => log.push("[guard] " + l), quarantineRoot: qroot, leftovers: () => (retryFn ? retryFn() : Promise.resolve("none")),
+  const sw = o.sw || { endFail: false, aliveFail: false }; const log = []; let running = 0; let retryFn = null; let settlerRef = null; const worlds = new Map(); const key = (f) => (isWin ? f.toLowerCase() : f);
+  const guard = B.createCodexFolderGuard({ platform: process.platform, log: (l) => log.push("[guard] " + l), quarantineRoot: qroot, leftovers: (folder) => (retryFn ? retryFn(folder) : Promise.resolve("none")), listSandbox: () => B.listCodexSandboxProcesses({ platform: process.platform, env: process.env, log: (l) => log.push("[list] " + l) }), pendingFolders: () => (settlerRef ? settlerRef.pendingFolders() : { folders: [], since: null }),
     profileFor: (folder, nested, shared) => { const d = worlds.get(key(folder)); return fprof(B.codexCodeProfile({ ...d.pin, nestedTools: nested, sharedFiles: shared, ...(o.stateDeny ? { stateDeny: o.stateDeny } : {}) })); } });
   const fprof = (p) => (o.drop || o.add ? filterProfile(p, o.drop || (() => false), o.add || []) : p);
   const noStopEnd = noStopRun(), noStopAlive = noStopRun();
@@ -168,7 +168,7 @@ function mkBridge(qroot, o = {}) {
   const settler = B.createCodexLeftoverSettler({ platform: process.platform, running: () => running, block: (f) => guard.block(f, "leftovers"), root: qroot, log: (l) => log.push("[settler] " + l),
     end: (since, others) => B.endCodexTurnLeftovers({ platform: process.platform, startedAtMs: since, otherTurnsRunning: others, env: process.env, log: (l) => log.push("[end] " + l), run: timed(sw.endFail ? noStopEnd.run : realRun, "end") }),
     endAlive: (pids) => B.endCodexProcesses({ platform: process.platform, pids, env: process.env, log: (l) => log.push("[endAlive] " + l), run: timed(sw.aliveFail ? noStopAlive.run : realRun, "endAlive") }) });
-  retryFn = () => settler.retry();
+  settlerRef = settler; retryFn = (f) => settler.retry(f);
   const add = (d) => { worlds.set(key(d.proj), d); return d; };
   /** One code turn as runCodex does it. opts.settle=false: no ending and no walk after (a bystander made without the bridge's books). */
   async function turn(d, commands, opts = {}) {
@@ -767,7 +767,7 @@ const steps6 = (arg("steps", "item1,item2,item3,item4,item5,linuxdeny")).split("
 // HACK-WIN7: the real bridge, the real client. Every job prints the pin and the bridge's own build number first.
 const readPin = () => { for (const f of [process.env.PIN_SHA_FILE, path.join(path.dirname(process.env.BRIDGE), "..", "..", "..", "..", "pin-sha.txt")]) { try { if (f) return fs.readFileSync(f, "utf8").trim(); } catch { /* next */ } } return "pin-sha.txt not found"; };
 import * as H7 from "./h7steps.mjs"; import * as H7S from "./h7std.mjs";
-console.log("H7 PIN", (() => { readPin() })(), "BRIDGE_BUILD", B.BRIDGE_BUILD, "bridge file", process.env.BRIDGE, "codex", launch, "version", version, "who", os.userInfo().username, "admin", IS_ADMIN, "platform", process.platform);
+console.log("H7 PIN", readPin(), "BRIDGE_BUILD", B.BRIDGE_BUILD, "bridge file", process.env.BRIDGE, "codex", launch, "version", version, "who", os.userInfo().username, "admin", IS_ADMIN, "platform", process.platform);
 jsonSave("h7-pin.json", { pin: readPin(), pinFromWorkflowEnv: process.env.PIN_SHA || null, BRIDGE_BUILD: B.BRIDGE_BUILD, bridge: process.env.BRIDGE, who: os.userInfo().username, isAdmin: IS_ADMIN, platform: process.platform, version, node: process.version });
 const h7ctx = { B, bridge: process.env.BRIDGE, codexJs: launch, OUT, WORK, version, role: isWin ? (IS_ADMIN ? "admin" : "std") : "linux", save: jsonSave, copyFile: (f, n) => { try { fs.copyFileSync(f, path.join(OUT, n)); } catch { /* none */ } } };
 const STEPS = [["item1", item1], ["item2", item2], ["item3", item3], ["item4", item4], ["item5", item5], ["wait", waitMsg], ["linuxdeny", linuxDeny], ["selftestlinux", selftestLinux], ["realbridge", realBridge], ["s7c", s7c],

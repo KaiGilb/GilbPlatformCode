@@ -139,7 +139,7 @@ export async function lock(ctx) {
   const C = await L.startRealBridge({ bridge: ctx.bridge, shim, stateDir: state, folder, outFile: path.join(ctx.OUT, "lock-C.out") }); out.third = { pid: C.pid, exited: C.exited(), listeningAfterMs: C.readyMs, msSinceKill: Date.now() - tk, started: !C.exited() && !!C.code };
   let st3 = null; for (let i = 0; i < 480; i++) { const l = readLock(); if (l.pid === C.pid && l.start) { st3 = Date.now() - tk; break; } await sleep(250); } out.third.lockGotStartTimeAfterMsSinceKill = st3; out.third.lockNow = (() => { const l = readLock(); return { pidIsThird: l.pid === C.pid, startEmpty: l.start === "" }; })();
   // a stale lock of a LIVE other process with a wrong start text is taken over; a live process with empty start is not
-  L.killPid(C.pid, false); await sleep(1500); mock.close(); ctx.save("lock.json", out);
+  L.killPid(C.pid, true); await sleep(1500); mock.close(); ctx.save("lock.json", out);
 }
 
 // ------------------------------------------------------------------------------------------------ B4 on Linux: a real code turn with files under ~/.claude and the bridge's own state folder

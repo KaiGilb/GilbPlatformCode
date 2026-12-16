@@ -246,12 +246,12 @@ jobs:
           $codexjs = "C:\e2e\codex-$v\node_modules\@openai\codex\bin\codex.js"
           $steps = '${{ github.event.inputs.steps }}'
           # 1. the second standard account's agent (background)
-          @("@echo off", "`"$node`" C:\e2e2\probe\h7agent.mjs C:\e2e2 > C:\e2e2\agent.log 2>&1") | Set-Content C:\e2e2\agent.cmd -Encoding ascii
+          @("@echo off", "set USERNAME=e2euser2", "set USERPROFILE=C:\Users\e2euser2", "set HOMEPATH=\Users\e2euser2", "set APPDATA=C:\Users\e2euser2\AppData\Roaming", "set LOCALAPPDATA=C:\Users\e2euser2\AppData\Local", "set TEMP=C:\Users\e2euser2\AppData\Local\Temp", "set TMP=C:\Users\e2euser2\AppData\Local\Temp", "mkdir C:\Users\e2euser2\AppData\Local\Temp 2>nul", "`"$node`" C:\e2e2\probe\h7agent.mjs C:\e2e2 > C:\e2e2\agent.log 2>&1") | Set-Content C:\e2e2\agent.cmd -Encoding ascii
           $agent = Start-AsNamed 'e2euser2' 'C:\e2e2\agent.cmd' 'C:\e2e2'
           Start-Sleep -Seconds 6
           Write-Host "agent started, exited: $($agent.HasExited)"; Get-Content C:\e2e2\agent.log -ErrorAction SilentlyContinue
           # common lines for the e2euser batch files
-          $common = @("@echo off", "set BRIDGE=C:\e2e\bridge.mjs", "set CLIENT_BUNDLE=C:\e2e\client.bundle.mjs", "set RUNNER_TEMP=C:\e2e\tmp-std", "set PROBE_SIGDIR=C:\e2e\sig", "set PROBE_NOPROXY=1", "set PROBE_TURN_MS=100000", "set PROBE_SKIP_SETUP=1", "set PIN_SHA_FILE=C:\e2e\out\pin-sha.txt", "set H7_AGENT_DIR=C:\e2e2", "set TEMP=C:\Users\e2euser\AppData\Local\Temp", "set TMP=C:\Users\e2euser\AppData\Local\Temp", "mkdir C:\Users\e2euser\AppData\Local\Temp 2>nul", "mkdir C:\Users\e2euser\.codex 2>nul", "mkdir C:\e2e\tmp-std 2>nul")
+          $common = @("@echo off", "set USERNAME=e2euser", "set USERPROFILE=C:\Users\e2euser", "set HOMEPATH=\Users\e2euser", "set APPDATA=C:\Users\e2euser\AppData\Roaming", "set LOCALAPPDATA=C:\Users\e2euser\AppData\Local", "set BRIDGE=C:\e2e\bridge.mjs", "set CLIENT_BUNDLE=C:\e2e\client.bundle.mjs", "set RUNNER_TEMP=C:\e2e\tmp-std", "set PROBE_SIGDIR=C:\e2e\sig", "set PROBE_NOPROXY=1", "set PROBE_TURN_MS=100000", "set PROBE_SKIP_SETUP=1", "set PIN_SHA_FILE=C:\e2e\out\pin-sha.txt", "set H7_AGENT_DIR=C:\e2e2", "set TEMP=C:\Users\e2euser\AppData\Local\Temp", "set TMP=C:\Users\e2euser\AppData\Local\Temp", "mkdir C:\Users\e2euser\AppData\Local\Temp 2>nul", "mkdir C:\Users\e2euser\.codex 2>nul", "mkdir C:\e2e\tmp-std 2>nul")
           # 2. e2euser BEFORE any setup
           if ($steps -eq '' -or $steps -match 'stdbefore') {
             ($common + @("whoami > C:\e2e\out\who-before.txt", "whoami /groups >> C:\e2e\out\who-before.txt", "`"$node`" C:\e2e\probe\hack7.mjs --codex $codexjs --version $v --steps stdbefore --out C:\e2e\out\std-before > C:\e2e\out\std-before.log 2>&1")) | Set-Content C:\e2e\before.cmd -Encoding ascii
