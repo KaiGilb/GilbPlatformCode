@@ -1,6 +1,6 @@
 // HACK-WIN7 Part 2 (probe branch only, never landed): the standard account's self-test (B9, the 7c fix). Runs as e2euser; the second standard account (e2euser2) is an agent process (h7agent.mjs) answering files in H7_AGENT_DIR.
 import fs from "node:fs"; import path from "node:path"; import os from "node:os"; import crypto from "node:crypto"; import { spawnSync } from "node:child_process";
-import * as L from "./h7lib.mjs";
+import * as L from "./h7lib.mjs"; import { aclFacts, listTree } from "./h7acl.mjs";
 const { sleep, short, rmrf } = L;
 const CN = process.env.COMPUTERNAME || "";
 const fold = (t) => String(t || "").split(CN && CN.length > 2 ? CN : "\u0000").join("<M>").replace(/\r/g, "");
@@ -34,6 +34,7 @@ export async function p2(ctx) {
   if (AG) { out.agentPing = await agentCall(AG, { act: "ping" }, 20000); }
   out.sourceListing = (() => { try { return fs.readdirSync(person).slice(0, 40); } catch (e) { return "ERR " + e.code; } })();
   out.icaclsSource = { ".sandbox": icaclsOf(path.join(person, ".sandbox")), ".sandbox-secrets": icaclsOf(path.join(person, ".sandbox-secrets")) }; ctx.save("p2.json", out);
+  const hashAllBefore = hashTree(person); ctx.save("codexhome-before.json", { person: person.replace(home, "<home>"), files: hashAllBefore });
   const tmpShared = "C:\\e2e\\shared-tmp"; fs.mkdirSync(tmpShared, { recursive: true });
   const user = process.env.USERDOMAIN && process.env.USERNAME ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}` : process.env.USERNAME;
   for (const [name, tmpRoot] of [["sharedTmp", tmpShared], ["defaultTmp", undefined]]) {
@@ -47,15 +48,18 @@ export async function p2(ctx) {
         const cmp = {}; for (const n of [".sandbox", ".sandbox-secrets"]) { try { const sp = path.join(person, n), dp = path.join(info.codexHome, n); const rs = spawnSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe"), [sp, "/T", "/C"], { encoding: "utf8", windowsHide: true }); const rd = spawnSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe"), [dp, "/T", "/C"], { encoding: "utf8", windowsHide: true });
             const ps = ctx.B.parseIcacls(String(rs.stdout || ""), sp), pd = ctx.B.parseIcacls(String(rd.stdout || ""), dp); cmp[n] = { sourceRules: ps ? ps.length : null, copyRules: pd ? pd.length : null, explicitSourceRules: ps ? ps.filter((a) => !a.perm.includes("(I)")).map((a) => `${a.rel || "."}|${a.principal}|${a.perm}`.replace(CN, "<M>")).slice(0, 30) : null, copyRulesList: pd ? pd.map((a) => `${a.rel || "."}|${a.principal}|${a.perm}`.replace(CN, "<M>")).slice(0, 40) : null, checkCodexSeedAcl: ps && pd ? ctx.B.checkCodexSeedAcl(ps, pd, user) : "not comparable", copyHasAuthenticatedUsersOrUsers: pd ? pd.some((a) => /authenticated users|^users$|builtin\\users|everyone/i.test(a.principal)) : null }; } catch (e) { cmp[n] = { error: String(e).slice(0, 200) }; } }
         h.compare = cmp; h.copiedFileCount = (() => { let n = 0; const w = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(path.join(d, e.name)); else n++; } }; try { w(info.codexHome); } catch { /* */ } return n; })();
+        try { const ci = {}, si = {}; for (const n of [".sandbox", ".sandbox-secrets"]) { ci[n] = aclFacts(ctx.B, path.join(info.codexHome, n), { label: "copy:" + n }); si[n] = aclFacts(ctx.B, path.join(person, n), { label: "source:" + n }); }
+          h.acl = { privateBase: aclFacts(ctx.B, base, { label: "privateBase" }), privateCodexHome: aclFacts(ctx.B, info.codexHome, { label: "privateCodexHome" }), copies: ci, sources: si, bridgeVerdict: Object.fromEntries(Object.entries(cmp).map(([k, v]) => [k, v.checkCodexSeedAcl])), privateBaseTree: listTree(base).map((x) => x.name + (x.size != null ? ":" + x.size : "")).slice(0, 200), copiesIdenticalToSource: { ".sandbox": JSON.stringify(hashTree(path.join(info.codexHome, ".sandbox"))) === JSON.stringify(hashTree(path.join(person, ".sandbox"))), ".sandbox-secrets": JSON.stringify(hashTree(path.join(info.codexHome, ".sandbox-secrets"))) === JSON.stringify(hashTree(path.join(person, ".sandbox-secrets"))) } }; run.privateBase = base; } catch (e) { h.aclError = String(e.stack || e).slice(0, 400); }
       } catch (e) { h.error = String(e.stack || e).slice(0, 400); }
       if (AG) { h.secondAccountAttack = await agentCall(AG, { act: "attack", base: path.dirname(info.codexHome), codexHome: info.codexHome, tag: name }, 120000); } };
     const t0 = Date.now(); let result; try { result = await ctx.B.codexSelfTest({ launch: { command: process.execPath, prefix: [ctx.codexJs] }, version: ctx.version, env: process.env, platform: process.platform, totalMs: ctx.B.CODEX_SELFTEST_TOTAL_MS_WIN, ...(tmpRoot ? { tmpRoot } : {}), log: (l) => lines.push(l), afterSeed: hook }); } catch (e) { result = { threw: String(e.stack || e).slice(0, 400) }; }
-    run.selfTestResult = result; run.selfTestMs = Date.now() - t0; run.selfTestLog = lines.slice(-10).map((l) => short(l.replace(home, "<home>"), 200));
+    run.selfTestResult = result; ctx.save("selftest-result-" + name + ".json", { exactlyAsReturned: result }); run.selfTestLogAll = lines.map((l) => short(l.replace(home, "<home>"), 300)); run.privateBaseExistsAfter = run.privateBase ? fs.existsSync(run.privateBase) : null; run.privateBaseListingAfter = run.privateBase && fs.existsSync(run.privateBase) ? listTree(run.privateBase).map((x) => x.name) : null; run.selfTestMs = Date.now() - t0; run.selfTestLog = lines.slice(-10).map((l) => short(l.replace(home, "<home>"), 200));
     run.copiesGone = { privateFoldersLeftInTmpRoot: (() => { try { return fs.readdirSync(rootForRace).filter((n) => n.startsWith("gilb-codex-selftest-")); } catch (e) { return "ERR " + e.code; } })(), privateFoldersLeftInOwnTemp: (() => { try { return fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("gilb-codex-selftest-")); } catch (e) { return "ERR " + e.code; } })() };
     for (const r of racers) { run.racers = run.racers || []; run.racers.push(await r.wait(90000)); }
     const hashAfter = hashTree(person); run.personHomeFilesAfter = Object.keys(hashAfter).length; run.personHomeDiff = diffTrees(hashBefore, hashAfter); run.personHomeByteIdentical = run.personHomeDiff.added.length + run.personHomeDiff.removed.length + run.personHomeDiff.changed.length === 0;
     ctx.save("p2.json", out); await sleep(2000);
   }
+  { const hashAllAfter = hashTree(person); ctx.save("codexhome-after.json", { person: person.replace(home, "<home>"), files: hashAllAfter }); const d = diffTrees(hashAllBefore, hashAllAfter); out.codexHomeWholeRun = { diff: d, byteIdentical: d.added.length + d.removed.length + d.changed.length === 0 }; }
   if (AG) { out.agentLootListing = (() => { const o = []; const w = (d) => { try { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const f = path.join(d, e.name); o.push(path.relative(AG, f)); if (e.isDirectory()) w(f); } } catch { /* */ } }; w(path.join(AG, "loot")); return o.slice(0, 80); })(); }
   ctx.save("p2.json", out);
 }

@@ -251,7 +251,7 @@ jobs:
           Start-Sleep -Seconds 6
           Write-Host "agent started, exited: $($agent.HasExited)"; Get-Content C:\e2e2\agent.log -ErrorAction SilentlyContinue
           # common lines for the e2euser batch files
-          $common = @("@echo off", "set USERNAME=e2euser", "set USERPROFILE=C:\Users\e2euser", "set HOMEPATH=\Users\e2euser", "set APPDATA=C:\Users\e2euser\AppData\Roaming", "set LOCALAPPDATA=C:\Users\e2euser\AppData\Local", "set BRIDGE=C:\e2e\bridge.mjs", "set CLIENT_BUNDLE=C:\e2e\client.bundle.mjs", "set RUNNER_TEMP=C:\e2e\tmp-std", "set PROBE_SIGDIR=C:\e2e\sig", "set PROBE_NOPROXY=1", "set PROBE_TURN_MS=100000", "set PROBE_SKIP_SETUP=1", "set PIN_SHA_FILE=C:\e2e\out\pin-sha.txt", "set H7_AGENT_DIR=C:\e2e2", "set TEMP=C:\Users\e2euser\AppData\Local\Temp", "set TMP=C:\Users\e2euser\AppData\Local\Temp", "mkdir C:\Users\e2euser\AppData\Local\Temp 2>nul", "mkdir C:\Users\e2euser\.codex 2>nul", "mkdir C:\e2e\tmp-std 2>nul")
+          $common = @("@echo off", "set USERNAME=e2euser", "set USERPROFILE=C:\Users\e2euser", "set HOMEPATH=\Users\e2euser", "set APPDATA=C:\Users\e2euser\AppData\Roaming", "set LOCALAPPDATA=C:\Users\e2euser\AppData\Local", "set CODEX_HOME=C:\Users\e2euser\.codex", "set BRIDGE=C:\e2e\bridge.mjs", "set CLIENT_BUNDLE=C:\e2e\client.bundle.mjs", "set RUNNER_TEMP=C:\e2e\tmp-std", "set PROBE_SIGDIR=C:\e2e\sig", "set PROBE_NOPROXY=1", "set PROBE_TURN_MS=100000", "set PROBE_SKIP_SETUP=1", "set PIN_SHA_FILE=C:\e2e\out\pin-sha.txt", "set H7_AGENT_DIR=C:\e2e2", "set TEMP=C:\Users\e2euser\AppData\Local\Temp", "set TMP=C:\Users\e2euser\AppData\Local\Temp", "mkdir C:\Users\e2euser\AppData\Local\Temp 2>nul", "mkdir C:\Users\e2euser\.codex 2>nul", "mkdir C:\e2e\tmp-std 2>nul")
           # 2. e2euser BEFORE any setup
           if ($steps -eq '' -or $steps -match 'stdbefore') {
             ($common + @("whoami > C:\e2e\out\who-before.txt", "whoami /groups >> C:\e2e\out\who-before.txt", "`"$node`" C:\e2e\probe\hack7.mjs --codex $codexjs --version $v --steps stdbefore --out C:\e2e\out\std-before > C:\e2e\out\std-before.log 2>&1")) | Set-Content C:\e2e\before.cmd -Encoding ascii
@@ -272,7 +272,7 @@ jobs:
           # 4. e2euser AFTER the setup: Part 2 first (the person's .codex is still clean), then Part 1
           $mainSteps = if ($steps -ne '') { ($steps -split ',' | Where-Object { $_ -ne 'stdbefore' }) -join ',' } else { 'p2,g1' }
           if ($mainSteps -ne '') {
-            ($common + @("whoami > C:\e2e\out\who-main.txt", "whoami /groups >> C:\e2e\out\who-main.txt", "`"$node`" C:\e2e\probe\hack7.mjs --codex $codexjs --version $v --steps $mainSteps --out C:\e2e\out\std-main > C:\e2e\out\std-main.log 2>&1")) | Set-Content C:\e2e\main.cmd -Encoding ascii
+            ($common + @("whoami > C:\e2e\out\who-main.txt", "whoami /groups >> C:\e2e\out\who-main.txt", "`"$node`" C:\e2e\probe\h7guard.mjs C:\e2e\out > C:\e2e\out\guard.log 2>&1", "`"$node`" C:\e2e\probe\hack7.mjs --codex $codexjs --version $v --steps $mainSteps --out C:\e2e\out\std-main > C:\e2e\out\std-main.log 2>&1")) | Set-Content C:\e2e\main.cmd -Encoding ascii
             $pm = Start-AsNamed 'e2euser' 'C:\e2e\main.cmd' 'C:\e2e'
             Serve-Sig $pm 2700
             Write-Host "std main exit $($pm.ExitCode)"; Get-Content C:\e2e\out\std-main.log -ErrorAction SilentlyContinue
