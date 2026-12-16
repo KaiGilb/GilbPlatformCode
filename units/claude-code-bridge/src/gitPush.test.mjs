@@ -249,16 +249,17 @@ describe("pushChildEnv: a new environment from an allowlist", () => {
     expect(B.pushCredential({ token: CANARY, remoteUrl: url, platform: "win32" })).toBeUndefined();
   });
 
-  // Spec: Step.PushGitHub S.PushEnv — win32 keeps its old shape, byte for byte: the Basic header is the first config value and the only value that holds the token.
-  it("on win32 the token is in GIT_CONFIG_VALUE_0 only, as the Basic header of the one URL", () => {
+  // Spec: Step.WinInProcessPush — on win32 git is never given the token: no environment value holds it in any form, no config key names a header or a helper, and nothing is left of the old extraHeader shape.
+  // (This replaces "on win32 the token is in GIT_CONFIG_VALUE_0 only, as the Basic header of the one URL": the win32 push of an https remote is done in-process, src/winPush/.)
+  it("on win32 the token is in no environment value and no config key names a header or a helper", () => {
+    // Wrong reading: only the header entry is dropped, but the env still carries the token in another value, or a helper is still bound to the origin.
     const env = B.pushChildEnv({ token: CANARY, remoteUrl: url, parentEnv: { Path: "C:\\x" }, home: "C:\\s\\push\\k\\home", gitDir: "C:\\s\\pushgit-1", workTree: "C:\\w", platform: "win32", nul: "C:\\s\\empty", hooksPath: "C:\\s\\no-hooks" });
     const n = Number(env.GIT_CONFIG_COUNT);
     const pairs = Array.from({ length: n }, (_, i) => [env[`GIT_CONFIG_KEY_${i}`], env[`GIT_CONFIG_VALUE_${i}`]]);
-    expect(pairs.map((p) => p[0])).toEqual([`http.${url}.extraHeader`, "credential.helper", "core.askPass", "core.hooksPath", "http.followRedirects", "protocol.allow", "protocol.https.allow", "push.recurseSubmodules"]);
-    expect(pairs[0][1]).toBe(`Authorization: Basic ${CANARY_B64}`);
-    expect(Object.entries(env).filter(([, v]) => holdsCanary(String(v))).map(([k]) => k)).toEqual(["GIT_CONFIG_VALUE_0"]);
-    // Not even the plain token: only its base64 inside the header.
-    expect(Object.values(env).some((v) => String(v).includes(CANARY))).toBe(false);
+    expect(pairs.map((p) => p[0])).toEqual(["credential.helper", "core.askPass", "core.hooksPath", "http.followRedirects", "protocol.allow", "protocol.https.allow", "push.recurseSubmodules"]);
+    expect(Object.entries(env).filter(([, v]) => holdsCanary(String(v))).map(([k]) => k)).toEqual([]);
+    expect(Object.values(env).some((v) => /extraHeader|Authorization/i.test(String(v)))).toBe(false);
+    expect(Object.fromEntries(pairs)["credential.helper"]).toBe("");
   });
 
   // Spec: Step.PushGitHub S.PushEnv — the file protocol is allowed only when the (test-only) base is a file: URL; https stays off then.
@@ -876,7 +877,7 @@ describe("pushOnce with real git and a local bare repo as the remote", () => {
     expect(fx.remoteRef("main")).toBe(b);
   });
 
-  // Spec: Step.PushGitHub S.TokenOnlyInEnv — the canary token is in no environment value of the child on POSIX (one value on win32) and nowhere else: not argv, not a file, not the queue or the log, not a result; on success and on failure.
+  // Spec: Step.PushGitHub S.TokenOnlyInEnv — the canary token is in no environment value of the child (on any platform) and nowhere else: not argv, not a file, not the queue or the log, not a result; on success and on failure.
   it("the canary token is absent from argv, the project's .git, the bridge's files, the queue, the log and every returned string", async () => {
     const fx = fixture();
     const a = fx.commit("a.txt");
@@ -916,8 +917,8 @@ describe("pushOnce with real git and a local bare repo as the remote", () => {
     // 1. argv, working directory and program of every git that ran.
     expect(fx.calls.length).toBe(3);
     for (const c of fx.calls) expect(holdsCanary([c.bin, c.cwd, ...c.args].join("\n"))).toBe(false);
-    // 2. the environment: no value (POSIX, where the token goes through fd 3); on win32 exactly GIT_CONFIG_VALUE_0.
-    for (const c of fx.calls) expect(Object.entries(c.env).filter(([, v]) => holdsCanary(String(v))).map(([k]) => k)).toEqual(win ? ["GIT_CONFIG_VALUE_0"] : []);
+    // 2. the environment: no value on any platform (POSIX: the token goes through fd 3; win32: git is given none, the push is in-process).
+    for (const c of fx.calls) expect(Object.entries(c.env).filter(([, v]) => holdsCanary(String(v))).map(([k]) => k)).toEqual([]);
     // 2b. a file: remote asks for no login, so there is nothing for fd 3 either (the https and http remotes are covered in gitPushHttp.test.mjs).
     for (const c of fx.calls) expect(c.credential).toBeUndefined();
     // 3. every returned string.

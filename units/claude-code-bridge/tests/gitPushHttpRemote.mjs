@@ -30,8 +30,9 @@ export function gitHttpBackendMissing() {
 }
 
 /**
- * @param {{ root: string; token: string; onRequest?: (req: { method: string; url: string; authorization: string | null }) => void; override?: (req: { method: string; url: string; authorization: string | null; body: Buffer }) => undefined | "stall" | { status: number; headers?: Record<string, string>; body?: Buffer | string } }} o
+ * @param {{ root: string; token: string; onRequest?: (req: { method: string; url: string; authorization: string | null }) => void; override?: (req: { method: string; url: string; authorization: string | null; body: Buffer }) => undefined | "stall" | { status: number; headers?: Record<string, string>; body?: Buffer | string }; rewrite?: (req: { method: string; url: string; body: Buffer }) => Buffer | undefined }} o
  *   `root`: the folder that holds <owner>/<name>.git (bare repositories; `http.receivepack` is set by the test). `token`: the one the server accepts.
+ *   `rewrite`: may give another body to hand to the real CGI (a test's way to send git a damaged pack); undefined leaves the body as it is.
  *   `override`: asked first for every request; "stall" holds the request open without an answer until the server closes, an object is sent as it is, undefined lets the real path run.
  * @returns {Promise<{ url: string; seen: { method: string; url: string; authorization: string | null; status: number; bodyLength: number; contentType: string | null; contentLength: string | null; closed?: boolean }[]; setToken: (t: string) => void; close: () => Promise<void> }>}
  */
@@ -44,9 +45,10 @@ export async function startMockGitHttpRemote(o) {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
-      const body = Buffer.concat(chunks);
+      const sent = Buffer.concat(chunks);
+      const body = o.rewrite?.({ method: req.method, url: req.url, body: sent }) ?? sent;
       const authorization = typeof req.headers.authorization === "string" ? req.headers.authorization : null;
-      const row = { method: req.method, url: req.url, authorization, status: 0, bodyLength: body.length, contentType: req.headers["content-type"] ?? null, contentLength: req.headers["content-length"] ?? null };
+      const row = { method: req.method, url: req.url, authorization, status: 0, bodyLength: sent.length, contentType: req.headers["content-type"] ?? null, contentLength: req.headers["content-length"] ?? null };
       seen.push(row);
       const fake = o.override?.({ method: req.method, url: req.url, authorization, body });
       if (fake === "stall") {
