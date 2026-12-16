@@ -73,6 +73,9 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_CLAUDE = path.join(HERE, "fake-claude.mjs");
 const FAKE_CODEX = path.join(HERE, "fake-codex.mjs");
 const APP = "http://localhost:5197";
+/** S-WIN2d-9 B12: on a faked win32 the self-test asks icacls for the rules of its private folder; this stand-in answers "only the user, SYSTEM and Administrators" for every folder and records nothing. */
+const PRIVATE_ICACLS = async (_f, a) => ({ code: 0, stdout: a.length === 1 ? `${a[0]} B\\u:(OI)(CI)(F)\n  NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\n  BUILTIN\\Administrators:(OI)(CI)(F)\n\nSuccessfully processed 1 files; Failed processing 0 files\n` : "" });
+const PRIVATE_ENV = { USERNAME: "u", USERDOMAIN: "B", SystemRoot: "C:\\Windows" };
 const WIN = process.platform === "win32";
 // L4 times real PowerShell and needs a quiet machine. On CI it runs only in its own workflow step (GILB_L4_ALONE=1);
 // in "All the other test files" it is skipped. Off CI on Windows (a developer run) it always runs.
@@ -1064,7 +1067,7 @@ describe("S-WIN2d-8a M0: Windows standard accounts", () => {
 describe("S-WIN2b D: the self-test on linux and win32", () => {
   const direct = (over = {}, envOver = {}) => codexSelfTest({
     launch: { command: process.execPath, prefix: [FAKE_CODEX] }, version: "0.174.0", settleMs: 80, platform: "linux", tmpRoot: dir,
-    env: { PATH: process.env.PATH, TMPDIR: dir, ...envOver }, keepEnv: ["FAKE_CODEX_SELFTEST", "FAKE_CODEX_WIN_READINESS", "FAKE_CODEX_VERSION"], ...over,
+    env: { PATH: process.env.PATH, TMPDIR: dir, ...PRIVATE_ENV, ...envOver }, keepEnv: ["FAKE_CODEX_SELFTEST", "FAKE_CODEX_WIN_READINESS", "FAKE_CODEX_VERSION"], seedRun: PRIVATE_ICACLS, ...over,
   });
   const fresh = () => { dir = tmpDir("st"); };
 
@@ -1098,7 +1101,7 @@ describe("S-WIN2b D: the self-test on linux and win32", () => {
     fresh();
     for (const mode of ["notConfigured", "updateRequired", "error", "missing", "other"]) {
       const log = path.join(dir, `l-${mode}.log`);
-      const r = await direct({ platform: "win32", env: { PATH: process.env.PATH, TMPDIR: dir, FAKE_CODEX_WIN_READINESS: mode, FAKE_CODEX_LOG: log }, keepEnv: ["FAKE_CODEX_WIN_READINESS", "FAKE_CODEX_LOG"] });
+      const r = await direct({ platform: "win32", env: { PATH: process.env.PATH, TMPDIR: dir, ...PRIVATE_ENV, FAKE_CODEX_WIN_READINESS: mode, FAKE_CODEX_LOG: log }, keepEnv: ["FAKE_CODEX_WIN_READINESS", "FAKE_CODEX_LOG"] });
       expect(r.ok, mode).toBe(false);
       expect(r.kind, mode).toBe("unfinished");
       expect(r.reason.startsWith("winsetup:"), mode).toBe(true);
@@ -1628,7 +1631,7 @@ describe("S-WIN2d-6: the Windows self-test does not run while a sandbox process 
   /** The self-test on a faked win32 with the stand-in; `over` replaces any input. */
   const win = (d, over = {}, envOver = {}) => codexSelfTest({
     launch: ST_LAUNCH, version: "0.174.0", settleMs: 80, platform: "win32", tmpRoot: d,
-    env: { PATH: process.env.PATH, TMPDIR: d, ...envOver }, keepEnv: ["FAKE_CODEX_SELFTEST", "FAKE_CODEX_SELFTEST_LOG", "FAKE_CODEX_WIN_READINESS", "FAKE_CODEX_VERSION"], ...over,
+    env: { PATH: process.env.PATH, TMPDIR: d, ...PRIVATE_ENV, ...envOver }, keepEnv: ["FAKE_CODEX_SELFTEST", "FAKE_CODEX_SELFTEST_LOG", "FAKE_CODEX_WIN_READINESS", "FAKE_CODEX_VERSION"], seedRun: PRIVATE_ICACLS, ...over,
   });
   const cleanup = async (d) => { resetCodexSelfTestCache(); await removeTestDir(d); };
 
@@ -1714,7 +1717,7 @@ describe("S-WIN2d-6: the Windows self-test does not run while a sandbox process 
   it("e: `unfinished` is not cached: codexSelfTestFor runs the test again at the next call", async () => {
     const { codexSelfTestFor } = await import("../bridge/bridge.mjs");
     const d = tmpDir("w6e"); const logs = []; let lists = 0;
-    const input = { launch: ST_LAUNCH, version: "0.174.0", settleMs: 80, platform: "win32", tmpRoot: d, env: { PATH: process.env.PATH, TMPDIR: d }, keepEnv: [], listRun: async () => { lists++; return SOME(); }, log: (l) => logs.push(l) };
+    const input = { launch: ST_LAUNCH, version: "0.174.0", settleMs: 80, platform: "win32", tmpRoot: d, env: { PATH: process.env.PATH, TMPDIR: d, ...PRIVATE_ENV }, seedRun: PRIVATE_ICACLS, keepEnv: [], listRun: async () => { lists++; return SOME(); }, log: (l) => logs.push(l) };
     const one = await codexSelfTestFor(input);
     const two = await codexSelfTestFor(input);
     expect(one.kind).toBe("unfinished");
