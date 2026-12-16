@@ -124,7 +124,8 @@ const direct = (over = {}, envOver = {}) => {
   const tmp = over.tmpRoot ?? path.join(dir, "selftmp");
   return codexSelfTest({
     launch: { command: process.execPath, prefix: [FAKE_CODEX] }, version: "0.174.0", settleMs: 100, tmpRoot: tmp,
-    env: { PATH: process.env.PATH, TMPDIR: tmp, FAKE_CODEX_SELFTEST_LOG: stLog, ...envOver },
+    // On real Windows the self-test asks icacls whether its temp root is private (S-WIN2d-9 B12), which needs the bridge's own account name and Windows folder: the bridge's real environment has them.
+    env: { PATH: process.env.PATH, TMPDIR: tmp, FAKE_CODEX_SELFTEST_LOG: stLog, ...(process.platform === "win32" ? { USERNAME: process.env.USERNAME, USERDOMAIN: process.env.USERDOMAIN, SystemRoot: process.env.SystemRoot } : {}), ...envOver },
     keepEnv: ["FAKE_CODEX_SELFTEST", "FAKE_CODEX_SELFTEST_LOG", "FAKE_CODEX_VERSION", "FAKE_CODEX_USER_AGENT"], ...over,
   });
 };
