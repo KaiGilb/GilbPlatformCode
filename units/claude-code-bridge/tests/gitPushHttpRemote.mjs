@@ -21,17 +21,23 @@ import { execFileSync, spawn } from "node:child_process";
 
 /** True when this git has no `git http-backend` (its CGI program): the one reason the test about the http remote is skipped. */
 export function gitHttpBackendMissing() {
+  let missing = true;
   try {
     const exec = execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim();
-    return !fs.existsSync(path.join(exec, process.platform === "win32" ? "git-http-backend.exe" : "git-http-backend"));
-  } catch {
-    return true;
+    missing = !fs.existsSync(path.join(exec, process.platform === "win32" ? "git-http-backend.exe" : "git-http-backend"));
+  } catch (err) {
+    // dropped on purpose: no git at all counts as "missing"; on CI that is refused just below, with this error as the cause.
+    if (process.env.CI) throw new Error("git --exec-path failed on CI: the http-backend tests must run there.", { cause: err });
   }
+  // On CI a skip would read as green with nothing tested (Step.WinInProcessPush is proven on Windows only there): refuse instead.
+  if (missing && process.env.CI) throw new Error("git-http-backend is missing on this CI runner: the http-backend tests must run there, not skip.");
+  return missing;
 }
 
 /**
- * @param {{ root: string; token: string; onRequest?: (req: { method: string; url: string; authorization: string | null }) => void; override?: (req: { method: string; url: string; authorization: string | null; body: Buffer }) => undefined | "stall" | { status: number; headers?: Record<string, string>; body?: Buffer | string } }} o
+ * @param {{ root: string; token: string; onRequest?: (req: { method: string; url: string; authorization: string | null }) => void; override?: (req: { method: string; url: string; authorization: string | null; body: Buffer }) => undefined | "stall" | { status: number; headers?: Record<string, string>; body?: Buffer | string }; rewrite?: (req: { method: string; url: string; body: Buffer }) => Buffer | undefined }} o
  *   `root`: the folder that holds <owner>/<name>.git (bare repositories; `http.receivepack` is set by the test). `token`: the one the server accepts.
+ *   `rewrite`: may give another body to hand to the real CGI (a test's way to send git a damaged pack); undefined leaves the body as it is.
  *   `override`: asked first for every request; "stall" holds the request open without an answer until the server closes, an object is sent as it is, undefined lets the real path run.
  * @returns {Promise<{ url: string; seen: { method: string; url: string; authorization: string | null; status: number; bodyLength: number; contentType: string | null; contentLength: string | null; closed?: boolean }[]; setToken: (t: string) => void; close: () => Promise<void> }>}
  */
@@ -44,9 +50,10 @@ export async function startMockGitHttpRemote(o) {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
-      const body = Buffer.concat(chunks);
+      const sent = Buffer.concat(chunks);
+      const body = o.rewrite?.({ method: req.method, url: req.url, body: sent }) ?? sent;
       const authorization = typeof req.headers.authorization === "string" ? req.headers.authorization : null;
-      const row = { method: req.method, url: req.url, authorization, status: 0, bodyLength: body.length, contentType: req.headers["content-type"] ?? null, contentLength: req.headers["content-length"] ?? null };
+      const row = { method: req.method, url: req.url, authorization, status: 0, bodyLength: sent.length, contentType: req.headers["content-type"] ?? null, contentLength: req.headers["content-length"] ?? null };
       seen.push(row);
       const fake = o.override?.({ method: req.method, url: req.url, authorization, body });
       if (fake === "stall") {

@@ -262,13 +262,24 @@ describe("the address rule and TLS", () => {
     const e = await rejection(getAdvertisement({ baseUrl: `http://127.0.0.1:${port}/o/r.git`, authorization: AUTH, signal: AbortSignal.timeout(20000) }));
     expect([e.code, e.retry, e.message]).toEqual(["network", true, "The server could not be reached (ECONNREFUSED)."]);
   });
-  // Spec: Step.WinInProcessPush — TLS is never off: no rejectUnauthorized, and the environment switch is not read.
-  it("the source of the module never names rejectUnauthorized or NODE_TLS_REJECT_UNAUTHORIZED", () => {
-    // Wrong reading: a test-only `rejectUnauthorized: false` is left in for the loopback case.
+  // Spec: Step.WinInProcessPush — TLS is never off: rejectUnauthorized is only ever true, on the direct request and through the proxy tunnel, so NODE_TLS_REJECT_UNAUTHORIZED=0 in the bridge's environment cannot turn it off.
+  it("the source of the module sets rejectUnauthorized: true on both TLS paths and never false", () => {
+    // Wrong reading: leaving the option out is enough (Node then takes NODE_TLS_REJECT_UNAUTHORIZED from the bridge's environment).
     const dir = path.dirname(fileURLToPath(import.meta.url));
+    let trues = 0;
     for (const f of fs.readdirSync(dir).filter((n) => n.endsWith(".ts"))) {
       const text = fs.readFileSync(path.join(dir, f), "utf8");
-      expect(text, f).not.toMatch(/rejectUnauthorized|NODE_TLS_REJECT_UNAUTHORIZED|checkServerIdentity/);
+      expect(text, f).not.toMatch(/rejectUnauthorized:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*[=!]|checkServerIdentity/);
+      trues += (text.match(/rejectUnauthorized: true/g) ?? []).length;
+    }
+    expect(trues).toBe(2);
+  });
+  // Spec: Step.WinInProcessPush — the token goes to github.com only: the module pins the host itself, not only its caller.
+  it("an https address on any host but github.com is refused before any request", async () => {
+    // Wrong reading: any https host is fine because pushRemoteUrl already pins github.com.
+    for (const baseUrl of ["https://example.com/o/r.git", "https://github.com.example.com/o/r.git", "https://api.github.com/o/r.git"]) {
+      const e = await rejection(getAdvertisement({ baseUrl, authorization: AUTH, signal: AbortSignal.timeout(20000) }));
+      expect([e.code, e.retry, e.message], baseUrl).toEqual(["unknown", false, "The push address is not on github.com, so nothing was pushed."]);
     }
   });
 });

@@ -16,9 +16,12 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import crypto from "node:crypto";
+import os from "node:os";
 // A namespace import: a helper that does not exist yet is then a failing test, not a failed import of the whole file.
 import * as B from "../bridge/bridge.mjs";
-import { APP, ev, startGitBridge, writes } from "./gitTestKit.mjs";
+import { APP, ev, plainGit, startGitBridge, writes } from "./gitTestKit.mjs";
+import { startMockGitHttpRemote } from "../tests/gitPushHttpRemote.mjs";
+import { removeTestDir } from "./testTeardown.mjs";
 
 vi.setConfig({ testTimeout: 60000, hookTimeout: 30000 });
 
@@ -34,18 +37,36 @@ const iso = (ms) => new Date(ms).toISOString();
 let g;
 let clock;
 let logs;
+let remote;
 afterEach(async () => {
   vi.useRealTimers();
   await g?.close();
   g = undefined;
+  await remote?.mock.close().catch(() => {});
+  if (remote) await removeTestDir(remote.root).catch(() => {});
+  remote = undefined;
 });
+
+/**
+ * A bare repository octo/demo.git behind tests/gitPushHttpRemote.mjs (git http-backend on 127.0.0.1, which takes only this file's TOKEN). On win32 the push of an http(s) remote is done
+ * in-process (src/winPush/) and `push.run` is never called, so a test that needs a push to land there gives the bridge this remote through `push.remoteHttpBase`.
+ */
+async function startRemote() {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "push-wire-")));
+  const bare = path.join(root, "octo", "demo.git");
+  fs.mkdirSync(path.dirname(bare), { recursive: true });
+  plainGit(root, ["init", "-q", "--bare", "-b", "main", bare]);
+  plainGit(bare, ["config", "http.receivepack", "true"]);
+  remote = { root, bare, mock: await startMockGitHttpRemote({ root, token: TOKEN }) };
+}
 
 /**
  * A paired bridge with one project ("app"), a state folder, the test's clock and its log lines kept.
  * `ticking`: for a test that runs a code turn. The clock then starts at NOON and moves with real time, because a turn waits on the bridge's clock in places
  * (a clock that stands still could make such a wait endless on a system this test was not run on). The other tests keep a clock that only the test moves.
+ * `remoteHttp`: the bridge's pushes go to `remote` (see startRemote) over http instead of the stand-in; for the win32 half of a test that needs a push to land.
  */
-async function start({ ticking = false } = {}) {
+async function start({ ticking = false, remoteHttp = false } = {}) {
   const t0 = Date.now();
   clock = ticking ? { get t() { return NOON + (Date.now() - t0); } } : { t: NOON };
   logs = [];
@@ -58,7 +79,7 @@ async function start({ ticking = false } = {}) {
     pushCalls.push(c);
     return { code: 0, stdout: `*\t${c.args.at(-1)}\t[new branch]\nDone\n`, stderr: "", timedOut: false };
   };
-  g = await startGitBridge({ bridgeOpts: { now: () => clock.t, log: (line) => logs.push(line), push: { run }, ...noProcs } });
+  g = await startGitBridge({ bridgeOpts: { now: () => clock.t, log: (line) => logs.push(line), push: { run, ...(remoteHttp ? { remoteHttpBase: remote.mock.url } : {}) }, ...noProcs } });
   g.pushCalls = pushCalls;
   g.answers = [];
   /** One request, with every answer written down (status, headers, body text) for the canary search. */
@@ -535,15 +556,23 @@ describe("GET /v1/git/push/status", () => {
   // Spec: F.Push.AfterCommit (Step.PushGitHub, PR4b-2 E.6, F) — with a link and a held token a save says pushed: "pushing" and the commit goes to the push (here: the stand-in git);
   // the hello says the bridge pushes. The status' head is the commit the bridge's own save wrote, and after the push it equals pushedHead.
   it("a save in a linked project with a token says pushing, and the saved commit is the one pushed; the hello says push: true", async () => {
-    await start({ ticking: true });
+    if (win) await startRemote();
+    await start({ ticking: true, remoteHttp: win });
     expect((await g.postToken()).status).toBe(204);
     const r = await g.turn([writes([{ p: "a.txt", c: "a" }]), "Wrote a"]);
     const saved = ev(r, "git_saved");
     expect(saved).toHaveLength(1);
     expect(saved[0]).toMatchObject({ commit: expect.stringMatching(/^[0-9a-f]{40}$/), pushed: "pushing" });
     await vi.waitFor(async () => expect((await g.status()).json.state).toBe("pushed"), { timeout: 20000, interval: 50 });
-    expect(g.pushCalls).toHaveLength(1);
-    expect(g.pushCalls[0].args.at(-1)).toBe(`${saved[0].commit}:refs/heads/main`);
+    if (win) {
+      // Spec: Step.WinInProcessPush — on win32 the saved commit is pushed in-process: no `git push` runs, and the commit is on the remote's main.
+      // Wrong reading: a commit left "queued" by a push that went nowhere would also stop the stand-in from being called; the remote's main is what shows it landed.
+      expect(g.pushCalls).toHaveLength(0);
+      expect(plainGit(remote.bare, ["rev-parse", "refs/heads/main"]).trim()).toBe(saved[0].commit);
+    } else {
+      expect(g.pushCalls).toHaveLength(1);
+      expect(g.pushCalls[0].args.at(-1)).toBe(`${saved[0].commit}:refs/heads/main`);
+    }
     const s = (await g.status()).json;
     expect(s).toMatchObject({ state: "pushed", link: { repoId: 4242, fullName: "octo/demo" }, tokenHeld: true, needsToken: false, head: saved[0].commit, pushedHead: saved[0].commit, pushedRef: "refs/heads/main", error: null });
     const hello = await g.req("GET", "/v1/hello");
