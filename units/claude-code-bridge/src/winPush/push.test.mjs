@@ -3,7 +3,9 @@
 // LOOPBACK only; it still passes with the network off. `platform: "win32"` is NAMED to pushOnce (the module takes the platform as a parameter), so the in-process path runs on every system;
 // on Windows CI it is also the real platform. What the wrapper does besides git's own answers (a stall, 401) is a GUESS of GitHub, not measured on GitHub (Rule_Code_testing.RuleTestFakePlatform).
 // The token is a made-up string (tests/winPushFixture.mjs); every spawn is spied (the runner of pushOnce and the spawn of pack-objects).
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+// A harness wait, not a Value: these tests run real git and git http-backend (many processes each), as the other real-process files of this unit do (closeGitSave, bgLong). At machine load 45 the 5 s default cut tests that pass alone; a real hang still fails.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 import fs from "node:fs";
 import path from "node:path";
 import * as B from "../../bridge/bridge.mjs";

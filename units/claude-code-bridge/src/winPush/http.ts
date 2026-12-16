@@ -47,6 +47,8 @@ function parseBase(baseUrl: string): URL {
   if (!u || (u.protocol !== "https:" && !loopback) || u.username !== "" || u.password !== "" || u.search !== "" || u.hash !== "") {
     throw new WinPushFail("unknown", false, "The push address is not an https address, so nothing was pushed.");
   }
+  // The token is only ever for GitHub: this module pins the host itself, so a wrong URL from a caller can never carry it elsewhere (security review M2, 2026-12-15).
+  if (u.protocol === "https:" && u.hostname !== "github.com") throw new WinPushFail("unknown", false, "The push address is not on github.com, so nothing was pushed.");
   return u;
 }
 
@@ -96,8 +98,9 @@ async function send(ctx: HttpCtx, o: Send): Promise<{ contentType: string | unde
       reject(errorFail(e, ctx.signal));
     };
     // `createConnection` hands the request the tunnel (wrapped in TLS for https); without a proxy a fresh agent opens the socket.
-    const connection = tunnel ? { createConnection: () => (url.protocol === "https:" ? tls.connect({ socket: tunnel, servername: host }) : tunnel) } : { agent: false as const };
-    const req = (url.protocol === "https:" ? https : http).request({ method: o.method, hostname: host, port, path: url.pathname + url.search, headers, signal: ctx.signal, ...connection });
+    const connection = tunnel ? { createConnection: () => (url.protocol === "https:" ? tls.connect({ socket: tunnel, servername: host, rejectUnauthorized: true }) : tunnel) } : { agent: false as const };
+    // rejectUnauthorized is set to true on purpose: left out, Node's TLS environment switch (set to 0 in the bridge's own environment) would turn certificate checks off (security review M1, 2026-12-15).
+    const req = (url.protocol === "https:" ? https : http).request({ method: o.method, hostname: host, port, path: url.pathname + url.search, headers, signal: ctx.signal, ...(url.protocol === "https:" ? { rejectUnauthorized: true } : {}), ...connection });
     // `on`, not `once`: a request ended by our own destroy may still report an error, and that must not reach the process as unhandled.
     req.on("error", fail);
     req.once("response", (res) => {
