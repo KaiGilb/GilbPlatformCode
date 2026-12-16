@@ -35,6 +35,11 @@ export interface WaveSpeedDeps {
   output: typeof fetch;
   /** The output hosts (host or host:port); an output address on any other host is refused before a fetch. */
   outputHosts: string[];
+  /**
+   * The hosts an input picture (`images`) may be named on (host or host:port). None listed means no `images` are
+   * sent: a request with `images` is refused before any send. No host is built in; the host app names them.
+   */
+  imageHosts?: readonly string[];
   /** The wait between polls. Default: a real timer. */
   sleep?: (ms: number) => Promise<void>;
   /** The clock in ms. Default Date.now. */
@@ -51,7 +56,18 @@ export interface WaveSpeedDeps {
  * One request. `seed` is sent only when present (an integer; -1 means random to the service). `outputFormat` is sent
  * as `output_format` only when present; the service's own default is jpeg.
  */
-export interface PictureRequest { modelId: string; prompt: string; size: string; seed?: number; outputFormat?: "png" | "jpeg" | "webp" }
+export interface PictureRequest {
+  modelId: string; prompt: string; size: string; seed?: number; outputFormat?: "png" | "jpeg" | "webp";
+  /** Edit models (openai/gpt-image-1.5/edit): the pictures to edit from (the style-lock plates), https URLs on a listed image host. Sent as `images`. */
+  images?: string[];
+  /** Edit models: low | medium | high. Sent as `quality`; on an openai/gpt-image* model the default is "medium" when not set. */
+  quality?: PictureQuality;
+  /** Edit models: low | high. Sent as `input_fidelity`. */
+  inputFidelity?: "low" | "high";
+  /** Edit models: "transparent". Sent as `background`. */
+  background?: "transparent";
+}
+export type PictureQuality = "low" | "medium" | "high";
 
 export type PictureResult =
   | { outcome: "Made"; bytes: Uint8Array; contentType: PictureType; predictionId: string }
@@ -103,6 +119,14 @@ const SIZE = /^[0-9A-Za-z*x:._-]{1,20}$/;
 const PREDICTION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const TERMINAL_FAILURES = new Set(["failed", "cancelled", "timeout", "deleted"]);
 const FORMATS = new Set(["png", "jpeg", "webp"]);
+const QUALITIES = new Set(["low", "medium", "high"]);
+const FIDELITIES = new Set(["low", "high"]);
+/** The most input pictures one request names, and the longest one address. */
+const IMAGES_MAX = 16;
+const IMAGE_URL_CHARS = 2048;
+/** The quality an openai/gpt-image* model is asked for when the request names none (Kai, 2026-12-16: medium). */
+export const DEFAULT_EDIT_QUALITY: PictureQuality = "medium";
+const qualityOf = (req: PictureRequest): PictureQuality | undefined => req.quality ?? (req.modelId.startsWith("openai/gpt-image") ? DEFAULT_EDIT_QUALITY : undefined);
 
 const asRec = (v: unknown): Record<string, unknown> | null => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
 
@@ -110,13 +134,30 @@ const asRec = (v: unknown): Record<string, unknown> | null => (typeof v === "obj
  * Why a request cannot be sent (so a caller can refuse it BEFORE it counts the picture), or null when it can.
  *
  * @param req the request
+ * @param imageHosts the hosts `images` may be named on; none means any `images` are refused
  */
-export function requestProblem(req: PictureRequest): string | null {
+export function requestProblem(req: PictureRequest, imageHosts?: readonly string[]): string | null {
   if (typeof req.modelId !== "string" || !MODEL_ID.test(req.modelId) || req.modelId.length > 120) return "the model id is not one the client sends";
   if (typeof req.prompt !== "string" || !req.prompt.trim() || req.prompt.length > PICTURE_PROMPT_CHARS) return `the prompt is empty or longer than ${PICTURE_PROMPT_CHARS} characters`;
   if (typeof req.size !== "string" || !SIZE.test(req.size)) return "the size is not one the client sends";
   if (req.seed !== undefined && !(Number.isSafeInteger(req.seed) && req.seed >= 0 && req.seed <= 0x7fffffff)) return "the seed is not a whole number from 0 to 2147483647";
   if (req.outputFormat !== undefined && !FORMATS.has(req.outputFormat)) return "the output format is not png, jpeg or webp";
+  if (req.quality !== undefined && !QUALITIES.has(req.quality)) return "the quality is not low, medium or high";
+  if (req.inputFidelity !== undefined && !FIDELITIES.has(req.inputFidelity)) return "the input fidelity is not low or high";
+  if (req.background !== undefined && req.background !== "transparent") return "the background is not transparent";
+  if (req.images !== undefined) {
+    if (!Array.isArray(req.images) || req.images.length < 1 || req.images.length > IMAGES_MAX) return `images is not a list of 1 to ${IMAGES_MAX} addresses`;
+    const allowed = new Set((imageHosts ?? []).map(hostKey).filter((k): k is string => k !== null));
+    if (!allowed.size) return "images were given but no image host is listed";
+    for (const raw of req.images) {
+      // Never echo the address: it is the caller's, and may carry a token.
+      if (typeof raw !== "string" || !raw || raw.length > IMAGE_URL_CHARS) return "an image address is not an address";
+      let u: URL;
+      try { u = new URL(raw); } catch { return "an image address is not an address"; }
+      if (u.protocol !== "https:" || u.username || u.password) return "an image address is not a plain https address";
+      if (!allowed.has(hostKey(u.host) ?? "")) return "an image address is on a host that is not listed";
+    }
+  }
   return null;
 }
 
@@ -160,7 +201,7 @@ export async function makeWaveSpeedPicture(deps: WaveSpeedDeps, req: PictureRequ
   const failed = (reason: string, cause: PictureFailureCause, predictionId?: string): PictureResult => ({ outcome: "Failed", reason: safe(reason), cause, ...(predictionId ? { predictionId } : {}) });
   const unknown = (reason: string, cause: PictureFailureCause, predictionId?: string): PictureResult => ({ outcome: "Unknown", reason: safe(reason), cause, ...(predictionId ? { predictionId } : {}) });
 
-  const problem = requestProblem(req);
+  const problem = requestProblem(req, deps.imageHosts);
   if (problem) return failed(`${problem}; nothing was sent`, "bad-request");
 
   const started = now();
@@ -190,6 +231,10 @@ export async function makeWaveSpeedPicture(deps: WaveSpeedDeps, req: PictureRequ
         prompt: req.prompt, size: req.size,
         ...(req.seed !== undefined ? { seed: req.seed } : {}),
         ...(req.outputFormat !== undefined ? { output_format: req.outputFormat } : {}),
+        ...(req.images !== undefined ? { images: req.images } : {}),
+        ...(qualityOf(req) !== undefined ? { quality: qualityOf(req) } : {}),
+        ...(req.inputFidelity !== undefined ? { input_fidelity: req.inputFidelity } : {}),
+        ...(req.background !== undefined ? { background: req.background } : {}),
         enable_sync_mode: true,
       }),
       signal: AbortSignal.timeout(waitMs),

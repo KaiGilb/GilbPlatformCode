@@ -188,3 +188,29 @@ describe("the redactor: hex and split forms of the key (QA R5 lead)", () => {
     expect(redactSecrets("a cream lamp on a small round base", [KEY])).toBe("a cream lamp on a small round base");
   });
 });
+
+describe("0.2.0: images through the whole flow (PICTURE_IMAGE_HOSTS)", () => {
+  const EDIT = "openai/gpt-image-1.5/edit";
+  const env = { ...ENV, PICTURE_PRICES: JSON.stringify({ [EDIT]: { amount: "0.10", currency: "USD" } }), PICTURE_IMAGE_HOSTS: "veda.gilb.com" };
+  const ask = { modelId: EDIT, prompt: "a lamp", size: "1024*1024", images: ["https://veda.gilb.com/base/files/chair"], background: "transparent" as const, outputFormat: "png" as const };
+
+  test("listed image host: ONE POST with images and the default medium quality", async () => {
+    const svc = service({});
+    const { h } = host();
+    const r = await makePicture({ host: h, env, fetch: svc.inner, sleep: async () => {}, clock: () => 0 }, ask);
+    expect(r).toMatchObject({ outcome: "Made" });
+    const posts = svc.seen.filter((s) => s.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(JSON.parse(posts[0]!.body!)).toMatchObject({ images: ask.images, quality: "medium", background: "transparent" });
+  });
+
+  test("no PICTURE_IMAGE_HOSTS: BadInput before the gate, the attempt and any call", async () => {
+    const svc = service({});
+    const { h, steps } = host();
+    const { PICTURE_IMAGE_HOSTS: _x, ...noHosts } = env;
+    const r = await makePicture({ host: h, env: noHosts, fetch: svc.inner }, ask);
+    expect(r).toMatchObject({ failure: "BadInput" });
+    expect(steps).toEqual([]);
+    expect(svc.seen).toHaveLength(0);
+  });
+});

@@ -384,3 +384,122 @@ describe("the api fetch keeps checkProviderUrl's path rules (lifted from Social 
     expect(calls).toHaveLength(1);
   });
 });
+
+// 0.2.0: the edit model openai/gpt-image-1.5/edit (style-lock plates in, a transparent picture out).
+describe("0.2.0: openai/gpt-image-1.5/edit request fields", () => {
+  const EDIT = "openai/gpt-image-1.5/edit";
+  const IMG_HOST = "veda.gilb.com";
+  const PLATES = [`https://${IMG_HOST}/base/files/chair`, `https://${IMG_HOST}/base/files/cup`, `https://${IMG_HOST}/base/files/lamp`];
+  const FAKE_KEY = "wsk_test_FAKE123";
+  const edit = { modelId: EDIT, prompt: "a lamp", size: "1024*1024", images: PLATES, quality: "medium" as const, inputFidelity: "high" as const, background: "transparent" as const, outputFormat: "png" as const };
+  const withHosts = (svc: ReturnType<typeof service>, over: Parameters<typeof wsDeps>[1] = {}) => wsDeps(svc, { imageHosts: [IMG_HOST], ...over });
+  const bodyOf = (svc: ReturnType<typeof service>) => JSON.parse(posts(svc)[0]!.body!) as Record<string, unknown>;
+
+  test("a. the body carries images, quality, input_fidelity, background and output_format when set; the edit endpoint is used", async () => {
+    const svc = service({});
+    const r = await makeWaveSpeedPicture(withHosts(svc).deps, edit);
+    expect(r.outcome).toBe("Made");
+    expect(posts(svc)[0]!.url).toBe(`${BASE}/api/v3/openai/gpt-image-1.5/edit`);
+    expect(bodyOf(svc)).toEqual({
+      prompt: "a lamp", size: "1024*1024", images: PLATES, quality: "medium", input_fidelity: "high",
+      background: "transparent", output_format: "png", enable_sync_mode: true,
+    });
+  });
+
+  test("a. quality defaults to medium on the edit model when not set", async () => {
+    const svc = service({});
+    const { quality: _q, ...noQuality } = edit;
+    await makeWaveSpeedPicture(withHosts(svc).deps, noQuality);
+    expect(bodyOf(svc)["quality"]).toBe("medium");
+  });
+
+  test("a. the body omits those fields when not set (the flux body is unchanged)", async () => {
+    const svc = service({});
+    await makeWaveSpeedPicture(wsDeps(svc).deps, REQ);
+    expect(posts(svc)[0]!.body).toBe(JSON.stringify({ prompt: REQ.prompt, size: REQ.size, enable_sync_mode: true }));
+    const k = Object.keys(bodyOf(svc));
+    for (const f of ["images", "quality", "input_fidelity", "background", "output_format"]) expect(k).not.toContain(f);
+  });
+
+  test.each([
+    ["http", ["http://veda.gilb.com/base/files/a"]],
+    ["a host not allowed", [`https://evil.example.com/a.png`]],
+    ["one good and one bad", [PLATES[0]!, "https://evil.example.com/b.png"]],
+    ["user info", ["https://u:p@veda.gilb.com/a"]],
+    ["not an address", ["veda.gilb.com/a"]],
+    ["an empty list", []],
+    ["a list that is not strings", [42 as unknown as string]],
+  ])("b. an image URL that is %s is refused before any send", async (_n, images) => {
+    const svc = service({});
+    const r = await makeWaveSpeedPicture(withHosts(svc).deps, { ...edit, images });
+    expect(r).toMatchObject({ outcome: "Failed", cause: "bad-request" });
+    expect(svc.seen).toHaveLength(0);
+  });
+
+  test("b. images with NO imageHosts configured are refused before any send", async () => {
+    const svc = service({});
+    const r = await makeWaveSpeedPicture(wsDeps(svc).deps, edit);
+    expect(r).toMatchObject({ outcome: "Failed", cause: "bad-request" });
+    expect(svc.seen).toHaveLength(0);
+  });
+
+  test.each(["ultra", "HIGH", "", 3 as unknown as string])("c. quality %j is refused before any send", async (quality) => {
+    const svc = service({});
+    const r = await makeWaveSpeedPicture(withHosts(svc).deps, { ...edit, quality: quality as "low" });
+    expect(r).toMatchObject({ outcome: "Failed", cause: "bad-request" });
+    expect(svc.seen).toHaveLength(0);
+  });
+
+  test.each([["low"], ["medium"], ["high"]] as const)("c. quality %s is sent", async (quality) => {
+    const svc = service({});
+    await makeWaveSpeedPicture(withHosts(svc).deps, { ...edit, quality });
+    expect(bodyOf(svc)["quality"]).toBe(quality);
+  });
+
+  test("c. input_fidelity and background outside their lists are refused before any send", async () => {
+    for (const bad of [{ inputFidelity: "medium" }, { background: "white" }]) {
+      const svc = service({});
+      const r = await makeWaveSpeedPicture(withHosts(svc).deps, { ...edit, ...bad } as never);
+      expect(r).toMatchObject({ outcome: "Failed", cause: "bad-request" });
+      expect(svc.seen).toHaveLength(0);
+    }
+  });
+
+  test("d. the submit is sent exactly once even when polling retries", async () => {
+    const svc = service({ submit: () => processing("e1"), poll: (n) => (n <= 2 ? new Response("{}", { status: 503 }) : n === 3 ? withStatus("processing", "e1") : completed("e1")) });
+    const r = await makeWaveSpeedPicture(withHosts(svc).deps, edit);
+    expect(r).toMatchObject({ outcome: "Made", predictionId: "e1" });
+    expect(posts(svc)).toHaveLength(1);
+    expect(gets(svc).length).toBeGreaterThan(1);
+  });
+
+  test("d. a 5xx on the submit is not repeated either", async () => {
+    const svc = service({ submit: () => new Response("{}", { status: 503 }) });
+    const r = await makeWaveSpeedPicture(withHosts(svc).deps, edit);
+    expect(r.outcome).toBe("Unknown");
+    expect(posts(svc)).toHaveLength(1);
+  });
+
+  test("e. no reason, log or error carries the key, on the edit path (a service that echoes it, an image URL refusal, a failed end)", async () => {
+    const logs: string[] = [];
+    const cases: Array<[ReturnType<typeof service>, Partial<typeof edit>]> = [
+      [service({ submit: () => withStatus("failed", "e2", `bad key ${FAKE_KEY}`) }), {}],
+      [service({ submit: () => new Response(`oops ${FAKE_KEY}`, { status: 500 }) }), {}],
+      [service({ submit: () => completed("e3", [`https://evil.example.com/${FAKE_KEY}.png`]) }), {}],
+      [service({ submit: () => { throw new Error(`socket closed for Bearer ${FAKE_KEY}`); } }), {}],
+      [service({}), { images: [`https://evil.example.com/${FAKE_KEY}.png`] }],
+    ];
+    for (const [svc, over] of cases) {
+      const r = await makeWaveSpeedPicture(withHosts(svc, { apiKey: FAKE_KEY, log: (l) => logs.push(l) }).deps, { ...edit, ...over });
+      expect(JSON.stringify(r)).not.toContain(FAKE_KEY);
+    }
+    expect(logs.join("\n")).not.toContain(FAKE_KEY);
+  });
+
+  test("the output host of the edit model is held to the configured outputHosts (no host is built in)", async () => {
+    const svc = service({ submit: () => completed("e4", ["https://elsewhere.example.com/e4.png"]) });
+    const r = await makeWaveSpeedPicture(withHosts(svc).deps, edit);
+    expect(r).toMatchObject({ outcome: "Failed", cause: "output" });
+    expect(svc.counts.output).toBe(0);
+  });
+});

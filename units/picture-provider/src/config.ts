@@ -7,7 +7,7 @@ import { MIN_SECRET_LENGTH } from "./redact.js";
 import { PROVIDER_HOSTS } from "./egress.js";
 
 /** The configuration as the host app holds it, by the names Social's worker uses. */
-export interface PictureEnv { WAVESPEED_API_BASE?: string; WAVESPEED_API_KEY?: string; PICTURE_OUTPUT_HOSTS?: string; PICTURE_PRICES?: string }
+export interface PictureEnv { WAVESPEED_API_BASE?: string; WAVESPEED_API_KEY?: string; PICTURE_OUTPUT_HOSTS?: string; PICTURE_PRICES?: string; PICTURE_IMAGE_HOSTS?: string }
 
 /** The listed price of one picture on one model: a decimal string and an ISO 4217 code. */
 export interface PicturePrice { amount: string; currency: string }
@@ -80,7 +80,7 @@ export function priceOf(raw: string | undefined, modelId: string): PicturePrice 
 }
 
 export type PictureConfig =
-  | { on: true; apiBase: string; apiKey: string; outputHosts: string[]; price: PicturePrice }
+  | { on: true; apiBase: string; apiKey: string; outputHosts: string[]; imageHosts: string[]; price: PicturePrice }
   | { on: false; why: string };
 
 /**
@@ -99,5 +99,5 @@ export function pictureConfig(env: PictureEnv, modelId: string): PictureConfig {
   if (!hosts.length) return { on: false, why: "PICTURE_OUTPUT_HOSTS names no host a picture may be fetched from: pictures are off" };
   const price = priceOf(env.PICTURE_PRICES, modelId);
   if (!price) return { on: false, why: "PICTURE_PRICES has no valid price for this model: no price, no call" };
-  return { on: true, apiBase, apiKey: env.WAVESPEED_API_KEY as string, outputHosts: hosts, price };
+  return { on: true, apiBase, apiKey: env.WAVESPEED_API_KEY as string, outputHosts: hosts, imageHosts: parseOutputHosts(env.PICTURE_IMAGE_HOSTS).hosts, price };
 }

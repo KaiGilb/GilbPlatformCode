@@ -32,7 +32,7 @@ export interface PictureHost {
 
 export interface MakePictureDeps {
   host: PictureHost;
-  /** The configuration (WAVESPEED_API_BASE, WAVESPEED_API_KEY, PICTURE_OUTPUT_HOSTS, PICTURE_PRICES). */
+  /** The configuration (WAVESPEED_API_BASE, WAVESPEED_API_KEY, PICTURE_OUTPUT_HOSTS, PICTURE_PRICES, and for `images` PICTURE_IMAGE_HOSTS). */
   env: PictureEnv;
   /** The runtime fetch. makePicture holds it to the picture egress itself. */
   fetch: typeof fetch;
@@ -85,7 +85,7 @@ export async function makePicture(deps: MakePictureDeps, ask: PictureRequest): P
 
   // (a)
   if (!cfg.on) { say(cfg.why); return { failure: "Off", reason: cfg.why }; }
-  const bad = requestProblem(ask);
+  const bad = requestProblem(ask, cfg.imageHosts);
   if (bad) return { failure: "BadInput", reason: bad };
 
   // (b)
@@ -117,7 +117,7 @@ export async function makePicture(deps: MakePictureDeps, ask: PictureRequest): P
   let made: Awaited<ReturnType<typeof makeWaveSpeedPicture>>;
   try {
     made = await makeWaveSpeedPicture({
-      apiBase: cfg.apiBase, apiKey: cfg.apiKey, api: eg.api, output: eg.output, outputHosts: cfg.outputHosts,
+      apiBase: cfg.apiBase, apiKey: cfg.apiKey, api: eg.api, output: eg.output, outputHosts: cfg.outputHosts, imageHosts: cfg.imageHosts,
       ...(deps.sleep ? { sleep: deps.sleep } : {}), ...(deps.clock ? { now: deps.clock } : {}),
       ...(deps.waitMs !== undefined ? { waitMs: deps.waitMs } : {}),
       ...(deps.redact ? { redact: deps.redact } : {}), ...(deps.log ? { log: deps.log } : {}),

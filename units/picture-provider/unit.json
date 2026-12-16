@@ -2,7 +2,7 @@
   "schema": 1,
   "unit": "units/picture-provider",
   "package": "@kaigilb/gilbplatformcode-picture-provider",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "purpose": "One picture from a picture-making service, recorded before and after the call.",
   "source": {
     "repo": "KaiGilb/Social",
@@ -43,7 +43,8 @@
   "namedChanges": [
     "makePicture takes a host (reserve, writeAttempt, store, finish) instead of Social's month counter and vault client; the attempt's facts are the host's.",
     "The picture egress is self-contained: https, the base origin or a listed output host, no IP address, no machine name, no port but 443; the app's own rules come in through extraGuard.",
-    "The client sends output_format when asked."
+    "The client sends output_format when asked.",
+    "0.2.0: the request can carry images, quality, input_fidelity and background for openai/gpt-image-1.5/edit; images are https URLs on a host the host app lists (PICTURE_IMAGE_HOSTS / imageHosts); quality defaults to medium on openai/gpt-image* models; the flux body is unchanged."
   ],
   "newFiles": [
     "src/index.ts",
