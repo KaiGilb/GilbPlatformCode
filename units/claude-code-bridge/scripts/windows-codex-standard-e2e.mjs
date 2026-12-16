@@ -139,7 +139,30 @@ say(`person's folders, changes during the seeding (the bridge's copy): ${dSeed.j
 say(`person's folders, changes from the hold to the end (the test's own Codex and the bridge): ${dRun.join(" ; ") || "none"}`);
 check(dSeed.length === 0, "the bridge's seeding did not change the person's own .sandbox and .sandbox-secrets (names, sizes, times)");
 check(dRun.length === 0, "the rest of the test did not change the person's own .sandbox and .sandbox-secrets (names, sizes, times)");
-const left = [PRIV, os.tmpdir()].flatMap((d) => { try { return fs.readdirSync(d).filter((n) => n.startsWith("gilb-codex-selftest-")); } catch { return []; } });
+// S-WIN2d-9 B12: the same self-test again with a requested root that Authenticated Users may modify (a shared TEMP). Its private folder must go to <LOCALAPPDATA>\\gilb-codex-selftest, never into the shared root,
+// and the verdict must be the one of the private run. (Not with --other: that run holds the first test for the runner's second account.)
+const localRoot = path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "gilb-codex-selftest");
+if (!OTHER) {
+  const SHARED = path.join(PRIV, "shared-root");
+  fs.mkdirSync(SHARED, { recursive: true });
+  icacls(SHARED, "/grant", "*S-1-5-11:(OI)(CI)M");
+  check(/Authenticated Users/i.test(icacls(SHARED)), "the shared test root lets Authenticated Users modify it");
+  let sharedHeld = null;
+  const sharedLogs = [];
+  const r2 = await B.codexSelfTest({
+    launch: { command: process.execPath, prefix: [CODEX] }, version: VERSION, env, platform: "win32", tmpRoot: SHARED,
+    totalMs: 240000, log: (l) => { sharedLogs.push(l); say(`bridge log (shared root): ${l}`); },
+    afterSeed: async ({ codexHome, seeded }) => { sharedHeld = { base: path.dirname(codexHome), seeded }; }, seedRun,
+  });
+  say(`self-test result with a shared requested root: ${JSON.stringify(r2)}`);
+  check(r2.ok === result.ok && r2.kind === result.kind, "with a shared requested root the self-test ends in the same verdict as with a private one");
+  check(sharedLogs.includes("codex self-test: private folder root: local"), "the bridge chose its local root");
+  check(sharedHeld !== null && path.dirname(sharedHeld.base).toLowerCase() === localRoot.toLowerCase(), "the private test folder was made in the local root, not in the shared one");
+  check(fs.readdirSync(SHARED).filter((n) => n.startsWith("gilb-codex-selftest-")).length === 0, "no gilb-codex-selftest-* folder was made in the shared root");
+  check(!fs.readdirSync(SHARED, { recursive: true }).some((n) => /\.sandbox-secrets/.test(String(n))), ".sandbox-secrets never appears under the shared root");
+  if (!ADMIN) check(sharedHeld?.seeded === true, "a standard user's self-test with a shared requested root was still seeded (in the local root)");
+}
+const left = [PRIV, os.tmpdir(), localRoot].flatMap((d) => { try { return fs.readdirSync(d).filter((n) => n.startsWith("gilb-codex-selftest-")); } catch { return []; } });
 check(left.length === 0, `no gilb-codex-selftest-* folder is left (${left.join(", ") || "none"})`);
 check(logs.every((l) => !l.includes(os.homedir()) && !l.toLowerCase().includes(String(process.env.USERNAME ?? "?").toLowerCase() + "\\")), "the bridge log holds no path of the person");
 say(failures ? `\n${failures} check(s) FAILED` : "\nAll checks passed");

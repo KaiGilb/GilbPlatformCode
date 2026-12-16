@@ -19486,6 +19486,96 @@ export function checkCodexSeedAcl(src, dst, bridgeUser) {
             return "the copy has a rule for another account";
     return null;
 }
+/** S-WIN2d-9 B12: the icacls program of the environment's Windows folder. */
+const codexIcaclsPath = (env) => path.win32.join(envGet(env, "SystemRoot") ?? envGet(env, "windir") ?? "C:\\Windows", "System32", "icacls.exe");
+const CODEX_NOT_READ_ONLY = new Set(["F", "M", "W", "D", "DC", "WD", "AD", "WDAC", "WO", "WA", "WEA", "GA", "GW", "MA"]);
+/**
+ * S-WIN2d-9 B12: true when every rule of the folder whose account is not the bridge's user, SYSTEM, Administrators or CREATOR OWNER grants read rights only (a DENY rule grants nothing).
+ * Rights are matched as whole tokens inside the parenthesised lists; `(I)`, `(OI)`, `(CI)`, `(IO)`, `(NP)` are flags and are ignored. With `noInherited` a rule that is inherited makes it false.
+ */
+export function codexFolderPrivate(aces, bridgeUser, noInherited = false) {
+    if (!aces || aces.length === 0)
+        return false;
+    const own = new Set([aceFold(bridgeUser), "system", "administrators", "creator owner"]);
+    for (const a of aces) {
+        const groups = a.perm.match(/\(([^()]*)\)/g);
+        if (!groups)
+            return false;
+        const toks = groups.flatMap((g) => g.slice(1, -1).split(",").map((t) => t.trim().toUpperCase()));
+        if (noInherited && toks.includes("I"))
+            return false;
+        if (own.has(aceFold(a.principal)))
+            continue;
+        if (toks.includes("DENY"))
+            continue;
+        if (toks.some((t) => CODEX_NOT_READ_ONLY.has(t)))
+            return false;
+    }
+    return true;
+}
+/** S-WIN2d-9 B12: reads one folder's own rules (`icacls <dir>`, no /T) and says whether it is private ({@link codexFolderPrivate}). Any failure is false. */
+async function codexReadFolderPrivate(run, icacls, dir, user, noInherited) {
+    try {
+        const r = await run(icacls, [dir]);
+        return r.code === 0 && codexFolderPrivate(parseIcacls(r.stdout, dir), user, noInherited);
+    }
+    catch {
+        return false;
+    }
+}
+/** S-WIN2d-9 B12: closes a folder (no inheritance; the bridge's user, SYSTEM and Administrators only, the command {@link seedCodexSandboxHome} uses for the Codex home), then reads it back: private and nothing inherited. */
+async function codexCloseFolder(run, icacls, dir, user) {
+    try {
+        const lock = await run(icacls, [dir, "/inheritance:r", "/grant:r", `${user}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]);
+        if (lock.code !== 0)
+            return false;
+    }
+    catch {
+        return false;
+    }
+    return codexReadFolderPrivate(run, icacls, dir, user, true);
+}
+/**
+ * S-WIN2d-9 B12 (Windows only): where the self-test may make its private folder. The requested root when its own rules let no other account change it; else `<LOCALAPPDATA>\gilb-codex-selftest`
+ * (made if missing, never a link, closed to the bridge's user, SYSTEM and Administrators, and read back); else none: the test then runs without the set-up sandbox folders. Logs the kind only, never a path or a name.
+ */
+export async function codexSelfTestRoot(i) {
+    const log = (m) => i.log?.(`codex self-test: ${m}`);
+    const done = (kind, root) => { log(`private folder root: ${kind}`); return { kind, root }; };
+    const none = () => { log("no private folder for the set-up sandbox folders (the temp folder is shared); the test runs without them"); return done("none", null); };
+    const user = codexSeedUser(i.env);
+    if (!user)
+        return none();
+    const icacls = codexIcaclsPath(i.env);
+    const run = i.run ?? realCodexSeedRun(i.env);
+    if (await codexReadFolderPrivate(run, icacls, i.requested, user, false))
+        return done("requested", i.requested);
+    const la = envGet(i.env, "LOCALAPPDATA");
+    const prof = envGet(i.env, "USERPROFILE");
+    const localApp = la && path.isAbsolute(la) ? la : prof && path.isAbsolute(prof) ? path.join(prof, "AppData", "Local") : null;
+    if (!localApp)
+        return none();
+    const dir = path.join(localApp, "gilb-codex-selftest");
+    try {
+        let st = null;
+        try {
+            st = fs.lstatSync(dir);
+        }
+        catch {
+            st = null;
+        }
+        if (st) {
+            if (!st.isDirectory() || st.isSymbolicLink())
+                return none();
+        }
+        else
+            fs.mkdirSync(dir);
+        if (await codexCloseFolder(run, icacls, dir, user))
+            return done("local", dir);
+    }
+    catch { /* none */ }
+    return none();
+}
 /** Lists a source folder without following any link: only folders and plain files, within the limits. Null otherwise. */
 function walkCodexSeedSource(root) {
     const dirs = [""];
@@ -19551,6 +19641,21 @@ export async function seedCodexSandboxHome(i) {
     const user = codexSeedUser(i.env);
     if (!user)
         return no("the account name could not be used");
+    // S-WIN2d-9 B12: right before anything is copied, the private folder must be the one that was closed: allowed by the lock of the base, no link or junction, no other name for it, nothing in the Codex home yet.
+    if (i.allowed === false)
+        return no("the private folder could not be closed to other accounts");
+    try {
+        const sb = fs.lstatSync(i.base), sc = fs.lstatSync(i.codexHome);
+        if (!sb.isDirectory() || sb.isSymbolicLink() || !sc.isDirectory() || sc.isSymbolicLink())
+            return no("the private folder is a link or not a folder");
+        if (fs.realpathSync(i.base) !== i.base || fs.realpathSync(i.codexHome) !== path.join(i.base, "codex"))
+            return no("the private folder is not where it was made");
+        if (fs.readdirSync(i.codexHome).length !== 0)
+            return no("the private Codex folder is not empty");
+    }
+    catch {
+        return no("the private folder could not be checked");
+    }
     try {
         const st = fs.lstatSync(srcHome);
         if (!st.isDirectory() || st.isSymbolicLink())
@@ -19749,11 +19854,37 @@ export async function codexSelfTest(i) {
             if (stale() || timedOut)
                 return unfinished(timedOut ? "timed out" : "stopped");
         }
-        base = fs.realpathSync(fs.mkdtempSync(path.join(i.tmpRoot ?? os.tmpdir(), "gilb-codex-selftest-")));
+        // S-WIN2d-9 B12: on Windows the private folder is made in a root no other account can change (the requested one, else a local one; none = the test runs without seeding), and closed before any child is made.
+        let seedAllowed = win;
+        let tmpRoot = i.tmpRoot ?? os.tmpdir();
+        const seedRun = i.seedRun ?? realCodexSeedRun(i.env ?? process.env);
+        if (win) {
+            const rr = await codexSelfTestRoot({ requested: tmpRoot, env: i.env ?? process.env, run: seedRun, log: i.log });
+            if (rr.root)
+                tmpRoot = rr.root;
+            else
+                seedAllowed = false;
+        }
+        base = fs.realpathSync(fs.mkdtempSync(path.join(tmpRoot, "gilb-codex-selftest-")));
         try {
             fs.chmodSync(base, 0o700);
         }
         catch { /* Windows has no mode */ }
+        if (win && seedAllowed) {
+            const user = codexSeedUser(i.env ?? process.env);
+            let closed = false;
+            try {
+                const sb = fs.lstatSync(base);
+                closed = !!user && sb.isDirectory() && !sb.isSymbolicLink() && await codexCloseFolder(seedRun, codexIcaclsPath(i.env ?? process.env), base, user);
+            }
+            catch {
+                closed = false;
+            }
+            if (!closed) {
+                seedAllowed = false;
+                i.log?.("codex self-test: the private test folder could not be closed to other accounts; the test runs without the set-up sandbox folders");
+            }
+        }
         const home = path.join(base, "home");
         const codexHome = path.join(base, "codex");
         const project = path.join(base, "project");
@@ -19781,7 +19912,7 @@ export async function codexSelfTest(i) {
         // S-WIN2d-7c: on Windows the person's own set-up sandbox folders are copied in first (a standard user's fresh home never starts a thread without them); not copied = the test runs as before.
         let seeded = { ok: false, probeFile: null };
         if (win) {
-            seeded = await seedCodexSandboxHome({ env: i.env ?? process.env, base, codexHome, run: i.seedRun, log: i.log });
+            seeded = await seedCodexSandboxHome({ env: i.env ?? process.env, base, codexHome, allowed: seedAllowed, run: i.seedRun, log: i.log });
             if (i.afterSeed)
                 await i.afterSeed({ codexHome, seeded: seeded.ok });
             if (stale() || timedOut)

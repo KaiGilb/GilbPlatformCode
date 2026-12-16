@@ -99,6 +99,11 @@ function icaclsRunner(src, calls, opts = {}) {
     if (args.includes("/inheritance:r")) return { code: opts.lockCode ?? 0, stdout: "" };
     if (args.includes("/grant:r") || args.includes("/deny")) return { code: opts.applyCode ?? 0, stdout: "" };
     const root = args[0];
+    // S-WIN2d-9 B12: the own rules of one folder (no /T): the requested root, the local root, the closed base; private unless the test says otherwise
+    if (args.length === 1) {
+      const aces = opts.plain?.(root) ?? [`${BOX}\\e2euser:(OI)(CI)(F)`, "NT AUTHORITY\\SYSTEM:(OI)(CI)(F)", "BUILTIN\\Administrators:(OI)(CI)(F)"];
+      return { code: 0, stdout: icaclsText(root, [{ rel: "", aces }]) };
+    }
     const isSrc = root.startsWith(src);
     const walk = [];
     const visit = (rel) => { walk.push(rel); for (const n of fs.readdirSync(path.join(root, rel))) { const x = path.join(rel, n); if (fs.statSync(path.join(root, x)).isDirectory()) visit(x); else walk.push(x); } };
@@ -285,7 +290,7 @@ describe("S-WIN2d-7c: the self-test seeds on win32 only, before its own Codex st
     expect(held.home).toMatch(/^gilb-codex-selftest-/);
     expect(held.boots).toBe(0); // no process of the test's own private home yet (the readiness look runs in the person's own home and is not in this log)
     expect(bootRows(w.log).length).toBeGreaterThan(1);
-    expect(w.calls[0].args.includes("/inheritance:r")).toBe(true);
+    expect(w.calls.find((c) => c.args[0] === held.codexHome).args.includes("/inheritance:r")).toBe(true);
     expect(res.ok === true || res.kind === "unsafe").toBe(true); // the stand-in's own verdict on a faked win32 is not what is proved here
     expect(leftovers(w.t)).toEqual([]);
   });
