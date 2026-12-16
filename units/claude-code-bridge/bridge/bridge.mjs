@@ -19571,6 +19571,16 @@ export async function codexSelfTestRoot(i) {
         }
         else
             fs.mkdirSync(dir);
+        // The same read right a per-user temp folder gives the Codex sandbox group (inherited there as `CodexSandboxUsers:(I)(OI)(CI)(RX)`), and nothing more. A failed grant (no such group on this machine) does not fail the root:
+        // the read-back below decides, and a sandbox that cannot read the folder answers `unsafe` later, which is safe.
+        let granted = false;
+        try {
+            granted = (await run(icacls, [dir, "/grant", "CodexSandboxUsers:(OI)(CI)(RX)"])).code === 0;
+        }
+        catch {
+            granted = false;
+        }
+        log(granted ? "sandbox read rule on the local test folder: set" : "sandbox read rule on the local test folder: not set");
         if (await codexReadFolderPrivate(run, icacls, dir, user, false))
             return done("local", dir);
     }

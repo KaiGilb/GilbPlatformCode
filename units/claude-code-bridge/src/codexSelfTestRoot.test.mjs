@@ -57,9 +57,22 @@ describe("S-WIN2d-9 B12: which root the self-test's private folder is made in", 
     expect(r).toEqual({ kind: "local", root: local });
     expect(fs.lstatSync(local).isDirectory()).toBe(true);
     expect(closings(s.calls)).toEqual([]);
-    expect(s.calls).toEqual([["C:\\shared"], [local]]);
-    expect(logs).toEqual(["codex self-test: private folder root: local"]);
+    const grant = [local, "/grant", "CodexSandboxUsers:(OI)(CI)(RX)"];
+    expect(s.calls).toEqual([["C:\\shared"], grant, [local]]); // the grant is on the local folder only, then the read-back
+    expect(logs).toEqual(["codex self-test: sandbox read rule on the local test folder: set", "codex self-test: private folder root: local"]);
     expect(logs.join("\n")).not.toContain("e2euser");
+  });
+  it("S-WIN2d-9 B12 3c: a failing grant still gives local when the read-back is private; the group is never granted on the requested root", async () => {
+    const la = tmp("la"); const logs = [];
+    const calls = [];
+    const run = async (_f, a) => { calls.push(a); if (a.includes("/grant")) return { code: 1332, stdout: "" }; const r = a[0] === "C:\\shared" ? [...OWN, "BUILTIN\\Users:(M)"] : OWN; return { code: 0, stdout: text(a[0], r) }; };
+    const r = await codexSelfTestRoot({ requested: "C:\\shared", env: envFor(la), run, log: (l) => logs.push(l) });
+    expect(r.kind).toBe("local");
+    expect(logs[0]).toBe("codex self-test: sandbox read rule on the local test folder: not set");
+    expect(calls.filter((a) => a.includes("/grant")).map((a) => a[0])).toEqual([path.join(la, "gilb-codex-selftest")]);
+    const ok = scripted(() => OWN);
+    await codexSelfTestRoot({ requested: "C:\\priv", env: envFor(la), run: ok.run });
+    expect(ok.calls.some((a) => a.includes("/grant"))).toBe(false); // a private requested root is not touched
   });
   it("S-WIN2d-9 B12 3b: a root that shows the sandbox group's read rule (inherited, RX) is private as it is", async () => {
     const s = scripted(() => [...OWN, `${BOX}\\CodexSandboxUsers:(I)(OI)(CI)(RX)`]);
@@ -71,7 +84,7 @@ describe("S-WIN2d-9 B12: which root the self-test's private folder is made in", 
     const r = await codexSelfTestRoot({ requested: "C:\\shared", env: envFor(la), run: s.run, log: (l) => logs.push(l) });
     expect(r).toEqual({ kind: "none", root: null });
     expect(closings(s.calls)).toEqual([]);
-    expect(logs).toEqual(["codex self-test: no private folder for the set-up sandbox folders (the temp folder is shared); the test runs without them", "codex self-test: private folder root: none"]);
+    expect(logs).toEqual(["codex self-test: sandbox read rule on the local test folder: set", "codex self-test: no private folder for the set-up sandbox folders (the temp folder is shared); the test runs without them", "codex self-test: private folder root: none"]);
   });
   it("S-WIN2d-9 B12 5: rights spelled as lists are read token by token", () => {
     const rows = (a) => parseIcacls(text("C:\\r", [a]), "C:\\r");
@@ -154,6 +167,8 @@ describe("S-WIN2d-9 B12: the self-test with those roots, and the checks right be
     expect(fs.readdirSync(path.join(la, "gilb-codex-selftest"))).toEqual([]); // the root itself stays, empty
     // only the Codex home is locked (by the seeding); neither the local root nor the base gets a lock call
     expect(closings(s.calls).map((a) => a[0])).toEqual([path.join(held.base, "codex")]);
+    const grants = s.calls.filter((a) => a.includes("/grant") && a.includes("CodexSandboxUsers:(OI)(CI)(RX)")).map((a) => a[0]);
+    expect(grants).toEqual([path.join(la, "gilb-codex-selftest")]); // never on the requested root, the base or the Codex home
   });
   it("S-WIN2d-9 B12 2: when the base is read back as not private, Codex is never started, the base is removed and the answer is the same as for no private root", async () => {
     const t = tmp("t"), la = tmp("la"), src = person(); const logs = []; const m = marked(tmp("m")); let held = 0;
