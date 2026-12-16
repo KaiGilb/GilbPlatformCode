@@ -17374,6 +17374,21 @@ export function accessDialogText(platform, origin) {
 }
 /** An origin fit to show: `https://host[:port]` or `http://` for this computer (a bracketed IPv6 address too), nothing else. */
 export const originFitForDialog = (o) => typeof o === "string" && o.length <= 200 && /^https?:\/\/([A-Za-z0-9.\-]+|\[[0-9a-f:]+\])(:\d{1,5})?$/.test(o);
+/** A drive-letter absolute Windows folder without a list separator (no UNC path, no relative path); anything else is not trusted. */
+const winLocalFolder = (v) => typeof v === "string" && /^[A-Za-z]:\\[^;"<>|*?\u0000-\u001f]*$/.test(v);
+/**
+ * The module folders a Windows PowerShell child of the bridge may search: the system's own and Program Files' only, both writable by administrators alone, so no module a person or a sandboxed turn could plant
+ * (Documents\WindowsPowerShell\Modules, a network share) is ever found. Without any `PSModulePath` PowerShell scans for modules for 17 to 31 s on the 20261213 runner images (measured by the cim-probe, run 49919708049),
+ * with this value the same query takes under 0.5 s. Built from the bridge's own SystemRoot and ProgramFiles (defaults `C:\Windows` and `C:\Program Files` when missing or not a local absolute folder); the bridge's own or the person's
+ * `PSModulePath` is never taken.
+ */
+export function powerShellModulePath(env) {
+    const sysRoot = envGet(env, "SystemRoot") ?? envGet(env, "windir");
+    const root = winLocalFolder(sysRoot) ? sysRoot.replace(/\\+$/, "") : "C:\\Windows";
+    const pf = envGet(env, "ProgramFiles");
+    const progFiles = winLocalFolder(pf) ? pf.replace(/\\+$/, "") : "C:\\Program Files";
+    return `${root}\\system32\\WindowsPowerShell\\v1.0\\Modules;${progFiles}\\WindowsPowerShell\\Modules`;
+}
 /**
  * The environment of a consent-dialog child (0.3.19): nothing from the bridge's environment except a short list the window needs, and a fixed PATH.
  * The dialog program itself is always run by absolute path, so a planted program on the person's PATH can never answer for the person.
@@ -17391,6 +17406,7 @@ export function dialogEnv(platform, env) {
     if (platform === "win32") {
         const root = envGet(env, "SystemRoot") ?? envGet(env, "windir") ?? "C:\\Windows";
         out.PATH = `${path.win32.join(root, "System32")};${root}`;
+        out.PSModulePath = powerShellModulePath(env); // every win32 child built here is a PowerShell: system module folders only
     }
     else {
         out.PATH = "/usr/bin:/bin";
@@ -19188,7 +19204,7 @@ const codexRunPowerShell = (i, script) => {
     const exe = path.win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const run = i.run ?? ((file, args) => new Promise((resolve, reject) => {
         try {
-            execFile(file, args, { windowsHide: true, timeout: 30_000 }, (err, out) => (err ? reject(err) : resolve(String(out))));
+            execFile(file, args, { windowsHide: true, timeout: 30_000, env: { ...process.env, PSModulePath: powerShellModulePath(env) } }, (err, out) => (err ? reject(err) : resolve(String(out))));
         }
         catch (e) {
             reject(e);
