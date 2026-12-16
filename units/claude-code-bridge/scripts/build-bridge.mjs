@@ -92,6 +92,8 @@ const APPROVED_ACTIONS_IMPORT = /^import \{([^}]*)\} from "\.\/approvedActions\.
  * and their own imports may only be fs, path, crypto and zlib (child_process is injected, so it stays off the list).
  */
 export const SIGN_MODULES = ["signCommit", "signConfirm", "signer", "signBook"];
+/** Small one-job files inlined the same way as the signing modules (one import line each in bridge.ts, only fs and path of their own). */
+export const SMALL_MODULES = ["gitSweep"];
 
 /**
  * The injector (src/bridgeInject.ts) is inlined into BOTH built files, as the same block, so the running bridge and the Vite plugin run the same injector code.
@@ -244,7 +246,7 @@ export function buildAll() {
       js = js.replace(APPROVED_ACTIONS_IMPORT, () => settingGrantsBlock(aNames, "approvedActions", APPROVED_ACTIONS_MARKER, names) + "\n");
     }
     if (t.from === "src/bridge.ts") {
-      for (const name of SIGN_MODULES) {
+      for (const name of [...SIGN_MODULES, ...SMALL_MODULES]) {
         const re = new RegExp(`^import \\{([^}]*)\\} from "\\./${name}\\.js";[ \\t]*\\n`, "m");
         const sm = re.exec(js);
         if (!sm || js.split(`from "./${name}.js"`).length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./${name}.js"`);

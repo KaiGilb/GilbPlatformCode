@@ -4181,6 +4181,49 @@ function injectBridge(source, o = {}) {
 
 return { injectBridge, injectDefaultAllowedOrigins, normalizeOrigin };
 })();
+const { sweepDeadLeftovers } = (() => { /* inlined from src/gitSweep.ts by build-bridge.mjs; do not edit */
+/**
+ * The sweep, at the start of a git save, of what a dead bridge process left at the top of the git folder
+ * (its temporary ref file, its quarantine folders and index files). One job: remove each such entry whose
+ * named process is proved gone. The bridge passes in what it knows (the name test, the pid proof), so this
+ * file imports nothing of the bridge and the build can inline it.
+ */
+const errCode = (e) => String(e?.code ?? "error");
+/**
+ * Removes the bridge-made entries of `gitDir` that were named by a process proved dead.
+ * Each entry is tried on its own: one that cannot be removed is logged with its error and the sweep goes on,
+ * because a leftover that stays (a dead process's index lock) makes the next save refuse. Entries named by this
+ * process or by a live one are left alone.
+ */
+function sweepDeadLeftovers(a) {
+    const list = a.listNames ?? ((d) => fs.readdirSync(d));
+    const remove = a.remove ?? ((full) => fs.rmSync(full, { force: true, recursive: true })); // rmSync recursive removes a link itself and never follows it
+    let names;
+    try {
+        names = list(a.gitDir);
+    }
+    catch (e) {
+        a.log?.(`git save: could not list the git folder for leftovers (${errCode(e)}); the next save tries again`);
+        return;
+    }
+    for (const n of names) {
+        if (!a.isOwnName(n))
+            continue;
+        const pid = Number(n.split("-")[3]);
+        if (pid === a.ownPid || !a.pidGone(pid))
+            continue;
+        try {
+            remove(path.join(a.gitDir, n));
+        }
+        catch (e) {
+            // Said, never told as removed (the name only: the path holds the person's folder names).
+            a.log?.(`git save: could not remove ${n} (${errCode(e)}); the next save tries again`);
+        }
+    }
+}
+
+return { sweepDeadLeftovers };
+})();
 const { RENDER_PDF_TOOL, renderPdf, renderPdfDescription, renderPdfSchema } = (() => { /* inlined from src/renderPdf.ts by build-bridge.mjs; do not edit */
 /**
  * render_pdf (0.5.2): the bridge, which runs OUTSIDE the OS sandbox, prints one HTML file of a project to a PDF with the person's own Google Chrome.
@@ -13026,19 +13069,8 @@ async function saveOnce(o, retried) {
         const recGone = (r) => pidGone(r.pid) && (platform !== "win32" || r.directGit === true);
         // The bridge's own temporary ref file, left when it was killed mid-write: removed (it is the bridge's by its name and record).
         if (gitDir) {
-            try {
-                for (const n of fs.readdirSync(gitDir)) {
-                    if (!OWN_REF_TMP.test(n) && !OWN_QUARANTINE.test(n))
-                        continue;
-                    const pid = Number(n.split("-")[3]);
-                    // Named by the BRIDGE's pid (no starter in between), but on win32 a git of that bridge may still live and hold the folder: one try, a failure is ignored (the catch below), as it always was.
-                    if (pid !== process.pid && pidGone(pid))
-                        fs.rmSync(path.join(gitDir, n), { force: true, recursive: true }); // rmSync recursive removes a link itself and never follows it (lstat-based walk, also in node 22's std::filesystem::remove_all)
-                }
-            }
-            catch {
-                /* the walk below reports what it must */
-            }
+            // Each dead-pid leftover is removed on its own (on win32 a git of that bridge may still live and hold the folder: one try, a failure is logged, the sweep goes on).
+            sweepDeadLeftovers({ gitDir, isOwnName: (n) => OWN_REF_TMP.test(n) || OWN_QUARANTINE.test(n), pidGone, ownPid: process.pid, log: o.log });
             // The leftovers of THIS process (a cleanup that was refused, a busy file on Windows): a real folder for q-, a regular file for index- and its .lock, never a link; none a running save owns.
             removeOwnLeftovers(gitDir, (n) => Number(n.split("-")[3]), (n) => (!OWN_QUARANTINE.test(n) ? null : n.startsWith("gilb-bridge-q-") ? "directory" : "file"), o.log);
         }
