@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { codexFolderPrivate, codexSelfTest, codexSelfTestRoot, parseIcacls, resetCodexSelfTestCache, seedCodexSandboxHome } from "../bridge/bridge.mjs";
+import { CODEX_NO_PRIVATE_FOLDER_MSG, codexFolderPrivate, codexSafeAnswer, codexSelfTest, codexSelfTestFor, codexSelfTestRoot, codexSelfTestUnsafe, parseIcacls, resetCodexSelfTestCache, seedCodexSandboxHome } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 
 vi.setConfig({ testTimeout: 40000, hookTimeout: 30000 });
@@ -82,6 +82,10 @@ describe("S-WIN2d-9 B12: which root the self-test's private folder is made in", 
     expect(codexFolderPrivate(rows(`${BOX}\\E2EUSER:(F)`), USER)).toBe(true);
     expect(codexFolderPrivate(rows("CONTOSO\\other:(I)(R)"), USER, true)).toBe(false); // an inherited rule is refused where nothing may be inherited
   });
+  it("S-WIN2d-9 B12 5b: delete spelled out (DE) is a write right", () => {
+    const rows = (a) => parseIcacls(text("C:\\r", [a]), "C:\\r");
+    expect(codexFolderPrivate(rows("CONTOSO\\other:(OI)(CI)(DE)"), USER)).toBe(false);
+  });
   it("S-WIN2d-9 B12 6: icacls text that cannot be read, or an icacls that fails, is not private", async () => {
     const la = tmp("la");
     const s = scripted(() => "garbage\n");
@@ -114,14 +118,32 @@ describe("S-WIN2d-9 B12: the self-test with those roots, and the checks right be
     listRun: async () => "LEFT 0\n", seedRun: run, ...over.rest,
   }).then((r) => { resetCodexSelfTestCache(); return r; });
 
-  it("S-WIN2d-9 B12 4: no private root: the self-test makes no seeding copy, takes the set-up sentence path, and removes its folder", async () => {
-    const t = tmp("t"), la = tmp("la"), src = person(); let held = null;
+  /** A launch that leaves a marker file when it is started at all. */
+  const marked = (t) => { const mark = path.join(t, "started.txt"); const script = path.join(t, "mark.mjs"); fs.writeFileSync(script, `import fs from "node:fs"; fs.appendFileSync(${JSON.stringify(mark)}, "x");`); return { launch: { command: process.execPath, prefix: [script] }, mark }; };
+  it("S-WIN2d-9 B12 4: no private root: Codex is never started, no folder is made, the answer is unsafe (kept, codeTurns false) with the person's sentence", async () => {
+    const t = tmp("t"), la = tmp("la"), src = person(); const logs = []; const m = marked(tmp("m")); let held = 0;
     const s = scripted((d) => (d === t ? [...OWN, "NT AUTHORITY\\Authenticated Users:(I)(M)"] : [...OWN, "Everyone:(F)"]));
-    const res = await go(t, la, s.run, { src, rest: { afterSeed: async (i) => { held = { ...i, names: fs.readdirSync(i.codexHome) }; } } }, { FAKE_CODEX_SELFTEST: "thread-error" });
-    expect(held).toMatchObject({ seeded: false, names: [] });
-    expect(res.reason).toBe("winsetup: the thread did not start without a set-up sandbox for this account");
-    expect(s.calls.some((a) => a.some((x) => String(x).includes(".sandbox")))).toBe(false); // the source's rules were never read
+    const res = await codexSelfTest({ launch: m.launch, version: "0.174.0", platform: "win32", tmpRoot: t, env: { ...envFor(la), CODEX_HOME: src, PATH: process.env.PATH }, keepEnv: [], listRun: async () => "LEFT 0\n", seedRun: s.run, log: (l) => logs.push(l), afterSeed: async () => { held++; } });
+    expect(res).toEqual({ ok: false, reason: "noprivate: no private folder for the safety test", kind: "unsafe" });
+    expect(codexSafeAnswer(res)).toBe("noprivate");
+    expect(fs.existsSync(m.mark)).toBe(false);
+    expect(held).toBe(0);
     expect(leftovers(t)).toEqual([]);
+    expect(fs.readdirSync(path.join(la, "gilb-codex-selftest"))).toEqual([]);
+    expect(logs).toContain("codex self-test: no private folder for the safety test (the temp folder can be changed by other accounts); Codex was not started");
+    expect(logs.join("\n")).not.toContain("e2euser");
+    expect(CODEX_NO_PRIVATE_FOLDER_MSG).toBe("Codex can't run code on this computer yet: the bridge found no private folder for its safety test, because your temp folder can be changed by other accounts. Set TEMP to a folder only you can change, then restart the bridge.");
+    // kept as `unsafe`: the next turn does not run it again (no "Try again" loop) and hello says codeTurns false
+    const launch = { command: process.execPath, prefix: [path.join(tmp("m2"), "x.mjs")] };
+    const first = await codexSelfTestFor({ launch, version: "0.174.0", platform: "win32", tmpRoot: t, env: { ...envFor(la), CODEX_HOME: src }, keepEnv: [], seedRun: s.run });
+    expect(first.kind).toBe("unsafe");
+    expect(codexSelfTestUnsafe({ launch, version: "0.174.0" })).toBe(true);
+  });
+  it("S-WIN2d-9 B12 4b: the answer words of the other kinds are unchanged", () => {
+    expect(codexSafeAnswer({ ok: true })).toBe("ok");
+    expect(codexSafeAnswer({ ok: false, reason: "winsetup: x", kind: "unfinished" })).toBe("setup");
+    expect(codexSafeAnswer({ ok: false, reason: "timed out", kind: "unfinished" })).toBe("unfinished");
+    expect(codexSafeAnswer({ ok: false, reason: "sandbox: x", kind: "unsafe" })).toBe("unsafe");
   });
   it("S-WIN2d-9 B12 3: a shared requested root: the folder is made in the local root, not in the requested one, and only its Codex home is locked", async () => {
     const t = tmp("t"), la = tmp("la"), src = person(); let held = null;
@@ -133,14 +155,15 @@ describe("S-WIN2d-9 B12: the self-test with those roots, and the checks right be
     // only the Codex home is locked (by the seeding); neither the local root nor the base gets a lock call
     expect(closings(s.calls).map((a) => a[0])).toEqual([path.join(held.base, "codex")]);
   });
-  it("S-WIN2d-9 B12 2: when the base is read back as not private it is not seeded and the test still runs", async () => {
-    const t = tmp("t"), la = tmp("la"), src = person(); let held = null; const logs = [];
+  it("S-WIN2d-9 B12 2: when the base is read back as not private, Codex is never started, the base is removed and the answer is the same as for no private root", async () => {
+    const t = tmp("t"), la = tmp("la"), src = person(); const logs = []; const m = marked(tmp("m")); let held = 0;
     const s = scripted((d) => (path.basename(d).startsWith("gilb-codex-selftest-") ? [...OWN, "Everyone:(F)"] : OWN));
-    await go(t, la, s.run, { src, rest: { log: (l) => logs.push(l), afterSeed: async (i) => { held = i; } } }, { FAKE_CODEX_SELFTEST: "thread-error" });
-    expect(held.seeded).toBe(false);
-    expect(logs.some((l) => l.includes("is not private"))).toBe(true);
-    expect(logs.join("\n")).not.toContain("e2euser");
+    const res = await codexSelfTest({ launch: m.launch, version: "0.174.0", platform: "win32", tmpRoot: t, env: { ...envFor(la), CODEX_HOME: src, PATH: process.env.PATH }, keepEnv: [], listRun: async () => "LEFT 0\n", seedRun: s.run, log: (l) => logs.push(l), afterSeed: async () => { held++; } });
+    expect(codexSafeAnswer(res)).toBe("noprivate");
+    expect(fs.existsSync(m.mark)).toBe(false);
+    expect(held).toBe(0);
     expect(leftovers(t)).toEqual([]);
+    expect(logs.join("\n")).not.toContain("e2euser");
   });
 
   const seedRig = () => {

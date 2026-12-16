@@ -11730,6 +11730,16 @@ const CODEX_SELFTEST_RESULT_MAX = 16_384;
  * Chat and research on Codex are unchanged.
  */
 export const CODEX_WIN_CODE_MSG = "Codex code turns are not available on Windows yet, so this turn was not started. Chat on Codex works, and Claude Code can do code turns.";
+/** S-WIN2d-9 B12: said on Windows when the bridge found no private folder for its safety test (the temp folder can be changed by other accounts). The result is `unsafe` with this reason prefix: kept for 10 minutes (no "Try again" loop) and hello says `codeTurns: false`. */
+export const CODEX_NO_PRIVATE_FOLDER_MSG = "Codex can't run code on this computer yet: the bridge found no private folder for its safety test, because your temp folder can be changed by other accounts. Set TEMP to a folder only you can change, then restart the bridge.";
+export const CODEX_NO_PRIVATE_PREFIX = "noprivate:";
+/** What a code turn does with a self-test result: the answer word its caller maps to a sentence. */
+export function codexSafeAnswer(r: CodexSelfTestResult): "ok" | "unsafe" | "unfinished" | "setup" | "noprivate" {
+  if (r.ok) return "ok";
+  if (r.kind === "unfinished" && r.reason.startsWith("winsetup:")) return "setup";
+  if (r.kind === "unsafe" && r.reason.startsWith(CODEX_NO_PRIVATE_PREFIX)) return "noprivate";
+  return r.kind;
+}
 export const CODEX_SELFTEST_UNFINISHED_MSG = "The bridge could not finish its safety check of Codex, so this turn was not started. Try again.";
 /** After the thread started, the folder's own tool and the person's config.toml are looked at for this long: Codex starts a folder's tool within the first seconds. */
 export const CODEX_SELFTEST_SETTLE_MS = 1500;
@@ -12005,7 +12015,7 @@ export function checkCodexSeedAcl(src: CodexSeedAce[], dst: CodexSeedAce[], brid
 
 /** S-WIN2d-9 B12: the icacls program of the environment's Windows folder. */
 const codexIcaclsPath = (env: NodeJS.ProcessEnv): string => path.win32.join(envGet(env, "SystemRoot") ?? envGet(env, "windir") ?? "C:\\Windows", "System32", "icacls.exe");
-const CODEX_NOT_READ_ONLY = new Set(["F", "M", "W", "D", "DC", "WD", "AD", "WDAC", "WO", "WA", "WEA", "GA", "GW", "MA"]);
+const CODEX_NOT_READ_ONLY = new Set(["F", "M", "W", "D", "DE", "DC", "WD", "AD", "WDAC", "WO", "WA", "WEA", "GA", "GW", "MA"]);
 /**
  * S-WIN2d-9 B12: true when every rule of the folder whose account is not the bridge's user, SYSTEM, Administrators or CREATOR OWNER grants read rights only (a DENY rule grants nothing).
  * Rights are matched as whole tokens inside the parenthesised lists; `(I)`, `(OI)`, `(CI)`, `(IO)`, `(NP)` are flags and are ignored. With `noInherited` a rule that is inherited makes it false.
@@ -12227,6 +12237,28 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
     return null;
   };
   try {
+    // S-WIN2d-9 B12: on Windows the private folder is made in a root no other account can change (the requested one, else a local one). Before Codex is started and before anything is made: no such root, or a base that does not
+    // read back private, ends the test here (`unsafe`, kept 10 minutes, hello says codeTurns false; the person is told to set TEMP to a folder only they can change).
+    let tmpRoot = i.tmpRoot ?? os.tmpdir();
+    const seedRun = i.seedRun ?? realCodexSeedRun(i.env ?? process.env);
+    const noPrivate = (): CodexSelfTestResult => { i.log?.("codex self-test: no private folder for the safety test (the temp folder can be changed by other accounts); Codex was not started"); return failed(`${CODEX_NO_PRIVATE_PREFIX} no private folder for the safety test`, "unsafe"); };
+    if (win) {
+      const rr = await codexSelfTestRoot({ requested: tmpRoot, env: i.env ?? process.env, run: seedRun, log: i.log });
+      if (!rr.root) return noPrivate();
+      tmpRoot = rr.root;
+    }
+    base = fs.realpathSync(fs.mkdtempSync(path.join(tmpRoot, "gilb-codex-selftest-")));
+    try { fs.chmodSync(base, 0o700); } catch { /* Windows has no mode */ }
+    if (win) {
+      const user = codexSeedUser(i.env ?? process.env);
+      let private_ = false;
+      try {
+        // the chosen root is private, so the base inherits private rules (and the sandbox group's read rule it needs); it is read back, not locked
+        const sb = fs.lstatSync(base);
+        private_ = !!user && sb.isDirectory() && !sb.isSymbolicLink() && await codexReadFolderPrivate(seedRun, codexIcaclsPath(i.env ?? process.env), base, user, false);
+      } catch { private_ = false; }
+      if (!private_) return noPrivate(); // the finally removes the base
+    }
     // S-WIN2b A2: on Windows the elevated sandbox must be set up, in the person's own Codex home (this test's private home is fresh). Asked first, with the person's environment and no model; not ready is `unfinished`,
     // and the caller says the setup sentence. The test itself never sets anything up.
     if (win) {
@@ -12240,26 +12272,6 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
       await stopCodexProcess(started.rpc.child, { graceMs: grace });
       if (notReady) return unfinished(notReady === CODEX_WIN_CODE_MSG ? "winsetup: this Codex has no Windows sandbox readiness check" : "winsetup: the Windows sandbox is not set up");
       if (stale() || timedOut) return unfinished(timedOut ? "timed out" : "stopped");
-    }
-    // S-WIN2d-9 B12: on Windows the private folder is made in a root no other account can change (the requested one, else a local one; none = the test runs without seeding), and checked private before any child is made.
-    let seedAllowed = win;
-    let tmpRoot = i.tmpRoot ?? os.tmpdir();
-    const seedRun = i.seedRun ?? realCodexSeedRun(i.env ?? process.env);
-    if (win) {
-      const rr = await codexSelfTestRoot({ requested: tmpRoot, env: i.env ?? process.env, run: seedRun, log: i.log });
-      if (rr.root) tmpRoot = rr.root; else seedAllowed = false;
-    }
-    base = fs.realpathSync(fs.mkdtempSync(path.join(tmpRoot, "gilb-codex-selftest-")));
-    try { fs.chmodSync(base, 0o700); } catch { /* Windows has no mode */ }
-    if (win && seedAllowed) {
-      const user = codexSeedUser(i.env ?? process.env);
-      let closed = false;
-      try {
-        // the chosen root is private, so the base inherits private rules (and the sandbox group's read rule it needs); it is read back, not locked
-        const sb = fs.lstatSync(base);
-        closed = !!user && sb.isDirectory() && !sb.isSymbolicLink() && await codexReadFolderPrivate(seedRun, codexIcaclsPath(i.env ?? process.env), base, user, false);
-      } catch { closed = false; }
-      if (!closed) { seedAllowed = false; i.log?.("codex self-test: the private test folder is not private; the test runs without the set-up sandbox folders"); }
     }
     const home = path.join(base, "home");
     const codexHome = path.join(base, "codex");
@@ -12287,7 +12299,7 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
     // S-WIN2d-7c: on Windows the person's own set-up sandbox folders are copied in first (a standard user's fresh home never starts a thread without them); not copied = the test runs as before.
     let seeded: { ok: boolean; probeFile: string | null } = { ok: false, probeFile: null };
     if (win) {
-      seeded = await seedCodexSandboxHome({ env: i.env ?? process.env, base, codexHome, allowed: seedAllowed, run: i.seedRun, log: i.log });
+      seeded = await seedCodexSandboxHome({ env: i.env ?? process.env, base, codexHome, run: i.seedRun, log: i.log });
       if (i.afterSeed) await i.afterSeed({ codexHome, seeded: seeded.ok });
       if (stale() || timedOut) return unfinished(timedOut ? "timed out" : "stopped");
     }
@@ -15875,7 +15887,7 @@ export function createBridge(opts: BridgeOptions = {}) {
    * VER1: "ok" when this Codex passed the bridge's self-test ({@link codexSelfTest}); "unsafe" when a check gave the wrong answer; "unfinished" when it was late, could not start or was stopped (SEC3 M2). `version` is the one the caller's own handshake reported, so a Codex that updated itself is tested again.
    * Parallel callers share one run; a pass is kept for the life of the process, a failure for 10 minutes. False also when the bridge is closing.
    */
-  const codexCodeSafe = async (launch: { command: string; prefix: string[] }, version: string): Promise<"ok" | "unsafe" | "unfinished" | "setup"> => {
+  const codexCodeSafe = async (launch: { command: string; prefix: string[] }, version: string): Promise<"ok" | "unsafe" | "unfinished" | "setup" | "noprivate"> => {
     for (let n = 0; n < 2; n++) {
       const r = await codexSelfTestFor({
         launch, version, env, platform: opts.platformOpts?.platform, keepEnv: opts.platformOpts?.codexKeepEnv, graceMs: opts.killGraceMs,
@@ -15884,7 +15896,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         busy: codexGate.busy, hold: takeCodexPart2Slot,
       });
       // S-WIN2b: a Windows sandbox that is not set up is not a failed check: the person is told to run the setup.
-      if (r) return r.ok ? "ok" : r.kind === "unfinished" && r.reason.startsWith("winsetup:") ? "setup" : r.kind;
+      if (r) return codexSafeAnswer(r);
       if (bridgeClosing) return "unfinished";
     }
     return "unfinished";
@@ -16346,7 +16358,7 @@ export function createBridge(opts: BridgeOptions = {}) {
             const safe = await codexCodeSafe(launch, version);
             if (settled) return;
             if (safe !== "ok") {
-              finish({ error: safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "setup" ? await winSetupSentence(CODEX_WIN_SETUP_MSG) : CODEX_SELFTEST_UNFINISHED_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+              finish({ error: safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "noprivate" ? CODEX_NO_PRIVATE_FOLDER_MSG : safe === "setup" ? await winSetupSentence(CODEX_WIN_SETUP_MSG) : CODEX_SELFTEST_UNFINISHED_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
               stop();
               return;
             }
@@ -16889,7 +16901,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // VER1: the coder helper of a code turn needs the same safety check as the turn.
       if (codeHelper) {
         const safe = await codexCodeSafe(launch, version);
-        if (safe !== "ok") return fail(safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "setup" ? await winSetupSentence(CODEX_WIN_SETUP_MSG) : CODEX_SELFTEST_UNFINISHED_MSG);
+        if (safe !== "ok") return fail(safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "noprivate" ? CODEX_NO_PRIVATE_FOLDER_MSG : safe === "setup" ? await winSetupSentence(CODEX_WIN_SETUP_MSG) : CODEX_SELFTEST_UNFINISHED_MSG);
         // S-WIN2d-6: as the turn: past the gate only when no Windows self-test is in its sandboxed part; counted until the helper ends.
         const passed = await passCodexGate();
         if (passed) box.past = true;
