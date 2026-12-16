@@ -139,7 +139,7 @@ say(`person's folders, changes during the seeding (the bridge's copy): ${dSeed.j
 say(`person's folders, changes from the hold to the end (the test's own Codex and the bridge): ${dRun.join(" ; ") || "none"}`);
 check(dSeed.length === 0, "the bridge's seeding did not change the person's own .sandbox and .sandbox-secrets (names, sizes, times)");
 check(dRun.length === 0, "the rest of the test did not change the person's own .sandbox and .sandbox-secrets (names, sizes, times)");
-// S-WIN2d-9 B12: the same self-test again with a requested root that Authenticated Users may modify (a shared TEMP). Its private folder must go to <LOCALAPPDATA>\\gilb-codex-selftest, never into the shared root,
+// S-WIN2d-9 B12: the same self-test again with a requested root that Authenticated Users may modify (a shared TEMP). Its private folder must go to <LOCALAPPDATA>\\gilb-codex-selftest (which inherits from LOCALAPPDATA, never locked), never into the shared root,
 // and the verdict must be the one of the private run. (Not with --other: that run holds the first test for the runner's second account.)
 const localRoot = path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "gilb-codex-selftest");
 if (!OTHER) {
@@ -155,6 +155,8 @@ if (!OTHER) {
     afterSeed: async ({ codexHome, seeded }) => { sharedHeld = { base: path.dirname(codexHome), seeded }; }, seedRun,
   });
   say(`self-test result with a shared requested root: ${JSON.stringify(r2)}`);
+  if (r2.ok !== true || r2.ok !== result.ok) say(`--- icacls of the local root (for the report; no workaround):\n${icacls(localRoot).trim()}`);
+  check(r2.ok === true, "with a shared requested root the self-test still returns {\"ok\":true} through the local root (the sandbox can read a project under LOCALAPPDATA)");
   check(r2.ok === result.ok && r2.kind === result.kind, "with a shared requested root the self-test ends in the same verdict as with a private one");
   check(sharedLogs.includes("codex self-test: private folder root: local"), "the bridge chose its local root");
   check(sharedHeld !== null && path.dirname(sharedHeld.base).toLowerCase() === localRoot.toLowerCase(), "the private test folder was made in the local root, not in the shared one");

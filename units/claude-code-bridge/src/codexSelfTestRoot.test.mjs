@@ -21,18 +21,17 @@ afterEach(async () => { vi.restoreAllMocks(); resetCodexSelfTestCache(); while (
 
 const OWN = [`${USER}:(OI)(CI)(F)`, "NT AUTHORITY\\SYSTEM:(OI)(CI)(F)", "BUILTIN\\Administrators:(OI)(CI)(F)"];
 const text = (root, aces) => `${aces.map((a, n) => (n === 0 ? `${root} ${a}` : `${" ".repeat(root.length + 1)}${a}`)).join("\n")}\n\nSuccessfully processed 1 files; Failed processing 0 files\n`;
-/** A scripted icacls: `rules(dir)` gives the own rules of a folder (an array of rule texts, or a raw string); a closing call is recorded and, when `lock(dir)` says so, switches the folder to the private rules. */
+/** A scripted icacls: `rules(dir)` gives the own rules of a folder (an array of rule texts, or a raw string). Every call is recorded. */
 function scripted(rules, over = {}) {
   const calls = [];
-  const closed = new Set();
   const run = async (_file, args) => {
     calls.push(args);
-    if (args.includes("/inheritance:r")) { const ok = over.lockCode === undefined || over.lockCode === 0; if (ok && !over.neverClose?.(args[0])) closed.add(args[0]); return { code: over.lockCode ?? 0, stdout: "" }; }
+    if (args.includes("/inheritance:r")) return { code: over.lockCode ?? 0, stdout: "" };
     const dir = args[0];
-    const r = closed.has(dir) ? OWN : rules(dir);
+    const r = rules(dir);
     return { code: 0, stdout: typeof r === "string" ? r : text(dir, r) };
   };
-  return { run, calls, closed };
+  return { run, calls };
 }
 const closings = (calls) => calls.filter((a) => a.includes("/inheritance:r"));
 function envFor(la) { return { USERNAME: "e2euser", USERDOMAIN: BOX, SystemRoot: "C:\\Windows", LOCALAPPDATA: la }; }
@@ -50,22 +49,28 @@ describe("S-WIN2d-9 B12: which root the self-test's private folder is made in", 
     const s = scripted(() => [...OWN, "BUILTIN\\Users:(OI)(CI)(RX)"]);
     expect((await codexSelfTestRoot({ requested: "C:\\priv", env: envFor(tmp("la")), run: s.run })).kind).toBe("requested");
   });
-  it("S-WIN2d-9 B12 3: a root Authenticated Users may modify falls to the local folder, which is closed and read back", async () => {
+  it("S-WIN2d-9 B12 3: a root Authenticated Users may modify falls to the local folder, which inherits (no /inheritance:r call) and is read back as private", async () => {
     const la = tmp("la"); const logs = [];
-    const s = scripted((d) => (d === "C:\\shared" ? [...OWN, "NT AUTHORITY\\Authenticated Users:(I)(M)"] : [`${USER}:(F)`, "Everyone:(F)"]));
+    const s = scripted((d) => (d === "C:\\shared" ? [...OWN, "NT AUTHORITY\\Authenticated Users:(I)(M)"] : [...OWN, `${BOX}\\CodexSandboxUsers:(I)(OI)(CI)(RX)`]));
     const r = await codexSelfTestRoot({ requested: "C:\\shared", env: envFor(la), run: s.run, log: (l) => logs.push(l) });
     const local = path.join(la, "gilb-codex-selftest");
     expect(r).toEqual({ kind: "local", root: local });
     expect(fs.lstatSync(local).isDirectory()).toBe(true);
-    expect(closings(s.calls)).toEqual([[local, "/inheritance:r", "/grant:r", `${USER}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]]);
+    expect(closings(s.calls)).toEqual([]);
+    expect(s.calls).toEqual([["C:\\shared"], [local]]);
     expect(logs).toEqual(["codex self-test: private folder root: local"]);
     expect(logs.join("\n")).not.toContain("e2euser");
   });
-  it("S-WIN2d-9 B12 4: when the local folder still shows Everyone after closing, there is no private root", async () => {
+  it("S-WIN2d-9 B12 3b: a root that shows the sandbox group's read rule (inherited, RX) is private as it is", async () => {
+    const s = scripted(() => [...OWN, `${BOX}\\CodexSandboxUsers:(I)(OI)(CI)(RX)`]);
+    expect((await codexSelfTestRoot({ requested: "C:\\priv", env: envFor(tmp("la")), run: s.run })).kind).toBe("requested");
+  });
+  it("S-WIN2d-9 B12 4: when the local folder shows Everyone, there is no private root", async () => {
     const la = tmp("la"); const logs = [];
-    const s = scripted((d) => (d === "C:\\shared" ? [...OWN, "NT AUTHORITY\\Authenticated Users:(I)(M)"] : [...OWN, "Everyone:(F)"]), { neverClose: (d) => d !== "C:\\shared" });
+    const s = scripted((d) => (d === "C:\\shared" ? [...OWN, "NT AUTHORITY\\Authenticated Users:(I)(M)"] : [...OWN, "Everyone:(F)"]));
     const r = await codexSelfTestRoot({ requested: "C:\\shared", env: envFor(la), run: s.run, log: (l) => logs.push(l) });
     expect(r).toEqual({ kind: "none", root: null });
+    expect(closings(s.calls)).toEqual([]);
     expect(logs).toEqual(["codex self-test: no private folder for the set-up sandbox folders (the temp folder is shared); the test runs without them", "codex self-test: private folder root: none"]);
   });
   it("S-WIN2d-9 B12 5: rights spelled as lists are read token by token", () => {
@@ -79,7 +84,7 @@ describe("S-WIN2d-9 B12: which root the self-test's private folder is made in", 
   });
   it("S-WIN2d-9 B12 6: icacls text that cannot be read, or an icacls that fails, is not private", async () => {
     const la = tmp("la");
-    const s = scripted(() => "garbage\n", { lockCode: 1 });
+    const s = scripted(() => "garbage\n");
     expect((await codexSelfTestRoot({ requested: "C:\\x", env: envFor(la), run: s.run })).kind).toBe("none");
     const t = { run: async () => { throw new Error("no icacls"); } };
     expect((await codexSelfTestRoot({ requested: "C:\\x", env: envFor(tmp("la")), run: t.run })).kind).toBe("none");
@@ -111,30 +116,29 @@ describe("S-WIN2d-9 B12: the self-test with those roots, and the checks right be
 
   it("S-WIN2d-9 B12 4: no private root: the self-test makes no seeding copy, takes the set-up sentence path, and removes its folder", async () => {
     const t = tmp("t"), la = tmp("la"), src = person(); let held = null;
-    const s = scripted((d) => (d === t ? [...OWN, "NT AUTHORITY\\Authenticated Users:(I)(M)"] : [...OWN, "Everyone:(F)"]), { neverClose: (d) => d !== t && !d.startsWith(t) });
+    const s = scripted((d) => (d === t ? [...OWN, "NT AUTHORITY\\Authenticated Users:(I)(M)"] : [...OWN, "Everyone:(F)"]));
     const res = await go(t, la, s.run, { src, rest: { afterSeed: async (i) => { held = { ...i, names: fs.readdirSync(i.codexHome) }; } } }, { FAKE_CODEX_SELFTEST: "thread-error" });
     expect(held).toMatchObject({ seeded: false, names: [] });
     expect(res.reason).toBe("winsetup: the thread did not start without a set-up sandbox for this account");
     expect(s.calls.some((a) => a.some((x) => String(x).includes(".sandbox")))).toBe(false); // the source's rules were never read
     expect(leftovers(t)).toEqual([]);
   });
-  it("S-WIN2d-9 B12 3: a shared requested root: the folder is made in the local root, not in the requested one, and is closed before seeding", async () => {
+  it("S-WIN2d-9 B12 3: a shared requested root: the folder is made in the local root, not in the requested one, and only its Codex home is locked", async () => {
     const t = tmp("t"), la = tmp("la"), src = person(); let held = null;
-    const s = scripted((d) => (d === t ? [...OWN, "NT AUTHORITY\\Authenticated Users:(I)(M)"] : d.includes(".sandbox") ? OWN : OWN));
+    const s = scripted((d) => (d === t ? [...OWN, "NT AUTHORITY\\Authenticated Users:(I)(M)"] : [...OWN, `${BOX}\\CodexSandboxUsers:(I)(OI)(CI)(RX)`]));
     await go(t, la, s.run, { src, rest: { afterSeed: async (i) => { held = { base: path.dirname(i.codexHome), seeded: i.seeded }; } } }, { FAKE_CODEX_SELFTEST: "thread-error" });
     expect(held.base.startsWith(path.join(la, "gilb-codex-selftest"))).toBe(true);
     expect(leftovers(t)).toEqual([]);
     expect(fs.readdirSync(path.join(la, "gilb-codex-selftest"))).toEqual([]); // the root itself stays, empty
-    const order = closings(s.calls).map((a) => a[0]);
-    expect(order[0]).toBe(path.join(la, "gilb-codex-selftest")); // the local root, then the base, then (when seeding) the Codex home
-    expect(order[1].startsWith(order[0])).toBe(true);
+    // only the Codex home is locked (by the seeding); neither the local root nor the base gets a lock call
+    expect(closings(s.calls).map((a) => a[0])).toEqual([path.join(held.base, "codex")]);
   });
-  it("S-WIN2d-9 B12 2: when the base cannot be closed it is not seeded and the test still runs", async () => {
+  it("S-WIN2d-9 B12 2: when the base is read back as not private it is not seeded and the test still runs", async () => {
     const t = tmp("t"), la = tmp("la"), src = person(); let held = null; const logs = [];
-    const s = scripted((d) => (path.basename(d).startsWith("gilb-codex-selftest-") ? [...OWN, "Everyone:(F)"] : OWN), { neverClose: (d) => path.basename(d).startsWith("gilb-codex-selftest-") });
+    const s = scripted((d) => (path.basename(d).startsWith("gilb-codex-selftest-") ? [...OWN, "Everyone:(F)"] : OWN));
     await go(t, la, s.run, { src, rest: { log: (l) => logs.push(l), afterSeed: async (i) => { held = i; } } }, { FAKE_CODEX_SELFTEST: "thread-error" });
     expect(held.seeded).toBe(false);
-    expect(logs.some((l) => l.includes("could not be closed"))).toBe(true);
+    expect(logs.some((l) => l.includes("is not private"))).toBe(true);
     expect(logs.join("\n")).not.toContain("e2euser");
     expect(leftovers(t)).toEqual([]);
   });

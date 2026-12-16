@@ -19523,21 +19523,9 @@ async function codexReadFolderPrivate(run, icacls, dir, user, noInherited) {
         return false;
     }
 }
-/** S-WIN2d-9 B12: closes a folder (no inheritance; the bridge's user, SYSTEM and Administrators only, the command {@link seedCodexSandboxHome} uses for the Codex home), then reads it back: private and nothing inherited. */
-async function codexCloseFolder(run, icacls, dir, user) {
-    try {
-        const lock = await run(icacls, [dir, "/inheritance:r", "/grant:r", `${user}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]);
-        if (lock.code !== 0)
-            return false;
-    }
-    catch {
-        return false;
-    }
-    return codexReadFolderPrivate(run, icacls, dir, user, true);
-}
 /**
  * S-WIN2d-9 B12 (Windows only): where the self-test may make its private folder. The requested root when its own rules let no other account change it; else `<LOCALAPPDATA>\gilb-codex-selftest`
- * (made if missing, never a link, closed to the bridge's user, SYSTEM and Administrators, and read back); else none: the test then runs without the set-up sandbox folders. Logs the kind only, never a path or a name.
+ * (made if missing, never a link, inheriting from LOCALAPPDATA, then read back and required to be private); else none: the test then runs without the set-up sandbox folders. Logs the kind only, never a path or a name.
  */
 export async function codexSelfTestRoot(i) {
     const log = (m) => i.log?.(`codex self-test: ${m}`);
@@ -19570,7 +19558,7 @@ export async function codexSelfTestRoot(i) {
         }
         else
             fs.mkdirSync(dir);
-        if (await codexCloseFolder(run, icacls, dir, user))
+        if (await codexReadFolderPrivate(run, icacls, dir, user, false))
             return done("local", dir);
     }
     catch { /* none */ }
@@ -19643,7 +19631,7 @@ export async function seedCodexSandboxHome(i) {
         return no("the account name could not be used");
     // S-WIN2d-9 B12: right before anything is copied, the private folder must be the one that was closed: allowed by the lock of the base, no link or junction, no other name for it, nothing in the Codex home yet.
     if (i.allowed === false)
-        return no("the private folder could not be closed to other accounts");
+        return no("the private folder was not found private");
     try {
         const sb = fs.lstatSync(i.base), sc = fs.lstatSync(i.codexHome);
         if (!sb.isDirectory() || sb.isSymbolicLink() || !sc.isDirectory() || sc.isSymbolicLink())
@@ -19854,7 +19842,7 @@ export async function codexSelfTest(i) {
             if (stale() || timedOut)
                 return unfinished(timedOut ? "timed out" : "stopped");
         }
-        // S-WIN2d-9 B12: on Windows the private folder is made in a root no other account can change (the requested one, else a local one; none = the test runs without seeding), and closed before any child is made.
+        // S-WIN2d-9 B12: on Windows the private folder is made in a root no other account can change (the requested one, else a local one; none = the test runs without seeding), and checked private before any child is made.
         let seedAllowed = win;
         let tmpRoot = i.tmpRoot ?? os.tmpdir();
         const seedRun = i.seedRun ?? realCodexSeedRun(i.env ?? process.env);
@@ -19874,15 +19862,16 @@ export async function codexSelfTest(i) {
             const user = codexSeedUser(i.env ?? process.env);
             let closed = false;
             try {
+                // the chosen root is private, so the base inherits private rules (and the sandbox group's read rule it needs); it is read back, not locked
                 const sb = fs.lstatSync(base);
-                closed = !!user && sb.isDirectory() && !sb.isSymbolicLink() && await codexCloseFolder(seedRun, codexIcaclsPath(i.env ?? process.env), base, user);
+                closed = !!user && sb.isDirectory() && !sb.isSymbolicLink() && await codexReadFolderPrivate(seedRun, codexIcaclsPath(i.env ?? process.env), base, user, false);
             }
             catch {
                 closed = false;
             }
             if (!closed) {
                 seedAllowed = false;
-                i.log?.("codex self-test: the private test folder could not be closed to other accounts; the test runs without the set-up sandbox folders");
+                i.log?.("codex self-test: the private test folder is not private; the test runs without the set-up sandbox folders");
             }
         }
         const home = path.join(base, "home");
