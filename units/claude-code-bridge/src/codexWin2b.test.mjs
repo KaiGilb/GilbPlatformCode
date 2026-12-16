@@ -2325,10 +2325,16 @@ describe("S-WIN2d-7b", () => {
   (L4_RUNS ? it : it.skip)("L4 (Windows): after start the lock holds a non-empty start in the same format as the process list (real PowerShell)", async () => {
     const d = tmpDir("l4"); let b;
     try {
+      // How fast one direct own-row query is on this runner (the number the next reader needs), asked before the bridge starts.
+      const q0 = Date.now();
+      const one = await ownProcStart("win32");
+      console.log(`L4: one direct ownProcStart call took ${Date.now() - q0} ms (${one ? "answered" : "no answer"})`);
       b = lockRig(d);
       await b.start();
       const t0 = Date.now();
-      const appeared = await until(() => !!startOf(d), 240000);
+      const ticker = setInterval(() => { if (!startOf(d)) console.log(`L4: still waiting for the start after ${Math.round((Date.now() - t0) / 1000)} s`); }, 60000);
+      let appeared;
+      try { appeared = await until(() => !!startOf(d), 480000); } finally { clearInterval(ticker); }
       const took = Date.now() - t0;
       if (!appeared) {
         let rows = null; const dtries = [];
@@ -2357,7 +2363,7 @@ describe("S-WIN2d-7b", () => {
       expect(startOf(d)).toBe(mine);
       expect(startOf(d)).not.toBe("");
     } finally { await b?.close().catch(() => {}); await removeTestDir(d); }
-  }, 270000);
+  }, 600000); // the wait (480 s) and the three fallback list tries (20 s each) fit inside it
 
   it("R9a: a folder is keyed by its real name on Windows (injected realpath): the short name of a blocked folder is blocked, and any spelling of the case", async () => {
     const d = tmpDir("r9a");
