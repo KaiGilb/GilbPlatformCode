@@ -171,6 +171,12 @@ jobs:
           $adminHome = 'C:\Users\runneradmin\.codex'
           $a = Start-Process -FilePath $node -ArgumentList @($codexjs, 'sandbox', 'setup', '--elevated', '--current-user') -PassThru -NoNewWindow -Wait -RedirectStandardOutput "$root\out\setup-admin.txt" -RedirectStandardError "$root\out\setup-admin.err"
           Write-Host "setup for the administrator: exit $($a.ExitCode)"
+          # S-WIN2d-9 B12: the administrator's PRIV must be a private root as a person's own temp is: C:\e2e gives e2euser, e2eother and (from C:\) Authenticated Users Modify, so cut those off here and give the sandbox group read only
+          # (what the default per-user temp shows: CodexSandboxUsers (RX) and nobody else who can write). Without this the bridge rightly refuses PRIV as shared and uses its local root.
+          icacls "$root\priv-admin" /inheritance:d | Out-Null
+          icacls "$root\priv-admin" /remove:g '*S-1-5-11' '*S-1-5-32-545' 'e2euser' 'e2eother' | Out-Null
+          icacls "$root\priv-admin" /grant 'CodexSandboxUsers:(OI)(CI)RX' | Out-Null
+          Write-Host (icacls "$root\priv-admin" | Out-String)
           $adm = Start-Process -FilePath $node -ArgumentList @("$root\bin\windows-codex-standard-e2e.mjs", '--bridge', "$root\bin\bridge.mjs", '--codex', $codexjs, '--version', '0.177.1', '--home', $adminHome, '--priv', "$root\priv-admin", '--sig', "$root\sig", '--admin') -PassThru -NoNewWindow -Wait -RedirectStandardOutput "$root\out\admin.txt" -RedirectStandardError "$root\out\admin.err"
           Write-Host '=== administrator (runner) ==='; Get-Content "$root\out\admin.txt", "$root\out\admin.err" -ErrorAction SilentlyContinue
           Write-Host "administrator exit code: $($adm.ExitCode)"
