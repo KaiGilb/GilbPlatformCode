@@ -3,7 +3,7 @@
  * GitHubSync Step 3 (Step.PushGitHub), PR4b-3 point 5: the push over http, against a local server.
  *
  * MOCK (Rule_Code_testing.FakePlatform: "A fake that refuses or allows something the live platform was never measured to do is a guess: label it so in the test."):
- *   - THE REMOTE IS A MOCK. It is src/gitPushHttpRemote.mjs: a Node http server on 127.0.0.1 in front of `git http-backend` (git's own CGI), which answers 401 unless the
+ *   - THE REMOTE IS A MOCK. It is tests/gitPushHttpRemote.mjs: a Node http server on 127.0.0.1 in front of `git http-backend` (git's own CGI), which answers 401 unless the
  *     header is `Authorization: Basic base64("x-access-token:<token>")`. That GitHub takes an installation token as Basic with the user `x-access-token` is written from GitHub's
  *     documentation and NOT measured by anything in this repository. What this file proves is what the BRIDGE does over a real http transport with a real git: where the token
  *     goes, what the bridge makes of a 401, and how many tokens it asks for. It proves nothing about GitHub's own answers. A REAL run on a throwaway GitHub repository is a human act and is UNPROVEN until it is made.
@@ -20,7 +20,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import * as B from "../bridge/bridge.mjs";
 import { evAll, fsckOk, plainGit, startGitBridge, writes } from "./gitTestKit.mjs";
-import { gitHttpBackendMissing, startMockGitHttpRemote } from "./gitPushHttpRemote.mjs";
+import { gitHttpBackendMissing, startMockGitHttpRemote } from "../tests/gitPushHttpRemote.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 
 vi.setConfig({ testTimeout: 120000, hookTimeout: 60000 });

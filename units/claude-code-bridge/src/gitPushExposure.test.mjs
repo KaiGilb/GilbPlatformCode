@@ -3,7 +3,7 @@
  * P.Sec.CredentialIsolation, Step.TokenOutOfEnv (batch 2): the push token seen from OUTSIDE. While a real git push is held at the server, another program of the same person
  * reads every process (the way a hostile one would) and must find no token; and the hostile settings a project or the bridge's own environment could carry do not run.
  *
- * MOCK: the remote is src/gitPushHttpRemote.mjs behind a small proxy of this file (it can hold an answer); see the head of gitPushHttp.test.mjs for what that does and does not prove.
+ * MOCK: the remote is tests/gitPushHttpRemote.mjs behind a small proxy of this file (it can hold an answer); see the head of gitPushHttp.test.mjs for what that does and does not prove.
  * POSIX only. macOS reads processes with `ps -E`, Linux from /proc/<pid>/environ and cmdline. A reading is never printed; only counts are.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -15,7 +15,7 @@ import crypto from "node:crypto";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import * as B from "../bridge/bridge.mjs";
 import { plainGit } from "./gitTestKit.mjs";
-import { gitHttpBackendMissing, startMockGitHttpRemote } from "./gitPushHttpRemote.mjs";
+import { gitHttpBackendMissing, startMockGitHttpRemote } from "../tests/gitPushHttpRemote.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 
 vi.setConfig({ testTimeout: 120000, hookTimeout: 60000 });

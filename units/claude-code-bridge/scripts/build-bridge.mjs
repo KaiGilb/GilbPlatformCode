@@ -16,7 +16,7 @@
  *   import { buildAll } from "./build-bridge.mjs"   returns { "bridge.mjs": text, "vite-plugin.mjs": text } without writing
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -155,6 +155,61 @@ function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_G
   return block;
 }
 
+/**
+ * src/winPush/ (Step.WinInProcessPush) is inlined as ONE block, by the ONE line `import { a, b } from "./winPush/index.js";` of bridge.ts (the line is optional until the bridge calls the module).
+ * The files run in the order of WIN_PUSH_FILES (a file after the ones it uses); each file's relative imports and `export` keywords are taken off, and a file of the folder that
+ * is not in the list fails the build. The names of the line must be exported by src/winPush/index.ts.
+ * A node: import of a winPush file becomes a hoisted default import with a private name (`import __wp_fs from "node:fs"`) and a destructuring inside the block, so the module
+ * needs no name that bridge.ts happens to have in scope. Any other import fails the build.
+ */
+export const WIN_PUSH_MARKER = "/* inlined from src/winPush/ by build-bridge.mjs; do not edit */";
+export const WIN_PUSH_FILES = ["fail", "wire", "proxy", "http", "pack"];
+const WIN_PUSH_IMPORT = /^import \{([^}]*)\} from "\.\/winPush\/index\.js";[ \t]*\n/m;
+
+/** One transpiled winPush file without imports and exports; the node: imports it had are added to `decls` (a Set, so two files that need `fs` declare it once) and `hoist`. */
+function winPushCode(file, name, decls, hoist) {
+  let js = ts.transpileModule(readFileSync(file, "utf8"), { fileName: `src/winPush/${name}.ts`, compilerOptions: COMPILER_OPTIONS }).outputText;
+  js = js.replace(/^import\s*(?:([\w$]+)\s*|\*\s+as\s+([\w$]+)\s*|\{([^}]*)\}\s*)from\s+"([^"]+)";[ \t]*\n/gm, (all, def, ns, named, from) => {
+    if (from.startsWith("./")) return "";
+    if (!from.startsWith("node:")) throw new Error(`win push inline: ${name}.ts imports "${from}"; only node: modules and ./ files can be inlined`);
+    const alias = "__wp_" + from.slice(5).replace(/\W/g, "_");
+    hoist.add(`import ${alias} from "${from}";`);
+    const parts = (named ?? "").split(",").map((x) => x.trim()).filter(Boolean).map((x) => x.replace(/^(\S+)\s+as\s+(\S+)$/, "$1: $2"));
+    decls.add(def ?? ns ? `const ${def ?? ns} = ${alias};` : `const { ${parts.join(", ")} } = ${alias};`);
+    return "";
+  });
+  js = js.replace(/^export\s*\{[^}]*\}\s*;?[ \t]*\n/gm, "").replace(/^export (?=(?:async |const |let |var |function|class |enum ))/gm, "");
+  const left = /^(import|export) /m.exec(js);
+  if (left) throw new Error(`win push inline: ${name}.ts still has "${left[1]} " at the start of a line after stripping`);
+  return js;
+}
+
+/**
+ * The block that replaces the import line of src/winPush/index.js in the built bridge. Throws when the folder is not what the build expects.
+ * @param {string[]} names - The names bridge.ts imports; each must be exported by the folder's index.ts
+ * @param {string} dir - The folder (a test passes its own)
+ * @param {string[]} files - The files to inline, in order (a test passes its own)
+ */
+export function winPushBlock(names, dir = join(root, "src", "winPush"), files = WIN_PUSH_FILES) {
+  const present = readdirSync(dir).filter((f) => f.endsWith(".ts") && !f.endsWith(".d.ts") && f !== "index.ts").map((f) => f.slice(0, -3)).sort();
+  if (present.join(",") !== [...files].sort().join(",")) throw new Error(`win push inline: ${dir} holds [${present.join(", ")}] but the build inlines [${files.join(", ")}]; change WIN_PUSH_FILES in scripts/build-bridge.mjs`);
+  const index = readFileSync(join(dir, "index.ts"), "utf8");
+  const exported = new Set([...index.matchAll(/^export\s*\{([^}]*)\}\s*from\s+"\.\/[^"]+";/gm)].flatMap((m) => m[1].split(",").map((x) => x.trim().replace(/^.*\sas\s+/, "")).filter(Boolean)));
+  const bad = names.filter((n) => !exported.has(n));
+  if (bad.length > 0) throw new Error(`win push inline: bridge.ts imports ${bad.join(", ")} from ./winPush/index.js, which index.ts does not export`);
+  const decls = new Set();
+  const hoist = new Set();
+  const code = files.map((f) => winPushCode(join(dir, `${f}.ts`), f, decls, hoist)).join("\n");
+  const list = names.join(", ");
+  const body = `${[...decls].join("\n")}\n${code}\nreturn { ${list} };`;
+  try {
+    new Function(body);
+  } catch (e) {
+    throw new Error(`win push inline: the inlined block does not parse or a name is declared twice: ${e instanceof Error ? e.message : e}`);
+  }
+  return `${[...hoist].map((h) => h + "\n").join("")}${names.length > 0 ? `const { ${list} } = ` : ""}(() => { ${WIN_PUSH_MARKER}\n${body}\n})();`;
+}
+
 const TARGETS = [
   { from: "src/bridge.ts", to: "bridge/bridge.mjs" },
   // The plugin imports nothing from the bridge any more: the injector (with normalizeOrigin) is inlined into it.
@@ -222,6 +277,14 @@ export function buildAll() {
       if (!cwm || js.split('from "./codexWeb.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./codexWeb.js"`);
       const cwNames = cwm[1].split(",").map((x) => x.trim()).filter(Boolean);
       js = js.replace(cwRe, () => settingGrantsBlock(cwNames, "codexWeb", signMarker("codexWeb"), []) + "\n");
+    }
+    if (t.from === "src/bridge.ts") {
+      // The winPush line is optional: until the bridge calls the module (PR4) the transpile leaves no import of it, and nothing is inlined.
+      const wm = WIN_PUSH_IMPORT.exec(js);
+      if (wm) {
+        if (js.split('from "./winPush/index.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./winPush/index.js"`);
+        js = js.replace(WIN_PUSH_IMPORT, () => winPushBlock(wm[1].split(",").map((x) => x.trim()).filter(Boolean)) + "\n");
+      }
     }
     if (t.from === "src/bridge.ts") {
       const im = INJECTOR_IMPORT.exec(js);
