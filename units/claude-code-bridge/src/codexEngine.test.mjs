@@ -3121,8 +3121,11 @@ describe("Codex code turns (step 3c)", () => {
 
   itNoWin("E6: a Codex main chat turn and a main code turn carry the hand-off sentence once, in both instruction modes; a hand-off turn, the coder helper and Claude do not", async () => {
     const count = (t) => t.split(CODEX_MAIN_HANDOFF_SENTENCE).length - 1;
-    expect(CODEX_MAIN_HANDOFF_SENTENCE).toBe("When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person word for word and in its own form, with its questions; do not reformat, shorten or summarise it, and add at most one line of your own if the person needs it. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.");
-    expect(CODEX_MAIN_HANDOFF_SENTENCE).toContain("word for word and in its own form");
+    expect(CODEX_MAIN_HANDOFF_SENTENCE).toBe("When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.");
+    for (const phrase of ["hand off to it at once, before reading the standards yourself", "give its answer to the person whole", "do not shorten or summarise it", "leave out any option it added for a free answer", "the question form your standards give", "Question <n>: <topic>", "at most one line of your own", "put it before the answer"]) expect(CODEX_MAIN_HANDOFF_SENTENCE).toContain(phrase);
+    expect(CODEX_MAIN_HANDOFF_SENTENCE).not.toContain("word for word");
+    expect(CODEX_MAIN_HANDOFF_SENTENCE).not.toContain("do not reformat");
+    expect(CODEX_MAIN_HANDOFF_SENTENCE).not.toContain("in its own form");
     expect(CODEX_MAIN_HANDOFF_SENTENCE).toContain("your own tag alone on the last line");
     for (const opts of [DEFAULT_OPTS, { codexInstructions: "base" }]) {
       const key = opts.codexInstructions === "base" ? "baseInstructions" : "developerInstructions";
@@ -3151,11 +3154,29 @@ describe("Codex code turns (step 3c)", () => {
     }
   });
 
+  itNoWin("E6 guard: the instructions of a Codex main turn (chat and code, both modes) still end with the sign-off part and carry the Relay wording, not the old word-for-word wording", async () => {
+    const tail = "Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
+    for (const opts of [DEFAULT_OPTS, { codexInstructions: "base" }]) {
+      const key = opts.codexInstructions === "base" ? "baseInstructions" : "developerInstructions";
+      await startBridge({ code: {}, opts });
+      await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
+      await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+      for (const text of rpcs("thread/start").map((r) => r.params[key])) {
+        expect(text.endsWith(tail)).toBe(true);
+        expect(text).toContain("give its answer to the person whole");
+        expect(text).not.toContain("word for word");
+        expect(text).not.toContain("do not reformat");
+      }
+    }
+  });
+
   itNoWin("E7: a Codex nested hand-off turn ends with the depth sentence once, in both instruction modes; main turns, the coder helper and Claude's nested turn do not carry it", async () => {
     const count = (t) => t.split(CODEX_AGENT_DEPTH_SENTENCE).length - 1;
     expect(CODEX_AGENT_DEPTH_SENTENCE).toContain("Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match.");
     expect(CODEX_AGENT_DEPTH_SENTENCE).toContain("Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty.");
-    expect(CODEX_AGENT_DEPTH_SENTENCE).toBe("Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.");
+    expect(CODEX_AGENT_DEPTH_SENTENCE).toBe("Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, as your standards allow.");
+    expect(CODEX_AGENT_DEPTH_SENTENCE.endsWith("end by asking the person about those parts, as your standards allow.")).toBe(true);
+    expect(CODEX_AGENT_DEPTH_SENTENCE).not.toContain("in the question form your standards give");
     for (const opts of [DEFAULT_OPTS, { codexInstructions: "base" }]) {
       const key = opts.codexInstructions === "base" ? "baseInstructions" : "developerInstructions";
       await startBridge({ code: {}, opts });
