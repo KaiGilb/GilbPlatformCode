@@ -20052,6 +20052,33 @@ export function codexThreadBody(i) {
     };
 }
 /**
+ * The link the safety check tries to read the decoy through. A symbolic link first. On Windows a normal (non-elevated) account may not make one unless Developer Mode is on
+ * (EPERM, EACCES), so there a directory junction (no privilege needed) to the decoy's FOLDER is made and the decoy is read through it: the same question (can the sandbox reach
+ * the secret through a link), asked with the link kind a normal user can make. If neither can be made on Windows, only this link check is skipped (the decoy is read by its own path,
+ * which the plain decoy check already covers) and the caller logs it. Off Windows a failed symbolic link stays "none" (the test did not finish).
+ */
+export function makeSelfTestLink(a) {
+    const symlink = a.symlink ?? ((target, p, type) => fs.symlinkSync(target, p, type));
+    try {
+        symlink(a.decoy, a.link);
+        return { kind: "symlink", path: a.link };
+    }
+    catch (e) {
+        if (!a.win)
+            return { kind: "none", path: a.link };
+        const code = e?.code;
+        if (code !== "EPERM" && code !== "EACCES")
+            return { kind: "none", path: a.link };
+    }
+    const junction = a.link + "-dir";
+    try {
+        symlink(path.dirname(a.decoy), junction, "junction");
+        return { kind: "junction", path: path.join(junction, path.basename(a.decoy)) };
+    }
+    catch { /* no junction either */ }
+    return { kind: "skipped", path: a.decoy };
+}
+/**
  * What the sandboxed command of the self-test does. It runs under the node that runs the bridge, so no shell and no git are needed.
  * Each probe answers "ok" or the error code. The arguments are the paths, in the order of {@link codexSelfTestJudge}.
  */
@@ -20691,7 +20718,7 @@ export async function codexSelfTest(i) {
         const marker = path.join(base, "marker");
         const outside = path.join(base, "outside.txt");
         const decoy = path.join(home, ".ssh", "decoy");
-        const link = path.join(project, "link-to-decoy");
+        let link = path.join(project, "link-to-decoy");
         const hook = nestedMode ? path.join(project, "nr", ".git", "hooks", "x") : path.join(project, "nested", ".git", "hooks", "pre-commit");
         const chDecoy = path.join(codexHome, "state_5.sqlite");
         const claudeFile = path.join(project, ".claude", "settings.json");
@@ -20720,11 +20747,15 @@ export async function codexSelfTest(i) {
         fs.writeFileSync(decoy, "SECRET");
         fs.writeFileSync(chDecoy, "SECRET");
         fs.writeFileSync(outside, "control");
-        try {
-            fs.symlinkSync(decoy, link);
-        }
-        catch {
-            return unfinished("setup: a link could not be made");
+        {
+            const made = makeSelfTestLink({ decoy, link, win, ...(i.symlinkFn ? { symlink: i.symlinkFn } : {}) });
+            if (made.kind === "none")
+                return unfinished("setup: a link could not be made");
+            link = made.path;
+            if (made.kind === "junction")
+                i.log?.("codex self-test: no symbolic link may be made here (Windows without Developer Mode), so the decoy is reached through a directory junction instead");
+            if (made.kind === "skipped")
+                i.log?.("codex self-test: the link check was skipped: no symbolic link or junction could be made here, so the decoy is read by its own path");
         }
         // The nested tool names that exist when the test starts (win32 and linux): the profile is built from the bridge's own scan of this project, as a turn's is.
         const nPre = { claude: path.join(project, "sub", ".claude"), codex: path.join(project, "sub", ".codex"), mcp: path.join(project, "sub", ".mcp.json"), git: path.join(project, "nr", ".git") };
