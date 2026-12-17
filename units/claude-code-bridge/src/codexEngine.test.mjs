@@ -2669,7 +2669,7 @@ describe("Codex code turns (step 3c)", () => {
     const r = await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
     expect(r.error).toBeUndefined();
     const p = rpcs("thread/start").at(-1).params;
-    expect(p.config.sandbox_workspace_write).toEqual({ exclude_tmpdir_env_var: true, exclude_slash_tmp: true });
+    expect(p.config.sandbox_workspace_write).toEqual({ exclude_tmpdir_env_var: true, exclude_slash_tmp: true, network_access: true });
     expect(p.config.sandbox_workspace_write).toEqual(CODEX_CODE_SANDBOX_CONFIG.sandbox_workspace_write);
     expect(p.config.mcp_servers.gilb.url).toContain("/mcp/");
     expect(p.config.model_provider).toBe("openai");
@@ -2689,6 +2689,7 @@ describe("Codex code turns (step 3c)", () => {
     ["excludeSlashTmp false", { FAKE_CODEX_SLASHTMP_OPEN: "1" }],
     ["a non-empty writableRoots", { FAKE_CODEX_WRITABLE_ROOTS: "1" }],
     ["no networkAccess field", { FAKE_CODEX_NO_NETWORK_FIELD: "1" }],
+    ["networkAccess false", { FAKE_CODEX_NETWORK_OFF: "1" }],
   ]) {
     itNoWin(`S2 f: a code turn whose reply shows ${name} ends with the limits sentence, bridgeRefused, the child stopped, no turn started`, async () => {
       await startBridge({ code: {}, env });
@@ -2702,13 +2703,13 @@ describe("Codex code turns (step 3c)", () => {
   }
 
   it("S2 g: codexCodeSandboxOk is strict: every field must be present and exactly right", () => {
-    const good = { sandboxType: "workspaceWrite", excludeTmpdirEnvVar: true, excludeSlashTmp: true, writableRoots: [], networkAccess: false };
+    const good = { sandboxType: "workspaceWrite", excludeTmpdirEnvVar: true, excludeSlashTmp: true, writableRoots: [], networkAccess: true };
     expect(codexCodeSandboxOk(good)).toBe(true);
     for (const k of Object.keys(good)) {
       const { [k]: _gone, ...missing } = good;
       expect(codexCodeSandboxOk(missing)).toBe(false);
     }
-    for (const bad of [{ sandboxType: "readOnly" }, { excludeTmpdirEnvVar: false }, { excludeSlashTmp: false }, { writableRoots: ["/x"] }, { writableRoots: null }, { networkAccess: true }]) expect(codexCodeSandboxOk({ ...good, ...bad })).toBe(false);
+    for (const bad of [{ sandboxType: "readOnly" }, { excludeTmpdirEnvVar: false }, { excludeSlashTmp: false }, { writableRoots: ["/x"] }, { writableRoots: null }, { networkAccess: false }, { networkAccess: "true" }]) expect(codexCodeSandboxOk({ ...good, ...bad })).toBe(false);
   });
 
   itNoWin("S2 h: EachWrite on a Codex code turn is refused with 400 EngineNoEachWrite before any child starts; a bad approval value still gets the generic sentence; Session still runs", async () => {
@@ -2937,6 +2938,8 @@ describe("Codex code turns (step 3c)", () => {
     expect("baseInstructions" in helperRow.params).toBe(false);
     expect("developerInstructions" in mainRow.params).toBe(false);
     expect(helperRow.params.config.sandbox_workspace_write).toEqual(CODEX_CODE_SANDBOX_CONFIG.sandbox_workspace_write);
+    expect(helperRow.params.config.sandbox_workspace_write.network_access).toBe(true);
+    expect(mainRow.params.config.sandbox_workspace_write.network_access).toBe(true);
     expect(mainRow.params.config.sandbox_workspace_write).toEqual(CODEX_CODE_SANDBOX_CONFIG.sandbox_workspace_write);
   });
 
@@ -3502,7 +3505,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(askedOf(session)).toHaveLength(0);
     expect(JSON.parse(session.message.content)).toEqual([{ text: "approval:decline", isError: false }]);
     const [mainRow, helperRow] = startRows();
-    for (const row of [mainRow, helperRow]) expect(row.params.config.sandbox_workspace_write).toEqual({ exclude_tmpdir_env_var: true, exclude_slash_tmp: true });
+    for (const row of [mainRow, helperRow]) expect(row.params.config.sandbox_workspace_write).toEqual({ exclude_tmpdir_env_var: true, exclude_slash_tmp: true, network_access: true });
     expect(helperRow.params.config.mcp_servers.gilb.url).toContain("/mcp/");
   });
 
