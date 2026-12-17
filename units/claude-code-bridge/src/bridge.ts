@@ -62,6 +62,7 @@ import { createSignBook } from "./signBook.js";
 import type { SignOps } from "./signBook.js";
 import type { SignCommitConfig } from "./signCommit.js";
 import { injectBridge, normalizeOrigin } from "./bridgeInject.js";
+import { sweepDeadLeftovers } from "./gitSweep.js";
 import { RENDER_PDF_TOOL, renderPdf, renderPdfDescription, renderPdfSchema } from "./renderPdf.js";
 import { APPLE_RUN_GRANT, APPLE_RUN_TOOL, appleRunDescription, appleRunSchema, runAppleApp } from "./appleRun.js";
 import { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX } from "./researchWeb.js";
@@ -5326,16 +5327,8 @@ async function saveOnce(o: GitSaveOptions, retried: boolean): Promise<GitSaveRes
     const recGone = (r: GitCallRecord): boolean => pidGone(r.pid) && (platform !== "win32" || r.directGit === true);
     // The bridge's own temporary ref file, left when it was killed mid-write: removed (it is the bridge's by its name and record).
     if (gitDir) {
-      try {
-        for (const n of fs.readdirSync(gitDir)) {
-          if (!OWN_REF_TMP.test(n) && !OWN_QUARANTINE.test(n)) continue;
-          const pid = Number(n.split("-")[3]);
-          // Named by the BRIDGE's pid (no starter in between), but on win32 a git of that bridge may still live and hold the folder: one try, a failure is ignored (the catch below), as it always was.
-          if (pid !== process.pid && pidGone(pid)) fs.rmSync(path.join(gitDir, n), { force: true, recursive: true }); // rmSync recursive removes a link itself and never follows it (lstat-based walk, also in node 22's std::filesystem::remove_all)
-        }
-      } catch {
-        /* the walk below reports what it must */
-      }
+      // Each dead-pid leftover is removed on its own (on win32 a git of that bridge may still live and hold the folder: one try, a failure is logged, the sweep goes on).
+      sweepDeadLeftovers({ gitDir, isOwnName: (n) => OWN_REF_TMP.test(n) || OWN_QUARANTINE.test(n), pidGone, ownPid: process.pid, log: o.log });
       // The leftovers of THIS process (a cleanup that was refused, a busy file on Windows): a real folder for q-, a regular file for index- and its .lock, never a link; none a running save owns.
       removeOwnLeftovers(gitDir, (n) => Number(n.split("-")[3]), (n) => (!OWN_QUARANTINE.test(n) ? null : n.startsWith("gilb-bridge-q-") ? "directory" : "file"), o.log);
     }
