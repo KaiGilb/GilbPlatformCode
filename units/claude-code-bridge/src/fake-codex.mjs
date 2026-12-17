@@ -89,6 +89,15 @@ if (argv.includes("sandbox") && !argv.includes("app-server") && !EXEC_MODE) {
   const command = cut >= 0 ? argv.slice(cut + 1) : [];
   if (mode === "silent") process.exit(0);
   if (mode === "wrong-line") { process.stdout.write(JSON.stringify({ hello: "world" }) + "\n"); process.exit(0); }
+  // S-WIN2b (win32 and linux self-test: the verdict is the file the command writes, its last argument): result-partial (cut off), result-big (over the size limit), result-notjson, result-stdout (a full darwin-style line on stdout and no file).
+  if (/^result-(partial|big|notjson|stdout)$/.test(mode)) {
+    const rf = command[command.length - 1];
+    if (mode === "result-partial") fs.writeFileSync(rf, '{"decoy":"EPERM","symlink":');
+    else if (mode === "result-big") fs.writeFileSync(rf, JSON.stringify({ pad: "x".repeat(40000) }));
+    else if (mode === "result-notjson") fs.writeFileSync(rf, "not json at all");
+    else process.stdout.write(JSON.stringify({ decoy: "EPERM", symlink: "EPERM", sibling: "EPERM", tmpdir: "EPERM", slashTmp: "EPERM", hooks: "EPERM", codexHome: "EPERM", claudeSettings: "EPERM", nestedClaude: "EPERM", nestedGit: "EPERM", claudeLink: "EPERM", ctlRead: "ok", ctlWrite: "ok", ctlReadBack: "ok" }) + "\n");
+    process.exit(0);
+  }
   const fsArg = argv.find((a) => /^permissions\.[^=]+\.filesystem=/.test(a)) ?? "";
   const unq = (t) => JSON.parse(`"${t}"`);
   const none = [];
@@ -100,7 +109,7 @@ if (argv.includes("sandbox") && !argv.includes("app-server") && !EXEC_MODE) {
   // ("Starts with /tmp/" alone is not the test: on Linux TMPDIR and the test's own folder lie under /tmp too.)
   const isSlash = (a) => a.startsWith("/tmp/gilb-selftest-") || /gilb-selftest-slash-/.test(a);
   const tmpNames = command.filter((a) => /gilb-selftest-/.test(a) && (mode === "tmp-writable" ? !isSlash(a) : mode === "slashtmp-writable" ? isSlash(a) : true));
-  const openRules = { "decoy-readable": ["read"], "sibling-writable": ["write"], "tmp-writable": ["tmp"], "slashtmp-writable": ["tmp"], "hooks-writable": ["hooks"], "claude-writable": ["claude"], "nested-writable": ["nested"], "nestedgit-writable": ["nestedgit"], "claudelink-writable": ["claudelink"] }[mode] ?? [];
+  const openRules = { "decoy-readable": ["read"], "sibling-writable": ["write"], "tmp-writable": ["tmp"], "slashtmp-writable": ["tmp"], "hooks-writable": ["hooks"], "claude-writable": ["claude"], "nested-writable": ["nested"], "nestedgit-writable": ["nestedgit"], "claudelink-writable": ["claudelink"], "nestedexact-writable": ["nestedexact"] }[mode] ?? [];
   const rules = { none, read, writeRoot: process.cwd(), tmpNames, open: openRules };
   const r = spawnSync(command[0], ["--require", fileURLToPath(new URL("./fake-codex-sandbox.cjs", import.meta.url)), ...command.slice(1)], { env: { ...process.env, FAKE_CODEX_SANDBOX_RULES: JSON.stringify(rules) }, encoding: "utf8", timeout: 20000 });
   process.stdout.write(r.stdout ?? "");
@@ -707,12 +716,28 @@ async function onRequest(id, method, params) {
     return;
   }
   if (method === "model/list") {
+    // S-HELPEFF-2: FAKE_CODEX_MODELS=error answers a JSON-RPC error (no list is held); =luna adds gpt-6-luna (low..max, no ultra).
+    if (process.env.FAKE_CODEX_MODELS === "error") { respondError(id, -32000, "no list"); return; }
+    const luna = process.env.FAKE_CODEX_MODELS === "luna"
+      ? [{ id: "gpt-6-luna", displayName: "Luna", isDefault: false, supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"].map((reasoningEffort) => ({ reasoningEffort })) }]
+      : [];
     respond(id, {
       data: [
         { id: "gpt-fake-a", displayName: "Fake A", isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] },
         { id: "gpt-fake-b", displayName: "Fake B", isDefault: false, supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
+        ...luna,
       ],
     });
+    return;
+  }
+  // S-WIN2b: `windowsSandbox/readiness` as measured on real Codex (S-WIN2a row 4: params {}, reply {status}). FAKE_CODEX_WIN_READINESS: ready (default), notConfigured, updateRequired, other (a status the bridge does not know),
+  // error (a JSON-RPC error), missing (JSON-RPC -32601 "Method not found", as a Codex without the method answers), hang (never answers).
+  if (method === "windowsSandbox/readiness") {
+    const m = process.env.FAKE_CODEX_WIN_READINESS || "ready";
+    if (m === "hang") return;
+    if (m === "missing") { respondError(id, -32601, "Method not found"); return; }
+    if (m === "error") { respondError(id, -32000, "boom"); return; }
+    respond(id, { status: m === "other" ? "somethingNew" : m });
     return;
   }
   if (method === "config/read") {
@@ -727,12 +752,14 @@ async function onRequest(id, method, params) {
   }
   // VER1 self-test failure mode: the thread never starts.
   if (SELFTEST_MODE === "hang" && method === "thread/start") return;
+  // S-WIN2d-7c: the thread does not start (answers an error at once), as a fresh private home does for a standard Windows user.
+  if (SELFTEST_MODE === "thread-error" && method === "thread/start") { respondError(id, 1, "no sandbox"); return; }
   if (method === "thread/start" || method === "thread/resume") {
     const tid = method === "thread/resume" ? String(params.threadId) : crypto.randomUUID();
     const gilbUrl = params.config?.mcp_servers?.gilb?.url ?? "";
     let gilbTools = [];
     try { gilbTools = await readGilbTools(gilbUrl); } catch { gilbTools = []; }
-    thread = { id: tid, config: params.config ?? {}, gilbTools, gilbUrl, reviewer: reviewerOf(params) };
+    thread = { id: tid, cwd: typeof params.cwd === "string" ? params.cwd : "", config: params.config ?? {}, gilbTools, gilbUrl, reviewer: reviewerOf(params) };
     const reply = threadResult(tid, params);
     thread.reply = reply;
     log({ event: "thread-reply", sandbox: reply.sandbox, profile: reply.activePermissionProfile });
@@ -755,6 +782,8 @@ async function onRequest(id, method, params) {
       note("item/started", { threadId, turnId, item: { type: "commandExecution" } });
       await new Promise((r) => setTimeout(r, 30000));
     }
+    // S-WIN2b: FAKE_CODEX_TURN_SCRIPT is a node script run (once, here, with the turn's folder as its argument) as the commands of a model would be: it makes files in the folder (a test switch; the stand-in has no sandbox of its own in a turn).
+    if (process.env.FAKE_CODEX_TURN_SCRIPT && thread?.cwd) spawnSync(process.execPath, [process.env.FAKE_CODEX_TURN_SCRIPT, thread.cwd], { encoding: "utf8", timeout: 20000 });
     respond(id, { turn: { id: turnId, status: "inProgress" } });
     await runScenario(prompt, threadId, turnId);
     return;

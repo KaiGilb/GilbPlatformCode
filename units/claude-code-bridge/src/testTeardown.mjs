@@ -139,8 +139,17 @@ export async function removeTestDir(dir, logPaths) {
   try {
     rm();
   } catch (e) {
-    if (process.platform !== "win32" || e?.code !== "EBUSY" || pids.size === 0) throw e;
-    await waitForExit(pids, WAIT_AFTER_BUSY_MS); // those still alive; returns as soon as they are gone
-    rm();
+    if (process.platform !== "win32" || (e?.code !== "EBUSY" && e?.code !== "ENOTEMPTY")) throw e;
+    if (pids.size > 0) await waitForExit(pids, WAIT_AFTER_BUSY_MS); // those still alive; returns as soon as they are gone
+    // Windows: a file can still be held for a moment after its process ended (virus scan, indexer, a child's last write), so the folder is "not empty" or busy. Try again a few times.
+    for (let i = 0; ; i++) {
+      try {
+        rm();
+        return;
+      } catch (e2) {
+        if (i >= 9 || (e2?.code !== "EBUSY" && e2?.code !== "ENOTEMPTY")) throw e2;
+        await delay(500);
+      }
+    }
   }
 }

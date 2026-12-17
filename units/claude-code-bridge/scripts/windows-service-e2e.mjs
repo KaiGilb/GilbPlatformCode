@@ -365,6 +365,55 @@ async function hostileLabel() {
   }
 }
 
+/**
+ * S-WIN2d-8a (M0), reworked in S-WIN2d-7c: Codex code turns and this Windows account. The real bridge with a stand-in Codex. A standard account (the e2euser job) is no longer refused up front: the hello offers
+ * Codex code turns, and a code turn is not given the old "need an administrator account for now" sentence (the real Codex as a standard user is proved in the job windows-codex-standard-user). The
+ * administrator (the runner's own account) is unchanged.
+ */
+async function codexAccount() {
+  say("\n== Codex code turns and this account (M0, 7c)");
+  const FAKE_CODEX = path.join(HERE, "..", "src", "fake-codex.mjs");
+  if (!fs.existsSync(FAKE_CODEX)) { say("SKIP  no stand-in Codex next to this script"); return; }
+  const OLD_STANDARD = "need an administrator account for now";
+  const standard = process.argv.includes("--expect-standard-user");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "e2e-codex-acct-"));
+  // The code folder may not be inside AppData (the bridge refuses it): it goes directly under the profile folder.
+  const folder = path.join(os.homedir(), `e2e-codex-acct-${path.basename(dir)}`);
+  fs.mkdirSync(folder);
+  const env = { ...process.env, FAKE_CODEX_LOG: path.join(dir, "codex.log") };
+  const port = 47881;
+  const child = spawn(process.execPath, [BRIDGE, "--claude", FAKE, "--codex", FAKE_CODEX, "--port", String(port), "--state-dir", path.join(dir, "state"), "--workspace", folder, "--allow-origin", "http://localhost:5197"], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  let out = "";
+  child.stdout.on("data", (d) => (out += d));
+  child.stderr.on("data", (d) => (out += d));
+  try {
+    await waitFor(() => hello(port), 30000, "the bridge for the Codex check");
+    const codeOut = execFileSync(process.execPath, [BRIDGE, "--code", "--state-dir", path.join(dir, "state")], { encoding: "utf8", env });
+    const code = /Pairing code: ([A-Z0-9]{3}-[A-Z0-9]{3})/.exec(codeOut)?.[1];
+    const pair = await fetch(`http://127.0.0.1:${port}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code }) });
+    const { secret } = await pair.json();
+    const H = { "content-type": "application/json", "x-bridge-secret": secret };
+    const codexEntry = async () => (await (await fetch(`http://127.0.0.1:${port}/v1/hello`, { headers: H })).json()).engines?.find((e) => e.id === "codex");
+    const entry = await waitFor(async () => { const e = await codexEntry(); return e?.ready ? e : null; }, 30000, "the stand-in Codex to be ready");
+    const turn = await fetch(`http://127.0.0.1:${port}/v1/turn`, { method: "POST", headers: H, body: JSON.stringify({ prompt: "write it", system: "x", tools: [], engine: "codex", mode: "code" }) });
+    const body = await turn.text();
+    if (standard) {
+      check(entry.codeTurns === true && entry.codeInFilesOnly === true, "standard account: the hello's Codex entry offers code turns (7c: no refusal up front)");
+      check(!body.includes(OLD_STANDARD), `standard account: a Codex code turn is not refused with the old administrator sentence (answer: ${body.slice(0, 200).replace(/\s+/g, " ")})`);
+      check(!/thread did not start/i.test(body), "standard account: not the self-test's 'thread did not start'");
+    } else {
+      check(entry.codeTurns === true, "administrator: the hello's Codex entry offers code turns");
+      check(!body.includes(OLD_STANDARD), "administrator: a Codex code turn is not given the old standard-account sentence");
+    }
+  } catch (e) {
+    check(false, `Codex account check: ${e.message}\n--- bridge output ---\n${out}`);
+  } finally {
+    child.kill();
+    await sleep(500);
+    for (const d of [dir, folder]) { try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* a handle may still be open */ } }
+  }
+}
+
 await scenario("default label, this user's real home folder", { home: null, label: "com.gilb.claude-code-bridge", port: 47821 });
 const spaced = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "e2e-home-")), "Anna Maria");
 await scenario(`a user name with a space: ${spaced}`, { home: spaced, label: "com.gilb.claude-code-bridge.spaced", port: 47831 });
@@ -372,5 +421,6 @@ await staleSupervisorJson();
 await twoLabels();
 await notInstalledAndShim();
 await hostileLabel();
+await codexAccount();
 say(failures ? `\n${failures} check(s) FAILED` : "\nAll checks passed");
 process.exit(failures ? 1 : 0);

@@ -239,3 +239,31 @@ describe("helpers on a Codex turn", () => {
     expect(calls).toEqual([]);
   });
 });
+
+describe("S-HELPEFF-1 helperEfforts", () => {
+  const claudeWith = (extra: Record<string, unknown>) => [{ ...CODEX_ENGINES[0], ...extra }, CODEX_ENGINES[1]];
+  it("the hello's engine entry keeps helperEfforts only when it is exactly true", async () => {
+    for (const [v, want] of [[true, true], [false, false], ["true", false], [1, false], [undefined, false]] as const) {
+      bridge({ engines: claudeWith(v === undefined ? {} : { helperEfforts: v }) });
+      const e = (await client.bridgeInfo()).engines?.find((x) => x.id === "claude");
+      expect(e?.helperEfforts === true, String(v)).toBe(want);
+    }
+  });
+  it("is sent only for the kinds that have a helper, and only when the engine's entry says true", async () => {
+    let calls = bridge({ engines: claudeWith({ helperEfforts: true }) });
+    await client.sendTurn(U, { thread: "T", helpers: { writing: "opus" }, helperEfforts: { writing: "high", reading: "low" } });
+    expect(turnBody(calls).helperEfforts).toEqual({ writing: "high" });
+    calls = bridge({ engines: claudeWith({}) });
+    await client.sendTurn(U, { thread: "T", helpers: { writing: "opus" }, helperEfforts: { writing: "high" } });
+    expect(turnBody(calls)).not.toHaveProperty("helperEfforts");
+    calls = bridge({ engines: claudeWith({ helperEfforts: true }) });
+    await client.sendTurn(U, { thread: "T", helpers: { writing: "opus" } });
+    expect(turnBody(calls)).not.toHaveProperty("helperEfforts");
+  });
+  it("a bad shape or an effort the engine does not know throws before any request", async () => {
+    const calls = bridge({ engines: claudeWith({ helperEfforts: true }) });
+    await expect(client.sendTurn(U, { thread: "T", helpers: { writing: "opus" }, helperEfforts: { writing: "ultra" } })).rejects.toMatchObject({ message: "That effort is not allowed." });
+    await expect(client.sendTurn(U, { thread: "T", helpers: { writing: "opus" }, helperEfforts: { speaking: "low" } as never })).rejects.toMatchObject({ message: "helperEfforts must be an object with coding, writing and reading." });
+    expect(calls).toHaveLength(0);
+  });
+});

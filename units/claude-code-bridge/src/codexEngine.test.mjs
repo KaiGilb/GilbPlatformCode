@@ -54,6 +54,9 @@ import {
   CODER_STANDARDS_SENTENCE,
   HELPER_TOOL_NAME,
   MAX_HELPERS_AT_ONCE,
+  helperAgents,
+  clampEffort,
+  parseCodexModels,
 } from "../bridge/bridge.mjs";
 import * as BridgeAll from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
@@ -432,7 +435,8 @@ describe("a Codex chat turn", () => {
     expect(p.config.mcp_servers.gilb.default_tools_approval_mode).toBe("approve");
     expect(p.config.mcp_servers.gilb.tool_timeout_sec).toBe(2000);
     expect(p.effort).toBeUndefined();
-    expect(rpcs("turn/start")[0].params.effort).toBe("ultra");
+    // S-HELPEFF-1: the default model (gpt-fake-a) lists low and high, so ultra is clamped to high.
+    expect(rpcs("turn/start")[0].params.effort).toBe("high");
   });
 
   it("an unknown engine is 400 and each Codex refusal uses its sentence", async () => {
@@ -911,7 +915,7 @@ describe("hello engines", () => {
     await startBridge();
     const unpaired = await (await fetch(`${base}/v1/hello`)).json();
     expect(unpaired).not.toHaveProperty("engines");
-    expect(unpaired.build).toBe("0.10.0");
+    expect(unpaired.build).toBe("0.10.1");
     const codex = await waitCodex();
     expect(codex).toMatchObject({
       id: "codex", name: "Codex", installed: true, version: "0.174.0", supported: true, account: "chatgpt", ready: true,
@@ -2748,7 +2752,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(codex.codeTurns).toBe(true);
     expect(codex.delegateCoding).toBe(true);
     const claude = h.engines.find((e) => e.id === "claude");
-    expect(Object.keys(claude).sort()).toEqual(["billing", "codeTurns", "delegateCoding", "efforts", "id", "images", "models", "name", "ready"]);
+    expect(Object.keys(claude).sort()).toEqual(["billing", "codeTurns", "delegateCoding", "efforts", "helperEfforts", "id", "images", "models", "name", "ready"]);
   });
 
   /** Plays the page: reads the stream as it comes and answers each approval_request with decide(request) (true, false, or undefined for no answer). */
@@ -3117,8 +3121,11 @@ describe("Codex code turns (step 3c)", () => {
 
   itNoWin("E6: a Codex main chat turn and a main code turn carry the hand-off sentence once, in both instruction modes; a hand-off turn, the coder helper and Claude do not", async () => {
     const count = (t) => t.split(CODEX_MAIN_HANDOFF_SENTENCE).length - 1;
-    expect(CODEX_MAIN_HANDOFF_SENTENCE).toBe("When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person word for word and in its own form, with its questions; do not reformat, shorten or summarise it, and add at most one line of your own if the person needs it. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.");
-    expect(CODEX_MAIN_HANDOFF_SENTENCE).toContain("word for word and in its own form");
+    expect(CODEX_MAIN_HANDOFF_SENTENCE).toBe("When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.");
+    for (const phrase of ["hand off to it at once, before reading the standards yourself", "give its answer to the person whole", "do not shorten or summarise it", "leave out any option it added for a free answer", "the question form your standards give", "Question <n>: <topic>", "at most one line of your own", "put it before the answer"]) expect(CODEX_MAIN_HANDOFF_SENTENCE).toContain(phrase);
+    expect(CODEX_MAIN_HANDOFF_SENTENCE).not.toContain("word for word");
+    expect(CODEX_MAIN_HANDOFF_SENTENCE).not.toContain("do not reformat");
+    expect(CODEX_MAIN_HANDOFF_SENTENCE).not.toContain("in its own form");
     expect(CODEX_MAIN_HANDOFF_SENTENCE).toContain("your own tag alone on the last line");
     for (const opts of [DEFAULT_OPTS, { codexInstructions: "base" }]) {
       const key = opts.codexInstructions === "base" ? "baseInstructions" : "developerInstructions";
@@ -3147,11 +3154,29 @@ describe("Codex code turns (step 3c)", () => {
     }
   });
 
+  itNoWin("E6 guard: the instructions of a Codex main turn (chat and code, both modes) still end with the sign-off part and carry the Relay wording, not the old word-for-word wording", async () => {
+    const tail = "Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
+    for (const opts of [DEFAULT_OPTS, { codexInstructions: "base" }]) {
+      const key = opts.codexInstructions === "base" ? "baseInstructions" : "developerInstructions";
+      await startBridge({ code: {}, opts });
+      await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
+      await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+      for (const text of rpcs("thread/start").map((r) => r.params[key])) {
+        expect(text.endsWith(tail)).toBe(true);
+        expect(text).toContain("give its answer to the person whole");
+        expect(text).not.toContain("word for word");
+        expect(text).not.toContain("do not reformat");
+      }
+    }
+  });
+
   itNoWin("E7: a Codex nested hand-off turn ends with the depth sentence once, in both instruction modes; main turns, the coder helper and Claude's nested turn do not carry it", async () => {
     const count = (t) => t.split(CODEX_AGENT_DEPTH_SENTENCE).length - 1;
     expect(CODEX_AGENT_DEPTH_SENTENCE).toContain("Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match.");
     expect(CODEX_AGENT_DEPTH_SENTENCE).toContain("Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty.");
-    expect(CODEX_AGENT_DEPTH_SENTENCE).toBe("Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.");
+    expect(CODEX_AGENT_DEPTH_SENTENCE).toBe("Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, as your standards allow.");
+    expect(CODEX_AGENT_DEPTH_SENTENCE.endsWith("end by asking the person about those parts, as your standards allow.")).toBe(true);
+    expect(CODEX_AGENT_DEPTH_SENTENCE).not.toContain("in the question form your standards give");
     for (const opts of [DEFAULT_OPTS, { codexInstructions: "base" }]) {
       const key = opts.codexInstructions === "base" ? "baseInstructions" : "developerInstructions";
       await startBridge({ code: {}, opts });
@@ -3569,12 +3594,11 @@ describe("Codex code turns (step 3c)", () => {
     parent.close();
   });
 
-  it("Windows folder mode (files only) does not start a Codex code turn", async () => {
-    // The Claude code turn there cannot run commands; the Codex one could, so it is not started (SEC6: now with the Windows sentence for every Windows code turn).
+  it("Windows folder mode (files only) no longer refuses a Codex code turn (S-WIN2d-8a G1: it runs in Codex's own folder-bound sandbox; the readiness call comes first)", async () => {
+    // A Claude code turn there cannot run commands (no OS sandbox on Windows); the Codex one runs in its elevated Windows sandbox, so the files-only limit does not apply to it. The new tests are in codexWin2b.test.mjs (S-WIN2d-8a G1).
     await startBridge({ code: { platform: "win32" } });
     const r = await turn(secret, { engine: "codex", mode: "code", prompt: "x" });
-    expect(r.error.message).toContain("Codex code turns are not available on Windows yet");
-    expect(rpcs("thread/start")).toHaveLength(0);
+    expect(r.error?.message ?? "").not.toContain("folder mode only reads and writes files");
   });
 
   it("a Claude code turn on the same bridge still runs the Claude stand-in", async () => {
@@ -3872,26 +3896,21 @@ describe("SEC1 F7 no absolute path with a user name reaches the page in a Codex 
   });
 });
 
-describe("SEC6 point 2: Codex code turns are not available on Windows yet (chat and research unchanged)", () => {
-  const WIN_MSG = "Codex code turns are not available on Windows yet, so this turn was not started. Chat on Codex works, and Claude Code can do code turns.";
-  it("a Codex code turn on win32 is refused before Codex starts, with the sentence; a Codex chat turn still runs", async () => {
+describe("SEC6 point 2 (S-WIN2b: lifted): Codex code turns on Windows go through the readiness check; folder mode there stays files-only", () => {
+  it("a Codex code turn on win32 in folder mode (files only) is no longer refused for that (S-WIN2d-8a G1); a Codex chat turn still runs", async () => {
     await startBridge({ code: { platform: "win32" } });
     await waitCodex();
-    const before = rows().filter((r) => r.event === "boot").length;
     const r = await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
-    expect(r.error?.message).toBe(WIN_MSG);
-    expect(rows().filter((x) => x.event === "boot").length).toBe(before); // no Codex process for the turn
-    expect(rpcs("thread/start")).toHaveLength(0);
+    expect(r.error?.message ?? "").not.toContain("folder mode only reads and writes files");
     const chat = await turn(secret, { engine: "codex", prompt: "hello" });
     expect(chat.error).toBeUndefined();
-    expect(rpcs("thread/start")).toHaveLength(1);
   });
 
-  it("hello's Codex entry on win32 says codeTurns false (ready, chat and images stay true), and the self-test is not run", async () => {
+  it("hello's Codex entry on win32 says codeTurns true now (the one-time setup is told at the turn); the background self-test is not started there", async () => {
     await startBridge({ code: { platform: "win32" } });
     const c = await waitCodex();
     expect(c.ready).toBe(true);
-    expect(c.codeTurns).toBe(false);
+    expect(c.codeTurns).toBe(true);
     expect(c.images).toBe(true);
     await delay(1500);
     expect(rpcs("thread/start")).toHaveLength(0); // the self-test starts a thread; none was started
@@ -3899,19 +3918,116 @@ describe("SEC6 point 2: Codex code turns are not available on Windows yet (chat 
   });
 
   // The real-host twin of the first test: on a Windows runner the bridge gets the real platform, with no faking. The suiteHermetic count wants no skipped test in this file, so on other hosts it ends at once (the faked-platform test above covers them).
-  it("on a real Windows host a Codex code turn is refused with CODEX_WIN_CODE_MSG and no Codex child starts", async () => {
+  it("on a real Windows host folder mode no longer refuses a Codex code turn for being files-only (S-WIN2d-8a G1)", async () => {
     if (process.platform !== "win32") return;
     await startBridge({ code: { platform: process.platform } });
     await waitCodex();
-    const before = rows().filter((r) => r.event === "boot").length;
     const r = await turn(secret, { engine: "codex", mode: "code", prompt: "write it" });
-    expect(r.error?.message).toBe(BridgeAll.CODEX_WIN_CODE_MSG);
-    expect(rows().filter((x) => x.event === "boot").length).toBe(before);
-    expect(rpcs("thread/start")).toHaveLength(0);
+    expect(r.error?.message ?? "").not.toContain("folder mode only reads and writes files");
   });
 
   itNoWin("on darwin hello still says codeTurns true", async () => {
     await startBridge({ code: {} });
     expect((await waitCodex()).codeTurns).toBe(true);
+  });
+});
+
+// ---- S-HELPEFF-1: an effort per helper kind, clamped to the helper model's own list ----
+describe("S-HELPEFF-1 helper efforts", () => {
+  const helperCall = (...calls) => `HELPERCALLS:${Buffer.from(JSON.stringify(calls)).toString("base64")}`;
+  // The stand-in lists gpt-fake-a (low, high; the default) and gpt-fake-b (medium).
+  const BODY = { engine: "codex", helpers: { writing: "gpt-fake-a", reading: "gpt-fake-b" } };
+  const efforts = () => rpcs("turn/start").map((r) => r.params.effort);
+
+  it("clampEffort: ultra on a model without ultra gives the highest supported one below; nothing at or below, or no list, gives none; persistent is never sent", () => {
+    expect(clampEffort("ultra", ["low", "medium", "high", "xhigh", "max"])).toBe("max");
+    expect(clampEffort("high", ["low", "high"])).toBe("high");
+    expect(clampEffort("xhigh", ["low", "high"])).toBe("high");
+    expect(clampEffort("low", ["medium"])).toBeUndefined();
+    expect(clampEffort("high", [])).toBeUndefined();
+    expect(clampEffort("high", undefined)).toBeUndefined();
+    expect(clampEffort(undefined, ["low"])).toBeUndefined();
+    expect(clampEffort("persistent", ["low", "persistent"])).toBe("persistent"); // only a supported ask passes; the request check never lets it in
+    expect(clampEffort("ultra", ["low", "persistent"])).toBe("low");
+  });
+
+  it("parseCodexModels drops efforts outside CODEX_EFFORTS and a model the client would refuse (the real astra line)", () => {
+    const row = (id, displayName, efforts) => ({ id, displayName, isDefault: false, supportedReasoningEfforts: efforts.map((reasoningEffort) => ({ reasoningEffort })) });
+    const got = parseCodexModels({ data: [
+      row("gpt-6.3-astra", "Astra", "low,medium,high,xhigh,max,ultra,persistent".split(",")),
+      row("Bad_ID", "Bad", ["low"]),
+      row("gpt-ok", "x".repeat(61), ["low"]),
+      row("gpt-ok2", "Fine", ["low", "low", "none"]),
+    ] });
+    expect(got.map((m) => m.id)).toEqual(["gpt-6.3-astra", "gpt-ok2"]);
+    expect(got[0].efforts).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(got[1].efforts).toEqual(["low"]);
+  });
+
+  it("Claude agents JSON: effort is the kind's own, else the main turn's, else absent", () => {
+    const withBoth = JSON.parse(helperAgents({ writing: "opus", reading: "haiku" }, "plan", { writing: "high" }, "medium"));
+    expect(withBoth[HELPERS.writing.agent].effort).toBe("high");
+    expect(withBoth[HELPERS.reading.agent].effort).toBe("medium");
+    const none = JSON.parse(helperAgents({ writing: "opus" }, "plan"));
+    expect("effort" in none[HELPERS.writing.agent]).toBe(false);
+  });
+
+  it("hello says helperEfforts true for a ready Codex and for Claude; the engine row is not true when Codex is not ready", async () => {
+    await startBridge();
+    const codex = await waitCodex();
+    expect(codex.helperEfforts).toBe(true);
+    const hello = await (await fetch(`${base}/v1/hello`, { headers: { "x-bridge-secret": secret } })).json();
+    expect(hello.engines.find((e) => e.id === "claude").helperEfforts).toBe(true);
+  });
+
+  it("helperEfforts is validated like helpers", async () => {
+    await startBridge();
+    await waitCodex();
+    const refuse = async (extra, engine = "codex") => (await turn(secret, { engine, ...extra })).json;
+    expect(await refuse({ helpers: BODY.helpers, helperEfforts: { speaking: "low" } })).toEqual({ error: "helperEfforts must be an object with coding, writing and reading." });
+    expect(await refuse({ helpers: BODY.helpers, helperEfforts: [] })).toEqual({ error: "helperEfforts must be an object with coding, writing and reading." });
+    expect(await refuse({ helpers: BODY.helpers, helperEfforts: { writing: 3 } })).toEqual({ error: "That effort is not allowed." });
+    expect(await refuse({ helpers: BODY.helpers, helperEfforts: { writing: "persistent" } })).toEqual({ error: "That effort is not allowed." });
+    expect(await refuse({ helpers: { writing: "sonnet" }, helperEfforts: { writing: "ultra" } }, "claude")).toEqual({ error: "That effort is not allowed." });
+    expect(rpcs("turn/start")).toHaveLength(0);
+  });
+
+  it("a Codex helper sends its kind's effort, falls back to the main effort, and both are clamped to the model's own list", async () => {
+    await startBridge();
+    await waitCodex();
+    // Main at ultra on the default model (low, high) gives high; the writer (fake-a) has its own low.
+    const r1 = await turn(secret, { ...BODY, effort: "ultra", helperEfforts: { writing: "low" }, prompt: helperCall({ kind: HELPERS.writing.agent, brief: "w1" }) });
+    expect(r1.error).toBeUndefined();
+    expect(efforts()).toEqual(["high", "low"]);
+    // No own effort: the main one (ultra), clamped on the writer's model (high).
+    const r2 = await turn(secret, { ...BODY, effort: "ultra", prompt: helperCall({ kind: HELPERS.writing.agent, brief: "w2" }) });
+    expect(r2.error).toBeUndefined();
+    expect(efforts().slice(2)).toEqual(["high", "high"]);
+    // The reader (fake-b: medium only): high is clamped to medium; low has nothing at or below, so none is sent.
+    await turn(secret, { ...BODY, effort: "high", prompt: helperCall({ kind: HELPERS.reading.agent, brief: "r1" }) });
+    await turn(secret, { ...BODY, effort: "low", prompt: helperCall({ kind: HELPERS.reading.agent, brief: "r2" }) });
+    expect(efforts().slice(4)).toEqual(["high", "medium", "low", undefined]);
+    // The clamp is logged without the prompt.
+    expect(lines.some((l) => /codex reading helper: effort low -> none/.test(l))).toBe(true);
+    expect(lines.some((l) => l.includes("r2"))).toBe(false);
+  });
+
+  it("S-HELPEFF-2: a model the bridge holds no row for still gets the asked effort", async () => {
+    // No model list held (the list call fails): ultra goes to Codex as asked, as before S-HELPEFF-1.
+    await startBridge({ env: { FAKE_CODEX_MODELS: "error" } });
+    await waitCodex();
+    const r1 = await turn(secret, { engine: "codex", effort: "ultra", prompt: "hello" });
+    expect(r1.error).toBeUndefined();
+    expect(efforts()).toEqual(["ultra"]);
+    expect(lines.some((l) => /codex main turn: effort ultra ->/.test(l))).toBe(false);
+  });
+
+  it("S-HELPEFF-2: a known Luna row (low to max) clamps ultra to max", async () => {
+    await startBridge({ env: { FAKE_CODEX_MODELS: "luna" } });
+    await waitCodex();
+    const r1 = await turn(secret, { engine: "codex", model: "gpt-6-luna", effort: "ultra", prompt: "hello" });
+    expect(r1.error).toBeUndefined();
+    expect(efforts()).toEqual(["max"]);
+    expect(lines.some((l) => /codex main turn: effort ultra -> max/.test(l))).toBe(true);
   });
 });

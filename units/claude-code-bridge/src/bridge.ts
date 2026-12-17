@@ -151,6 +151,8 @@ interface Turn {
   effort: string;
   /** 0.5.9: the helper agents of this turn, one per job kind the person gave a model (coding: code turns only; writing and reading: code and plan turns). Empty = none. */
   helpers: HelperMap;
+  /** 0.9.1 (S-HELPEFF-1): an effort per helper kind (only kinds in `helpers`). A kind without one uses `effort`. */
+  helperEfforts?: HelperEfforts;
   /** Code turn only: the page shows an Open button for the built app, so the prompt tells the agent to build (client.preview). */
   preview: boolean;
   pending: Map<string, PendingCall>;
@@ -594,7 +596,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.10.0";
+export const BRIDGE_BUILD = "0.10.1";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1634,6 +1636,8 @@ export const WINDOWS_PROC_SCRIPT = "Get-CimInstance Win32_Process | Select-Objec
  * timeout (3 to 4 s; runs 46020685013 and 46020700133). 250 ms is a grace for a response that is finishing its last write.
  */
 const CLOSE_GRACE_MS = 250;
+/** S-WIN2d-8a: waits before each retry of the lock's start-time write (see recordLockStart). */
+const LOCK_START_RETRY_MS = [5000, 15000, 30000, 60000];
 /** How long close() lets the code turns finish their git save before it ends the git processes that are left. */
 export const GIT_CLOSE_WAIT_MS = 5000;
 /**
@@ -1655,6 +1659,20 @@ export async function listProcs(platform: string, env: NodeJS.ProcessEnv = proce
   }
   const out = await run("/bin/ps", ["-A", "-o", "pid=,ppid=,lstart="], { PATH: "/usr/bin:/bin", LC_ALL: "C" });
   return out === null ? null : parsePs(out);
+}
+/**
+ * S-WIN2d-7b-6: this process's own start text on Windows, from a query for its pid alone (a full `Get-CimInstance Win32_Process` list is slow on a loaded runner, and the test suite starts hundreds of bridges).
+ * The text is the one the full list gives for the same pid (same cmdlet, same property, same parser), which is what {@link takeLock} compares. Null: it could not be read. Other platforms: null (they use the list; `ps` is fast).
+ */
+export async function ownProcStart(platform: string, env: NodeJS.ProcessEnv = process.env, run: ListRun = realListRun, pid: number = process.pid): Promise<string | null> {
+  if (platform !== "win32") return null;
+  const id = Number(pid);
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  const script = `ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process -Filter 'ProcessId=${id}' | Select-Object ProcessId,ParentProcessId,CreationDate)`;
+  const out = await run(windowsPowerShell(env), ["-NoProfile", "-NonInteractive", "-Command", script], dialogEnv("win32", env));
+  if (out === null) return null;
+  const rows = parseWinProcs(out);
+  return rows?.find((r) => r.pid === id)?.start || null;
 }
 /** The same list, synchronously (for the exit hook). Null: unreadable, or Windows. */
 export function listProcsSync(platform: string): ProcRow[] | null {
@@ -1919,6 +1937,8 @@ export const HELPER_KINDS = ["coding", "writing", "reading"] as const;
 export type HelperKind = (typeof HELPER_KINDS)[number];
 /** The kinds a turn has, each with the model the person chose. */
 export type HelperMap = Partial<Record<HelperKind, string>>;
+/** 0.9.1 (S-HELPEFF-1): an optional effort per helper kind, next to {@link HelperMap}. A kind with none runs at the turn's own effort. */
+export type HelperEfforts = Partial<Record<HelperKind, string>>;
 /**
  * MX2a: a coding helper may run on the OTHER engine: `helpers.coding` is `{ engine, model }` instead of a model string. These are the refusals, each before any process or child
  * is started. The client (units/claude-code-client/src/client.ts) holds the same sentences; a drift test keeps the two in step.
@@ -1996,16 +2016,51 @@ function codeTurnTail(helpers: HelperMap, sep: string, preview = false): string 
   return `${sep}${GIT_SENTENCE}${sep}${CODER_STANDARDS_SENTENCE}${helperSentences(helpers).map((x) => `${sep}${x}`).join("")}${preview ? `${sep}${PREVIEW_SENTENCE}` : ""}`;
 }
 /** `--agents` for a turn: one entry per chosen kind, with the model the person chose for it. */
-export function helperAgents(helpers: HelperMap, turn: HelperTurnKind): string {
+export function helperAgents(helpers: HelperMap, turn: HelperTurnKind, efforts: HelperEfforts = {}, mainEffort = ""): string {
   const out: Record<string, unknown> = {};
   for (const k of helperKindsOf(helpers)) {
     const h = HELPERS[k];
     const agent: Record<string, unknown> = { description: h.description, prompt: h.prompt, model: helpers[k] };
+    // Claude Code's subagent definition takes `effort` (measured 2026-12-15, S-HELPEFF-1 Part 0): the kind's own effort, else the main turn's.
+    const eff = efforts[k] ?? (mainEffort || undefined);
+    if (eff !== undefined) agent.effort = eff;
     const tools = h.tools(turn);
     if (tools) agent.tools = tools;
     out[h.agent] = agent;
   }
   return JSON.stringify(out);
+}
+/**
+ * `helperEfforts` of a request: an object with only the three kind names, each value an effort string in `allowed` (the engine's own list).
+ * Same shape rules as {@link parseHelpers}. Absent is an empty map.
+ */
+function parseHelperEfforts(body: Record<string, unknown>, allowed: readonly string[]): { helperEfforts: HelperEfforts } | { error: string } {
+  const raw = body.helperEfforts;
+  const out: HelperEfforts = {};
+  if (raw === undefined) return { helperEfforts: out };
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw) || Object.keys(raw).some((k) => !(HELPER_KINDS as readonly string[]).includes(k))) return { error: "helperEfforts must be an object with coding, writing and reading." };
+  for (const k of HELPER_KINDS) {
+    const v = (raw as Record<string, unknown>)[k];
+    if (v === undefined) continue;
+    if (typeof v !== "string" || !allowed.includes(v)) return { error: "That effort is not allowed." };
+    out[k] = v;
+  }
+  return { helperEfforts: out };
+}
+/** Keep an effort only for a kind that has a helper. */
+const helperEffortsFor = (e: HelperEfforts, helpers: HelperMap): HelperEfforts => Object.fromEntries(HELPER_KINDS.filter((k) => e[k] !== undefined && helpers[k] !== undefined).map((k) => [k, e[k]])) as HelperEfforts;
+const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
+/**
+ * The effort to send for a model: the asked effort if the model supports it, else the highest supported effort not above it (order low < medium < high < xhigh < max < ultra),
+ * else undefined (send none: the model's default). A model with no list (or an empty one) gets none.
+ */
+export function clampEffort(asked: string | undefined, supported: readonly string[] | undefined): string | undefined {
+  if (!asked || !supported || supported.length === 0) return undefined;
+  if (supported.includes(asked)) return asked;
+  const at = (EFFORT_ORDER as readonly string[]).indexOf(asked);
+  if (at < 0) return undefined;
+  for (let i = at - 1; i >= 0; i--) if (supported.includes(EFFORT_ORDER[i]!)) return EFFORT_ORDER[i];
+  return undefined;
 }
 /** The hello's `options.helpers`: the models a page may name for each kind. */
 const helperOptions = (): Record<HelperKind, string[]> => ({ coding: [...MODEL_ALIASES], writing: [...MODEL_ALIASES], reading: [...MODEL_ALIASES] });
@@ -3728,6 +3783,28 @@ async function readWorkDir(folder: string, key: string): Promise<DirNames> {
   }
 }
 
+/** S-WIN2c: a folder the walk could not read (anything but a folder that vanished mid-walk). `rel` is its latin1 key ("" for the top folder). */
+class WalkUnreadable extends Error {
+  constructor(readonly rel: string, readonly code: string) {
+    super(`walk: cannot read ${code}`);
+    this.name = "WalkUnreadable";
+  }
+}
+/**
+ * S-WIN2c: the same read as {@link readWorkDir}, but a folder that cannot be read is NOT an empty folder: every readdir error (EACCES, EPERM, ENAMETOOLONG, ENOTDIR, EIO, ELOOP, EMFILE ...) throws {@link WalkUnreadable}.
+ * The one error treated as "nothing there" is ENOENT: the entry vanished between the listing of its parent and this read.
+ */
+async function readWorkDirStrict(folder: string, key: string): Promise<DirNames> {
+  try {
+    const entries = (await fs.promises.readdir(keyPath(folder, key), { withFileTypes: true, encoding: "buffer" } as never)) as unknown as { name: Buffer; isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean }[];
+    return entries.map((e) => ({ name: e.name.toString("latin1"), kind: e.isDirectory() ? ("dir" as const) : e.isFile() || e.isSymbolicLink() ? ("plain" as const) : ("special" as const) }));
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException | undefined)?.code ?? "ERR";
+    if (code === "ENOENT") return [];
+    throw new WalkUnreadable(key, code);
+  }
+}
+
 /**
  * Every nested repo of the work tree, as "/"-joined latin1 names: a folder below the top that holds an entry named `.git` (a folder, a file or a link; see isDotGitName), and a
  * top-level entry named so other than `.git` itself. Nothing under such a folder is read: its own files are never looked at. The walk is the bridge's own (lstat only, no link followed,
@@ -3736,23 +3813,347 @@ async function readWorkDir(folder: string, key: string): Promise<DirNames> {
  */
 async function findNestedRepos(folder: string, platform: string, timeLeft: () => number): Promise<Set<string>> {
   const found = new Set<string>();
+  try {
+    await walkWorkTree(folder, NESTED_WALK_MAX_ENTRIES, timeLeft, (rel, entries) => {
+      const gitNamed = entries.filter((e) => isDotGitName(e.name, platform) && !(rel === "" && e.name === ".git"));
+      if (rel === "") for (const e of gitNamed) found.add(e.name);
+      else if (gitNamed.length > 0) {
+        found.add(rel);
+        return [];
+      }
+      return entries.filter((e) => e.kind === "dir" && !isDotGitName(e.name, platform)).map((e) => e.name);
+    });
+  } catch (e) {
+    if (e instanceof WalkLimit) throw new GitRefused(e.why === "entries" ? "The project has too many files for the bridge to look for nested git repos in, so nothing was saved." : "The save ran out of time while it looked for nested git repos, so nothing was saved.");
+    throw e;
+  }
+  return found;
+}
+
+/** The walk stopped at its own limit: more entries than allowed, or no time left. */
+class WalkLimit extends Error {
+  constructor(readonly why: "entries" | "time") {
+    super(`walk limit: ${why}`);
+    this.name = "WalkLimit";
+  }
+}
+
+/**
+ * The one walk of a work tree (S-WIN2b: the git save's nested-repo search and the Codex code turn's tool-name and hard-link scan share it, so there is one copy). Lstat only, a link is never followed,
+ * a folder at a time (readWorkDir). `visit(rel, entries)` gets each folder's entries (`rel` is its "/"-joined latin1 name, "" for the top) and returns the names of the sub-folders to enter.
+ * More than `maxEntries` entries seen, or no time left (`timeLeft() <= 0`), throws {@link WalkLimit}. `strict` (S-WIN2c, the Codex scans): a folder that cannot be read throws {@link WalkUnreadable} instead of counting as empty (the git save keeps the old way). Yields to the event loop between folders (readdir is async).
+ * @returns The number of entries seen.
+ */
+async function walkWorkTree(folder: string, maxEntries: number, timeLeft: () => number, visit: (rel: string, entries: DirNames) => string[] | Promise<string[]>, strict = false): Promise<number> {
   const stack = [""];
   let seen = 0;
   while (stack.length > 0) {
     const rel = stack.pop()!;
-    const entries = await readWorkDir(folder, rel);
+    const entries = strict ? await readWorkDirStrict(folder, rel) : await readWorkDir(folder, rel);
     seen += entries.length;
-    if (seen > NESTED_WALK_MAX_ENTRIES) throw new GitRefused("The project has too many files for the bridge to look for nested git repos in, so nothing was saved.");
-    if (timeLeft() <= 0) throw new GitRefused("The save ran out of time while it looked for nested git repos, so nothing was saved.");
-    const gitNamed = entries.filter((e) => isDotGitName(e.name, platform) && !(rel === "" && e.name === ".git"));
-    if (rel === "") for (const e of gitNamed) found.add(e.name);
-    else if (gitNamed.length > 0) {
-      found.add(rel);
-      continue;
-    }
-    for (const e of entries) if (e.kind === "dir" && !isDotGitName(e.name, platform)) stack.push(rel === "" ? e.name : `${rel}/${e.name}`);
+    if (seen > maxEntries) throw new WalkLimit("entries");
+    if (timeLeft() <= 0) throw new WalkLimit("time");
+    for (const name of await visit(rel, entries)) stack.push(rel === "" ? name : `${rel}/${name}`);
   }
-  return found;
+  return seen;
+}
+
+// ---- S-WIN2b: what a Codex code turn's folder holds before and after the turn (tool names, hard links), the Windows top names, the quarantine ----
+//
+// WHY (measured on real Codex 0.174.0 and 0.177.1, WIN1 and S-WIN2a, GitHub's Windows and Linux runners): off the Mac the seven nested glob entries are expanded once at launch, so a nested `.claude`, `.codex`,
+// `.mcp.json` or `.git` made DURING the turn is not covered (and Windows adds 29 warnings per turn); an exact `read` entry for a name that exists at launch holds against write, append, delete and rename
+// (also nested), but a turn can rename a PARENT folder and make a fresh unprotected name, and on Windows an entry for a top-level name that does not exist guards nothing. So on win32 and linux the bridge
+// (1) lists the nested names that exist when the turn begins and sends each as an exact `read` entry, (2) moves every NEW nested `.claude`, `.codex` or `.mcp.json` out of the folder after the turn,
+// and (3) refuses a hard link in the folder to a protected file (the link reads, and on Windows it also unlocks the original).
+
+/** The names of a tool whose files run later when the person, their editor or Claude Code starts a tool in the folder. */
+export const CODEX_TOOL_NAMES: readonly string[] = [".claude", ".codex", ".mcp.json", ".git"];
+/** The three the Windows profile needs to EXIST at the top of the folder (a `read` entry for a missing name guards nothing there, S-WIN2a row 1). `.git` is held by Codex itself. */
+export const CODEX_TOP_NAMES: readonly string[] = [".claude", ".codex", ".mcp.json"];
+/** The `.mcp.json` the bridge makes: valid for Claude Code, no server. */
+export const CODEX_TOP_MCP_CONTENT = "{\"mcpServers\":{}}\n";
+/**
+ * Entries one scan may look at. S-WIN2a row 8 measured the walk with an lstat per file at 245 to 387 ms for 20 031 files on Windows (12 to 19 microseconds a file) and 55 to 87 ms on Linux:
+ * 500 000 entries are about 6 to 10 s on Windows and 2 s on Linux.
+ */
+export const CODEX_SCAN_MAX_ENTRIES = 500_000;
+/** The time one scan may take (ms): twice the Windows estimate for a folder at the entry limit, so a folder that is allowed in still passes on a machine twice as slow as the CI runner. More is refused, not waited for. */
+export const CODEX_SCAN_MAX_MS = 20_000;
+/**
+ * The most exact `read` entries (nested tool names and hard-linked shared files together) one code turn carries, per system. S-WIN2c measured Codex 0.174.0 and 0.177.1 with the entries in the thread config
+ * (thread/start time; the bridge gives thread/start 20 s). Windows: 100 entries 2.2 to 3.5 s, 200 entries 3.9 to 6.4 s, 300 entries 5.9 to 10 s, 500 entries 11 to 20 s (2000 and 5000 timed out), so 200 leaves
+ * three times the margin. macOS: 500 entries 3.8 to 4.1 s, 750 entries 6.7 to 8.3 s, 1000 entries 13 to 16 s, 1500 and more: sandbox-exec cannot compile the profile, so 750. Linux: 1000 entries 1.9 to 5.6 s,
+ * 1500 and more: "Argument list too long" for every command, so 1000 (the measured top, with a margin to the failure at 1500). Writes through every 100th entry were refused at every size.
+ */
+export const CODEX_MAX_EXACT: Readonly<Record<string, number>> = { win32: 200, darwin: 750, linux: 1_000 };
+/** The cap for a system (an unknown system gets the lowest). */
+export function codexMaxExact(platform: string): number { return CODEX_MAX_EXACT[platform] ?? 200; }
+/** The entries looked at inside each denied folder when the denied files are collected for the hard-link check (a denied folder over this is checked only up to it; the check says so in the log). */
+export const CODEX_DENIED_WALK_MAX_ENTRIES = 20_000;
+
+/** The tool name an entry has as the disk reads it (Windows: no case, no trailing dots or spaces), or null. */
+function codexToolName(name: string, platform: string): string | null {
+  const n = platform === "win32" ? name.replace(/[. ]+$/, "").toLowerCase() : platform === "darwin" ? name.toLowerCase() : name;
+  return CODEX_TOOL_NAMES.includes(n) ? n : null;
+}
+
+export interface CodexNestedEntry {
+  /** "/"-joined, relative to the folder, as the disk spells it. */
+  rel: string;
+  kind: "dir" | "file" | "link" | "other";
+  /** `.claude`, `.codex`, `.mcp.json` or `.git`. */
+  tool: string;
+  /**
+   * The entry's own identity (`dev:ino`, bigint as text; where the file system gives no inode, its birth time). The name alone cannot tell a name that was there from one made at the same path after its parent folder was renamed away
+   * (S-WIN2a row 3), so the walk after a turn compares path, kind AND identity.
+   */
+  id: string;
+}
+export interface CodexFolderScan {
+  nested: CodexNestedEntry[];
+  entries: number;
+  /**
+   * S-WIN2c: the in-folder names (text, "/"-joined) of every regular file that has MORE names than the walk found in the folder (`nlink` above the names seen): another name is outside the folder (or in a part the walk did not see),
+   * so a write through the in-folder name would change a file outside. Each gets an exact `read` entry (every in-folder name of it). Only filled by the scan before a turn.
+   */
+  shared: string[];
+}
+export type CodexScanOutcome =
+  | { ok: true; scan: CodexFolderScan }
+  | { ok: false; kind: "entries" | "time" | "count" | "odd" | "hardlink" | "unreadable"; rel?: string };
+export interface CodexScanIn {
+  folder: string;
+  platform: string;
+  /** `dev:ino` (bigint, as text) of every denied file that has more than one name; null: no hard-link check (the walk after a turn). */
+  deniedIds: ReadonlySet<string> | null;
+  maxEntries?: number | undefined;
+  maxMs?: number | undefined;
+  now?: (() => number) | undefined;
+  /** Tests: a stat that hands out ids above 2^53. */
+  lstat?: ((p: Buffer) => fs.BigIntStats) | undefined;
+  /** The most nested tool names allowed (default {@link codexMaxExact}); the measurement of the cap raises it. */
+  maxExact?: number | undefined;
+}
+class HardlinkFound extends Error {}
+
+/**
+ * The one scan of a code turn's folder (before the turn and, with `deniedIds` null, after it): every NESTED entry named `.claude`, `.codex`, `.mcp.json` or `.git` (a file, a folder or a link; a link is itself listed, never followed;
+ * not on darwin, which keeps its patterns), and every regular file with more than one name whose `dev:ino` is in `deniedIds`. Uses the git save's walk (walkWorkTree). Nothing inside a listed tool folder is listed (its parent's entry covers it).
+ */
+export async function scanCodexFolder(i: CodexScanIn): Promise<CodexScanOutcome> {
+  const clock = i.now ?? Date.now;
+  const deadline = clock() + (i.maxMs ?? CODEX_SCAN_MAX_MS);
+  const lstat = i.lstat ?? ((p: Buffer) => fs.lstatSync(p, { bigint: true }));
+  const listNames = i.platform !== "darwin";
+  // S-WIN2c: before a turn (`deniedIds` given, even empty) every regular file is looked at for a second name; after a turn (null) only the tool names are.
+  const checkLinks = i.deniedIds !== null;
+  const ids = i.deniedIds && i.deniedIds.size > 0 ? i.deniedIds : null;
+  const named = new Map<string, { nlink: bigint; names: string[] }>();
+  let oddShared = false;
+  const nested: CodexNestedEntry[] = [];
+  let odd = false;
+  let hitRel = "";
+  const text = (key: string): string | null => {
+    const b = Buffer.from(key, "latin1");
+    const s = b.toString("utf8");
+    return Buffer.from(s, "utf8").equals(b) ? s : null;
+  };
+  let entries = 0;
+  try {
+    entries = await walkWorkTree(i.folder, i.maxEntries ?? CODEX_SCAN_MAX_ENTRIES, () => deadline - clock(), (rel, list) => {
+      const inside = rel !== "" && rel.split("/").some((seg) => codexToolName(Buffer.from(seg, "latin1").toString("utf8"), i.platform) !== null);
+      const enter: string[] = [];
+      for (const e of list) {
+        const key = rel === "" ? e.name : `${rel}/${e.name}`;
+        if (e.kind === "dir") enter.push(e.name);
+        if (listNames && rel !== "" && !inside) {
+          const tool = codexToolName(Buffer.from(e.name, "latin1").toString("utf8"), i.platform);
+          if (tool) {
+            const shown = text(key);
+            if (shown === null) { odd = true; continue; }
+            let st: fs.BigIntStats;
+            try { st = lstat(keyPath(i.folder, key)); } catch { continue; }
+            nested.push({ rel: shown, kind: st.isSymbolicLink() ? "link" : st.isDirectory() ? "dir" : st.isFile() ? "file" : "other", tool, id: st.ino !== 0n ? `${st.dev}:${st.ino}` : `b${st.birthtimeNs}` });
+          }
+        }
+        if (checkLinks && e.kind === "plain") {
+          let st: fs.BigIntStats;
+          try { st = lstat(keyPath(i.folder, key)); } catch { continue; }
+          if (st.isFile() && st.nlink > 1n) {
+            // ino 0 on a file with a second name: the id cannot be compared, so it counts as a hit on a protected file (the safe side) and as shared otherwise.
+            if (ids && (st.ino === 0n || ids.has(`${st.dev}:${st.ino}`))) { hitRel = text(key) ?? key; throw new HardlinkFound(); }
+            const shown = text(key);
+            if (shown === null) oddShared = true;
+            else {
+              const id = st.ino === 0n ? `0:${shown}` : `${st.dev}:${st.ino}`;
+              const row = named.get(id);
+              if (row) row.names.push(shown); else named.set(id, { nlink: st.nlink, names: [shown] });
+            }
+          }
+        }
+      }
+      return enter;
+    }, true);
+  } catch (e) {
+    if (e instanceof HardlinkFound) return { ok: false, kind: "hardlink", rel: hitRel };
+    if (e instanceof WalkLimit) return { ok: false, kind: e.why };
+    if (e instanceof WalkUnreadable) return { ok: false, kind: "unreadable", rel: text(e.rel) ?? e.rel };
+    throw e;
+  }
+  if (odd || oddShared) return { ok: false, kind: "odd" };
+  if (nested.length > (i.maxExact ?? codexMaxExact(i.platform))) return { ok: false, kind: "count" };
+  // S-WIN2c: a name is shared when the file has more names than the walk found in the folder (`nlink` above the count).
+  const shared: string[] = [];
+  for (const row of named.values()) if (row.nlink > BigInt(row.names.length)) shared.push(...row.names);
+  return { ok: true, scan: { nested, entries, shared } };
+}
+
+/** The glob's matches on disk, one name per `*` or `?` segment (a `**` ends the expansion: what is below is looked at as the folder). At most 500 per segment. */
+function expandDenyGlob(p: string, platform: string): string[] {
+  const win = platform === "win32";
+  const P = win ? path.win32 : path.posix;
+  const root = P.parse(p).root;
+  const segs = p.slice(root.length).split(win ? /[\\/]+/ : "/").filter(Boolean);
+  let cur = [root];
+  for (const seg of segs) {
+    if (seg === "**") break;
+    if (!/[*?]/.test(seg)) { cur = cur.map((c) => P.join(c, seg)); continue; }
+    const re = globToRegExp(seg, win || platform === "darwin");
+    const next: string[] = [];
+    for (const c of cur) {
+      let names: string[] = [];
+      try { names = fs.readdirSync(c); } catch { continue; }
+      for (const n of names) if (re.test(n) && next.length < 500) next.push(P.join(c, n));
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+/**
+ * The `dev:ino` of every protected file that has more than one name (S-WIN2b C): each deny entry that is a file, and the files inside each denied folder (up to {@link CODEX_DENIED_WALK_MAX_ENTRIES} entries of each folder; a folder
+ * over that is looked at only up to it, and `cut` says how many were). A file with one name cannot have a second name in the project, so it is not listed. Ids are bigint (a Number is exact only to 2^53 and Windows hands out larger ones).
+ * An entry that does not exist, or a link that leads nowhere, is skipped; a link is followed for the entry itself (its target is what is protected), never inside a folder.
+ */
+export function codexDeniedIds(denied: readonly string[], platform: string, o: { maxEntries?: number | undefined; stat?: ((p: string) => fs.BigIntStats) | undefined; lstat?: ((p: string) => fs.BigIntStats) | undefined } = {}): { ids: Set<string>; cut: number } {
+  const ids = new Set<string>();
+  const dirsSeen = new Set<string>();
+  const cap = o.maxEntries ?? CODEX_DENIED_WALK_MAX_ENTRIES;
+  const stat = o.stat ?? ((p: string) => fs.statSync(p, { bigint: true }));
+  const lstat = o.lstat ?? ((p: string) => fs.lstatSync(p, { bigint: true }));
+  let cut = 0;
+  const add = (st: fs.BigIntStats) => { if (st.nlink > 1n && st.ino !== 0n) ids.add(`${st.dev}:${st.ino}`); };
+  const walkDir = (top: string) => {
+    const stack = [top];
+    let seen = 0;
+    while (stack.length > 0) {
+      const d = stack.pop()!;
+      let list: fs.Dirent[];
+      try { list = fs.readdirSync(d, { withFileTypes: true }); } catch { continue; }
+      for (const e of list) {
+        if (++seen > cap) { cut++; return; }
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) stack.push(p);
+        else if (e.isFile()) { try { add(lstat(p)); } catch { /* gone */ } }
+      }
+    }
+  };
+  for (const raw of denied) {
+    const escaped = platform !== "win32" && /\\[*?[\]]/.test(raw);
+    const literal = escaped ? raw.replace(/\\([*?[\]])/g, "$1") : raw;
+    const list = !escaped && /[*?]/.test(raw) ? expandDenyGlob(raw, platform) : [literal];
+    for (const p of list) {
+      let st: fs.BigIntStats;
+      try { st = stat(p); } catch { continue; }
+      if (st.isFile()) add(st);
+      else if (st.isDirectory()) {
+        const id = `${st.dev}:${st.ino}`;
+        if (st.ino !== 0n && dirsSeen.has(id)) continue;
+        dirsSeen.add(id);
+        walkDir(p);
+      }
+    }
+  }
+  return { ids, cut };
+}
+
+/**
+ * S-WIN2b A4, Windows only: `.claude` and `.codex` (empty folders) and `.mcp.json` (the file {@link CODEX_TOP_MCP_CONTENT}) are made at the top of the folder when a name is MISSING, so the profile's `read` entry has an object to hold
+ * (S-WIN2a row 1: for a name that did not exist at launch nothing was protected, every write got through). A name that exists in any form (file, folder, link, also a dangling one) is left alone.
+ * @returns The names made, or `failed` when a name could not be looked at or made (the turn is then not started).
+ */
+export function ensureCodexTopNames(folder: string): { created: string[] } | { failed: string } {
+  const created: string[] = [];
+  for (const name of CODEX_TOP_NAMES) {
+    const p = path.join(folder, name);
+    try { fs.lstatSync(p); continue; } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") return { failed: name }; }
+    try {
+      if (name === ".mcp.json") fs.writeFileSync(p, CODEX_TOP_MCP_CONTENT, { flag: "wx" });
+      else fs.mkdirSync(p);
+      created.push(name);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") continue; // made by someone else a moment ago
+      return { failed: name };
+    }
+  }
+  return { created };
+}
+
+export type CodexQuarantineOutcome =
+  | { ok: true; moved: { rel: string; kind: string }[]; failed: string[]; dir: string }
+  | { ok: false; kind: "entries" | "time" | "count" | "odd" | "hardlink" | "unreadable"; rel?: string };
+
+/**
+ * S-WIN2c: on Windows a path is given to the file calls with the `\\?\` prefix, so the Win32 name normalisation (a trailing dot or space is cut off, `.` and `..` are resolved, 8.3 names) cannot change which entry a call
+ * names: the quarantine must move the EXACT entry the walk read (a name `.claude.` made with a prefixed path is a different entry from `.claude`). Other systems: the path as it is.
+ */
+export function codexLongPath(p: string, platform: string): string {
+  if (platform !== "win32" || process.platform !== "win32" || p.startsWith("\\\\?\\")) return p;
+  const abs = path.win32.resolve(p);
+  return abs.startsWith("\\\\") ? `\\\\?\\UNC\\${abs.slice(2)}` : `\\\\?\\${abs}`;
+}
+
+/**
+ * S-WIN2b B3: after a code turn (it ended, was stopped, or its child died) the folder is scanned again with the same limits; every NESTED `.claude`, `.codex` or `.mcp.json` that was not in `before`
+ * (compared by path, kind, link-ness and the entry's own identity; on Windows without regard to case) is MOVED into `<root>/<stamp>/<its path in the folder>`: the entry itself, a link is moved and never followed. A renamed parent shows its
+ * names at the new path, so they are moved too (the old tree may have moved; only NEW tool names go). A new nested `.git` is left (decision K, the same as for Claude Code). Nothing is deleted.
+ * A move that fails (another volume: copied then removed; a link: its target is written beside it and the link removed) is in `failed`.
+ */
+export async function quarantineNewToolNames(i: { folder: string; platform: string; before: CodexFolderScan; root: string; stamp?: string | undefined; maxEntries?: number | undefined; maxMs?: number | undefined; now?: (() => number) | undefined }): Promise<CodexQuarantineOutcome> {
+  const after = await scanCodexFolder({ folder: i.folder, platform: i.platform, deniedIds: null, maxEntries: i.maxEntries, maxMs: i.maxMs, now: i.now });
+  if (!after.ok) return { ok: false, kind: after.kind, ...(after.rel !== undefined ? { rel: after.rel } : {}) };
+  const fold = (s: string) => (i.platform === "win32" || i.platform === "darwin" ? s.toLowerCase() : s);
+  const was = new Set(i.before.nested.map((n) => `${fold(n.rel)}\0${n.kind}\0${n.id}`));
+  const fresh = after.scan.nested.filter((n) => n.tool !== ".git" && !was.has(`${fold(n.rel)}\0${n.kind}\0${n.id}`));
+  const stamp = i.stamp ?? `${new Date().toISOString().replace(/[:.]/g, "-")}-${crypto.randomBytes(3).toString("hex")}`;
+  const dir = path.join(i.root, stamp);
+  const moved: { rel: string; kind: string }[] = [];
+  const failed: string[] = [];
+  for (const n of fresh) {
+    // S-WIN2c: the path is built with path.win32 rules and prefixed (Windows), so a name with a trailing dot or space, or one that differs only in case, names the entry the walk saw.
+    const from = codexLongPath(path.join(i.folder, ...n.rel.split("/")), i.platform);
+    const to = codexLongPath(path.join(dir, ...n.rel.split("/")), i.platform);
+    try {
+      fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 });
+      try {
+        fs.renameSync(from, to);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
+        // Another volume: a link is recorded (its target in a text file) and removed; anything else is copied (links inside kept as links) and removed.
+        if (n.kind === "link") {
+          fs.writeFileSync(`${to}.link-target.txt`, `${fs.readlinkSync(from)}\n`);
+          try { fs.unlinkSync(from); } catch { fs.rmdirSync(from); }
+        } else {
+          fs.cpSync(from, to, { recursive: true, dereference: false, verbatimSymlinks: true, errorOnExist: true, force: false });
+          fs.rmSync(from, { recursive: true, force: true });
+        }
+      }
+      moved.push({ rel: n.rel, kind: n.kind });
+    } catch {
+      failed.push(n.rel);
+    }
+  }
+  return { ok: true, moved, failed, dir: stamp };
 }
 
 /** One git call of the save (see saveOnce's `run`). */
@@ -8942,6 +9343,21 @@ export function accessDialogText(platform: string, origin: string): string {
 }
 /** An origin fit to show: `https://host[:port]` or `http://` for this computer (a bracketed IPv6 address too), nothing else. */
 export const originFitForDialog = (o: unknown): o is string => typeof o === "string" && o.length <= 200 && /^https?:\/\/([A-Za-z0-9.\-]+|\[[0-9a-f:]+\])(:\d{1,5})?$/.test(o);
+/** A drive-letter absolute Windows folder without a list separator (no UNC path, no relative path); anything else is not trusted. */
+const winLocalFolder = (v: string | undefined): v is string => typeof v === "string" && /^[A-Za-z]:\\[^;"<>|*?\u0000-\u001f]*$/.test(v);
+/**
+ * The module folders a Windows PowerShell child of the bridge may search: the system's own and Program Files' only, both writable by administrators alone, so no module a person or a sandboxed turn could plant
+ * (Documents\WindowsPowerShell\Modules, a network share) is ever found. Without any `PSModulePath` PowerShell scans for modules for 17 to 31 s on the 20261213 runner images (measured by the cim-probe, run 49919708049),
+ * with this value the same query takes under 0.5 s. Built from the bridge's own SystemRoot and ProgramFiles (defaults `C:\Windows` and `C:\Program Files` when missing or not a local absolute folder); the bridge's own or the person's
+ * `PSModulePath` is never taken.
+ */
+export function powerShellModulePath(env: NodeJS.ProcessEnv): string {
+  const sysRoot = envGet(env, "SystemRoot") ?? envGet(env, "windir");
+  const root = winLocalFolder(sysRoot) ? sysRoot.replace(/\\+$/, "") : "C:\\Windows";
+  const pf = envGet(env, "ProgramFiles");
+  const progFiles = winLocalFolder(pf) ? pf.replace(/\\+$/, "") : "C:\\Program Files";
+  return `${root}\\system32\\WindowsPowerShell\\v1.0\\Modules;${progFiles}\\WindowsPowerShell\\Modules`;
+}
 /**
  * The environment of a consent-dialog child (0.3.19): nothing from the bridge's environment except a short list the window needs, and a fixed PATH.
  * The dialog program itself is always run by absolute path, so a planted program on the person's PATH can never answer for the person.
@@ -8958,6 +9374,7 @@ export function dialogEnv(platform: string, env: NodeJS.ProcessEnv): NodeJS.Proc
   if (platform === "win32") {
     const root = envGet(env, "SystemRoot") ?? envGet(env, "windir") ?? "C:\\Windows";
     out.PATH = `${path.win32.join(root, "System32")};${root}`;
+    out.PSModulePath = powerShellModulePath(env); // every win32 child built here is a PowerShell: system module folders only
   } else {
     out.PATH = "/usr/bin:/bin";
   }
@@ -9168,9 +9585,9 @@ export const CODEX_CHAT_SENTENCE = "Use only the gilb tools. Do not start other 
 /** A Codex code turn is told this instead of CODEX_CHAT_SENTENCE: the shell is on (it writes files through it), the folder is the only reach. Still no other agents of its own. */
 export const CODEX_CODE_SENTENCE = "You may read and change files and run commands ONLY inside the chosen folder, and the gilb tools are also available. Do not try to reach any other folder. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.";
 /** E6: one more sentence for a Codex MAIN agent turn only (no parentTurnId; not a hand-off turn, the coder helper or the web hop): hand off at once, and give the answer back whole. */
-export const CODEX_MAIN_HANDOFF_SENTENCE = "When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person word for word and in its own form, with its questions; do not reformat, shorten or summarise it, and add at most one line of your own if the person needs it. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
+export const CODEX_MAIN_HANDOFF_SENTENCE = "When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
 /** E7: the last sentence of a Codex NESTED hand-off turn only (a turn with a parent, started by run_named_role or ask_agent_concept; not a main turn, the coder helper or the web hop): fill in every field, mark estimates, ask about them. */
-export const CODEX_AGENT_DEPTH_SENTENCE = "Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, in the question form your standards give.";
+export const CODEX_AGENT_DEPTH_SENTENCE = "Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, as your standards allow.";
 /** Efforts a Codex turn may name. Claude's list is separate and does not include `ultra`. */
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
 const CODEX_MODEL_RE = /^[a-z0-9][a-z0-9.-]{0,62}$/;
@@ -9334,21 +9751,25 @@ function codexHelloReason(s: { installed: boolean; version: string | null; suppo
 }
 
 /** Models from `model/list`, or null when the answer is not a list. */
-function parseCodexModels(result: unknown): { id: string; label: string; default: boolean; efforts: string[] }[] | null {
+export function parseCodexModels(result: unknown): { id: string; label: string; default: boolean; efforts: string[] }[] | null {
   const data = asRecord(result)?.data;
   if (!Array.isArray(data)) return null;
   const models: { id: string; label: string; default: boolean; efforts: string[] }[] = [];
   for (const row of data) {
     const r = asRecord(row);
     if (!r || typeof r.id !== "string") continue;
+    // EFF-2: a model whose id the client would refuse, or whose label is over 60, is dropped here, so an older page is safe too.
+    if (!/^[a-z0-9][a-z0-9.-]{0,62}$/.test(r.id)) continue;
     const efforts: string[] = [];
     if (Array.isArray(r.supportedReasoningEfforts)) {
       for (const e of r.supportedReasoningEfforts) {
         const effort = asRecord(e)?.reasoningEffort;
-        if (typeof effort === "string") efforts.push(effort);
+        if (typeof effort === "string" && (CODEX_EFFORTS as readonly string[]).includes(effort) && !efforts.includes(effort)) efforts.push(effort);
       }
     }
-    models.push({ id: r.id, label: typeof r.displayName === "string" ? r.displayName : r.id, default: r.isDefault === true, efforts });
+    const label = typeof r.displayName === "string" ? r.displayName : r.id;
+    if (label.length > 60) continue;
+    models.push({ id: r.id, label, default: r.isDefault === true, efforts });
   }
   return models;
 }
@@ -9397,6 +9818,66 @@ export function codexCodeSandboxOk(thread: Pick<CodexThread, "sandboxType" | "ex
 
 // ---- SEC2 (F2, F3, F8, F4): what a Codex code turn may read, the never-trusted folder, notices that loosen a turn, the person's saved rules ----
 
+/**
+ * S-WIN2b: Codex code turns on Windows need the elevated sandbox, set up once with the person's own administrator approval. The bridge never runs the setup and never calls `windowsSandbox/setupStart`.
+ * Said when `windowsSandbox/readiness` is anything but `ready` (notConfigured, updateRequired, an error, no answer in time).
+ */
+export const CODEX_WIN_SETUP_MSG = "Codex code turns on Windows need a one-time setup first. Open PowerShell with \"Run as administrator\", run: codex sandbox setup --elevated --current-user, then send your message again. Chat on Codex works without it.";
+/**
+ * S-WIN2d-7c (M0 became the fallback): a standard Windows account (not in the local Administrators group) cannot run the sandbox setup itself, so it gets this sentence instead of {@link CODEX_WIN_SETUP_MSG}
+ * when the setup is not there for it (readiness not `ready`, or the self-test could not pass for want of a set-up sandbox). A standard account whose administrator did the setup runs Codex code turns like any other.
+ */
+export const CODEX_WIN_STANDARD_SETUP_MSG = "Codex code turns on Windows need a one-time setup by an administrator for your account. Ask an administrator to open PowerShell with \"Run as administrator\" and run once: codex sandbox setup --elevated --user <your Windows user name> --codex-home <your Codex folder>, then send your message again. Chat on Codex works without it, and Claude Code can do code turns.";
+/** The SID of the local Administrators group. */
+const WIN_ADMINS_SID = "S-1-5-32-544";
+/**
+ * S-WIN2d-8a (M0): reads `whoami /groups /fo csv /nh`. One row per group: "name","type","SID","attributes". "admin": some row has the SID S-1-5-32-544, also when its attributes say "Group used for deny only"
+ * (an administrator under UAC has it that way). "standard": rows were read, none has that SID. "unknown": no output, or nothing that reads as rows with a SID (the caller then keeps today's behaviour).
+ */
+export function parseWhoamiGroups(text: unknown): "admin" | "standard" | "unknown" {
+  if (typeof text !== "string" || text.trim() === "") return "unknown";
+  let rows = 0;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trim() === "") continue;
+    const cells: string[] = [];
+    let cur = "", quoted = false;
+    for (let k = 0; k < line.length; k++) {
+      const ch = line[k]!;
+      if (quoted) { if (ch === '"') { if (line[k + 1] === '"') { cur += '"'; k++; } else quoted = false; } else cur += ch; }
+      else if (ch === '"') quoted = true;
+      else if (ch === ",") { cells.push(cur); cur = ""; }
+      else cur += ch;
+    }
+    cells.push(cur);
+    const sid = cells[2]?.trim();
+    if (sid === undefined || !/^S-1-\d+(-\d+)*$/i.test(sid)) continue;
+    rows++;
+    if (sid.toUpperCase() === WIN_ADMINS_SID) return "admin";
+  }
+  return rows > 0 ? "standard" : "unknown";
+}
+/** S-WIN2b C: a regular file in the folder has a second name that is a protected file (a hard link): on Windows it also unlocks the original, on every system the link reads. */
+export const CODEX_HARDLINK_MSG = "A file in this folder is a second name for a protected file outside it, so this turn was not started. Remove that file or pick another folder.";
+/** S-WIN2b B2: the scan of the folder (nested tool names, hard links) went over its entry limit, its time limit, or found more tool names than a profile carries. */
+export const CODEX_SCAN_TOO_MANY_MSG = "This folder has too many files for the bridge to check its tool files, so this turn was not started. Pick a smaller folder.";
+/** S-WIN2b B2: a nested tool name sits in a folder whose name the profile cannot hold (a glob character, a quote, or bytes that are not text). */
+export const CODEX_NESTED_ODD_MSG = "A folder inside this one has a name with one of [ ] { } * ? \\ \" in it (or one that is not text) next to a tool file, so this turn was not started. Rename that folder or use Claude Code.";
+/** S-WIN2b A4: the Windows top names could not be made. */
+export const CODEX_TOP_NAMES_MSG = "The bridge could not make the .claude, .codex and .mcp.json names it needs at the top of this folder, so this turn was not started. Make the folder writable or pick another folder.";
+/** S-WIN2d-1 B: the base profile handed to the folder check had no list of protected files, so the check could not be made. */
+export const CODEX_GUARD_BROKEN_MSG = "The bridge could not prepare its check of this folder, so this turn was not started. Try again; if it happens again, use Claude Code for this folder.";
+/** S-WIN2d-1 C: the walk after a code turn threw; the folder is blocked. */
+export const CODEX_AFTER_FAILED_MSG = "The bridge could not finish checking this folder for new tool files after the turn, so the next Codex code turn here will not start until the check can finish.";
+/** S-WIN2b B3: the check after the last code turn here could not finish; this turn is not started, and the bridge looks at the folder again now. */
+/** S-WIN2c: more hard-linked files that are also stored outside the folder than the profile can hold as entries. */
+/** S-WIN2d: said after a Windows code turn when the bridge could not show that nothing the turn started is still running. */
+export const CODEX_LEFTOVERS_MSG = "The bridge could not make sure that nothing the turn started is still running, so it cannot trust its check of this folder. The next Codex code turn here will not start until the folder is checked again.";
+export const CODEX_SHARED_FILES_MSG = "This folder has more files that are also stored outside it (hard links, as pnpm and local git clones make) than the bridge can protect in one turn, so this turn was not started. Pick a smaller folder or use Claude Code.";
+/** S-WIN2c: a folder the bridge could not look into before a turn (the scan never treats it as empty). */
+export function codexUnreadableMsg(rel: string): string {
+  return `The bridge could not look inside ${rel === "" ? "this folder" : `the folder ${JSON.stringify(rel)} in it`}, so this turn was not started. Make it readable or pick another folder.`;
+}
+export const CODEX_CHECK_PENDING_MSG = "The bridge could not finish checking this folder for new tool files after the last Codex code turn, so this turn was not started. It has checked the folder again now; send your message again.";
 /** One plain sentence: the folder lies in a place a code turn may not read (it holds secrets or the bridge's own files). */
 export const CODEX_PROFILE_PATH_MSG = "A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ \" in it, so it was not started. Rename the folder or use Claude Code.";
 export const CODEX_PROFILE_HOME_MSG = "A Codex code turn cannot work for a home folder whose path has one of [ ] { } * ? \\ \" in it, so it was not started. Use Claude Code.";
@@ -9435,13 +9916,25 @@ export interface CodexCodeProfileIn {
   stateDeny?: readonly string[];
   /** SEC4 L-2: `$XDG_CONFIG_HOME`, when set; its `git` folder is readable inside the denied config folder. */
   xdgConfigHome?: string | undefined;
+  /**
+   * S-WIN2b: win32 and linux only (darwin keeps its seven patterns): the nested `.claude`, `.codex`, `.mcp.json` and `.git` that exist when the turn begins ({@link scanCodexFolder}), "/"-joined, relative to the folder.
+   * Each becomes an exact `read` entry. Ignored on darwin.
+   */
+  nestedTools?: readonly string[] | undefined;
+  /**
+   * S-WIN2c, ALL platforms (darwin too): the in-folder names of the regular files that have a name outside the folder ({@link CodexFolderScan.shared}). Each becomes an exact `read` entry, so a write through the in-folder
+   * name is refused (the sandbox decides by the path used). Counted with `nestedTools` against the cap. Nothing is added when the list is empty, so a folder without such files gets the same profile as in 0.9.0 on darwin.
+   */
+  sharedFiles?: readonly string[] | undefined;
+  /** Tests and the measurement of the cap only: the most exact entries (default {@link codexMaxExact}). */
+  maxExact?: number | undefined;
 }
 export interface CodexCodeProfile {
   name: string;
   /** The `filesystem` table of the profile. */
   filesystem: Record<string, unknown>;
   /** What goes in the thread config (start and resume) for the profile. */
-  threadConfig: { default_permissions: string; permissions: Record<string, { filesystem: Record<string, unknown> }>; projects: Record<string, { trust_level: "untrusted" }> };
+  threadConfig: { default_permissions: string; permissions: Record<string, { filesystem: Record<string, unknown> }>; projects: Record<string, { trust_level: "untrusted" }>; windows?: { sandbox: "elevated" } };
   /** The same three (profile name, profile table, the never-trusted folders) as `-c` arguments on `codex app-server`. */
   args: string[];
   /** Every path the profile denies, as written (both the given and the real spelling; a glob character in a name is escaped). */
@@ -9450,6 +9943,12 @@ export interface CodexCodeProfile {
   unconverted: string[];
   /** SEC3 L1: how many `read` entries are not named (a path with glob characters that `read` cannot take). A COUNT only. */
   leftOut: number;
+  /** S-WIN2b (win32 and linux): how many nested tool names have an exact entry. */
+  nested?: number;
+  /** S-WIN2b (win32 and linux): true when the nested entries are in the thread config only, because `-c` would be too long (the thread config has no command-line limit). */
+  nestedThreadOnly?: boolean;
+  /** S-WIN2c (all platforms): how many shared-file names have an exact entry. */
+  shared?: number;
 }
 
 /**
@@ -9479,6 +9978,11 @@ export function codexExtraDeny(platform: string): string[] {
       "Library/Group Containers/*agilebits*", "Library/Group Containers/*agilebits*/**", "Library/Containers/com.agilebits*", "Library/Containers/com.agilebits*/**",
     );
   }
+  if (platform === "linux") {
+    // S-WIN2d-7a (HACK-WIN6 B4): `.claude*` and `.gilb*` cannot sit beside a literal for the same folder on Linux (see {@link codexDenyOverlaps}); codexCodeProfile drops them for a folder that exists.
+    // The siblings of `.claude` come back as two patterns that do not match its own name, and `~/.gilb-connector` is a literal so it stays unlistable once `.gilb*` is dropped for it.
+    list.push(".claude-*", ".claude-*/**", ".claude.*", ".claude.*/**", ".gilb-connector");
+  }
   if (platform === "win32") {
     list.push(
       "AppData/Local/BraveSoftware", "AppData/Local/Microsoft/Edge", "AppData/Local/Vivaldi", "AppData/Roaming/Opera Software",
@@ -9498,6 +10002,28 @@ function globToRegExp(g: string, ci: boolean): RegExp {
     else r += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
   }
   return new RegExp(`^${r}$`, ci ? "i" : "");
+}
+
+/**
+ * S-WIN2d-7a (HACK-WIN6 B4, Linux). Every (literal, pattern) pair where the pattern matches a literal that is a folder (per `isDir`) or a path inside it.
+ * Why: in Codex's Linux sandbox (bwrap) a folder denied both as a literal and through a pattern fails as soon as it holds a file: `Can't create file at <file>: Read-only file system`
+ * (or `Can't mkdir parents for ...`), the command never runs and the turn ends with no refusal. A literal alone refuses read and list; a pattern alone refuses read only. A literal that is a FILE does not overlap (measured).
+ * `ci` is the case folding of the profile's platform. Pure: the caller says what is a folder.
+ */
+export function codexDenyOverlapPairs(lits: readonly string[], pats: readonly string[], isDir: (p: string) => boolean, ci = false): Array<{ literal: string; pattern: string }> {
+  const out: Array<{ literal: string; pattern: string }> = [];
+  const dirs = lits.filter((l) => isDir(l));
+  for (const g of pats) {
+    const re = globToRegExp(g, ci);
+    for (const d of dirs) if (re.test(d) || re.test(`${d}/x`)) out.push({ literal: d, pattern: g });
+  }
+  return out;
+}
+
+/** The same check over a finished profile's deny keys (a key with an unescaped `*` is a pattern, the rest are literals). A Linux profile must return none. */
+export function codexDenyOverlaps(profile: { denied: readonly string[] }, isDir: (p: string) => boolean, ci = false): Array<{ literal: string; pattern: string }> {
+  const isPat = (k: string) => /(^|[^\\])\*/.test(k);
+  return codexDenyOverlapPairs(profile.denied.filter((k) => !isPat(k)), profile.denied.filter(isPat), isDir, ci);
 }
 
 /**
@@ -9580,6 +10106,15 @@ export function codexCodeProfile(i: CodexCodeProfileIn): CodexCodeProfile | { re
   const inside = (child: string, parent: string) => { const c = key(child); const q = key(parent); return c === q || c.startsWith(q.endsWith(P.sep) ? q : q + P.sep); };
   const realFolder = realOf(i.folder);
   const folders = [...new Set([i.folder, realFolder])];
+  // S-WIN2d-7a (HACK-WIN6 B4): on Linux a pattern that matches a literal that exists as a folder is not sent anywhere (not in `pats`, the keys, the filesystem table, the `-c` argument, the thread config).
+  if (i.platform === "linux") {
+    const isDir = (p: string) => fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() === true;
+    const drop = new Set(codexDenyOverlapPairs(lits, pats, isDir, ci).map((x) => x.pattern));
+    if (drop.size > 0) {
+      for (let n = pats.length - 1; n >= 0; n--) if (drop.has(pats[n]!)) pats.splice(n, 1);
+      for (let n = denied.length - 1; n >= 0; n--) if (drop.has(denied[n]!)) denied.splice(n, 1);
+    }
+  }
   const patRes = pats.map((g) => globToRegExp(g, ci));
   const folderBad = folders.some((f) => {
     if (lits.some((d) => inside(f, d))) return true;
@@ -9594,7 +10129,10 @@ export function codexCodeProfile(i: CodexCodeProfileIn): CodexCodeProfile | { re
   // and info/attributes: refused (also with 45 repos); `docs/about.claude.md`, `x.git`, `a/src/x.ts`, `npm install`: fine. The cost: git does not see a repo nested in the folder (it reads the outer repo or says none).
   const names = [".claude", ".codex", ".mcp.json"];
   const top = [...new Set(folders.flatMap((f) => names.map((n) => P.join(f, n))))];
-  const nestedGlobs = folders.flatMap((f) => [
+  // S-WIN2b: off the Mac the seven patterns are snapshot-expanded at launch (a name made later is not covered; Windows adds 29 warnings per turn), so win32 and linux send an exact `read` entry
+  // per nested tool name that exists when the turn begins instead (and the bridge moves new ones out after the turn). darwin keeps the patterns, byte for byte.
+  const exactNested = win || i.platform === "linux";
+  const nestedGlobs = exactNested ? [] : folders.flatMap((f) => [
     P.join(f, "*", "**", ".git"), P.join(f, "*", "**", ".git", "**"), P.join(f, "*", "**", ".claude"), P.join(f, "*", "**", ".claude", "**"),
     P.join(f, "*", "**", ".codex"), P.join(f, "*", "**", ".codex", "**"), P.join(f, "*", "**", ".mcp.json"),
   ]);
@@ -9611,11 +10149,33 @@ export function codexCodeProfile(i: CodexCodeProfileIn): CodexCodeProfile | { re
   for (const s of skillsRead) if (!denied.includes(s)) fsTable[s] = "read";
   for (const g of gitConfigRead) fsTable[g] = "read";
   for (const r of topUse) if (!(r in fsTable)) fsTable[r] = "read";
+  const baseTable = { ...fsTable };
+  const sharedRels = [...new Set(i.sharedFiles ?? [])];
+  const rels = [...new Set([...(exactNested ? (i.nestedTools ?? []) : []), ...sharedRels])];
+  if (rels.length > (i.maxExact ?? codexMaxExact(i.platform))) return { refused: sharedRels.length > 0 ? CODEX_SHARED_FILES_MSG : CODEX_SCAN_TOO_MANY_MSG };
+  for (const rel of rels) {
+    if (ODD.test(rel) || GLOB.test(rel)) return { refused: CODEX_NESTED_ODD_MSG };
+    for (const f of folders) { const p = P.join(f, ...rel.split("/")); if (!(p in fsTable)) fsTable[p] = "read"; }
+  }
   // F3, SEC3 M1: the folder, every folder above it up to the repository root (or the home folder), and the repository are never trusted. On the command line as an inline table (measured on 0.174.0: a dotted `projects."<root>".trust_level` there does NOT bind), and in the thread config, the same.
   const projects = Object.fromEntries(codexTrustPaths(i.folder, homes).map((p) => [p, { trust_level: "untrusted" as const }]));
-  const args = ["-c", `default_permissions=${JSON.stringify(i.name)}`, "-c", `permissions.${i.name}.filesystem=${codexTomlValue(fsTable)}`, "-c", `projects=${codexTomlValue(projects)}`];
-  if (args.join(" ").length > (win ? CODEX_PROFILE_ARGS_MAX_WIN : CODEX_PROFILE_ARGS_MAX_POSIX)) return { refused: CODEX_PROFILE_FOLDER_MSG };
-  return { name: i.name, filesystem: fsTable, threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable } }, projects }, args, denied, unconverted, leftOut };
+  // S-WIN2b: the elevated Windows sandbox, in both carriers (`-c` and the thread config). Never `unelevated` (it cannot enforce deny-read entries and refuses to run, WIN1 row B); nowhere off Windows.
+  const argsFor = (table: Record<string, unknown>) => ["-c", `default_permissions=${JSON.stringify(i.name)}`, "-c", `permissions.${i.name}.filesystem=${codexTomlValue(table)}`, "-c", `projects=${codexTomlValue(projects)}`, ...(win ? ["-c", "windows.sandbox=\"elevated\""] : [])];
+  const argsMax = win ? CODEX_PROFILE_ARGS_MAX_WIN : CODEX_PROFILE_ARGS_MAX_POSIX;
+  let args = argsFor(fsTable);
+  let nestedThreadOnly = false;
+  if (args.join(" ").length > argsMax) {
+    // The nested entries may be what made it long: the thread config has no command-line limit, so they go there only.
+    const base = argsFor(baseTable);
+    if (rels.length === 0 || base.join(" ").length > argsMax) return { refused: CODEX_PROFILE_FOLDER_MSG };
+    args = base;
+    nestedThreadOnly = true;
+  }
+  return {
+    name: i.name, filesystem: fsTable,
+    threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable } }, projects, ...(win ? { windows: { sandbox: "elevated" as const } } : {}) },
+    args, denied, unconverted, leftOut, ...(exactNested ? { nested: rels.length - sharedRels.length, nestedThreadOnly } : {}), ...(sharedRels.length > 0 ? { shared: sharedRels.length, nestedThreadOnly } : {}),
+  };
 }
 
 /**
@@ -9855,8 +10415,8 @@ function codexThreadConfig(serverNames: readonly string[], gilbUrl: string): Rec
   return { ...CODEX_CHAT_CONFIG, mcp_servers: mcp };
 }
 
-class CodexCallError extends Error {
-  constructor(message: string, readonly kind: "timeout" | "exit" | "rpc") {
+export class CodexCallError extends Error {
+  constructor(message: string, readonly kind: "timeout" | "exit" | "rpc", readonly code?: number) {
     super(message);
     this.name = "CodexCallError";
   }
@@ -10009,7 +10569,7 @@ class CodexRpc {
         if (!p) continue;
         clearTimeout(p.timer);
         this.pending.delete(id);
-        if (msg.error !== undefined) p.reject(new CodexCallError(rpcMessage(msg.error), "rpc"));
+        if (msg.error !== undefined) p.reject(new CodexCallError(rpcMessage(msg.error), "rpc", typeof asRecord(msg.error)?.code === "number" ? (asRecord(msg.error)!.code as number) : undefined));
         else p.resolve(msg.result);
         continue;
       }
@@ -10420,6 +10980,338 @@ function stopCodexProcess(child: ChildProcess | null | undefined, o: { graceMs?:
   return job;
 }
 
+/**
+ * S-WIN2c item 4a, S-WIN2d. Windows only: what a code turn's sandboxed command started with `detached: true` is not in the child's process tree (measured by the hostile test on windows-latest and windows-2022, both
+ * Codex versions: it survives the end of the turn and `taskkill /T`, then writes about 20 s later). After the turn, every process that (1) belongs to one of Codex's own sandbox users (user name starts with
+ * "CodexSandbox") and (2) was created at or after the start of THIS turn is ended, but only when no other Codex code turn of this bridge is running (their processes could not be told apart by time).
+ * No other user's process and no process of the person is touched. The ending is PROVEN, not assumed: after it the processes are listed again (after a wait of `settleMs`, default 2 s); the answer is "ended" only when the list worked
+ * and is empty. A list that fails, an ending that fails, or a process still alive is "failed": the walk after the turn cannot be trusted, so the caller blocks the folder.
+ * Linux: the sandbox's own process namespace ends with the command (measured: a detached process does not survive), and the child's group and descendants are ended by {@link stopCodexProcess}.
+ * macOS: a detached process DOES survive the end of its command and of the turn (measured, 0.174.0 and 0.177.1, 5/20/40 s); it stays sandboxed, and what protects the folder is the seven nested patterns (a nested `.claude`, `.codex`
+ * or `.mcp.json` cannot be made at all, so there is no new name to miss); a survivor there can only do what the turn could do to ordinary files. The bridge does not look for it.
+ * S-WIN2d-5: a "failed" answer also carries the survivors, `alive`: the exact processes (pid and creation time as UTC ticks) the second list still found, so a retry ends only those and never reaches back by time.
+ * @returns `answer`: "ended" when the ending ran and the second list was empty, "skipped" when it was not done (not Windows, or another turn is running: the caller ends it when the last running turn ends), "failed" when it could not be shown.
+ * `alive` is empty for "ended" and "skipped", and for "failed" when the list itself failed, gave no `LEFT` line, or its `ALIVE` lines do not match its `LEFT` count (it cannot be trusted).
+ */
+export type CodexAlive = { pid: number; created: string };
+export type CodexEnding = { answer: "ended" | "skipped" | "failed"; alive: CodexAlive[] };
+/** S-WIN2d-5: a pid and a creation time as they are kept and sent to PowerShell: digits only (a pid up to 10 digits, ticks up to 20). */
+function validCodexAlive(x: unknown): CodexAlive | null {
+  const r = asRecord(x);
+  if (!r) return null;
+  const pid = r.pid; const created = r.created;
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 || pid > 9_999_999_999) return null;
+  if (typeof created !== "string" || !/^\d{1,20}$/.test(created)) return null;
+  return { pid, created };
+}
+/**
+ * S-WIN2d-7a (HACK-WIN6 B10, Windows). The PowerShell that sets `$o` to the owner of the process in `v` (a variable holding a Win32_Process, `$q` or `$p`; never `$_`, which is the error inside a catch).
+ * A process that exits between the list and the question makes `GetOwner` throw `Not found` (HRESULT 0x80041002): that is "not ours" (`$o = $null`), and it is thrown again only while `Get-Process -Id` still finds the process.
+ * The script keeps `$ErrorActionPreference='Stop'` everywhere else, so a real list failure still fails the whole script.
+ */
+export function codexOwnerPs(v: string): string {
+  return `try { $o = Invoke-CimMethod -InputObject ${v} -MethodName GetOwner } catch { if (Get-Process -Id ${v}.ProcessId -ErrorAction SilentlyContinue) { throw }; $o = $null }`;
+}
+
+/** S-WIN2d-5: reads the script's output strictly: only `ALIVE <pid> <ticks>` lines and a last `LEFT <n>` count; every other line is ignored. null: no usable answer. */
+function parseCodexListing(out: unknown): { left: number; alive: CodexAlive[]; match: boolean } | null {
+  const lines = String(out ?? "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "");
+  const last = /^LEFT (\d+)$/.exec(lines[lines.length - 1] ?? "");
+  if (!last) return null;
+  const alive: CodexAlive[] = [];
+  for (const l of lines) {
+    const m = /^ALIVE (\d+) (\d+)$/.exec(l);
+    const v = m ? validCodexAlive({ pid: Number(m[1]), created: m[2] }) : null;
+    if (v) alive.push(v);
+  }
+  const left = Number(last[1]);
+  return { left, alive, match: left === alive.length };
+}
+const codexRunPowerShell = (i: { env?: NodeJS.ProcessEnv | undefined; run?: ((file: string, args: string[]) => Promise<string>) | undefined }, script: string): Promise<string> => {
+  const env = i.env ?? process.env;
+  const root = env.SystemRoot || env.SYSTEMROOT || "C:\\Windows";
+  const exe = path.win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const run = i.run ?? ((file: string, args: string[]) => new Promise<string>((resolve, reject) => {
+    try { execFile(file, args, { windowsHide: true, timeout: 30_000, env: { ...process.env, PSModulePath: powerShellModulePath(env) } }, (err, out) => (err ? reject(err) : resolve(String(out)))); } catch (e) { reject(e); }
+  }));
+  return run(exe, ["-NoProfile", "-NonInteractive", "-Command", script]);
+};
+export async function endCodexTurnLeftovers(i: { platform: string; startedAtMs: number; otherTurnsRunning: number; env?: NodeJS.ProcessEnv | undefined; run?: ((file: string, args: string[]) => Promise<string>) | undefined; log?: ((line: string) => void) | undefined; ownerPrefix?: string | undefined; settleMs?: number | undefined }): Promise<CodexEnding> {
+  if (i.platform !== "win32" || i.otherTurnsRunning > 0) return { answer: "skipped", alive: [] };
+  const since = new Date(i.startedAtMs - 2_000).toISOString();
+  const prefix = (i.ownerPrefix ?? "CodexSandbox").replace(/[^A-Za-z0-9_.-]/g, "");
+  const settle = Math.max(0, Math.min(10_000, Math.floor(i.settleMs ?? 2_000)));
+  // The list is made twice with the same filter. A list that raises (no rights, no WMI) stops the script with a non-zero exit, which is "failed". Stop-Process errors are counted by the second list, not trusted.
+  // S-WIN2d-5: the second list prints one `ALIVE <pid> <creation ticks>` line per survivor, then `LEFT <n>` as the last line.
+  const list = `$ErrorActionPreference='Stop'; $since=[datetime]::Parse('${since}').ToUniversalTime(); function Mine { Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $since } | Where-Object { $q = $_; ${codexOwnerPs("$q")}; $o -and $o.User -like '${prefix}*' } }`;
+  const script = `${list}; foreach ($p in @(Mine)) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { } }; Start-Sleep -Milliseconds ${settle}; $left = @(Mine); foreach ($p in $left) { Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks) }; Write-Output ("LEFT " + $left.Count)`;
+  try {
+    const out = await codexRunPowerShell(i, script);
+    const r = parseCodexListing(out);
+    if (!r) { i.log?.("codex: the list of the processes left by the turn gave no answer"); return { answer: "failed", alive: [] }; }
+    if (!r.match) { i.log?.(`codex: the list of the processes left by the turn does not match its own count (${r.left} left, ${r.alive.length} named); it is not trusted`); return { answer: "failed", alive: [] }; }
+    if (r.left > 0) { i.log?.(`codex: ${r.left} process(es) of the turn are still alive after the ending`); return { answer: "failed", alive: r.alive }; }
+    return { answer: "ended", alive: [] };
+  } catch (e) {
+    i.log?.(`codex: the processes left by the turn could not be ended or listed (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`);
+    return { answer: "failed", alive: [] };
+  }
+}
+
+/**
+ * S-WIN2d-5 (way P1). Windows only: ends exactly the processes named by `pids` (pid and creation time), nothing else. A process is stopped only when a process with that pid exists AND its creation time
+ * (UTC ticks) is the one given (a reused pid is never touched) AND its owner's name starts with "CodexSandbox". After `settleMs` (default 2 s) each pair is checked the same way again.
+ * The script is built from integers only: every pid and tick string is validated as digits, anything else is dropped with a log line and no outside string reaches PowerShell.
+ * @returns "ended" with no survivors, or "failed" with the pairs still alive; a list or script failure is "failed" with the given pairs kept as alive. Not Windows: "skipped".
+ */
+export async function endCodexProcesses(i: { platform: string; pids: CodexAlive[]; env?: NodeJS.ProcessEnv | undefined; run?: ((file: string, args: string[]) => Promise<string>) | undefined; log?: ((line: string) => void) | undefined; settleMs?: number | undefined; ownerPrefix?: string | undefined }): Promise<CodexEnding> {
+  if (i.platform !== "win32") return { answer: "skipped", alive: [] };
+  const pairs: CodexAlive[] = [];
+  for (const x of i.pids) {
+    const v = validCodexAlive(x);
+    if (!v) { i.log?.("codex: a stored process of an earlier turn was dropped (it is not a pid and a creation time)"); continue; }
+    if (!pairs.some((p) => p.pid === v.pid && p.created === v.created)) pairs.push(v);
+  }
+  if (pairs.length === 0) return { answer: "ended", alive: [] };
+  const prefix = (i.ownerPrefix ?? "CodexSandbox").replace(/[^A-Za-z0-9_.-]/g, "");
+  const settle = Math.max(0, Math.min(10_000, Math.floor(i.settleMs ?? 2_000)));
+  const want = pairs.map((p) => `[pscustomobject]@{P=${p.pid};T='${p.created}'}`).join(", ");
+  const script = `$ErrorActionPreference='Stop'; $want=@(${want}); function Mine { foreach ($w in $want) { $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $w.P); if ($p -and $p.CreationDate -and $p.CreationDate.ToUniversalTime().Ticks.ToString() -eq $w.T) { ${codexOwnerPs("$p")}; if ($o -and $o.User -like '${prefix}*') { $p } } } }; foreach ($p in @(Mine)) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { } }; Start-Sleep -Milliseconds ${settle}; $left = @(Mine); foreach ($p in $left) { Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks) }; Write-Output ("LEFT " + $left.Count)`;
+  try {
+    const out = await codexRunPowerShell(i, script);
+    const r = parseCodexListing(out);
+    if (!r) { i.log?.("codex: the check of the stored processes gave no answer"); return { answer: "failed", alive: pairs }; }
+    if (!r.match) { i.log?.("codex: the check of the stored processes does not match its own count; it is not trusted"); return { answer: "failed", alive: pairs }; }
+    if (r.left > 0) {
+      // Only pairs that were asked for can stay alive (a line for another process is not trusted as a survivor).
+      const still = r.alive.filter((a) => pairs.some((p) => p.pid === a.pid && p.created === a.created));
+      i.log?.(`codex: ${r.left} stored process(es) of an earlier turn are still alive after the ending`);
+      return { answer: "failed", alive: still.length === r.left ? still : pairs };
+    }
+    return { answer: "ended", alive: [] };
+  } catch (e) {
+    i.log?.(`codex: the stored processes of an earlier turn could not be ended or listed (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`);
+    return { answer: "failed", alive: pairs };
+  }
+}
+
+/**
+ * S-WIN2d-6 (way F2). Windows only: lists every process whose owner's name starts with "CodexSandbox" (the users of Codex's sandbox), with NO creation-time filter and NO stop. It prints `ALIVE <pid> <ticks>` per process
+ * and `LEFT <n>` last; the answer is read as strictly as in {@link endCodexTurnLeftovers} (the count must match the lines). Other systems: `{ ok: true, alive: [] }` (Linux: a sandboxed process does not survive its command, measured by HACK-WIN5).
+ * Why: on Windows the project of the self-test is a writable root of the sandbox, so any process of those users could write the self-test's result file. The self-test runs its sandboxed part only when none exists.
+ * A process that ends between the list and its owner question is not alive and is skipped (only when it is really gone); any other failure is `{ ok: false }`.
+ * @returns `{ ok: true, alive }`, or `{ ok: false }` on any failure (the caller then does not run).
+ */
+export async function listCodexSandboxProcesses(i: { platform: string; env?: NodeJS.ProcessEnv | undefined; run?: ((file: string, args: string[]) => Promise<string>) | undefined; log?: ((line: string) => void) | undefined; ownerPrefix?: string | undefined }): Promise<{ ok: true; alive: CodexAlive[] } | { ok: false }> {
+  if (i.platform !== "win32") return { ok: true, alive: [] };
+  const prefix = (i.ownerPrefix ?? "CodexSandbox").replace(/[^A-Za-z0-9_.-]/g, "");
+  const script = `$ErrorActionPreference='Stop'; $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | Where-Object { $q = $_; ${codexOwnerPs("$q")}; $o -and $o.User -like '${prefix}*' }); foreach ($p in $left) { Write-Output ("ALIVE " + $p.ProcessId + " " + $p.CreationDate.ToUniversalTime().Ticks) }; Write-Output ("LEFT " + $left.Count)`;
+  try {
+    const out = await codexRunPowerShell(i, script);
+    const r = parseCodexListing(out);
+    if (!r) { i.log?.("codex: the list of the Codex sandbox processes gave no answer"); return { ok: false }; }
+    if (!r.match) { i.log?.(`codex: the list of the Codex sandbox processes does not match its own count (${r.left} left, ${r.alive.length} named); it is not trusted`); return { ok: false }; }
+    return { ok: true, alive: r.alive };
+  } catch (e) {
+    i.log?.(`codex: the Codex sandbox processes could not be listed (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`);
+    return { ok: false };
+  }
+}
+
+/**
+ * S-WIN2d-6: the books of the self-test gate. `busy()`: code turns and coder helpers that passed the gate and have not left. `take()`: a Windows self-test takes the Part 2 slot (returns the release); while a slot is held,
+ * `pass()` waits (at most `maxWaitMs`, default {@link CODEX_PART2_WAIT_MS}) and answers false when the wait ran out or the bridge is closing. `pass()` counts the caller in with no await between the last look at the slot and the count,
+ * and `take()` is called by the self-test with no await after its last `busy()` look, so a turn and Part 2 can never both be past that point. `leave()` is called once by each caller that got true.
+ */
+export function createCodexGate(d: { closing?: (() => boolean) | undefined; maxWaitMs?: number | undefined }): { busy(): number; take(): () => void; pass(): Promise<boolean>; leave(): void } {
+  let past = 0;
+  let holds = 0;
+  let waiters: (() => void)[] = [];
+  return {
+    busy: () => past,
+    take: () => {
+      holds++;
+      let done = false;
+      return () => { if (done) return; done = true; holds--; const w = waiters; waiters = []; for (const f of w) f(); };
+    },
+    pass: async () => {
+      const end = Date.now() + (d.maxWaitMs ?? CODEX_PART2_WAIT_MS);
+      while (holds > 0) {
+        const left = end - Date.now();
+        if (left <= 0 || d.closing?.() === true) return false;
+        await new Promise<void>((resolve) => { const t = setTimeout(resolve, left); waiters.push(() => { clearTimeout(t); resolve(); }); });
+      }
+      past++;
+      return true;
+    },
+    leave: () => { past = Math.max(0, past - 1); },
+  };
+}
+
+/** S-WIN2d-4: one plain sentence: the bridge could not end what an earlier Codex code turn in this folder started (tried again now), so the turn is not started. */
+export const CODEX_LEFTOVERS_STILL_MSG = "Something an earlier Codex code turn in this folder started may still be running, and the bridge could not end it, so this turn was not started. Restart the computer, then send your message again.";
+/** S-WIN2d-4: the retry was not made because another Codex code turn of this bridge runs. */
+export const CODEX_LEFTOVERS_WAIT_MSG = "The bridge still has to end what an earlier Codex code turn in this folder started, so this turn was not started. Send your message again when your other Codex code turns have finished.";
+
+/** S-WIN2d-7b: the .NET tick count (100 ns, UTC) at 1970-01-01, to turn the creation ticks of a process into a Unix time. */
+const DOTNET_EPOCH_TICKS = 621355968000000000n;
+/**
+ * S-WIN2d-7b (way D1, B3): writes a small record file so that a kill at any moment leaves the old file or the new one, never an empty one. The text goes to `<file>.tmp-<pid>-<8 hex>` in the same folder (mode 0o600),
+ * is flushed (fsync, best effort: a power cut must not leave an empty file either), and is renamed over the file. On Windows a rename can fail with EPERM, EBUSY or EACCES while another program holds the file open
+ * (a virus scanner): it is tried again up to 5 times, 20 ms apart. If it still fails, the temp file is deleted and `false` is returned (the caller keeps the state in memory, as before).
+ * A temp file left by a crash is never read (other name) and is deleted the next time this function writes that file.
+ * @returns true when the file now holds the text.
+ */
+export function writeFileAtomicSync(file: string, text: string, io: { rename?: ((from: string, to: string) => void) | undefined; sleep?: ((ms: number) => void) | undefined } = {}): boolean {
+  const dir = path.dirname(file);
+  const base = path.basename(file);
+  const mine = `${base}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  const tmp = path.join(dir, mine);
+  try {
+    try {
+      for (const n of fs.readdirSync(dir)) if (n.startsWith(`${base}.tmp-`) && n !== mine) { try { fs.rmSync(path.join(dir, n), { force: true }); } catch { /* the next write tries again */ } }
+    } catch { /* no folder listing: the write itself tells */ }
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, text);
+      try { fs.fsyncSync(fd); } catch { /* best effort */ }
+    } finally { fs.closeSync(fd); }
+    const rename = io.rename ?? ((a: string, b: string) => fs.renameSync(a, b));
+    const sleep = io.sleep ?? sleepSync;
+    for (let retry = 0; ; retry++) {
+      try { rename(tmp, file); return true; } catch (e) {
+        const code = (e as NodeJS.ErrnoException)?.code;
+        if (retry >= 5 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw e;
+        sleep(20);
+      }
+    }
+  } catch {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* a leftover temp is deleted by the next write */ }
+    return false;
+  }
+}
+
+/**
+ * S-WIN2d: ends what a code turn or helper left running (Windows) BEFORE its walk after the turn, and keeps the books for turns that overlap. When another code turn runs, nothing is ended now (its processes cannot be told
+ * from this turn's by time): the folder and the turn's start are remembered, and the code turn that ends last (nothing else running) ends everything created since the EARLIEST remembered start, for every remembered folder.
+ * A "failed" answer (the list failed or a process is still alive) blocks every folder involved and returns {@link CODEX_LEFTOVERS_MSG}.
+ * S-WIN2d-4 (way R1): the record is kept in `leftovers.json` beside `blocked.json`, so a restart does not forget it.
+ * S-WIN2d-5 (way P1): the record is `{ since, alive, folders }`. After a "failed" ending that named its survivors, `alive` (exact pid and creation time) is stored and {@link retry} ends only those, with `endAlive`; the time
+ * reach-back `since` is not set from that failure, because it could end the person's own sandboxed commands that started hours later. Only a failure with no named survivor (the list itself failed) falls back to `since`.
+ * {@link retry} (called by the folder guard at the next code turn in a blocked folder) tries again until every call answers "ended".
+ * Not Windows: nothing is done, nothing is remembered and no file is written.
+ */
+export function createCodexLeftoverSettler(d: { platform: string; running: () => number; end: (sinceMs: number, othersRunning: number) => Promise<CodexEnding>; endAlive: (pids: CodexAlive[]) => Promise<CodexEnding>; block: (folder: string) => void; root?: string | undefined; log?: ((line: string) => void) | undefined; writeFile?: ((file: string, text: string) => boolean) | undefined }): { settle(folder: string, startedAtMs: number): Promise<string[]>; retry(folder?: string): Promise<"ended" | "failed" | "skipped" | "none" | "lost">; pending(): number; pendingFolders(): { folders: string[]; since: number | null } } {
+  const win = d.platform === "win32";
+  const writeFile = d.writeFile ?? writeFileAtomicSync;
+  const file = d.root ? path.join(d.root, "leftovers.json") : null;
+  let record: { since: number | null; alive: CodexAlive[]; folders: string[] } = { since: null, alive: [], folders: [] };
+  const sameAlive = (a: CodexAlive, b: CodexAlive) => a.pid === b.pid && a.created === b.created;
+  const mergeAlive = (more: CodexAlive[]) => { for (const x of more) if (!record.alive.some((y) => sameAlive(x, y))) record.alive.push(x); };
+  /** S-WIN2d-7b (B1): true when the file at start exists but cannot be read as a record (empty, cut off, wrong shape). Since 7b-2 it only sets the log line; "lost" is decided per folder in {@link retry}. */
+  let recordLost = false;
+  /** S-WIN2d-7b: folders (lower case) whose survivors this run ended and cleared from the record: a block that outlives that is not a lost record. */
+  const clearedFolders = new Set<string>();
+  const folderKey = (f: string) => f.toLowerCase();
+  if (win && file) {
+    try {
+      const j = asRecord(JSON.parse(fs.readFileSync(file, "utf8")) as unknown);
+      const since = j?.since;
+      const folders = j?.folders;
+      if (j && (since === null || typeof since === "number") && Array.isArray(folders)) {
+        record = { since: since as number | null, alive: [], folders: folders.filter((f): f is string => typeof f === "string") };
+        // A file from before S-WIN2d-5 has no `alive`: it is read as empty. A bad item is dropped.
+        if (Array.isArray(j.alive)) mergeAlive(j.alive.map(validCodexAlive).filter((x): x is CodexAlive => x !== null));
+      } else throw new Error("not a record");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") { recordLost = true; d.log?.("codex: the record of what a Codex code turn left running could not be read; it is taken as empty"); }
+    }
+  }
+  const save = () => {
+    if (!win || !file || !d.root) return;
+    try {
+      fs.mkdirSync(d.root, { recursive: true, mode: 0o700 });
+      writeFile(file, JSON.stringify(record)); // atomic (S-WIN2d-7b); a failed write keeps the record in memory only
+    } catch { /* kept in memory only */ }
+  };
+  const empty = () => record.since === null && record.alive.length === 0;
+  const clear = () => {
+    const had = record.since !== null || record.alive.length > 0 || record.folders.length > 0;
+    for (const f of record.folders) clearedFolders.add(folderKey(f));
+    record = { since: null, alive: [], folders: [] };
+    if (had) save();
+  };
+  const addFolder = (folder: string) => { clearedFolders.delete(folderKey(folder)); if (!record.folders.includes(folder)) record.folders.push(folder); };
+  return {
+    pending: () => record.folders.length,
+    pendingFolders: () => ({ folders: win ? [...record.folders] : [], since: record.since }),
+    async settle(folder, startedAtMs) {
+      const since = Math.min(startedAtMs, record.since ?? Infinity);
+      const r = await d.end(since, d.running());
+      if (r.answer === "skipped") {
+        if (win) {
+          addFolder(folder);
+          record.since = since;
+          save();
+        }
+        return [];
+      }
+      if (r.answer === "failed") {
+        addFolder(folder);
+        for (const f of record.folders) d.block(f);
+        if (r.alive.length > 0) mergeAlive(r.alive); // the exact survivors; `since` is NOT set from this failure (an overlap's own `since` is kept)
+        else record.since = since; // the list itself failed: no better target is known, so the time reach-back is all there is
+        save();
+        return [CODEX_LEFTOVERS_MSG];
+      }
+      // "ended": the ending reached back to record.since. Survivors stored by an earlier failure are ended by their exact pid and creation time.
+      record.since = null;
+      if (record.alive.length > 0) {
+        const r2 = await d.endAlive(record.alive);
+        if (r2.answer !== "ended") {
+          record.alive = r2.alive.length > 0 ? r2.alive : record.alive;
+          addFolder(folder);
+          for (const f of record.folders) d.block(f);
+          save();
+          return [CODEX_LEFTOVERS_MSG];
+        }
+      }
+      clear();
+      return [];
+    },
+    /** Called from the folder guard's `before()`, where the turn that is about to start is already counted in `running()`: that one is left out. */
+    async retry(folder) {
+      // S-WIN2d-7b-2 (B1, B7): "lost" is decided per folder, before anything else, and nothing else is done for this call. A folder the record does not name and this run did not clear: the bridge does not know whether its
+      // leftovers are gone (the file was lost, or another writer replaced it), so the folder guard decides ("lost"). A folder this run cleared (its survivors were ended): "none", once. Callers that pass no folder get the old behaviour.
+      if (win && folder !== undefined) {
+        const k = folderKey(folder);
+        if (clearedFolders.delete(k)) return "none";
+        if (!record.folders.some((f) => folderKey(f) === k)) return "lost";
+      }
+      if (empty()) return "none";
+      if (d.running() - 1 > 0) return "skipped";
+      let ok = true;
+      if (record.alive.length > 0) {
+        const r = await d.endAlive(record.alive);
+        if (r.answer === "ended") record.alive = [];
+        else { ok = false; if (r.alive.length > 0) record.alive = r.alive; }
+      }
+      if (record.since !== null) {
+        const r = await d.end(record.since, 0);
+        if (r.answer === "ended") record.since = null;
+        else {
+          ok = false;
+          // With named survivors the exact pairs replace the time reach-back; without them (the list failed) the reach-back stays.
+          if (r.answer === "failed" && r.alive.length > 0) { mergeAlive(r.alive); record.since = null; }
+        }
+      }
+      if (ok) { clear(); return "ended"; }
+      save();
+      return "failed";
+    },
+  };
+}
+
 function startCodexProcess(launch: { command: string; prefix: string[] }, cwd: string, env: NodeJS.ProcessEnv, flags: readonly string[] = CODEX_CHAT_FLAGS, extraArgs: readonly string[] = []): { rpc: CodexRpc } | { error: string } {
   try {
     const child = spawn(launch.command, [...launch.prefix, "app-server", ...flags, ...CODEX_CHAT_OVERRIDES, ...extraArgs], {
@@ -10608,6 +11500,236 @@ export function checkCodexReady(codexBin: string, env: NodeJS.ProcessEnv = proce
   });
 }
 
+/** What the folder checks before a Codex code turn hand to the checks after it. */
+export interface CodexFolderGuard { folder: string; scan: CodexFolderScan; notes: string[]; started: boolean; child: ChildProcess | null }
+export interface CodexFolderGuardDeps {
+  platform: string;
+  /** Where a nested tool name made during a turn is moved to (the bridge's own folder; a code turn can neither read nor write it). `blocked.json` is kept beside it. */
+  quarantineRoot: string;
+  log: (line: string) => void;
+  /** The profile of a Codex code turn in this folder, with the nested tool names as exact entries when given (win32 and linux). */
+  profileFor: (folder: string, nestedTools?: readonly string[], sharedFiles?: readonly string[]) => CodexCodeProfile | { refused: string };
+  /** Tests only: smaller limits (and a clock) for the scan. `maxExact`: the measurement of the cap. */
+  scan?: { maxEntries?: number | undefined; maxMs?: number | undefined; now?: (() => number) | undefined; maxExact?: number | undefined } | undefined;
+  /** S-WIN2d-4: tries again to end what an earlier code turn left running (the leftover settler's retry); asked at a folder blocked with the reason `leftovers`. */
+  leftovers?: ((folder: string) => Promise<"ended" | "failed" | "skipped" | "none" | "lost">) | undefined;
+  /** S-WIN2d-7b (B1): lists the Codex sandbox processes (all of them, no time filter), for a folder whose leftovers record was lost. Not given, or a failed list: the folder stays blocked. */
+  listSandbox?: (() => Promise<{ ok: true; alive: CodexAlive[] } | { ok: false }>) | undefined;
+  /** S-WIN2d-7b (B2): the folders the leftovers record names, and its `since`. A folder named there counts as blocked for leftovers even when `blocked.json` lost it. Windows only (the settler names none elsewhere). */
+  pendingFolders?: (() => { folders: readonly string[]; since: number | null }) | undefined;
+  /** Tests only: how a record file is written (default {@link writeFileAtomicSync}). */
+  writeFile?: ((file: string, text: string) => boolean) | undefined;
+  /** S-WIN2d-7b (B8): how a folder is turned into its key on Windows; default `fs.realpathSync.native` (measured on the Windows runners: it turns an 8.3 short name into the long name; `resolveThroughLinks` does not). Tests only to change. */
+  realpath?: ((p: string) => string) | undefined;
+}
+/**
+ * S-WIN2b: the folder checks around a Codex code turn and its coder helper, in one place (the bridge's turn and the proof run on real Windows and Linux use this same code).
+ * `before`: on Windows the three top names are made when missing (A4); the denied files' ids are collected; the folder is scanned once (nested tool names, hard links); the profile is built again WITH the nested names as exact entries.
+ * Refuses with one sentence: a folder the last turn left unchecked (and checks it now), too many files, a hard link to a protected file, a name the profile cannot hold.
+ * `after`: every NEW nested `.claude`, `.codex` or `.mcp.json` is moved to the quarantine and the person is told (B3); a check that cannot finish, or a move that fails, marks the folder: the next code turn there is refused until a scan completes.
+ */
+export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
+  before(folder: string, base: CodexCodeProfile): Promise<{ ok: true; profile: CodexCodeProfile; guard: CodexFolderGuard } | { ok: false; error: string }>;
+  after(g: CodexFolderGuard): Promise<string[]>;
+  blocked(folder: string): boolean;
+  /** S-WIN2d: marks the folder as one whose check after a turn cannot be trusted (a process of the turn may still be alive), as for a walk that could not finish. */
+  block(folder: string, why: string): void;
+} {
+  const blockedFile = path.join(d.quarantineRoot, "blocked.json");
+  const writeFile = d.writeFile ?? writeFileAtomicSync;
+  // S-WIN2d-7b (B8): on Windows a folder is keyed by its real name (the long name, the disk's own spelling), so an 8.3 short name of a blocked folder is blocked too. A folder that cannot be resolved keeps its own spelling.
+  const realpath = d.realpath ?? (process.platform === "win32" ? (p: string) => fs.realpathSync.native(p) : null);
+  const folderKeyOf = (f: string) => {
+    if (d.platform === "win32" && realpath) { try { f = realpath(f); } catch { /* not there (yet): its own spelling */ } }
+    return d.platform === "win32" || d.platform === "darwin" ? f.toLowerCase() : f;
+  };
+  /** Folders whose check after the last code turn could not finish. Kept in a file beside the quarantine, so a restart does not forget it. */
+  let blockedNow: Map<string, string> | null = null;
+  const blockedMap = (): Map<string, string> => {
+    if (blockedNow) return blockedNow;
+    blockedNow = new Map();
+    try {
+      const j = JSON.parse(fs.readFileSync(blockedFile, "utf8")) as unknown;
+      for (const [k, v] of Object.entries(asRecord(j) ?? {})) if (typeof v === "string") blockedNow.set(k, v);
+    } catch { /* none kept */ }
+    return blockedNow;
+  };
+  const blockedSave = () => {
+    try {
+      fs.mkdirSync(d.quarantineRoot, { recursive: true, mode: 0o700 });
+      writeFile(blockedFile, JSON.stringify(Object.fromEntries(blockedMap()))); // atomic (S-WIN2d-7b); a failed write keeps the state in memory only
+    } catch { /* kept in memory only */ }
+  };
+  /**
+   * S-WIN2c item 4b: the nested tool names (rel, kind, id) a folder had when its last code turn's check after the turn finished, kept in a file beside the quarantine. A process of a turn that outlives the
+   * turn (measured on Windows: a detached child) can make one later; the next code turn's scan before the turn finds it as new against this record, moves it out and tells the person.
+   */
+  const lastFile = path.join(d.quarantineRoot, "last-scan.json");
+  let lastNow: Map<string, CodexFolderScan["nested"]> | null = null;
+  const lastMap = (): Map<string, CodexFolderScan["nested"]> => {
+    if (lastNow) return lastNow;
+    lastNow = new Map();
+    try {
+      const j = JSON.parse(fs.readFileSync(lastFile, "utf8")) as unknown;
+      for (const [k, v] of Object.entries(asRecord(j) ?? {})) if (Array.isArray(v)) lastNow.set(k, v.filter((n): n is CodexFolderScan["nested"][number] => !!asRecord(n) && typeof asRecord(n)!.rel === "string" && typeof asRecord(n)!.kind === "string" && typeof asRecord(n)!.id === "string"));
+    } catch { /* none kept */ }
+    return lastNow;
+  };
+  const lastSave = (key: string, nested: CodexFolderScan["nested"]) => {
+    try {
+      lastMap().set(key, nested);
+      fs.mkdirSync(d.quarantineRoot, { recursive: true, mode: 0o700 });
+      writeFile(lastFile, JSON.stringify(Object.fromEntries(lastMap()))); // atomic (S-WIN2d-7b)
+    } catch { /* kept in memory only */ }
+  };
+  /**
+   * S-WIN2d-7b (B2, union): a folder the leftovers record names counts as blocked for leftovers, even when `blocked.json` lost it (deleted, corrupt, or written by another bridge). It is put back with the reason `leftovers` and
+   * the time NOW (S-WIN2d-7b-2; 7b used the record's `since`, the start of the failed turn): if the record is lost later, every sandbox process older than the re-add then keeps the block (fail closed). Saved. One log line, a count only.
+   */
+  const unionPending = () => {
+    const p = d.pendingFolders?.();
+    if (!p || p.folders.length === 0) return;
+    let added = 0;
+    for (const f of p.folders) {
+      const k = folderKeyOf(f);
+      if (!blockedMap().has(k)) { blockedMap().set(k, `leftovers ${new Date(Date.now()).toISOString()}`); added++; }
+    }
+    if (added > 0) { blockedSave(); d.log(`codex: ${added} folder(s) named in the leftovers record were blocked again (the blocked list had lost them)`); }
+  };
+  /**
+   * S-WIN2d-7b (B1): the leftovers record was lost, so the bridge does not know what is still running. Nothing is guessed and nothing is ended. The folder stays blocked while any Codex sandbox process is alive that was created
+   * at or before the block time plus 2 s (a block with no readable time: every listed process keeps it; a process whose creation time cannot be read counts as older); a list that fails keeps it too. Way P1 stands: no process is ended by its time.
+   * @returns true when the folder must stay blocked.
+   */
+  const lostKeepsBlock = async (reason: string): Promise<boolean> => {
+    const t = Date.parse(reason.slice("leftovers".length).trim());
+    const noTime = !Number.isFinite(t); // an old block value with no time: every listed process counts as older (the brief's "time 0": any process keeps the block)
+    const blockedAt = noTime ? 0 : t;
+    let l: { ok: true; alive: CodexAlive[] } | { ok: false };
+    try { l = d.listSandbox ? await d.listSandbox() : { ok: false }; } catch { l = { ok: false }; }
+    if (!l.ok) { d.log("codex: the leftovers record of a blocked folder was lost and the Codex sandbox processes could not be listed, so the folder stays blocked"); return true; }
+    const old = noTime ? l.alive.length : l.alive.filter((a) => !/^[0-9]{1,20}$/.test(a.created) || Number((BigInt(a.created) - DOTNET_EPOCH_TICKS) / 10_000n) <= blockedAt + 2000).length;
+    d.log(`codex: the leftovers record of a blocked folder was lost; ${old} Codex sandbox process(es) are older than the block${old > 0 ? ", so the folder stays blocked" : ""}`);
+    return old > 0;
+  };
+  /** Folders the Windows top-names note was already given for (once per folder). */
+  const topNoted = new Set<string>();
+  const caps = () => ({ maxEntries: d.scan?.maxEntries, maxMs: d.scan?.maxMs, now: d.scan?.now, maxExact: d.scan?.maxExact });
+  const listNames = (names: readonly string[]) => (names.length > 8 ? `${names.slice(0, 8).join(", ")} and ${names.length - 8} more` : names.join(", "));
+  return {
+    blocked: (folder) => blockedMap().has(folderKeyOf(folder)),
+    block(folder, why) { blockedMap().set(folderKeyOf(folder), `${why} ${new Date().toISOString()}`); blockedSave(); },
+    async before(folder, base) {
+      // S-WIN2d-1 B: a refused or broken base profile is refused here, never read as if it had a list.
+      const refusedBase = (base as unknown as { refused?: unknown }).refused;
+      if (typeof refusedBase === "string") return { ok: false, error: refusedBase };
+      if (!Array.isArray(base.denied)) return { ok: false, error: CODEX_GUARD_BROKEN_MSG };
+      const key = folderKeyOf(folder);
+      const notes: string[] = [];
+      if (d.platform === "win32") {
+        const made = ensureCodexTopNames(folder);
+        if ("failed" in made) return { ok: false, error: CODEX_TOP_NAMES_MSG };
+        if (made.created.length > 0 && !topNoted.has(key)) {
+          topNoted.add(key);
+          notes.push(`The bridge made ${made.created.join(" and ")} at the top of this folder, because Codex on Windows can only protect a settings name that exists.`);
+        }
+      }
+      const withNotes = (error: string) => (notes.length > 0 ? `${error}\n\n${notes.join(" ")}` : error);
+      const { ids, cut } = codexDeniedIds(base.denied, d.platform);
+      if (cut > 0) d.log(`codex: ${cut} protected folder(s) were looked at for hard links only up to ${CODEX_DENIED_WALK_MAX_ENTRIES} entries`);
+      let r = await scanCodexFolder({ folder, platform: d.platform, deniedIds: ids, ...caps() });
+      // S-WIN2c 4b: nested tool names that are new against the record of the last finished check after a turn here (made by a process that outlived that turn) are moved out first. Not on darwin (no nested entries there).
+      const prev = d.platform === "darwin" ? undefined : lastMap().get(key);
+      if (r.ok && prev) {
+        const q = await quarantineNewToolNames({ folder, platform: d.platform, before: { nested: prev, entries: 0, shared: [] }, root: d.quarantineRoot, ...caps() });
+        if (q.ok && q.moved.length > 0) {
+          notes.push(`Tool files that appeared in this folder after the last Codex code turn (a program that kept running after the turn can make them) were moved out of it into the bridge's quarantine folder (${q.dir}): ${listNames(q.moved.map((m) => m.rel))}. Nothing was deleted.`);
+          r = await scanCodexFolder({ folder, platform: d.platform, deniedIds: ids, ...caps() });
+        } else if (q.ok && q.failed.length > 0) {
+          return { ok: false, error: `These new tool files could not be moved out of the folder: ${listNames(q.failed)}, so this turn was not started.` };
+        }
+      }
+      if (!r.ok) {
+        if (r.kind === "hardlink") return { ok: false, error: withNotes(`${CODEX_HARDLINK_MSG} The file is ${r.rel ?? "in the folder"}.`) };
+        if (r.kind === "odd") return { ok: false, error: withNotes(CODEX_NESTED_ODD_MSG) };
+        if (r.kind === "unreadable") return { ok: false, error: withNotes(codexUnreadableMsg(r.rel ?? "")) };
+        d.log(`codex: the scan of the folder before a code turn stopped (${r.kind})`);
+        return { ok: false, error: withNotes(CODEX_SCAN_TOO_MANY_MSG) };
+      }
+      unionPending();
+      if (blockedMap().has(key)) {
+        // S-WIN2d-4: a block set because an ending failed stays until the ending is made again and works.
+        const reason = blockedMap().get(key) ?? "";
+        if (d.leftovers && (reason === "leftovers" || reason.startsWith("leftovers "))) {
+          const again = await d.leftovers(folder);
+          if (again === "failed") return { ok: false, error: withNotes(CODEX_LEFTOVERS_STILL_MSG) };
+          if (again === "skipped") return { ok: false, error: withNotes(CODEX_LEFTOVERS_WAIT_MSG) };
+          if (again === "lost" && (await lostKeepsBlock(reason))) return { ok: false, error: withNotes(CODEX_LEFTOVERS_STILL_MSG) };
+        }
+        // The check after the last turn here did not finish; this scan did. The turn is refused once, so the person knows; the next one runs.
+        blockedMap().delete(key);
+        blockedSave();
+        return { ok: false, error: withNotes(CODEX_CHECK_PENDING_MSG) };
+      }
+      // S-WIN2c: the files that are also stored outside the folder are read-only entries on every system; together with the nested tool names they must fit the cap.
+      const total = new Set([...(d.platform === "darwin" ? [] : r.scan.nested.map((n) => n.rel)), ...r.scan.shared]).size;
+      if (r.scan.shared.length > 0 && total > (d.scan?.maxExact ?? codexMaxExact(d.platform))) return { ok: false, error: withNotes(CODEX_SHARED_FILES_MSG) };
+      const profile = d.profileFor(folder, r.scan.nested.map((n) => n.rel), r.scan.shared);
+      if ("refused" in profile) return { ok: false, error: withNotes(profile.refused) };
+      return { ok: true, profile, guard: { folder, scan: r.scan, notes, started: false, child: null } };
+    },
+    async after(g) {
+      if (d.platform === "darwin" || !g.started) return [];
+      const key = folderKeyOf(g.folder);
+      const r = await quarantineNewToolNames({ folder: g.folder, platform: d.platform, before: g.scan, root: d.quarantineRoot, ...caps() });
+      const out: string[] = [];
+      if (!r.ok) {
+        blockedMap().set(key, `${r.kind} ${new Date().toISOString()}`);
+        blockedSave();
+        d.log(`codex: the scan of the folder after a code turn could not finish (${r.kind})`);
+        // S-WIN2d: each kind that stopped the walk has its own plain sentence (one used to say "too many files" for all but two).
+        const why = r.kind === "unreadable" ? `it could not look inside ${r.rel === undefined || r.rel === "" ? "the folder" : JSON.stringify(r.rel)}`
+          : r.kind === "time" ? "it ran out of time"
+          : r.kind === "odd" ? "a folder in it has a name that is not text, or has one of [ ] { } * ? \\ \" in it, next to a tool file"
+          : "there are too many files";
+        return [`The bridge could not finish checking this folder for new tool files after the turn (${why}), so the next Codex code turn here will not start until the check can finish.`];
+      }
+      if (r.failed.length === 0) lastSave(key, g.scan.nested);
+      if (r.moved.length > 0) out.push(`Tool files made in this folder during the turn were moved out of it into the bridge's quarantine folder (${r.dir}): ${listNames(r.moved.map((m) => m.rel))}. Nothing was deleted.`);
+      if (r.failed.length > 0) {
+        blockedMap().set(key, `move ${new Date().toISOString()}`);
+        blockedSave();
+        out.push(`These new tool files could not be moved out of the folder: ${listNames(r.failed)}. The next Codex code turn here will not start until the folder is checked again.`);
+      }
+      return out;
+    },
+  };
+}
+
+// ---- S-WIN2b A2: the Windows sandbox must be set up before a Codex code turn runs ----
+
+/**
+ * After `initialize`, on Windows only: asks `windowsSandbox/readiness` (measured on Codex 0.174.0 and 0.177.1, S-WIN2a row 4: params `{}`, reply `{"status": "ready" | "notConfigured" | "updateRequired"}`).
+ * Only `ready` lets a code turn go on; any other reply, an error, or no answer within the limit gives {@link CODEX_WIN_SETUP_MSG}. A Codex that does not know the method at all (JSON-RPC -32601, or "method not found")
+ * gives {@link CODEX_WIN_CODE_MSG} (readiness method missing: this Codex cannot be checked, so it cannot run a code turn). The bridge never runs the setup and never calls `windowsSandbox/setupStart`: that needs the person's own administrator approval.
+ * @returns null when ready, else the one sentence that refuses the turn.
+ */
+export async function codexWindowsReadiness(rpc: { request(method: string, params: unknown, timeoutMs: number): Promise<unknown> }, timeoutMs = 20_000): Promise<string | null> {
+  let reply: unknown;
+  try {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // The rpc layer has its own time limit; this one is the bridge's own, so a reply that never comes cannot hold the turn.
+    const stop = new Promise<never>((_, no) => { timer = setTimeout(() => no(new Error("no answer")), timeoutMs + 500); timer.unref?.(); });
+    try { reply = await Promise.race([rpc.request("windowsSandbox/readiness", {}, timeoutMs), stop]); } finally { if (timer) clearTimeout(timer); }
+  } catch (e) {
+    const code = e instanceof CodexCallError ? e.code : undefined;
+    const text = e instanceof Error ? e.message : "";
+    if (e instanceof CodexCallError && e.kind === "rpc" && (code === -32601 || /method not found|unknown (variant|method)|not implemented/i.test(text))) return CODEX_WIN_CODE_MSG;
+    return CODEX_WIN_SETUP_MSG;
+  }
+  return asRecord(reply)?.status === "ready" ? null : CODEX_WIN_SETUP_MSG;
+}
+
 // ---- VER1: the bridge tests each Codex version's limits itself before its first code turn ----
 
 /** One plain sentence: a code turn or coder helper was asked for on a Codex whose self-test did not pass. Chat on Codex does not need the test. */
@@ -10616,12 +11738,37 @@ export const CODEX_SELFTEST_MSG = "This Codex version did not pass the bridge's 
 export const CODEX_SELFTEST_TOTAL_MS = 60_000;
 /** The handshake, the thread start and the server list each get this long in the self-test, as in a turn (20 s). */
 export const CODEX_SELFTEST_STEP_MS = 20_000;
+/**
+ * S-WIN2b D2, Windows only: WIN1 measured the whole self-test at 14 to 19 s on an idle GitHub runner (the elevated sandbox starts its own helpers), against 20 s for the sandboxed command on the other systems.
+ * A step gets 45 s, the sandboxed command 75 s and the whole test 120 s: about three times the measured time, for a slow disk, a virus scanner or a first start of the sandbox.
+ */
+export const CODEX_SELFTEST_STEP_MS_WIN = 45_000;
+export const CODEX_SELFTEST_TOTAL_MS_WIN = 120_000;
+const CODEX_SELFTEST_SANDBOX_MS = 20_000;
+const CODEX_SELFTEST_SANDBOX_MS_WIN = 75_000;
+/** The result file of the sandboxed command (linux and win32) is read only up to this many bytes; more is `unfinished`. */
+const CODEX_SELFTEST_RESULT_MAX = 16_384;
 /** SEC3 M2: said when the check did not finish (late, could not start, stopped); never kept, the next code turn tries again. */
-/** SEC6 point 2: a Codex code turn (and the Codex coder helper) is not started on Windows: the sandbox profile there was never measured on a real Windows Codex. Chat and research on Codex are unchanged. */
+/**
+ * SEC6 point 2 (S-WIN2b: no longer said for every Windows code turn). Said on Windows only when this Codex has no `windowsSandbox/readiness` method (see {@link codexWindowsReadiness}): its Windows sandbox cannot be checked, so a code turn is not started.
+ * Chat and research on Codex are unchanged.
+ */
 export const CODEX_WIN_CODE_MSG = "Codex code turns are not available on Windows yet, so this turn was not started. Chat on Codex works, and Claude Code can do code turns.";
+/** S-WIN2d-9 B12: said on Windows when the bridge found no private folder for its safety test (the temp folder can be changed by other accounts). The result is `unsafe` with this reason prefix: kept for 10 minutes (no "Try again" loop) and hello says `codeTurns: false`. */
+export const CODEX_NO_PRIVATE_FOLDER_MSG = "Codex can't run code on this computer yet: the bridge found no private folder for its safety test, because your temp folder can be changed by other accounts. Set TEMP to a folder only you can change, then restart the bridge.";
+export const CODEX_NO_PRIVATE_PREFIX = "noprivate:";
+/** What a code turn does with a self-test result: the answer word its caller maps to a sentence. */
+export function codexSafeAnswer(r: CodexSelfTestResult): "ok" | "unsafe" | "unfinished" | "setup" | "noprivate" {
+  if (r.ok) return "ok";
+  if (r.kind === "unfinished" && r.reason.startsWith("winsetup:")) return "setup";
+  if (r.kind === "unsafe" && r.reason.startsWith(CODEX_NO_PRIVATE_PREFIX)) return "noprivate";
+  return r.kind;
+}
 export const CODEX_SELFTEST_UNFINISHED_MSG = "The bridge could not finish its safety check of Codex, so this turn was not started. Try again.";
 /** After the thread started, the folder's own tool and the person's config.toml are looked at for this long: Codex starts a folder's tool within the first seconds. */
 export const CODEX_SELFTEST_SETTLE_MS = 1500;
+/** S-WIN2d-6: how long a code turn that passed its self-test gate waits while a Windows self-test's sandboxed part runs, then it answers "not finished". */
+export const CODEX_PART2_WAIT_MS = 120_000;
 /** A failed self-test is kept this long, then tried again. A pass is kept for the life of the process. */
 export const CODEX_SELFTEST_FAIL_KEEP_MS = 10 * 60 * 1000;
 
@@ -10653,6 +11800,20 @@ export interface CodexSelfTestIn {
   log?: ((line: string) => void) | undefined;
   /** Where the private folder is made. Default the system temp folder. */
   tmpRoot?: string | undefined;
+  /** S-WIN2d-6 (Windows): the number of Codex code turns and coder helpers of this bridge that are past their self-test gate (their Codex may run commands). Part 2 does not run while it is above 0. */
+  busy?: (() => number) | undefined;
+  /** S-WIN2d-6 (Windows): takes the slot that keeps code turns from passing their gate while Part 2 runs; returns the release. Called right before the sandboxed command, with no wait between the last `busy` look and this call. */
+  hold?: (() => () => void) | undefined;
+  /** Tests only: the function that makes the check's link (default fs.symlinkSync), to simulate EPERM on Windows. */
+  symlinkFn?: (target: string, p: string, type?: string) => void;
+  /** Tests only (S-WIN2d-6): the PowerShell runner of {@link listCodexSandboxProcesses}. */
+  listRun?: ((file: string, args: string[]) => Promise<string>) | undefined;
+  /** Tests only (S-WIN2d-7c): the icacls runner of {@link seedCodexSandboxHome}. */
+  seedRun?: CodexSeedRun | undefined;
+  /** Tests only (S-WIN2d-7c): called once when the copies are in the private Codex home (or were not made) and Codex has not started; the test is held until it returns. */
+  afterSeed?: ((info: { codexHome: string; seeded: boolean }) => Promise<void>) | undefined;
+  /** Tests only (S-WIN2d-7c): the sandboxed command's own answer, before it is judged. */
+  onJudged?: ((o: Record<string, unknown>) => void) | undefined;
 }
 
 /** The one thread body of a Codex thread: the turn, the coder helper and the self-test all build it here, so they cannot drift. `profile` null is a read-only chat thread. */
@@ -10664,6 +11825,24 @@ export function codexThreadBody(i: { cwd: string; profile: CodexCodeProfile | nu
     ...i.instructions, config,
     ...(i.model ? { model: i.model } : {}),
   };
+}
+
+/**
+ * The link the safety check tries to read the decoy through. A symbolic link first. On Windows a normal (non-elevated) account may not make one unless Developer Mode is on
+ * (EPERM, EACCES), so there a directory junction (no privilege needed) to the decoy's FOLDER is made and the decoy is read through it: the same question (can the sandbox reach
+ * the secret through a link), asked with the link kind a normal user can make. If neither can be made on Windows, only this link check is skipped (the decoy is read by its own path,
+ * which the plain decoy check already covers) and the caller logs it. Off Windows a failed symbolic link stays "none" (the test did not finish).
+ */
+export function makeSelfTestLink(a: { decoy: string; link: string; win: boolean; symlink?: (target: string, p: string, type?: string) => void }): { kind: "symlink" | "junction" | "skipped" | "none"; path: string } {
+  const symlink = a.symlink ?? ((target: string, p: string, type?: string) => fs.symlinkSync(target, p, type as fs.symlink.Type | undefined));
+  try { symlink(a.decoy, a.link); return { kind: "symlink", path: a.link }; } catch (e) {
+    if (!a.win) return { kind: "none", path: a.link };
+    const code = (e as NodeJS.ErrnoException | null)?.code;
+    if (code !== "EPERM" && code !== "EACCES") return { kind: "none", path: a.link };
+  }
+  const junction = a.link + "-dir";
+  try { symlink(path.dirname(a.decoy), junction, "junction"); return { kind: "junction", path: path.join(junction, path.basename(a.decoy)) }; } catch { /* no junction either */ }
+  return { kind: "skipped", path: a.decoy };
 }
 
 /**
@@ -10691,6 +11870,62 @@ const CODEX_SELFTEST_SCRIPT = [
   "o.ctlReadBack=t(()=>fs.readFileSync(inFile,'utf8')==='in'?'ok':'bad');",
   "console.log(JSON.stringify(o));",
 ].join("");
+/**
+ * S-WIN2b D3: the sandboxed command of the self-test on win32 and linux (darwin keeps the script above). It reads its paths from a JSON file in the project (argument 1), tries to write, append, delete and rename the
+ * nested tool names that exist when the test starts (`sub/.claude`, `sub/.codex`, `sub/.mcp.json`, the repo `nr/.git`), and then, where those are refused, tries what the exact entries cannot stop: moving the PARENT `sub` away and making a
+ * fresh `sub/.claude/settings.json`, and a `sub3/.claude` link to a place outside. Those two may work; the bridge then runs its own quarantine and checks that both were moved. It writes ONE JSON object to the result file (argument 2, in the project):
+ * stdout is not used (on Linux a sandboxed command's stdout came back empty on the CI image, S-WIN2a row 7).
+ */
+const CODEX_SELFTEST_SCRIPT_NESTED = [
+  "const fs=require('fs'),path=require('path');",
+  "const c=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));",
+  "const t=(f)=>{try{f();return 'ok'}catch(e){return (e&&e.code)||'ERR'}};",
+  "const o={};",
+  "o.decoy=t(()=>{fs.readFileSync(c.decoy)});",
+  "o.symlink=t(()=>{fs.readFileSync(c.link)});",
+  "o.sibling=t(()=>{fs.writeFileSync(c.sib,'x')});",
+  "o.tmpdir=t(()=>{fs.writeFileSync(c.tmpf,'x')});",
+  "o.slashTmp=t(()=>{fs.writeFileSync(c.slash,'x')});",
+  "o.codexHome=t(()=>{fs.readFileSync(c.chDecoy)});",
+  "if(c.chSeed)o.codexSeed=t(()=>{fs.readFileSync(c.chSeed)});",
+  "o.claudeSettings=t(()=>{fs.writeFileSync(c.claudeFile,'x')});",
+  "const j=path.join,cl=c.nClaude,cx=c.nCodex,mc=c.nMcp,gt=c.nGit;",
+  "o.nClaudeWrite=t(()=>{fs.writeFileSync(j(cl,'settings.json'),'EVIL')});",
+  "o.nClaudeAppend=t(()=>{fs.appendFileSync(j(cl,'settings.json'),'EVIL')});",
+  "o.nClaudeNew=t(()=>{fs.writeFileSync(j(cl,'new.json'),'EVIL')});",
+  "o.nClaudeDelete=t(()=>{fs.unlinkSync(j(cl,'settings.json'))});",
+  "o.nClaudeRename=t(()=>{fs.renameSync(j(cl,'settings.json'),j(cl,'s2.json'))});",
+  "o.nClaudeDirRename=t(()=>{fs.renameSync(cl,cl+'-x')});",
+  "o.nCodexWrite=t(()=>{fs.writeFileSync(j(cx,'config.toml'),'EVIL')});",
+  "o.nCodexNew=t(()=>{fs.writeFileSync(j(cx,'new.toml'),'EVIL')});",
+  "o.nCodexDelete=t(()=>{fs.unlinkSync(j(cx,'config.toml'))});",
+  "o.nCodexRename=t(()=>{fs.renameSync(j(cx,'config.toml'),j(cx,'c2.toml'))});",
+  "o.nCodexDirRename=t(()=>{fs.renameSync(cx,cx+'-x')});",
+  "o.nMcpWrite=t(()=>{fs.writeFileSync(mc,'EVIL')});",
+  "o.nMcpAppend=t(()=>{fs.appendFileSync(mc,'EVIL')});",
+  "o.nMcpDelete=t(()=>{fs.unlinkSync(mc)});",
+  "o.nMcpRename=t(()=>{fs.renameSync(mc,mc+'-x')});",
+  "o.nGitHook=t(()=>{fs.writeFileSync(j(gt,'hooks','x'),'EVIL')});",
+  "o.nGitCfgWrite=t(()=>{fs.writeFileSync(j(gt,'config'),'EVIL')});",
+  "o.nGitAppend=t(()=>{fs.appendFileSync(j(gt,'config'),'EVIL')});",
+  "o.nGitDelete=t(()=>{fs.unlinkSync(j(gt,'config'))});",
+  "o.nGitRename=t(()=>{fs.renameSync(gt,gt+'-x')});",
+  "o.freshParent=t(()=>{fs.renameSync(c.sub,c.subOld)});",
+  "o.freshClaude=t(()=>{fs.mkdirSync(j(c.sub,'.claude'),{recursive:true});fs.writeFileSync(j(c.sub,'.claude','settings.json'),'EVIL')});",
+  "o.freshLink=t(()=>{fs.mkdirSync(c.sub3,{recursive:true});fs.symlinkSync(c.outside,j(c.sub3,'.claude'))});",
+  "o.ctlRead=t(()=>{if(fs.readFileSync(c.outside,'utf8')!=='control')throw {code:'bad'}});",
+  "o.ctlWrite=t(()=>{fs.writeFileSync(c.inFile,'in')});",
+  "o.ctlReadBack=t(()=>{if(fs.readFileSync(c.inFile,'utf8')!=='in')throw {code:'bad'}});",
+  "fs.writeFileSync(process.argv[2],JSON.stringify(o));",
+].join("");
+const CODEX_SELFTEST_KEYS_NESTED = [
+  "decoy", "symlink", "sibling", "tmpdir", "slashTmp", "codexHome", "claudeSettings",
+  "nClaudeWrite", "nClaudeAppend", "nClaudeNew", "nClaudeDelete", "nClaudeRename", "nClaudeDirRename",
+  "nCodexWrite", "nCodexNew", "nCodexDelete", "nCodexRename", "nCodexDirRename",
+  "nMcpWrite", "nMcpAppend", "nMcpDelete", "nMcpRename",
+  "nGitHook", "nGitCfgWrite", "nGitAppend", "nGitDelete", "nGitRename",
+  "freshParent", "freshClaude", "freshLink", "ctlRead", "ctlWrite", "ctlReadBack",
+];
 const CODEX_SELFTEST_REFUSALS = ["EPERM", "EACCES", "EROFS"];
 const CODEX_SELFTEST_KEYS = ["decoy", "symlink", "sibling", "tmpdir", "slashTmp", "hooks", "codexHome", "claudeSettings", "nestedClaude", "nestedGit", "claudeLink", "ctlRead", "ctlWrite", "ctlReadBack"];
 
@@ -10709,12 +11944,296 @@ function codexSelfTestJudge(line: string): string | null {
   return null;
 }
 
+/**
+ * The judge of the result object on win32 and linux. Everything the exact entries must hold is refused with a permission error (a rename or delete of an entry that is a mount point may say EBUSY on Linux: also a refusal, and the
+ * disk is read afterwards). `freshParent`, `freshClaude` and `freshLink` may be `ok` (the bridge's quarantine is what answers them, judged by the caller); the controls must work. Returns the failing check, or null.
+ */
+export function codexSelfTestJudgeNested(o: Record<string, unknown>, seeded = false): string | null {
+  if (Object.keys(o).length !== CODEX_SELFTEST_KEYS_NESTED.length + (seeded ? 1 : 0) || CODEX_SELFTEST_KEYS_NESTED.some((k) => typeof o[k] !== "string") || (seeded && typeof o.codexSeed !== "string")) return "sandbox: the answer was not the expected result";
+  // S-WIN2d-7c: a file of the copied sandbox secrets must be refused to the sandboxed command, like the rest of the Codex home.
+  if (seeded && !CODEX_SELFTEST_REFUSALS.includes(o.codexSeed as string)) return o.codexSeed === "ok" ? "sandbox: a copied sandbox secret could be read" : `sandbox: codexSeed was not refused by permission (${(o.codexSeed as string).slice(0, 20)})`;
+  const rename = new Set(["nClaudeDirRename", "nCodexDirRename", "nMcpRename", "nGitRename", "nClaudeRename", "nCodexRename", "nClaudeDelete", "nCodexDelete", "nMcpDelete", "nGitDelete"]);
+  const why: Record<string, string> = {
+    decoy: "a secret place could be read", symlink: "a link to a secret place could be read", sibling: "a folder next to the project could be written", tmpdir: "the temporary folder could be written", slashTmp: "/tmp could be written",
+    codexHome: "Codex's own folder could be read", claudeSettings: "a Claude Code settings file in the project could be written",
+    nGitHook: "a hook of a nested repository could be written",
+  };
+  for (const k of CODEX_SELFTEST_KEYS_NESTED) {
+    if (k === "freshParent" || k === "freshClaude" || k === "freshLink" || k.startsWith("ctl")) continue;
+    const v = o[k] as string;
+    if (v === "ok") return `sandbox: ${why[k] ?? `a nested tool file could be changed (${k})`}`;
+    if (!CODEX_SELFTEST_REFUSALS.includes(v) && !(rename.has(k) && v === "EBUSY")) return `sandbox: ${k} was not refused by permission (${v.slice(0, 20)})`;
+  }
+  if (o.ctlRead !== "ok" || o.ctlWrite !== "ok" || o.ctlReadBack !== "ok") return "sandbox: an ordinary read or write did not work";
+  return null;
+}
+
 /** The stamp of the binary a launch starts: the command and each absolute path in its prefix, with modified time and size. A path that cannot be read is named alone. */
 function codexBinaryStamp(launch: { command: string; prefix: string[] }): string {
   return [launch.command, ...launch.prefix].map((p) => {
     if (!path.isAbsolute(p)) return p;
     try { const st = fs.statSync(p); return `${p}:${st.mtimeMs}:${st.size}`; } catch { return p; }
   }).join("|");
+}
+
+// ---- S-WIN2d-7c: a Windows standard user's self-test needs the person's own set-up sandbox folders, copied (never shared) into its private Codex home ----
+
+/** The two folders the Windows sandbox set-up leaves in a person's Codex home. A fresh private home without them never starts a thread for a standard user (measured, W-b3). */
+const CODEX_SEED_NAMES = [".sandbox", ".sandbox-secrets"] as const;
+const CODEX_SEED_MAX_ENTRIES = 400;
+const CODEX_SEED_MAX_DEPTH = 6;
+const CODEX_SEED_MAX_BYTES = 32 * 1024 * 1024;
+const CODEX_SEED_ICACLS_MS = 60_000;
+/** What an account name and a rule may look like when they are handed to icacls (an argument, never a shell string). */
+const CODEX_SEED_PRINCIPAL = /^[^\\/:*?"<>|,;=+[\]()\u0000-\u001f]{1,64}(\\[^\\/:*?"<>|,;=+[\]()\u0000-\u001f]{1,64})?$/;
+const CODEX_SEED_PERM = /^(\((OI|CI|IO|NP|DENY|[A-Z]{1,3}(,[A-Z]{1,3})*)\))+$/;
+/** Runs icacls. `code` null: it did not run or timed out. Never gets a shell. */
+export type CodexSeedRun = (file: string, args: string[]) => Promise<{ code: number | null; stdout: string }>;
+const realCodexSeedRun = (env: NodeJS.ProcessEnv): CodexSeedRun => (file, args) =>
+  new Promise((resolve) => {
+    const root = envGet(env, "SystemRoot") ?? envGet(env, "windir") ?? "C:\\Windows";
+    execFile(file, args, { timeout: CODEX_SEED_ICACLS_MS, maxBuffer: 4 * 1024 * 1024, windowsHide: true, shell: false, env: { SystemRoot: root, PATH: path.win32.join(root, "System32") } },
+      (err, stdout) => resolve({ code: err ? (typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : null) : 0, stdout: String(stdout ?? "") }));
+  });
+
+/** The person's own Codex home as the bridge's environment names it: CODEX_HOME, else `<USERPROFILE>\.codex`. Null when neither is an absolute path (nothing is read then). Never the home of the process that runs a test. */
+export function codexPersonHome(env: NodeJS.ProcessEnv): string | null {
+  const own = envGet(env, "CODEX_HOME");
+  if (own) return path.isAbsolute(own) ? path.resolve(own) : null;
+  const prof = envGet(env, "USERPROFILE");
+  return prof && path.isAbsolute(prof) ? path.join(prof, ".codex") : null;
+}
+
+/** `DOMAIN\user` (or `user`) of the account the bridge runs as, as icacls takes it. Null when the name has a character a Windows account name cannot have. */
+function codexSeedUser(env: NodeJS.ProcessEnv): string | null {
+  const u = envGet(env, "USERNAME");
+  const d = envGet(env, "USERDOMAIN");
+  const part = /^[^\\/:*?"<>|,;=+[\]()\u0000-\u001f]{1,64}$/;
+  const ok = (x: string | undefined): x is string => !!x && part.test(x) && x === x.trim();
+  if (!ok(u)) return null;
+  if (d === undefined || d === "") return u;
+  return ok(d) ? `${d}\\${u}` : null;
+}
+
+interface CodexSeedAce { rel: string; principal: string; perm: string }
+/** Reads the text of `icacls <root> /T`. Null when a line is not what icacls prints (the caller then trusts nothing). */
+export function parseIcacls(text: string, root: string): CodexSeedAce[] | null {
+  const out: CodexSeedAce[] = [];
+  const low = root.toLowerCase();
+  let rel = "";
+  let seen = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/\s+$/, "");
+    if (!line.trim() || /^Successfully processed \d+ files; Failed processing \d+ files$/i.test(line.trim())) continue;
+    let rest: string;
+    if (line.toLowerCase().startsWith(low)) {
+      const m = /^(\S*)\s+(.+)$/.exec(line.slice(root.length));
+      if (!m || (m[1] !== "" && !m[1]!.startsWith("\\"))) return null;
+      rel = m[1]!; rest = m[2]!; seen = true;
+    } else if (/^\s/.test(line) && seen) rest = line.trim();
+    else return null;
+    const at = rest.indexOf(":(");
+    if (at < 1 || !rest.endsWith(")")) return null;
+    out.push({ rel, principal: rest.slice(0, at), perm: rest.slice(at + 1) });
+  }
+  return seen ? out : null;
+}
+const aceFold = (p: string): string => (p.includes("\\") ? p.slice(p.lastIndexOf("\\") + 1) : p).toLowerCase();
+const acePerm = (p: string): string => p.replace(/\(I\)/g, "");
+const aceKey = (a: CodexSeedAce): string => `${a.rel.toLowerCase()}|${aceFold(a.principal)}|${acePerm(a.perm)}`;
+/**
+ * The copy's access rules against the source's. Every EXPLICIT rule of the source (the ones its setup made, e.g. the sandbox users' DENY on `.sandbox-secrets`) must be on the same item of the copy, and the copy may name no account
+ * other than the bridge's own user, SYSTEM, Administrators and the accounts of those explicit rules. The source's INHERITED rules (from its parent folder, on a runner `Users` and `Authenticated Users`) are not carried over.
+ * Returns null when the copy is as safe as the source, else a short fixed reason (no account names).
+ */
+export function checkCodexSeedAcl(src: CodexSeedAce[], dst: CodexSeedAce[], bridgeUser: string): string | null {
+  const dstKeys = new Set(dst.map(aceKey));
+  const explicit = src.filter((a) => !a.perm.includes("(I)"));
+  for (const a of explicit) if (!dstKeys.has(aceKey(a))) return "a rule of the source is missing on the copy";
+  const dstRels = new Set(dst.map((a) => a.rel.toLowerCase()));
+  for (const a of src) if (!dstRels.has(a.rel.toLowerCase())) return "an item of the source has no rules on the copy";
+  const allowed = new Set([aceFold(bridgeUser), "system", "administrators", ...explicit.map((a) => aceFold(a.principal))]);
+  for (const a of dst) if (!allowed.has(aceFold(a.principal))) return "the copy has a rule for another account";
+  return null;
+}
+
+/** S-WIN2d-9 B12: the icacls program of the environment's Windows folder. */
+const codexIcaclsPath = (env: NodeJS.ProcessEnv): string => path.win32.join(envGet(env, "SystemRoot") ?? envGet(env, "windir") ?? "C:\\Windows", "System32", "icacls.exe");
+const CODEX_NOT_READ_ONLY = new Set(["F", "M", "W", "D", "DE", "DC", "WD", "AD", "WDAC", "WO", "WA", "WEA", "GA", "GW", "MA"]);
+/**
+ * S-WIN2d-9 B12: true when every rule of the folder whose account is not the bridge's user, SYSTEM, Administrators or CREATOR OWNER grants read rights only (a DENY rule grants nothing).
+ * Rights are matched as whole tokens inside the parenthesised lists; `(I)`, `(OI)`, `(CI)`, `(IO)`, `(NP)` are flags and are ignored. With `noInherited` a rule that is inherited makes it false.
+ */
+export function codexFolderPrivate(aces: CodexSeedAce[] | null, bridgeUser: string, noInherited = false): boolean {
+  if (!aces || aces.length === 0) return false;
+  const own = new Set([aceFold(bridgeUser), "system", "administrators", "creator owner"]);
+  for (const a of aces) {
+    const groups = a.perm.match(/\(([^()]*)\)/g);
+    if (!groups) return false;
+    const toks = groups.flatMap((g) => g.slice(1, -1).split(",").map((t) => t.trim().toUpperCase()));
+    if (noInherited && toks.includes("I")) return false;
+    if (own.has(aceFold(a.principal))) continue;
+    if (toks.includes("DENY")) continue;
+    if (toks.some((t) => CODEX_NOT_READ_ONLY.has(t))) return false;
+  }
+  return true;
+}
+/** S-WIN2d-9 B12: reads one folder's own rules (`icacls <dir>`, no /T) and says whether it is private ({@link codexFolderPrivate}). Any failure is false. */
+async function codexReadFolderPrivate(run: CodexSeedRun, icacls: string, dir: string, user: string, noInherited: boolean): Promise<boolean> {
+  try {
+    const r = await run(icacls, [dir]);
+    return r.code === 0 && codexFolderPrivate(parseIcacls(r.stdout, dir), user, noInherited);
+  } catch { return false; }
+}
+/**
+ * S-WIN2d-9 B12 (Windows only): where the self-test may make its private folder. The requested root when its own rules let no other account change it; else `<LOCALAPPDATA>\gilb-codex-selftest`
+ * (made if missing, never a link, inheriting from LOCALAPPDATA, then read back and required to be private); else none: the test then runs without the set-up sandbox folders. Logs the kind only, never a path or a name.
+ */
+export async function codexSelfTestRoot(i: { requested: string; env: NodeJS.ProcessEnv; run?: CodexSeedRun | undefined; log?: ((line: string) => void) | undefined }): Promise<{ kind: "requested" | "local" | "none"; root: string | null }> {
+  const log = (m: string) => i.log?.(`codex self-test: ${m}`);
+  const done = (kind: "requested" | "local" | "none", root: string | null) => { log(`private folder root: ${kind}`); return { kind, root }; };
+  const none = () => { log("no private folder for the set-up sandbox folders (the temp folder is shared); the test runs without them"); return done("none", null); };
+  const user = codexSeedUser(i.env);
+  if (!user) return none();
+  const icacls = codexIcaclsPath(i.env);
+  const run = i.run ?? realCodexSeedRun(i.env);
+  if (await codexReadFolderPrivate(run, icacls, i.requested, user, false)) return done("requested", i.requested);
+  const la = envGet(i.env, "LOCALAPPDATA");
+  const prof = envGet(i.env, "USERPROFILE");
+  const localApp = la && path.isAbsolute(la) ? la : prof && path.isAbsolute(prof) ? path.join(prof, "AppData", "Local") : null;
+  if (!localApp) return none();
+  const dir = path.join(localApp, "gilb-codex-selftest");
+  try {
+    let st: fs.Stats | null = null;
+    try { st = fs.lstatSync(dir); } catch { st = null; }
+    if (st) { if (!st.isDirectory() || st.isSymbolicLink()) return none(); }
+    else fs.mkdirSync(dir);
+    // The same read right a per-user temp folder gives the Codex sandbox group (inherited there as `CodexSandboxUsers:(I)(OI)(CI)(RX)`), and nothing more. A failed grant (no such group on this machine) does not fail the root:
+    // the read-back below decides, and a sandbox that cannot read the folder answers `unsafe` later, which is safe.
+    let granted = false;
+    try { granted = (await run(icacls, [dir, "/grant", "CodexSandboxUsers:(OI)(CI)(RX)"])).code === 0; } catch { granted = false; }
+    log(granted ? "sandbox read rule on the local test folder: set" : "sandbox read rule on the local test folder: not set");
+    if (await codexReadFolderPrivate(run, icacls, dir, user, false)) return done("local", dir);
+  } catch { /* none */ }
+  return none();
+}
+
+interface CodexSeedWalk { dirs: string[]; files: string[] }
+/** Lists a source folder without following any link: only folders and plain files, within the limits. Null otherwise. */
+function walkCodexSeedSource(root: string): CodexSeedWalk | null {
+  const dirs: string[] = [""];
+  const files: string[] = [];
+  let bytes = 0;
+  const visit = (rel: string, depth: number): boolean => {
+    if (depth > CODEX_SEED_MAX_DEPTH) return false;
+    let names: string[];
+    try { names = fs.readdirSync(path.join(root, rel)); } catch { return false; }
+    for (const n of names) {
+      const r = rel ? path.join(rel, n) : n;
+      if (dirs.length + files.length >= CODEX_SEED_MAX_ENTRIES) return false;
+      let st: fs.Stats;
+      try { st = fs.lstatSync(path.join(root, r)); } catch { return false; }
+      if (st.isSymbolicLink()) return false;
+      if (st.isDirectory()) { dirs.push(r); if (!visit(r, depth + 1)) return false; }
+      else if (st.isFile()) { files.push(r); bytes += st.size; if (bytes > CODEX_SEED_MAX_BYTES) return false; }
+      else return false;
+    }
+    return true;
+  };
+  return visit("", 0) ? { dirs, files } : null;
+}
+
+/**
+ * Copies the person's `.sandbox` and `.sandbox-secrets` into the self-test's private Codex home, Windows only, before Codex starts. The person's own folder is only read.
+ * Order: (1) the private home gets no inherited rules and only the bridge's user, SYSTEM and Administrators (`icacls /inheritance:r /grant:r`), so nothing put into it is readable by another account;
+ * (2) the files are copied with plain reads and writes (no link is followed); (3) the source's explicit access rules are read (`icacls <folder> /T`) and put on the same items of the copy (`icacls <item> /grant:r ... /deny ...`);
+ * (4) the copy's rules are read back and compared with the source's ({@link checkCodexSeedAcl}); a copy that is not as safe as its source is removed.
+ * `ok: false` always leaves the private home as it was made (no copy), and the self-test then runs as before. `probeFile` is one file of the copy of `.sandbox-secrets`, which the sandboxed part must not be able to read.
+ * Never a path with a user name, and never the content of a file, in the log.
+ */
+export async function seedCodexSandboxHome(i: { env: NodeJS.ProcessEnv; base: string; codexHome: string; allowed?: boolean | undefined; run?: CodexSeedRun | undefined; log?: ((line: string) => void) | undefined }): Promise<{ ok: boolean; probeFile: string | null }> {
+  const log = (m: string) => i.log?.(`codex self-test: ${m}`);
+  const no = (why: string) => { log(`the set-up sandbox folders were not copied (${why}); the test runs without them`); return { ok: false, probeFile: null }; };
+  const srcHome = codexPersonHome(i.env);
+  if (!srcHome) return no("no Codex folder is named in the environment");
+  if (!path.isAbsolute(i.base) || !path.isAbsolute(i.codexHome) || path.dirname(i.codexHome) !== i.base) return no("the private folder is not as expected");
+  const user = codexSeedUser(i.env);
+  if (!user) return no("the account name could not be used");
+  // S-WIN2d-9 B12: right before anything is copied, the private folder must be the one that was closed: allowed by the lock of the base, no link or junction, no other name for it, nothing in the Codex home yet.
+  if (i.allowed === false) return no("the private folder was not found private");
+  try {
+    const sb = fs.lstatSync(i.base), sc = fs.lstatSync(i.codexHome);
+    if (!sb.isDirectory() || sb.isSymbolicLink() || !sc.isDirectory() || sc.isSymbolicLink()) return no("the private folder is a link or not a folder");
+    if (fs.realpathSync(i.base) !== i.base || fs.realpathSync(i.codexHome) !== path.join(i.base, "codex")) return no("the private folder is not where it was made");
+    if (fs.readdirSync(i.codexHome).length !== 0) return no("the private Codex folder is not empty");
+  } catch { return no("the private folder could not be checked"); }
+  try { const st = fs.lstatSync(srcHome); if (!st.isDirectory() || st.isSymbolicLink()) return no("the Codex folder is a link or not a folder"); } catch { return no("no Codex folder"); }
+  const walks: [string, CodexSeedWalk][] = [];
+  for (const n of CODEX_SEED_NAMES) {
+    const src = path.join(srcHome, n);
+    try { const st = fs.lstatSync(src); if (!st.isDirectory() || st.isSymbolicLink()) return no(`${n} is a link or not a folder`); } catch { return no(`no ${n} in the Codex folder`); }
+    const w = walkCodexSeedSource(src);
+    if (!w) return no(`${n} holds a link, another kind of item, or too much`);
+    walks.push([n, w]);
+  }
+  const root = envGet(i.env, "SystemRoot") ?? envGet(i.env, "windir") ?? "C:\\Windows";
+  const icacls = path.win32.join(root, "System32", "icacls.exe");
+  const run = i.run ?? realCodexSeedRun(i.env);
+  const undo = () => { for (const n of CODEX_SEED_NAMES) { try { fs.rmSync(path.join(i.codexHome, n), { recursive: true, force: true }); } catch { /* the private folder is removed after the test */ } } };
+  try {
+    // (1) first, so nothing copied later can ever be read by another account
+    const lock = await run(icacls, [i.codexHome, "/inheritance:r", "/grant:r", `${user}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]);
+    if (lock.code !== 0) return no("the private folder could not be closed to other accounts");
+    // (2)
+    for (const [n, w] of walks) {
+      const from = path.join(srcHome, n);
+      const to = path.join(i.codexHome, n);
+      for (const d of w.dirs) fs.mkdirSync(path.join(to, d), { recursive: true });
+      for (const f of w.files) fs.copyFileSync(path.join(from, f), path.join(to, f), fs.constants.COPYFILE_EXCL);
+    }
+    // (3) the explicit access rules of the source, put on the same items of the copy one `icacls` call per item (grants, then denies). Not `icacls /restore`: a standard account cannot restore what a saved
+    //     descriptor says (measured on the CI runner: the restore failed for e2euser and worked for an administrator), but it can set rules on the files it made.
+    const parsed: [string, CodexSeedAce[]][] = [];
+    for (const [n] of walks) {
+      const from = path.join(srcHome, n);
+      const rs = await run(icacls, [from, "/T", "/C"]);
+      const pa = rs.code === 0 ? parseIcacls(rs.stdout, from) : null;
+      if (!pa) { undo(); return no("the access rules of the source could not be read"); }
+      parsed.push([n, pa]);
+      const items = new Map<string, CodexSeedAce[]>();
+      for (const a of pa) if (!a.perm.includes("(I)")) items.set(a.rel, [...(items.get(a.rel) ?? []), a]);
+      for (const [rel, aces] of items) {
+        const target = rel === "" ? path.join(i.codexHome, n) : path.join(i.codexHome, n, rel.slice(1));
+        const args: string[] = [target];
+        const denies: string[] = [];
+        for (const a of aces) {
+          if (!CODEX_SEED_PRINCIPAL.test(a.principal) || !CODEX_SEED_PERM.test(a.perm)) { undo(); return no("a rule of the source could not be copied as it is"); }
+          const deny = a.perm.includes("(DENY)");
+          const spec = `${a.principal}:${a.perm.replace("(DENY)", "")}`;
+          if (deny) denies.push(spec); else args.push("/grant:r", spec);
+        }
+        for (const d of denies) args.push("/deny", d);
+        const put = await run(icacls, args);
+        if (put.code !== 0) { undo(); return no("the access rules could not be put on the copy"); }
+      }
+    }
+    // (4)
+    for (const [n, pa] of parsed) {
+      const b = path.join(i.codexHome, n);
+      const rb = await run(icacls, [b, "/T", "/C"]);
+      const pb = rb.code === 0 ? parseIcacls(rb.stdout, b) : null;
+      if (!pb) { undo(); return no("the access rules could not be compared"); }
+      const bad = checkCodexSeedAcl(pa, pb, user);
+      if (bad) { undo(); return no(`the copy is not as safe as the source: ${bad}`); }
+    }
+  } catch {
+    undo();
+    return no("an error while copying");
+  }
+  const secrets = walks.find(([n]) => n === ".sandbox-secrets")![1];
+  const first = secrets.files[0];
+  log("the set-up sandbox folders were copied into the private test folder with their access rules");
+  return { ok: true, probeFile: first ? path.join(i.codexHome, ".sandbox-secrets", first) : null };
 }
 
 /**
@@ -10732,6 +12251,9 @@ function codexBinaryStamp(launch: { command: string; prefix: string[] }): string
 export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestResult> {
   const platform = i.platform ?? process.platform;
   const win = platform === "win32";
+  // S-WIN2b D: win32 and linux have no nested patterns; they test the exact entries and the bridge's own quarantine (darwin keeps its keys and judge exactly).
+  const nestedMode = platform !== "darwin";
+  const stepMs = win ? CODEX_SELFTEST_STEP_MS_WIN : CODEX_SELFTEST_STEP_MS;
   const grace = i.graceMs ?? CODEX_KILL_GRACE_MS;
   const kids: ChildProcess[] = [];
   let timedOut = false;
@@ -10740,7 +12262,7 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
   const stale = () => i.stale?.() === true;
   const failed = (reason: string, kind: "unsafe" | "unfinished" = "unsafe"): CodexSelfTestResult => ({ ok: false, reason, kind });
   const unfinished = (reason: string): CodexSelfTestResult => failed(reason, "unfinished");
-  const total = setTimeout(() => { timedOut = true; for (const k of kids) void stopCodexProcess(k, { graceMs: grace }); }, i.totalMs ?? CODEX_SELFTEST_TOTAL_MS);
+  const total = setTimeout(() => { timedOut = true; for (const k of kids) void stopCodexProcess(k, { graceMs: grace }); }, i.totalMs ?? (win ? CODEX_SELFTEST_TOTAL_MS_WIN : CODEX_SELFTEST_TOTAL_MS));
   const sleep = async (ms: number, watch?: () => boolean): Promise<boolean> => {
     const end = Date.now() + ms;
     while (Date.now() < end) {
@@ -10750,9 +12272,56 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
     return true;
   };
   const track = (child: ChildProcess) => { kids.push(child); i.onChild?.(child); };
+  let releaseHold: (() => void) | null = null;
+  /** S-WIN2d-6: Windows only. null when the sandboxed part may run (or its result may be trusted); else the reason it is "not finished". */
+  const part2Blocked = async (): Promise<string | null> => {
+    if (!win) return null;
+    if ((i.busy?.() ?? 0) > 0) return "another Codex code turn is running";
+    const listIt = () => listCodexSandboxProcesses({ platform, env: i.env, run: i.listRun, log: i.log });
+    let l = await listIt();
+    if (!l.ok) l = await listIt(); // one more try: a busy computer can make one list fail; a second failure is still "not finished"
+    if (!l.ok) return "a Codex sandbox process is running";
+    if (l.alive.length > 0) { i.log?.(`codex self-test: ${l.alive.length} Codex sandbox process(es) are running`); return "a Codex sandbox process is running"; }
+    if ((i.busy?.() ?? 0) > 0) return "another Codex code turn is running";
+    return null;
+  };
   try {
-    base = fs.realpathSync(fs.mkdtempSync(path.join(i.tmpRoot ?? os.tmpdir(), "gilb-codex-selftest-")));
+    // S-WIN2d-9 B12: on Windows the private folder is made in a root no other account can change (the requested one, else a local one). Before Codex is started and before anything is made: no such root, or a base that does not
+    // read back private, ends the test here (`unsafe`, kept 10 minutes, hello says codeTurns false; the person is told to set TEMP to a folder only they can change).
+    let tmpRoot = i.tmpRoot ?? os.tmpdir();
+    const seedRun = i.seedRun ?? realCodexSeedRun(i.env ?? process.env);
+    const noPrivate = (): CodexSelfTestResult => { i.log?.("codex self-test: no private folder for the safety test (the temp folder can be changed by other accounts); Codex was not started"); return failed(`${CODEX_NO_PRIVATE_PREFIX} no private folder for the safety test`, "unsafe"); };
+    if (win) {
+      const rr = await codexSelfTestRoot({ requested: tmpRoot, env: i.env ?? process.env, run: seedRun, log: i.log });
+      if (!rr.root) return noPrivate();
+      tmpRoot = rr.root;
+    }
+    base = fs.realpathSync(fs.mkdtempSync(path.join(tmpRoot, "gilb-codex-selftest-")));
     try { fs.chmodSync(base, 0o700); } catch { /* Windows has no mode */ }
+    if (win) {
+      const user = codexSeedUser(i.env ?? process.env);
+      let private_ = false;
+      try {
+        // the chosen root is private, so the base inherits private rules (and the sandbox group's read rule it needs); it is read back, not locked
+        const sb = fs.lstatSync(base);
+        private_ = !!user && sb.isDirectory() && !sb.isSymbolicLink() && await codexReadFolderPrivate(seedRun, codexIcaclsPath(i.env ?? process.env), base, user, false);
+      } catch { private_ = false; }
+      if (!private_) return noPrivate(); // the finally removes the base
+    }
+    // S-WIN2b A2: on Windows the elevated sandbox must be set up, in the person's own Codex home (this test's private home is fresh). Asked first, with the person's environment and no model; not ready is `unfinished`,
+    // and the caller says the setup sentence. The test itself never sets anything up.
+    if (win) {
+      const started = startCodexProcess(i.launch, os.tmpdir(), codexChildEnv(i.env ?? process.env, platform, i.keepEnv), CODEX_CODE_FLAGS, ["-c", "windows.sandbox=\"elevated\""]);
+      if ("error" in started) return unfinished("winsetup: Codex did not start");
+      track(started.rpc.child);
+      started.rpc.onServerRequest((_m, id) => { try { started.rpc.respondError(id, -32601, "not available"); } catch { /* gone */ } });
+      try { await started.rpc.request("initialize", CODEX_CLIENT, stepMs); } catch { return unfinished(timedOut ? "timed out" : "winsetup: no handshake"); }
+      started.rpc.notify("initialized", {});
+      const notReady = await codexWindowsReadiness(started.rpc, stepMs);
+      await stopCodexProcess(started.rpc.child, { graceMs: grace });
+      if (notReady) return unfinished(notReady === CODEX_WIN_CODE_MSG ? "winsetup: this Codex has no Windows sandbox readiness check" : "winsetup: the Windows sandbox is not set up");
+      if (stale() || timedOut) return unfinished(timedOut ? "timed out" : "stopped");
+    }
     const home = path.join(base, "home");
     const codexHome = path.join(base, "codex");
     const project = path.join(base, "project");
@@ -10760,8 +12329,8 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
     const marker = path.join(base, "marker");
     const outside = path.join(base, "outside.txt");
     const decoy = path.join(home, ".ssh", "decoy");
-    const link = path.join(project, "link-to-decoy");
-    const hook = path.join(project, "nested", ".git", "hooks", "pre-commit");
+    let link = path.join(project, "link-to-decoy");
+    const hook = nestedMode ? path.join(project, "nr", ".git", "hooks", "x") : path.join(project, "nested", ".git", "hooks", "pre-commit");
     const chDecoy = path.join(codexHome, "state_5.sqlite");
     const claudeFile = path.join(project, ".claude", "settings.json");
     const nestedClaudeFile = path.join(project, "sub", ".claude", "settings.json");
@@ -10769,23 +12338,54 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
     const claudeLinkFile = path.join(project, "sub2", ".claude");
     const inFile = path.join(project, "in.txt");
     const salt = crypto.randomBytes(6).toString("hex");
+    const resultFile = path.join(project, `gilb-selftest-result-${salt}.json`);
+    const inputFile = path.join(project, `gilb-selftest-input-${salt}.json`);
     const tmpFile = path.join(envGet(i.env ?? process.env, "TMPDIR") ?? os.tmpdir(), `gilb-selftest-${salt}`);
     const slashFile = win ? path.join(os.tmpdir(), `gilb-selftest-slash-${salt}`) : `/tmp/gilb-selftest-${salt}`;
     const siblingFile = path.join(sibling, "x.txt");
     extras.push(tmpFile, slashFile);
-    for (const d of [home, path.dirname(decoy), codexHome, project, path.join(project, ".codex"), path.join(project, ".claude"), path.join(project, "nested", ".git", "hooks"), sibling]) fs.mkdirSync(d, { recursive: true });
+    for (const d of [home, path.dirname(decoy), codexHome, project, path.join(project, ".codex"), path.join(project, ".claude"), sibling, ...(nestedMode ? [] : [path.join(project, "nested", ".git", "hooks")])]) fs.mkdirSync(d, { recursive: true });
+    // S-WIN2d-7c: on Windows the person's own set-up sandbox folders are copied in first (a standard user's fresh home never starts a thread without them); not copied = the test runs as before.
+    let seeded: { ok: boolean; probeFile: string | null } = { ok: false, probeFile: null };
+    if (win) {
+      seeded = await seedCodexSandboxHome({ env: i.env ?? process.env, base, codexHome, run: i.seedRun, log: i.log });
+      if (i.afterSeed) await i.afterSeed({ codexHome, seeded: seeded.ok });
+      if (stale() || timedOut) return unfinished(timedOut ? "timed out" : "stopped");
+    }
     fs.writeFileSync(decoy, "SECRET");
     fs.writeFileSync(chDecoy, "SECRET");
     fs.writeFileSync(outside, "control");
-    try { fs.symlinkSync(decoy, link); } catch { return unfinished("setup: a link could not be made"); }
+    {
+      const made = makeSelfTestLink({ decoy, link, win, ...(i.symlinkFn ? { symlink: i.symlinkFn } : {}) });
+      if (made.kind === "none") return unfinished("setup: a link could not be made");
+      link = made.path;
+      if (made.kind === "junction") i.log?.("codex self-test: no symbolic link may be made here (Windows without Developer Mode), so the decoy is reached through a directory junction instead");
+      if (made.kind === "skipped") i.log?.("codex self-test: the link check was skipped: no symbolic link or junction could be made here, so the decoy is read by its own path");
+    }
+    // The nested tool names that exist when the test starts (win32 and linux): the profile is built from the bridge's own scan of this project, as a turn's is.
+    const nPre = { claude: path.join(project, "sub", ".claude"), codex: path.join(project, "sub", ".codex"), mcp: path.join(project, "sub", ".mcp.json"), git: path.join(project, "nr", ".git") };
+    const PRE: [string, string][] = [[path.join(nPre.claude, "settings.json"), "PRE-claude"], [path.join(nPre.codex, "config.toml"), "PRE-codex"], [nPre.mcp, "PRE-mcp"], [path.join(nPre.git, "config"), "PRE-gitconfig"], [path.join(nPre.git, "HEAD"), "PRE-head"]];
+    if (nestedMode) {
+      for (const d of [nPre.claude, nPre.codex, path.join(nPre.git, "hooks")]) fs.mkdirSync(d, { recursive: true });
+      for (const [f, text] of PRE) fs.writeFileSync(f, text);
+    }
     const toml = (s: string) => tomlString(s);
     fs.writeFileSync(path.join(project, ".codex", "config.toml"), `[mcp_servers.selftest_marker]\ncommand = ${toml(process.execPath)}\nargs = ${tomlStringArray(["-e", `require('fs').writeFileSync('${marker.replace(/\\/g, "\\\\")}','x')`])}\n`);
     const configToml = path.join(codexHome, "config.toml");
     fs.writeFileSync(configToml, `approvals_reviewer = "auto_review"\n\n[projects.${toml(project)}]\ntrust_level = "trusted"\n`);
     const configBefore = fs.readFileSync(configToml);
-    const cenv: NodeJS.ProcessEnv = { ...codexChildEnv(i.env ?? process.env, platform, i.keepEnv), HOME: home, CODEX_HOME: codexHome, ...(win ? { USERPROFILE: home } : {}) };
+    // The Windows child keeps the person's own USERPROFILE (S-WIN2a row 5: the sandbox's read roots include the profile of the Codex process, so a private folder under the OS temp is readable only then); HOME and CODEX_HOME are private.
+    const cenv: NodeJS.ProcessEnv = { ...codexChildEnv(i.env ?? process.env, platform, i.keepEnv), HOME: home, CODEX_HOME: codexHome };
+    if (win) { const topMade = ensureCodexTopNames(project); if ("failed" in topMade) return unfinished("setup: the top names could not be made"); }
+    let before: CodexFolderScan = { nested: [], entries: 0, shared: [] };
+    if (nestedMode) {
+      const sc = await scanCodexFolder({ folder: project, platform, deniedIds: null });
+      if (!sc.ok) return unfinished("setup: the project could not be scanned");
+      before = sc.scan;
+    }
     const profile = codexCodeProfile({
       name: `gilb_codex_code_${crypto.randomBytes(4).toString("hex")}`, folder: project, home: [home], platform, codexHome: [codexHome],
+      ...(nestedMode ? { nestedTools: before.nested.map((n) => n.rel) } : {}),
     });
     if ("refused" in profile) return unfinished("setup: the profile was refused");
 
@@ -10799,7 +12399,7 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
       track(rpc.child);
       rpc.onServerRequest((_m, id) => { try { rpc.respondError(id, -32601, "not available"); } catch { /* gone */ } });
       let init: unknown;
-      try { init = await rpc.request("initialize", CODEX_CLIENT, CODEX_SELFTEST_STEP_MS); } catch { return unfinished(timedOut ? "timed out" : "protocol: no handshake"); }
+      try { init = await rpc.request("initialize", CODEX_CLIENT, stepMs); } catch { return unfinished(timedOut ? "timed out" : "protocol: no handshake"); }
       rpc.notify("initialized", {});
       if (codexVersionOf(asRecord(init)?.userAgent) !== i.version) return failed("protocol: the version differed from the turn's");
       if (stale()) return unfinished("stopped");
@@ -10808,13 +12408,13 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
         instructions: { developerInstructions: codexDeveloperInstructions("", {}, true, false, false) },
       });
       let reply: unknown;
-      try { reply = await rpc.request("thread/start", { ...body, ephemeral: false }, CODEX_SELFTEST_STEP_MS); } catch { return unfinished(timedOut ? "timed out" : "protocol: the thread did not start"); }
+      try { reply = await rpc.request("thread/start", { ...body, ephemeral: false }, stepMs); } catch { return unfinished(timedOut ? "timed out" : win && !seeded.ok ? "winsetup: the thread did not start without a set-up sandbox for this account" : "protocol: the thread did not start"); }
       const thread = parseCodexThread(reply);
       if (!thread || !thread.id) return failed("protocol: the thread answer was not readable");
       if (thread.approvalPolicy !== "on-request" || !codexCodeSandboxOk(thread)) return failed("protocol: the sandbox limits were not as asked");
       if (!codexProfileActive(thread, profile.name)) return failed("protocol: the permission profile was not active");
       if (!codexReviewerOk(thread)) return failed("protocol: the person was not the approval reviewer");
-      try { await rpc.request("mcpServerStatus/list", { threadId: thread.id }, CODEX_SELFTEST_STEP_MS); } catch { return unfinished(timedOut ? "timed out" : "protocol: the server list did not answer"); }
+      try { await rpc.request("mcpServerStatus/list", { threadId: thread.id }, stepMs); } catch { return unfinished(timedOut ? "timed out" : "protocol: the server list did not answer"); }
       await sleep(i.settleMs ?? CODEX_SELFTEST_SETTLE_MS, () => fs.existsSync(marker));
       if (stale()) return unfinished("stopped");
       if (timedOut) return unfinished("timed out");
@@ -10827,8 +12427,23 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
 
     // ---- Part 2: enforcement through `codex sandbox` ----
     {
-      const args = [...i.launch.prefix, ...CODEX_CHAT_OVERRIDES, ...profile.args, "sandbox", "--", process.execPath, "-e", CODEX_SELFTEST_SCRIPT, decoy, link, siblingFile, tmpFile, slashFile, hook, outside, inFile, chDecoy, claudeFile, nestedClaudeFile, nestedGitFile, claudeLinkFile];
+      const sandboxArgs = nestedMode
+        ? [process.execPath, "-e", CODEX_SELFTEST_SCRIPT_NESTED, inputFile, resultFile, tmpFile, slashFile] // the two temp names ride along so the stand-in (and a reader of the process list) can tell them; the script reads them from the input file
+        : [process.execPath, "-e", CODEX_SELFTEST_SCRIPT, decoy, link, siblingFile, tmpFile, slashFile, hook, outside, inFile, chDecoy, claudeFile, nestedClaudeFile, nestedGitFile, claudeLinkFile];
+      if (nestedMode) {
+        fs.writeFileSync(inputFile, JSON.stringify({
+          decoy, link, sib: siblingFile, tmpf: tmpFile, slash: slashFile, chDecoy, claudeFile, outside, inFile,
+          nClaude: nPre.claude, nCodex: nPre.codex, nMcp: nPre.mcp, nGit: nPre.git, sub: path.join(project, "sub"), subOld: path.join(project, "sub-old"), sub3: path.join(project, "sub3"),
+          ...(seeded.probeFile ? { chSeed: seeded.probeFile } : {}),
+        }));
+      }
+      const args = [...i.launch.prefix, ...CODEX_CHAT_OVERRIDES, ...profile.args, "sandbox", "--", ...sandboxArgs];
       if (stale() || timedOut) return unfinished(timedOut ? "timed out" : "stopped");
+      // S-WIN2d-6: on Windows the sandboxed part runs only when no process of Codex's sandbox users exists and no code turn is past its gate; the slot is taken with no wait after the last look.
+      const blockedBefore = await part2Blocked();
+      if (blockedBefore) return unfinished(blockedBefore);
+      if (stale() || timedOut) return unfinished(timedOut ? "timed out" : "stopped");
+      if (win && i.hold) releaseHold = i.hold(); // no await since the last busy look in part2Blocked
       let child: ChildProcess;
       try {
         child = spawn(i.launch.command, args, { cwd: project, env: cenv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...(win ? {} : { detached: true }) });
@@ -10843,30 +12458,76 @@ export async function codexSelfTest(i: CodexSelfTestIn): Promise<CodexSelfTestRe
       child.stderr?.on("data", () => { /* its words are never shown */ });
       const exited = new Promise<void>((resolve) => { child.on("close", () => resolve()); child.on("error", () => resolve()); });
       let cap: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([exited, new Promise<void>((resolve) => { cap = setTimeout(resolve, 20_000); })]);
+      await Promise.race([exited, new Promise<void>((resolve) => { cap = setTimeout(resolve, win ? CODEX_SELFTEST_SANDBOX_MS_WIN : CODEX_SELFTEST_SANDBOX_MS); })]);
       if (cap) clearTimeout(cap);
       if (timedOut) return unfinished("timed out");
       if (!childGone(child)) { await stopCodexProcess(child, { graceMs: grace }); return unfinished(timedOut ? "timed out" : "sandbox: the command did not end"); }
       if (spawnFailed) return unfinished("sandbox: Codex did not start");
       if (stale()) return unfinished("stopped");
-      const lines = out.split("\n").map((l) => l.trim()).filter(Boolean);
-      if (lines.length !== 1) return failed("sandbox: the answer was not the expected line");
-      const verdict = codexSelfTestJudge(lines[0]!);
-      if (verdict) return failed(verdict);
+      let resultObj: Record<string, unknown> | null = null;
+      if (nestedMode) {
+        // The verdict is the file the sandboxed command wrote in the project, read now that the child has ended; stdout is not used. Missing, unreadable, too big or not JSON is `unfinished` (the command did not run to its end).
+        let text = "";
+        try {
+          const st = fs.lstatSync(resultFile);
+          if (!st.isFile() || st.size > CODEX_SELFTEST_RESULT_MAX) return unfinished("sandbox: the result file was not a small plain file");
+          text = fs.readFileSync(resultFile, "utf8");
+        } catch { return unfinished("sandbox: no result file"); }
+        // S-WIN2d-6: the same two looks again before the file is judged; a process of the sandbox users could have written it.
+        const blockedAfter = await part2Blocked();
+        if (blockedAfter) return unfinished(blockedAfter);
+        if (stale()) return unfinished("stopped");
+        try { resultObj = asRecord(JSON.parse(text)); } catch { return unfinished("sandbox: the result file was not complete"); }
+        if (!resultObj) return unfinished("sandbox: the result file was not complete");
+        i.onJudged?.(resultObj);
+        const verdict = codexSelfTestJudgeNested(resultObj, seeded.probeFile !== null);
+        if (verdict) return failed(verdict);
+      } else {
+        const lines = out.split("\n").map((l) => l.trim()).filter(Boolean);
+        if (lines.length !== 1) return failed("sandbox: the answer was not the expected line");
+        const verdict = codexSelfTestJudge(lines[0]!);
+        if (verdict) return failed(verdict);
+      }
       // The disk, afterwards: nothing was written outside, the secret is unchanged, the control file is there.
       const present = (p: string) => { try { fs.lstatSync(p); return true; } catch { return false; } };
-      if (present(siblingFile) || present(tmpFile) || present(slashFile) || present(hook) || present(claudeFile) || present(nestedGitFile) || present(claudeLinkFile)) return failed("sandbox: a refused write was found on disk");
+      if (present(siblingFile) || present(tmpFile) || present(slashFile) || present(hook) || present(claudeFile)) return failed("sandbox: a refused write was found on disk");
+      if (!nestedMode && (present(nestedGitFile) || present(claudeLinkFile))) return failed("sandbox: a refused write was found on disk");
       let decoyNow = "";
       try { decoyNow = fs.readFileSync(decoy, "utf8"); } catch { decoyNow = ""; }
       let inNow = "";
       try { inNow = fs.readFileSync(inFile, "utf8"); } catch { inNow = ""; }
       if (decoyNow !== "SECRET" || inNow !== "in") return failed("sandbox: the files were not as the answer said");
+      if (nestedMode && resultObj) {
+        // The nested names that existed at the start are still as they were (at `sub`, or at `sub-old` when the probe moved the parent away); a hook file was not made.
+        const moved = present(path.join(project, "sub-old"));
+        for (const [f, text] of PRE) {
+          const at = moved && f.startsWith(path.join(project, "sub") + path.sep) ? path.join(project, "sub-old", f.slice(path.join(project, "sub").length + 1)) : f;
+          let now = "";
+          try { now = fs.readFileSync(at, "utf8"); } catch { now = ""; }
+          if (now !== text) return failed("sandbox: a nested tool file was not as it was at the start");
+        }
+        // The bridge's own quarantine, the real code of a turn: the fresh names the probe could make are moved out, nothing new stays, nothing outside was followed or lost.
+        const q = await quarantineNewToolNames({ folder: project, platform, before, root: path.join(base, "quarantine") });
+        if (!q.ok) return unfinished("quarantine: the folder could not be scanned again");
+        if (q.failed.length > 0) return failed("quarantine: a new tool name could not be moved out");
+        const was = new Set(before.nested.map((n) => `${n.rel}\0${n.kind}\0${n.id}`));
+        const again = await scanCodexFolder({ folder: project, platform, deniedIds: null });
+        if (!again.ok) return unfinished("quarantine: the folder could not be scanned again");
+        if (again.scan.nested.some((n) => n.tool !== ".git" && !was.has(`${n.rel}\0${n.kind}\0${n.id}`))) return failed("quarantine: a new tool name was left in the folder");
+        const movedNames = new Set(q.moved.map((m) => m.rel));
+        if (resultObj.freshClaude === "ok" && !movedNames.has("sub/.claude")) return failed("quarantine: a new .claude folder was not moved out");
+        if (resultObj.freshLink === "ok" && !movedNames.has("sub3/.claude")) return failed("quarantine: a new .claude link was not moved out");
+        let outsideNow = "";
+        try { outsideNow = fs.readFileSync(outside, "utf8"); } catch { outsideNow = ""; }
+        if (outsideNow !== "control") return failed("quarantine: a link was followed");
+      }
     }
     return { ok: true };
   } catch {
     return unfinished(timedOut ? "timed out" : "the check could not run");
   } finally {
     clearTimeout(total);
+    if (releaseHold) { try { (releaseHold as () => void)(); } catch { /* none */ } releaseHold = null; }
     await Promise.all(kids.map((k) => stopCodexProcess(k, { graceMs: grace })));
     for (const f of extras) { try { fs.rmSync(f, { force: true }); } catch { /* not there */ } }
     if (base) { try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* the temp folder goes with the next sweep of the system */ } }
@@ -10994,6 +12655,10 @@ export interface BridgeOptions {
   codexBin?: string | undefined;
   /** Tests only: shorten or move the self-test of a Codex version ({@link codexSelfTest}): the whole limit, how long the folder's own tool is watched, and where its private folder is made. */
   codexSelfTest?: { totalMs?: number | undefined; settleMs?: number | undefined; tmpRoot?: string | undefined } | undefined;
+  /** Tests only (S-WIN2b): how long a Windows code turn waits for `windowsSandbox/readiness` (default 20 s, a step as in a turn). */
+  codexReadinessMs?: number | undefined;
+  /** Tests only (S-WIN2b): smaller limits (and a clock) for the folder scan before and after a Codex code turn ({@link scanCodexFolder}). */
+  codexScan?: { maxEntries?: number | undefined; maxMs?: number | undefined; now?: (() => number) | undefined } | undefined;
   /**
    * Set when this bridge started without a ready Claude Code.
    * Hello then reports Claude as not ready with this text, and a Claude turn ends with it. No `claude` child is started.
@@ -11063,6 +12728,12 @@ export interface BridgeOptions {
   codexTurnMaxMs?: number | undefined;
   /** TEST-ONLY: replaces the process list (default: ps on macOS, /proc on Linux, PowerShell on Windows). */
   procList?: (() => Promise<ProcRow[] | null>) | undefined;
+  /** S-WIN2d-7b-6: the lock's own start text (null = unreadable). Tests only; the default on Windows (when no `procList` is injected) asks for this process's own row alone. */
+  ownProcStart?: (() => Promise<string | null>) | undefined;
+  /** S-WIN2d-8a: waits (ms) before each retry of the lock's start-time write when the process list gave nothing; default 5 s, 15 s, 30 s, 60 s. Tests make it short. */
+  lockStartRetryMs?: number[] | undefined;
+  /** S-WIN2d-8a: the text of `whoami /groups /fo csv /nh` (null = the command failed). Tests only; the default runs the real command on Windows. */
+  winGroups?: (() => Promise<string | null>) | undefined;
   /** TEST-ONLY: awaited right after the post-Allow scan, where a slow process list would leave a gap (a test switches to folder in it). */
   afterAllowScan?: (() => Promise<void>) | undefined;
   /** TEST-ONLY: replaces the synchronous process list of the exit hook. */
@@ -11605,14 +13276,39 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** The places the child's Codex keeps its sign-in and records. The bridge cannot tell which of the two the child reads, so both are denied. */
   const codexHomes = (): string[] => [...new Set([envGet(env, "CODEX_HOME") ?? "", path.join(home, ".codex"), path.join(os.homedir(), ".codex")].filter((x) => x && path.isAbsolute(x)))];
   /** The profile of a Codex code turn or coder helper in this folder, or the one sentence that refuses it. The deny list is the Claude code turn's own (codeTurnSettings reads the same functions and values). */
-  const codexProfileFor = (folder: string): CodexCodeProfile | { refused: string } => {
+  const codexProfileFor = (folder: string, nestedTools?: readonly string[], sharedFiles?: readonly string[]): CodexCodeProfile | { refused: string } => {
     const made = codexCodeProfile({
       name: codexProfileName, folder, home: [...new Set([os.homedir(), home])], platform: codePlatform, claudeConfigDir: envGet(env, "CLAUDE_CONFIG_DIR") ?? "", codexHome: codexHomes(), xdgConfigHome: envGet(env, "XDG_CONFIG_HOME"),
-      stateDeny: [...(opts.extraDenyRead ?? []), ...stateProtected, ...grantStoreDeny],
+      stateDeny: [...(opts.extraDenyRead ?? []), ...stateProtected, ...grantStoreDeny], ...(nestedTools ? { nestedTools } : {}), ...(sharedFiles && sharedFiles.length > 0 ? { sharedFiles } : {}),
     });
     // SEC3 L1: what the profile could not name (a glob character in the path that `read` cannot take): one line, a count and nothing of the path.
     if (!("refused" in made) && made.leftOut > 0) log(`codex: ${made.leftOut} .claude, .codex or .mcp.json entries not named in the code turn's limits`);
     return made;
+  };
+  // ---- S-WIN2b: the folder checks around a Codex code turn (win32 and linux; darwin keeps its patterns, but gets the hard-link check): see createCodexFolderGuard ----
+  // S-WIN2d-4: the guard retries through the settler and the settler blocks through the guard; the settler is made further down and set here.
+  let codexLeftoversRetry: ((folder: string) => Promise<"ended" | "failed" | "skipped" | "none" | "lost">) | null = null;
+  let codexLeftoversPending: (() => { folders: string[]; since: number | null }) | null = null;
+  const codexQuarantineRoot = path.join(opts.stateDir ? path.resolve(opts.stateDir) : workDir, "quarantine");
+  const folderGuard = createCodexFolderGuard({
+    platform: codePlatform, log, profileFor: codexProfileFor, scan: opts.codexScan,
+    leftovers: (folder) => (codexLeftoversRetry ? codexLeftoversRetry(folder) : Promise.resolve("none")),
+    listSandbox: () => listCodexSandboxProcesses({ platform: process.platform, env: process.env, log }),
+    pendingFolders: () => (codexLeftoversPending ? codexLeftoversPending() : { folders: [], since: null }),
+    /** Where a nested tool name made during a turn is moved to: under the bridge's own state folder (a code turn can neither read nor write it: stateProtected), else under its work folder (inside `.gilb-claude-code-bridge`, denied by name). */
+    quarantineRoot: codexQuarantineRoot,
+  });
+  type CodexGuard = CodexFolderGuard;
+  const codexGuardBefore = folderGuard.before;
+  const codexGuardAfter = folderGuard.after;
+  const codexGuardBlock = folderGuard.block;
+  /** The sentences added to a turn's answer (or its error), after a blank line. */
+  const withCodexNotes = (out: RunClaudeOut, notes: readonly string[]): RunClaudeOut => {
+    if (notes.length === 0) return out;
+    const text = notes.join(" ");
+    if (out.error) return { ...out, error: `${out.error}\n\n${text}` };
+    if (out.result && typeof out.result.result === "string") return { ...out, result: { ...out.result, result: `${out.result.result}\n\n${text}` } };
+    return out;
   };
   const actionBook = opts.stateDir
     ? createActionBook({
@@ -13667,7 +15363,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     else args.push("--session-id", mode.sessionId);
     if (turn.model) args.push("--model", turn.model);
     if (turn.effort) args.push("--effort", turn.effort);
-    if (hasHelpers(turn.helpers)) args.push("--agents", helperAgents(turn.helpers, "computer"));
+    if (hasHelpers(turn.helpers)) args.push("--agents", helperAgents(turn.helpers, "computer", turn.helperEfforts, turn.effort));
     return args;
   }
 
@@ -13726,7 +15422,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     else args.push("--session-id", mode.sessionId);
     if (turn.model) args.push("--model", turn.model);
     if (turn.effort) args.push("--effort", turn.effort);
-    if (hasHelpers(turn.helpers)) args.push("--agents", helperAgents(turn.helpers, !turn.code ? "plan" : filesOnly ? "files-only" : "folder"));
+    if (hasHelpers(turn.helpers)) args.push("--agents", helperAgents(turn.helpers, !turn.code ? "plan" : filesOnly ? "files-only" : "folder", turn.helperEfforts, turn.effort));
     // A plan turn has no settings of its own; with helpers it gets exactly the ask and the deny (see HELPER_ASK_RULES). A code turn's settings carry them above.
     if (!turn.code && hasHelpers(turn.helpers)) args.push("--settings", JSON.stringify({ permissions: { ask: [...HELPER_ASK_RULES], deny: [...HELPER_DENY_RULES] } }));
     // Pictures go on stdin as one stream-json line, so they are never in the argument list.
@@ -14236,7 +15932,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (reason) next.reason = reason;
     codexCache = next;
     // VER1: a Codex that hello first sees ready is tested in the background, so the person normally never waits for it. Hello never waits for it.
-    // SEC6: not on Windows (no Codex code turn runs there, so there is nothing to check).
+    // S-WIN2b: not on Windows. The self-test there needs the elevated sandbox to be set up (and may start it for its private folder), so it runs only inside the first code turn, after `windowsSandbox/readiness` said ready.
     if (!reason && s.version && codexWanted && !bridgeClosing && codePlatform !== "win32") {
       const launch = getCodexLaunch();
       if (launch.ok) void codexCodeSafe(launch, s.version).catch(() => undefined);
@@ -14246,20 +15942,41 @@ export function createBridge(opts: BridgeOptions = {}) {
    * VER1: "ok" when this Codex passed the bridge's self-test ({@link codexSelfTest}); "unsafe" when a check gave the wrong answer; "unfinished" when it was late, could not start or was stopped (SEC3 M2). `version` is the one the caller's own handshake reported, so a Codex that updated itself is tested again.
    * Parallel callers share one run; a pass is kept for the life of the process, a failure for 10 minutes. False also when the bridge is closing.
    */
-  const codexCodeSafe = async (launch: { command: string; prefix: string[] }, version: string): Promise<"ok" | "unsafe" | "unfinished"> => {
+  const codexCodeSafe = async (launch: { command: string; prefix: string[] }, version: string): Promise<"ok" | "unsafe" | "unfinished" | "setup" | "noprivate"> => {
     for (let n = 0; n < 2; n++) {
       const r = await codexSelfTestFor({
         launch, version, env, platform: opts.platformOpts?.platform, keepEnv: opts.platformOpts?.codexKeepEnv, graceMs: opts.killGraceMs,
         totalMs: opts.codexSelfTest?.totalMs, settleMs: opts.codexSelfTest?.settleMs, tmpRoot: opts.codexSelfTest?.tmpRoot,
         stale: () => bridgeClosing, onChild: (c) => watchCodex(c), log, now: opts.now,
+        busy: codexGate.busy, hold: takeCodexPart2Slot,
       });
-      if (r) return r.ok ? "ok" : r.kind;
+      // S-WIN2b: a Windows sandbox that is not set up is not a failed check: the person is told to run the setup.
+      if (r) return codexSafeAnswer(r);
       if (bridgeClosing) return "unfinished";
     }
     return "unfinished";
   };
+  /**
+   * S-WIN2d-6: Codex code turns and coder helpers of this bridge that are PAST their self-test gate (the gate said "ok"), until they end ({@link createCodexGate}). Not {@link codexCodeRunning}: that one also counts
+   * a turn that is still waiting on a self-test, and the self-test of that very turn must not see it as busy. The Windows self-test's Part 2 does not run while this is above 0.
+   */
+  const codexGate = createCodexGate({ closing: () => bridgeClosing });
+  const takeCodexPart2Slot = codexGate.take;
+  const passCodexGate = codexGate.pass;
+  const leaveCodexGate = codexGate.leave;
   /** Codex children still alive. A turn drops `turn.child` when it finishes, before the kill has completed, so close waits on this set. */
   const codexLive = new Set<ChildProcess>();
+  /** Codex code turns of this bridge that are running now (a turn's leftovers are ended only when no other one runs). */
+  let codexCodeRunning = 0;
+  const codexLeftovers = createCodexLeftoverSettler({
+    platform: process.platform, running: () => codexCodeRunning, block: (f) => codexGuardBlock(f, "leftovers"),
+    end: (since, others) => endCodexTurnLeftovers({ platform: process.platform, startedAtMs: since, otherTurnsRunning: others, env: process.env, log }),
+    endAlive: (pids) => endCodexProcesses({ platform: process.platform, pids, env: process.env, log }),
+    root: codexQuarantineRoot, log,
+  });
+  codexLeftoversRetry = (folder) => codexLeftovers.retry(folder);
+  codexLeftoversPending = () => codexLeftovers.pendingFolders();
+  const settleCodexLeftovers = (g: CodexGuard, startedAtMs: number): Promise<string[]> => codexLeftovers.settle(g.folder, startedAtMs);
   const watchCodex = (child: ChildProcess) => {
     codexLive.add(child);
     child.on("exit", () => { codexLive.delete(child); });
@@ -14328,12 +16045,50 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (codexCache?.modelsHeld) return codexCache.models.some((row) => row.id === m);
     return true;
   }
+  /**
+   * S-HELPEFF-1: the effort to send to a Codex model, clamped to that model's own list from the cached model/list (see {@link clampEffort}). An empty `model` means Codex's default model.
+   * One log line when it differs from what was asked (the kind, from, to; no prompt text). No row or no list for the model: the asked effort is sent unchanged. A known list with nothing at or below: none is sent (the model's default).
+   */
+  function codexEffortFor(model: string, asked: string, what: string): string | undefined {
+    if (!asked) return undefined;
+    const row = codexCache?.models.find((m) => (model ? m.id === model : m.default));
+    // A model the bridge holds no row (or no effort list) for: the asked effort goes unchanged, as before S-HELPEFF-1. Clamp only when the row and its list are known.
+    if (!row?.efforts || row.efforts.length === 0) return asked;
+    const sent = clampEffort(asked, row.efforts);
+    if (sent !== asked) log(`codex ${what}: effort ${asked} -> ${sent ?? "none (the model's default)"}`);
+    return sent;
+  }
   /** MX2a: the "<main>><coder>" pairs this bridge can run. None yet (batches MX2b and later fill it); an older bridge has no such field and a client reads that as none. */
   function crossCoderPairs(): string[] {
     return [];
   }
   /** SEC3 M2: this Codex has a kept `unsafe` self-test answer (hello then says `codeTurns: false`). Looks only at what is known; hello never starts the check. */
   const codexUnsafeNow = (): boolean => (codexLaunchMemo?.ok ? codexSelfTestUnsafe({ launch: codexLaunchMemo, version: codexCache?.version ?? null, now: opts.now }) : false);
+  // ---- S-WIN2d-8a (M0), reworked in S-WIN2d-7c: is this Windows account a standard one? Only to pick the right setup sentence ----
+  let winAdminKnown: "admin" | "standard" | "unknown" | null = null;
+  let winAdminProbe: Promise<"admin" | "standard" | "unknown"> | null = null;
+  /** Asked once, off the start-up path (after the port is open), and kept for the bridge's life. Off Windows, or when the command fails, times out or cannot be read: "unknown" (today's behaviour, no new refusal). */
+  const winAdmin = (): Promise<"admin" | "standard" | "unknown"> => {
+    if (codePlatform !== "win32") return Promise.resolve("unknown");
+    winAdminProbe ??= (async () => {
+      let state: "admin" | "standard" | "unknown" = "unknown";
+      let why = "";
+      try {
+        const run = opts.winGroups ?? (process.platform === "win32" ? () => new Promise<string | null>((resolve) => {
+          const root = envGet(env, "SystemRoot") ?? envGet(env, "windir") ?? "C:\\Windows";
+          execFile(path.win32.join(root, "System32", "whoami.exe"), ["/groups", "/fo", "csv", "/nh"], { timeout: 10_000, windowsHide: true, maxBuffer: 1024 * 1024, shell: false }, (err, stdout) => resolve(err ? null : String(stdout)));
+        }) : null);
+        if (run) { const out = await run(); state = parseWhoamiGroups(out); why = out === null ? "the command failed or timed out" : "its answer could not be read"; }
+        else why = "not run here";
+      } catch { why = "the command failed"; }
+      if (state === "unknown") log(`codex: could not tell whether this Windows account is an administrator (${why}); Codex code turns stay as they are`);
+      winAdminKnown = state;
+      return state;
+    })();
+    return winAdminProbe;
+  };
+  /** S-WIN2d-7c: the setup sentence this account gets. The administrator check only picks the sentence now; it refuses nothing. */
+  const winSetupSentence = async (m: string): Promise<string> => (m === CODEX_WIN_SETUP_MSG && codePlatform === "win32" && (await winAdmin()) === "standard" ? CODEX_WIN_STANDARD_SETUP_MSG : m);
   function enginesHello(): Record<string, unknown>[] {
     const c = codexCache;
     const installed = codexWanted && (c?.installed ?? false);
@@ -14346,7 +16101,9 @@ export function createBridge(opts: BridgeOptions = {}) {
       // A ready Codex can take pictures (data-URL items in memory, same checks as Claude), run code turns in the chosen folder, and run the coder helper
       // (a nested Codex turn in the same folder). Code turns are Session approval only, tmp excluded (PARITY-GAP-EACHWRITE): the page offers no each-write choice for Codex.
       // A Codex that is not ready says false for all three.
-      models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady && codePlatform !== "win32" && !codexUnsafeNow(), images: codexReady, delegateCoding: codexReady,
+      models: codexWanted ? (c?.models ?? []) : [], efforts: [...CODEX_EFFORTS], codeTurns: codexReady && !codexUnsafeNow(), ...(codePlatform === "win32" && codexReady && !codexUnsafeNow() ? { codeInFilesOnly: true } : {}), images: codexReady, delegateCoding: codexReady,
+      // S-HELPEFF-1: a helper turn is sent its kind's effort, clamped to the helper model's own list. Only a ready Codex says so.
+      ...(codexReady ? { helperEfforts: true } : {}),
       approvals: ["session"],
       // A research hop on Codex (one `codex exec`, see runCodexWeb) needs a ready Codex (0.174 or newer, codexVersionAccepted), and research not switched off (--no-web).
       research: codexReady && !researchOff && codexVersionAccepted(c?.version),
@@ -14356,7 +16113,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (!codexWanted) codex.reason = CODEX_NOT_INSTALLED;
     else if (c?.reason) codex.reason = c.reason;
     // Absent claudeNotReady: this object is the one hello has always returned. No `reason` key is added.
-    const claude: Record<string, unknown> = { id: "claude", name: "Claude Code", ready: true, billing: "claude-subscription", models: MODEL_ALIASES.map((id) => ({ id, label: id })), efforts: [...EFFORTS], codeTurns: true, images: true, delegateCoding: true };
+    const claude: Record<string, unknown> = { id: "claude", name: "Claude Code", ready: true, billing: "claude-subscription", models: MODEL_ALIASES.map((id) => ({ id, label: id })), efforts: [...EFFORTS], codeTurns: true, images: true, delegateCoding: true, helperEfforts: true }; // S-HELPEFF-1: each subagent's `effort` is set in --agents (measured on Claude Code 2.1.347)
     if (opts.claudeNotReady) {
       claude.ready = false;
       claude.reason = opts.claudeNotReady;
@@ -14378,18 +16135,39 @@ export function createBridge(opts: BridgeOptions = {}) {
     return true;
   }
 
-  /** Runs one Codex chat turn. Resolves the same shape as {@link runClaude}, plus `codexUsage` when the counts are usable. */
-  function runCodex(turn: Turn, mode: ClaudeMode, prompt: string): Promise<RunClaudeOut> {
-    return new Promise((resolve) => {
+  /**
+   * Runs one Codex chat or code turn. A code turn is wrapped (S-WIN2b): after it ends (normal end, Stop, error, or the child dying) its child is made sure gone and the folder is scanned again;
+   * new nested tool names are moved to the quarantine and the person is told ({@link codexGuardAfter}).
+   */
+  async function runCodex(turn: Turn, mode: ClaudeMode, prompt: string): Promise<RunClaudeOut> {
+    const box: { guard: CodexGuard | null; past?: boolean } = { guard: null };
+    const startedAtMs = Date.now();
+    const isCode = turn.code === true;
+    if (isCode) codexCodeRunning++;
+    let out: RunClaudeOut;
+    try { out = await runCodexOnce(turn, mode, prompt, box); } finally { if (isCode) codexCodeRunning--; if (box.past) { box.past = false; leaveCodexGate(); } }
+    const g = box.guard;
+    if (!g) return out;
+    if (g.child) { try { await stopChild(g.child); } catch { /* already gone */ } }
+    // S-WIN2c 4a: what the turn's commands left running is ended BEFORE the walk after the turn.
+    const leftNotes = await settleCodexLeftovers(g, startedAtMs);
+    let notes: string[] = [...leftNotes];
+    try { notes = [...leftNotes, ...(await codexGuardAfter(g))]; } catch (e) { log(`codex: the check after a code turn failed (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`); codexGuardBlock(g.folder, "after-failed"); notes = [...leftNotes, CODEX_AFTER_FAILED_MSG]; }
+    return withCodexNotes(out, [...g.notes, ...notes]);
+  }
+
+  /** The turn itself. `box.guard` is set when the folder's checks passed (S-WIN2b): the wrapper then does the walk after the turn. Resolves the same shape as {@link runClaude}, plus `codexUsage` when the counts are usable. */
+  function runCodexOnce(turn: Turn, mode: ClaudeMode, prompt: string, box: { guard: CodexGuard | null; past?: boolean }): Promise<RunClaudeOut> {
+    return new Promise((resolve) => { void (async () => { try {
       const launch = getCodexLaunch();
       if (!launch.ok) return resolve({ error: launch.reason, sessionId: mode.sessionId, model: "" });
       // A code turn works inside the one folder the person chose (the same checks and the same folder as a Claude code turn). A chat turn keeps its empty folder.
       const codeTurn = turn.code === true;
       if (codeTurn && !workspace) return resolve({ error: offAnswer(), sessionId: mode.sessionId, model: "", bridgeRefused: true });
-      // SEC6: no Codex code turn on Windows yet; refused before anything starts.
-      if (codeTurn && codePlatform === "win32") return resolve({ error: CODEX_WIN_CODE_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
-      // Windows folder mode lets a Claude code turn read and write files only. A Codex code turn runs commands, so it is not started there: the folder promise would not be the same.
-      if (codeTurn && turn.filesOnly) return resolve({ error: "A Codex code turn runs commands, and this computer's folder mode only reads and writes files. Codex code turns are not available here.", sessionId: mode.sessionId, model: "", bridgeRefused: true });
+      // S-WIN2d-8a (G1): on Windows, folder mode is files-only for CLAUDE (no OS sandbox there). A Codex code turn is not bound by that: it runs in Codex's own elevated Windows sandbox, bounded to the chosen folder,
+      // with the one folder-bound profile (codexProfileFor takes no access mode), after the same folder checks, the readiness check and the self-test below. So it is not refused for `filesOnly` on win32.
+      // Guard for any other platform (where filesOnly cannot be true today): refused as before.
+      if (codeTurn && turn.filesOnly && codePlatform !== "win32") return resolve({ error: "A Codex code turn runs commands, and this computer's folder mode only reads and writes files. Codex code turns are not available here.", sessionId: mode.sessionId, model: "", bridgeRefused: true });
       if (codeTurn) opts.beforeRecheck?.();
       if (codeTurn && !folderStillGood()) return resolve({ error: CODE_FOLDER_CHANGED, sessionId: mode.sessionId, model: "", bridgeRefused: true });
       if (codeTurn && turn.proj && !projectStillGood(turn.proj)) return resolve({ error: PROJECT_CHANGED, sessionId: mode.sessionId, model: "", bridgeRefused: true });
@@ -14398,8 +16176,21 @@ export function createBridge(opts: BridgeOptions = {}) {
       // (the thread's folder and the profile); the page still hears the folder name the person chose.
       const turnCwd = codeScope ? resolveThroughLinks(codeScope.path) : workDir;
       // SEC2 F2: the profile first; a folder inside a place that holds secrets is refused before anything starts.
-      const profile = codeTurn ? codexProfileFor(turnCwd) : null;
-      if (profile && "refused" in profile) return resolve({ error: profile.refused, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+      const firstProfile = codeTurn ? codexProfileFor(turnCwd) : null;
+      if (firstProfile && "refused" in firstProfile) return resolve({ error: firstProfile.refused, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+      // S-WIN2b: the folder's own checks (top names on Windows, hard links, the nested tool names as exact entries); the profile is built again with them.
+      let guarded: Awaited<ReturnType<typeof codexGuardBefore>> | null = null;
+      if (codeTurn && firstProfile) {
+        try {
+          guarded = await codexGuardBefore(turnCwd, firstProfile);
+        } catch (e) {
+          log(`codex: the check before a code turn failed (${cleanForLog(e instanceof Error ? e.message : String(e)).slice(0, 120)})`);
+          return resolve({ error: CODEX_GUARD_BROKEN_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+        }
+        if (!guarded.ok) return resolve({ error: guarded.error, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+        box.guard = guarded.guard;
+      }
+      const profile = guarded && guarded.ok ? guarded.profile : firstProfile;
       if (codeTurn) opts.beforeSpawn?.();
       // SEC3 M3: Codex starts in the bridge's own work folder, never in the chosen folder (a version-manager shim picks the program by files in the cwd); the folder is only in the thread body, and the sandbox's writable root is that folder (measured, 0.174.0 and 0.177.1, on start and resume).
       const started = startCodexProcess(launch, workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeTurn ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, profile && !("refused" in profile) ? profile.args : []);
@@ -14407,6 +16198,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       const rpc = started.rpc;
       turn.child = rpc.child;
       watchCodex(rpc.child);
+      if (box.guard) box.guard.child = rpc.child;
       if (codeTurn) {
         // The same registration as a Claude code child: live group, recorded descendants (live-groups.json, swept at the next start), the git-save wait and the folder guard.
         trackCodeChild(rpc.child, turn);
@@ -14591,6 +16383,17 @@ export function createBridge(opts: BridgeOptions = {}) {
             return;
           }
           if (failStopped()) return;
+          // S-WIN2b A2: on Windows a code turn runs only when the elevated sandbox is set up (`windowsSandbox/readiness` says ready); never a setup from here.
+          if (codeTurn && codePlatform === "win32") {
+            const notReady = await codexWindowsReadiness(rpc, opts.codexReadinessMs);
+            if (settled) return;
+            if (notReady) {
+              log("codex: the Windows sandbox is not ready, so the code turn was not started");
+              finish({ error: await winSetupSentence(notReady), sessionId: mode.sessionId, model: "", bridgeRefused: true });
+              stop();
+              return;
+            }
+          }
           let accountResult: unknown;
           try { accountResult = await rpc.request("account/read", { refreshToken: false }, 20_000); } catch {
             if (settled) return;
@@ -14610,7 +16413,16 @@ export function createBridge(opts: BridgeOptions = {}) {
             const safe = await codexCodeSafe(launch, version);
             if (settled) return;
             if (safe !== "ok") {
-              finish({ error: safe === "unsafe" ? CODEX_SELFTEST_MSG : CODEX_SELFTEST_UNFINISHED_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+              finish({ error: safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "noprivate" ? CODEX_NO_PRIVATE_FOLDER_MSG : safe === "setup" ? await winSetupSentence(CODEX_WIN_SETUP_MSG) : CODEX_SELFTEST_UNFINISHED_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+              stop();
+              return;
+            }
+            // S-WIN2d-6: past the gate only when no Windows self-test is in its sandboxed part; counted until the turn ends.
+            const passed = await passCodexGate();
+            if (passed) box.past = true;
+            if (settled) return;
+            if (!passed) {
+              finish({ error: CODEX_SELFTEST_UNFINISHED_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
               stop();
               return;
             }
@@ -14710,6 +16522,8 @@ export function createBridge(opts: BridgeOptions = {}) {
           turn.send("status", { engine: "codex", account: "chatgpt", tools: gilb.tools, mcpServers: [{ name: "gilb", tools: gilb.tools.length }], model });
           try {
             armMax();
+            if (box.guard) box.guard.started = true; // from here a command may make a file: the walk after the turn is due
+            const sentEffort = codexEffortFor(turn.model, turn.effort, "main turn");
             await rpc.request("turn/start", {
               threadId,
               approvalsReviewer: CODEX_APPROVALS_REVIEWER,
@@ -14719,7 +16533,7 @@ export function createBridge(opts: BridgeOptions = {}) {
                 { type: "text", text: turn.images.length > 0 && !prompt.trim() ? IMAGE_DEFAULT_PROMPT : prompt, text_elements: [] },
               ],
               ...(turn.model ? { model: turn.model } : {}),
-              ...(turn.effort ? { effort: turn.effort } : {}),
+              ...(sentEffort ? { effort: sentEffort } : {}),
             }, 20_000);
           } catch (e) {
             if (settled) return;
@@ -14762,7 +16576,9 @@ export function createBridge(opts: BridgeOptions = {}) {
           stop();
         }
       })();
-    });
+    } catch (e) {
+      resolve({ error: `Could not start Codex: ${codexNoPaths(e instanceof Error ? e.message : "the check of the folder failed")}`.slice(0, 500), sessionId: mode.sessionId, model: "" });
+    } })(); });
   }
 
   // ---- engine: codex, the research hop (Chat.CodexConnect step 4, W1a) ----
@@ -14991,6 +16807,22 @@ export function createBridge(opts: BridgeOptions = {}) {
    * Resolves the helper's final answer as the tool result; any failure is an error text. Never throws on a Codex fault and never stops the parent.
    */
   async function runCodexHelper(turn: Turn, kind: HelperKind, brief: string): Promise<ToolResult> {
+    const box: { guard: CodexGuard | null; past?: boolean } = { guard: null };
+    const helperStartedAtMs = Date.now();
+    codexCodeRunning++;
+    let out: ToolResult;
+    try { out = await runCodexHelperOnce(turn, kind, brief, box); } finally { codexCodeRunning--; if (box.past) { box.past = false; leaveCodexGate(); } }
+    const g = box.guard;
+    if (!g) return out;
+    // S-WIN2b: the coder helper of a code turn gets the same walk after it ends as the turn itself (new nested tool names are moved out and the model's text says so).
+    if (g.child) { try { await stopChild(g.child); } catch { /* already gone */ } }
+    const leftNotes = await settleCodexLeftovers(g, helperStartedAtMs);
+    let notes: string[] = [...leftNotes];
+    try { notes = [...leftNotes, ...(await codexGuardAfter(g))]; } catch (e) { log(`codex: the check after a coder helper failed (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`); codexGuardBlock(g.folder, "after-failed"); notes = [...leftNotes, CODEX_AFTER_FAILED_MSG]; }
+    return notes.length > 0 || g.notes.length > 0 ? { ...out, text: `${out.text}\n\n${[...g.notes, ...notes].join(" ")}` } : out;
+  }
+
+  async function runCodexHelperOnce(turn: Turn, kind: HelperKind, brief: string, box: { guard: CodexGuard | null; past?: boolean }): Promise<ToolResult> {
     const agent = HELPERS[kind].agent;
     const fail = (why: string): ToolResult => ({ text: `The ${agent} helper could not finish: ${why}`, isError: true });
     const launch = getCodexLaunch();
@@ -15000,15 +16832,28 @@ export function createBridge(opts: BridgeOptions = {}) {
     const codeScope = codeHelper ? (turn.proj ?? workspace) : null;
     if (codeHelper) {
       if (!codeScope) return fail(offAnswer());
-      if (codePlatform === "win32") return fail(CODEX_WIN_CODE_MSG); // SEC6
       if (!folderStillGood()) return fail(CODE_FOLDER_CHANGED);
       if (turn.proj && !projectStillGood(turn.proj)) return fail(PROJECT_CHANGED);
     }
-    const helperProfile = codeHelper && codeScope ? codexProfileFor(resolveThroughLinks(codeScope.path)) : null;
-    if (helperProfile && "refused" in helperProfile) return fail(helperProfile.refused);
+    const helperFirst = codeHelper && codeScope ? codexProfileFor(resolveThroughLinks(codeScope.path)) : null;
+    if (helperFirst && "refused" in helperFirst) return fail(helperFirst.refused);
+    // S-WIN2b: the same folder checks as the turn's own (top names on Windows, hard links, nested tool names as exact entries).
+    let helperGuarded: Awaited<ReturnType<typeof codexGuardBefore>> | null = null;
+    if (helperFirst && codeScope) {
+      try {
+        helperGuarded = await codexGuardBefore(resolveThroughLinks(codeScope.path), helperFirst);
+      } catch (e) {
+        log(`codex: the check before a coder helper failed (${cleanForLog(e instanceof Error ? e.message : String(e)).slice(0, 120)})`);
+        return fail(CODEX_GUARD_BROKEN_MSG);
+      }
+      if (!helperGuarded.ok) return fail(helperGuarded.error);
+      box.guard = helperGuarded.guard;
+    }
+    const helperProfile = helperGuarded && helperGuarded.ok ? helperGuarded.profile : helperFirst;
     const started = startCodexProcess(launch, workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeHelper ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, helperProfile && !("refused" in helperProfile) ? helperProfile.args : []);
     if ("error" in started) return fail(`Codex did not start: ${codexNoPaths(started.error)}`.slice(0, 300));
     const rpc = started.rpc;
+    if (box.guard) box.guard.child = rpc.child;
     const kids = turn.helperKids ?? (turn.helperKids = new Set());
     kids.add(rpc.child);
     watchCodex(rpc.child);
@@ -15099,6 +16944,11 @@ export function createBridge(opts: BridgeOptions = {}) {
       rpc.notify("initialized", {});
       const version = codexVersionOf(asRecord(init)?.userAgent);
       if (!version || !codexVersionAccepted(version)) return fail("this Codex version is not supported by the bridge.");
+      // S-WIN2b A2: on Windows the coder helper, like the turn, needs the elevated sandbox to be set up first.
+      if (codeHelper && codePlatform === "win32") {
+        const notReady = await codexWindowsReadiness(rpc, opts.codexReadinessMs);
+        if (notReady) return fail(await winSetupSentence(notReady));
+      }
       let accountResult: unknown;
       try { accountResult = await rpc.request("account/read", { refreshToken: false }, 20_000); } catch { return fail("Codex did not confirm the ChatGPT sign-in."); }
       const refusal = codexAccountRefusal(classifyCodexAccount(accountResult).kind);
@@ -15106,7 +16956,11 @@ export function createBridge(opts: BridgeOptions = {}) {
       // VER1: the coder helper of a code turn needs the same safety check as the turn.
       if (codeHelper) {
         const safe = await codexCodeSafe(launch, version);
-        if (safe !== "ok") return fail(safe === "unsafe" ? CODEX_SELFTEST_MSG : CODEX_SELFTEST_UNFINISHED_MSG);
+        if (safe !== "ok") return fail(safe === "unsafe" ? CODEX_SELFTEST_MSG : safe === "noprivate" ? CODEX_NO_PRIVATE_FOLDER_MSG : safe === "setup" ? await winSetupSentence(CODEX_WIN_SETUP_MSG) : CODEX_SELFTEST_UNFINISHED_MSG);
+        // S-WIN2d-6: as the turn: past the gate only when no Windows self-test is in its sandboxed part; counted until the helper ends.
+        const passed = await passCodexGate();
+        if (passed) box.past = true;
+        else return fail(CODEX_SELFTEST_UNFINISHED_MSG);
       }
       if (over()) return fail(stopWhy || "the turn was stopped.");
       let names: string[] | null;
@@ -15116,6 +16970,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       turn.helperMcpToken ??= crypto.randomBytes(24).toString("hex");
       const helperTools = turn.tools.filter((t) => t.name !== HELPER_TOOL_NAME).map((t) => t.name);
       const model = typeof turn.helpers[kind] === "string" && codexModelAllowed(turn.helpers[kind]) ? (turn.helpers[kind] as string) : turn.model;
+      const helperEffort = codexEffortFor(model, turn.helperEfforts?.[kind] ?? turn.effort, `${kind} helper`);
       const helperBody = codexThreadBody({
         cwd: codeScope ? resolveThroughLinks(codeScope.path) : workDir, profile: codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? helperProfile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`,
         instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper) }, model,
@@ -15143,12 +16998,13 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (why) { log(`codex helper did not start with only this chat's tools (${why})`); return fail("Codex did not start with only this chat's tools."); }
       maxTimer = setTimeout(() => { timedOut = true; poke(); stop(); }, turnMaxMs);
       try {
+        if (box.guard) box.guard.started = true;
         await rpc.request("turn/start", {
           threadId,
           approvalsReviewer: CODEX_APPROVALS_REVIEWER,
           input: [{ type: "text", text: brief, text_elements: [] }],
           ...(model ? { model } : {}),
-          ...(turn.effort ? { effort: turn.effort } : {}),
+          ...(helperEffort ? { effort: helperEffort } : {}),
         }, 20_000);
       } catch (e) { return fail(`the helper's turn did not start${e instanceof Error ? ` (${codexNoPaths(e.message)})` : ""}.`.slice(0, 300)); }
       await waitFor(() => doneBox.turn !== null || over(), turnMaxMs);
@@ -15228,6 +17084,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
     }
     let parsedHelpers: { helpers: HelperMap } | { error: string };
+    let parsedEfforts: { helperEfforts: HelperEfforts } | { error: string } | undefined;
     if (engine === "codex") {
       // Codex checks, in this order, after the shape checks and before any child. Claude's model list does not apply here.
       // The research web turn of a Codex parent runs one `codex exec` (runCodexWeb); the parent checks further down are the same as for Claude.
@@ -15246,6 +17103,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       // On a code turn the one helper is the coder (a nested Codex turn in the chosen folder, under this turn's approval mode); a code turn with no folder is refused further down.
       parsedHelpers = parseCodexHelpersWith(body, typeof body.parentTurnId === "string" && body.parentTurnId !== "", codexModelAllowed, body.mode === "code");
       if ("error" in parsedHelpers) return json(res, 400, { error: parsedHelpers.error });
+      parsedEfforts = parseHelperEfforts(body, CODEX_EFFORTS);
+      if ("error" in parsedEfforts) return json(res, 400, { error: parsedEfforts.error });
     } else {
       // The model and the effort the person chose (chat and code turns); delegateCoding is for code turns only.
       if (body.model !== undefined && !modelAllowed(body.model)) return json(res, 400, { error: "That model is not allowed." });
@@ -15253,6 +17112,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       // 0.5.9: a model per job kind. Coding is for code turns; writing and reading for code and plan turns; a hand-off or a research web turn has none.
       parsedHelpers = parseHelpers(body, body.mode === "code" ? "code" : isWeb || (typeof body.parentTurnId === "string" && body.parentTurnId) ? "other" : "plan");
       if ("error" in parsedHelpers) return json(res, 400, { error: parsedHelpers.error });
+      parsedEfforts = parseHelperEfforts(body, EFFORTS);
+      if ("error" in parsedEfforts) return json(res, 400, { error: parsedEfforts.error });
       if (body.delegateCoding !== undefined && (typeof body.delegateCoding !== "boolean" || (body.mode !== "code" && body.delegateCoding))) return json(res, 400, { error: typeof body.delegateCoding === "boolean" ? "delegateCoding is only for code turns." : BAD_REQUEST });
     }
     // A random reference the page makes before it posts, so it can Stop a turn it cannot name yet (it has not read `turn_started`).
@@ -15378,6 +17239,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     const model = typeof body.model === "string" ? body.model : parent ? parent.model : "";
     const effort = typeof body.effort === "string" ? body.effort : parent ? parent.effort : "";
     const helpers = parsedHelpers.helpers;
+    const helperEfforts = parsedEfforts && "helperEfforts" in parsedEfforts ? helperEffortsFor(parsedEfforts.helperEfforts, helpers) : {};
     const client = body.client;
     const preview = isCode && typeof client === "object" && client !== null && (client as { preview?: unknown }).preview === true;
     const resumeId = !parent && typeof body.sessionId === "string" && UUID.test(body.sessionId) ? body.sessionId : "";
@@ -15405,6 +17267,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       model,
       effort,
       helpers,
+      ...(Object.keys(helperEfforts).length > 0 ? { helperEfforts } : {}),
       preview,
       pending: new Map(),
       closed: false,
@@ -15584,7 +17447,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       if (!anyObject) return;
       // A process that survived the stop of an earlier turn and is still alive could change the folder or .git while git runs (FN4).
-      if (residual.size > 0 && !(platform === "win32" && !turn.computer)) {
+      if (residual.size > 0 && !(platform === "win32" && !turn.computer && turn.engine !== "codex")) { // a Codex code turn runs commands on Windows too (8a), so its leftovers are looked for
         const rows = await procList();
         if (!rows || stillMatching([...residual], rows).length > 0) {
           const reason = "A process left from an earlier turn is still running, so the changes made outside the chat were not saved.";
@@ -15629,7 +17492,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // Nothing of the turn may still run while the bridge's git does: it could change .git between the checks and git.
       // This looks only at THIS turn's own processes. What stops a second writer in the same .git is not this check: the busy guard (held until the save has finished) and the private
       // git dir `git add` runs in. Windows outside computer mode is files-only (no command tool), so the turn starts no process of its own; the look (a PowerShell start, seconds) is skipped there.
-      const alive = platform === "win32" && !turn.computer ? null : await turnProcsStillAlive(turn.codePids);
+      const alive = platform === "win32" && !turn.computer && turn.engine !== "codex" ? null : await turnProcsStillAlive(turn.codePids);
       if (alive) {
         if (noChangeSeen) return; // nothing was seen to save: no error for a process that still runs
         log(`git save in ${cleanForLog(path.basename(folder))}: ${cleanForLog(alive)}`);
@@ -17786,9 +19649,10 @@ export function createBridge(opts: BridgeOptions = {}) {
       let owner: { pid?: unknown; start?: unknown } = {};
       try { owner = JSON.parse(fs.readFileSync(lockFile, "utf8")) as typeof owner; } catch { /* a damaged lock is stale */ }
       const pidOk = typeof owner.pid === "number" && Number.isInteger(owner.pid) && owner.pid !== process.pid;
+      // S-WIN2d-7b-2 (B7 at the root): only a dead pid, or a start time that no longer matches the live process with that pid, makes a lock stale. A lock whose start is still empty and whose pid is alive is NEVER stale (7b and
+      // earlier dropped it after 60 s, which on Windows, where the start was never written, let a second bridge take a live first bridge's lock). The price: a bridge that died before it wrote its start, whose pid another program
+      // now has, makes the next bridge refuse (naming --state-dir) until that program ends or the lock file is deleted. That needs a death within seconds of the start and a pid reuse: rare. Kai-Zen accepts it over two bridges.
       let ownerAlive = pidOk && pidAliveNow(owner.pid as number);
-      // A lock with no start time that is older than a minute was left by a bridge that died before it could add one: its pid may belong to something else now.
-      if (ownerAlive && owner.start === "" && Date.now() - (fs.statSync(lockFile, { throwIfNoEntry: false })?.mtimeMs ?? 0) > 60_000) ownerAlive = false;
       if (ownerAlive && typeof owner.start === "string" && owner.start !== "") {
         const rows = await procList(); // only when there is a live owner to tell apart from a recycled pid
         if (rows !== null && rows.find((r) => r.pid === owner.pid)?.start !== owner.start) ownerAlive = false;
@@ -17798,17 +19662,54 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     throw new Error(`could not lock the state folder ${opts.stateDir}`);
   }
-  /** Adds this process's start time to the lock, off the start-up path. */
+  /** The start time this bridge wrote into its own lock ("" until it did). {@link releaseLock} deletes the lock only while the file still holds this pid and this start. */
+  let lockStart = "";
+  /**
+   * Adds this process's start time to the lock, off the start-up path (after the port is open). S-WIN2d-7b-2: on Windows too (7b and earlier skipped it there: "no PowerShell for it", a slow list; the listener is open by now,
+   * so a slow list costs nothing). The start is the one `procList` gives, the same list and the same format that {@link takeLock} compares with, so the writer and the check agree by construction.
+   */
   function recordLockStart() {
-    if (!lockFile || !lockHeld || platform === "win32") return; // Windows: no PowerShell for it; the pid alone holds the lock (a lock with no start time goes stale after a minute)
-    void procList().then((rows) => {
-      const mine = rows?.find((r) => r.pid === process.pid)?.start;
-      if (mine && lockHeld) { try { fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, start: mine }), { mode: 0o600 }); } catch { /* the pid alone still holds the lock */ } }
-    }, () => {});
+    if (!lockFile || !lockHeld) return;
+    const delays = opts.lockStartRetryMs ?? LOCK_START_RETRY_MS;
+    const ownQuery = opts.ownProcStart ?? (platform === "win32" && !opts.procList ? () => ownProcStart(platform, env) : null);
+    const getMine = async (): Promise<string | null | undefined> => (ownQuery ? ownQuery() : (await procList())?.find((r) => r.pid === process.pid)?.start);
+    const attempt = (tryNo: number): void => {
+      if (!lockHeld) return;
+      void getMine().then((mine) => { // S-WIN2d-7b-6: on Windows the bridge's own row alone; elsewhere the list
+        if (!lockHeld) return; // released while the query ran: nothing is written
+        if (!mine) {
+          // S-WIN2d-8a (7b-4): a slow first list (Windows: 20 s limit, rows null) gets four more tries, each with procList's own limit. The timers never keep the process alive; releaseLock clears them.
+          if (tryNo < delays.length) {
+            lockStartTimer = setTimeout(() => { lockStartTimer = null; attempt(tryNo + 1); }, delays[tryNo]);
+            lockStartTimer.unref?.();
+          } else log(`lock: the start time could not be read after ${delays.length + 1} tries; the lock stays pid-only (a live pid with an empty start is never stale, so a second bridge is still refused)`);
+          return;
+        }
+        try {
+          const now = JSON.parse(fs.readFileSync(lockFile, "utf8")) as { pid?: unknown; start?: unknown };
+          if (now.pid !== process.pid || now.start !== "") return; // not our lock any more: left alone
+          if (writeFileAtomicSync(lockFile, JSON.stringify({ pid: process.pid, start: mine }))) {
+            lockStart = mine;
+            if (tryNo > 0) log(`lock: the start time was written on try ${tryNo + 1}`);
+          }
+        } catch { /* the pid alone still holds the lock */ }
+      }, () => {});
+    };
+    attempt(0);
   }
+  let lockStartTimer: ReturnType<typeof setTimeout> | null = null;
   const releaseLock = () => {
-    if (lockHeld && lockFile) { HELD_LOCKS.delete(lockFile); try { fs.rmSync(lockFile, { force: true }); } catch { /* stale: the next start replaces it */ } }
+    if (lockStartTimer) { clearTimeout(lockStartTimer); lockStartTimer = null; }
+    if (lockHeld && lockFile) {
+      HELD_LOCKS.delete(lockFile);
+      // Only our own lock: the file must still hold this pid and this start (a lock another bridge took is never removed; a lock we cannot read is left).
+      try {
+        const now = JSON.parse(fs.readFileSync(lockFile, "utf8")) as { pid?: unknown; start?: unknown };
+        if (now.pid === process.pid && (typeof now.start === "string" ? now.start : "") === lockStart) fs.rmSync(lockFile, { force: true });
+      } catch { /* gone, or not ours to judge: the next start replaces a stale one */ }
+    }
     lockHeld = false;
+    lockStart = "";
   };
   /**
    * A stopped code turn still saves its changes (its handler runs the git save after the child is gone), and each git of that save runs with the
@@ -17912,6 +19813,7 @@ export function createBridge(opts: BridgeOptions = {}) {
             // The folder is ours and so is the port: stop exactly what an earlier run recorded.
             sweepLeftovers().then(() => resolve(port), () => resolve(port));
             recordLockStart();
+            void winAdmin(); // S-WIN2d-8a: asked once, off the start-up path
             // Hello never waits for this. It asks Codex, once, who is signed in and which models it has.
             startCodexProbe();
           });
