@@ -720,6 +720,48 @@ export function codexCodeChildEnv(env: NodeJS.ProcessEnv, platform: string | und
 }
 
 /**
+ * S-WINTEMP-1: the temp folder the COMMANDS of a Codex code turn (and of its coder helper) get: `<folder>/.npm-cache/tmp`. The sandbox refuses a code turn a write to the person's temp folder on purpose
+ * (exclude_tmpdir_env_var, exclude_slash_tmp), so a command such as vitest (it makes a folder in os.tmpdir()) stopped with EPERM on Windows. `.npm-cache` is in the default .gitignore and skipped by the saves.
+ * WHY NOT {@link codexCodeChildEnv}: Codex's own process runs OUTSIDE the sandbox and must keep the person's own temp folder; a folder the agent can write to there could swap a program Codex unpacks and runs outside the sandbox.
+ * So the three names go only into Codex's `shell_environment_policy.set` table (see {@link codexCommandTempConfig}), which Codex applies to the commands it runs.
+ */
+export const CODEX_COMMAND_TEMP_NAMES = ["TEMP", "TMP", "TMPDIR"] as const;
+
+/**
+ * The thread config key that gives the commands of a thread their temp folder. MEASURED on Codex 0.175.0 (macOS, no model: `thread/shellCommand` on a thread started with this config): TMPDIR, TEMP and TMP are the folder, while PATH,
+ * HOME and every other name the commands had (npm_config_cache, SystemRoot ...) stay, and `command/exec` (the process's own configuration) still shows the person's TMPDIR. READ: Codex's `create_env(policy, thread_id)`
+ * (codex-rs/core/src/exec_env.rs, rust-v0.175.0) starts from the inherited names, drops the excluded ones, THEN adds `set`; `set` replaces only the names it holds.
+ */
+export function codexCommandTempConfig(tempFolder: string): Record<string, unknown> {
+  return { shell_environment_policy: { set: Object.fromEntries(CODEX_COMMAND_TEMP_NAMES.map((n) => [n, tempFolder])) } };
+}
+
+/**
+ * S-WINTEMP-1: makes `<folder>/.npm-cache/tmp` before Codex starts, or says it cannot. Each of the two is looked at with lstat: a link, a junction or a file in the place of either is never followed and never replaced
+ * (the answer is null, one log line, and the turn runs as before without the setting). Nothing is written outside the folder: only `.npm-cache` and `tmp` are made, each by a mkdir that fails if the name appeared meanwhile.
+ * @param folder The turn's folder (already resolved through links).
+ * @returns The temp folder's path, or null when it is not safe to use.
+ */
+export function prepareCodexCommandTemp(folder: string, log: (line: string) => void = () => {}): string | null {
+  const cacheDir = path.join(folder, ".npm-cache");
+  const tmpDir = path.join(cacheDir, "tmp");
+  const ensure = (dir: string): boolean => {
+    const real = (): boolean | null => {
+      try { return fs.lstatSync(dir).isDirectory(); } catch (e) { return (e as NodeJS.ErrnoException)?.code === "ENOENT" ? null : false; }
+    };
+    const first = real();
+    if (first !== null) return first;
+    try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (e) { if ((e as NodeJS.ErrnoException)?.code !== "EEXIST") return false; }
+    return real() === true;
+  };
+  try {
+    if (ensure(cacheDir) && ensure(tmpDir)) return tmpDir;
+  } catch { /* fall through */ }
+  log("codex: the commands' temp folder was not made (a link, a file or an error is in its place); the turn runs without it");
+  return null;
+}
+
+/**
  * The only environment variable names a CODE turn's Claude Code gets (on Windows, matched without regard to case): ordinary paths, language,
  * terminal and proxy settings, and the usual version-manager homes. Tokens and keys in the person's environment are not passed on.
  * The Claude Code names (CLAUDE_CODE_*, CLAUDE_CONFIG_DIR) are kept too, except any whose name holds TOKEN, KEY or SECRET; the
@@ -11837,8 +11879,8 @@ export interface CodexSelfTestIn {
 }
 
 /** The one thread body of a Codex thread: the turn, the coder helper and the self-test all build it here, so they cannot drift. `profile` null is a read-only chat thread. */
-export function codexThreadBody(i: { cwd: string; profile: CodexCodeProfile | null; names: readonly string[]; gilbUrl: string; instructions: Record<string, string>; model?: string | undefined }): Record<string, unknown> {
-  const config = { ...codexThreadConfig(i.names, i.gilbUrl), ...(i.profile ? { ...CODEX_CODE_SANDBOX_CONFIG, ...codexCodeThreadConfig(i.profile) } : {}) };
+export function codexThreadBody(i: { cwd: string; profile: CodexCodeProfile | null; names: readonly string[]; gilbUrl: string; instructions: Record<string, string>; model?: string | undefined; commandTemp?: string | null | undefined }): Record<string, unknown> {
+  const config = { ...codexThreadConfig(i.names, i.gilbUrl), ...(i.profile ? { ...CODEX_CODE_SANDBOX_CONFIG, ...codexCodeThreadConfig(i.profile), ...(i.commandTemp ? codexCommandTempConfig(i.commandTemp) : {}) } : {}) };
   return {
     cwd: i.cwd, approvalsReviewer: CODEX_APPROVALS_REVIEWER,
     ...(i.profile ? { approvalPolicy: "on-request" } : { approvalPolicy: "never", sandbox: "read-only" }),
@@ -16234,6 +16276,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       const profile = guarded && guarded.ok ? guarded.profile : firstProfile;
       if (codeTurn) opts.beforeSpawn?.();
       // SEC3 M3: Codex starts in the bridge's own work folder, never in the chosen folder (a version-manager shim picks the program by files in the cwd); the folder is only in the thread body, and the sandbox's writable root is that folder (measured, 0.174.0 and 0.177.1, on start and resume).
+      // S-WINTEMP-1: the commands' own temp folder, made before Codex starts (null: a link or file is in its place, the turn runs as before).
+      const commandTemp = codeTurn && profile && !("refused" in profile) ? prepareCodexCommandTemp(turnCwd, log) : null;
       const started = startCodexProcess(launch, workDir, codeTurn ? codexCodeChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv, turnCwd) : codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeTurn ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, profile && !("refused" in profile) ? profile.args : []);
       if ("error" in started) return resolve({ error: `Could not start Codex: ${codexNoPaths(started.error)}`, sessionId: mode.sessionId, model: "" });
       const rpc = started.rpc;
@@ -16484,6 +16528,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           const base: Record<string, unknown> = codexThreadBody({
             cwd: turnCwd, profile: codeTurn && profile && !("refused" in profile) ? profile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`,
             instructions: codexBase ? { baseInstructions: instructions } : { developerInstructions: instructions }, model: turn.model,
+            commandTemp,
           });
           let threadResult: unknown;
           try {
@@ -16891,6 +16936,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       box.guard = helperGuarded.guard;
     }
     const helperProfile = helperGuarded && helperGuarded.ok ? helperGuarded.profile : helperFirst;
+    const helperCommandTemp = codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? prepareCodexCommandTemp(resolveThroughLinks(codeScope.path), log) : null;
     const started = startCodexProcess(launch, workDir, codeHelper && codeScope ? codexCodeChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv, resolveThroughLinks(codeScope.path)) : codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeHelper ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, helperProfile && !("refused" in helperProfile) ? helperProfile.args : []);
     if ("error" in started) return fail(`Codex did not start: ${codexNoPaths(started.error)}`.slice(0, 300));
     const rpc = started.rpc;
@@ -17014,7 +17060,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       const helperEffort = codexEffortFor(model, turn.helperEfforts?.[kind] ?? turn.effort, `${kind} helper`);
       const helperBody = codexThreadBody({
         cwd: codeScope ? resolveThroughLinks(codeScope.path) : workDir, profile: codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? helperProfile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`,
-        instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper, codePlatform === "win32" && codeHelper && !turn.computer) }, model,
+        instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper, codePlatform === "win32" && codeHelper && !turn.computer) }, model, commandTemp: helperCommandTemp,
       });
       let threadResult: unknown;
       try {

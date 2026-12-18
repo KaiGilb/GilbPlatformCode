@@ -3537,6 +3537,67 @@ describe("Codex code turns (step 3c)", () => {
     expect(b.npmCache).toBe(path.join(codeFolder, ".npm-cache"));
   });
 
+  // S-WINTEMP-1: the commands of a code turn get a temp folder in the chosen folder, through Codex's own shell_environment_policy.set, never through Codex's process environment.
+  const TEMP_NAMES = ["TEMP", "TMP", "TMPDIR"];
+  const tempOf = (row) => row.params.config?.shell_environment_policy;
+  const replyOf = (row) => rows().find((x) => x.event === "thread-reply" && x.pid === row.pid);
+  const PERSON_TMP = "/person/own-temp";
+  itNoWin("S-WINTEMP-1: a code turn and its coder helper carry TEMP, TMP and TMPDIR = <folder>/.npm-cache/tmp in shell_environment_policy.set, on win32, darwin and linux; Codex's own environment keeps the person's temp", async () => {
+    for (const platform of ["win32", "darwin", "linux"]) {
+      await startBridge({ code: { platform }, env: { TMPDIR: PERSON_TMP } });
+      const want = path.join(codeFolder, ".npm-cache", "tmp");
+      const before = startRows().length;
+      const r = await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+      expect(r.error).toBeUndefined();
+      const [mainRow, helperRow] = startRows().slice(before);
+      for (const row of [mainRow, helperRow]) {
+        expect(tempOf(row), platform).toEqual({ set: { TEMP: want, TMP: want, TMPDIR: want } });
+        expect(replyOf(row).tempExists, platform).toBe(true); // made before the first command could run
+        const b = bootOf(row);
+        expect(b.tmpVals.TMPDIR, platform).toBe(PERSON_TMP); // Codex's own process keeps the person's
+        expect(Object.values(b.tmpVals), platform).not.toContain(want);
+        expect(b.npmCache).toBe(path.join(codeFolder, ".npm-cache")); // as before
+      }
+      await bridge.close();
+    }
+  });
+  itNoWin("S-WINTEMP-1: a chat turn has no shell_environment_policy and no temp folder is made", async () => {
+    await startBridge({ code: {}, env: { TMPDIR: PERSON_TMP } });
+    await turn(secret, { engine: "codex", prompt: "hello" });
+    expect(tempOf(startRows().at(-1))).toBeUndefined();
+    expect(fs.existsSync(path.join(codeFolder, ".npm-cache"))).toBe(false);
+  });
+  itNoWin("S-WINTEMP-1: a link at .npm-cache, or at .npm-cache/tmp, is not followed and nothing is written behind it: the turn runs without the setting", async () => {
+    for (const where of ["cache", "tmp", "file"]) {
+      await startBridge({ code: {}, env: { TMPDIR: PERSON_TMP } });
+      const behind = path.join(dir, `behind-${where}`);
+      fs.mkdirSync(behind);
+      if (where === "cache") fs.symlinkSync(behind, path.join(codeFolder, ".npm-cache"), "junction");
+      else if (where === "tmp") { fs.mkdirSync(path.join(codeFolder, ".npm-cache")); fs.symlinkSync(behind, path.join(codeFolder, ".npm-cache", "tmp"), "junction"); }
+      else { fs.mkdirSync(path.join(codeFolder, ".npm-cache")); fs.writeFileSync(path.join(codeFolder, ".npm-cache", "tmp"), "a file"); }
+      const r = await turn(secret, { engine: "codex", mode: "code" });
+      expect(r.error, where).toBeUndefined();
+      expect(tempOf(startRows().at(-1)), where).toBeUndefined();
+      expect(fs.readdirSync(behind), where).toEqual([]);
+      if (where === "tmp") expect(fs.lstatSync(path.join(codeFolder, ".npm-cache", "tmp")).isSymbolicLink()).toBe(true);
+      if (where === "file") expect(fs.readFileSync(path.join(codeFolder, ".npm-cache", "tmp"), "utf8")).toBe("a file");
+      expect(lines.some((l) => l.includes("the commands' temp folder was not made")), where).toBe(true);
+      await bridge.close();
+    }
+  });
+  it("S-WINTEMP-1: prepareCodexCommandTemp makes only .npm-cache and tmp, and keeps what is there", () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "wintemp-"));
+    try {
+      expect(BridgeAll.prepareCodexCommandTemp(d)).toBe(path.join(d, ".npm-cache", "tmp"));
+      fs.writeFileSync(path.join(d, ".npm-cache", "tmp", "keep"), "x");
+      expect(BridgeAll.prepareCodexCommandTemp(d)).toBe(path.join(d, ".npm-cache", "tmp")); // a second time changes nothing
+      expect(fs.readFileSync(path.join(d, ".npm-cache", "tmp", "keep"), "utf8")).toBe("x");
+      expect(fs.readdirSync(d)).toEqual([".npm-cache"]);
+      expect(BridgeAll.prepareCodexCommandTemp(path.join(d, "missing"))).toBeNull(); // no parent: nothing is made behind
+      expect(fs.readdirSync(d)).toEqual([".npm-cache"]);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+
   itNoWin("C2 a: a Codex code turn with the coder offers start_helper (coder only) with the page's tools, and the start check passes", async () => {
     await startBridge({ code: {} });
     const live = await openTurn(secret, { ...CODER_BODY, helpers: { coding: "gpt-fake-a", writing: "gpt-fake-a", reading: "gpt-fake-b" }, prompt: "WAITFOREVER", tools: [spec("probe_a")] });

@@ -725,7 +725,7 @@ describe("S-WIN2b: a Codex code turn on linux (the stand-in)", () => {
     expect(Object.keys(table).filter((k) => /\*\/\*\*\//.test(k))).toEqual([]);
     expect(JSON.stringify(rpcs("thread/start").at(-1).params.config)).not.toContain("windows");
     for (const b of boots()) expect(b.argv.join(" ")).not.toContain("windows.sandbox");
-    expect(fs.readdirSync(codeFolder).sort()).toEqual(["a", "b"]); // nothing made at the top (linux needs nothing there)
+    expect(fs.readdirSync(codeFolder).filter((n) => n !== ".npm-cache").sort()).toEqual(["a", "b"]); // nothing made at the top (linux needs nothing there); S-WINTEMP-1: only the commands' temp folder `.npm-cache` is new
     expect(rpcs("windowsSandbox/readiness")).toHaveLength(0);
   });
 
@@ -826,7 +826,7 @@ describe("S-WIN2b A: a Codex code turn on Windows (win32 faked on this host; the
     expect(r.error).toBeUndefined();
     expect(rpcs("windowsSandbox/readiness")).toHaveLength(1);
     expect(r.message.content).toContain("The bridge made .claude and .codex and .mcp.json at the top of this folder");
-    expect(fs.readdirSync(codeFolder).sort()).toEqual([".claude", ".codex", ".mcp.json"]);
+    expect(fs.readdirSync(codeFolder).filter((n) => n !== ".npm-cache").sort()).toEqual([".claude", ".codex", ".mcp.json"]); // S-WINTEMP-1: `.npm-cache` is the commands' temp folder
     expect(fs.readFileSync(path.join(codeFolder, ".mcp.json"), "utf8")).toBe("{\"mcpServers\":{}}\n");
     const st = rpcs("thread/start").at(-1);
     expect(st.params.config.windows).toEqual({ sandbox: "elevated" });
