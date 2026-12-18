@@ -93,8 +93,8 @@ const text = (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return 
 
 // ---------------------------------------------------------------- the exact words
 describe("S-WIN2b E: the words and the version", () => {
-  it("the build is 0.10.1 and the two new sentences are exactly as decided", () => {
-    expect(BRIDGE_BUILD).toBe("0.10.1");
+  it("the build is 0.10.2 and the two new sentences are exactly as decided", () => {
+    expect(BRIDGE_BUILD).toBe("0.10.2");
     expect(CODEX_WIN_SETUP_MSG).toBe("Codex code turns on Windows need a one-time setup first. Open PowerShell with \"Run as administrator\", run: codex sandbox setup --elevated --current-user, then send your message again. Chat on Codex works without it.");
     expect(CODEX_WIN_STANDARD_SETUP_MSG).toBe("Codex code turns on Windows need a one-time setup by an administrator for your account. Ask an administrator to open PowerShell with \"Run as administrator\" and run once: codex sandbox setup --elevated --user <your Windows user name> --codex-home <your Codex folder>, then send your message again. Chat on Codex works without it, and Claude Code can do code turns.");
     expect(CODEX_HARDLINK_MSG).toBe("A file in this folder is a second name for a protected file outside it, so this turn was not started. Remove that file or pick another folder.");
@@ -119,6 +119,14 @@ describe("S-WIN2b E: the words and the version", () => {
   });
 });
 
+/** The profile as it was before 2026-12-18, when a code turn gained the network: without the `network` table (in the -c arguments and in the thread config). The pinned fixtures are older than that. */
+function noNet(p) {
+  const args = [];
+  for (let i = 0; i < p.args.length; i += 2) if (!/^permissions\.[^.]+\.network=/.test(p.args[i + 1])) args.push(p.args[i], p.args[i + 1]);
+  const permissions = Object.fromEntries(Object.entries(p.threadConfig.permissions).map(([k, v]) => [k, { filesystem: v.filesystem }]));
+  return { ...p, args, threadConfig: { ...p.threadConfig, permissions } };
+}
+
 // ---------------------------------------------------------------- A and B: the profile per platform
 describe("S-WIN2b: the profile per platform", () => {
   const fixture = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile090Darwin.json"), "utf8"));
@@ -126,7 +134,7 @@ describe("S-WIN2b: the profile per platform", () => {
   const SEVEN = ["*\\**\\.git", "*\\**\\.git\\**", "*\\**\\.claude", "*\\**\\.claude\\**", "*\\**\\.codex", "*\\**\\.codex\\**", "*\\**\\.mcp.json"];
 
   itNoWin("darwin is byte for byte what 0.9.0 sent: the same -c arguments, filesystem table and thread config, with the seven nested patterns and no Windows or nested field", () => {
-    const p = codexCodeProfile(fixture.input);
+    const p = noNet(codexCodeProfile(fixture.input));
     expect(p.refused).toBeUndefined();
     expect(p.args).toEqual(fixture.args);
     expect(p.args.join("\u0000")).toBe(fixture.args.join("\u0000"));
@@ -140,7 +148,7 @@ describe("S-WIN2b: the profile per platform", () => {
     expect(p.args.join(" ")).not.toContain("windows.sandbox");
   });
   itNoWin("darwin ignores a list of nested names (it keeps its patterns)", () => {
-    const p = codexCodeProfile({ ...fixture.input, nestedTools: ["a/.git", "b/.claude"] });
+    const p = noNet(codexCodeProfile({ ...fixture.input, nestedTools: ["a/.git", "b/.claude"] }));
     expect(p.args).toEqual(fixture.args);
   });
 
@@ -538,7 +546,7 @@ describe("S-WIN2c 1: a file in the folder with a name outside it is a shared fil
 
   itNoWin("the profile gives every shared name an exact read entry on darwin (the 0.9.0 bytes stay without them; the fixture holds posix paths)", () => {
     const fixture = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile090Darwin.json"), "utf8"));
-    const none = codexCodeProfile({ ...fixture.input, sharedFiles: [] });
+    const none = noNet(codexCodeProfile({ ...fixture.input, sharedFiles: [] }));
     expect(JSON.stringify(none.filesystem)).toBe(JSON.stringify(fixture.filesystem));
     expect(none.args).toEqual(fixture.args);
     const p = codexCodeProfile({ ...fixture.input, sharedFiles: ["lnk/f1.txt", "n2.txt"] });
@@ -1863,12 +1871,12 @@ describe("S-WIN2d-7a", () => {
   // The Linux and darwin profiles are built from posix folders (a Windows host's own behaviour is the probe run's); the win32 one too (credentialPlaces joins with the HOST's path.join, so a Windows host spells it with backslashes only: pre-existing, and the change is gated on linux).
   itNoWin("A3: the darwin profile is byte for byte what the pin (4b08bb1e) made for the same input", () => {
     const snap = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile0901PinMacWin.json"), "utf8"));
-    expect(JSON.stringify(codexCodeProfile(snap.darwin.input))).toBe(JSON.stringify(snap.darwin.profile));
+    expect(JSON.stringify(noNet(codexCodeProfile(snap.darwin.input)))).toBe(JSON.stringify(snap.darwin.profile));
     expect(codexExtraDeny("darwin")).not.toContain(".gilb-connector"); // only linux got new names
   });
   itNoWin("A3: the win32 profile is byte for byte what the pin (4b08bb1e) made for the same input", () => {
     const snap = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile0901PinMacWin.json"), "utf8"));
-    expect(JSON.stringify(codexCodeProfile(snap.win32.input))).toBe(JSON.stringify(snap.win32.profile));
+    expect(JSON.stringify(noNet(codexCodeProfile(snap.win32.input)))).toBe(JSON.stringify(snap.win32.profile));
     expect(codexExtraDeny("win32")).not.toContain(".claude-*");
   });
 

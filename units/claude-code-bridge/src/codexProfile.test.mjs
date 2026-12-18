@@ -151,8 +151,8 @@ describe("SEC2 A: codexCodeProfile (pure)", () => {
   it("the thread config and the -c arguments say the same thing under one name", () => {
     const { home, folder } = mk();
     const p = codexCodeProfile(input({ home, folder }));
-    expect(p.threadConfig).toEqual({ default_permissions: p.name, permissions: { [p.name]: { filesystem: p.filesystem } }, projects: { [folder]: { trust_level: "untrusted" }, [home]: { trust_level: "untrusted" } }, ...(WIN ? { windows: { sandbox: "elevated" } } : {}) });
-    expect(p.args).toEqual(["-c", `default_permissions="${p.name}"`, "-c", `permissions.${p.name}.filesystem=${codexTomlValue(p.filesystem)}`, "-c", `projects=${codexTomlValue(p.threadConfig.projects)}`, ...(WIN ? ["-c", "windows.sandbox=\"elevated\""] : [])]);
+    expect(p.threadConfig).toEqual({ default_permissions: p.name, permissions: { [p.name]: { filesystem: p.filesystem, network: { enabled: true } } }, projects: { [folder]: { trust_level: "untrusted" }, [home]: { trust_level: "untrusted" } }, ...(WIN ? { windows: { sandbox: "elevated" } } : {}) });
+    expect(p.args).toEqual(["-c", `default_permissions="${p.name}"`, "-c", `permissions.${p.name}.filesystem=${codexTomlValue(p.filesystem)}`, "-c", `permissions.${p.name}.network=${codexTomlValue({ enabled: true })}`, "-c", `projects=${codexTomlValue(p.threadConfig.projects)}`, ...(WIN ? ["-c", "windows.sandbox=\"elevated\""] : [])]);
     expect(p.args[3]).toContain('":root"="read"');
     expect(p.args[3]).toContain('":project_roots"={".."="write"}'.replace('".."', '"."'));
     expect(p.args[3]).toContain(`${JSON.stringify(path.join(home, ".ssh"))}="none"`);
@@ -287,7 +287,10 @@ describe("SEC2 A: a Codex code turn and its coder helper start under the profile
     expect(boot.argv[at - 1]).toBe("-c");
     expect(boot.argv[at + 1]).toBe("-c");
     expect(boot.argv[at + 2]).toBe(`permissions.${name}.filesystem=${codexTomlValue(filesystem)}`);
-    expect(boot.argv[at + 4]).toBe(`projects=${codexTomlValue(p.config.projects)}`);
+    expect(boot.argv[at + 3]).toBe("-c");
+    expect(boot.argv[at + 4]).toBe(`permissions.${name}.network=${codexTomlValue({ enabled: true })}`);
+    expect(p.config.permissions[name].network).toEqual({ enabled: true });
+    expect(boot.argv[at + 6]).toBe(`projects=${codexTomlValue(p.config.projects)}`);
     expect(rows().find((x) => x.event === "thread-reply").profile).toEqual({ id: name, extends: null });
     expect(rpcs("turn/start")).toHaveLength(1);
   });
@@ -457,7 +460,8 @@ describe("SEC2 B: the folder's own Codex settings do not run", () => {
 describe("SEC2 C: thread/settings/updated", () => {
   const loosening = [
     ["sandboxPolicy dangerFullAccess", { sandboxPolicy: { type: "dangerFullAccess" } }],
-    ["sandboxPolicy with the network on", { sandboxPolicy: { type: "workspaceWrite", writableRoots: [], networkAccess: true, excludeTmpdirEnvVar: true, excludeSlashTmp: true } }],
+    ["sandboxPolicy with an extra writable root", { sandboxPolicy: { type: "workspaceWrite", writableRoots: ["/x"], networkAccess: true, excludeTmpdirEnvVar: true, excludeSlashTmp: true } }],
+    ["sandboxPolicy with the network no longer as the start reply said (code turns start with it on)", { sandboxPolicy: { type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true } }],
     ["approvalPolicy never", { approvalPolicy: "never" }],
     ["reviewer auto_review", { approvalsReviewer: "auto_review" }],
     ["cwd /", { cwd: "/" }],
@@ -655,7 +659,7 @@ describe("SEC3 M1: every folder from the chosen one up to the repository root is
     expect(p.refused).toBeUndefined();
     expect(p.args.join(" ").length).toBeLessThan(WIN ? 25000 : 61000);
     expect(Object.keys(p.threadConfig.projects).length).toBeGreaterThan(20);
-    expect(p.args[5]).toContain(JSON.stringify(real(home)).slice(1, -1));
+    expect(p.args[7]).toContain(JSON.stringify(real(home)).slice(1, -1));
   });
 
   it.skipIf(WIN)("the bridge sends the folders in between (a repo at the top, the folder two levels down)", async () => {

@@ -259,6 +259,7 @@ describe("VER1 C: the self-test against the stand-in", () => {
     expect(sandboxBoots()).toHaveLength(1);
     const sb = sandboxBoots()[0].argv;
     expect(sb.indexOf("sandbox")).toBeGreaterThan(sb.findIndex((a) => a.startsWith("permissions.")));
+    expect(sb.some((a) => /^permissions\.[^.]+\.network=\{"enabled"=true\}$/.test(a))).toBe(true); // the enforcement step runs under the same network-on profile a code turn has
     // The private folder is gone, every child is gone.
     expect(fs.readdirSync(path.join(dir, "selftmp"))).toEqual([]);
     expect(st().filter((x) => x.event === "boot").every((x) => !alive(x.pid))).toBe(true);

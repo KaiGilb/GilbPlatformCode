@@ -8172,7 +8172,7 @@ export function codexReplyStats(usage) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.10.1";
+export const BRIDGE_BUILD = "0.10.2";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -17632,10 +17632,14 @@ export const CODEX_CODE_FLAGS = (() => {
 })();
 /**
  * Sent in the thread config of a Codex code turn and of its coder helper, on top of `sandbox: "workspace-write"`.
+ * `network_access: true` (Kai, 2026-12-18: "the codex and all model must have access to the internet"): a code turn can clone a repository and run `npm install`, as a Claude code turn can.
+ * The key is `SandboxWorkspaceWrite.network_access` of Codex's config (default false; present in the 0.175.0 config schema, `codex app-server generate-json-schema`); the thread reply reports it as `networkAccess`.
  * P6 (measured on Codex 0.174.0): without it a code turn may write to $TMPDIR and /tmp with no question (reported excludeTmpdirEnvVar:false, excludeSlashTmp:false);
  * with it Codex reports both true and a tmp write becomes an ask, which the bridge declines. The reply is checked by {@link codexCodeSandboxOk}.
  */
-export const CODEX_CODE_SANDBOX_CONFIG = { sandbox_workspace_write: { exclude_tmpdir_env_var: true, exclude_slash_tmp: true } };
+/** The `network` table of a code turn's permission profile: the network on (Kai, 2026-12-18). With a profile active Codex reads the network from it, not from `sandbox_workspace_write.network_access`. */
+export const CODEX_CODE_NETWORK = { enabled: true };
+export const CODEX_CODE_SANDBOX_CONFIG = { sandbox_workspace_write: { exclude_tmpdir_env_var: true, exclude_slash_tmp: true, network_access: true } };
 export const CODEX_CHAT_OVERRIDES = [
     "-c", `chatgpt_base_url=${CODEX_CHATGPT_BASE_URL}`,
     "-c", `openai_base_url=${CODEX_OPENAI_BASE_URL}`,
@@ -17902,12 +17906,12 @@ export function codexReviewerOk(thread) {
     return thread.approvalsReviewer === CODEX_APPROVALS_REVIEWER;
 }
 /**
- * True only when Codex reported the bound a code turn was asked for: workspace-write, $TMPDIR and /tmp excluded, no extra writable root, no network.
- * Strict: a field the reply does not carry is NOT ok (P6: Codex 0.174.0 reports all five).
+ * True only when Codex reported the bound a code turn was asked for: workspace-write, $TMPDIR and /tmp excluded, no extra writable root, and the network ON (Kai, 2026-12-18; before that it had to be off).
+ * Strict: a field the reply does not carry is NOT ok, and `networkAccess` must be exactly true (P6: Codex 0.174.0 reports all five).
  */
 export function codexCodeSandboxOk(thread) {
     return thread.sandboxType === "workspaceWrite" && thread.excludeTmpdirEnvVar === true && thread.excludeSlashTmp === true
-        && Array.isArray(thread.writableRoots) && thread.writableRoots.length === 0 && thread.networkAccess === false;
+        && Array.isArray(thread.writableRoots) && thread.writableRoots.length === 0 && thread.networkAccess === true;
 }
 // ---- SEC2 (F2, F3, F8, F4): what a Codex code turn may read, the never-trusted folder, notices that loosen a turn, the person's saved rules ----
 /**
@@ -18288,7 +18292,7 @@ export function codexCodeProfile(i) {
     // F3, SEC3 M1: the folder, every folder above it up to the repository root (or the home folder), and the repository are never trusted. On the command line as an inline table (measured on 0.174.0: a dotted `projects."<root>".trust_level` there does NOT bind), and in the thread config, the same.
     const projects = Object.fromEntries(codexTrustPaths(i.folder, homes).map((p) => [p, { trust_level: "untrusted" }]));
     // S-WIN2b: the elevated Windows sandbox, in both carriers (`-c` and the thread config). Never `unelevated` (it cannot enforce deny-read entries and refuses to run, WIN1 row B); nowhere off Windows.
-    const argsFor = (table) => ["-c", `default_permissions=${JSON.stringify(i.name)}`, "-c", `permissions.${i.name}.filesystem=${codexTomlValue(table)}`, "-c", `projects=${codexTomlValue(projects)}`, ...(win ? ["-c", "windows.sandbox=\"elevated\""] : [])];
+    const argsFor = (table) => ["-c", `default_permissions=${JSON.stringify(i.name)}`, "-c", `permissions.${i.name}.filesystem=${codexTomlValue(table)}`, "-c", `permissions.${i.name}.network=${codexTomlValue(CODEX_CODE_NETWORK)}`, "-c", `projects=${codexTomlValue(projects)}`, ...(win ? ["-c", "windows.sandbox=\"elevated\""] : [])];
     const argsMax = win ? CODEX_PROFILE_ARGS_MAX_WIN : CODEX_PROFILE_ARGS_MAX_POSIX;
     let args = argsFor(fsTable);
     let nestedThreadOnly = false;
@@ -18302,7 +18306,7 @@ export function codexCodeProfile(i) {
     }
     return {
         name: i.name, filesystem: fsTable,
-        threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable } }, projects, ...(win ? { windows: { sandbox: "elevated" } } : {}) },
+        threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable, network: { ...CODEX_CODE_NETWORK } } }, projects, ...(win ? { windows: { sandbox: "elevated" } } : {}) },
         args, denied, unconverted, leftOut, ...(exactNested ? { nested: rels.length - sharedRels.length, nestedThreadOnly } : {}), ...(sharedRels.length > 0 ? { shared: sharedRels.length, nestedThreadOnly } : {}),
     };
 }
@@ -25489,7 +25493,7 @@ export function createBridge(opts = {}) {
                                 return;
                             }
                             if (thread.approvalPolicy !== (codeTurn ? "on-request" : "never") || thread.sandboxType !== (codeTurn ? "workspaceWrite" : "readOnly") || (codeTurn && (!codexCodeSandboxOk(thread) || !profile || "refused" in profile || !codexProfileActive(thread, profile.name)))) {
-                                log(`codex did not start with only this chat's tools (approvalPolicy ${String(thread.approvalPolicy)}, sandbox ${String(thread.sandboxType)}${codeTurn ? `, profile ${profile && !("refused" in profile) && codexProfileActive(thread, profile.name) ? "active" : "not active"}, excludeTmpdirEnvVar ${String(thread.excludeTmpdirEnvVar)}, excludeSlashTmp ${String(thread.excludeSlashTmp)}, writableRoots ${Array.isArray(thread.writableRoots) ? thread.writableRoots.length : "missing"}, networkAccess ${String(thread.networkAccess)}` : ""})`);
+                                log(`codex did not start with only this chat's tools (approvalPolicy ${String(thread.approvalPolicy)}, sandbox ${String(thread.sandboxType)}${codeTurn ? `, profile ${profile && !("refused" in profile) && codexProfileActive(thread, profile.name) ? "active" : "not active"}, excludeTmpdirEnvVar ${String(thread.excludeTmpdirEnvVar)}, excludeSlashTmp ${String(thread.excludeSlashTmp)}, writableRoots ${Array.isArray(thread.writableRoots) ? thread.writableRoots.length : "missing"}, networkAccess ${String(thread.networkAccess)} (a code turn needs true)` : ""})`);
                                 finish({ error: CODEX_LIMITS_MSG, sessionId: threadId, model, bridgeRefused: true });
                                 stop();
                                 return;
