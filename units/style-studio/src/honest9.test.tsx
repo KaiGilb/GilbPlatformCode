@@ -1,6 +1,6 @@
 // ControlHonest batch 9: faults 21, 22, 79 and 108 of the style studio. Each test reads the words and the colours on screen.
-import { afterEach, describe, expect, it } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { paletteFromSeed } from "@kaigilb/gilbplatformcode-style-runtime";
 import { StyleStudio } from "./studio/index";
 import { studioSections } from "./studio/index";
@@ -59,6 +59,53 @@ describe("fault 21: a Harmony asks before it replaces colours the person chose",
   });
 });
 
+describe("fault 21b: the hex box and the colour picker ask once, too", () => {
+  const group = () => screen.queryByRole("group", { name: "Replace your colours?" });
+  const hex = () => screen.getByLabelText("Hex colour") as HTMLInputElement;
+  const open = () => {
+    render(<StyleStudio initial={validSheet()} />);
+    fireEvent.click(tab("One colour"));
+  };
+  it("a typed colour waits for the question, and Keep gives the old value back in the box", () => {
+    open();
+    const before = accent();
+    const old = hex().value;
+    fireEvent.change(hex(), { target: { value: "#e11d48" } });
+    expect(accent()).toBe(before);
+    expect(group()!.textContent).toContain("Palettes");
+    fireEvent.click(screen.getByRole("button", { name: "Keep my colours" }));
+    expect(accent()).toBe(before);
+    expect(hex().value).toBe(old);
+    expect((screen.getByLabelText("Pick a colour") as HTMLInputElement).value).toBe(old);
+    expect(group()).toBeNull();
+  });
+  it("the colour picker asks the same question", () => {
+    open();
+    const before = accent();
+    fireEvent.change(screen.getByLabelText("Pick a colour"), { target: { value: "#2244aa" } });
+    expect(accent()).toBe(before);
+    expect(group()).not.toBeNull();
+  });
+  it("Replace builds the colours from the latest colour, and then nothing asks again while the person drags or types", () => {
+    open();
+    fireEvent.change(hex(), { target: { value: "#e11d48" } });
+    fireEvent.change(screen.getByLabelText("Pick a colour"), { target: { value: "#2244aa" } });
+    fireEvent.click(screen.getByRole("button", { name: "Replace my colours" }));
+    expect(preview().style.getPropertyValue("--accent")).toBe(paletteFromSeed("#2244aa", { mode: "light", harmony: "analogous" }).accent);
+    fireEvent.change(screen.getByLabelText("Pick a colour"), { target: { value: "#118844" } });
+    fireEvent.change(hex(), { target: { value: "#aa1188" } });
+    expect(group()).toBeNull();
+    expect(preview().style.getPropertyValue("--accent")).toBe(paletteFromSeed("#aa1188", { mode: "light", harmony: "analogous" }).accent);
+    fireEvent.click(screen.getByRole("radio", { name: "triadic" }));
+    expect(group()).toBeNull();
+  });
+  it("a half typed colour asks nothing", () => {
+    open();
+    fireEvent.change(hex(), { target: { value: "#e11" } });
+    expect(group()).toBeNull();
+  });
+});
+
 async function readSite(fonts: string[]) {
   render(<StyleStudio extractFromUrl={async () => ({ colors: ["#0b6e4f", "#e4572e", "#f7f3e8"], fonts })} />);
   fireEvent.click(tab("From website"));
@@ -102,5 +149,55 @@ describe("fault 108: one name for the last section in both studios", () => {
     expect(screen.getAllByRole("tab").map((t) => t.textContent).at(-1)).toBe("Check & export");
     expect(studioSections({ includeWada: true, website: true }).at(-1)!.label).toBe("Check & export");
     expect(screen.queryByRole("tab", { name: "Save & export" })).toBeNull();
+  });
+});
+
+describe("the studio's own Copy of the sheet address", () => {
+  const IDS = { sheet: { id: "https://h.test/base/e/sheet1", etag: '"1"' }, palette: { id: "https://h.test/base/e/p1", etag: '"1"' }, brandKit: { id: "https://h.test/base/e/b1", etag: '"1"' } };
+  const vault = { vaultBase: "https://h.test/base", vaultId: "v", publicGrantee: "https://h.test/base/t/G", auth: async () => ({}) };
+  const copyBtn = () => screen.getByTestId("gs-sheet-url").querySelector("button")!;
+  const clipboard = (writeText: ((t: string) => Promise<void>) | undefined) =>
+    Object.defineProperty(navigator, "clipboard", { value: writeText ? { writeText } : undefined, configurable: true });
+  const open = () => {
+    render(<StyleStudio vault={vault} savedIds={IDS as never} />);
+    fireEvent.click(tab("Check & export"));
+  };
+  afterEach(() => vi.useRealTimers());
+
+  it("says Copied only after the computer took it, and goes back to Copy after 2 seconds", async () => {
+    vi.useFakeTimers();
+    let done!: () => void;
+    const writeText = vi.fn(() => new Promise<void>((r) => (done = r)));
+    clipboard(writeText);
+    open();
+    fireEvent.click(copyBtn());
+    expect(writeText).toHaveBeenCalledWith(IDS.sheet.id);
+    expect(copyBtn().textContent).toBe("Copy");
+    await act(async () => done());
+    expect(copyBtn().textContent).toBe("Copied");
+    await act(async () => void vi.advanceTimersByTime(2100));
+    expect(copyBtn().textContent).toBe("Copy");
+  });
+  it("says in a few words when the copy is refused, and stays Copy", async () => {
+    clipboard(() => Promise.reject(new Error("denied")));
+    open();
+    await act(async () => void fireEvent.click(copyBtn()));
+    expect(copyBtn().textContent).toBe("Copy");
+    expect(screen.getByTestId("gs-sheet-url").textContent).toContain("Not copied. Select the text and copy it yourself.");
+  });
+  it("says the same when there is no clipboard", async () => {
+    clipboard(undefined);
+    open();
+    await act(async () => void fireEvent.click(copyBtn()));
+    expect(screen.getByTestId("gs-sheet-url").textContent).toContain("Not copied. Select the text and copy it yourself.");
+  });
+  it("a later good copy clears the line", async () => {
+    clipboard(() => Promise.reject(new Error("denied")));
+    open();
+    await act(async () => void fireEvent.click(copyBtn()));
+    clipboard(() => Promise.resolve());
+    await act(async () => void fireEvent.click(copyBtn()));
+    expect(screen.getByTestId("gs-sheet-url").textContent).not.toContain("Not copied");
+    expect(copyBtn().textContent).toBe("Copied");
   });
 });

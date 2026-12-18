@@ -195,8 +195,8 @@ export function SeedTab({ ctx }: { ctx: TabCtx }) {
   const [seed, setSeed] = useState(initial);
   const [text, setText] = useState(initial);
   const [bad, setBad] = useState(false);
-  /** The Harmony the person pressed while colours they chose elsewhere are in place: waits for Replace or Keep. */
-  const [asking, setAsking] = useState<Harmony | null>(null);
+  /** The colour and Harmony the person asked for while colours they chose elsewhere are in place: waits for Replace or Keep. */
+  const [asking, setAsking] = useState<{ seed: string; harmony: Harmony } | null>(null);
   const chosenUnder = SOURCE_TAB[sheet.paletteSource?.kind ?? "seed"];
 
   const run = (s: string, h: Harmony) => {
@@ -210,20 +210,29 @@ export function SeedTab({ ctx }: { ctx: TabCtx }) {
     setText(v);
     if (HEX_RE.test(v) && isSafeColor(v) && parseColor(v)) {
       setBad(false);
-      setSeed(v.toLowerCase());
-      run(v.toLowerCase(), harmony);
+      const hex = v.toLowerCase();
+      if (chosenUnder) return setAsking({ seed: hex, harmony: asking?.harmony ?? harmony });
+      setSeed(hex);
+      run(hex, harmony);
     } else setBad(true);
   };
   const pickHarmony = (h: Harmony) => {
-    if (chosenUnder && !bad) return setAsking(h);
+    if (chosenUnder && !bad) return setAsking({ seed: asking?.seed ?? seed, harmony: h });
     setHarmony(h);
     if (!bad) run(seed, h);
   };
   const replaceColours = () => {
     if (!asking) return;
-    setHarmony(asking);
-    run(seed, asking);
+    setSeed(asking.seed);
+    setText(asking.seed);
+    setHarmony(asking.harmony);
+    run(asking.seed, asking.harmony);
     setAsking(null);
+  };
+  const keepColours = () => {
+    setAsking(null);
+    setText(seed);
+    setBad(false);
   };
   return (
     <>
@@ -247,7 +256,7 @@ export function SeedTab({ ctx }: { ctx: TabCtx }) {
         <div role="group" aria-label="Replace your colours?" className="gs-inline">
           <span className="gs-note">The colours you chose under {chosenUnder} will be replaced by colours made from this one colour.</span>
           <button type="button" className={`${BTN} gs-primary`} onClick={replaceColours}>Replace my colours</button>
-          <button type="button" className={BTN} onClick={() => setAsking(null)}>Keep my colours</button>
+          <button type="button" className={BTN} onClick={keepColours}>Keep my colours</button>
         </div>
       ) : null}
       <p className="gs-note">Paper, ink, status colours and the on-accent colour are made to pass contrast automatically.</p>
@@ -862,14 +871,20 @@ export function SaveTab({ ctx, showSave = true }: { ctx: TabCtx; showSave?: bool
     if (apply(r.value)) setImportOk(true);
   };
 
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"idle" | "copied" | "refused">("idle");
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => void (copyTimer.current && clearTimeout(copyTimer.current)), []);
   const sheetUrl = ids?.sheet.id;
+  /** Copied only when the computer took the text, back to Copy after 2 seconds; a refusal says so beside the button. */
   const copy = async () => {
+    if (copyTimer.current) clearTimeout(copyTimer.current);
     try {
+      if (!navigator.clipboard?.writeText) throw new Error("no clipboard");
       await navigator.clipboard.writeText(sheetUrl ?? "");
-      setCopied(true);
+      setCopied("copied");
+      copyTimer.current = setTimeout(() => setCopied("idle"), 2000);
     } catch {
-      setCopied(false);
+      setCopied("refused");
     }
   };
 
@@ -929,7 +944,8 @@ export function SaveTab({ ctx, showSave = true }: { ctx: TabCtx; showSave?: bool
       {vault && sheetUrl ? (
         <div className="gs-inline" data-testid="gs-sheet-url">
           <span>Your app reads its style from: <code>{sheetUrl}</code></span>
-          <button type="button" className={BTN} onClick={copy}>{copied ? "Copied" : "Copy"}</button>
+          <button type="button" className={BTN} onClick={() => void copy()}>{copied === "copied" ? "Copied" : "Copy"}</button>
+          {copied === "refused" ? <span className="gs-error" role="status">Not copied. Select the text and copy it yourself.</span> : null}
         </div>
       ) : null}
       {showSave && !allPass ? <p className="gs-error">Save is off until every contrast check passes.</p> : null}

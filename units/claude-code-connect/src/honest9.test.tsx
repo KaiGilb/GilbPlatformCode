@@ -44,12 +44,17 @@ describe("fault 27: Copy", () => {
     ui();
     await act(async () => void fireEvent.click(copyButton()));
     expect(copyButton().textContent).toBe("Copy");
+    expect(screen.getByText("Not copied. Select the text and copy it yourself.")).toBeTruthy();
+    clipboard(() => Promise.resolve());
+    await act(async () => void fireEvent.click(copyButton()));
+    expect(screen.queryByText(/Not copied/)).toBeNull();
   });
   it("stays Copy when there is no clipboard at all", async () => {
     clipboard(undefined);
     ui();
     await act(async () => void fireEvent.click(copyButton()));
     expect(copyButton().textContent).toBe("Copy");
+    expect(screen.getByText("Not copied. Select the text and copy it yourself.")).toBeTruthy();
   });
   it("each box has its own Copied", async () => {
     clipboard(() => Promise.resolve());

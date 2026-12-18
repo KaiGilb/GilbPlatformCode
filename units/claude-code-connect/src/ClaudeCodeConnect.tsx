@@ -195,19 +195,12 @@ export interface ClaudeCodeConnectProps {
   engine?: "claude" | "codex";
 }
 
-/**
- * The Connect > Claude Code flow, in two steps, ready to drop in under your own provider chooser:
- *   1. instructions: the one-off command and the always-on command, each with Copy;
- *   2. the code box: it looks for the bridge on this computer, then trades the typed code for the secret.
- * Rendering it IS choosing Claude Code, so mount it when the person picks that provider and unmount it on Cancel.
- * Pass `engine: "codex"` for the Codex setup. Claude's screens stay as they are.
- */
 /** Seconds the button says Copied for. */
 const COPIED_FOR_MS = 2000;
 
-/** Copy for one command. It says Copied only when the computer took the text, and goes back to Copy after a moment. */
+/** Copy for one command. It says Copied only when the computer took the text, and goes back to Copy after a moment. When the computer refuses, a line beside the button says so. */
 function CopyButton({ Button, text, testId, label }: { Button: ComponentType<ClaudeCodeButtonProps>; text: string; testId?: string; label?: string }): ReactElement {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"idle" | "copied" | "refused">("idle");
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const alive = useRef(true);
   useEffect(() => {
@@ -218,24 +211,41 @@ function CopyButton({ Button, text, testId, label }: { Button: ComponentType<Cla
     };
   }, []);
   const copy = async () => {
+    if (timer.current) clearTimeout(timer.current);
+    let taken = false;
     try {
-      if (!navigator.clipboard?.writeText) return;
-      await navigator.clipboard.writeText(text);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        taken = true;
+      }
     } catch {
-      return;
+      taken = false;
     }
     if (!alive.current) return;
-    setCopied(true);
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => setCopied(false), COPIED_FOR_MS);
+    setCopied(taken ? "copied" : "refused");
+    if (taken) timer.current = setTimeout(() => setCopied("idle"), COPIED_FOR_MS);
   };
   return (
-    <Button type="button" variant="ghost" onClick={() => void copy()} data-testid={testId} aria-label={label}>
-      {copied ? "Copied" : "Copy"}
-    </Button>
+    <>
+      <Button type="button" variant="ghost" onClick={() => void copy()} data-testid={testId} aria-label={label}>
+        {copied === "copied" ? "Copied" : "Copy"}
+      </Button>
+      {copied === "refused" ? (
+        <span className="gcc-text" role="status">
+          Not copied. Select the text and copy it yourself.
+        </span>
+      ) : null}
+    </>
   );
 }
 
+/**
+ * The Connect > Claude Code flow, in two steps, ready to drop in under your own provider chooser:
+ *   1. instructions: the one-off command and the always-on command, each with Copy;
+ *   2. the code box: it looks for the bridge on this computer, then trades the typed code for the secret.
+ * Rendering it IS choosing Claude Code, so mount it when the person picks that provider and unmount it on Cancel.
+ * Pass `engine: "codex"` for the Codex setup. Claude's screens stay as they are.
+ */
 export function ClaudeCodeConnect({ client, commands, onConnected, onError, supportEmail, supportedBrowsers = SUPPORTED_BROWSERS, notYetBrowsers = NOT_YET_BROWSERS, Button = DefaultButton, relayBrowser, braveBrowser, engine = "claude" }: ClaudeCodeConnectProps): ReactElement | null {
   const isRelay = relayBrowser ?? detectRelayBrowser();
   const isBrave = braveBrowser ?? isBraveBrowser();
