@@ -132,7 +132,7 @@ export function rewriteFile(file, text, o) {
     return swap(t, 'vaultNameSuffix: "starter"', `vaultNameSuffix: ${JSON.stringify(o.suffix)}`, file);
   }
   if (file === "index.html") return swap(text, "<title>Starter</title>", `<title>${o.name.replace(/&/g, "&amp;")}</title>`, file);
-  if (file === "vite.config.ts" && o.port !== null) {
+  if (file === "vite.config.mjs" && o.port !== null) {
     let t = swap(text, "// Port 5262 is this app's allocation in the dev-port map (Rule_Code_dev-ports, RuleDevportPinConfig). A new app draws its own.", `// Port ${o.port} is this app's own dev port.`, file);
     t = swap(t, 'server: { port: 5262, strictPort: true, host: "localhost" }', `server: { port: ${o.port}, strictPort: true, host: "localhost" }`, file);
     return swap(t, 'preview: { port: 5262, strictPort: true, host: "localhost" }', `preview: { port: ${o.port}, strictPort: true, host: "localhost" }`, file);
@@ -148,7 +148,7 @@ export function rewriteFile(file, text, o) {
     const from = t.indexOf(TAKE_START);
     const to = t.indexOf(TAKE_END);
     if (from < 0 || to < from || t.indexOf(TAKE_START, from + 1) >= 0) throw new TakeError(`take: expected one block between the two take marks in ${file}. The starter changed; this script must change with it.`);
-    return `${t.slice(0, from)}## Where this app came from\n\nIt was taken from the starter app of the GilbPlatformCode library (\`apps/starter-app\`) with \`scripts/take.mjs\`. Its units are installed as copies from that library clone: the \`file:\` lines in \`package.json\` say where it is. Keep the clone there, or change those lines.\n${o.port === null ? `\nIt still has the starter's own dev port, 5262. Give it a free port of its own in \`vite.config.ts\` (never 5197, 5251, 5173 or 8787) before you run it beside another app.\n` : ""}${t.slice(to + TAKE_END.length + 1)}`;
+    return `${t.slice(0, from)}## Where this app came from\n\nIt was taken from the starter app of the GilbPlatformCode library (\`apps/starter-app\`) with \`scripts/take.mjs\`. Its units are installed as copies from that library clone: the \`file:\` lines in \`package.json\` say where it is. Keep the clone there, or change those lines.\n${o.port === null ? `\nIt still has the starter's own dev port, 5262. Give it a free port of its own in \`vite.config.mjs\` (never 5197, 5251, 5173 or 8787) before you run it beside another app.\n` : ""}${t.slice(to + TAKE_END.length + 1)}`;
   }
   return text;
 }
@@ -164,7 +164,7 @@ function filesOf(dir, base = dir) {
   return out;
 }
 
-const REWRITTEN = new Set(["package.json", "src/settings.ts", "index.html", "vite.config.ts", "scripts/browser-proof.mjs", "README.md"]);
+const REWRITTEN = new Set(["package.json", "src/settings.ts", "index.html", "vite.config.mjs", "scripts/browser-proof.mjs", "README.md"]);
 
 /**
  * Copies the starter to `target` and renames it.
@@ -227,7 +227,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(pr
     const done = take(args.target, args.options);
     console.log(`Took the starter as "${done.options.name}" (${done.options.id}) into ${done.target}: ${done.files.length} files.`);
     console.log(`Its units are installed from ${done.unitsPath} (this library). Keep the library where it is, or change those paths in package.json.`);
-    if (done.options.port === null) console.log("The dev port is still the starter's, 5262. Give the app its own in vite.config.ts before you run it beside another app.");
+    if (done.options.port === null) console.log("The dev port is still the starter's, 5262. Give the app its own in vite.config.mjs before you run it beside another app.");
     console.log("Next, in the new folder: npm install, then npm test, then npm run dev:fake. The README says the rest.");
   } catch (e) {
     if (!(e instanceof TakeError)) throw e;
