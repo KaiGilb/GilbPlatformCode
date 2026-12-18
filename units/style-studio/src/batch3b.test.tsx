@@ -162,7 +162,7 @@ describe("website fonts", () => {
     fireEvent.click(tab("From website"));
     fireEvent.change(screen.getByLabelText("Website address"), { target: { value: "https://site.test" } });
     fireEvent.click(screen.getByRole("button", { name: "Read styles" }));
-    expect(await screen.findByRole("button", { name: "Use Source Serif 4 (same kind as Times New Roman)" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Use Source Serif 4 instead of Times New Roman" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Use Inter" }));
     await waitFor(() => expect(preview().style.getPropertyValue("--sans")).toMatch(/^"Inter"/));
   });

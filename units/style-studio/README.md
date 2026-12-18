@@ -17,7 +17,7 @@ A developer tool. Not loaded by the app at runtime; the app takes style-runtime.
 - `saveStyle`, which writes the sheet into the app's resource vault as three typed records (palette, brand kit, style sheet) and makes them public-read, so the app can load its style at start without signing in.
 - `ThemeToggle` (a light/dark button; it now lives in `style-runtime/react` and is re-exported here), `ActionRow` (a Mac-order button row with spec objects; `ActionRowSlots` is `style-runtime/react`'s slot-based row, which an app should use), the palette catalogues, and, re-exported from `style-runtime` (where they live, so an app that only applies its style never takes the Studio), the vault reader `loadStyleFromVault`, `makeVaultFetchRemote` and `recordsToSheet`.
 
-On From website, "Use these" sets the colours, the radius and the fonts the site uses (Headings, Body, Code; the first bundled font of the same kind when the site's is not bundled), once "I have the right to use this brand" is ticked. The Fonts tab slots read Headings, Body, Code. (0.4.3)
+On From website, "Use these" sets the colours, the radius and the fonts the site uses (Headings, Body, Code; when the site's font is not bundled, the first bundled font of the kind guessed from its name), once "I have the right to use this brand" is ticked. The Fonts tab slots read Headings, Body, Code. (0.4.3)
 
 Check & export judges the accent used as text (links, outline buttons, active tabs) at 4.5:1 on paper, and on surface when it differs, in light and dark. When it fails, one line names the ratio ("Accent as text: 3.0:1, needs 4.5:1") and the button "Make it readable" moves only the accent, as little as needed, through the normal apply path. It is advisory: Save is not switched off by it. (0.4.4)
 

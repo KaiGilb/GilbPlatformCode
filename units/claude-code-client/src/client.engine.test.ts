@@ -360,7 +360,7 @@ describe("sendTurn engines", () => {
 
     test("S2: Codex + code + each-write throws the page's sentence (it names GilbApp's own controls; the bridge's own reply is older) before any request", async () => {
       // Spec: Chat.CodexConnect step 3d — PARITY-GAP-EACHWRITE.
-      const sentence = "Codex cannot ask before each change yet: an approved Codex command would run outside your folder. Turn off Ask before each write in the ⋯ menu, or choose Claude Code as Engine.";
+      const sentence = "Codex cannot ask before each change yet: an approved Codex command would run outside your folder. Turn off Ask before each write in the ⋯ menu, or choose Claude Code under Engine.";
       expect(CODEX_NO_EACH_WRITE).toBe(sentence);
       await expect(client.sendTurn([{ role: "user", content: "hi" }], { thread: "t", engine: "codex", mode: "code", approval: "each-write" } as never)).rejects.toMatchObject({ status: 400, message: sentence });
       expect(calls).toEqual([]);

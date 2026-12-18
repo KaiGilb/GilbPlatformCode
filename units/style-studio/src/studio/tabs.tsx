@@ -254,7 +254,7 @@ export function SeedTab({ ctx }: { ctx: TabCtx }) {
       </fieldset>
       {asking && chosenUnder ? (
         <div role="group" aria-label="Replace your colours?" className="gs-inline">
-          <span className="gs-note">The colours you chose under {chosenUnder} will be replaced by colours made from this one colour.</span>
+          <span className="gs-note">This replaces the colours you chose under {chosenUnder} with colours made from this one colour. To get them back, choose them again under {chosenUnder}.</span>
           <button type="button" className={`${BTN} gs-primary`} onClick={replaceColours}>Replace my colours</button>
           <button type="button" className={BTN} onClick={keepColours}>Keep my colours</button>
         </div>
@@ -388,7 +388,7 @@ const ROLE_LABEL: Record<FontRole, string> = { serif: "Headings", sans: "Body", 
 const ROLE_ORDER: FontRole[] = ["serif", "sans", "mono"];
 const KIND_LABEL: Record<FontRole, string> = { serif: "a serif font", sans: "a sans font", mono: "a mono font" };
 
-/** What "Use these" sets: the first font found for each role, bundled as is or the first bundled font of the same kind (no look-alike is claimed). Used by both the button and the note, so they cannot disagree. */
+/** What "Use these" sets: the first font found for each role, bundled as is or the first bundled font of the kind guessed from its name (no look-alike and no sure kind is claimed). Used by both the button and the note, so they cannot disagree. */
 function websiteFontPlan(found: string[]): { role: FontRole; family: string; from?: string }[] {
   const byRole: Partial<Record<FontRole, { role: FontRole; family: string; from?: string }>> = {};
   for (const value of found) {
@@ -448,7 +448,7 @@ export function WebsiteTab({ ctx }: { ctx: TabCtx }) {
   const good = colors.filter((c) => c.ok);
   const rejected = [...colors, ...fonts].filter((c) => !c.ok);
   const fontPlan = websiteFontPlan(fonts.filter((f) => f.ok).map((f) => f.value));
-  const fontPlanText = fontPlan.map((f) => `${ROLE_LABEL[f.role]} ${f.family}${f.from ? ` (same kind as ${f.from})` : ""}`).join(" · ");
+  const fontPlanText = fontPlan.map((f) => `${ROLE_LABEL[f.role]} ${f.family}${f.from ? ` (instead of ${f.from})` : ""}`).join(" · ");
   const use = () => {
     const accent = assign.accent ?? good[0]?.value;
     if (!accent) return setErr("There is no usable colour to build from.");
@@ -543,17 +543,17 @@ export function WebsiteTab({ ctx }: { ctx: TabCtx }) {
                 <button
                   type="button"
                   className="gs-chipui"
-                  title={`Not a look-alike: ${KIND_LABEL[classifyFont(f.value)]} from this studio's list.`}
+                  title={`This studio does not have ${f.value}. ${closestBundled(f.value)} is ${KIND_LABEL[classifyFont(f.value)]} from its list and may look different.`}
                   onClick={() => apply({ ...sheet, fonts: { ...sheet.fonts, [classifyFont(f.value)]: { family: closestBundled(f.value), source: "bundled" } } })}
                 >
-                  Use {closestBundled(f.value)} (same kind as {f.value})
+                  Use {closestBundled(f.value)} instead of {f.value}
                 </button>
               </li>
             );
           })}
         </ul>
       ) : null}
-      {fonts.some((f) => f.ok) ? <p className="gs-note">These fonts come from this studio's own list, so you do not need the right to use a brand to use them.</p> : null}
+      {fonts.some((f) => f.ok) ? <p className="gs-note">Each font button sets a font from this studio's own list at once. It does not need the tick below.</p> : null}
       {fontPlan.length ? <p className="gs-note">Use these sets: {fontPlanText}</p> : null}
       <label>
         <input type="checkbox" checked={rights} onChange={(e) => setRights(e.target.checked)} /> I have the right to use this brand

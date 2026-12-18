@@ -117,28 +117,28 @@ async function readSite(fonts: string[]) {
 describe("fault 22: the fonts are the studio's own", () => {
   it("says so beside the Use buttons for fonts, and the buttons need no tick", async () => {
     await readSite(["Times New Roman"]);
-    expect(screen.getByText("These fonts come from this studio's own list, so you do not need the right to use a brand to use them.")).toBeTruthy();
+    expect(screen.getByText("Each font button sets a font from this studio's own list at once. It does not need the tick below.")).toBeTruthy();
     expect((screen.getByLabelText(/I have the right/) as HTMLInputElement).checked).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: /^Use Source Serif 4/ }));
     await waitFor(() => expect(v("--serif")).toBe('"Source Serif 4"'));
   });
   it("says nothing about fonts when the site showed none", async () => {
     await readSite([]);
-    expect(screen.queryByText(/come from this studio's own list/)).toBeNull();
+    expect(screen.queryByText(/from this studio's own list/)).toBeNull();
   });
 });
 
 describe("fault 79: Use X for Y does not claim a look-alike", () => {
-  it("the button says it is a font of the same kind, with no claim of nearness", async () => {
+  it("the button says which font it sets instead, with no claim of nearness or of a sure kind", async () => {
     await readSite(["Times New Roman"]);
-    const b = screen.getByRole("button", { name: "Use Source Serif 4 (same kind as Times New Roman)" });
-    expect(b.getAttribute("title")).toBe("Not a look-alike: a serif font from this studio's list.");
+    const b = screen.getByRole("button", { name: "Use Source Serif 4 instead of Times New Roman" });
+    expect(b.getAttribute("title")).toBe("This studio does not have Times New Roman. Source Serif 4 is a serif font from its list and may look different.");
     expect(screen.queryByText(/closest/i)).toBeNull();
   });
-  it("Use these names the same kind, never closest", async () => {
+  it("Use these says instead of, never closest", async () => {
     await readSite(["proxima-n-w01-reg", "Playfair Display"]);
     const line = screen.getByText(/Use these sets:/).textContent!;
-    expect(line).toBe("Use these sets: Headings Playfair Display · Body Inter (same kind as proxima-n-w01-reg)");
+    expect(line).toBe("Use these sets: Headings Playfair Display · Body Inter (instead of proxima-n-w01-reg)");
     expect(line).not.toMatch(/closest/i);
   });
 });

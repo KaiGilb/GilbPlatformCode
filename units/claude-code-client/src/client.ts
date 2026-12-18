@@ -451,7 +451,7 @@ export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] 
  * sent only when the hello this client reads lists a Codex entry in `engines`; no hello, a failed hello and a hello without that entry all refuse, before any request that starts work.
  */
 export const CODEX_NOT_READY_ON_BRIDGE = "Codex is not ready on your bridge yet. Check that the bridge is running and up to date, then try again.";
-export const CODEX_NO_EACH_WRITE = "Codex cannot ask before each change yet: an approved Codex command would run outside your folder. Turn off Ask before each write in the ⋯ menu, or choose Claude Code as Engine.";
+export const CODEX_NO_EACH_WRITE = "Codex cannot ask before each change yet: an approved Codex command would run outside your folder. Turn off Ask before each write in the ⋯ menu, or choose Claude Code under Engine.";
 /** One effort from {@link CODEX_EFFORTS}. */
 export type CodexEffort = (typeof CODEX_EFFORTS)[number];
 /** A Codex model id: a short lowercase name, and not a Claude model id. */
