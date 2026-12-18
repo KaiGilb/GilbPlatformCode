@@ -711,6 +711,15 @@ export function codexChildEnv(env: NodeJS.ProcessEnv = process.env, platform: st
 }
 
 /**
+ * The environment of a Codex CODE turn's process (and of its coder helper): {@link codexChildEnv}, plus `npm_config_cache` inside the chosen folder, as a Claude code turn gets it.
+ * WHY: a code turn's npm may not write ~/.npm nor the temp folder (the sandbox refuses both), so its cache lives in the folder (it is in the default .gitignore).
+ * The bridge's value wins over an inherited one. Codex passes its own environment on to the commands it runs (its default shell environment policy drops only names that hold KEY, SECRET or TOKEN).
+ */
+export function codexCodeChildEnv(env: NodeJS.ProcessEnv, platform: string | undefined, extraKeep: readonly string[] | undefined, folder: string): NodeJS.ProcessEnv {
+  return { ...envWithout(codexChildEnv(env, platform, extraKeep), "npm_config_cache"), npm_config_cache: path.join(folder, ".npm-cache") };
+}
+
+/**
  * The only environment variable names a CODE turn's Claude Code gets (on Windows, matched without regard to case): ordinary paths, language,
  * terminal and proxy settings, and the usual version-manager homes. Tokens and keys in the person's environment are not passed on.
  * The Claude Code names (CLAUDE_CODE_*, CLAUDE_CONFIG_DIR) are kept too, except any whose name holds TOKEN, KEY or SECRET; the
@@ -1929,8 +1938,10 @@ const SUBAGENT_TOOL_NAMES = ["Agent", "Task"];
 /** The built-in subagent types of Claude Code 2.1.325. A code turn with a helper denies them in its settings, so only the turn's own helper agents can be started. */
 export const BUILTIN_AGENT_TYPES = ["general-purpose", "Explore", "Plan", "claude", "statusline-setup", "web-fetch", "claude-code-guide"];
 export const CODER_STANDARDS_SENTENCE = "Before you write or change code, load your platform's coding standards: hand the job to its coding agent (Agent.Coder) with run_named_role when your standing offers it, otherwise open that agent's standards with the platform tools (find_standard or read_record). Before writing new code, search the platform's shared code library for a unit that already does the job, and name each standard you follow by its link.";
+/** What a files-only code turn (no command tool) is told instead of PREVIEW_SENTENCE when the page shows an Open app button. */
+export const PREVIEW_FILES_ONLY_SENTENCE = "The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app.";
 /** Added to a code turn's prompt only when the page says it shows an Open button (client.preview === true): the agent builds, the bridge serves the build. */
-export const PREVIEW_SENTENCE = "When you change the app, finish by running `npm run build` in the project folder. Do not tell the person to run a terminal command or to start a server. The chat shows an Open button for the built app; after a rebuild, tell them to press Open again to see the new build.";
+export const PREVIEW_SENTENCE = "When you change the app, finish by running `npm run build` in the folder that holds the app's package.json (the project folder, or its `app` folder). Do not tell the person to run a terminal command or to start a server, and do not start one for them to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build.";
 
 /** 0.5.9: the job kinds a person can give a model to. */
 export const HELPER_KINDS = ["coding", "writing", "reading"] as const;
@@ -2012,8 +2023,9 @@ export function helperSentences(h: HelperMap): string[] {
   return kinds.length ? [...kinds.map((k) => HELPERS[k].sentence), NO_MODEL_SENTENCE] : [];
 }
 /** The tail of every code turn's system prompt: the standards sentence, then the helper sentences. One place, so no branch (project or not, folder or computer) can miss either. */
-function codeTurnTail(helpers: HelperMap, sep: string, preview = false): string {
-  return `${sep}${GIT_SENTENCE}${sep}${CODER_STANDARDS_SENTENCE}${helperSentences(helpers).map((x) => `${sep}${x}`).join("")}${preview ? `${sep}${PREVIEW_SENTENCE}` : ""}`;
+function codeTurnTail(helpers: HelperMap, sep: string, preview = false, filesOnly = false): string {
+  // A files-only turn (Claude, folder mode on Windows) has no command tool: it cannot run the build, so it is not told to; it is told what the Open app button is for.
+  return `${sep}${GIT_SENTENCE}${sep}${CODER_STANDARDS_SENTENCE}${helperSentences(helpers).map((x) => `${sep}${x}`).join("")}${preview ? `${sep}${filesOnly ? PREVIEW_FILES_ONLY_SENTENCE : PREVIEW_SENTENCE}` : ""}`;
 }
 /** `--agents` for a turn: one entry per chosen kind, with the model the person chose for it. */
 export function helperAgents(helpers: HelperMap, turn: HelperTurnKind, efforts: HelperEfforts = {}, mainEffort = ""): string {
@@ -2123,7 +2135,7 @@ const FILES_ONLY_SENTENCE = "You cannot run commands on this computer: you can o
 /** Folder mode, 0.3.12: the web tools. A search is free; a page is asked of the person. */
 export const WEB_SENTENCE = "You may search the web; opening a web page asks the person first.";
 const NETWORK_SENTENCE = "The network reaches only package registries and GitHub's read-only download hosts (codeload.github.com, raw.githubusercontent.com).";
-const APP_FOLDER_SENTENCE = "Make each new app in its own subfolder of the code folder, named after the app in lower case with dashes (for example hello-gilbapp). Never put app files at the top level of the code folder. When the person asks about an existing app, work in its subfolder; if it is unclear which app they mean, ask.";
+export const APP_FOLDER_SENTENCE = "Make each new app in its own subfolder of the code folder, named after the app in lower case with dashes (for example hello-gilbapp). Never put app files at the top level of the code folder. When the person asks about an existing app, work in its subfolder; if it is unclear which app they mean, ask.";
 export const GITHUB_ARCHIVE_SENTENCE = "To use code from a public GitHub repository, download the archive of a pinned commit and unpack only the folder you need straight into this folder, in one command, for example: mkdir -p vendor && curl -sSfL https://codeload.github.com/<owner>/<repo>/tar.gz/<commit> | tar -xz -C vendor --strip-components=2 <repo>-<commit>/units/<name> (this gives vendor/<name> for a folder at units/<name>, as in the platform's code library; for a folder at another depth, set --strip-components to the number of path parts before its name). git clone, pull and push do not work in this folder.";
 /** A session-approval code turn cannot answer an approval prompt, so a command Claude Code cannot check is refused: say so before it happens (not used in each-write turns, where the person is asked). */
 export const PLAIN_COMMANDS_SENTENCE = "Keep every command inside this folder and plain: no temporary folder or other folder outside it, no $VARIABLE in a path, and no recursive delete (rm -r or rm -rf, in any spelling). Claude Code asks before it runs a command it cannot check; nobody can answer here, so the command is refused, and Claude Code then refuses every later command that needs approval in this turn.";
@@ -10376,8 +10388,10 @@ function rpcMessage(error: unknown): string {
 }
 
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
-function codexDeveloperInstructions(system: string, helpers: HelperMap = {}, codeTurn = false, mainTurn = false, handOffTurn = false): string {
-  return `${system}\n\n${codeTurn ? CODEX_CODE_SENTENCE : CODEX_CHAT_SENTENCE}${mainTurn ? ` ${CODEX_MAIN_HANDOFF_SENTENCE}` : ""}${codexHelperSentences(helpers)}${handOffTurn ? ` ${CODEX_AGENT_DEPTH_SENTENCE}` : ""}`;
+function codexDeveloperInstructions(system: string, helpers: HelperMap = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code: { preview: boolean; noProject: boolean } = { preview: false, noProject: false }): string {
+  // A code turn is told the same shared sentences as Claude's (the same constants, one copy of each text): git, the coding standards, the app folder when no project is chosen, and the Open app button when the page shows one.
+  const shared = codeTurn ? ` ${GIT_SENTENCE} ${CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${PREVIEW_SENTENCE}` : ""}` : "";
+  return `${system}\n\n${codeTurn ? CODEX_CODE_SENTENCE : CODEX_CHAT_SENTENCE}${shared}${mainTurn ? ` ${CODEX_MAIN_HANDOFF_SENTENCE}` : ""}${codexHelperSentences(helpers)}${handOffTurn ? ` ${CODEX_AGENT_DEPTH_SENTENCE}` : ""}`;
 }
 
 /** What the model of a Codex chat turn is told about its helpers: the tool, then one sentence per kind. Empty when the turn has none. */
@@ -12883,19 +12897,40 @@ export class PreviewRefusal extends Error {
   }
 }
 
-/** The first of `dist`, `build` that is a real directory (not a link) inside the project, holding a regular `index.html`; or null. WHY fixed names: the agent and package.json never choose what is served. */
-export function findBuildFolder(projectReal: string): { folder: "dist" | "build"; root: string } | null {
-  for (const folder of PREVIEW_FOLDERS) {
-    try {
-      const cand = path.join(projectReal, folder);
-      const st = fs.lstatSync(cand);
-      if (!st.isDirectory() || st.isSymbolicLink()) continue;
-      const root = fs.realpathSync.native(cand);
-      if (!root.startsWith(projectReal + path.sep)) continue;
-      const idx = fs.lstatSync(path.join(root, "index.html"));
-      if (idx.isFile()) return { folder, root };
-    } catch {
-      /* not there: try the next name */
+/** The one other folder a build is looked for in, after the project folder itself: the GilbPlatform starter is put in `<project>/app`. A fixed name: no search, no other names. */
+const PREVIEW_APP_FOLDER = "app";
+
+/**
+ * The first of `dist`, `build` that is a real directory (not a link) inside the project, holding a regular `index.html`; or null.
+ * The project folder is looked at first, then its `app` folder (a real directory: not a link, not a junction, whose real path is inside the project). The first folder that holds a build wins.
+ * `base` is the folder the build was found in (the project folder, or its `app`): the port is read from that SAME folder, never from the other.
+ * WHY fixed names: the agent and package.json never choose what is served.
+ */
+export function findBuildFolder(projectReal: string): { folder: "dist" | "build"; root: string; base: string } | null {
+  const bases: string[] = [projectReal];
+  try {
+    const cand = path.join(projectReal, PREVIEW_APP_FOLDER);
+    const st = fs.lstatSync(cand);
+    if (st.isDirectory() && !st.isSymbolicLink()) {
+      const real = fs.realpathSync.native(cand);
+      if (real.startsWith(projectReal + path.sep)) bases.push(real);
+    }
+  } catch {
+    /* no app folder */
+  }
+  for (const base of bases) {
+    for (const folder of PREVIEW_FOLDERS) {
+      try {
+        const cand = path.join(base, folder);
+        const st = fs.lstatSync(cand);
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        const root = fs.realpathSync.native(cand);
+        if (!root.startsWith(projectReal + path.sep)) continue;
+        const idx = fs.lstatSync(path.join(root, "index.html"));
+        if (idx.isFile()) return { folder, root, base };
+      } catch {
+        /* not there: try the next name */
+      }
     }
   }
   return null;
@@ -13703,7 +13738,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   const diagStart = (turn: Turn) => {
     if (!diagOn || turn.diag) return;
     const codex = turn.engine === "codex";
-    const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+    const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
     const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
     const asking = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
     let tools = "";
@@ -15397,8 +15432,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       "--system-prompt", turn.system,
       "--system-prompt-snapshot", "off",
       "--append-system-prompt", turn.proj
-        ? `You are working in the project folder "${turn.proj.name}" inside the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this project folder." : "Read, write and run commands only inside this project folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${PROJECT_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval)}`} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview)}`
-        : `You are working in the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this folder." : "Read, write and run commands only inside this folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${OWN_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval)}`} ${APP_FOLDER_SENTENCE} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview)}`,
+        ? `You are working in the project folder "${turn.proj.name}" inside the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this project folder." : "Read, write and run commands only inside this project folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${PROJECT_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval)}`} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview, filesOnly)}`
+        : `You are working in the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this folder." : "Read, write and run commands only inside this folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${OWN_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval)}`} ${APP_FOLDER_SENTENCE} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview, filesOnly)}`,
     ] : [
       "-p",
       "--output-format", "stream-json",
@@ -16197,7 +16232,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       const profile = guarded && guarded.ok ? guarded.profile : firstProfile;
       if (codeTurn) opts.beforeSpawn?.();
       // SEC3 M3: Codex starts in the bridge's own work folder, never in the chosen folder (a version-manager shim picks the program by files in the cwd); the folder is only in the thread body, and the sandbox's writable root is that folder (measured, 0.174.0 and 0.177.1, on start and resume).
-      const started = startCodexProcess(launch, workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeTurn ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, profile && !("refused" in profile) ? profile.args : []);
+      const started = startCodexProcess(launch, workDir, codeTurn ? codexCodeChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv, turnCwd) : codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeTurn ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, profile && !("refused" in profile) ? profile.args : []);
       if ("error" in started) return resolve({ error: `Could not start Codex: ${codexNoPaths(started.error)}`, sessionId: mode.sessionId, model: "" });
       const rpc = started.rpc;
       turn.child = rpc.child;
@@ -16443,7 +16478,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (failStopped()) return;
           // A code turn sends NO `sandbox`: with one, Codex silently drops the profile (SEC1P). The profile and the never-trusted folder go in the thread config, as on the command line.
           // VER1: the one body function the coder helper and the self-test use too.
-          const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web);
+          const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj });
           const base: Record<string, unknown> = codexThreadBody({
             cwd: turnCwd, profile: codeTurn && profile && !("refused" in profile) ? profile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`,
             instructions: codexBase ? { baseInstructions: instructions } : { developerInstructions: instructions }, model: turn.model,
@@ -16854,7 +16889,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       box.guard = helperGuarded.guard;
     }
     const helperProfile = helperGuarded && helperGuarded.ok ? helperGuarded.profile : helperFirst;
-    const started = startCodexProcess(launch, workDir, codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeHelper ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, helperProfile && !("refused" in helperProfile) ? helperProfile.args : []);
+    const started = startCodexProcess(launch, workDir, codeHelper && codeScope ? codexCodeChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv, resolveThroughLinks(codeScope.path)) : codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeHelper ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, helperProfile && !("refused" in helperProfile) ? helperProfile.args : []);
     if ("error" in started) return fail(`Codex did not start: ${codexNoPaths(started.error)}`.slice(0, 300));
     const rpc = started.rpc;
     if (box.guard) box.guard.child = rpc.child;
@@ -18309,7 +18344,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (!proj || !workspace || !within(proj.path) || !proj.path.startsWith(fs.realpathSync.native(workspace.path) + path.sep)) throw new PreviewRefusal(400, { error: "bad-project" });
     const build = findBuildFolder(proj.path);
     if (!build) throw new PreviewRefusal(404, { error: "no-build", message: `No build yet for ${name}. Run npm run build in the project folder, then press Open again.` });
-    const pinned = pinnedPort(proj.path);
+    const pinned = pinnedPort(build.base); // the port comes from the SAME folder the build came from
     if (pinned === null) throw new PreviewRefusal(409, { error: "no-port", message: "Pin this project's port from your dev-ports map in vite.config (server.port and preview.port, strictPort: true), rebuild, then press Open again." });
     if (previewPortRefused(pinned) || pinned === port) throw new PreviewRefusal(409, { error: "bad-port", port: pinned });
     const urlOf = `http://localhost:${pinned}/`;

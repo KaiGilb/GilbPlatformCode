@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { createBridge, snapshotBuild, computerSandboxSettings, protectedPlaces } from "../bridge/bridge.mjs";
+import { createBridge, PREVIEW_SENTENCE, PREVIEW_FILES_ONLY_SENTENCE, snapshotBuild, computerSandboxSettings, protectedPlaces } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 import { readJsonLines } from "./testJsonLines.mjs";
 
@@ -20,7 +20,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
 const APP = "http://localhost:5197";
 const MSG_NOBUILD = (n) => `No build yet for ${n}. Run npm run build in the project folder, then press Open again.`;
-const SENTENCE = "When you change the app, finish by running `npm run build` in the project folder. Do not tell the person to run a terminal command or to start a server. The chat shows an Open button for the built app; after a rebuild, tell them to press Open again to see the new build.";
+const SENTENCE = "When you change the app, finish by running `npm run build` in the folder that holds the app's package.json (the project folder, or its `app` folder). Do not tell the person to run a terminal command or to start a server, and do not start one for them to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build.";
 
 const HAS_DEVFD = process.platform !== "win32" && fs.existsSync("/dev/fd");
 let dir, bridge, base, ws, secret, logFile, extra = [];
@@ -282,9 +282,104 @@ describe("preview static server", () => {
   });
 });
 
-describe("preview sentence in the code-turn prompt", () => {
-  const prompts = async (client) => {
+describe("preview: a build in the project's app folder (S-OPEN-1)", () => {
+  /** A project folder: `root` and `app` each take `{ build?: "dist"|"build", port?: number, mark?: string }`. */
+  function mkProject(name, { root = {}, app = null, appAsLink = null } = {}) {
+    const p = path.join(ws, name);
+    fs.mkdirSync(p, { recursive: true });
+    const fill = (base, { build, port, mark }) => {
+      fs.mkdirSync(base, { recursive: true });
+      if (build) {
+        fs.mkdirSync(path.join(base, build), { recursive: true });
+        fs.writeFileSync(path.join(base, build, "index.html"), `<!doctype html><title>${mark ?? "X"}</title>`);
+      }
+      if (port) fs.writeFileSync(path.join(base, "vite.config.ts"), `export default { preview: { port: ${port}, strictPort: true } };\n`);
+    };
+    fill(p, root);
+    if (app) fill(path.join(p, "app"), app);
+    if (appAsLink) fs.symlinkSync(appAsLink, path.join(p, "app"), process.platform === "win32" ? "junction" : "dir");
+    return p;
+  }
+  it("opens a build in app/dist with the port in app/vite.config.ts", async () => {
     await start();
+    const port = await freePort();
+    mkProject("starter", { app: { build: "dist", port, mark: "APP-DIST" } });
+    const r = await open("starter");
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ url: `http://localhost:${port}/`, project: "starter", folder: "dist" });
+    expect((await get(port, "/")).body).toContain("APP-DIST");
+  });
+  it("opens app/build as folder build", async () => {
+    await start();
+    const port = await freePort();
+    mkProject("starter", { app: { build: "build", port, mark: "APP-BUILD" } });
+    const r = await open("starter");
+    expect(r.json).toEqual({ url: `http://localhost:${port}/`, project: "starter", folder: "build" });
+  });
+  it("a build in the project folder wins over one in app/, with its own port", async () => {
+    await start();
+    const portRoot = await freePort();
+    const portApp = await freePort();
+    mkProject("both", { root: { build: "dist", port: portRoot, mark: "ROOT-WINS" }, app: { build: "dist", port: portApp, mark: "APP-LOSES" } });
+    const r = await open("both");
+    expect(r.json.url).toBe(`http://localhost:${portRoot}/`);
+    expect((await get(portRoot, "/")).body).toContain("ROOT-WINS");
+    expect(await nothingAt(portApp)).toBe(true);
+  });
+  it("a build in app/ with the port only in the project folder is no-port (never a mix of the two folders)", async () => {
+    await start();
+    const port = await freePort();
+    mkProject("mixed", { root: { port }, app: { build: "dist" } });
+    const r = await open("mixed");
+    expect(r.status).toBe(409);
+    expect(r.json.error).toBe("no-port");
+    expect(await nothingAt(port)).toBe(true);
+  });
+  it("a build in the project folder with the port only in app/ is no-port", async () => {
+    await start();
+    const port = await freePort();
+    mkProject("mixed2", { root: { build: "dist" }, app: { port } });
+    expect((await open("mixed2")).json.error).toBe("no-port");
+  });
+  it("an app that is a link (a symlink, a junction on Windows) is not used", async () => {
+    await start();
+    const port = await freePort();
+    const real = path.join(dir, "elsewhere");
+    fs.mkdirSync(real);
+    fs.mkdirSync(path.join(real, "dist"));
+    fs.writeFileSync(path.join(real, "dist", "index.html"), "OUT");
+    fs.writeFileSync(path.join(real, "vite.config.ts"), `export default { preview: { port: ${port} } };`);
+    mkProject("linked", { appAsLink: real });
+    const r = await open("linked");
+    expect(r.status).toBe(404);
+    expect(r.json.error).toBe("no-build");
+    expect(await nothingAt(port)).toBe(true);
+  });
+  it("no build in the project folder or in app/ is no-build; only a folder named app counts", async () => {
+    await start();
+    const port = await freePort();
+    mkProject("empty", { root: { port }, app: { port } });
+    expect((await open("empty")).json.error).toBe("no-build");
+    const q = mkProject("other", { root: { port } });
+    fs.mkdirSync(path.join(q, "web", "dist"), { recursive: true });
+    fs.writeFileSync(path.join(q, "web", "dist", "index.html"), "x");
+    expect((await open("other")).json.error).toBe("no-build");
+  });
+  it("a dist inside app/ that is a link out is not served", async () => {
+    await start();
+    const port = await freePort();
+    const real = path.join(dir, "realdist");
+    fs.mkdirSync(real);
+    fs.writeFileSync(path.join(real, "index.html"), "OUT");
+    const p = mkProject("dl", { app: { port } });
+    fs.symlinkSync(real, path.join(p, "app", "dist"), process.platform === "win32" ? "junction" : "dir");
+    expect((await open("dl")).json.error).toBe("no-build");
+  });
+});
+
+describe("preview sentence in the code-turn prompt", () => {
+  const prompts = async (client, startOpts = {}) => {
+    await start(startOpts);
     mkApp("app", await freePort());
     const res = await fetch(`${base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", origin: APP, "x-bridge-secret": secret }, body: JSON.stringify({ system: "You are the agent.", prompt: "hello", mode: "code", project: "app", ...(client ? { client } : {}) }) });
     await res.text();
@@ -303,6 +398,30 @@ describe("preview sentence in the code-turn prompt", () => {
       await removeTestDir(dir);
     }
     bridge = undefined;
+  });
+  const reset = async () => { await bridge.close(); await removeTestDir(dir); bridge = undefined; };
+  const FILES_ONLY_NEW = "The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app.";
+  it("S-OPEN-1: a full-folder Claude turn holds PREVIEW_SENTENCE (the new text) and not the files-only sentence", async () => {
+    expect(PREVIEW_SENTENCE).toBe(SENTENCE);
+    const withPreview = await prompts({ preview: true });
+    expect(withPreview).toContain(SENTENCE);
+    expect(withPreview).not.toContain(FILES_ONLY_NEW);
+    await reset();
+    const without = await prompts(undefined);
+    // The only difference between the two prompts is the one sentence, after one space.
+    expect(withPreview).toBe(`${without} ${SENTENCE}`);
+    await reset();
+  });
+  it("S-OPEN-1: a files-only Claude turn (folder mode on Windows) with client.preview holds the files-only sentence and not PREVIEW_SENTENCE", async () => {
+    expect(PREVIEW_FILES_ONLY_SENTENCE).toBe(FILES_ONLY_NEW);
+    const text = await prompts({ preview: true }, { bridgeOpts: { codePlatform: "win32" } });
+    expect(text).toContain(FILES_ONLY_NEW);
+    expect(text).not.toContain(SENTENCE);
+    expect(text).not.toContain("npm run build");
+    await reset();
+    const without = await prompts(undefined, { bridgeOpts: { codePlatform: "win32" } });
+    expect(without).not.toContain(FILES_ONLY_NEW);
+    await reset();
   });
 });
 

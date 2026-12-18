@@ -59,7 +59,7 @@ const log = (o) => logPath && fs.appendFileSync(logPath, JSON.stringify({ pid: p
 
 // First line, before a stop or an unknown-flag exit: teardown waits on this pid, and tests read argv and env names.
 // canary: true when any value holds the tests' canary text; the value itself is never logged.
-log({ event: "boot", argv, cwd: process.cwd(), envNames: Object.keys(process.env).sort(), canary: Object.values(process.env).some((v) => String(v).includes("H1-CANARY-VALUE")) });
+log({ event: "boot", argv, cwd: process.cwd(), envNames: Object.keys(process.env).sort(), npmCache: process.env.npm_config_cache ?? null, canary: Object.values(process.env).some((v) => String(v).includes("H1-CANARY-VALUE")) });
 // VER1: the self-test child says which HOME and CODEX_HOME it was given, so a test can prove it never got the person's.
 if (SELFTEST) log({ event: "selftest-env", home: process.env.HOME ?? null, codexHome: process.env.CODEX_HOME ?? null, mode: SELFTEST_MODE });
 // Guess: a child that stays up after SIGTERM. The real Codex was not measured to ignore it.
