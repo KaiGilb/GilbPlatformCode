@@ -14,7 +14,7 @@ const TABS: readonly { id: StudioSectionId; label: string }[] = [
   { id: "buttons", label: "Buttons" },
   { id: "windows", label: "Windows" },
   { id: "logo", label: "Logo" },
-  { id: "save", label: "Save & export" },
+  { id: "save", label: "Check & export" },
 ];
 
 export function StyleStudio(props: StyleStudioProps) {

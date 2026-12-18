@@ -39,12 +39,12 @@ describe("From website: Use these sets the fonts", () => {
   it("names what Use these sets, exactly", async () => {
     await readSite(FIXTURE);
     expect(screen.getByText(/Use these sets:/).textContent).toBe(
-      "Use these sets: Headings Playfair Display · Body Inter (closest to proxima-n-w01-reg) · Code JetBrains Mono",
+      "Use these sets: Headings Playfair Display · Body Inter (same kind as proxima-n-w01-reg) · Code JetBrains Mono",
     );
   });
   it("the i4technology read sets Headings and Body only", async () => {
     await readSite(["proxima-n-w01-reg", "Playfair Display", "Helvetica", "Arial"]);
-    expect(screen.getByText(/Use these sets:/).textContent).toBe("Use these sets: Headings Playfair Display · Body Inter (closest to proxima-n-w01-reg)");
+    expect(screen.getByText(/Use these sets:/).textContent).toBe("Use these sets: Headings Playfair Display · Body Inter (same kind as proxima-n-w01-reg)");
   });
   it("says why Use these is disabled, and stops when the box is ticked", async () => {
     await readSite(FIXTURE);
@@ -59,7 +59,7 @@ describe("From website: Use these sets the fonts", () => {
   });
   it("an unbundled chip is a button that sets its role to the closest font", async () => {
     await readSite(["Times New Roman"]);
-    fireEvent.click(screen.getByRole("button", { name: "Use Source Serif 4 for Times New Roman" }));
+    fireEvent.click(screen.getByRole("button", { name: "Use Source Serif 4 (same kind as Times New Roman)" }));
     await waitFor(() => expect(v("--serif")).toBe('"Source Serif 4"'));
   });
 });

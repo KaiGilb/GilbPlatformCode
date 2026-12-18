@@ -36,7 +36,7 @@ describe("Studio save to the vault", () => {
     vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { clipboard: { writeText } }));
     const initial = { ...defaultSheet(), logo: { primary: "data:image/png;base64,iVBORw0KGgo=" } };
     render(<StyleStudio initial={initial} onSave={onSave} onSaved={onSaved} vault={{ vaultBase: BASE, vaultId: "v", publicGrantee: "https://example.test/base/t/PublicGrantee", fetch: f, auth: async (m, u) => ({ dpop: `${m} ${u}` }) }} />);
-    fireEvent.click(tab("Save & export"));
+    fireEvent.click(tab("Check & export"));
     fireEvent.click(screen.getByTestId("gs-save"));
     const box = await screen.findByTestId("gs-sheet-url");
     expect(box.textContent).toContain("Your app reads its style from:");
@@ -63,7 +63,7 @@ describe("Studio save to the vault", () => {
   it("shows the server failure in plain words", async () => {
     const f = (async () => new Response("no", { status: 403 })) as unknown as typeof fetch;
     render(<StyleStudio vault={{ vaultBase: BASE, vaultId: "v", publicGrantee: "https://example.test/base/t/PublicGrantee", fetch: f, auth: async () => ({}) }} />);
-    fireEvent.click(tab("Save & export"));
+    fireEvent.click(tab("Check & export"));
     fireEvent.click(screen.getByTestId("gs-save"));
     expect((await screen.findByRole("alert")).textContent).toMatch(/palette step failed \(HTTP 403\)/);
     expect(screen.queryByTestId("gs-sheet-url")).toBeNull();
@@ -72,7 +72,7 @@ describe("Studio save to the vault", () => {
   it("without a vault prop, onSave is called as before", async () => {
     const onSave = vi.fn();
     render(<StyleStudio onSave={onSave} />);
-    fireEvent.click(tab("Save & export"));
+    fireEvent.click(tab("Check & export"));
     fireEvent.click(screen.getByTestId("gs-save"));
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
     expect(screen.queryByTestId("gs-sheet-url")).toBeNull();

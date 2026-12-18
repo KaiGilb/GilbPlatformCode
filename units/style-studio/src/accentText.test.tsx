@@ -25,7 +25,7 @@ const dark = (accent: string): StyleSheet => {
 };
 const openSave = (s: StyleSheet) => {
   render(<StyleStudio initial={s} />);
-  fireEvent.click(screen.getByRole("tab", { name: "Save & export" }));
+  fireEvent.click(screen.getByRole("tab", { name: "Check & export" }));
 };
 
 describe("accent as text at 4.5:1", () => {

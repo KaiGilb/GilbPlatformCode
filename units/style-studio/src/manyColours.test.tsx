@@ -16,12 +16,12 @@ afterEach(() => {
 const tab = (name: string) => screen.getByRole("tab", { name });
 const type = (label: string, v: string) => fireEvent.change(screen.getByLabelText(label), { target: { value: v } });
 
-/** Open Save & export, press Download, and return the JSON text the Studio would have saved to disk. */
+/** Open Check & export, press Download, and return the JSON text the Studio would have saved to disk. */
 async function exported(): Promise<string> {
   const blobs: Blob[] = [];
   vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: (b: Blob) => (blobs.push(b), "blob:x"), revokeObjectURL: vi.fn() }));
   const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
-  fireEvent.click(tab("Save & export"));
+  fireEvent.click(tab("Check & export"));
   fireEvent.click(screen.getByRole("button", { name: "Download style.tokens.json" }));
   click.mockRestore();
   return await new Promise<string>((res, rej) => {
@@ -103,7 +103,7 @@ describe("Many colours tab", () => {
     render(<StyleStudio initial={s} />);
     fireEvent.click(tab("Many colours"));
     type("Light text", "#777777");
-    fireEvent.click(tab("Save & export"));
+    fireEvent.click(tab("Check & export"));
     const failing = screen.getAllByText(/FAIL/);
     expect(failing.length).toBeGreaterThan(0);
     expect(failing.some((el) => /ink\/paper/.test(el.closest("tr,li,div")?.textContent ?? ""))).toBe(true);
@@ -121,7 +121,7 @@ describe("Many colours tab", () => {
     const first = await exported();
     cleanup();
     render(<StyleStudio />);
-    fireEvent.click(tab("Save & export"));
+    fireEvent.click(tab("Check & export"));
     const input = document.querySelector('input[type="file"][accept*="json"]') as HTMLInputElement;
     fireEvent.change(input, { target: { files: [new File([first], "style.tokens.json", { type: "application/json" })] } });
     await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Imported"));

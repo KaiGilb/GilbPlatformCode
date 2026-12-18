@@ -174,10 +174,10 @@ describe("useStyleStudio in a host", () => {
 describe("<StyleStudio> is unchanged on top of the hook", () => {
   it("shows all 9 tabs with today's labels", () => {
     render(<StyleStudio initial={defaultSheet()} />);
-    expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Palettes", "One colour", "Many colours", "From website", "Fonts", "Buttons", "Windows", "Logo", "Save & export"]);
+    expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Palettes", "One colour", "Many colours", "From website", "Fonts", "Buttons", "Windows", "Logo", "Check & export"]);
     fireEvent.click(screen.getByRole("tab", { name: "From website" }));
     expect(screen.getByText(/Not connected/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("tab", { name: "Save & export" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Check & export" }));
     expect(screen.getByTestId("gs-save")).toBeTruthy();
   });
 });

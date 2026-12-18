@@ -88,7 +88,7 @@ describe("logo tab", () => {
     expect(thumb.src.startsWith("data:image/png")).toBe(true);
     const header = screen.getByTestId("gs-preview").querySelector("header img") as HTMLImageElement;
     expect(header.src.startsWith("data:image/png")).toBe(true);
-    fireEvent.click(screen.getByRole("tab", { name: "Save & export" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Check & export" }));
     fireEvent.click(screen.getByTestId("gs-save"));
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
     const saved = onSave.mock.calls[0]![0];
