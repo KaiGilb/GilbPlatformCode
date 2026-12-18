@@ -445,13 +445,13 @@ export type BridgeEngineId = "claude" | "codex";
  * Spec: Chat.CodexConnect.PagePart.Units — Codex efforts.
  */
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
-/** The sentence the bridge answers (HTTP 400, code EngineNoEachWrite) to a Codex code turn that asks for "each-write" approval (PARITY-GAP-EACHWRITE). The client throws it before any request. */
+/** What the client throws, before any request, for a Codex code turn that asks for "each-write" approval (PARITY-GAP-EACHWRITE). It names the controls of GilbApp (Ask before each write in the ⋯ menu, and Engine). The bridge (0.10.2 and earlier) answers the same refusal (HTTP 400, code EngineNoEachWrite) with an older last sentence ("Choose Session approval for Codex ..."); a page that sends the turn itself never reaches it, because this client refuses first. */
 /**
  * SEC1 F11: a bridge older than 0.4.0 (for example 0.8.6 of main) ignores the `engine` key and runs Claude, while the page says Codex (and Claude's plan pays). So a Codex turn is
  * sent only when the hello this client reads lists a Codex entry in `engines`; no hello, a failed hello and a hello without that entry all refuse, before any request that starts work.
  */
 export const CODEX_NOT_READY_ON_BRIDGE = "Codex is not ready on your bridge yet. Check that the bridge is running and up to date, then try again.";
-export const CODEX_NO_EACH_WRITE = "Codex cannot ask before each change yet: an approved Codex command would run outside your folder. Choose Session approval for Codex, or use Claude Code to be asked each time.";
+export const CODEX_NO_EACH_WRITE = "Codex cannot ask before each change yet: an approved Codex command would run outside your folder. Turn off Ask before each write in the ⋯ menu, or choose Claude Code as Engine.";
 /** One effort from {@link CODEX_EFFORTS}. */
 export type CodexEffort = (typeof CODEX_EFFORTS)[number];
 /** A Codex model id: a short lowercase name, and not a Claude model id. */
