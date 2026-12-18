@@ -55,6 +55,7 @@ import {
   GIT_SENTENCE,
   APP_FOLDER_SENTENCE,
   PREVIEW_SENTENCE,
+  WINDOWS_NPM_SENTENCE,
   HELPER_TOOL_NAME,
   MAX_HELPERS_AT_ONCE,
   helperAgents,
@@ -3458,6 +3459,60 @@ describe("Codex code turns (step 3c)", () => {
     await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
     const text = startRows().at(-1).params.baseInstructions;
     expect(countOf(text, PREVIEW_SENTENCE)).toBe(1);
+  });
+  const WIN_NPM = "On Windows write npm.cmd and npx.cmd, never npm or npx (for example `npm.cmd run build`): PowerShell can block the scripts behind the short names.";
+  itNoWin("S-WINNPM-1: the Windows npm sentence is exactly as decided", () => {
+    expect(WINDOWS_NPM_SENTENCE).toBe(WIN_NPM);
+  });
+  itNoWin("S-WINNPM-1: a win32 Codex code turn holds the Windows npm sentence exactly once, after PREVIEW_SENTENCE when both are there", async () => {
+    await startBridge({ code: { platform: "win32" } });
+    fs.mkdirSync(path.join(codeFolder, "proj"));
+    await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
+    let text = startRows().at(-1).params.baseInstructions;
+    expect(countOf(text, WIN_NPM)).toBe(1);
+    expect(text.indexOf(WIN_NPM)).toBeGreaterThan(text.indexOf(PREVIEW_SENTENCE));
+    await turn(secret, { engine: "codex", mode: "code", project: "proj" });
+    text = startRows().at(-1).params.baseInstructions;
+    expect(countOf(text, WIN_NPM)).toBe(1);
+    expect(countOf(text, PREVIEW_SENTENCE)).toBe(0);
+  });
+  itNoWin("S-WINNPM-1: a Codex code turn on darwin and linux, and a win32 Codex chat turn, do not hold it", async () => {
+    for (const platform of ["darwin", "linux"]) {
+      await startBridge({ code: { platform } });
+      fs.mkdirSync(path.join(codeFolder, "proj"));
+      await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
+      expect(countOf(startRows().at(-1).params.baseInstructions, WIN_NPM)).toBe(0);
+      await bridge.close();
+    }
+    await startBridge({ code: { platform: "win32" } });
+    await turn(secret, { engine: "codex", client: { preview: true } });
+    expect(countOf(startRows().at(-1).params.baseInstructions, WIN_NPM)).toBe(0);
+  });
+  itNoWin("S-WINNPM-1: the coder helper of a win32 Codex code turn holds it exactly once, and not on darwin or linux", async () => {
+    for (const [platform, want] of [["win32", 1], ["darwin", 0], ["linux", 0]]) {
+      await startBridge({ code: { platform } });
+      const before = startRows().length;
+      const r = await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+      expect(r.error).toBeUndefined();
+      const [mainRow, helperRow] = startRows().slice(before);
+      expect(countOf(helperRow.params.developerInstructions, WIN_NPM), platform).toBe(want);
+      expect(countOf(mainRow.params.baseInstructions, WIN_NPM), platform).toBe(1 * (platform === "win32"));
+      await bridge.close();
+    }
+  });
+  itNoWin("S-WINNPM-1: the --diag-dump system text of a win32 Codex code turn equals what is sent (the sentence once)", async () => {
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
+    try {
+      await startBridge({ code: { platform: "win32" }, opts: { diag: true, diagDump: dir2 } });
+      fs.mkdirSync(path.join(codeFolder, "proj"));
+      await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
+      const sent = startRows().at(-1).params.baseInstructions;
+      const dump = fs.readFileSync(path.join(dir2, fs.readdirSync(dir2)[0]), "utf8");
+      expect(countOf(dump, WIN_NPM)).toBe(1);
+      expect(dump).toContain(`--- system ---\n${sent}\n`);
+    } finally {
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
   });
   itNoWin("S-OPEN-1: npm_config_cache is in the environment of a Codex code turn and of its coder helper, inside the folder, and not of a chat turn", async () => {
     await startBridge({ code: {} });

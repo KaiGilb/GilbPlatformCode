@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { createBridge, PREVIEW_SENTENCE, PREVIEW_FILES_ONLY_SENTENCE, snapshotBuild, computerSandboxSettings, protectedPlaces } from "../bridge/bridge.mjs";
+import { createBridge, PREVIEW_SENTENCE, PREVIEW_FILES_ONLY_SENTENCE, WINDOWS_NPM_SENTENCE, snapshotBuild, computerSandboxSettings, protectedPlaces } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 import { readJsonLines } from "./testJsonLines.mjs";
 
@@ -422,6 +422,54 @@ describe("preview sentence in the code-turn prompt", () => {
     const without = await prompts(undefined, { bridgeOpts: { codePlatform: "win32" } });
     expect(without).not.toContain(FILES_ONLY_NEW);
     await reset();
+  });
+});
+
+describe("S-WINNPM-1: Windows npm sentence in a Claude turn's prompt", () => {
+  const WIN = "On Windows write npm.cmd and npx.cmd, never npm or npx (for example `npm.cmd run build`): PowerShell can block the scripts behind the short names.";
+  const argvOf = async (body, startOpts = {}) => {
+    await start(startOpts);
+    mkApp("app", await freePort());
+    const res = await fetch(`${base}/v1/turn`, { method: "POST", headers: { "content-type": "application/json", origin: APP, "x-bridge-secret": secret }, body: JSON.stringify({ system: "You are the agent.", prompt: "hello", ...body }) });
+    await res.text();
+    const row = readJsonLines(logFile, { mustExist: true }).find((r) => r.event === "run");
+    return row.argv.join("\n");
+  };
+  const countOf = (text, sentence) => text.split(sentence).length - 1;
+  const done = async () => { await bridge.close(); await removeTestDir(dir); bridge = undefined; };
+  it("the sentence is exactly as decided", () => {
+    expect(WINDOWS_NPM_SENTENCE).toBe(WIN);
+  });
+  it("a win32 files-only Claude code turn holds it exactly once, with and without the Open app button", async () => {
+    for (const client of [{ preview: true }, undefined]) {
+      const text = await argvOf({ mode: "code", project: "app", ...(client ? { client } : {}) }, { bridgeOpts: { codePlatform: "win32" } });
+      expect(countOf(text, WIN)).toBe(1);
+      await done();
+    }
+  });
+  it("it comes after the files-only Open app sentence", async () => {
+    const text = await argvOf({ mode: "code", project: "app", client: { preview: true } }, { bridgeOpts: { codePlatform: "win32" } });
+    expect(text.indexOf(WIN)).toBeGreaterThan(text.indexOf(PREVIEW_FILES_ONLY_SENTENCE));
+    await done();
+  });
+  it("darwin and linux code turns do not hold it", async () => {
+    for (const codePlatform of ["darwin", "linux"]) {
+      const text = await argvOf({ mode: "code", project: "app", client: { preview: true } }, { bridgeOpts: { codePlatform } });
+      expect(countOf(text, WIN)).toBe(0);
+      await done();
+    }
+  });
+  it("a win32 chat turn does not hold it", async () => {
+    const text = await argvOf({}, { bridgeOpts: { codePlatform: "win32" } });
+    expect(countOf(text, WIN)).toBe(0);
+    await done();
+  });
+  it("a win32 computer-mode code turn does not hold it", async () => {
+    const text = await argvOf({ mode: "code", project: "app", client: { preview: true } }, { bridgeOpts: { codePlatform: "win32", fullAccess: true } });
+    expect(text).toContain("--append-system-prompt");
+    expect(text).toContain(PREVIEW_SENTENCE); // it is a computer-mode turn: the full sentence, not the files-only one
+    expect(countOf(text, WIN)).toBe(0);
+    await done();
   });
 });
 
