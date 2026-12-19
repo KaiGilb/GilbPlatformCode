@@ -1980,6 +1980,12 @@ const SUBAGENT_TOOL_NAMES = ["Agent", "Task"];
 /** The built-in subagent types of Claude Code 2.1.325. A code turn with a helper denies them in its settings, so only the turn's own helper agents can be started. */
 export const BUILTIN_AGENT_TYPES = ["general-purpose", "Explore", "Plan", "claude", "statusline-setup", "web-fetch", "claude-code-guide"];
 export const CODER_STANDARDS_SENTENCE = "Before you write or change code, load your platform's coding standards: hand the job to its coding agent (Agent.Coder) with run_named_role when your standing offers it, otherwise open that agent's standards with the platform tools (find_standard or read_record). Before writing new code, search the platform's shared code library for a unit that already does the job, and name each standard you follow by its link.";
+/**
+ * The coder sentence a Codex MAIN code turn gets instead of CODER_STANDARDS_SENTENCE: the same duties (the same text after the colon, taken from that one constant),
+ * but only once the agent's own steps have reached the writing of code. WHY: told "before you write or change code, hand the job to the coder" with no condition, a main turn
+ * sent a new project straight to the coder and skipped its own start. Hand-off turns, the coder helper and Claude keep CODER_STANDARDS_SENTENCE unchanged.
+ */
+export const CODER_STANDARDS_MAIN_SENTENCE = `When your own agent's steps have reached the writing or changing of code, and not before (a request to build does not by itself reach that step), load your platform's coding standards: ${CODER_STANDARDS_SENTENCE.slice(CODER_STANDARDS_SENTENCE.indexOf(": ") + 2)}`;
 /** What a files-only code turn (no command tool) is told instead of PREVIEW_SENTENCE when the page shows an Open app button. */
 export const PREVIEW_FILES_ONLY_SENTENCE = "The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app.";
 /** Added to a code turn's prompt only when the page says it shows an Open button (client.preview === true): the agent builds, the bridge serves the build. */
@@ -9645,7 +9651,7 @@ export const CODEX_CHAT_SENTENCE = "Use only the gilb tools. Do not start other 
 /** A Codex code turn is told this instead of CODEX_CHAT_SENTENCE: the shell is on (it writes files through it), the folder is the only reach. Still no other agents of its own. */
 export const CODEX_CODE_SENTENCE = "You may read and change files and run commands ONLY inside the chosen folder, and the gilb tools are also available. Do not try to reach any other folder. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.";
 /** E6: one more sentence for a Codex MAIN agent turn only (no parentTurnId; not a hand-off turn, the coder helper or the web hop): hand off at once, and give the answer back whole. */
-export const CODEX_MAIN_HANDOFF_SENTENCE = "When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
+export const CODEX_MAIN_HANDOFF_SENTENCE = "Follow your own agent's steps in their order, and open each standard a step hands off to before you act on it. When the step you are on names another agent for its work, or the person asks for one piece of work that one agent owns, hand it off at once, without reading that agent's standards yourself. A request for a new website, app or other result is a new project, not a piece of work for the coder: your own steps for a new project come first. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
 /** E7: the last sentence of a Codex NESTED hand-off turn only (a turn with a parent, started by run_named_role or ask_agent_concept; not a main turn, the coder helper or the web hop): fill in every field, mark estimates, ask about them. */
 export const CODEX_AGENT_DEPTH_SENTENCE = "Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, as your standards allow.";
 /** Efforts a Codex turn may name. Claude's list is separate and does not include `ultra`. */
@@ -10434,7 +10440,7 @@ function rpcMessage(error: unknown): string {
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
 function codexDeveloperInstructions(system: string, helpers: HelperMap = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code: { preview: boolean; noProject: boolean; winNpm?: boolean } = { preview: false, noProject: false }): string {
   // A code turn is told the same shared sentences as Claude's (the same constants, one copy of each text): git, the coding standards, the app folder when no project is chosen, and the Open app button when the page shows one.
-  const shared = codeTurn ? ` ${GIT_SENTENCE} ${CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${PREVIEW_SENTENCE}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}` : "";
+  const shared = codeTurn ? ` ${GIT_SENTENCE} ${mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${PREVIEW_SENTENCE}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}` : "";
   return `${system}\n\n${codeTurn ? CODEX_CODE_SENTENCE : CODEX_CHAT_SENTENCE}${shared}${mainTurn ? ` ${CODEX_MAIN_HANDOFF_SENTENCE}` : ""}${codexHelperSentences(helpers)}${handOffTurn ? ` ${CODEX_AGENT_DEPTH_SENTENCE}` : ""}`;
 }
 
@@ -12932,6 +12938,35 @@ const PREVIEW_CONFIG_MAX = 64 * 1024;
 const PREVIEW_BAD_PORTS = new Set([5432, 3306, 6379, 27017, 8787, 8789, 5173, 5197, 5251]);
 /** Rule_Code_dev-ports blocks that belong to other services: the workers (8780-8799) and pages-dev (8800-8819). */
 const previewPortRefused = (n: number) => n < 1024 || n > 65535 || PREVIEW_BAD_PORTS.has(n) || (n >= 8780 && n <= 8819);
+/**
+ * The steady range a project gets its preview port from when its config pins none (every Nuxt site and every plain HTML site).
+ * WHY 41000-41999: below every operating system's own dynamic range (macOS and Windows 49152+, Linux 32768+ is wider but a busy port is skipped anyway);
+ * clear of the bridge's own port (47821) and of its neighbours, of previewPortRefused (databases, 5173/5197/5251, the Gilb servers 8787/8789, workers 8780-8819), and of the common dev ports
+ * (3000, 4200, 5000-5999, 8000-8999, 9000). A thousand ports is far more than the PREVIEW_MAX previews that run at once.
+ */
+export const PREVIEW_AUTO_FIRST = 41000;
+export const PREVIEW_AUTO_COUNT = 1000;
+/** The file in the bridge's own state folder that keeps which project got which port, so a port stays the project's own across presses and restarts. */
+const PREVIEW_PORTS_FILE = "preview-ports.json";
+/** Where in the range a project's search starts: from a hash of its real folder path, so the same folder starts at the same port. */
+export function previewAutoStart(projectReal: string): number {
+  return PREVIEW_AUTO_FIRST + (crypto.createHash("sha256").update(projectReal, "utf8").digest().readUInt32BE(0) % PREVIEW_AUTO_COUNT);
+}
+function readPreviewPorts(file: string): Record<string, number> {
+  try {
+    const j = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+    const out: Record<string, number> = Object.create(null);
+    if (j && typeof j === "object" && !Array.isArray(j)) for (const [k, v] of Object.entries(j)) if (Number.isInteger(v) && (v as number) >= PREVIEW_AUTO_FIRST && (v as number) < PREVIEW_AUTO_FIRST + PREVIEW_AUTO_COUNT) out[k] = v as number;
+    return out;
+  } catch {
+    return Object.create(null); // no file, or one that is not ours: start empty
+  }
+}
+function writePreviewPorts(file: string, map: Record<string, number>): void {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(map), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
 /** At most this many previews run at once; the next one closes the one started first. */
 const PREVIEW_MAX = 4;
 /** The fixed content-type map; anything else is application/octet-stream. */
@@ -18392,6 +18427,39 @@ export function createBridge(opts: BridgeOptions = {}) {
   };
   /** The origins a preview must never share: every origin that is paired, and every origin that may pair (an allowed app could pair later). */
   const pairedOriginList = () => [...new Set([...allowedOrigins, ...[...pairings.values()].map((p) => p.origin).filter((o): o is string => typeof o === "string")])];
+  /**
+   * The steady port of a project that pins none. The project keeps the port it was given (file in the state folder, keyed by its real folder path): the same at every press and after a restart.
+   * A new project starts at previewAutoStart(its folder) and takes the first port of the range that is not refused, not the bridge's own, not the origin of any paired or allowed app,
+   * not already given to another project (two projects never share an origin: browser storage is per origin), and not in use by anything else. A kept port that has become unusable is replaced.
+   */
+  async function pickAutoPort(projectReal: string, name: string): Promise<number> {
+    const file = path.join(previewsDir!, "..", PREVIEW_PORTS_FILE);
+    const map = readPreviewPorts(file);
+    const paired = new Set(pairedOriginList());
+    const usable = async (n: number): Promise<boolean> => {
+      if (previewPortRefused(n) || n === port) return false;
+      if ([`http://localhost:${n}`, `http://127.0.0.1:${n}`, `http://[::1]:${n}`].some((o) => paired.has(o))) return false;
+      if (Object.entries(map).some(([k, v]) => v === n && k !== projectReal)) return false;
+      if (previews.get(name)?.port === n) return true; // our own running preview of this project holds it: that is the steady case
+      return !((await tcpAnswers("127.0.0.1", n)) || (await tcpAnswers("::1", n)));
+    };
+    const kept = map[projectReal];
+    if (kept !== undefined && (await usable(kept))) return kept;
+    const start = previewAutoStart(projectReal);
+    for (let i = 0; i < PREVIEW_AUTO_COUNT; i++) {
+      const n = PREVIEW_AUTO_FIRST + ((start - PREVIEW_AUTO_FIRST + i) % PREVIEW_AUTO_COUNT);
+      if (n === kept || !(await usable(n))) continue;
+      map[projectReal] = n;
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        writePreviewPorts(file, map);
+      } catch {
+        throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge could not keep a port for this project in its state folder." });
+      }
+      return n;
+    }
+    throw new PreviewRefusal(409, { error: "no-port", message: "No free port is left in the range the bridge uses for apps that pin none. Close another preview, or pin this project's port in its config, then press Open again." });
+  }
   async function startPreview(name: string, gen: number): Promise<{ url: string; project: string; folder: "dist" | "build" }> {
     const cancelled = () => new PreviewRefusal(409, { error: "preview-cancelled", message: "The preview was stopped while it was starting." });
     if (gen !== previewGen) throw cancelled(); // a close came after the request arrived
@@ -18399,14 +18467,22 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (!proj || !workspace || !within(proj.path) || !proj.path.startsWith(fs.realpathSync.native(workspace.path) + path.sep)) throw new PreviewRefusal(400, { error: "bad-project" });
     const build = findBuildFolder(proj.path);
     if (!build) throw new PreviewRefusal(404, { error: "no-build", message: `No build yet for ${name}. Run npm run build in the project folder, then press Open again.` });
-    const pinned = pinnedPort(build.base); // the port comes from the SAME folder the build came from
-    if (pinned === null) throw new PreviewRefusal(409, { error: "no-port", message: "Pin this project's port from your dev-ports map in vite.config (server.port and preview.port, strictPort: true), rebuild, then press Open again." });
-    if (previewPortRefused(pinned) || pinned === port) throw new PreviewRefusal(409, { error: "bad-port", port: pinned });
+    const pinnedOrNull = pinnedPort(build.base); // the port comes from the SAME folder the build came from
+    const stateOk = () => !!previewsDir && stateDirProblem(opts.stateDir!, workspace!.path, home, platform) === "";
+    let pinned: number;
+    if (pinnedOrNull !== null) {
+      pinned = pinnedOrNull;
+      if (previewPortRefused(pinned) || pinned === port) throw new PreviewRefusal(409, { error: "bad-port", port: pinned });
+    } else {
+      // No port is pinned: the bridge gives this project a steady one of its own (see PREVIEW_AUTO_FIRST). It is kept in the state folder, so it needs a safe one.
+      if (!stateOk()) throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge has no state folder that a code turn cannot change, so it cannot open a preview." });
+      pinned = await pickAutoPort(build.base, name);
+    }
     const urlOf = `http://localhost:${pinned}/`;
     const mine = new Set([`http://localhost:${pinned}`, `http://127.0.0.1:${pinned}`, `http://[::1]:${pinned}`]);
     if (pairedOriginList().some((o) => mine.has(o))) throw new PreviewRefusal(409, { error: "origin-paired", port: pinned });
     // No state folder, or one a sandboxed turn could write: no place that is safe for the copy, so no preview (never another place).
-    if (!previewsDir || stateDirProblem(opts.stateDir!, workspace.path, home, platform) !== "") throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge has no state folder that a code turn cannot change, so it cannot open a preview." });
+    if (!previewsDir || !stateOk()) throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge has no state folder that a code turn cannot change, so it cannot open a preview." });
     // The snapshot: what is served is a copy the agent cannot touch. A new one at every Open replaces the one before it.
     const snap = path.join(previewsDir, `${name}-${++snapSeq}`);
     let made = false;

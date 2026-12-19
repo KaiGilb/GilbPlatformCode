@@ -52,6 +52,7 @@ import {
   codexBinOption,
   HELPERS,
   CODER_STANDARDS_SENTENCE,
+  CODER_STANDARDS_MAIN_SENTENCE,
   GIT_SENTENCE,
   APP_FOLDER_SENTENCE,
   PREVIEW_SENTENCE,
@@ -64,7 +65,7 @@ import {
 } from "../bridge/bridge.mjs";
 import * as BridgeAll from "../bridge/bridge.mjs";
 /** What a Codex code turn with no project chosen carries after CODEX_CODE_SENTENCE: the sentences Claude's code turns carry, from the same constants (S-OPEN-1). */
-const NO_PROJECT_TAIL = ` ${GIT_SENTENCE} ${CODER_STANDARDS_SENTENCE} ${APP_FOLDER_SENTENCE}`;
+const NO_PROJECT_TAIL = ` ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${APP_FOLDER_SENTENCE}`; // a MAIN code turn
 import { removeTestDir } from "./testTeardown.mjs";
 import harness from "../vitest.config.ts";
 
@@ -3130,8 +3131,8 @@ describe("Codex code turns (step 3c)", () => {
 
   itNoWin("E6: a Codex main chat turn and a main code turn carry the hand-off sentence once, in both instruction modes; a hand-off turn, the coder helper and Claude do not", async () => {
     const count = (t) => t.split(CODEX_MAIN_HANDOFF_SENTENCE).length - 1;
-    expect(CODEX_MAIN_HANDOFF_SENTENCE).toBe("When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.");
-    for (const phrase of ["hand off to it at once, before reading the standards yourself", "give its answer to the person whole", "do not shorten or summarise it", "leave out any option it added for a free answer", "the question form your standards give", "Question <n>: <topic>", "at most one line of your own", "put it before the answer"]) expect(CODEX_MAIN_HANDOFF_SENTENCE).toContain(phrase);
+    expect(CODEX_MAIN_HANDOFF_SENTENCE).toBe("Follow your own agent's steps in their order, and open each standard a step hands off to before you act on it. When the step you are on names another agent for its work, or the person asks for one piece of work that one agent owns, hand it off at once, without reading that agent's standards yourself. A request for a new website, app or other result is a new project, not a piece of work for the coder: your own steps for a new project come first. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.");
+    for (const phrase of ["Follow your own agent's steps in their order", "hand it off at once, without reading that agent's standards yourself", "your own steps for a new project come first", "give its answer to the person whole", "do not shorten or summarise it", "leave out any option it added for a free answer", "the question form your standards give", "Question <n>: <topic>", "at most one line of your own", "put it before the answer"]) expect(CODEX_MAIN_HANDOFF_SENTENCE).toContain(phrase);
     expect(CODEX_MAIN_HANDOFF_SENTENCE).not.toContain("word for word");
     expect(CODEX_MAIN_HANDOFF_SENTENCE).not.toContain("do not reformat");
     expect(CODEX_MAIN_HANDOFF_SENTENCE).not.toContain("in its own form");
@@ -3427,6 +3428,33 @@ describe("Codex code turns (step 3c)", () => {
     expect(lines.filter((l) => l.startsWith("turn-stop "))[0]).toMatch(new RegExp(`^turn-stop reason=cancel engine=codex turn=${live.turnId} pid=\\d+ descendants=\\d+ turnAgeMs=\\d+$`));
   });
 
+  itNoWin("S-START-1: a Codex MAIN code turn follows its own steps first: no unconditional order to hand a job to the coder; the coder sentence is conditional on the steps reaching code", async () => {
+    expect(CODER_STANDARDS_MAIN_SENTENCE).toBe("When your own agent's steps have reached the writing or changing of code, and not before (a request to build does not by itself reach that step), load your platform's coding standards: " + CODER_STANDARDS_SENTENCE.slice("Before you write or change code, load your platform's coding standards: ".length));
+    expect(CODER_STANDARDS_MAIN_SENTENCE).toContain("hand the job to its coding agent (Agent.Coder) with run_named_role");
+    expect(CODER_STANDARDS_MAIN_SENTENCE).toContain("search the platform's shared code library");
+    await startBridge({ code: {} });
+    fs.mkdirSync(path.join(codeFolder, "proj"));
+    await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", project: "proj", client: { preview: true }, prompt: "build me a website" });
+    const text = startRows().at(-1).params.baseInstructions;
+    expect(text).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${PREVIEW_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+    // The old unconditional order is gone from a main code turn.
+    expect(text).not.toContain("Before you write or change code");
+    expect(text).not.toContain(CODER_STANDARDS_SENTENCE);
+    expect(text).not.toContain("before reading the standards yourself");
+    // Every mention of the coder sits behind a condition ("When your own agent's steps have reached...", "When the step you are on names another agent...").
+    expect(text.split("hand the job to its coding agent").length - 1).toBe(1); // once, inside the conditional sentence
+    expect(text).toContain("A request for a new website, app or other result is a new project, not a piece of work for the coder");
+    // PREVIEW_SENTENCE reads as a rule for after a change, not an order to build.
+    expect(PREVIEW_SENTENCE.startsWith("When you change the app")).toBe(true);
+  });
+  itNoWin("S-START-1: a Codex hand-off turn and the coder helper keep the coder sentence exactly as before; a Codex main chat turn holds no coder sentence", async () => {
+    await startBridge({ code: {} });
+    await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+    const chat = rpcs("thread/start").at(-1).params.baseInstructions;
+    expect(chat).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+    expect(chat).not.toContain("coding standards");
+    expect(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}`).toContain("Before you write or change code, load your platform's coding standards: hand the job to its coding agent (Agent.Coder)");
+  });
   const countOf = (text, sentence) => text.split(sentence).length - 1;
   const bootOf = (row) => rows().find((x) => x.event === "boot" && x.pid === row.pid);
   itNoWin("S-OPEN-1: a Codex code turn's thread body holds each shared sentence exactly once; PREVIEW_SENTENCE only with client.preview true", async () => {
@@ -3434,7 +3462,7 @@ describe("Codex code turns (step 3c)", () => {
     fs.mkdirSync(path.join(codeFolder, "proj"));
     await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
     let text = startRows().at(-1).params.baseInstructions;
-    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_SENTENCE, PREVIEW_SENTENCE]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
+    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_MAIN_SENTENCE, PREVIEW_SENTENCE]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
     expect(countOf(text, APP_FOLDER_SENTENCE)).toBe(0); // a project is chosen
     expect(text).not.toContain("do not try another way around it"); // left out on purpose
     for (const client of [undefined, { preview: false }, { preview: "true" }, {}]) {
@@ -3445,13 +3473,13 @@ describe("Codex code turns (step 3c)", () => {
     }
     await turn(secret, { engine: "codex", mode: "code", client: { preview: true } }); // no project
     text = startRows().at(-1).params.baseInstructions;
-    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_SENTENCE, PREVIEW_SENTENCE, APP_FOLDER_SENTENCE]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
+    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_MAIN_SENTENCE, PREVIEW_SENTENCE, APP_FOLDER_SENTENCE]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
   });
   itNoWin("S-OPEN-1: a Codex chat turn holds none of the shared sentences, also with client.preview true", async () => {
     await startBridge({ code: {} });
     await turn(secret, { engine: "codex", client: { preview: true } });
     const text = startRows().at(-1).params.baseInstructions;
-    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_SENTENCE, PREVIEW_SENTENCE, APP_FOLDER_SENTENCE]) expect(countOf(text, sentence)).toBe(0);
+    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_SENTENCE, CODER_STANDARDS_MAIN_SENTENCE, PREVIEW_SENTENCE, APP_FOLDER_SENTENCE]) expect(countOf(text, sentence)).toBe(0);
   });
   itNoWin("S-OPEN-1: a Codex code turn on win32 (where folder mode is files-only for Claude) still gets PREVIEW_SENTENCE: it can run commands", async () => {
     await startBridge({ code: { platform: "win32" } });
