@@ -27,6 +27,7 @@ import {
   codexUnreadableMsg,
   codexLongPath,
   CODEX_SELFTEST_STEP_MS_WIN,
+  codexThreadOpenMs,
   CODEX_SELFTEST_TOTAL_MS_WIN,
   CODEX_TOP_MCP_CONTENT,
   CODEX_TOP_NAMES_MSG,
@@ -115,6 +116,10 @@ describe("S-WIN2b E: the words and the version", () => {
     expect(codexMaxExact("freebsd")).toBe(200);
     expect(CODEX_DENIED_WALK_MAX_ENTRIES).toBe(20_000);
     expect(CODEX_SELFTEST_STEP_MS_WIN).toBe(45_000);
+    expect(codexThreadOpenMs("win32", true)).toBe(CODEX_SELFTEST_STEP_MS_WIN);
+    expect(codexThreadOpenMs("win32", false)).toBe(20_000);
+    expect(codexThreadOpenMs("darwin", true)).toBe(20_000);
+    expect(codexThreadOpenMs("linux", true)).toBe(20_000);
     expect(CODEX_SELFTEST_TOTAL_MS_WIN).toBe(120_000);
   });
 });

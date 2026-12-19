@@ -11805,6 +11805,13 @@ export const CODEX_SELFTEST_STEP_MS = 20_000;
  * A step gets 45 s, the sandboxed command 75 s and the whole test 120 s: about three times the measured time, for a slow disk, a virus scanner or a first start of the sandbox.
  */
 export const CODEX_SELFTEST_STEP_MS_WIN = 45_000;
+/**
+ * A Windows code thread, and the coder helper of one, get the same 45 s the self-test already gives thread/start.
+ * A chat thread, and every thread off Windows, stays at 20 s. Linus's log, 2026-12-19: code turns died at 21 s while the 45 s check passed.
+ */
+export function codexThreadOpenMs(platform: string, code: boolean): number {
+  return platform === "win32" && code ? CODEX_SELFTEST_STEP_MS_WIN : 20_000;
+}
 export const CODEX_SELFTEST_TOTAL_MS_WIN = 120_000;
 const CODEX_SELFTEST_SANDBOX_MS = 20_000;
 const CODEX_SELFTEST_SANDBOX_MS_WIN = 75_000;
@@ -16533,8 +16540,8 @@ export function createBridge(opts: BridgeOptions = {}) {
           let threadResult: unknown;
           try {
             threadResult = mode.resume
-              ? await rpc.request("thread/resume", { ...base, threadId: mode.sessionId }, 20_000)
-              : await rpc.request("thread/start", { ...base, ephemeral: false }, 20_000);
+              ? await rpc.request("thread/resume", { ...base, threadId: mode.sessionId }, codexThreadOpenMs(codePlatform, codeTurn))
+              : await rpc.request("thread/start", { ...base, ephemeral: false }, codexThreadOpenMs(codePlatform, codeTurn));
           } catch (e) {
             if (settled) return;
             // Only a refused thread/resume is retried. A timeout or a dead child is final. A new thread that fails is not retried.
@@ -17064,7 +17071,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       });
       let threadResult: unknown;
       try {
-        threadResult = await rpc.request("thread/start", { ...helperBody, ephemeral: false }, 20_000);
+        threadResult = await rpc.request("thread/start", { ...helperBody, ephemeral: false }, codexThreadOpenMs(codePlatform, codeHelper));
       } catch { return fail("the thread did not start."); }
       const thread = parseCodexThread(threadResult);
       if (!thread || !UUID.test(thread.id)) return fail("the thread did not start.");
