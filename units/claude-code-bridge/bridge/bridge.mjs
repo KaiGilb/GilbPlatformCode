@@ -8172,7 +8172,7 @@ export function codexReplyStats(usage) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.10.3";
+export const BRIDGE_BUILD = "0.10.4";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -20114,6 +20114,13 @@ export const CODEX_SELFTEST_STEP_MS = 20_000;
  * A step gets 45 s, the sandboxed command 75 s and the whole test 120 s: about three times the measured time, for a slow disk, a virus scanner or a first start of the sandbox.
  */
 export const CODEX_SELFTEST_STEP_MS_WIN = 45_000;
+/**
+ * A Windows code thread, and the coder helper of one, get the same 45 s the self-test already gives thread/start.
+ * A chat thread, and every thread off Windows, stays at 20 s. Linus's log, 2026-12-19: code turns died at 21 s while the 45 s check passed.
+ */
+export function codexThreadOpenMs(platform, code) {
+    return platform === "win32" && code ? CODEX_SELFTEST_STEP_MS_WIN : 20_000;
+}
 export const CODEX_SELFTEST_TOTAL_MS_WIN = 120_000;
 const CODEX_SELFTEST_SANDBOX_MS = 20_000;
 const CODEX_SELFTEST_SANDBOX_MS_WIN = 75_000;
@@ -25545,8 +25552,8 @@ export function createBridge(opts = {}) {
                             let threadResult;
                             try {
                                 threadResult = mode.resume
-                                    ? await rpc.request("thread/resume", { ...base, threadId: mode.sessionId }, 20_000)
-                                    : await rpc.request("thread/start", { ...base, ephemeral: false }, 20_000);
+                                    ? await rpc.request("thread/resume", { ...base, threadId: mode.sessionId }, codexThreadOpenMs(codePlatform, codeTurn))
+                                    : await rpc.request("thread/start", { ...base, ephemeral: false }, codexThreadOpenMs(codePlatform, codeTurn));
                             }
                             catch (e) {
                                 if (settled)
@@ -26233,7 +26240,7 @@ export function createBridge(opts = {}) {
             });
             let threadResult;
             try {
-                threadResult = await rpc.request("thread/start", { ...helperBody, ephemeral: false }, 20_000);
+                threadResult = await rpc.request("thread/start", { ...helperBody, ephemeral: false }, codexThreadOpenMs(codePlatform, codeHelper));
             }
             catch {
                 return fail("the thread did not start.");
