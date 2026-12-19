@@ -1,5 +1,5 @@
 // Headless Chrome proof that the app follows its style file on a reload, with no prompt run: fonts, buttons, windows and headings.
-// Usage: node scripts/connected-proof.mjs <out-dir> [url-base]     Needs `npm run dev:fake` running (the port is read from vite.config.ts).
+// Usage: node scripts/connected-proof.mjs <out-dir> [url-base]     Needs `npm run dev:fake` running (the port is read from vite.config.mjs).
 // It writes a Caveat + pill + glass style into public/style.tokens.json, opens the app and measures it (before); then writes an
 // Inter + square + bordered style (as the bridge does after "Use this style"), reloads, and measures again (after). It puts
 // ssp-s9-before.png and ssp-s9-after.png in <out-dir>, and puts public/style.tokens.json back as it found it.
@@ -10,7 +10,7 @@ import { startBrowser } from "@kaigilb/gilbplatformcode-browser-proof";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const out = resolve(process.argv[2] ?? "proof-out");
-const port = /server:\s*\{\s*port:\s*(\d+)/.exec(readFileSync(join(root, "vite.config.ts"), "utf8"))?.[1] ?? "5262";
+const port = /server:\s*\{\s*port:\s*(\d+)/.exec(readFileSync(join(root, "vite.config.mjs"), "utf8"))?.[1] ?? "5262";
 const base = process.argv[3] ?? `http://localhost:${port}`;
 const tokens = join(root, "public", "style.tokens.json");
 const original = readFileSync(tokens, "utf8");

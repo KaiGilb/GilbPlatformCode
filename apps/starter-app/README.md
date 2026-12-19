@@ -2,7 +2,7 @@
 
 The first code of a new GilbPlatform app. It runs on a computer and on a phone, loads its style, signs a person in and out, sets up a vault for each new person's records, and lets them share that vault. It has no records of its own: you add yours.
 
-**Connected to the App Style Studio from the start: fonts, buttons, windows, headings.** When the style file (`public/style.tokens.json`) changes (for example the GilbApp bridge writes it after "Use this style"), reload the page and the whole style shows: the fonts it names are copied into `public/fonts/` and `public/fonts.css` by the `styleAppFonts()` plugin in `vite.config.ts`, the buttons read `--gs-button-*`, the cards, sheets and drawer read `--gs-window-*`, and the headings read `--gs-font-heading`. No prompt run and no extra step. `public/fonts/`, `public/fonts.css` and `style-app-files.manifest.json` are made files, left out of git like `dist/`. `npm run proof:connected` (with `npm run dev:fake` running) shows it in Chrome.
+**Connected to the App Style Studio from the start: fonts, buttons, windows, headings.** When the style file (`public/style.tokens.json`) changes (for example the GilbApp bridge writes it after "Use this style"), reload the page and the whole style shows: the fonts it names are copied into `public/fonts/` and `public/fonts.css` by the `styleAppFonts()` plugin in `vite.config.mjs`, the buttons read `--gs-button-*`, the cards, sheets and drawer read `--gs-window-*`, and the headings read `--gs-font-heading`. No prompt run and no extra step. `public/fonts/`, `public/fonts.css` and `style-app-files.manifest.json` are made files, left out of git like `dist/`. `npm run proof:connected` (with `npm run dev:fake` running) shows it in Chrome.
 
 Everything it does is the `starter-app` unit (`units/starter-app` of the GilbPlatformCode library) and the units that one joins. This folder adds only the app's own settings, its default style file, the place for its record screens, a fake-platform mode and its tests.
 
@@ -20,7 +20,7 @@ npm test
 npm run dev:fake
 ```
 
-**Choose the port.** Any localhost port that nothing listens on and no other project of yours uses: `lsof -nP -iTCP:<port> -sTCP:LISTEN` prints nothing for a free one. `take.mjs` refuses 5197 and 5251 (Gilb's own) and 5173 and 8787 (tool defaults that collide between projects). Without `--port` the new app keeps the starter's own 5262: change it in `vite.config.ts` before you run it beside the starter or another taken app.
+**Choose the port.** Any localhost port that nothing listens on and no other project of yours uses: `lsof -nP -iTCP:<port> -sTCP:LISTEN` prints nothing for a free one. `take.mjs` refuses 5197 and 5251 (Gilb's own) and 5173 and 8787 (tool defaults that collide between projects). Without `--port` the new app keeps the starter's own 5262: change it in `vite.config.mjs` before you run it beside the starter or another taken app.
 
 `take.mjs` first checks that the clone is at GitHub's main (it asks GitHub read only, with `git ls-remote`, and writes nothing into the clone) and refuses an older clone, printing the command that updates it. `--no-update-check` skips the check, for offline work, at your own risk.
 
@@ -31,7 +31,7 @@ npm run dev:fake
 | the app's short id | `appId` in `src/settings.ts`, `name` in `package.json` | `--id` (lower-case letters, digits, hyphens) |
 | the app's name | `appName` in `src/settings.ts`, `<title>` in `index.html` | `--name` |
 | the vault name suffix | `vaultNameSuffix` in `src/settings.ts` | `--suffix`, else the id without hyphens |
-| the dev port | `vite.config.ts`, `scripts/browser-proof.mjs` | `--port`; without it the starter's 5262 is kept, and you change it yourself |
+| the dev port | `vite.config.mjs`, `scripts/browser-proof.mjs` | `--port`; without it the starter's 5262 is kept, and you change it yourself |
 | where the units are installed from | every `file:` line in `package.json` | the library clone the script was run from |
 
 It also gives the new app's README its own title and puts a short "Where this app came from" in place of this section.
@@ -59,6 +59,8 @@ The units are installed as copies from that clone (`install-links=true` in `.npm
 | `npm run dev:fake` | The app against a fake platform that lives in the page. Nothing leaves the page and nothing is kept between loads. Sign in as `ann@example.test`, `ben@example.test` or `cara@example.test` with the code `000000`. |
 | `npm run dev` | Only after `vaultType` is set. The app against GilbPlatform production (`https://gilb.com`, sign-in at `https://id.gilb.com`), from `http://localhost:<your port>`. A local app needs no registration. You sign in with your email and the code sent to it. The first sign-in makes your vault for the app. |
 | `npm run build` | Type check, build into `dist/`, then a check that the build does not hold the fake platform. |
+
+`npm run build` and `npm test` go through `scripts/with-config.mjs`: it loads `vite.config.mjs` with Node itself and gives it to Vite and Vitest with their own config-file loading switched off, because that loading (esbuild) reads every parent folder of the app and fails in Codex's Windows sandbox, where the sandbox user may not list the top of the user folder ("Cannot read directory ... Access is denied"). A project made earlier can take over the script and the two `package.json` lines (`build`, `test`), and rename its `vite.config.ts` to `vite.config.mjs` (keeping the port in it as text; the app has exactly one config file).
 
 A test rig sets `VITE_PLATFORM_ORIGIN` and `VITE_ID_ORIGIN` in its environment instead of the two production origins.
 
@@ -132,7 +134,7 @@ To add a unit to this app, ask the library for the install line and run it here:
 | `public/style.tokens.json` | the app's own style file (the platform's default style) |
 | `scripts/connected-proof.mjs` | `npm run proof:connected`: writes two styles in turn and checks that fonts, button, window and heading follow each on a reload |
 | `styles/app.css` | Tailwind for the frame, and the app's own few rules |
-| `scripts/` | `check-build.mjs`, `browser-proof.mjs`, and in the library `take.mjs` |
+| `scripts/` | `with-config.mjs` (build and test), `check-build.mjs`, `browser-proof.mjs`, and in the library `take.mjs` |
 
 ## Not yet proven live
 

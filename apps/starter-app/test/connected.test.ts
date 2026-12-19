@@ -1,5 +1,5 @@
 // @vitest-environment node
-// A new app is connected to the App Style Studio from the start: the plugin in vite.config.ts exports the fonts the style names,
+// A new app is connected to the App Style Studio from the start: the plugin in vite.config.mjs exports the fonts the style names,
 // at start and when the style changes. Run on a fresh app folder (no @fontsource of its own), as a taken app is.
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
@@ -23,7 +23,7 @@ describe("a new app exports the fonts its style names", () => {
   });
 
   it("wires the plugin and the stylesheet", () => {
-    expect(readFileSync(join(process.cwd(), "vite.config.ts"), "utf8")).toContain("styleAppFonts()");
+    expect(readFileSync(join(process.cwd(), "vite.config.mjs"), "utf8")).toContain("styleAppFonts()");
     expect(readFileSync(join(process.cwd(), "index.html"), "utf8")).toContain('href="/fonts.css"');
   });
 

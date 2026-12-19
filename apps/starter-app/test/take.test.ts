@@ -59,8 +59,8 @@ describe("take", () => {
     expect(settings).toContain('vaultNameSuffix: "plantdiary"');
     expect(settings).toContain('vaultType: ""'); // the new app's own type is still to be set
     expect(read(dest, "index.html")).toContain("<title>Plant Diary</title>");
-    expect(read(dest, "vite.config.ts")).toContain("server: { port: 5301, strictPort: true");
-    expect(read(dest, "vite.config.ts")).not.toContain("5262");
+    expect(read(dest, "vite.config.mjs")).toContain("server: { port: 5301, strictPort: true");
+    expect(read(dest, "vite.config.mjs")).not.toContain("5262");
     expect(read(dest, "scripts/browser-proof.mjs")).toContain("http://localhost:5301");
     expect(read(dest, "scripts/browser-proof.mjs")).not.toContain("5262"); // the comment and the default both name the new port
 
@@ -86,7 +86,7 @@ describe("take", () => {
   it("without a port it keeps the starter's", () => {
     const dest = fresh();
     take(dest, { id: "plants", name: "Plants" });
-    expect(read(dest, "vite.config.ts")).toBe(read(app, "vite.config.ts"));
+    expect(read(dest, "vite.config.mjs")).toBe(read(app, "vite.config.mjs"));
     expect(read(dest, "scripts/browser-proof.mjs")).toBe(read(app, "scripts/browser-proof.mjs"));
     expect(read(dest, "README.md")).toContain("It still has the starter's own dev port, 5262."); // and says so, with what to do
   });
