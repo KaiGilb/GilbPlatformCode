@@ -52,6 +52,10 @@ import {
   codexBinOption,
   HELPERS,
   CODER_STANDARDS_SENTENCE,
+  GIT_SENTENCE,
+  APP_FOLDER_SENTENCE,
+  PREVIEW_SENTENCE,
+  WINDOWS_NPM_SENTENCE,
   HELPER_TOOL_NAME,
   MAX_HELPERS_AT_ONCE,
   helperAgents,
@@ -59,6 +63,8 @@ import {
   parseCodexModels,
 } from "../bridge/bridge.mjs";
 import * as BridgeAll from "../bridge/bridge.mjs";
+/** What a Codex code turn with no project chosen carries after CODEX_CODE_SENTENCE: the sentences Claude's code turns carry, from the same constants (S-OPEN-1). */
+const NO_PROJECT_TAIL = ` ${GIT_SENTENCE} ${CODER_STANDARDS_SENTENCE} ${APP_FOLDER_SENTENCE}`;
 import { removeTestDir } from "./testTeardown.mjs";
 import harness from "../vitest.config.ts";
 
@@ -915,7 +921,7 @@ describe("hello engines", () => {
     await startBridge();
     const unpaired = await (await fetch(`${base}/v1/hello`)).json();
     expect(unpaired).not.toHaveProperty("engines");
-    expect(unpaired.build).toBe("0.10.2");
+    expect(unpaired.build).toBe("0.10.3");
     const codex = await waitCodex();
     expect(codex).toMatchObject({
       id: "codex", name: "Codex", installed: true, version: "0.174.0", supported: true, account: "chatgpt", ready: true,
@@ -2641,7 +2647,7 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
     const code = rpcs("thread/start").at(-1).params.baseInstructions;
-    expect(code).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+    expect(code).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE}${NO_PROJECT_TAIL} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     expect(code).toContain("ONLY inside the chosen folder");
     expect(code).not.toContain("Use only the gilb tools");
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
@@ -2918,7 +2924,7 @@ describe("Codex code turns (step 3c)", () => {
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
     const starts = rpcs("thread/start").map((r) => r.params);
     const texts = starts.map((p) => p.baseInstructions);
-    expect(texts[0]).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+    expect(texts[0]).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE}${NO_PROJECT_TAIL} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     expect(texts[1]).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     for (const p of starts) expect("developerInstructions" in p).toBe(false);
     // A resumed Codex thread carries the same text on thread/resume.
@@ -2960,7 +2966,7 @@ describe("Codex code turns (step 3c)", () => {
     await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
     const starts = rpcs("thread/start").map((r) => r.params);
-    expect(starts.map((p) => p.developerInstructions)).toEqual([`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`, `You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`]);
+    expect(starts.map((p) => p.developerInstructions)).toEqual([`You are the agent.\n\n${CODEX_CODE_SENTENCE}${NO_PROJECT_TAIL} ${CODEX_MAIN_HANDOFF_SENTENCE}`, `You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`]);
     for (const p of starts) expect("baseInstructions" in p).toBe(false);
     const first = await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "first" });
     await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "second", sessionId: first.message.sessionId });
@@ -3136,7 +3142,7 @@ describe("Codex code turns (step 3c)", () => {
       await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", prompt: "write it" });
       await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
       const [code, chat] = rpcs("thread/start").map((r) => r.params[key]);
-      expect(code).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+      expect(code).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE}${NO_PROJECT_TAIL} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
       expect(chat).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
       expect(count(code)).toBe(1);
       expect(count(chat)).toBe(1);
@@ -3419,6 +3425,177 @@ describe("Codex code turns (step 3c)", () => {
     expect((await api(secret, "/v1/turn/cancel", { turnId: live.turnId })).json).toEqual({ cancelled: true });
     await until(() => lines.some((l) => l.startsWith("turn-stop ")));
     expect(lines.filter((l) => l.startsWith("turn-stop "))[0]).toMatch(new RegExp(`^turn-stop reason=cancel engine=codex turn=${live.turnId} pid=\\d+ descendants=\\d+ turnAgeMs=\\d+$`));
+  });
+
+  const countOf = (text, sentence) => text.split(sentence).length - 1;
+  const bootOf = (row) => rows().find((x) => x.event === "boot" && x.pid === row.pid);
+  itNoWin("S-OPEN-1: a Codex code turn's thread body holds each shared sentence exactly once; PREVIEW_SENTENCE only with client.preview true", async () => {
+    await startBridge({ code: {} });
+    fs.mkdirSync(path.join(codeFolder, "proj"));
+    await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
+    let text = startRows().at(-1).params.baseInstructions;
+    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_SENTENCE, PREVIEW_SENTENCE]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
+    expect(countOf(text, APP_FOLDER_SENTENCE)).toBe(0); // a project is chosen
+    expect(text).not.toContain("do not try another way around it"); // left out on purpose
+    for (const client of [undefined, { preview: false }, { preview: "true" }, {}]) {
+      await turn(secret, { engine: "codex", mode: "code", project: "proj", ...(client ? { client } : {}) });
+      text = startRows().at(-1).params.baseInstructions;
+      expect(countOf(text, PREVIEW_SENTENCE)).toBe(0);
+      expect(countOf(text, GIT_SENTENCE)).toBe(1);
+    }
+    await turn(secret, { engine: "codex", mode: "code", client: { preview: true } }); // no project
+    text = startRows().at(-1).params.baseInstructions;
+    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_SENTENCE, PREVIEW_SENTENCE, APP_FOLDER_SENTENCE]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
+  });
+  itNoWin("S-OPEN-1: a Codex chat turn holds none of the shared sentences, also with client.preview true", async () => {
+    await startBridge({ code: {} });
+    await turn(secret, { engine: "codex", client: { preview: true } });
+    const text = startRows().at(-1).params.baseInstructions;
+    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_SENTENCE, PREVIEW_SENTENCE, APP_FOLDER_SENTENCE]) expect(countOf(text, sentence)).toBe(0);
+  });
+  itNoWin("S-OPEN-1: a Codex code turn on win32 (where folder mode is files-only for Claude) still gets PREVIEW_SENTENCE: it can run commands", async () => {
+    await startBridge({ code: { platform: "win32" } });
+    fs.mkdirSync(path.join(codeFolder, "proj"));
+    await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
+    const text = startRows().at(-1).params.baseInstructions;
+    expect(countOf(text, PREVIEW_SENTENCE)).toBe(1);
+  });
+  const WIN_NPM = "On Windows write npm.cmd and npx.cmd, never npm or npx (for example `npm.cmd run build`): PowerShell can block the scripts behind the short names.";
+  itNoWin("S-WINNPM-1: the Windows npm sentence is exactly as decided", () => {
+    expect(WINDOWS_NPM_SENTENCE).toBe(WIN_NPM);
+  });
+  itNoWin("S-WINNPM-1: a win32 Codex code turn holds the Windows npm sentence exactly once, after PREVIEW_SENTENCE when both are there", async () => {
+    await startBridge({ code: { platform: "win32" } });
+    fs.mkdirSync(path.join(codeFolder, "proj"));
+    await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
+    let text = startRows().at(-1).params.baseInstructions;
+    expect(countOf(text, WIN_NPM)).toBe(1);
+    expect(text.indexOf(WIN_NPM)).toBeGreaterThan(text.indexOf(PREVIEW_SENTENCE));
+    await turn(secret, { engine: "codex", mode: "code", project: "proj" });
+    text = startRows().at(-1).params.baseInstructions;
+    expect(countOf(text, WIN_NPM)).toBe(1);
+    expect(countOf(text, PREVIEW_SENTENCE)).toBe(0);
+  });
+  itNoWin("S-WINNPM-1: a Codex code turn on darwin and linux, and a win32 Codex chat turn, do not hold it", async () => {
+    for (const platform of ["darwin", "linux"]) {
+      await startBridge({ code: { platform } });
+      fs.mkdirSync(path.join(codeFolder, "proj"));
+      await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
+      expect(countOf(startRows().at(-1).params.baseInstructions, WIN_NPM)).toBe(0);
+      await bridge.close();
+    }
+    await startBridge({ code: { platform: "win32" } });
+    await turn(secret, { engine: "codex", client: { preview: true } });
+    expect(countOf(startRows().at(-1).params.baseInstructions, WIN_NPM)).toBe(0);
+  });
+  itNoWin("S-WINNPM-1: the coder helper of a win32 Codex code turn holds it exactly once, and not on darwin or linux", async () => {
+    for (const [platform, want] of [["win32", 1], ["darwin", 0], ["linux", 0]]) {
+      await startBridge({ code: { platform } });
+      const before = startRows().length;
+      const r = await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+      expect(r.error).toBeUndefined();
+      const [mainRow, helperRow] = startRows().slice(before);
+      expect(countOf(helperRow.params.developerInstructions, WIN_NPM), platform).toBe(want);
+      expect(countOf(mainRow.params.baseInstructions, WIN_NPM), platform).toBe(1 * (platform === "win32"));
+      await bridge.close();
+    }
+  });
+  itNoWin("S-WINNPM-1: the --diag-dump system text of a win32 Codex code turn equals what is sent (the sentence once)", async () => {
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
+    try {
+      await startBridge({ code: { platform: "win32" }, opts: { diag: true, diagDump: dir2 } });
+      fs.mkdirSync(path.join(codeFolder, "proj"));
+      await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
+      const sent = startRows().at(-1).params.baseInstructions;
+      const dump = fs.readFileSync(path.join(dir2, fs.readdirSync(dir2)[0]), "utf8");
+      expect(countOf(dump, WIN_NPM)).toBe(1);
+      expect(dump).toContain(`--- system ---\n${sent}\n`);
+    } finally {
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
+  });
+  itNoWin("S-OPEN-1: npm_config_cache is in the environment of a Codex code turn and of its coder helper, inside the folder, and not of a chat turn", async () => {
+    await startBridge({ code: {} });
+    fs.mkdirSync(path.join(codeFolder, "proj"));
+    await turn(secret, { engine: "codex", mode: "code", project: "proj" });
+    expect(bootOf(startRows().at(-1)).npmCache).toBe(path.join(codeFolder, "proj", ".npm-cache"));
+    await turn(secret, { engine: "codex", mode: "code" });
+    expect(bootOf(startRows().at(-1)).npmCache).toBe(path.join(codeFolder, ".npm-cache"));
+    await turn(secret, { engine: "codex", prompt: "hello" });
+    expect(bootOf(startRows().at(-1)).npmCache).toBeNull();
+    const before = startRows().length;
+    const r = await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+    expect(r.error).toBeUndefined();
+    const [mainRow, helperRow] = startRows().slice(before);
+    expect(bootOf(mainRow).npmCache).toBe(path.join(codeFolder, ".npm-cache"));
+    expect(bootOf(helperRow).npmCache).toBe(path.join(codeFolder, ".npm-cache"));
+  });
+  itNoWin("S-OPEN-1: the bridge's own npm cache replaces one the person's environment had", async () => {
+    await startBridge({ code: {}, env: { npm_config_cache: "/somewhere/else" } });
+    await turn(secret, { engine: "codex", mode: "code" });
+    const b = bootOf(startRows().at(-1));
+    expect(b.npmCache).toBe(path.join(codeFolder, ".npm-cache"));
+  });
+
+  // S-WINTEMP-1: the commands of a code turn get a temp folder in the chosen folder, through Codex's own shell_environment_policy.set, never through Codex's process environment.
+  const TEMP_NAMES = ["TEMP", "TMP", "TMPDIR"];
+  const tempOf = (row) => row.params.config?.shell_environment_policy;
+  const replyOf = (row) => rows().find((x) => x.event === "thread-reply" && x.pid === row.pid);
+  const PERSON_TMP = "/person/own-temp";
+  itNoWin("S-WINTEMP-1: a code turn and its coder helper carry TEMP, TMP and TMPDIR = <folder>/.npm-cache/tmp in shell_environment_policy.set, on win32, darwin and linux; Codex's own environment keeps the person's temp", async () => {
+    for (const platform of ["win32", "darwin", "linux"]) {
+      await startBridge({ code: { platform }, env: { TMPDIR: PERSON_TMP } });
+      const want = path.join(codeFolder, ".npm-cache", "tmp");
+      const before = startRows().length;
+      const r = await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+      expect(r.error).toBeUndefined();
+      const [mainRow, helperRow] = startRows().slice(before);
+      for (const row of [mainRow, helperRow]) {
+        expect(tempOf(row), platform).toEqual({ set: { TEMP: want, TMP: want, TMPDIR: want } });
+        expect(replyOf(row).tempExists, platform).toBe(true); // made before the first command could run
+        const b = bootOf(row);
+        expect(b.tmpVals.TMPDIR, platform).toBe(PERSON_TMP); // Codex's own process keeps the person's
+        expect(Object.values(b.tmpVals), platform).not.toContain(want);
+        expect(b.npmCache).toBe(path.join(codeFolder, ".npm-cache")); // as before
+      }
+      await bridge.close();
+    }
+  });
+  itNoWin("S-WINTEMP-1: a chat turn has no shell_environment_policy and no temp folder is made", async () => {
+    await startBridge({ code: {}, env: { TMPDIR: PERSON_TMP } });
+    await turn(secret, { engine: "codex", prompt: "hello" });
+    expect(tempOf(startRows().at(-1))).toBeUndefined();
+    expect(fs.existsSync(path.join(codeFolder, ".npm-cache"))).toBe(false);
+  });
+  itNoWin("S-WINTEMP-1: a link at .npm-cache, or at .npm-cache/tmp, is not followed and nothing is written behind it: the turn runs without the setting", async () => {
+    for (const where of ["cache", "tmp", "file"]) {
+      await startBridge({ code: {}, env: { TMPDIR: PERSON_TMP } });
+      const behind = path.join(dir, `behind-${where}`);
+      fs.mkdirSync(behind);
+      if (where === "cache") fs.symlinkSync(behind, path.join(codeFolder, ".npm-cache"), "junction");
+      else if (where === "tmp") { fs.mkdirSync(path.join(codeFolder, ".npm-cache")); fs.symlinkSync(behind, path.join(codeFolder, ".npm-cache", "tmp"), "junction"); }
+      else { fs.mkdirSync(path.join(codeFolder, ".npm-cache")); fs.writeFileSync(path.join(codeFolder, ".npm-cache", "tmp"), "a file"); }
+      const r = await turn(secret, { engine: "codex", mode: "code" });
+      expect(r.error, where).toBeUndefined();
+      expect(tempOf(startRows().at(-1)), where).toBeUndefined();
+      expect(fs.readdirSync(behind), where).toEqual([]);
+      if (where === "tmp") expect(fs.lstatSync(path.join(codeFolder, ".npm-cache", "tmp")).isSymbolicLink()).toBe(true);
+      if (where === "file") expect(fs.readFileSync(path.join(codeFolder, ".npm-cache", "tmp"), "utf8")).toBe("a file");
+      expect(lines.some((l) => l.includes("the commands' temp folder was not made")), where).toBe(true);
+      await bridge.close();
+    }
+  });
+  it("S-WINTEMP-1: prepareCodexCommandTemp makes only .npm-cache and tmp, and keeps what is there", () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "wintemp-"));
+    try {
+      expect(BridgeAll.prepareCodexCommandTemp(d)).toBe(path.join(d, ".npm-cache", "tmp"));
+      fs.writeFileSync(path.join(d, ".npm-cache", "tmp", "keep"), "x");
+      expect(BridgeAll.prepareCodexCommandTemp(d)).toBe(path.join(d, ".npm-cache", "tmp")); // a second time changes nothing
+      expect(fs.readFileSync(path.join(d, ".npm-cache", "tmp", "keep"), "utf8")).toBe("x");
+      expect(fs.readdirSync(d)).toEqual([".npm-cache"]);
+      expect(BridgeAll.prepareCodexCommandTemp(path.join(d, "missing"))).toBeNull(); // no parent: nothing is made behind
+      expect(fs.readdirSync(d)).toEqual([".npm-cache"]);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
   });
 
   itNoWin("C2 a: a Codex code turn with the coder offers start_helper (coder only) with the page's tools, and the start check passes", async () => {
