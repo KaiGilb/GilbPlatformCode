@@ -195,6 +195,50 @@ export interface ClaudeCodeConnectProps {
   engine?: "claude" | "codex";
 }
 
+/** Seconds the button says Copied for. */
+const COPIED_FOR_MS = 2000;
+
+/** Copy for one command. It says Copied only when the computer took the text, and goes back to Copy after a moment. When the computer refuses, a line beside the button says so. */
+function CopyButton({ Button, text, testId, label }: { Button: ComponentType<ClaudeCodeButtonProps>; text: string; testId?: string; label?: string }): ReactElement {
+  const [copied, setCopied] = useState<"idle" | "copied" | "refused">("idle");
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      if (timer.current) clearTimeout(timer.current);
+    };
+  }, []);
+  const copy = async () => {
+    if (timer.current) clearTimeout(timer.current);
+    let taken = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        taken = true;
+      }
+    } catch {
+      taken = false;
+    }
+    if (!alive.current) return;
+    setCopied(taken ? "copied" : "refused");
+    if (taken) timer.current = setTimeout(() => setCopied("idle"), COPIED_FOR_MS);
+  };
+  return (
+    <>
+      <Button type="button" variant="ghost" onClick={() => void copy()} data-testid={testId} aria-label={label}>
+        {copied === "copied" ? "Copied" : "Copy"}
+      </Button>
+      {copied === "refused" ? (
+        <span className="gcc-text" role="status">
+          Not copied. Select the text and copy it yourself.
+        </span>
+      ) : null}
+    </>
+  );
+}
+
 /**
  * The Connect > Claude Code flow, in two steps, ready to drop in under your own provider chooser:
  *   1. instructions: the one-off command and the always-on command, each with Copy;
@@ -206,22 +250,14 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
   const isRelay = relayBrowser ?? detectRelayBrowser();
   const isBrave = braveBrowser ?? isBraveBrowser();
   const [stage, setStage] = useState<"steps" | "code">("steps");
-  const [copied, setCopied] = useState(false);
-  const [copiedAlways, setCopiedAlways] = useState(false);
   const [bridgeUp, setBridgeUp] = useState<boolean | null>(null);
   const [pairCode, setPairCode] = useState("");
   const [pairing, setPairing] = useState(false);
   const [checking, setChecking] = useState(false);
   const [ownError, setOwnError] = useState<string | null>(null);
-  const [copiedAuth, setCopiedAuth] = useState(false);
-  const [copiedCode, setCopiedCode] = useState(false);
-  const [copiedNode, setCopiedNode] = useState(false);
-  const [copiedNodeInstall, setCopiedNodeInstall] = useState(false);
   const [relay, setRelay] = useState<"closed" | "opening" | "open">(() => client.relayState());
   const [relayFailed, setRelayFailed] = useState(false);
   const [system, setSystem] = useState<ClaudeCodeSystem>(detectSystem);
-  const [copiedCodexInstall, setCopiedCodexInstall] = useState(false);
-  const [copiedCodexLogin, setCopiedCodexLogin] = useState(false);
   // null until a codex hello has been read. The sentence stays up until the entry is ready.
   const [codexHold, setCodexHold] = useState<string | null>(null);
   const [codexReady, setCodexReady] = useState(false);
@@ -355,26 +391,12 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
     await refreshCodex(savedReadback.current ?? client.readConnected(), () => true);
   }, [refreshCodex, client]);
 
-  const copy = (text: string, done: () => void) => {
-    void navigator.clipboard?.writeText(text).catch(() => {});
-    done();
-  };
-
-  const cmdBox = ({ text, testId, copyLabel, copiedFlag, onCopied, copyTestId }: {
-    text: string;
-    testId?: string;
-    copyLabel?: string;
-    copiedFlag: boolean;
-    onCopied: () => void;
-    copyTestId?: string;
-  }) => (
+  const cmdBox = ({ text, testId, copyLabel, copyTestId }: { text: string; testId?: string; copyLabel?: string; copyTestId?: string }) => (
     <div className="gcc-cmd">
       <code className="gcc-cmd__code" data-testid={testId}>
         {text}
       </code>
-      <Button type="button" variant="ghost" onClick={() => copy(text, onCopied)} data-testid={copyTestId} aria-label={copyLabel}>
-        {copiedFlag ? "Copied" : "Copy"}
-      </Button>
+      <CopyButton Button={Button} text={text} testId={copyTestId} label={copyLabel} />
     </div>
   );
 
@@ -410,7 +432,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
   const codeEntry =
     stage === "steps" ? (
       <Button type="button" onClick={() => void enterCode()}>
-        I've started it — enter code
+        I've started it, enter code
       </Button>
     ) : (
       <div data-testid="claude-code-connect">
@@ -503,7 +525,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
             {stage === "code" ? (
               <>
                 <p className="gcc-text">Option Always On: get your code by pasting this in {T}.</p>
-                {cmdBox({ text: win ? commands.windows.code : commands.code, testId: "claude-code-code-command", copyLabel: "Copy code command", copiedFlag: copiedCode, onCopied: () => setCopiedCode(true) })}
+                {cmdBox({ text: win ? commands.windows.code : commands.code, testId: "claude-code-code-command", copyLabel: "Copy code command" })}
                 <p className="gcc-note" data-testid="claude-code-node-note">
                   {win ? "Type it exactly, starting with node." : 'Type it exactly, starting with node. Without node your Mac answers "Permission denied".'}
                 </p>
@@ -545,7 +567,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
             <p className="gcc-text">
               <strong>Node.js 18 or newer</strong>, the free program that runs the bridge. To check, type this in {T}; it should show v18 or higher:
             </p>
-            {cmdBox({ text: "node --version", testId: "claude-code-node-check", copyLabel: "Copy node check command", copiedFlag: copiedNode, onCopied: () => setCopiedNode(true) })}
+            {cmdBox({ text: "node --version", testId: "claude-code-node-check", copyLabel: "Copy node check command" })}
             {system === "linux" ? (
               <p className="gcc-text">
                 Get it from{" "}
@@ -563,8 +585,6 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
                   text: win ? NODE_INSTALL_WINDOWS : NODE_INSTALL_MAC,
                   testId: "claude-code-node-install",
                   copyLabel: "Copy Node install command",
-                  copiedFlag: copiedNodeInstall,
-                  onCopied: () => setCopiedNodeInstall(true),
                 })}
                 <p className="gcc-text">
                   Then close and reopen {T} and check again with node --version. Or get it from{" "}
@@ -593,7 +613,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
                 </>
               )}
             </p>
-            {cmdBox({ text: "claude auth login", copyLabel: "Copy sign-in command", copiedFlag: copiedAuth, onCopied: () => setCopiedAuth(true) })}
+            {cmdBox({ text: "claude auth login", copyLabel: "Copy sign-in command" })}
           </li>
         )}
         {engine === "codex" ? (
@@ -601,9 +621,9 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
             <p className="gcc-text">
               <strong>Codex</strong> signed in with your ChatGPT subscription. Install it once in {T}:
             </p>
-            {cmdBox({ text: "npm install -g @openai/codex", testId: "codex-install", copyLabel: "Copy install command", copiedFlag: copiedCodexInstall, onCopied: () => setCopiedCodexInstall(true) })}
+            {cmdBox({ text: "npm install -g @openai/codex", testId: "codex-install", copyLabel: "Copy install command" })}
             <p className="gcc-text">Then sign in:</p>
-            {cmdBox({ text: "codex login", testId: "codex-login", copyLabel: "Copy sign-in command", copiedFlag: copiedCodexLogin, onCopied: () => setCopiedCodexLogin(true) })}
+            {cmdBox({ text: "codex login", testId: "codex-login", copyLabel: "Copy sign-in command" })}
             <p className="gcc-text" data-testid="codex-signin-note">
               Choose Sign in with ChatGPT. This app runs Codex only on your ChatGPT sign-in, never on an API key.
             </p>
@@ -613,7 +633,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
           <p className="gcc-text">
             <strong>Node.js 18 or newer</strong>, the free program that runs the bridge. To check, type this in {T}; it should show v18 or higher:
           </p>
-          {cmdBox({ text: "node --version", testId: "claude-code-node-check", copyLabel: "Copy node check command", copiedFlag: copiedNode, onCopied: () => setCopiedNode(true) })}
+          {cmdBox({ text: "node --version", testId: "claude-code-node-check", copyLabel: "Copy node check command" })}
           {system === "linux" ? (
             <p className="gcc-text">
               Get it from{" "}
@@ -631,8 +651,6 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
                 text: win ? NODE_INSTALL_WINDOWS : NODE_INSTALL_MAC,
                 testId: "claude-code-node-install",
                 copyLabel: "Copy Node install command",
-                copiedFlag: copiedNodeInstall,
-                onCopied: () => setCopiedNodeInstall(true),
               })}
               <p className="gcc-text">
                 Then close and reopen {T} and check again with node --version. Or get it from{" "}
@@ -655,7 +673,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
     <div className="gcc-choice">
       <p className="gcc-choice__title">Option One Session</p>
       <p className="gcc-text">Paste this in {T} and keep that window open. It shows your pairing code.</p>
-      {cmdBox({ text: startCmd, testId: "claude-code-command", copiedFlag: copied, onCopied: () => setCopied(true) })}
+      {cmdBox({ text: startCmd, testId: "claude-code-command" })}
     </div>
   );
 
@@ -673,8 +691,6 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
             testId: "claude-code-install-command",
             copyTestId: "claude-code-install-copy",
             copyLabel: "Copy always-on command",
-            copiedFlag: copiedAlways,
-            onCopied: () => setCopiedAlways(true),
           })}
         </div>
         {oneSession}

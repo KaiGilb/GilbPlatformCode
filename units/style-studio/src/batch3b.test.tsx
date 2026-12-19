@@ -157,12 +157,12 @@ describe("website fonts", () => {
     expect(closestBundled("EB Garamond")).toBe("Source Serif 4");
     expect(closestBundled("Fira Mono")).toBe("JetBrains Mono");
   });
-  it("offers Use <font> for bundled and a closest hint for others; the chip sets the font", async () => {
+  it("offers Use <font> for bundled and a same-kind hint for others; the chip sets the font", async () => {
     render(<StyleStudio extractFromUrl={async () => ({ colors: ["#0b6e4f"], fonts: ["inter", "Times New Roman"] })} />);
     fireEvent.click(tab("From website"));
     fireEvent.change(screen.getByLabelText("Website address"), { target: { value: "https://site.test" } });
     fireEvent.click(screen.getByRole("button", { name: "Read styles" }));
-    expect(await screen.findByRole("button", { name: "Use Source Serif 4 for Times New Roman" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Use Source Serif 4 instead of Times New Roman" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Use Inter" }));
     await waitFor(() => expect(preview().style.getPropertyValue("--sans")).toMatch(/^"Inter"/));
   });

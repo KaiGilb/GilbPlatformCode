@@ -56,7 +56,7 @@ describe("preview light/dark toggle", () => {
   });
   it("the saved default mode is a three-way button group", () => {
     render(<StyleStudio />);
-    fireEvent.click(tab("Save & export"));
+    fireEvent.click(tab("Check & export"));
     const g = screen.getByRole("group", { name: "Colour mode" });
     const names = within(g).getAllByRole("button").map((b) => b.textContent);
     expect(names).toEqual(["Light", "Dark", "Follow the system"]);

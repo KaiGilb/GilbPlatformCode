@@ -15,7 +15,7 @@ const jsonFile = (obj: unknown, name = "style.tokens.json") => new File([JSON.st
 const importInput = () => document.querySelector('input[type="file"][accept*="json"]') as HTMLInputElement;
 
 async function importSheet(obj: unknown) {
-  fireEvent.click(tab("Save & export"));
+  fireEvent.click(tab("Check & export"));
   fireEvent.change(importInput(), { target: { files: [jsonFile(obj)] } });
 }
 
@@ -24,7 +24,7 @@ describe("tabs", () => {
     render(<StyleStudio />);
     expect(screen.getByRole("tablist")).toBeTruthy();
     const names = screen.getAllByRole("tab").map((t) => t.textContent);
-    expect(names).toEqual(["Palettes", "One colour", "Many colours", "From website", "Fonts", "Buttons", "Windows", "Logo", "Save & export"]);
+    expect(names).toEqual(["Palettes", "One colour", "Many colours", "From website", "Fonts", "Buttons", "Windows", "Logo", "Check & export"]);
     expect(screen.getByRole("tabpanel")).toBeTruthy();
   });
 
@@ -36,7 +36,7 @@ describe("tabs", () => {
     fireEvent.keyDown(tab("One colour"), { key: "ArrowLeft" });
     expect(tab("Palettes").getAttribute("aria-selected")).toBe("true");
     fireEvent.keyDown(tab("Palettes"), { key: "ArrowLeft" });
-    expect(tab("Save & export").getAttribute("aria-selected")).toBe("true");
+    expect(tab("Check & export").getAttribute("aria-selected")).toBe("true");
   });
 });
 
@@ -84,7 +84,7 @@ describe("one colour", () => {
     const expected = paletteFromSeed("#e11d48", { mode: "light", harmony: "triadic" });
     expect(accent()).toBe(expected.accent);
     expect(checkPalette(expected).every((r) => r.pass)).toBe(true);
-    fireEvent.click(tab("Save & export"));
+    fireEvent.click(tab("Check & export"));
     expect(screen.queryByText(/FAIL/)).toBeNull();
     expect((screen.getByTestId("gs-save") as HTMLButtonElement).disabled).toBe(false);
   });
@@ -126,7 +126,7 @@ describe("from website", () => {
     const style = preview().getAttribute("style") ?? "";
     expect(style).not.toContain("body{x");
     expect(style).not.toContain("red;");
-    fireEvent.click(tab("Save & export"));
+    fireEvent.click(tab("Check & export"));
     expect(screen.queryByText(/FAIL/)).toBeNull();
   });
 
@@ -154,7 +154,7 @@ describe("import and save", () => {
 
   it("invalid JSON is reported", async () => {
     render(<StyleStudio />);
-    fireEvent.click(tab("Save & export"));
+    fireEvent.click(tab("Check & export"));
     fireEvent.change(importInput(), { target: { files: [new File(["{nope"], "x.json", { type: "application/json" })] } });
     expect(await screen.findByText(/not valid JSON/)).toBeTruthy();
   });
@@ -170,7 +170,7 @@ describe("import and save", () => {
   it("Save calls onSave exactly once with a sheet validateStyleSheet accepts", async () => {
     const onSave = vi.fn<(s: StyleSheet) => void>();
     render(<StyleStudio onSave={onSave} />);
-    fireEvent.click(tab("Save & export"));
+    fireEvent.click(tab("Check & export"));
     const save = screen.getByTestId("gs-save") as HTMLButtonElement;
     expect(save.disabled).toBe(false);
     fireEvent.click(save);
@@ -181,7 +181,7 @@ describe("import and save", () => {
 
   it("shows Failed when onSave rejects", async () => {
     render(<StyleStudio onSave={() => Promise.reject(new Error("no"))} />);
-    fireEvent.click(tab("Save & export"));
+    fireEvent.click(tab("Check & export"));
     fireEvent.click(screen.getByTestId("gs-save"));
     await screen.findByText("Failed");
   });
@@ -206,7 +206,7 @@ describe("import and save", () => {
     vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: create, revokeObjectURL: vi.fn() }));
     const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     render(<StyleStudio />);
-    fireEvent.click(tab("Save & export"));
+    fireEvent.click(tab("Check & export"));
     fireEvent.click(screen.getByRole("button", { name: "Download style.tokens.json" }));
     expect(click).toHaveBeenCalled();
     expect(blobs[0]!.type).toBe("application/json");
@@ -230,7 +230,7 @@ describe("isolation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Button style pill" }));
     fireEvent.click(tab("Windows"));
     fireEvent.click(screen.getByRole("button", { name: "Window style glass" }));
-    fireEvent.click(tab("Save & export"));
+    fireEvent.click(tab("Check & export"));
     fireEvent.click(within(screen.getByRole("group", { name: "Colour mode" })).getByRole("button", { name: "Dark" }));
     expect(document.documentElement.getAttribute("style")).toBeNull();
     expect(document.body.getAttribute("style")).toBeNull();

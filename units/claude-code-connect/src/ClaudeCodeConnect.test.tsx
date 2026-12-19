@@ -319,7 +319,7 @@ describe("<ClaudeCodeConnect> system tabs CM3", () => {
     expect(panel).not.toHaveTextContent("Your Mac");
     expect(panel).not.toHaveTextContent("your Mac");
     expect(panel).not.toHaveTextContent("Terminal");
-    expect(within(panel).getByRole("button", { name: /I've started it — enter code/ })).toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: /I've started it, enter code/ })).toBeInTheDocument();
   });
 
   it("Mac has the two start command boxes (the code command is on the code screen) and none of the per-system lines", () => {
@@ -1162,7 +1162,7 @@ describe("<ClaudeCodeConnect> first screen has no code command (GP3)", () => {
     expect(steps).not.toHaveTextContent("Type it exactly");
     expect(steps).not.toHaveTextContent("Option One Session: the code is shown");
     expect(screen.getByRole("heading", { name: "3 · Enter your pairing code" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /I've started it — enter code/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /I've started it, enter code/ })).toBeInTheDocument();
   });
 
   it.each([

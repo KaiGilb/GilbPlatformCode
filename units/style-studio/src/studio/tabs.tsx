@@ -185,6 +185,8 @@ export function PalettesTab({ ctx }: { ctx: TabCtx }) {
 // ---------------------------------------------------------------- One colour
 const HARMONIES: Harmony[] = ["complementary", "analogous", "triadic", "split", "mono"];
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
+/** Where a palette the person chose came from. A palette made from One colour is not in the list: it is replaced without a question. */
+const SOURCE_TAB: Record<string, string | undefined> = { catalogue: "Palettes", url: "From website", manual: "Many colours", seed: undefined };
 
 export function SeedTab({ ctx }: { ctx: TabCtx }) {
   const { sheet, apply, harmony, setHarmony } = ctx;
@@ -193,6 +195,9 @@ export function SeedTab({ ctx }: { ctx: TabCtx }) {
   const [seed, setSeed] = useState(initial);
   const [text, setText] = useState(initial);
   const [bad, setBad] = useState(false);
+  /** The colour and Harmony the person asked for while colours they chose elsewhere are in place: waits for Replace or Keep. */
+  const [asking, setAsking] = useState<{ seed: string; harmony: Harmony } | null>(null);
+  const chosenUnder = SOURCE_TAB[sheet.paletteSource?.kind ?? "seed"];
 
   const run = (s: string, h: Harmony) => {
     try {
@@ -205,9 +210,29 @@ export function SeedTab({ ctx }: { ctx: TabCtx }) {
     setText(v);
     if (HEX_RE.test(v) && isSafeColor(v) && parseColor(v)) {
       setBad(false);
-      setSeed(v.toLowerCase());
-      run(v.toLowerCase(), harmony);
+      const hex = v.toLowerCase();
+      if (chosenUnder) return setAsking({ seed: hex, harmony: asking?.harmony ?? harmony });
+      setSeed(hex);
+      run(hex, harmony);
     } else setBad(true);
+  };
+  const pickHarmony = (h: Harmony) => {
+    if (chosenUnder && !bad) return setAsking({ seed: asking?.seed ?? seed, harmony: h });
+    setHarmony(h);
+    if (!bad) run(seed, h);
+  };
+  const replaceColours = () => {
+    if (!asking) return;
+    setSeed(asking.seed);
+    setText(asking.seed);
+    setHarmony(asking.harmony);
+    run(asking.seed, asking.harmony);
+    setAsking(null);
+  };
+  const keepColours = () => {
+    setAsking(null);
+    setText(seed);
+    setBad(false);
   };
   return (
     <>
@@ -222,20 +247,18 @@ export function SeedTab({ ctx }: { ctx: TabCtx }) {
         <legend>Harmony</legend>
         {HARMONIES.map((h) => (
           <label key={h}>
-            <input
-              type="radio"
-              name={`${uid}-harmony`}
-              value={h}
-              checked={harmony === h}
-              onChange={() => {
-                setHarmony(h);
-                if (!bad) run(seed, h);
-              }}
-            />{" "}
+            <input type="radio" name={`${uid}-harmony`} value={h} checked={harmony === h} onChange={() => pickHarmony(h)} />{" "}
             {h}
           </label>
         ))}
       </fieldset>
+      {asking && chosenUnder ? (
+        <div role="group" aria-label="Replace your colours?" className="gs-inline">
+          <span className="gs-note">This replaces the colours you chose under {chosenUnder} with colours made from this one colour. To get them back, choose them again under {chosenUnder}.</span>
+          <button type="button" className={`${BTN} gs-primary`} onClick={replaceColours}>Replace my colours</button>
+          <button type="button" className={BTN} onClick={keepColours}>Keep my colours</button>
+        </div>
+      ) : null}
       <p className="gs-note">Paper, ink, status colours and the on-accent colour are made to pass contrast automatically.</p>
     </>
   );
@@ -363,8 +386,9 @@ export function normaliseWebAddress(raw: string): string {
 
 const ROLE_LABEL: Record<FontRole, string> = { serif: "Headings", sans: "Body", mono: "Code" };
 const ROLE_ORDER: FontRole[] = ["serif", "sans", "mono"];
+const KIND_LABEL: Record<FontRole, string> = { serif: "a serif font", sans: "a sans font", mono: "a mono font" };
 
-/** What "Use these" sets: the first font found for each role, bundled as is or the closest bundled one. Used by both the button and the note, so they cannot disagree. */
+/** What "Use these" sets: the first font found for each role, bundled as is or the first bundled font of the kind guessed from its name (no look-alike and no sure kind is claimed). Used by both the button and the note, so they cannot disagree. */
 function websiteFontPlan(found: string[]): { role: FontRole; family: string; from?: string }[] {
   const byRole: Partial<Record<FontRole, { role: FontRole; family: string; from?: string }>> = {};
   for (const value of found) {
@@ -424,7 +448,7 @@ export function WebsiteTab({ ctx }: { ctx: TabCtx }) {
   const good = colors.filter((c) => c.ok);
   const rejected = [...colors, ...fonts].filter((c) => !c.ok);
   const fontPlan = websiteFontPlan(fonts.filter((f) => f.ok).map((f) => f.value));
-  const fontPlanText = fontPlan.map((f) => `${ROLE_LABEL[f.role]} ${f.family}${f.from ? ` (closest to ${f.from})` : ""}`).join(" · ");
+  const fontPlanText = fontPlan.map((f) => `${ROLE_LABEL[f.role]} ${f.family}${f.from ? ` (instead of ${f.from})` : ""}`).join(" · ");
   const use = () => {
     const accent = assign.accent ?? good[0]?.value;
     if (!accent) return setErr("There is no usable colour to build from.");
@@ -519,15 +543,17 @@ export function WebsiteTab({ ctx }: { ctx: TabCtx }) {
                 <button
                   type="button"
                   className="gs-chipui"
+                  title={`This studio does not have ${f.value}. ${closestBundled(f.value)} is ${KIND_LABEL[classifyFont(f.value)]} from its list and may look different.`}
                   onClick={() => apply({ ...sheet, fonts: { ...sheet.fonts, [classifyFont(f.value)]: { family: closestBundled(f.value), source: "bundled" } } })}
                 >
-                  Use {closestBundled(f.value)} for {f.value}
+                  Use {closestBundled(f.value)} instead of {f.value}
                 </button>
               </li>
             );
           })}
         </ul>
       ) : null}
+      {fonts.some((f) => f.ok) ? <p className="gs-note">Each font button sets a font from this studio's own list at once. It does not need the tick below.</p> : null}
       {fontPlan.length ? <p className="gs-note">Use these sets: {fontPlanText}</p> : null}
       <label>
         <input type="checkbox" checked={rights} onChange={(e) => setRights(e.target.checked)} /> I have the right to use this brand
@@ -804,7 +830,7 @@ export function LogoTab({ ctx }: { ctx: TabCtx }) {
   );
 }
 
-// ---------------------------------------------------------------- Save & export
+// ---------------------------------------------------------------- Check & export
 /** The table judges the accent as a shape (borders, icons, fills) at 3:1; the advisory line below it judges the accent as text at 4.5:1. */
 const ACCENT_SHAPES_LABEL = "Accent on paper (shapes, 3:1)";
 export function SaveTab({ ctx, showSave = true }: { ctx: TabCtx; showSave?: boolean }) {
@@ -845,14 +871,20 @@ export function SaveTab({ ctx, showSave = true }: { ctx: TabCtx; showSave?: bool
     if (apply(r.value)) setImportOk(true);
   };
 
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"idle" | "copied" | "refused">("idle");
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => void (copyTimer.current && clearTimeout(copyTimer.current)), []);
   const sheetUrl = ids?.sheet.id;
+  /** Copied only when the computer took the text, back to Copy after 2 seconds; a refusal says so beside the button. */
   const copy = async () => {
+    if (copyTimer.current) clearTimeout(copyTimer.current);
     try {
+      if (!navigator.clipboard?.writeText) throw new Error("no clipboard");
       await navigator.clipboard.writeText(sheetUrl ?? "");
-      setCopied(true);
+      setCopied("copied");
+      copyTimer.current = setTimeout(() => setCopied("idle"), 2000);
     } catch {
-      setCopied(false);
+      setCopied("refused");
     }
   };
 
@@ -912,7 +944,8 @@ export function SaveTab({ ctx, showSave = true }: { ctx: TabCtx; showSave?: bool
       {vault && sheetUrl ? (
         <div className="gs-inline" data-testid="gs-sheet-url">
           <span>Your app reads its style from: <code>{sheetUrl}</code></span>
-          <button type="button" className={BTN} onClick={copy}>{copied ? "Copied" : "Copy"}</button>
+          <button type="button" className={BTN} onClick={() => void copy()}>{copied === "copied" ? "Copied" : "Copy"}</button>
+          {copied === "refused" ? <span className="gs-error" role="status">Not copied. Select the text and copy it yourself.</span> : null}
         </div>
       ) : null}
       {showSave && !allPass ? <p className="gs-error">Save is off until every contrast check passes.</p> : null}
