@@ -59,7 +59,7 @@ const log = (o) => logPath && fs.appendFileSync(logPath, JSON.stringify({ pid: p
 
 // First line, before a stop or an unknown-flag exit: teardown waits on this pid, and tests read argv and env names.
 // canary: true when any value holds the tests' canary text; the value itself is never logged.
-log({ event: "boot", argv, cwd: process.cwd(), envNames: Object.keys(process.env).sort(), canary: Object.values(process.env).some((v) => String(v).includes("H1-CANARY-VALUE")) });
+log({ event: "boot", argv, cwd: process.cwd(), envNames: Object.keys(process.env).sort(), npmCache: process.env.npm_config_cache ?? null, tmpVals: { TMPDIR: process.env.TMPDIR ?? null, TEMP: process.env.TEMP ?? null, TMP: process.env.TMP ?? null }, canary: Object.values(process.env).some((v) => String(v).includes("H1-CANARY-VALUE")) });
 // VER1: the self-test child says which HOME and CODEX_HOME it was given, so a test can prove it never got the person's.
 if (SELFTEST) log({ event: "selftest-env", home: process.env.HOME ?? null, codexHome: process.env.CODEX_HOME ?? null, mode: SELFTEST_MODE });
 // Guess: a child that stays up after SIGTERM. The real Codex was not measured to ignore it.
@@ -762,7 +762,11 @@ async function onRequest(id, method, params) {
     thread = { id: tid, cwd: typeof params.cwd === "string" ? params.cwd : "", config: params.config ?? {}, gilbTools, gilbUrl, reviewer: reviewerOf(params) };
     const reply = threadResult(tid, params);
     thread.reply = reply;
-    log({ event: "thread-reply", sandbox: reply.sandbox, profile: reply.activePermissionProfile });
+    // S-WINTEMP-1: does the commands' temp folder exist when the thread starts (before any command)?
+    const tempAsked = params.config?.shell_environment_policy?.set?.TMPDIR;
+    let tempExists = null;
+    if (typeof tempAsked === "string") { try { tempExists = fs.lstatSync(tempAsked).isDirectory(); } catch { tempExists = false; } }
+    log({ event: "thread-reply", sandbox: reply.sandbox, profile: reply.activePermissionProfile, tempExists });
     folderTrust(params);
     respond(id, reply);
     // The bridge waits for gilb to be ready only when the turn has tools. An empty list would wait until the timeout.

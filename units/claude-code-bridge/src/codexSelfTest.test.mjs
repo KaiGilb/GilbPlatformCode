@@ -225,7 +225,7 @@ describe("VER1 B: one thread body for the turn, the coder helper and the self-te
     const own = st().filter((x) => x.event === "rpc" && x.method === "thread/start").map((x) => x.params);
     expect(starts.length).toBeGreaterThanOrEqual(2); // the turn and the coder helper
     expect(own).toHaveLength(1);
-    const shape = (p) => ({ keys: Object.keys(p).filter((k) => !["cwd", "developerInstructions", "baseInstructions", "model"].includes(k)).sort(), config: Object.keys(p.config).sort(), policy: p.approvalPolicy, reviewer: p.approvalsReviewer, sandbox: p.sandbox, swc: p.config.sandbox_workspace_write, projects: Object.values(p.config.projects).every((x) => x.trust_level === "untrusted"), perm: /^gilb_codex_code_[0-9a-f]{8}$/.test(p.config.default_permissions) });
+    const shape = (p) => ({ keys: Object.keys(p).filter((k) => !["cwd", "developerInstructions", "baseInstructions", "model"].includes(k)).sort(), config: Object.keys(p.config).filter((k) => k !== "shell_environment_policy").sort(), /* S-WINTEMP-1: only a turn's commands get the temp folder; the self-test's thread has none */ policy: p.approvalPolicy, reviewer: p.approvalsReviewer, sandbox: p.sandbox, swc: p.config.sandbox_workspace_write, projects: Object.values(p.config.projects).every((x) => x.trust_level === "untrusted"), perm: /^gilb_codex_code_[0-9a-f]{8}$/.test(p.config.default_permissions) });
     for (const s of starts) expect(shape(own[0])).toEqual(shape(s));
     expect(shape(own[0]).sandbox).toBeUndefined();
   });
