@@ -1104,6 +1104,44 @@ describe("preview: a project that pins no port gets a steady one (S-OPEN-3)", ()
     expect(r.status).toBe(409);
     expect(r.json.error).toBe("no-preview-place");
   });
+  it("a picked port taken between the pick and the listen: another port is served, and the map keeps the port that was served (S-OPEN-3 race)", async () => {
+    const taken = [];
+    await start({ bridgeOpts: { previewAfterPick: async (n) => { if (taken.length < 2) { taken.push(n); extra.push(await listenOn("127.0.0.1", n)); } } } });
+    mkApp("race", 0, { config: null });
+    const first = previewAutoStart(path.join(ws, "race"));
+    const r = await open("race");
+    expect(r.status, JSON.stringify(r.json)).toBe(200);
+    expect(taken[0]).toBe(first);
+    expect(taken.length).toBe(2);
+    const served = portOf(r);
+    expect(taken).not.toContain(served);
+    expect(inRange(served)).toBe(true);
+    expect((await get(served, "/")).body).toContain("APP-INDEX");
+    const map = JSON.parse(fs.readFileSync(path.join(dir, "state", "preview-ports.json"), "utf8"));
+    expect(map[path.join(ws, "race")]).toBe(served);
+    expect(Object.values(map)).not.toContain(first);
+  });
+  it("a picked port that stays taken is refused after a few tries, and no port is kept", async () => {
+    let calls = 0;
+    await start({ bridgeOpts: { previewAfterPick: async (n) => { calls++; extra.push(await listenOn("127.0.0.1", n)); } } });
+    mkApp("alwaystaken", 0, { config: null });
+    const r = await open("alwaystaken");
+    expect(r.status).toBe(409);
+    expect(r.json.error).toBe("port-in-use");
+    expect(calls).toBe(5);
+    const f = path.join(dir, "state", "preview-ports.json");
+    expect(fs.existsSync(f) ? Object.keys(JSON.parse(fs.readFileSync(f, "utf8"))) : []).toEqual([]);
+  });
+  it("a PINNED port taken between the pick and the listen is still refused (the person chose it)", async () => {
+    let calls = 0;
+    await start({ bridgeOpts: { previewAfterPick: async (n) => { calls++; extra.push(await listenOn("127.0.0.1", n)); } } });
+    const port = await freePort();
+    mkApp("pinrace", port);
+    const r = await open("pinrace");
+    expect(r.status).toBe(409);
+    expect(r.json).toEqual({ error: "port-in-use", port });
+    expect(calls).toBe(1);
+  });
 });
 
 describe("preview: a pinned port that cannot be used opens on a steady one (S-OPEN-5)", () => {
