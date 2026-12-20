@@ -2808,7 +2808,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(r.error).toBeUndefined();
     expect(askedOf(r)).toHaveLength(0);
     expect(r.events.some((e) => e[0] === "approval_request" || e[0] === "approval_done")).toBe(false);
-    expect(r.message.content).toBe("approval:decline");
+    expect(r.message.content.split("\n\n")[0]).toBe("approval:decline"); // S-FREE-3 A5: the note follows the answer
     const logged = lines.filter((l) => l.includes("declined item/commandExecution/requestApproval"));
     expect(logged).toHaveLength(1);
     expect(logged[0]).toContain('kind "command"');
@@ -2819,18 +2819,45 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVALFILE"), () => true);
     expect(askedOf(r)).toHaveLength(0);
-    expect(r.message.content).toBe("approval:decline");
+    expect(r.message.content).toBe("approval:decline\n\nCodex asked once to run a command outside the project folder, and the bridge said no to it."); // S-FREE-3 A5: a file ask names no command
     expect(lines.filter((l) => l.includes("declined item/fileChange/requestApproval"))).toHaveLength(1);
+  });
+
+  // ---- S-FREE-3 A5: the person is told, after the answer, that Codex asked to run something outside the folder and the bridge said no ----
+  itNoWin("S-FREE-3 A5 a: two declined asks: one line after the answer, with the count and the first command (cut, control characters visible)", async () => {
+    await startBridge({ code: {} });
+    const r = await approvingCodex(codeBody("ASKAPPROVAL2", "session"), () => true);
+    expect(r.error).toBeUndefined();
+    expect(r.message.content.startsWith("approval:decline,decline\n\nCodex asked 2 times to run a command outside the project folder, and the bridge said no each time. The first was: /bin/bash -lc \"echo hi > notes0.txt\" (in ")).toBe(true);
+    expect(r.message.content).not.toContain("notes1.txt");
+    expect(askedOf(r)).toHaveLength(0);
+  });
+
+  itNoWin("S-FREE-3 A5 b: one declined ask says once; no ask adds no line", async () => {
+    await startBridge({ code: {} });
+    const one = await approvingCodex(codeBody("ASKAPPROVAL", "session"), () => true);
+    expect(one.message.content).toMatch(/^approval:decline\n\nCodex asked once to run a command outside the project folder, and the bridge said no to it\. The first was: \/bin\/bash -lc /);
+    const none = await approvingCodex(codeBody("hello", "session"), () => true);
+    expect(none.message.content).not.toContain("Codex asked");
+  });
+
+  it("S-FREE-3 A5 c: the line cuts a long command at 120 characters and writes control characters out", () => {
+    const long = "x".repeat(130);
+    const t = BridgeAll.codexAskText({ command: `a\tb\n${long}`, cwd: "/w" });
+    expect(t).toBe(`a\\tb\\n${"x".repeat(116)}... (in /w)`);
+    expect(BridgeAll.codexAskText({ cwd: "/w" })).toBe("");
+    expect(BridgeAll.codexDeclineNote({ count: 3, first: "ls" })).toEqual(["Codex asked 3 times to run a command outside the project folder, and the bridge said no each time. The first was: ls"]);
+    expect(BridgeAll.codexDeclineNote(undefined)).toEqual([]);
   });
 
   itNoWin("P4a d: Session mode (the default): nothing is asked; a request is declined, and a second one too (no grant kept)", async () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVAL2"), () => true);
     expect(askedOf(r)).toHaveLength(0);
-    expect(r.message.content).toBe("approval:decline,decline");
+    expect(r.message.content.split("\n\n")[0]).toBe("approval:decline,decline");
     const r2 = await approvingCodex(codeBody("ASKAPPROVAL2", "session"), () => true);
     expect(askedOf(r2)).toHaveLength(0);
-    expect(r2.message.content).toBe("approval:decline,decline");
+    expect(r2.message.content.split("\n\n")[0]).toBe("approval:decline,decline");
     expect(lines.filter((l) => l.includes("codex code turn: declined item/commandExecution/requestApproval")).length).toBeGreaterThanOrEqual(4);
   });
 
@@ -3710,7 +3737,8 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     const session = await approvingCodex({ ...CODER_BODY, prompt: coderCall("ASKAPPROVAL") }, () => true);
     expect(askedOf(session)).toHaveLength(0);
-    expect(JSON.parse(session.message.content)).toEqual([{ text: "approval:decline", isError: false }]);
+    expect(JSON.parse(session.message.content.split("\n\n")[0])).toEqual([{ text: "approval:decline", isError: false }]);
+    expect(session.message.content).toContain("Codex asked once to run a command outside the project folder"); // S-FREE-3 A5: the coder's ask counts on the turn
     const [mainRow, helperRow] = startRows();
     for (const row of [mainRow, helperRow]) expect(row.params.config.sandbox_workspace_write).toEqual({ exclude_tmpdir_env_var: true, exclude_slash_tmp: true, network_access: true });
     expect(helperRow.params.config.mcp_servers.gilb.url).toContain("/mcp/");
@@ -3989,7 +4017,7 @@ describe("SEC1 F1 approvalsReviewer is user on every thread, and read back", () 
       await startBridge({ code: {}, env: { FAKE_CODEX_CONFIG_REVIEWER: "auto_review", FAKE_CODEX_OUTSIDE_FILE: outside } });
       const r = await turn(secret, { engine: "codex", mode: "code", prompt: "ASKAPPROVAL" });
       expect(r.error).toBeUndefined();
-      expect(r.message.content).toBe("approval:decline");
+      expect(r.message.content.split("\n\n")[0]).toBe("approval:decline");
       expect(fs.existsSync(outside)).toBe(false);
       expect(lines.filter((l) => l.includes("declined item/commandExecution/requestApproval"))).toHaveLength(1);
     } finally { fs.rmSync(outside, { force: true }); }

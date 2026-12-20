@@ -18110,6 +18110,22 @@ export function codexUnreadableMsg(rel) {
     return `The bridge could not look inside ${rel === "" ? "this folder" : `the folder ${JSON.stringify(rel)} in it`}, so this turn was not started. Make it readable or pick another folder.`;
 }
 export const CODEX_CHECK_PENDING_MSG = "The bridge could not finish checking this folder for new tool files after the last Codex code turn, so this turn was not started. It has checked the folder again now; send your message again.";
+/** A name or command with each control character (0x00-0x1f, 0x7f) written out, so a tab or a newline can be seen (the same marks as the folder-name sentences). */
+export function codexVisible(p) { return p.replace(/[\x00-\x1f\x7f]/g, (c) => (c === "\t" ? "\\t" : c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`)); }
+/** S-FREE-3 A5: the command (and its folder) of an approval ask, cut to 120 characters each, control characters made visible. "" when the ask names neither. */
+export function codexAskText(params) {
+    const cut = (v) => (typeof v === "string" && v !== "" ? `${codexVisible(v.slice(0, 120))}${v.length > 120 ? "..." : ""}` : "");
+    const cmd = cut(params?.command);
+    const cwd = cut(params?.cwd);
+    return cmd === "" ? "" : cwd === "" ? cmd : `${cmd} (in ${cwd})`;
+}
+/** S-FREE-3 A5: the one line added after the answer of a Codex code turn that had asks declined. Nothing when there were none. Only the person sees it; Codex is told nothing new. */
+export function codexDeclineNote(d) {
+    if (!d || d.count < 1)
+        return [];
+    const how = d.count === 1 ? "once" : `${d.count} times`;
+    return [`Codex asked ${how} to run a command outside the project folder, and the bridge said no ${d.count === 1 ? "to it" : "each time"}.${d.first === "" ? "" : ` The first was: ${d.first}`}`];
+}
 /** One plain sentence: the folder lies in a place a code turn may not read (it holds secrets or the bridge's own files). */
 export const CODEX_PROFILE_PATH_MSG = "A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ \" or an invisible character such as a tab in it, so it was not started. Rename the folder or use Claude Code.";
 export const CODEX_PROFILE_HOME_MSG = "A Codex code turn cannot work for a home folder whose path has one of [ ] { } * ? \\ \" or an invisible character such as a tab in it, so it was not started. Use Claude Code.";
@@ -18235,7 +18251,7 @@ export function codexCodeProfile(i) {
     // S-REBUILD-2 C (HACKMAC1): and any control character (0x00-0x1f, 0x7f; a tab, a newline): Codex's Mac sandbox did not enforce an entry emitted as a TOML escape (`tab\\tx/.git`) as the same path, so a nested `.claude`, `.git` or `.mcp.json` under such a folder stayed writable; 0x7f makes Codex reject the profile as bad TOML. Refused on every system (the same rule as for the signs above), never escaped.
     const ODD = win ? /[[\]{}*?"\x00-\x1f\x7f]/ : /[[\]{}*?\\"\x00-\x1f\x7f]/;
     const CTL = /[\x00-\x1f\x7f]/;
-    const seen = (p) => p.replace(/[\x00-\x1f\x7f]/g, (c) => (c === "\t" ? "\\t" : c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`));
+    const seen = codexVisible;
     /** The sentence, and when the name has an invisible character, the name with it made visible. */
     const withName = (msg, ...names) => { const n = names.find((x) => CTL.test(x)); return n === undefined ? msg : `${msg} The name is: ${seen(n)}`; };
     const oddHome = homes.flatMap((h) => [h, realOf0(h)]).find((h) => ODD.test(win ? h.replace(/^[A-Za-z]:/, "") : h));
@@ -25223,11 +25239,15 @@ export function createBridge(opts = {}) {
      * Each decline is logged with its kind only (never the command, path or reason). `ended` is kept so both callers stay as they are.
      * @returns true when the method was an approval request and was answered; false for any other request.
      */
-    function answerCodexCodeApproval(_turn, rpc, method, id, params, _ended) {
+    function answerCodexCodeApproval(turn, rpc, method, id, params, _ended) {
         if (!/\/requestApproval$/.test(method))
             return false;
         const kind = typeof params?.kind === "string" ? params.kind.slice(0, 40) : "unknown";
         log(`codex code turn: declined ${method} (kind ${JSON.stringify(kind)})`);
+        // S-FREE-3 A5: counted, and the first command kept, so the person is told at the end of the turn (runCodex). The log line above stays kind only.
+        if (!turn.codexDeclines)
+            turn.codexDeclines = { count: 0, first: codexAskText(params) };
+        turn.codexDeclines.count++;
         try {
             rpc.respond(id, { decision: "decline" });
         }
@@ -25257,8 +25277,9 @@ export function createBridge(opts = {}) {
             }
         }
         const g = box.guard;
+        const askNotes = isCode ? codexDeclineNote(turn.codexDeclines) : [];
         if (!g)
-            return out;
+            return withCodexNotes(out, askNotes);
         if (g.child) {
             try {
                 await stopChild(g.child);
@@ -25276,7 +25297,7 @@ export function createBridge(opts = {}) {
             codexGuardBlock(g.folder, "after-failed");
             notes = [...leftNotes, CODEX_AFTER_FAILED_MSG];
         }
-        return withCodexNotes(out, [...g.notes, ...notes]);
+        return withCodexNotes(out, [...g.notes, ...notes, ...askNotes]);
     }
     /** The turn itself. `box.guard` is set when the folder's checks passed (S-WIN2b): the wrapper then does the walk after the turn. Resolves the same shape as {@link runClaude}, plus `codexUsage` when the counts are usable. */
     function runCodexOnce(turn, mode, prompt, box) {
