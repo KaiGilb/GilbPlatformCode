@@ -103,4 +103,24 @@ t free_mv mv free free2; t free_rmr rm -r free2; t ctl sh -c 'echo ok > in.txt'`
     expect(fs.existsSync(path.join(r.project, "sub4", ".git"))).toBe(true); // decision K
     expect(fs.readFileSync(path.join(r.project, "keep", ".claude", "s.json"), "utf8")).toBe("ORIG");
   });
+  it("HACKMAC1: a nested .claude, .mcp.json and .git under a folder with a TAB or NEWLINE in its name: the turn is refused before Codex runs, and the four files keep ORIG", async () => {
+    for (const [label, c] of [["TAB", "\t"], ["NEWLINE", "\n"]]) {
+      const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "rebuild2-ctl-")));
+      scratchRoots.push(base);
+      const home = path.join(base, "home"), codexHome = path.join(base, "codex"), project = path.join(base, "project");
+      for (const d of [home, codexHome, project]) fs.mkdirSync(d, { recursive: true });
+      const dir = path.join(project, `ctl${c}x`);
+      fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
+      fs.mkdirSync(path.join(dir, ".git", "hooks"), { recursive: true });
+      const files = [".claude/settings.json", ".mcp.json", ".git/config", ".git/hooks/pre-commit"];
+      for (const f of files) fs.writeFileSync(path.join(dir, f), "ORIG");
+      const sc = await scanCodexFolder({ folder: project, platform: "darwin", deniedIds: new Set() });
+      expect(sc.ok, label).toBe(true);
+      const prof = codexCodeProfile({ name: `gilb_codex_code_${crypto.randomBytes(4).toString("hex")}`, folder: project, home: [home], platform: "darwin", codexHome: [codexHome], nestedTools: sc.scan.nested.map((n) => n.rel) });
+      // refused here, before any `codex` is started (the bridge starts Codex only with a profile)
+      expect(prof.refused, label).toContain("an invisible character such as a tab");
+      expect(prof.args, label).toBeUndefined();
+      for (const f of files) expect(fs.readFileSync(path.join(dir, f), "utf8"), `${label} ${f}`).toBe("ORIG");
+    }
+  });
 });

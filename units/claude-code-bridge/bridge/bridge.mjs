@@ -18051,7 +18051,7 @@ export const CODEX_HARDLINK_MSG = "A file in this folder is a second name for a 
 /** S-WIN2b B2: the scan of the folder (nested tool names, hard links) went over its entry limit, its time limit, or found more tool names than a profile carries. */
 export const CODEX_SCAN_TOO_MANY_MSG = "This folder has too many files for the bridge to check its tool files, so this turn was not started. Pick a smaller folder.";
 /** S-WIN2b B2: a nested tool name sits in a folder whose name the profile cannot hold (a glob character, a quote, or bytes that are not text). */
-export const CODEX_NESTED_ODD_MSG = "A folder inside this one has a name with one of [ ] { } * ? \\ \" in it (or one that is not text) next to a tool file, so this turn was not started. Rename that folder or use Claude Code.";
+export const CODEX_NESTED_ODD_MSG = "A folder inside this one has a name with one of [ ] { } * ? \\ \" or an invisible character such as a tab in it (or one that is not text) next to a tool file, so this turn was not started. Rename that folder or use Claude Code.";
 /** S-WIN2b A4: the Windows top names could not be made. */
 export const CODEX_TOP_NAMES_MSG = "The bridge could not make the .claude, .codex and .mcp.json names it needs at the top of this folder, so this turn was not started. Make the folder writable or pick another folder.";
 /** S-WIN2d-1 B: the base profile handed to the folder check had no list of protected files, so the check could not be made. */
@@ -18069,8 +18069,8 @@ export function codexUnreadableMsg(rel) {
 }
 export const CODEX_CHECK_PENDING_MSG = "The bridge could not finish checking this folder for new tool files after the last Codex code turn, so this turn was not started. It has checked the folder again now; send your message again.";
 /** One plain sentence: the folder lies in a place a code turn may not read (it holds secrets or the bridge's own files). */
-export const CODEX_PROFILE_PATH_MSG = "A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ \" in it, so it was not started. Rename the folder or use Claude Code.";
-export const CODEX_PROFILE_HOME_MSG = "A Codex code turn cannot work for a home folder whose path has one of [ ] { } * ? \\ \" in it, so it was not started. Use Claude Code.";
+export const CODEX_PROFILE_PATH_MSG = "A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ \" or an invisible character such as a tab in it, so it was not started. Rename the folder or use Claude Code.";
+export const CODEX_PROFILE_HOME_MSG = "A Codex code turn cannot work for a home folder whose path has one of [ ] { } * ? \\ \" or an invisible character such as a tab in it, so it was not started. Use Claude Code.";
 export const CODEX_PROFILE_FOLDER_MSG = "A Codex code turn cannot work in a folder that is inside a place holding secrets or the bridge's own files, so it was not started.";
 /** One plain sentence for a notice that changed the turn's own limits while it ran (F8). */
 export const CODEX_SETTINGS_CHANGED_MSG = "Codex changed its own settings during this turn, so the turn was stopped.";
@@ -18190,11 +18190,18 @@ export function codexCodeProfile(i) {
     const key = (s) => (ci ? s.toLowerCase() : s);
     const GLOB = /[*?[\]]/;
     // SEC4 M3-1, L-1: a folder or home folder with a glob character (or a brace or a backslash that is not a separator) in its path is refused: no pattern of the profile could be told from the name. SEC5 L4-1: and a double quote, which Codex writes into its own policy text unescaped (measured 0.174.0 and 0.177.1: every command fails; no other character tried does).
-    const ODD = win ? /[[\]{}*?"]/ : /[[\]{}*?\\"]/;
-    if (homes.some((h) => ODD.test(win ? h.replace(/^[A-Za-z]:/, "") : h) || ODD.test(win ? realOf0(h).replace(/^[A-Za-z]:/, "") : realOf0(h))))
-        return { refused: CODEX_PROFILE_HOME_MSG };
-    if ([i.folder, realOf0(i.folder)].some((f) => ODD.test(win ? f.replace(/^[A-Za-z]:/, "") : f)))
-        return { refused: CODEX_PROFILE_PATH_MSG };
+    // S-REBUILD-2 C (HACKMAC1): and any control character (0x00-0x1f, 0x7f; a tab, a newline): Codex's Mac sandbox did not enforce an entry emitted as a TOML escape (`tab\\tx/.git`) as the same path, so a nested `.claude`, `.git` or `.mcp.json` under such a folder stayed writable; 0x7f makes Codex reject the profile as bad TOML. Refused on every system (the same rule as for the signs above), never escaped.
+    const ODD = win ? /[[\]{}*?"\x00-\x1f\x7f]/ : /[[\]{}*?\\"\x00-\x1f\x7f]/;
+    const CTL = /[\x00-\x1f\x7f]/;
+    const seen = (p) => p.replace(/[\x00-\x1f\x7f]/g, (c) => (c === "\t" ? "\\t" : c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`));
+    /** The sentence, and when the name has an invisible character, the name with it made visible. */
+    const withName = (msg, ...names) => { const n = names.find((x) => CTL.test(x)); return n === undefined ? msg : `${msg} The name is: ${seen(n)}`; };
+    const oddHome = homes.flatMap((h) => [h, realOf0(h)]).find((h) => ODD.test(win ? h.replace(/^[A-Za-z]:/, "") : h));
+    if (oddHome !== undefined)
+        return { refused: withName(CODEX_PROFILE_HOME_MSG, oddHome) };
+    const oddFolder = [i.folder, realOf0(i.folder)].find((f) => ODD.test(win ? f.replace(/^[A-Za-z]:/, "") : f));
+    if (oddFolder !== undefined)
+        return { refused: withName(CODEX_PROFILE_PATH_MSG, oddFolder) };
     const absolute = (p) => p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p);
     const expand = (p, home) => (p.startsWith("~/") ? P.join(home, p.slice(2)) : p === "~" ? home : p);
     const addKey = (k) => { if (!denied.includes(k))
@@ -18348,7 +18355,7 @@ export function codexCodeProfile(i) {
         return { refused: sharedRels.length > 0 ? CODEX_SHARED_FILES_MSG : CODEX_SCAN_TOO_MANY_MSG };
     for (const rel of rels) {
         if (ODD.test(rel) || GLOB.test(rel))
-            return { refused: CODEX_NESTED_ODD_MSG };
+            return { refused: withName(CODEX_NESTED_ODD_MSG, rel) };
         for (const f of folders) {
             const p = P.join(f, ...rel.split("/"));
             if (!(p in fsTable))
@@ -20055,7 +20062,7 @@ export function createCodexFolderGuard(d) {
                 // S-WIN2d: each kind that stopped the walk has its own plain sentence (one used to say "too many files" for all but two).
                 const why = r.kind === "unreadable" ? `it could not look inside ${r.rel === undefined || r.rel === "" ? "the folder" : JSON.stringify(r.rel)}`
                     : r.kind === "time" ? "it ran out of time"
-                        : r.kind === "odd" ? "a folder in it has a name that is not text, or has one of [ ] { } * ? \\ \" in it, next to a tool file"
+                        : r.kind === "odd" ? "a folder in it has a name that is not text, or has one of [ ] { } * ? \\ \" or an invisible character such as a tab in it, next to a tool file"
                             : "there are too many files";
                 return [`The bridge could not finish checking this folder for new tool files after the turn (${why}), so the next Codex code turn here will not start until the check can finish.`];
             }

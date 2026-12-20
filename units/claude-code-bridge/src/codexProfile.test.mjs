@@ -768,7 +768,7 @@ describe.skipIf(WIN)("SEC3 L1: a path with glob characters (a backslash escape i
       fs.mkdirSync(f);
       expect(profileIn({ home, folder: f }), ch).toEqual({ refused: bridgeModule.CODEX_PROFILE_PATH_MSG });
     }
-    expect(bridgeModule.CODEX_PROFILE_PATH_MSG).toBe('A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ " in it, so it was not started. Rename the folder or use Claude Code.');
+    expect(bridgeModule.CODEX_PROFILE_PATH_MSG).toBe('A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ " or an invisible character such as a tab in it, so it was not started. Rename the folder or use Claude Code.');
     // The other characters Codex writes into its policy were measured (0.174.0, 0.177.1): these are fine.
     for (const ch of ["'", "(", ")", ";", "$", "`", "|", "&", " ", "#", "%", "="]) {
       const f = path.join(home, `ok${ch}b`);
@@ -798,8 +798,36 @@ describe.skipIf(WIN)("SEC3 L1: a path with glob characters (a backslash escape i
     fs.mkdirSync(path.join(q, "Proj"), { recursive: true });
     expect(profileIn({ home: q, folder: real(path.join(q, "Proj")), codexHome: path.join(home, ".codex") })).toEqual({ refused: bridgeModule.CODEX_PROFILE_HOME_MSG });
     expect(codexCodeProfile({ name: "gilb_codex_code_0badc0de", platform: PLATFORM, home: [home, odd], folder: path.join(home, "Proj"), codexHome: path.join(home, ".codex") })).toEqual({ refused: bridgeModule.CODEX_PROFILE_HOME_MSG });
-    expect(bridgeModule.CODEX_PROFILE_HOME_MSG).toBe("A Codex code turn cannot work for a home folder whose path has one of [ ] { } * ? \\ \" in it, so it was not started. Use Claude Code.");
+    expect(bridgeModule.CODEX_PROFILE_HOME_MSG).toBe("A Codex code turn cannot work for a home folder whose path has one of [ ] { } * ? \\ \" or an invisible character such as a tab in it, so it was not started. Use Claude Code.");
   });
+
+  // S-REBUILD-2 C (HACKMAC1): a control character in a name (a tab, a newline, 0x01, 0x7f) is refused on every system, in the folder, a home and the parent of a nested tool name; a space and an emoji are not.
+  for (const [plat, root, sep] of [["darwin", "/fx/home", "/"], ["linux", "/fx/home", "/"], ["win32", "C:\\fx\\home", "\\"]]) {
+    it(`S-REBUILD-2 C: ${plat}: a control character in the folder, a home or a nested tool parent is refused; a space and an emoji are not`, () => {
+      const call = (o) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", platform: plat, home: [root], folder: root + sep + "proj", codexHome: [root + sep + ".codex"], ...o });
+      for (const [label, c] of [["TAB", "\t"], ["NEWLINE", "\n"], ["0x01", "\x01"], ["0x7f", "\x7f"]]) {
+        const inFolder = call({ folder: root + sep + `a${c}b` });
+        expect(inFolder.refused, `${label} folder`).toContain("an invisible character such as a tab");
+        expect(inFolder.refused, `${label} folder shown`).toContain(`The name is: ${root}${sep}a`);
+        expect(inFolder.refused, `${label} folder not raw`).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f]/);
+        expect(inFolder.refused, `${label} folder no raw newline`).not.toContain("\n");
+        const inHome = call({ home: [root + sep + `h${c}1`], folder: root + sep + `h${c}1` + sep + "proj", codexHome: [root + sep + ".codex"] });
+        expect(inHome.refused, `${label} home`).toContain("home folder");
+        expect(inHome.refused, `${label} home`).toContain("an invisible character such as a tab");
+        for (const tool of [".claude", ".git", ".mcp.json"]) {
+          const n = call({ nestedTools: [`d${c}x/${tool}`] });
+          expect(n.refused, `${label} nested ${tool}`).toContain("an invisible character such as a tab");
+          expect(n.refused, `${label} nested ${tool} shown`).toContain("The name is: d");
+          expect(n.refused, `${label} nested not raw`).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f]/);
+        }
+      }
+      for (const c of [" ", "\u{1F600}"]) {
+        expect(call({ folder: root + sep + `a${c}b` }).refused, `folder ${c}`).toBeUndefined();
+        expect(call({ home: [root + sep + `h${c}1`], folder: root + sep + `h${c}1` + sep + "proj", codexHome: [root + sep + ".codex"] }).refused, `home ${c}`).toBeUndefined();
+        for (const tool of [".claude", ".git", ".mcp.json"]) expect(call({ nestedTools: [`d${c}x/${tool}`] }).refused, `nested ${tool} ${c}`).toBeUndefined();
+      }
+    });
+  }
 
   it("a secret place whose name Codex cannot take (a backslash and a glob character): its nearest parent is denied, and a folder in that parent is refused", () => {
     const { home, folder } = mkHome();
