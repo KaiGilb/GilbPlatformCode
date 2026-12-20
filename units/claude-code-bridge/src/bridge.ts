@@ -679,10 +679,14 @@ export function childEnv(env: NodeJS.ProcessEnv = process.env) {
 export const CODEX_ENV_KEEP: readonly string[] = [
   "PATH", "HOME", "CODEX_HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL",
   "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+  // S-FREE-2 (A10): paths and a terminal name that tools need and that cannot hold a secret. Exact names, no pattern.
+  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "NVM_DIR", "VOLTA_HOME", "PNPM_HOME", "TERM",
 ];
 /** Added on Windows, where names are matched without regard to case. */
 export const CODEX_ENV_KEEP_WIN32: readonly string[] = [
   "SystemRoot", "windir", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATHEXT", "ComSpec", "HOMEDRIVE", "HOMEPATH",
+  // S-FREE-2 (A10): the program folders and the processor name Windows tools read.
+  "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "SystemDrive", "PROCESSOR_ARCHITECTURE",
 ];
 
 /**
@@ -716,8 +720,39 @@ export function codexChildEnv(env: NodeJS.ProcessEnv = process.env, platform: st
  * The bridge's value wins over an inherited one. Codex passes its own environment on to the commands it runs (its default shell environment policy drops only names that hold KEY, SECRET or TOKEN).
  */
 export function codexCodeChildEnv(env: NodeJS.ProcessEnv, platform: string | undefined, extraKeep: readonly string[] | undefined, folder: string): NodeJS.ProcessEnv {
-  return { ...envWithout(codexChildEnv(env, platform, extraKeep), "npm_config_cache"), npm_config_cache: path.join(folder, ".npm-cache") };
+  const cache = path.join(folder, ".npm-cache");
+  const plat = platform ?? process.platform;
+  return { ...envWithout(codexChildEnv(env, platform, extraKeep), "npm_config_cache"), npm_config_cache: cache, ...codexToolCacheEnv(cache), ...(plat === "darwin" ? CODEX_POLLING_ENV : {}) };
 }
+
+/**
+ * S-FREE-2 (A4): the folder under `<folder>/.npm-cache` each tool other than npm keeps its cache in. Without this a tool writes to the person's home folder, which the sandbox refuses
+ * ("mkdir: <home>/Library: Operation not permitted"), so the first install stopped. `.npm-cache` is in the default .gitignore and skipped by the saves and by the before-turn scan. One subfolder per tool.
+ * Names, each from the tool's own documentation (the links are in the S-FREE-2 report): pip PIP_CACHE_DIR, corepack COREPACK_HOME, yarn (classic) YARN_CACHE_FOLDER, pnpm pnpm_config_store_dir and pnpm_config_cache_dir (pnpm 11 ignored npm_config_store_dir, and npm warns about it as an unknown config),
+ * bun BUN_INSTALL_CACHE_DIR, go GOCACHE and GOMODCACHE, deno DENO_DIR, cargo CARGO_HOME (measured: a rustup cargo still runs with it, the toolchain is found through RUSTUP_HOME, which stays the default ~/.rustup; the person's ~/.cargo/config.toml is not read by it).
+ * A setting the project itself keeps (a .yarnrc.yml cacheFolder, a .npmrc store-dir, go env -w) is read by the tool and, for most of them, wins over the environment name, so such a project is not broken.
+ */
+export const CODEX_TOOL_CACHE_DIRS: Readonly<Record<string, string>> = {
+  PIP_CACHE_DIR: "pip",
+  COREPACK_HOME: "corepack",
+  YARN_CACHE_FOLDER: "yarn",
+  pnpm_config_store_dir: "pnpm-store",
+  pnpm_config_cache_dir: "pnpm-cache",
+  BUN_INSTALL_CACHE_DIR: "bun",
+  GOCACHE: "go-build",
+  GOMODCACHE: "go-mod",
+  DENO_DIR: "deno",
+  CARGO_HOME: "cargo",
+};
+/** The environment names that move each tool's cache into the given `.npm-cache` folder. */
+export function codexToolCacheEnv(cacheDir: string): Record<string, string> {
+  return Object.fromEntries(Object.entries(CODEX_TOOL_CACHE_DIRS).map(([name, sub]) => [name, path.join(cacheDir, sub)]));
+}
+/**
+ * S-FREE-2 (A7), macOS only: a dev server's folder watch stops with `EMFILE: too many open files, watch` under Codex's sandbox (a bare Codex run fails too). Both names switch the common watchers to polling:
+ * CHOKIDAR_USEPOLLING (chokidar: Vite, vitest) and WATCHPACK_POLLING (webpack, Next, Nuxt). More CPU, no failure.
+ */
+export const CODEX_POLLING_ENV: Readonly<Record<string, string>> = { CHOKIDAR_USEPOLLING: "1", WATCHPACK_POLLING: "true" };
 
 /**
  * S-WINTEMP-1: the temp folder the COMMANDS of a Codex code turn (and of its coder helper) get: `<folder>/.npm-cache/tmp`. The sandbox refuses a code turn a write to the person's temp folder on purpose
@@ -732,8 +767,12 @@ export const CODEX_COMMAND_TEMP_NAMES = ["TEMP", "TMP", "TMPDIR"] as const;
  * HOME and every other name the commands had (npm_config_cache, SystemRoot ...) stay, and `command/exec` (the process's own configuration) still shows the person's TMPDIR. READ: Codex's `create_env(policy, thread_id)`
  * (codex-rs/core/src/exec_env.rs, rust-v0.175.0) starts from the inherited names, drops the excluded ones, THEN adds `set`; `set` replaces only the names it holds.
  */
-export function codexCommandTempConfig(tempFolder: string): Record<string, unknown> {
-  return { shell_environment_policy: { set: Object.fromEntries(CODEX_COMMAND_TEMP_NAMES.map((n) => [n, tempFolder])) } };
+export function codexCommandTempConfig(tempFolder: string, platform: string = process.platform): Record<string, unknown> {
+  // S-FREE-2 (A2): zsh makes the temp file of a here-document (`cat <<X`) from its TMPPREFIX, /tmp/zsh when unset, so the sandbox refused every heredoc ("can't create temp file for here document: operation not permitted").
+  // zsh adds six characters to the prefix, so `<temp>/zsh` puts the file in the commands' temp folder. Not on Windows: no zsh.
+  const names: Record<string, string> = Object.fromEntries(CODEX_COMMAND_TEMP_NAMES.map((n) => [n, tempFolder]));
+  if (platform !== "win32") names.TMPPREFIX = path.join(tempFolder, "zsh");
+  return { shell_environment_policy: { set: names } };
 }
 
 /**
@@ -9652,6 +9691,8 @@ export const CODEX_CHAT_CONFIG = {
 export const CODEX_CHAT_SENTENCE = "Use only the gilb tools. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.";
 /** A Codex code turn is told this instead of CODEX_CHAT_SENTENCE: the shell is on (it writes files through it), the folder is the only reach. Still no other agents of its own. */
 export const CODEX_CODE_SENTENCE = "You may read and change files and run commands ONLY inside the chosen folder, and the gilb tools are also available. Do not try to reach any other folder. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.";
+/** S-FREE-2 (A3): macOS mktemp ignores TMPDIR for a bare `mktemp`, and /tmp is refused, so a code turn is told the form that works. Coding part of a code turn's text; not on Windows. */
+export const CODEX_TEMP_SENTENCE = "Put temporary files in $TMPDIR, made with mktemp \"$TMPDIR/x.XXXXXX\", never in /tmp.";
 /** E6: one more sentence for a Codex MAIN agent turn only (no parentTurnId; not a hand-off turn, the coder helper or the web hop): hand off at once, and give the answer back whole. */
 export const CODEX_MAIN_HANDOFF_SENTENCE = "Follow your own agent's steps in their order, and open each standard a step hands off to before you act on it. When the step you are on names another agent for its work, or the person asks for one piece of work that one agent owns, hand it off at once, without reading that agent's standards yourself. A request for a new website, app or other result is a new project, not a piece of work for the coder: your own steps for a new project come first. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
 /** E7: the last sentence of a Codex NESTED hand-off turn only (a turn with a parent, started by run_named_role or ask_agent_concept; not a main turn, the coder helper or the web hop): fill in every field, mark estimates, ask about them. */
@@ -10440,9 +10481,9 @@ function rpcMessage(error: unknown): string {
 }
 
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
-function codexDeveloperInstructions(system: string, helpers: HelperMap = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code: { preview: boolean; noProject: boolean; winNpm?: boolean } = { preview: false, noProject: false }): string {
+function codexDeveloperInstructions(system: string, helpers: HelperMap = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code: { preview: boolean; noProject: boolean; winNpm?: boolean; noTemp?: boolean } = { preview: false, noProject: false }): string {
   // A code turn is told the same shared sentences as Claude's (the same constants, one copy of each text): git, the coding standards, the app folder when no project is chosen, and the Open app button when the page shows one.
-  const shared = codeTurn ? ` ${GIT_SENTENCE} ${mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${PREVIEW_SENTENCE}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}` : "";
+  const shared = codeTurn ? ` ${GIT_SENTENCE} ${mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${PREVIEW_SENTENCE}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}${code.noTemp ? "" : ` ${CODEX_TEMP_SENTENCE}`}` : "";
   return `${system}\n\n${codeTurn ? CODEX_CODE_SENTENCE : CODEX_CHAT_SENTENCE}${shared}${mainTurn ? ` ${CODEX_MAIN_HANDOFF_SENTENCE}` : ""}${codexHelperSentences(helpers)}${handOffTurn ? ` ${CODEX_AGENT_DEPTH_SENTENCE}` : ""}`;
 }
 
@@ -10454,8 +10495,8 @@ function codexHelperSentences(helpers: HelperMap): string {
 }
 
 /** The instructions of a helper's own Codex thread: its job from the HELPERS table, and what this chat gives it. A coder on a code turn works in the chosen folder. */
-function codexHelperInstructions(kind: HelperKind, codeTurn = false, winNpm = false): string {
-  if (codeTurn && kind === "coding") return `${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${winNpm ? `\n\n${WINDOWS_NPM_SENTENCE}` : ""}`;
+function codexHelperInstructions(kind: HelperKind, codeTurn = false, winNpm = false, noTemp = false): string {
+  if (codeTurn && kind === "coding") return `${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${winNpm ? `\n\n${WINDOWS_NPM_SENTENCE}` : ""}${noTemp ? "" : `\n\n${CODEX_TEMP_SENTENCE}`}`;
   return `${HELPERS[kind].prompt}\n\nUse only the gilb tools you were given. You have no web, file or shell tools here, and you cannot start other agents: say plainly what you could not do.`;
 }
 
@@ -11894,8 +11935,8 @@ export interface CodexSelfTestIn {
 }
 
 /** The one thread body of a Codex thread: the turn, the coder helper and the self-test all build it here, so they cannot drift. `profile` null is a read-only chat thread. */
-export function codexThreadBody(i: { cwd: string; profile: CodexCodeProfile | null; names: readonly string[]; gilbUrl: string; instructions: Record<string, string>; model?: string | undefined; commandTemp?: string | null | undefined }): Record<string, unknown> {
-  const config = { ...codexThreadConfig(i.names, i.gilbUrl), ...(i.profile ? { ...CODEX_CODE_SANDBOX_CONFIG, ...codexCodeThreadConfig(i.profile), ...(i.commandTemp ? codexCommandTempConfig(i.commandTemp) : {}) } : {}) };
+export function codexThreadBody(i: { cwd: string; profile: CodexCodeProfile | null; names: readonly string[]; gilbUrl: string; instructions: Record<string, string>; model?: string | undefined; commandTemp?: string | null | undefined; platform?: string | undefined }): Record<string, unknown> {
+  const config = { ...codexThreadConfig(i.names, i.gilbUrl), ...(i.profile ? { ...CODEX_CODE_SANDBOX_CONFIG, ...codexCodeThreadConfig(i.profile), ...(i.commandTemp ? codexCommandTempConfig(i.commandTemp, i.platform) : {}) } : {}) };
   return {
     cwd: i.cwd, approvalsReviewer: CODEX_APPROVALS_REVIEWER,
     ...(i.profile ? { approvalPolicy: "on-request" } : { approvalPolicy: "never", sandbox: "read-only" }),
@@ -13835,7 +13876,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   const diagStart = (turn: Turn) => {
     if (!diagOn || turn.diag) return;
     const codex = turn.engine === "codex";
-    const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code && !turn.computer }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+    const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code && !turn.computer, noTemp: codePlatform === "win32" }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
     const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
     const asking = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
     let tools = "";
@@ -16577,11 +16618,11 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (failStopped()) return;
           // A code turn sends NO `sandbox`: with one, Codex silently drops the profile (SEC1P). The profile and the never-trusted folder go in the thread config, as on the command line.
           // VER1: the one body function the coder helper and the self-test use too.
-          const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && codeTurn && !turn.computer });
+          const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && codeTurn && !turn.computer, noTemp: codePlatform === "win32" });
           const base: Record<string, unknown> = codexThreadBody({
             cwd: turnCwd, profile: codeTurn && profile && !("refused" in profile) ? profile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`,
             instructions: codexBase ? { baseInstructions: instructions } : { developerInstructions: instructions }, model: turn.model,
-            commandTemp,
+            commandTemp, platform: codePlatform,
           });
           let threadResult: unknown;
           try {
@@ -17113,7 +17154,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       const helperEffort = codexEffortFor(model, turn.helperEfforts?.[kind] ?? turn.effort, `${kind} helper`);
       const helperBody = codexThreadBody({
         cwd: codeScope ? resolveThroughLinks(codeScope.path) : workDir, profile: codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? helperProfile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`,
-        instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper, codePlatform === "win32" && codeHelper && !turn.computer) }, model, commandTemp: helperCommandTemp,
+        instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper, codePlatform === "win32" && codeHelper && !turn.computer, codePlatform === "win32") }, model, commandTemp: helperCommandTemp, platform: codePlatform,
       });
       let threadResult: unknown;
       try {

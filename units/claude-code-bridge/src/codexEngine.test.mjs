@@ -57,6 +57,7 @@ import {
   APP_FOLDER_SENTENCE,
   PREVIEW_SENTENCE,
   WINDOWS_NPM_SENTENCE,
+  CODEX_TEMP_SENTENCE,
   HELPER_TOOL_NAME,
   MAX_HELPERS_AT_ONCE,
   helperAgents,
@@ -65,7 +66,7 @@ import {
 } from "../bridge/bridge.mjs";
 import * as BridgeAll from "../bridge/bridge.mjs";
 /** What a Codex code turn with no project chosen carries after CODEX_CODE_SENTENCE: the sentences Claude's code turns carry, from the same constants (S-OPEN-1). */
-const NO_PROJECT_TAIL = ` ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${APP_FOLDER_SENTENCE}`; // a MAIN code turn
+const NO_PROJECT_TAIL = ` ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${APP_FOLDER_SENTENCE} ${CODEX_TEMP_SENTENCE}`; // a MAIN code turn (S-FREE-2: the temp sentence ends the coding part, not on Windows)
 import { removeTestDir } from "./testTeardown.mjs";
 import harness from "../vitest.config.ts";
 
@@ -267,12 +268,12 @@ describe("codexChildEnv", () => {
     // Spec: H-1 HK1-01 — the Codex child gets a keep list. Proves the listed names stay, and SSH_AUTH_SOCK and the rest go.
     const kept = {
       PATH: "/bin", HOME: "/home/person", CODEX_HOME: "/home/person/.codex", TMPDIR: "/tmp", LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8", LC_CTYPE: "UTF-8",
-      USER: "person", LOGNAME: "person", SHELL: "/bin/zsh",
+      USER: "person", LOGNAME: "person", SHELL: "/bin/zsh", TERM: "xterm",
       HTTP_PROXY: "http://p", HTTPS_PROXY: "http://p", NO_PROXY: "localhost", ALL_PROXY: "http://p",
       http_proxy: "http://p", https_proxy: "http://p", no_proxy: "localhost", all_proxy: "http://p",
     };
     const dropped = {
-      SSH_AUTH_SOCK: "/tmp/ssh", LANGUAGE: "en", LC_MESSAGES: "C", TERM: "xterm", PASSPHRASE: "x", OPENAI_API_KEY: "sk", KEEP_ME: "yes", ANTHROPIC_API_KEY: "a",
+      SSH_AUTH_SOCK: "/tmp/ssh", LANGUAGE: "en", LC_MESSAGES: "C", PASSPHRASE: "x", OPENAI_API_KEY: "sk", KEEP_ME: "yes", ANTHROPIC_API_KEY: "a",
       MCP_TOOL_TIMEOUT: "1", CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: "1", SystemRoot: "C:\\Windows", TEMP: "/t", "path": "/lower-path", Home: "/h",
     };
     expect(codexChildEnv({ ...kept, ...dropped }, "darwin")).toEqual(kept);
@@ -1680,9 +1681,10 @@ const H1_CANARY_NAMES = [
   "GITHUB_TOKEN", "github_token", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "HOMEBREW_GITHUB_API_TOKEN",
   "OPENAI_BASE_URL", "OPENAI_ORGANIZATION", "OPENAI_API_KEY", "CODEX_API_KEY", "codex_api_key", "AZURE_OPENAI_API_KEY", "openai_api_key",
 ];
-const H1_KEEP = ["PATH", "HOME", "CODEX_HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy"];
+const H1_KEEP = ["PATH", "HOME", "CODEX_HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "NVM_DIR", "VOLTA_HOME", "PNPM_HOME", "TERM"];
 // On Windows the code also keeps these names (CODEX_ENV_KEEP_WIN32), and Windows names are not case-sensitive.
-const H1_KEEP_WIN32 = ["SystemRoot", "windir", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATHEXT", "ComSpec", "HOMEDRIVE", "HOMEPATH"];
+const H1_KEEP_WIN32 = ["SystemRoot", "windir", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATHEXT", "ComSpec", "HOMEDRIVE", "HOMEPATH", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "SystemDrive", "PROCESSOR_ARCHITECTURE"];
 // The Windows CI log of PR 315 (windows 20 and 22, 2026-11-26) shows four more names in the stand-in's environment. The keep list
 // has none of them, so Windows itself supplies them. UNPROVEN until the next Windows run, because this Mac cannot run it.
 const H1_WIN_SUPPLIED = ["LOGONSERVER", "SYSTEMDRIVE", "USERDOMAIN", "USERNAME"];
@@ -2941,7 +2943,7 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
     const [mainRow, helperRow] = startRows();
-    expect(helperRow.params.developerInstructions).toBe(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.`);
+    expect(helperRow.params.developerInstructions).toBe(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${process.platform === "win32" ? "" : `\n\n${CODEX_TEMP_SENTENCE}`}`);
     expect("baseInstructions" in helperRow.params).toBe(false);
     expect("developerInstructions" in mainRow.params).toBe(false);
     expect(helperRow.params.config.sandbox_workspace_write).toEqual(CODEX_CODE_SANDBOX_CONFIG.sandbox_workspace_write);
@@ -3436,7 +3438,7 @@ describe("Codex code turns (step 3c)", () => {
     fs.mkdirSync(path.join(codeFolder, "proj"));
     await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", project: "proj", client: { preview: true }, prompt: "build me a website" });
     const text = startRows().at(-1).params.baseInstructions;
-    expect(text).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${PREVIEW_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+    expect(text).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${PREVIEW_SENTENCE} ${CODEX_TEMP_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     // The old unconditional order is gone from a main code turn.
     expect(text).not.toContain("Before you write or change code");
     expect(text).not.toContain(CODER_STANDARDS_SENTENCE);
@@ -3579,7 +3581,7 @@ describe("Codex code turns (step 3c)", () => {
       expect(r.error).toBeUndefined();
       const [mainRow, helperRow] = startRows().slice(before);
       for (const row of [mainRow, helperRow]) {
-        expect(tempOf(row), platform).toEqual({ set: { TEMP: want, TMP: want, TMPDIR: want } });
+        expect(tempOf(row), platform).toEqual({ set: { TEMP: want, TMP: want, TMPDIR: want, ...(platform === "win32" ? {} : { TMPPREFIX: path.join(want, "zsh") }) } }); // S-FREE-2 A2: zsh heredoc prefix, not on Windows
         expect(replyOf(row).tempExists, platform).toBe(true); // made before the first command could run
         const b = bootOf(row);
         expect(b.tmpVals.TMPDIR, platform).toBe(PERSON_TMP); // Codex's own process keeps the person's
@@ -4238,4 +4240,97 @@ describe("S-HELPEFF-1 helper efforts", () => {
     expect(efforts()).toEqual(["max"]);
     expect(lines.some((l) => /codex main turn: effort ultra -> max/.test(l))).toBe(true);
   });
+});
+
+// S-FREE-2: the environment a Codex code turn's commands get (A2 TMPPREFIX is tested with the S-WINTEMP-1 test above; A3 with the sentence tests).
+describe("S-FREE-2 code-turn environment names", () => {
+  const FOLDER = "/work/proj";
+  const CACHE = path.join(FOLDER, ".npm-cache");
+  const base = { PATH: "/usr/bin", HOME: "/h", GITHUB_TOKEN: "x", AWS_SECRET_ACCESS_KEY: "y", PIP_CACHE_DIR: "/home/pip", CHOKIDAR_USEPOLLING: "0" };
+  const CACHE_NAMES = { PIP_CACHE_DIR: "pip", COREPACK_HOME: "corepack", YARN_CACHE_FOLDER: "yarn", pnpm_config_store_dir: "pnpm-store", pnpm_config_cache_dir: "pnpm-cache", BUN_INSTALL_CACHE_DIR: "bun", GOCACHE: "go-build", GOMODCACHE: "go-mod", DENO_DIR: "deno", CARGO_HOME: "cargo" };
+  it("A4: on darwin, linux and win32 each tool's cache is its own subfolder of <folder>/.npm-cache, and replaces a value the environment had", () => {
+    for (const platform of ["darwin", "linux", "win32"]) {
+      const e = BridgeAll.codexCodeChildEnv(base, platform, [], FOLDER);
+      for (const [name, sub] of Object.entries(CACHE_NAMES)) expect(e[name], `${platform} ${name}`).toBe(path.join(CACHE, sub));
+      expect(e.npm_config_cache, platform).toBe(CACHE);
+      expect(e.GITHUB_TOKEN, platform).toBeUndefined();
+      expect(e.AWS_SECRET_ACCESS_KEY, platform).toBeUndefined();
+      expect(e.npm_config_store_dir, platform).toBeUndefined(); // npm warns about an unknown name, pnpm 11 ignores it
+      expect(e.PLAYWRIGHT_BROWSERS_PATH, platform).toBeUndefined();
+    }
+    expect(new Set(Object.values(BridgeAll.CODEX_TOOL_CACHE_DIRS)).size).toBe(Object.keys(BridgeAll.CODEX_TOOL_CACHE_DIRS).length); // one subfolder per name
+  });
+  it("A4: a chat turn's environment (codexChildEnv) holds none of the cache names", () => {
+    const e = BridgeAll.codexChildEnv({ ...base, PIP_CACHE_DIR: "/x", GOCACHE: "/y" }, "darwin", []);
+    for (const name of Object.keys(CACHE_NAMES)) expect(e[name], name).toBeUndefined();
+  });
+  it("A7: the two polling names are set on darwin only, and the bridge's value wins on darwin", () => {
+    const mac = BridgeAll.codexCodeChildEnv(base, "darwin", [], FOLDER);
+    expect(mac.CHOKIDAR_USEPOLLING).toBe("1");
+    expect(mac.WATCHPACK_POLLING).toBe("true");
+    for (const platform of ["linux", "win32"]) {
+      const e = BridgeAll.codexCodeChildEnv(base, platform, [], FOLDER);
+      expect(e.CHOKIDAR_USEPOLLING, platform).toBeUndefined();
+      expect(e.WATCHPACK_POLLING, platform).toBeUndefined();
+    }
+    expect(BridgeAll.codexChildEnv(base, "darwin", []).CHOKIDAR_USEPOLLING).toBeUndefined(); // not a chat turn
+  });
+  const A10 = ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "NVM_DIR", "VOLTA_HOME", "PNPM_HOME", "TERM"];
+  const A10_WIN = ["ProgramFiles", "ProgramFiles(x86)", "ProgramData", "SystemDrive", "PROCESSOR_ARCHITECTURE"];
+  it("A10: exactly these names pass on darwin and linux; the Windows ones do not; a look-alike name does not", () => {
+    const env = Object.fromEntries([...A10, ...A10_WIN, "NODE_EXTRA_CA_CERTS_X", "NVM_BIN", "TERM_PROGRAM", "SSL_CERT_DIR", "PNPM_HOME_TOKEN", "VOLTA_FEATURE_PNPM"].map((n) => [n, `v-${n}`]));
+    for (const platform of ["darwin", "linux"]) {
+      const e = BridgeAll.codexChildEnv(env, platform, []);
+      expect(Object.keys(e).sort(), platform).toEqual([...A10].sort());
+    }
+  });
+  it("A10: on win32 the same names and the five Windows names pass, matched without regard to case; nothing else", () => {
+    const env = Object.fromEntries([...A10, ...A10_WIN, "NVM_BIN", "TERM_PROGRAM", "SSL_CERT_DIR"].map((n) => [n, `v-${n}`]));
+    const e = BridgeAll.codexChildEnv(env, "win32", []);
+    expect(Object.keys(e).sort()).toEqual([...A10, ...A10_WIN].sort());
+    const lower = BridgeAll.codexChildEnv({ programdata: "C:\\ProgramData", processor_architecture: "AMD64", systemdrive: "C:", GITHUB_TOKEN: "x" }, "win32", []);
+    expect(Object.keys(lower).sort()).toEqual(["processor_architecture", "programdata", "systemdrive"]);
+  });
+  it("A10: no name on the keep lists can hold a secret by its name", () => {
+    for (const n of [...BridgeAll.CODEX_ENV_KEEP, ...BridgeAll.CODEX_ENV_KEEP_WIN32]) expect(/TOKEN|SECRET|KEY|PASS|AUTH|CRED/i.test(n), n).toBe(false);
+  });
+  it("A2: TMPPREFIX is <temp>/zsh on darwin and linux and absent on win32", () => {
+    const t = path.join(FOLDER, ".npm-cache", "tmp");
+    expect(BridgeAll.codexCommandTempConfig(t, "darwin").shell_environment_policy.set.TMPPREFIX).toBe(path.join(t, "zsh"));
+    expect(BridgeAll.codexCommandTempConfig(t, "linux").shell_environment_policy.set.TMPPREFIX).toBe(path.join(t, "zsh"));
+    expect(BridgeAll.codexCommandTempConfig(t, "win32").shell_environment_policy.set).toEqual({ TEMP: t, TMP: t, TMPDIR: t });
+  });
+  it("A3: the temp sentence is one sentence, names $TMPDIR and mktemp, and CODEX_CODE_SENTENCE did not change", () => {
+    expect(CODEX_TEMP_SENTENCE).toBe('Put temporary files in $TMPDIR, made with mktemp "$TMPDIR/x.XXXXXX", never in /tmp.');
+    expect(CODEX_CODE_SENTENCE).not.toContain("TMPDIR");
+  });
+  it("A4: the cache folders are counted by the before-turn scan (one entry per file or folder, as the npm cache always was), add no nested tool name and no shared name, and the scan stays ok", async () => {
+    // MEASURED, not assumed: scanCodexFolder walks .npm-cache like any folder (the saves' walk prunes it, WRITE_PRUNE). So a cache adds entries and time to the scan, up to CODEX_SCAN_MAX_ENTRIES (500000) and CODEX_SCAN_MAX_MS (20 s).
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "free2-scan-"));
+    try {
+      fs.mkdirSync(path.join(d, "src"));
+      fs.writeFileSync(path.join(d, "src", "a.js"), "1");
+      const scan = () => BridgeAll.scanCodexFolder({ folder: d, platform: process.platform, deniedIds: new Set() });
+      const a = await scan();
+      expect(a.ok).toBe(true);
+      let made = 0;
+      for (const sub of Object.values(BridgeAll.CODEX_TOOL_CACHE_DIRS)) {
+        for (let i = 0; i < 20; i++) {
+          const dir = path.join(d, ".npm-cache", sub, `p${i}`);
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, "f"), "x");
+          fs.linkSync(path.join(dir, "f"), path.join(dir, "hard")); // pnpm-style second name inside the folder
+          made += 2;
+        }
+        made += 1; // the tool's own folder, and per-package folders above
+      }
+      made += 20 * Object.keys(BridgeAll.CODEX_TOOL_CACHE_DIRS).length + 1; // package folders and .npm-cache itself
+      const b = await scan();
+      expect(b.ok).toBe(true);
+      expect(b.scan.entries - a.scan.entries).toBe(made);
+      expect(b.scan.nested).toEqual(a.scan.nested);
+      expect(b.scan.shared).toEqual(a.scan.shared); // both names are inside the folder, so the file is not shared
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+
 });
