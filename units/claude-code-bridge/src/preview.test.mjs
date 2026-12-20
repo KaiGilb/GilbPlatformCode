@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { createBridge, PREVIEW_SENTENCE, PREVIEW_FILES_ONLY_SENTENCE, WINDOWS_NPM_SENTENCE, snapshotBuild, computerSandboxSettings, protectedPlaces } from "../bridge/bridge.mjs";
+import { createBridge, PREVIEW_AUTO_FIRST, PREVIEW_AUTO_COUNT, previewAutoStart, PREVIEW_SENTENCE, PREVIEW_FILES_ONLY_SENTENCE, WINDOWS_NPM_SENTENCE, snapshotBuild, computerSandboxSettings, protectedPlaces } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 import { readJsonLines } from "./testJsonLines.mjs";
 
@@ -149,16 +149,18 @@ describe("preview route", () => {
     expect((await open("bare")).json.error).toBe("no-build");
   });
 
-  it("answers 409 no-port / bad-port / port-in-use", async () => {
-    // Spec: H1a.4 — the port is only the project's pinned port, and only when it is free (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild)
+  it("answers 409 bad-port / port-in-use; a project that pins no port gets a steady one (S-OPEN-3)", async () => {
+    // Spec: H1a.4 — a pinned port is the project's own, and only when it is free (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild)
     await start();
     mkApp("noport", 0, { config: null });
     let r = await open("noport");
-    expect(r.status).toBe(409);
-    expect(r.json.error).toBe("no-port");
-    expect(r.json.message).toContain("Pin this project's port");
+    expect(r.status).toBe(200);
+    const auto = Number(new URL(r.json.url).port);
+    expect(auto).toBeGreaterThanOrEqual(PREVIEW_AUTO_FIRST);
+    expect(auto).toBeLessThan(PREVIEW_AUTO_FIRST + PREVIEW_AUTO_COUNT);
+    expect((await get(auto, "/")).body).toContain("APP-INDEX");
     fs.writeFileSync(path.join(ws, "noport", "vite.config.ts"), "export default { preview: { port: Number(process.env.P) } };");
-    expect((await open("noport")).json.error).toBe("no-port");
+    expect((await open("noport")).json.url).toBe(r.json.url); // not a literal port: still no pin, the same steady port
     for (const [n, port] of [["p5173", 5173], ["p5197", 5197], ["p80", 80], ["p5251", 5251], ["pown", bridge.port]]) {
       mkApp(n, port);
       r = await open(n);
@@ -326,20 +328,24 @@ describe("preview: a build in the project's app folder (S-OPEN-1)", () => {
     expect((await get(portRoot, "/")).body).toContain("ROOT-WINS");
     expect(await nothingAt(portApp)).toBe(true);
   });
-  it("a build in app/ with the port only in the project folder is no-port (never a mix of the two folders)", async () => {
+  it("a build in app/ with the port only in the project folder takes a steady port, never the other folder's pin (never a mix of the two folders)", async () => {
     await start();
     const port = await freePort();
     mkProject("mixed", { root: { port }, app: { build: "dist" } });
     const r = await open("mixed");
-    expect(r.status).toBe(409);
-    expect(r.json.error).toBe("no-port");
+    expect(r.status).toBe(200);
+    expect(r.json.url).not.toBe(`http://localhost:${port}/`);
+    expect(Number(new URL(r.json.url).port)).toBeGreaterThanOrEqual(PREVIEW_AUTO_FIRST);
     expect(await nothingAt(port)).toBe(true);
   });
-  it("a build in the project folder with the port only in app/ is no-port", async () => {
+  it("a build in the project folder with the port only in app/ takes a steady port, not app/'s pin", async () => {
     await start();
     const port = await freePort();
     mkProject("mixed2", { root: { build: "dist" }, app: { port } });
-    expect((await open("mixed2")).json.error).toBe("no-port");
+    const r = await open("mixed2");
+    expect(r.status).toBe(200);
+    expect(r.json.url).not.toBe(`http://localhost:${port}/`);
+    expect(await nothingAt(port)).toBe(true);
   });
   it("an app that is a link (a symlink, a junction on Windows) is not used", async () => {
     await start();
@@ -374,6 +380,116 @@ describe("preview: a build in the project's app folder (S-OPEN-1)", () => {
     const p = mkProject("dl", { app: { port } });
     fs.symlinkSync(real, path.join(p, "app", "dist"), process.platform === "win32" ? "junction" : "dir");
     expect((await open("dl")).json.error).toBe("no-build");
+  });
+});
+
+describe("preview: a Nuxt build in .output/public (S-OPEN-4)", () => {
+  const DIRLINK = process.platform === "win32" ? "junction" : "dir";
+  /** A project with `.output/public/index.html` (real folders), `_nuxt/e.js`, and a pinned port; `where` is the project folder or its `app` folder. */
+  function mkNuxt(name, { where = "", port = null, mark = "NUXT-OUT", dist = "link" } = {}) {
+    const p = path.join(ws, name);
+    const base = where ? path.join(p, where) : p;
+    fs.mkdirSync(path.join(base, ".output", "public", "_nuxt"), { recursive: true });
+    fs.writeFileSync(path.join(base, ".output", "public", "index.html"), `<!doctype html><title>${mark}</title>`);
+    fs.writeFileSync(path.join(base, ".output", "public", "_nuxt", "e.js"), "console.log(2)");
+    if (dist === "link") fs.symlinkSync(path.join(base, ".output", "public"), path.join(base, "dist"), DIRLINK); // an absolute link: what nuxt generate makes
+    if (port) fs.writeFileSync(path.join(base, "nuxt.config.ts"), `export default defineNuxtConfig({ devServer: { port: ${port} } });\n`);
+    return base;
+  }
+  it("opens the Nuxt shape: dist is an absolute link to .output/public", async () => {
+    await start();
+    const port = await freePort();
+    mkNuxt("nx", { port });
+    const r = await open("nx");
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ url: `http://localhost:${port}/`, project: "nx", folder: ".output/public" });
+    expect((await get(port, "/")).body).toContain("NUXT-OUT");
+    expect((await get(port, "/_nuxt/e.js")).status).toBe(200);
+  });
+  it("opens .output/public with no dist at all, and one in the app folder", async () => {
+    await start();
+    const port = await freePort();
+    mkNuxt("nx2", { port, dist: "none" });
+    expect((await open("nx2")).json.folder).toBe(".output/public");
+    const port2 = await freePort();
+    mkNuxt("nx3", { where: "app", port: port2, mark: "NUXT-APP", dist: "none" });
+    const r = await open("nx3");
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ url: `http://localhost:${port2}/`, project: "nx3", folder: ".output/public" });
+    expect((await get(port2, "/")).body).toContain("NUXT-APP");
+  });
+  it("a real dist with an index.html wins over .output/public; a dist link is skipped", async () => {
+    await start();
+    const port = await freePort();
+    const base = mkNuxt("nx4", { port, dist: "none" });
+    fs.mkdirSync(path.join(base, "dist"));
+    fs.writeFileSync(path.join(base, "dist", "index.html"), "<title>REAL-DIST</title>");
+    const r = await open("nx4");
+    expect(r.json.folder).toBe("dist");
+    expect((await get(port, "/")).body).toContain("REAL-DIST");
+  });
+  it("a real dist with no index.html does not stop the search: .output/public is used", async () => {
+    await start();
+    const port = await freePort();
+    const base = mkNuxt("nx5", { port, dist: "none" });
+    fs.mkdirSync(path.join(base, "dist"));
+    expect((await open("nx5")).json.folder).toBe(".output/public");
+  });
+  it(".output that is a link is refused", async () => {
+    await start();
+    const port = await freePort();
+    const p = path.join(ws, "nx6");
+    const real = path.join(p, "elsewhere");
+    fs.mkdirSync(path.join(real, "public"), { recursive: true });
+    fs.writeFileSync(path.join(real, "public", "index.html"), "x");
+    fs.symlinkSync(real, path.join(p, ".output"), DIRLINK); // inside the project, but a link
+    fs.writeFileSync(path.join(p, "nuxt.config.ts"), `export default defineNuxtConfig({ devServer: { port: ${port} } });`);
+    const r = await open("nx6");
+    expect(r.status).toBe(404);
+    expect(r.json.error).toBe("no-build");
+    expect(await nothingAt(port)).toBe(true);
+  });
+  it("public that is a link is refused, inside the project and to outside it", async () => {
+    await start();
+    const port = await freePort();
+    for (const [name, target] of [["nx7", null], ["nx8", path.join(dir, "outside-public")]]) {
+      const p = path.join(ws, name);
+      const real = target ?? path.join(p, "realpublic");
+      fs.mkdirSync(real, { recursive: true });
+      fs.writeFileSync(path.join(real, "index.html"), "OUT");
+      fs.mkdirSync(path.join(p, ".output"), { recursive: true });
+      fs.symlinkSync(real, path.join(p, ".output", "public"), DIRLINK);
+      fs.writeFileSync(path.join(p, "nuxt.config.ts"), `export default defineNuxtConfig({ devServer: { port: ${port} } });`);
+      const r = await open(name);
+      expect(r.status).toBe(404);
+      expect(r.json.error).toBe("no-build");
+    }
+    expect(await nothingAt(port)).toBe(true);
+  });
+  it("no index.html in .output/public, or one that is a link, is no-build", async () => {
+    await start();
+    const base = mkNuxt("nx9", { dist: "none" });
+    fs.rmSync(path.join(base, ".output", "public", "index.html"));
+    expect((await open("nx9")).json.error).toBe("no-build");
+    const outside = path.join(dir, "idx.html");
+    fs.writeFileSync(outside, "OUT");
+    fs.symlinkSync(outside, path.join(base, ".output", "public", "index.html"), "file");
+    expect((await open("nx9")).json.error).toBe("no-build");
+  });
+  it("a file link inside .output/public is not copied (as in dist), and .output/public cannot be a file", async () => {
+    await start();
+    const port = await freePort();
+    const base = mkNuxt("nx10", { port, dist: "none" });
+    const secretFile = path.join(dir, "secret.txt");
+    fs.writeFileSync(secretFile, "SECRET-OUT");
+    fs.symlinkSync(secretFile, path.join(base, ".output", "public", "soft.txt"), "file");
+    expect((await open("nx10")).status).toBe(200);
+    const g = await get(port, "/soft.txt");
+    expect(g.body).not.toContain("SECRET-OUT");
+    expect(g.status).toBe(404);
+    fs.mkdirSync(path.join(ws, "nx11", ".output"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "nx11", ".output", "public"), "i am a file");
+    expect((await open("nx11")).json.error).toBe("no-build");
   });
 });
 
@@ -864,5 +980,118 @@ describe("preview: a workspace switch answers only after its previews are closed
     expect(typeof r.json.error).toBe("string");
     fail = false;
     expect((await post("/v1/workspace/choose")).status).toBe(200); // the bridge still answers once the close works again
+  });
+});
+
+describe("preview: a project that pins no port gets a steady one (S-OPEN-3)", () => {
+  const portOf = (r) => Number(new URL(r.json.url).port);
+  const inRange = (n) => n >= PREVIEW_AUTO_FIRST && n < PREVIEW_AUTO_FIRST + PREVIEW_AUTO_COUNT;
+  /** Two folder names under ws whose search starts at the same port. */
+  function collidingNames() {
+    const seen = new Map();
+    for (let i = 0; i < 5000; i++) {
+      const n = `site${i}`;
+      const st = previewAutoStart(path.join(ws, n));
+      if (seen.has(st)) return [seen.get(st), n];
+      seen.set(st, n);
+    }
+    throw new Error("no collision found");
+  }
+  async function restart() {
+    await bridge.close();
+    bridge = createBridge({ port: 0, claudeBin: FAKE, allowedOrigins: [APP], workDir: path.join(dir, "work"), home: dir, workspace: ws, codeEnvExtraPrefixes: ["FAKE_"], codePlatform: "darwin", env: { ...process.env, FAKE_CLAUDE_LOG: logFile }, stateDir: path.join(dir, "state") });
+    await bridge.start();
+    base = `http://127.0.0.1:${bridge.port}`;
+    await pair();
+  }
+
+  it("no config file: 200, a port in the range, the page answers", async () => {
+    await start();
+    mkApp("plain", 0, { config: null });
+    const r = await open("plain");
+    expect(r.status).toBe(200);
+    expect(inRange(portOf(r))).toBe(true);
+    expect(r.json).toEqual({ url: `http://localhost:${portOf(r)}/`, project: "plain", folder: "dist" });
+    expect((await get(portOf(r), "/")).body).toContain("APP-INDEX");
+  });
+  it("a nuxt config with no port: 200 in the range", async () => {
+    await start();
+    mkApp("nuxty", 0, { config: null });
+    fs.writeFileSync(path.join(ws, "nuxty", "nuxt.config.ts"), "export default defineNuxtConfig({ ssr: false, devServer: { host: '127.0.0.1' } });\n");
+    const r = await open("nuxty");
+    expect(r.status).toBe(200);
+    expect(inRange(portOf(r))).toBe(true);
+  });
+  it("the same port at every press and after a bridge restart", async () => {
+    await start();
+    mkApp("steady", 0, { config: null });
+    const a = await open("steady");
+    const b = await open("steady");
+    expect(portOf(b)).toBe(portOf(a));
+    await restart();
+    const c = await open("steady");
+    expect(c.status).toBe(200);
+    expect(portOf(c)).toBe(portOf(a));
+    // Closed and opened again after the state file is the only memory.
+    await restart();
+    expect(portOf(await open("steady"))).toBe(portOf(a));
+  });
+  it("two projects whose search starts at the same port get two different ports, each steady", async () => {
+    await start();
+    const [x, y] = collidingNames();
+    mkApp(x, 0, { config: null });
+    mkApp(y, 0, { config: null });
+    const rx = await open(x);
+    const ry = await open(y);
+    expect(portOf(rx)).not.toBe(portOf(ry));
+    // Even with the first one closed again, the second never takes its port.
+    await restart();
+    const ry2 = await open(y);
+    const rx2 = await open(x);
+    expect(portOf(ry2)).toBe(portOf(ry));
+    expect(portOf(rx2)).toBe(portOf(rx));
+  });
+  it("a busy port is skipped", async () => {
+    await start();
+    mkApp("busy", 0, { config: null });
+    const first = previewAutoStart(path.join(ws, "busy"));
+    extra.push(await listenOn("127.0.0.1", first));
+    const r = await open("busy");
+    expect(r.status).toBe(200);
+    expect(portOf(r)).not.toBe(first);
+    expect(inRange(portOf(r))).toBe(true);
+  });
+  it("the origin of a paired or allowed app is skipped", async () => {
+    await start();
+    mkApp("pairedskip", 0, { config: null });
+    const start0 = previewAutoStart(path.join(ws, "pairedskip"));
+    await bridge.close();
+    // The same bridge, now with an allowed origin on exactly that project's first port.
+    bridge = createBridge({ port: 0, claudeBin: FAKE, allowedOrigins: [APP, `http://localhost:${start0}`], workDir: path.join(dir, "work"), home: dir, workspace: ws, codeEnvExtraPrefixes: ["FAKE_"], codePlatform: "darwin", env: { ...process.env, FAKE_CLAUDE_LOG: logFile }, stateDir: path.join(dir, "state") });
+    await bridge.start();
+    base = `http://127.0.0.1:${bridge.port}`;
+    await pair();
+    const r = await open("pairedskip");
+    expect(r.status).toBe(200);
+    expect(portOf(r)).not.toBe(start0);
+  });
+  it("a pinned port is unchanged: its url, its refusals", async () => {
+    await start();
+    const port = await freePort();
+    mkApp("pinned", port);
+    expect((await open("pinned")).json.url).toBe(`http://localhost:${port}/`);
+    mkApp("badpin", 5173);
+    expect((await open("badpin")).json).toEqual({ error: "bad-port", port: 5173 });
+    const p2 = await freePort();
+    extra.push(await listenOn("127.0.0.1", p2));
+    mkApp("heldpin", p2);
+    expect((await open("heldpin")).json).toEqual({ error: "port-in-use", port: p2 });
+  });
+  it("no state folder: no port is chosen and no preview starts", async () => {
+    await start({ stateDir: false });
+    mkApp("nostate", 0, { config: null });
+    const r = await open("nostate");
+    expect(r.status).toBe(409);
+    expect(r.json.error).toBe("no-preview-place");
   });
 });

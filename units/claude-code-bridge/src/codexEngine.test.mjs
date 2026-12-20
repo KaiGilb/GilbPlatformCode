@@ -52,10 +52,12 @@ import {
   codexBinOption,
   HELPERS,
   CODER_STANDARDS_SENTENCE,
+  CODER_STANDARDS_MAIN_SENTENCE,
   GIT_SENTENCE,
   APP_FOLDER_SENTENCE,
   PREVIEW_SENTENCE,
   WINDOWS_NPM_SENTENCE,
+  CODEX_TEMP_SENTENCE,
   HELPER_TOOL_NAME,
   MAX_HELPERS_AT_ONCE,
   helperAgents,
@@ -64,7 +66,7 @@ import {
 } from "../bridge/bridge.mjs";
 import * as BridgeAll from "../bridge/bridge.mjs";
 /** What a Codex code turn with no project chosen carries after CODEX_CODE_SENTENCE: the sentences Claude's code turns carry, from the same constants (S-OPEN-1). */
-const NO_PROJECT_TAIL = ` ${GIT_SENTENCE} ${CODER_STANDARDS_SENTENCE} ${APP_FOLDER_SENTENCE}`;
+const NO_PROJECT_TAIL = ` ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${APP_FOLDER_SENTENCE} ${CODEX_TEMP_SENTENCE}`; // a MAIN code turn (S-FREE-2: the temp sentence ends the coding part, not on Windows)
 import { removeTestDir } from "./testTeardown.mjs";
 import harness from "../vitest.config.ts";
 
@@ -266,12 +268,12 @@ describe("codexChildEnv", () => {
     // Spec: H-1 HK1-01 — the Codex child gets a keep list. Proves the listed names stay, and SSH_AUTH_SOCK and the rest go.
     const kept = {
       PATH: "/bin", HOME: "/home/person", CODEX_HOME: "/home/person/.codex", TMPDIR: "/tmp", LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8", LC_CTYPE: "UTF-8",
-      USER: "person", LOGNAME: "person", SHELL: "/bin/zsh",
+      USER: "person", LOGNAME: "person", SHELL: "/bin/zsh", TERM: "xterm",
       HTTP_PROXY: "http://p", HTTPS_PROXY: "http://p", NO_PROXY: "localhost", ALL_PROXY: "http://p",
       http_proxy: "http://p", https_proxy: "http://p", no_proxy: "localhost", all_proxy: "http://p",
     };
     const dropped = {
-      SSH_AUTH_SOCK: "/tmp/ssh", LANGUAGE: "en", LC_MESSAGES: "C", TERM: "xterm", PASSPHRASE: "x", OPENAI_API_KEY: "sk", KEEP_ME: "yes", ANTHROPIC_API_KEY: "a",
+      SSH_AUTH_SOCK: "/tmp/ssh", LANGUAGE: "en", LC_MESSAGES: "C", PASSPHRASE: "x", OPENAI_API_KEY: "sk", KEEP_ME: "yes", ANTHROPIC_API_KEY: "a",
       MCP_TOOL_TIMEOUT: "1", CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: "1", SystemRoot: "C:\\Windows", TEMP: "/t", "path": "/lower-path", Home: "/h",
     };
     expect(codexChildEnv({ ...kept, ...dropped }, "darwin")).toEqual(kept);
@@ -921,7 +923,7 @@ describe("hello engines", () => {
     await startBridge();
     const unpaired = await (await fetch(`${base}/v1/hello`)).json();
     expect(unpaired).not.toHaveProperty("engines");
-    expect(unpaired.build).toBe("0.10.4");
+    expect(unpaired.build).toBe("0.10.5");
     const codex = await waitCodex();
     expect(codex).toMatchObject({
       id: "codex", name: "Codex", installed: true, version: "0.174.0", supported: true, account: "chatgpt", ready: true,
@@ -1078,6 +1080,55 @@ describe("round 3 Codex turn limits", () => {
     const pid = rpcs("turn/start").at(-1)?.pid;
     expect(pid).toBeTruthy();
     await until(() => !alive(pid), HARNESS_WAIT_MS);
+  });
+
+  // ---- S-FREE-3 A11: a long silent command is not taken for a hung Codex (idleMs 3000: with a command item open the wait is 12000 ms; the 24 h limit is codexTurnMaxMs, untouched) ----
+  // The code turn's own safety check (about 2.5 s here) runs before turn/start while the main child is silent, so the idle limit is 3 s and the times below are counted from the turn/start row.
+  const A11_OPTS = { codexIdleMs: 3000, codexTurnMaxMs: 120000 };
+  itNoWin("S-FREE-3 A11 a: silent for 4.5 s with a command item open (idle limit 3 s): the turn is not stopped and its answer arrives", async () => {
+    await startBridge({ code: {}, env: { FAKE_CODEX_OPENSHELL_MS: "4500" }, opts: A11_OPTS });
+    const r = await turn(secret, { engine: "codex", mode: "code", prompt: "OPENSHELLDONE" });
+    expect(r.error).toBeUndefined();
+    expect(r.message.content).toContain("after the long command");
+  }, 40_000);
+
+  itNoWin("S-FREE-3 A11 b: silent with no item open: stopped at the idle limit, as before", async () => {
+    await startBridge({ code: {}, opts: A11_OPTS });
+    const pending = turn(secret, { engine: "codex", mode: "code", prompt: "SILENT" });
+    await until(() => rpcs("turn/start").length >= 1, 20000);
+    const at = Date.now();
+    const r = await pending;
+    const took = Date.now() - at;
+    expect(r.error).toEqual({ message: IDLE });
+    expect(took).toBeLessThan(6000);
+    await until(() => !alive(rpcs("turn/start").at(-1).pid), HARNESS_WAIT_MS);
+  }, 40_000);
+
+  itNoWin("S-FREE-3 A11 c: silent with a command item open for good: stopped at four times the idle limit, not before", async () => {
+    await startBridge({ code: {}, opts: A11_OPTS });
+    const pending = turn(secret, { engine: "codex", mode: "code", prompt: "OPENSHELL" });
+    await until(() => rpcs("turn/start").length >= 1, 20000);
+    const at = Date.now();
+    const r = await pending;
+    const took = Date.now() - at;
+    expect(r.error).toEqual({ message: IDLE });
+    expect(took).toBeGreaterThan(11000);
+    expect(took).toBeLessThan(20000);
+    await until(() => !alive(rpcs("turn/start").at(-1).pid), HARNESS_WAIT_MS);
+  }, 40_000);
+
+  it("S-FREE-3 A11 d: the clock counts only this thread's commandExecution items, and a completed item releases it", async () => {
+    const stops = [];
+    let t = 0;
+    const c = BridgeAll.codexIdleClock(100, () => stops.push(t), () => t);
+    c.item("item/started", { threadId: "other", item: { type: "commandExecution", id: "x" } }, "mine");
+    c.item("item/started", { threadId: "mine", item: { type: "agentMessage", id: "y" } }, "mine");
+    expect(c.open()).toBe(0);
+    c.item("item/started", { threadId: "mine", item: { type: "commandExecution", id: "z" } }, "mine");
+    expect(c.open()).toBe(1);
+    c.item("item/completed", { threadId: "mine", item: { type: "commandExecution", id: "z" } }, "mine");
+    expect(c.open()).toBe(0);
+    c.clear();
   });
 
   it("lines keep the idle clock back, and the overall limit still ends the turn", async () => {
@@ -1679,9 +1730,10 @@ const H1_CANARY_NAMES = [
   "GITHUB_TOKEN", "github_token", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "HOMEBREW_GITHUB_API_TOKEN",
   "OPENAI_BASE_URL", "OPENAI_ORGANIZATION", "OPENAI_API_KEY", "CODEX_API_KEY", "codex_api_key", "AZURE_OPENAI_API_KEY", "openai_api_key",
 ];
-const H1_KEEP = ["PATH", "HOME", "CODEX_HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy"];
+const H1_KEEP = ["PATH", "HOME", "CODEX_HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "NVM_DIR", "VOLTA_HOME", "PNPM_HOME", "TERM"];
 // On Windows the code also keeps these names (CODEX_ENV_KEEP_WIN32), and Windows names are not case-sensitive.
-const H1_KEEP_WIN32 = ["SystemRoot", "windir", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATHEXT", "ComSpec", "HOMEDRIVE", "HOMEPATH"];
+const H1_KEEP_WIN32 = ["SystemRoot", "windir", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATHEXT", "ComSpec", "HOMEDRIVE", "HOMEPATH", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "SystemDrive", "PROCESSOR_ARCHITECTURE"];
 // The Windows CI log of PR 315 (windows 20 and 22, 2026-11-26) shows four more names in the stand-in's environment. The keep list
 // has none of them, so Windows itself supplies them. UNPROVEN until the next Windows run, because this Mac cannot run it.
 const H1_WIN_SUPPLIED = ["LOGONSERVER", "SYSTEMDRIVE", "USERDOMAIN", "USERNAME"];
@@ -2805,7 +2857,7 @@ describe("Codex code turns (step 3c)", () => {
     expect(r.error).toBeUndefined();
     expect(askedOf(r)).toHaveLength(0);
     expect(r.events.some((e) => e[0] === "approval_request" || e[0] === "approval_done")).toBe(false);
-    expect(r.message.content).toBe("approval:decline");
+    expect(r.message.content.split("\n\n")[0]).toBe("approval:decline"); // S-FREE-3 A5: the note follows the answer
     const logged = lines.filter((l) => l.includes("declined item/commandExecution/requestApproval"));
     expect(logged).toHaveLength(1);
     expect(logged[0]).toContain('kind "command"');
@@ -2816,18 +2868,45 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVALFILE"), () => true);
     expect(askedOf(r)).toHaveLength(0);
-    expect(r.message.content).toBe("approval:decline");
+    expect(r.message.content).toBe("approval:decline\n\nCodex asked once to run a command outside the project folder, and the bridge said no to it."); // S-FREE-3 A5: a file ask names no command
     expect(lines.filter((l) => l.includes("declined item/fileChange/requestApproval"))).toHaveLength(1);
+  });
+
+  // ---- S-FREE-3 A5: the person is told, after the answer, that Codex asked to run something outside the folder and the bridge said no ----
+  itNoWin("S-FREE-3 A5 a: two declined asks: one line after the answer, with the count and the first command (cut, control characters visible)", async () => {
+    await startBridge({ code: {} });
+    const r = await approvingCodex(codeBody("ASKAPPROVAL2", "session"), () => true);
+    expect(r.error).toBeUndefined();
+    expect(r.message.content.startsWith("approval:decline,decline\n\nCodex asked 2 times to run a command outside the project folder, and the bridge said no each time. The first was: /bin/bash -lc \"echo hi > notes0.txt\" (in ")).toBe(true);
+    expect(r.message.content).not.toContain("notes1.txt");
+    expect(askedOf(r)).toHaveLength(0);
+  });
+
+  itNoWin("S-FREE-3 A5 b: one declined ask says once; no ask adds no line", async () => {
+    await startBridge({ code: {} });
+    const one = await approvingCodex(codeBody("ASKAPPROVAL", "session"), () => true);
+    expect(one.message.content).toMatch(/^approval:decline\n\nCodex asked once to run a command outside the project folder, and the bridge said no to it\. The first was: \/bin\/bash -lc /);
+    const none = await approvingCodex(codeBody("hello", "session"), () => true);
+    expect(none.message.content).not.toContain("Codex asked");
+  });
+
+  it("S-FREE-3 A5 c: the line cuts a long command at 120 characters and writes control characters out", () => {
+    const long = "x".repeat(130);
+    const t = BridgeAll.codexAskText({ command: `a\tb\n${long}`, cwd: "/w" });
+    expect(t).toBe(`a\\tb\\n${"x".repeat(116)}... (in /w)`);
+    expect(BridgeAll.codexAskText({ cwd: "/w" })).toBe("");
+    expect(BridgeAll.codexDeclineNote({ count: 3, first: "ls" })).toEqual(["Codex asked 3 times to run a command outside the project folder, and the bridge said no each time. The first was: ls"]);
+    expect(BridgeAll.codexDeclineNote(undefined)).toEqual([]);
   });
 
   itNoWin("P4a d: Session mode (the default): nothing is asked; a request is declined, and a second one too (no grant kept)", async () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVAL2"), () => true);
     expect(askedOf(r)).toHaveLength(0);
-    expect(r.message.content).toBe("approval:decline,decline");
+    expect(r.message.content.split("\n\n")[0]).toBe("approval:decline,decline");
     const r2 = await approvingCodex(codeBody("ASKAPPROVAL2", "session"), () => true);
     expect(askedOf(r2)).toHaveLength(0);
-    expect(r2.message.content).toBe("approval:decline,decline");
+    expect(r2.message.content.split("\n\n")[0]).toBe("approval:decline,decline");
     expect(lines.filter((l) => l.includes("codex code turn: declined item/commandExecution/requestApproval")).length).toBeGreaterThanOrEqual(4);
   });
 
@@ -2940,7 +3019,7 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
     const [mainRow, helperRow] = startRows();
-    expect(helperRow.params.developerInstructions).toBe(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.`);
+    expect(helperRow.params.developerInstructions).toBe(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${process.platform === "win32" ? "" : `\n\n${CODEX_TEMP_SENTENCE}`}`);
     expect("baseInstructions" in helperRow.params).toBe(false);
     expect("developerInstructions" in mainRow.params).toBe(false);
     expect(helperRow.params.config.sandbox_workspace_write).toEqual(CODEX_CODE_SANDBOX_CONFIG.sandbox_workspace_write);
@@ -3130,8 +3209,8 @@ describe("Codex code turns (step 3c)", () => {
 
   itNoWin("E6: a Codex main chat turn and a main code turn carry the hand-off sentence once, in both instruction modes; a hand-off turn, the coder helper and Claude do not", async () => {
     const count = (t) => t.split(CODEX_MAIN_HANDOFF_SENTENCE).length - 1;
-    expect(CODEX_MAIN_HANDOFF_SENTENCE).toBe("When an agent fits the request, hand off to it at once, before reading the standards yourself. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.");
-    for (const phrase of ["hand off to it at once, before reading the standards yourself", "give its answer to the person whole", "do not shorten or summarise it", "leave out any option it added for a free answer", "the question form your standards give", "Question <n>: <topic>", "at most one line of your own", "put it before the answer"]) expect(CODEX_MAIN_HANDOFF_SENTENCE).toContain(phrase);
+    expect(CODEX_MAIN_HANDOFF_SENTENCE).toBe("Follow your own agent's steps in their order, and open each standard a step hands off to before you act on it. When the step you are on names another agent for its work, or the person asks for one piece of work that one agent owns, hand it off at once, without reading that agent's standards yourself. A request for a new website, app or other result is a new project, not a piece of work for the coder: your own steps for a new project come first. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.");
+    for (const phrase of ["Follow your own agent's steps in their order", "hand it off at once, without reading that agent's standards yourself", "your own steps for a new project come first", "give its answer to the person whole", "do not shorten or summarise it", "leave out any option it added for a free answer", "the question form your standards give", "Question <n>: <topic>", "at most one line of your own", "put it before the answer"]) expect(CODEX_MAIN_HANDOFF_SENTENCE).toContain(phrase);
     expect(CODEX_MAIN_HANDOFF_SENTENCE).not.toContain("word for word");
     expect(CODEX_MAIN_HANDOFF_SENTENCE).not.toContain("do not reformat");
     expect(CODEX_MAIN_HANDOFF_SENTENCE).not.toContain("in its own form");
@@ -3427,6 +3506,33 @@ describe("Codex code turns (step 3c)", () => {
     expect(lines.filter((l) => l.startsWith("turn-stop "))[0]).toMatch(new RegExp(`^turn-stop reason=cancel engine=codex turn=${live.turnId} pid=\\d+ descendants=\\d+ turnAgeMs=\\d+$`));
   });
 
+  itNoWin("S-START-1: a Codex MAIN code turn follows its own steps first: no unconditional order to hand a job to the coder; the coder sentence is conditional on the steps reaching code", async () => {
+    expect(CODER_STANDARDS_MAIN_SENTENCE).toBe("When your own agent's steps have reached the writing or changing of code, and not before (a request to build does not by itself reach that step), load your platform's coding standards: " + CODER_STANDARDS_SENTENCE.slice("Before you write or change code, load your platform's coding standards: ".length));
+    expect(CODER_STANDARDS_MAIN_SENTENCE).toContain("hand the job to its coding agent (Agent.Coder) with run_named_role");
+    expect(CODER_STANDARDS_MAIN_SENTENCE).toContain("search the platform's shared code library");
+    await startBridge({ code: {} });
+    fs.mkdirSync(path.join(codeFolder, "proj"));
+    await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", project: "proj", client: { preview: true }, prompt: "build me a website" });
+    const text = startRows().at(-1).params.baseInstructions;
+    expect(text).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${PREVIEW_SENTENCE} ${CODEX_TEMP_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+    // The old unconditional order is gone from a main code turn.
+    expect(text).not.toContain("Before you write or change code");
+    expect(text).not.toContain(CODER_STANDARDS_SENTENCE);
+    expect(text).not.toContain("before reading the standards yourself");
+    // Every mention of the coder sits behind a condition ("When your own agent's steps have reached...", "When the step you are on names another agent...").
+    expect(text.split("hand the job to its coding agent").length - 1).toBe(1); // once, inside the conditional sentence
+    expect(text).toContain("A request for a new website, app or other result is a new project, not a piece of work for the coder");
+    // PREVIEW_SENTENCE reads as a rule for after a change, not an order to build.
+    expect(PREVIEW_SENTENCE.startsWith("When you change the app")).toBe(true);
+  });
+  itNoWin("S-START-1: a Codex hand-off turn and the coder helper keep the coder sentence exactly as before; a Codex main chat turn holds no coder sentence", async () => {
+    await startBridge({ code: {} });
+    await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+    const chat = rpcs("thread/start").at(-1).params.baseInstructions;
+    expect(chat).toBe(`You are the agent.\n\n${CODEX_CHAT_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+    expect(chat).not.toContain("coding standards");
+    expect(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}`).toContain("Before you write or change code, load your platform's coding standards: hand the job to its coding agent (Agent.Coder)");
+  });
   const countOf = (text, sentence) => text.split(sentence).length - 1;
   const bootOf = (row) => rows().find((x) => x.event === "boot" && x.pid === row.pid);
   itNoWin("S-OPEN-1: a Codex code turn's thread body holds each shared sentence exactly once; PREVIEW_SENTENCE only with client.preview true", async () => {
@@ -3434,7 +3540,7 @@ describe("Codex code turns (step 3c)", () => {
     fs.mkdirSync(path.join(codeFolder, "proj"));
     await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
     let text = startRows().at(-1).params.baseInstructions;
-    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_SENTENCE, PREVIEW_SENTENCE]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
+    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_MAIN_SENTENCE, PREVIEW_SENTENCE]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
     expect(countOf(text, APP_FOLDER_SENTENCE)).toBe(0); // a project is chosen
     expect(text).not.toContain("do not try another way around it"); // left out on purpose
     for (const client of [undefined, { preview: false }, { preview: "true" }, {}]) {
@@ -3445,13 +3551,13 @@ describe("Codex code turns (step 3c)", () => {
     }
     await turn(secret, { engine: "codex", mode: "code", client: { preview: true } }); // no project
     text = startRows().at(-1).params.baseInstructions;
-    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_SENTENCE, PREVIEW_SENTENCE, APP_FOLDER_SENTENCE]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
+    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_MAIN_SENTENCE, PREVIEW_SENTENCE, APP_FOLDER_SENTENCE]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
   });
   itNoWin("S-OPEN-1: a Codex chat turn holds none of the shared sentences, also with client.preview true", async () => {
     await startBridge({ code: {} });
     await turn(secret, { engine: "codex", client: { preview: true } });
     const text = startRows().at(-1).params.baseInstructions;
-    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_SENTENCE, PREVIEW_SENTENCE, APP_FOLDER_SENTENCE]) expect(countOf(text, sentence)).toBe(0);
+    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_SENTENCE, CODER_STANDARDS_MAIN_SENTENCE, PREVIEW_SENTENCE, APP_FOLDER_SENTENCE]) expect(countOf(text, sentence)).toBe(0);
   });
   itNoWin("S-OPEN-1: a Codex code turn on win32 (where folder mode is files-only for Claude) still gets PREVIEW_SENTENCE: it can run commands", async () => {
     await startBridge({ code: { platform: "win32" } });
@@ -3551,7 +3657,7 @@ describe("Codex code turns (step 3c)", () => {
       expect(r.error).toBeUndefined();
       const [mainRow, helperRow] = startRows().slice(before);
       for (const row of [mainRow, helperRow]) {
-        expect(tempOf(row), platform).toEqual({ set: { TEMP: want, TMP: want, TMPDIR: want } });
+        expect(tempOf(row), platform).toEqual({ set: { TEMP: want, TMP: want, TMPDIR: want, ...(platform === "win32" ? {} : { TMPPREFIX: path.join(want, "zsh") }) } }); // S-FREE-2 A2: zsh heredoc prefix, not on Windows
         expect(replyOf(row).tempExists, platform).toBe(true); // made before the first command could run
         const b = bootOf(row);
         expect(b.tmpVals.TMPDIR, platform).toBe(PERSON_TMP); // Codex's own process keeps the person's
@@ -3680,7 +3786,8 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     const session = await approvingCodex({ ...CODER_BODY, prompt: coderCall("ASKAPPROVAL") }, () => true);
     expect(askedOf(session)).toHaveLength(0);
-    expect(JSON.parse(session.message.content)).toEqual([{ text: "approval:decline", isError: false }]);
+    expect(JSON.parse(session.message.content.split("\n\n")[0])).toEqual([{ text: "approval:decline", isError: false }]);
+    expect(session.message.content).toContain("Codex asked once to run a command outside the project folder"); // S-FREE-3 A5: the coder's ask counts on the turn
     const [mainRow, helperRow] = startRows();
     for (const row of [mainRow, helperRow]) expect(row.params.config.sandbox_workspace_write).toEqual({ exclude_tmpdir_env_var: true, exclude_slash_tmp: true, network_access: true });
     expect(helperRow.params.config.mcp_servers.gilb.url).toContain("/mcp/");
@@ -3959,7 +4066,7 @@ describe("SEC1 F1 approvalsReviewer is user on every thread, and read back", () 
       await startBridge({ code: {}, env: { FAKE_CODEX_CONFIG_REVIEWER: "auto_review", FAKE_CODEX_OUTSIDE_FILE: outside } });
       const r = await turn(secret, { engine: "codex", mode: "code", prompt: "ASKAPPROVAL" });
       expect(r.error).toBeUndefined();
-      expect(r.message.content).toBe("approval:decline");
+      expect(r.message.content.split("\n\n")[0]).toBe("approval:decline");
       expect(fs.existsSync(outside)).toBe(false);
       expect(lines.filter((l) => l.includes("declined item/commandExecution/requestApproval"))).toHaveLength(1);
     } finally { fs.rmSync(outside, { force: true }); }
@@ -4210,4 +4317,97 @@ describe("S-HELPEFF-1 helper efforts", () => {
     expect(efforts()).toEqual(["max"]);
     expect(lines.some((l) => /codex main turn: effort ultra -> max/.test(l))).toBe(true);
   });
+});
+
+// S-FREE-2: the environment a Codex code turn's commands get (A2 TMPPREFIX is tested with the S-WINTEMP-1 test above; A3 with the sentence tests).
+describe("S-FREE-2 code-turn environment names", () => {
+  const FOLDER = "/work/proj";
+  const CACHE = path.join(FOLDER, ".npm-cache");
+  const base = { PATH: "/usr/bin", HOME: "/h", GITHUB_TOKEN: "x", AWS_SECRET_ACCESS_KEY: "y", PIP_CACHE_DIR: "/home/pip", CHOKIDAR_USEPOLLING: "0" };
+  const CACHE_NAMES = { PIP_CACHE_DIR: "pip", COREPACK_HOME: "corepack", YARN_CACHE_FOLDER: "yarn", pnpm_config_store_dir: "pnpm-store", pnpm_config_cache_dir: "pnpm-cache", BUN_INSTALL_CACHE_DIR: "bun", GOCACHE: "go-build", GOMODCACHE: "go-mod", DENO_DIR: "deno", CARGO_HOME: "cargo" };
+  it("A4: on darwin, linux and win32 each tool's cache is its own subfolder of <folder>/.npm-cache, and replaces a value the environment had", () => {
+    for (const platform of ["darwin", "linux", "win32"]) {
+      const e = BridgeAll.codexCodeChildEnv(base, platform, [], FOLDER);
+      for (const [name, sub] of Object.entries(CACHE_NAMES)) expect(e[name], `${platform} ${name}`).toBe(path.join(CACHE, sub));
+      expect(e.npm_config_cache, platform).toBe(CACHE);
+      expect(e.GITHUB_TOKEN, platform).toBeUndefined();
+      expect(e.AWS_SECRET_ACCESS_KEY, platform).toBeUndefined();
+      expect(e.npm_config_store_dir, platform).toBeUndefined(); // npm warns about an unknown name, pnpm 11 ignores it
+      expect(e.PLAYWRIGHT_BROWSERS_PATH, platform).toBeUndefined();
+    }
+    expect(new Set(Object.values(BridgeAll.CODEX_TOOL_CACHE_DIRS)).size).toBe(Object.keys(BridgeAll.CODEX_TOOL_CACHE_DIRS).length); // one subfolder per name
+  });
+  it("A4: a chat turn's environment (codexChildEnv) holds none of the cache names", () => {
+    const e = BridgeAll.codexChildEnv({ ...base, PIP_CACHE_DIR: "/x", GOCACHE: "/y" }, "darwin", []);
+    for (const name of Object.keys(CACHE_NAMES)) expect(e[name], name).toBeUndefined();
+  });
+  it("A7: the two polling names are set on darwin only, and the bridge's value wins on darwin", () => {
+    const mac = BridgeAll.codexCodeChildEnv(base, "darwin", [], FOLDER);
+    expect(mac.CHOKIDAR_USEPOLLING).toBe("1");
+    expect(mac.WATCHPACK_POLLING).toBe("true");
+    for (const platform of ["linux", "win32"]) {
+      const e = BridgeAll.codexCodeChildEnv(base, platform, [], FOLDER);
+      expect(e.CHOKIDAR_USEPOLLING, platform).toBeUndefined();
+      expect(e.WATCHPACK_POLLING, platform).toBeUndefined();
+    }
+    expect(BridgeAll.codexChildEnv(base, "darwin", []).CHOKIDAR_USEPOLLING).toBeUndefined(); // not a chat turn
+  });
+  const A10 = ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "NVM_DIR", "VOLTA_HOME", "PNPM_HOME", "TERM"];
+  const A10_WIN = ["ProgramFiles", "ProgramFiles(x86)", "ProgramData", "SystemDrive", "PROCESSOR_ARCHITECTURE"];
+  it("A10: exactly these names pass on darwin and linux; the Windows ones do not; a look-alike name does not", () => {
+    const env = Object.fromEntries([...A10, ...A10_WIN, "NODE_EXTRA_CA_CERTS_X", "NVM_BIN", "TERM_PROGRAM", "SSL_CERT_DIR", "PNPM_HOME_TOKEN", "VOLTA_FEATURE_PNPM"].map((n) => [n, `v-${n}`]));
+    for (const platform of ["darwin", "linux"]) {
+      const e = BridgeAll.codexChildEnv(env, platform, []);
+      expect(Object.keys(e).sort(), platform).toEqual([...A10].sort());
+    }
+  });
+  it("A10: on win32 the same names and the five Windows names pass, matched without regard to case; nothing else", () => {
+    const env = Object.fromEntries([...A10, ...A10_WIN, "NVM_BIN", "TERM_PROGRAM", "SSL_CERT_DIR"].map((n) => [n, `v-${n}`]));
+    const e = BridgeAll.codexChildEnv(env, "win32", []);
+    expect(Object.keys(e).sort()).toEqual([...A10, ...A10_WIN].sort());
+    const lower = BridgeAll.codexChildEnv({ programdata: "C:\\ProgramData", processor_architecture: "AMD64", systemdrive: "C:", GITHUB_TOKEN: "x" }, "win32", []);
+    expect(Object.keys(lower).sort()).toEqual(["processor_architecture", "programdata", "systemdrive"]);
+  });
+  it("A10: no name on the keep lists can hold a secret by its name", () => {
+    for (const n of [...BridgeAll.CODEX_ENV_KEEP, ...BridgeAll.CODEX_ENV_KEEP_WIN32]) expect(/TOKEN|SECRET|KEY|PASS|AUTH|CRED/i.test(n), n).toBe(false);
+  });
+  it("A2: TMPPREFIX is <temp>/zsh on darwin and linux and absent on win32", () => {
+    const t = path.join(FOLDER, ".npm-cache", "tmp");
+    expect(BridgeAll.codexCommandTempConfig(t, "darwin").shell_environment_policy.set.TMPPREFIX).toBe(path.join(t, "zsh"));
+    expect(BridgeAll.codexCommandTempConfig(t, "linux").shell_environment_policy.set.TMPPREFIX).toBe(path.join(t, "zsh"));
+    expect(BridgeAll.codexCommandTempConfig(t, "win32").shell_environment_policy.set).toEqual({ TEMP: t, TMP: t, TMPDIR: t });
+  });
+  it("A3: the temp sentence is one sentence, names $TMPDIR and mktemp, and CODEX_CODE_SENTENCE did not change", () => {
+    expect(CODEX_TEMP_SENTENCE).toBe('Put temporary files in $TMPDIR, made with mktemp "$TMPDIR/x.XXXXXX", never in /tmp.');
+    expect(CODEX_CODE_SENTENCE).not.toContain("TMPDIR");
+  });
+  it("A4: the cache folders are counted by the before-turn scan (one entry per file or folder, as the npm cache always was), add no nested tool name and no shared name, and the scan stays ok", async () => {
+    // MEASURED, not assumed: scanCodexFolder walks .npm-cache like any folder (the saves' walk prunes it, WRITE_PRUNE). So a cache adds entries and time to the scan, up to CODEX_SCAN_MAX_ENTRIES (1,000,000) and CODEX_SCAN_MAX_MS (40 s).
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "free2-scan-"));
+    try {
+      fs.mkdirSync(path.join(d, "src"));
+      fs.writeFileSync(path.join(d, "src", "a.js"), "1");
+      const scan = () => BridgeAll.scanCodexFolder({ folder: d, platform: process.platform, deniedIds: new Set() });
+      const a = await scan();
+      expect(a.ok).toBe(true);
+      let made = 0;
+      for (const sub of Object.values(BridgeAll.CODEX_TOOL_CACHE_DIRS)) {
+        for (let i = 0; i < 20; i++) {
+          const dir = path.join(d, ".npm-cache", sub, `p${i}`);
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, "f"), "x");
+          fs.linkSync(path.join(dir, "f"), path.join(dir, "hard")); // pnpm-style second name inside the folder
+          made += 2;
+        }
+        made += 1; // the tool's own folder, and per-package folders above
+      }
+      made += 20 * Object.keys(BridgeAll.CODEX_TOOL_CACHE_DIRS).length + 1; // package folders and .npm-cache itself
+      const b = await scan();
+      expect(b.ok).toBe(true);
+      expect(b.scan.entries - a.scan.entries).toBe(made);
+      expect(b.scan.nested).toEqual(a.scan.nested);
+      expect(b.scan.shared).toEqual(a.scan.shared); // both names are inside the folder, so the file is not shared
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+
 });

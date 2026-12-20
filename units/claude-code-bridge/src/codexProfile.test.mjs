@@ -144,7 +144,7 @@ describe("SEC2 A: codexCodeProfile (pure)", () => {
     expect(fsT[path.join(folder, ".git")]).toBeUndefined();
     expect(fsT[path.join(folder, "nested", ".git")]).toBeUndefined();
     // SEC5 H4-1, H4-2, M4-1: the project's patterns are the seven nested ones (at least one folder before the name): `.git`, `.claude`, `.codex` themselves and what is in them, and `.mcp.json`.
-    expect(Object.keys(fsT).filter((k) => k.includes("*") && k.startsWith(folder)).map((k) => path.relative(folder, k)).sort()).toEqual(WIN ? [] /* S-WIN2b: no nested patterns on Windows (exact entries from the walk instead) */ : NESTED7.map((x) => x.split("/").join(path.sep)).sort());
+    expect(Object.keys(fsT).filter((k) => k.includes("*") && k.startsWith(folder)).map((k) => path.relative(folder, k)).sort()).toEqual([] /* S-WIN2b, S-REBUILD-2: no nested wildcard entry on any system (exact entries from the walk instead) */);
     expect(p.unconverted).toEqual([]);
   });
 
@@ -335,15 +335,15 @@ describe("SEC2 A: a Codex code turn and its coder helper start under the profile
     expect(resume.approvalsReviewer).toBe("user");
   });
 
-  itNoWin("an existing git repo under the folder (or at its top) has no entry of its own: the nested ones are the .git patterns, the top one is Codex's own (SEC5 way N)", async () => {
+  itNoWin("an existing git repo under the folder: the nested one has an exact read entry (S-REBUILD-2, no wildcard), the top one is Codex's own (SEC5 way N)", async () => {
     await startBridge({ prepare: (d) => { fs.mkdirSync(path.join(d, "MyCode", "nested", ".git"), { recursive: true }); fs.mkdirSync(path.join(d, "MyCode", ".git")); } });
     await code();
     const p = rpcs("thread/start").at(-1).params;
     const filesystem = p.config.permissions[p.config.default_permissions].filesystem;
     expect(filesystem[path.join(codeFolder, ".git")]).toBeUndefined();
-    expect(filesystem[path.join(codeFolder, "nested", ".git")]).toBeUndefined();
-    expect(filesystem[path.join(codeFolder, "*", "**", ".git")]).toBe("none");
-    expect(filesystem[path.join(codeFolder, "*", "**", ".git", "**")]).toBe("none");
+    expect(filesystem[path.join(codeFolder, "nested", ".git")]).toBe("read");
+    expect(filesystem[path.join(codeFolder, "*", "**", ".git")]).toBeUndefined();
+    expect(filesystem[path.join(codeFolder, "*", "**", ".git", "**")]).toBeUndefined();
   });
 
   itNoWin("the coder helper starts under the same profile on its own command line, with no sandbox", async () => {
@@ -576,15 +576,18 @@ describe("SEC3 H1: CODEX_HOME as a whole is none, its skills are read", () => {
 });
 
 describe("SEC3 H2: a Codex code turn cannot write .claude or .codex settings, hooks and commands", () => {
-  it("the folder's own .claude, .codex and .mcp.json are read whether they exist or not; the same names any deeper, and any nested .git, are none by patterns (SEC5 way N), existing or new", () => {
+  it("the folder's own .claude, .codex and .mcp.json are read whether they exist or not; the same names any deeper, and any nested .git, are exact read entries from the walk, with no wildcard entry on any system (S-REBUILD-2), existing ones only", () => {
     const { home, folder } = mkHome();
     fs.mkdirSync(path.join(folder, "sub", ".claude"), { recursive: true });
     fs.mkdirSync(path.join(folder, "repo", ".git"), { recursive: true });
     const p = profileIn({ home, folder });
     for (const x of [".claude", ".codex", ".mcp.json"]) expect(p.filesystem[path.join(folder, x)], x).toBe("read");
-    // No entry names a nested folder or an existing repo: the patterns need a folder before the name, so the top-level entries stay read and a repo that exists, or is made later, is covered the same way.
+    // With no list from the walk no nested name has an entry, and no wildcard entry exists (they made Codex's Mac sandbox refuse removing or renaming any folder).
     for (const x of ["sub/.claude", "repo/.claude", "repo/.mcp.json", "repo/.git", ".git"]) expect(p.filesystem[path.join(folder, x)], x).toBeUndefined();
-    if (!WIN) for (const g of NESTED7) expect(p.filesystem[path.join(folder, ...g.split("/"))], g).toBe("none"); // Windows: exact entries from the walk, see codexWin2b.test.mjs
+    for (const g of NESTED7) expect(p.filesystem[path.join(folder, ...g.split("/"))], g).toBeUndefined();
+    // With the list the walk makes, each existing nested name is an exact read entry.
+    const q = profileIn({ home, folder, nestedTools: ["sub/.claude", "repo/.git"] });
+    for (const x of ["sub/.claude", "repo/.git"]) expect(q.filesystem[path.join(folder, x)], x).toBe("read");
     expect(p.leftOut).toBe(0);
     expect(p.gitDropped).toBeUndefined();
   });
@@ -603,14 +606,15 @@ describe("SEC3 H2: a Codex code turn cannot write .claude or .codex settings, ho
     expect(p.filesystem[path.join(folder, "secret", "repo", ".git")]).toBeUndefined();
   });
 
-  it.skipIf(WIN)("the bridge's own code turn names the seven patterns in the thread config, and no entry for a repo that exists", async () => {
+  it.skipIf(WIN)("the bridge's own code turn names an exact read entry for each nested tool name that exists and no wildcard entry (S-REBUILD-2)", async () => {
     await startBridge({ prepare: (d) => { fs.mkdirSync(path.join(d, "MyCode", "pkg", ".claude"), { recursive: true }); fs.mkdirSync(path.join(d, "MyCode", "pkg", ".git")); } });
     await code();
     const p = rpcs("thread/start").at(-1).params;
     const filesystem = p.config.permissions[p.config.default_permissions].filesystem;
     for (const x of [".claude", ".codex", ".mcp.json"]) expect(filesystem[path.join(codeFolder, x)], x).toBe("read");
-    expect(filesystem[path.join(codeFolder, "pkg", ".git")]).toBeUndefined();
-    for (const g of NESTED7) expect(filesystem[path.join(codeFolder, ...g.split("/"))], g).toBe("none");
+    expect(filesystem[path.join(codeFolder, "pkg", ".git")]).toBe("read");
+    expect(filesystem[path.join(codeFolder, "pkg", ".claude")]).toBe("read");
+    for (const g of NESTED7) expect(filesystem[path.join(codeFolder, ...g.split("/"))], g).toBeUndefined();
   });
 });
 
@@ -764,7 +768,7 @@ describe.skipIf(WIN)("SEC3 L1: a path with glob characters (a backslash escape i
       fs.mkdirSync(f);
       expect(profileIn({ home, folder: f }), ch).toEqual({ refused: bridgeModule.CODEX_PROFILE_PATH_MSG });
     }
-    expect(bridgeModule.CODEX_PROFILE_PATH_MSG).toBe('A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ " in it, so it was not started. Rename the folder or use Claude Code.');
+    expect(bridgeModule.CODEX_PROFILE_PATH_MSG).toBe('A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ " or an invisible character such as a tab in it, so it was not started. Rename the folder or use Claude Code.');
     // The other characters Codex writes into its policy were measured (0.174.0, 0.177.1): these are fine.
     for (const ch of ["'", "(", ")", ";", "$", "`", "|", "&", " ", "#", "%", "="]) {
       const f = path.join(home, `ok${ch}b`);
@@ -794,8 +798,36 @@ describe.skipIf(WIN)("SEC3 L1: a path with glob characters (a backslash escape i
     fs.mkdirSync(path.join(q, "Proj"), { recursive: true });
     expect(profileIn({ home: q, folder: real(path.join(q, "Proj")), codexHome: path.join(home, ".codex") })).toEqual({ refused: bridgeModule.CODEX_PROFILE_HOME_MSG });
     expect(codexCodeProfile({ name: "gilb_codex_code_0badc0de", platform: PLATFORM, home: [home, odd], folder: path.join(home, "Proj"), codexHome: path.join(home, ".codex") })).toEqual({ refused: bridgeModule.CODEX_PROFILE_HOME_MSG });
-    expect(bridgeModule.CODEX_PROFILE_HOME_MSG).toBe("A Codex code turn cannot work for a home folder whose path has one of [ ] { } * ? \\ \" in it, so it was not started. Use Claude Code.");
+    expect(bridgeModule.CODEX_PROFILE_HOME_MSG).toBe("A Codex code turn cannot work for a home folder whose path has one of [ ] { } * ? \\ \" or an invisible character such as a tab in it, so it was not started. Use Claude Code.");
   });
+
+  // S-REBUILD-2 C (HACKMAC1): a control character in a name (a tab, a newline, 0x01, 0x7f) is refused on every system, in the folder, a home and the parent of a nested tool name; a space and an emoji are not.
+  for (const [plat, root, sep] of [["darwin", "/fx/home", "/"], ["linux", "/fx/home", "/"], ["win32", "C:\\fx\\home", "\\"]]) {
+    it(`S-REBUILD-2 C: ${plat}: a control character in the folder, a home or a nested tool parent is refused; a space and an emoji are not`, () => {
+      const call = (o) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", platform: plat, home: [root], folder: root + sep + "proj", codexHome: [root + sep + ".codex"], ...o });
+      for (const [label, c] of [["TAB", "\t"], ["NEWLINE", "\n"], ["0x01", "\x01"], ["0x7f", "\x7f"]]) {
+        const inFolder = call({ folder: root + sep + `a${c}b` });
+        expect(inFolder.refused, `${label} folder`).toContain("an invisible character such as a tab");
+        expect(inFolder.refused, `${label} folder shown`).toContain(`The name is: ${root}${sep}a`);
+        expect(inFolder.refused, `${label} folder not raw`).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f]/);
+        expect(inFolder.refused, `${label} folder no raw newline`).not.toContain("\n");
+        const inHome = call({ home: [root + sep + `h${c}1`], folder: root + sep + `h${c}1` + sep + "proj", codexHome: [root + sep + ".codex"] });
+        expect(inHome.refused, `${label} home`).toContain("home folder");
+        expect(inHome.refused, `${label} home`).toContain("an invisible character such as a tab");
+        for (const tool of [".claude", ".git", ".mcp.json"]) {
+          const n = call({ nestedTools: [`d${c}x/${tool}`] });
+          expect(n.refused, `${label} nested ${tool}`).toContain("an invisible character such as a tab");
+          expect(n.refused, `${label} nested ${tool} shown`).toContain("The name is: d");
+          expect(n.refused, `${label} nested not raw`).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f]/);
+        }
+      }
+      for (const c of [" ", "\u{1F600}"]) {
+        expect(call({ folder: root + sep + `a${c}b` }).refused, `folder ${c}`).toBeUndefined();
+        expect(call({ home: [root + sep + `h${c}1`], folder: root + sep + `h${c}1` + sep + "proj", codexHome: [root + sep + ".codex"] }).refused, `home ${c}`).toBeUndefined();
+        for (const tool of [".claude", ".git", ".mcp.json"]) expect(call({ nestedTools: [`d${c}x/${tool}`] }).refused, `nested ${tool} ${c}`).toBeUndefined();
+      }
+    });
+  }
 
   it("a secret place whose name Codex cannot take (a backslash and a glob character): its nearest parent is denied, and a folder in that parent is refused", () => {
     const { home, folder } = mkHome();
@@ -812,24 +844,27 @@ describe.skipIf(WIN)("SEC3 L1: a path with glob characters (a backslash escape i
     expect(rpcs("thread/start")).toHaveLength(0);
   });
 
-  it.skipIf(WIN)("the bridge starts and works in a folder with a nested app/[id]/.git, and says nothing about entries not named (there are none)", async () => {
+  it.skipIf(WIN)("a folder with a nested app/[id]/.git is refused with the odd-name sentence (S-REBUILD-2: the walk cannot name it as an exact entry, as on Linux and Windows); one with no tool name below [id] works", async () => {
     await startBridge({ prepare: (d) => { fs.mkdirSync(path.join(d, "client site", "app", "[id]", ".git"), { recursive: true }); fs.mkdirSync(path.join(d, "client site", ".git")); }, workspaceRel: "client site" });
     const r = await code();
-    expect(r.error).toBeUndefined();
-    expect(r.message.content).toBe("write it");
-    expect(lines.some((l) => l.includes("not named"))).toBe(false);
+    expect(r.error?.message).toBe(bridgeModule.CODEX_NESTED_ODD_MSG);
+    await bridge.close(); bridge = undefined; await removeTestDir(dir); dir = undefined;
+    await startBridge({ prepare: (d) => { fs.mkdirSync(path.join(d, "client site", "app", "[id]"), { recursive: true }); fs.mkdirSync(path.join(d, "client site", ".git")); }, workspaceRel: "client site" });
+    const ok = await code();
+    expect(ok.error).toBeUndefined();
+    expect(ok.message.content).toBe("write it");
   });
 });
 
-describe("SEC5 way N: no cap on repos, no scan: 45 repos are covered by the same seven patterns", () => {
-  itNoWin("45 nested repos: a turn starts, the thread config has no entry for any of them, and no line is logged", async () => {
+describe("SEC5 way N, S-REBUILD-2: 45 nested repos are 45 exact entries (the seven patterns are gone)", () => {
+  itNoWin("45 nested repos: a turn starts, the thread config has one exact entry for each (well under the cap), and no line is logged", async () => {
     await startBridge({ prepare: (d) => { for (let i = 0; i < 45; i++) fs.mkdirSync(path.join(d, "MyCode", `r${i}`, ".git"), { recursive: true }); } });
     const r = await code();
     expect(r.error).toBeUndefined();
     const p = rpcs("thread/start").at(-1).params;
     const filesystem = p.config.permissions[p.config.default_permissions].filesystem;
-    expect(Object.keys(filesystem).filter((k) => k.includes("/r4") || k.includes("/r0"))).toEqual([]);
-    for (const g of NESTED7) expect(filesystem[path.join(codeFolder, ...g.split("/"))], g).toBe("none");
+    expect(Object.keys(filesystem).filter((k) => /\/r\d+\/\.git$/.test(k))).toHaveLength(45);
+    for (const g of NESTED7) expect(filesystem[path.join(codeFolder, ...g.split("/"))], g).toBeUndefined();
     expect(lines.some((l) => l.includes("not named"))).toBe(false);
   });
   it("codexFolderScan and the repo cap are gone", () => {
