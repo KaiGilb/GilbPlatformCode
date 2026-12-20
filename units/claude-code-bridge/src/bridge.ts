@@ -12046,6 +12046,16 @@ export function checkCodexReady(codexBin: string, env: NodeJS.ProcessEnv = proce
   });
 }
 
+/**
+ * S-NESTGIT-1 fix-up 1: may a program of the Codex code turn that just ended still run? Linux: no (the sandbox's namespace ends with the command, measured). Windows: yes unless the ending was proven
+ * (the settler gave a sentence, or still names this folder). macOS and any other system: yes (a detached process survives the turn and the bridge does not look for it, see endCodexTurnLeftovers).
+ */
+export function codexLeftoverMayRun(platform: string, folder: string, notes: readonly string[], pendingFolders: readonly string[]): boolean {
+  if (platform === "linux") return false;
+  if (platform === "win32") return notes.length > 0 || pendingFolders.some((f) => f.toLowerCase() === folder.toLowerCase());
+  return true;
+}
+
 /** What the folder checks before a Codex code turn hand to the checks after it. */
 export interface CodexFolderGuard { folder: string; scan: CodexFolderScan; notes: string[]; started: boolean; child: ChildProcess | null }
 export interface CodexFolderGuardDeps {
@@ -16645,11 +16655,7 @@ export function createBridge(opts: BridgeOptions = {}) {
    * S-NESTGIT-1 fix-up 1: may a program of the turn that just ended still run? Linux: no (the sandbox's namespace ends with the command, measured). Windows: yes unless the ending was proven (the settler's record names no folder like this one and gave no sentence).
    * macOS and any other system: yes (a detached process survives the turn and the bridge does not look for it, see endCodexTurnLeftovers).
    */
-  const codexLeftoverRisk = (folder: string, notes: readonly string[]): boolean => {
-    if (codePlatform === "linux") return false;
-    if (codePlatform === "win32") return notes.length > 0 || codexLeftovers.pendingFolders().folders.some((f) => f.toLowerCase() === folder.toLowerCase());
-    return true;
-  };
+  const codexLeftoverRisk = (folder: string, notes: readonly string[]): boolean => codexLeftoverMayRun(codePlatform, folder, notes, codexLeftovers.pendingFolders().folders);
   const watchCodex = (child: ChildProcess) => {
     codexLive.add(child);
     child.on("exit", () => { codexLive.delete(child); });

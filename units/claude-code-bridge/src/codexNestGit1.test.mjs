@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 
 const B = await import(process.env.NESTGIT_BRIDGE ? process.env.NESTGIT_BRIDGE : "../bridge/bridge.mjs");
-const { scanCodexFolder, quarantineNewToolNames, parseGitConfig, cleanGitConfigRows, codexGitCleanedNote, createCodexFolderGuard, codexCodeProfile } = B;
+const { scanCodexFolder, quarantineNewToolNames, parseGitConfig, cleanGitConfigRows, codexGitCleanedNote, createCodexFolderGuard, codexLeftoverMayRun } = B;
 
 const scratch = [];
 afterAll(() => { for (const d of scratch) fs.rmSync(d, { recursive: true, force: true }); });
@@ -278,8 +278,9 @@ describe("S-NESTGIT-1 the scan finds a bare repo, and the guard tells the person
   it("the guard: after a turn that plants a hook and a setting the person is told in one line; the next scan counts the repository as known", async () => {
     const d = tmp("guard"); const folder = path.join(d, "p"); fs.mkdirSync(folder);
     const log = [];
-    const g = createCodexFolderGuard({ platform: "darwin", quarantineRoot: path.join(d, "q"), log: (l) => log.push(l), profileFor: (f, nested) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: "darwin", codexHome: [path.join(d, "h", ".codex")], nestedTools: nested }) });
-    const b = await g.before(folder, codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: "darwin", codexHome: [path.join(d, "h", ".codex")] }));
+    // The profile is a stand-in (as in codexWin2b): the real Mac profile cannot be built for a Windows folder, and this test is about the check, not the profile.
+    const g = createCodexFolderGuard({ platform: "darwin", quarantineRoot: path.join(d, "q"), log: (l) => log.push(l), profileFor: () => ({ name: "gilb_codex_code_0badc0de", args: [] }) });
+    const b = await g.before(folder, { denied: [] });
     expect(b.ok).toBe(true);
     b.guard.started = true;
     makeGitDir(path.join(folder, "sub", ".git"), CLONE_CONFIG + "[core]\n\tfsmonitor = touch /tmp/x\n");
@@ -287,7 +288,7 @@ describe("S-NESTGIT-1 the scan finds a bare repo, and the guard tells the person
     const notes = await g.after(b.guard);
     expect(notes).toEqual(["The bridge removed from the new git repository in sub what could run a program later: 1 hook, settings core.fsmonitor."]);
     // The next turn: the repository is there before the turn, so nothing is cleaned again and nothing is said.
-    const b2 = await g.before(folder, codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: "darwin", codexHome: [path.join(d, "h", ".codex")] }));
+    const b2 = await g.before(folder, { denied: [] });
     expect(b2.ok).toBe(true);
     b2.guard.started = true;
     expect(await g.after(b2.guard)).toEqual([]);
@@ -321,8 +322,8 @@ describe("S-NESTGIT-1 fix-up 1: a repo the turn made is cleaned again at the nex
   async function setup(name, leftovers, over = {}) {
     const d = tmp(name); const folder = path.join(d, "p"); fs.mkdirSync(folder);
     const q = path.join(d, "q");
-    const mk = () => createCodexFolderGuard({ platform: "darwin", quarantineRoot: q, log: () => {}, profileFor: (f, nested) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: "darwin", codexHome: [path.join(d, "h", ".codex")], nestedTools: nested }) });
-    const base = () => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: "darwin", codexHome: [path.join(d, "h", ".codex")] });
+    const mk = () => createCodexFolderGuard({ platform: "darwin", quarantineRoot: q, log: () => {}, profileFor: () => ({ name: "gilb_codex_code_0badc0de", args: [] }) });
+    const base = () => ({ denied: [] });
     const g = mk();
     const b = await g.before(folder, base());
     expect(b.ok).toBe(true);
@@ -383,11 +384,27 @@ describe("S-NESTGIT-1 fix-up 1: a repo the turn made is cleaned again at the nex
   it("a repo the person put in the place of the recorded one (another identity), and one that existed before the turn, are not touched", async () => {
     const t = await setup("e", true, { during: (f) => { makeGitDir(path.join(f, "mine", ".git")); } });
     // `mine` existed when... it was made during the turn here, so it is recorded; replace it with the person's own repo, and also replace sub
+    // The person's own repo is made while the recorded one still exists, then moved into its place: another folder, so another identity. (Made after removing the old one, a Linux file system hands the
+    // freed inode number to the new folder at once, and the identity is the same: see the report.)
+    makeGitDir(path.join(t.folder, "sub2", ".git"));
+    put(path.join(t.folder, "sub2", ".git", "hooks", "pre-commit"), "PERSON", 0o755);
     fs.rmSync(path.join(t.folder, "sub"), { recursive: true });
-    makeGitDir(path.join(t.folder, "sub", ".git"));
-    put(path.join(t.folder, "sub", ".git", "hooks", "pre-commit"), "PERSON", 0o755);
+    fs.renameSync(path.join(t.folder, "sub2"), path.join(t.folder, "sub"));
     const b2 = await t.g.before(t.folder, t.base());
     expect(b2.ok).toBe(true);
     expect(text(path.join(t.folder, "sub", ".git", "hooks", "pre-commit"))).toBe("PERSON");
+  });
+});
+
+describe("S-NESTGIT-1 fix-up 1: whether a program of the turn may still run, per system (the rule the bridge passes to the guard)", () => {
+  it("linux: never; macOS and others: always; windows: unless the ending was proven (no sentence, folder not named by the settler; folder compared without regard to case)", () => {
+    expect(codexLeftoverMayRun("linux", "/p", [], [])).toBe(false);
+    expect(codexLeftoverMayRun("linux", "/p", ["x"], ["/p"])).toBe(false);
+    expect(codexLeftoverMayRun("darwin", "/p", [], [])).toBe(true);
+    expect(codexLeftoverMayRun("freebsd", "/p", [], [])).toBe(true);
+    expect(codexLeftoverMayRun("win32", "C:\\P", [], [])).toBe(false);
+    expect(codexLeftoverMayRun("win32", "C:\\P", ["sentence"], [])).toBe(true);
+    expect(codexLeftoverMayRun("win32", "C:\\P", [], ["c:\\p"])).toBe(true);
+    expect(codexLeftoverMayRun("win32", "C:\\P", [], ["C:\\other"])).toBe(false);
   });
 });

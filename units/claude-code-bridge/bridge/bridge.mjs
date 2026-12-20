@@ -20482,6 +20482,17 @@ export function checkCodexReady(codexBin, env = process.env, platformOpts = {}) 
     });
 }
 /**
+ * S-NESTGIT-1 fix-up 1: may a program of the Codex code turn that just ended still run? Linux: no (the sandbox's namespace ends with the command, measured). Windows: yes unless the ending was proven
+ * (the settler gave a sentence, or still names this folder). macOS and any other system: yes (a detached process survives the turn and the bridge does not look for it, see endCodexTurnLeftovers).
+ */
+export function codexLeftoverMayRun(platform, folder, notes, pendingFolders) {
+    if (platform === "linux")
+        return false;
+    if (platform === "win32")
+        return notes.length > 0 || pendingFolders.some((f) => f.toLowerCase() === folder.toLowerCase());
+    return true;
+}
+/**
  * S-WIN2b: the folder checks around a Codex code turn and its coder helper, in one place (the bridge's turn and the proof run on real Windows and Linux use this same code).
  * `before`: on Windows the three top names are made when missing (A4); the denied files' ids are collected; the folder is scanned once (nested tool names, hard links); the profile is built again WITH the nested names as exact entries.
  * Refuses with one sentence: a folder the last turn left unchecked (and checks it now), too many files, a hard link to a protected file, a name the profile cannot hold.
@@ -25692,13 +25703,7 @@ export function createBridge(opts = {}) {
      * S-NESTGIT-1 fix-up 1: may a program of the turn that just ended still run? Linux: no (the sandbox's namespace ends with the command, measured). Windows: yes unless the ending was proven (the settler's record names no folder like this one and gave no sentence).
      * macOS and any other system: yes (a detached process survives the turn and the bridge does not look for it, see endCodexTurnLeftovers).
      */
-    const codexLeftoverRisk = (folder, notes) => {
-        if (codePlatform === "linux")
-            return false;
-        if (codePlatform === "win32")
-            return notes.length > 0 || codexLeftovers.pendingFolders().folders.some((f) => f.toLowerCase() === folder.toLowerCase());
-        return true;
-    };
+    const codexLeftoverRisk = (folder, notes) => codexLeftoverMayRun(codePlatform, folder, notes, codexLeftovers.pendingFolders().folders);
     const watchCodex = (child) => {
         codexLive.add(child);
         child.on("exit", () => { codexLive.delete(child); });
