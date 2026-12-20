@@ -397,9 +397,9 @@ describe("S-NESTGIT-1 fix-up 1: a repo the turn made is cleaned again at the nex
 });
 
 describe("S-NESTGIT-1 fix-up 1: whether a program of the turn may still run, per system (the rule the bridge passes to the guard)", () => {
-  it("linux: never; macOS and others: always; windows: unless the ending was proven (no sentence, folder not named by the settler; folder compared without regard to case)", () => {
-    expect(codexLeftoverMayRun("linux", "/p", [], [])).toBe(false);
-    expect(codexLeftoverMayRun("linux", "/p", ["x"], ["/p"])).toBe(false);
+  it("linux, macOS and others: always (linux is not proven otherwise); windows: unless the ending was proven (no sentence, folder not named by the settler; folder compared without regard to case)", () => {
+    expect(codexLeftoverMayRun("linux", "/p", [], [])).toBe(true);
+    expect(codexLeftoverMayRun("linux", "/p", ["x"], ["/p"])).toBe(true);
     expect(codexLeftoverMayRun("darwin", "/p", [], [])).toBe(true);
     expect(codexLeftoverMayRun("freebsd", "/p", [], [])).toBe(true);
     expect(codexLeftoverMayRun("win32", "C:\\P", [], [])).toBe(false);

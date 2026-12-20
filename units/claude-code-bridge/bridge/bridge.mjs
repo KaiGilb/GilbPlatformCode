@@ -20482,12 +20482,10 @@ export function checkCodexReady(codexBin, env = process.env, platformOpts = {}) 
     });
 }
 /**
- * S-NESTGIT-1 fix-up 1: may a program of the Codex code turn that just ended still run? Linux: no (the sandbox's namespace ends with the command, measured). Windows: yes unless the ending was proven
- * (the settler gave a sentence, or still names this folder). macOS and any other system: yes (a detached process survives the turn and the bridge does not look for it, see endCodexTurnLeftovers).
+ * S-NESTGIT-1 fix-up 1: may a program of the Codex code turn that just ended still run? Linux: yes (not proven that the sandbox's namespace ends with the command, so it counts as a risk: one extra clean before the next turn; a hook the person adds later still stays, since the record is used once). Windows: yes unless the ending was proven
+ * (the settler gave a sentence, or still names this folder). Linux, macOS and any other system: yes (a detached process may survive the turn and the bridge does not look for it, see endCodexTurnLeftovers).
  */
 export function codexLeftoverMayRun(platform, folder, notes, pendingFolders) {
-    if (platform === "linux")
-        return false;
     if (platform === "win32")
         return notes.length > 0 || pendingFolders.some((f) => f.toLowerCase() === folder.toLowerCase());
     return true;
@@ -25700,7 +25698,7 @@ export function createBridge(opts = {}) {
     codexLeftoversPending = () => codexLeftovers.pendingFolders();
     const settleCodexLeftovers = (g, startedAtMs) => codexLeftovers.settle(g.folder, startedAtMs);
     /**
-     * S-NESTGIT-1 fix-up 1: may a program of the turn that just ended still run? Linux: no (the sandbox's namespace ends with the command, measured). Windows: yes unless the ending was proven (the settler's record names no folder like this one and gave no sentence).
+     * S-NESTGIT-1 fix-up 1: may a program of the turn that just ended still run? Linux: yes (not proven otherwise, so it counts as a risk: one extra clean before the next turn; a hook the person adds later still stays, since the record is used once). Windows: yes unless the ending was proven (the settler's record names no folder like this one and gave no sentence).
      * macOS and any other system: yes (a detached process survives the turn and the bridge does not look for it, see endCodexTurnLeftovers).
      */
     const codexLeftoverRisk = (folder, notes) => codexLeftoverMayRun(codePlatform, folder, notes, codexLeftovers.pendingFolders().folders);
