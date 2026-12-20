@@ -598,7 +598,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.10.5";
+export const BRIDGE_BUILD = "0.10.6";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -9297,6 +9297,12 @@ const CANCELLED_REF_MAX = 100;
 export const TURN_MAX_TOOL_CALLS = 600;
 // A hand-off may run this long before the bridge stops it (its parent turn gets an error for that tool call).
 export const HOP_MAX_MS = 30 * 60 * 1000;
+/** A hand-off cannot name its own mode: it takes the folder, access and approval of the turn that asked for it. */
+const HOP_OWN_MODE = "A hand-off takes its folder, access and approval from its turn.";
+/** A hand-off of a code turn has no helper agents (they belong to the person's own turn). */
+const HOP_NO_DELEGATE = "A hand-off has no helper agents, so it cannot delegate coding.";
+/** A second code hand-off of one turn while one runs: both would write in the same folder. */
+const HOP_CODE_BUSY = "Another agent is already working in this folder for this turn. Wait for it to answer.";
 // How long the Claude CLI is told to wait for one tool call (MCP_TOOL_TIMEOUT): the longest hand-off plus a minute.
 /** A pending tool call tells the CLI "still working" this often (MCP notifications/progress), so its idle cut never fires. */
 export const PROGRESS_EVERY_MS = 15 * 1000;
@@ -16239,6 +16245,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (turn.code) {
         trackCodeChild(child, turn);
         if (child.pid !== undefined) turn.codePids.push(child.pid);
+        // A hand-off's child writes in the person's turn's folder: the turn's git save waits for it too.
+        if (child.pid !== undefined && turn.parent) personTurn(turn).codePids.push(child.pid);
         if (child.pid !== undefined && scope) liveFolder.set(child.pid, { path: guardPath(scope.path), id: scope.id });
       }
       turn.child = child;
@@ -17734,6 +17742,9 @@ export function createBridge(opts: BridgeOptions = {}) {
     // The checks that need the parent turn follow where the parent is looked up. Nothing is started before every one holds.
     if (body.web !== undefined && body.web !== 1) return json(res, 400, { error: "web is not valid." });
     const isWeb = body.web === 1;
+    // `approvals` is exactly the number 1 or it is not there: the page says it relays a nested turn's questions to the person. It is a capability, never an authority:
+    // what a hand-off may do locally comes from its turn alone (see hopCode below).
+    if (body.approvals !== undefined && body.approvals !== 1) return json(res, 400, { error: "approvals is not valid." });
     if (isWeb) {
       if (!(typeof body.parentTurnId === "string" && body.parentTurnId)) return json(res, 400, { error: "A web turn needs the turn that asked for it." });
       if (!(Array.isArray(body.tools) && body.tools.length === 0)) return json(res, 400, { error: "A web turn takes no tools." });
@@ -17780,7 +17791,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // PARITY-GAP-EACHWRITE. Missing on Codex: "ask before each change". P6 measured on Codex 0.174.0 that, under both on-request and untrusted, answering an ask with `accept`
       // runs the command OUTSIDE the sandbox, and no request field tells an escalation from an in-folder write; so one "yes" could write anywhere on the computer, which breaks Folder.Bounded.
       // Closing step: probe Codex's `granular` approval policy and each new Codex line for an accept that keeps the command sandboxed; lift this refusal only when a real run shows
-      // an accepted in-folder write and a refused outside write. (A hand-off is never a code turn, so it is always Session: see the isCode check below.) Runs after the generic approval-value check above.
+      // an accepted in-folder write and a refused outside write. (A hand-off of a Codex turn is never a code turn, so it is always Session: see hopCode below.) Runs after the generic approval-value check above.
       if (body.mode === "code" && body.approval === "each-write") return json(res, 400, { error: CODEX_NO_EACH_WRITE, code: "EngineNoEachWrite" });
       // Helpers on a Codex chat turn (writing, reading): the bridge's start_helper tool runs each as a nested Codex thread. A model is a Codex model.
       // A chat turn has writing and reading helpers only; a coding helper is refused there (it belongs to code turns); a hand-off has no helpers.
@@ -17798,6 +17809,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       if ("error" in parsedHelpers) return json(res, 400, { error: parsedHelpers.error });
       parsedEfforts = parseHelperEfforts(body, EFFORTS);
       if ("error" in parsedEfforts) return json(res, 400, { error: parsedEfforts.error });
+      if (engineParent?.code && body.delegateCoding === true) return json(res, 400, { error: HOP_NO_DELEGATE });
       if (body.delegateCoding !== undefined && (typeof body.delegateCoding !== "boolean" || (body.mode !== "code" && body.delegateCoding))) return json(res, 400, { error: typeof body.delegateCoding === "boolean" ? "delegateCoding is only for code turns." : BAD_REQUEST });
     }
     // A random reference the page makes before it posts, so it can Stop a turn it cannot name yet (it has not read `turn_started`).
@@ -17814,42 +17826,16 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     // WHY here and again before the turn is registered: the Stop for this clientRef may have arrived while this request was still being read, or while the folder snapshot ran.
     if (clientRef && refCancelled(me, clientRef)) return json(res, 409, { error: "This turn was stopped.", code: "TurnCancelled" });
-    const isCode = body.mode === "code";
+    // A hand-off never asks to be a code turn, and never names its own folder, access or approval: whatever it may do locally comes from its turn (hopCode below).
+    const isHopBody = typeof body.parentTurnId === "string" && body.parentTurnId !== "";
+    if (isHopBody && body.mode === "code") return json(res, 400, { error: "A hand-off cannot be a code turn." });
+    if (isHopBody && (body.project !== undefined || body.approval !== undefined || body.access !== undefined)) return json(res, 400, { error: HOP_OWN_MODE });
     // Who the bridge's git save names (code turns only); checked before anything starts.
     const gitIdentity = readGitIdentity(body.gitIdentity);
     if (gitIdentity && "error" in gitIdentity) return json(res, 400, { error: gitIdentity.error });
     let proj: { path: string; name: string; id: string } | null = null;
-    if (isCode) {
-      if (typeof body.parentTurnId === "string" && body.parentTurnId) return json(res, 400, { error: "A hand-off cannot be a code turn." });
-      // Code mode was switched off earlier: the saved folder is checked again first. If it still fails, say why. A bridge that never had a folder still says it has none.
-      recheckSavedFolder();
-      if (!workspace) return json(res, 409, codeOff ? offBody() : { error: NO_WORKSPACE });
-      if (dialogOpen) return json(res, 409, { error: "A folder dialog is open on this computer. Finish it first." });
-      if (accessDialogOpen) return json(res, 409, { error: "The full access window is open on this computer. Answer it first.", code: "AccessDialogOpen" });
-      // Folder mode could not be written down: until it can be, no code turn (a restart might bring full access back).
-      if (accessUnsaved && !(accessMode === "folder" && saveAccess("folder"))) return json(res, 409, { error: "The folder mode could not be saved on this computer, so code turns are stopped until it can be.", code: "AccessNotSaved" });
-      accessUnsaved = false;
-      if (body.project !== undefined) {
-        proj = resolveProject(body.project);
-        if (!proj) return json(res, 400, { error: NO_SUCH_PROJECT });
-      }
-      // One code turn at a time per project (or per code folder itself, when no project is named), asked of the one predicate, which
-      // holds the folder by its device:inode or its real path; another folder is not held up.
-      const running = codeChildAlive(proj ?? workspace);
-      if (running) {
-        const refusal = {
-          error: proj ? `A code turn is already running in ${proj.name}.` : `A code turn is already running in ${workspace.name}. Wait for it to finish.`,
-          code: "CodeTurnRunning",
-          project: proj ? proj.name : null,
-        };
-        // A turn in the table: its id and start time go only to the pairing that owns it; anyone else learns that one is running, no more.
-        // A child whose turn has left the table (its page hung up, or it was refused and is being stopped) has no turn to name.
-        return json(res, 429, running !== true && running.owner === me ? { ...refusal, ownTurn: true, turnId: running.id, startedAt: new Date(running.startedAt).toISOString() } : { ...refusal, ownTurn: false });
-      }
-    }
-    // A hand-off (run_named_role / ask_agent_concept) is a NESTED turn: the page opens it on this bridge, naming the turn
-    // that asked and, when it knows it, the call that asked. One level only, up to MAX_HANDOFFS_AT_ONCE at once, on the
-    // parent's budget, and it never resumes or reads a session.
+    // A hand-off is a NESTED turn (run_named_role / ask_agent_concept / research): the page opens it on this bridge, naming the turn that asked and, when it knows it, the call that asked.
+    // One level only, up to MAX_HANDOFFS_AT_ONCE at once, on the parent's budget, and it never resumes or reads a session. It is looked up first, because whether it is a code turn depends on it.
     const parentId = typeof body.parentTurnId === "string" ? body.parentTurnId : "";
     let parent: Turn | null = null;
     let parentCallId = "";
@@ -17874,6 +17860,46 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       if (parent.handoffs.size >= MAX_HANDOFFS_AT_ONCE) {
         return json(res, 429, { error: `Too many hand-offs are running for this turn at once (${MAX_HANDOFFS_AT_ONCE}). Wait for one to answer.` });
+      }
+    }
+    // A hand-off of a Claude code turn runs with exactly its turn's local tools, folder, access and approval (copied from the turn below, never from this request, never wider),
+    // but only when the page says it relays the nested turn's questions (`approvals: 1`): without that the question would wait its whole time and be refused. A research or Codex hand-off, or a
+    // hand-off of any other turn, has no local tools.
+    const hopCode = parent !== null && !isWeb && parent.code && parent.engine === "claude" && engine === "claude" && body.approvals === 1;
+    if (hopCode) {
+      if (!workspace) return json(res, 409, codeOff ? offBody() : { error: NO_WORKSPACE });
+      // One code hand-off at a time for each turn: two of them would write in one folder at once.
+      if ([...parent!.handoffs].some((h) => h.code)) return json(res, 429, { error: HOP_CODE_BUSY, code: "CodeTurnRunning", project: parent!.proj ? parent!.proj.name : null, ownTurn: false });
+      proj = parent!.proj;
+    }
+    const isCode = hopCode || (!parent && body.mode === "code");
+    // The turn that owns the folder (its snapshot, its hold, its git save): the person's turn, never a hand-off inside it.
+    const ownsFolder = isCode && !parent;
+    if (ownsFolder) {
+      // Code mode was switched off earlier: the saved folder is checked again first. If it still fails, say why. A bridge that never had a folder still says it has none.
+      recheckSavedFolder();
+      if (!workspace) return json(res, 409, codeOff ? offBody() : { error: NO_WORKSPACE });
+      if (dialogOpen) return json(res, 409, { error: "A folder dialog is open on this computer. Finish it first." });
+      if (accessDialogOpen) return json(res, 409, { error: "The full access window is open on this computer. Answer it first.", code: "AccessDialogOpen" });
+      // Folder mode could not be written down: until it can be, no code turn (a restart might bring full access back).
+      if (accessUnsaved && !(accessMode === "folder" && saveAccess("folder"))) return json(res, 409, { error: "The folder mode could not be saved on this computer, so code turns are stopped until it can be.", code: "AccessNotSaved" });
+      accessUnsaved = false;
+      if (body.project !== undefined) {
+        proj = resolveProject(body.project);
+        if (!proj) return json(res, 400, { error: NO_SUCH_PROJECT });
+      }
+      // One code turn at a time per project (or per code folder itself, when no project is named), asked of the one predicate, which
+      // holds the folder by its device:inode or its real path; another folder is not held up.
+      const running = codeChildAlive(proj ?? workspace);
+      if (running) {
+        const refusal = {
+          error: proj ? `A code turn is already running in ${proj.name}.` : `A code turn is already running in ${workspace.name}. Wait for it to finish.`,
+          code: "CodeTurnRunning",
+          project: proj ? proj.name : null,
+        };
+        // A turn in the table: its id and start time go only to the pairing that owns it; anyone else learns that one is running, no more.
+        // A child whose turn has left the table (its page hung up, or it was refused and is being stopped) has no turn to name.
+        return json(res, 429, running !== true && running.owner === me ? { ...refusal, ownTurn: true, turnId: running.id, startedAt: new Date(running.startedAt).toISOString() } : { ...refusal, ownTurn: false });
       }
     }
     const prompt = typeof body.prompt === "string" ? body.prompt : "";
@@ -17925,13 +17951,13 @@ export function createBridge(opts: BridgeOptions = {}) {
     const helpers = parsedHelpers.helpers;
     const helperEfforts = parsedEfforts && "helperEfforts" in parsedEfforts ? helperEffortsFor(parsedEfforts.helperEfforts, helpers) : {};
     const client = body.client;
-    const preview = isCode && typeof client === "object" && client !== null && (client as { preview?: unknown }).preview === true;
+    const preview = ownsFolder && typeof client === "object" && client !== null && (client as { preview?: unknown }).preview === true;
     const resumeId = !parent && typeof body.sessionId === "string" && UUID.test(body.sessionId) ? body.sessionId : "";
 
     // Code turn: the snapshot of the folder comes first (it can take a while on a big folder), and the folder is checked again
     // immediately before the spawn, so a swap during the snapshot is seen. The child's cwd is the checked real path.
-    let before = isCode && workspace ? snapshotFolder(proj ? proj.path : workspace.path) : null;
-    if (isCode) {
+    let before = ownsFolder && workspace ? snapshotFolder(proj ? proj.path : workspace.path) : null;
+    if (ownsFolder) {
       const held: unknown = opts.afterSnapshot?.();
       // A test holds this turn here, after the entry guard and before the check, while another turn switches code mode off. A hook that returns nothing is not a promise, so a normal turn stays synchronous and the one-at-a-time rule does not change.
       if (held instanceof Promise) await held;
@@ -17964,15 +17990,16 @@ export function createBridge(opts: BridgeOptions = {}) {
       root: parent ? parent.root : { calls: 0 },
       budgetSpent: false,
       code: isCode,
-      computer: accessMode === "computer",
-      filesOnly: filesOnlyFor(accessMode),
+      // A hand-off of a code turn takes the turn's own copy of its mode (never the live mode, never its request); any other turn takes the mode as it is now.
+      computer: hopCode ? parent!.computer : accessMode === "computer",
+      filesOnly: hopCode ? parent!.filesOnly : filesOnlyFor(accessMode),
       proj,
-      approval: isCode && body.approval === "each-write" ? "each-write" : "session",
+      approval: hopCode ? parent!.approval : ownsFolder && body.approval === "each-write" ? "each-write" : "session",
       approvals: new Map(),
       webTurnGrant: false,
       engine,
       owner: me,
-      ...(isCode && pairings.get(me)?.kind === "relay" ? { relayProof: relayProof(releasePairingOf(pairings.get(me))!, releaseReqFor(req, pairings.get(me)!)) } : {}),
+      ...(ownsFolder && pairings.get(me)?.kind === "relay" ? { relayProof: relayProof(releasePairingOf(pairings.get(me))!, releaseReqFor(req, pairings.get(me)!)) } : {}),
       startedAt: now(),
       lastActivityAt: now(),
       lastActivity: "",
@@ -17993,7 +18020,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     turns.set(turn.id, turn);
     // Taken in the same step as the table entry (no await between), so no turn can slip in between the two. Let go in `finally`, after the turn's save.
-    if (isCode && workspace) saveHolds.set(turn.id, { path: guardPath((proj ?? workspace).path), id: (proj ?? workspace).id });
+    if (ownsFolder && workspace) saveHolds.set(turn.id, { path: guardPath((proj ?? workspace).path), id: (proj ?? workspace).id });
     freeSlot(); // the place a queued turn held is now the turn's own
     if (turn.live) awakeAcquire(turn.id);
     if (!res.headersSent) {
@@ -18041,7 +18068,8 @@ export function createBridge(opts: BridgeOptions = {}) {
         payer: turn.engine === "codex" ? "person-codex" : "person-claude-code",
       });
     };
-    // A hand-off is stopped by the bridge after HOP_MAX_MS, whatever the page does. A research web turn has its own limit (the connector's 15 minutes) and still answers what it saved.
+    // A hand-off (a code one too) is stopped by the bridge after HOP_MAX_MS, whatever the page does. A Claude code turn has no wall-clock limit of its own, and the turn's CLI itself waits
+    // for one tool call only MCP_TOOL_TIMEOUT_MS (HOP_MAX_MS plus a minute), so a longer code hand-off would be abandoned by its own turn anyway. A research web turn has its own limit (the connector's 15 minutes) and still answers what it saved.
     const hopTimer = parent
       ? setTimeout(() => {
           if (turn.web) sendWebFindings("");
@@ -20104,7 +20132,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         refreshCodexProbe();
       }
       return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, helpers: helperOptions(), images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] }, git: { save: true, push: true } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
-  ...(hasSecret(req, origin) ? { styleApply: true, update: await updateHello(), ...(latestLimits ? { limits: latestLimits } : {}), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}), engines: enginesHello(), crossCoder: crossCoderPairs() } : {}) });
+  ...(hasSecret(req, origin) ? { styleApply: true, update: await updateHello(), ...(latestLimits ? { limits: latestLimits } : {}), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), handoffLocalTools: true, access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}), engines: enginesHello(), crossCoder: crossCoderPairs() } : {}) });
     }
     if (req.method === "POST" && url.pathname === "/v1/pair") {
       if (pairLockLevel > 0 && now() - pairLastFailureAt >= PAIR_LOCK_DECAY_MS) pairLockLevel = 0;

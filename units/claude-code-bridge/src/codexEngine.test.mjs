@@ -923,7 +923,7 @@ describe("hello engines", () => {
     await startBridge();
     const unpaired = await (await fetch(`${base}/v1/hello`)).json();
     expect(unpaired).not.toHaveProperty("engines");
-    expect(unpaired.build).toBe("0.10.5");
+    expect(unpaired.build).toBe("0.10.6");
     const codex = await waitCodex();
     expect(codex).toMatchObject({
       id: "codex", name: "Codex", installed: true, version: "0.174.0", supported: true, account: "chatgpt", ready: true,
@@ -2798,6 +2798,20 @@ describe("Codex code turns (step 3c)", () => {
     const r2 = await api(secret, "/v1/turn", { mode: "code", approval: "each-write", parentTurnId: live.turnId, prompt: "x" });
     expect(r2.status).toBe(400);
     expect(rpcs("thread/start")).toHaveLength(1);
+    live.close();
+    await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
+  });
+
+  it("S2 i2 (0.10.6): a hand-off of a Codex code turn has no local tools, even when the page says approvals: 1", async () => {
+    await startBridge({ code: {} });
+    const live = await openTurn(secret, { engine: "codex", mode: "code", prompt: "WAITFOREVER" });
+    await until(() => live.turnId && rpcs("turn/start").length === 1);
+    const hop = await turn(secret, { parentTurnId: live.turnId, approvals: 1, prompt: "codex-hop" });
+    expect(hop.status).toBe(200);
+    expect(hop.message).toMatchObject({ content: "codex-hop", engine: "codex" });
+    const [, child] = rpcs("thread/start");
+    expect(child.params).toMatchObject({ approvalPolicy: "never", sandbox: "read-only" });
+    expect(child.params.cwd).not.toBe(codeFolder);
     live.close();
     await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
   });
