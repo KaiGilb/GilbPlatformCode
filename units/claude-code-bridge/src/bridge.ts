@@ -4239,7 +4239,7 @@ export function ensureCodexTopNames(folder: string): { created: string[] } | { f
 }
 
 export type CodexQuarantineOutcome =
-  | { ok: true; moved: { rel: string; kind: string }[]; failed: string[]; dir: string; /** S-NESTGIT-1: the new git repositories cleaned (only when asked for with `git`). */ cleaned: CodexGitCleaned[] }
+  | { ok: true; moved: { rel: string; kind: string }[]; failed: string[]; dir: string; /** S-NESTGIT-1: the new git repositories cleaned (only when asked for with `git`). */ cleaned: CodexGitCleaned[]; /** S-NESTGIT-1 fix-up 1: the new git entries (a `.git` folder or file, a bare folder) this check found and cleaned or found clean, so the next check can clean them again. */ made: { git: CodexNestedEntry[]; bare: CodexNestedEntry[] } }
   | { ok: false; kind: "entries" | "time" | "count" | "odd" | "hardlink" | "unreadable"; rel?: string };
 
 /**
@@ -4553,7 +4553,7 @@ function cleanGitFile(abs: string, key: string, ctx: GitCleanCtx): "aside" | "do
  * S-NESTGIT-1: a new nested `.git` is left in place (decision K) but, with `git: true` (the check after a turn), CLEANED: see {@link CodexGitCleaned}. A new `.git` link, or a `.git` file that points outside the folder, is moved like the other names.
  * A new folder that looks like a bare repo is cleaned the same way; `skipBare` (the record of the last check had no bare list) leaves the bare repos alone.
  */
-export async function quarantineNewToolNames(i: { folder: string; platform: string; before: CodexFolderScan; root: string; stamp?: string | undefined; maxEntries?: number | undefined; maxMs?: number | undefined; now?: (() => number) | undefined; git?: boolean | undefined; skipBare?: boolean | undefined }): Promise<CodexQuarantineOutcome> {
+export async function quarantineNewToolNames(i: { folder: string; platform: string; before: CodexFolderScan; root: string; stamp?: string | undefined; maxEntries?: number | undefined; maxMs?: number | undefined; now?: (() => number) | undefined; git?: boolean | undefined; skipBare?: boolean | undefined; /** Fix-up 1: clean again exactly these entries (matched by path, kind and identity), not the ones new against `before`. */ recheck?: { git: readonly CodexNestedEntry[]; bare: readonly CodexNestedEntry[] } | undefined }): Promise<CodexQuarantineOutcome> {
   const after = await scanCodexFolder({ folder: i.folder, platform: i.platform, deniedIds: null, maxEntries: i.maxEntries, maxMs: i.maxMs, now: i.now });
   if (!after.ok) return { ok: false, kind: after.kind, ...(after.rel !== undefined ? { rel: after.rel } : {}) };
   const fold = (s: string) => (i.platform === "win32" || i.platform === "darwin" ? s.toLowerCase() : s);
@@ -4589,14 +4589,17 @@ export async function quarantineNewToolNames(i: { folder: string; platform: stri
     moved.push({ rel: n.rel, kind: n.kind });
   };
   // `.git` entries: S-NESTGIT-1. Only the check after a turn cleans them; the other callers leave a new `.git` as before.
-  const gitNew = i.git ? after.scan.nested.filter((n) => n.tool === ".git" && isNew(n)) : [];
+  const recheckGit = i.recheck ? new Set(i.recheck.git.map((n) => `${fold(n.rel)}\0${n.kind}\0${n.id}`)) : null;
+  const recheckBare = i.recheck ? new Set(i.recheck.bare.map((n) => `${fold(n.rel)}\0${n.id}`)) : null;
+  const gitNew = i.git ? after.scan.nested.filter((n) => n.tool === ".git" && (recheckGit ? recheckGit.has(`${fold(n.rel)}\0${n.kind}\0${n.id}`) : isNew(n))) : [];
   const bareWas = new Set((i.before.bare ?? []).map((n) => `${fold(n.rel)}\0${n.id}`));
-  const bareNew = i.git && !i.skipBare ? (after.scan.bare ?? []).filter((n) => !bareWas.has(`${fold(n.rel)}\0${n.id}`)) : [];
+  const bareNew = i.git && !i.skipBare ? (after.scan.bare ?? []).filter((n) => (recheckBare ? recheckBare.has(`${fold(n.rel)}\0${n.id}`) : !bareWas.has(`${fold(n.rel)}\0${n.id}`))) : [];
   let ctx: GitCleanCtx | null = null;
   if (gitNew.length > 0 || bareNew.length > 0) {
     try {
       const folderReal = fs.realpathSync.native(i.folder);
-      const prot = [path.join(folderReal, ".git"), ...i.before.nested.filter((n) => n.tool === ".git" && n.kind === "dir").map((n) => path.join(folderReal, ...n.rel.split("/")))];
+      // The git directories a turn could not have written: the top-level one and the nested ones that existed before the turn (the ones being cleaned again are not among them).
+      const prot = [path.join(folderReal, ".git"), ...i.before.nested.filter((n) => n.tool === ".git" && n.kind === "dir" && !(recheckGit && recheckGit.has(`${fold(n.rel)}\0${n.kind}\0${n.id}`))).map((n) => path.join(folderReal, ...n.rel.split("/")))];
       ctx = { folderReal, protectedDirs: prot, qdir: dir, seen: new Set(), report: { hooks: 0, keys: [] }, move: (from, to) => moveEntry(from, to, !!lstatOrNull(from)?.isSymbolicLink()) };
     } catch { for (const n of [...gitNew, ...bareNew]) failed.push(n.rel); }
   }
@@ -4623,7 +4626,9 @@ export async function quarantineNewToolNames(i: { folder: string; platform: stri
     }
     for (const n of bareNew) run(n.rel, n.rel, () => cleanGitDirectory(path.join(i.folder, ...n.rel.split("/")), n.rel, c, 0));
   }
-  return { ok: true, moved, failed, dir: stamp, cleaned };
+  const movedNames = new Set(moved.map((m) => m.rel));
+  const made = { git: gitNew.filter((n) => (n.kind === "dir" || n.kind === "file") && !movedNames.has(n.rel) && !failed.includes(n.rel)), bare: bareNew.filter((n) => !failed.includes(n.rel)) };
+  return { ok: true, moved, failed, dir: stamp, cleaned, made };
 }
 
 /** The sentence the person gets for one new git repository the bridge cleaned (the names made visible; the settings at most 5, then "and N more"). */
@@ -12071,7 +12076,8 @@ export interface CodexFolderGuardDeps {
  */
 export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
   before(folder: string, base: CodexCodeProfile): Promise<{ ok: true; profile: CodexCodeProfile; guard: CodexFolderGuard } | { ok: false; error: string }>;
-  after(g: CodexFolderGuard): Promise<string[]>;
+  /** `leftovers`: a program of the turn may still run after it (Fix-up 1): the new git repositories are then cleaned again at the start of the next code turn in this folder. */
+  after(g: CodexFolderGuard, o?: { leftovers?: boolean }): Promise<string[]>;
   blocked(folder: string): boolean;
   /** S-WIN2d: marks the folder as one whose check after a turn cannot be trusted (a process of the turn may still be alive), as for a walk that could not finish. */
   block(folder: string, why: string): void;
@@ -12122,6 +12128,35 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
       lastMap().set(`${key}\0bare`, bare); // S-NESTGIT-1: the bare repos the last check saw (an old record has none: the bare repos are then left alone)
       fs.mkdirSync(d.quarantineRoot, { recursive: true, mode: 0o700 });
       writeFile(lastFile, JSON.stringify(Object.fromEntries(lastMap()))); // atomic (S-WIN2d-7b)
+    } catch { /* kept in memory only */ }
+  };
+  /**
+   * S-NESTGIT-1 fix-up 1: per folder, the new git entries the last code turn's check after the turn cleaned (or found clean), kept ONLY when a program of that turn may still run (macOS: a detached process survives and the bridge does not look for it;
+   * Windows: unless the ending was proven; Linux: the sandbox's own namespace ends with the command). Kept in `made-git.json` beside `blocked.json` and `last-scan.json`, in the bridge's own state folder, never in the project.
+   * The next code turn's check before the turn cleans exactly these again (matched by path, kind and identity, so a repo the person made in their place is not touched), says so, and forgets the record: one turn, not every turn.
+   * A record that cannot be read is taken as none: nothing new is done.
+   */
+  const madeFile = path.join(d.quarantineRoot, "made-git.json");
+  type MadeRec = { git: CodexFolderScan["nested"]; bare: CodexFolderScan["nested"] };
+  let madeNow: Map<string, MadeRec> | null = null;
+  const entryOk = (n: unknown): n is CodexFolderScan["nested"][number] => { const r = asRecord(n); return !!r && typeof r.rel === "string" && typeof r.kind === "string" && typeof r.id === "string" && typeof r.tool === "string"; };
+  const madeMap = (): Map<string, MadeRec> => {
+    if (madeNow) return madeNow;
+    madeNow = new Map();
+    try {
+      const j = JSON.parse(fs.readFileSync(madeFile, "utf8")) as unknown;
+      for (const [k, v] of Object.entries(asRecord(j) ?? {})) {
+        const r = asRecord(v);
+        if (r && Array.isArray(r.git) && Array.isArray(r.bare)) madeNow.set(k, { git: r.git.filter(entryOk), bare: r.bare.filter(entryOk) });
+      }
+    } catch { /* none kept, or not readable: nothing new is done */ }
+    return madeNow;
+  };
+  const madeSave = (key: string, rec: MadeRec | null) => {
+    try {
+      if (rec) madeMap().set(key, rec); else if (!madeMap().delete(key)) return;
+      fs.mkdirSync(d.quarantineRoot, { recursive: true, mode: 0o700 });
+      writeFile(madeFile, JSON.stringify(Object.fromEntries(madeMap())));
     } catch { /* kept in memory only */ }
   };
   /**
@@ -12191,6 +12226,22 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
           return { ok: false, error: `These new tool files could not be moved out of the folder: ${listNames(q.failed)}, so this turn was not started.` };
         }
       }
+      // S-NESTGIT-1 fix-up 1: the last code turn here may have left a program running: the git repositories it made are cleaned again, as after the turn, and the record is used up.
+      const made = madeMap().get(key);
+      if (r.ok && made) {
+        if (made.git.length + made.bare.length > 0) {
+          const q = await quarantineNewToolNames({ folder, platform: d.platform, before: r.scan, root: d.quarantineRoot, git: true, recheck: made, ...caps() });
+          if (q.ok) {
+            if (q.failed.length > 0) return { ok: false, error: `These new tool files could not be moved out of the folder: ${listNames(q.failed)}, so this turn was not started.` };
+            for (const c of q.cleaned.slice(0, 5)) notes.push(codexGitCleanedNote(c));
+            if (q.moved.length > 0) {
+              notes.push(`Tool files that appeared in this folder after the last Codex code turn (a program that kept running after the turn can make them) were moved out of it into the bridge's quarantine folder (${q.dir}): ${listNames(q.moved.map((m) => m.rel))}. Nothing was deleted.`);
+              r = await scanCodexFolder({ folder, platform: d.platform, deniedIds: ids, ...caps() });
+            }
+            madeSave(key, null);
+          }
+        } else madeSave(key, null);
+      }
       if (!r.ok) {
         if (r.kind === "hardlink") return { ok: false, error: withNotes(`${CODEX_HARDLINK_MSG} The file is ${r.rel ?? "in the folder"}.`) };
         if (r.kind === "odd") return { ok: false, error: withNotes(CODEX_NESTED_ODD_MSG) };
@@ -12220,7 +12271,7 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
       if ("refused" in profile) return { ok: false, error: withNotes(profile.refused) };
       return { ok: true, profile, guard: { folder, scan: r.scan, notes, started: false, child: null } };
     },
-    async after(g) {
+    async after(g, o) {
       if (!g.started) return [];
       const key = folderKeyOf(g.folder);
       const r = await quarantineNewToolNames({ folder: g.folder, platform: d.platform, before: g.scan, root: d.quarantineRoot, git: true, ...caps() });
@@ -12237,6 +12288,8 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
         return [`The bridge could not finish checking this folder for new tool files after the turn (${why}), so the next Codex code turn here will not start until the check can finish.`];
       }
       if (r.failed.length === 0) lastSave(key, g.scan.nested, g.scan.bare ?? []);
+      // Fix-up 1: what this turn made is remembered for the next check when a program of the turn may still run; otherwise the record is dropped.
+      madeSave(key, o?.leftovers && r.made.git.length + r.made.bare.length > 0 ? { git: r.made.git, bare: r.made.bare } : null);
       // S-NESTGIT-1: one line for each new git repository whose hooks or settings were removed (at most 5 lines, then a count).
       for (const c of r.cleaned.slice(0, 5)) out.push(codexGitCleanedNote(c));
       if (r.cleaned.length > 5) out.push(`${r.cleaned.length - 5} more new git repositories were cleaned the same way.`);
@@ -16588,6 +16641,15 @@ export function createBridge(opts: BridgeOptions = {}) {
   codexLeftoversRetry = (folder) => codexLeftovers.retry(folder);
   codexLeftoversPending = () => codexLeftovers.pendingFolders();
   const settleCodexLeftovers = (g: CodexGuard, startedAtMs: number): Promise<string[]> => codexLeftovers.settle(g.folder, startedAtMs);
+  /**
+   * S-NESTGIT-1 fix-up 1: may a program of the turn that just ended still run? Linux: no (the sandbox's namespace ends with the command, measured). Windows: yes unless the ending was proven (the settler's record names no folder like this one and gave no sentence).
+   * macOS and any other system: yes (a detached process survives the turn and the bridge does not look for it, see endCodexTurnLeftovers).
+   */
+  const codexLeftoverRisk = (folder: string, notes: readonly string[]): boolean => {
+    if (codePlatform === "linux") return false;
+    if (codePlatform === "win32") return notes.length > 0 || codexLeftovers.pendingFolders().folders.some((f) => f.toLowerCase() === folder.toLowerCase());
+    return true;
+  };
   const watchCodex = (child: ChildProcess) => {
     codexLive.add(child);
     child.on("exit", () => { codexLive.delete(child); });
@@ -16767,7 +16829,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     // S-WIN2c 4a: what the turn's commands left running is ended BEFORE the walk after the turn.
     const leftNotes = await settleCodexLeftovers(g, startedAtMs);
     let notes: string[] = [...leftNotes];
-    try { notes = [...leftNotes, ...(await codexGuardAfter(g))]; } catch (e) { log(`codex: the check after a code turn failed (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`); codexGuardBlock(g.folder, "after-failed"); notes = [...leftNotes, CODEX_AFTER_FAILED_MSG]; }
+    try { notes = [...leftNotes, ...(await codexGuardAfter(g, { leftovers: codexLeftoverRisk(g.folder, leftNotes) }))]; } catch (e) { log(`codex: the check after a code turn failed (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`); codexGuardBlock(g.folder, "after-failed"); notes = [...leftNotes, CODEX_AFTER_FAILED_MSG]; }
     return withCodexNotes(out, [...g.notes, ...notes, ...askNotes]);
   }
 
@@ -17436,7 +17498,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (g.child) { try { await stopChild(g.child); } catch { /* already gone */ } }
     const leftNotes = await settleCodexLeftovers(g, helperStartedAtMs);
     let notes: string[] = [...leftNotes];
-    try { notes = [...leftNotes, ...(await codexGuardAfter(g))]; } catch (e) { log(`codex: the check after a coder helper failed (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`); codexGuardBlock(g.folder, "after-failed"); notes = [...leftNotes, CODEX_AFTER_FAILED_MSG]; }
+    try { notes = [...leftNotes, ...(await codexGuardAfter(g, { leftovers: codexLeftoverRisk(g.folder, leftNotes) }))]; } catch (e) { log(`codex: the check after a coder helper failed (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`); codexGuardBlock(g.folder, "after-failed"); notes = [...leftNotes, CODEX_AFTER_FAILED_MSG]; }
     return notes.length > 0 || g.notes.length > 0 ? { ...out, text: `${out.text}\n\n${[...g.notes, ...notes].join(" ")}` } : out;
   }
 

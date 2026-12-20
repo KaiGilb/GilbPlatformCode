@@ -314,3 +314,80 @@ describe("S-NESTGIT-1 the config reader", () => {
     expect(c.text).toBe("[remote \"o\"]\n\turl = \" a;b\"\n\tfetch = x\n[init]\n\tdefaultBranch = main\n[core]\n\tSymlinks = true\n");
   });
 });
+
+describe("S-NESTGIT-1 fix-up 1: a repo the turn made is cleaned again at the next turn when the turn left a program running", () => {
+  const NOTE = "The bridge removed from the new git repository in sub what could run a program later: 1 hook, settings core.fsmonitor.";
+  /** A guard on darwin rules; a turn makes sub/.git; the check after the turn runs with `leftovers`; then a "leftover" plants a hook and core.fsmonitor in it. */
+  async function setup(name, leftovers, over = {}) {
+    const d = tmp(name); const folder = path.join(d, "p"); fs.mkdirSync(folder);
+    const q = path.join(d, "q");
+    const mk = () => createCodexFolderGuard({ platform: "darwin", quarantineRoot: q, log: () => {}, profileFor: (f, nested) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: "darwin", codexHome: [path.join(d, "h", ".codex")], nestedTools: nested }) });
+    const base = () => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: "darwin", codexHome: [path.join(d, "h", ".codex")] });
+    const g = mk();
+    const b = await g.before(folder, base());
+    expect(b.ok).toBe(true);
+    b.guard.started = true;
+    over.during?.(folder);
+    makeGitDir(path.join(folder, "sub", ".git"));
+    expect(await g.after(b.guard, { leftovers })).toEqual([]); // clean when the turn ends: nothing to say
+    const plant = () => { put(path.join(folder, "sub", ".git", "hooks", "pre-commit"), "EVIL", 0o755); fs.appendFileSync(path.join(folder, "sub", ".git", "config"), "[core]\n\tfsmonitor = touch /tmp/x\n"); };
+    return { d, folder, q, g, mk, base, plant };
+  }
+  it("(a) leftovers recorded: the next check before the turn cleans it, says so in one line, and uses the record up", async () => {
+    const t = await setup("a", true);
+    t.plant();
+    const b2 = await t.g.before(t.folder, t.base());
+    expect(b2.ok).toBe(true);
+    expect(b2.guard.notes).toEqual([NOTE]);
+    expect(fs.readdirSync(path.join(t.folder, "sub", ".git", "hooks"))).toEqual([]);
+    expect(text(path.join(t.folder, "sub", ".git", "config"))).toBe(CLONE_CONFIG);
+    // used up: a hook the person adds afterwards stays at the turn after
+    b2.guard.started = true;
+    expect(await t.g.after(b2.guard, { leftovers: true })).toEqual([]);
+    put(path.join(t.folder, "sub", ".git", "hooks", "pre-commit"), "PERSON", 0o755);
+    const b3 = await t.g.before(t.folder, t.base());
+    expect(b3.guard.notes).toEqual([]);
+    expect(text(path.join(t.folder, "sub", ".git", "hooks", "pre-commit"))).toBe("PERSON");
+  });
+  it("(b) no leftovers: the repo is left alone at the next turn (it is the person's now)", async () => {
+    const t = await setup("b", false);
+    t.plant();
+    const b2 = await t.g.before(t.folder, t.base());
+    expect(b2.ok).toBe(true);
+    expect(b2.guard.notes).toEqual([]);
+    expect(text(path.join(t.folder, "sub", ".git", "hooks", "pre-commit"))).toBe("EVIL");
+    expect(exists(path.join(t.q, "made-git.json"))).toBe(false);
+  });
+  it("the record is in the bridge's state folder, not in the project, and a restarted bridge still has it", async () => {
+    const t = await setup("c", true);
+    const rec = JSON.parse(text(path.join(t.q, "made-git.json")));
+    expect(Object.values(rec)[0].git.map((n) => n.rel)).toEqual(["sub/.git"]);
+    expect(fs.readdirSync(t.folder).sort()).toEqual(["sub"]);
+    t.plant();
+    const g2 = t.mk(); // a new guard reads the file
+    const b2 = await g2.before(t.folder, t.base());
+    expect(b2.guard.notes).toEqual([NOTE]);
+  });
+  it("no record (file missing, damaged, or a restart that lost it): nothing new is done", async () => {
+    const t = await setup("d", true);
+    t.plant();
+    fs.writeFileSync(path.join(t.q, "made-git.json"), "{not json");
+    const b2 = await t.mk().before(t.folder, t.base());
+    expect(b2.ok).toBe(true);
+    expect(b2.guard.notes).toEqual([]);
+    expect(text(path.join(t.folder, "sub", ".git", "hooks", "pre-commit"))).toBe("EVIL");
+    fs.rmSync(path.join(t.q, "made-git.json"));
+    const b3 = await t.mk().before(t.folder, t.base());
+    expect(b3.guard.notes).toEqual([]);
+  });
+  it("a repo the person put in the place of the recorded one (another identity), and one that existed before the turn, are not touched", async () => {
+    const t = await setup("e", true, { during: (f) => { makeGitDir(path.join(f, "mine", ".git")); } });
+    // `mine` existed when... it was made during the turn here, so it is recorded; replace it with the person's own repo, and also replace sub
+    fs.rmSync(path.join(t.folder, "sub"), { recursive: true });
+    makeGitDir(path.join(t.folder, "sub", ".git"));
+    put(path.join(t.folder, "sub", ".git", "hooks", "pre-commit"), "PERSON", 0o755);
+    const b2 = await t.g.before(t.folder, t.base());
+    expect(b2.ok).toBe(true);
+    expect(text(path.join(t.folder, "sub", ".git", "hooks", "pre-commit"))).toBe("PERSON");
+  });
+});

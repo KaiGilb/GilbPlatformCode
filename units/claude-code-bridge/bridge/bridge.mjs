@@ -12390,14 +12390,17 @@ export async function quarantineNewToolNames(i) {
         moved.push({ rel: n.rel, kind: n.kind });
     };
     // `.git` entries: S-NESTGIT-1. Only the check after a turn cleans them; the other callers leave a new `.git` as before.
-    const gitNew = i.git ? after.scan.nested.filter((n) => n.tool === ".git" && isNew(n)) : [];
+    const recheckGit = i.recheck ? new Set(i.recheck.git.map((n) => `${fold(n.rel)}\0${n.kind}\0${n.id}`)) : null;
+    const recheckBare = i.recheck ? new Set(i.recheck.bare.map((n) => `${fold(n.rel)}\0${n.id}`)) : null;
+    const gitNew = i.git ? after.scan.nested.filter((n) => n.tool === ".git" && (recheckGit ? recheckGit.has(`${fold(n.rel)}\0${n.kind}\0${n.id}`) : isNew(n))) : [];
     const bareWas = new Set((i.before.bare ?? []).map((n) => `${fold(n.rel)}\0${n.id}`));
-    const bareNew = i.git && !i.skipBare ? (after.scan.bare ?? []).filter((n) => !bareWas.has(`${fold(n.rel)}\0${n.id}`)) : [];
+    const bareNew = i.git && !i.skipBare ? (after.scan.bare ?? []).filter((n) => (recheckBare ? recheckBare.has(`${fold(n.rel)}\0${n.id}`) : !bareWas.has(`${fold(n.rel)}\0${n.id}`))) : [];
     let ctx = null;
     if (gitNew.length > 0 || bareNew.length > 0) {
         try {
             const folderReal = fs.realpathSync.native(i.folder);
-            const prot = [path.join(folderReal, ".git"), ...i.before.nested.filter((n) => n.tool === ".git" && n.kind === "dir").map((n) => path.join(folderReal, ...n.rel.split("/")))];
+            // The git directories a turn could not have written: the top-level one and the nested ones that existed before the turn (the ones being cleaned again are not among them).
+            const prot = [path.join(folderReal, ".git"), ...i.before.nested.filter((n) => n.tool === ".git" && n.kind === "dir" && !(recheckGit && recheckGit.has(`${fold(n.rel)}\0${n.kind}\0${n.id}`))).map((n) => path.join(folderReal, ...n.rel.split("/")))];
             ctx = { folderReal, protectedDirs: prot, qdir: dir, seen: new Set(), report: { hooks: 0, keys: [] }, move: (from, to) => moveEntry(from, to, !!lstatOrNull(from)?.isSymbolicLink()) };
         }
         catch {
@@ -12457,7 +12460,9 @@ export async function quarantineNewToolNames(i) {
         for (const n of bareNew)
             run(n.rel, n.rel, () => cleanGitDirectory(path.join(i.folder, ...n.rel.split("/")), n.rel, c, 0));
     }
-    return { ok: true, moved, failed, dir: stamp, cleaned };
+    const movedNames = new Set(moved.map((m) => m.rel));
+    const made = { git: gitNew.filter((n) => (n.kind === "dir" || n.kind === "file") && !movedNames.has(n.rel) && !failed.includes(n.rel)), bare: bareNew.filter((n) => !failed.includes(n.rel)) };
+    return { ok: true, moved, failed, dir: stamp, cleaned, made };
 }
 /** The sentence the person gets for one new git repository the bridge cleaned (the names made visible; the settings at most 5, then "and N more"). */
 export function codexGitCleanedNote(c) {
@@ -20547,6 +20552,41 @@ export function createCodexFolderGuard(d) {
         catch { /* kept in memory only */ }
     };
     /**
+     * S-NESTGIT-1 fix-up 1: per folder, the new git entries the last code turn's check after the turn cleaned (or found clean), kept ONLY when a program of that turn may still run (macOS: a detached process survives and the bridge does not look for it;
+     * Windows: unless the ending was proven; Linux: the sandbox's own namespace ends with the command). Kept in `made-git.json` beside `blocked.json` and `last-scan.json`, in the bridge's own state folder, never in the project.
+     * The next code turn's check before the turn cleans exactly these again (matched by path, kind and identity, so a repo the person made in their place is not touched), says so, and forgets the record: one turn, not every turn.
+     * A record that cannot be read is taken as none: nothing new is done.
+     */
+    const madeFile = path.join(d.quarantineRoot, "made-git.json");
+    let madeNow = null;
+    const entryOk = (n) => { const r = asRecord(n); return !!r && typeof r.rel === "string" && typeof r.kind === "string" && typeof r.id === "string" && typeof r.tool === "string"; };
+    const madeMap = () => {
+        if (madeNow)
+            return madeNow;
+        madeNow = new Map();
+        try {
+            const j = JSON.parse(fs.readFileSync(madeFile, "utf8"));
+            for (const [k, v] of Object.entries(asRecord(j) ?? {})) {
+                const r = asRecord(v);
+                if (r && Array.isArray(r.git) && Array.isArray(r.bare))
+                    madeNow.set(k, { git: r.git.filter(entryOk), bare: r.bare.filter(entryOk) });
+            }
+        }
+        catch { /* none kept, or not readable: nothing new is done */ }
+        return madeNow;
+    };
+    const madeSave = (key, rec) => {
+        try {
+            if (rec)
+                madeMap().set(key, rec);
+            else if (!madeMap().delete(key))
+                return;
+            fs.mkdirSync(d.quarantineRoot, { recursive: true, mode: 0o700 });
+            writeFile(madeFile, JSON.stringify(Object.fromEntries(madeMap())));
+        }
+        catch { /* kept in memory only */ }
+    };
+    /**
      * S-WIN2d-7b (B2, union): a folder the leftovers record names counts as blocked for leftovers, even when `blocked.json` lost it (deleted, corrupt, or written by another bridge). It is put back with the reason `leftovers` and
      * the time NOW (S-WIN2d-7b-2; 7b used the record's `since`, the start of the failed turn): if the record is lost later, every sandbox process older than the re-add then keeps the block (fail closed). Saved. One log line, a count only.
      */
@@ -20633,6 +20673,26 @@ export function createCodexFolderGuard(d) {
                     return { ok: false, error: `These new tool files could not be moved out of the folder: ${listNames(q.failed)}, so this turn was not started.` };
                 }
             }
+            // S-NESTGIT-1 fix-up 1: the last code turn here may have left a program running: the git repositories it made are cleaned again, as after the turn, and the record is used up.
+            const made = madeMap().get(key);
+            if (r.ok && made) {
+                if (made.git.length + made.bare.length > 0) {
+                    const q = await quarantineNewToolNames({ folder, platform: d.platform, before: r.scan, root: d.quarantineRoot, git: true, recheck: made, ...caps() });
+                    if (q.ok) {
+                        if (q.failed.length > 0)
+                            return { ok: false, error: `These new tool files could not be moved out of the folder: ${listNames(q.failed)}, so this turn was not started.` };
+                        for (const c of q.cleaned.slice(0, 5))
+                            notes.push(codexGitCleanedNote(c));
+                        if (q.moved.length > 0) {
+                            notes.push(`Tool files that appeared in this folder after the last Codex code turn (a program that kept running after the turn can make them) were moved out of it into the bridge's quarantine folder (${q.dir}): ${listNames(q.moved.map((m) => m.rel))}. Nothing was deleted.`);
+                            r = await scanCodexFolder({ folder, platform: d.platform, deniedIds: ids, ...caps() });
+                        }
+                        madeSave(key, null);
+                    }
+                }
+                else
+                    madeSave(key, null);
+            }
             if (!r.ok) {
                 if (r.kind === "hardlink")
                     return { ok: false, error: withNotes(`${CODEX_HARDLINK_MSG} The file is ${r.rel ?? "in the folder"}.`) };
@@ -20670,7 +20730,7 @@ export function createCodexFolderGuard(d) {
                 return { ok: false, error: withNotes(profile.refused) };
             return { ok: true, profile, guard: { folder, scan: r.scan, notes, started: false, child: null } };
         },
-        async after(g) {
+        async after(g, o) {
             if (!g.started)
                 return [];
             const key = folderKeyOf(g.folder);
@@ -20689,6 +20749,8 @@ export function createCodexFolderGuard(d) {
             }
             if (r.failed.length === 0)
                 lastSave(key, g.scan.nested, g.scan.bare ?? []);
+            // Fix-up 1: what this turn made is remembered for the next check when a program of the turn may still run; otherwise the record is dropped.
+            madeSave(key, o?.leftovers && r.made.git.length + r.made.bare.length > 0 ? { git: r.made.git, bare: r.made.bare } : null);
             // S-NESTGIT-1: one line for each new git repository whose hooks or settings were removed (at most 5 lines, then a count).
             for (const c of r.cleaned.slice(0, 5))
                 out.push(codexGitCleanedNote(c));
@@ -25626,6 +25688,17 @@ export function createBridge(opts = {}) {
     codexLeftoversRetry = (folder) => codexLeftovers.retry(folder);
     codexLeftoversPending = () => codexLeftovers.pendingFolders();
     const settleCodexLeftovers = (g, startedAtMs) => codexLeftovers.settle(g.folder, startedAtMs);
+    /**
+     * S-NESTGIT-1 fix-up 1: may a program of the turn that just ended still run? Linux: no (the sandbox's namespace ends with the command, measured). Windows: yes unless the ending was proven (the settler's record names no folder like this one and gave no sentence).
+     * macOS and any other system: yes (a detached process survives the turn and the bridge does not look for it, see endCodexTurnLeftovers).
+     */
+    const codexLeftoverRisk = (folder, notes) => {
+        if (codePlatform === "linux")
+            return false;
+        if (codePlatform === "win32")
+            return notes.length > 0 || codexLeftovers.pendingFolders().folders.some((f) => f.toLowerCase() === folder.toLowerCase());
+        return true;
+    };
     const watchCodex = (child) => {
         codexLive.add(child);
         child.on("exit", () => { codexLive.delete(child); });
@@ -25858,7 +25931,7 @@ export function createBridge(opts = {}) {
         const leftNotes = await settleCodexLeftovers(g, startedAtMs);
         let notes = [...leftNotes];
         try {
-            notes = [...leftNotes, ...(await codexGuardAfter(g))];
+            notes = [...leftNotes, ...(await codexGuardAfter(g, { leftovers: codexLeftoverRisk(g.folder, leftNotes) }))];
         }
         catch (e) {
             log(`codex: the check after a code turn failed (${String(e?.message ?? e).slice(0, 120)})`);
@@ -26702,7 +26775,7 @@ export function createBridge(opts = {}) {
         const leftNotes = await settleCodexLeftovers(g, helperStartedAtMs);
         let notes = [...leftNotes];
         try {
-            notes = [...leftNotes, ...(await codexGuardAfter(g))];
+            notes = [...leftNotes, ...(await codexGuardAfter(g, { leftovers: codexLeftoverRisk(g.folder, leftNotes) }))];
         }
         catch (e) {
             log(`codex: the check after a coder helper failed (${String(e?.message ?? e).slice(0, 120)})`);
