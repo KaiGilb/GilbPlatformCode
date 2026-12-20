@@ -27,6 +27,7 @@ import {
   codexUnreadableMsg,
   codexLongPath,
   CODEX_SELFTEST_STEP_MS_WIN,
+  codexThreadOpenMs,
   CODEX_SELFTEST_TOTAL_MS_WIN,
   CODEX_TOP_MCP_CONTENT,
   CODEX_TOP_NAMES_MSG,
@@ -93,8 +94,8 @@ const text = (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return 
 
 // ---------------------------------------------------------------- the exact words
 describe("S-WIN2b E: the words and the version", () => {
-  it("the build is 0.10.3 and the two new sentences are exactly as decided", () => {
-    expect(BRIDGE_BUILD).toBe("0.10.3");
+  it("the build is 0.10.4 and the two new sentences are exactly as decided", () => {
+    expect(BRIDGE_BUILD).toBe("0.10.4");
     expect(CODEX_WIN_SETUP_MSG).toBe("Codex code turns on Windows need a one-time setup first. Open PowerShell with \"Run as administrator\", run: codex sandbox setup --elevated --current-user, then send your message again. Chat on Codex works without it.");
     expect(CODEX_WIN_STANDARD_SETUP_MSG).toBe("Codex code turns on Windows need a one-time setup by an administrator for your account. Ask an administrator to open PowerShell with \"Run as administrator\" and run once: codex sandbox setup --elevated --user <your Windows user name> --codex-home <your Codex folder>, then send your message again. Chat on Codex works without it, and Claude Code can do code turns.");
     expect(CODEX_HARDLINK_MSG).toBe("A file in this folder is a second name for a protected file outside it, so this turn was not started. Remove that file or pick another folder.");
@@ -115,6 +116,10 @@ describe("S-WIN2b E: the words and the version", () => {
     expect(codexMaxExact("freebsd")).toBe(200);
     expect(CODEX_DENIED_WALK_MAX_ENTRIES).toBe(20_000);
     expect(CODEX_SELFTEST_STEP_MS_WIN).toBe(45_000);
+    expect(codexThreadOpenMs("win32", true)).toBe(CODEX_SELFTEST_STEP_MS_WIN);
+    expect(codexThreadOpenMs("win32", false)).toBe(20_000);
+    expect(codexThreadOpenMs("darwin", true)).toBe(20_000);
+    expect(codexThreadOpenMs("linux", true)).toBe(20_000);
     expect(CODEX_SELFTEST_TOTAL_MS_WIN).toBe(120_000);
   });
 });
