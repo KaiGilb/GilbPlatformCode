@@ -22027,6 +22027,8 @@ const previewPortRefused = (n) => n < 1024 || n > 65535 || PREVIEW_BAD_PORTS.has
  */
 export const PREVIEW_AUTO_FIRST = 41000;
 export const PREVIEW_AUTO_COUNT = 1000;
+/** How many ports one Open tries when the bridge-picked port is taken between the pick and the listen. */
+const PREVIEW_AUTO_RETRIES = 5;
 /** The file in the bridge's own state folder that keeps which project got which port, so a port stays the project's own across presses and restarts. */
 const PREVIEW_PORTS_FILE = "preview-ports.json";
 /** Where in the range a project's search starts: from a hash of its real folder path, so the same folder starts at the same port. */
@@ -28660,13 +28662,13 @@ export function createBridge(opts = {}) {
      * A new project starts at previewAutoStart(its folder) and takes the first port of the range that is not refused, not the bridge's own, not the origin of any paired or allowed app,
      * not already given to another project (two projects never share an origin: browser storage is per origin), and not in use by anything else. A kept port that has become unusable is replaced.
      */
-    async function pickAutoPort(projectReal, name) {
+    async function pickAutoPort(projectReal, name, skip = new Set()) {
         const file = path.join(previewsDir, "..", PREVIEW_PORTS_FILE);
         const map = readPreviewPorts(file);
         const paired = new Set(pairedOriginList());
         const usable = async (n) => {
-            if (previewPortRefused(n) || n === port)
-                return false;
+            if (previewPortRefused(n) || n === port || skip.has(n))
+                return false; // skip: ports that failed to listen in this press
             if ([`http://localhost:${n}`, `http://127.0.0.1:${n}`, `http://[::1]:${n}`].some((o) => paired.has(o)))
                 return false;
             if (Object.entries(map).some(([k, v]) => v === n && k !== projectReal))
@@ -28683,17 +28685,24 @@ export function createBridge(opts = {}) {
             const n = PREVIEW_AUTO_FIRST + ((start - PREVIEW_AUTO_FIRST + i) % PREVIEW_AUTO_COUNT);
             if (n === kept || !(await usable(n)))
                 continue;
-            map[projectReal] = n;
-            try {
-                fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-                writePreviewPorts(file, map);
-            }
-            catch {
-                throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge could not keep a port for this project in its state folder." });
-            }
-            return n;
+            return n; // kept (keepAutoPort) only once the server listens on it
         }
         throw new PreviewRefusal(409, { error: "no-port", message: "No free port is left in the range the bridge uses for apps that pin none. Close another preview, or pin this project's port in its config, then press Open again." });
+    }
+    /** Keep `n` as the project's steady port, in the state folder. Called only after the server listens on it. */
+    function keepAutoPort(projectReal, n) {
+        const file = path.join(previewsDir, "..", PREVIEW_PORTS_FILE);
+        const map = readPreviewPorts(file);
+        if (map[projectReal] === n)
+            return;
+        map[projectReal] = n;
+        try {
+            fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+            writePreviewPorts(file, map);
+        }
+        catch {
+            throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge could not keep a port for this project in its state folder." });
+        }
     }
     async function startPreview(name, gen) {
         const cancelled = () => new PreviewRefusal(409, { error: "preview-cancelled", message: "The preview was stopped while it was starting." });
@@ -28708,6 +28717,7 @@ export function createBridge(opts = {}) {
         const pinnedOrNull = pinnedPort(build.base); // the port comes from the SAME folder the build came from
         const stateOk = () => !!previewsDir && stateDirProblem(opts.stateDir, workspace.path, home, platform) === "";
         let pinned;
+        let autoBase = null; // set when the bridge picked the port (not pinned): a failed listen then picks the next one
         if (pinnedOrNull !== null) {
             pinned = pinnedOrNull;
             if (previewPortRefused(pinned) || pinned === port)
@@ -28718,6 +28728,7 @@ export function createBridge(opts = {}) {
             if (!stateOk())
                 throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge has no state folder that a code turn cannot change, so it cannot open a preview." });
             pinned = await pickAutoPort(build.base, name);
+            autoBase = build.base;
         }
         const urlOf = `http://localhost:${pinned}/`;
         const mine = new Set([`http://localhost:${pinned}`, `http://127.0.0.1:${pinned}`, `http://[::1]:${pinned}`]);
@@ -28760,13 +28771,41 @@ export function createBridge(opts = {}) {
                 await closeRunning(p);
             }
             const ref = { root: snapReal };
-            const servers = await startPreviewServers(ref, pinned);
+            // A picked port can be taken between the pick and the listen (on Linux any outgoing connection can hold a port of 41000-41999): then the next usable one is tried, a few times. A pinned port is the person's choice: refused as before.
+            const tried = new Set();
+            let servers;
+            for (;;) {
+                await opts.previewAfterPick?.(pinned);
+                try {
+                    servers = await startPreviewServers(ref, pinned);
+                    break;
+                }
+                catch (e) {
+                    if (autoBase === null || !(e instanceof PreviewRefusal) || e.body.error !== "port-in-use" || tried.size >= PREVIEW_AUTO_RETRIES - 1)
+                        throw e;
+                    tried.add(pinned);
+                    if (gen !== previewGen)
+                        throw cancelled();
+                    pinned = await pickAutoPort(autoBase, name, tried);
+                    if (pairedOriginList().some((o) => [`http://localhost:${pinned}`, `http://127.0.0.1:${pinned}`, `http://[::1]:${pinned}`].includes(o)))
+                        throw new PreviewRefusal(409, { error: "origin-paired", port: pinned });
+                }
+            }
             if (gen !== previewGen) {
                 await closePreviewServers({ ref, port: pinned, servers, folder: build.folder });
                 throw cancelled();
             }
+            if (autoBase !== null) {
+                try {
+                    keepAutoPort(autoBase, pinned);
+                }
+                catch (e) {
+                    await closePreviewServers({ ref, port: pinned, servers, folder: build.folder });
+                    throw e;
+                }
+            }
             previews.set(name, { ref, snap, port: pinned, servers, folder: build.folder });
-            return { url: urlOf, project: name, folder: build.folder };
+            return { url: `http://localhost:${pinned}/`, project: name, folder: build.folder };
         }
         catch (e) {
             if (made && previews.get(name)?.snap !== snap)
