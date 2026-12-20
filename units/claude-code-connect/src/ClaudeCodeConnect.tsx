@@ -74,6 +74,8 @@ export const NOT_YET_BROWSERS: readonly string[] = [];
 
 /** Mac: look up the newest LTS release on nodejs.org, download its official .pkg, run the installer (asks for the Mac password). Raw string: the shell must see \t, $10, $1 and $V as written. */
 export const NODE_INSTALL_MAC = String.raw`V=$(curl -fsSL https://nodejs.org/dist/index.tab | awk -F'\t' 'NR>1 && $10!="-" && v=="" {v=$1} END {print v}') && curl -fsSL "https://nodejs.org/dist/$V/node-$V.pkg" -o /tmp/node.pkg && sudo installer -pkg /tmp/node.pkg -target /`;
+/** Linux (Debian and Ubuntu): the two programs Claude Code's sandbox needs for code chats. The bridge names the same line when they are missing. */
+export const SANDBOX_INSTALL_LINUX = "sudo apt-get install -y bubblewrap socat";
 /** Windows: winget installs the LTS release of Node.js. */
 export const NODE_INSTALL_WINDOWS = "winget install OpenJS.NodeJS.LTS";
 
@@ -508,33 +510,23 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
   );
   const codeTitle = `${isRelay ? 4 : 3} · Enter your pairing code`;
 
-  const sectionThree =
-    system === "linux"
-      ? section(
-          "code",
-          codeTitle,
-          <>
-            {stage === "code" ? <p className="gcc-text">The code is shown in the terminal window.</p> : null}
-            {codeEntry}
-          </>,
-        )
-      : section(
-          "code",
-          codeTitle,
-          <>
-            {stage === "code" ? (
-              <>
-                <p className="gcc-text">Option Always On: get your code by pasting this in {T}.</p>
-                {cmdBox({ text: win ? commands.windows.code : commands.code, testId: "claude-code-code-command", copyLabel: "Copy code command" })}
-                <p className="gcc-note" data-testid="claude-code-node-note">
-                  {win ? "Type it exactly, starting with node." : 'Type it exactly, starting with node. Without node your Mac answers "Permission denied".'}
-                </p>
-                <p className="gcc-text">Option One Session: the code is shown in the {T} window.</p>
-              </>
-            ) : null}
-            {codeEntry}
-          </>,
-        );
+  const sectionThree = section(
+    "code",
+    codeTitle,
+    <>
+      {stage === "code" ? (
+        <>
+          <p className="gcc-text">Option Always On: get your code by pasting this in {T}.</p>
+          {cmdBox({ text: win ? commands.windows.code : commands.code, testId: "claude-code-code-command", copyLabel: "Copy code command" })}
+          <p className="gcc-note" data-testid="claude-code-node-note">
+            {win ? "Type it exactly, starting with node." : system === "linux" ? "Type it exactly, starting with node." : 'Type it exactly, starting with node. Without node your Mac answers "Permission denied".'}
+          </p>
+          <p className="gcc-text">Option One Session: the code is shown in the {T} window.</p>
+        </>
+      ) : null}
+      {codeEntry}
+    </>,
+  );
 
   const sectionOne = section(
     "before",
@@ -664,6 +656,15 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
         </li>
         )}
       </ul>
+      {system === "linux" ? (
+        <>
+          <p className="gcc-text" data-testid="claude-code-linux-sandbox">
+            For code chats, install two small helper programs once (bubblewrap and socat). On Debian and Ubuntu, paste this in {T}; it asks for your password:
+          </p>
+          {cmdBox({ text: SANDBOX_INSTALL_LINUX, testId: "claude-code-linux-sandbox-command", copyTestId: "claude-code-linux-sandbox-copy", copyLabel: "Copy sandbox programs command" })}
+          <p className="gcc-text">Other Linux systems install the same two programs their own way. Without them chat works, but code chats stop and say so.</p>
+        </>
+      ) : null}
       <p className="gcc-text">{engine === "codex" ? "It is billed to your ChatGPT subscription, and your turns stay on your computer." : "It is billed to your Claude subscription, and your turns stay on your computer."}</p>
       {win ? <p className="gcc-text" data-testid="claude-code-windows-allow">{WINDOWS_ALLOW_SENTENCE}</p> : null}
     </>,
@@ -677,7 +678,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
     </div>
   );
 
-  const sectionTwoMac = section(
+  const sectionTwo = section(
     "start",
     "2 · Start the bridge on your computer",
     <>
@@ -697,8 +698,6 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
       </div>
     </>,
   );
-
-  const sectionTwoLinux = section("start", "2 · Start the bridge on your computer", oneSession);
 
   const windowsEarly = (
     <div className="gcc-note" data-testid="claude-code-windows-early">
@@ -762,7 +761,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
       <>
         {win ? windowsEarly : null}
         {sectionOne}
-        {system === "linux" ? sectionTwoLinux : sectionTwoMac}
+        {sectionTwo}
         {isRelay ? windowStep : null}
         {sectionThree}
       </>

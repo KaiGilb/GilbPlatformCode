@@ -3,7 +3,7 @@ import { render, screen, within, fireEvent, act, waitFor } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { bridgeCommands, createClaudeCodeClient, type ClaudeCodeReadback } from "@kaigilb/gilbplatformcode-claude-code-client";
 import { ClaudeCodeConnect, ClaudeCodeBadge, ClaudeCodeRelayButton, SUPPORTED_BROWSERS, NOT_YET_BROWSERS } from "./index";
-import { defaultSystem, isRelayBrowser, isBraveBrowser, NODE_INSTALL_MAC } from "./ClaudeCodeConnect";
+import { defaultSystem, isRelayBrowser, isBraveBrowser, NODE_INSTALL_MAC, SANDBOX_INSTALL_LINUX } from "./ClaudeCodeConnect";
 
 const PRINCIPAL = "https://pelle.example/base";
 let fetchMock: ReturnType<typeof vi.fn>;
@@ -305,21 +305,39 @@ describe("<ClaudeCodeConnect> system tabs CM3", () => {
     expect(screen.getAllByRole("tab").filter((t) => t.getAttribute("aria-selected") === "true")).toHaveLength(1);
   });
 
-  it("Linux shows only the one-session command and the terminal-window code line", async () => {
+  it("Linux has both options like the Mac, with the same lines, and no Mac or Windows words", async () => {
     const user = userEvent.setup();
     renderIt();
     await user.click(tab("linux"));
     const panel = screen.getByRole("tabpanel");
     expect(within(panel).getByTestId("claude-code-command")).toHaveTextContent(commands.start);
-    expect(screen.queryByTestId("claude-code-install-command")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("claude-code-code-command")).not.toBeInTheDocument();
-    expect(panel).not.toHaveTextContent("The code is shown in the terminal window.");
+    expect(within(panel).getByTestId("claude-code-install-command")).toHaveTextContent(commands.install);
+    expect(screen.queryByTestId("claude-code-code-command")).not.toBeInTheDocument(); // the code command is on the code screen
     expect(panel).toHaveTextContent("Option One Session");
-    expect(panel).not.toHaveTextContent("Option Always On");
+    expect(panel).toHaveTextContent("Option Always On");
+    expect(panel).toHaveTextContent("Choose one option.");
+    expect(panel).toHaveTextContent("Paste this once in terminal. It starts by itself each time you log in.");
     expect(panel).not.toHaveTextContent("Your Mac");
     expect(panel).not.toHaveTextContent("your Mac");
     expect(panel).not.toHaveTextContent("Terminal");
+    expect(panel).not.toHaveTextContent("PowerShell");
     expect(within(panel).getByRole("button", { name: /I've started it, enter code/ })).toBeInTheDocument();
+  });
+
+  it("Linux section 1 has the apt line for bubblewrap and socat with its own Copy, and the other tabs do not", async () => {
+    const user = userEvent.setup();
+    renderIt();
+    expect(screen.queryByTestId("claude-code-linux-sandbox-command")).not.toBeInTheDocument();
+    await user.click(tab("linux"));
+    const one = screen.getByRole("group", { name: "1 · Before you start" });
+    expect(within(one).getByTestId("claude-code-linux-sandbox-command").textContent).toBe(SANDBOX_INSTALL_LINUX);
+    expect(SANDBOX_INSTALL_LINUX).toBe("sudo apt-get install -y bubblewrap socat");
+    expect(one).toHaveTextContent("Other Linux systems install the same two programs their own way.");
+    expect(within(one).getByTestId("claude-code-linux-sandbox-copy")).toHaveTextContent("Copy");
+    await user.click(tab("windows"));
+    expect(screen.queryByTestId("claude-code-linux-sandbox-command")).not.toBeInTheDocument();
+    await user.click(tab("mac"));
+    expect(screen.queryByTestId("claude-code-linux-sandbox-command")).not.toBeInTheDocument();
   });
 
   it("Mac has the two start command boxes (the code command is on the code screen) and none of the per-system lines", () => {
@@ -1180,13 +1198,18 @@ describe("<ClaudeCodeConnect> first screen has no code command (GP3)", () => {
     expect(three).toHaveTextContent("Option One Session: the code is shown in the");
   });
 
-  it("linux: the code screen keeps its terminal-window line", async () => {
+  it("linux: the code screen has the code command and both option lines, with no Mac sentence", async () => {
     const user = userEvent.setup();
     fetchMock.mockResolvedValue(json(200, { bridge: "gilb-claude-code-bridge" }));
     render(<ClaudeCodeConnect relayBrowser={false} client={client()} commands={commands} onConnected={() => {}} />);
     await user.click(screen.getByTestId("claude-code-tab-linux"));
     await toCodeBox(user);
-    expect(screen.getByRole("group", { name: "3 · Enter your pairing code" })).toHaveTextContent("The code is shown in the terminal window.");
+    const three = screen.getByRole("group", { name: "3 · Enter your pairing code" });
+    expect(three).toHaveTextContent("Option Always On: get your code by pasting this in terminal.");
+    expect(three).toHaveTextContent("Option One Session: the code is shown in the terminal window.");
+    expect(within(three).getByTestId("claude-code-code-command")).toHaveTextContent(commands.code);
+    expect(three).toHaveTextContent("Type it exactly, starting with node.");
+    expect(three).not.toHaveTextContent("Mac");
   });
 });
 

@@ -79,7 +79,7 @@ export interface BridgeIdentity {
 export interface BridgeCommands {
   /** One-off: download and run in this Terminal window. */
   start: string;
-  /** Always on (macOS): download, then install a login item that keeps the bridge running. */
+  /** Always on (macOS and Linux): download, then install a login item that keeps the bridge running. */
   install: string;
   /** Prints the current pairing code when the bridge runs without a window. */
   code: string;

@@ -122,3 +122,4 @@ const client = createClaudeCodeClient({ principal, platformOrigin, bridgeUrl: `h
 ## Where it came from
 
 `KaiGilb/gilb-claude-code` at commit 3b032c0c (v0.2.0): `src/react/ClaudeCodeConnect.tsx`, `src/react/ClaudeCodeBadge.tsx`, `src/claude-code.css`, `src/react/ClaudeCodeConnect.test.tsx` and `test-setup.ts`. Only the import paths changed (the client now comes from its package); one test line passes `bridgeUrl`, which the client unit now requires of the host.
+- Linux tab (unreleased): it has Option Always On and Option One Session like the Mac (the same `commands.install` and `commands.code` lines run in a Linux shell). Section 1 adds the line `sudo apt-get install -y bubblewrap socat` (`SANDBOX_INSTALL_LINUX`, `claude-code-linux-sandbox-command`, its own Copy), because Claude Code's sandbox needs both programs for code chats; the bridge names the same line when they are missing.
