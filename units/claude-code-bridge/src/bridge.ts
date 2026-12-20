@@ -4025,6 +4025,8 @@ export interface CodexFolderScan {
    * so a write through the in-folder name would change a file outside. Each gets an exact `read` entry (every in-folder name of it). Only filled by the scan before a turn.
    */
   shared: string[];
+  /** S-NESTGIT-1: folders (not named `.git`, not inside a tool folder) that look like a bare git repo (a file `HEAD`, a file `config`, folders `objects` and `refs`); git uses such a folder when the person's shell is inside it. Only present when there is one. */
+  bare?: CodexNestedEntry[];
 }
 export type CodexScanOutcome =
   | { ok: true; scan: CodexFolderScan }
@@ -4059,6 +4061,8 @@ export async function scanCodexFolder(i: CodexScanIn): Promise<CodexScanOutcome>
   const named = new Map<string, { nlink: bigint; names: string[] }>();
   let oddShared = false;
   const nested: CodexNestedEntry[] = [];
+  const bare: CodexNestedEntry[] = []; // S-NESTGIT-1
+  const foldCase = i.platform === "win32" || i.platform === "darwin";
   let odd = false;
   let hitRel = "";
   const text = (key: string): string | null => {
@@ -4073,9 +4077,21 @@ export async function scanCodexFolder(i: CodexScanIn): Promise<CodexScanOutcome>
     entries = await walkWorkTree(i.folder, i.maxEntries ?? CODEX_SCAN_MAX_ENTRIES, () => deadline - clock(), (rel, list) => {
       const inside = rel !== "" && rel.split("/").some((seg) => codexToolName(Buffer.from(seg, "latin1").toString("utf8"), i.platform) !== null);
       const enter: string[] = [];
+      // S-NESTGIT-1: a folder that holds HEAD, config, objects/ and refs/ is a bare repo (the names are compared by length first, so the check costs one number compare per entry).
+      let bHead = false, bConfig = false, bObjects = false, bRefs = false;
       for (const e of list) {
         const key = rel === "" ? e.name : `${rel}/${e.name}`;
         if (e.kind === "dir") enter.push(e.name);
+        if (rel !== "" && !inside) {
+          const l = e.name.length;
+          if (l === 4 || l === 6 || l === 7) {
+            const nm = foldCase ? e.name.toLowerCase() : e.name;
+            if (nm === (foldCase ? "head" : "HEAD")) bHead = bHead || e.kind === "plain";
+            else if (nm === "refs") bRefs = bRefs || e.kind === "dir";
+            else if (nm === "config") bConfig = bConfig || e.kind === "plain";
+            else if (nm === "objects") bObjects = bObjects || e.kind === "dir";
+          }
+        }
         if (listNames && rel !== "" && !inside) {
           const tool = codexToolName(Buffer.from(e.name, "latin1").toString("utf8"), i.platform);
           if (tool) {
@@ -4102,6 +4118,13 @@ export async function scanCodexFolder(i: CodexScanIn): Promise<CodexScanOutcome>
           }
         }
       }
+      if (bHead && bConfig && bObjects && bRefs) {
+        const shown = text(rel);
+        let st: fs.BigIntStats | null = null;
+        try { st = lstat(keyPath(i.folder, rel)); } catch { /* gone */ }
+        if (shown === null) odd = true;
+        else if (st && st.isDirectory()) bare.push({ rel: shown, kind: "dir", tool: "bare", id: st.ino !== 0n ? `${st.dev}:${st.ino}` : `b${st.birthtimeNs}` });
+      }
       return enter;
     }, true, (rel, n) => { seenAll += n; if (rel !== "") { const top = rel.split("/")[0]!; perTop.set(top, (perTop.get(top) ?? 0) + n); } });
   } catch (e) {
@@ -4121,7 +4144,7 @@ export async function scanCodexFolder(i: CodexScanIn): Promise<CodexScanOutcome>
   // S-WIN2c: a name is shared when the file has more names than the walk found in the folder (`nlink` above the count).
   const shared: string[] = [];
   for (const row of named.values()) if (row.nlink > BigInt(row.names.length)) shared.push(...row.names);
-  return { ok: true, scan: { nested, entries, shared } };
+  return { ok: true, scan: { nested, entries, shared, ...(bare.length > 0 ? { bare } : {}) } };
 }
 
 /** The glob's matches on disk, one name per `*` or `?` segment (a `**` ends the expansion: what is below is looked at as the folder). At most 500 per segment. */
@@ -4216,7 +4239,7 @@ export function ensureCodexTopNames(folder: string): { created: string[] } | { f
 }
 
 export type CodexQuarantineOutcome =
-  | { ok: true; moved: { rel: string; kind: string }[]; failed: string[]; dir: string }
+  | { ok: true; moved: { rel: string; kind: string }[]; failed: string[]; dir: string; /** S-NESTGIT-1: the new git repositories cleaned (only when asked for with `git`). */ cleaned: CodexGitCleaned[] }
   | { ok: false; kind: "entries" | "time" | "count" | "odd" | "hardlink" | "unreadable"; rel?: string };
 
 /**
@@ -4229,47 +4252,386 @@ export function codexLongPath(p: string, platform: string): string {
   return abs.startsWith("\\\\") ? `\\\\?\\UNC\\${abs.slice(2)}` : `\\\\?\\${abs}`;
 }
 
+// ---- S-NESTGIT-1: a new nested git repository keeps working, but nothing in it can start a program later ----
+//
+// A nested `.git` made in a Codex code turn stays (`git init sub`, `git clone` work), but git run LATER, outside the sandbox, by the person (their shell, their editor's git panel) reads three things that start a program:
+// `hooks/` (every file in it), the repository's `config` (core.hooksPath, core.fsmonitor, core.sshCommand, filter.*.clean, include.path, alias.*, ...) and a redirect to another folder that holds them (a `.git` FILE with `gitdir:`, a `commondir` file).
+// After the turn the bridge cleans every git directory that is NEW since the scan before the turn: the hooks go to the quarantine, the config is rewritten from an ALLOW-LIST (keys not on the list are dropped, whatever they are).
+// The config is read by the bridge's own small parser (never by git), and git never runs on the new repository.
+
+/** One new git repository the bridge cleaned: its place ("/"-joined, relative to the folder), the hooks set aside (a `*.sample` file is moved but not counted) and the settings or entries dropped. */
+export interface CodexGitCleaned { rel: string; hooks: number; keys: string[] }
+
+/** The config keys that stay (lower case, `section.key` for a section without a name, `section.*.key` for one with). Everything else is dropped. */
+const GIT_CONFIG_KEEP: ReadonlySet<string> = new Set([
+  "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.ignorecase", "core.precomposeunicode", "core.symlinks", "core.autocrlf",
+  "remote.*.url", "remote.*.fetch", "remote.*.pushurl", "branch.*.remote", "branch.*.merge", "extensions.objectformat", "init.defaultbranch",
+]);
+/** A config the bridge's parser could not read as git would (git itself would refuse most of these); the whole file is then dropped. */
+class GitConfigUnreadable extends Error {}
+export interface GitConfigRow { section: string; sub: string | null; key: string; value: string | null }
+
+/**
+ * Reads git's config syntax (sections, `[remote "name"]`, a key after the header on the same line, quotes, the escapes `\\ \" \n \t \b`, `\`-newline continuation, `#` and `;` comments) into rows. It runs nothing and reads nothing else.
+ * Anything it does not understand throws {@link GitConfigUnreadable} (the safe side: the file is replaced by a minimal one).
+ */
+export function parseGitConfig(text: string): GitConfigRow[] {
+  const out: GitConfigRow[] = [];
+  const n = text.length;
+  let i = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  let section = "";
+  let sub: string | null = null;
+  const bad = (): never => { throw new GitConfigUnreadable("config"); };
+  const at = (k: number) => text.charAt(k);
+  while (i < n) {
+    const c = at(i);
+    if (c === " " || c === "\t" || c === "\n" || c === "\r") { i++; continue; }
+    if (c === "#" || c === ";") { while (i < n && at(i) !== "\n") i++; continue; }
+    if (c === "[") {
+      i++;
+      let name = "";
+      while (i < n && /[A-Za-z0-9.-]/.test(at(i))) name += at(i++);
+      if (name === "") bad();
+      sub = null;
+      if (at(i) === "]") i++;
+      else if (at(i) === " " || at(i) === "\t") {
+        while (at(i) === " " || at(i) === "\t") i++;
+        if (at(i) !== "\"") bad();
+        i++;
+        let sv = "";
+        for (;;) {
+          if (i >= n) bad();
+          const d = at(i++);
+          if (d === "\"") break;
+          if (d === "\n") bad();
+          if (d === "\\") { if (i >= n || at(i) === "\n") bad(); sv += at(i++); } else sv += d;
+        }
+        if (at(i) !== "]") bad();
+        i++;
+        sub = sv;
+      } else bad();
+      section = name; // a name with a dot is the old `[section.subsection]` form: it matches no allowed section, so what it holds is dropped
+      continue;
+    }
+    if (/[A-Za-z]/.test(c)) {
+      if (section === "") bad();
+      let key = "";
+      while (i < n && /[A-Za-z0-9-]/.test(at(i))) key += at(i++);
+      while (at(i) === " " || at(i) === "\t") i++;
+      let value: string | null = null;
+      if (at(i) === "=") {
+        i++;
+        while (at(i) === " " || at(i) === "\t") i++;
+        let v = "";
+        let q = false;
+        let keep = 0;
+        for (;;) {
+          if (i >= n) { if (q) bad(); break; }
+          const d = at(i++);
+          if (d === "\n") { if (q) bad(); break; }
+          if (d === "\r" && at(i) === "\n") continue;
+          if (d === "\\") {
+            const e = at(i++);
+            if (e === "") bad();
+            if (e === "\n") continue;
+            if (e === "\r" && at(i) === "\n") { i++; continue; }
+            const m = e === "n" ? "\n" : e === "t" ? "\t" : e === "b" ? "\b" : e === "\"" || e === "\\" ? e : null;
+            if (m === null) bad();
+            v += m;
+            keep = v.length;
+            continue;
+          }
+          if (d === "\"") { q = !q; keep = v.length; continue; }
+          if (!q && (d === "#" || d === ";")) { while (i < n && at(i) !== "\n") i++; break; }
+          v += d;
+          if (q || (d !== " " && d !== "\t")) keep = v.length;
+        }
+        value = v.slice(0, keep);
+      } else if (!(i >= n || at(i) === "\n" || at(i) === "\r" || at(i) === "#" || at(i) === ";")) bad();
+      out.push({ section, sub, key, value });
+      continue;
+    }
+    bad();
+  }
+  return out;
+}
+
+/** A remote address the bridge will not keep: a remote-helper form (`ext::sh -c ...`, `anything::...`), a pipe, or a leading `-` (an option). */
+function gitUrlRisky(v: string): boolean { return /^[A-Za-z0-9+.-]*::/.test(v) || v.includes("|") || v.startsWith("-"); }
+const gitControl = (v: string) => /[\x00-\x1f\x7f]/.test(v);
+
+/** The name of a setting as the person sees it: `section.name.key`, section and key in lower case. */
+function gitKeyLabel(r: GitConfigRow): string { return `${r.section.toLowerCase()}${r.sub !== null ? `.${r.sub}` : ""}.${r.key.toLowerCase()}`; }
+
+/**
+ * The allow-list over parsed rows: the config text that keeps only the allowed keys (values copied exactly; a value with a control character, a remote address that is risky, or a section name with a control character is dropped), and the labels of what was dropped.
+ * Written the way git writes its own config (`\t` before a key, `[remote "origin"]`), so a clean `git clone` config comes out byte for byte as it went in.
+ */
+export function cleanGitConfigRows(rows: readonly GitConfigRow[]): { text: string; removed: string[] } {
+  const removed: string[] = [];
+  let outText = "";
+  let last = "";
+  for (const r of rows) {
+    const sec = r.section.toLowerCase();
+    const k = `${sec}${r.sub !== null ? ".*" : ""}.${r.key.toLowerCase()}`;
+    let keep = GIT_CONFIG_KEEP.has(k) && !sec.includes(".");
+    if (keep && ((r.sub !== null && gitControl(r.sub)) || (r.value !== null && gitControl(r.value)))) keep = false;
+    if (keep && r.value !== null && (k === "remote.*.url" || k === "remote.*.pushurl" || k === "branch.*.remote") && gitUrlRisky(r.value)) keep = false;
+    if (!keep) { removed.push(gitKeyLabel(r)); continue; }
+    const head = r.sub !== null ? `[${r.section} "${r.sub.replace(/[\\"]/g, "\\$&")}"]` : `[${r.section}]`;
+    if (head !== last) { outText += `${head}\n`; last = head; }
+    if (r.value === null) outText += `\t${r.key}\n`;
+    else {
+      const v = r.value;
+      const plain = /^[^\s"\\#;]([^"\\#;]*[^\s"\\#;])?$/.test(v);
+      outText += `\t${r.key} = ${plain ? v : `"${v.replace(/[\\"]/g, "\\$&")}"`}\n`;
+    }
+  }
+  return { text: outText, removed };
+}
+
+/** What a config gets when it could not be read: nothing but the format version. */
+const GIT_CONFIG_MINIMAL = "[core]\n\trepositoryformatversion = 0\n";
+
+/** The deepest a git directory inside a git directory (`modules/..`) is followed. */
+const GIT_CLEAN_MAX_DEPTH = 6;
+
+/** The real path of `p`, or, when `p` does not exist, the real path of its closest existing parent with the rest added (so a target that is gone still has a place). */
+function realOrLexical(p: string): string {
+  try { return fs.realpathSync.native(p); } catch { /* not there */ }
+  const parent = path.dirname(p);
+  return parent === p ? p : path.join(realOrLexical(parent), path.basename(p));
+}
+/** `p` is strictly inside `base` (not `base` itself). */
+function strictlyInside(p: string, base: string): boolean {
+  const r = path.relative(base, p);
+  return r !== "" && r !== ".." && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r);
+}
+function insideOrEqual(p: string, base: string): boolean { return p === base || strictlyInside(p, base); }
+function lstatOrNull(p: string): fs.Stats | null { try { return fs.lstatSync(p); } catch { return null; } }
+
+interface GitCleanCtx {
+  /** The real path of the project folder. */
+  folderReal: string;
+  /** Real paths of git directories a turn could not have written (the top-level `.git` and the nested ones that existed before the turn): never cleaned. */
+  protectedDirs: string[];
+  /** The quarantine folder of this turn (absolute). */
+  qdir: string;
+  seen: Set<string>;
+  report: { hooks: number; keys: string[] };
+  move: (from: string, to: string) => void;
+}
+
+/** A place in the quarantine that is not taken yet. */
+function quarantineSpot(base: string): string {
+  let to = base;
+  for (let n = 2; lstatOrNull(to); n++) to = `${base}~${n}`;
+  return to;
+}
+
+/** Cleans one git directory (the repository's own folder: `sub/.git`, a bare repo, or the target of a `.git` file) and what it points to inside the folder. Throws when something could not be done: the caller counts the repository as failed. */
+function cleanGitDirectory(abs: string, key: string, ctx: GitCleanCtx, depth: number): void {
+  if (depth > GIT_CLEAN_MAX_DEPTH) throw new Error("git directory nested too deep");
+  const real = fs.realpathSync.native(abs);
+  if (ctx.seen.has(real)) return;
+  ctx.seen.add(real);
+  const qkey = (...more: string[]) => quarantineSpot(path.join(ctx.qdir, ...key.split("/"), ...more));
+  const aside = (what: string) => ctx.move(path.join(abs, what), qkey(what));
+  // a. hooks/: moved whole (a link or a file named hooks too), an empty hooks/ is left. A `*.sample` file is moved but not counted.
+  const hooks = lstatOrNull(path.join(abs, "hooks"));
+  if (hooks) {
+    let count = 1;
+    let empty = false;
+    if (hooks.isDirectory()) {
+      const names = fs.readdirSync(path.join(abs, "hooks"));
+      empty = names.length === 0;
+      count = names.filter((nm) => !nm.endsWith(".sample")).length;
+    }
+    if (!empty) {
+      aside("hooks");
+      fs.mkdirSync(path.join(abs, "hooks"));
+      ctx.report.hooks += count;
+    }
+  }
+  // b. config (and config.worktree, which git reads when extensions.worktreeConfig is set; the allow-list has no such key, so a worktree config is set aside).
+  const cfg = lstatOrNull(path.join(abs, "config"));
+  if (cfg) {
+    let canon: { text: string; removed: string[] } | null = null;
+    let original = "";
+    if (cfg.isFile() && cfg.size <= 1_048_576) {
+      original = fs.readFileSync(path.join(abs, "config"), "utf8");
+      try { canon = cleanGitConfigRows(parseGitConfig(original)); } catch (e) { if (!(e instanceof GitConfigUnreadable)) throw e; }
+    }
+    if (canon === null) canon = { text: GIT_CONFIG_MINIMAL, removed: [cfg.isFile() ? "config (not readable)" : "config (not a plain file)"] };
+    if (canon.text !== original || canon.removed.length > 0) {
+      aside("config");
+      fs.writeFileSync(path.join(abs, "config"), canon.text, { flag: "wx", mode: 0o644 });
+      ctx.report.keys.push(...canon.removed);
+    }
+  }
+  if (lstatOrNull(path.join(abs, "config.worktree"))) { aside("config.worktree"); ctx.report.keys.push("config.worktree"); }
+  // c. commondir: git takes the hooks and the config from the folder it names. Inside the folder it is cleaned too; anywhere else the redirect is set aside.
+  const cd = lstatOrNull(path.join(abs, "commondir"));
+  if (cd) {
+    let target: string | null = null;
+    if (cd.isFile() && cd.size <= 4096) {
+      const t = fs.readFileSync(path.join(abs, "commondir"), "utf8").replace(/[\r\n]+$/, "");
+      if (t !== "" && !gitControl(t)) target = realOrLexical(path.resolve(abs, t));
+    }
+    if (target !== null && strictlyInside(target, ctx.folderReal) && fs.statSync(target).isDirectory()) {
+      if (!ctx.protectedDirs.some((p) => insideOrEqual(target!, p))) cleanGitDirectory(target, `${key}/commondir`, ctx, depth + 1);
+    } else { aside("commondir"); ctx.report.keys.push("commondir"); }
+  }
+  // d. modules/*: the git directories of submodules (hooks and config as above, and theirs again). A link or file where a folder should be is set aside.
+  const mods = lstatOrNull(path.join(abs, "modules"));
+  if (mods) {
+    if (!mods.isDirectory()) { aside("modules"); ctx.report.keys.push("modules"); }
+    else {
+      const walk = (dirAbs: string, k: string, d: number) => {
+        if (d > GIT_CLEAN_MAX_DEPTH) throw new Error("modules nested too deep");
+        for (const nm of fs.readdirSync(dirAbs)) {
+          const p = path.join(dirAbs, nm);
+          const st = lstatOrNull(p);
+          if (!st) continue;
+          if (!st.isDirectory()) { ctx.move(p, quarantineSpot(path.join(ctx.qdir, ...k.split("/"), nm))); ctx.report.keys.push(`modules/${nm}`); continue; }
+          if (lstatOrNull(path.join(p, "HEAD"))) cleanGitDirectory(p, `${k}/${nm}`, ctx, d + 1);
+          else walk(p, `${k}/${nm}`, d + 1);
+        }
+      };
+      walk(path.join(abs, "modules"), `${key}/modules`, depth);
+    }
+  }
+  // e. worktrees/*: an entry whose `gitdir` names a place outside the folder is set aside; in the others a worktree config is.
+  const wts = lstatOrNull(path.join(abs, "worktrees"));
+  if (wts) {
+    if (!wts.isDirectory()) { aside("worktrees"); ctx.report.keys.push("worktrees"); }
+    else {
+      for (const nm of fs.readdirSync(path.join(abs, "worktrees"))) {
+        const p = path.join(abs, "worktrees", nm);
+        const st = lstatOrNull(p);
+        if (!st) continue;
+        const spot = () => quarantineSpot(path.join(ctx.qdir, ...key.split("/"), "worktrees", nm));
+        if (!st.isDirectory()) { ctx.move(p, spot()); ctx.report.keys.push(`worktrees/${nm}`); continue; }
+        const gd = lstatOrNull(path.join(p, "gitdir"));
+        let outside = true;
+        if (gd && gd.isFile() && gd.size <= 4096) {
+          const t = fs.readFileSync(path.join(p, "gitdir"), "utf8").replace(/[\r\n]+$/, "");
+          if (t !== "" && !gitControl(t)) outside = !strictlyInside(realOrLexical(path.resolve(p, t)), ctx.folderReal);
+        }
+        if (outside) { ctx.move(p, spot()); ctx.report.keys.push(`worktrees/${nm}`); continue; }
+        if (lstatOrNull(path.join(p, "config.worktree"))) { ctx.move(path.join(p, "config.worktree"), quarantineSpot(path.join(ctx.qdir, ...key.split("/"), "worktrees", nm, "config.worktree"))); ctx.report.keys.push(`worktrees/${nm}/config.worktree`); }
+      }
+    }
+  }
+}
+
+/**
+ * A new `.git` that is a FILE: its `gitdir:` target (relative to the file's folder) is read as git reads it. Outside the folder, not there, not a folder, or a `commondir` outside: the file is to be set aside (returns "aside").
+ * Inside: that folder is cleaned (a name of any kind, `hidden/x`), unless it is a git directory a turn cannot have written (the top-level `.git`, an existing nested one): then it is left as it is.
+ */
+function cleanGitFile(abs: string, key: string, ctx: GitCleanCtx): "aside" | "done" {
+  const st = fs.lstatSync(abs);
+  if (!st.isFile() || st.size > 4096) return "aside";
+  const text = fs.readFileSync(abs, "utf8");
+  if (!text.startsWith("gitdir: ")) return "aside"; // git refuses such a file: nothing can run through it, but it is set aside like any odd tool file
+  const t = text.slice(8).replace(/[\r\n]+$/, "");
+  if (t === "" || gitControl(t)) return "aside";
+  let target: string;
+  try { target = fs.realpathSync.native(path.resolve(path.dirname(abs), t)); } catch { return "aside"; }
+  if (!strictlyInside(target, ctx.folderReal)) return "aside";
+  if (!fs.statSync(target).isDirectory()) return "aside";
+  if (ctx.protectedDirs.some((p) => insideOrEqual(target, p))) return "done";
+  cleanGitDirectory(target, key, ctx, 0);
+  return "done";
+}
+
 /**
  * S-WIN2b B3: after a code turn (it ended, was stopped, or its child died) the folder is scanned again with the same limits; every NESTED `.claude`, `.codex` or `.mcp.json` that was not in `before`
  * (compared by path, kind, link-ness and the entry's own identity; on Windows without regard to case) is MOVED into `<root>/<stamp>/<its path in the folder>`: the entry itself, a link is moved and never followed. A renamed parent shows its
- * names at the new path, so they are moved too (the old tree may have moved; only NEW tool names go). A new nested `.git` is left (decision K, the same as for Claude Code). Nothing is deleted.
+ * names at the new path, so they are moved too (the old tree may have moved; only NEW tool names go). Nothing is deleted.
  * A move that fails (another volume: copied then removed; a link: its target is written beside it and the link removed) is in `failed`.
+ * S-NESTGIT-1: a new nested `.git` is left in place (decision K) but, with `git: true` (the check after a turn), CLEANED: see {@link CodexGitCleaned}. A new `.git` link, or a `.git` file that points outside the folder, is moved like the other names.
+ * A new folder that looks like a bare repo is cleaned the same way; `skipBare` (the record of the last check had no bare list) leaves the bare repos alone.
  */
-export async function quarantineNewToolNames(i: { folder: string; platform: string; before: CodexFolderScan; root: string; stamp?: string | undefined; maxEntries?: number | undefined; maxMs?: number | undefined; now?: (() => number) | undefined }): Promise<CodexQuarantineOutcome> {
+export async function quarantineNewToolNames(i: { folder: string; platform: string; before: CodexFolderScan; root: string; stamp?: string | undefined; maxEntries?: number | undefined; maxMs?: number | undefined; now?: (() => number) | undefined; git?: boolean | undefined; skipBare?: boolean | undefined }): Promise<CodexQuarantineOutcome> {
   const after = await scanCodexFolder({ folder: i.folder, platform: i.platform, deniedIds: null, maxEntries: i.maxEntries, maxMs: i.maxMs, now: i.now });
   if (!after.ok) return { ok: false, kind: after.kind, ...(after.rel !== undefined ? { rel: after.rel } : {}) };
   const fold = (s: string) => (i.platform === "win32" || i.platform === "darwin" ? s.toLowerCase() : s);
   const was = new Set(i.before.nested.map((n) => `${fold(n.rel)}\0${n.kind}\0${n.id}`));
-  const fresh = after.scan.nested.filter((n) => n.tool !== ".git" && !was.has(`${fold(n.rel)}\0${n.kind}\0${n.id}`));
+  const isNew = (n: CodexNestedEntry) => !was.has(`${fold(n.rel)}\0${n.kind}\0${n.id}`);
   const stamp = i.stamp ?? `${new Date().toISOString().replace(/[:.]/g, "-")}-${crypto.randomBytes(3).toString("hex")}`;
   const dir = path.join(i.root, stamp);
   const moved: { rel: string; kind: string }[] = [];
   const failed: string[] = [];
-  for (const n of fresh) {
+  const cleaned: CodexGitCleaned[] = [];
+  // The move of one entry (the entry itself; a link is moved and never followed). `to` is the quarantine place; EXDEV: copied then removed.
+  const moveEntry = (from: string, to: string, link: boolean) => {
+    fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 });
+    try {
+      fs.renameSync(from, to);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
+      // Another volume: a link is recorded (its target in a text file) and removed; anything else is copied (links inside kept as links) and removed.
+      if (link) {
+        fs.writeFileSync(`${to}.link-target.txt`, `${fs.readlinkSync(from)}\n`);
+        try { fs.unlinkSync(from); } catch { fs.rmdirSync(from); }
+      } else {
+        fs.cpSync(from, to, { recursive: true, dereference: false, verbatimSymlinks: true, errorOnExist: true, force: false });
+        fs.rmSync(from, { recursive: true, force: true });
+      }
+    }
+  };
+  const moveNamed = (n: CodexNestedEntry) => {
     // S-WIN2c: the path is built with path.win32 rules and prefixed (Windows), so a name with a trailing dot or space, or one that differs only in case, names the entry the walk saw.
     const from = codexLongPath(path.join(i.folder, ...n.rel.split("/")), i.platform);
     const to = codexLongPath(path.join(dir, ...n.rel.split("/")), i.platform);
+    moveEntry(from, to, n.kind === "link");
+    moved.push({ rel: n.rel, kind: n.kind });
+  };
+  // `.git` entries: S-NESTGIT-1. Only the check after a turn cleans them; the other callers leave a new `.git` as before.
+  const gitNew = i.git ? after.scan.nested.filter((n) => n.tool === ".git" && isNew(n)) : [];
+  const bareWas = new Set((i.before.bare ?? []).map((n) => `${fold(n.rel)}\0${n.id}`));
+  const bareNew = i.git && !i.skipBare ? (after.scan.bare ?? []).filter((n) => !bareWas.has(`${fold(n.rel)}\0${n.id}`)) : [];
+  let ctx: GitCleanCtx | null = null;
+  if (gitNew.length > 0 || bareNew.length > 0) {
     try {
-      fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 });
-      try {
-        fs.renameSync(from, to);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
-        // Another volume: a link is recorded (its target in a text file) and removed; anything else is copied (links inside kept as links) and removed.
-        if (n.kind === "link") {
-          fs.writeFileSync(`${to}.link-target.txt`, `${fs.readlinkSync(from)}\n`);
-          try { fs.unlinkSync(from); } catch { fs.rmdirSync(from); }
-        } else {
-          fs.cpSync(from, to, { recursive: true, dereference: false, verbatimSymlinks: true, errorOnExist: true, force: false });
-          fs.rmSync(from, { recursive: true, force: true });
-        }
-      }
-      moved.push({ rel: n.rel, kind: n.kind });
-    } catch {
-      failed.push(n.rel);
-    }
+      const folderReal = fs.realpathSync.native(i.folder);
+      const prot = [path.join(folderReal, ".git"), ...i.before.nested.filter((n) => n.tool === ".git" && n.kind === "dir").map((n) => path.join(folderReal, ...n.rel.split("/")))];
+      ctx = { folderReal, protectedDirs: prot, qdir: dir, seen: new Set(), report: { hooks: 0, keys: [] }, move: (from, to) => moveEntry(from, to, !!lstatOrNull(from)?.isSymbolicLink()) };
+    } catch { for (const n of [...gitNew, ...bareNew]) failed.push(n.rel); }
   }
-  return { ok: true, moved, failed, dir: stamp };
+  for (const n of after.scan.nested) {
+    if (n.tool === ".git" || !isNew(n)) continue;
+    try { moveNamed(n); } catch { failed.push(n.rel); }
+  }
+  if (ctx) {
+    const c = ctx;
+    const run = (rel: string, repoRel: string, work: () => "aside" | "done" | void) => {
+      c.report = { hooks: 0, keys: [] };
+      try {
+        if (work() === "aside") return true;
+      } catch { failed.push(rel); }
+      if (c.report.hooks > 0 || c.report.keys.length > 0) cleaned.push({ rel: repoRel, hooks: c.report.hooks, keys: [...new Set(c.report.keys)] });
+      return false;
+    };
+    for (const n of gitNew) {
+      const abs = path.join(i.folder, ...n.rel.split("/"));
+      const repoRel = n.rel.includes("/") ? n.rel.slice(0, n.rel.lastIndexOf("/")) : n.rel;
+      if (n.kind === "dir") run(n.rel, repoRel, () => cleanGitDirectory(abs, n.rel, c, 0));
+      else if (n.kind === "file") { if (run(n.rel, repoRel, () => cleanGitFile(abs, n.rel, c))) { try { moveNamed(n); } catch { failed.push(n.rel); } } }
+      else { try { moveNamed(n); } catch { failed.push(n.rel); } } // a link or an odd entry named .git
+    }
+    for (const n of bareNew) run(n.rel, n.rel, () => cleanGitDirectory(path.join(i.folder, ...n.rel.split("/")), n.rel, c, 0));
+  }
+  return { ok: true, moved, failed, dir: stamp, cleaned };
+}
+
+/** The sentence the person gets for one new git repository the bridge cleaned (the names made visible; the settings at most 5, then "and N more"). */
+export function codexGitCleanedNote(c: CodexGitCleaned): string {
+  const parts: string[] = [];
+  if (c.hooks > 0) parts.push(c.hooks === 1 ? "1 hook" : `${c.hooks} hooks`);
+  if (c.keys.length > 0) parts.push(`settings ${c.keys.slice(0, 5).map((k) => codexVisible(k.length > 80 ? `${k.slice(0, 80)}...` : k)).join(", ")}${c.keys.length > 5 ? ` and ${c.keys.length - 5} more` : ""}`);
+  return `The bridge removed from the new git repository in ${codexVisible(c.rel)} what could run a program later: ${parts.join(", ")}.`;
 }
 
 /** One git call of the save (see saveOnce's `run`). */
@@ -11754,9 +12116,10 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
     } catch { /* none kept */ }
     return lastNow;
   };
-  const lastSave = (key: string, nested: CodexFolderScan["nested"]) => {
+  const lastSave = (key: string, nested: CodexFolderScan["nested"], bare: CodexFolderScan["nested"] = []) => {
     try {
       lastMap().set(key, nested);
+      lastMap().set(`${key}\0bare`, bare); // S-NESTGIT-1: the bare repos the last check saw (an old record has none: the bare repos are then left alone)
       fs.mkdirSync(d.quarantineRoot, { recursive: true, mode: 0o700 });
       writeFile(lastFile, JSON.stringify(Object.fromEntries(lastMap()))); // atomic (S-WIN2d-7b)
     } catch { /* kept in memory only */ }
@@ -11820,7 +12183,7 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
       // S-WIN2c 4b: nested tool names that are new against the record of the last finished check after a turn here (made by a process that outlived that turn) are moved out first. On every system, the Mac too.
       const prev = lastMap().get(key);
       if (r.ok && prev) {
-        const q = await quarantineNewToolNames({ folder, platform: d.platform, before: { nested: prev, entries: 0, shared: [] }, root: d.quarantineRoot, ...caps() });
+        const q = await quarantineNewToolNames({ folder, platform: d.platform, before: { nested: prev, entries: 0, shared: [] }, root: d.quarantineRoot, ...caps() }); // no `git`: a repository the person made between turns is not cleaned
         if (q.ok && q.moved.length > 0) {
           notes.push(`Tool files that appeared in this folder after the last Codex code turn (a program that kept running after the turn can make them) were moved out of it into the bridge's quarantine folder (${q.dir}): ${listNames(q.moved.map((m) => m.rel))}. Nothing was deleted.`);
           r = await scanCodexFolder({ folder, platform: d.platform, deniedIds: ids, ...caps() });
@@ -11860,7 +12223,7 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
     async after(g) {
       if (!g.started) return [];
       const key = folderKeyOf(g.folder);
-      const r = await quarantineNewToolNames({ folder: g.folder, platform: d.platform, before: g.scan, root: d.quarantineRoot, ...caps() });
+      const r = await quarantineNewToolNames({ folder: g.folder, platform: d.platform, before: g.scan, root: d.quarantineRoot, git: true, ...caps() });
       const out: string[] = [];
       if (!r.ok) {
         blockedMap().set(key, `${r.kind} ${new Date().toISOString()}`);
@@ -11873,7 +12236,10 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
           : "there are too many files";
         return [`The bridge could not finish checking this folder for new tool files after the turn (${why}), so the next Codex code turn here will not start until the check can finish.`];
       }
-      if (r.failed.length === 0) lastSave(key, g.scan.nested);
+      if (r.failed.length === 0) lastSave(key, g.scan.nested, g.scan.bare ?? []);
+      // S-NESTGIT-1: one line for each new git repository whose hooks or settings were removed (at most 5 lines, then a count).
+      for (const c of r.cleaned.slice(0, 5)) out.push(codexGitCleanedNote(c));
+      if (r.cleaned.length > 5) out.push(`${r.cleaned.length - 5} more new git repositories were cleaned the same way.`);
       if (r.moved.length > 0) out.push(`Tool files made in this folder during the turn were moved out of it into the bridge's quarantine folder (${r.dir}): ${listNames(r.moved.map((m) => m.rel))}. Nothing was deleted.`);
       if (r.failed.length > 0) {
         blockedMap().set(key, `move ${new Date().toISOString()}`);

@@ -859,12 +859,13 @@ describe("S-WIN2b: a Codex code turn on linux (the stand-in)", () => {
     expect(text(path.join(q, stamp, "sub-old", ".claude", "settings.json"))).toBe("PRE");
   });
 
-  itNoWin("a new nested .git is left (decision K) and not mentioned", async () => {
+  itNoWin("a new nested .git stays (decision K), but S-NESTGIT-1: its hook is set aside and the person is told", async () => {
     const script = `import fs from "node:fs"; import path from "node:path"; const f = process.argv[2]; fs.mkdirSync(path.join(f, "r", ".git", "hooks"), { recursive: true }); fs.writeFileSync(path.join(f, "r", ".git", "hooks", "pre-commit"), "X");`;
     await startBridge({ script });
     const r = await code();
-    expect(r.message.content).toBe("write it");
-    expect(exists(path.join(codeFolder, "r", ".git", "hooks", "pre-commit"))).toBe(true);
+    expect(r.message.content).toBe("write it\n\nThe bridge removed from the new git repository in r what could run a program later: 1 hook.");
+    expect(exists(path.join(codeFolder, "r", ".git"))).toBe(true);
+    expect(exists(path.join(codeFolder, "r", ".git", "hooks", "pre-commit"))).toBe(false);
   });
 
   itNoWin("a hard link to a protected file is refused before any Codex child starts for the turn; removing it lets the turn run", async () => {
