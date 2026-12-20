@@ -163,9 +163,9 @@ describe("--install, --uninstall", () => {
     if (process.platform !== "win32") expect(fs.statSync(path.join(home, "Library", "Logs", "gilb-claude-code-bridge.log")).mode & 0o077).toBe(0); // Windows ignores mode bits
   });
 
-  it("refuses when claude cannot be found, and off macOS", async () => {
+  it("refuses when claude cannot be found, and off macOS, Linux and Windows", async () => {
     expect((await serviceInstall(parseCli(["--install", "--claude", "no-such-claude-bin"]), deps())).message).toMatch(/not found/);
-    expect((await serviceInstall(parseCli(["--install", "--claude", FAKE]), deps({ platform: "linux" }))).message).toMatch(/macOS only/);
+    expect((await serviceInstall(parseCli(["--install", "--claude", FAKE]), deps({ platform: "freebsd" }))).message).toMatch(/macOS, Linux and Windows only/);
   });
 
   it("waits until the old copy is unloaded before bootstrapping, and retries a bootstrap that races it", async () => {

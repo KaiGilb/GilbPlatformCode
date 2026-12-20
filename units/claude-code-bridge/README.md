@@ -25,7 +25,7 @@ The source is TypeScript in `src/`. The files in `bridge/` are built from it (`n
 - Not the page side. The client that pairs with the bridge, runs a turn and relays tool calls, and the Connect component, are other units. This one is the process on the person's computer and the plugin that serves it.
 - Not a server. Nothing here runs on a host; no vault, no token and no key of the host is ever held.
 - Not an Anthropic API client. It cannot run on an API key.
-- Not Linux service support. `--install` writes a macOS LaunchAgent, or on Windows a per-user start-up entry (see "Windows"); running the file in a terminal works wherever Node and `claude` do.
+- Not a system-wide service. `--install` writes a macOS LaunchAgent, on Windows a per-user start-up entry (see "Windows"), or on Linux a systemd user unit (see "Linux"); running the file in a terminal works wherever Node and `claude` do.
 - Not exported from the package root: there is no browser-safe code in it, so the package has no `.` entry. It exports `./bridge.mjs`, `./vite` (with types), `./fake-claude.mjs` and `./fake-codex.mjs`.
 
 ## How to take it
@@ -147,6 +147,16 @@ How it works, and what it needs: no administrator rights, and nothing outside yo
 File modes (`0o600`, `0o700`) do nothing useful on Windows; the state folder is private only through the default access rights of the person's user folder.
 
 Proof: `.github/workflows/claude-code-windows.yml` runs the unit tests, `scripts/windows-service-e2e.mjs` (Always On on a real runner: `--install` then hello within 20 s, `--status`, the registry value, `--code`, pair and one turn, `taskkill` of the bridge and it returns within 15 s, the stored start-up command run as Windows runs it, `--uninstall` leaves nothing; once with a home folder `...\Anna Maria`, once as a new standard user in the Users group) and `scripts/windows-e2e.mjs` (the real built bridge as a process, a stand-in claude behind a `.cmd` shim written the way npm writes it, by name on PATH, and as a `.mjs`; pair, one turn, Stop, and a check with `tasklist` that the stand-in's child is gone) on GitHub's `windows-latest` runners with Node 20 and 22. It has not been tried by a person on a Windows PC, and the real `claude.exe` has not been run there.
+
+## Linux
+
+`--install` writes `~/.config/systemd/user/<label>.service`, runs `systemctl --user daemon-reload` and `systemctl --user enable --now`. It never uses sudo and never touches the system manager. The unit runs `node bridge.mjs` with the same recorded arguments as the macOS install, sets `GILB_BRIDGE_SUPERVISED=1`, a `PATH` that holds the folders of `node` and `claude` and `~/.local/bin`, `Restart=always` with `RestartSec=1` (so the exit 75 after an update brings the new file back at once; a taken port, exit 98, is not retried), and `WantedBy=default.target`. The log is `bridge-service.log` in the state folder. `--uninstall` disables and removes it; `--status` reads it back.
+
+Without a systemd user session (a container, WSL without systemd, no login session) `--install` refuses in one plain sentence that points at "Option One Session" in the app.
+
+Claude Code's sandbox needs `bwrap` (bubblewrap) and `socat` on PATH. `--install` refuses until both are there and prints `sudo apt-get install -y bubblewrap socat` (other Linux systems install the same two programs their own way). At start the bridge prints the same line as a warning and still starts: chat without code turns works. A code turn that cannot start its sandbox ends with the same line added to the error.
+
+Tested with a stand-in `systemctl` (`src/linuxService.test.mjs`); the real cycle on a Linux PC is a manual run.
 
 ## Code folder (0.2.0; GitHub archives 0.2.1)
 
