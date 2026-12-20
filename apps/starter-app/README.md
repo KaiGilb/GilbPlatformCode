@@ -76,6 +76,8 @@ npm run build
 
 `npm test` signs two people in on the fake platform, makes each their vault, shares one vault with the other person and opens it, and signs out. No test reaches a real server.
 
+`test/catches.test.ts` fails `npm test` when a `catch` block, a `.catch(handler)` or the second argument of `.then(ok, handler)` in `src/` drops the caught error instead of throwing it on, returning it or logging it; a `// dropped on purpose: <why>` line directly above passes it (Rule_Code_fail-loud.Catch).
+
 For a real browser you need Chrome on the machine (set `CHROME` to its path when it is not found). Start `npm run dev:fake` in one terminal, then in another:
 
 ```sh
