@@ -173,34 +173,8 @@ const hold = (page, match) => page.eval(`void (window.__release = window.__fake.
 const release = (page) => page.eval("void window.__release()");
 const failNext = (page, match, message) => page.eval(`void window.__fake.failNext(${JSON.stringify(match)}, { status: 503, message: ${JSON.stringify(message)} })`);
 
-/**
- * The legs: every screen and state the fake mode can reach, in the order a person meets them.
- * Sign-in card: empty, email typed, code step, wrong code, name step with a free name, with a refused name, the name taken
- * after it was checked, and what the card says then. Start: a failed start, the waiting sentence, signing out, the notice
- * of a sign-out the server was not told of. Frame: the person's own vault, the menu drawer (phone), a vault shared for
- * viewing, a long account name. Vault chooser: reading, the list, a list that could not be read. Share sheet: reading, the
- * empty list, a refused entry, two people, the Remove question, a removal that failed, and a vault the person does not control.
- */
-function legsFor(size, t) {
-  const phone = size.mobile;
-  /** On a phone Share and Sign out are in the menu drawer; on a wide window they are in the header. */
-  const account = async (page, word) => {
-    if (phone) {
-      await t.clickText("Menu", { within: 'nav[aria-label="Panels"]' });
-      await page.waitFor(dialogNamed(APP_NAME));
-    }
-    await t.clickText(word, { within: phone ? '[role="dialog"]' : "header" });
-  };
-  const signIn = async (page, email) => {
-    await t.set('[data-testid="sign-in-email"]', email);
-    await t.click('[data-testid="sign-in-send-code"]');
-    await t.wait('[data-testid="sign-in-code"]');
-    await t.set('[data-testid="sign-in-code"]', "000000");
-  };
-  const closeSheet = async (page) => {
-    await t.click(".ms-close");
-    await page.waitFor(noDialog);
-  };
+/** The legs of the sign-in card: empty, email typed, code step, wrong code. */
+function signInLegs(t) {
   return [
     [
       "sign-in-page",
@@ -232,6 +206,12 @@ function legsFor(size, t) {
         await t.wait('[data-testid="sign-in-error"]');
       },
     ],
+  ];
+}
+
+/** The legs of the start: a failed start, the waiting sentence, the signed-in own vault. */
+function startLegs(t) {
+  return [
     [
       "start-fails-and-says-why",
       async (page) => {
@@ -266,6 +246,12 @@ function legsFor(size, t) {
         if (home.widest > 36 * home.em || home.widest > home.wide) throw new Error(`the opening screen's lines are too long to read: ${JSON.stringify(home)}`);
       },
     ],
+  ];
+}
+
+/** The legs of the frame: the centre by keyboard, and on a phone the menu drawer. */
+function frameLegs(size, t, phone) {
+  return [
     [
       "centre-by-keyboard",
       async (page) => {
@@ -317,6 +303,12 @@ function legsFor(size, t) {
           ],
         ]
       : []),
+  ];
+}
+
+/** The legs of the vault chooser: reading, the list, a list that could not be read. */
+function chooserLegs(t, { phone, closeSheet }) {
+  return [
     [
       "vault-chooser-reading",
       async (page) => {
@@ -347,6 +339,12 @@ function legsFor(size, t) {
         await t.wait(".vsw-error");
       },
     ],
+  ];
+}
+
+/** The legs of the share sheet: reading, the empty list, a refused entry, two people. */
+function shareSheetLegs(t, { account, closeSheet }) {
+  return [
     [
       "share-sheet-reading",
       async (page) => {
@@ -391,6 +389,12 @@ function legsFor(size, t) {
         await t.noHorizontalScroll();
       },
     ],
+  ];
+}
+
+/** The legs of the share sheet: the Remove question, a removal that failed. */
+function removalLegs(t) {
+  return [
     [
       "share-sheet-remove-question",
       async (page) => {
@@ -411,6 +415,12 @@ function legsFor(size, t) {
         await page.waitFor(`document.querySelectorAll(".vss .vss-row .vss-danger-text").length >= 1`);
       },
     ],
+  ];
+}
+
+/** The legs for signing out, a vault shared for viewing, a vault the person does not control, a sign-out the server was not told of. */
+function signOutLegs(t, { account, signIn, closeSheet }) {
+  return [
     [
       "signing-out-says-so",
       async (page) => {
@@ -460,6 +470,12 @@ function legsFor(size, t) {
         if (state.signOuts !== 2) throw new Error(`expected the sign-in server asked to sign out twice, saw ${state.signOuts}`);
       },
     ],
+  ];
+}
+
+/** The legs of the name step: a free name, a refused name. */
+function nameStepLegs(t) {
+  return [
     [
       "name-step-free",
       async (page) => {
@@ -480,6 +496,12 @@ function legsFor(size, t) {
         await page.waitFor(`!document.querySelector('[data-testid="vault-name-address"]')`);
       },
     ],
+  ];
+}
+
+/** The legs for a new person with a long name, the name taken after it was checked, and what the card says then. */
+function newPersonLegs(t, { account }) {
+  return [
     [
       "new-person-long-name",
       async (page) => {
@@ -520,6 +542,47 @@ function legsFor(size, t) {
         await t.wait('[data-testid="vault-name-race"]');
       },
     ],
+  ];
+}
+
+/**
+ * The legs: every screen and state the fake mode can reach, in the order a person meets them.
+ * Sign-in card: empty, email typed, code step, wrong code, name step with a free name, with a refused name, the name taken
+ * after it was checked, and what the card says then. Start: a failed start, the waiting sentence, signing out, the notice
+ * of a sign-out the server was not told of. Frame: the person's own vault, the menu drawer (phone), a vault shared for
+ * viewing, a long account name. Vault chooser: reading, the list, a list that could not be read. Share sheet: reading, the
+ * empty list, a refused entry, two people, the Remove question, a removal that failed, and a vault the person does not control.
+ */
+function legsFor(size, t) {
+  const phone = size.mobile;
+  /** On a phone Share and Sign out are in the menu drawer; on a wide window they are in the header. */
+  const account = async (page, word) => {
+    if (phone) {
+      await t.clickText("Menu", { within: 'nav[aria-label="Panels"]' });
+      await page.waitFor(dialogNamed(APP_NAME));
+    }
+    await t.clickText(word, { within: phone ? '[role="dialog"]' : "header" });
+  };
+  const signIn = async (page, email) => {
+    await t.set('[data-testid="sign-in-email"]', email);
+    await t.click('[data-testid="sign-in-send-code"]');
+    await t.wait('[data-testid="sign-in-code"]');
+    await t.set('[data-testid="sign-in-code"]', "000000");
+  };
+  const closeSheet = async (page) => {
+    await t.click(".ms-close");
+    await page.waitFor(noDialog);
+  };
+  return [
+    ...signInLegs(t),
+    ...startLegs(t),
+    ...frameLegs(size, t, phone),
+    ...chooserLegs(t, { phone, closeSheet }),
+    ...shareSheetLegs(t, { account, closeSheet }),
+    ...removalLegs(t),
+    ...signOutLegs(t, { account, signIn, closeSheet }),
+    ...nameStepLegs(t),
+    ...newPersonLegs(t, { account }),
   ];
 }
 
