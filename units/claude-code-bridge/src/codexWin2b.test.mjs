@@ -23,6 +23,7 @@ import {
   CODEX_SCAN_MAX_ENTRIES,
   CODEX_SCAN_MAX_MS,
   CODEX_SCAN_TOO_MANY_MSG,
+  codexTooManyMsg,
   CODEX_SHARED_FILES_MSG,
   codexUnreadableMsg,
   codexLongPath,
@@ -111,9 +112,9 @@ describe("S-WIN2b E: the words and the version", () => {
     expect(CODEX_WIN_STANDARD_SETUP_MSG).not.toContain("codex sandbox setup --elevated,");
     expect(CODEX_WIN_SETUP_MSG).not.toContain("codex sandbox setup --elevated,");
   });
-  it("the limits: 500 000 entries and 20 s for a scan, exact entries 200 (Windows), 750 (macOS), 1000 (Linux), 20 000 entries in a protected folder; the Windows self-test has step 45 s and total 120 s", () => {
-    expect(CODEX_SCAN_MAX_ENTRIES).toBe(500_000);
-    expect(CODEX_SCAN_MAX_MS).toBe(20_000);
+  it("the limits: 1 000 000 entries and 40 s for a scan (S-FREE-3 A12), exact entries 200 (Windows), 750 (macOS), 1000 (Linux), 20 000 entries in a protected folder; the Windows self-test has step 45 s and total 120 s", () => {
+    expect(CODEX_SCAN_MAX_ENTRIES).toBe(1_000_000);
+    expect(CODEX_SCAN_MAX_MS).toBe(40_000);
     expect(CODEX_MAX_EXACT).toEqual({ win32: 200, darwin: 750, linux: 1000 });
     expect(codexMaxExact("freebsd")).toBe(200);
     expect(CODEX_DENIED_WALK_MAX_ENTRIES).toBe(20_000);
@@ -283,12 +284,52 @@ describe("S-WIN2b B2: the scan lists every nested tool name, a file, a folder or
     await removeTestDir(d);
   });
 
+  // ---- S-FREE-3 A12: very large folders: the limits are 1,000,000 entries and 40 s; a refusal names the part of the folder that holds the most ----
+  it("S-FREE-3 A12 a: the scan limits are 1,000,000 entries and 40 seconds", () => {
+    expect(CODEX_SCAN_MAX_ENTRIES).toBe(1_000_000);
+    expect(CODEX_SCAN_MAX_MS).toBe(40_000);
+  });
+  itNoWin("S-FREE-3 A12 b: a scan that stops for count or time names the top-level folder with the most entries so far (control characters made visible)", async () => {
+    const d = tmpDir("largest");
+    for (let n = 0; n < 80; n++) put(path.join(d, "big", `s${n % 5}`, `f${n}.txt`));
+    for (let n = 0; n < 3; n++) put(path.join(d, "small", `f${n}.txt`));
+    for (let n = 0; n < 40; n++) put(path.join(d, "tab\tname", `f${n}.txt`));
+    const all = await scan(d);
+    expect(all.ok).toBe(true);
+    const e = await scan(d, { maxEntries: all.scan.entries - 1 }); // the last folder read goes over, and is counted
+    expect(e.ok).toBe(false); expect(e.kind).toBe("entries");
+    expect(e.largest).toEqual({ name: "big", count: 85 }); // 5 sub-folders and 80 files
+    let t = 0;
+    const tm = await scan(d, { now: () => (t += 10_000), maxMs: 35_000 }); // the fourth look at the clock is over the limit
+    expect(tm.ok).toBe(false); expect(tm.kind).toBe("time");
+    expect(tm.largest?.name).toBeTruthy();
+    // only the tab folder is left: its name is shown with the tab written out
+    fs.rmSync(path.join(d, "big"), { recursive: true }); fs.rmSync(path.join(d, "small"), { recursive: true });
+    const only = await scan(d, { maxEntries: 20 });
+    expect(only.largest).toEqual({ name: "tab\\tname", count: 40 });
+    await removeTestDir(d);
+  });
+  it("S-FREE-3 A12 c: the sentence keeps its words and adds the largest part (rounded to the thousand above 1,000)", () => {
+    expect(codexTooManyMsg()).toBe(CODEX_SCAN_TOO_MANY_MSG);
+    expect(codexTooManyMsg({ name: "node_modules", count: 412_345 })).toBe(`${CODEX_SCAN_TOO_MANY_MSG} The largest part is node_modules (about 412,000 files).`);
+    expect(codexTooManyMsg({ name: "x", count: 57 })).toBe(`${CODEX_SCAN_TOO_MANY_MSG} The largest part is x (57 files).`);
+  });
+  itNoWin("S-FREE-3 A12 d: the guard's refusal before a turn carries the largest part", async () => {
+    const d = tmpDir("a12g"); const folder = path.join(d, "p");
+    for (let n = 0; n < 30; n++) put(path.join(folder, "huge", `f${n}.txt`));
+    put(path.join(folder, "tiny", "f.txt"));
+    const g = createCodexFolderGuard({ platform: "linux", quarantineRoot: path.join(d, "q"), log: () => {}, scan: { maxEntries: 20 }, profileFor: () => ({ name: "gilb_codex_code_0badc0de", args: [] }) });
+    const r = await g.before(folder, { denied: [] });
+    expect(r).toEqual({ ok: false, error: `${CODEX_SCAN_TOO_MANY_MSG} The largest part is huge (30 files).` });
+    await removeTestDir(d);
+  });
+
   itNoWin("an entry limit and a time limit refuse the scan; so do more nested names than the cap", async () => {
     const d = tmpDir("caps");
     for (let n = 0; n < 30; n++) put(path.join(d, `d${n}`, "f.txt"));
-    expect(await scan(d, { maxEntries: 20 })).toEqual({ ok: false, kind: "entries" });
+    expect(await scan(d, { maxEntries: 20 })).toMatchObject({ ok: false, kind: "entries" }); // S-FREE-3 A12: may also carry `largest`
     let t = 0;
-    expect(await scan(d, { now: () => (t += 10_000), maxMs: 15_000 })).toEqual({ ok: false, kind: "time" });
+    expect(await scan(d, { now: () => (t += 10_000), maxMs: 15_000 })).toMatchObject({ ok: false, kind: "time" });
     expect((await scan(d)).ok).toBe(true);
     const e = tmpDir("many");
     for (let n = 0; n < codexMaxExact("linux") + 1; n++) fs.mkdirSync(path.join(e, `d${n}`, ".claude"), { recursive: true });
@@ -530,7 +571,7 @@ describe("S-FREE-3 A9: a blocked folder whose re-check passes goes on, with a no
       small.block(folder, "time");
       const bad = await small.before(folder, base);
       expect(bad.ok).toBe(false);
-      expect(bad.error.split("\n\n")[0]).toBe(CODEX_SCAN_TOO_MANY_MSG);
+      expect(bad.error.split("\n\n")[0].startsWith(CODEX_SCAN_TOO_MANY_MSG)).toBe(true); // S-FREE-3 A12: the largest part may follow
       expect(small.blocked(folder)).toBe(true);
       await removeTestDir(d);
     });

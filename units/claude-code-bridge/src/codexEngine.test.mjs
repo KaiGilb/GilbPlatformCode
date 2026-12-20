@@ -4382,7 +4382,7 @@ describe("S-FREE-2 code-turn environment names", () => {
     expect(CODEX_CODE_SENTENCE).not.toContain("TMPDIR");
   });
   it("A4: the cache folders are counted by the before-turn scan (one entry per file or folder, as the npm cache always was), add no nested tool name and no shared name, and the scan stays ok", async () => {
-    // MEASURED, not assumed: scanCodexFolder walks .npm-cache like any folder (the saves' walk prunes it, WRITE_PRUNE). So a cache adds entries and time to the scan, up to CODEX_SCAN_MAX_ENTRIES (500000) and CODEX_SCAN_MAX_MS (20 s).
+    // MEASURED, not assumed: scanCodexFolder walks .npm-cache like any folder (the saves' walk prunes it, WRITE_PRUNE). So a cache adds entries and time to the scan, up to CODEX_SCAN_MAX_ENTRIES (1,000,000) and CODEX_SCAN_MAX_MS (40 s).
     const d = fs.mkdtempSync(path.join(os.tmpdir(), "free2-scan-"));
     try {
       fs.mkdirSync(path.join(d, "src"));

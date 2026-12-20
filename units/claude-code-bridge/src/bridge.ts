@@ -730,7 +730,7 @@ export function codexCodeChildEnv(env: NodeJS.ProcessEnv, platform: string | und
 /**
  * S-FREE-2 (A4): the folder under `<folder>/.npm-cache` each tool other than npm keeps its cache in. Without this a tool writes to the person's home folder, which the sandbox refuses
  * ("mkdir: <home>/Library: Operation not permitted"), so the first install stopped. `.npm-cache` is in the default .gitignore and skipped by the saves; the before-turn scan walks it (a nested tool name inside it is still found) and it counts toward the scan's entry limit. One subfolder per tool.
- * MEASURED: 100,000 cache files add about 450 ms to the scan, and the cap is CODEX_SCAN_MAX_ENTRIES = 500,000 entries (20 s), so a big cargo or pnpm cache could make a turn refuse with "too many files".
+ * MEASURED: 100,000 cache files add about 450 ms to the scan, and the cap is CODEX_SCAN_MAX_ENTRIES = 1,000,000 entries (40 s), so a big cargo or pnpm cache could make a turn refuse with "too many files".
  * Names, each from the tool's own documentation (the links are in the S-FREE-2 report): pip PIP_CACHE_DIR, corepack COREPACK_HOME, yarn (classic) YARN_CACHE_FOLDER, pnpm pnpm_config_store_dir and pnpm_config_cache_dir (pnpm 11 ignored npm_config_store_dir, and npm warns about it as an unknown config),
  * bun BUN_INSTALL_CACHE_DIR, go GOCACHE and GOMODCACHE, deno DENO_DIR, cargo CARGO_HOME (measured: a rustup cargo still runs with it, the toolchain is found through RUSTUP_HOME, which stays the default ~/.rustup; the person's ~/.cargo/config.toml is not read by it).
  * A setting the project itself keeps (a .yarnrc.yml cacheFolder, a .npmrc store-dir, go env -w) is read by the tool and, for most of them, wins over the environment name, so such a project is not broken.
@@ -3948,13 +3948,14 @@ class WalkLimit extends Error {
  * More than `maxEntries` entries seen, or no time left (`timeLeft() <= 0`), throws {@link WalkLimit}. `strict` (S-WIN2c, the Codex scans): a folder that cannot be read throws {@link WalkUnreadable} instead of counting as empty (the git save keeps the old way). Yields to the event loop between folders (readdir is async).
  * @returns The number of entries seen.
  */
-async function walkWorkTree(folder: string, maxEntries: number, timeLeft: () => number, visit: (rel: string, entries: DirNames) => string[] | Promise<string[]>, strict = false): Promise<number> {
+async function walkWorkTree(folder: string, maxEntries: number, timeLeft: () => number, visit: (rel: string, entries: DirNames) => string[] | Promise<string[]>, strict = false, onRead?: (rel: string, count: number) => void): Promise<number> {
   const stack = [""];
   let seen = 0;
   while (stack.length > 0) {
     const rel = stack.pop()!;
     const entries = strict ? await readWorkDirStrict(folder, rel) : await readWorkDir(folder, rel);
     seen += entries.length;
+    onRead?.(rel, entries.length); // S-FREE-3 A12: before the limits, so the folder that went over is counted too
     if (seen > maxEntries) throw new WalkLimit("entries");
     if (timeLeft() <= 0) throw new WalkLimit("time");
     for (const name of await visit(rel, entries)) stack.push(rel === "" ? name : `${rel}/${name}`);
@@ -3981,10 +3982,11 @@ export const CODEX_TOP_MCP_CONTENT = "{\"mcpServers\":{}}\n";
 /**
  * Entries one scan may look at. S-WIN2a row 8 measured the walk with an lstat per file at 245 to 387 ms for 20 031 files on Windows (12 to 19 microseconds a file) and 55 to 87 ms on Linux:
  * 500 000 entries are about 6 to 10 s on Windows and 2 s on Linux.
+ * S-FREE-3 A12: raised to 1 000 000. MEASURED 2026-12-20 on a Mac: the scan of a made-up tree of 1 000 000 empty files in 1 000 folders took 8.4 s and 10.5 s (two runs, another program busy on the same machine), so 1 000 000 entries stay well inside the 40 s below. NOT measured on Windows or Linux (the Windows estimate above puts 1 000 000 entries at 12 to 20 s).
  */
-export const CODEX_SCAN_MAX_ENTRIES = 500_000;
+export const CODEX_SCAN_MAX_ENTRIES = 1_000_000;
 /** The time one scan may take (ms): twice the Windows estimate for a folder at the entry limit, so a folder that is allowed in still passes on a machine twice as slow as the CI runner. More is refused, not waited for. */
-export const CODEX_SCAN_MAX_MS = 20_000;
+export const CODEX_SCAN_MAX_MS = 40_000; // S-FREE-3 A12: was 20 000, raised with the entry limit
 /**
  * The most exact `read` entries (nested tool names and hard-linked shared files together) one code turn carries, per system. S-WIN2c measured Codex 0.174.0 and 0.177.1 with the entries in the thread config
  * (thread/start time; the bridge gives thread/start 20 s). Windows: 100 entries 2.2 to 3.5 s, 200 entries 3.9 to 6.4 s, 300 entries 5.9 to 10 s, 500 entries 11 to 20 s (2000 and 5000 timed out), so 200 leaves
@@ -4026,7 +4028,7 @@ export interface CodexFolderScan {
 }
 export type CodexScanOutcome =
   | { ok: true; scan: CodexFolderScan }
-  | { ok: false; kind: "entries" | "time" | "count" | "odd" | "hardlink" | "unreadable"; rel?: string };
+  | { ok: false; kind: "entries" | "time" | "count" | "odd" | "hardlink" | "unreadable"; rel?: string; /** S-FREE-3 A12, kinds "entries" and "time": the top-level subfolder that held the most entries seen so far (name made visible). */ largest?: { name: string; count: number } };
 export interface CodexScanIn {
   folder: string;
   platform: string;
@@ -4065,6 +4067,8 @@ export async function scanCodexFolder(i: CodexScanIn): Promise<CodexScanOutcome>
     return Buffer.from(s, "utf8").equals(b) ? s : null;
   };
   let entries = 0;
+  const perTop = new Map<string, number>(); // S-FREE-3 A12: entries seen so far under each top-level subfolder
+  let seenAll = 0;
   try {
     entries = await walkWorkTree(i.folder, i.maxEntries ?? CODEX_SCAN_MAX_ENTRIES, () => deadline - clock(), (rel, list) => {
       const inside = rel !== "" && rel.split("/").some((seg) => codexToolName(Buffer.from(seg, "latin1").toString("utf8"), i.platform) !== null);
@@ -4099,10 +4103,16 @@ export async function scanCodexFolder(i: CodexScanIn): Promise<CodexScanOutcome>
         }
       }
       return enter;
-    }, true);
+    }, true, (rel, n) => { seenAll += n; if (rel !== "") { const top = rel.split("/")[0]!; perTop.set(top, (perTop.get(top) ?? 0) + n); } });
   } catch (e) {
     if (e instanceof HardlinkFound) return { ok: false, kind: "hardlink", rel: hitRel };
-    if (e instanceof WalkLimit) return { ok: false, kind: e.why };
+    if (e instanceof WalkLimit) {
+      let big: { key: string; count: number } | null = null;
+      for (const [key, count] of perTop) if (big === null || count > big.count) big = { key, count };
+      // Named only when it holds at least a tenth of what was seen: a folder of loose top-level files is not "a part".
+      const shown = big === null || big.count * 10 < seenAll ? null : text(big.key);
+      return { ok: false, kind: e.why, ...(big !== null && shown !== null ? { largest: { name: codexVisible(shown), count: big.count } } : {}) };
+    }
     if (e instanceof WalkUnreadable) return { ok: false, kind: "unreadable", rel: text(e.rel) ?? e.rel };
     throw e;
   }
@@ -10003,6 +10013,13 @@ export function parseWhoamiGroups(text: unknown): "admin" | "standard" | "unknow
 /** S-WIN2b C: a regular file in the folder has a second name that is a protected file (a hard link): on Windows it also unlocks the original, on every system the link reads. */
 export const CODEX_HARDLINK_MSG = "A file in this folder is a second name for a protected file outside it, so this turn was not started. Remove that file or pick another folder.";
 /** S-WIN2b B2: the scan of the folder (nested tool names, hard links) went over its entry limit, its time limit, or found more tool names than a profile carries. */
+/** S-FREE-3 A12: the "too many files" sentence, with the part of the folder that holds the most when the scan knows it. The count is rounded to the thousand above 1,000. */
+export function codexTooManyMsg(largest?: { name: string; count: number }): string {
+  if (!largest) return CODEX_SCAN_TOO_MANY_MSG;
+  const rounded = largest.count >= 1000;
+  const n = rounded ? Math.round(largest.count / 1000) * 1000 : largest.count;
+  return `${CODEX_SCAN_TOO_MANY_MSG} The largest part is ${largest.name} (${rounded ? "about " : ""}${n.toLocaleString("en-US")} ${n === 1 ? "file" : "files"}).`;
+}
 export const CODEX_SCAN_TOO_MANY_MSG = "This folder has too many files for the bridge to check its tool files, so this turn was not started. Pick a smaller folder.";
 /** S-WIN2b B2: a nested tool name sits in a folder whose name the profile cannot hold (a glob character, a quote, or bytes that are not text). */
 export const CODEX_NESTED_ODD_MSG = "A folder inside this one has a name with one of [ ] { } * ? \\ \" or an invisible character such as a tab in it (or one that is not text) next to a tool file, so this turn was not started. Rename that folder or use Claude Code.";
@@ -11816,7 +11833,7 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
         if (r.kind === "odd") return { ok: false, error: withNotes(CODEX_NESTED_ODD_MSG) };
         if (r.kind === "unreadable") return { ok: false, error: withNotes(codexUnreadableMsg(r.rel ?? "")) };
         d.log(`codex: the scan of the folder before a code turn stopped (${r.kind})`);
-        return { ok: false, error: withNotes(CODEX_SCAN_TOO_MANY_MSG) };
+        return { ok: false, error: withNotes(r.kind === "entries" || r.kind === "time" ? codexTooManyMsg(r.largest) : CODEX_SCAN_TOO_MANY_MSG) };
       }
       unionPending();
       if (blockedMap().has(key)) {
