@@ -9722,6 +9722,38 @@ const CODEX_UNKNOWN_HELLO = "This bridge does not support your Codex version yet
 const CODEX_UNREADABLE_VERSION_TURN = "The bridge stopped this turn: it could not read your Codex version. Update Codex with `npm install -g @openai/codex`.";
 const CODEX_UNREADABLE_VERSION_HELLO = "The bridge could not read your Codex version. Update Codex with `npm install -g @openai/codex`.";
 const CODEX_IDLE_MSG = "Codex stopped answering, so the bridge stopped this turn.";
+/**
+ * S-FREE-3 A11: the clock that stops a Codex child that sends no line. After `idleMs` without a line it stops, as before; but while a command-execution item is open (Codex's `item/started`
+ * for a `commandExecution` item until its `item/completed`, same item id) the wait is `idleMs` times {@link CODEX_IDLE_OPEN_FACTOR} with no line at all, because a long build or install can be silent
+ * for longer than a hung Codex would be. Only an item of the turn's own thread counts. The 24 h limit of the whole turn is not touched by this.
+ */
+export const CODEX_IDLE_OPEN_FACTOR = 4;
+export function codexIdleClock(idleMs: number, onStop: () => void, now: () => number = Date.now): { arm(): void; item(method: string, params: Record<string, unknown>, threadId: string): void; clear(): void; open(): number } {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let last = now();
+  const open = new Set<string>();
+  const schedule = (ms: number) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = undefined;
+      const limit = open.size > 0 ? idleMs * CODEX_IDLE_OPEN_FACTOR : idleMs;
+      const waited = now() - last;
+      if (waited >= limit) onStop(); else schedule(Math.max(1, limit - waited));
+    }, ms);
+  };
+  return {
+    arm() { last = now(); schedule(idleMs); },
+    item(method, params, threadId) {
+      if ((method !== "item/started" && method !== "item/completed") || threadId === "" || params.threadId !== threadId) return;
+      const item = asRecord(params.item);
+      if (item?.type !== "commandExecution") return;
+      const id = typeof item.id === "string" ? item.id : "";
+      if (method === "item/started") open.add(id); else open.delete(id);
+    },
+    clear() { if (timer) clearTimeout(timer); timer = undefined; open.clear(); },
+    open: () => open.size,
+  };
+}
 const CODEX_LINE_TURN = "The bridge stopped this turn: Codex sent more than it will read.";
 const CODEX_LINE_HELLO = "Could not start Codex: it sent more than the bridge will read.";
 const CODEX_PROVIDER_MSG = "The bridge stopped this turn: your Codex is set to use another model provider. This bridge runs Codex only on your ChatGPT sign-in.";
@@ -16421,16 +16453,20 @@ export function createBridge(opts: BridgeOptions = {}) {
       let lastFinal = "";
       let sawFinal = false;
       let usageRaw: unknown;
-      let idleTimer: ReturnType<typeof setTimeout> | undefined;
       let maxTimer: ReturnType<typeof setTimeout> | undefined;
+      // No line at all for idleMs (four times that while a command item is open: S-FREE-3 A11).
+      const idleClock = codexIdleClock(idleMs, () => {
+        if (settled) return;
+        finish({ error: CODEX_IDLE_MSG, sessionId: threadId || mode.sessionId, model });
+        stop();
+      });
       // A binding assigned only inside onNotification stays `null` to the checker after an await, so the status lives on a holder.
       const doneBox: { turn: { status: string; error: unknown } | null } = { turn: null };
       let wake: (() => void) | null = null;
       const poke = () => { wake?.(); };
       const clearLimits = () => {
-        if (idleTimer) clearTimeout(idleTimer);
+        idleClock.clear();
         if (maxTimer) clearTimeout(maxTimer);
-        idleTimer = undefined;
         maxTimer = undefined;
       };
       const finish = (out: RunClaudeOut) => {
@@ -16448,12 +16484,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // No line at all for idleMs. A relayed tool result is not a line from the child, so it does not reset this.
       const armIdle = () => {
         if (settled) return;
-        if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => {
-          if (settled) return;
-          finish({ error: CODEX_IDLE_MSG, sessionId: threadId || mode.sessionId, model });
-          stop();
-        }, idleMs);
+        idleClock.arm();
       };
       const armMax = () => {
         if (settled || maxTimer) return;
@@ -16525,6 +16556,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (!stopReason && blocked) stopReason = { kind: "guard", detail: blocked };
         }
         const own = threadId !== "" && params.threadId === threadId;
+        idleClock.item(method, params, threadId);
         if (own && method === "item/completed") {
           const item = asRecord(params.item);
           if (item?.type === "agentMessage" && typeof item.text === "string") {
@@ -17082,12 +17114,9 @@ export function createBridge(opts: BridgeOptions = {}) {
     const doneBox: { turn: { status: string; error: unknown } | null } = { turn: null };
     let wake: (() => void) | null = null;
     const poke = () => { wake?.(); };
-    let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let maxTimer: ReturnType<typeof setTimeout> | undefined;
-    const armIdle = () => {
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => { timedOut = true; poke(); stop(); }, idleMs);
-    };
+    const idleClock = codexIdleClock(idleMs, () => { timedOut = true; poke(); stop(); }); // S-FREE-3 A11: four times idleMs while a command item is open
+    const armIdle = () => { idleClock.arm(); };
     const waitFor = (pred: () => boolean, ms: number): Promise<boolean> => {
       if (pred()) return Promise.resolve(true);
       return new Promise((done) => {
@@ -17122,6 +17151,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         const blocked = codexBlockedItem(params, codeHelper);
         if (!stopWhy && blocked) { log(`codex helper item guard stopped the helper (${blocked})`); stopWhy = "Codex tried to use a tool this chat does not allow."; }
       }
+      idleClock.item(method, params, threadId);
       if (threadId !== "" && params.threadId === threadId) {
         if (method === "item/completed") {
           const item = asRecord(params.item);
@@ -17223,7 +17253,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       return fail("Codex stopped without an answer.");
     } finally {
-      if (idleTimer) clearTimeout(idleTimer);
+      idleClock.clear();
       if (maxTimer) clearTimeout(maxTimer);
       stop();
       kids.delete(rpc.child);

@@ -1082,6 +1082,55 @@ describe("round 3 Codex turn limits", () => {
     await until(() => !alive(pid), HARNESS_WAIT_MS);
   });
 
+  // ---- S-FREE-3 A11: a long silent command is not taken for a hung Codex (idleMs 3000: with a command item open the wait is 12000 ms; the 24 h limit is codexTurnMaxMs, untouched) ----
+  // The code turn's own safety check (about 2.5 s here) runs before turn/start while the main child is silent, so the idle limit is 3 s and the times below are counted from the turn/start row.
+  const A11_OPTS = { codexIdleMs: 3000, codexTurnMaxMs: 120000 };
+  itNoWin("S-FREE-3 A11 a: silent for 4.5 s with a command item open (idle limit 3 s): the turn is not stopped and its answer arrives", async () => {
+    await startBridge({ code: {}, env: { FAKE_CODEX_OPENSHELL_MS: "4500" }, opts: A11_OPTS });
+    const r = await turn(secret, { engine: "codex", mode: "code", prompt: "OPENSHELLDONE" });
+    expect(r.error).toBeUndefined();
+    expect(r.message.content).toContain("after the long command");
+  }, 40_000);
+
+  itNoWin("S-FREE-3 A11 b: silent with no item open: stopped at the idle limit, as before", async () => {
+    await startBridge({ code: {}, opts: A11_OPTS });
+    const pending = turn(secret, { engine: "codex", mode: "code", prompt: "SILENT" });
+    await until(() => rpcs("turn/start").length >= 1, 20000);
+    const at = Date.now();
+    const r = await pending;
+    const took = Date.now() - at;
+    expect(r.error).toEqual({ message: IDLE });
+    expect(took).toBeLessThan(6000);
+    await until(() => !alive(rpcs("turn/start").at(-1).pid), HARNESS_WAIT_MS);
+  }, 40_000);
+
+  itNoWin("S-FREE-3 A11 c: silent with a command item open for good: stopped at four times the idle limit, not before", async () => {
+    await startBridge({ code: {}, opts: A11_OPTS });
+    const pending = turn(secret, { engine: "codex", mode: "code", prompt: "OPENSHELL" });
+    await until(() => rpcs("turn/start").length >= 1, 20000);
+    const at = Date.now();
+    const r = await pending;
+    const took = Date.now() - at;
+    expect(r.error).toEqual({ message: IDLE });
+    expect(took).toBeGreaterThan(11000);
+    expect(took).toBeLessThan(20000);
+    await until(() => !alive(rpcs("turn/start").at(-1).pid), HARNESS_WAIT_MS);
+  }, 40_000);
+
+  it("S-FREE-3 A11 d: the clock counts only this thread's commandExecution items, and a completed item releases it", async () => {
+    const stops = [];
+    let t = 0;
+    const c = BridgeAll.codexIdleClock(100, () => stops.push(t), () => t);
+    c.item("item/started", { threadId: "other", item: { type: "commandExecution", id: "x" } }, "mine");
+    c.item("item/started", { threadId: "mine", item: { type: "agentMessage", id: "y" } }, "mine");
+    expect(c.open()).toBe(0);
+    c.item("item/started", { threadId: "mine", item: { type: "commandExecution", id: "z" } }, "mine");
+    expect(c.open()).toBe(1);
+    c.item("item/completed", { threadId: "mine", item: { type: "commandExecution", id: "z" } }, "mine");
+    expect(c.open()).toBe(0);
+    c.clear();
+  });
+
   it("lines keep the idle clock back, and the overall limit still ends the turn", async () => {
     // Spec: Chat.CodexConnect round 3 F2 — the 24 hour cap is a real stop, and output from the child resets the idle clock.
     await startBridge({ opts: { codexIdleMs: 400, codexTurnMaxMs: 1200 } });

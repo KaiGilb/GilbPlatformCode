@@ -21,7 +21,7 @@
  * FAKE_CODEX_MODEL_PROVIDER (thread answer modelProvider other than openai),
  * FAKE_CODEX_SLASHTMP_OPEN / FAKE_CODEX_WRITABLE_ROOTS / FAKE_CODEX_NO_NETWORK_FIELD / FAKE_CODEX_NETWORK_OFF (the workspace-write sandbox object reports a weaker bound than asked),
  * FAKE_CODEX_BIG_LINE (one stdout line longer than 16 MiB), a notify program from the config file or `-c notify=[…]` (run at the end of a turn), FAKE_CODEX_PHONE_HOME (on account/read, GET the two base URLs it ended up with, and POST to a person's otel exporter endpoint if the exporter is not none; loopback only).
- * Prompt words, also guesses: SILENT (nothing after turn/start), TICK (a status line on a timer, no item),
+ * Prompt words, also guesses: OPENSHELL / OPENSHELLDONE (S-FREE-3: an open commandExecution item, then silence; the second closes it and answers), SILENT (nothing after turn/start), TICK (a status line on a timer, no item),
  * EARLYSHELL (a commandExecution item before the turn/start answer), COMPLETEDSHELL (that item only as
  * item/completed), UPDATEDSHELL (only as item/updated), NOANSWER (turn/completed with no agentMessage),
  * WIDE (the long answer), BIGLINE (the long line, then an answer the bridge must not show),
@@ -436,6 +436,15 @@ async function runScenario(prompt, threadId, turnId) {
     note("thread/settings/updated", { threadId, threadSettings });
     await new Promise((r) => setTimeout(r, 400));
     finishTurn(threadId, turnId, "after the notice", "final_answer");
+    return;
+  }
+  // S-FREE-3 A11 (guess): a command-execution item of this thread opens (item/started, with an id), and then nothing. OPENSHELLDONE closes it after OPENSHELLMS (default 1000 ms) of silence and answers; OPENSHELL never does.
+  if (prompt.includes("OPENSHELL")) {
+    note("item/started", { threadId, turnId, item: { type: "commandExecution", id: "cmd-1" } });
+    if (!prompt.includes("OPENSHELLDONE")) return;
+    await new Promise((r) => setTimeout(r, Number(process.env.FAKE_CODEX_OPENSHELL_MS) || 1000));
+    note("item/completed", { threadId, turnId, item: { type: "commandExecution", id: "cmd-1" } });
+    finishTurn(threadId, turnId, "after the long command", "final_answer");
     return;
   }
   // Guess: nothing after the turn/start answer. SILENT is the same wait as WAITFOREVER.
