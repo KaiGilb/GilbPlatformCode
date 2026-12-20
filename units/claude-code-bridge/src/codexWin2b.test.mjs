@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import {
   BRIDGE_BUILD,
   CODEX_AFTER_FAILED_MSG,
-  CODEX_CHECK_PENDING_MSG,
+  CODEX_CHECK_AGAIN_NOTE,
   CODEX_GUARD_BROKEN_MSG,
   CODEX_DENIED_WALK_MAX_ENTRIES,
   CODEX_HARDLINK_MSG,
@@ -82,6 +82,8 @@ const WIN = process.platform === "win32";
 // in "All the other test files" it is skipped. Off CI on Windows (a developer run) it always runs.
 const L4_RUNS = WIN && (!process.env.CI || process.env.GILB_L4_ALONE === "1");
 /** The stand-in and the host's posix folders: these tests run on Apple and Linux (a Windows host's own behaviour is the probe run's). */
+// S-FREE-3 A9: a block whose re-check passes in full no longer refuses the turn: before() says ok and the guard carries the note once.
+const ranWithNote = (r) => { expect(r.ok, JSON.stringify(r).slice(0, 200)).toBe(true); expect(r.guard.notes).toContain(CODEX_CHECK_AGAIN_NOTE); };
 const itNoWin = WIN ? it.skip : it;
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 const real = (p) => fs.realpathSync.native(p);
@@ -482,7 +484,7 @@ describe("S-WIN2b B3: new nested tool names are moved out after the turn", () =>
     await removeTestDir(d);
   });
 
-  itNoWin("the folder guard: a post-turn scan that cannot finish marks the folder, the next turn there is refused once (and the scan runs again), then the one after goes; the mark survives a new guard (a restart)", async () => {
+  itNoWin("the folder guard: a post-turn scan that cannot finish marks the folder, the next turn there goes on with a note (and the scan runs again), then the one after goes; the mark survives a new guard (a restart)", async () => {
     const d = tmpDir("g1"); const folder = path.join(d, "p"); const root = path.join(d, "q");
     for (let n = 0; n < 6; n++) put(path.join(folder, `d${n}`, "f.txt"));
     const log = [];
@@ -500,11 +502,39 @@ describe("S-WIN2b B3: new nested tool names are moved out after the turn", () =>
     g = mk({ maxEntries: 1000 }); // a restart: a new guard reads the mark from the file
     expect(g.blocked(folder)).toBe(true);
     const again = await g.before(folder, base);
-    expect(again).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    ranWithNote(again);
     expect(g.blocked(folder)).toBe(false);
     expect((await g.before(folder, base)).ok).toBe(true);
     await removeTestDir(d);
   });
+});
+
+// ---- S-FREE-3 A9: a check after the last turn that could not finish no longer refuses the next turn when the check before it passes in full ----
+describe("S-FREE-3 A9: a blocked folder whose re-check passes goes on, with a note", () => {
+  for (const platform of ["linux", "win32"]) {
+    itNoWin(`${platform}: the re-check passes: the turn goes on with the note once; the re-check fails: refused as before and the block stays`, async () => {
+      const d = tmpDir(`a9-${platform}`); const folder = path.join(d, "p"); put(path.join(folder, "a.txt"));
+      const mk = (scan) => createCodexFolderGuard({ platform, quarantineRoot: path.join(d, "q"), log: () => {}, scan, profileFor: () => ({ name: "gilb_codex_code_0badc0de", args: [] }) });
+      const base = { denied: [] };
+      const g = mk();
+      g.block(folder, "time");
+      const first = await g.before(folder, base);
+      ranWithNote(first);
+      expect(g.blocked(folder)).toBe(false);
+      const second = await g.before(folder, base);
+      expect(second.ok).toBe(true);
+      expect(second.guard.notes).not.toContain(CODEX_CHECK_AGAIN_NOTE);
+      // the re-check cannot finish (too many entries): the refusal is the scan's, the block stays, no note
+      for (let n = 0; n < 10; n++) put(path.join(folder, `d${n}`, "f.txt"));
+      const small = mk({ maxEntries: 5 });
+      small.block(folder, "time");
+      const bad = await small.before(folder, base);
+      expect(bad.ok).toBe(false);
+      expect(bad.error.split("\n\n")[0]).toBe(CODEX_SCAN_TOO_MANY_MSG);
+      expect(small.blocked(folder)).toBe(true);
+      await removeTestDir(d);
+    });
+  }
 });
 
 describe("S-REBUILD-2: the folder guard on darwin does what it does on linux", () => {
@@ -655,7 +685,7 @@ describe("S-WIN2c 2: a folder the walk cannot read is not an empty folder", () =
       expect(g.blocked(folder)).toBe(true);
       expect((await g.before(folder, base))).toEqual({ ok: false, error: codexUnreadableMsg("sub") }); // still unreadable: refused, naming the path
       fs.chmodSync(path.join(folder, "sub"), 0o755);
-      expect((await g.before(folder, base))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG }); // readable again: refused once, the mark cleared
+      ranWithNote((await g.before(folder, base))); // readable again: goes on with a note, the mark cleared
       expect((await g.before(folder, base)).ok).toBe(true);
     } finally { try { fs.chmodSync(path.join(folder, "sub"), 0o755); } catch { /* */ } }
     await removeTestDir(d);
@@ -820,7 +850,7 @@ describe("S-WIN2b: a Codex code turn on linux (the stand-in)", () => {
     expect(turnBoots().length).toBe(before);
   });
 
-  itNoWin("the walk after the turn cannot finish: the answer says so, the next turn is refused once, the one after runs", async () => {
+  itNoWin("the walk after the turn cannot finish: the answer says so, the next turn goes on with a note, the one after runs", async () => {
     const script = `import fs from "node:fs"; import path from "node:path"; const f = process.argv[2]; for (let n = 0; n < 60; n++) fs.writeFileSync(path.join(f, "gen" + n + ".txt"), "x");`;
     await startBridge({ script, scan: { maxEntries: 40 }, prepare: (d, f) => { for (let n = 0; n < 5; n++) put(path.join(f, `d${n}`, "x.txt")); } });
     const first = await code();
@@ -830,9 +860,14 @@ describe("S-WIN2b: a Codex code turn on linux (the stand-in)", () => {
     expect(second.error?.message, JSON.stringify(second).slice(0, 300)).toBe(CODEX_SCAN_TOO_MANY_MSG); // 65 entries now: over the limit again, so it cannot even start
     for (const n of fs.readdirSync(codeFolder)) fs.rmSync(path.join(codeFolder, n), { recursive: true });
     const third = await code();
-    expect(third.error.message).toBe(CODEX_CHECK_PENDING_MSG); // the mark: refused once although the scan passes
+    expect(third.error).toBeUndefined(); // S-FREE-3 A9: the mark: the scan passed in full, so the turn goes on, with the note
+    expect(third.message.content).toContain(CODEX_CHECK_AGAIN_NOTE);
+    // the same script made its 60 files again, so the walk after the third turn could not finish either: the folder is blocked again, and after it is emptied the fourth goes on with the note again
+    expect(third.message.content).toContain("could not finish checking this folder for new tool files after the turn");
+    for (const n of fs.readdirSync(codeFolder)) fs.rmSync(path.join(codeFolder, n), { recursive: true });
     const fourth = await code();
     expect(fourth.error).toBeUndefined();
+    expect(fourth.message.content).toContain(CODEX_CHECK_AGAIN_NOTE);
   });
 });
 
@@ -1251,13 +1286,13 @@ describe("S-WIN2c 4: leftovers of a turn", () => {
     const other = createCodexLeftoverSettler({ platform: "linux", running: () => 1, block: () => {}, end: async () => E("skipped"), endAlive: async () => E("ended") });
     expect(await other.settle("/x", 1)).toEqual([]); expect(other.pending()).toBe(0);
   });
-  itNoWin("4a: guard.block marks the folder like a walk that could not finish: the next turn there is refused once, then runs", async () => {
+  itNoWin("4a: guard.block marks the folder like a walk that could not finish: the next turn there goes on with a note, then runs", async () => {
     const d = tmpDir("blk"); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt"));
     const g = createCodexFolderGuard({ platform: "linux", quarantineRoot: path.join(d, "q"), log: () => {}, profileFor: (f, n, sh) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")], nestedTools: n, sharedFiles: sh }) });
     const base = codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: "linux", codexHome: [path.join(d, "h", ".codex")] });
     g.block(folder, "leftovers");
     expect(g.blocked(folder)).toBe(true);
-    expect(await g.before(folder, base)).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    ranWithNote(await g.before(folder, base));
     expect((await g.before(folder, base)).ok).toBe(true);
     expect(CODEX_LEFTOVERS_MSG).toBe("The bridge could not make sure that nothing the turn started is still running, so it cannot trust its check of this folder. The next Codex code turn here will not start until the folder is checked again.");
     await removeTestDir(d);
@@ -1344,7 +1379,7 @@ describe("S-WIN2d-1 B: before() refuses a broken base", () => {
 
 describe("S-WIN2d-1 C: a walk after the turn that throws blocks the folder", () => {
   // The walk after the turn throws (the clock of the scan raises once the turn has made its marker); the walk before it does not.
-  itNoWin("the answer carries the sentence, the folder is blocked, the next turn there is refused once", async () => {
+  itNoWin("the answer carries the sentence, the folder is blocked, the next turn there goes on with a note", async () => {
     let marker = "";
     const script = `import fs from "node:fs"; import path from "node:path"; fs.writeFileSync(path.join(process.argv[2], "..", "armed"), "1");`;
     await startBridge({ script, scan: { now: () => { if (marker && fs.existsSync(marker)) throw new Error("clock broke"); return Date.now(); } }, prepare: (d) => { marker = path.join(d, "armed"); } });
@@ -1354,9 +1389,14 @@ describe("S-WIN2d-1 C: a walk after the turn that throws blocks the folder", () 
     expect(lines.some((l) => l.includes("codex: the check after a code turn failed (clock broke)"))).toBe(true);
     fs.rmSync(marker);
     const r2 = await code();
-    expect(r2.error?.message ?? r2.error?.error ?? JSON.stringify(r2.error)).toContain(CODEX_CHECK_PENDING_MSG);
+    expect(r2.error).toBeUndefined(); // S-FREE-3 A9: re-checked in full, so it goes on, with the note
+    expect(r2.message.content).toContain(CODEX_CHECK_AGAIN_NOTE);
+    // the turn that went on made the marker again, so the walk after it threw again: the folder is blocked again and the next turn goes on with the note again
+    expect(r2.message.content).toContain(CODEX_AFTER_FAILED_MSG);
+    fs.rmSync(marker);
     const r3 = await code();
     expect(r3.error).toBeUndefined();
+    expect(r3.message.content).toContain(CODEX_CHECK_AGAIN_NOTE);
   });
   it("the sentence is exactly the brief's", () => {
     expect(CODEX_AFTER_FAILED_MSG).toBe("The bridge could not finish checking this folder for new tool files after the turn, so the next Codex code turn here will not start until the check can finish.");
@@ -1396,7 +1436,7 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
   const mkSt = (answer = "failed") => ({ answer, running: 0, calls: [] });
   const setup = (name) => { const d = tmpDir(name); const folder = path.join(d, "proj"); put(path.join(folder, "a.txt")); return { d, folder }; };
 
-  it("a: failed blocks the folder; the next before() with the ending still failing refuses with STILL and keeps the block; then 'ended' refuses once with PENDING; then it runs", async () => {
+  it("a: failed blocks the folder; the next before() with the ending still failing refuses with STILL and keeps the block; then 'ended' goes on with the note; then it runs", async () => {
     const { d, folder } = setup("w4a"); const st = mkSt("failed"); const { guard, settler } = rig(d, st);
     st.running = 0;
     expect(await settler.settle(folder, 1000)).toEqual([CODEX_LEFTOVERS_MSG]);
@@ -1406,7 +1446,7 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
     expect(guard.blocked(folder)).toBe(true);
     expect(st.calls.at(-1)).toEqual([1000, 0]);
     st.answer = "ended";
-    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    ranWithNote(bare(await guard.before(folder, baseOf(d, folder))));
     expect(guard.blocked(folder)).toBe(false);
     expect((await guard.before(folder, baseOf(d, folder))).ok).toBe(true);
     expect(CODEX_LEFTOVERS_STILL_MSG).toBe("Something an earlier Codex code turn in this folder started may still be running, and the bridge could not end it, so this turn was not started. Restart the computer, then send your message again.");
@@ -1439,7 +1479,7 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
     expect(bare(await r2.guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
     expect(st2.calls).toEqual([[1000, 0]]);
     st2.answer = "ended";
-    expect(bare(await r2.guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    ranWithNote(bare(await r2.guard.before(folder, baseOf(d, folder))));
     expect((await r2.guard.before(folder, baseOf(d, folder))).ok).toBe(true);
     expect(JSON.parse(fs.readFileSync(path.join(r2.root, "leftovers.json"), "utf8"))).toEqual({ since: null, alive: [], folders: [] });
     await removeTestDir(d);
@@ -1459,7 +1499,7 @@ describe("S-WIN2d-4: a failed leftover ending is tried again", () => {
     const { d, folder } = setup("w4e"); const st = mkSt("failed"); const { guard } = rig(d, st);
     for (const why of ["after-failed", "time"]) {
       guard.block(folder, why);
-      expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+      ranWithNote(bare(await guard.before(folder, baseOf(d, folder))));
       expect(st.calls).toEqual([]);
     }
     await removeTestDir(d);
@@ -1564,7 +1604,7 @@ describe("S-WIN2d-5: a retry ends only the processes that were left", () => {
     expect(await endCodexProcesses({ platform: "win32", pids: [A, B], run: async () => { throw new Error("denied"); } })).toEqual({ answer: "failed", alive: [A, B] });
   });
 
-  it("c: a failed settle with two survivors stores them; retry() ends exactly those two and never the time-based end; the folder stays refused while one is alive; ended, then PENDING once, then it runs", async () => {
+  it("c: a failed settle with two survivors stores them; retry() ends exactly those two and never the time-based end; the folder stays refused while one is alive; ended, then it goes on with the note once, then it runs", async () => {
     const { d, folder } = setup("w5c"); const st = mkSt(); const { guard, settler, root } = rig(d, st);
     expect(await settler.settle(folder, 1000)).toEqual([CODEX_LEFTOVERS_MSG]);
     expect(guard.blocked(folder)).toBe(true);
@@ -1579,7 +1619,7 @@ describe("S-WIN2d-5: a retry ends only the processes that were left", () => {
     expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8")).alive).toEqual([B]);
     expect(guard.blocked(folder)).toBe(true);
     st.gone.add(777);
-    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    ranWithNote(bare(await guard.before(folder, baseOf(d, folder))));
     expect(st.aliveCalls.at(-1)).toEqual([B]);
     expect(st.ends).toEqual([]);
     expect(guard.blocked(folder)).toBe(false);
@@ -1620,7 +1660,7 @@ describe("S-WIN2d-5: a retry ends only the processes that were left", () => {
     expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
     expect(JSON.parse(fs.readFileSync(path.join(root, "leftovers.json"), "utf8"))).toEqual({ since: null, alive: [A], folders: [folder] });
     st.ends.length = 0; st.gone.add(4242);
-    expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+    ranWithNote(bare(await guard.before(folder, baseOf(d, folder))));
     expect(st.ends).toEqual([]);
     await removeTestDir(d);
   });
@@ -2094,10 +2134,10 @@ describe("S-WIN2d-7b", () => {
         expect(c.st2.logs.join("\n")).not.toContain("4242"); // no pids in the log
       } finally { await removeTestDir(c.d); }
     });
-    it(`R3 (${name}): the same with only processes created after the block: refused once with PENDING, then the next ask runs`, async () => {
+    it(`R3 (${name}): the same with only processes created after the block: goes on with the note, then the next ask runs`, async () => {
       const c = await crashed(`r3-${name.replace(/\W/g, "x")}`, damage, (at) => ({ ok: true, alive: [{ pid: 2, created: ticksOf(at + 60_000) }] }));
       try {
-        expect(bare(await c.guard.before(c.folder, baseOf(c.d, c.folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+        ranWithNote(bare(await c.guard.before(c.folder, baseOf(c.d, c.folder))));
         expect(c.guard.blocked(c.folder)).toBe(false);
         expect((await c.guard.before(c.folder, baseOf(c.d, c.folder))).ok).toBe(true);
       } finally { await removeTestDir(c.d); }
@@ -2107,10 +2147,10 @@ describe("S-WIN2d-7b", () => {
   it("R2b: a process created at the block time plus 2 s is old; one created later is not", async () => {
     const edge = async (extra) => {
       const c = await crashed("r2b", damages.empty, (at) => ({ ok: true, alive: [{ pid: 1, created: ticksOf(at + extra) }] }));
-      try { return bare(await c.guard.before(c.folder, baseOf(c.d, c.folder))).error; } finally { await removeTestDir(c.d); }
+      try { const r = bare(await c.guard.before(c.folder, baseOf(c.d, c.folder))); return r.ok ? "went on" : r.error; } finally { await removeTestDir(c.d); }
     };
     expect(await edge(2000)).toBe(CODEX_LEFTOVERS_STILL_MSG);
-    expect(await edge(2001)).toBe(CODEX_CHECK_PENDING_MSG);
+    expect(await edge(2001)).toBe("went on");
   });
 
   it("R4: the list fails (or throws): STILL and the block stays", async () => {
@@ -2161,7 +2201,7 @@ describe("S-WIN2d-7b", () => {
     } finally { await removeTestDir(d); }
   });
 
-  it("R6b: a folder this run cleared from the record is not 'lost': a second folder blocked with it opens with PENDING and no list", async () => {
+  it("R6b: a folder this run cleared from the record is not 'lost': a second folder blocked with it opens with the note and no list", async () => {
     const { d, folder, root } = setup("r6b");
     const other = path.join(d, "proj2"); put(path.join(other, "b.txt"));
     try {
@@ -2171,8 +2211,8 @@ describe("S-WIN2d-7b", () => {
       await settler.settle(other, 1100);
       expect(guard.blocked(folder) && guard.blocked(other)).toBe(true);
       st.stillAlive = () => []; // the survivors are gone now
-      expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
-      expect(bare(await guard.before(other, baseOf(d, other)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+      ranWithNote(bare(await guard.before(folder, baseOf(d, folder))));
+      ranWithNote(bare(await guard.before(other, baseOf(d, other))));
       expect(st.listCalls).toBe(0);
       expect((await guard.before(other, baseOf(d, other))).ok).toBe(true);
     } finally { await removeTestDir(d); }
@@ -2189,7 +2229,7 @@ describe("S-WIN2d-7b", () => {
         expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_LEFTOVERS_STILL_MSG });
         expect(guard.blocked(folder)).toBe(true);
         st.list = async () => ({ ok: true, alive: [] });
-        expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+        ranWithNote(bare(await guard.before(folder, baseOf(d, folder))));
         expect((await guard.before(folder, baseOf(d, folder))).ok).toBe(true);
       } finally { await removeTestDir(d); }
     }
@@ -2203,9 +2243,9 @@ describe("S-WIN2d-7b", () => {
       expect(await settler.retry(folder)).toBe("none");
       expect(settler.pendingFolders()).toEqual({ folders: [], since: null });
       guard.block(folder, "leftovers");
-      expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+      ranWithNote(bare(await guard.before(folder, baseOf(d, folder))));
       guard.block(folder, "time");
-      expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+      ranWithNote(bare(await guard.before(folder, baseOf(d, folder))));
       expect(st.listCalls).toBe(0);
       expect(exists(path.join(root, "leftovers.json"))).toBe(false);
     } finally { await removeTestDir(d); }
@@ -2228,7 +2268,7 @@ describe("S-WIN2d-7b", () => {
       expect(guard.blocked(folder)).toBe(true);
       expect(st.endCalls).toBe(0); // Z's survivor was not touched by X's ask
       st.list = async () => ({ ok: true, alive: [{ pid: 2, created: ticksOf(at + 60_000) }] });
-      expect(bare(await guard.before(folder, baseOf(d, folder)))).toEqual({ ok: false, error: CODEX_CHECK_PENDING_MSG });
+      ranWithNote(bare(await guard.before(folder, baseOf(d, folder))));
       expect(st.endCalls).toBe(0);
       expect(settler.pending()).toBe(1); // Z is still in the record
     } finally { await removeTestDir(d); }

@@ -18109,7 +18109,8 @@ export const CODEX_SHARED_FILES_MSG = "This folder has more files that are also 
 export function codexUnreadableMsg(rel) {
     return `The bridge could not look inside ${rel === "" ? "this folder" : `the folder ${JSON.stringify(rel)} in it`}, so this turn was not started. Make it readable or pick another folder.`;
 }
-export const CODEX_CHECK_PENDING_MSG = "The bridge could not finish checking this folder for new tool files after the last Codex code turn, so this turn was not started. It has checked the folder again now; send your message again.";
+/** S-FREE-3 A9: the note when a turn goes on after the folder was checked again because the check after the last turn could not finish (it used to refuse that turn once). Only the person sees it. */
+export const CODEX_CHECK_AGAIN_NOTE = "The bridge checked this folder again before this turn, because the check after the last turn could not finish.";
 /** A name or command with each control character (0x00-0x1f, 0x7f) written out, so a tab or a newline can be seen (the same marks as the folder-name sentences). */
 export function codexVisible(p) { return p.replace(/[\x00-\x1f\x7f]/g, (c) => (c === "\t" ? "\\t" : c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`)); }
 /** S-FREE-3 A5: the command (and its folder) of an approval ask, cut to 120 characters each, control characters made visible. "" when the ask names neither. */
@@ -20093,10 +20094,10 @@ export function createCodexFolderGuard(d) {
                     if (again === "lost" && (await lostKeepsBlock(reason)))
                         return { ok: false, error: withNotes(CODEX_LEFTOVERS_STILL_MSG) };
                 }
-                // The check after the last turn here did not finish; this scan did. The turn is refused once, so the person knows; the next one runs.
+                // The check after the last turn here did not finish; this scan did, in full (the same ok as above). S-FREE-3 A9: the turn goes on and the person is told in a note (it used to be refused once).
                 blockedMap().delete(key);
                 blockedSave();
-                return { ok: false, error: withNotes(CODEX_CHECK_PENDING_MSG) };
+                notes.push(CODEX_CHECK_AGAIN_NOTE);
             }
             // S-WIN2c: the files that are also stored outside the folder are read-only entries on every system; together with the nested tool names they must fit the cap.
             const total = new Set([...r.scan.nested.map((n) => n.rel), ...r.scan.shared]).size;
