@@ -83,10 +83,10 @@ describe("a hand-off with roleModels", () => {
   it("an own entry puts the model in the nested body, and nothing else changes", async () => {
     stub({ call: "run_named_role", hop: hopOf("Agent.Writing") });
     await run(mk(), { roleModels: { "Agent.Writing": "fable", "Agent.Other": "haiku" } });
-    expect(nested()).toEqual([{ prompt: "do it", system: "You are Agent.Writing.", tools: [], parentTurnId: "t1", parentCallId: "c1", model: "fable" }]);
+    expect(nested()).toEqual([{ prompt: "do it", system: "You are Agent.Writing.", tools: [], parentTurnId: "t1", parentCallId: "c1", approvals: 1, model: "fable" }]);
   });
   it("no entry, no map, or an empty map: the body is exactly today's", async () => {
-    const today = { prompt: "do it", system: "You are Agent.Writing.", tools: [], parentTurnId: "t1", parentCallId: "c1" };
+    const today = { prompt: "do it", system: "You are Agent.Writing.", tools: [], parentTurnId: "t1", parentCallId: "c1", approvals: 1 };
     for (const extra of [{}, { roleModels: {} }, { roleModels: { "Agent.Other": "haiku" } }]) {
       stub({ call: "run_named_role", hop: hopOf("Agent.Writing") });
       await run(mk(), extra);

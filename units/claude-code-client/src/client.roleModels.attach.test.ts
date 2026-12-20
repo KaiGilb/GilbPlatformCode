@@ -88,11 +88,11 @@ describe("attachTurn with roleModels", () => {
   it("an attached live turn: a hand-off whose role is in the map carries the model", async () => {
     ROLE = "Agent.Writing";
     await attach({ roleModels: { "Agent.Writing": "fable" } });
-    expect(nested()[0]).toEqual({ prompt: "do it", system: "You are Agent.Writing.", tools: [], parentTurnId: TID, parentCallId: "c1", model: "fable" });
+    expect(nested()[0]).toEqual({ prompt: "do it", system: "You are Agent.Writing.", tools: [], parentTurnId: TID, parentCallId: "c1", approvals: 1, model: "fable" });
   });
   it("without the map, or with no entry for the role: the nested body is today's", async () => {
     ROLE = "Agent.Writing";
-    const today = { prompt: "do it", system: "You are Agent.Writing.", tools: [], parentTurnId: TID, parentCallId: "c1" };
+    const today = { prompt: "do it", system: "You are Agent.Writing.", tools: [], parentTurnId: TID, parentCallId: "c1", approvals: 1 };
     await attach({});
     expect(JSON.stringify(nested()[0])).toBe(JSON.stringify(today));
     calls = [];
