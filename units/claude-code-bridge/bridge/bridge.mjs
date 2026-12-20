@@ -8299,7 +8299,8 @@ export function codexCodeChildEnv(env, platform, extraKeep, folder) {
 }
 /**
  * S-FREE-2 (A4): the folder under `<folder>/.npm-cache` each tool other than npm keeps its cache in. Without this a tool writes to the person's home folder, which the sandbox refuses
- * ("mkdir: <home>/Library: Operation not permitted"), so the first install stopped. `.npm-cache` is in the default .gitignore and skipped by the saves and by the before-turn scan. One subfolder per tool.
+ * ("mkdir: <home>/Library: Operation not permitted"), so the first install stopped. `.npm-cache` is in the default .gitignore and skipped by the saves; the before-turn scan walks it (a nested tool name inside it is still found) and it counts toward the scan's entry limit. One subfolder per tool.
+ * MEASURED: 100,000 cache files add about 450 ms to the scan, and the cap is CODEX_SCAN_MAX_ENTRIES = 500,000 entries (20 s), so a big cargo or pnpm cache could make a turn refuse with "too many files".
  * Names, each from the tool's own documentation (the links are in the S-FREE-2 report): pip PIP_CACHE_DIR, corepack COREPACK_HOME, yarn (classic) YARN_CACHE_FOLDER, pnpm pnpm_config_store_dir and pnpm_config_cache_dir (pnpm 11 ignored npm_config_store_dir, and npm warns about it as an unknown config),
  * bun BUN_INSTALL_CACHE_DIR, go GOCACHE and GOMODCACHE, deno DENO_DIR, cargo CARGO_HOME (measured: a rustup cargo still runs with it, the toolchain is found through RUSTUP_HOME, which stays the default ~/.rustup; the person's ~/.cargo/config.toml is not read by it).
  * A setting the project itself keeps (a .yarnrc.yml cacheFolder, a .npmrc store-dir, go env -w) is read by the tool and, for most of them, wins over the environment name, so such a project is not broken.
