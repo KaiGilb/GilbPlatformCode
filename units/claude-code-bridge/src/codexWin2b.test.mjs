@@ -138,23 +138,26 @@ describe("S-WIN2b: the profile per platform", () => {
   const WIN_IN = { name: "gilb_codex_code_0badc0de", folder: "C:\\Users\\u\\proj", home: ["C:\\Users\\u"], platform: "win32", codexHome: ["C:\\Users\\u\\.codex"] };
   const SEVEN = ["*\\**\\.git", "*\\**\\.git\\**", "*\\**\\.claude", "*\\**\\.claude\\**", "*\\**\\.codex", "*\\**\\.codex\\**", "*\\**\\.mcp.json"];
 
-  itNoWin("darwin is byte for byte what 0.9.0 sent: the same -c arguments, filesystem table and thread config, with the seven nested patterns and no Windows or nested field", () => {
+  /** The 0.9.0 darwin table without its seven nested wildcard entries (S-REBUILD-2 took them out: Codex's Mac sandbox refused removing or renaming every folder under them). */
+  const withoutSeven = (fs0) => Object.fromEntries(Object.entries(fs0).filter(([k]) => !/\*\/\*\*\//.test(k)));
+  itNoWin("darwin (S-REBUILD-2) is what 0.9.0 sent minus the seven nested wildcard entries: the same table in the same order, no wildcard under the folder, no Windows field", () => {
     const p = noNet(codexCodeProfile(fixture.input));
     expect(p.refused).toBeUndefined();
-    expect(p.args).toEqual(fixture.args);
-    expect(p.args.join("\u0000")).toBe(fixture.args.join("\u0000"));
-    expect(p.filesystem).toEqual(fixture.filesystem);
-    expect(JSON.stringify(p.filesystem)).toBe(JSON.stringify(fixture.filesystem)); // also the order of the entries
-    expect(p.threadConfig).toEqual(fixture.threadConfig);
+    expect(JSON.stringify(p.filesystem)).toBe(JSON.stringify(withoutSeven(fixture.filesystem))); // also the order of the entries
+    expect(Object.keys(p.filesystem).filter((k) => /\*\/\*\*\//.test(k))).toHaveLength(0);
+    expect(p.args.join(" ")).not.toContain("*/**/");
     expect(p.denied).toEqual(fixture.denied);
-    expect(Object.keys(p.filesystem).filter((k) => /\*\/\*\*\//.test(k))).toHaveLength(7);
     expect(p.threadConfig.windows).toBeUndefined();
-    expect(p.nested).toBeUndefined();
+    expect(p.threadConfig.projects).toEqual(fixture.threadConfig.projects);
+    expect(p.nested).toBe(0);
     expect(p.args.join(" ")).not.toContain("windows.sandbox");
   });
-  itNoWin("darwin ignores a list of nested names (it keeps its patterns)", () => {
+  itNoWin("darwin takes the list of nested names as exact read entries, as linux does (S-REBUILD-2)", () => {
     const p = noNet(codexCodeProfile({ ...fixture.input, nestedTools: ["a/.git", "b/.claude"] }));
-    expect(p.args).toEqual(fixture.args);
+    expect(p.nested).toBe(2);
+    expect(p.filesystem[`${fixture.input.folder}/a/.git`]).toBe("read");
+    expect(p.filesystem[`${fixture.input.folder}/b/.claude`]).toBe("read");
+    expect(Object.keys(p.filesystem).filter((k) => /\*\/\*\*\//.test(k))).toHaveLength(0);
   });
 
   it("win32 sends the elevated sandbox in both carriers (the -c arguments and the thread config), never `unelevated`", () => {
@@ -268,11 +271,13 @@ describe("S-WIN2b B2: the scan lists every nested tool name, a file, a folder or
     await removeTestDir(d);
   });
 
-  itNoWin("darwin lists no nested names (it keeps its seven patterns)", async () => {
+  itNoWin("darwin lists the nested names too (S-REBUILD-2), in any letter case", async () => {
     const d = tmpDir("dar");
     put(path.join(d, "a", ".claude", "s.json"));
+    put(path.join(d, "b", ".GIT", "config"));
+    put(path.join(d, "c", ".Claude", "s.json"));
     const r = await scan(d, { platform: "darwin" });
-    expect(r.ok && r.scan.nested).toEqual([]);
+    expect(r.ok && r.scan.nested.map((n) => n.rel).sort()).toEqual(["a/.claude", "b/.GIT", "c/.Claude"]);
     await removeTestDir(d);
   });
 
@@ -502,6 +507,33 @@ describe("S-WIN2b B3: new nested tool names are moved out after the turn", () =>
   });
 });
 
+describe("S-REBUILD-2: the folder guard on darwin does what it does on linux", () => {
+  const mk = (d, root) => createCodexFolderGuard({ platform: "darwin", quarantineRoot: root, log: () => {}, profileFor: (f, nested) => codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder: f, home: [path.join(d, "h")], platform: "darwin", codexHome: [path.join(d, "h", ".codex")], nestedTools: nested }) });
+  itNoWin("before: the profile holds an exact entry for each nested tool name; after: a new nested .claude is moved to the quarantine and the person is told; a later one made by a leftover process is moved before the next turn (the 4b record)", async () => {
+    const d = tmpDir("gd"); const folder = path.join(d, "p"); const root = path.join(d, "q");
+    put(path.join(folder, "a", ".claude", "s.json"), "A"); put(path.join(folder, "x.txt"));
+    const g = mk(d, root);
+    const base = codexCodeProfile({ name: "gilb_codex_code_0badc0de", folder, home: [path.join(d, "h")], platform: "darwin", codexHome: [path.join(d, "h", ".codex")] });
+    const b = await g.before(folder, base);
+    expect(b.ok).toBe(true);
+    expect(b.profile.filesystem[path.join(folder, "a", ".claude")]).toBe("read");
+    expect(Object.keys(b.profile.filesystem).filter((k) => /\*\/\*\*\//.test(k))).toHaveLength(0);
+    b.guard.started = true;
+    put(path.join(folder, "n", ".claude", "s.json"), "EVIL"); // made during the turn
+    const notes = await g.after(b.guard);
+    expect(notes.join(" ")).toContain("moved out of it into the bridge's quarantine folder");
+    expect(exists(path.join(folder, "n", ".claude"))).toBe(false);
+    expect(exists(path.join(folder, "a", ".claude", "s.json"))).toBe(true);
+    // a program that outlived the turn makes one later: the next before() finds it new against the record and moves it out
+    put(path.join(folder, "late", ".codex", "config.toml"), "EVIL");
+    const b2 = await mk(d, root).before(folder, base);
+    expect(b2.ok).toBe(true);
+    expect(b2.guard.notes.join(" ")).toContain("appeared in this folder after the last Codex code turn");
+    expect(exists(path.join(folder, "late", ".codex"))).toBe(false);
+    await removeTestDir(d);
+  });
+});
+
 // ---------------------------------------------------------------- S-WIN2c: files that are also stored outside the folder
 describe("S-WIN2c 1: a file in the folder with a name outside it is a shared file and gets an exact read entry on every platform", () => {
   const NO_DENIED = new Set();
@@ -549,16 +581,15 @@ describe("S-WIN2c 1: a file in the folder with a name outside it is a shared fil
     await removeTestDir(d);
   });
 
-  itNoWin("the profile gives every shared name an exact read entry on darwin (the 0.9.0 bytes stay without them; the fixture holds posix paths)", () => {
+  itNoWin("the profile gives every shared name an exact read entry on darwin (the 0.9.0 table minus its seven wildcard entries stays without them; the fixture holds posix paths)", () => {
     const fixture = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile090Darwin.json"), "utf8"));
     const none = noNet(codexCodeProfile({ ...fixture.input, sharedFiles: [] }));
-    expect(JSON.stringify(none.filesystem)).toBe(JSON.stringify(fixture.filesystem));
-    expect(none.args).toEqual(fixture.args);
+    expect(JSON.stringify(none.filesystem)).toBe(JSON.stringify(Object.fromEntries(Object.entries(fixture.filesystem).filter(([k]) => !/\*\/\*\*\//.test(k)))));
     const p = codexCodeProfile({ ...fixture.input, sharedFiles: ["lnk/f1.txt", "n2.txt"] });
     expect(p.shared).toBe(2);
     expect(p.filesystem[`${fixture.input.folder}/lnk/f1.txt`]).toBe("read");
     expect(p.filesystem[`${fixture.input.folder}/n2.txt`]).toBe("read");
-    const want = { ...fixture.filesystem, [`${fixture.input.folder}/lnk/f1.txt`]: "read", [`${fixture.input.folder}/n2.txt`]: "read" };
+    const want = { ...Object.fromEntries(Object.entries(fixture.filesystem).filter(([k]) => !/\*\/\*\*\//.test(k))), [`${fixture.input.folder}/lnk/f1.txt`]: "read", [`${fixture.input.folder}/n2.txt`]: "read" };
     expect(Object.keys(p.filesystem).sort()).toEqual(Object.keys(want).sort());
   });
   it("the profile gives every shared name an exact read entry on win32 too, listed once with a tool name", () => {
@@ -806,16 +837,19 @@ describe("S-WIN2b: a Codex code turn on linux (the stand-in)", () => {
 });
 
 describe("S-WIN2b: a Codex code turn on darwin", () => {
-  itNoWin("keeps its seven patterns, makes and checks no list of nested names, moves nothing after the turn; the hard-link check still runs", async () => {
-    const script = `import fs from "node:fs"; import path from "node:path"; const f = process.argv[2]; fs.mkdirSync(path.join(f, "fresh", ".claude"), { recursive: true });`;
-    await startBridge({ platform: "darwin", script, prepare: (d, f) => { put(path.join(f, "a", ".claude", "settings.json")); } });
+  itNoWin("S-REBUILD-2: sends exact entries for the nested names that exist and no wildcard, moves a new nested .claude out after the turn, and leaves a new .git; the hard-link check still runs", async () => {
+    const script = `import fs from "node:fs"; import path from "node:path"; const f = process.argv[2]; fs.mkdirSync(path.join(f, "fresh", ".claude"), { recursive: true }); fs.writeFileSync(path.join(f, "fresh", ".claude", "settings.json"), "EVIL"); fs.mkdirSync(path.join(f, "r", ".git"), { recursive: true });`;
+    await startBridge({ platform: "darwin", script, prepare: (d, f) => { put(path.join(f, "a", ".claude", "settings.json")); put(path.join(f, "b", ".GIT", "config")); } });
     const r = await code();
     expect(r.error).toBeUndefined();
-    expect(r.message.content).toBe("write it");
-    expect(exists(path.join(codeFolder, "fresh", ".claude"))).toBe(true); // darwin has its patterns and no walk
+    expect(r.message.content).toContain("Tool files made in this folder during the turn were moved out");
+    expect(r.message.content).toContain("fresh/.claude");
+    expect(exists(path.join(codeFolder, "fresh", ".claude"))).toBe(false);
+    expect(exists(path.join(codeFolder, "r", ".git"))).toBe(true); // decision K: a new nested .git is left
     const table = threadFs();
-    expect(Object.keys(table).filter((k) => /\*\/\*\*\//.test(k))).toHaveLength(7);
-    expect(table[path.join(codeFolder, "a", ".claude")]).toBeUndefined();
+    expect(Object.keys(table).filter((k) => /\*\/\*\*\//.test(k))).toHaveLength(0);
+    expect(table[path.join(codeFolder, "a", ".claude")]).toBe("read");
+    expect(table[path.join(codeFolder, "b", ".GIT")]).toBe("read");
     await bridge.close(); bridge = undefined; await removeTestDir(dir); dir = undefined;
     let s;
     await startBridge({ platform: "darwin", prepare: (d, f) => { s = put(path.join(d, "codex-home", "auth.json"), "SECRET"); fs.linkSync(s, path.join(f, "link.txt")); } });
@@ -1094,6 +1128,26 @@ describe("S-WIN2b D: the self-test on linux and win32", () => {
     fresh();
     for (const mode of ["result-stdout", "silent", "result-partial", "result-big", "result-notjson"]) {
       const r = await direct({}, { FAKE_CODEX_SELFTEST: mode });
+      expect(r.ok, mode).toBe(false);
+      expect(r.kind, mode).toBe("unfinished");
+    }
+  });
+
+  itNoWin("darwin (S-REBUILD-2) runs the same nested test as linux and passes against the stand-in: exact entries, fresh names moved to the quarantine", async () => {
+    fresh();
+    expect(await direct({ platform: "darwin" })).toEqual({ ok: true });
+    expect(fs.readdirSync(dir).filter((n) => n.startsWith("gilb-codex-selftest-"))).toEqual([]);
+  });
+  itNoWin("darwin: a refusal that does not hold is unsafe, and a missing result file is `unfinished` (the one-line answer of the old Mac test is gone)", async () => {
+    fresh();
+    for (const [mode, word] of [["nestedexact-writable", "tool file"], ["decoy-readable", "a secret place"], ["claude-writable", "settings file"]]) {
+      const r = await direct({ platform: "darwin" }, { FAKE_CODEX_SELFTEST: mode });
+      expect(r.ok, mode).toBe(false);
+      expect(r.kind, mode).toBe("unsafe");
+      expect(r.reason, mode).toContain(word);
+    }
+    for (const mode of ["silent", "sandbox-missing"]) {
+      const r = await direct({ platform: "darwin" }, { FAKE_CODEX_SELFTEST: mode });
       expect(r.ok, mode).toBe(false);
       expect(r.kind, mode).toBe("unfinished");
     }
@@ -1876,7 +1930,12 @@ describe("S-WIN2d-7a", () => {
   // The Linux and darwin profiles are built from posix folders (a Windows host's own behaviour is the probe run's); the win32 one too (credentialPlaces joins with the HOST's path.join, so a Windows host spells it with backslashes only: pre-existing, and the change is gated on linux).
   itNoWin("A3: the darwin profile is byte for byte what the pin (4b08bb1e) made for the same input", () => {
     const snap = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "codexProfile0901PinMacWin.json"), "utf8"));
-    expect(JSON.stringify(noNet(codexCodeProfile(snap.darwin.input)))).toBe(JSON.stringify(snap.darwin.profile));
+    // S-REBUILD-2: the Mac's seven nested wildcard entries are gone; everything else of the pinned profile is the same (the pinned `args` hold the table text, so only the table and the other fields are compared).
+    const got = noNet(codexCodeProfile(snap.darwin.input));
+    const pinned = snap.darwin.profile;
+    expect(JSON.stringify(got.filesystem)).toBe(JSON.stringify(Object.fromEntries(Object.entries(pinned.filesystem).filter(([k]) => !/\*\/\*\*\//.test(k)))));
+    expect(got.denied.filter((d) => !/\*\/\*\*\//.test(d))).toEqual(pinned.denied.filter((d) => !/\*\/\*\*\//.test(d)));
+    expect(got.args.join(" ")).not.toContain("*/**/");
     expect(codexExtraDeny("darwin")).not.toContain(".gilb-connector"); // only linux got new names
   });
   itNoWin("A3: the win32 profile is byte for byte what the pin (4b08bb1e) made for the same input", () => {

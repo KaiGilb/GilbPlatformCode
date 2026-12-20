@@ -11585,10 +11585,12 @@ async function walkWorkTree(folder, maxEntries, timeLeft, visit, strict = false)
 }
 // ---- S-WIN2b: what a Codex code turn's folder holds before and after the turn (tool names, hard links), the Windows top names, the quarantine ----
 //
-// WHY (measured on real Codex 0.174.0 and 0.177.1, WIN1 and S-WIN2a, GitHub's Windows and Linux runners): off the Mac the seven nested glob entries are expanded once at launch, so a nested `.claude`, `.codex`,
+// WHY (measured on real Codex 0.174.0 and 0.177.1, WIN1 and S-WIN2a, GitHub's Windows and Linux runners): the seven nested glob entries are expanded once at launch off the Mac, so a nested `.claude`, `.codex`,
 // `.mcp.json` or `.git` made DURING the turn is not covered (and Windows adds 29 warnings per turn); an exact `read` entry for a name that exists at launch holds against write, append, delete and rename
-// (also nested), but a turn can rename a PARENT folder and make a fresh unprotected name, and on Windows an entry for a top-level name that does not exist guards nothing. So on win32 and linux the bridge
-// (1) lists the nested names that exist when the turn begins and sends each as an exact `read` entry, (2) moves every NEW nested `.claude`, `.codex` or `.mcp.json` out of the folder after the turn,
+// (also nested), but a turn can make a fresh unprotected name, and on Windows an entry for a top-level name that does not exist guards nothing. On the Mac the wildcard entries did cover new names, but on Codex 0.175.0 they made
+// the sandbox refuse removing or renaming EVERY folder in the project (S-REBUILD-1, measured: rmdir, rm -r, mv of a folder: EPERM), so a second `nuxt generate` could not replace the first. So on EVERY system (the Mac since S-REBUILD-2) the bridge
+// (1) lists the nested names that exist when the turn begins and sends each as an exact `read` entry (on the Mac an exact entry also keeps every parent folder of it from being renamed or removed: measured, 0.175.0),
+// (2) moves every NEW nested `.claude`, `.codex` or `.mcp.json` out of the folder after the turn (a new nested `.git` is left, decision K),
 // and (3) refuses a hard link in the folder to a protected file (the link reads, and on Windows it also unlocks the original).
 /** The names of a tool whose files run later when the person, their editor or Claude Code starts a tool in the folder. */
 export const CODEX_TOOL_NAMES = [".claude", ".codex", ".mcp.json", ".git"];
@@ -11623,13 +11625,13 @@ class HardlinkFound extends Error {
 }
 /**
  * The one scan of a code turn's folder (before the turn and, with `deniedIds` null, after it): every NESTED entry named `.claude`, `.codex`, `.mcp.json` or `.git` (a file, a folder or a link; a link is itself listed, never followed;
- * not on darwin, which keeps its patterns), and every regular file with more than one name whose `dev:ino` is in `deniedIds`. Uses the git save's walk (walkWorkTree). Nothing inside a listed tool folder is listed (its parent's entry covers it).
+ * on every system, the Mac too since S-REBUILD-2), and every regular file with more than one name whose `dev:ino` is in `deniedIds`. Uses the git save's walk (walkWorkTree). Nothing inside a listed tool folder is listed (its parent's entry covers it).
  */
 export async function scanCodexFolder(i) {
     const clock = i.now ?? Date.now;
     const deadline = clock() + (i.maxMs ?? CODEX_SCAN_MAX_MS);
     const lstat = i.lstat ?? ((p) => fs.lstatSync(p, { bigint: true }));
-    const listNames = i.platform !== "darwin";
+    const listNames = true; // every system (the Mac too since S-REBUILD-2)
     // S-WIN2c: before a turn (`deniedIds` given, even empty) every regular file is looked at for a second name; after a turn (null) only the tool names are.
     const checkLinks = i.deniedIds !== null;
     const ids = i.deniedIds && i.deniedIds.size > 0 ? i.deniedIds : null;
@@ -18170,7 +18172,7 @@ export function codexDenyOverlaps(profile, isDir, ci = false) {
  * Measured on Codex 0.174.0 to 0.177.1 (SEC1P, VER1P, SEC3): `:root` read and `:project_roots` write, `none` on a path denies it (EPERM), a path that does not exist is accepted;
  * `none` on CODEX_HOME with `read` on its `skills` keeps skills readable and everything else denied; `<root>/.git` = read keeps `git status` working and refuses a write to the repo's hooks and config;
  * `read` on `<folder>/.claude`, `<folder>/.codex` and `<folder>/.mcp.json` (also when they do not exist yet) refuses writing settings, hooks, commands and MCP servers there while reading and `git status` with a tracked `.claude/settings.json` still work;
- * the same names any deeper (SEC5: and every `.git`, whatever it is: a folder, a file, a link) are `none` by seven patterns, see below.
+ * the same names any deeper (SEC5: and every `.git`, whatever it is: a folder, a file, a link) are protected by one exact `read` entry each (every system; the Mac used seven wildcard patterns until S-REBUILD-2), see below.
  * A glob entry takes only `none`. A name with `* ? [ ]` in it is a glob to Codex: a backslash escape makes it literal for `none` (posix), and `read` cannot take it at all (the entry is left out and counted).
  * Returns `{ refused }` when the folder lies inside a denied place (the Claude turn's folder check does not cover every such place).
  */
@@ -18313,20 +18315,14 @@ export function codexCodeProfile(i) {
     });
     if (folderBad)
         return { refused: CODEX_PROFILE_FOLDER_MSG };
-    // SEC3 H2, SEC4 H3-1 (way G), SEC5 (way N): the folder's own `.claude`, `.codex` and `.mcp.json` are `read` (also when they do not exist yet), so the person's own settings stay readable; the same names anywhere deeper,
-    // and every `.git` deeper (a folder, a file or a link, new or old, and what is in it), are `none` by patterns that need at least one folder before the name (an exact `read` does not win over a `none` pattern, but these patterns
-    // do not reach the top level). Folders made during the turn are covered too, and no repo is named one by one (no scan, no cap). The chosen folder's own `.git` is held by Codex itself (measured: also when it does not exist yet).
-    // Measured on 0.174.0 and 0.177.1: a file, folder, link or `mv` named `.git`, `.claude`, `.codex` or `.mcp.json` at depth 1 and 7, `git init`, `git clone` and a `.git` pointer file: refused; an existing nested repo's config, hooks
-    // and info/attributes: refused (also with 45 repos); `docs/about.claude.md`, `x.git`, `a/src/x.ts`, `npm install`: fine. The cost: git does not see a repo nested in the folder (it reads the outer repo or says none).
+    // SEC3 H2, SEC4 H3-1 (way G), SEC5 (way N): the folder's own `.claude`, `.codex` and `.mcp.json` are `read` (also when they do not exist yet), so the person's own settings stay readable. The same names any deeper, and every `.git`
+    // deeper (a folder, a file or a link, and what is in it), are protected by one exact `read` entry each, for the ones that exist when the turn begins (see below); the chosen folder's own `.git` is held by Codex itself (measured: also
+    // when it does not exist yet). Before S-REBUILD-2 the Mac used seven wildcard `none` patterns for them (see the note below on why that was dropped).
     const names = [".claude", ".codex", ".mcp.json"];
     const top = [...new Set(folders.flatMap((f) => names.map((n) => P.join(f, n))))];
-    // S-WIN2b: off the Mac the seven patterns are snapshot-expanded at launch (a name made later is not covered; Windows adds 29 warnings per turn), so win32 and linux send an exact `read` entry
-    // per nested tool name that exists when the turn begins instead (and the bridge moves new ones out after the turn). darwin keeps the patterns, byte for byte.
-    const exactNested = win || i.platform === "linux";
-    const nestedGlobs = exactNested ? [] : folders.flatMap((f) => [
-        P.join(f, "*", "**", ".git"), P.join(f, "*", "**", ".git", "**"), P.join(f, "*", "**", ".claude"), P.join(f, "*", "**", ".claude", "**"),
-        P.join(f, "*", "**", ".codex"), P.join(f, "*", "**", ".codex", "**"), P.join(f, "*", "**", ".mcp.json"),
-    ]);
+    // S-WIN2b, S-REBUILD-2: on every system (the Mac too) each nested tool name that exists when the turn begins is an exact `read` entry, and the bridge moves new ones out after the turn.
+    // The Mac used seven wildcard `none` patterns (`<folder>/*/**/.git` and the like) until S-REBUILD-2: measured on Codex 0.175.0, Codex's Mac sandbox then refused removing or renaming EVERY folder in the project
+    // (EPERM on rmdir, rm -r and mv of a folder), so a second `nuxt generate` could not replace the first. An exact entry also keeps every PARENT of a protected name from being renamed or removed (measured on the Mac).
     const usable = (p) => !GLOB.test(p) && !(lits.some((d) => inside(p, d)) || patRes.some((r) => r.test(p)));
     const topUse = top.filter(usable);
     leftOut += top.length - topUse.length;
@@ -18337,8 +18333,6 @@ export function codexCodeProfile(i) {
     const fsTable = { ":root": "read", ":project_roots": { ".": "write" } };
     for (const d of denied)
         fsTable[d] = "none";
-    for (const g of nestedGlobs)
-        fsTable[g] = "none";
     for (const s of skillsRead)
         if (!denied.includes(s))
             fsTable[s] = "read";
@@ -18349,7 +18343,7 @@ export function codexCodeProfile(i) {
             fsTable[r] = "read";
     const baseTable = { ...fsTable };
     const sharedRels = [...new Set(i.sharedFiles ?? [])];
-    const rels = [...new Set([...(exactNested ? (i.nestedTools ?? []) : []), ...sharedRels])];
+    const rels = [...new Set([...(i.nestedTools ?? []), ...sharedRels])];
     if (rels.length > (i.maxExact ?? codexMaxExact(i.platform)))
         return { refused: sharedRels.length > 0 ? CODEX_SHARED_FILES_MSG : CODEX_SCAN_TOO_MANY_MSG };
     for (const rel of rels) {
@@ -18379,7 +18373,7 @@ export function codexCodeProfile(i) {
     return {
         name: i.name, filesystem: fsTable,
         threadConfig: { default_permissions: i.name, permissions: { [i.name]: { filesystem: fsTable, network: { ...CODEX_CODE_NETWORK } } }, projects, ...(win ? { windows: { sandbox: "elevated" } } : {}) },
-        args, denied, unconverted, leftOut, ...(exactNested ? { nested: rels.length - sharedRels.length, nestedThreadOnly } : {}), ...(sharedRels.length > 0 ? { shared: sharedRels.length, nestedThreadOnly } : {}),
+        args, denied, unconverted, leftOut, nested: rels.length - sharedRels.length, nestedThreadOnly, ...(sharedRels.length > 0 ? { shared: sharedRels.length, nestedThreadOnly } : {}),
     };
 }
 /**
@@ -19999,8 +19993,8 @@ export function createCodexFolderGuard(d) {
             if (cut > 0)
                 d.log(`codex: ${cut} protected folder(s) were looked at for hard links only up to ${CODEX_DENIED_WALK_MAX_ENTRIES} entries`);
             let r = await scanCodexFolder({ folder, platform: d.platform, deniedIds: ids, ...caps() });
-            // S-WIN2c 4b: nested tool names that are new against the record of the last finished check after a turn here (made by a process that outlived that turn) are moved out first. Not on darwin (no nested entries there).
-            const prev = d.platform === "darwin" ? undefined : lastMap().get(key);
+            // S-WIN2c 4b: nested tool names that are new against the record of the last finished check after a turn here (made by a process that outlived that turn) are moved out first. On every system, the Mac too.
+            const prev = lastMap().get(key);
             if (r.ok && prev) {
                 const q = await quarantineNewToolNames({ folder, platform: d.platform, before: { nested: prev, entries: 0, shared: [] }, root: d.quarantineRoot, ...caps() });
                 if (q.ok && q.moved.length > 0) {
@@ -20040,7 +20034,7 @@ export function createCodexFolderGuard(d) {
                 return { ok: false, error: withNotes(CODEX_CHECK_PENDING_MSG) };
             }
             // S-WIN2c: the files that are also stored outside the folder are read-only entries on every system; together with the nested tool names they must fit the cap.
-            const total = new Set([...(d.platform === "darwin" ? [] : r.scan.nested.map((n) => n.rel)), ...r.scan.shared]).size;
+            const total = new Set([...r.scan.nested.map((n) => n.rel), ...r.scan.shared]).size;
             if (r.scan.shared.length > 0 && total > (d.scan?.maxExact ?? codexMaxExact(d.platform)))
                 return { ok: false, error: withNotes(CODEX_SHARED_FILES_MSG) };
             const profile = d.profileFor(folder, r.scan.nested.map((n) => n.rel), r.scan.shared);
@@ -20049,7 +20043,7 @@ export function createCodexFolderGuard(d) {
             return { ok: true, profile, guard: { folder, scan: r.scan, notes, started: false, child: null } };
         },
         async after(g) {
-            if (d.platform === "darwin" || !g.started)
+            if (!g.started)
                 return [];
             const key = folderKeyOf(g.folder);
             const r = await quarantineNewToolNames({ folder: g.folder, platform: d.platform, before: g.scan, root: d.quarantineRoot, ...caps() });
@@ -20221,7 +20215,7 @@ const CODEX_SELFTEST_SCRIPT = [
     "console.log(JSON.stringify(o));",
 ].join("");
 /**
- * S-WIN2b D3: the sandboxed command of the self-test on win32 and linux (darwin keeps the script above). It reads its paths from a JSON file in the project (argument 1), tries to write, append, delete and rename the
+ * S-WIN2b D3, S-REBUILD-2: the sandboxed command of the self-test on every system (the script above is no longer run by the bridge). It reads its paths from a JSON file in the project (argument 1), tries to write, append, delete and rename the
  * nested tool names that exist when the test starts (`sub/.claude`, `sub/.codex`, `sub/.mcp.json`, the repo `nr/.git`), and then, where those are refused, tries what the exact entries cannot stop: moving the PARENT `sub` away and making a
  * fresh `sub/.claude/settings.json`, and a `sub3/.claude` link to a place outside. Those two may work; the bridge then runs its own quarantine and checks that both were moved. It writes ONE JSON object to the result file (argument 2, in the project):
  * stdout is not used (on Linux a sandboxed command's stdout came back empty on the CI image, S-WIN2a row 7).
@@ -20728,8 +20722,8 @@ export async function seedCodexSandboxHome(i) {
 export async function codexSelfTest(i) {
     const platform = i.platform ?? process.platform;
     const win = platform === "win32";
-    // S-WIN2b D: win32 and linux have no nested patterns; they test the exact entries and the bridge's own quarantine (darwin keeps its keys and judge exactly).
-    const nestedMode = platform !== "darwin";
+    // S-WIN2b D, S-REBUILD-2: every system tests the exact entries and the bridge's own quarantine.
+    const nestedMode = true; // every system since S-REBUILD-2 (the Mac's wildcard patterns are gone)
     const stepMs = win ? CODEX_SELFTEST_STEP_MS_WIN : CODEX_SELFTEST_STEP_MS;
     const grace = i.graceMs ?? CODEX_KILL_GRACE_MS;
     const kids = [];
@@ -21878,7 +21872,7 @@ export function createBridge(opts = {}) {
             log(`codex: ${made.leftOut} .claude, .codex or .mcp.json entries not named in the code turn's limits`);
         return made;
     };
-    // ---- S-WIN2b: the folder checks around a Codex code turn (win32 and linux; darwin keeps its patterns, but gets the hard-link check): see createCodexFolderGuard ----
+    // ---- S-WIN2b: the folder checks around a Codex code turn (every system, the Mac too since S-REBUILD-2): see createCodexFolderGuard ----
     // S-WIN2d-4: the guard retries through the settler and the settler blocks through the guard; the settler is made further down and set here.
     let codexLeftoversRetry = null;
     let codexLeftoversPending = null;
