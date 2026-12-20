@@ -3000,7 +3000,7 @@ export function diffSnapshots(a: { files: Map<string, string>; truncated: boolea
 // ones (a code turn can write .git/config in a repo it made itself, or in full access).
 
 /** Written as .gitignore when the bridge makes the repo and none exists; also the bridge's own excludes for every save. */
-export const DEFAULT_GITIGNORE = ["node_modules", ".npm-cache", "dist", "build", ".env", ".env.*", "*.pem", "*.key", "*.p12", ".DS_Store"] as const;
+export const DEFAULT_GITIGNORE = ["node_modules", ".npm-cache", "dist", "build", ".output", ".nuxt", ".env", ".env.*", "*.pem", "*.key", "*.p12", ".DS_Store"] as const;
 export const GIT_TIMEOUT_MS = 20_000;
 /** The limit for each git call of a folder's FIRST save (no commit and no ref at all yet): adding a big existing project takes long on Windows (42-49 s for 5 000 files on CI in one run; on Windows 22 the `git add --all` of 5 000 files was still running when the old 120 s limit killed it). Each call also stops at what is left of GIT_FIRST_SAVE_TOTAL_MS. A repo with any commit or ref always gets GIT_TIMEOUT_MS. */
 export const GIT_FIRST_SAVE_TIMEOUT_MS = 240_000;
@@ -12931,6 +12931,9 @@ export interface BridgeOptions {
 
 /** The build folders, in the order they are tried. The agent never names one. */
 const PREVIEW_FOLDERS = ["dist", "build"] as const;
+/** The Nuxt output (S-OPEN-4): `nuxt generate` makes `dist` a link to this; a fixed name, tried after `dist` and `build`. Each part (`.output`, `public`) must be a real directory. */
+const PREVIEW_NUXT_FOLDER = ".output/public";
+const PREVIEW_CANDIDATES: readonly ("dist" | "build" | ".output/public")[] = [...PREVIEW_FOLDERS, PREVIEW_NUXT_FOLDER];
 /** The config files a project's port is read from, as TEXT (never imported or run), in the order they are tried. */
 const PREVIEW_CONFIGS = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs", "nuxt.config.ts", "nuxt.config.js"];
 const PREVIEW_CONFIG_MAX = 64 * 1024;
@@ -12992,7 +12995,7 @@ const PREVIEW_APP_FOLDER = "app";
  * `base` is the folder the build was found in (the project folder, or its `app`): the port is read from that SAME folder, never from the other.
  * WHY fixed names: the agent and package.json never choose what is served.
  */
-export function findBuildFolder(projectReal: string): { folder: "dist" | "build"; root: string; base: string } | null {
+export function findBuildFolder(projectReal: string): { folder: "dist" | "build" | ".output/public"; root: string; base: string } | null {
   const bases: string[] = [projectReal];
   try {
     const cand = path.join(projectReal, PREVIEW_APP_FOLDER);
@@ -13005,11 +13008,17 @@ export function findBuildFolder(projectReal: string): { folder: "dist" | "build"
     /* no app folder */
   }
   for (const base of bases) {
-    for (const folder of PREVIEW_FOLDERS) {
+    for (const folder of PREVIEW_CANDIDATES) {
       try {
-        const cand = path.join(base, folder);
-        const st = fs.lstatSync(cand);
-        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        // EVERY part of the name is looked at on its own: a link or a file at any part (`dist`; `.output`; `public`) skips this candidate.
+        let cand = base;
+        let partsOk = true;
+        for (const part of folder.split("/")) {
+          cand = path.join(cand, part);
+          const pst = fs.lstatSync(cand);
+          if (!pst.isDirectory() || pst.isSymbolicLink()) { partsOk = false; break; }
+        }
+        if (!partsOk) continue;
         const root = fs.realpathSync.native(cand);
         if (!root.startsWith(projectReal + path.sep)) continue;
         const idx = fs.lstatSync(path.join(root, "index.html"));
@@ -13267,7 +13276,7 @@ interface Preview {
   ref: { root: string };
   port: number;
   servers: http.Server[];
-  folder: "dist" | "build";
+  folder: "dist" | "build" | ".output/public";
 }
 
 /** Close every server of a preview and drop its open connections; resolves when they are all closed. */
@@ -18460,7 +18469,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     throw new PreviewRefusal(409, { error: "no-port", message: "No free port is left in the range the bridge uses for apps that pin none. Close another preview, or pin this project's port in its config, then press Open again." });
   }
-  async function startPreview(name: string, gen: number): Promise<{ url: string; project: string; folder: "dist" | "build" }> {
+  async function startPreview(name: string, gen: number): Promise<{ url: string; project: string; folder: "dist" | "build" | ".output/public" }> {
     const cancelled = () => new PreviewRefusal(409, { error: "preview-cancelled", message: "The preview was stopped while it was starting." });
     if (gen !== previewGen) throw cancelled(); // a close came after the request arrived
     const proj = resolveProject(name);

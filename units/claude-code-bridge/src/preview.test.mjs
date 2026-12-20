@@ -383,6 +383,116 @@ describe("preview: a build in the project's app folder (S-OPEN-1)", () => {
   });
 });
 
+describe("preview: a Nuxt build in .output/public (S-OPEN-4)", () => {
+  const DIRLINK = process.platform === "win32" ? "junction" : "dir";
+  /** A project with `.output/public/index.html` (real folders), `_nuxt/e.js`, and a pinned port; `where` is the project folder or its `app` folder. */
+  function mkNuxt(name, { where = "", port = null, mark = "NUXT-OUT", dist = "link" } = {}) {
+    const p = path.join(ws, name);
+    const base = where ? path.join(p, where) : p;
+    fs.mkdirSync(path.join(base, ".output", "public", "_nuxt"), { recursive: true });
+    fs.writeFileSync(path.join(base, ".output", "public", "index.html"), `<!doctype html><title>${mark}</title>`);
+    fs.writeFileSync(path.join(base, ".output", "public", "_nuxt", "e.js"), "console.log(2)");
+    if (dist === "link") fs.symlinkSync(path.join(base, ".output", "public"), path.join(base, "dist"), DIRLINK); // an absolute link: what nuxt generate makes
+    if (port) fs.writeFileSync(path.join(base, "nuxt.config.ts"), `export default defineNuxtConfig({ devServer: { port: ${port} } });\n`);
+    return base;
+  }
+  it("opens the Nuxt shape: dist is an absolute link to .output/public", async () => {
+    await start();
+    const port = await freePort();
+    mkNuxt("nx", { port });
+    const r = await open("nx");
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ url: `http://localhost:${port}/`, project: "nx", folder: ".output/public" });
+    expect((await get(port, "/")).body).toContain("NUXT-OUT");
+    expect((await get(port, "/_nuxt/e.js")).status).toBe(200);
+  });
+  it("opens .output/public with no dist at all, and one in the app folder", async () => {
+    await start();
+    const port = await freePort();
+    mkNuxt("nx2", { port, dist: "none" });
+    expect((await open("nx2")).json.folder).toBe(".output/public");
+    const port2 = await freePort();
+    mkNuxt("nx3", { where: "app", port: port2, mark: "NUXT-APP", dist: "none" });
+    const r = await open("nx3");
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ url: `http://localhost:${port2}/`, project: "nx3", folder: ".output/public" });
+    expect((await get(port2, "/")).body).toContain("NUXT-APP");
+  });
+  it("a real dist with an index.html wins over .output/public; a dist link is skipped", async () => {
+    await start();
+    const port = await freePort();
+    const base = mkNuxt("nx4", { port, dist: "none" });
+    fs.mkdirSync(path.join(base, "dist"));
+    fs.writeFileSync(path.join(base, "dist", "index.html"), "<title>REAL-DIST</title>");
+    const r = await open("nx4");
+    expect(r.json.folder).toBe("dist");
+    expect((await get(port, "/")).body).toContain("REAL-DIST");
+  });
+  it("a real dist with no index.html does not stop the search: .output/public is used", async () => {
+    await start();
+    const port = await freePort();
+    const base = mkNuxt("nx5", { port, dist: "none" });
+    fs.mkdirSync(path.join(base, "dist"));
+    expect((await open("nx5")).json.folder).toBe(".output/public");
+  });
+  it(".output that is a link is refused", async () => {
+    await start();
+    const port = await freePort();
+    const p = path.join(ws, "nx6");
+    const real = path.join(p, "elsewhere");
+    fs.mkdirSync(path.join(real, "public"), { recursive: true });
+    fs.writeFileSync(path.join(real, "public", "index.html"), "x");
+    fs.symlinkSync(real, path.join(p, ".output"), DIRLINK); // inside the project, but a link
+    fs.writeFileSync(path.join(p, "nuxt.config.ts"), `export default defineNuxtConfig({ devServer: { port: ${port} } });`);
+    const r = await open("nx6");
+    expect(r.status).toBe(404);
+    expect(r.json.error).toBe("no-build");
+    expect(await nothingAt(port)).toBe(true);
+  });
+  it("public that is a link is refused, inside the project and to outside it", async () => {
+    await start();
+    const port = await freePort();
+    for (const [name, target] of [["nx7", null], ["nx8", path.join(dir, "outside-public")]]) {
+      const p = path.join(ws, name);
+      const real = target ?? path.join(p, "realpublic");
+      fs.mkdirSync(real, { recursive: true });
+      fs.writeFileSync(path.join(real, "index.html"), "OUT");
+      fs.mkdirSync(path.join(p, ".output"), { recursive: true });
+      fs.symlinkSync(real, path.join(p, ".output", "public"), DIRLINK);
+      fs.writeFileSync(path.join(p, "nuxt.config.ts"), `export default defineNuxtConfig({ devServer: { port: ${port} } });`);
+      const r = await open(name);
+      expect(r.status).toBe(404);
+      expect(r.json.error).toBe("no-build");
+    }
+    expect(await nothingAt(port)).toBe(true);
+  });
+  it("no index.html in .output/public, or one that is a link, is no-build", async () => {
+    await start();
+    const base = mkNuxt("nx9", { dist: "none" });
+    fs.rmSync(path.join(base, ".output", "public", "index.html"));
+    expect((await open("nx9")).json.error).toBe("no-build");
+    const outside = path.join(dir, "idx.html");
+    fs.writeFileSync(outside, "OUT");
+    fs.symlinkSync(outside, path.join(base, ".output", "public", "index.html"), "file");
+    expect((await open("nx9")).json.error).toBe("no-build");
+  });
+  it("a file link inside .output/public is not copied (as in dist), and .output/public cannot be a file", async () => {
+    await start();
+    const port = await freePort();
+    const base = mkNuxt("nx10", { port, dist: "none" });
+    const secretFile = path.join(dir, "secret.txt");
+    fs.writeFileSync(secretFile, "SECRET-OUT");
+    fs.symlinkSync(secretFile, path.join(base, ".output", "public", "soft.txt"), "file");
+    expect((await open("nx10")).status).toBe(200);
+    const g = await get(port, "/soft.txt");
+    expect(g.body).not.toContain("SECRET-OUT");
+    expect(g.status).toBe(404);
+    fs.mkdirSync(path.join(ws, "nx11", ".output"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "nx11", ".output", "public"), "i am a file");
+    expect((await open("nx11")).json.error).toBe("no-build");
+  });
+});
+
 describe("preview sentence in the code-turn prompt", () => {
   const prompts = async (client, startOpts = {}) => {
     await start(startOpts);

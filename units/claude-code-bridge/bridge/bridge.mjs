@@ -10656,7 +10656,7 @@ export function diffSnapshots(a, b) {
 // that holds none, and the repo's own config is read first and refused if it holds any key outside a short list of inert
 // ones (a code turn can write .git/config in a repo it made itself, or in full access).
 /** Written as .gitignore when the bridge makes the repo and none exists; also the bridge's own excludes for every save. */
-export const DEFAULT_GITIGNORE = ["node_modules", ".npm-cache", "dist", "build", ".env", ".env.*", "*.pem", "*.key", "*.p12", ".DS_Store"];
+export const DEFAULT_GITIGNORE = ["node_modules", ".npm-cache", "dist", "build", ".output", ".nuxt", ".env", ".env.*", "*.pem", "*.key", "*.p12", ".DS_Store"];
 export const GIT_TIMEOUT_MS = 20_000;
 /** The limit for each git call of a folder's FIRST save (no commit and no ref at all yet): adding a big existing project takes long on Windows (42-49 s for 5 000 files on CI in one run; on Windows 22 the `git add --all` of 5 000 files was still running when the old 120 s limit killed it). Each call also stops at what is left of GIT_FIRST_SAVE_TOTAL_MS. A repo with any commit or ref always gets GIT_TIMEOUT_MS. */
 export const GIT_FIRST_SAVE_TIMEOUT_MS = 240_000;
@@ -21311,6 +21311,9 @@ export function diagToolName(name) {
 // folder and the pinned port from fixed names, and serve the folder with a small static server in this process. No child process, no CORS.
 /** The build folders, in the order they are tried. The agent never names one. */
 const PREVIEW_FOLDERS = ["dist", "build"];
+/** The Nuxt output (S-OPEN-4): `nuxt generate` makes `dist` a link to this; a fixed name, tried after `dist` and `build`. Each part (`.output`, `public`) must be a real directory. */
+const PREVIEW_NUXT_FOLDER = ".output/public";
+const PREVIEW_CANDIDATES = [...PREVIEW_FOLDERS, PREVIEW_NUXT_FOLDER];
 /** The config files a project's port is read from, as TEXT (never imported or run), in the order they are tried. */
 const PREVIEW_CONFIGS = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs", "nuxt.config.ts", "nuxt.config.js"];
 const PREVIEW_CONFIG_MAX = 64 * 1024;
@@ -21393,11 +21396,20 @@ export function findBuildFolder(projectReal) {
         /* no app folder */
     }
     for (const base of bases) {
-        for (const folder of PREVIEW_FOLDERS) {
+        for (const folder of PREVIEW_CANDIDATES) {
             try {
-                const cand = path.join(base, folder);
-                const st = fs.lstatSync(cand);
-                if (!st.isDirectory() || st.isSymbolicLink())
+                // EVERY part of the name is looked at on its own: a link or a file at any part (`dist`; `.output`; `public`) skips this candidate.
+                let cand = base;
+                let partsOk = true;
+                for (const part of folder.split("/")) {
+                    cand = path.join(cand, part);
+                    const pst = fs.lstatSync(cand);
+                    if (!pst.isDirectory() || pst.isSymbolicLink()) {
+                        partsOk = false;
+                        break;
+                    }
+                }
+                if (!partsOk)
                     continue;
                 const root = fs.realpathSync.native(cand);
                 if (!root.startsWith(projectReal + path.sep))
