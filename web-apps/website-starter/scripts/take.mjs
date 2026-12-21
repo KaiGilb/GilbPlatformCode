@@ -5,11 +5,13 @@
 //
 //   --name             the site's name as people read it (header, page titles, share cards)
 //   --no-update-check  take the starter as this clone has it, without asking GitHub whether the clone is current
+//   --remove-library   after a successful take, remove the library copy this script ran from, but only when it is safe (see removeLibrary)
 //
 // The project folder may be one GilbApp has already prepared (for example `.git/`, `.gitignore`, `.npmrc`, `.npm-cache/`,
 // `.claude/`): any item whose name starts with a dot is left alone. A folder of this library may lie inside the project
 // (for example `.gilb-library/`, where an agent that can only write inside the project keeps its copy): it is allowed and
-// is added to .gitignore, and the site does not need it, so it can be deleted after this script ends.
+// is added to .gitignore. The site does not need it and it does no harm if it stays; with --remove-library this script
+// removes it after a successful take, when every safety check holds.
 // Anything else already there (AGENTS.md, CLAUDE.md, index.html, any file of the site) is a refusal that lists it.
 // This script never overwrites or deletes anything. It installs nothing and writes nothing into the library.
 //
@@ -17,7 +19,7 @@
 // From a downloaded archive (no .git) it cannot check and says so.
 // Exit 0 = taken, 1 = refused or failed (it says why), 2 = called wrong. Every refusal or failure ends with FAILURE_LINE.
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -239,11 +241,95 @@ export function take(project, options, from = {}) {
   return { project: dest, files: written, name, slug, libraryInside };
 }
 
+const OWN_PACKAGE = "@kaigilb/gilbwebsitecode-website-starter";
+const REMOTE_OK = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)KaiGilb\/GilbPlatformCode(?:\.git)?\/?$/i;
+const text = (p) => { try { return readFileSync(p, "utf8"); } catch { return ""; } };
+
+/** True when `dir` holds this library: its README, licence and this app's package name say so. */
+function isLibraryFolder(dir) {
+  if (!/^#\s*GilbPlatformCode\b/.test(text(join(dir, "README.md")))) return false;
+  if (!/^GilbPlatformCode Licence\b/.test(text(join(dir, "LICENSE")))) return false;
+  try { return JSON.parse(text(join(dir, "web-apps", "website-starter", "package.json"))).name === OWN_PACKAGE; } catch { return false; }
+}
+
+/** Removes a folder; a read-only file (in .git, or on Windows) gets write permission and one more try. */
+function removeTree(dir) {
+  try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); return; } catch { /* fall through */ }
+  const open = (d) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const f = join(d, e.name);
+      if (e.isSymbolicLink()) continue;
+      try { chmodSync(f, e.isDirectory() ? 0o700 : 0o666); } catch { /* try the removal anyway */ }
+      if (e.isDirectory()) open(f);
+    }
+  };
+  try { chmodSync(dir, 0o700); } catch { /* ignore */ }
+  open(dir);
+  rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+}
+
+/**
+ * With --remove-library: after a successful take, removes the library copy this script ran from, only when ALL hold:
+ * the library lies inside the project; its top folder's name starts with a dot and is a real folder (not a link);
+ * the top folder holds nothing but this library; and, for a clone, origin is the GilbPlatformCode address, HEAD is the
+ * commit just taken, `git status --porcelain --ignored` is empty, there is no stash and no local branch holds a commit
+ * that is not in HEAD; for an archive, the top folder holds only the library folder, which README, licence and
+ * package name identify. When one does not hold the folder is kept. It never throws: the site is in place either way.
+ *
+ * @returns {{ removed: boolean, message: string }}
+ */
+export function removeLibrary({ project, libraryRoot, libraryCommit, git = runGit, rm = removeTree, chdir = (d) => process.chdir(d) }) {
+  const keep = (why) => ({ removed: false, message: `Kept the library copy (--remove-library): ${why}. It does no harm if it stays.` });
+  try {
+    const proj = real(project);
+    const lib = real(libraryRoot);
+    if (!isInside(proj, lib)) return keep("it is not inside the project folder");
+    const topName = relative(proj, lib).split(sep)[0];
+    if (!topName.startsWith(".")) return keep(`its folder ${topName}/ does not start with a dot`);
+    const top = join(proj, topName);
+    let st;
+    try { st = lstatSync(top); } catch { return keep(`${topName}/ cannot be read`); }
+    if (st.isSymbolicLink() || !st.isDirectory()) return keep(`${topName}/ is a link, not a real folder`);
+    if (real(top) !== top) return keep(`${topName}/ is reached through a link`);
+    if (!isLibraryFolder(lib)) return keep("README, licence and package name do not identify the folder as this library");
+    if (existsSync(join(lib, ".git"))) {
+      if (lib !== top) return keep(`the clone is not the top folder ${topName}/ itself`);
+      const g = (...a) => git(["-C", lib, ...a]);
+      const origin = g("remote", "get-url", "origin");
+      const url = origin.status === 0 ? String(origin.stdout ?? "").trim() : "";
+      if (!REMOTE_OK.test(url)) return keep(`remote origin is ${url ? JSON.stringify(url) : "missing"}, not the GilbPlatformCode address`);
+      const head = g("rev-parse", "HEAD");
+      if (head.status !== 0 || !libraryCommit || String(head.stdout ?? "").trim() !== libraryCommit) return keep("HEAD is not the commit that was taken");
+      const status = g("status", "--porcelain", "--ignored");
+      if (status.status !== 0) return keep("git status could not be read");
+      if (String(status.stdout ?? "").trim() !== "") return keep("the clone has changed, untracked or ignored files");
+      const stash = g("stash", "list");
+      if (stash.status !== 0 || String(stash.stdout ?? "").trim() !== "") return keep("the clone has a stash");
+      const extra = g("rev-list", "--count", "--branches", "--not", "HEAD");
+      if (extra.status !== 0 || String(extra.stdout ?? "").trim() !== "0") return keep("a local branch holds commits that are not in HEAD");
+    } else {
+      if (lib === top) return keep(`the archive layout is not the expected ${topName}/<library folder>/`);
+      const entries = readdirSync(top);
+      if (entries.length !== 1 || join(top, entries[0]) !== lib) return keep(`${topName}/ holds more than the library folder`);
+    }
+    try { chdir(proj); } catch { /* the folder this script runs in must not be the working folder (Windows cannot remove it then) */ }
+    try {
+      rm(top);
+    } catch (e) {
+      return { removed: false, message: `Could not remove all of the library copy ${topName}/ (${e && e.message ? String(e.message).split("\n")[0] : e}). It does no harm if it stays or is half removed; the site is in place.` };
+    }
+    return { removed: !existsSync(top), message: existsSync(top) ? `Could not remove all of the library copy ${topName}/. It does no harm if it stays.` : `Removed the library copy ${topName}/ (the site does not need it${libraryCommit ? "; the commit it came from is in STARTER-SOURCE.json as libraryCommit" : ""}).` };
+  } catch (e) {
+    return { removed: false, message: `Kept the library copy (--remove-library): the checks failed (${e && e.message ? e.message : e}). It does no harm if it stays.` };
+  }
+}
+
 export function parseArgs(argv) {
-  const out = { target: undefined, name: undefined, noUpdateCheck: false };
+  const out = { target: undefined, name: undefined, noUpdateCheck: false, removeLibrary: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--no-update-check") out.noUpdateCheck = true;
+    else if (a === "--remove-library") out.removeLibrary = true;
     else if (a === "--name") { if (argv[i + 1] === undefined) return null; out.name = argv[++i]; }
     else if (a.startsWith("--")) return null;
     else if (out.target === undefined) out.target = a;
@@ -260,7 +346,7 @@ function fail(message, code) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href) {
   const args = parseArgs(process.argv.slice(2));
-  if (!args) fail('usage: node take.mjs <project-folder> --name "<Site name>" [--no-update-check]', 2);
+  if (!args) fail('usage: node take.mjs <project-folder> --name "<Site name>" [--no-update-check] [--remove-library]', 2);
   try {
     const library = resolve(APP, "..", "..");
     let libraryCommit;
@@ -278,7 +364,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(pr
     }
     const done = take(args.target, { name: args.name }, { libraryCommit });
     console.log(`Took the website starter as "${done.name}" (${done.slug}) into ${done.project}: ${done.files.length} files.`);
-    if (done.libraryInside) console.log(`The library copy in ${done.libraryInside}/ is not needed by the site. It is in .gitignore and can be deleted.`);
+    if (args.removeLibrary) {
+      const r = removeLibrary({ project: done.project, libraryRoot: library, libraryCommit });
+      console.log(r.message);
+    } else if (done.libraryInside) {
+      console.log(`The library copy in ${done.libraryInside}/ is not needed by the site and does no harm if it stays (it is in .gitignore). --remove-library removes it.`);
+    }
     console.log("Its dependencies come from the npm registry and the packed blocks in vendor/; nothing was installed.");
     console.log("Next, in the project folder: npm ci, then npm run build (the site is in dist/).");
     console.log("Read AGENTS.md first.");

@@ -17,7 +17,7 @@ The project folder may be one GilbApp has already prepared (`.git/`, `.gitignore
 
 ```
 git clone --depth 1 https://github.com/KaiGilb/GilbPlatformCode.git .gilb-library
-node .gilb-library/web-apps/website-starter/scripts/take.mjs . --name "Hilltop Bakery"
+node .gilb-library/web-apps/website-starter/scripts/take.mjs . --name "Hilltop Bakery" --remove-library
 ```
 
 **From a downloaded archive** (no `.git`, so nothing is checked and it says so):
@@ -25,12 +25,12 @@ node .gilb-library/web-apps/website-starter/scripts/take.mjs . --name "Hilltop B
 ```
 curl -L -o library.zip https://github.com/KaiGilb/GilbPlatformCode/archive/refs/heads/main.zip
 unzip -q library.zip -d .gilb-library
-node .gilb-library/GilbPlatformCode-main/web-apps/website-starter/scripts/take.mjs . --name "Hilltop Bakery"
+node .gilb-library/GilbPlatformCode-main/web-apps/website-starter/scripts/take.mjs . --name "Hilltop Bakery" --remove-library
 ```
 
 (On Windows use `Invoke-WebRequest` and `Expand-Archive`, or the browser, for the download.) `--no-update-check` skips the GitHub check, at your own risk.
 
-The library copy may lie inside the project (`.gilb-library/` above, for an agent that can only write inside the project). `take.mjs` allows that and adds it to `.gitignore`. **The site does not need it: delete it when `take.mjs` ends.** Then, in the project folder:
+The library copy may lie inside the project (`.gilb-library/` above, for an agent that can only write inside the project). `take.mjs` allows that and adds it to `.gitignore`. The site does not need it and it does no harm if it stays. `--remove-library` makes `take.mjs` remove it after a successful take, and only when that is safe: the copy lies inside the project, its top folder is a real folder (not a link) whose name starts with a dot and holds only this library, and a clone is unchanged (origin is the GilbPlatformCode address, HEAD is the commit taken, nothing changed, untracked, ignored or stashed, no extra local commits). Otherwise it keeps the folder, says why in one line and still exits 0. The commit stays readable as `libraryCommit` in `STARTER-SOURCE.json`. Then, in the project folder:
 
 ```
 npm ci

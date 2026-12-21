@@ -2,11 +2,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { FAILURE_LINE, STARTER_NAME, TakeError, checkLibraryCurrent, checkName, libraryKind, mergeGitignore, parseArgs, slugOf, take } from "../scripts/take.mjs";
+import { FAILURE_LINE, STARTER_NAME, TakeError, checkLibraryCurrent, checkName, libraryKind, mergeGitignore, parseArgs, removeLibrary, slugOf, take } from "../scripts/take.mjs";
 
 const APP = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const TAKE = join(APP, "scripts", "take.mjs");
@@ -28,7 +28,8 @@ test("checkName and slugOf", () => {
 });
 
 test("parseArgs", () => {
-  assert.deepEqual(parseArgs(["p", "--name", "N", "--no-update-check"]), { target: "p", name: "N", noUpdateCheck: true });
+  assert.deepEqual(parseArgs(["p", "--name", "N", "--no-update-check"]), { target: "p", name: "N", noUpdateCheck: true, removeLibrary: false });
+  assert.equal(parseArgs(["p", "--name", "N", "--remove-library"]).removeLibrary, true);
   assert.equal(parseArgs([]), null);
   assert.equal(parseArgs(["p", "--name"]), null);
   assert.equal(parseArgs(["p", "--id", "x"]), null);
@@ -173,4 +174,112 @@ test("the CLI: every refusal and failure ends with the exact line; --no-update-c
   assert.equal(lines[lines.length - 1], "Read AGENTS.md first.");
   assert.match(lines[lines.length - 2], /npm ci.*npm run build/);
   assert.ok(existsSync(join(good, "package.json")));
+});
+
+// ---- --remove-library ----
+const GIT_ID = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+const git = (cwd, ...a) => { const r = spawnSync("git", [...GIT_ID, ...a], { cwd, encoding: "utf8" }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+const REAL_REMOTE = "https://github.com/KaiGilb/GilbPlatformCode.git";
+/** Writes the files that identify the library into `lib`. */
+function identify(lib) {
+  mkdirSync(join(lib, "web-apps", "website-starter"), { recursive: true });
+  writeFileSync(join(lib, "README.md"), "# GilbPlatformCode\n");
+  writeFileSync(join(lib, "LICENSE"), "GilbPlatformCode Licence v2\n");
+  writeFileSync(join(lib, "web-apps", "website-starter", "package.json"), JSON.stringify({ name: "@kaigilb/gilbwebsitecode-website-starter" }));
+}
+/** A project with a fake library clone at project/<top>, committed, origin set. */
+function cloneIn(top = ".gilb-library", remote = REAL_REMOTE) {
+  const project = fresh(); const lib = join(project, top);
+  mkdirSync(lib, { recursive: true }); identify(lib);
+  git(lib, "init", "-q"); git(lib, "add", "-A"); git(lib, "commit", "-q", "-m", "x");
+  git(lib, "remote", "add", "origin", remote);
+  return { project, lib, top: lib, commit: git(lib, "rev-parse", "HEAD") };
+}
+const rl = (c) => removeLibrary({ project: c.project, libraryRoot: c.lib, libraryCommit: c.commit });
+
+test("--remove-library: a clean clone at the commit taken is removed", () => {
+  const c = cloneIn();
+  const r = rl(c);
+  assert.equal(r.removed, true, r.message); assert.ok(!existsSync(c.top)); assert.ok(existsSync(c.project));
+});
+
+test("--remove-library: an archive layout (.name/Library-main/) is removed with its top folder", () => {
+  const project = fresh(); const top = join(project, ".gilb-library"); const lib = join(top, "GilbPlatformCode-main");
+  mkdirSync(lib, { recursive: true }); identify(lib);
+  const r = removeLibrary({ project, libraryRoot: lib });
+  assert.equal(r.removed, true, r.message); assert.ok(!existsSync(top));
+});
+
+test("--remove-library: kept when something is not as expected, and says why", () => {
+  const keepCase = (c, why, opts = {}) => { const r = removeLibrary({ project: c.project, libraryRoot: c.lib, libraryCommit: c.commit, ...opts }); assert.equal(r.removed, false); assert.match(r.message, why); assert.ok(existsSync(c.top), why.source); };
+  let c = cloneIn(); writeFileSync(join(c.lib, "README.md"), "# GilbPlatformCode\nchanged\n"); keepCase(c, /changed, untracked or ignored/);
+  c = cloneIn(); writeFileSync(join(c.lib, "new.txt"), "x"); keepCase(c, /changed, untracked or ignored/);
+  c = cloneIn(); writeFileSync(join(c.lib, ".gitignore"), "ign\n"); git(c.lib, "add", ".gitignore"); git(c.lib, "commit", "-q", "-m", "y"); c.commit = git(c.lib, "rev-parse", "HEAD"); writeFileSync(join(c.lib, "ign"), "x"); keepCase(c, /changed, untracked or ignored/);
+  c = cloneIn(".gilb-library", "https://github.com/someone/else.git"); keepCase(c, /remote origin/);
+  c = cloneIn(); c.commit = "0".repeat(40); keepCase(c, /HEAD is not the commit/);
+  c = cloneIn(); writeFileSync(join(c.lib, "README.md"), "# GilbPlatformCode\ns\n"); git(c.lib, "stash", "-q"); keepCase(c, /stash/);
+  c = cloneIn(); git(c.lib, "checkout", "-q", "-b", "other"); writeFileSync(join(c.lib, "o.txt"), "x"); git(c.lib, "add", "o.txt"); git(c.lib, "commit", "-q", "-m", "o"); git(c.lib, "checkout", "-q", "-"); keepCase(c, /local branch/);
+  c = cloneIn("library"); keepCase(c, /does not start with a dot/);
+  c = cloneIn(); keepCase(c, /not inside the project/, { project: fresh() });
+  c = cloneIn(); writeFileSync(join(c.lib, "web-apps", "website-starter", "package.json"), "{}"); git(c.lib, "commit", "-aqm", "z"); c.commit = git(c.lib, "rev-parse", "HEAD"); keepCase(c, /do not identify/);
+  // archive: top holds more than the library folder
+  const project = fresh(); const top = join(project, ".lib"); const lib = join(top, "L-main");
+  mkdirSync(lib, { recursive: true }); identify(lib); writeFileSync(join(top, "mine.txt"), "x");
+  const r = removeLibrary({ project, libraryRoot: lib }); assert.equal(r.removed, false); assert.match(r.message, /holds more than/); assert.ok(existsSync(top));
+});
+
+test("--remove-library: a linked top folder is kept and the link target is untouched", () => {
+  const project = fresh(); const real = fresh(); mkdirSync(real, { recursive: true }); identify(real);
+  mkdirSync(project, { recursive: true }); symlinkSync(real, join(project, ".gilb-library"));
+  const r = removeLibrary({ project, libraryRoot: join(project, ".gilb-library") });
+  assert.equal(r.removed, false); assert.ok(existsSync(join(real, "README.md"))); assert.ok(existsSync(join(project, ".gilb-library")));
+});
+
+test("--remove-library: read-only files and a failing removal never throw", () => {
+  const c = cloneIn();
+  const r = removeLibrary({ project: c.project, libraryRoot: c.lib, libraryCommit: c.commit, rm: () => { throw new Error("EBUSY: locked"); } });
+  assert.equal(r.removed, false); assert.match(r.message, /Could not remove/); assert.match(r.message, /site is in place/);
+});
+
+test("the CLI with --remove-library: archive layout is removed and exits 0; the commit stays in STARTER-SOURCE.json when a clone", () => {
+  const project = fresh(); const top = join(project, ".gilb-library"); const lib = join(top, "GilbPlatformCode-main");
+  const app = join(lib, "web-apps", "website-starter");
+  mkdirSync(app, { recursive: true });
+  cpSync(join(APP, "scripts"), join(app, "scripts"), { recursive: true });
+  cpSync(join(APP, "site"), join(app, "site"), { recursive: true });
+  for (const f of ["package.json", "LICENSE"]) cpSync(join(APP, f), join(app, f));
+  writeFileSync(join(lib, "README.md"), "# GilbPlatformCode\n"); writeFileSync(join(lib, "LICENSE"), "GilbPlatformCode Licence v2\n");
+  const r = spawnSync(process.execPath, [join(app, "scripts", "take.mjs"), project, "--name", "Rm Site", "--remove-library"], { encoding: "utf8", env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.ok(!existsSync(top), r.stdout); assert.match(r.stdout, /Removed the library copy/);
+  assert.ok(existsSync(join(project, "package.json")));
+  assert.equal(r.stdout.trim().split("\n").pop(), "Read AGENTS.md first.");
+});
+
+test("the CLI with --remove-library: the real library is not inside the project, so it is kept, the site is in place, exit 0", () => {
+  const dest = fresh();
+  const r = spawnSync(process.execPath, [TAKE, dest, "--name", "Kept", "--no-update-check", "--remove-library"], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(existsSync(join(APP, "scripts", "take.mjs"))); assert.ok(existsSync(join(dest, "package.json")));
+  assert.match(r.stdout, /Kept the library copy .*not inside the project/);
+});
+
+test("the CLI without --remove-library: a library copy inside the project stays and the text says it does no harm", () => {
+  const project = fresh(); const top = join(project, ".gilb-library"); const lib = join(top, "L-main"); const app = join(lib, "web-apps", "website-starter");
+  mkdirSync(app, { recursive: true });
+  cpSync(join(APP, "scripts"), join(app, "scripts"), { recursive: true }); cpSync(join(APP, "site"), join(app, "site"), { recursive: true });
+  for (const f of ["package.json", "LICENSE"]) cpSync(join(APP, f), join(app, f));
+  const r = spawnSync(process.execPath, [join(app, "scripts", "take.mjs"), project, "--name", "Stay"], { encoding: "utf8", env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+  assert.equal(r.status, 0, r.stderr); assert.ok(existsSync(top)); assert.match(r.stdout, /does no harm if it stays/);
+});
+
+test("--remove-library is not run when the take refuses", () => {
+  const project = fresh(); mkdirSync(project, { recursive: true }); writeFileSync(join(project, "index.html"), "x");
+  const top = join(project, ".gilb-library"); const lib = join(top, "L-main"); const app = join(lib, "web-apps", "website-starter");
+  mkdirSync(app, { recursive: true });
+  cpSync(join(APP, "scripts"), join(app, "scripts"), { recursive: true }); cpSync(join(APP, "site"), join(app, "site"), { recursive: true });
+  for (const f of ["package.json", "LICENSE"]) cpSync(join(APP, f), join(app, f));
+  writeFileSync(join(lib, "README.md"), "# GilbPlatformCode\n"); writeFileSync(join(lib, "LICENSE"), "GilbPlatformCode Licence v2\n");
+  const r = spawnSync(process.execPath, [join(app, "scripts", "take.mjs"), project, "--name", "No", "--remove-library"], { encoding: "utf8" });
+  assert.equal(r.status, 1); assert.ok(existsSync(top));
 });

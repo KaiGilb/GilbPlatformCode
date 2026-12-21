@@ -23,7 +23,7 @@ The web units: `section-menu` (the header menu), and the website starter's ten b
 
 ```
 git clone --depth 1 https://github.com/KaiGilb/GilbPlatformCode.git .gilb-library
-node .gilb-library/web-apps/website-starter/scripts/take.mjs . --name "Site name"
+node .gilb-library/web-apps/website-starter/scripts/take.mjs . --name "Site name" --remove-library
 ```
 
 ## Install order
