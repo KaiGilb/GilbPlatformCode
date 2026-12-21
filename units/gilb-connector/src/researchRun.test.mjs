@@ -317,7 +317,7 @@ describe("OldHops", () => {
     expect(r.isError).toBe(false);
     const [run] = runs();
     const mcp = run.argv[run.argv.indexOf("--mcp-config") + 1];
-    expect(run.argv).toEqual(claudeArgs("You are Agent.Test.", mcp, run.argv[run.argv.indexOf("--session-id") + 1]));
+    expect(run.argv).toEqual(claudeArgs("You are Agent.Test.", mcp, run.argv[run.argv.indexOf("--session-id") + 1], undefined, { permissionMode: "default" }));
     expect(run.argv.join(" ")).not.toContain("WebSearch");
     expect(run.envKeys).not.toContain("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
     const nested = JSON.parse(mcp).mcpServers.GilbPlatform.args;

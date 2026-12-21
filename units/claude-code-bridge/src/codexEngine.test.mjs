@@ -2802,6 +2802,35 @@ describe("Codex code turns (step 3c)", () => {
     await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
   });
 
+  // Runs on Windows too: a Codex chat parent, so no Codex code turn has to start there (the Windows setup never reaches turn/start for one, as the neighbours that start a Codex code turn are skipped there).
+  it("S2 i3 (0.10.6): a hand-off of a Codex turn has no local tools, even when the page says approvals: 1", async () => {
+    await startBridge({ code: {} });
+    const live = await openTurn(secret, { engine: "codex", prompt: "WAITFOREVER" });
+    await until(() => live.turnId && rpcs("turn/start").length === 1);
+    const hop = await turn(secret, { parentTurnId: live.turnId, approvals: 1, prompt: "codex-hop" });
+    expect(hop.status).toBe(200);
+    expect(hop.message).toMatchObject({ content: "codex-hop", engine: "codex" });
+    const [, child] = rpcs("thread/start");
+    expect(child.params).toMatchObject({ approvalPolicy: "never", sandbox: "read-only" });
+    expect(child.params.cwd).not.toBe(codeFolder);
+    live.close();
+    await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
+  });
+
+  itNoWin("S2 i2 (0.10.6): a hand-off of a Codex code turn has no local tools, even when the page says approvals: 1", async () => {
+    await startBridge({ code: {} });
+    const live = await openTurn(secret, { engine: "codex", mode: "code", prompt: "WAITFOREVER" });
+    await until(() => live.turnId && rpcs("turn/start").length === 1);
+    const hop = await turn(secret, { parentTurnId: live.turnId, approvals: 1, prompt: "codex-hop" });
+    expect(hop.status).toBe(200);
+    expect(hop.message).toMatchObject({ content: "codex-hop", engine: "codex" });
+    const [, child] = rpcs("thread/start");
+    expect(child.params).toMatchObject({ approvalPolicy: "never", sandbox: "read-only" });
+    expect(child.params.cwd).not.toBe(codeFolder);
+    live.close();
+    await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
+  });
+
   itNoWin("S2 j: the hello's Codex entry offers only Session approval; the Claude entry has exactly its earlier keys and no approvals field", async () => {
     await startBridge();
     await waitCodex();

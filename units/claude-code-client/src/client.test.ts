@@ -295,7 +295,7 @@ describe("sendClaudeCodeTurn", () => {
       const turnCalls = calls.filter((c) => c.url === `${CLAUDE_CODE_BRIDGE_URL}/v1/turn`);
       expect(turnCalls).toHaveLength(2);
       // The nested turn: the hand-off's own prompt and tools, under the asking turn, no thread, no session.
-      expect(turnCalls[1]!.body).toEqual({ prompt: "write the thing", system: HOP.system, tools: HOP.tools, parentTurnId: "t1", parentCallId: "c1" });
+      expect(turnCalls[1]!.body).toEqual({ prompt: "write the thing", system: HOP.system, tools: HOP.tools, parentTurnId: "t1", parentCallId: "c1", approvals: 1 });
       // Its tool call went to GilbPlatform with the hop id and the person turn's id; the plain turn's call carries no hop.
       const toolCalls = calls.filter((c) => c.url === AI_CLAUDE_CODE_TOOL_URL);
       expect(toolCalls[0]!.body.hop).toBeUndefined();

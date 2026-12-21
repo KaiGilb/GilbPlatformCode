@@ -597,8 +597,9 @@ export type ClaudeCodeStreamEvent =
   | { event: "time_left"; data: { value: TimeValue } }
   // The latest plan limits the bridge read from the CLI (bridge after 0.5.6, any mode). Only the top turn passes it; a malformed one is dropped, never thrown.
   | { event: "rate_limits"; data: { limits: PlanLimits } }
-  | { event: "approval_request"; data: ApprovalRequest }
-  | { event: "approval_done"; data: { id: string; allow: boolean; scope?: ApprovalScope } }
+  // `hop: true` (client 0.6.4): the question belongs to a hand-off's nested turn (a hand-off of a code turn works with its turn's local tools); `data.role` names the agent when it is known.
+  | { event: "approval_request"; data: ApprovalRequest; hop?: true }
+  | { event: "approval_done"; data: { id: string; allow: boolean; scope?: ApprovalScope }; hop?: true }
   // Code mode only (bridge 0.3.22): after the answer, the bridge saved the turn's files as a local git commit, or could not.
   | { event: "git_saved"; data: GitSaved }
   | { event: "git_error"; data: { reason: string; outside?: true } }
@@ -718,6 +719,10 @@ export interface ApprovalRequest {
   notice?: string;
   /** The scopes the bridge will take for an allow (bridge 0.3.12): ["once","turn"] or ["once"]. Absent on an older bridge: only a plain allow or refuse. */
   scopes?: ApprovalScope[];
+  /** True when a hand-off's nested turn asks (client 0.6.4), not the person's own turn. */
+  hop?: true;
+  /** The agent that asks, when a hand-off's role is known (only with `hop`). */
+  role?: string;
 }
 
 /** The bridge never cuts an approval question: it sends the whole summary (up to 200000 characters, the relay's practical size) or does not ask. The app shows a long summary folded; the person can open the whole text, and approving approves all of it. `detail` is only the model's description (200 at most); `notice` is the bridge's own text (400 at most). A longer one is dropped as malformed. */
@@ -2254,6 +2259,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     onStatus?: (data: { apiKeySource: string | null; model: string; engine?: "codex"; account?: string }) => void;
     /** The engine this turn runs on (default Claude). A Codex turn gets Codex's words for a bridge that cannot be reached, its efforts and its error sentences. */
     engine?: BridgeEngineId;
+    /** A hand-off's nested turn: the agent's role, put on the questions it asks the person. */
+    hopRole?: string;
     /** A hand-off or a platform tool answer spent the turn's tool rounds. */
     onBudget?: () => void;
     /** A live sendTurn: the first message with content goes here (it resolves the call); every later message is a `reply` event. Without it, every message of a live turn is a `reply` event. */
@@ -2598,6 +2605,20 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         }
       } else if (announceStart && ev.event === "gap") {
         if (typeof data.dropped === "number" && Number.isInteger(data.dropped) && data.dropped >= 0) opts.onEvent?.({ event: "gap", data: { turnId, dropped: data.dropped } });
+      } else if (!announceStart && (ev.event === "approval_request" || ev.event === "approval_done")) {
+        // A hand-off of a code turn runs with its turn's local tools, so it may ask the person (a command, a web page, each write). The question is relayed exactly like the person's own turn's:
+        // the same checks, the same answer to the bridge (to THIS nested turn's id, read from its own `start`), and a malformed one is refused at once. Marked as the hand-off's.
+        const ce = codeStreamEvent(ev.event, data);
+        if (ce && ce.event === "approval_request") {
+          const asked: ApprovalRequest = { ...ce.data, hop: true, ...(a.hopRole ? { role: a.hopRole } : {}) };
+          opts.onEvent?.({ event: "approval_request", data: asked, hop: true });
+          askPerson(asked);
+        } else if (ce && ce.event === "approval_done") {
+          opts.onEvent?.({ ...ce, hop: true });
+          closeQuestion(ce.data.id);
+        } else if (ev.event === "approval_request" && isStr(data.id) && data.id !== "" && data.id.length <= 128) {
+          denyDropped(data.id);
+        }
       } else if (!announceStart && (ev.event === "activity" || ev.event === "tool_error")) {
         // A hand-off's nested turn: its activity is passed on, marked as the hand-off's.
         const ce = codeStreamEvent(ev.event, data);
@@ -2858,6 +2879,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       turnSignal: AbortSignal = signal,
       live = false,
       firstHook?: (turnId: string, seq: number | undefined, sessionId: string | undefined) => void,
+      hopRole = "",
     ): Promise<BridgeTurnOut> {
       // A live turn names itself to the bridge, so a Stop before the page has read `turn_started` can still end it (see cancelRemote below).
       const clientRef = live ? newClientRef() : "";
@@ -2893,7 +2915,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       }
 
       if (!live) {
-        const session = makeTurnSession({ secret: conn.secret, turnSignal, announceStart, live: false, turnId: "", engine, ...(opts.onEvent ? { onEvent: opts.onEvent } : {}), ...(opts.onApproval ? { onApproval: opts.onApproval } : {}), onTool, ...(onStatus ? { onStatus } : {}), onBudget: () => { turnBudgetSpent = true; } });
+        const session = makeTurnSession({ secret: conn.secret, turnSignal, announceStart, live: false, turnId: "", engine, ...(hopRole ? { hopRole } : {}), ...(opts.onEvent ? { onEvent: opts.onEvent } : {}), ...(opts.onApproval ? { onApproval: opts.onApproval } : {}), onTool, ...(onStatus ? { onStatus } : {}), onBudget: () => { turnBudgetSpent = true; } });
         const rd = await session.consume(res);
         // The turn is over. A turn that failed or was left stops its handlers and drops their answers; one that ended with
         // its answer waits for the handlers still running, so an answer the bridge cannot take is still reported.
@@ -3124,6 +3146,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         // Spec: Chat.CodexConnect.PagePart.Units — a hand-off stays on its turn's engine.
         const nestedBody: Record<string, unknown> = { prompt: hop.task, system: hop.system, tools: hop.tools, parentTurnId };
         if (typeof callId === "string" && callId !== "") nestedBody.parentCallId = callId;
+        // Bridge 0.10.6: "I relay this nested turn's questions to the person." A hand-off of a Claude code turn then runs with that turn's local tools; the bridge decides, this is only a capability (and a research hop never gets it).
+        if (!research) nestedBody.approvals = 1;
         if (research) nestedBody.web = 1;
         // A role the page named runs on the page's model for it (an OWN key, exact match); every other hand-off carries no model and inherits its parent's.
         // On Codex the map was cut in sendTurn to models the hello lists for Codex, so a Claude name never gets here.
@@ -3134,6 +3158,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           false,
           (d) => opts.onBridgeStatus?.({ nested: true, ...d }),
           sig,
+          false,
+          undefined,
+          typeof hop.role === "string" ? hop.role : "",
         );
         const left = await closeHop();
         // A research run answers only with the findings that passed the strict check (never the hop's own answer fields, never the run's other text).

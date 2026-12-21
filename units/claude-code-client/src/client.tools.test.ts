@@ -496,7 +496,7 @@ describe("a hand-off with a re-attached page (D9)", () => {
     expect(JSON.parse(cliText("h1")!)).toMatchObject({ done: true, content: "started" });
     const nested = calls.filter((x) => x.method === "POST" && x.url.endsWith("/v1/turn")).map((x) => JSON.parse(x.body));
     expect(nested).toHaveLength(1);
-    expect(nested[0]).toMatchObject({ parentTurnId: id, prompt: "do it" });
+    expect(nested[0]).toMatchObject({ parentTurnId: id, prompt: "do it", approvals: 1 });
     expect(typeof nested[0].parentCallId).toBe("string");
     expect(platform.map((x) => x.name)).toEqual(["run_named_role", "hop_done"]);
     expect(platform[1]).toMatchObject({ turnId: "plat-turn-1", contentVaultIds: VAULTS }); // the hand-off's calls carry the job's fields too

@@ -714,12 +714,14 @@ describe("8. the hop runs on its parent's engine, whatever the nested body says 
 
   it("a research web turn under a Claude parent that names codex is 400 (the check is on the parent's engine, before any web check)", async () => {
     await startBridge({ env: flowEnv(HAPPY) });
-    const parent = await openTurn({ prompt: "hello claude parent" });
+    // The parent waits (WAITFOREVER): a parent that answers at once can have ended before the nested request arrives (slow machine), and then that request is the 404 for a turn that is not running.
+    const parent = await openTurn({ prompt: "WAITFOREVER hello claude parent" });
     await until(() => parent.turnId);
     const named = await openTurn({ system: "x", prompt: "p", tools: [], web: 1, parentTurnId: parent.turnId, engine: "codex" });
     expect(named.status).toBe(400);
     expect(named.json).toEqual({ error: "A hand-off runs on its turn's engine." });
     expect(execRows()).toEqual([]);
+    parent.close();
   });
 });
 
