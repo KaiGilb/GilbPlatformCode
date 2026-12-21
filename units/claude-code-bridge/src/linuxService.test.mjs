@@ -44,6 +44,8 @@ const deps = (extra = {}) => ({
   check: async () => ({ ok: true, info: { subscriptionType: "max" } }),
   systemctl,
   missingSandboxTools: () => [],
+  hello: async () => null, // never the real port: the real bridge of the person may be running there
+  sandboxTrial: async () => ({ state: "ok" }),
   ...extra,
 });
 const unitPath = () => path.join(home, ".config", "systemd", "user", "com.gilb.claude-code-bridge.service");
@@ -96,7 +98,7 @@ describe("--install on Linux", () => {
     expect(x).toContain(q(path.dirname(FAKE)).slice(1, -1)); // the folder of claude is on the unit's PATH
     expect(x).toContain(q(path.join(home, ".local", "bin")).slice(1, -1));
     expect(x).toContain("/opt/node/bin");
-    expect(calls.map((c) => c.join(" "))).toEqual(["show-environment", "is-active com.gilb.claude-code-bridge.service", "daemon-reload", "enable --now com.gilb.claude-code-bridge.service"]);
+    expect(calls.filter((c) => c[0] !== "show").map((c) => c.join(" "))).toEqual(["show-environment", "is-active com.gilb.claude-code-bridge.service", "daemon-reload", "enable --now com.gilb.claude-code-bridge.service"]);
     expect(calls.flat()).not.toContain("sudo");
     if (process.platform !== "win32") {
       expect(fs.statSync(path.join(home, ".gilb-claude-code-bridge", "bridge-service.log")).mode & 0o077).toBe(0);
@@ -120,7 +122,7 @@ describe("--install on Linux", () => {
     await serviceInstall(parseCli(["--install", "--claude", FAKE]), deps());
     calls = [];
     await serviceInstall(parseCli(["--install", "--claude", FAKE, "--port", "47999"]), deps());
-    expect(calls.map((c) => c.join(" "))).toEqual(["show-environment", "is-active com.gilb.claude-code-bridge.service", "daemon-reload", "enable --now com.gilb.claude-code-bridge.service", "restart com.gilb.claude-code-bridge.service"]);
+    expect(calls.filter((c) => c[0] !== "show").map((c) => c.join(" "))).toEqual(["show-environment", "is-active com.gilb.claude-code-bridge.service", "daemon-reload", "enable --now com.gilb.claude-code-bridge.service", "restart com.gilb.claude-code-bridge.service"]);
     expect(fs.readFileSync(unitPath(), "utf8")).toContain('"--port" "47999"');
   });
   it("refuses, and writes nothing, until bubblewrap and socat are there; the line names the fix", async () => {

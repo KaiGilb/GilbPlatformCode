@@ -66,7 +66,8 @@ describe("<ClaudeCodeConnect>", () => {
     expect(steps).toHaveTextContent("Claude subscription");
     expect(steps).toHaveTextContent("claude auth login");
     expect(steps).toHaveTextContent("Node.js 18 or newer");
-    expect(steps).toHaveTextContent("Option Always On");
+    expect(steps).toHaveTextContent("Always On");
+    expect(steps).not.toHaveTextContent("Option Always On"); // one way only: not called an Option
     expect(steps).not.toHaveTextContent("Option One Session");
     expect(steps).not.toHaveTextContent("Choose one option.");
     expect(screen.queryByTestId("claude-code-command")).not.toBeInTheDocument();
@@ -93,7 +94,9 @@ describe("<ClaudeCodeConnect>", () => {
     fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
     render(<ClaudeCodeConnect relayBrowser={false} client={client()} commands={commands} onConnected={() => {}} />);
     await toCodeBox(user);
-    expect(await screen.findByTestId("claude-code-bridge-hint")).toHaveTextContent(commands.start);
+    const hint = await screen.findByTestId("claude-code-bridge-hint");
+    expect(hint).toHaveTextContent(commands.install); // the Always On line is the one to paste again
+    expect(hint).not.toHaveTextContent(commands.start); // the person was shown only Always On
     fetchMock.mockResolvedValue(json(200, { bridge: "gilb-claude-code-bridge" }));
     await user.click(screen.getByTestId("claude-code-recheck"));
     await vi.waitFor(() => expect(screen.queryByTestId("claude-code-bridge-hint")).not.toBeInTheDocument());
@@ -146,8 +149,8 @@ describe("<ClaudeCodeConnect>", () => {
   it("an app's own Button component is used for every button", () => {
     const Button = ({ variant, ...rest }: React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: string }) => <button data-my-button={variant} {...rest} />;
     const { container } = render(<ClaudeCodeConnect relayBrowser={false} client={client()} commands={commands} onConnected={() => {}} Button={Button} />);
-    expect(container.querySelectorAll("button")).toHaveLength(9);
-    expect(container.querySelectorAll("button[data-my-button=ghost]")).toHaveLength(5);
+    expect(container.querySelectorAll("button")).toHaveLength(10); // + the Copy button of the Claude Code install line
+    expect(container.querySelectorAll("button[data-my-button=ghost]")).toHaveLength(6);
     expect(container.querySelectorAll(".gcc-btn")).toHaveLength(0);
   });
 });
@@ -241,15 +244,17 @@ describe("<ClaudeCodeConnect> wording round CM2", () => {
     expect(one).toHaveTextContent("Get it from nodejs.org if it is missing.");
   });
 
-  it("section 2 shows Option Always On alone; the rescue line opens Option One Session", async () => {
+  it("section 2 shows Always On alone (no Option); the rescue line opens Option One Session and then both are Options", async () => {
     renderIt();
     const user = userEvent.setup();
     const two = screen.getByRole("group", { name: "2 · Start the bridge on your computer" });
-    expect(within(two).getByText("Option Always On")).toBeInTheDocument();
+    expect(within(two).getByText("Always On")).toBeInTheDocument();
+    expect(within(two).queryByText("Option Always On")).not.toBeInTheDocument();
     expect(within(two).queryByText("Option One Session")).not.toBeInTheDocument();
     expect(two).not.toHaveTextContent("Choose one option.");
     await user.click(within(two).getByRole("button", { name: "Always On did not install?" }));
     expect(within(two).getByText("Option One Session")).toBeInTheDocument();
+    expect(within(two).getByText("Option Always On")).toBeInTheDocument();
     expect(within(two).queryByRole("button", { name: "Always On did not install?" })).not.toBeInTheDocument();
     expect(two).not.toHaveTextContent("Choose one option.");
     expect(two).not.toHaveTextContent("Just this time");
@@ -260,7 +265,8 @@ describe("<ClaudeCodeConnect> wording round CM2", () => {
     const first = renderIt();
     await toCodeBox(user);
     let three = screen.getByRole("group", { name: "3 · Enter your pairing code" });
-    expect(three).toHaveTextContent("Option Always On: get your code by pasting this in Terminal.");
+    expect(three).toHaveTextContent("Get your code by pasting this in Terminal.");
+    expect(three).not.toHaveTextContent("Option Always On");
     expect(three).not.toHaveTextContent("Option One Session");
     first.unmount();
     renderIt();
@@ -662,9 +668,9 @@ function stubClient(over: { openRelay?: () => Promise<boolean>; directBlocked?: 
 }
 
 const RELAY_OFFER_TEXT =
-  "Safari reaches the bridge only through a small window. Press the button, then keep the window open while you chat (you can minimise it). If the window says it cannot connect, check the bridge is running: paste the Option Always On command from step 2 again.";
+  "Safari reaches the bridge only through a small window. Press the button, then keep the window open while you chat (you can minimise it). If the window says it cannot connect, check the bridge is running: paste the Always On command from step 2 again.";
 const RELAY_FAILED_TEXT =
-  "The bridge window did not open. If Safari blocked it, allow pop-ups for this site (Safari › Settings for This Website › Pop-up Windows › Allow) and try again. If it opened but stayed empty, your bridge is older: run the Option Always On command in step 2 again to update it.";
+  "The bridge window did not open. If Safari blocked it, allow pop-ups for this site (Safari › Settings for This Website › Pop-up Windows › Allow) and try again. If it opened but stayed empty, your bridge is older: run the Always On command in step 2 again to update it.";
 
 describe("<ClaudeCodeConnect> bridge window block in step 3", () => {
   it.each(["mac", "linux"] as const)("%s: step 3 is there on the first screen and on the code screen, with exact text", async (sys) => {
@@ -672,10 +678,11 @@ describe("<ClaudeCodeConnect> bridge window block in step 3", () => {
     const { c } = stubClient({ probe: async () => false });
     render(<ClaudeCodeConnect relayBrowser client={c} commands={commands} onConnected={() => {}} />);
     await user.click(screen.getByTestId(`claude-code-tab-${sys}`));
-    expect(screen.getByTestId("claude-code-relay")).toHaveTextContent(RELAY_OFFER_TEXT.replace("it). If", "it).If"));
+    const offer = RELAY_OFFER_TEXT.replace("it). If", "it).If");
+    expect(screen.getByTestId("claude-code-relay")).toHaveTextContent(offer);
     await toCodeBox(user);
     const block = await screen.findByTestId("claude-code-relay");
-    expect(block).toHaveTextContent(RELAY_OFFER_TEXT.replace("it). If", "it).If"));
+    expect(block).toHaveTextContent(offer);
     expect(screen.getByTestId("claude-code-relay-open")).toHaveTextContent("Open bridge window");
     expect(screen.queryByTestId("claude-code-relay-failed")).not.toBeInTheDocument();
     expect(screen.queryByTestId("claude-code-bridge-hint")).not.toBeInTheDocument();
@@ -978,7 +985,7 @@ describe("Safari-only wording follows the browser", () => {
     const step = stubClient({ probe: async () => false });
     render(<ClaudeCodeConnect client={step.c} commands={commands} onConnected={() => {}} />);
     await toCodeBox(user);
-    expect(await screen.findByTestId("claude-code-bridge-hint")).toHaveTextContent(commands.start);
+    expect(await screen.findByTestId("claude-code-bridge-hint")).toHaveTextContent(commands.install);
     expect(screen.getByTestId("claude-code-allow-hint")).toBeInTheDocument();
     expect(screen.queryByTestId("claude-code-relay")).not.toBeInTheDocument();
   });
@@ -1144,7 +1151,8 @@ describe("<ClaudeCodeConnect> Windows tab", () => {
     render(<ClaudeCodeConnect relayBrowser={false} client={client()} commands={commands} onConnected={() => {}} />);
     await user.click(tab("windows"));
     const two = screen.getByRole("group", { name: "2 · Start the bridge on your computer" });
-    expect(two).toHaveTextContent("Option Always On");
+    expect(two).toHaveTextContent("Always On");
+    expect(two).not.toHaveTextContent("Option Always On");
     expect(two).toHaveTextContent("Paste this once in PowerShell. It starts by itself each time you log in.");
     expect(two).not.toHaveTextContent("Option One Session");
     expect(screen.queryByTestId("claude-code-command")).not.toBeInTheDocument();
@@ -1163,7 +1171,7 @@ describe("<ClaudeCodeConnect> Windows tab", () => {
     fetchMock.mockResolvedValue(json(200, { bridge: "gilb-claude-code-bridge" }));
     await toCodeBox(user);
     const three = screen.getByRole("group", { name: "3 · Enter your pairing code" });
-    expect(three).toHaveTextContent("Option Always On: get your code by pasting this in PowerShell.");
+    expect(three).toHaveTextContent("Get your code by pasting this in PowerShell.");
     expect(screen.getByTestId("claude-code-code-command").textContent).toBe(commands.windows.code);
     expect(screen.getByTestId("claude-code-node-note").textContent).toBe("Type it exactly, starting with node.");
     expect(three).not.toHaveTextContent("Option One Session");
@@ -1182,8 +1190,8 @@ describe("<ClaudeCodeConnect> Windows tab", () => {
     fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
     await toCodeBox(user);
     const hint = await screen.findByTestId("claude-code-bridge-hint");
-    expect(hint).toHaveTextContent("Not reachable on this computer yet. Check the PowerShell window is still open, then check again. The command is:");
-    expect(hint).toHaveTextContent(commands.windows.start);
+    expect(hint).toHaveTextContent("Not reachable on this computer yet. Paste the Always On line in PowerShell again, then check again. The command is:");
+    expect(hint).toHaveTextContent(commands.windows.install);
     expect(hint.textContent).not.toContain("&&");
     expect(hint).toContainElement(screen.getByTestId("claude-code-allow-hint"));
     expect(screen.getByTestId("claude-code-windows-early")).toBeInTheDocument();
