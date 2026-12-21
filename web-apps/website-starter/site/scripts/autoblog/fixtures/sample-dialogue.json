@@ -1,0 +1,32 @@
+{
+  "id": "sample-houseplant-001",
+  "captured_at": "2026-05-30T07:42:11Z",
+  "user_locale": "en",
+  "topic_hint": "low-light houseplants for beginners",
+  "turns": [
+    {
+      "role": "user",
+      "text": "My apartment gets almost no direct sun. The brightest window faces a brick wall about three metres away. I keep buying plants and watching them slowly die. Are there any plants that actually survive in a place like this, or am I just wasting my money?"
+    },
+    {
+      "role": "assistant",
+      "text": "You are not wasting your money, you are buying the wrong plants. Most of what a garden centre puts near the door wants bright light, so it sulks in a dim room. A few species evolved on shaded forest floors and genuinely prefer your conditions. The pothos, the snake plant, the ZZ plant, and the cast iron plant all tolerate low light and irregular care. Start with one of those rather than a fussy fern or a fiddle-leaf fig."
+    },
+    {
+      "role": "user",
+      "text": "I think the real problem might be that I overwater. When a plant looks sad I assume it is thirsty and I give it more. Then it gets worse. How do I tell the difference between thirsty and drowning?"
+    },
+    {
+      "role": "assistant",
+      "text": "That instinct kills more houseplants than neglect ever does. In low light a plant uses water slowly, so the soil stays wet for a long time and the roots suffocate. The fix is simple: stop watering on a schedule and start watering by feel. Push a finger two knuckles deep into the soil. If it is damp, wait. If it is dry, water until it drains from the bottom, then empty the saucer. For the plants I named, once every ten to fourteen days is usually plenty."
+    },
+    {
+      "role": "user",
+      "text": "Okay, last thing. Do I need special soil or fertiliser, or is that just upselling?"
+    },
+    {
+      "role": "assistant",
+      "text": "Mostly upselling for a beginner. Any general indoor potting mix that drains well is fine. The one thing that matters is a pot with a drainage hole, because a sealed decorative pot traps water at the roots. Fertiliser is optional and easy to overdo. A diluted general-purpose feed once a month in spring and summer is more than enough, and skipping it entirely will not kill these tough plants. Get the light, the watering, and the drainage right first. Everything else is a refinement."
+    }
+  ]
+}
