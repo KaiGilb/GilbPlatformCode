@@ -58,14 +58,17 @@ describe("point 1: the hint when the bridge does not answer", () => {
     await toCode();
     const hint = (await settle(), screen.getByTestId("claude-code-bridge-hint"));
     expect(hint).toHaveTextContent("Paste the Option Always On line in Terminal again");
-    expect(screen.getByTestId("claude-code-hint-one-session")).toHaveTextContent(`keep that Terminal window open. Its command is: ${commands.start}`);
+    expect(screen.getByTestId("claude-code-hint-one-session").textContent).toBe("If you use Option One Session, keep its Terminal window open.");
+    expect(hint).not.toHaveTextContent(commands.start); // one full command in the hint, never two
   });
   it("Linux shows both, the Codex setup gets the same hint, Windows names PowerShell", async () => {
     const lin = stub(async () => false);
     const a = mount(lin.c);
     fireEvent.click(tab("linux"));
     await toCode();
-    expect((await settle(), screen.getByTestId("claude-code-hint-one-session"))).toHaveTextContent("keep that terminal window open");
+    expect((await settle(), screen.getByTestId("claude-code-hint-one-session"))).toHaveTextContent("keep its terminal window open");
+    expect(screen.getByTestId("claude-code-bridge-hint")).not.toHaveTextContent(commands.start); // Linux: one full command in the hint
+    expect(screen.getAllByTestId("claude-code-hint-install")).toHaveLength(1);
     a.unmount();
     const cx = stub(async () => false);
     mount(cx.c, { engine: "codex" });
@@ -153,7 +156,7 @@ describe("point 3: looking again by itself", () => {
     await toCode();
     await settle(AUTO_LOOK_DELAYS_MS[0]!);
     await settle(7000);
-    expect(screen.getByTestId("claude-code-auto-stopped")).toHaveTextContent(AUTO_LOOK_STOPPED);
+    expect(screen.getByTestId("claude-code-auto-state")).toHaveTextContent(AUTO_LOOK_STOPPED);
     const seen = calls.probe;
     await settle(300000);
     expect(calls.probe).toBe(seen);
@@ -169,16 +172,7 @@ describe("point 3: looking again by itself", () => {
     await toCode();
     await settle(3_600_000);
     expect(calls.probe).toBe(1 + AUTO_LOOK_DELAYS_MS.length);
-    expect(screen.getByTestId("claude-code-auto-stopped")).toBeInTheDocument();
-  });
-  it("does not look by itself when the browser says the page has not been allowed to reach this computer (a look would ask again)", async () => {
-    Object.defineProperty(navigator, "permissions", { value: { query: vi.fn(async () => ({ state: "prompt" })) }, configurable: true });
-    const { c, calls } = stub(async () => false);
-    mount(c);
-    await toCode();
-    await settle(600000);
-    expect(calls.probe).toBe(1);
-    expect(screen.getByTestId("claude-code-auto-stopped")).toBeInTheDocument();
+    expect(screen.getByTestId("claude-code-auto-state")).toHaveTextContent(AUTO_LOOK_STOPPED);
   });
   it("looks by itself when the permission is granted, or when the browser does not know the names", async () => {
     Object.defineProperty(navigator, "permissions", { value: { query: vi.fn(async () => ({ state: "granted" })) }, configurable: true });
@@ -197,14 +191,15 @@ describe("point 3: looking again by itself", () => {
 });
 
 describe("point 4: what a good install looks like, and the Terminal message first", () => {
-  it("says the first words of a good install under the Always On line, and to read the message first", () => {
+  it("says the first words of a good install under the Always On line; the read-the-message line shows only after the button is pressed", () => {
     const { c } = stub(async () => false);
     mount(c);
     const two = screen.getByRole("group", { name: "2 · Start the bridge on your computer" });
-    expect(within(two).getByTestId("claude-code-good-install").textContent).toBe(`When it works, the first words in Terminal are: ${GOOD_INSTALL_WORDS}.`);
+    expect(within(two).getByTestId("claude-code-good-install").textContent).toBe(`When it works, Terminal first says: ${GOOD_INSTALL_WORDS}.`);
     expect(GOOD_INSTALL_WORDS).toBe("Always-on bridge installed");
-    expect(within(two).getByTestId("claude-code-rescue-note").textContent).toBe("Read the message in Terminal first: it says what is wrong. If you cannot fix it, use the button below.");
-    expect(within(two).getByRole("button", { name: "Always On did not install?" })).toBeInTheDocument();
+    expect(within(two).queryByTestId("claude-code-rescue-note")).not.toBeInTheDocument();
+    fireEvent.click(within(two).getByRole("button", { name: "Always On did not install?" }));
+    expect(screen.getByTestId("claude-code-rescue-note").textContent).toBe("Read the message in Terminal first: it says what is wrong.");
   });
 });
 
@@ -246,9 +241,9 @@ describe("point 6: Linux says truthfully what the Always On install needs", () =
     mount(c);
     fireEvent.click(tab("linux"));
     const p = screen.getByTestId("claude-code-linux-sandbox").textContent!;
-    expect(p).toContain("Option Always On needs both and does not install without them.");
+    expect(p).toContain("Option Always On needs two helper programs, bubblewrap and socat, and does not install without them.");
     const one = screen.getByRole("group", { name: "1 · Before you start" });
-    expect(one).toHaveTextContent("Option One Session starts without them: chat works, but code chats stop and say so.");
+    expect(one).toHaveTextContent("Option One Session starts without them: chat works, but code chats stop.");
     expect(one).not.toHaveTextContent("Without them chat works");
   });
 });

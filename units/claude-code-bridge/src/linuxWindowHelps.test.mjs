@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  LINUX_SANDBOX_BLOCKED, LINUX_SANDBOX_DOC, SANDBOX_TRIAL_ARGS, classifySandboxTrial, linuxStartWarningChecked, parseCli, serviceInstall, serviceStatus, trySandbox,
+  LINUX_SANDBOX_BLOCKED, LINUX_SANDBOX_DOC, SANDBOX_TRIAL_ARGS, classifySandboxTrial, fetchCode, linuxStartWarningChecked, parseCli, serviceInstall, serviceStatus, trySandbox,
 } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 
@@ -262,5 +262,30 @@ describe("point 9: --status names the older bridge", () => {
     } finally {
       await new Promise((r) => srv.close(r));
     }
+  });
+});
+
+describe("F8: --code with no bridge gives the whole line to paste", () => {
+  const withToken = () => {
+    fs.mkdirSync(statePath(), { recursive: true });
+    fs.writeFileSync(path.join(statePath(), "control-token"), "t".repeat(64));
+    writeStatus({ ok: true, port: 59990, at: "2026-12-21T12:00:00.000Z", pid: 1, billing: "x" });
+  };
+  it("names the --status line with the file, not only 'Try --status'", async () => {
+    withToken();
+    const o = parseCli(["--code", "--port", "59990"]);
+    const out = await fetchCode(o, deps());
+    if (/no control token/.test(out.message)) throw new Error(`the test needs the token file name: ${out.message}`);
+    expect(out.ok).toBe(false);
+    expect(out.message).toContain("The bridge is not answering on port 59990. Check it with: node /home/p/.gilb-claude-code-bridge.mjs --status");
+    expect(out.message).not.toContain("Try --status");
+  });
+  it("carries --state-dir the way the install lines do", async () => {
+    const sd = path.join(home, "own-state");
+    fs.mkdirSync(sd, { recursive: true });
+    fs.writeFileSync(path.join(sd, "control-token"), "t".repeat(64));
+    fs.writeFileSync(path.join(sd, "status.json"), JSON.stringify({ ok: true, port: 59990, at: "2026-12-21T12:00:00.000Z", pid: 1, billing: "x" }));
+    const out = await fetchCode(parseCli(["--code", "--port", "59990", "--state-dir", sd]), deps());
+    expect(out.message).toContain(`--status --state-dir ${sd}`);
   });
 });

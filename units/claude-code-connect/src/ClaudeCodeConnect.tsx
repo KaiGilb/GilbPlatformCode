@@ -91,7 +91,7 @@ export const BRAVE_STEPS: readonly string[] = [
 export const BRAVE_LAST_STEP_ITEM = "Go back to this tab. You can now pair.";
 export const BRAVE_LAST_STEP_CHECK = "Go back to this tab and click Check again.";
 
-const SAFARI_WINDOW_SENTENCE = "In Safari, Claude Code works through a small bridge window that you open in step 3. Keep it open while you chat; you can minimise it.";
+const SAFARI_WINDOW_SENTENCE = "In Safari, Claude Code uses a small bridge window (step 3). Keep it open while you chat.";
 export const RELAY_STEP_TEXT = "Safari reaches the bridge only through a small window. Press the button, then keep the window open while you chat (you can minimise it).";
 export const RELAY_STEP_CHECK = "If the window says it cannot connect, check the bridge is running: paste the Always On command from step 2 again.";
 export const RELAY_OPEN_LINE = "The bridge window is open.";
@@ -102,7 +102,7 @@ export const RELAY_FAILED =
 /** Install line for Claude Code (Mac and Linux), the same as Anthropic's setup page and our support pages. */
 export const CLAUDE_INSTALL_UNIX = "curl -fsSL https://claude.ai/install.sh | bash";
 /** How to open Terminal on a Mac. */
-export const MAC_OPEN_TERMINAL = "You will paste commands into Terminal. To open it: press Command and Space, type Terminal, and press Enter.";
+export const MAC_OPEN_TERMINAL = "To open Terminal: press Command and Space, type Terminal, press Enter.";
 /** What a good Always On install prints first, on every system. */
 export const GOOD_INSTALL_WORDS = "Always-on bridge installed";
 /** The look-again timing (point 3). The first looks are quick, then slower, then it stops and leaves the Check again button. */
@@ -114,28 +114,50 @@ export const BACK_TO_STEPS = "Back to steps 1 and 2";
 /** The browser's own names for the permission that lets a page reach this computer. Reading one never asks the person anything. */
 const LOCAL_ACCESS_PERMISSIONS = ["local-network-access", "loopback-network"] as const;
 
-/**
- * Whether the window may look again by itself without raising a browser question: false when the browser says the page has not
- * been allowed (a look would ask, or be refused again). A browser that does not know these names gives true: a look there never asks.
- */
-export async function mayLookAgain(nav?: unknown): Promise<boolean> {
+/** What the browser says about this page reaching apps on this computer. "unknown": the browser does not tell (a look there never asks). */
+export type LocalAccess = "granted" | "prompt" | "denied" | "unknown";
+type StatusLike = { state?: string; addEventListener?: (t: string, f: () => void) => void; removeEventListener?: (t: string, f: () => void) => void };
+
+/** The one state of several permission objects: any denied is denied, else any prompt is prompt, else granted; none at all is unknown. Reads the live `state` each time. */
+export function accessOf(statuses: readonly StatusLike[]): LocalAccess {
+  if (statuses.length === 0) return "unknown";
+  const states = statuses.map((x) => x.state);
+  if (states.includes("denied")) return "denied";
+  if (states.some((x) => x !== "granted")) return "prompt";
+  return "granted";
+}
+
+/** Reads the permission objects the browser has for this page. Never asks. A name the browser does not know is left out. */
+export async function readLocalAccess(nav?: unknown): Promise<StatusLike[]> {
+  const out: StatusLike[] = [];
   try {
-    const n = (nav === undefined ? (typeof navigator === "undefined" ? undefined : navigator) : nav) as { permissions?: { query?: (d: { name: string }) => Promise<{ state?: string }> } } | null | undefined;
+    const n = (nav === undefined ? (typeof navigator === "undefined" ? undefined : navigator) : nav) as { permissions?: { query?: (d: { name: string }) => Promise<StatusLike> } } | null | undefined;
     const q = n?.permissions?.query;
-    if (typeof q !== "function") return true;
+    if (typeof q !== "function") return out;
     for (const name of LOCAL_ACCESS_PERMISSIONS) {
       try {
-        const r = await q.call(n!.permissions, { name });
-        if (r.state !== "granted") return false;
+        out.push(await q.call(n!.permissions, { name }));
       } catch {
         /* this browser does not know the name */
       }
     }
-    return true;
   } catch {
-    return true;
+    /* none */
   }
+  return out;
 }
+
+/** Whether a look by itself is safe right now: the browser has allowed the page, or does not say. Never true while a question could come up. */
+export async function mayLookAgain(nav?: unknown): Promise<boolean> {
+  const a = accessOf(await readLocalAccess(nav));
+  return a === "granted" || a === "unknown";
+}
+
+/** The three states of the hint (F1): the browser is asking, the person refused, or looking (or pasting the line) is the right help. */
+export const ACCESS_PROMPT = "Your browser may be asking whether this page can use apps on this device. Choose Allow. No question? Press Check again.";
+export const ACCESS_DENIED = "This site is not allowed to use apps on this device. Open the site settings (the icon left of the address), allow it, then press Check again.";
+/** Shown on the pairing screen in place of the client's own red text when the bridge did not answer (F2). */
+export const BRIDGE_DOWN_LINE = "The bridge did not answer. See the hint above.";
 
 /** The characters a pairing code is made of (the bridge's own alphabet: no 0, 1, I, O). */
 const PAIRING_CODE_ALPHABET = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/;
@@ -192,14 +214,14 @@ function BraveSteps({ last }: { last: string }): ReactElement {
   );
 }
 
-const ALLOW_BEFORE_PAIR = "When you pair, your browser may ask to let this page use apps on this device. Choose Allow.";
+const ALLOW_BEFORE_PAIR = "When you pair, your browser may ask to use apps on this device. Choose Allow.";
 const ALLOW_AFTER_BLOCK =
   "If your browser asked to let this page use apps on this device, choose Allow. If you chose Block, open the site settings (the icon left of the address) and allow it, then check again.";
 
 export const WINDOWS_EARLY_NOTICE = "Windows is new. It works on Windows test machines but has not yet been tried by a person on their own PC. If something does not work,";
 const WINDOWS_BROWSER_SENTENCE = "Use Chrome on Windows. Edge and Brave use the same engine as Chrome but have not been tried on Windows yet.";
 const WINDOWS_OPEN_POWERSHELL = "You will paste commands into PowerShell. To open it: press the Windows key, type PowerShell, and press Enter.";
-const WINDOWS_ALLOW_SENTENCE = "When you pair, Chrome may ask to let this page use apps on this device. Choose Allow.";
+const WINDOWS_ALLOW_SENTENCE = "When you pair, Chrome may ask to use apps on this device. Choose Allow.";
 
 const SYSTEMS: { id: ClaudeCodeSystem; label: string }[] = [
   { id: "mac", label: "Mac" },
@@ -382,11 +404,46 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
     }
   }, [client, setError]);
 
-  // Point 3: while the code screen says the bridge does not answer, look again by itself. One look at a time, never while the page is hidden,
-  // slower and slower, and it stops for good when a look is slow (the browser may be asking its question) or after the last delay.
-  // Safari-family browsers are left out: they reach the bridge only through the bridge window.
+  // What the browser says about this page reaching apps on this device. Followed through its own "change" event.
+  const [access, setAccess] = useState<LocalAccess>("unknown");
+  const accessStatuses = useRef<StatusLike[]>([]);
   useEffect(() => {
-    if (stage !== "code" || bridgeUp !== false || isRelay || autoStopped) return;
+    if (stage !== "code" || isRelay) return;
+    let alive = true;
+    const listeners: Array<() => void> = [];
+    void readLocalAccess().then((statuses) => {
+      if (!alive) return;
+      accessStatuses.current = statuses;
+      const update = () => {
+        const a = accessOf(statuses);
+        setAccess(a);
+        if (a === "granted") setAutoStopped(false);
+      };
+      for (const st of statuses) {
+        st.addEventListener?.("change", update);
+        listeners.push(() => st.removeEventListener?.("change", update));
+      }
+      update();
+    });
+    return () => {
+      alive = false;
+      for (const off of listeners) off();
+      accessStatuses.current = [];
+    };
+  }, [stage, isRelay]);
+  /** The live state, read again before every look: a look never raises the browser's question by itself. */
+  const accessNow = (): LocalAccess => accessOf(accessStatuses.current);
+
+  // Looks again by itself while the code screen says the bridge does not answer, but only while looking is safe: the browser has allowed the page
+  // (or does not say). It starts when the permission becomes granted and stops when it no longer is. One look at a time, never while the page is
+  // hidden, slower and slower, and it stops after a slow look (the browser may be asking) or after the last delay. Safari-family browsers are left out.
+  const looking = access === "granted" || access === "unknown";
+  const cameFromPrompt = useRef(false);
+  useEffect(() => {
+    if (access === "prompt") cameFromPrompt.current = true;
+  }, [access]);
+  useEffect(() => {
+    if (stage !== "code" || bridgeUp !== false || isRelay || autoStopped || !looking) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let n = 0;
@@ -396,10 +453,11 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
         timer = null;
       }
     };
-    const schedule = () => {
+    const schedule = (first = false) => {
       clear();
       if (!alive || (typeof document !== "undefined" && document.hidden)) return;
-      const delay = AUTO_LOOK_DELAYS_MS[n];
+      const delay = first && cameFromPrompt.current ? 300 : AUTO_LOOK_DELAYS_MS[n];
+      if (first) cameFromPrompt.current = false;
       if (delay === undefined) {
         setAutoStopped(true);
         return;
@@ -409,6 +467,8 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
     const look = async () => {
       timer = null;
       if (!alive || (typeof document !== "undefined" && document.hidden)) return;
+      const a = accessNow();
+      if (a === "prompt" || a === "denied") return; // the permission was withdrawn: no look; the change event starts this effect again
       if (lookRunning.current) return schedule(); // a look is already out: never a second one
       n += 1;
       lookRunning.current = true;
@@ -441,21 +501,14 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
         schedule();
       }
     };
-    void mayLookAgain().then((ok) => {
-      if (!alive) return;
-      if (!ok) {
-        setAutoStopped(true);
-        return;
-      }
-      schedule();
-    });
+    schedule(true);
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
     return () => {
       alive = false;
       clear();
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [stage, bridgeUp, isRelay, autoStopped, client, setError]);
+  }, [stage, bridgeUp, isRelay, autoStopped, looking, client, setError]);
 
   useEffect(() => {
     setRelay(client.relayState());
@@ -503,12 +556,14 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
         onConnected(readback);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : engine === "codex" ? "Codex could not connect." : "Claude Code could not connect.");
+      // Status 0 is "the bridge did not answer": the client's text there holds a start command of the host. The hint above has the right one.
+      const down = err instanceof ClaudeCodeBridgeError && err.status === 0 && !isRelay;
+      setError(down ? BRIDGE_DOWN_LINE : err instanceof Error ? err.message : engine === "codex" ? "Codex could not connect." : "Claude Code could not connect.");
       if (err instanceof ClaudeCodeBridgeError && err.status === 0) setBridgeUp(false);
     } finally {
       setPairing(false);
     }
-  }, [client, pairing, pairCode, onConnected, setError, engine, refreshCodex]);
+  }, [client, pairing, pairCode, onConnected, setError, engine, refreshCodex, isRelay]);
 
   const checkCodexAgain = useCallback(async () => {
     await refreshCodex(savedReadback.current ?? client.readConnected(), () => true);
@@ -564,21 +619,25 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
     ) : (
       <div data-testid="claude-code-connect">
         {bridgeUp === false && !isRelay ? (
-          <div data-testid="claude-code-bridge-hint">
-            <p className="gcc-text">
-              Not reachable on this computer yet. Paste the {alwaysOnName} line in {T} again, then check again. The command is:{" "}
-              <code className="gcc-mono gcc-break" data-testid="claude-code-hint-install">{installCmd}</code>{" "}
-              {isBrave ? null : <span data-testid="claude-code-allow-hint">{ALLOW_AFTER_BLOCK}</span>}
-            </p>
-            {bothOptions ? (
-              <p className="gcc-text" data-testid="claude-code-hint-one-session">
-                If you started Option One Session, keep that {T} window open. Its command is: <code className="gcc-mono gcc-break">{startCmd}</code>
-              </p>
-            ) : null}
-            {autoStopped ? <p className="gcc-text" data-testid="claude-code-auto-stopped">{AUTO_LOOK_STOPPED}</p> : null}
+          <div data-testid="claude-code-bridge-hint" data-access={access}>
+            {access === "prompt" ? (
+              <p className="gcc-text" data-testid="claude-code-access-prompt">{ACCESS_PROMPT}</p>
+            ) : access === "denied" ? (
+              <p className="gcc-text" data-testid="claude-code-access-denied">{ACCESS_DENIED}</p>
+            ) : (
+              <>
+                <p className="gcc-text">
+                  Not reachable on this computer yet. Paste the {alwaysOnName} line in {T} again, then check again.{" "}
+                  {access === "unknown" && !isBrave ? <span data-testid="claude-code-allow-hint">{ALLOW_AFTER_BLOCK}</span> : null}
+                </p>
+                {cmdBox({ text: installCmd, testId: "claude-code-hint-install", copyLabel: "Copy always-on command", copyTestId: "claude-code-hint-install-copy" })}
+                {bothOptions ? <p className="gcc-text" data-testid="claude-code-hint-one-session">If you use Option One Session, keep its {T} window open.</p> : null}
+                <p className="gcc-text" data-testid="claude-code-auto-state">{autoStopped ? AUTO_LOOK_STOPPED : "This window looks again by itself."}</p>
+              </>
+            )}
           </div>
         ) : null}
-        {bridgeUp === false && !isRelay && isBrave ? <BraveSteps last={BRAVE_LAST_STEP_CHECK} /> : null}
+        {bridgeUp === false && !isRelay && isBrave && access !== "prompt" ? <BraveSteps last={BRAVE_LAST_STEP_CHECK} /> : null}
         {/* The field and Pair are always there, whatever the bridge check said: a check can run
             before the bridge is up, and hiding the field then left the person stuck (Kai, 2026-11-04).
             If the bridge really is down, Pair fails with status 0 and the hint comes back. */}
@@ -740,12 +799,12 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
                 </>
               ) : (
                 <>
-                  <strong>Claude Code</strong>, signed in with your Claude subscription. If it is missing, install it by pasting this in {T}:
+                  <strong>Claude Code</strong>, signed in with your Claude subscription. If it is missing, paste this in {T}:
                 </>
               )}
             </p>
             {!win ? cmdBox({ text: CLAUDE_INSTALL_UNIX, testId: "claude-code-install-claude", copyLabel: "Copy Claude Code install command" }) : null}
-            {!win ? <p className="gcc-text">Then sign in once in {T}:</p> : null}
+            {!win ? <p className="gcc-text">When it finishes, open a new {T} window and sign in:</p> : null}
             {cmdBox({ text: "claude auth login", copyLabel: "Copy sign-in command" })}
           </li>
         )}
@@ -800,10 +859,10 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
       {system === "linux" ? (
         <>
           <p className="gcc-text" data-testid="claude-code-linux-sandbox">
-            Install two small helper programs once (bubblewrap and socat). Option Always On needs both and does not install without them. On Debian and Ubuntu, paste this in {T}; it asks for your password:
+            Option Always On needs two helper programs, bubblewrap and socat, and does not install without them. On Debian and Ubuntu, paste this in {T}; it asks for your password:
           </p>
           {cmdBox({ text: SANDBOX_INSTALL_LINUX, testId: "claude-code-linux-sandbox-command", copyTestId: "claude-code-linux-sandbox-copy", copyLabel: "Copy sandbox programs command" })}
-          <p className="gcc-text">Other Linux systems install the same two programs their own way. Option One Session starts without them: chat works, but code chats stop and say so.</p>
+          <p className="gcc-text">Other systems install the same two programs their own way. Option One Session starts without them: chat works, but code chats stop.</p>
         </>
       ) : null}
       <p className="gcc-text">{engine === "codex" ? "It is billed to your ChatGPT subscription, and your turns stay on your computer." : "It is billed to your Claude subscription, and your turns stay on your computer."}</p>
@@ -834,21 +893,21 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
             copyTestId: "claude-code-install-copy",
             copyLabel: "Copy always-on command",
           })}
-          <p className="gcc-text" data-testid="claude-code-good-install">When it works, the first words in {T} are: {GOOD_INSTALL_WORDS}.</p>
+          <p className="gcc-text" data-testid="claude-code-good-install">When it works, {T} first says: {GOOD_INSTALL_WORDS}.</p>
         </div>
         {bothOptions ? oneSession : null}
       </div>
-      {!bothOptions ? (
-        <>
+      {rescue && system !== "linux" ? (
         <p className="gcc-text" data-testid="claude-code-rescue-note">
-          Read the message in {T} first: it says what is wrong. If you cannot fix it, use the button below.
+          Read the message in {T} first: it says what is wrong.
         </p>
+      ) : null}
+      {!bothOptions ? (
         <p className="gcc-text">
           <Button type="button" variant="ghost" onClick={() => setRescue(true)} data-testid="claude-code-rescue">
             Always On did not install?
           </Button>
         </p>
-              </>
       ) : null}
     </>,
   );

@@ -30976,10 +30976,13 @@ export async function serviceUninstall(opts, deps) {
 }
 /** What to suggest when the bridge does not answer: --status where a service is installed, else the PowerShell window it runs in. */
 function hintStatus(opts, deps) {
+    // The whole line to paste, not only the option name: the person may not know where this file is.
+    const flags = `${opts.label === DEFAULT_LABEL ? "" : ` --label ${opts.label}`}${opts.stateDir ? ` --state-dir ${path.resolve(opts.stateDir)}` : ""}`;
+    const line = `Check it with: node ${deps.file} --status${flags}`;
     if ((deps.platform ?? process.platform) !== "win32")
-        return "Try --status.";
+        return line;
     const installed = (deps.sfs ?? realServiceFs).exists(serviceFilesWin(opts, deps.home, "win32", deps.env).launcher);
-    return installed ? "Try --status." : "Check that the bridge is still running in its PowerShell window.";
+    return installed ? line : "Check that the bridge is still running in its PowerShell window.";
 }
 /** Asks the running bridge for its pairing code over 127.0.0.1 with the token only this user can read. */
 /** The pairing lines of the start banner: the code only when the output is a terminal screen; otherwise (a service writing to a file) how to see it. */

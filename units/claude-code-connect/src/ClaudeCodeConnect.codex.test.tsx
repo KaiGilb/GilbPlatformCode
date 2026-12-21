@@ -121,7 +121,7 @@ describe("ClaudeCodeConnect codex", () => {
         expect(container.querySelector('a[href="https://code.claude.com/docs/en/setup"]')).toBeNull();
         if (id === "mac") {
           expect(text).toContain("Firefox cannot connect to Codex yet.");
-          expect(text).toContain("In Safari, Codex works through a small bridge window");
+          expect(text).toContain("In Safari, Codex uses a small bridge window");
         }
         if (id === "windows") {
           expect(screen.getByTestId("claude-code-windows-request")).toHaveAttribute("href", "mailto:help@example.com?subject=Codex%20on%20Windows");

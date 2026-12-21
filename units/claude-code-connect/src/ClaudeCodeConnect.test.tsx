@@ -356,7 +356,7 @@ describe("<ClaudeCodeConnect> system tabs CM3", () => {
     const one = screen.getByRole("group", { name: "1 · Before you start" });
     expect(within(one).getByTestId("claude-code-linux-sandbox-command").textContent).toBe(SANDBOX_INSTALL_LINUX);
     expect(SANDBOX_INSTALL_LINUX).toBe("sudo apt-get install -y bubblewrap socat");
-    expect(one).toHaveTextContent("Other Linux systems install the same two programs their own way.");
+    expect(one).toHaveTextContent("Other systems install the same two programs their own way.");
     expect(within(one).getByTestId("claude-code-linux-sandbox-copy")).toHaveTextContent("Copy");
     await user.click(tab("windows"));
     expect(screen.queryByTestId("claude-code-linux-sandbox-command")).not.toBeInTheDocument();
@@ -395,8 +395,8 @@ describe("<ClaudeCodeConnect> system tabs CM3", () => {
 describe("<ClaudeCodeConnect> supported browsers", () => {
   const renderIt = () => render(<ClaudeCodeConnect relayBrowser={false} client={client()} commands={commands} onConnected={() => {}} supportEmail="support@gilb.com" />);
   const tab = (n: "mac" | "windows" | "linux") => screen.getByTestId(`claude-code-tab-${n}`);
-  const ALLOW_BEFORE = "When you pair, your browser may ask to let this page use apps on this device. Choose Allow.";
-  const SAFARI = "In Safari, Claude Code works through a small bridge window that you open in step 3. Keep it open while you chat; you can minimise it. ";
+  const ALLOW_BEFORE = "When you pair, your browser may ask to use apps on this device. Choose Allow.";
+  const SAFARI = "In Safari, Claude Code uses a small bridge window (step 3). Keep it open while you chat. ";
   const BRAVE = "Brave needs one setting, shown here when you open this page in Brave. ";
   // DOM textContent joins list items with no space.
   const BRAVE_BLOCK_TEXT = [
@@ -1138,7 +1138,7 @@ describe("<ClaudeCodeConnect> Windows tab", () => {
     await user.click(within(one).getByRole("button", { name: "Copy Node install command" }));
     expect(writeText).toHaveBeenLastCalledWith("winget install OpenJS.NodeJS.LTS");
     expect(one).toHaveTextContent("It is billed to your Claude subscription, and your turns stay on your computer.");
-    expect(screen.getByTestId("claude-code-windows-allow").textContent).toBe("When you pair, Chrome may ask to let this page use apps on this device. Choose Allow.");
+    expect(screen.getByTestId("claude-code-windows-allow").textContent).toBe("When you pair, Chrome may ask to use apps on this device. Choose Allow.");
     expect(screen.queryByTestId("claude-code-supported-browsers")).not.toBeInTheDocument();
     expect(screen.getByRole("tabpanel")).not.toHaveTextContent("Terminal");
     await user.click(within(one).getByRole("button", { name: "Copy sign-in command" }));
@@ -1190,7 +1190,7 @@ describe("<ClaudeCodeConnect> Windows tab", () => {
     fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
     await toCodeBox(user);
     const hint = await screen.findByTestId("claude-code-bridge-hint");
-    expect(hint).toHaveTextContent("Not reachable on this computer yet. Paste the Always On line in PowerShell again, then check again. The command is:");
+    expect(hint).toHaveTextContent("Not reachable on this computer yet. Paste the Always On line in PowerShell again, then check again.");
     expect(hint).toHaveTextContent(commands.windows.install);
     expect(hint.textContent).not.toContain("&&");
     expect(hint).toContainElement(screen.getByTestId("claude-code-allow-hint"));
