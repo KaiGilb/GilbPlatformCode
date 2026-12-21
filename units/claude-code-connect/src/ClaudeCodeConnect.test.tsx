@@ -1101,21 +1101,26 @@ describe("<ClaudeCodeConnect> Windows tab", () => {
     await user.click(tab("windows"));
     return user;
   };
-  const EARLY = "Windows is new. It works on Windows test machines but has not yet been tried by a person on their own PC. If something does not work, write to support@gilb.com and we will help.";
+  const EARLY = "If something does not work, write to support@gilb.com and we will help.";
 
-  it("opens with the early notice, with a mailto link when the host gives an address", async () => {
+  // Spec: GilbApp.Onboarding.Step.WindowsNotice — the Windows notice is only the line on where to write, as ordinary text.
+  // Wrong reading: the line stays bold, or follows a sentence that Windows is new or that it works.
+  it("opens with the help line, not bold, with a mailto link when the host gives an address", async () => {
     await renderWin({ supportEmail: "support@gilb.com" });
     const panel = screen.getByRole("tabpanel");
     const early = within(panel).getByTestId("claude-code-windows-early");
     expect(early.textContent).toBe(EARLY);
+    expect(early.querySelector("strong, b")).toBeNull();
     expect(panel.firstElementChild).toBe(early);
     expect(screen.getByTestId("claude-code-windows-request")).toHaveAttribute("href", "mailto:support@gilb.com?subject=Claude%20Code%20on%20Windows");
   });
 
+  // Spec: GilbApp.Onboarding.Step.WindowsNotice — without an address the line says "ask us".
+  // Wrong reading: without an address the old sentences about testing remain, or the line goes.
   it("without an address the notice has no link and no host", async () => {
     await renderWin();
     expect(screen.getByTestId("claude-code-windows-early").textContent).toBe(
-      "Windows is new. It works on Windows test machines but has not yet been tried by a person on their own PC. If something does not work, ask us and we will help.",
+      "If something does not work, ask us and we will help.",
     );
     expect(screen.queryByTestId("claude-code-windows-request")).not.toBeInTheDocument();
   });
