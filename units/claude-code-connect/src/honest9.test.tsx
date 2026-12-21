@@ -6,7 +6,11 @@ import { ClaudeCodeConnect } from "./index";
 
 const commands = bridgeCommands({ origin: "https://app.example.com", basePath: "/", allowOrigin: "https://app.example.com" });
 const client = () => createClaudeCodeClient({ principal: "https://pelle.example/base", platformOrigin: "https://gilb.com", bridgeUrl: "http://127.0.0.1:47821", getAuthHeaders: async () => ({}) });
-const ui = () => render(<ClaudeCodeConnect relayBrowser={false} client={client()} commands={commands} onConnected={() => {}} />);
+// The one-off command sits behind "Always On did not install?" on the Mac tab: open it first.
+const ui = () => {
+  render(<ClaudeCodeConnect relayBrowser={false} client={client()} commands={commands} onConnected={() => {}} />);
+  fireEvent.click(screen.getByTestId("claude-code-rescue"));
+};
 /** A clipboard whose writeText the test controls (jsdom has none unless a user-event setup adds one). */
 function clipboard(writeText: ((t: string) => Promise<void>) | undefined) {
   const fn = writeText ? vi.fn(writeText) : undefined;
