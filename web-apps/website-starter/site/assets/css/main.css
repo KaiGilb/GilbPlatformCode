@@ -1,0 +1,72 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Base brand surface. Tokens flow in via the Tailwind preset (tailwind.tokens.cjs), which also writes the
+   --brand-* colour variables and `color-scheme` on :root (light, plus a dark block when design-tokens.json
+   has brand.colorDark). */
+
+html {
+  font-family: theme('fontFamily.sans');
+  scroll-behavior: smooth;
+}
+
+body {
+  @apply bg-brand-bg text-brand-fg antialiased;
+}
+
+/* The header's section menu (GilbPlatformCode web-units/section-menu) draws from these variables,
+   mapped here from the brand tokens (design-tokens.json via the Tailwind preset), never from hex. */
+:root {
+  --section-menu-surface: theme('colors.brand.bg');
+  --section-menu-fg: theme('colors.brand.fg');
+  --section-menu-muted: theme('colors.brand.muted');
+  --section-menu-accent: theme('colors.brand.primary');
+  --section-menu-on-accent: theme('colors.brand.primaryFg');
+  --section-menu-line: color-mix(in srgb, theme('colors.brand.muted') 28%, transparent);
+  --section-menu-soft: color-mix(in srgb, theme('colors.brand.fg') 5%, transparent);
+  --section-menu-radius: theme('borderRadius.md');
+  --section-menu-shadow: theme('boxShadow.lg');
+  /* The header's height: py-4 around the 40-44 px row of layouts/default.vue. */
+  --section-menu-top: 4.75rem;
+}
+
+/* The site's building blocks (GilbPlatformCode web-units/: hero, feature-grid, testimonial, pricing, faq,
+   cta-section, blog-post-card, image-gallery, newsletter-signup, contact-form) all draw from these
+   variables, mapped here once from the brand tokens, never from hex. --site-block-motion is the preset's
+   transitionDuration.DEFAULT, as the blocks' Tailwind classes used it; the preset writes it without a unit
+   ("250"), which the browser drops, so no hover transition runs, as before the move. */
+:root {
+  --site-block-fg: theme('colors.brand.fg');
+  --site-block-muted: theme('colors.brand.muted');
+  --site-block-bg: theme('colors.brand.bg');
+  --site-block-accent: theme('colors.brand.primary');
+  --site-block-on-accent: theme('colors.brand.primaryFg');
+  --site-block-success: theme('colors.brand.success');
+  --site-block-danger: theme('colors.brand.danger');
+  --site-block-placeholder: color-mix(in srgb, theme('colors.brand.muted') 70%, transparent);
+  --site-block-radius: theme('borderRadius.md');
+  --site-block-radius-lg: theme('borderRadius.lg');
+  --site-block-motion: theme('transitionDuration.DEFAULT');
+}
+
+/* Callout / blockquote — generic, token-driven (brand.accent from design-tokens.json).
+   Two entry points: the <Callout> MDC component (components/content/Callout.vue) and plain
+   markdown blockquotes (`> …`), so authored content reads consistently either way. */
+.callout,
+.prose blockquote {
+  @apply border-l-4 border-brand-accent text-brand-fg;
+  /* accent at low alpha → a soft tinted surface that tracks whatever the client's accent is */
+  background: color-mix(in srgb, theme('colors.brand.accent') 12%, transparent);
+  padding: 1rem 1.25rem;
+  margin: 1.5rem 0;
+  border-radius: theme('borderRadius.sm');
+}
+.callout > :first-child,
+.prose blockquote > :first-child {
+  margin-top: 0;
+}
+.callout > :last-child,
+.prose blockquote > :last-child {
+  margin-bottom: 0;
+}

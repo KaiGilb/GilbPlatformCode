@@ -1,0 +1,3 @@
+# Keeps the media folder (public/uploads/) in git on a fresh checkout,
+# so scripts/cap-media.mjs and @nuxt/image always have a target dir. The owner's own
+# photos land here and are referenced from pages as /uploads/<file>.

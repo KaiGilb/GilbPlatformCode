@@ -1,0 +1,21 @@
+{
+  "nav": {
+    "home": "Home",
+    "services": "Services",
+    "blog": "Blog",
+    "about": "About",
+    "contact": "Contact"
+  },
+  "cta": {
+    "getInTouch": "Get in touch",
+    "send": "Send message",
+    "sending": "Sending…"
+  },
+  "form": {
+    "name": "Name",
+    "email": "Email",
+    "message": "Message",
+    "success": "Thanks — your message was sent.",
+    "error": "Something went wrong. Please try again."
+  }
+}

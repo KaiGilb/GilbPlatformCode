@@ -1,0 +1,16 @@
+{
+  "id": "forbidden-test-001",
+  "captured_at": "2026-05-30T07:42:11Z",
+  "user_locale": "en",
+  "topic_hint": "negative-path test",
+  "turns": [
+    {
+      "role": "user",
+      "text": "This dialogue exists only to drive the forbidden-token negative test path in QualityGate."
+    },
+    {
+      "role": "assistant",
+      "text": "Acknowledged — the mock output keyed to this id intentionally contains a forbidden phrase so the gate rejects."
+    }
+  ]
+}

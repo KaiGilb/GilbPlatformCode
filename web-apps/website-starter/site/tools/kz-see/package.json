@@ -1,0 +1,19 @@
+{
+  "name": "kz-see",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Headless-browser screenshots, overflow, console, network and axe report for a built site",
+  "bin": {
+    "kz-see": "kz-see.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "axe-core": "4.14.1",
+    "chrome-launcher": "1.2.3",
+    "lighthouse": "13.9.1",
+    "playwright-core": "1.66.0"
+  }
+}
