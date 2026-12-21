@@ -1,6 +1,6 @@
 ---
 unit: claude-code-connect
-kind: fix
+kind: fixed
 audience: user
 breaking: false
 action: none
