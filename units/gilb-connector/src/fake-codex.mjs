@@ -3,6 +3,8 @@
 //   codex doctor --json   -> a doctor report (auth mode and version from the environment)
 //   codex features list   -> a few feature lines
 //   codex exec ... -      -> JSONL events; the prompt is read from stdin
+//   codex app-server      -> JSON lines on stdio: initialize, then model/list (FAKE_CODEX_MODELS: a JSON list of ids, FAKE_CODEX_MODELS_PAGE: ids per page,
+//                            FAKE_CODEX_MODELS_FAIL: "exit" | "error" | "garbage" | "hang"; FAKE_CODEX_MODELS_FAIL_ONCE=<file>: fails the first start only)
 // When exec is given an MCP server (-c mcp_servers.GilbPlatform.command / .args), this speaks JSON-RPC to it
 // and calls its first tool, like fake-claude does.
 // FAKE_CODEX_WEBFLOW (a JSON list of steps) plays a research run: see runWebflow. FAKE_CODEX_VERSION sets the doctor version,
@@ -73,11 +75,60 @@ if (argv[0] === "doctor") {
     process.stdout.write(body);
     process.exit(0);
   }, delay > 0 ? delay : 0);
+} else if (argv[0] === "app-server") {
+  runAppServer();
 } else if (argv[0] === "exec") {
   runExec();
 } else {
   process.stderr.write("fake-codex: unknown command\n");
   process.exit(2);
+}
+
+function runAppServer() {
+  log({ event: "app-server", pid: process.pid, argv });
+  process.on("SIGTERM", () => {
+    log({ event: "app-server-sigterm", pid: process.pid });
+    process.exit(143);
+  });
+  let fail = process.env.FAKE_CODEX_MODELS_FAIL;
+  const once = process.env.FAKE_CODEX_MODELS_FAIL_ONCE;
+  if (once) {
+    if (fs.existsSync(once)) fail = undefined;
+    else fs.writeFileSync(once, "x");
+  }
+  if (fail === "exit") process.exit(1);
+  if (fail === "hang") {
+    setInterval(() => {}, 1000);
+    return;
+  }
+  const ids = JSON.parse(process.env.FAKE_CODEX_MODELS ?? '["gpt-6.2-sol","gpt-6.3-astra"]');
+  const page = Number(process.env.FAKE_CODEX_MODELS_PAGE ?? 0);
+  let buf = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("end", () => process.exit(0));
+  process.stdin.on("data", (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      log({ event: "app-server-in", msg });
+      if (msg.method === "initialize") {
+        if (fail === "garbage") process.stdout.write("not json\n");
+        out({ id: msg.id, result: { userAgent: "fake", codexHome: "/fake" } });
+      } else if (msg.method === "model/list") {
+        if (fail === "error") {
+          out({ id: msg.id, error: { code: -32603, message: "boom" } });
+          continue;
+        }
+        const start = msg.params && msg.params.cursor ? Number(msg.params.cursor) : 0;
+        const end = page > 0 ? Math.min(start + page, ids.length) : ids.length;
+        out({ id: msg.id, result: { data: ids.slice(start, end).map((id) => ({ id, model: id, isDefault: false })), nextCursor: end < ids.length ? String(end) : null } });
+      }
+    }
+  });
 }
 
 function configValue(prefix) {
