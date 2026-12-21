@@ -33,7 +33,7 @@ function controlled() {
 const fr = (seq: number | undefined, event: string, d: unknown) => `${seq !== undefined ? `id: ${seq}\n` : ""}event: ${event}\ndata: ${JSON.stringify(d)}\n\n`;
 const msg = (content: string) => ({ role: "assistant", content, model: "m" });
 const STARTED = { turnId: TID, startedAt: "2026-12-01T10:00:00.000Z", mode: "code", project: null };
-const hopOf = (role: string) => ({ id: "h1", via: "run_named_role", role, task: "do it", system: `You are ${role}.`, tools: [], answer: { role } });
+const hopOf = (role: string) => ({ id: "h1", via: "run_named_role", role, task: "do it", system: `You are ${role}.`, tools: HOP_TOOLS, answer: { role } });
 function memoryStorage(): Storage {
   const m = new Map<string, string>();
   return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v), removeItem: (k: string) => void m.delete(k), key: (i: number) => [...m.keys()][i] ?? null, clear: () => m.clear(), get length() { return m.size; } } as Storage;
@@ -49,6 +49,7 @@ let principalHash = "";
 beforeEach(async () => {
   calls = [];
   events = [];
+  HOP_TOOLS = [];
   turnRoute = undefined;
   principalHash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(PRINCIPAL)))].map((x) => x.toString(16).padStart(2, "0")).join("");
   vi.stubGlobal("fetch", async (url: string, init: RequestInit = {}) => {
@@ -71,6 +72,7 @@ beforeEach(async () => {
 });
 afterEach(() => vi.unstubAllGlobals());
 let ROLE = "Agent.Writing";
+let HOP_TOOLS: unknown[] = [];
 const nested = () => calls.filter((c) => c.url === `${STUB}/v1/turn` && c.body?.parentTurnId !== undefined).map((c) => c.body!);
 const askRole = fr(2, "tool_request", { id: "c1", name: "run_named_role", arguments: "{}" });
 
@@ -127,5 +129,36 @@ describe("the automatic re-attach of a live turn sendTurn started", () => {
     feed.push(fr(5, "turn_end", { code: 0, signal: null, reason: "finished" }));
     feed.end();
     await until(() => events.some((e) => e.event === "turn_end"), 5000);
+  });
+  it("W1: after the re-attach, a hand-off whose tools write ontology runs on opus, whatever roleModels says", async () => {
+    ROLE = "Agent.Concept";
+    HOP_TOOLS = [{ name: "mint_term" }];
+    const post = controlled();
+    turnRoute = () => post.res;
+    const feed = controlled();
+    eventsRoute = () => feed.res;
+    const p = client.sendTurn([{ role: "user", content: "go" }], { thread: "t", mode: "code", live: true, roleModels: { "Agent.Concept": "haiku" }, onEvent: (e) => events.push(e) });
+    post.push(fr(1, "turn_started", STARTED) + fr(2, "start", { ok: true, turnId: TID }) + fr(3, "message", msg("first")));
+    await p;
+    post.fail();
+    feed.push(fr(4, "tool_request", { id: "c1", name: "run_named_role", arguments: "{}" }));
+    await until(() => nested().length === 1, 10000);
+    expect(nested()[0]!.model).toBe("opus");
+    feed.push(fr(5, "turn_end", { code: 0, signal: null, reason: "finished" }));
+    feed.end();
+    await until(() => events.some((e) => e.event === "turn_end"), 5000);
+  });
+  it("W1: an attachTurn page too", async () => {
+    ROLE = "Agent.Concept";
+    HOP_TOOLS = [{ name: "change_term" }];
+    const feed = controlled();
+    eventsRoute = () => feed.res;
+    const a = client.attachTurn(TID, { thread: "t", onEvent: (e: ClaudeCodeStreamEvent) => events.push(e), roleModels: { "Agent.Concept": "haiku" } } as never);
+    feed.push(fr(undefined, "tool_principal", { principalHash }) + fr(1, "turn_started", STARTED) + askRole);
+    await until(() => nested().length === 1);
+    expect(nested()[0]!.model).toBe("opus");
+    feed.push(fr(3, "turn_end", { code: 0, signal: null, reason: "finished" }));
+    feed.end();
+    await a.done;
   });
 });

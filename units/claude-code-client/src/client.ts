@@ -15,6 +15,7 @@
 //               with the app's own sign-in, as the person, and hands the answer back. The bridge never holds a
 //               GilbPlatform credential, and ⛔ no Claude credential is ever seen here.
 
+import { ONTOLOGY_CLAUDE_MODEL, ONTOLOGY_NO_SOL, newestSol, writesOntology } from "./ontologyModel";
 import { isTimeValue, type TimeValue } from "@kaigilb/gilbplatformcode-time-line";
 
 export const CLAUDE_CODE_PROVIDER = "claude-code" as const;
@@ -1728,6 +1729,12 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       : `The Claude Code bridge is not reachable on this computer. Start it with the command shown under Connect > Claude Code.\n${OTHER_TABS_TEXT}`;
   };
 
+  /** W1: the model an ontology-writing run must use: "opus" on Claude, the newest Sol of the hello's Codex list on Codex, or undefined when Codex lists none (the caller refuses). */
+  function ontologyModelFor(engine: BridgeEngineId, hello: { engines?: { id: string; models: { id: string }[] }[] } | undefined): string | undefined {
+    if (engine !== "codex") return ONTOLOGY_CLAUDE_MODEL;
+    return newestSol((hello?.engines?.find((e) => e.id === "codex")?.models ?? []).map((m) => m.id));
+  }
+
   /**
    * SEC1 F11: throws unless a fresh hello lists a Codex entry. A hello that cannot be read refuses too: with the Codex "bridge is not running" sentence (status 0, UX-3c: it names the
    * start command), exactly what the turn's own request would have said; a hello that was read but has no Codex entry (an older bridge) with CODEX_NOT_READY_ON_BRIDGE.
@@ -3141,7 +3148,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         tookPlace = await takeHandOff(sig);
         if (!tookPlace) throw new DOMException("aborted", "AbortError");
         // SEC1 F11: a nested turn of a Codex turn is checked against a fresh hello too: it never runs on Claude.
-        if (engine === "codex") await requireCodexOnBridge();
+        const hopHello = engine === "codex" ? await requireCodexOnBridge() : undefined;
         // No engine key: the bridge runs a hand-off on its parent's engine, and refuses one that names a different engine.
         // Spec: Chat.CodexConnect.PagePart.Units — a hand-off stays on its turn's engine.
         const nestedBody: Record<string, unknown> = { prompt: hop.task, system: hop.system, tools: hop.tools, parentTurnId };
@@ -3152,6 +3159,15 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         // A role the page named runs on the page's model for it (an OWN key, exact match); every other hand-off carries no model and inherits its parent's.
         // On Codex the map was cut in sendTurn to models the hello lists for Codex, so a Claude name never gets here.
         if (opts.roleModels && typeof hop.role === "string" && Object.prototype.hasOwnProperty.call(opts.roleModels, hop.role)) nestedBody.model = opts.roleModels[hop.role];
+        // W1: a hand-off whose tools write ontology runs on Opus (Claude) or the newest Sol in Codex's own list; this wins over roleModels, and nothing falls back to another model.
+        if (writesOntology(hop.tools)) {
+          const forced = ontologyModelFor(engine, hopHello);
+          if (forced === undefined) {
+            await closeHop();
+            return { result: JSON.stringify({ error: ONTOLOGY_NO_SOL, role: hop.role, next: HAND_OFF_FAILED_NEXT }), isError: true };
+          }
+          nestedBody.model = forced;
+        }
         const done = await streamBridgeTurn(
           nestedBody,
           (name, args, _turn, toolSig, nestedCallId) => callTool(fields, name, args, hop.id, "", toolSig, nestedCallId, hop.role, liveJob),
@@ -3370,6 +3386,13 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         rt.setResearchListed();
       }
     }
+    // W1: when the tools the platform offered this turn write ontology (the person picked Agent.Concept), the turn runs on Opus or the newest Sol, whatever model was asked. Nothing is started without one.
+    let mainModel = opts.model;
+    if (writesOntology(ctx.tools)) {
+      const forced = ontologyModelFor(engine, codexHello);
+      if (forced === undefined) throw new ClaudeCodeBridgeError(400, ONTOLOGY_NO_SOL);
+      mainModel = forced;
+    }
     const out = await rt.streamBridgeTurn(
       {
         prompt: last.content,
@@ -3378,7 +3401,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         tools,
         ...(sessionId ? { sessionId } : {}),
         ...(codeMode ? { mode: "code", approval: opts.approval === "each-write" ? "each-write" : "session", ...(project ? { project } : {}) } : {}),
-        ...(opts.model !== undefined ? { model: opts.model } : {}),
+        ...(mainModel !== undefined ? { model: mainModel } : {}),
         ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
         ...(opts.images && opts.images.length > 0 ? { images: opts.images.map((im) => ({ mediaType: im.mediaType, data: im.data })) } : {}),
         ...(codeMode && !(engine === "codex" && helpers?.coding) && (opts.delegateCoding !== undefined || codexCoder) ? { delegateCoding: opts.delegateCoding === true || codexCoder ? true : opts.delegateCoding } : {}),

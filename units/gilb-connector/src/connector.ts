@@ -37,7 +37,7 @@ import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { domainToASCII, fileURLToPath, pathToFileURL } from "node:url";
 import type { ChildProcess } from "node:child_process";
 
-export const CONNECTOR_VERSION = "0.6.15";
+export const CONNECTOR_VERSION = "0.6.16";
 export const DEFAULT_AGENT = "Kai-Zen";
 /** The identity door. A proof for any other host is refused, so this is the default. */
 export const DEFAULT_ORIGIN = "https://id.gilb.com";
@@ -1934,6 +1934,61 @@ const TURN_LIMIT_ROUNDS = "this turn has used all its tool rounds";
 const TURN_LIMIT_HOPS = "this turn has handed over as many times as one turn may";
 /** A hop model name: letters, digits, dot, dash; it starts with a letter or digit so it can never read as an option. */
 const HOP_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$/;
+
+// W1 (S.OntologyWriterModel.RunnerRule): a hand-off that writes ontology runs on Opus (Claude) or the newest Sol (Codex), never another model.
+// The claude-code-client unit keeps the same rule (src/ontologyModel.ts); the two units import nothing from each other.
+/** The tools only Agent.Concept is offered; the offered tool list is the only test of "writes ontology", never a role name. */
+const ONTOLOGY_WRITE_TOOLS: readonly string[] = ["mint_term", "mint_taxa", "change_term", "refuse_term"];
+/** The Claude alias an ontology hand-off is run with, whatever `--hop-model` says. */
+export const ONTOLOGY_CLAUDE_MODEL = "opus";
+export const ONTOLOGY_NO_SOL = "Ontology is written only with Codex's Sol model, and your Codex does not list one. Nothing was written.";
+export const ONTOLOGY_LIST_UNREADABLE = "Ontology is written only with Codex's Sol model, and Codex's model list could not be read. Nothing was written. Try again.";
+export const ontologyWrongClaudeModel = (model: string): string => `Ontology is written only with Opus, and this computer's Claude Code started ${model} instead. Nothing was written.`;
+const ONTOLOGY_WRONG_MODEL_RE = /haiku|sonnet/i;
+const SOL_RE = /^gpt-(\d+(?:\.\d+)*)-sol$/;
+
+function toolEntryName(entry: unknown): string | undefined {
+  if (!isRecord(entry)) return undefined;
+  if (typeof entry.name === "string") return entry.name;
+  if (isRecord(entry.function) && typeof entry.function.name === "string") return entry.function.name;
+  return undefined;
+}
+
+/** True when the offered tool list holds any ontology-writing tool (`name`, or `function.name`). */
+export function writesOntology(tools: unknown): boolean {
+  if (!Array.isArray(tools)) return false;
+  return tools.some((t) => {
+    const n = toolEntryName(t);
+    return n !== undefined && ONTOLOGY_WRITE_TOOLS.includes(n);
+  });
+}
+
+/** The newest `gpt-<version>-sol` id, versions compared number by number (6.10 > 6.2 > 6); undefined when there is none. */
+export function newestSol(ids: readonly unknown[]): string | undefined {
+  let best: string | undefined;
+  let bestV: number[] = [];
+  for (const id of ids) {
+    if (typeof id !== "string") continue;
+    const m = SOL_RE.exec(id);
+    if (!m) continue;
+    const v = m[1]!.split(".").map(Number);
+    if (v.some((n) => !Number.isSafeInteger(n))) continue;
+    let higher = best === undefined;
+    for (let i = 0; !higher && i < Math.max(v.length, bestV.length); i++) {
+      const x = v[i] ?? 0;
+      const y = bestV[i] ?? 0;
+      if (x !== y) {
+        higher = x > y;
+        break;
+      }
+    }
+    if (higher) {
+      best = id;
+      bestV = v;
+    }
+  }
+  return best;
+}
 /** A pending tools/call that asked for progress is told "still working" this often. */
 export const PROGRESS_EVERY_MS = 15 * 1000;
 /** How long the Claude CLI is told to wait for one MCP tool call: the longest hand-off of any role, plus a minute. */
@@ -3465,7 +3520,7 @@ interface HopRunner {
   /** Name used in the messages: "Claude Code" or "Codex". */
   name: string;
   prepare(input: { hop: HopShape; dir: string; nestedArgs: string[]; signal: AbortSignal }): Promise<HopSpawnPlan>;
-  newReader(): HopLineReader;
+  newReader(hop: HopShape): HopLineReader;
 }
 
 /** The Claude Code runner: today's argv, env and stream-json reading, unchanged. */
@@ -3478,14 +3533,16 @@ function claudeHopRunner(claudeBin: string, env: NodeJS.ProcessEnv, hopModel: st
       return {
         // A script (fake-claude.mjs in tests) is run by node on every platform; the real claude is never a .js/.mjs/.cjs file.
         command: scriptBin ? process.execPath : claudeBin,
-        args: [...(scriptBin ? [claudeBin] : []), ...claudeArgs(hop.system, JSON.stringify(mcp), randomUUID(), hopModel, local?.mode)],
+        args: [...(scriptBin ? [claudeBin] : []), ...claudeArgs(hop.system, JSON.stringify(mcp), randomUUID(), writesOntology(hop.tools) ? ONTOLOGY_CLAUDE_MODEL : hopModel, local?.mode)],
         env: childEnv(env),
         stdinText: stdinText(hop),
         // The person's session folder (the connector's own working folder), so the agent works where the person works. The temp folder stays for the hand-off's own files.
         ...(local ? { cwd: local.cwd, ownGroup: true } : {}),
       };
     },
-    newReader: () => {
+    newReader: (hop) => {
+      const ontology = writesOntology(hop.tools);
+      let wrongModel: string | null = null;
       let initOk = false;
       let refused = false;
       let resultText: string | null = null;
@@ -3493,8 +3550,14 @@ function claudeHopRunner(claudeBin: string, env: NodeJS.ProcessEnv, hopModel: st
       return {
         onEvent(raw, progress, kill) {
           if (!raw || typeof raw !== "object") return;
-          const event = raw as { type?: string; subtype?: string; apiKeySource?: unknown; is_error?: boolean; result?: unknown; message?: unknown };
+          const event = raw as { type?: string; subtype?: string; apiKeySource?: unknown; model?: unknown; is_error?: boolean; result?: unknown; message?: unknown };
           if (event.type === "system" && event.subtype === "init") {
+            // W1: a person's environment can remap the `opus` alias. An ontology hand-off whose Claude Code says it started Haiku or Sonnet is stopped before it does anything.
+            if (ontology && typeof event.model === "string" && ONTOLOGY_WRONG_MODEL_RE.test(event.model)) {
+              wrongModel = event.model.replace(/[\r\n]/g, " ").slice(0, 80);
+              kill();
+              return;
+            }
             if (event.apiKeySource === "none") initOk = true;
             else {
               refused = true;
@@ -3507,7 +3570,9 @@ function claudeHopRunner(claudeBin: string, env: NodeJS.ProcessEnv, hopModel: st
             noteAssistant(event.message, progress);
           }
         },
+        stopped: () => wrongModel !== null,
         outcome(stderr) {
+          if (wrongModel !== null) return { error: ontologyWrongClaudeModel(wrongModel) };
           if (refused || !initOk) return { error: CLAUDE_NOT_SUBSCRIPTION };
           if (resultError !== null) return { error: resultError };
           if (resultText === null) return { error: `Claude Code stopped without an answer.${safeTail(stderr)}` };
@@ -4476,6 +4541,113 @@ function captureCodex(spawnCmd: { command: string; prefixArgs: string[] }, args:
 }
 
 type CodexFeaturesReader = (spawnCmd: { command: string; prefixArgs: string[] }, env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string[] | null>;
+/** The ids of Codex's own model list, or null when it could not be read. */
+type CodexModelsReader = (spawnCmd: { command: string; prefixArgs: string[] }, env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string[] | null>;
+
+export const CODEX_MODELS_TIMEOUT_MS = 10 * 1000;
+const CODEX_MODELS_MAX_PAGES = 20;
+
+/**
+ * Reads Codex's model list with `codex app-server` over stdio (JSON lines): initialize, then `initialized`, then model/list, following the paging cursor.
+ * Returns the ids, or null when anything fails, times out (10 s) or `signal` aborts. The process is always ended (its own group off Windows, the whole tree on Windows).
+ */
+export function readCodexModelIds(spawnCmd: { command: string; prefixArgs: string[] }, env: NodeJS.ProcessEnv, signal: AbortSignal, timeoutMs: number = CODEX_MODELS_TIMEOUT_MS): Promise<string[] | null> {
+  return new Promise((resolveRead) => {
+    const { command, prefixArgs } = spawnCmd;
+    const ids: string[] = [];
+    let pages = 0;
+    let nextId = 2;
+    let buf = "";
+    let done = false;
+    let child: ChildProcess | undefined;
+    const end = (value: string[] | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      if (child) {
+        const c = child;
+        try {
+          c.stdin?.destroy();
+        } catch {
+          // already closed
+        }
+        if (!signalHopGroup(c, "SIGKILL")) killHopProcess(c);
+        // Off Windows SIGTERM may be ignored: the program is ended for sure.
+        if (process.platform !== "win32") {
+          const hard = setTimeout(() => {
+            if (c.exitCode === null && c.signalCode === null) c.kill("SIGKILL");
+          }, 2000);
+          hard.unref();
+        }
+      }
+      resolveRead(value);
+    };
+    const onAbort = () => end(null);
+    const timer = setTimeout(() => end(null), timeoutMs);
+    timer.unref();
+    const send = (row: unknown) => {
+      try {
+        child?.stdin?.write(JSON.stringify(row) + "\n");
+      } catch {
+        end(null);
+      }
+    };
+    if (signal.aborted) {
+      end(null);
+      return;
+    }
+    try {
+      const own = process.platform !== "win32";
+      child = spawn(command, [...prefixArgs, "app-server"], { env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true, ...(own ? { detached: true } : {}) });
+      if (own) hopGroupLeaders.add(child);
+    } catch {
+      end(null);
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    child.on("error", () => end(null));
+    child.on("close", () => end(null));
+    child.stdin?.on("error", () => undefined);
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      buf += chunk;
+      if (buf.length > 4_000_000) return end(null);
+      let index = buf.indexOf("\n");
+      while (index >= 0 && !done) {
+        const line = buf.slice(0, index).trim();
+        buf = buf.slice(index + 1);
+        index = buf.indexOf("\n");
+        if (!line) continue;
+        let msg: unknown;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!isRecord(msg) || msg.id === undefined) continue;
+        if (msg.error !== undefined) return end(null);
+        if (msg.id === 1) {
+          send({ method: "initialized" });
+          send({ id: 2, method: "model/list", params: {} });
+        } else if (msg.id === nextId) {
+          const result = msg.result;
+          if (!isRecord(result) || !Array.isArray(result.data)) return end(null);
+          for (const row of result.data) if (isRecord(row) && typeof row.id === "string") ids.push(row.id);
+          pages += 1;
+          const cursor = result.nextCursor;
+          if (typeof cursor === "string" && cursor !== "") {
+            if (pages >= CODEX_MODELS_MAX_PAGES) return end(null);
+            nextId += 1;
+            send({ id: nextId, method: "model/list", params: { cursor } });
+          } else {
+            return end(ids);
+          }
+        }
+      }
+    });
+    send({ id: 1, method: "initialize", params: { clientInfo: { name: "gilb-connector", version: CONNECTOR_VERSION } } });
+  });
+}
 
 /**
  * The checks before any Codex run, a plain hand-off or a research run: the command, the child's environment, a stored ChatGPT sign-in
@@ -4529,18 +4701,28 @@ function codexHopRunner(
   hopModel: string | undefined,
   stdinText: (hop: HopShape) => string,
   features: CodexFeaturesReader,
+  models: CodexModelsReader,
 ): HopRunner {
   return {
     name: "Codex",
     prepare: async ({ hop, dir, nestedArgs, signal }) => {
       const { spawnCmd, cenv, names } = await codexPreflight({ codexBin, env, features, signal, testedPrefix: CODEX_TESTED_VERSION_PREFIX });
       const disable = CODEX_DISABLE_FEATURES.filter((name) => names.includes(name));
+      // W1: an ontology hand-off runs on the newest Sol of Codex's own list, or does not start at all (no fallback to another model).
+      let model = hopModel;
+      if (writesOntology(hop.tools)) {
+        const ids = await models(spawnCmd, cenv, signal);
+        if (ids === null) throw new Error(ONTOLOGY_LIST_UNREADABLE);
+        const sol = newestSol(ids);
+        if (sol === undefined) throw new Error(ONTOLOGY_NO_SOL);
+        model = sol;
+      }
       const instructionsPath = join(dir, "instructions.md");
       writeFileSync(instructionsPath, hop.system, { mode: 0o600 });
       const { command, prefixArgs } = spawnCmd;
       return {
         command,
-        args: [...prefixArgs, ...codexExecArgs({ dir, instructionsPath, nestedArgs, disable, model: hopModel })],
+        args: [...prefixArgs, ...codexExecArgs({ dir, instructionsPath, nestedArgs, disable, model })],
         env: cenv,
         stdinText: stdinText(hop),
         cleanupFiles: [instructionsPath],
@@ -5334,11 +5516,20 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     });
   }
 
+  let codexModelIds: string[] | undefined;
+  /** Codex's model ids, read only when an ontology hand-off needs them. A good list is kept for this connector's life; a failure is never kept. */
+  const readCodexModels: CodexModelsReader = async (spawnCmd, cenv, signal) => {
+    if (codexModelIds !== undefined) return codexModelIds;
+    const ids = await readCodexModelIds(spawnCmd, cenv, signal);
+    if (ids !== null) codexModelIds = ids;
+    return ids;
+  };
+
   const hopStdin = (hop: HopShape): string => (conceptHop(hop.role) ? hop.task : `${hop.task}${hopTimeLimitParagraph(hopMaxOf(hop.role))}`);
   // What a Claude hand-off may do on this computer: set by the person in this connector's own environment, nowhere else. Codex hand-offs and research runs are not changed by it.
   const hopLocalMode = hopCli === "codex" || hopMode ? null : hopLocalFromEnv(env);
   const hopRunner: HopRunner =
-    hopCli === "codex" ? codexHopRunner(codexBin, env, hopModel, hopStdin, readCodexFeatures) : claudeHopRunner(claudeBin, env, hopModel, hopStdin, hopLocalMode ? { mode: hopLocalMode, cwd: uploadCwd } : null);
+    hopCli === "codex" ? codexHopRunner(codexBin, env, hopModel, hopStdin, readCodexFeatures, readCodexModels) : claudeHopRunner(claudeBin, env, hopModel, hopStdin, hopLocalMode ? { mode: hopLocalMode, cwd: uploadCwd } : null);
 
   /**
    * What every hand-off program run shares: the folder, the kill and clean-up, the timeout and the reading of its output.
@@ -5569,7 +5760,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
         writeFileSync(toolsFile, JSON.stringify({ tools: hop.tools, userText }), { mode: 0o600 });
         return hopRunner.prepare({ hop, dir, nestedArgs: args, signal });
       },
-      newReader: () => hopRunner.newReader(),
+      newReader: () => hopRunner.newReader(hop),
       onClose: (outcome) => {
         if ("error" in outcome) throw new Error(outcome.error);
         return { text: outcome.text, created: hopCreatedNamespaces(createdFile), refused: hopRefusedSentences(refusedFile) };

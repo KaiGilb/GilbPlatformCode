@@ -56,7 +56,7 @@ async function run() {
     type: "system",
     subtype: "init",
     session_id: sessionId,
-    model: "fake-model",
+    model: process.env.FAKE_CLAUDE_INIT_MODEL ?? "fake-model",
     apiKeySource,
     tools: initTools === undefined || initTools === "omit" ? [] : JSON.parse(initTools),
     mcp_servers: initServers === undefined ? [{ name: "GilbPlatform", status: "connected" }] : JSON.parse(initServers),
