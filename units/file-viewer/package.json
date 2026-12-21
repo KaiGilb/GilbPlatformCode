@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-file-viewer",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Shows a file in the page safely: text and pictures in place; Markdown, SVG, PDF, Word, Excel and PowerPoint each in a sealed, network-less frame; with zoom, find, paging, full window and download. You give it a host that reads the file's bytes.",

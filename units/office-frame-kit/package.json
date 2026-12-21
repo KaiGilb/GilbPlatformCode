@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-office-frame-kit",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "The shared base of the sealed-frame Office viewers: the host contract, a resolver that lets the viewer fetch only the files it was handed (Worker, XHR, WebSocket and EventSource refused), a zip pre-pass that caps what a document may unpack, and the scrolling frame that Word and PowerPoint share.",

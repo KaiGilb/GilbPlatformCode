@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-sealed-frame",
   "version": "0.1.1",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Shows untrusted content in a sealed iframe that cannot reach the page, the sign-in or the network: an opaque-origin sandbox with a strict CSP and lockdown script, a typed message protocol, a watchdog and flood limit, and assets loaded only when their sha256 matches.",

@@ -1,0 +1,17 @@
+GilbPlatformCode Licence (version 2, 2026-12-21)
+Copyright © 2026 Kai Gilb. All rights reserved, except as granted below.
+
+1. Who. Anyone who builds an app or a website that runs on GilbPlatform ("your app"), the people who build it for them, and any AI that builds it for them. Your app runs on GilbPlatform when it signs people in with GilbPlatform, keeps its data in GilbPlatform vaults, or is published through GilbPlatform. Building and testing it on your own computer before that counts too.
+2. What you may do. Copy any unit, example app or script from this repository into your app's own repository; change it; build it into your app; ship your app, with it, to your users; and keep it in your repository. If your repository is public, keep this licence with the code.
+3. What you may not do. Use this code in software that does not run on GilbPlatform; publish, sell or offer this code on its own, apart from your app; use this code, or any copy of it, to train or fine-tune an AI model; or remove this licence or the notices. An AI that reads the code to build your app is not training.
+4. Selling or handing over your app. You may sell your app or hand it over with this code in it. The new owner then has the same rights and duties under this licence.
+5. What is yours. Your app and the changes you make are yours. The code you took from this repository stays Kai Gilb's.
+6. Third-party parts. Some units contain or use parts made by others, under their own licences (for example fonts under OFL-1.1, the resvg picture engine under MPL-2.0 and the Wada colour data under MIT). They are named in that unit's README, THIRD-PARTY-NOTICES.md or licence files. Those parts follow their own licences, and this licence does not narrow them.
+7. What this licence does not give. It gives no right to the names or logos GilbPlatform, GilbApp, MyJackfruit, Kai-Zen or Gilb, and no patent right beyond what you need to use this code as this licence allows. GitHub's own terms let its users view this repository and fork it on GitHub; that gives no other right.
+8. No warranty. The code is provided "as is", without warranty of any kind. As far as the law allows, Kai Gilb is not liable for any claim or damage arising from its use.
+9. Ending. If you break these terms, your right to use the code ends. If your app stops running on GilbPlatform, you may no longer ship new versions of it that contain this code.
+10. New versions. Kai Gilb may publish new versions of this licence. A copy you have taken stays under the version it came with.
+11. The platform and its standards. The GilbPlatform standards, and the platform itself, stay under GilbPlatform.Licence. For the code in this repository, this licence applies, also where a standard or a library document names or shows that code.
+12. Law. Norwegian law applies, and disputes go to Oslo District Court (Oslo tingrett). If you are a consumer, you keep the protection of the mandatory law of the country where you live.
+
+For any other use, ask Kai Gilb in writing: support@gilb.com.

@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbwebsitecode-parallax-layer",
   "version": "0.1.1",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "A parallax plane: its content drifts at a small rate against the scroll, on requestAnimationFrame, static with reduced motion. Vue 3 / Nuxt 3.",

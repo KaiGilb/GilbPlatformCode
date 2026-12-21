@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-style-studio",
   "version": "0.4.6",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "App Style Studio: a developer tool for choosing the app's colours, fonts, buttons, windows and logo, and saving them to the app's resource vault.",

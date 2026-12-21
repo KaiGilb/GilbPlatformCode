@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-csp-headers",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "A Vite plugin that makes one policy file the page's Content-Security-Policy meta tag, the header on the dev and preview servers, and the build's _headers file.",

@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbwebsitecode-cta-section",
   "version": "0.1.1",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "A website's call-to-action band: a full-width accent band with a heading, an optional line and one link. Vue 3 / Nuxt 3.",
