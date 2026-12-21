@@ -434,7 +434,7 @@ describe("--hop-model", () => {
       }
       return { body: { result: "closed" } };
     });
-    const box = connect({ origin: platform.origin, env: meEnv({ FAKE_CLAUDE_LOG: logFile }), ...extra });
+    const box = connect({ origin: platform.origin, env: meEnv({ FAKE_CLAUDE_LOG: logFile, GILB_HOP_LOCAL_TOOLS: "0" }), ...extra });
     await callTool(box, "run_named_role", { role: "Jackfruit", task: "a" });
     return JSON.parse(readFileSync(logFile, "utf8").trim().split("\n")[0]).argv;
   };

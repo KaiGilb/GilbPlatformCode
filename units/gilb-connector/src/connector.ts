@@ -37,7 +37,7 @@ import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { domainToASCII, fileURLToPath, pathToFileURL } from "node:url";
 import type { ChildProcess } from "node:child_process";
 
-export const CONNECTOR_VERSION = "0.6.14";
+export const CONNECTOR_VERSION = "0.6.15";
 export const DEFAULT_AGENT = "Kai-Zen";
 /** The identity door. A proof for any other host is refused, so this is the default. */
 export const DEFAULT_ORIGIN = "https://id.gilb.com";
@@ -3358,23 +3358,44 @@ function hopAnswer(hop: HopShape): Record<string, unknown> {
   return hop.answer && typeof hop.answer === "object" && !Array.isArray(hop.answer) ? hop.answer : {};
 }
 
-export function claudeArgs(system: string, mcpConfig: string, sessionId: string, model?: string): string[] {
+/** The permission modes a person may choose for a hand-off that runs with local tools (GILB_HOP_PERMISSION_MODE). `default` is the Claude Code mode that refuses, in -p, what the person's own settings do not allow. */
+export const HOP_PERMISSION_MODES = ["default", "acceptEdits", "bypassPermissions"] as const;
+export type HopPermissionMode = (typeof HOP_PERMISSION_MODES)[number];
+/** How a Claude hand-off runs with local tools: the person's own Claude Code, in this mode. Absent: no local tools (today's run). */
+export interface HopLocal {
+  permissionMode: HopPermissionMode;
+}
+
+/**
+ * What a hand-off may do on the person's computer, read ONLY from the connector's own environment (the person's MCP config): never from a tool argument, the platform or the model.
+ * GILB_HOP_LOCAL_TOOLS=0 turns local tools off (null: today's run). GILB_HOP_PERMISSION_MODE is `default`, `acceptEdits` or `bypassPermissions`; anything else is `default`, with one warning line.
+ */
+export function hopLocalFromEnv(env: NodeJS.ProcessEnv, warn: (line: string) => void = (line) => void process.stderr.write(`${line}\n`)): HopLocal | null {
+  if (env.GILB_HOP_LOCAL_TOOLS === "0") return null;
+  const asked = env.GILB_HOP_PERMISSION_MODE;
+  if (asked === undefined || asked === "") return { permissionMode: "default" };
+  if ((HOP_PERMISSION_MODES as readonly string[]).includes(asked)) return { permissionMode: asked as HopPermissionMode };
+  warn("gilb-connector: GILB_HOP_PERMISSION_MODE is not default, acceptEdits or bypassPermissions, so hand-offs use default.");
+  return { permissionMode: "default" };
+}
+
+export function claudeArgs(system: string, mcpConfig: string, sessionId: string, model?: string, local?: HopLocal | null): string[] {
   const args = [
     "-p",
     "--output-format",
     "stream-json",
     "--verbose",
-    "--tools",
-    "",
+    // With local tools the CLI's own tools are offered and the person's own settings apply (no --tools "", no --restricted). --allowedTools only pre-approves the connector's tools; it does not narrow the tool set.
+    ...(local ? [] : ["--tools", ""]),
     "--strict-mcp-config",
     "--mcp-config",
     mcpConfig,
     "--allowedTools",
     "mcp__GilbPlatform",
     "--permission-mode",
-    "dontAsk",
+    local ? local.permissionMode : "dontAsk",
     "--disable-slash-commands",
-    "--restricted",
+    ...(local ? [] : ["--restricted"]),
     "--system-prompt",
     system,
     "--system-prompt-snapshot",
@@ -3407,6 +3428,8 @@ interface HopSpawnPlan {
   env: NodeJS.ProcessEnv;
   stdinText: string;
   cleanupFiles?: string[];
+  /** The program's working folder when it is not the hand-off's own temp folder (a hand-off with local tools runs in the person's session folder). */
+  cwd?: string;
 }
 
 /** What a runner decides at the end of a run: the answer text, or the reason it failed. */
@@ -3429,7 +3452,7 @@ interface HopRunner {
 }
 
 /** The Claude Code runner: today's argv, env and stream-json reading, unchanged. */
-function claudeHopRunner(claudeBin: string, env: NodeJS.ProcessEnv, hopModel: string | undefined, stdinText: (hop: HopShape) => string): HopRunner {
+function claudeHopRunner(claudeBin: string, env: NodeJS.ProcessEnv, hopModel: string | undefined, stdinText: (hop: HopShape) => string, local: { mode: HopLocal; cwd: string } | null = null): HopRunner {
   const scriptBin = /\.(js|mjs|cjs)$/i.test(claudeBin);
   return {
     name: "Claude Code",
@@ -3438,9 +3461,11 @@ function claudeHopRunner(claudeBin: string, env: NodeJS.ProcessEnv, hopModel: st
       return {
         // A script (fake-claude.mjs in tests) is run by node on every platform; the real claude is never a .js/.mjs/.cjs file.
         command: scriptBin ? process.execPath : claudeBin,
-        args: [...(scriptBin ? [claudeBin] : []), ...claudeArgs(hop.system, JSON.stringify(mcp), randomUUID(), hopModel)],
+        args: [...(scriptBin ? [claudeBin] : []), ...claudeArgs(hop.system, JSON.stringify(mcp), randomUUID(), hopModel, local?.mode)],
         env: childEnv(env),
         stdinText: stdinText(hop),
+        // The person's session folder (the connector's own working folder), so the agent works where the person works. The temp folder stays for the hand-off's own files.
+        ...(local ? { cwd: local.cwd } : {}),
       };
     },
     newReader: () => {
@@ -5190,8 +5215,10 @@ export function startConnector(opts: StartOptions): ConnectorSession {
   }
 
   const hopStdin = (hop: HopShape): string => (conceptHop(hop.role) ? hop.task : `${hop.task}${hopTimeLimitParagraph(hopMaxOf(hop.role))}`);
+  // What a Claude hand-off may do on this computer: set by the person in this connector's own environment, nowhere else. Codex hand-offs and research runs are not changed by it.
+  const hopLocalMode = hopCli === "codex" || hopMode ? null : hopLocalFromEnv(env);
   const hopRunner: HopRunner =
-    hopCli === "codex" ? codexHopRunner(codexBin, env, hopModel, hopStdin, readCodexFeatures) : claudeHopRunner(claudeBin, env, hopModel, hopStdin);
+    hopCli === "codex" ? codexHopRunner(codexBin, env, hopModel, hopStdin, readCodexFeatures) : claudeHopRunner(claudeBin, env, hopModel, hopStdin, hopLocalMode ? { mode: hopLocalMode, cwd: uploadCwd } : null);
 
   /**
    * What every hand-off program run shares: the folder, the kill and clean-up, the timeout and the reading of its output.
@@ -5242,7 +5269,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     try {
       plan = await run.setup();
       child = spawn(plan.command, plan.args, {
-        cwd: dir,
+        cwd: plan.cwd ?? dir,
         env: plan.env,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,

@@ -84,6 +84,8 @@ A long run does not stop at the server's turn limits. When the server answers th
 
 Connector 0.6.13: one new read-only tool, `read_own_card`. It takes no input and sends `GET <identity origin>/base/ai/own-card`, signed like the connector's other platform calls. A bound app (an AI vault) gets `{vault, card}` for its own vault, for example to set `a:statedBy` on what it writes. A connector that signs in as a person gets the route's refusal and one sentence saying it has no app card; 401 answers "not signed in" and 503 answers "your card could not be read; nothing was made". It writes nothing and keeps nothing. Download the new `~/.gilb-connector.mjs` to get it.
 
+Connector 0.6.15: a Claude hand-off now runs as your own Claude Code would, in the folder of your session and under your own Claude Code settings, instead of with no tools. See "What a hand-off may do on your computer". Set `GILB_HOP_LOCAL_TOOLS=0` to keep the old behaviour. Download the new `~/.gilb-connector.mjs` to get it.
+
 Connector 0.6.14: when it publishes an app, the connector prints one more line about the app's AppResource vault, the vault GilbPlatform makes for every app at its first publish: `AppResource vault: <address>`, or `AppResource vault not made: <reason>` when the platform could not make it. The publish itself is not changed. Download the new `~/.gilb-connector.mjs` to get it.
 
 Connector 0.6.12 (as on the 0.5 release line, with client 0.5.5): a hand-off's answer carries `handoffsLeft`, `roundsLeft` and `warning` when the server's `hop_done` reply has them (an older server sends none, and the answer is as before). A limit answer's `part`, `why` and `reason` (strings) are kept in the connector's own "this turn had used all its tool rounds ..." answer; the turn is renewed exactly as before.
@@ -171,6 +173,16 @@ Claudian runs Claude Code. It reads the same Claude Code MCP configuration, so t
 
 `ask_agent_research` lets the AI look something up on the web and get back findings it can check. It shows only when the platform offers it, and only when Claude Code runs the hand-offs. The run sees only the brief it is given. It has WebSearch, `open_page` and `save_findings` and nothing else, and `open_page` opens only addresses its own search returned. Each finding comes back with its address, a quote from the page and the date it was read. `--no-web` or `GILB_NO_WEB=1` turns it off.
 
+## What a hand-off may do on your computer
+
+A hand-off from Claude Code runs `claude -p` on this computer, in the folder your session runs in (the connector's working folder), with your own Claude Code settings: its normal tools, your allow and deny rules, your sandbox and your hooks. The hand-off's own files stay in a temporary folder. The vault tools of the agent are added to those, and `--strict-mcp-config` keeps every other MCP server out.
+
+- Default mode (`default`): the hand-off does only what your settings already allow, and it does not ask you. Anything else is refused.
+- `GILB_HOP_PERMISSION_MODE`: `default`, `acceptEdits` or `bypassPermissions`. Any other value counts as `default` and the connector writes one warning line on stderr. `bypassPermissions` lets an agent run any command your user account can, so set it only when you accept that.
+- `GILB_HOP_LOCAL_TOOLS=0`: the hand-off has no local tools and runs in a temporary folder, as before 0.6.15.
+
+Both variables are read only from the connector's own environment (the environment of the Claude Code session that started it). A tool argument, the platform or the model cannot set them. Research hand-offs (`ask_agent_research`) and Codex hand-offs are not changed. A hand-off still cannot hand off again.
+
 ## What it can do
 
 - Work a Kai-Zen Planguage plan, or hand that work to Jackfruit or another listed agent, in the vaults you named and granted to the AI vault.
@@ -184,6 +196,7 @@ Claudian runs Claude Code. It reads the same Claude Code MCP configuration, so t
 - With `--as me`, it cannot sign in if this computer was never approved. Run `gilb-computer add`, approve it in GilbApp, and restart Claude Code.
 - It will not run a hand-off on an API key. Those variables are removed from the nested Claude Code process, and a run that is not your Claude subscription is stopped.
 - A hand-off cannot hand off again.
+- By default a hand-off can use your local Claude Code tools only as far as your own settings allow (see above).
 
 ## Publish an app
 

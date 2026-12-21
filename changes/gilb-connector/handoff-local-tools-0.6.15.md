@@ -1,0 +1,9 @@
+---
+unit: gilb-connector
+kind: feature
+audience: user
+breaking: false
+action: update the connector
+pr: 0
+---
+A Claude hand-off from the connector now runs as your own Claude Code would: in the folder of your session, with its normal tools and your own settings, in `default` permission mode (only what your settings already allow, with no prompt). `GILB_HOP_PERMISSION_MODE` (`default`, `acceptEdits`, `bypassPermissions`) and `GILB_HOP_LOCAL_TOOLS=0` (the old behaviour) are read only from the connector's own environment. Research and Codex hand-offs are unchanged. Download the new `~/.gilb-connector.mjs` to get it.
