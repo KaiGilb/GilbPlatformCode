@@ -23,9 +23,20 @@ const HOPS = JSON.stringify({ error: "this turn has handed over as many times as
 const closers = [];
 const dirs = [];
 const opened = [];
+/** Pids of the stand-in programs a test started (leader, stray, watcher child): ended by pid in afterEach, whatever the test did. */
+const started = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  for (const pid of started.splice(0)) {
+    if (pid > 0) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+  }
   const boxes = opened.splice(0);
   for (const box of boxes) box.session.close();
   await Promise.race([
@@ -224,8 +235,8 @@ const waitFor = async (fn, ms = 15000) => {
 const pgidOf = (pid) => Number(execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }).trim());
 
 describe("F4: no agent-starting or scheduling tool for a hand-off with local tools", () => {
-  it("the argv names exactly those eight tools in --disallowedTools; with GILB_HOP_LOCAL_TOOLS=0 there is no such flag", async () => {
-    expect(HOP_NO_AGENT_TOOLS).toBe("Agent,Task,Workflow,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger");
+  it("the argv names exactly those ten tools in --disallowedTools; with GILB_HOP_LOCAL_TOOLS=0 there is no such flag", async () => {
+    expect(HOP_NO_AGENT_TOOLS).toBe("Agent,Task,Workflow,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger,SendMessage,ListAgents");
     const { run } = await runHop();
     expect(flag(run.argv, "--disallowedTools")).toBe(HOP_NO_AGENT_TOOLS);
     expect(run.argv.filter((x) => x === "--disallowedTools")).toHaveLength(1);
@@ -254,7 +265,10 @@ describe("F3: a hand-off with local tools is ended with everything it started", 
       }
     };
     expect(await waitFor(() => rows().some((r) => r.event === "grp"))).toBe(true);
-    return { box, rows, pending, claudePid: rows().find((r) => r.event === "run").pid, strayPid: rows().find((r) => r.event === "grp").pid };
+    const claudePid = rows().find((r) => r.event === "run").pid;
+    const strayPid = rows().find((r) => r.event === "grp").pid;
+    started.push(claudePid, strayPid); // ended by pid in afterEach if the test (or the product) left them
+    return { box, rows, pending, claudePid, strayPid };
   }
 
   posixIt("the program leads its own group, and a stop ends the program and the stray program it started (even one that ignores SIGTERM)", async () => {
@@ -284,11 +298,17 @@ describe("F3: a hand-off with local tools is ended with everything it started", 
     const code = `
       const { spawn } = require("node:child_process");
       const stray = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"], { stdio: "ignore" });
-      if (${watch}) spawn(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(`import("${BUNDLE}").then((m) => { m.watchOwnerBeat({ file: ${JSON.stringify(beat)}, parentPid: process.ppid, intervalMs: 50, staleMs: 400, graceMs: 300 }); setInterval(() => {}, 1000); });`)}], { stdio: "ignore" });
-      console.log(stray.pid);
+      const watcher = ${watch} ? spawn(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(`import("${BUNDLE}").then((m) => { m.watchOwnerBeat({ file: ${JSON.stringify(beat)}, parentPid: process.ppid, intervalMs: 50, staleMs: 400, graceMs: 300 }); setInterval(() => {}, 1000); });`)}], { stdio: "ignore" }) : null;
+      console.log(stray.pid + " " + (watcher ? watcher.pid : 0));
       setInterval(() => {}, 1000);`;
     const leader = spawn(process.execPath, ["-e", code], { detached, stdio: ["ignore", "pipe", "ignore"] });
-    return new Promise((resolve) => leader.stdout.once("data", (d) => resolve({ leader, stray: Number(String(d).trim()) })));
+    return new Promise((resolve) =>
+      leader.stdout.once("data", (d) => {
+        const [stray, watcher] = String(d).trim().split(" ").map(Number);
+        started.push(leader.pid, stray, watcher); // every process this helper starts, so afterEach can end what is left, by pid
+        resolve({ leader, stray, watcher });
+      }),
+    );
   }
 
   posixIt("the outer connector's heartbeat: a hand-off whose outer connector went away is ended within about 10 seconds (the program first, the group after the grace)", async () => {
@@ -319,6 +339,37 @@ describe("F3: a hand-off with local tools is ended with everything it started", 
       expect(aliveNow(stray)).toBe(true);
     } finally {
       for (const pid of [leader.pid, stray]) if (aliveNow(pid)) process.kill(pid, "SIGKILL");
+    }
+  }, 30000);
+
+  // 0.6.15 (batch 6): a stalled outer connector (a stopped terminal, a busy computer) must not end a healthy hand-off. Default stale time, an injected clock, no real waiting.
+  it("the default stale time is 30 s: a beat that stops for 25 s and comes back does not end the hand-off; one that stays away past 30 s does", async () => {
+    const beat = join(scratch(), "owner-alive");
+    writeFileSync(beat, "x");
+    let clock = 1_000_000;
+    let checked = 0;
+    let n = 0;
+    const touch = () => utimesSync(beat, new Date(1_700_000_000_000 + ++n * 1000), new Date(1_700_000_000_000 + n * 1000));
+    touch();
+    // pgidOf is asked only when the watcher decides to end the hand-off; it answers "not our group", so nothing is ever signalled.
+    const w = watchOwnerBeat({ file: beat, parentPid: 4242, intervalMs: 5, nowMs: () => clock, selfParentPid: 4242, selfPid: 4343, pgidOf: () => (checked++, 1) });
+    const advance = async (seconds) => {
+      for (let i = 0; i < seconds; i++) {
+        clock += 1000;
+        await new Promise((r) => setTimeout(r, 12));
+      }
+    };
+    try {
+      await advance(2);
+      await advance(25); // no beat for 25 s
+      expect(checked).toBe(0);
+      touch(); // it comes back
+      await advance(25);
+      expect(checked).toBe(0);
+      await advance(8); // and now it stays away: 33 s since the last change
+      expect(checked).toBeGreaterThan(0);
+    } finally {
+      w.stop();
     }
   }, 30000);
 });

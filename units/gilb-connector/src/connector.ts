@@ -3387,10 +3387,11 @@ export function hopLocalFromEnv(env: NodeJS.ProcessEnv, warn: (line: string) => 
 }
 
 /**
- * 0.6.15: what a hand-off with local tools is not offered: the tools that start another agent or schedule work for later (the bridge gives such a hand-off no helpers either).
+ * 0.6.15: what a hand-off with local tools is not offered: the tools that start another agent or schedule work for later (the bridge gives such a hand-off no helpers either),
+ * and SendMessage and ListAgents, which reach the person's other Claude sessions on the same computer.
  * One comma list for `--disallowedTools` (the CLI takes a comma or space separated list).
  */
-export const HOP_NO_AGENT_TOOLS = "Agent,Task,Workflow,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger";
+export const HOP_NO_AGENT_TOOLS = "Agent,Task,Workflow,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger,SendMessage,ListAgents";
 
 export function claudeArgs(system: string, mcpConfig: string, sessionId: string, model?: string, local?: HopLocal | null): string[] {
   const args = [
@@ -3852,7 +3853,7 @@ function signalHopGroup(child: { pid?: number | undefined }, signal: NodeJS.Sign
 /**
  * Nested connector (hop mode) of a hand-off with local tools: when the OUTER connector dies without cleaning up (SIGKILL, a crash), its hand-off would run on with the person's tools.
  * The outer connector touches `file` every 2 s while it lives. When this process has seen no change of that file for `staleMs` (its own clock, so a clock change or a sleeping computer
- * cannot decide: a look that comes late after a sleep only starts the count again), it ends the hand-off: SIGTERM to the hand-off's program (its parent, `parentPid`), then SIGKILL to the program's group
+ * cannot decide: a look that comes late after a sleep only starts the count again), it ends the hand-off (30 s by default: a stopped terminal or a busy computer can stall the outer connector for several seconds, and a healthy hand-off must survive that; measured: 5 s was survived, 8 s was not with the old 7 s): SIGTERM to the hand-off's program (its parent, `parentPid`), then SIGKILL to the program's group
  * after `graceMs`. Nothing is signalled that is not verified first: the parent must still be this process's parent, and the group must be the one this process itself belongs to (as a member, the
  * group's id cannot have been given to another process). A pid is never trusted on its own. Why a heartbeat and not the outer connector's pid: a pid can be reused by another program, which would
  * keep the hand-off alive for ever (or, worse, be signalled); a file that stops changing says the same thing with no pid at all.
@@ -3870,7 +3871,7 @@ export function watchOwnerBeat(o: {
   selfParentPid?: number;
 }): { stop: () => void } {
   const intervalMs = o.intervalMs ?? 2000;
-  const staleMs = o.staleMs ?? 7000;
+  const staleMs = o.staleMs ?? 30000;
   const graceMs = o.graceMs ?? 3000;
   const nowMs = o.nowMs ?? Date.now;
   const selfPid = o.selfPid ?? process.pid;
