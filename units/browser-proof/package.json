@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-browser-proof",
   "version": "0.3.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Runs an app in headless Chrome for an end-to-end proof: starts Chrome with a throwaway profile, drives the page over the DevTools Protocol, takes screenshots, collects console errors, and runs named legs that print PASS or FAIL.",

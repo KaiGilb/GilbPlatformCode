@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-file-view-image",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Shows a picture from a blob: URL in a plain <img> (nothing in it runs): fit or actual size, click to toggle, drag to move, given up after 20 s without decoding; with zoom steps.",

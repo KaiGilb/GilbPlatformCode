@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbwebsitecode-section-heading",
   "version": "0.1.1",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "A section heading: a pill label, a two-line headline whose second line brightens on scroll, and a paragraph offset to the right. Vue 3 / Nuxt 3.",

@@ -1,6 +1,7 @@
 {
   "name": "file-viewer-example",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "File viewer: a one-screen example app that shows any file of a GilbPlatform vault with the file-viewer units, or sample files in fake mode.",

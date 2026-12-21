@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-since-last-visit",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Since your last visit: remembers what a listing looked like when the person was last here, and says what other people added, changed or deleted since. Headless, plus an optional dismissible banner.",

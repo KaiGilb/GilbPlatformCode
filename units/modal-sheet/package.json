@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-modal-sheet",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "A small modal dialog for React apps: a titled panel over a backdrop that closes on Escape or a backdrop click, keeps focus inside, locks the page scroll and gives focus back when it closes.",

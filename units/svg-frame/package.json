@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-svg-frame",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Shows an SVG file inside a sealed frame, drawn to pixels by resvg-wasm in a worker (no script, no network, no browser SVG engine): bounded input, Liberation Sans fonts, 5 s and 16 M-pixel caps, and a note when parts are not drawn.",

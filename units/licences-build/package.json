@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-licences-build",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "A Vite plugin that lists every open-source package and bundled part that reaches the browser with its licence text, fails the build on a licence outside the allow-list or on a shipped file no row accounts for, and writes licences.json — with rows for the parts the file viewer ships (pdf.js decoders and cmaps, Office parser crates and Unicode tables, LibreOffice shapes, resvg).",

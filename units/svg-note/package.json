@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-svg-note",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Reads an SVG's text and says what the resvg renderer will not draw (unapplied CSS, animation, script, foreignObject, characters Liberation Sans lacks, other fonts), which Liberation faces it needs, and strips `requiredFeatures` so resvg draws like a browser.",

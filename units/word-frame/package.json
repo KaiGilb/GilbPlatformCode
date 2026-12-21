@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-word-frame",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Shows a Word (.docx) file inside a sealed frame: pages drawn on canvas with selectable, findable text, no web fonts, no network.",

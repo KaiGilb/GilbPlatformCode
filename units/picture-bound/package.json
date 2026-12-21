@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-picture-bound",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Reads a picture's size, frame count and bit depth from its own bytes, without decoding it, and refuses a picture that would cost more than 49 million pixels (weighted by bit depth) to decode.",

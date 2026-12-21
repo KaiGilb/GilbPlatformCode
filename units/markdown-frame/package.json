@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-markdown-frame",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Shows a Markdown file inside a sealed frame: parsed in a worker (GitHub-flavoured), built into the page by an allow-list (no HTML from the file, no script), front matter as a table, find, safe links; 2 MiB cap.",

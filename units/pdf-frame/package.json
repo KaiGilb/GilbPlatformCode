@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-pdf-frame",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Shows a PDF inside a sealed frame with pdf.js, locked down: no eval, no XFA, no scripting, no network range/stream fetches, image and canvas pixel caps.",

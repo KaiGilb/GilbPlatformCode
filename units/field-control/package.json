@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-field-control",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "One field. The kind picks a short line, a long text, an email, a web address, a date, or a closed list.",

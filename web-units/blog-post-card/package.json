@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbwebsitecode-blog-post-card",
   "version": "0.1.1",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "A website's blog post card: a linked card with a post's title, optional date, excerpt and cover picture. Vue 3 / Nuxt 3.",

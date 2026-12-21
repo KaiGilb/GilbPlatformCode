@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-excel-frame",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Shows an Excel (.xlsx) file inside a sealed frame: sheet tabs, oversize or broken sheets replaced by a blank with a note, no network.",

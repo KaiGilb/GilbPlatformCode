@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-time-line",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "The one line an AI agent writes to say how long until it needs the person again, its seven values, and how a loosely written value is snapped to one of them.",
