@@ -200,6 +200,10 @@ describe("point 4: what a good install looks like, and the Terminal message firs
     expect(within(two).queryByTestId("claude-code-rescue-note")).not.toBeInTheDocument();
     fireEvent.click(within(two).getByRole("button", { name: "Always On did not install?" }));
     expect(screen.getByTestId("claude-code-rescue-note").textContent).toBe("Read the message in Terminal first: it says what is wrong.");
+    // G5: the note stands above the options.
+    const note = screen.getByTestId("claude-code-rescue-note");
+    const opt = screen.getByTestId("claude-code-install-command");
+    expect(note.compareDocumentPosition(opt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
 

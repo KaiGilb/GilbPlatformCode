@@ -112,7 +112,7 @@ export const AUTO_LOOK_SLOW_MS = 2500;
 export const AUTO_LOOK_STOPPED = "The window is not looking by itself now. When the bridge is started, press Check again.";
 export const BACK_TO_STEPS = "Back to steps 1 and 2";
 /** The browser's own names for the permission that lets a page reach this computer. Reading one never asks the person anything. */
-const LOCAL_ACCESS_PERMISSIONS = ["local-network-access", "loopback-network"] as const;
+const LOCAL_ACCESS_PERMISSIONS = ["loopback-network", "local-network-access"] as const;
 
 /** What the browser says about this page reaching apps on this computer. "unknown": the browser does not tell (a look there never asks). */
 export type LocalAccess = "granted" | "prompt" | "denied" | "unknown";
@@ -134,9 +134,11 @@ export async function readLocalAccess(nav?: unknown): Promise<StatusLike[]> {
     const n = (nav === undefined ? (typeof navigator === "undefined" ? undefined : navigator) : nav) as { permissions?: { query?: (d: { name: string }) => Promise<StatusLike> } } | null | undefined;
     const q = n?.permissions?.query;
     if (typeof q !== "function") return out;
+    // The first name the browser knows is the one that answers; the older name is used only where the newer one is unknown.
     for (const name of LOCAL_ACCESS_PERMISSIONS) {
       try {
         out.push(await q.call(n!.permissions, { name }));
+        break;
       } catch {
         /* this browser does not know the name */
       }
@@ -154,10 +156,12 @@ export async function mayLookAgain(nav?: unknown): Promise<boolean> {
 }
 
 /** The three states of the hint (F1): the browser is asking, the person refused, or looking (or pasting the line) is the right help. */
-export const ACCESS_PROMPT = "Your browser may be asking whether this page can use apps on this device. Choose Allow. No question? Press Check again.";
+export const ACCESS_PROMPT = "Your browser may be asking whether this page can use apps on this device. Choose Allow.";
 export const ACCESS_DENIED = "This site is not allowed to use apps on this device. Open the site settings (the icon left of the address), allow it, then press Check again.";
 /** Shown on the pairing screen in place of the client's own red text when the bridge did not answer (F2). */
 export const BRIDGE_DOWN_LINE = "The bridge did not answer. See the hint above.";
+/** The same, on the Safari route, where the window of step 3 is the bridge (G4). */
+export const BRIDGE_DOWN_LINE_RELAY = "The bridge did not answer. Check the bridge window in step 3.";
 
 /** The characters a pairing code is made of (the bridge's own alphabet: no 0, 1, I, O). */
 const PAIRING_CODE_ALPHABET = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/;
@@ -557,8 +561,8 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
       }
     } catch (err) {
       // Status 0 is "the bridge did not answer": the client's text there holds a start command of the host. The hint above has the right one.
-      const down = err instanceof ClaudeCodeBridgeError && err.status === 0 && !isRelay;
-      setError(down ? BRIDGE_DOWN_LINE : err instanceof Error ? err.message : engine === "codex" ? "Codex could not connect." : "Claude Code could not connect.");
+      const down = err instanceof ClaudeCodeBridgeError && err.status === 0;
+      setError(down ? (isRelay ? BRIDGE_DOWN_LINE_RELAY : BRIDGE_DOWN_LINE) : err instanceof Error ? err.message : engine === "codex" ? "Codex could not connect." : "Claude Code could not connect.");
       if (err instanceof ClaudeCodeBridgeError && err.status === 0) setBridgeUp(false);
     } finally {
       setPairing(false);
@@ -621,7 +625,12 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
         {bridgeUp === false && !isRelay ? (
           <div data-testid="claude-code-bridge-hint" data-access={access}>
             {access === "prompt" ? (
-              <p className="gcc-text" data-testid="claude-code-access-prompt">{ACCESS_PROMPT}</p>
+              <>
+                <p className="gcc-text" data-testid="claude-code-access-prompt">
+                  {ACCESS_PROMPT} No question? Paste the {alwaysOnName} line in {T} again, then press Check again.
+                </p>
+                {cmdBox({ text: installCmd, testId: "claude-code-hint-install", copyLabel: "Copy always-on command", copyTestId: "claude-code-hint-install-copy" })}
+              </>
             ) : access === "denied" ? (
               <p className="gcc-text" data-testid="claude-code-access-denied">{ACCESS_DENIED}</p>
             ) : (
@@ -806,6 +815,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
             {!win ? cmdBox({ text: CLAUDE_INSTALL_UNIX, testId: "claude-code-install-claude", copyLabel: "Copy Claude Code install command" }) : null}
             {!win ? <p className="gcc-text">When it finishes, open a new {T} window and sign in:</p> : null}
             {cmdBox({ text: "claude auth login", copyLabel: "Copy sign-in command" })}
+            {!win ? <p className="gcc-text" data-testid="claude-code-command-not-found">If it says command not found, do what the installer printed under Setup notes.</p> : null}
           </li>
         )}
         {engine === "codex" ? (
@@ -883,6 +893,11 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
     "2 · Start the bridge on your computer",
     <>
       {system === "linux" ? <p className="gcc-text">Choose one option.</p> : null}
+      {rescue && system !== "linux" ? (
+        <p className="gcc-text" data-testid="claude-code-rescue-note">
+          Read the message in {T} first: it says what is wrong.
+        </p>
+      ) : null}
       <div className="gcc-choices">
         <div className="gcc-choice">
           <p className="gcc-choice__title">{alwaysOnName}</p>
@@ -897,11 +912,6 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
         </div>
         {bothOptions ? oneSession : null}
       </div>
-      {rescue && system !== "linux" ? (
-        <p className="gcc-text" data-testid="claude-code-rescue-note">
-          Read the message in {T} first: it says what is wrong.
-        </p>
-      ) : null}
       {!bothOptions ? (
         <p className="gcc-text">
           <Button type="button" variant="ghost" onClick={() => setRescue(true)} data-testid="claude-code-rescue">
