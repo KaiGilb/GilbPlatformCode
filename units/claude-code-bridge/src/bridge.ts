@@ -570,6 +570,11 @@ export interface ServiceDeps {
   /** Resolves Codex to an absolute path for `--install`. Tests inject this so the real PATH is not searched. */
   resolveCodex?: ((name: string, env: NodeJS.ProcessEnv, home: string, platform: string) => string | null) | undefined;
   sleep?: ((ms: number) => Promise<unknown>) | undefined;
+  // Linux Always On only (systemd user unit; the tests inject both, the CLI uses the real ones).
+  /** Runs `systemctl --user <args>`. The real one never uses sudo and never touches the system manager. */
+  systemctl?: ((args: string[]) => Promise<LaunchctlResult>) | undefined;
+  /** Which of the two sandbox programs (`bwrap`, `socat`) are NOT on PATH. The real one looks on PATH. */
+  missingSandboxTools?: ((env: NodeJS.ProcessEnv) => string[]) | undefined;
   // Windows Always On only (everything below is injected by the tests; the CLI uses the real ones).
   /** Runs a program with an argument list and no shell (reg.exe, taskkill.exe, wscript.exe). */
   exec?: ((file: string, args: string[], o?: { detached?: boolean }) => Promise<LaunchctlResult>) | undefined;
@@ -16570,7 +16575,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         if (noStart) {
           const lines = stderr.trim().split("\n").map((l) => l.trim()).filter(Boolean);
           const last = lines.length > 0 ? lines[lines.length - 1]! : String(result?.result ?? "").trim().split("\n").pop()!.trim();
-          resolve({ error: `${SANDBOX_START_ERROR} ${last.slice(0, 300)}`.trim(), sessionId: mode.sessionId, model });
+          resolve({ error: sandboxStartMessage(codePlatform, last.slice(0, 300)), sessionId: mode.sessionId, model });
         } else if (limitsRefused) {
           resolve({ error: CODE_LIMITS_ERROR, sessionId: mode.sessionId, model, bridgeRefused: true });
         } else if (cwdRefused) {
@@ -20866,7 +20871,12 @@ async function codexInstallFacts(opts: CliOptions, deps: ServiceDeps, platform: 
 export async function serviceInstall(opts: CliOptions, deps: ServiceDeps): Promise<ServiceResult> {
   const { launchctl, uid, home, nodePath, file, env, log } = deps;
   const platform = deps.platform ?? process.platform;
-  if (platform !== "darwin" && platform !== "win32") return { ok: false, message: "--install works on macOS only (and on Windows). On other systems start the bridge in a terminal." };
+  if (platform !== "darwin" && platform !== "win32" && platform !== "linux") return { ok: false, message: "--install works on macOS, Linux and Windows only. On other systems start the bridge in a terminal." };
+  if (platform === "linux") {
+    // Checked before anything else is looked up or written: without the two sandbox programs a code turn cannot start.
+    const missing = (deps.missingSandboxTools ?? ((e: NodeJS.ProcessEnv) => missingSandboxTools(e)))(env);
+    if (missing.length > 0) return { ok: false, message: `Not installed.\n${linuxSandboxMissingLine(missing)}\nThen run --install again.` };
+  }
   const lbl = badLabel(opts);
   if (lbl) return lbl;
   const port0 = opts.port ?? DEFAULT_PORT;
@@ -20910,6 +20920,7 @@ export async function serviceInstall(opts: CliOptions, deps: ServiceDeps): Promi
   }
   const billingBlock = installBillingBlock(!claudeReason, codexPlan, claudeReason);
   if (platform === "win32") return installWindows(opts, deps, { claudeBin, codexBin: codexPath, port, extraOrigins, billingBlock });
+  if (platform === "linux") return installLinux(opts, deps, { claudeBin, codexBin: codexPath, port, extraOrigins, billingBlock });
   const f = serviceFiles(opts, home);
   const args = serviceEngineArgs(port, f.stateDir, claudeBin, codexPath, extraOrigins, opts.workspace);
   if (opts.noWeb) args.push("--no-web");
@@ -20973,6 +20984,7 @@ export async function serviceUninstall(opts: CliOptions, deps: ServiceDeps): Pro
   const lbl = badLabel(opts);
   if (lbl) return lbl;
   if ((deps.platform ?? process.platform) === "win32") return uninstallWindows(opts, deps);
+  if ((deps.platform ?? process.platform) === "linux") return uninstallLinux(opts, deps);
   const f = serviceFiles(opts, deps.home);
   const r = await deps.launchctl(["bootout", `gui/${deps.uid}/${opts.label}`]);
   const had = fs.existsSync(f.plist);
@@ -21065,6 +21077,7 @@ export async function serviceStatus(opts: CliOptions, deps: ServiceDeps): Promis
   const lbl = badLabel(opts);
   if (lbl) return lbl;
   if ((deps.platform ?? process.platform) === "win32") return statusWindows(opts, deps);
+  if ((deps.platform ?? process.platform) === "linux") return statusLinux(opts, deps);
   const f = serviceFiles(opts, deps.home);
   const lines = [];
   const installed = fs.existsSync(f.plist);
@@ -21072,6 +21085,11 @@ export async function serviceStatus(opts: CliOptions, deps: ServiceDeps): Promis
   const r = await deps.launchctl(["print", `gui/${deps.uid}/${opts.label}`]);
   const pid = /\bpid = (\d+)/.exec(r.out)?.[1];
   lines.push(`Loaded:     ${r.code === 0 ? (pid ? `yes, running (pid ${pid})` : "yes, not running right now") : "no"}`);
+  return statusTail(f, opts, lines);
+}
+
+/** The lines every platform's --status ends with: the last start, the billing, whether the bridge answers, the log. */
+async function statusTail(f: { statusFile: string; logFile: string }, opts: CliOptions, lines: string[]): Promise<ServiceResult> {
   let st: StatusFile | null = null;
   try {
     st = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
@@ -21093,6 +21111,188 @@ export async function serviceStatus(opts: CliOptions, deps: ServiceDeps): Promis
   lines.push(`Answering:  ${answering ? `yes, http://127.0.0.1:${port}` : `no (port ${port})`}`);
   lines.push(`Log:        ${f.logFile}`);
   return { ok: true, message: lines.join("\n") };
+}
+
+// ---- always-on service (Linux: a systemd USER unit) ---------------------------------------------------------------------
+// One file, ~/.config/systemd/user/<label>.service, switched on with `systemctl --user enable --now`. No sudo, no system-wide unit.
+// It starts when the person logs in and systemd starts it again whenever it stops. After an update the bridge exits with
+// UPDATE_EXIT_CODE (75) and `Restart=always` brings the new file back after RestartSec (30 s, like the Mac's ThrottleInterval; systemd cannot give one exit status a shorter wait). A port that is taken (exit 98) is not retried.
+// Without a systemd user session (WSL without systemd, a container, no login session) --install refuses and points at Option One Session.
+
+/** The one command that installs both sandbox programs on Debian and Ubuntu. */
+export const LINUX_SANDBOX_FIX = "sudo apt-get install -y bubblewrap socat";
+/** The two programs Claude Code's sandbox needs on Linux, by the name of the program on PATH. */
+export const LINUX_SANDBOX_TOOLS = ["bwrap", "socat"] as const;
+/**
+ * The one plain line that names the fix when a sandbox program is missing.
+ * @param missing The programs that are not on PATH (`bwrap`, `socat`).
+ */
+export function linuxSandboxMissingLine(missing: readonly string[]): string {
+  const names = missing.map((m) => (m === "bwrap" ? "bubblewrap (bwrap)" : m)).join(" and ");
+  return `Claude Code's sandbox needs bubblewrap and socat, and ${names} ${missing.length === 1 ? "is" : "are"} not on this computer. Install both with: ${LINUX_SANDBOX_FIX}  (other Linux systems install the same two programs, bubblewrap and socat, their own way).`;
+}
+/** The sentence a failed code turn adds on Linux: what the sandbox needs, and the line that installs it. */
+export const LINUX_SANDBOX_START_HINT = `On Linux Claude Code's sandbox needs bubblewrap and socat. Install both with: ${LINUX_SANDBOX_FIX}  (other Linux systems install the same two programs their own way). Then send your message again.`;
+/**
+ * The error a code turn shows when Claude Code could not start its sandbox.
+ * @param platform The platform the code turn runs on.
+ * @param last The last line Claude Code printed (already cut to length).
+ * @returns The macOS and Windows text is unchanged; Linux gets the fix line after it.
+ */
+export function sandboxStartMessage(platform: string, last: string): string {
+  const base = `${SANDBOX_START_ERROR} ${last}`.trim();
+  return platform === "linux" ? `${base} ${LINUX_SANDBOX_START_HINT}` : base;
+}
+/** The programs of {@link LINUX_SANDBOX_TOOLS} that are not an executable file in a PATH folder. `isExec` is injected by tests. */
+export function missingSandboxTools(env: NodeJS.ProcessEnv, isExec: (file: string) => boolean = (f) => { try { fs.accessSync(f, fs.constants.X_OK); return fs.statSync(f).isFile(); } catch { return false; } }): string[] {
+  // POSIX path rules on purpose: a Linux PATH is read the same way whatever system runs this code (the tests run it on Windows too).
+  const dirs = String(env.PATH ?? "").split(":").filter((d) => d && path.posix.isAbsolute(d));
+  return LINUX_SANDBOX_TOOLS.filter((tool) => !dirs.some((d) => isExec(path.posix.join(d, tool))));
+}
+/**
+ * The line the bridge prints when it STARTS on Linux without a sandbox program. It still starts: chat without code turns works.
+ * @returns The line, or null when this is not Linux or both programs are there.
+ */
+export function linuxStartWarning(platform: string, env: NodeJS.ProcessEnv, missing: (e: NodeJS.ProcessEnv) => string[] = missingSandboxTools): string | null {
+  if (platform !== "linux") return null;
+  const m = missing(env);
+  return m.length === 0 ? null : `Warning: code turns cannot start yet. ${linuxSandboxMissingLine(m)} Chat without code turns works.`;
+}
+/** Said when there is no systemd user session to put the unit in. */
+export const LINUX_NO_SYSTEMD = "Always On needs a systemd user session, and this computer has none (a container, WSL without systemd, or no login session). Use Option One Session instead: start the bridge in a terminal window with the Option One Session line in the app, and leave that window open.";
+
+const unitEsc = (t: string): string => {
+  if (/[\u0000-\u001f\u007f]/.test(t)) throw new Error("A path or value with a control character cannot go in a systemd unit.");
+  return t;
+};
+/** One word of an ExecStart line: double-quoted, with the characters systemd would read as a quote, an escape, a specifier or a variable made literal. */
+const unitWord = (a: string): string => `"${unitEsc(a).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%").replace(/\$/g, "$$$$")}"`;
+/** A value after `Key=` that runs to the end of the line: only the specifier character `%` needs doubling. */
+const unitValue = (a: string): string => unitEsc(a).replace(/%/g, "%%");
+
+/** The systemd user unit text. Absolute node and bridge paths, the PATH that finds `claude`, always restarted, one log file. */
+export function buildSystemdUnit({ label, node, file, args = [], pathEnv, logFile, workDir }: { label: string; node: string; file: string; args?: string[]; pathEnv: string; logFile: string; workDir: string }): string {
+  const exec = [node, file, ...args].map(unitWord).join(" ");
+  return `[Unit]
+Description=Gilb Claude Code bridge (${unitValue(label)})
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=${exec}
+Environment=${unitWord(`PATH=${pathEnv}`)}
+Environment=GILB_BRIDGE_SUPERVISED=1
+WorkingDirectory=${unitValue(workDir)}
+Restart=always
+RestartSec=30
+RestartPreventExitStatus=${EXIT_PORT_IN_USE}
+StandardOutput=append:${unitValue(logFile)}
+StandardError=append:${unitValue(logFile)}
+
+[Install]
+WantedBy=default.target
+`;
+}
+
+/** Real `systemctl --user`, used by the CLI. Never sudo. Resolves { code, out }; a missing systemctl gives code 127. */
+export function runSystemctlUser(args: string[]): Promise<LaunchctlResult> {
+  return new Promise((resolve) => {
+    execFile("systemctl", ["--user", ...args], { timeout: 30000 }, (err, stdout, stderr) =>
+      resolve({ code: err ? ((err as ErrLike).code === "ENOENT" ? 127 : typeof err.code === "number" ? err.code : 1) : 0, out: `${stdout}${stderr}`.trim() }));
+  });
+}
+
+/** The files of a Linux install: the unit in the person's systemd user folder, the log and the state next to the other platforms'. */
+const linuxServiceFiles = (opts: CliOptions, home: string) => {
+  const base = serviceFiles(opts, home, "linux");
+  return {
+    ...base,
+    unit: path.join(home, ".config", "systemd", "user", `${opts.label}.service`),
+    unitName: `${opts.label}.service`,
+    logFile: path.join(base.stateDir, opts.label === DEFAULT_LABEL ? "bridge-service.log" : `${opts.label}.log`),
+  };
+};
+
+async function installLinux(opts: CliOptions, deps: ServiceDeps, ctx: { claudeBin: string | null; codexBin: string | null; port: number; extraOrigins: string[]; billingBlock: string }): Promise<ServiceResult> {
+  const { home, nodePath, file, log } = deps;
+  const systemctl = deps.systemctl ?? runSystemctlUser;
+  const f = linuxServiceFiles(opts, home);
+  const args = serviceEngineArgs(ctx.port, f.stateDir, ctx.claudeBin, ctx.codexBin, ctx.extraOrigins, opts.workspace);
+  if (opts.noWeb) args.push("--no-web");
+  if (opts.codexInstructions) args.push(`--codex-instructions=${opts.codexInstructions}`);
+  if (opts.diag) args.push("--diag");
+  const stateBad = stateDirProblem(f.stateDir, opts.workspace, home, "linux");
+  if (stateBad) return { ok: false, message: `Not installed.\n${stateBad}` };
+  // Is there a user session to put the unit in? Asked before anything is written.
+  const probe = await systemctl(["show-environment"]);
+  if (probe.code !== 0) return { ok: false, message: `Not installed.\n${LINUX_NO_SYSTEMD}` };
+  const pathParts = [path.dirname(nodePath)];
+  if (ctx.claudeBin) pathParts.push(path.dirname(ctx.claudeBin));
+  pathParts.push(path.join(home, ".local", "bin"), "/usr/local/bin", "/usr/bin", "/bin", "/usr/local/sbin", "/usr/sbin", "/sbin");
+  const pathEnv = [...new Set(pathParts)].join(":");
+  let text: string;
+  try {
+    text = buildSystemdUnit({ label: opts.label, node: nodePath, file, args, pathEnv, logFile: f.logFile, workDir: f.stateDir });
+  } catch (e) {
+    return { ok: false, message: `Not installed.\n${(e as ErrLike).message}` };
+  }
+  fs.mkdirSync(path.dirname(f.unit), { recursive: true });
+  fs.mkdirSync(f.stateDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(f.stateDir, 0o700);
+  const accessSet = applyAccessFlag(f.stateDir, opts.access);
+  if (!accessSet.ok) return { ok: false, message: `Not installed.\n${accessSet.message}` };
+  if (opts.access === undefined) seedAccessFile(f.stateDir, opts.fullAccess, "linux");
+  if (!fs.existsSync(f.logFile)) fs.writeFileSync(f.logFile, "", { mode: 0o600 });
+  fs.chmodSync(f.logFile, 0o600);
+  const wasRunning = (await systemctl(["is-active", f.unitName])).code === 0;
+  fs.writeFileSync(f.unit, text, { mode: 0o644 });
+  for (const step of [["daemon-reload"], ["enable", "--now", f.unitName]]) {
+    const r = await systemctl(step);
+    if (r.code !== 0) return { ok: false, message: `systemctl --user ${step.join(" ")} failed: ${r.out || `exit ${r.code}`}\n${LINUX_NO_SYSTEMD}` };
+  }
+  if (wasRunning) {
+    // A copy that was already running keeps its old arguments until it is restarted.
+    const r = await systemctl(["restart", f.unitName]);
+    if (r.code !== 0) return { ok: false, message: `systemctl --user restart ${f.unitName} failed: ${r.out || `exit ${r.code}`}` };
+  }
+  log?.(`installed ${f.unit}`);
+  const me = opts.stateDir ? ` --state-dir ${f.stateDir}` : "";
+  const flags = `${opts.label === DEFAULT_LABEL ? "" : ` --label ${opts.label}`}${me}`;
+  return {
+    ok: true,
+    message: `Always-on bridge installed (${opts.label}). It starts when you log in and restarts if it stops.
+${ctx.billingBlock}
+  Log:     ${f.logFile}
+  Get your pairing code:  node ${file} --code${flags}
+  Check it:               node ${file} --status${flags}
+  Remove it:              node ${file} --uninstall${flags}
+  If a bridge is already running in a terminal window, close that window: only one can hold port ${ctx.port}.${installAccessNotice(f.stateDir, opts, "linux")}`,
+  };
+}
+
+async function uninstallLinux(opts: CliOptions, deps: ServiceDeps): Promise<ServiceResult> {
+  const systemctl = deps.systemctl ?? runSystemctlUser;
+  const f = linuxServiceFiles(opts, deps.home);
+  const r = await systemctl(["disable", "--now", f.unitName]);
+  const had = fs.existsSync(f.unit);
+  fs.rmSync(f.unit, { force: true });
+  if (had) await systemctl(["daemon-reload"]);
+  clearAccessFile(f.stateDir);
+  return { ok: true, message: had || r.code === 0 ? `Removed ${opts.label}. The bridge no longer starts at login.` : `${opts.label} was not installed.` };
+}
+
+async function statusLinux(opts: CliOptions, deps: ServiceDeps): Promise<ServiceResult> {
+  const systemctl = deps.systemctl ?? runSystemctlUser;
+  const f = linuxServiceFiles(opts, deps.home);
+  const lines: string[] = [];
+  lines.push(`Installed:  ${fs.existsSync(f.unit) ? `yes (${f.unit})` : "no"}`);
+  const r = await systemctl(["show", f.unitName, "-p", "LoadState", "-p", "ActiveState", "-p", "MainPID"]);
+  const get = (k: string) => new RegExp(`^${k}=(.*)$`, "m").exec(r.out)?.[1]?.trim();
+  const loaded = r.code === 0 && get("LoadState") === "loaded";
+  const pid = get("MainPID");
+  lines.push(`Loaded:     ${loaded ? (get("ActiveState") === "active" && pid && pid !== "0" ? `yes, running (pid ${pid})` : "yes, not running right now") : "no"}`);
+  return statusTail(f, opts, lines);
 }
 
 // ---- always-on service (Windows) ---------------------------------------------------------------------------------------
@@ -21718,7 +21918,7 @@ async function main() {
   const cli = parseCli(argv);
   if (cli.mode === "help") {
     console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--diag [--diag-dump DIR]] [--access folder]
-       node bridge.mjs --install | --uninstall | --status | --code | --unpair-all | --access-reset   (${process.platform === "win32" ? "Windows: starts at login with no window, through a per-user Run entry" : "macOS: an always-on LaunchAgent"}; add --label L to use another label)
+       node bridge.mjs --install | --uninstall | --status | --code | --unpair-all | --access-reset   (${process.platform === "win32" ? "Windows: starts at login with no window, through a per-user Run entry" : process.platform === "linux" ? "Linux: an always-on systemd user unit, no sudo" : "macOS: an always-on LaunchAgent"}; add --label L to use another label)
        node bridge.mjs --selftest   prints the build number and exits (the app's update uses it to check a new file)
        node bridge.mjs --rollback   puts the previous bridge file (kept as <file>.prev by an update) back; restart the bridge after it
        --full-access only sets the first value: once this computer has a saved mode, the saved mode wins. The access switch in GilbApp changes it (turning it on opens a window here that you must allow). --access folder turns full access off; --access computer is refused.
@@ -21875,6 +22075,8 @@ async function main() {
       try { fs.rmSync(updateNote, { force: true }); } catch { /* ignore */ }
     }
   }
+  const sandboxWarning = linuxStartWarning(platform, process.env);
+  if (sandboxWarning) console.warn(`  ${sandboxWarning}`);
   const claudeLine = decision.claudeReady
     ? `  Claude Code:  your own \`${platform === "win32" && launch.ok ? launch.shown : claudeBin}\`; chat turns: tools off (no shell, no files, no web)${bridge.workspacePath ? `; code turns: ${bridge.access === "computer" ? "computer mode (full access)" : "folder mode (only the code folder)"}` : ""}`
     : `  Claude Code: not ready (${firstReasonSentence(login.ok ? "" : login.reason)})`;
