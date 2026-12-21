@@ -1,6 +1,6 @@
 {
   "name": "@kaigilb/gilbplatformcode-claude-code-bridge",
-  "version": "0.10.6",
+  "version": "0.10.7",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",

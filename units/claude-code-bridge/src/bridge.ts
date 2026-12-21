@@ -575,6 +575,8 @@ export interface ServiceDeps {
   systemctl?: ((args: string[]) => Promise<LaunchctlResult>) | undefined;
   /** Which of the two sandbox programs (`bwrap`, `socat`) are NOT on PATH. The real one looks on PATH. */
   missingSandboxTools?: ((env: NodeJS.ProcessEnv) => string[]) | undefined;
+  /** Linux Always On: tries bubblewrap once, the way Claude Code starts it. Tests inject this; the real one is {@link trySandbox}. */
+  sandboxTrial?: ((env: NodeJS.ProcessEnv) => Promise<SandboxTrial>) | undefined;
   // Windows Always On only (everything below is injected by the tests; the CLI uses the real ones).
   /** Runs a program with an argument list and no shell (reg.exe, taskkill.exe, wscript.exe). */
   exec?: ((file: string, args: string[], o?: { detached?: boolean }) => Promise<LaunchctlResult>) | undefined;
@@ -603,7 +605,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.10.6";
+export const BRIDGE_BUILD = "0.10.7";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -20995,9 +20997,12 @@ export async function serviceUninstall(opts: CliOptions, deps: ServiceDeps): Pro
 
 /** What to suggest when the bridge does not answer: --status where a service is installed, else the PowerShell window it runs in. */
 function hintStatus(opts: CliOptions, deps: ServiceDeps): string {
-  if ((deps.platform ?? process.platform) !== "win32") return "Try --status.";
+  // The whole line to paste, not only the option name: the person may not know where this file is.
+  const flags = `${opts.label === DEFAULT_LABEL ? "" : ` --label ${opts.label}`}${opts.stateDir ? ` --state-dir ${path.resolve(opts.stateDir)}` : ""}`;
+  const line = `Check it with: node ${deps.file} --status${flags}`;
+  if ((deps.platform ?? process.platform) !== "win32") return line;
   const installed = (deps.sfs ?? realServiceFs).exists(serviceFilesWin(opts, deps.home, "win32", deps.env).launcher);
-  return installed ? "Try --status." : "Check that the bridge is still running in its PowerShell window.";
+  return installed ? line : "Check that the bridge is still running in its PowerShell window.";
 }
 
 /** Asks the running bridge for its pairing code over 127.0.0.1 with the token only this user can read. */
@@ -21089,7 +21094,7 @@ export async function serviceStatus(opts: CliOptions, deps: ServiceDeps): Promis
 }
 
 /** The lines every platform's --status ends with: the last start, the billing, whether the bridge answers, the log. */
-async function statusTail(f: { statusFile: string; logFile: string }, opts: CliOptions, lines: string[]): Promise<ServiceResult> {
+async function statusTail(f: { statusFile: string; logFile: string }, opts: CliOptions, lines: string[], linux?: { unitState: string | undefined }): Promise<ServiceResult> {
   let st: StatusFile | null = null;
   try {
     st = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
@@ -21097,7 +21102,12 @@ async function statusTail(f: { statusFile: string; logFile: string }, opts: CliO
     /* none yet */
   }
   const port = opts.port ?? st?.port ?? DEFAULT_PORT;
-  if (st) {
+  // Linux: a failed start only because an older bridge holds the state folder is waiting, not broken (the unit starts again every 30 s).
+  const holder = linux && st && st.ok === false ? LINUX_HOLDER_RE.exec(String(st.reason ?? "")) : null;
+  if (holder) {
+    lines.push(`Last start: waiting since ${st!.at}: ${LINUX_HOLDER_WAIT(holder[1]!)}`);
+    lines.push("Billing:    not checked yet: the Always On bridge has not started (an older bridge holds the folder)");
+  } else if (st) {
     lines.push(`Last start: ${st.ok ? `ok at ${st.at}` : `FAILED at ${st.at}: ${st.reason}`}`);
     lines.push(`Billing:    ${st.ok ? st.billing : "not running: the subscription check failed, so no turn can run (never an API key)"}`);
   } else lines.push("Last start: none recorded");
@@ -21108,7 +21118,9 @@ async function statusTail(f: { statusFile: string; logFile: string }, opts: CliO
   } catch {
     /* not up */
   }
-  lines.push(`Answering:  ${answering ? `yes, http://127.0.0.1:${port}` : `no (port ${port})`}`);
+  const olderOnly = !!linux && answering && !holder && (linux.unitState === "failed" || linux.unitState === "inactive");
+  lines.push(`Answering:  ${answering ? `yes, http://127.0.0.1:${port}${holder || olderOnly ? " (this is an older bridge, not the Always On bridge)" : ""}` : `no (port ${port})`}`);
+  if (olderOnly) lines.push(`Older bridge: it holds port ${port}, so the Always On bridge cannot start. Close its terminal window, then run --install again.`);
   lines.push(`Log:        ${f.logFile}`);
   return { ok: true, message: lines.join("\n") };
 }
@@ -21118,6 +21130,11 @@ async function statusTail(f: { statusFile: string; logFile: string }, opts: CliO
 // It starts when the person logs in and systemd starts it again whenever it stops. After an update the bridge exits with
 // UPDATE_EXIT_CODE (75) and `Restart=always` brings the new file back after RestartSec (30 s, like the Mac's ThrottleInterval; systemd cannot give one exit status a shorter wait). A port that is taken (exit 98) is not retried.
 // Without a systemd user session (WSL without systemd, a container, no login session) --install refuses and points at Option One Session.
+
+/** The start failure of a bridge whose state folder is held by an older one. Group 1 is the process number. */
+const LINUX_HOLDER_RE = /another bridge \(process (\d+)\) is already using the state folder/;
+/** Said in --status and after --install when an older bridge holds the folder. */
+const LINUX_HOLDER_WAIT = (pid: string): string => `an older bridge (process ${pid}) still holds this folder. The Always On bridge tries again every 30 seconds and takes over within a minute after you close the older bridge's terminal window.`;
 
 /** The one command that installs both sandbox programs on Debian and Ubuntu. */
 export const LINUX_SANDBOX_FIX = "sudo apt-get install -y bubblewrap socat";
@@ -21158,6 +21175,87 @@ export function linuxStartWarning(platform: string, env: NodeJS.ProcessEnv, miss
   const m = missing(env);
   return m.length === 0 ? null : `Warning: code turns cannot start yet. ${linuxSandboxMissingLine(m)} Chat without code turns works.`;
 }
+/**
+ * The start warning on Linux: the programs missing is one warning; both there is tried once (at most 5 s, harmless) and a blocked or failed sandbox is another.
+ * @returns The line, or null when there is nothing to say (not Linux, or the sandbox starts, or the trial could not tell).
+ */
+export async function linuxStartWarningChecked(platform: string, env: NodeJS.ProcessEnv, o: { missing?: (e: NodeJS.ProcessEnv) => string[]; trial?: (e: NodeJS.ProcessEnv) => Promise<SandboxTrial> } = {}): Promise<string | null> {
+  const missing = linuxStartWarning(platform, env, o.missing);
+  if (missing || platform !== "linux") return missing;
+  try {
+    const t = await (o.trial ?? ((e: NodeJS.ProcessEnv) => trySandbox(e, { platform })))(env);
+    return t.state === "blocked" || t.state === "failed" ? `Warning: ${t.line}` : null;
+  } catch {
+    return null;
+  }
+}
+/** Claude Code's own page for this fault (its "Troubleshoot Bash sandboxing" page, the section on Ubuntu's AppArmor restriction). */
+export const LINUX_SANDBOX_DOC = "https://code.claude.com/docs/en/sandbox-troubleshooting#apparmor-restriction-stops-bubblewrap";
+/** What a person is told when bubblewrap is there but Ubuntu's AppArmor restriction on user namespaces stops it. Never advises switching the restriction off. */
+export const LINUX_SANDBOX_BLOCKED = `Code turns will stop. Bubblewrap is installed, but Ubuntu's AppArmor restriction on user namespaces does not let it start (bubblewrap says "setting up uid map: Permission denied" or "Failed RTM_NEWADDR"). Chat still works. Claude Code explains the fix on this page: ${LINUX_SANDBOX_DOC} Follow only its first step, the AppArmor profile for bubblewrap. Do not switch the restriction off for the whole computer.`;
+/** What a person is told when bubblewrap is there but did not start for another reason. `why` is the first line it printed. */
+export const linuxSandboxFailedLine = (why: string): string => `Code turns will stop. Bubblewrap is installed, but it did not start on this computer${why ? ` (${why})` : ""}. Chat still works. Claude Code lists the fixes on this page: https://code.claude.com/docs/en/sandbox-troubleshooting`;
+
+export type SandboxTrial = { state: "ok" } | { state: "unknown" } | { state: "blocked"; line: string } | { state: "failed"; line: string };
+/** Seconds the trial may run. A trial that is slower than this is stopped and says nothing. */
+export const SANDBOX_TRIAL_MS = 5000;
+/** The harmless command of the trial: the flags a Claude Code sandbox starts with (a read-only root, its own devices, process and network spaces), then `true`. */
+export const SANDBOX_TRIAL_ARGS = ["--new-session", "--die-with-parent", "--unshare-pid", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "true"];
+/**
+ * Reads the result of one trial run. Pure.
+ * @param r code: the exit code (null when it was stopped), timedOut, spawnFailed, text: what it printed.
+ * @param restricted Whether the kernel setting `apparmor_restrict_unprivileged_userns` reads 1 (null when unreadable).
+ */
+export function classifySandboxTrial(r: { code: number | null; timedOut: boolean; spawnFailed: boolean; text: string }, restricted: boolean | null): SandboxTrial {
+  if (r.timedOut || r.spawnFailed) return { state: "unknown" };
+  if (r.code === 0) return { state: "ok" };
+  const text = r.text.replace(/\s+/g, " ").trim();
+  if (/uid map|RTM_NEWADDR/i.test(text) && restricted !== false) return { state: "blocked", line: LINUX_SANDBOX_BLOCKED };
+  const why = text.replace(/^bwrap:\s*/i, "").slice(0, 160);
+  return { state: "failed", line: linuxSandboxFailedLine(why) };
+}
+/**
+ * Tries bubblewrap once, the way Claude Code starts it. Never throws, never hangs (stopped after `timeoutMs`), changes nothing on disk.
+ * Only on Linux with both programs there. Anything else is `unknown` and says nothing.
+ */
+export function trySandbox(env: NodeJS.ProcessEnv, o: { platform?: string; timeoutMs?: number; bwrap?: string | null; restricted?: boolean | null } = {}): Promise<SandboxTrial> {
+  return new Promise((resolve) => {
+    try {
+      if ((o.platform ?? process.platform) !== "linux") return resolve({ state: "unknown" });
+      let bin = o.bwrap ?? null;
+      if (bin === null && o.bwrap === undefined) {
+        for (const d of String(env.PATH ?? "").split(":").filter((x) => x && path.posix.isAbsolute(x))) {
+          const f = path.posix.join(d, "bwrap");
+          try {
+            fs.accessSync(f, fs.constants.X_OK);
+            bin = f;
+            break;
+          } catch {
+            /* next */
+          }
+        }
+      }
+      if (!bin) return resolve({ state: "unknown" });
+      let restricted = o.restricted ?? null;
+      if (o.restricted === undefined) {
+        try {
+          restricted = fs.readFileSync("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "utf8").trim() === "1";
+        } catch {
+          restricted = null;
+        }
+      }
+      execFile(bin, SANDBOX_TRIAL_ARGS, { timeout: o.timeoutMs ?? SANDBOX_TRIAL_MS, killSignal: "SIGKILL", env: { PATH: env.PATH ?? "", LC_ALL: "C" }, maxBuffer: 64 * 1024 }, (err, stdout, stderr) => {
+        const e = err as { code?: number | string; killed?: boolean; signal?: string } | null;
+        const timedOut = !!e && (e.killed === true || e.signal === "SIGKILL");
+        const spawnFailed = !!e && typeof e.code === "string";
+        resolve(classifySandboxTrial({ code: e ? (typeof e.code === "number" ? e.code : null) : 0, timedOut, spawnFailed, text: `${stderr}${stdout}` }, restricted));
+      });
+    } catch {
+      resolve({ state: "unknown" });
+    }
+  });
+}
+
 /** Said when there is no systemd user session to put the unit in. */
 export const LINUX_NO_SYSTEMD = "Always On needs a systemd user session, and this computer has none (a container, WSL without systemd, or no login session). Use Option One Session instead: start the bridge in a terminal window with the Option One Session line in the app, and leave that window open.";
 
@@ -21246,6 +21344,7 @@ async function installLinux(opts: CliOptions, deps: ServiceDeps, ctx: { claudeBi
   if (!fs.existsSync(f.logFile)) fs.writeFileSync(f.logFile, "", { mode: 0o600 });
   fs.chmodSync(f.logFile, 0o600);
   const wasRunning = (await systemctl(["is-active", f.unitName])).code === 0;
+  const startedAt = (deps.now ?? Date.now)();
   fs.writeFileSync(f.unit, text, { mode: 0o644 });
   for (const step of [["daemon-reload"], ["enable", "--now", f.unitName]]) {
     const r = await systemctl(step);
@@ -21259,16 +21358,74 @@ async function installLinux(opts: CliOptions, deps: ServiceDeps, ctx: { claudeBi
   log?.(`installed ${f.unit}`);
   const me = opts.stateDir ? ` --state-dir ${f.stateDir}` : "";
   const flags = `${opts.label === DEFAULT_LABEL ? "" : ` --label ${opts.label}`}${me}`;
+  const answer = await linuxAnswerLine(opts, deps, systemctl, f, ctx.port, startedAt);
+  // One harmless try of bubblewrap, the way Claude Code starts it. A blocked sandbox does not stop the install: chat works without it.
+  let sandbox: SandboxTrial = { state: "unknown" };
+  try {
+    sandbox = await (deps.sandboxTrial ?? ((e: NodeJS.ProcessEnv) => trySandbox(e, { platform: "linux" })))(deps.env);
+  } catch {
+    /* the trial never fails the install */
+  }
+  const sandboxLine = sandbox.state === "blocked" || sandbox.state === "failed" ? `\n  Warning: ${sandbox.line}` : "";
   return {
     ok: true,
     message: `Always-on bridge installed (${opts.label}). It starts when you log in and restarts if it stops.
+  ${answer}
 ${ctx.billingBlock}
   Log:     ${f.logFile}
   Get your pairing code:  node ${file} --code${flags}
   Check it:               node ${file} --status${flags}
   Remove it:              node ${file} --uninstall${flags}
-  If a bridge is already running in a terminal window, close that window: only one can hold port ${ctx.port}.${installAccessNotice(f.stateDir, opts, "linux")}`,
+  If a bridge is already running in a terminal window, close that window: only one can hold port ${ctx.port}.${installAccessNotice(f.stateDir, opts, "linux")}${sandboxLine}`,
   };
+}
+
+/** How many times --install looks (once a second) for the service to answer before it says what it saw. */
+const LINUX_ANSWER_LOOKS = 10;
+/**
+ * After `--install` on Linux: does the service really answer? One plain line, which says one of three things:
+ * it runs and answers; an older bridge still holds the folder or the port (and whether the new one takes over by itself); or it did not answer yet.
+ * Never throws and waits at most about ten seconds.
+ */
+async function linuxAnswerLine(opts: CliOptions, deps: ServiceDeps, systemctl: (a: string[]) => Promise<LaunchctlResult>, f: ReturnType<typeof linuxServiceFiles>, port: number, startedAt: number): Promise<string> {
+  const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  const hello = deps.hello ?? realHello;
+  const url = `http://127.0.0.1:${port}`;
+  let state = "";
+  try {
+    for (let i = 0; i < LINUX_ANSWER_LOOKS; i++) {
+      const r = await systemctl(["show", f.unitName, "-p", "ActiveState", "-p", "MainPID"]);
+      const get = (k: string) => new RegExp(`^${k}=(.*)$`, "m").exec(r.out)?.[1]?.trim();
+      state = get("ActiveState") ?? "";
+      const pid = Number(get("MainPID") ?? 0);
+      let st: StatusFile | null = null;
+      try {
+        st = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+      } catch {
+        /* none yet */
+      }
+      const fresh = st !== null && typeof st.at === "string" && Date.parse(st.at) >= startedAt - 2000;
+      if (fresh && st!.ok === false) {
+        const m = LINUX_HOLDER_RE.exec(String(st!.reason ?? ""));
+        if (m) return `Not answering yet: ${LINUX_HOLDER_WAIT(m[1]!)}`;
+      }
+      if (fresh && st!.ok === true && state === "active" && pid > 0 && st!.pid === pid) {
+        const h = await hello(port);
+        if (h?.bridge) return `Checked: the Always On bridge is running and answers on ${url}.`;
+      }
+      if (state === "failed" && i > 0) break; // exit 98 (port taken) is not tried again: nothing to wait for
+      await sleep(1000);
+    }
+    const h = await hello(port);
+    if (h?.bridge) {
+      return state === "failed" || state === "inactive"
+        ? `Not running yet: an older bridge still answers on port ${port}, so the Always On bridge could not start. Close the older bridge's terminal window, then run --install again.`
+        : `Not answering yet: an older bridge still answers on port ${port}. The Always On bridge tries again every 30 seconds and takes over within a minute after you close the older bridge's terminal window.`;
+    }
+  } catch {
+    /* fall through to the plain line */
+  }
+  return `Not answering yet. Run --status in a minute to see whether the bridge came up.`;
 }
 
 async function uninstallLinux(opts: CliOptions, deps: ServiceDeps): Promise<ServiceResult> {
@@ -21292,7 +21449,7 @@ async function statusLinux(opts: CliOptions, deps: ServiceDeps): Promise<Service
   const loaded = r.code === 0 && get("LoadState") === "loaded";
   const pid = get("MainPID");
   lines.push(`Loaded:     ${loaded ? (get("ActiveState") === "active" && pid && pid !== "0" ? `yes, running (pid ${pid})` : "yes, not running right now") : "no"}`);
-  return statusTail(f, opts, lines);
+  return statusTail(f, opts, lines, { unitState: loaded ? get("ActiveState") : undefined });
 }
 
 // ---- always-on service (Windows) ---------------------------------------------------------------------------------------
@@ -22075,7 +22232,8 @@ async function main() {
       try { fs.rmSync(updateNote, { force: true }); } catch { /* ignore */ }
     }
   }
-  const sandboxWarning = linuxStartWarning(platform, process.env);
+  // Linux: the programs missing is one warning; both there is tried once (at most 5 s, harmless) and a blocked or failed sandbox is another.
+  const sandboxWarning = await linuxStartWarningChecked(platform, process.env);
   if (sandboxWarning) console.warn(`  ${sandboxWarning}`);
   const claudeLine = decision.claudeReady
     ? `  Claude Code:  your own \`${platform === "win32" && launch.ok ? launch.shown : claudeBin}\`; chat turns: tools off (no shell, no files, no web)${bridge.workspacePath ? `; code turns: ${bridge.access === "computer" ? "computer mode (full access)" : "folder mode (only the code folder)"}` : ""}`
