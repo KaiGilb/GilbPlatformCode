@@ -90,7 +90,7 @@ describe("point 8: bubblewrap is tried, not only looked for", () => {
       expect(t.state).toBe("failed");
       expect(t.line).toContain("Code turns will stop.");
       expect(t.line).toContain("Can't mount proc on /newroot/proc");
-      expect(t.line).toContain("https://code.claude.com/docs/en/sandbox-troubleshooting.md");
+      expect(t.line).toContain("https://code.claude.com/docs/en/sandbox-troubleshooting");
     } finally {
       removeTestDir(s.dir);
     }
@@ -120,7 +120,7 @@ describe("point 8: bubblewrap is tried, not only looked for", () => {
     expect(classifySandboxTrial({ ...base, timedOut: true, text: "" }, true).state).toBe("unknown");
   });
   it("the blocked message says what is wrong, that code turns stop and chat works, gives Claude Code's address, and never advises switching the protection off", () => {
-    expect(LINUX_SANDBOX_DOC).toBe("https://code.claude.com/docs/en/sandbox-troubleshooting.md#apparmor-restriction-stops-bubblewrap");
+    expect(LINUX_SANDBOX_DOC).toBe("https://code.claude.com/docs/en/sandbox-troubleshooting#apparmor-restriction-stops-bubblewrap");
     expect(LINUX_SANDBOX_BLOCKED).toContain("Code turns will stop.");
     expect(LINUX_SANDBOX_BLOCKED).toContain("Chat still works.");
     expect(LINUX_SANDBOX_BLOCKED).toContain(LINUX_SANDBOX_DOC);

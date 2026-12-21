@@ -109,7 +109,7 @@ export const GOOD_INSTALL_WORDS = "Always-on bridge installed";
 export const AUTO_LOOK_DELAYS_MS: readonly number[] = [4000, 4000, 4000, 4000, 4000, 10000, 10000, 10000, 10000, 10000, 20000, 20000, 20000, 20000, 20000];
 /** A look that takes longer than this may be waiting for a browser question. The window stops looking by itself then. */
 export const AUTO_LOOK_SLOW_MS = 2500;
-export const AUTO_LOOK_STOPPED = "The window stopped looking by itself. Press Check again.";
+export const AUTO_LOOK_STOPPED = "The window is not looking by itself now. When the bridge is started, press Check again.";
 export const BACK_TO_STEPS = "Back to steps 1 and 2";
 /** The browser's own names for the permission that lets a page reach this computer. Reading one never asks the person anything. */
 const LOCAL_ACCESS_PERMISSIONS = ["local-network-access", "loopback-network"] as const;

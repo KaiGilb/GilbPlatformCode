@@ -21187,11 +21187,11 @@ export async function linuxStartWarningChecked(platform: string, env: NodeJS.Pro
   }
 }
 /** Claude Code's own page for this fault (its "Troubleshoot Bash sandboxing" page, the section on Ubuntu's AppArmor restriction). */
-export const LINUX_SANDBOX_DOC = "https://code.claude.com/docs/en/sandbox-troubleshooting.md#apparmor-restriction-stops-bubblewrap";
+export const LINUX_SANDBOX_DOC = "https://code.claude.com/docs/en/sandbox-troubleshooting#apparmor-restriction-stops-bubblewrap";
 /** What a person is told when bubblewrap is there but Ubuntu's AppArmor restriction on user namespaces stops it. Never advises switching the restriction off. */
 export const LINUX_SANDBOX_BLOCKED = `Code turns will stop. Bubblewrap is installed, but Ubuntu's AppArmor restriction on user namespaces does not let it start (bubblewrap says "setting up uid map: Permission denied" or "Failed RTM_NEWADDR"). Chat still works. Claude Code explains the fix on this page: ${LINUX_SANDBOX_DOC} Follow only its first step, the AppArmor profile for bubblewrap. Do not switch the restriction off for the whole computer.`;
 /** What a person is told when bubblewrap is there but did not start for another reason. `why` is the first line it printed. */
-export const linuxSandboxFailedLine = (why: string): string => `Code turns will stop. Bubblewrap is installed, but it did not start on this computer${why ? ` (${why})` : ""}. Chat still works. Claude Code lists the fixes on this page: https://code.claude.com/docs/en/sandbox-troubleshooting.md`;
+export const linuxSandboxFailedLine = (why: string): string => `Code turns will stop. Bubblewrap is installed, but it did not start on this computer${why ? ` (${why})` : ""}. Chat still works. Claude Code lists the fixes on this page: https://code.claude.com/docs/en/sandbox-troubleshooting`;
 
 export type SandboxTrial = { state: "ok" } | { state: "unknown" } | { state: "blocked"; line: string } | { state: "failed"; line: string };
 /** Seconds the trial may run. A trial that is slower than this is stopped and says nothing. */
