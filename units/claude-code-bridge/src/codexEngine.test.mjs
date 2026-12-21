@@ -112,6 +112,8 @@ const until = async (fn, ms = 15000) => {
   }
   throw new Error("timed out waiting");
 };
+// The turn's "status" event reaches the page after the stand-in logs turn/start, so wait for the event itself before reading it.
+const statusOf = async (t) => (await until(() => t.events.find((e) => e[0] === "status")))[1];
 const rows = () => {
   if (!codexLog || !fs.existsSync(codexLog)) return [];
   return fs.readFileSync(codexLog, "utf8").trim().split("\n").filter(Boolean).flatMap((l) => {
@@ -688,7 +690,7 @@ describe("a Codex chat turn", () => {
     await startBridge();
     const live = await openTurn(secret, { ...HELPER_BODY, prompt: "WAITFOREVER", tools: [spec("probe_a")] });
     await until(() => live.turnId && rpcs("turn/start").length === 1);
-    const status = live.events.find((e) => e[0] === "status")[1];
+    const status = await statusOf(live);
     expect([...status.tools].sort()).toEqual(["probe_a", HELPER_TOOL_NAME].sort());
     expect(live.events.some((e) => e[0] === "error")).toBe(false);
     const instructions = startRows()[0].params.baseInstructions;
@@ -698,7 +700,7 @@ describe("a Codex chat turn", () => {
     // No helpers asked for: no tool and no sentence (the turn is as before).
     const plain = await openTurn(secret, { engine: "codex", prompt: "WAITFOREVER", tools: [spec("probe_a")] });
     await until(() => plain.turnId && rpcs("turn/start").length === 2);
-    expect(plain.events.find((e) => e[0] === "status")[1].tools).toEqual(["probe_a"]);
+    expect((await statusOf(plain)).tools).toEqual(["probe_a"]);
     expect(startRows()[1].params.baseInstructions).not.toContain(HELPER_TOOL_NAME);
   });
 
@@ -3737,7 +3739,7 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     const live = await openTurn(secret, { ...CODER_BODY, helpers: { coding: "gpt-fake-a", writing: "gpt-fake-a", reading: "gpt-fake-b" }, prompt: "WAITFOREVER", tools: [spec("probe_a")] });
     await until(() => live.turnId && rpcs("turn/start").length === 1);
-    expect([...live.events.find((e) => e[0] === "status")[1].tools].sort()).toEqual(["probe_a", HELPER_TOOL_NAME].sort());
+    expect([...(await statusOf(live)).tools].sort()).toEqual(["probe_a", HELPER_TOOL_NAME].sort());
     expect(live.events.some((e) => e[0] === "error")).toBe(false);
     const instructions = startRows()[0].params.baseInstructions;
     expect(instructions).toContain(CODEX_CODE_SENTENCE);
@@ -3793,7 +3795,7 @@ describe("Codex code turns (step 3c)", () => {
     await delay(300);
     const none = await openTurn(secret, { engine: "codex", mode: "code", helpers: { writing: "gpt-fake-a" }, prompt: "WAITFOREVER", tools: [spec("probe_a")] });
     await until(() => none.turnId && rpcs("turn/start").length === 2);
-    expect(none.events.find((e) => e[0] === "status")[1].tools).toEqual(["probe_a"]);
+    expect((await statusOf(none)).tools).toEqual(["probe_a"]);
     await endCode(none);
   });
 
