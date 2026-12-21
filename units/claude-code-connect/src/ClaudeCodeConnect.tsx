@@ -222,7 +222,7 @@ const ALLOW_BEFORE_PAIR = "When you pair, your browser may ask to use apps on th
 const ALLOW_AFTER_BLOCK =
   "If your browser asked to let this page use apps on this device, choose Allow. If you chose Block, open the site settings (the icon left of the address) and allow it, then check again.";
 
-export const WINDOWS_EARLY_NOTICE = "Windows is new. It works on Windows test machines but has not yet been tried by a person on their own PC. If something does not work,";
+export const WINDOWS_HELP_LINE = "If something does not work,";
 const WINDOWS_BROWSER_SENTENCE = "Use Chrome on Windows. Edge and Brave use the same engine as Chrome but have not been tried on Windows yet.";
 const WINDOWS_OPEN_POWERSHELL = "You will paste commands into PowerShell. To open it: press the Windows key, type PowerShell, and press Enter.";
 const WINDOWS_ALLOW_SENTENCE = "When you pair, Chrome may ask to use apps on this device. Choose Allow.";
@@ -922,23 +922,21 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
     </>,
   );
 
-  const windowsEarly = (
+  const windowsHelp = (
     <div className="gcc-note" data-testid="claude-code-windows-early">
       <p className="gcc-text">
-        <strong>
-          {WINDOWS_EARLY_NOTICE}
-          {supportEmail ? (
-            <>
-              {" write to "}
-              <a href={`mailto:${supportEmail}?subject=${engine === "codex" ? "Codex%20on%20Windows" : "Claude%20Code%20on%20Windows"}`} data-testid="claude-code-windows-request">
-                {supportEmail}
-              </a>
-            </>
-          ) : (
-            " ask us"
-          )}
-          {" and we will help."}
-        </strong>
+        {WINDOWS_HELP_LINE}
+        {supportEmail ? (
+          <>
+            {" write to "}
+            <a href={`mailto:${supportEmail}?subject=${engine === "codex" ? "Codex%20on%20Windows" : "Claude%20Code%20on%20Windows"}`} data-testid="claude-code-windows-request">
+              {supportEmail}
+            </a>
+          </>
+        ) : (
+          " ask us"
+        )}
+        {" and we will help."}
       </p>
     </div>
   );
@@ -962,7 +960,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
   const panelBody =
     engine === "codex" && pairedAtMount.current && !codexReady ? (
       <>
-        {win ? windowsEarly : null}
+        {win ? windowsHelp : null}
         {sectionOne}
         <p className="gcc-text" data-testid="codex-already-paired">
           Your bridge is already paired. Finish step 1, then press Check again.
@@ -971,18 +969,18 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
       </>
     ) : stage === "code" && engine === "codex" && codexHold !== null ? (
       <>
-        {win ? windowsEarly : null}
+        {win ? windowsHelp : null}
         {codexGate}
       </>
     ) : stage === "code" ? (
       <>
-        {win ? windowsEarly : null}
+        {win ? windowsHelp : null}
         {isRelay ? windowStep : null}
         {sectionThree}
       </>
     ) : (
       <>
-        {win ? windowsEarly : null}
+        {win ? windowsHelp : null}
         {sectionOne}
         {sectionTwo}
         {isRelay ? windowStep : null}
