@@ -2071,6 +2071,8 @@ export interface StartOptions {
   hopRefusedPath?: string;
   /** Hop mode only: the time (ms since the epoch) the parent will stop this hand-off. Every tool answer then carries a clock line. */
   hopDeadline?: number;
+  /** Hop mode only: the file the outer connector touches while it lives (--hop-owner-beat); see watchOwnerBeat. */
+  hopOwnerBeat?: string;
   userText?: string;
   progressEveryMs?: number;
   /** Waits between tries when the platform is restarting. Default: 1, 2, 4, 8, 15, 30 s. */
@@ -2158,6 +2160,8 @@ export interface CliOptions {
   hopRefusedPath: string | undefined;
   /** Internal. Hop mode only: the hand-off's deadline, ms since the epoch. */
   hopDeadline: number | undefined;
+  /** Internal. Hop mode only: the outer connector's heartbeat file (--hop-owner-beat). */
+  hopOwnerBeat: string | undefined;
   /** Internal. The nested web server of a research run (--hop-web): no platform code runs in it. */
   hopWeb: boolean;
   /** File the nested web server writes its saved answer to. Set only with --hop-web. */
@@ -3178,6 +3182,7 @@ const KNOWN_FLAGS = new Set([
   "--hop-created",
   "--hop-refused",
   "--hop-deadline",
+  "--hop-owner-beat",
   "--hop-web",
   "--hop-findings",
   "--hop-addresses",
@@ -3210,6 +3215,7 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
       hopCreatedPath: undefined,
       hopRefusedPath: undefined,
       hopDeadline: undefined,
+      hopOwnerBeat: undefined,
       hopWeb: false,
       hopFindingsPath: undefined,
       hopAddressesPath: undefined,
@@ -3296,6 +3302,7 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
     hopCreatedPath,
     hopRefusedPath,
     hopDeadline,
+    hopOwnerBeat: oneFlag(argv, "--hop-owner-beat"),
     hopWeb: argv.includes("--hop-web"),
     hopFindingsPath,
     hopAddressesPath,
@@ -3379,6 +3386,12 @@ export function hopLocalFromEnv(env: NodeJS.ProcessEnv, warn: (line: string) => 
   return { permissionMode: "default" };
 }
 
+/**
+ * 0.6.15: what a hand-off with local tools is not offered: the tools that start another agent or schedule work for later (the bridge gives such a hand-off no helpers either).
+ * One comma list for `--disallowedTools` (the CLI takes a comma or space separated list).
+ */
+export const HOP_NO_AGENT_TOOLS = "Agent,Task,Workflow,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger";
+
 export function claudeArgs(system: string, mcpConfig: string, sessionId: string, model?: string, local?: HopLocal | null): string[] {
   const args = [
     "-p",
@@ -3392,6 +3405,7 @@ export function claudeArgs(system: string, mcpConfig: string, sessionId: string,
     mcpConfig,
     "--allowedTools",
     "mcp__GilbPlatform",
+    ...(local ? ["--disallowedTools", HOP_NO_AGENT_TOOLS] : []),
     "--permission-mode",
     local ? local.permissionMode : "dontAsk",
     "--disable-slash-commands",
@@ -3430,6 +3444,8 @@ interface HopSpawnPlan {
   cleanupFiles?: string[];
   /** The program's working folder when it is not the hand-off's own temp folder (a hand-off with local tools runs in the person's session folder). */
   cwd?: string;
+  /** The program leads a process group of its own (a hand-off with local tools, off Windows): a stop ends the whole group, not only the program. */
+  ownGroup?: boolean;
 }
 
 /** What a runner decides at the end of a run: the answer text, or the reason it failed. */
@@ -3465,7 +3481,7 @@ function claudeHopRunner(claudeBin: string, env: NodeJS.ProcessEnv, hopModel: st
         env: childEnv(env),
         stdinText: stdinText(hop),
         // The person's session folder (the connector's own working folder), so the agent works where the person works. The temp folder stays for the hand-off's own files.
-        ...(local ? { cwd: local.cwd } : {}),
+        ...(local ? { cwd: local.cwd, ownGroup: true } : {}),
       };
     },
     newReader: () => {
@@ -3814,6 +3830,109 @@ export function codexSpawnCommand(
     if (exists(launcher)) return { command: process.execPath, prefixArgs: [launcher] };
   }
   throw new Error(CODEX_NOT_FOUND);
+}
+
+/** The groups this process started for hand-offs with local tools (the program's pid is the group's id). */
+const hopGroupLeaders = new WeakSet<object>();
+
+/**
+ * Signals the process group a hand-off with local tools leads. Only a program this connector started with its own group (hopGroupLeaders) is ever signalled this way,
+ * and only by its own pid as the group id, so no other process or group is reached. Returns false when nothing was signalled.
+ */
+function signalHopGroup(child: { pid?: number | undefined }, signal: NodeJS.Signals): boolean {
+  if (process.platform === "win32" || child.pid === undefined || !hopGroupLeaders.has(child)) return false;
+  try {
+    process.kill(-child.pid, signal);
+    return true;
+  } catch {
+    return false; // the group is gone
+  }
+}
+
+/**
+ * Nested connector (hop mode) of a hand-off with local tools: when the OUTER connector dies without cleaning up (SIGKILL, a crash), its hand-off would run on with the person's tools.
+ * The outer connector touches `file` every 2 s while it lives. When this process has seen no change of that file for `staleMs` (its own clock, so a clock change or a sleeping computer
+ * cannot decide: a look that comes late after a sleep only starts the count again), it ends the hand-off: SIGTERM to the hand-off's program (its parent, `parentPid`), then SIGKILL to the program's group
+ * after `graceMs`. Nothing is signalled that is not verified first: the parent must still be this process's parent, and the group must be the one this process itself belongs to (as a member, the
+ * group's id cannot have been given to another process). A pid is never trusted on its own. Why a heartbeat and not the outer connector's pid: a pid can be reused by another program, which would
+ * keep the hand-off alive for ever (or, worse, be signalled); a file that stops changing says the same thing with no pid at all.
+ */
+export function watchOwnerBeat(o: {
+  file: string;
+  parentPid: number;
+  intervalMs?: number;
+  staleMs?: number;
+  graceMs?: number;
+  nowMs?: () => number;
+  /** The group id of a process, or null when it cannot be read. Default: `ps -o pgid=`. */
+  pgidOf?: (pid: number) => number | null;
+  selfPid?: number;
+  selfParentPid?: number;
+}): { stop: () => void } {
+  const intervalMs = o.intervalMs ?? 2000;
+  const staleMs = o.staleMs ?? 7000;
+  const graceMs = o.graceMs ?? 3000;
+  const nowMs = o.nowMs ?? Date.now;
+  const selfPid = o.selfPid ?? process.pid;
+  const selfParent = o.selfParentPid ?? process.ppid;
+  const pgidOf =
+    o.pgidOf ??
+    ((pid: number): number | null => {
+      try {
+        const n = Number(execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim());
+        return Number.isSafeInteger(n) && n > 0 ? n : null;
+      } catch {
+        return null;
+      }
+    });
+  let lastSeen = nowMs();
+  let lastTick = lastSeen;
+  let lastMtime = -1;
+  let ended = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const ownGroupOk = (): boolean => selfParent === o.parentPid && pgidOf(selfPid) === o.parentPid;
+  const end = (): void => {
+    ended = true;
+    if (timer !== undefined) clearInterval(timer);
+    if (!ownGroupOk()) return; // not the hand-off's own group: nothing is signalled
+    try {
+      process.kill(o.parentPid, "SIGTERM");
+    } catch {
+      // already gone
+    }
+    killTimer = setTimeout(() => {
+      if (!ownGroupOk()) return;
+      try {
+        process.kill(-o.parentPid, "SIGKILL"); // includes this process
+      } catch {
+        // already gone
+      }
+    }, graceMs);
+  };
+  const look = (): void => {
+    if (ended) return;
+    const t = nowMs();
+    const late = t - lastTick > intervalMs * 3 + 1000;
+    lastTick = t;
+    let m = -2;
+    try {
+      m = statSync(o.file).mtimeMs;
+    } catch {
+      // no file counts as no sign of life
+    }
+    if (late || (m !== lastMtime && m !== -2)) lastSeen = t;
+    lastMtime = m;
+    if (t - lastSeen >= staleMs) end();
+  };
+  timer = setInterval(look, intervalMs);
+  return {
+    stop: () => {
+      ended = true;
+      if (timer !== undefined) clearInterval(timer);
+      if (killTimer !== undefined) clearTimeout(killTimer);
+    },
+  };
 }
 
 /**
@@ -5236,6 +5355,8 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     newReader: () => HopLineReader;
     onClose: (outcome: HopOutcome) => T;
     onTimeout?: () => T;
+    /** A hand-off with local tools: the heartbeat file the nested connector watches (see watchOwnerBeat). */
+    ownerBeat?: string;
   }): Promise<T> {
     const { hop, dir, toolsFile, signal, runnerName } = run;
     // Never throws: a folder that cannot be removed is reported, not fatal. If the child still runs, it is tried again when the child closes.
@@ -5268,12 +5389,16 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     let child: ChildProcess;
     try {
       plan = await run.setup();
+      // A hand-off with local tools (off Windows) leads a process group of its own, so a stop reaches everything it started; the terminal's Ctrl-C no longer reaches it, and this connector's own signal handlers end it instead.
+      if (plan.ownGroup === true && process.platform !== "win32" && run.ownerBeat !== undefined) writeFileSync(run.ownerBeat, "x", { mode: 0o600 });
       child = spawn(plan.command, plan.args, {
         cwd: plan.cwd ?? dir,
         env: plan.env,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
+        ...(plan.ownGroup === true && process.platform !== "win32" ? { detached: true } : {}),
       });
+      if (plan.ownGroup === true && process.platform !== "win32") hopGroupLeaders.add(child);
     } catch (err) {
       // Nothing runs in the folder, so nothing but this can remove it.
       for (const file of plan?.cleanupFiles ?? []) removeHopDir(file);
@@ -5291,16 +5416,36 @@ export function startConnector(opts: StartOptions): ConnectorSession {
       } catch {
         // The whole folder goes when the program has closed.
       }
-      killHopProcess(child);
+      if (!signalHopGroup(child, "SIGTERM")) killHopProcess(child);
       if (killTimer !== undefined) return;
       killTimer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        if (child.exitCode === null && child.signalCode === null) {
+          if (!signalHopGroup(child, "SIGKILL")) child.kill("SIGKILL");
+        }
       }, killGraceMs);
       killTimer.unref();
     };
+    // The program has ended: whatever it left in its group goes now, in the same step as its reaping (the group's id cannot have been given away yet). A failed start has no pid and signals nothing.
+    child.once("exit", () => {
+      signalHopGroup(child, "SIGKILL");
+    });
+    // The outer connector's heartbeat (see watchOwnerBeat): a connector that is killed cannot clean up, so the nested one ends the hand-off when this stops.
+    let beatTimer: ReturnType<typeof setInterval> | undefined;
+    if (plan.ownGroup === true && process.platform !== "win32" && run.ownerBeat !== undefined) {
+      const beatFile = run.ownerBeat;
+      beatTimer = setInterval(() => {
+        try {
+          writeFileSync(beatFile, String(Date.now()), { mode: 0o600 });
+        } catch {
+          // the folder is gone: the hand-off is ending
+        }
+      }, 2000);
+      beatTimer.unref();
+    }
     // "close" also comes after a failed start ("error").
     child.once("close", () => {
       if (killTimer !== undefined) clearTimeout(killTimer);
+      if (beatTimer !== undefined) clearInterval(beatTimer);
       hopFolders.delete(dir);
     });
     children.set(child, stopChild);
@@ -5409,11 +5554,15 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     if (claudeBin !== "claude") args.push("--claude", claudeBin);
     // The nested connector gives the hand-off a real clock. Concept hops get none, as before.
     if (!conceptHop(hop.role)) args.push("--hop-deadline", String(Math.floor(Date.now() + hopMaxOf(hop.role))));
+    // A hand-off with local tools (off Windows): the nested connector watches this file; see watchOwnerBeat.
+    const ownerBeat = hopLocalMode && process.platform !== "win32" ? join(dir, "owner-alive") : undefined;
+    if (ownerBeat !== undefined) args.push("--hop-owner-beat", ownerBeat);
     return superviseHop({
       hop,
       dir,
       toolsFile,
       signal,
+      ...(ownerBeat !== undefined ? { ownerBeat } : {}),
       runnerName: hopRunner.name,
       setup: async () => {
         writeFileSync(toolsFile, JSON.stringify({ tools: hop.tools, userText }), { mode: 0o600 });
@@ -6509,7 +6658,9 @@ export function startConnector(opts: StartOptions): ConnectorSession {
     cleanUpNow() {
       for (const [dir, child] of hopFolders) {
         try {
-          if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+          if (child && child.exitCode === null && child.signalCode === null) {
+            if (!signalHopGroup(child, "SIGKILL")) child.kill("SIGKILL");
+          }
         } catch {
           // Already gone.
         }
@@ -8413,6 +8564,11 @@ async function main(): Promise<void> {
     ...(hopUserText !== undefined ? { userText: hopUserText } : {}),
   });
   const stop = () => session.close();
+  // Nested connector of a hand-off with local tools: end the hand-off if the outer connector dies without cleaning up.
+  if (cli.hopId !== undefined && cli.hopOwnerBeat !== undefined && process.platform !== "win32") {
+    const watcher = watchOwnerBeat({ file: cli.hopOwnerBeat, parentPid: process.ppid });
+    void session.done.then(() => watcher.stop());
+  }
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   // A closed terminal. Without a handler Node ends at once and the hand-off and its folder stay.

@@ -183,6 +183,12 @@ A hand-off from Claude Code runs `claude -p` on this computer, in the folder you
 
 Both variables are read only from the connector's own environment (the environment of the Claude Code session that started it). A tool argument, the platform or the model cannot set them. Research hand-offs (`ask_agent_research`) and Codex hand-offs are not changed. A hand-off still cannot hand off again.
 
+What the hand-off is not offered: the tools that start another agent or schedule work for later (`Agent`, `Task`, `Workflow`, `ScheduleWakeup`, `CronCreate`, `CronDelete`, `CronList`, `RemoteTrigger`).
+
+How it ends: on macOS and Linux the hand-off runs in a process group of its own, and a stop (the time limit, a cancel, your Ctrl-C, SIGTERM, SIGHUP, the end of your session, or a normal exit of the connector) ends the whole group, so a shell program it started goes too. If the connector itself is killed without a chance to clean up (SIGKILL, a crash), the hand-off notices within about 10 seconds that the connector's heartbeat stopped and ends itself. On Windows the hand-off's process tree is ended as before.
+
+What the connector cannot know: it cannot see how your own session was started. A hand-off can therefore have more than a session in plan mode, or one started with fewer tools. With `bypassPermissions` it can read any file and any environment variable your account can, and it could start another Claude itself.
+
 ## What it can do
 
 - Work a Kai-Zen Planguage plan, or hand that work to Jackfruit or another listed agent, in the vaults you named and granted to the AI vault.

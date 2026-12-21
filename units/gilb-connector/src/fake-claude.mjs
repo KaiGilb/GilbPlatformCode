@@ -77,6 +77,12 @@ async function run() {
     setInterval(() => {}, 1000);
     return;
   }
+  // GRP_IGNTERM: starts a stray program in this program's own group that ignores SIGTERM (a shell program a hand-off started); its pid is logged.
+  if (prompt.includes("GRP_IGNTERM")) {
+    const stray = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"], { stdio: "ignore" });
+    stray.unref();
+    log({ event: "grp", kind: "ignterm", pid: stray.pid });
+  }
   // A run that must not finish (or that is not the person's subscription) stays up until the parent stops it.
   // It does not start the hop connector, so nothing is left behind when this process exits.
   if (prompt.includes("WAITFOREVER") || apiKeySource !== "none") {

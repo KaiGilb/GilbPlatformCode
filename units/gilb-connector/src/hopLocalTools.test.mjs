@@ -4,11 +4,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
 import { PassThrough } from "node:stream";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, utimesSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { claudeArgs, hopLocalFromEnv, startConnector } from "../connector/gilb-connector.mjs";
+import { HOP_NO_AGENT_TOOLS, claudeArgs, hopLocalFromEnv, startConnector, watchOwnerBeat } from "../connector/gilb-connector.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const FAKE_CLAUDE = join(HERE, "fake-claude.mjs");
@@ -196,6 +197,128 @@ describe("HopLocalTools", () => {
     const old = claudeArgs("SYS", "{}", "sid");
     const local = claudeArgs("SYS", "{}", "sid", undefined, { permissionMode: "acceptEdits" });
     expect(old).toContain("--restricted");
-    expect(local).toEqual(old.filter((x, i) => !(x === "--tools" || (old[i - 1] === "--tools" && x === "") || x === "--restricted")).map((x) => (x === "dontAsk" ? "acceptEdits" : x)));
+    const without = old.filter((x, i) => !(x === "--tools" || (old[i - 1] === "--tools" && x === "") || x === "--restricted")).map((x) => (x === "dontAsk" ? "acceptEdits" : x));
+    // 0.6.15 (F4): and a hand-off with local tools is offered no agent-starting or scheduling tool.
+    const at = without.indexOf("--allowedTools") + 2;
+    expect(local).toEqual([...without.slice(0, at), "--disallowedTools", HOP_NO_AGENT_TOOLS, ...without.slice(at)]);
   });
+});
+
+const posixIt = process.platform === "win32" ? it.skip : it;
+const aliveNow = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const waitFor = async (fn, ms = 15000) => {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    if (fn()) return true;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return false;
+};
+const pgidOf = (pid) => Number(execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }).trim());
+
+describe("F4: no agent-starting or scheduling tool for a hand-off with local tools", () => {
+  it("the argv names exactly those eight tools in --disallowedTools; with GILB_HOP_LOCAL_TOOLS=0 there is no such flag", async () => {
+    expect(HOP_NO_AGENT_TOOLS).toBe("Agent,Task,Workflow,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger");
+    const { run } = await runHop();
+    expect(flag(run.argv, "--disallowedTools")).toBe(HOP_NO_AGENT_TOOLS);
+    expect(run.argv.filter((x) => x === "--disallowedTools")).toHaveLength(1);
+    const off = await runHop({ env: { GILB_HOP_LOCAL_TOOLS: "0" } });
+    expect(off.run.argv).not.toContain("--disallowedTools");
+  }, 30000);
+});
+
+describe("F3: a hand-off with local tools is ended with everything it started", () => {
+  /** Opens a hand-off that waits and starts a stray program that ignores SIGTERM (fake-claude: GRP_IGNTERM). */
+  async function openStray(env = {}) {
+    const logFile = join(scratch(), "claude.log");
+    const platform = await listen((rec) => {
+      if (rec.body.name === "run_named_role") {
+        return { body: { hop: { id: HOP_A, system: "S", task: "GRP_IGNTERM WAITFOREVER", tools: [], role: "Jackfruit", answer: { role: "Jackfruit", summary: "s" } } } };
+      }
+      return { body: { result: "closed" } };
+    });
+    const box = connect({ origin: platform.origin, cwd: realpathSync(scratch()), hopKillGraceMs: 300, env: meEnv({ FAKE_CLAUDE_LOG: logFile, ...env }) });
+    const pending = box.request("tools/call", { name: "run_named_role", arguments: { role: "Jackfruit", task: "a" } }).catch(() => null);
+    const rows = () => {
+      try {
+        return readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+      } catch {
+        return [];
+      }
+    };
+    expect(await waitFor(() => rows().some((r) => r.event === "grp"))).toBe(true);
+    return { box, rows, pending, claudePid: rows().find((r) => r.event === "run").pid, strayPid: rows().find((r) => r.event === "grp").pid };
+  }
+
+  posixIt("the program leads its own group, and a stop ends the program and the stray program it started (even one that ignores SIGTERM)", async () => {
+    const { box, claudePid, strayPid } = await openStray();
+    expect(pgidOf(claudePid)).toBe(claudePid);
+    expect(pgidOf(strayPid)).toBe(claudePid);
+    box.session.close();
+    expect(await waitFor(() => !aliveNow(claudePid) && !aliveNow(strayPid), 10000)).toBe(true);
+  }, 30000);
+
+  posixIt("the exit of the connector (cleanUpNow, what process 'exit' runs) ends the group at once", async () => {
+    const { box, claudePid, strayPid } = await openStray();
+    box.session.cleanUpNow();
+    expect(await waitFor(() => !aliveNow(claudePid) && !aliveNow(strayPid), 5000)).toBe(true);
+  }, 30000);
+
+  posixIt("GILB_HOP_LOCAL_TOOLS=0 starts no group of its own (today's behaviour)", async () => {
+    const { box, claudePid } = await openStray({ GILB_HOP_LOCAL_TOOLS: "0" });
+    expect(pgidOf(claudePid)).not.toBe(claudePid);
+    box.session.close();
+    expect(await waitFor(() => !aliveNow(claudePid), 10000)).toBe(true);
+  }, 30000);
+
+  const BUNDLE = fileURLToPath(new URL("../connector/gilb-connector.mjs", import.meta.url));
+  /** A stand-in hop claude: leads its own group, starts a stray program that ignores SIGTERM and a "nested connector" that runs watchOwnerBeat (as main() does, with process.ppid). */
+  function standIn(beat, { detached = true, watch = true } = {}) {
+    const code = `
+      const { spawn } = require("node:child_process");
+      const stray = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"], { stdio: "ignore" });
+      if (${watch}) spawn(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(`import("${BUNDLE}").then((m) => { m.watchOwnerBeat({ file: ${JSON.stringify(beat)}, parentPid: process.ppid, intervalMs: 50, staleMs: 400, graceMs: 300 }); setInterval(() => {}, 1000); });`)}], { stdio: "ignore" });
+      console.log(stray.pid);
+      setInterval(() => {}, 1000);`;
+    const leader = spawn(process.execPath, ["-e", code], { detached, stdio: ["ignore", "pipe", "ignore"] });
+    return new Promise((resolve) => leader.stdout.once("data", (d) => resolve({ leader, stray: Number(String(d).trim()) })));
+  }
+
+  posixIt("the outer connector's heartbeat: a hand-off whose outer connector went away is ended within about 10 seconds (the program first, the group after the grace)", async () => {
+    const beat = join(scratch(), "owner-alive");
+    writeFileSync(beat, "x");
+    const { leader, stray } = await standIn(beat);
+    try {
+      // a fresh heartbeat: nothing happens
+      const keep = setInterval(() => utimesSync(beat, new Date(), new Date()), 50);
+      await new Promise((r) => setTimeout(r, 1500));
+      expect(aliveNow(leader.pid)).toBe(true);
+      clearInterval(keep);
+      // the heartbeat stops (the outer connector was killed)
+      expect(await waitFor(() => !aliveNow(leader.pid) && !aliveNow(stray), 9000)).toBe(true);
+    } finally {
+      for (const pid of [leader.pid, stray]) if (aliveNow(pid)) process.kill(pid, "SIGKILL");
+    }
+  }, 30000);
+
+  posixIt("the watcher never signals a program that does not lead the group it belongs to (it is not the hand-off's own group)", async () => {
+    const beat = join(scratch(), "owner-alive");
+    writeFileSync(beat, "x");
+    utimesSync(beat, new Date(Date.now() - 60000), new Date(Date.now() - 60000));
+    const { leader, stray } = await standIn(beat, { detached: false });
+    try {
+      await new Promise((r) => setTimeout(r, 1500));
+      expect(aliveNow(leader.pid)).toBe(true);
+      expect(aliveNow(stray)).toBe(true);
+    } finally {
+      for (const pid of [leader.pid, stray]) if (aliveNow(pid)) process.kill(pid, "SIGKILL");
+    }
+  }, 30000);
 });

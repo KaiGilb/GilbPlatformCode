@@ -17384,6 +17384,7 @@ const HOP_OWN_MODE = "A hand-off takes its folder, access and approval from its 
 /** A hand-off of a code turn has no helper agents (they belong to the person's own turn). */
 const HOP_NO_DELEGATE = "A hand-off has no helper agents, so it cannot delegate coding.";
 /** A second code hand-off of one turn while one runs: both would write in the same folder. */
+const HOP_CODE_GONE = "This hand-off can no longer run here: the turn that asked for it is not waiting for it.";
 const HOP_CODE_BUSY = "Another agent is already working in this folder for this turn. Wait for it to answer.";
 // How long the Claude CLI is told to wait for one tool call (MCP_TOOL_TIMEOUT): the longest hand-off plus a minute.
 /** A pending tool call tells the CLI "still working" this often (MCP notifications/progress), so its idle cut never fires. */
@@ -23941,6 +23942,29 @@ export function createBridge(opts = {}) {
         return bad(-32601, `Method not found: ${method}`);
     }
     /**
+     * A hand-off leaves its turn's table. A chat hand-off leaves at once. A code hand-off keeps its place until its claude and its process group are reaped
+     * (reapsOf: the exit, then the group's stop), so a second one is never admitted while the first can still write in the folder. It looks again after each wait,
+     * for a claude that was started in between; a hand-off that never started one (a spawn that failed, no child) leaves at once.
+     */
+    function dropHandoff(parent, h) {
+        if (!h.code || !h.codePids.length) {
+            parent.handoffs.delete(h);
+            return;
+        }
+        const seen = new Set();
+        const next = () => {
+            const fresh = h.codePids.filter((p) => !seen.has(p));
+            if (!fresh.length) {
+                parent.handoffs.delete(h);
+                return;
+            }
+            for (const p of fresh)
+                seen.add(p);
+            void Promise.all(fresh.map((p) => reapsOf.get(p)?.done ?? Promise.resolve())).then(next, next);
+        };
+        next();
+    }
+    /**
      * Stops the nested turn that is answering the pending call `callId`, if one can be picked out.
      * A nested turn that named this call is that one. An older page that sent no id is stopped only when it is the only
      * such hand-off still running, and only when this call is itself a hand-off. Anything else is left running.
@@ -23949,7 +23973,7 @@ export function createBridge(opts = {}) {
         const stop = (h) => {
             h.closed = true;
             void stopChild(h.child);
-            turn.handoffs.delete(h);
+            dropHandoff(turn, h);
         };
         for (const h of turn.handoffs) {
             if (h.parentCallId === callId) {
@@ -25199,6 +25223,9 @@ export function createBridge(opts = {}) {
             const { computer, filesOnly } = turn; // this turn's own copy of the mode
             if (!launch.ok)
                 return resolve({ error: launch.reason, sessionId: mode.sessionId, model: "" });
+            // A code hand-off that was stopped before its claude started starts none (its place is already given back, and nothing may begin to write after that).
+            if (turn.parent && turn.code && turn.closed)
+                return resolve({ error: "The hand-off was stopped before it started.", sessionId: mode.sessionId, model: "", bridgeRefused: true });
             // The last look at the folder before the child starts there.
             // No folder means code mode is already off. Say why. Calling it a change on disk would be false: nothing was compared.
             // bridgeRefused: this turn is a bridge safety refusal. A resumed turn must not be tried again.
@@ -27282,6 +27309,11 @@ export function createBridge(opts = {}) {
         // hand-off of any other turn, has no local tools.
         const hopCode = parent !== null && !isWeb && parent.code && parent.engine === "claude" && engine === "claude" && body.approvals === 1;
         if (hopCode) {
+            // It is admitted only while its turn's own claude waits for exactly this call: a call that is open (a hand-off tool, checked above), a claude that is still running, and a turn that
+            // is not finishing or saving (its claude is gone then: the save reads the folder and runs git, and a hand-off must not write while it does). Never answered by a hand-off without tools.
+            const own = parent.child;
+            if (parentCallId === "" || !own || own.exitCode !== null || own.signalCode !== null)
+                return json(res, 409, { error: HOP_CODE_GONE });
             if (!workspace)
                 return json(res, 409, codeOff ? offBody() : { error: NO_WORKSPACE });
             // One code hand-off at a time for each turn: two of them would write in one folder at once.
@@ -27535,7 +27567,7 @@ export function createBridge(opts = {}) {
             if (hopTimer)
                 clearTimeout(hopTimer);
             if (parent)
-                parent.handoffs.delete(turn);
+                dropHandoff(parent, turn);
             // A turn that ends takes every hand-off it still has with it.
             for (const h of [...turn.handoffs]) {
                 h.closed = true;
