@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-file-view-hosts-gilbplatform",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "The file viewer's host for GilbPlatform vaults: reads a file's bytes from the vault that holds it (signed, bounded, every failure named), saves it to disk, and words each outcome.",

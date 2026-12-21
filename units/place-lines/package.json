@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-place-lines",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Which street and which place ids an address still holds. A field street wins even when it is blank.",

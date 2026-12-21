@@ -74,6 +74,14 @@ describe("take", () => {
     expect(readme).not.toContain("5262");
     for (const kept of ["## What you still set by hand", "## Run it", "## Run its tests", "## Add your records", "## Not yet proven live"]) expect(readme, kept).toContain(kept);
 
+    // The library's licence travels as its own file; the taken app does not call itself ours.
+    expect(existsSync(join(dest, "LICENSE"))).toBe(false);
+    expect(readFileSync(join(dest, "LICENSE-GilbPlatformCode.txt"))).toEqual(readFileSync(join(app, "LICENSE")));
+    expect(readFileSync(join(dest, "LICENSE-GilbPlatformCode.txt"))).toEqual(readFileSync(join(app, "..", "..", "LICENSE")));
+    expect(done.files).toContain("LICENSE-GilbPlatformCode.txt");
+    expect("license" in pkg).toBe(false);
+    expect(readme).toContain("The code taken from the library is under the GilbPlatformCode Licence, in `LICENSE-GilbPlatformCode.txt`; the app and the changes made to it are the owner's.");
+
     expect(read(dest, ".npmrc")).toBe(read(app, ".npmrc")); // units are installed as copies
     expect(read(dest, "public/style.tokens.json")).toBe(read(app, "public/style.tokens.json"));
     for (const left of ["node_modules", "dist", "package-lock.json", "scripts/take.mjs", "test/take.test.ts"]) expect(existsSync(join(dest, left)), left).toBe(false);

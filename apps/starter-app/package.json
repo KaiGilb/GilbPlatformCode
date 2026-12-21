@@ -1,6 +1,7 @@
 {
   "name": "starter-app",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "The starter app: the first code of a new GilbPlatform app. It takes the starter-app unit and adds only its own settings, its default style file and the place for the project's record screens.",

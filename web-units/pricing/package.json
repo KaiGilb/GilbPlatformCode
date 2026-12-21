@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbwebsitecode-pricing",
   "version": "0.1.1",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "A website's pricing table: plans side by side with price, period, what each includes and a button; one may be featured. Vue 3 / Nuxt 3.",

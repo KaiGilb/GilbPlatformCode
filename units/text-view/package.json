@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-text-view",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Shows a plain-text file in the page fast, even when large: cut into pieces as you scroll, wrap on or off, find hits marked and scrolled to; with `decodeText` to turn file bytes into text (BOM, UTF-8, windows-1252).",

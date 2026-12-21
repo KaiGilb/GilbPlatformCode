@@ -79,3 +79,5 @@ It reads each source file at the unit's `source.commit` and at `--to` with `git 
 ## Licence
 
 This repository is under the GilbPlatformCode Licence, version 2 (see [`LICENSE`](LICENSE)). You may copy, change and ship the units, example apps and scripts in apps and websites that run on GilbPlatform. You may not use them in software that does not run on GilbPlatform, offer them on their own, or train an AI model on them. Third-party parts keep their own licences.
+
+Every folder under `units/`, `web-units/` and `apps/` carries the same `LICENSE`, so a unit taken on its own still has its licence. `node scripts/licence.mjs check` tests this (it runs with the scripts' tests) and `node scripts/licence.mjs write` puts a new folder right.

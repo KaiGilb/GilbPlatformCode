@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-licences-page",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "An 'Open-source licences' page that loads licences.json and lists each part with its version, licence and full text.",

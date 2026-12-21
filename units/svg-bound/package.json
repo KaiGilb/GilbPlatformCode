@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-svg-bound",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Checks an SVG file before it is drawn and refuses one whose embedded pictures, nesting, entity expansion or frames would cost too much: at most 50 million pixels per embedded picture, 100 million in all, nesting 4 deep.",

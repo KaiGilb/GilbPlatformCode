@@ -1,6 +1,7 @@
 {
   "name": "@kaigilb/gilbplatformcode-svg-xml-kit",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "The small SVG and XML helpers the SVG bound and the SVG viewer share: draw-size fitting, data: URL scanning and decoding, and an XML entity-expansion check.",

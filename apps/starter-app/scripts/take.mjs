@@ -12,6 +12,7 @@
 // It writes only inside <new-app-folder>, which must not exist yet or must be empty. It installs nothing. Before it
 // copies, it asks GitHub (read only, `git ls-remote`) which commit main is at and refuses a library clone older than
 // that; it writes nothing into the library. `--no-update-check` skips the check. Exit 0 = taken, 1 = refused (it says why), 2 = called wrong.
+// The starter's LICENSE is the library's; the taken app gets it as LICENSE-GilbPlatformCode.txt and no `license` field.
 import { spawnSync } from "node:child_process";
 import { cpSync, realpathSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -19,7 +20,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const STARTER = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 /** Not copied: what an install or a build makes, the lock file (its paths are this library's), and this script with its test. */
-const LEFT_OUT = new Set(["node_modules", "dist", "proof-out", "package-lock.json", "tsconfig.tsbuildinfo", "scripts/take.mjs", "test/take.test.ts"]);
+const LEFT_OUT = new Set(["node_modules", "dist", "proof-out", "package-lock.json", "tsconfig.tsbuildinfo", "scripts/take.mjs", "test/take.test.ts", "LICENSE"]);
+/** The licence text of the library goes into a taken app under this name: the app is its owner's, so it has no LICENSE of its own saying otherwise. */
+const LICENCE_COPY = "LICENSE-GilbPlatformCode.txt";
 /** Ports no app may take: Gilb's own two rigs, and the two tool defaults that collide between projects. */
 const REFUSED_PORTS = new Set([5197, 5251, 5173, 8787]);
 
@@ -113,6 +116,7 @@ export function rewriteFile(file, text, o) {
     const pkg = JSON.parse(text);
     pkg.name = o.id;
     pkg.version = "0.1.0";
+    delete pkg.license; // the library's licence covers the code taken from it, not the whole app
     pkg.description = `${o.name}: a GilbPlatform app, started from the starter app.`;
     let units = 0;
     for (const group of ["dependencies", "devDependencies"]) {
@@ -148,7 +152,7 @@ export function rewriteFile(file, text, o) {
     const from = t.indexOf(TAKE_START);
     const to = t.indexOf(TAKE_END);
     if (from < 0 || to < from || t.indexOf(TAKE_START, from + 1) >= 0) throw new TakeError(`take: expected one block between the two take marks in ${file}. The starter changed; this script must change with it.`);
-    return `${t.slice(0, from)}## Where this app came from\n\nIt was taken from the starter app of the GilbPlatformCode library (\`apps/starter-app\`) with \`scripts/take.mjs\`. Its units are installed as copies from that library clone: the \`file:\` lines in \`package.json\` say where it is. Keep the clone there, or change those lines.\n${o.port === null ? `\nIt still has the starter's own dev port, 5262. Give it a free port of its own in \`vite.config.mjs\` (never 5197, 5251, 5173 or 8787) before you run it beside another app.\n` : ""}${t.slice(to + TAKE_END.length + 1)}`;
+    return `${t.slice(0, from)}## Where this app came from\n\nIt was taken from the starter app of the GilbPlatformCode library (\`apps/starter-app\`) with \`scripts/take.mjs\`. Its units are installed as copies from that library clone: the \`file:\` lines in \`package.json\` say where it is. Keep the clone there, or change those lines.\n\nThe code taken from the library is under the GilbPlatformCode Licence, in \`LICENSE-GilbPlatformCode.txt\`; the app and the changes made to it are the owner's.\n${o.port === null ? `\nIt still has the starter's own dev port, 5262. Give it a free port of its own in \`vite.config.mjs\` (never 5197, 5251, 5173 or 8787) before you run it beside another app.\n` : ""}${t.slice(to + TAKE_END.length + 1)}`;
   }
   return text;
 }
@@ -186,6 +190,8 @@ export function take(target, options, from = {}) {
   const rel = relative(dest, units).split(sep).join("/");
   const unitsPath = isAbsolute(rel) ? units.split(sep).join("/") : rel; // another drive: the full path
   const files = filesOf(starter);
+  const licence = join(starter, "LICENSE");
+  if (!existsSync(licence)) throw new TakeError(`take: ${licence} is missing. The starter must carry the library's licence; this script must not take it without.`);
   mkdirSync(dest, { recursive: true });
   for (const file of files) {
     const to = join(dest, file);
@@ -193,6 +199,8 @@ export function take(target, options, from = {}) {
     if (REWRITTEN.has(file)) writeFileSync(to, rewriteFile(file, readFileSync(join(starter, file), "utf8"), { ...o, unitsPath }));
     else cpSync(join(starter, file), to);
   }
+  cpSync(licence, join(dest, LICENCE_COPY));
+  files.push(LICENCE_COPY);
   return { target: dest, files, options: o, unitsPath };
 }
 
