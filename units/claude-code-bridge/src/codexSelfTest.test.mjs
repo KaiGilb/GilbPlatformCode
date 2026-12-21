@@ -67,6 +67,9 @@ const st = () => readRows(stLog);
 const appServerBoots = () => st().filter((r) => r.event === "boot" && r.argv.includes("app-server"));
 const sandboxBoots = () => st().filter((r) => r.event === "boot" && r.argv.includes("sandbox"));
 
+/** The bridge's self-test limits, read by the bridge at each run. A test that hangs its FIRST run on purpose with a short limit calls `normalLimit()` before the run that must pass: the short limit is for the hung run only, a slow machine needs the normal one for a healthy start. */
+let selfTestOpts;
+const normalLimit = () => void delete selfTestOpts.totalMs;
 /** One bridge with a code folder, the stand-in as Codex, and the self-test log. `extra.env` is set before start; `env` stays the live object, so a test may change it later. */
 async function startBridge(extra = {}) {
   dir = real(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-ver1-")));
@@ -85,7 +88,7 @@ async function startBridge(extra = {}) {
     port: 0, claudeBin: FAKE_CLAUDE, codexBin: FAKE_CODEX,
     workspace: codeFolder, stateDir: path.join(dir, "state"), codePlatform: "darwin", codeEnvExtraPrefixes: ["FAKE_"], sandboxWritableAreas: [],
     allowedOrigins: [APP], workDir: path.join(dir, "work"), home: dir, log: (l) => lines.push(String(l)),
-    codexSelfTest: { settleMs: 150, tmpRoot: path.join(dir, "selftmp"), ...(extra.selfTest ?? {}) },
+    codexSelfTest: (selfTestOpts = { settleMs: 150, tmpRoot: path.join(dir, "selftmp"), ...(extra.selfTest ?? {}) }),
     ...(extra.fakeClock ? { now: () => clock } : {}),
     platformOpts: { codexKeepEnv: fakeKeep(env) }, env,
   });
@@ -509,6 +512,7 @@ describe("SEC3 M2: unsafe is kept 10 minutes and turns hello's codeTurns off; no
     expect(lines.some((l) => l.startsWith("codex self-test did not finish"))).toBe(true);
     const boots = appServerBoots().length;
     delete env.FAKE_CODEX_SELFTEST; // the machine is no longer busy
+    normalLimit(); // the 1.5 s was for the hung start; the healthy second run gets the normal limit
     const r2 = await code();
     expect(r2.error).toBeUndefined();
     expect(r2.message.content).toBe("write it");
@@ -522,6 +526,7 @@ describe("SEC3 M2: unsafe is kept 10 minutes and turns hello's codeTurns off; no
     expect((await codexEntry()).codeTurns).toBe(true);
     // Now the Codex answers wrong: the check says unsafe.
     env.FAKE_CODEX_SELFTEST = "marker";
+    normalLimit(); // the 1.2 s was for the hung start; a slow machine must still reach the wrong answer, not run out of time
     const r = await code();
     expect(r.error).toEqual({ message: SENTENCE });
     const c = await codexEntry();
