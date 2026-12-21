@@ -358,6 +358,10 @@ The code step also renders `Change email` (`data-testid="sign-in-change-email"`,
 - Do not treat a native bridge that sends no `Origin` header as proof that the platform admits your app. Admission is measured from a browser origin.
 - Do not call a platform host through a proxy that rewrites the host. The server compares `htu` with the host it received.
 
+## Changes in 0.2.15
+
+Patch release, additive only. When the platform refuses a saved sign-in because its issuer is not trusted (a sign-in a test left in the browser; 401 `Untrusted token issuer: ... is not in the trusted-issuer allow-list`), `createLiveStart` / `useLiveStart` now clears that saved sign-in (`credential.invalidate(true)`) and goes to the `"signin"` stage with `signOutNotice` set to the new `SAVED_SIGN_IN_FROM_TEST`: "Your saved sign-in was from a test and was removed. Sign in again." It used to stop on the error stage with the platform's sentence, and the person had to know to press Sign out. Every other refusal is unchanged. New exports `SAVED_SIGN_IN_FROM_TEST` and `isUntrustedIssuer`. Where live sign-ins are kept did not change: people signed in today stay signed in.
+
 ## Changes in 0.2.14
 
 Patch release: the card's style sheet only. No call, export, prop or wire field changed.

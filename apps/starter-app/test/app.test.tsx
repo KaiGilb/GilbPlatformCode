@@ -97,6 +97,12 @@ describe("before the vault type is set", () => {
 });
 
 describe("the whole app on the fake platform", () => {
+  it("fake mode keeps its sign-in in a database of its own, and the shipped (live) settings name none", () => {
+    expect(SETTINGS.signInStore).toBeUndefined();
+    const fake = startFake(SETTINGS);
+    expect(fake.settings.signInStore).toBe("gilb-signin-session~fake~fake.test");
+  });
+
   it("Ann signs in and gets her vault, shares it with Ben, signs out; Ben signs in, gets his own, and opens hers", async () => {
     const fake = startFake(SETTINGS);
     expect(fake.settings.platformOrigin).toBe(FAKE_ORIGIN);

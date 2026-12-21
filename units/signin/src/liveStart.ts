@@ -61,13 +61,23 @@ export interface LiveStartState {
   vaults: ListedVault[];
   /**
    * A plain sentence, set on the "signin" stage that follows a sign-out whose server call did not
-   * succeed (the person is signed out on this device; the server was not told). Null otherwise.
+   * succeed (the person is signed out on this device; the server was not told), or a saved sign-in the
+   * platform refused as from an untrusted issuer and that was removed ({@link SAVED_SIGN_IN_FROM_TEST}).
+   * Null otherwise.
    */
   signOutNotice: string | null;
 }
 
 /** The sentence for a sign-out the server did not record. Exported so an app can match it in tests. */
 export const SIGN_OUT_NOT_RECORDED = "You are signed out on this device, but the sign-in service could not be told. Your sign-in there ends by itself.";
+
+/** The sentence for a saved sign-in the platform refused as from an untrusted issuer (one a test left behind): no technical words. */
+export const SAVED_SIGN_IN_FROM_TEST = "Your saved sign-in was from a test and was removed. Sign in again.";
+
+/** True when the platform's 401 sentence is "Untrusted token issuer: ... is not in the trusted-issuer allow-list" (GilbPlatform src/auth/verify.ts:154). */
+export function isUntrustedIssuer(err: unknown): boolean {
+  return /^Untrusted token issuer\b/i.test(sentenceOfStartError(err));
+}
 
 export interface LiveStartController {
   getState(): LiveStartState;
@@ -173,8 +183,20 @@ export function createLiveStart(o: LiveStartOptions): LiveStartController {
       })
       .catch((e: unknown) => {
         if (mine !== generation || disposed) return;
+        if (isUntrustedIssuer(e)) return void dropRefusedSignIn(mine);
         set({ ...INITIAL, stage: "error", error: sentenceOfStartError(e), principal });
       });
+  }
+
+  /** The platform refused the saved sign-in's issuer: nothing the person did can make it work, so drop it and show the card with one plain line. */
+  function dropRefusedSignIn(mine: number): void {
+    const done = (): void => {
+      if (mine !== generation || disposed) return;
+      service.reset();
+      generation++;
+      set({ ...INITIAL, stage: "signin", signOutNotice: SAVED_SIGN_IN_FROM_TEST });
+    };
+    o.credential.invalidate(true).then(done, done);
   }
 
   function showCard(): void {
@@ -215,7 +237,9 @@ export function createLiveStart(o: LiveStartOptions): LiveStartController {
           if (mine === generation && !disposed) open(s.principal);
         },
         (e: unknown) => {
-          if (mine === generation && !disposed) set({ ...INITIAL, stage: "error", error: sentenceOfStartError(e) });
+          if (mine !== generation || disposed) return;
+          if (isUntrustedIssuer(e)) return void dropRefusedSignIn(mine);
+          set({ ...INITIAL, stage: "error", error: sentenceOfStartError(e) });
         },
       );
     },

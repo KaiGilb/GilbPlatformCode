@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createLiveStart, sentenceOfStartError, SIGN_OUT_NOT_RECORDED, vaultShortName, type LiveStartCredential, type LiveStartState } from "./liveStart";
+import { createLiveStart, sentenceOfStartError, SAVED_SIGN_IN_FROM_TEST, SIGN_OUT_NOT_RECORDED, vaultShortName, type LiveStartCredential, type LiveStartState } from "./liveStart";
 import type { AppVaultConfig, AppVaultResult, AppVaultService } from "./appVault";
 import type { Transport } from "./transport";
 import type { ListedVault } from "./vaults";
@@ -418,5 +418,42 @@ describe("createLiveStart signing-out state and signal", () => {
     gate.resolve({ serverSignedOut: true });
     await Promise.all([a, b]);
     expect(signOut).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("an untrusted-issuer refusal", () => {
+  const refusal = (message: string) => Object.assign(new Error(`refused (HTTP 401): ${message}`), { platformMessage: message, status: 401 });
+
+  it("clears the saved sign-in and shows the card with the one plain line", async () => {
+    const cred = credential("https://ann.example.test/vault");
+    const svc = fakeService([Promise.reject(refusal("Untrusted token issuer: https://fake.test is not in the trusted-issuer allow-list"))]);
+    const ctl = createLiveStart({ credential: cred, idOrigin: "https://id.example.test", vaultConfig: CFG, service: svc });
+    ctl.start();
+    await tick();
+    expect(cred.invalidate).toHaveBeenCalledWith(true);
+    expect(ctl.getState()).toMatchObject({ stage: "signin", error: null, signOutNotice: SAVED_SIGN_IN_FROM_TEST });
+    expect(SAVED_SIGN_IN_FROM_TEST).toBe("Your saved sign-in was from a test and was removed. Sign in again.");
+    expect(svc.reset).toHaveBeenCalled();
+  });
+
+  it("does the same when the refusal comes from reading the session right after a sign-in", async () => {
+    const cred = credential(null, { getSession: async () => { throw Object.assign(new Error("401"), { platformSentence: "Untrusted token issuer: x is not in the trusted-issuer allow-list" }); } });
+    const ctl = createLiveStart({ credential: cred, idOrigin: "https://id.example.test", vaultConfig: CFG, service: fakeService([]) });
+    ctl.start();
+    await tick();
+    ctl.signedIn();
+    await tick();
+    expect(cred.invalidate).toHaveBeenCalledWith(true);
+    expect(ctl.getState()).toMatchObject({ stage: "signin", signOutNotice: SAVED_SIGN_IN_FROM_TEST });
+  });
+
+  it("any other refusal keeps the error screen and the saved sign-in", async () => {
+    const cred = credential("p");
+    const svc = fakeService([Promise.reject(refusal("Invalid access token: expired"))]);
+    const ctl = createLiveStart({ credential: cred, idOrigin: "https://id.example.test", vaultConfig: CFG, service: svc });
+    ctl.start();
+    await tick();
+    expect(cred.invalidate).not.toHaveBeenCalled();
+    expect(ctl.getState()).toMatchObject({ stage: "error", error: "Invalid access token: expired" });
   });
 });

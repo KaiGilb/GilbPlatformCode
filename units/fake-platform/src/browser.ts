@@ -3,6 +3,16 @@ import type { FakePlatform } from "./types";
 /** The IndexedDB database the signin unit keeps a sign-in in (`SESSION_DB_NAME`, units/signin/src/sessionStore.ts). A test pins it to that constant. */
 export const SIGNIN_SESSION_DB = "gilb-signin-session";
 
+/**
+ * The name of the browser database a page in fake mode keeps its sign-in in: the live name, the mode and the fake's host.
+ * A live build of the same app, on the same origin, reads `SIGNIN_SESSION_DB` only, so it never finds a test sign-in.
+ *
+ * @param origin the fake platform's origin (`fake.origin`)
+ */
+export function fakeSignInStore(origin: string): string {
+  return `${SIGNIN_SESSION_DB}~fake~${new URL(origin).host}`;
+}
+
 export interface InstallFakePlatformOptions {
   /** True for a host (with its port, as `URL.host`) that belongs to the fake. Default: the fake origin's host and every subdomain of it. */
   hosts?: (host: string) => boolean;
