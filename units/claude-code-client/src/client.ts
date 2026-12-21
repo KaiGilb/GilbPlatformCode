@@ -3388,10 +3388,26 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     }
     // W1: when the tools the platform offered this turn write ontology (the person picked Agent.Concept), the turn runs on Opus or the newest Sol, whatever model was asked. Nothing is started without one.
     let mainModel = opts.model;
+    let bodyHelpers = sendHelpers;
+    let bodyEfforts = sendEfforts;
+    let bodyDelegate: boolean | undefined = opts.delegateCoding;
+    let bodyCodexCoder = codexCoder;
     if (writesOntology(ctx.tools)) {
       const forced = ontologyModelFor(engine, codexHello);
       if (forced === undefined) throw new ClaudeCodeBridgeError(400, ONTOLOGY_NO_SOL);
       mainModel = forced;
+      // The bridge gives a coder helper every tool of the turn, the mint tools too, so this turn does its own coding: no coder (plain or cross-engine), no coder effort, no delegation.
+      // delegateCoding is what a turn with coding Off sends: false when the page said anything, else nothing. `writing` and `reading` keep their fixed tool lists and stay.
+      if (bodyHelpers && "coding" in bodyHelpers) {
+        const { coding: _dropped, ...rest } = bodyHelpers;
+        bodyHelpers = Object.keys(rest).length > 0 ? rest : undefined;
+      }
+      if (bodyEfforts && "coding" in bodyEfforts) {
+        const { coding: _dropped, ...rest } = bodyEfforts;
+        bodyEfforts = Object.keys(rest).length > 0 ? rest : undefined;
+      }
+      bodyDelegate = opts.delegateCoding === undefined ? undefined : false;
+      bodyCodexCoder = false;
     }
     const out = await rt.streamBridgeTurn(
       {
@@ -3404,10 +3420,10 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         ...(mainModel !== undefined ? { model: mainModel } : {}),
         ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
         ...(opts.images && opts.images.length > 0 ? { images: opts.images.map((im) => ({ mediaType: im.mediaType, data: im.data })) } : {}),
-        ...(codeMode && !(engine === "codex" && helpers?.coding) && (opts.delegateCoding !== undefined || codexCoder) ? { delegateCoding: opts.delegateCoding === true || codexCoder ? true : opts.delegateCoding } : {}),
+        ...(codeMode && !(engine === "codex" && helpers?.coding) && (bodyDelegate !== undefined || bodyCodexCoder) ? { delegateCoding: bodyDelegate === true || bodyCodexCoder ? true : bodyDelegate } : {}),
         ...(codeMode && opts.gitIdentity ? { gitIdentity: opts.gitIdentity } : {}),
-        ...(sendHelpers && Object.keys(sendHelpers).length > 0 ? { helpers: sendHelpers } : {}),
-        ...(sendEfforts ? { helperEfforts: sendEfforts } : {}),
+        ...(bodyHelpers && Object.keys(bodyHelpers).length > 0 ? { helpers: bodyHelpers } : {}),
+        ...(bodyEfforts ? { helperEfforts: bodyEfforts } : {}),
         // Built field by field, never spread from opts.client: a page cannot add keys the bridge did not ask for.
         ...(opts.client?.preview === true ? { client: { preview: true } } : {}),
         // Only the person's own code turn is live: a hand-off's nested body (above, in runHop) never carries it.
