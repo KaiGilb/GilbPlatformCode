@@ -1,0 +1,37 @@
+# Cloudflare configuration for the starter.
+#
+# DEPLOY MODEL: Static site is built with `npm run build` → dist/ and served by
+# Cloudflare Pages. The contact form runs as a Pages Function / Worker (workers/form-handler.ts,
+# bound to /api/contact on the same origin.
+#
+# Pages project settings (set in the Cloudflare dashboard or via `wrangler pages deploy`):
+#   Build command:        npm run build
+#   Build output dir:      dist
+#   Root directory:        /
+#   Node version:          20
+#
+# This file configures the Worker side (form handler). Secrets are set with:
+#   wrangler secret put RESEND_API_KEY
+#   wrangler secret put TURNSTILE_SECRET_KEY
+
+name = "website-engine-a"
+compatibility_date = "2025-01-01"
+compatibility_flags = ["nodejs_compat"]
+pages_build_output_dir = "dist"
+
+# Local worker / pages-dev port.
+[dev]
+port = 8791
+
+# Environment variables (non-secret). Secrets go via `wrangler secret put`.
+[vars]
+CONTACT_TO_EMAIL = "owner@example.com"   # per-client override
+CONTACT_FROM_EMAIL = "noreply@example.com"
+
+# NO D1 binding by default. @nuxt/content v3 uses its bundled sqlite-wasm (not D1) and
+# nothing here references env.DB. IMPORTANT: a placeholder D1 binding is harmless for static
+# (`nuxt generate`) deploys but BREAKS hybrid (`nuxt build` → _worker.js Function) deploys —
+# the kind Nuxt Studio go-live requires. Cloudflare validates the binding at publish time and
+# rejects a fake database_id with "Error 8000022: Invalid database UUID". Only add a
+# [[d1_databases]] block if a feature genuinely needs D1, and use a REAL id from
+# `wrangler d1 create <name>`.

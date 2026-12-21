@@ -1,0 +1,5 @@
+# Cloudflare Pages redirects.
+# Put old-URL → new-URL mappings here to preserve SEO equity when porting a site onto this starter.
+# Format: <source> <destination> <status>
+# Example:
+# /old-page /new-page 301

@@ -16,11 +16,11 @@ const FIELD = "SEE LICENSE IN LICENSE";
 const run = (cmd, repo) => spawnSync(process.execPath, [SCRIPT, cmd, ...(repo ? ["--repo", repo] : [])], { encoding: "utf8" });
 const file = (repo, rel) => join(repo, ...rel.split("/"));
 
-/** A throwaway repo: a top LICENSE and one folder each in units, web-units and apps, all right unless a test breaks one. */
+/** A throwaway repo: a top LICENSE and one folder each in units, web-units, apps and web-apps, all right unless a test breaks one. */
 function repo() {
   const dir = mkdtempSync(join(tmpdir(), "licence-"));
   writeFileSync(join(dir, "LICENSE"), TEXT);
-  for (const d of ["units/a", "web-units/b", "apps/c"]) {
+  for (const d of ["units/a", "web-units/b", "apps/c", "web-apps/d"]) {
     mkdirSync(file(dir, d), { recursive: true });
     writeFileSync(file(dir, `${d}/LICENSE`), TEXT);
     writeFileSync(file(dir, `${d}/package.json`), `{\n  "name": "${d.replace("/", "-")}",\n  "version": "0.1.0",\n  "license": "${FIELD}",\n  "type": "module"\n}\n`);
@@ -177,4 +177,14 @@ test("L11 a fourth kind of file, such as LICENSE.md, is left alone", () => {
 test("L12 every folder in this repository carries the top LICENSE and the license field", () => {
   const bad = faults(ROOT).map((f) => `${f.dir}: ${f.what}`);
   assert.deepEqual(bad, [], `${bad.length} folder(s) without the licence. Run: node scripts/licence.mjs write`);
+});
+
+test("L-web-apps a web-apps folder is checked like the others", () => {
+  const dir = repo();
+  try {
+    writeFileSync(file(dir, "web-apps/d/LICENSE"), TEXT.replace("two", "tWo"));
+    const r = run("check", dir);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /web-apps\/d: LICENSE differs/);
+  } finally { clean(dir); }
 });

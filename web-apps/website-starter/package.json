@@ -1,0 +1,14 @@
+{
+  "name": "@kaigilb/gilbwebsitecode-website-starter",
+  "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
+  "private": true,
+  "type": "module",
+  "description": "The website starter (Engine A): a Nuxt 3 static-content site that builds with only Node and npm. site/ is the starter itself; scripts/take.mjs takes it into a project folder.",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

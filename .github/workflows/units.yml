@@ -39,3 +39,59 @@ jobs:
           for app in apps/*/; do
             (cd "$app" && npm ci && npm run typecheck && npm test && npm run build)
           done
+
+  website-starter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Did web-apps/ or this workflow change?
+        id: changed
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="origin/$BASE_REF"
+          elif [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            base=""
+          else
+            base="$BEFORE"
+          fi
+          if [ -z "$base" ] || git diff --name-only "$base" HEAD -- web-apps .github/workflows/units.yml | grep -q .; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "web-apps/ and this workflow did not change: nothing to prove"
+          fi
+      - name: Take the starter into an empty folder
+        if: steps.changed.outputs.run == 'true'
+        run: |
+          set -eu
+          rm -rf "$RUNNER_TEMP/starter-project"
+          mkdir "$RUNNER_TEMP/starter-project"
+          node web-apps/website-starter/scripts/take.mjs "$RUNNER_TEMP/starter-project" --name "Starter Proof" --no-update-check
+      - name: The starter's own tests (take script, site/ not edited by hand)
+        if: steps.changed.outputs.run == 'true'
+        run: npm test
+        working-directory: web-apps/website-starter
+      - name: npm ci
+        if: steps.changed.outputs.run == 'true'
+        run: npm ci
+        working-directory: ${{ runner.temp }}/starter-project
+      - name: npm test
+        if: steps.changed.outputs.run == 'true'
+        run: npm test
+        working-directory: ${{ runner.temp }}/starter-project
+      - name: npm run build
+        if: steps.changed.outputs.run == 'true'
+        run: npm run build
+        working-directory: ${{ runner.temp }}/starter-project
+      - name: dist/index.html exists
+        if: steps.changed.outputs.run == 'true'
+        run: test -f "$RUNNER_TEMP/starter-project/dist/index.html" && echo "dist/index.html ok"

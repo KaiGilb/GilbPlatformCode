@@ -1,0 +1,29 @@
+# Cloudflare Pages headers — Security Tier-a (always on).
+# Tier-a baseline: HTTPS + HSTS + CSP + clickjacking/MIME/referrer/permissions hardening.
+# Tighten the CSP per client; the allowlist below covers the starter's own integrations
+# (Turnstile, PostHog EU, @nuxt/image). The Studio v1 `api.nuxt.studio` connect-src grant was
+# removed with the v1 wiring — Path B editing happens on nuxt.studio's own origin (not the live
+# site), so the live-site CSP needs no Studio grant.
+# script-src carries 'wasm-unsafe-eval': permits WASM compile only, not eval; required for
+# @nuxt/content v3 sqlite-wasm (client query layer) — without it, blog hydration 404s at runtime.
+
+/*
+  Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
+  Cross-Origin-Opener-Policy: same-origin
+  X-DNS-Prefetch-Control: off
+  Content-Security-Policy: default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data: https:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://challenges.cloudflare.com https://eu-assets.i.posthog.com; connect-src 'self' https://eu.i.posthog.com https://eu-assets.i.posthog.com; frame-src https://challenges.cloudflare.com; form-action 'self'; upgrade-insecure-requests
+
+
+# Long-cache immutable build assets (hashed filenames).
+/_nuxt/*
+  Cache-Control: public, max-age=31536000, immutable
+
+# AASA — Apple requires application/json on /.well-known/apple-app-site-association (no extension).
+# The Nitro cloudflare-pages preset does NOT auto-emit this header; declare it here.
+# Inert for clients without an iOS app; shipped in the Tier-a baseline.
+/.well-known/apple-app-site-association
+  Content-Type: application/json

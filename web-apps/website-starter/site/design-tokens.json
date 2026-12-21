@@ -1,0 +1,67 @@
+{
+  "$comment": "THE per-site brand file (single source of truth). Edit this one file to rebrand: identity (name/logo/tagline) + colors + fonts + type + radius + shadow + motion + breakpoints. Validated against design-tokens.schema.json (CI gate `npm run tokens:validate`). Two consumers: (1) Tailwind preset tailwind.tokens.cjs → utility classes; (2) non-Tailwind code (server/utils/brand.ts) → emails / OG images. Drop the client's logo SVG in public/ and point identity.logo at it (or \"\" → text wordmark). `colorDark` (optional) is the designed dark palette, applied under prefers-color-scheme: dark; without it the site stays light. Never hardcode brand values in components. Brand setup runbook: docs/BRAND-SETUP.md.",
+  "brand": {
+    "name": "Engine A website starter",
+    "identity": {
+      "siteName": "Engine A website starter",
+      "tagline": "Nuxt SSG starter — fast, SEO-strong, easy to maintain yourself.",
+      "taglineByLocale": {
+        "nb": "Nuxt SSG-starter — rask, SEO-sterk, selvvedlikeholdbar."
+      },
+      "logo": "/logo.svg",
+      "logoAlt": "Engine A website starter logo",
+      "appStoreUrl": ""
+    },
+    "color": {
+      "primary": "#2563eb",
+      "primaryFg": "#ffffff",
+      "bg": "#ffffff",
+      "fg": "#0f172a",
+      "muted": "#475569",
+      "accent": "#f59e0b",
+      "success": "#15803d",
+      "danger": "#b91c1c"
+    },
+    "colorDark": {
+      "primary": "#8fb0ff",
+      "primaryFg": "#0b1220",
+      "bg": "#0e1420",
+      "fg": "#e6eaf2",
+      "muted": "#9aa7bd",
+      "accent": "#fbbf24",
+      "success": "#4ade80",
+      "danger": "#fb7185"
+    },
+    "font": {
+      "sans": "Inter, ui-sans-serif, system-ui, sans-serif",
+      "serif": "Georgia, ui-serif, serif"
+    },
+    "type": {
+      "baseSize": "16px",
+      "scaleRatio": 1.25,
+      "lineHeight": 1.6
+    },
+    "radius": {
+      "sm": "0.25rem",
+      "md": "0.5rem",
+      "lg": "1rem"
+    },
+    "shadow": {
+      "sm": "0 1px 2px 0 rgb(0 0 0 / 0.05)",
+      "md": "0 4px 6px -1px rgb(0 0 0 / 0.1)",
+      "lg": "0 10px 25px -5px rgb(0 0 0 / 0.1)"
+    },
+    "motion": {
+      "fast": "150ms",
+      "base": "250ms",
+      "slow": "400ms"
+    },
+    "spacingScale": 1,
+    "breakpoints": {
+      "sm": "640px",
+      "md": "768px",
+      "lg": "1024px",
+      "xl": "1280px"
+    }
+  }
+}

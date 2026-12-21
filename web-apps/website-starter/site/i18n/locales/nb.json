@@ -1,0 +1,21 @@
+{
+  "nav": {
+    "home": "Hjem",
+    "services": "Tjenester",
+    "blog": "Blogg",
+    "about": "Om oss",
+    "contact": "Kontakt"
+  },
+  "cta": {
+    "getInTouch": "Ta kontakt",
+    "send": "Send melding",
+    "sending": "Sender…"
+  },
+  "form": {
+    "name": "Navn",
+    "email": "E-post",
+    "message": "Melding",
+    "success": "Takk — meldingen din er sendt.",
+    "error": "Noe gikk galt. Prøv igjen."
+  }
+}

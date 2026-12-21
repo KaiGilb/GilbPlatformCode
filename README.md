@@ -17,6 +17,15 @@ The two never share a folder. A unit that exists for both (the section menu: `un
 
 The web units: `section-menu` (the header menu), and the website starter's ten building blocks, moved here from its `components/catalog/` and `components/ContactForm.vue`: `hero`, `feature-grid`, `testimonial`, `pricing`, `faq`, `cta-section`, `blog-post-card`, `image-gallery`, `newsletter-signup` and `contact-form`. Every one of the ten reads one set of theme variables, `--site-block-*`, so a site maps its tokens once (each unit's README, "Host must supply").
 
+## `web-apps/`: a whole starter, taken as a project
+
+- **`web-apps/website-starter/`**: the Engine A website starter (Nuxt 3, builds with only Node and npm). It is not a unit: `site/` is the starter itself and `scripts/take.mjs` takes it into a project folder, from a clone or from a downloaded archive. Its README has both take commands.
+
+```
+git clone --depth 1 https://github.com/KaiGilb/GilbPlatformCode.git .gilb-library
+node .gilb-library/web-apps/website-starter/scripts/take.mjs . --name "Site name"
+```
+
 ## Install order
 
 A unit's library peers must be installed before it; `scripts/peers.mjs` works out that order from the `package.json` files and prints the `npm install` line.
