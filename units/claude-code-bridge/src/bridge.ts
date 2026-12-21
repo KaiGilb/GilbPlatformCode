@@ -21058,7 +21058,7 @@ async function statusTail(f: { statusFile: string; logFile: string }, opts: CliO
 // ---- always-on service (Linux: a systemd USER unit) ---------------------------------------------------------------------
 // One file, ~/.config/systemd/user/<label>.service, switched on with `systemctl --user enable --now`. No sudo, no system-wide unit.
 // It starts when the person logs in and systemd starts it again whenever it stops. After an update the bridge exits with
-// UPDATE_EXIT_CODE (75) and `Restart=always` brings the new file back one second later. A port that is taken (exit 98) is not retried.
+// UPDATE_EXIT_CODE (75) and `Restart=always` brings the new file back after RestartSec (30 s, like the Mac's ThrottleInterval; systemd cannot give one exit status a shorter wait). A port that is taken (exit 98) is not retried.
 // Without a systemd user session (WSL without systemd, a container, no login session) --install refuses and points at Option One Session.
 
 /** The one command that installs both sandbox programs on Debian and Ubuntu. */
@@ -21126,7 +21126,7 @@ Environment=${unitWord(`PATH=${pathEnv}`)}
 Environment=GILB_BRIDGE_SUPERVISED=1
 WorkingDirectory=${unitValue(workDir)}
 Restart=always
-RestartSec=1
+RestartSec=30
 RestartPreventExitStatus=${EXIT_PORT_IN_USE}
 StandardOutput=append:${unitValue(logFile)}
 StandardError=append:${unitValue(logFile)}

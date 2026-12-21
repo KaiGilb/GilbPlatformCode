@@ -61,7 +61,7 @@ describe("buildSystemdUnit", () => {
     expect(x).toContain("Environment=GILB_BRIDGE_SUPERVISED=1");
     expect(x).toContain('Environment="PATH=/a:/b"');
     expect(x).toMatch(/^Restart=always$/m);
-    expect(x).toMatch(/^RestartSec=1$/m); // the exit 75 after an update starts the new file one second later
+    expect(x).toMatch(/^RestartSec=30$/m); // like the Mac (30 s); the exit 75 after an update also waits this long
     expect(x).toMatch(/^StartLimitIntervalSec=0$/m); // systemd never gives up on a bridge that keeps stopping
     expect(x).toContain(`RestartPreventExitStatus=${EXIT_PORT_IN_USE}`); // a taken port is not retried in a loop
     expect(x).toMatch(/^WantedBy=default\.target$/m);

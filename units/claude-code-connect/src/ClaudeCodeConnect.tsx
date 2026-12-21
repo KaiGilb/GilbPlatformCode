@@ -259,6 +259,8 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
   const [ownError, setOwnError] = useState<string | null>(null);
   const [relay, setRelay] = useState<"closed" | "opening" | "open">(() => client.relayState());
   const [relayFailed, setRelayFailed] = useState(false);
+  // Mac and Windows show Option Always On alone; "Always On did not install?" opens Option One Session as the way out. Linux shows both.
+  const [rescue, setRescue] = useState(false);
   const [system, setSystem] = useState<ClaudeCodeSystem>(detectSystem);
   // null until a codex hello has been read. The sentence stays up until the entry is ready.
   const [codexHold, setCodexHold] = useState<string | null>(null);
@@ -510,6 +512,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
   );
   const codeTitle = `${isRelay ? 4 : 3} · Enter your pairing code`;
 
+  const bothOptions = system === "linux" || rescue;
   const sectionThree = section(
     "code",
     codeTitle,
@@ -521,7 +524,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
           <p className="gcc-note" data-testid="claude-code-node-note">
             {win ? "Type it exactly, starting with node." : system === "linux" ? "Type it exactly, starting with node." : 'Type it exactly, starting with node. Without node your Mac answers "Permission denied".'}
           </p>
-          <p className="gcc-text">Option One Session: the code is shown in the {T} window.</p>
+          {bothOptions ? <p className="gcc-text">Option One Session: the code is shown in the {T} window.</p> : null}
         </>
       ) : null}
       {codeEntry}
@@ -682,7 +685,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
     "start",
     "2 · Start the bridge on your computer",
     <>
-      <p className="gcc-text">Choose one option.</p>
+      {system === "linux" ? <p className="gcc-text">Choose one option.</p> : null}
       <div className="gcc-choices">
         <div className="gcc-choice">
           <p className="gcc-choice__title">Option Always On</p>
@@ -694,8 +697,15 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
             copyLabel: "Copy always-on command",
           })}
         </div>
-        {oneSession}
+        {bothOptions ? oneSession : null}
       </div>
+      {!bothOptions ? (
+        <p className="gcc-text">
+          <Button type="button" variant="ghost" onClick={() => setRescue(true)} data-testid="claude-code-rescue">
+            Always On did not install?
+          </Button>
+        </p>
+      ) : null}
     </>,
   );
 

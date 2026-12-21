@@ -150,7 +150,7 @@ Proof: `.github/workflows/claude-code-windows.yml` runs the unit tests, `scripts
 
 ## Linux
 
-`--install` writes `~/.config/systemd/user/<label>.service`, runs `systemctl --user daemon-reload` and `systemctl --user enable --now`. It never uses sudo and never touches the system manager. The unit runs `node bridge.mjs` with the same recorded arguments as the macOS install, sets `GILB_BRIDGE_SUPERVISED=1`, a `PATH` that holds the folders of `node` and `claude` and `~/.local/bin`, `Restart=always` with `RestartSec=1` (so the exit 75 after an update brings the new file back at once; a taken port, exit 98, is not retried), and `WantedBy=default.target`. The log is `bridge-service.log` in the state folder. `--uninstall` disables and removes it; `--status` reads it back.
+`--install` writes `~/.config/systemd/user/<label>.service`, runs `systemctl --user daemon-reload` and `systemctl --user enable --now`. It never uses sudo and never touches the system manager. The unit runs `node bridge.mjs` with the same recorded arguments as the macOS install, sets `GILB_BRIDGE_SUPERVISED=1`, a `PATH` that holds the folders of `node` and `claude` and `~/.local/bin`, `Restart=always` with `RestartSec=30` (like the Mac; the exit 75 after an update brings the new file back after those 30 seconds, because systemd gives one exit status no shorter wait; a taken port, exit 98, is not retried), and `WantedBy=default.target`. The log is `bridge-service.log` in the state folder. `--uninstall` disables and removes it; `--status` reads it back.
 
 Without a systemd user session (a container, WSL without systemd, no login session) `--install` refuses in one plain sentence that points at "Option One Session" in the app.
 
