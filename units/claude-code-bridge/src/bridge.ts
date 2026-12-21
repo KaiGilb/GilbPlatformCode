@@ -21087,8 +21087,9 @@ export function sandboxStartMessage(platform: string, last: string): string {
 }
 /** The programs of {@link LINUX_SANDBOX_TOOLS} that are not an executable file in a PATH folder. `isExec` is injected by tests. */
 export function missingSandboxTools(env: NodeJS.ProcessEnv, isExec: (file: string) => boolean = (f) => { try { fs.accessSync(f, fs.constants.X_OK); return fs.statSync(f).isFile(); } catch { return false; } }): string[] {
-  const dirs = String(env.PATH ?? "").split(":").filter((d) => d && path.isAbsolute(d));
-  return LINUX_SANDBOX_TOOLS.filter((tool) => !dirs.some((d) => isExec(path.join(d, tool))));
+  // POSIX path rules on purpose: a Linux PATH is read the same way whatever system runs this code (the tests run it on Windows too).
+  const dirs = String(env.PATH ?? "").split(":").filter((d) => d && path.posix.isAbsolute(d));
+  return LINUX_SANDBOX_TOOLS.filter((tool) => !dirs.some((d) => isExec(path.posix.join(d, tool))));
 }
 /**
  * The line the bridge prints when it STARTS on Linux without a sandbox program. It still starts: chat without code turns works.

@@ -333,7 +333,7 @@ describe("preview: a build in the project's app folder (S-OPEN-1)", () => {
     const port = await freePort();
     mkProject("mixed", { root: { port }, app: { build: "dist" } });
     const r = await open("mixed");
-    expect(r.status).toBe(200);
+    expect(r.status, JSON.stringify(r.json)).toBe(200); // the refusal says which rule answered
     expect(r.json.url).not.toBe(`http://localhost:${port}/`);
     expect(Number(new URL(r.json.url).port)).toBeGreaterThanOrEqual(PREVIEW_AUTO_FIRST);
     expect(await nothingAt(port)).toBe(true);
@@ -343,7 +343,7 @@ describe("preview: a build in the project's app folder (S-OPEN-1)", () => {
     const port = await freePort();
     mkProject("mixed2", { root: { build: "dist" }, app: { port } });
     const r = await open("mixed2");
-    expect(r.status).toBe(200);
+    expect(r.status, JSON.stringify(r.json)).toBe(200); // the refusal says which rule answered
     expect(r.json.url).not.toBe(`http://localhost:${port}/`);
     expect(await nothingAt(port)).toBe(true);
   });

@@ -16,6 +16,8 @@ import { removeTestDir } from "./testTeardown.mjs";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
 const FIX = "sudo apt-get install -y bubblewrap socat";
+/** A word as the unit writes it on an ExecStart line: quoted, backslashes doubled (a Windows host's paths carry backslashes). */
+const q = (t) => `"${t.replace(/\\/g, "\\\\")}"`;
 
 let home;
 let calls;
@@ -88,10 +90,11 @@ describe("--install on Linux", () => {
     expect(out.message).toContain("--code");
     const x = fs.readFileSync(unitPath(), "utf8");
     expect(x).toContain('"/opt/node/bin/node" "/home/p/.gilb-claude-code-bridge.mjs" "--port" "47821"');
-    expect(x).toContain(`"--claude" "${FAKE}"`);
-    expect(x).toContain(`"--state-dir" "${path.join(home, ".gilb-claude-code-bridge")}"`);
-    expect(x).toMatch(new RegExp(`Environment="PATH=[^"]*${path.dirname(FAKE).replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}[^"]*"`));
-    expect(x).toContain(`${path.join(home, ".local", "bin")}`);
+    expect(x).toContain(`"--claude" ${q(FAKE)}`);
+    expect(x).toContain(`"--state-dir" ${q(path.join(home, ".gilb-claude-code-bridge"))}`);
+    expect(x).toMatch(/^Environment="PATH=[^"]*"$/m);
+    expect(x).toContain(q(path.dirname(FAKE)).slice(1, -1)); // the folder of claude is on the unit's PATH
+    expect(x).toContain(q(path.join(home, ".local", "bin")).slice(1, -1));
     expect(x).toContain("/opt/node/bin");
     expect(calls.map((c) => c.join(" "))).toEqual(["show-environment", "is-active com.gilb.claude-code-bridge.service", "daemon-reload", "enable --now com.gilb.claude-code-bridge.service"]);
     expect(calls.flat()).not.toContain("sudo");
@@ -107,7 +110,7 @@ describe("--install on Linux", () => {
       expect(out.ok, out.message).toBe(true);
       const x = fs.readFileSync(unitPath(), "utf8");
       expect(x).toContain('"--allow-origin" "https://app.example.com"');
-      expect(x).toContain(`"--workspace" "${ws}"`);
+      expect(x).toContain(`"--workspace" ${q(ws)}`);
       expect(x).toContain('"--no-web" "--diag"');
     } finally {
       removeTestDir(ws);

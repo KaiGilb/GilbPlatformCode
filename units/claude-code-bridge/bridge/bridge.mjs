@@ -31079,8 +31079,9 @@ export function missingSandboxTools(env, isExec = (f) => { try {
 catch {
     return false;
 } }) {
-    const dirs = String(env.PATH ?? "").split(":").filter((d) => d && path.isAbsolute(d));
-    return LINUX_SANDBOX_TOOLS.filter((tool) => !dirs.some((d) => isExec(path.join(d, tool))));
+    // POSIX path rules on purpose: a Linux PATH is read the same way whatever system runs this code (the tests run it on Windows too).
+    const dirs = String(env.PATH ?? "").split(":").filter((d) => d && path.posix.isAbsolute(d));
+    return LINUX_SANDBOX_TOOLS.filter((tool) => !dirs.some((d) => isExec(path.posix.join(d, tool))));
 }
 /**
  * The line the bridge prints when it STARTS on Linux without a sandbox program. It still starts: chat without code turns works.
