@@ -6,6 +6,7 @@ import { dirname, join, posix, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parse } from 'node-html-parser'
 import { PLACEHOLDER_URL, readSettings, readTokens } from './lib/env.mjs'
+import { fontsToPreload } from './lib/fonts.mjs'
 
 const TURNSTILE = 'https://challenges.cloudflare.com/turnstile/v0/api.js'
 // Comments are kept: React marks the borders between texts with them, and an island needs them.
@@ -40,23 +41,32 @@ export function absoluteUrls(css, cssAddress) {
   return css.replace(/url\(\s*(["']?)(?!data:|https?:|\/|#)([^"')]+)\1\s*\)/g, (_, quote, address) => `url(${quote}${posix.join(posix.dirname(cssAddress), address)}${quote})`)
 }
 
-/** Self-hosted fonts of the brand's first two families (body and headings): preload at most two. */
-export function fontPreloads(css, families) {
-  const wanted = families.map((f) => f.split(',')[0].trim().replace(/["']/g, '').toLowerCase())
-  const found = []
+/**
+ * The self-hosted font files to preload: one for body text and one for headings, at most.
+ * `wanted` is a list of { family, weight }; only upright faces with the Latin letters count.
+ */
+export function fontPreloads(css, wanted) {
+  const faces = []
   for (const [, block] of css.matchAll(/@font-face\s*{([^}]*)}/g)) {
-    const family = /font-family\s*:\s*([^;]+)/.exec(block)?.[1].trim().replace(/["']/g, '').toLowerCase()
+    const value = (name) => new RegExp(`(?:^|;|\\s)${name}\\s*:\\s*([^;]+)`).exec(block)?.[1].trim()
     const url = /url\(\s*["']?(\/[^"')]+\.woff2)["']?\s*\)/.exec(block)?.[1]
-    const range = /unicode-range\s*:\s*([^;]+)/.exec(block)?.[1]
-    // A font split by language: only the part with the Latin letters.
-    if (url && wanted.includes(family) && (!range || /U\+0000/i.test(range)) && !found.includes(url)) found.push(url)
+    const range = value('unicode-range')
+    if (!url || /italic|oblique/.test(value('font-style') ?? '') || (range && !/U\+0{1,4}(?![0-9a-f])/i.test(range))) continue
+    const weights = (value('font-weight') ?? '400').replace('normal', '400').replace('bold', '700').split(/\s+/).map(Number)
+    faces.push({ family: (value('font-family') ?? '').replace(/["']/g, '').toLowerCase(), url, low: weights[0], high: weights.at(-1) })
+  }
+  const found = []
+  for (const { family, weight } of wanted) {
+    const distance = (face) => Math.max(face.low - weight, weight - face.high, 0)
+    const best = faces.filter((face) => face.family === family.toLowerCase()).sort((a, b) => distance(a) - distance(b))[0]
+    if (best && !found.includes(best.url)) found.push(best.url)
   }
   return found.slice(0, 2)
 }
 
 const attribute = (value) => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')
 
-/** @param {string} html @param {{ readAsset: (href: string) => string, parts: any, fonts?: string[] }} options */
+/** @param {string} html @param {{ readAsset: (href: string) => string, parts: any, fonts?: { family: string, weight: number }[] }} options */
 export function finishPage(html, { readAsset, parts, fonts = [] }) {
   const root = parse(html, PARSE)
   const head = root.querySelector('head')
@@ -81,9 +91,12 @@ export function finishPage(html, { readAsset, parts, fonts = [] }) {
 
   let preload = ''
   const first = root.querySelector('img[fetchpriority=high]')
-  const avif = first?.parentNode?.querySelector?.('source[type=image/avif]')
-  if (avif) {
-    preload += `<link rel="preload" as="image" type="image/avif" fetchpriority="high" imagesrcset="${attribute(avif.getAttribute('srcset'))}" imagesizes="${attribute(avif.getAttribute('sizes') ?? '100vw')}">`
+  // One preload for each crop, each only where that crop is shown.
+  const sources = first?.parentNode?.querySelectorAll?.('source[type=image/avif]') ?? []
+  const phone = sources.find((s) => s.getAttribute('media'))?.getAttribute('media')
+  for (const source of sources) {
+    const media = source.getAttribute('media') ?? (phone ? `not all and ${phone}` : undefined)
+    preload += `<link rel="preload" as="image" type="image/avif" fetchpriority="high"${media ? ` media="${attribute(media)}"` : ''} imagesrcset="${attribute(source.getAttribute('srcset'))}" imagesizes="${attribute(source.getAttribute('sizes') ?? '100vw')}">`
   }
   for (const font of fontPreloads(css, fonts)) preload += `<link rel="preload" as="font" type="font/woff2" crossorigin href="${attribute(font)}">`
   if (preload) head.insertAdjacentHTML('beforeend', preload)
@@ -135,7 +148,7 @@ export function finish({ root = process.cwd() } = {}) {
   const parts = readParts(browser)
   writeFileSync(join(root, 'build/parts.json'), JSON.stringify(parts, null, 2))
   const readAsset = (href) => readFileSync(join(from, href.split('?')[0]), 'utf8')
-  const fonts = [brand.font.sans, brand.font.serif]
+  const fonts = fontsToPreload(brand)
   const indexable = []
   for (const file of htmlFiles(out)) {
     const page = finishPage(readFileSync(join(out, file), 'utf8'), { readAsset, parts, fonts })

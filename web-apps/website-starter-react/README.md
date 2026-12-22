@@ -21,4 +21,6 @@ or a part.
 The parts for the hero, the pricing table and the contact form are packed copies in `site/vendor/`;
 the file `SOURCE` beside each names the commit it was packed from.
 
+For maintainers: after changing a sample, run `node check-starter-hashes.mjs --write` (gate G7 uses the list).
+
 Not included yet: blog and feed, share cards, preview lock, a second language.

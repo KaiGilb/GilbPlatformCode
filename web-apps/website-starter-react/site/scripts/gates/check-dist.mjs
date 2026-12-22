@@ -6,6 +6,7 @@ import { gzipSync } from 'node:zlib'
 import { parse } from 'node-html-parser'
 import { readSettings } from '../lib/env.mjs'
 import { addressOf, htmlFiles } from '../finish.mjs'
+import { madeYours } from './made-yours.mjs'
 
 export const LIMITS = { words: 40, wordsShort: 5, plainGzip: 5 * 1024, islandGzip: 130 * 1024, imageBytes: 400 * 1024, htmlGzip: 100 * 1024 }
 const SHORT_PAGES = ['404.html', 'contact/sent/index.html', 'contact/failed/index.html']
@@ -204,11 +205,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const root = process.cwd()
   const partsFile = join(root, 'build/parts.json')
   const parts = existsSync(partsFile) ? JSON.parse(readFileSync(partsFile, 'utf8')) : undefined
-  const { problems, sizes } = checkDist(join(root, 'dist'), { parts, siteUrl: readSettings(root).siteUrl })
+  const { siteUrl } = readSettings(root)
+  const { problems, sizes } = checkDist(join(root, 'dist'), { parts, siteUrl })
+  const own = madeYours(root, { siteUrl })
+  problems.push(...own.problems)
   console.log(table(sizes))
+  if (own.warnings.length) {
+    console.warn(`\nStill the starter's own (an error once SITE_URL is your address):\n${own.warnings.join('\n')}`)
+  }
   if (problems.length) {
     console.error(`\nThe gates failed (${problems.length}):\n${problems.join('\n')}`)
     process.exit(1)
   }
-  console.log(`\nGates G1 to G6 passed for ${sizes.length} pages.`)
+  console.log(`\nGates G1 to G7 passed for ${sizes.length} pages.`)
 }

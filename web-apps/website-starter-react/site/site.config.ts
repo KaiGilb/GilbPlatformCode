@@ -35,3 +35,8 @@ export const requiredFields = {
   name: contact.requireName,
   message: contact.requireMessage && !contact.compact,
 }
+
+// Color pairs of your own design, checked in every build together with the starter's.
+// A color is a hex value or a token name (primary, primaryFg, bg, fg, muted, accent, success, danger),
+// read from the light and the dark palette. large: true for big text and borders (3:1, else 4.5:1).
+export const contrastPairs: { name: string; fg: string; bg: string; large?: boolean }[] = []

@@ -8,10 +8,10 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "tokens": "node scripts/tokens.mjs && node scripts/contrast-check.mjs",
+    "tokens": "node scripts/tokens.mjs && node --experimental-strip-types scripts/contrast-check.mjs",
     "pictures": "node scripts/pictures/build.mjs",
     "prepare:generated": "npm run tokens && npm run pictures",
-    "dev": "npm run prepare:generated && react-router dev --port 5195 --strictPort",
+    "dev": "npm run prepare:generated && node scripts/dev.mjs",
     "build": "npm run prepare:generated && react-router build && vite build --config vite.browser.config.ts && node scripts/finish.mjs && node scripts/gates/check-dist.mjs",
     "preview": "node scripts/preview.mjs",
     "test": "npm run prepare:generated && vitest run",
@@ -36,6 +36,7 @@
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "chrome-launcher": "^1.2.3",
+    "fontkit": "^2.0.4",
     "jsdom": "^29.0.0",
     "lighthouse": "^13.0.0",
     "node-html-parser": "^9.0.0",

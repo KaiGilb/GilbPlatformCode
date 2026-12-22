@@ -6,9 +6,19 @@
 @source '../../content';
 @source '../../node_modules/@kaigilb';
 
+/* Your own styles. */
+@import './site.css';
+
 @layer base {
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--brand-font-heading);
+    font-weight: var(--site-block-heading-weight);
+  }
   html {
-    font-family: var(--font-sans);
+    font-family: var(--brand-font-body);
     font-size: 100%;
   }
   body {
@@ -47,7 +57,8 @@
   .menu-wide a,
   .menu-narrow a {
     display: inline-block;
-    padding: 0.5rem 0;
+    min-height: 2.75rem;
+    padding: 0.6rem 0;
     text-decoration: none;
   }
   .menu-wide a[aria-current],
@@ -60,6 +71,9 @@
   }
   .menu-narrow summary {
     cursor: pointer;
+    display: flex;
+    align-items: center;
+    min-height: 2.75rem;
     padding: 0.5rem 0.75rem;
     border: 1px solid var(--brand-muted);
     border-radius: var(--radius-md);
@@ -96,66 +110,80 @@
     cursor: pointer;
   }
 
-  /* Text written in content/ files. Parts (sections, forms) keep their own width. */
+  /* Plain Markdown from content/ files (classes added in app/parts/prose.tsx). Nothing here
+     matches an element your own component writes. */
   .content {
     padding-bottom: 1rem;
+  }
+  /* The reading column: only for Markdown that stands directly on the page. */
+  .content > :is(.prose-h1, .prose-h2, .prose-h3, .prose-h4, .prose-p, .prose-ul, .prose-ol, .prose-blockquote, .prose-pre, .prose-table, .prose-hr, .page-list) {
+    width: min(44rem, 100% - 2rem);
+    margin-inline: auto;
   }
   .content > .gw-contact {
     width: min(32rem, 100% - 2rem);
     margin: 1.5rem auto;
   }
-  .content > :is(h1, h2, h3, h4, p, ul, ol, blockquote, pre, table, hr) {
-    width: min(44rem, 100% - 2rem);
-    margin-inline: auto;
-  }
-  .content > h1 {
+  .prose-h1 {
     margin-block: 2rem 1rem;
     font-size: var(--text-4xl);
     line-height: var(--text-4xl--line-height);
-    font-weight: 700;
   }
-  .content > h2 {
+  .prose-h2 {
     margin-block: 2.5rem 0.75rem;
     font-size: var(--text-2xl);
-    font-weight: 700;
   }
-  .content > h3 {
+  .prose-h3 {
     margin-block: 2rem 0.5rem;
     font-size: var(--text-xl);
-    font-weight: 600;
   }
-  .content > :is(p, ul, ol, pre, table) {
+  :is(.prose-p, .prose-ul, .prose-ol, .prose-pre, .prose-table, .prose-hr, .prose-blockquote) {
     margin-block: 1rem;
   }
-  .content > ul {
+  .prose-ul {
     list-style: disc;
     padding-left: 1.5rem;
   }
-  .content > ol {
+  .prose-ol {
     list-style: decimal;
     padding-left: 1.5rem;
   }
-  .content > ul.page-list {
-    list-style: none;
-    padding: 0;
+  .prose-a {
+    color: var(--brand-primary);
+    text-decoration: underline;
+  }
+  .prose-blockquote {
+    padding: 1rem 1.25rem;
+    border-left: 4px solid var(--brand-accent);
+    background: color-mix(in srgb, var(--brand-accent) 12%, transparent);
+  }
+  .page-list {
     display: grid;
     gap: 1rem;
-  }
-  .page-list a {
-    font-weight: 600;
+    margin-block: 1rem;
   }
   .page-list li {
     padding: 1.25rem;
     border: 1px solid color-mix(in srgb, var(--brand-muted) 30%, transparent);
     border-radius: var(--radius-lg);
   }
-  .content a:not(.button) {
+  .page-list a {
     color: var(--brand-primary);
-    text-decoration: underline;
+    font-weight: 600;
   }
-  .content > blockquote {
-    padding: 1rem 1.25rem;
-    border-left: 4px solid var(--brand-accent);
-    background: color-mix(in srgb, var(--brand-accent) 12%, transparent);
+
+  /* A picture cut to a shape (ratio, focus, phone props of <Picture>). */
+  .pic-crop {
+    width: 100%;
+    height: auto;
+    aspect-ratio: var(--pic-ratio, auto);
+    object-fit: cover;
+    object-position: var(--pic-focus, 50% 50%);
+  }
+  .pic-crop-phone {
+    @variant max-md {
+      aspect-ratio: var(--pic-ratio-phone, auto);
+      object-position: var(--pic-focus-phone, var(--pic-focus, 50% 50%));
+    }
   }
 }

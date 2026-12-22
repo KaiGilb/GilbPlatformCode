@@ -22,7 +22,7 @@ export function meta({ location }: { location: { pathname: string } }) {
 export default function PageRoute() {
   const { pathname } = useLocation()
   const page = findPage(pathname)
-  if (!page) return <div className="content"><h1>{missing.title}</h1></div>
+  if (!page) return <div className="content"><h1 className="prose-h1">{missing.title}</h1></div>
   return (
     <div className="content">
       <page.Content components={mdxComponents} />

@@ -9,13 +9,20 @@ let mailOk = true
 const fetchMock = vi.fn(async (url: string | URL | Request, _init?: RequestInit) =>
   String(url).includes('siteverify') ? new Response(JSON.stringify({ success: human })) : new Response('{}', { status: mailOk ? 200 : 500 }),
 )
+// The tests set what is required themselves; site.config.ts may say otherwise.
+const configured = { ...requiredFields }
 beforeEach(() => {
+  requiredFields.name = true
+  requiredFields.message = true
   human = true
   mailOk = true
   fetchMock.mockClear()
   vi.stubGlobal('fetch', fetchMock)
 })
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  Object.assign(requiredFields, configured)
+  vi.unstubAllGlobals()
+})
 
 const fields = { name: 'Ada', email: 'ada@site.test', message: 'Hello' }
 const jsonPost = (body: unknown) =>
@@ -50,13 +57,8 @@ describe('JSON', () => {
     expect(await answer({ name: 'a', message: 'b', turnstileToken: 't' })).toEqual([422, { error: 'Missing fields' }])
     requiredFields.name = false
     requiredFields.message = false
-    try {
-      expect(await answer({ email: 'a@site.test', turnstileToken: 't' })).toEqual([200, { ok: true }])
-      expect(sentMail().subject).toBe('Website contact form: a@site.test')
-    } finally {
-      requiredFields.name = true
-      requiredFields.message = true
-    }
+    expect(await answer({ email: 'a@site.test', turnstileToken: 't' })).toEqual([200, { ok: true }])
+    expect(sentMail().subject).toBe('Website contact form: a@site.test')
   })
   it('puts the company in the mail when filled', async () => {
     await answer({ ...fields, company: 'Ada & Co', turnstileToken: 't' })

@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
 import { Links, Meta, Outlet, Scripts, ScrollRestoration } from 'react-router'
+import tokens from '../design-tokens.json'
 import { locale } from '../site.config'
 import { Layout as SiteLayout } from './parts/Layout'
 import './styles/app.css'
@@ -15,7 +16,9 @@ export default function Root() {
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <link rel="icon" href="/logo.svg" type="image/svg+xml" />
+        {tokens.brand.identity.logo ? (
+          <link rel="icon" href={tokens.brand.identity.logo} type={tokens.brand.identity.logo.endsWith('.svg') ? 'image/svg+xml' : undefined} />
+        ) : null}
         <Meta />
         <Links />
       </head>

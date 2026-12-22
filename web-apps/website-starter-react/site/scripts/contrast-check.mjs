@@ -74,9 +74,23 @@ function buildPairs(color) {
   ]
 }
 
+/** The pairs from site.config.ts, with token names turned into this palette's colors. */
+export function extraPairs(color, extra = []) {
+  return extra.map(({ name, fg, bg, large }) => {
+    const hex = (value) => {
+      const found = String(value).startsWith('#') ? value : color[String(value).replace(/^brand-/, '')]
+      if (!/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(found ?? '')) {
+        throw new Error(`contrastPairs "${name}": "${value}" is not a hex color or a token name.`)
+      }
+      return found
+    }
+    return { name, fg: hex(fg), bg: hex(bg), kind: large ? 'large-or-ui' : 'body', usage: 'contrastPairs in site.config.ts' }
+  })
+}
+
 /** Check one palette; returns { rows, failures }. Exported for tests. */
-export function checkPalette(color) {
-  const pairs = buildPairs(color)
+export function checkPalette(color, extra = []) {
+  const pairs = [...buildPairs(color), ...extraPairs(color, extra)]
   const failures = []
   const rows = []
   for (const pair of pairs) {
@@ -92,7 +106,8 @@ export function checkPalette(color) {
   return { rows, failures, count: pairs.length }
 }
 
-function main() {
+async function main() {
+  const { contrastPairs = [] } = await import('../site.config.ts')
   let tokensRaw
   try {
     tokensRaw = JSON.parse(readFileSync(TOKENS_PATH, 'utf8'))
@@ -114,7 +129,7 @@ function main() {
 
   console.log('CONTRAST_GATE_01: WCAG contrast check (pairs derived from real usage):')
   for (const [scheme, palette] of schemes) {
-    const r = checkPalette(palette)
+    const r = checkPalette(palette, contrastPairs)
     total += r.count
     console.log(`  [${scheme}]`)
     for (const row of r.rows) console.log('  ' + row)

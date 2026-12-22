@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { useLocation } from 'react-router'
 import tokens from '../../design-tokens.json'
-import { menu } from '../../site.config'
+import { contact, menu } from '../../site.config'
 import { withSlash } from '../lib'
 import { A } from './A'
 
@@ -31,7 +31,7 @@ export function Layout({ children }: { children: ReactNode }) {
       <a className="skip-link" href="#main">Skip to content</a>
       <header className="border-b border-brand-muted/20">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-4">
-          <A href="/" className="flex items-center gap-2 font-semibold no-underline">
+          <A href="/" className="flex min-h-11 items-center gap-2 font-semibold no-underline">
             {brand.logo ? <img src={brand.logo} alt="" width={32} height={32} /> : null}
             <span>{brand.siteName}</span>
           </A>
@@ -49,6 +49,16 @@ export function Layout({ children }: { children: ReactNode }) {
       <main id="main" tabIndex={-1} className="flex-1">{children}</main>
       <footer className="mt-16 border-t border-brand-muted/20">
         <div className="mx-auto max-w-6xl px-4 py-8 text-sm text-brand-muted">
+          {contact.email || contact.phone ? (
+            <ul>
+              {contact.email ? (
+                <li><a className="inline-flex min-h-11 items-center" href={`mailto:${contact.email}`}>{contact.email}</a></li>
+              ) : null}
+              {contact.phone ? (
+                <li><a className="inline-flex min-h-11 items-center" href={`tel:${contact.phone.replace(/[^\d+]/g, '')}`}>{contact.phone}</a></li>
+              ) : null}
+            </ul>
+          ) : null}
           <p>&copy; {new Date().getFullYear()} {brand.siteName}.</p>
         </div>
       </footer>

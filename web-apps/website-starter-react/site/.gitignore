@@ -16,3 +16,7 @@ test/.tmp/
 .dev.vars
 .npmrc
 *credential*
+
+# screenshots and notes of the design work
+.kz-see*/
+tools/kz-see/node_modules/

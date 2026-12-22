@@ -1,25 +1,32 @@
-// The whole build on a copy of the site with one part of each level added (test/fixtures/).
+// The whole build on a copy of the site with its pages and pictures replaced by the ones of the tests
+// (test/fixtures/), so it does not depend on your content.
 import { execFileSync } from 'node:child_process'
-import { cpSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { appendFileSync, cpSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import sharp from 'sharp'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { scratch, SITE } from './helpers'
+import { scratch, SITE, writeFiles } from './helpers'
 
 let copy: string
 const read = (file: string) => readFileSync(join(copy, 'dist', file), 'utf8')
 const scripts = (html: string) => [...html.matchAll(/<script(?![^>]*ld\+json)[^>]*>/g)].map((m) => /src="([^"]*)"/.exec(m[0])?.[1] ?? 'inline')
 
-beforeAll(() => {
+beforeAll(async () => {
   copy = scratch('e2e')
   for (const entry of readdirSync(SITE)) {
-    if (!['node_modules', 'dist', 'build', 'test', '.react-router', '.env'].includes(entry)) cpSync(join(SITE, entry), join(copy, entry), { recursive: true })
+    if (!['node_modules', 'dist', 'build', 'test', 'tools', 'content', 'pictures', '.react-router', '.kz-see', '.env'].includes(entry)) cpSync(join(SITE, entry), join(copy, entry), { recursive: true })
   }
   cpSync(join(SITE, 'test/fixtures/enhance'), join(copy, 'app/enhance'), { recursive: true })
   cpSync(join(SITE, 'test/fixtures/islands'), join(copy, 'app/islands'), { recursive: true })
-  // Adding this one file is all it takes to make the page.
+  cpSync(join(SITE, 'test/fixtures/sections'), join(copy, 'app/sections'), { recursive: true })
+  // Adding these files is all it takes to make the pages.
   cpSync(join(SITE, 'test/fixtures/content'), join(copy, 'content'), { recursive: true })
+  const picture = (width: number, height: number) => sharp({ create: { width, height, channels: 3, background: '#336699' } }).jpeg().toBuffer()
+  writeFiles(copy, { 'pictures/fixture-wide.jpg': await picture(1600, 800), 'pictures/fixture-tall.jpg': await picture(600, 800) })
+  // The menu of this site points at pages the tests do not have.
+  appendFileSync(join(copy, 'site.config.ts'), "\nmenu.length = 0\nmenu.push({ label: 'Home', to: '/' })\n")
   // Vitest sets NODE_ENV=test; the build must be the production one.
-  const env = { ...process.env, NODE_ENV: 'production', SITE_URL: 'https://site.test', TURNSTILE_SITE_KEY: '' }
+  const env = { ...process.env, NODE_ENV: 'production', SITE_URL: 'https://example.com', TURNSTILE_SITE_KEY: '' }
   execFileSync('npm', ['run', 'build'], { cwd: copy, env, stdio: 'pipe' })
 }, 180_000)
 
@@ -31,8 +38,8 @@ describe('parts in a built site', () => {
     expect(demo).toHaveLength(2)
     expect(demo[0]).toMatch(/^\/assets\/parts\/enhance-toggle-[\w-]+\.js$/)
     expect(demo[1]).toMatch(/^\/assets\/parts\/island-counter-[\w-]+\.js$/)
-    expect(scripts(read('about/index.html'))).toEqual([])
-    expect(read('sitemap.xml')).toContain('https://site.test/parts-demo/')
+    expect(scripts(read('index.html'))).toEqual([])
+    expect(read('sitemap.xml')).toContain('https://example.com/parts-demo/')
   })
   it('has React in one shared file, apart from the small entry', () => {
     const files = readdirSync(join(copy, 'dist/assets/parts'))
@@ -41,6 +48,22 @@ describe('parts in a built site', () => {
   })
   it('has the finished island in the HTML', () => {
     expect(read('parts-demo/index.html')).toMatch(/data-island="counter"[^>]*><button[^>]*>count <!-- -->3<\/button>/)
+  })
+  it('styles Markdown by class and leaves a section of your own as written', () => {
+    const html = read('index.html')
+    expect(html).toContain('<h1 class="prose-h1">')
+    expect(html).toContain('<p class="prose-p">')
+    expect(html).toContain('class="prose-a"')
+    const section = /<section id="fixture-steps">[\s\S]*?<\/section>/.exec(html)![0]
+    expect(section).toContain('<h2>Fixture steps</h2>')
+    expect(section).not.toContain('prose-')
+  })
+  it('preloads the phone crop and the wide one apart', () => {
+    const preloads = read('index.html').match(/<link rel="preload" as="image"[^>]*>/g)!
+    expect(preloads).toHaveLength(2)
+    expect(preloads[0]).toContain('media="(max-width: 767.98px)"')
+    expect(preloads[0]).toContain('fixture-tall')
+    expect(preloads[1]).toContain('media="not all and (max-width: 767.98px)"')
   })
   it('comes alive: plain script at once, eager island at once, the other when near', () => {
     const out = JSON.parse(execFileSync(process.execPath, [join(SITE, 'test/fixtures/run-page.mjs'), join(copy, 'dist'), 'parts-demo/index.html'], { encoding: 'utf8' }))
