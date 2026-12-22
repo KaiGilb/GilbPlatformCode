@@ -28,6 +28,8 @@ function blogSeo(page: Page): Partial<SeoInput> {
   if (page.kind !== 'post') return { crumbs: page.route === home ? trail : [...trail, { name: page.meta.title!, path: page.route }] }
   return {
     crumbs: [...trail, { name: page.meta.title!, path: page.route }],
+    prev: page.older?.route,
+    next: page.newer?.route,
     article: {
       published: page.date,
       modified: page.updated ?? page.date,

@@ -52,12 +52,14 @@ export function PageCtaSection({ image, imageAlt = '', ctaTo = '/contact/', seco
   )
 }
 
-export function PageFeatureGrid({ features, ...props }: FeatureGridProps) {
+/** `priority` is set by the build on a grid that opens a page: its first row then loads at once. */
+export function PageFeatureGrid({ features, priority, ...props }: FeatureGridProps) {
   return (
     <FeatureGrid
       {...props}
-      features={features.map((feature) => {
-        const picture = own(feature.image, { alt: feature.imageAlt ?? '', ratio: '16/9', sizes: '(min-width: 768px) 24rem, 100vw' })
+      priority={priority}
+      features={features.map((feature, i) => {
+        const picture = own(feature.image, { alt: feature.imageAlt ?? '', ratio: '16/9', sizes: '(min-width: 768px) 24rem, 100vw', priority: priority && i === 0, eager: priority && i < (props.layout === 'rows' ? 1 : 3) })
         return picture ? { ...feature, image: undefined, picture } : feature
       })}
     />

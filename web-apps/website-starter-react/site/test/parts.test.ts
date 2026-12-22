@@ -25,7 +25,7 @@ beforeAll(async () => {
   writeFiles(copy, { 'pictures/fixture-wide.jpg': await picture(1600, 800), 'pictures/fixture-tall.jpg': await picture(600, 800) })
   // The menu of this site points at pages the tests do not have.
   const words = JSON.parse(readFileSync(join(copy, 'words/en.json'), 'utf8'))
-  writeFiles(copy, { 'words/en.json': JSON.stringify({ ...words, menu: [{ label: 'Home', to: '/' }] }) })
+  writeFiles(copy, { 'words/en.json': JSON.stringify({ ...words, menu: [{ label: 'Home', to: '/' }], menuCta: undefined }) })
   // Vitest sets NODE_ENV=test; the build must be the production one.
   const env = { ...process.env, NODE_ENV: 'production', SITE_URL: 'https://example.com', TURNSTILE_SITE_KEY: '' }
   execFileSync('npm', ['run', 'build'], { cwd: copy, env, stdio: 'pipe' })
@@ -35,11 +35,12 @@ afterAll(() => rmSync(copy, { recursive: true, force: true }))
 
 describe('parts in a built site', () => {
   it('sends scripts only to the page that holds the parts', () => {
-    const demo = scripts(read('parts-demo/index.html'))
+    // The header menu's script is on every page; a page with nothing else has only that.
+    expect(scripts(read('index.html'))).toEqual([expect.stringMatching(/enhance-section-menu-[\w-]+\.js$/)])
+    const demo = scripts(read('parts-demo/index.html')).filter((s) => !s.includes('section-menu'))
     expect(demo).toHaveLength(2)
     expect(demo[0]).toMatch(/^\/assets\/parts\/enhance-toggle-[\w-]+\.js$/)
     expect(demo[1]).toMatch(/^\/assets\/parts\/island-counter-[\w-]+\.js$/)
-    expect(scripts(read('index.html'))).toEqual([])
     expect(read('sitemap.xml')).toContain('https://example.com/parts-demo/')
   })
   it('has React in one shared file, apart from the small entry', () => {

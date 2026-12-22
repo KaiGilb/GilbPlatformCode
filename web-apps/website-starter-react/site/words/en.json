@@ -5,28 +5,50 @@
   "menu": [
     {
       "label": "Home",
-      "to": "/"
+      "to": "/",
+      "description": "Start here."
     },
     {
       "label": "Services",
-      "to": "/services/"
+      "to": "/services/",
+      "description": "What we can do for you."
     },
     {
       "label": "Blog",
-      "to": "/blog/"
+      "to": "/blog/",
+      "description": "Notes and news."
     },
     {
       "label": "About",
-      "to": "/about/"
+      "to": "/about/",
+      "description": "Who we are."
     },
     {
       "label": "Contact",
-      "to": "/contact/"
+      "to": "/contact/",
+      "description": "Write or call us."
     }
   ],
   "skip": "Skip to content",
-  "menuButton": "Menu",
-  "menuLabel": "Main",
+  "menuCta": {
+    "label": "Contact us",
+    "to": "/contact/"
+  },
+  "sectionMenu": {
+    "navLabel": "Site",
+    "goTo": "Go to",
+    "menu": "Menu",
+    "trigger": "{label}, open the menu",
+    "sections": "Sections",
+    "sectionsGroup": "Sections: Tab or the arrow keys move between them",
+    "inSection": "In {label}",
+    "previewHint": "Click a page to go to {label}",
+    "alsoUseful": "Also useful here",
+    "close": "Close",
+    "here": "You are here",
+    "coming": "Coming",
+    "hint": "Press Esc to close"
+  },
   "languages": "Language",
   "home": "Home",
   "copyright": "© {year} {siteName}.",
@@ -47,8 +69,6 @@
     "by": "By {author}",
     "updated": "Updated {date}",
     "tags": "Tags",
-    "previous": "Previous post",
-    "next": "Next post",
     "newer": "Newer posts",
     "older": "Older posts",
     "all": "All posts",
@@ -100,5 +120,40 @@
     "placeholder": "you@example.com",
     "subscribed": "Thank you. You are on the list.",
     "failed": "Something went wrong. Please try again."
+  },
+  "blocks": {
+    "choosePlan": "Choose a plan",
+    "range": "from {min} to {max}",
+    "steps": "Steps"
+  },
+  "waitlist": {
+    "labels": {
+      "submit": "Join the waiting list",
+      "sending": "Sending…",
+      "optional": "(optional)",
+      "sentHeading": "You're on the list.",
+      "sentBody": "We will write when there is room.",
+      "failed": "That did not go through. Your answers are kept; please try again.",
+      "invalidEmail": "Enter an email address like name@example.com.",
+      "required": "This one is needed.",
+      "tooLong": "This is longer than {max} characters."
+    },
+    "fields": [
+      {
+        "name": "name",
+        "kind": "text",
+        "label": "Name",
+        "maxLength": 80,
+        "autocomplete": "name"
+      },
+      {
+        "name": "email",
+        "kind": "email",
+        "label": "Email",
+        "required": true,
+        "maxLength": 254,
+        "autocomplete": "email"
+      }
+    ]
   }
 }

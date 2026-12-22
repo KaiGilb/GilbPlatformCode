@@ -178,3 +178,54 @@ export function readNext(post, all) {
   // Sorting keeps the newest first among equals.
   return all.filter((other) => other.route !== post.route).sort((a, b) => shared(b) - shared(a)).slice(0, 3)
 }
+
+/** How many posts the menu lists under the blog. */
+const NEWEST = 4
+
+const slashed = (to) => (to.endsWith('/') || /[?#.]/.test(to) ? to : `${to}/`)
+
+/**
+ * The header menu's data, from the list in words/<code>.json and the pages in content/.
+ * An item: { label, to, description?, pages?: [{ label, to, description? }], also?: [{ label, href, description?, newTab? }] }.
+ * Pages in content/ under an item's address are listed under it without being written again.
+ *
+ * @param {{ items: any[], cta?: { label: string, to?: string, href?: string }, lang: string, main: string, pages: any[], hasPosts: boolean }} input
+ */
+export function buildMenu({ items, cta, lang, main, pages, hasPosts }) {
+  const local = (to) => inLanguage(slashed(to), lang, main)
+  const places = []
+  const sections = []
+  for (const item of items) {
+    const key = slashed(item.to)
+    // A blog with no posts has no page, so no link to it either.
+    if (key === '/blog/' && !hasPosts) continue
+    const written = (item.pages ?? []).map((page) => ({ label: page.label, description: page.description, to: local(page.to) }))
+    const named = new Set([local(item.to), ...written.map((link) => link.to)])
+    // Under the blog: the newest posts.
+    const posts = key === '/blog/' ? pages.filter((p) => p.kind === 'post' && p.lang === lang && !p.meta.noindex && !named.has(p.route)).slice(0, NEWEST) : []
+    const found = key === '/'
+      ? []
+      : posts.length ? posts.map((p) => ({ label: p.meta.title, description: p.meta.description, to: p.route })) : pages
+          .filter((p) => p.kind === 'page' && p.lang === lang && p.key.startsWith(key) && !p.meta.noindex && !named.has(p.route))
+          .sort((a, b) => (a.meta.order ?? 1000) - (b.meta.order ?? 1000) || String(a.meta.title).localeCompare(String(b.meta.title), lang))
+          .map((p) => ({ label: p.meta.title, description: p.meta.description, to: p.route }))
+    const links = [...written, ...found].map((link) => ({ id: link.to, ...link }))
+    const also = (item.also ?? []).map((place) => {
+      const id = `place-${places.length + 1}`
+      places.push({ id, ...place })
+      return id
+    })
+    sections.push({ id: local(item.to), label: item.label, description: item.description, to: local(item.to), links: links.length ? links : undefined, also: also.length ? also : undefined })
+  }
+  return {
+    sections,
+    places: places.length ? places : undefined,
+    cta: cta?.label ? { label: cta.label, to: cta.to ? local(cta.to) : undefined, href: cta.href } : undefined,
+  }
+}
+
+/** The address the menu marks "You are here" for: none when the page is in no section. */
+export function menuPath(menu, path, home) {
+  const inside = menu.sections.some((s) => [s.to, ...(s.links ?? []).map((l) => l.to)].some((to) => to === path || (to !== home && path.startsWith(to) && to !== '/')))
+  return inside ? path : '/_/'
+}

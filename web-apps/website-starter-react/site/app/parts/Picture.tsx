@@ -13,6 +13,8 @@ export interface PictureProps {
   sizes?: string
   /** The one picture that is seen first on the page. */
   priority?: boolean
+  /** Loads at once, without going first: for the others in the first row of a page. */
+  eager?: boolean
   className?: string
   /** Shape it is cut to, width divided by height: 2.4 or "16/9". Empty: the picture's own. */
   ratio?: number | string
@@ -74,7 +76,7 @@ export function scaleSizes(sizes: string, factor: number): string {
 
 const factorFor = (p: PictureEntry, ratio: number | undefined) => (ratio ? Math.max(1, p.width / p.height / ratio) : 1)
 
-export function Picture({ src, alt, sizes: given, priority = false, className, ratio, focus, phone, zoom, caption, size, ...rest }: PictureProps) {
+export function Picture({ src, alt, sizes: given, priority = false, eager = false, className, ratio, focus, phone, zoom, caption, size, ...rest }: PictureProps) {
   const sizes = given ?? (size === 'wide' ? '(min-width: 1100px) 64rem, 100vw' : '100vw')
   if (typeof alt !== 'string') throw new Error(`The picture "${src}" has no alt text.`)
   const p = findPicture(src)
@@ -111,7 +113,7 @@ export function Picture({ src, alt, sizes: given, priority = false, className, r
         alt={alt}
         className={names || undefined}
         style={style}
-        loading={priority ? 'eager' : 'lazy'}
+        loading={priority || eager ? 'eager' : 'lazy'}
         decoding="async"
         fetchPriority={priority ? 'high' : undefined}
         // A picture that is left out says so, or the viewer would take it anyway.

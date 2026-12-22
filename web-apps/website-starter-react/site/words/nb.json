@@ -5,28 +5,50 @@
   "menu": [
     {
       "label": "Hjem",
-      "to": "/"
+      "to": "/",
+      "description": "Begynn her."
     },
     {
       "label": "Tjenester",
-      "to": "/services/"
+      "to": "/services/",
+      "description": "Det vi kan gjøre for deg."
     },
     {
       "label": "Blogg",
-      "to": "/blog/"
+      "to": "/blog/",
+      "description": "Notater og nytt."
     },
     {
       "label": "Om oss",
-      "to": "/about/"
+      "to": "/about/",
+      "description": "Hvem vi er."
     },
     {
       "label": "Kontakt",
-      "to": "/contact/"
+      "to": "/contact/",
+      "description": "Skriv eller ring."
     }
   ],
   "skip": "Hopp til innholdet",
-  "menuButton": "Meny",
-  "menuLabel": "Hovedmeny",
+  "menuCta": {
+    "label": "Kontakt oss",
+    "to": "/contact/"
+  },
+  "sectionMenu": {
+    "navLabel": "Nettsted",
+    "goTo": "Gå til",
+    "menu": "Meny",
+    "trigger": "{label}, åpne menyen",
+    "sections": "Deler",
+    "sectionsGroup": "Deler: bruk Tab eller piltastene",
+    "inSection": "I {label}",
+    "previewHint": "Klikk en side for å gå til {label}",
+    "alsoUseful": "Også nyttig her",
+    "close": "Lukk",
+    "here": "Du er her",
+    "coming": "Kommer",
+    "hint": "Trykk Esc for å lukke"
+  },
   "languages": "Språk",
   "home": "Hjem",
   "copyright": "© {year} {siteName}.",
@@ -47,8 +69,6 @@
     "by": "Av {author}",
     "updated": "Oppdatert {date}",
     "tags": "Stikkord",
-    "previous": "Forrige innlegg",
-    "next": "Neste innlegg",
     "newer": "Nyere innlegg",
     "older": "Eldre innlegg",
     "all": "Alle innlegg",
@@ -100,5 +120,40 @@
     "placeholder": "du@eksempel.no",
     "subscribed": "Takk. Du står på listen.",
     "failed": "Noe gikk galt. Prøv igjen."
+  },
+  "blocks": {
+    "choosePlan": "Velg et abonnement",
+    "range": "fra {min} til {max}",
+    "steps": "Steg"
+  },
+  "waitlist": {
+    "labels": {
+      "submit": "Sett meg på ventelisten",
+      "sending": "Sender…",
+      "optional": "(valgfritt)",
+      "sentHeading": "Du står på listen.",
+      "sentBody": "Vi skriver når det er plass.",
+      "failed": "Det gikk ikke. Svarene dine er beholdt, prøv igjen.",
+      "invalidEmail": "Skriv en e-postadresse som navn@example.com.",
+      "required": "Denne trengs.",
+      "tooLong": "Dette er lengre enn {max} tegn."
+    },
+    "fields": [
+      {
+        "name": "name",
+        "kind": "text",
+        "label": "Navn",
+        "maxLength": 80,
+        "autocomplete": "name"
+      },
+      {
+        "name": "email",
+        "kind": "email",
+        "label": "E-post",
+        "required": true,
+        "maxLength": 254,
+        "autocomplete": "email"
+      }
+    ]
   }
 }

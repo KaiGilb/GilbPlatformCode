@@ -23,7 +23,7 @@ script unless the page holds a part that needs one. Node 22.13 or newer.
 
 1. `design-tokens.json`: brand name, `siteName`, tagline, `siteUrl`, colors (`color`, `colorDark`), fonts.
 2. `public/logo.svg` (or set `logo` to `""` for a text name and delete the file). It is also the tab icon.
-3. `words/en.json`: the menu and the fixed words. `site.config.ts`: `locales`, `contact`.
+3. `words/en.json`: the menu (below) and the fixed words. `site.config.ts`: `locales`, `contact`.
 4. `content/`: your pages and posts. `pictures/`: your photos.
 5. `.env.example`: what to set in the host's settings.
 
@@ -31,7 +31,7 @@ script unless the page holds a part that needs one. Node 22.13 or newer.
 
 Delete `pictures/sample-*.jpg`, `content/about.md`, `content/services/` and `content/blog/`. Write your own
 `content/index.mdx` and `content/contact/index.mdx`. Take removed pages out of the menu in `words/`.
-Keep `content/404.md`, `content/contact/sent.md` and `failed.mdx` (change their words).
+Keep `content/404.md`, `content/contact/sent.md` and `failed.mdx`; change their words and links.
 
 ## Pages
 
@@ -51,25 +51,18 @@ Optional: `image` (a file name in `pictures/`, used when shared), `imageAlt`, `n
 
 ## Composing a page from sections
 
-`.md` is for text. `.mdx` can also use components. Put your own in `app/sections/`, any `.tsx`
-file, each exported by name. They are then usable in every `.mdx` file without an import.
-Layout and markup live in the section, the words in `content/`:
+`.md` is for text; `.mdx` can also use components. Your own go in `app/sections/*.tsx`, exported by
+name, usable in every `.mdx` without an import. Markup lives in the section, words in `content/`:
 
 ```tsx
 // app/sections/Steps.tsx
 export function Steps({ title, steps }: { title: string; steps: string[] }) {
-  return (
-    <section className="mx-auto max-w-6xl px-4 py-12">
-      <h2 className="text-3xl">{title}</h2>
-      <ol>{steps.map((s) => <li key={s}>{s}</li>)}</ol>
-    </section>
-  )
+  const items = steps.map((s) => <li key={s}>{s}</li>)
+  return <section className="mx-auto max-w-6xl px-4 py-12"><h2 className="text-3xl">{title}</h2><ol>{items}</ol></section>
 }
 ```
 
-```
-<Steps title="How it works" steps={['Call us', 'We visit', 'Done']} />
-```
+Use it as `<Steps title="How it works" steps={['Call us', 'We visit', 'Done']} />`.
 
 The starter styles only what Markdown itself makes (classes `prose-h2`, `prose-p`, ...). Your
 sections get no styles from it except heading font and weight. Style them with Tailwind utilities
@@ -81,7 +74,7 @@ color, underline); any class or section style of yours wins over that.
 
 ## Pictures
 
-Put jpg, png or webp files in `pictures/`. The build makes the smaller sizes.
+Put jpg, png or webp files in `pictures/`; the build makes the smaller sizes.
 
 ```
 <Picture src="boat.jpg" alt="A blue boat" sizes="(min-width: 768px) 34rem, 100vw" />
@@ -93,41 +86,79 @@ Put jpg, png or webp files in `pictures/`. The build makes the smaller sizes.
 - `ratio="16/9"` (or `2.4`) cuts it to a shape; `focus="50% 20%"` chooses what stays in view.
 - `phone={{ src: 'boat-tall.jpg', ratio: '4/5', focus: 'center' }}` another picture or shape below
   the `md` width; each key is optional.
-- With a `ratio`, do not also set a height in `className`.
+- With a `ratio`, set no height in `className`.
 
 ## Fonts
 
-`font.sans` (body), `font.serif` and the optional `font.heading` are CSS font lists. To host your
-own, put the files in `public/fonts/` (keep their license file) and list them:
+`font.sans` (body), `font.serif` and `font.heading` (optional) are CSS font lists. To host your own,
+put the files in `public/fonts/` with their license and list them:
 
 ```json
 "heading": "'My Display', sans-serif",
 "files": [{ "family": "My Display", "src": "/fonts/my-display.woff2", "weight": 800 }]
 ```
 
-`style` and `unicodeRange` are optional; a variable font has `"weight": "100 900"`. The build writes
+`style`, `unicodeRange` optional; a variable font has `"weight": "100 900"`. The build writes
 the `@font-face` rules, a stand-in of the same size so text does not jump, and preloads the body
 and heading files. `headingWeight` overrides the weight of headings (otherwise 700 or the file's).
 
-## Parts and their options
+## Parts
 
-Ready to use in `.mdx`. Full options: `node_modules/@kaigilb/<package>/README.md`.
+All are installed. Full options: `node_modules/@kaigilb/gilbwebsitecode-react-<name>/README.md`
+(the name in small letters with hyphens). Those marked "code" are imported in your own `.tsx`; the
+rest work in `.mdx` by name. Script is what a page with the part adds, compressed.
 
-| Part | Options |
-| --- | --- |
-| `Hero` | `title`, `subtitle`, `eyebrow`, `ctaLabel`, `ctaTo`, `secondaryLabel`, `secondaryTo`, `picture={<Picture priority ... />}`, `layout` (`split`, `stacked`, `cover`), `size` (`md`, `lg`, `xl`), `align`, children |
-| `Pricing` | `heading`, `plans=[{ name, price, period, note, features, ctaLabel, ctaTo, featured }]`, `align`, `headingLevel`, `layout` (`grid`, `rows`), `columns="auto"`, `size`, `featuredLabel` |
-| `ContactForm` | `labels` (every word), `turnstileSiteKey`, `size`, `fullWidth`; fields are set in `site.config.ts` |
-| `PageList` | `under="/shop/"` |
-| `OtherWays` | the email and phone of `site.config.ts`, nothing when both are empty |
-| `Island` | `name`, `props`, `eager` |
+| Part | For | Script |
+| --- | --- | --- |
+| `Hero` | headline, line, picture and buttons at the top of a page | none |
+| `SectionHeading` | pill, two-line headline and paragraph | none |
+| `TitledSection` | a band with a heading and your own content | none |
+| `FeatureGrid` | tiles, one per point | none |
+| `ComparisonList` | typical against ours, row by row | none |
+| `ScoreScaleCard` | big figures on a scale | none |
+| `Pricing` | plans side by side | none |
+| `PlanPicker` | plans chosen as radio buttons, inside a form | none |
+| `Faq` | questions that open | none |
+| `Testimonial`, `Testimonials` | a quote, or a list of quotes, by named people | none |
+| `CtaSection` | a band with one next step | none |
+| `AppStoreButton` | link to an app store; nothing without `href` | none |
+| `BlogPostCard` | one post as a card | none |
+| `ImageGallery` | pictures in a grid, opening full screen | with lightbox |
+| `ImageLightbox` | (built in) full-screen pictures | 1.3 KB, 8 KB on opening |
+| `DeviceFrame` | browser or phone around a screenshot | none |
+| `DoubleBezel` | a two-layer mount for a picture | none |
+| `GrainOverlay` | faint film grain over the page | none |
+| `ParallaxLayer` | content that drifts on scroll | none |
+| `Reveal` | fades in on scroll (package `scroll-frame`) | none |
+| `ScrubText` | lines that brighten on scroll | none |
+| `StickyCardDeck` | cards that stack on scroll | none |
+| `ShimmerHeadline` | a headline with a passing highlight | 0.5 KB |
+| `ContactForm` | the contact form | 0.9 KB |
+| `NewsletterSignup` | email signup; needs a service at `actionUrl` | 0.8 KB |
+| `WaitlistForm` | waiting list; you supply `/api/waitlist` | 2.3 KB |
+| `ShareButtons` | share links and copy link | 1.3 KB |
+| `SiteFooter` | footer with links and contact details | none |
+| `SectionMenu` | code: the header menu (built in) | 2 KB, every page |
+| `LanguageSwitcher` | code: header choice when three or more languages (built in) | 0.6 KB |
+| `SiteLogo` | code: logo and name as a link | none |
+| `MegaMenu` | code: a large menu of link groups | 0.8 KB |
+| `HideOnScrollHeader` | code: a header that hides on scroll down | 1.2 KB |
 
-More, each with its own README: `Faq`, `FeatureGrid`, `ImageGallery`, `Testimonial`, `Testimonials`,
-`CtaSection`, `SectionHeading`, `Reveal`, `BlogPostCard`, `SiteFooter`, `ShareButtons`,
-`NewsletterSignup` (needs a server or mail service at `actionUrl`). Picture props take a file in `pictures/`.
+Options most used: `Hero` takes `title`, `subtitle`, `eyebrow`, `ctaLabel`, `ctaTo`, `secondaryLabel`,
+`secondaryTo`, `picture={<Picture priority ... />}`, `layout` (`split`, `stacked`, `cover`), `size`.
+`Pricing` takes `plans=[{ name, price, period, note, features, ctaLabel, ctaTo, featured }]`.
+`ContactForm` fields are set in `site.config.ts`. The starter adds `PageList under="/shop/"`,
+`OtherWays` (the email and phone of `site.config.ts`) and `Island`. Picture props take a file in
+`pictures/`. A `cover` Hero is cropped hard on a phone: give its `Picture`
+`sizes="(max-width: 767px) 250vw, 100vw"`, or a tall `phone={{ src }}`.
 
-A `cover` Hero fills the section with the picture behind the text. A phone crops a wide picture
-hard, so give the `Picture` `sizes="(max-width: 767px) 250vw, 100vw"`, or a tall `phone={{ src }}`.
+## Header menu
+
+`menu` in `words/<code>.json` is a list of `{ "label", "to" }`. That is enough: pages in `content/`
+under a section (`/services/x/`) are listed under it by themselves, in `order`, and Blog shows the
+newest posts (and is left out with no posts). An item may also have `description`, `pages`
+(`[{ label, to, description }]`) and `also` (places elsewhere: `[{ label, href, description, newTab }]`).
+`menuCta` (`{ label, to }`) is the button in the menu.
 
 ## Blog
 
@@ -147,11 +178,10 @@ draft: true                # optional: seen in `npm run dev` only
 ---
 ```
 
-The title is the page's heading, so write no `#` heading in the text. The build makes `/blog/`
+Write no `#` heading in a post: the title is the heading. The build makes `/blog/`
 (newest first, 12 to a page), each post, `/blog/tag/<tag>/` and the feed `/blog/rss.xml`. With no
 posts there are none of these and no menu link to them. A missing or wrong date stops the build.
 `content/blog/index.md` is optional: the list's `title`, `description` and opening words.
-
 Pictures in a post (`boat.jpg` is a file in `pictures/`; the words in quotation marks are the caption):
 
 ```
@@ -163,18 +193,15 @@ Pictures in a post (`boat.jpg` is a file in `pictures/`; the words in quotation 
 ```
 
 In `.mdx` also `<Picture size="wide" caption="..." />`, `<Row>` around pictures, `<Pullquote by="Kim">`.
-
-Every picture in a post opens full screen, the cover and galleries too. Not a linked one or one
-with `alt=""`. Leave one out with `#no-zoom` or `zoom={false}`; on other pages turn one on with
-`#zoom` or `zoom`. `lightbox = false` in `site.config.ts` turns it off. There too, under `blog`:
-`author` box, `share` buttons and `newsletter` box (both off).
+Every picture in a post opens full screen, the cover and galleries too, unless linked or `alt=""`.
+Leave one out with `#no-zoom` or `zoom={false}`; on other pages turn one on with `#zoom` or `zoom`.
+In `site.config.ts`: `lightbox = false` turns it off; `blog` sets the author box, share and newsletter.
 
 ## Share cards
 
-The build draws a 1200 by 630 card for the site and for each page and post that has no `image`,
-from your colors, heading font (if you host it), logo, name and the page's title. Nothing to do.
-To use your own: `image:` on a page, or `shareCard.path` in `site.config.ts` for the whole site
-(a file in `public/`, 1200 by 630, 8-bit).
+The build draws one (1200 by 630) for the site and each page without an `image`, from your colors,
+hosted heading font, logo, name and title. Your own: `image:` on a page, or `shareCard.path` in
+`site.config.ts` for the site (a file in `public/`, 8-bit).
 
 ## Languages
 
@@ -184,23 +211,22 @@ To use your own: `image:` on a page, or `shareCard.path` in `site.config.ts` for
 2. Put pages in `content/nb/`, same file paths as the main language: that pairs them as
    translations (`content/about.md` and `content/nb/about.md`). `content/nb/index.mdx` is needed.
    Posts are in `content/nb/blog/`.
-3. Menu and fixed words are in `words/nb.json` (menu addresses without `/nb`). For another
-   language, copy `words/en.json` to `words/<code>.json`.
+3. Menu and words: `words/nb.json` (menu addresses without `/nb`); another language: copy `en.json`.
 
-In your own text write the full address (`/nb/contact/`). The header then has a link to the same
-page in the other language, or to its home page when there is no translation. Also add
+In your own text write the full address (`/nb/contact/`). The header links to the same page in the
+other language, or to its home page when there is no translation. Also add
 `content/nb/contact/sent.md` and `failed.mdx` for the contact form.
 
 ## Alive parts: use the lowest level that works
 
-1. **No script.** A link, a `<details>` for open and close, CSS for hover, a plain form. Most parts.
+1. **No script.** A link, `<details>`, CSS for hover, a plain form. Most parts.
 2. **A small plain script**, when a little behaviour is needed: give the element `data-enhance="name"`
    and write `app/enhance/name.ts`. It runs after the page is loaded. At most 3 KB compressed for a
    part of yours (the starter's have their own limits), 12 KB for a page. What it fetches later with
    `import()` may be 20 KB.
-3. **React in the browser (island)**, only for real state (a calculator, a filter): default export
-   in `app/islands/name.tsx`, then `<Island name="name" props={{ start: 3 }} />`. The page holds the
-   finished HTML; React loads near the view (`eager`: at once). Props are plain data. At most 130 KB.
+3. **React in the browser (island)**, only for real state (a calculator, a filter): default export in
+   `app/islands/name.tsx`, `<Island name="name" props={{ start: 3 }} />`. The page holds the finished
+   HTML; React loads near the view (`eager`: at once). Props are plain data. At most 130 KB.
 
 ## The gates: what the build refuses, and the fix
 
@@ -237,14 +263,13 @@ With Turnstile on, a visitor with scripts off cannot send, so fill in `contact.e
 
 ## Generated pictures
 
-Only if the person wants them; their own photos come first. Run
-`node tools/pictures/make-pictures.mjs plan.json`, with `--dry-run` first (no network, no cost). It
-uses the person's own key in `PICTURES_API_KEY`, never a key found on the machine. The plan is
-`{ "business", "style", "pictures": [ { "id", "shows", "aspect", "alt" } ] }`, at most 12. It saves
-`pictures/<id>.webp`, lists them as AI-made in `pictures/pictures-made.json` and never overwrites the
-person's files. Tell the person which pictures are generated.
+Only if the person wants them; their own photos come first. Run `node tools/pictures/make-pictures.mjs
+plan.json`, with `--dry-run` first (no network, no cost). It uses the person's own key in
+`PICTURES_API_KEY`, never a key found on the machine. The plan is `{ "business", "style", "pictures":
+[ { "id", "shows", "aspect", "alt" } ] }`, at most 12. It saves `pictures/<id>.webp`, lists them as
+AI-made in `pictures/pictures-made.json` and never overwrites the person's files. Say which are generated.
 
 ## Good to know about dev
 
 A new file in `content/` is drawn in the browser until you restart `npm run dev`. Dev has no
-`/api/contact`, so sending there shows the failed line.
+`/api/contact`: sending there shows the failed line.

@@ -167,11 +167,7 @@ export function PostView({ post }: { post: Post }) {
         {settings.share ? <PageShare /> : null}
         <Author />
         {settings.newsletter ? <PageNewsletterSignup actionUrl={settings.newsletterUrl} /> : null}
-        <nav className="post-nav" aria-label={blog.pages}>
-          {post.older ? <p><span className="post-meta">{blog.previous}</span><A className="more" rel="prev" href={post.older.route}>{post.older.meta.title}</A></p> : null}
-          {post.newer ? <p><span className="post-meta">{blog.next}</span><A className="more" rel="next" href={post.newer.route}>{post.newer.meta.title}</A></p> : null}
-          <p><A className="more" href={blogHome(post.lang)}>{blog.all}</A></p>
-        </nav>
+        <p className="post-all"><A className="more" href={blogHome(post.lang)}>{blog.all}</A></p>
       </div>
       {next.length ? (
         <aside className="read-next" aria-label={blog.readNext}>

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { readPictureAddress } from '../app/parts/markdown'
 import { finishPage } from '../scripts/finish.mjs'
 import { rehypePictures } from '../scripts/lib/markdown.mjs'
-import { readNext } from '../scripts/lib/model.mjs'
+import { buildMenu, menuPath, readNext } from '../scripts/lib/model.mjs'
 import { blockSheets, classesOf, sheetsFor } from '../scripts/lib/part-styles.mjs'
 
 const sheet = (name: string, css: string) => ({ id: name, name, css, classes: classesOf(css) })
@@ -64,5 +64,39 @@ describe('read next', () => {
     const all = [post('/e/'), post('/d/', 'a'), post('/c/', 'b'), post('/b/', 'a', 'b'), post('/a/', 'a', 'b')]
     expect(readNext(all[4]!, all).map((p) => p.route)).toEqual(['/b/', '/d/', '/c/'])
     expect(readNext(all[0]!, [all[0]!])).toEqual([])
+  })
+})
+
+describe('the header menu', () => {
+  const page = (route: string, title: string, more: Record<string, unknown> = {}) => ({ kind: 'page', lang: 'en', route, key: route, meta: { title, ...more } })
+  const pages = [page('/services/b/', 'Beta'), page('/services/a/', 'Alpha'), page('/services/first/', 'Zulu', { order: 1 }), page('/services/hidden/', 'No', { noindex: true }), page('/about/', 'About')]
+  const build = (items: any[], more: Record<string, unknown> = {}) => buildMenu({ items, lang: 'en', main: 'en', pages, hasPosts: false, ...more })
+
+  it('takes a plain list and lists the pages under each section once', () => {
+    const menu = build([{ label: 'Home', to: '/' }, { label: 'Services', to: '/services', pages: [{ label: 'Our beta', to: '/services/b/' }] }, { label: 'Blog', to: '/blog/' }])
+    expect(menu.sections.map((s: any) => s.to)).toEqual(['/', '/services/'])
+    expect(menu.sections[0].links).toBeUndefined()
+    expect(menu.sections[1].links.map((l: any) => l.label)).toEqual(['Our beta', 'Zulu', 'Alpha'])
+  })
+
+  it('lists the newest posts under the blog', () => {
+    const posts = [1, 2, 3, 4, 5, 6].map((n) => ({ kind: 'post', lang: 'en', route: `/blog/p${n}/`, key: `/blog/p${n}/`, meta: { title: `Post ${n}` } }))
+    const menu = buildMenu({ items: [{ label: 'Blog', to: '/blog/' }], lang: 'en', main: 'en', pages: posts, hasPosts: true })
+    expect(menu.sections[0].links.map((l: any) => l.label)).toEqual(['Post 1', 'Post 2', 'Post 3', 'Post 4'])
+  })
+
+  it('takes places elsewhere and a call to action', () => {
+    const menu = build([{ label: 'Home', to: '/', also: [{ label: 'Shop', href: 'https://shop.example.com' }] }], { cta: { label: 'Call', to: '/contact' } })
+    expect(menu.sections[0].also).toEqual(['place-1'])
+    expect(menu.places[0]).toMatchObject({ id: 'place-1', label: 'Shop' })
+    expect(menu.cta.to).toBe('/contact/')
+  })
+
+  it('marks no section for a page outside all of them, also in a second language', () => {
+    const menu = buildMenu({ items: [{ label: 'Hjem', to: '/' }, { label: 'Blogg', to: '/blog/' }], lang: 'nb', main: 'en', pages: [], hasPosts: true })
+    expect(menuPath(menu, '/nb/', '/nb/')).toBe('/nb/')
+    expect(menuPath(menu, '/nb/blog/page/2/', '/nb/')).toBe('/nb/blog/page/2/')
+    expect(menuPath(menu, '/nb/about/', '/nb/')).toBe('/_/')
+    expect(menuPath(menu, '/404/', '/nb/')).toBe('/_/')
   })
 })

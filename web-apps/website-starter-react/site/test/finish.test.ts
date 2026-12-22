@@ -20,7 +20,7 @@ describe('finishing step', () => {
   })
   it('keeps only the data block and the needed part script', () => {
     expect(out.match(/<script/g)).toHaveLength(2)
-    expect(out).toContain('<script type="module" src="/assets/parts/x.js"></script>')
+    expect(out).toContain('<script type="module" fetchpriority="low" src="/assets/parts/x.js"></script>')
     expect(out).not.toMatch(/modulepreload|__reactRouter|logo\.svg/)
   })
   it('adds the Turnstile script only where its widget is', () => {

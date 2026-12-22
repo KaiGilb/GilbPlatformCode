@@ -34,6 +34,32 @@ export function rehypePictures() {
   }
 }
 
+/**
+ * A FeatureGrid that opens a page gets `priority`, so its first pictures are not loaded late. Only a
+ * heading of the SectionHeading kind, Reveal around it, and plain text may stand before it.
+ */
+export function rehypeFirstGrid() {
+  const hasPicture = (node) => (node.type === 'element' && node.tagName === 'img') || node.name === 'Picture' || Boolean(node.children?.some(hasPicture))
+  // True once the search is over.
+  const search = (node) => {
+    for (const child of node.children ?? []) {
+      if (child.type !== 'mdxJsxFlowElement') {
+        if (hasPicture(child)) return true
+      } else if (child.name === 'FeatureGrid') {
+        if (!child.attributes.some((a) => a.name === 'priority')) child.attributes.push({ type: 'mdxJsxAttribute', name: 'priority', value: null })
+        return true
+      } else if (child.name === 'Reveal') {
+        if (search(child)) return true
+      } else if (child.name !== 'SectionHeading') return true
+    }
+    return false
+  }
+  return (tree, file) => {
+    // A post opens with its own header and cover.
+    if (!/[\\/]content[\\/](?:[a-z-]+[\\/])?blog[\\/]/.test(file?.path ?? '')) search(tree)
+  }
+}
+
 /** Words of a page's text, at 200 a minute: `export const readingMinutes`. */
 export function remarkReadingTime() {
   return (tree) => {

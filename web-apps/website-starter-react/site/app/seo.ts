@@ -27,6 +27,9 @@ export interface SeoInput {
   article?: { published: string; modified: string; author?: string; tags: string[] }
   /** The trail after the home page. Made from the address when left out. */
   crumbs?: { name: string; path: string }[]
+  /** A post's neighbours: the older and the newer one. */
+  prev?: string
+  next?: string
   /** Replaces the default structured data. */
   jsonLd?: object | object[]
 }
@@ -118,6 +121,8 @@ export function seo(input: SeoInput): MetaDescriptor[] {
     { name: 'description', content: input.description },
     ...(input.noindex ? [{ name: 'robots', content: 'noindex' }] : []),
     { tagName: 'link', rel: 'canonical', href: url },
+    ...(input.prev ? [{ tagName: 'link', rel: 'prev', href: absolute(input.prev) }] : []),
+    ...(input.next ? [{ tagName: 'link', rel: 'next', href: absolute(input.next) }] : []),
     ...alternates.map((a) => ({ tagName: 'link', rel: 'alternate', hrefLang: a.lang, href: absolute(a.route) })),
     ...(unmarked ? [{ tagName: 'link', rel: 'alternate', hrefLang: 'x-default', href: absolute(unmarked.route) }] : []),
     ...(site.posts[lang]?.length

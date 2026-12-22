@@ -142,7 +142,7 @@ export function finishPage(html, { readAsset, parts, sheets = [], fonts = [], fo
     const names = new Set(root.querySelectorAll(`[${attr}]`).map((el) => el.getAttribute(attr)))
     for (const name of [...names].sort()) {
       // A part without a script is left for the gates to report.
-      if (parts[kind][name]) scripts.push(`<script type="module" src="${parts[kind][name].src}"></script>`)
+      if (parts[kind][name]) scripts.push(`<script type="module" fetchpriority="low" src="${parts[kind][name].src}"></script>`)
     }
   }
   if (root.querySelector('.cf-turnstile[data-sitekey]')) scripts.push(`<script src="${TURNSTILE}" async defer></script>`)
@@ -155,6 +155,18 @@ export function isNoindex(html) {
 }
 
 export const addressOf = (file) => (file === 'index.html' ? '/' : `/${file.replace(/index\.html$/, '')}`)
+
+/** The scripts of parts no page holds are not published. */
+function dropUnusedScripts(out, parts, pages) {
+  const used = new Set()
+  for (const part of [...Object.values(parts.enhance), ...Object.values(parts.island)]) {
+    if (!pages.some((html) => html.includes(`src="${part.src}"`))) continue
+    for (const file of [part.src, ...part.files, ...(part.lazy ?? [])]) used.add(file)
+  }
+  const folder = join(out, 'assets/parts')
+  if (!existsSync(folder)) return
+  for (const name of readdirSync(folder)) if (!used.has(`/assets/parts/${name}`)) rmSync(join(folder, name))
+}
 
 /** One feed beside each blog list page that has posts. */
 function writeFeeds(out, heads, siteUrl) {
@@ -210,6 +222,8 @@ export function finish({ root = process.cwd() } = {}) {
     heads.set(file, readHead(page))
     if (file !== '404.html' && !isNoindex(page)) indexable.push(addressOf(relative(out, join(out, file))))
   }
+
+  dropUnusedScripts(out, parts, [...heads.keys()].map((file) => readFileSync(join(out, file), 'utf8')))
 
   const urls = indexable.map((a) => {
     const head = heads.get(`${a.slice(1)}index.html`)

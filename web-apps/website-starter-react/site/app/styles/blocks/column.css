@@ -1,0 +1,21 @@
+/* A block that a content file places directly on a page sits on the page's columns, not against the
+   window's edge. Blocks with a container or a full-width band of their own are not listed. Each rule
+   begins with the block's class, so a page only gets this sheet when it holds that block. */
+.gw-heading:where(.content > *, .gw-reveal > *),
+.gw-share:where(.content > *, .gw-reveal > *),
+.gw-shimmer:where(.content > *, .gw-reveal > *),
+.gw-scrub:where(.content > *, .gw-reveal > *),
+.gw-parallax:where(.content > *, .gw-reveal > *),
+.gw-bezel:where(.content > *, .gw-reveal > *),
+.gw-device:where(.content > *, .gw-reveal > *),
+.gw-post:where(.content > *, .gw-reveal > *) { width: min(44rem, 100% - 2rem); margin: 1.5rem auto; }
+/* A line of words given straight to <Reveal>. With blocks inside, each of those keeps its own width. */
+.gw-reveal:where(.content > *):not(:has(> :is(section, div, figure, p, h1, h2, h3, h4, ul, ol))) { width: min(44rem, 100% - 2rem); margin: 1.5rem auto; }
+/* Side by side boxes take the wide column, the width of the header. */
+.gw-compare:where(.content > *, .gw-reveal > *),
+.gw-plan:where(.content > *, .gw-reveal > *),
+.gw-score:where(.content > *, .gw-reveal > *),
+.gw-deck:where(.content > *, .gw-reveal > *) { width: min(70rem, 100% - 2rem); margin: 1.5rem auto; }
+.gw-wait:where(.content > *, .gw-reveal > *) { width: min(32rem, 100% - 2rem); margin: 1.5rem auto; }
+/* Text written inside <Reveal> keeps to the reading column like the text around it. */
+.gw-reveal > :where(.prose-h1, .prose-h2, .prose-h3, .prose-h4, .prose-p, .prose-ul, .prose-ol, .prose-blockquote, .prose-pre, .table-scroll, .prose-hr) { width: min(44rem, 100% - 2rem); margin-inline: auto; }

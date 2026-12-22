@@ -13,6 +13,7 @@ import { Gallery, PageBlogPostCard, PageCtaSection, PageFeatureGrid, PageNewslet
 import { Island } from './Island'
 import { OtherWays } from './OtherWays'
 import { MarkdownPicture } from './markdown'
+import { moreComponents } from './more'
 import { PageList } from './PageList'
 import { Picture } from './Picture'
 import { proseElements } from './prose'
@@ -50,6 +51,7 @@ function PageContactForm({ labels, ...props }: ContactFormProps) {
 
 const builtIn = {
   ...proseElements,
+  ...moreComponents,
   A,
   Picture,
   Island,

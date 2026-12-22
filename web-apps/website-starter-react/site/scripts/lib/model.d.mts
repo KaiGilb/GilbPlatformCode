@@ -13,3 +13,12 @@ export function buildSite(input: {
   drafts?: boolean
 }): any
 export function readNext<T extends { route: string; tags: { slug: string }[] }>(post: T, all: T[]): T[]
+export function buildMenu(input: {
+  items: any[]
+  cta?: { label: string; to?: string; href?: string }
+  lang: string
+  main: string
+  pages: any[]
+  hasPosts: boolean
+}): any
+export function menuPath(menu: any, path: string, home: string): string

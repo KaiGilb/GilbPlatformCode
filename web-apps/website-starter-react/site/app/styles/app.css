@@ -19,6 +19,8 @@
   html {
     font-family: var(--brand-font-body);
     font-size: 100%;
+    /* The header stays at the top: a heading reached by a link stops below it. */
+    scroll-padding-top: 5rem;
   }
   body {
     background: var(--brand-bg);
@@ -52,55 +54,6 @@
     z-index: 20;
     padding: 0.5rem 1rem;
     background: var(--brand-bg);
-  }
-
-  /* Menu: plain links on wide screens, a native details element on narrow ones. */
-  .menu-wide ul {
-    display: flex;
-    gap: 1.5rem;
-  }
-  .menu-wide a,
-  .menu-narrow a {
-    display: inline-block;
-    min-height: 2.75rem;
-    padding: 0.6rem 0;
-    text-decoration: none;
-  }
-  .menu-wide a[aria-current],
-  .menu-narrow a[aria-current] {
-    color: var(--brand-primary);
-    text-decoration: underline;
-  }
-  .menu-narrow {
-    position: relative;
-  }
-  .menu-narrow summary {
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    min-height: 2.75rem;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--brand-muted);
-    border-radius: var(--radius-md);
-    list-style: none;
-  }
-  .menu-narrow summary::-webkit-details-marker {
-    display: none;
-  }
-  .menu-narrow nav {
-    position: absolute;
-    right: 0;
-    top: calc(100% + 0.5rem);
-    z-index: 10;
-    min-width: 12rem;
-    padding: 0.5rem 1rem;
-    background: var(--brand-bg);
-    border: 1px solid color-mix(in srgb, var(--brand-muted) 30%, transparent);
-    border-radius: var(--radius-md);
-    box-shadow: var(--shadow-lg);
-  }
-  .menu-narrow a {
-    display: block;
   }
 
   .lang-switch {
@@ -212,4 +165,37 @@
       object-position: var(--pic-focus-phone, var(--pic-focus, 50% 50%));
     }
   }
+}
+
+/* The header: it stays at the top, at one height, which the menu's panel opens below. The menu part's
+   own rules stand outside any layer, so these do too. */
+.site-header { position: sticky; top: 0; z-index: 40; background: var(--brand-bg); border-bottom: 1px solid color-mix(in srgb, var(--brand-muted) 20%, transparent); --section-menu-top: 4.25rem; }
+.site-header-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; height: calc(4.25rem - 1px); }
+.site-name { display: flex; min-width: 0; min-height: 2.75rem; align-items: center; gap: 0.5rem; font-weight: 600; line-height: 1.2; }
+.site-name img { flex: none; }
+.site-name span { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
+.site-controls { display: flex; flex: none; align-items: center; gap: 0.75rem; }
+/* A small site has no pages under its sections: a short list under the button, not a sheet. */
+.site-header .gw-menu-panel.gw-menu-single:not(:has(.gw-menu-places)) { left: auto; bottom: auto; width: min(22rem, 100vw - 20px); max-height: calc(100vh - 6rem); }
+.site-header .gw-menu-panel.gw-menu-single:not(:has(.gw-menu-places)) .gw-menu-body { grid-template-columns: minmax(0, 1fr); padding-inline: 1rem; }
+.site-header .gw-menu-panel.gw-menu-single:not(:has(.gw-menu-places)) .gw-menu-sections { border: 0; padding: 0; grid-row: auto; }
+.site-header .gw-menu-panel.gw-menu-single:not(:has(.gw-menu-places)) .gw-menu-section-label { font-size: 1.125rem; }
+.site-header .gw-menu-panel.gw-menu-single:not(:has(.gw-menu-places)) :is(.gw-menu-foot-hint, .gw-menu-heading) { display: none; }
+@media (max-width: 420px) {
+  .site-controls { gap: 0.375rem; }
+  .site-header .gw-menu-trigger-label { max-width: 5.5rem; }
+  .site-name { font-size: 0.875rem; }
+  .site-name span { -webkit-line-clamp: 3; }
+  .site-header-row { gap: 0.5rem; padding-inline: 0.75rem; }
+}
+/* On a wide screen the panel is as tall as what it holds and lines up with the page, not the window. */
+@media (min-width: 840px) {
+  .site-header .gw-menu-panel:not(.gw-menu-single) { left: max(1.5rem, 50vw - 35rem); right: max(1.5rem, 50vw - 35rem); bottom: auto; max-height: calc(100vh - 6rem); }
+  .site-header .gw-menu-panel:not(.gw-menu-single):not(:has(.gw-menu-places)) .gw-menu-body { grid-template-columns: minmax(280px, 1fr) minmax(0, 2fr); }
+  .site-header .gw-menu-panel:not(:has(.gw-menu-places)) .gw-menu-options { grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; column-gap: 1rem; }
+}
+/* A section with no pages says its line once on a phone, and larger beside the sections elsewhere. */
+.site-header .gw-menu-only-desc { max-width: 28rem; font-size: 1.125rem; line-height: 1.5; }
+@media (max-width: 599.98px) {
+  .site-header .gw-menu-group:has(.gw-menu-only-desc) { display: none; }
 }
