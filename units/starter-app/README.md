@@ -158,7 +158,7 @@ New code, written for this repository on 2026-11-21 so that a new project's firs
 ## Changes in 0.1.3
 
 - A sign-in kept by fake mode is never found by a live build. New optional setting `signInStore`: the name of the browser database that keeps the page's sign-in. Left out, the page uses the live one, which people signed in today already use. The app's `src/fake.tsx` sets it (`fakeSignInStore(FAKE_ORIGIN)` of `fake-platform` 0.1.4) and resets only that database. Before, fake mode and a live build on the same address shared one database, and the live build sent the fake's token to the live platform: "Your vault could not be opened. Untrusted token issuer: https://fake.test is not in the trusted-issuer allow-list".
-- A saved sign-in the platform refuses as from an untrusted issuer is removed, and the sign-in screen shows with one line: "Your saved sign-in was from a test and was removed. Sign in again." (`signin` 0.2.15). It shows in the same place as the sign-out notice.
+- A restored sign-in from a test issuer (a `.test` address) that the platform refuses with 401 is removed, and the sign-in screen shows with one line: "Your saved sign-in was from a test and was removed. Sign in again." (`signin` 0.2.15). It shows in the same place as the sign-out notice.
 - An app made earlier from the starter takes over: `src/fake.tsx` (the `signInStore` and `resetDatabases` lines) and the three units (`signin` 0.2.15, `fake-platform` 0.1.4, `starter-app` 0.1.3: `node scripts/peers.mjs starter-app`). With only the units, the refusal clears a left-over test sign-in once; with `fake.tsx` too, none is left.
 
 ## Changes in 0.1.1
