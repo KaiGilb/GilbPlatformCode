@@ -2824,16 +2824,13 @@ describe("Codex code turns (step 3c)", () => {
     await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
   });
 
-  itNoWin("S2 i2 (0.10.6): a hand-off of a Codex code turn has no local tools, even when the page says approvals: 1", async () => {
+  itNoWin("S2 i2 (S-FREE-4a): a hand-off of a Codex code turn that answers no waiting call is refused, never given the folder (src/codexHandoffFolder.test.mjs has what it does get)", async () => {
     await startBridge({ code: {} });
     const live = await openTurn(secret, { engine: "codex", mode: "code", prompt: "WAITFOREVER" });
     await until(() => live.turnId && rpcs("turn/start").length === 1);
     const hop = await turn(secret, { parentTurnId: live.turnId, approvals: 1, prompt: "codex-hop" });
-    expect(hop.status).toBe(200);
-    expect(hop.message).toMatchObject({ content: "codex-hop", engine: "codex" });
-    const [, child] = rpcs("thread/start");
-    expect(child.params).toMatchObject({ approvalPolicy: "never", sandbox: "read-only" });
-    expect(child.params.cwd).not.toBe(codeFolder);
+    expect(hop.status).toBe(409);
+    expect(rpcs("thread/start")).toHaveLength(1);
     live.close();
     await api(secret, "/v1/turn/cancel", { turnId: live.turnId });
   });
