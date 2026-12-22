@@ -25,7 +25,7 @@ npm run dev
 
 `npm run dev` serves the app at `http://localhost:5266`, its allocation in the dev-port map (Rule_Code_dev-ports); the port is set in `vite.config.ts` with `strictPort`, so a busy port fails instead of moving. The config also pre-bundles the units with the automatic JSX runtime (`optimizeDeps.esbuildOptions.jsx`), because the units are installed as source and import no React, so without it the page goes blank with "React is not defined" under `vite` while `vite build` and the tests still pass. Scripts: `dev`, `dev:live`, `build`, `test`, `typecheck`, `check:host-agnostic`.
 
-`npm run dev:live` is for the live sign-in check against production, and is the only way to start it. Production admits only two local addresses, and 5266 is not one of them, so this script serves the app at `http://localhost:5197` (GilbApp's local address) through `vite.live.config.ts`. It first checks that 5197 is free on both IPv4 and IPv6 and stops with a message if it is not (stop GilbApp's dev server first). A page reload ends the session there, by design: the key lives in memory only.
+`npm run dev:live` is for the live sign-in check against production, and is the only way to start it. Production admits any localhost port from 1024 to 65535 without cookies, 5266 included; only Gilb's own rigs, 5197 and 5251, get cookies. A full sign-in on another port is not yet measured, so this script serves the app at `http://localhost:5197` (GilbApp's local address) through `vite.live.config.ts`. It first checks that 5197 is free on both IPv4 and IPv6 and stops with a message if it is not (stop GilbApp's dev server first). A page reload ends the session there, by design: the key lives in memory only.
 
 ## Standalone app on live vaults: first time right
 
@@ -36,7 +36,7 @@ A local app that signs in to live vaults meets four faults that tests do not sho
 3. **Never compose a vault's root.** A user vault's one root is `https://<host>/vault`; a platform vault's is `https://<host>/base`. Do not write either by hand. This app takes the root from the record's own address (the part before `/e/<id>`). An app that must name a vault without a record takes it from the vault list: `vaultRootFromList(list, hostOrName)` of the unit `vault-list`, over `listReachableVaults` of `reachable-vaults` (`GET /lws/vaults`, field `vaultId`).
 4. **Listing files.** `listVaultRecordsPage` of `lws-vault-sets` (0.2.1 and later) returns `t:File` rows when `File` is among the types you ask for. Before 0.2.1 it dropped them silently and returned an empty page unless `includePresentationState` was set.
 
-Production admits only two local origins for sign-in: `http://localhost:5197` and `http://localhost:5251`. To run against live vaults the dev server's port must be one of them (`npm run dev:live` serves 5197). Any other port, 5266 included, works offline only.
+Production admits any localhost port from 1024 to 65535 without cookies; `http://localhost:5197` and `http://localhost:5251` are Gilb's own rigs and get cookies. A full sign-in on another port, 5266 included, is not yet measured, so `npm run dev:live` serves 5197 for live vaults.
 
 ## The three screens
 

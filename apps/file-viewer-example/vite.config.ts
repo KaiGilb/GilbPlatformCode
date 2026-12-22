@@ -1,6 +1,6 @@
 // Ports (Rule_Code_dev-ports, RuleDevportPinConfig): dev:fake is 5283, the next free number of web block 3 (5280-5299), with no network at all.
-// dev:live is 5251: the only other origin besides GilbApp's 5197 that the sign-in's list of first-party origins admits for a local app (the
-// source of that is the pictures-example app's README, not measured here). 5251 is also MyNetBase's canonical port in the map, so the two do not run together.
+// dev:live is 5251: with GilbApp's 5197 one of Gilb's own two rigs, which get cookies; production admits other localhost ports from 1024
+// without them (a full sign-in there is not yet measured). 5251 is also MyNetBase's canonical port in the map, so the two do not run together.
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { defineConfig, type UserConfig } from "vite";
