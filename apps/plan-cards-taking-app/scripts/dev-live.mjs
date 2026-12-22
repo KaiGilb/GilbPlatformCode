@@ -33,7 +33,7 @@ export async function main({ port = 5197, spawnFn = spawn, log = console.log, er
     return 1;
   }
   log(`Starting plan-cards-taking-app for the live sign-in check at http://localhost:${port}`);
-  log("Production admits this origin; the app's own port 5266 is refused there.");
+  log("Production gives this origin (a Gilb rig) cookies; it admits the app's own port 5266 without them, where a full sign-in is not yet measured.");
   log("Settings: type the origin of the TEST vault you named. Writes go only to that vault.");
   log("The code arrives by email. A page reload ends the session (the key lives in memory only).");
   const vite = fileURLToPath(new URL("../node_modules/.bin/vite", import.meta.url));

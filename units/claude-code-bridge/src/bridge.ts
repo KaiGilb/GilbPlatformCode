@@ -605,7 +605,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.10.7";
+export const BRIDGE_BUILD = "0.10.8";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -2036,9 +2036,9 @@ export const CODER_STANDARDS_SENTENCE = "Before you write or change code, load y
  */
 export const CODER_STANDARDS_MAIN_SENTENCE = `When your own agent's steps have reached the writing or changing of code, and not before (a request to build does not by itself reach that step), load your platform's coding standards: ${CODER_STANDARDS_SENTENCE.slice(CODER_STANDARDS_SENTENCE.indexOf(": ") + 2)}`;
 /** What a files-only code turn (no command tool) is told instead of PREVIEW_SENTENCE when the page shows an Open app button. */
-export const PREVIEW_FILES_ONLY_SENTENCE = "The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app.";
+export const PREVIEW_FILES_ONLY_SENTENCE = "The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app. If they say Open app did not open the app, give them one command to paste in a terminal, which goes to the app's folder by its full path and runs `npm run dev`, tell them to keep that window open, and give the address to open in the browser.";
 /** Added to a code turn's prompt only when the page says it shows an Open button (client.preview === true): the agent builds, the bridge serves the build. */
-export const PREVIEW_SENTENCE = "When you change the app, finish by running `npm run build` in the folder that holds the app's package.json (the project folder, or its `app` folder). Do not tell the person to run a terminal command or to start a server, and do not start one for them to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build.";
+export const PREVIEW_SENTENCE = "When you change the app, finish by running `npm run build` in the folder that holds the app's package.json (the project folder, or its `app` folder). Do not start a server for the person to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build. If they say Open app did not open the app, do not send them back to the button: give them one command to paste in a terminal, which goes to that folder by its full path and runs `npm run dev`, tell them to keep that window open, and give the address to open in the browser.";
 /** Added once, on Windows only, to what a code turn is told (Codex code turn, its coder helper, a files-only Claude turn): PowerShell blocks the npm.ps1 and npx.ps1 scripts behind the short names under its default policy; the .cmd names are not blocked. */
 export const WINDOWS_NPM_SENTENCE = "On Windows write npm.cmd and npx.cmd, never npm or npx (for example `npm.cmd run build`): PowerShell can block the scripts behind the short names.";
 
@@ -13519,6 +13519,8 @@ export interface BridgeOptions {
   keepAwake?: { spawn?: ((cmd: string, args: string[]) => KeepAwakeChild) | undefined; platform?: string | undefined } | undefined;
   /** TEST-ONLY: lower the preview copy caps (files, bytes) so the too-large answers can be tested without a huge fixture. */
   previewLimits?: { maxFiles?: number; maxBytes?: number } | undefined;
+  /** TEST-ONLY: called with a port that was just picked for a project, before the server listens on it (lets a test take that port to force the race). */
+  previewAfterPick?: ((port: number) => void | Promise<void>) | undefined;
 }
 
 // ---- preview: serve a project's BUILT app to the person's browser (read-only, loopback only) --------------------------------------
@@ -13538,13 +13540,15 @@ const PREVIEW_BAD_PORTS = new Set([5432, 3306, 6379, 27017, 8787, 8789, 5173, 51
 /** Rule_Code_dev-ports blocks that belong to other services: the workers (8780-8799) and pages-dev (8800-8819). */
 const previewPortRefused = (n: number) => n < 1024 || n > 65535 || PREVIEW_BAD_PORTS.has(n) || (n >= 8780 && n <= 8819);
 /**
- * The steady range a project gets its preview port from when its config pins none (every Nuxt site and every plain HTML site).
+ * The steady range a project gets its preview port from when its config pins none (every Nuxt site and every plain HTML site), or pins one that cannot be used.
  * WHY 41000-41999: below every operating system's own dynamic range (macOS and Windows 49152+, Linux 32768+ is wider but a busy port is skipped anyway);
  * clear of the bridge's own port (47821) and of its neighbours, of previewPortRefused (databases, 5173/5197/5251, the Gilb servers 8787/8789, workers 8780-8819), and of the common dev ports
  * (3000, 4200, 5000-5999, 8000-8999, 9000). A thousand ports is far more than the PREVIEW_MAX previews that run at once.
  */
 export const PREVIEW_AUTO_FIRST = 41000;
 export const PREVIEW_AUTO_COUNT = 1000;
+/** How many ports one Open tries when the bridge-picked port is taken between the pick and the listen. */
+const PREVIEW_AUTO_RETRIES = 5;
 /** The file in the bridge's own state folder that keeps which project got which port, so a port stays the project's own across presses and restarts. */
 const PREVIEW_PORTS_FILE = "preview-ports.json";
 /** Where in the range a project's search starts: from a hash of its real folder path, so the same folder starts at the same port. */
@@ -19108,12 +19112,12 @@ export function createBridge(opts: BridgeOptions = {}) {
    * A new project starts at previewAutoStart(its folder) and takes the first port of the range that is not refused, not the bridge's own, not the origin of any paired or allowed app,
    * not already given to another project (two projects never share an origin: browser storage is per origin), and not in use by anything else. A kept port that has become unusable is replaced.
    */
-  async function pickAutoPort(projectReal: string, name: string): Promise<number> {
+  async function pickAutoPort(projectReal: string, name: string, skip: ReadonlySet<number> = new Set()): Promise<number> {
     const file = path.join(previewsDir!, "..", PREVIEW_PORTS_FILE);
     const map = readPreviewPorts(file);
     const paired = new Set(pairedOriginList());
     const usable = async (n: number): Promise<boolean> => {
-      if (previewPortRefused(n) || n === port) return false;
+      if (previewPortRefused(n) || n === port || skip.has(n)) return false; // skip: ports that failed to listen in this press
       if ([`http://localhost:${n}`, `http://127.0.0.1:${n}`, `http://[::1]:${n}`].some((o) => paired.has(o))) return false;
       if (Object.entries(map).some(([k, v]) => v === n && k !== projectReal)) return false;
       if (previews.get(name)?.port === n) return true; // our own running preview of this project holds it: that is the steady case
@@ -19125,16 +19129,22 @@ export function createBridge(opts: BridgeOptions = {}) {
     for (let i = 0; i < PREVIEW_AUTO_COUNT; i++) {
       const n = PREVIEW_AUTO_FIRST + ((start - PREVIEW_AUTO_FIRST + i) % PREVIEW_AUTO_COUNT);
       if (n === kept || !(await usable(n))) continue;
-      map[projectReal] = n;
-      try {
-        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-        writePreviewPorts(file, map);
-      } catch {
-        throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge could not keep a port for this project in its state folder." });
-      }
-      return n;
+      return n; // kept (keepAutoPort) only once the server listens on it
     }
-    throw new PreviewRefusal(409, { error: "no-port", message: "No free port is left in the range the bridge uses for apps that pin none. Close another preview, or pin this project's port in its config, then press Open again." });
+    throw new PreviewRefusal(409, { error: "no-port", message: "No free port is left in the range the bridge uses for apps whose config pins no port, or one the bridge cannot use. Close another preview, or pin a free port that the bridge accepts in this project's config, then press Open again." });
+  }
+  /** Keep `n` as the project's steady port, in the state folder. Called only after the server listens on it. */
+  function keepAutoPort(projectReal: string, n: number): void {
+    const file = path.join(previewsDir!, "..", PREVIEW_PORTS_FILE);
+    const map = readPreviewPorts(file);
+    if (map[projectReal] === n) return;
+    map[projectReal] = n;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      writePreviewPorts(file, map);
+    } catch {
+      throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge could not keep a port for this project in its state folder." });
+    }
   }
   async function startPreview(name: string, gen: number): Promise<{ url: string; project: string; folder: "dist" | "build" | ".output/public" }> {
     const cancelled = () => new PreviewRefusal(409, { error: "preview-cancelled", message: "The preview was stopped while it was starting." });
@@ -19144,19 +19154,22 @@ export function createBridge(opts: BridgeOptions = {}) {
     const build = findBuildFolder(proj.path);
     if (!build) throw new PreviewRefusal(404, { error: "no-build", message: `No build yet for ${name}. Run npm run build in the project folder, then press Open again.` });
     const pinnedOrNull = pinnedPort(build.base); // the port comes from the SAME folder the build came from
+    const originsAt = (n: number) => [`http://localhost:${n}`, `http://127.0.0.1:${n}`, `http://[::1]:${n}`];
+    const isPaired = (n: number) => { const mine = new Set(originsAt(n)); return pairedOriginList().some((o) => mine.has(o)); };
     const stateOk = () => !!previewsDir && stateDirProblem(opts.stateDir!, workspace!.path, home, platform) === "";
     let pinned: number;
-    if (pinnedOrNull !== null) {
+    let autoBase: string | null = null; // set when the bridge picked the port (no usable pin): a failed listen then picks the next one
+    // A refused pin is never served on: production gives cookie-carrying access to localhost:5197 and :5251, so agent-built code must not be there.
+    if (pinnedOrNull !== null && !previewPortRefused(pinnedOrNull) && pinnedOrNull !== port && !isPaired(pinnedOrNull)) {
       pinned = pinnedOrNull;
-      if (previewPortRefused(pinned) || pinned === port) throw new PreviewRefusal(409, { error: "bad-port", port: pinned });
     } else {
-      // No port is pinned: the bridge gives this project a steady one of its own (see PREVIEW_AUTO_FIRST). It is kept in the state folder, so it needs a safe one.
+      // No usable pinned port: the bridge gives this project a steady one of its own (see PREVIEW_AUTO_FIRST). It is kept in the state folder, so it needs a safe one.
       if (!stateOk()) throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge has no state folder that a code turn cannot change, so it cannot open a preview." });
       pinned = await pickAutoPort(build.base, name);
+      autoBase = build.base;
     }
     const urlOf = `http://localhost:${pinned}/`;
-    const mine = new Set([`http://localhost:${pinned}`, `http://127.0.0.1:${pinned}`, `http://[::1]:${pinned}`]);
-    if (pairedOriginList().some((o) => mine.has(o))) throw new PreviewRefusal(409, { error: "origin-paired", port: pinned });
+    if (isPaired(pinned)) throw new PreviewRefusal(409, { error: "origin-paired", port: pinned }); // last guard: an app may have paired while the port was being chosen
     // No state folder, or one a sandboxed turn could write: no place that is safe for the copy, so no preview (never another place).
     if (!previewsDir || !stateOk()) throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge has no state folder that a code turn cannot change, so it cannot open a preview." });
     // The snapshot: what is served is a copy the agent cannot touch. A new one at every Open replaces the one before it.
@@ -19178,6 +19191,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         have.snap = snap;
         have.folder = build.folder;
         await rmSnap(old);
+        if (autoBase !== null) keepAutoPort(autoBase, pinned); // the servers already listen there; a preview that began on an accepted pin in the range is not in the map yet
         return { url: urlOf, project: name, folder: build.folder };
       }
       if (have) { previews.delete(name); await closeRunning(have); }
@@ -19188,10 +19202,28 @@ export function createBridge(opts: BridgeOptions = {}) {
         await closeRunning(p);
       }
       const ref = { root: snapReal };
-      const servers = await startPreviewServers(ref, pinned);
+      // A picked port can be taken between the pick and the listen (on Linux any outgoing connection can hold a port of 41000-41999): then the next usable one is tried, a few times. A pinned port is the person's choice: refused as before.
+      const tried = new Set<number>();
+      let servers: http.Server[];
+      for (;;) {
+        await opts.previewAfterPick?.(pinned);
+        try {
+          servers = await startPreviewServers(ref, pinned);
+          break;
+        } catch (e) {
+          if (autoBase === null || !(e instanceof PreviewRefusal) || e.body.error !== "port-in-use" || tried.size >= PREVIEW_AUTO_RETRIES - 1) throw e;
+          tried.add(pinned);
+          if (gen !== previewGen) throw cancelled();
+          pinned = await pickAutoPort(autoBase, name, tried);
+          if (isPaired(pinned)) throw new PreviewRefusal(409, { error: "origin-paired", port: pinned });
+        }
+      }
       if (gen !== previewGen) { await closePreviewServers({ ref, port: pinned, servers, folder: build.folder }); throw cancelled(); }
+      if (autoBase !== null) {
+        try { keepAutoPort(autoBase, pinned); } catch (e) { await closePreviewServers({ ref, port: pinned, servers, folder: build.folder }); throw e; }
+      }
       previews.set(name, { ref, snap, port: pinned, servers, folder: build.folder });
-      return { url: urlOf, project: name, folder: build.folder };
+      return { url: `http://localhost:${pinned}/`, project: name, folder: build.folder };
     } catch (e) {
       if (made && previews.get(name)?.snap !== snap) await rmSnap(snap);
       throw e;
