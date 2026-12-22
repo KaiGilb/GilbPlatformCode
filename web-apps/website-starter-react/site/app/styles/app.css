@@ -1,0 +1,161 @@
+/* source(none): class names are collected only from the folders named here. */
+@import 'tailwindcss' source(none);
+@import '../generated/tokens.css';
+
+@source '../../app';
+@source '../../content';
+@source '../../node_modules/@kaigilb';
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    font-size: 100%;
+  }
+  body {
+    background: var(--brand-bg);
+    color: var(--brand-fg);
+    line-height: var(--leading-body);
+    -webkit-font-smoothing: antialiased;
+  }
+  a {
+    text-underline-offset: 3px;
+  }
+  :focus-visible {
+    outline: 2px solid var(--brand-primary);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .skip-link {
+    position: absolute;
+    left: -100vw;
+  }
+  .skip-link:focus {
+    left: 1rem;
+    top: 1rem;
+    z-index: 20;
+    padding: 0.5rem 1rem;
+    background: var(--brand-bg);
+  }
+
+  /* Menu: plain links on wide screens, a native details element on narrow ones. */
+  .menu-wide ul {
+    display: flex;
+    gap: 1.5rem;
+  }
+  .menu-wide a,
+  .menu-narrow a {
+    display: inline-block;
+    padding: 0.5rem 0;
+    text-decoration: none;
+  }
+  .menu-wide a[aria-current],
+  .menu-narrow a[aria-current] {
+    color: var(--brand-primary);
+    text-decoration: underline;
+  }
+  .menu-narrow {
+    position: relative;
+  }
+  .menu-narrow summary {
+    cursor: pointer;
+    padding: 0.5rem 0.75rem;
+    border: 1px solid var(--brand-muted);
+    border-radius: var(--radius-md);
+    list-style: none;
+  }
+  .menu-narrow summary::-webkit-details-marker {
+    display: none;
+  }
+  .menu-narrow nav {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 0.5rem);
+    z-index: 10;
+    min-width: 12rem;
+    padding: 0.5rem 1rem;
+    background: var(--brand-bg);
+    border: 1px solid color-mix(in srgb, var(--brand-muted) 30%, transparent);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-lg);
+  }
+  .menu-narrow a {
+    display: block;
+  }
+
+  .button {
+    display: inline-block;
+    padding: 0.7rem 1.25rem;
+    border: 0;
+    border-radius: var(--radius-md);
+    background: var(--brand-primary);
+    color: var(--brand-primaryFg);
+    font-weight: 600;
+    text-decoration: none;
+    cursor: pointer;
+  }
+
+  /* Text written in content/ files. Parts (sections, forms) keep their own width. */
+  .content {
+    padding-bottom: 1rem;
+  }
+  .content > .gw-contact {
+    width: min(32rem, 100% - 2rem);
+    margin: 1.5rem auto;
+  }
+  .content > :is(h1, h2, h3, h4, p, ul, ol, blockquote, pre, table, hr) {
+    width: min(44rem, 100% - 2rem);
+    margin-inline: auto;
+  }
+  .content > h1 {
+    margin-block: 2rem 1rem;
+    font-size: var(--text-4xl);
+    line-height: var(--text-4xl--line-height);
+    font-weight: 700;
+  }
+  .content > h2 {
+    margin-block: 2.5rem 0.75rem;
+    font-size: var(--text-2xl);
+    font-weight: 700;
+  }
+  .content > h3 {
+    margin-block: 2rem 0.5rem;
+    font-size: var(--text-xl);
+    font-weight: 600;
+  }
+  .content > :is(p, ul, ol, pre, table) {
+    margin-block: 1rem;
+  }
+  .content > ul {
+    list-style: disc;
+    padding-left: 1.5rem;
+  }
+  .content > ol {
+    list-style: decimal;
+    padding-left: 1.5rem;
+  }
+  .content > ul.page-list {
+    list-style: none;
+    padding: 0;
+    display: grid;
+    gap: 1rem;
+  }
+  .page-list a {
+    font-weight: 600;
+  }
+  .page-list li {
+    padding: 1.25rem;
+    border: 1px solid color-mix(in srgb, var(--brand-muted) 30%, transparent);
+    border-radius: var(--radius-lg);
+  }
+  .content a:not(.button) {
+    color: var(--brand-primary);
+    text-decoration: underline;
+  }
+  .content > blockquote {
+    padding: 1rem 1.25rem;
+    border-left: 4px solid var(--brand-accent);
+    background: color-mix(in srgb, var(--brand-accent) 12%, transparent);
+  }
+}

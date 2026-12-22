@@ -1,0 +1,232 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Website starter brand tokens",
+  "description": "The per-site brand contract. Single source of truth; consumed by the Tailwind preset AND non-Tailwind code (emails, OG images).",
+  "type": "object",
+  "required": [
+    "brand"
+  ],
+  "properties": {
+    "$comment": {
+      "type": "string"
+    },
+    "brand": {
+      "type": "object",
+      "required": [
+        "name",
+        "identity",
+        "color",
+        "font",
+        "type",
+        "radius",
+        "shadow",
+        "motion",
+        "breakpoints"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "identity": {
+          "type": "object",
+          "required": [
+            "siteName",
+            "tagline",
+            "logo",
+            "logoAlt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "siteName": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tagline": {
+              "type": "string"
+            },
+            "taglineByLocale": {
+              "type": "object",
+              "description": "OPTIONAL per-locale tagline overrides, keyed by i18n locale code (e.g. \"nb\"). Used by the OG default-card generator (scripts/og-gen/build-default-cards.ts) and the useSocialCard composable so each locale's branded card + og:image:alt is language-appropriate (OGCARD_LOCALE_01). Missing a locale falls back to `tagline`.",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "logo": {
+              "type": "string",
+              "description": "Path under public/, or \"\" for text wordmark"
+            },
+            "logoAlt": {
+              "type": "string"
+            },
+            "appStoreUrl": {
+              "type": "string",
+              "description": "OPTIONAL App Store listing URL: single source of truth for every 'Get the app' CTA. Empty string \"\" (the starter default) hides the AppStoreButton; set it at fork time for app clients."
+            },
+            "siteUrl": {
+              "type": "string",
+              "description": "Public address of the site, without a trailing slash. The environment variable SITE_URL wins over it."
+            }
+          }
+        },
+        "color": {
+          "type": "object",
+          "required": [
+            "primary",
+            "primaryFg",
+            "bg",
+            "fg",
+            "muted",
+            "accent",
+            "success",
+            "danger"
+          ],
+          "additionalProperties": false,
+          "patternProperties": {
+            "^(primary|primaryFg|bg|fg|muted|accent|success|danger)$": {
+              "$ref": "#/$defs/color"
+            }
+          }
+        },
+        "colorDark": {
+          "type": "object",
+          "description": "OPTIONAL designed dark palette, same 8 keys as `color`. Applied under prefers-color-scheme: dark. Absent = the site stays light in both schemes.",
+          "required": [
+            "primary",
+            "primaryFg",
+            "bg",
+            "fg",
+            "muted",
+            "accent",
+            "success",
+            "danger"
+          ],
+          "additionalProperties": false,
+          "patternProperties": {
+            "^(primary|primaryFg|bg|fg|muted|accent|success|danger)$": {
+              "$ref": "#/$defs/color"
+            }
+          }
+        },
+        "font": {
+          "type": "object",
+          "required": [
+            "sans",
+            "serif"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "sans": {
+              "type": "string"
+            },
+            "serif": {
+              "type": "string"
+            }
+          }
+        },
+        "type": {
+          "type": "object",
+          "required": [
+            "baseSize",
+            "scaleRatio",
+            "lineHeight"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "baseSize": {
+              "type": "string",
+              "pattern": "^[0-9.]+(px|rem)$"
+            },
+            "scaleRatio": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 2
+            },
+            "lineHeight": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 2.5
+            }
+          }
+        },
+        "radius": {
+          "$ref": "#/$defs/sizeTriple"
+        },
+        "shadow": {
+          "$ref": "#/$defs/sizeTriple"
+        },
+        "motion": {
+          "type": "object",
+          "required": [
+            "fast",
+            "base",
+            "slow"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "fast": {
+              "$ref": "#/$defs/duration"
+            },
+            "base": {
+              "$ref": "#/$defs/duration"
+            },
+            "slow": {
+              "$ref": "#/$defs/duration"
+            }
+          }
+        },
+        "spacingScale": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 2
+        },
+        "breakpoints": {
+          "type": "object",
+          "required": [
+            "sm",
+            "md",
+            "lg",
+            "xl"
+          ],
+          "additionalProperties": false,
+          "patternProperties": {
+            "^(sm|md|lg|xl)$": {
+              "type": "string",
+              "pattern": "^[0-9]+px$"
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "color": {
+      "type": "string",
+      "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+    },
+    "duration": {
+      "type": "string",
+      "pattern": "^[0-9]+ms$"
+    },
+    "sizeTriple": {
+      "type": "object",
+      "required": [
+        "sm",
+        "md",
+        "lg"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "sm": {
+          "type": "string"
+        },
+        "md": {
+          "type": "string"
+        },
+        "lg": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

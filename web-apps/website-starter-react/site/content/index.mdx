@@ -1,0 +1,30 @@
+---
+title: A fast site, built right
+description: A sample home page for a small studio. Replace this text with your own words.
+image: sample-hills.jpg
+imageAlt: Soft green and blue hills under a warm sky
+---
+
+<Hero
+  title="A fast site, built right."
+  subtitle="Finished pages that arrive with the first request."
+  ctaLabel="Get in touch"
+  ctaTo="/contact/"
+  picture={<Picture priority src="sample-hills.jpg" alt="Soft green and blue hills under a warm sky" sizes="(min-width: 768px) 34rem, 100vw" />}
+/>
+
+## What this is
+
+This is a sample home page. Every page is a text file in the folder `content`, and the built site is
+a set of finished HTML files. A visitor sees the whole page at once, with no program running on the
+server and no script in the browser unless a part of the page needs one.
+
+Read about [what we offer](/services/) or [who we are](/about/).
+
+<Pricing
+  heading="Sample plans"
+  plans={[
+    { name: 'Start', price: 'Free', features: ['One page', 'Your own colors'], ctaLabel: 'Ask us', ctaTo: '/contact/' },
+    { name: 'Grow', price: '40', period: 'month', features: ['Ten pages', 'Contact form'], featured: true, ctaLabel: 'Ask us', ctaTo: '/contact/' },
+  ]}
+/>

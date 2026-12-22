@@ -1,0 +1,16 @@
+---
+title: Parts demo
+description: A page with one plain script part and two islands.
+---
+
+# Parts demo
+
+This page exists only in a test. It holds a button that a small plain script makes alive, and two
+counters that React takes over in the browser, one at once and one when it comes near the view of
+the person reading. All three are finished HTML before any script has run at all.
+
+<button data-enhance="toggle" type="button">off</button>
+
+<Island name="counter" props={{ start: 3 }} eager />
+
+<Island name="counter" props={{ start: 10 }} />

@@ -1,0 +1,159 @@
+// The finishing step, after the React Router build: build/client -> dist/.
+// Puts each page's style inside the page, removes scripts the page does not need, adds the
+// scripts of the parts it holds, and writes sitemap.xml, robots.txt, 404.html and _routes.json.
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join, posix, relative } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { parse } from 'node-html-parser'
+import { PLACEHOLDER_URL, readSettings, readTokens } from './lib/env.mjs'
+
+const TURNSTILE = 'https://challenges.cloudflare.com/turnstile/v0/api.js'
+// Comments are kept: React marks the borders between texts with them, and an island needs them.
+const PARSE = { comment: true, blockTextElements: { script: true, style: true, noscript: false, pre: true } }
+
+export function htmlFiles(dir) {
+  return readdirSync(dir, { recursive: true }).map(String).filter((f) => f.endsWith('.html')).map((f) => f.replaceAll('\\', '/')).sort()
+}
+
+/** Parts from the browser build: name -> script address and every file it may load. */
+export function readParts(browserDir) {
+  const parts = { enhance: {}, island: {} }
+  const manifestFile = join(browserDir, '.vite/manifest.json')
+  if (!existsSync(manifestFile)) return parts
+  const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'))
+  const filesOf = (key, seen = new Set()) => {
+    const chunk = manifest[key]
+    if (!chunk || seen.has(chunk.file)) return seen
+    seen.add(chunk.file)
+    for (const next of [...(chunk.imports ?? []), ...(chunk.dynamicImports ?? [])]) filesOf(next, seen)
+    return seen
+  }
+  for (const [key, chunk] of Object.entries(manifest)) {
+    const match = chunk.isEntry && /^(enhance|island)-(.+)$/.exec(chunk.name)
+    if (match) parts[match[1]][match[2]] = { src: `/${chunk.file}`, files: [...filesOf(key)].map((f) => `/${f}`) }
+  }
+  return parts
+}
+
+/** Rewrites url(...) in a stylesheet that moves into a page, so relative addresses still resolve. */
+export function absoluteUrls(css, cssAddress) {
+  return css.replace(/url\(\s*(["']?)(?!data:|https?:|\/|#)([^"')]+)\1\s*\)/g, (_, quote, address) => `url(${quote}${posix.join(posix.dirname(cssAddress), address)}${quote})`)
+}
+
+/** Self-hosted fonts of the brand's first two families (body and headings): preload at most two. */
+export function fontPreloads(css, families) {
+  const wanted = families.map((f) => f.split(',')[0].trim().replace(/["']/g, '').toLowerCase())
+  const found = []
+  for (const [, block] of css.matchAll(/@font-face\s*{([^}]*)}/g)) {
+    const family = /font-family\s*:\s*([^;]+)/.exec(block)?.[1].trim().replace(/["']/g, '').toLowerCase()
+    const url = /url\(\s*["']?(\/[^"')]+\.woff2)["']?\s*\)/.exec(block)?.[1]
+    const range = /unicode-range\s*:\s*([^;]+)/.exec(block)?.[1]
+    // A font split by language: only the part with the Latin letters.
+    if (url && wanted.includes(family) && (!range || /U\+0000/i.test(range)) && !found.includes(url)) found.push(url)
+  }
+  return found.slice(0, 2)
+}
+
+const attribute = (value) => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')
+
+/** @param {string} html @param {{ readAsset: (href: string) => string, parts: any, fonts?: string[] }} options */
+export function finishPage(html, { readAsset, parts, fonts = [] }) {
+  const root = parse(html, PARSE)
+  const head = root.querySelector('head')
+  const body = root.querySelector('body')
+  if (!head || !body) throw new Error('A built page has no head or no body.')
+
+  let css = ''
+  for (const link of root.querySelectorAll('link')) {
+    const rel = link.getAttribute('rel')
+    const href = link.getAttribute('href') ?? ''
+    if (rel === 'stylesheet' && href.startsWith('/') && !href.startsWith('//')) {
+      css += absoluteUrls(readAsset(href), href)
+      link.remove()
+    } else if (rel === 'modulepreload' || (rel === 'preload' && ['script', 'image'].includes(link.getAttribute('as')))) {
+      // Preloads of React's own build; the picture preload is written again below.
+      link.remove()
+    }
+  }
+  for (const script of root.querySelectorAll('script')) {
+    if (script.getAttribute('type') !== 'application/ld+json') script.remove()
+  }
+
+  let preload = ''
+  const first = root.querySelector('img[fetchpriority=high]')
+  const avif = first?.parentNode?.querySelector?.('source[type=image/avif]')
+  if (avif) {
+    preload += `<link rel="preload" as="image" type="image/avif" fetchpriority="high" imagesrcset="${attribute(avif.getAttribute('srcset'))}" imagesizes="${attribute(avif.getAttribute('sizes') ?? '100vw')}">`
+  }
+  for (const font of fontPreloads(css, fonts)) preload += `<link rel="preload" as="font" type="font/woff2" crossorigin href="${attribute(font)}">`
+  if (preload) head.insertAdjacentHTML('beforeend', preload)
+  if (css) head.insertAdjacentHTML('beforeend', `<style>${css.replace(/<\/style/gi, '<\\/style')}</style>`)
+
+  const scripts = []
+  for (const [kind, attr] of [['enhance', 'data-enhance'], ['island', 'data-island']]) {
+    const names = new Set(root.querySelectorAll(`[${attr}]`).map((el) => el.getAttribute(attr)))
+    for (const name of [...names].sort()) {
+      // A part without a script is left for the gates to report.
+      if (parts[kind][name]) scripts.push(`<script type="module" src="${parts[kind][name].src}"></script>`)
+    }
+  }
+  if (root.querySelector('.cf-turnstile[data-sitekey]')) scripts.push(`<script src="${TURNSTILE}" async defer></script>`)
+  if (scripts.length) body.insertAdjacentHTML('beforeend', scripts.join(''))
+  return root.toString()
+}
+
+export function isNoindex(html) {
+  return /noindex/i.test(parse(html).querySelector('meta[name=robots]')?.getAttribute('content') ?? '')
+}
+
+export const addressOf = (file) => (file === 'index.html' ? '/' : `/${file.replace(/index\.html$/, '')}`)
+
+export function finish({ root = process.cwd() } = {}) {
+  const settings = readSettings(root)
+  const { brand } = readTokens(root)
+  const from = join(root, 'build/client')
+  const browser = join(root, 'build/browser')
+  const out = join(root, 'dist')
+  if (!existsSync(join(from, 'index.html'))) throw new Error('build/client has no index.html. Run the React Router build first.')
+
+  rmSync(out, { recursive: true, force: true })
+  mkdirSync(out, { recursive: true })
+  cpSync(from, out, { recursive: true })
+  for (const extra of ['__spa-fallback.html', '.vite']) rmSync(join(out, extra), { recursive: true, force: true })
+  if (existsSync(join(browser, 'assets/parts'))) cpSync(join(browser, 'assets/parts'), join(out, 'assets/parts'), { recursive: true, filter: (f) => !f.endsWith('.css') })
+  // React Router's own scripts: no page uses them.
+  if (existsSync(join(out, 'assets'))) {
+    for (const file of readdirSync(join(out, 'assets'))) if (/\.(js|css)$/.test(file)) rmSync(join(out, 'assets', file))
+  }
+  for (const file of readdirSync(out, { recursive: true }).map(String)) if (file.endsWith('.data')) rmSync(join(out, file))
+
+  if (existsSync(join(out, '404/index.html'))) {
+    renameSync(join(out, '404/index.html'), join(out, '404.html'))
+    rmSync(join(out, '404'), { recursive: true })
+  }
+
+  const parts = readParts(browser)
+  writeFileSync(join(root, 'build/parts.json'), JSON.stringify(parts, null, 2))
+  const readAsset = (href) => readFileSync(join(from, href.split('?')[0]), 'utf8')
+  const fonts = [brand.font.sans, brand.font.serif]
+  const indexable = []
+  for (const file of htmlFiles(out)) {
+    const page = finishPage(readFileSync(join(out, file), 'utf8'), { readAsset, parts, fonts })
+    writeFileSync(join(out, file), page)
+    if (file !== '404.html' && !isNoindex(page)) indexable.push(addressOf(relative(out, join(out, file))))
+  }
+
+  const urls = indexable.map((a) => `  <url><loc>${attribute(new URL(a, settings.siteUrl).href)}</loc></url>`).join('\n')
+  writeFileSync(join(out, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`)
+  writeFileSync(join(out, 'robots.txt'), `User-agent: *\nAllow: /\n\nSitemap: ${settings.siteUrl}/sitemap.xml\n`)
+  // Cloudflare Pages: which requests run a function. On the public site, only the contact form.
+  const routes = settings.previewLock ? { version: 1, include: ['/*'], exclude: [] } : { version: 1, include: ['/api/*'], exclude: [] }
+  writeFileSync(join(out, '_routes.json'), `${JSON.stringify(routes, null, 2)}\n`)
+
+  if (settings.siteUrl === PLACEHOLDER_URL) {
+    console.warn(`Warning: the site address is still the placeholder ${PLACEHOLDER_URL}. Set SITE_URL or brand.identity.siteUrl before you publish.`)
+  }
+  return { indexable }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) finish()

@@ -1,0 +1,21 @@
+// The page build (and the dev server). The scripts a visitor may get are a separate build:
+// vite.browser.config.ts.
+import mdx from '@mdx-js/rollup'
+import { reactRouter } from '@react-router/dev/vite'
+import tailwindcss from '@tailwindcss/vite'
+import remarkFrontmatter from 'remark-frontmatter'
+import remarkGfm from 'remark-gfm'
+import remarkMdxFrontmatter from 'remark-mdx-frontmatter'
+import { defineConfig } from 'vite'
+import { buildValues } from './vite.shared.mjs'
+
+export default defineConfig({
+  plugins: [
+    { enforce: 'pre', ...mdx({ remarkPlugins: [remarkFrontmatter, remarkMdxFrontmatter, remarkGfm] }) },
+    tailwindcss(),
+    reactRouter(),
+  ],
+  define: buildValues(),
+  // The library's parts are shipped as TypeScript source, so the server build must compile them.
+  ssr: { noExternal: [/^@kaigilb\//] },
+})
