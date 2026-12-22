@@ -25,7 +25,8 @@ const NPM = (platform) => (platform === "win32" ? "npm.cmd" : "npm");
 const COMMAND = (platform, arg) => "give them this command to paste in a terminal: `" + NPM(platform) + " --prefix " + arg + " run dev` (if package.json is in `app` or another subfolder, add it to the path). Tell them to keep that window open and to open the address the terminal prints. If package.json has no `dev` script, tell them and add one first; for a plain HTML app, ";
 const SENTENCE = (platform, arg) => "When you change the app, finish by running `" + NPM(platform) + " run build` in the folder that holds the app's package.json (the project folder, or its `app` folder). Do not start a server for the person to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build. If they say Open app did not open the app, do not send them back to the button: " + COMMAND(platform, arg) + "run the build again and tell them to press Open app.";
 const FILES_ONLY = (platform, arg) => "The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app. If they say Open app did not open the app, " + COMMAND(platform, arg) + "give them the build command again and tell them to press Open app.";
-const quoted = (p) => '"' + p + '"';
+// A Windows runner that stands in for macOS or Linux has backslashes in its real paths, and those rules single-quote a backslash. A real Windows computer is always `win32`.
+const quoted = (p, platform) => (platform !== "win32" && p.includes("\\") ? "'" + p + "'" : '"' + p + '"');
 
 const HAS_DEVFD = process.platform !== "win32" && fs.existsSync("/dev/fd");
 let dir, bridge, base, ws, secret, logFile, extra = [];
@@ -533,7 +534,7 @@ describe("preview sentence in the code-turn prompt", () => {
   it("is present when client.preview is true and absent otherwise", async () => {
     // Spec: H1a.10 — the bridge owns the agent's sentence, and only for a page that shows Open (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild)
     const first = await prompts({ preview: true });
-    expect(first).toContain(SENTENCE("darwin", quoted(path.join(ws, "app"))));
+    expect(first).toContain(SENTENCE("darwin", quoted(path.join(ws, "app"), "darwin")));
     await bridge.close();
     await removeTestDir(dir);
     for (const c of [undefined, { preview: false }, { preview: "true" }, {}]) {
@@ -544,7 +545,7 @@ describe("preview sentence in the code-turn prompt", () => {
     bridge = undefined;
   });
   const reset = async () => { await bridge.close(); await removeTestDir(dir); bridge = undefined; };
-  const appArg = () => quoted(path.join(ws, "app"));
+  const appArg = (platform = "darwin") => quoted(path.join(ws, "app"), platform);
   it("S-OPEN-1: a full-folder Claude turn holds the preview sentence and not the files-only one", async () => {
     const withPreview = await prompts({ preview: true });
     const text = SENTENCE("darwin", appArg());
@@ -558,7 +559,7 @@ describe("preview sentence in the code-turn prompt", () => {
   });
   it("S-OPEN-1: a files-only Claude turn (folder mode on Windows) with client.preview holds the files-only sentence and not the preview sentence", async () => {
     const text = await prompts({ preview: true }, { bridgeOpts: { codePlatform: "win32" } });
-    expect(text).toContain(FILES_ONLY("win32", appArg()));
+    expect(text).toContain(FILES_ONLY("win32", appArg("win32")));
     expect(text).not.toContain("When you change the app");
     await reset();
     const without = await prompts(undefined, { bridgeOpts: { codePlatform: "win32" } });
@@ -582,7 +583,7 @@ describe("S-RUNFIX-5: the terminal command of a Claude turn, every platform and 
         it(`${platform} ${access} ${project ? "with" : "without"} a project`, async () => {
           const lines = [];
           const text = await systemOf(project ? { project: "app" } : {}, { bridgeOpts: { codePlatform: platform, diag: true, log: (l) => lines.push(String(l)), ...(access === "full" ? { fullAccess: true } : {}) } });
-          const arg = quoted(project ? path.join(ws, "app") : ws);
+          const arg = quoted(project ? path.join(ws, "app") : ws, platform);
           const filesOnly = platform === "win32" && access === "folder";
           const expected = (filesOnly ? FILES_ONLY : SENTENCE)(platform, arg);
           expect(text.split(expected).length - 1).toBe(1);
@@ -645,7 +646,7 @@ describe("S-WINNPM-1: Windows npm sentence in a Claude turn's prompt", () => {
   });
   it("it comes after the files-only Open app sentence", async () => {
     const text = await argvOf({ mode: "code", project: "app", client: { preview: true } }, { bridgeOpts: { codePlatform: "win32" } });
-    expect(text.indexOf(WIN)).toBeGreaterThan(text.indexOf(FILES_ONLY("win32", quoted(path.join(ws, "app")))));
+    expect(text.indexOf(WIN)).toBeGreaterThan(text.indexOf(FILES_ONLY("win32", quoted(path.join(ws, "app"), "win32"))));
     await done();
   });
   it("darwin and linux code turns do not hold it", async () => {
@@ -663,7 +664,7 @@ describe("S-WINNPM-1: Windows npm sentence in a Claude turn's prompt", () => {
   it("a win32 computer-mode code turn does not hold it", async () => {
     const text = await argvOf({ mode: "code", project: "app", client: { preview: true } }, { bridgeOpts: { codePlatform: "win32", fullAccess: true } });
     expect(text).toContain("--append-system-prompt");
-    expect(text).toContain(SENTENCE("win32", quoted(path.join(ws, "app")))); // it is a computer-mode turn: the full sentence, not the files-only one
+    expect(text).toContain(SENTENCE("win32", quoted(path.join(ws, "app"), "win32"))); // it is a computer-mode turn: the full sentence, not the files-only one
     expect(countOf(text, WIN)).toBe(0);
     await done();
   });
