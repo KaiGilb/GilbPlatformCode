@@ -18338,6 +18338,10 @@ const CODEX_APIKEY_MSG = "Codex is signed in with an API key. This bridge runs C
 const CODEX_NONE_MSG = "Codex is not signed in. Run `codex login` and choose Sign in with ChatGPT.";
 const CODEX_OTHER_MSG = "Codex is signed in with another kind of account. This bridge runs Codex only on your ChatGPT sign-in.";
 const CODEX_UNREADABLE_MSG = "The bridge stopped this turn: Codex did not confirm your ChatGPT sign-in. Send your message again. If this keeps happening, run `codex login`.";
+/** S-SIGNIN-1: hello's reason when the background check could not confirm the sign-in (no answer in time, an error reply, a reply it cannot read). The page asks hello again only on a reload, so it says so. */
+const CODEX_UNCONFIRMED_HELLO = "Codex did not confirm your ChatGPT sign-in when the bridge last checked. Wait a minute, reload the page, then send again. If this keeps happening, run `codex login`.";
+/** The same at the bridge's start, in a terminal: there is no page to reload. */
+const CODEX_UNCONFIRMED_START = "Codex did not confirm your ChatGPT sign-in. Wait a minute, then start the bridge again. If this keeps happening, run `codex login`.";
 /** PARITY-GAP-EACHWRITE: shown (HTTP 400, code EngineNoEachWrite) when a Codex code turn asks for approval "each-write". The client throws the same sentence. */
 export const CODEX_NO_EACH_WRITE = "Codex cannot ask before each change yet: an approved Codex command would run outside your folder. Choose Session approval for Codex, or use Claude Code to be asked each time.";
 const CODEX_LIMITS_MSG = "The bridge stopped this turn: Codex did not start with only this chat's tools.";
@@ -18541,6 +18545,9 @@ function codexHelloReason(s) {
         // A version the rule refuses that is not lower than the minimum (a major version 1 or higher) is not the too-old sentence.
         return s.version ? (codexVersionRefusal(s.version) ?? CODEX_TOO_OLD) : CODEX_TOO_OLD;
     }
+    // S-SIGNIN-1: no turn ran here, so hello never says one was stopped.
+    if (s.account === "unknown")
+        return CODEX_UNCONFIRMED_HELLO;
     return codexAccountRefusal(s.account) ?? undefined;
 }
 /** Models from `model/list`, or null when the answer is not a list. */
@@ -20354,9 +20361,8 @@ function startCodexProcess(launch, cwd, env, flags = CODEX_CHAT_FLAGS, extraArgs
     }
 }
 const CODEX_CLIENT = { clientInfo: { name: "gilb-claude-code-bridge", title: "Gilb Claude Code bridge", version: BRIDGE_VERSION } };
-const CODEX_PROBE_HELLO = { overallMs: 15_000, initializeMs: 12_000, accountMs: 8_000, modelsMs: 8_000 };
-/** S-PROBE-1: a failed probe does not replace a good result younger than this. */
-const CODEX_KEEP_GOOD_MS = 2 * 60 * 1000;
+/** S-SIGNIN-1: account/read gets the same 20 s a turn gives it (8 s was passed on a loaded Mac, and hello then said not ready while a turn would have run). The whole probe leaves room for a slow initialize before it. Hello never waits for the probe. */
+const CODEX_PROBE_HELLO = { overallMs: 35_000, initializeMs: 12_000, accountMs: 20_000, modelsMs: 8_000 };
 const CODEX_PROBE_CHECK = { overallMs: 20_000, initializeMs: 12_000, accountMs: 8_000, modelsMs: 8_000 };
 /**
  * The one probe of `codex app-server`: initialize, then account/read, then model/list.
@@ -20464,7 +20470,8 @@ async function probeCodexAppServer(launch, cwd, env, hooks = {}) {
             // No version and no unknown flag and no oversized line: the person sees the start failure, or "timed out" when stderr is empty.
             ...(!lineTooLong && !unknownFlag && shownVersion === null ? { startError: `Could not start Codex: ${tail || "timed out"}` } : {}),
             // An error reply of Codex's (kind "rpc", for example a refused account/read) is an answer, so it replaces a good result at once.
-            ...(!lineTooLong && !unknownFlag && !(e instanceof CodexCallError && e.kind === "rpc") ? { failed: true } : {}),
+            // So is a version the bridge does not support or cannot read, learned at initialize before a later step failed.
+            ...(!lineTooLong && !unknownFlag && !(handshook && !supported) && !(e instanceof CodexCallError && e.kind === "rpc") ? { failed: true } : {}),
             ...(ranOut !== undefined ? { ranOut } : {}),
         };
     }
@@ -20518,7 +20525,7 @@ export function checkCodexReady(codexBin, env = process.env, platformOpts = {}) 
             ...(facts.startError ? { startError: facts.startError } : {}),
         });
         if (reason || !facts.version)
-            return { ok: false, installed: true, reason: reason ?? "Could not start Codex: timed out" };
+            return { ok: false, installed: true, reason: reason === CODEX_UNCONFIRMED_HELLO ? CODEX_UNCONFIRMED_START : reason ?? "Could not start Codex: timed out" };
         return { ok: true, info: { version: facts.version, plan: facts.plan } };
     });
 }
@@ -25716,8 +25723,9 @@ export function createBridge(opts = {}) {
     const rememberProbe = (s) => {
         const supported = s.lineTooLong || s.unknownFlag ? false : s.supported;
         const reason = codexHelloReason({ installed: s.installed, version: s.version, supported, account: s.account, unknownFlag: s.unknownFlag, handshook: s.handshook, lineTooLong: s.lineTooLong, ...(s.startError ? { startError: s.startError } : {}) });
-        // S-PROBE-1: a probe that failed (a limit ran out, the child died) does not replace a good result younger than 2 minutes. The good one stays, with its own time, so the age rule still asks for a fresh probe.
-        if (s.failed === true && codexCache && !codexCache.reason && now() - codexCache.at < CODEX_KEEP_GOOD_MS) {
+        // S-PROBE-1, S-SIGNIN-1: a probe that failed (a limit ran out, the child died) says nothing about the sign-in, so it never replaces a good answer, at any age. An answer of Codex's or of the computer does.
+        // Safe because every Codex turn and helper checks the account itself before any model call. The good one stays, with its own time.
+        if (s.failed === true && codexCache && !codexCache.reason) {
             log(`codex probe failed; the good result from ${Math.round((now() - codexCache.at) / 1000)} s ago is kept`);
             return;
         }

@@ -732,6 +732,8 @@ async function onRequest(id, method, params) {
     if (process.env.FAKE_CODEX_HANG_ACCOUNT === "1") return;
     await phoneHome();
     // S-PROBE-1: FAKE_CODEX_ACCOUNT=error answers account/read with a JSON-RPC error (an answer of Codex's, not a slow one). A test switch.
+    // S-SIGNIN-1: FAKE_CODEX_ACCOUNT_DELAY_MS answers account/read that late. A test switch.
+    if (process.env.FAKE_CODEX_ACCOUNT_DELAY_MS) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_CODEX_ACCOUNT_DELAY_MS)));
     if (process.env.FAKE_CODEX_ACCOUNT === "error") { respondError(id, -32000, "sign in again"); return; }
     respond(id, accountResult());
     return;
