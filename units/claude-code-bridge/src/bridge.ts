@@ -12182,7 +12182,8 @@ export interface CodexFolderGuardDeps {
  * `after`: every NEW nested `.claude`, `.codex` or `.mcp.json` is moved to the quarantine and the person is told (B3); a check that cannot finish, or a move that fails, marks the folder: the next code turn there is refused until a scan completes.
  */
 export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
-  before(folder: string, base: CodexCodeProfile): Promise<{ ok: true; profile: CodexCodeProfile; guard: CodexFolderGuard } | { ok: false; error: string }>;
+  /** `inTurn` (S-FREE-4a): the check of a coder helper or a code hand-off, whose own turn is still running. See the union of the leftovers record below. */
+  before(folder: string, base: CodexCodeProfile, o?: { inTurn?: boolean }): Promise<{ ok: true; profile: CodexCodeProfile; guard: CodexFolderGuard } | { ok: false; error: string }>;
   /** `leftovers`: a program of the turn may still run after it (Fix-up 1): the new git repositories are then cleaned again at the start of the next code turn in this folder. */
   after(g: CodexFolderGuard, o?: { leftovers?: boolean }): Promise<string[]>;
   blocked(folder: string): boolean;
@@ -12303,7 +12304,7 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
   return {
     blocked: (folder) => blockedMap().has(folderKeyOf(folder)),
     block(folder, why) { blockedMap().set(folderKeyOf(folder), `${why} ${new Date().toISOString()}`); blockedSave(); },
-    async before(folder, base) {
+    async before(folder, base, o) {
       // S-WIN2d-1 B: a refused or broken base profile is refused here, never read as if it had a list.
       const refusedBase = (base as unknown as { refused?: unknown }).refused;
       if (typeof refusedBase === "string") return { ok: false, error: refusedBase };
@@ -12356,7 +12357,9 @@ export function createCodexFolderGuard(d: CodexFolderGuardDeps): {
         d.log(`codex: the scan of the folder before a code turn stopped (${r.kind})`);
         return { ok: false, error: withNotes(r.kind === "entries" || r.kind === "time" ? codexTooManyMsg(r.largest) : CODEX_SCAN_TOO_MANY_MSG) };
       }
-      unionPending();
+      // S-FREE-4a: not inside a running turn. An ending that was skipped there only because that turn is still running (a coder helper's) is in the record, and would block the turn's next helper or
+      // hand-off until a turn that cannot end before them. The turn's own check read the record before it started, the turn's end still ends those processes, and an ending that FAILED has set the block itself (checked below).
+      if (!o?.inTurn) unionPending();
       if (blockedMap().has(key)) {
         // S-WIN2d-4: a block set because an ending failed stays until the ending is made again and works.
         const reason = blockedMap().get(key) ?? "";
@@ -13560,6 +13563,8 @@ export interface BridgeOptions {
   keepAwake?: { spawn?: ((cmd: string, args: string[]) => KeepAwakeChild) | undefined; platform?: string | undefined } | undefined;
   /** TEST-ONLY: lower the preview copy caps (files, bytes) so the too-large answers can be tested without a huge fixture. */
   previewLimits?: { maxFiles?: number; maxBytes?: number } | undefined;
+  /** TEST-ONLY: stands in for the Windows ending of a turn's leftover processes, so the record it leaves can be tested on a host that is not Windows (then `codePlatform` also names the record's system). */
+  codexLeftoverEnd?: ((sinceMs: number, othersRunning: number) => Promise<CodexEnding>) | undefined;
   /** TEST-ONLY: called with a port that was just picked for a project, before the server listens on it (lets a test take that port to force the race). */
   previewAfterPick?: ((port: number) => void | Promise<void>) | undefined;
 }
@@ -16786,8 +16791,8 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** Codex code turns of this bridge that are running now (a turn's leftovers are ended only when no other one runs). */
   let codexCodeRunning = 0;
   const codexLeftovers = createCodexLeftoverSettler({
-    platform: process.platform, running: () => codexCodeRunning, block: (f) => codexGuardBlock(f, "leftovers"),
-    end: (since, others) => endCodexTurnLeftovers({ platform: process.platform, startedAtMs: since, otherTurnsRunning: others, env: process.env, log }),
+    platform: opts.codexLeftoverEnd ? codePlatform : process.platform, running: () => codexCodeRunning, block: (f) => codexGuardBlock(f, "leftovers"),
+    end: opts.codexLeftoverEnd ?? ((since, others) => endCodexTurnLeftovers({ platform: process.platform, startedAtMs: since, otherTurnsRunning: others, env: process.env, log })),
     endAlive: (pids) => endCodexProcesses({ platform: process.platform, pids, env: process.env, log }),
     root: codexQuarantineRoot, log,
   });
@@ -17042,7 +17047,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       let guarded: Awaited<ReturnType<typeof codexGuardBefore>> | null = null;
       if (codeTurn && firstProfile) {
         try {
-          guarded = await codexGuardBefore(turnCwd, firstProfile);
+          guarded = await codexGuardBefore(turnCwd, firstProfile, { inTurn: !!turn.parent });
         } catch (e) {
           log(`codex: the check before a code turn failed (${cleanForLog(e instanceof Error ? e.message : String(e)).slice(0, 120)})`);
           return resolve({ error: CODEX_GUARD_BROKEN_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true });
@@ -17717,7 +17722,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     let helperGuarded: Awaited<ReturnType<typeof codexGuardBefore>> | null = null;
     if (helperFirst && codeScope) {
       try {
-        helperGuarded = await codexGuardBefore(resolveThroughLinks(codeScope.path), helperFirst);
+        helperGuarded = await codexGuardBefore(resolveThroughLinks(codeScope.path), helperFirst, { inTurn: true });
       } catch (e) {
         log(`codex: the check before a coder helper failed (${cleanForLog(e instanceof Error ? e.message : String(e)).slice(0, 120)})`);
         return fail(CODEX_GUARD_BROKEN_MSG);

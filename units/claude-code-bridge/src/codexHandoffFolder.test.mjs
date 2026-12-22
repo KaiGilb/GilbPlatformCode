@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBridge, CODEX_CHAT_SENTENCE, CODEX_CODE_SENTENCE } from "../bridge/bridge.mjs";
+import { createBridge, CODEX_CHAT_SENTENCE, CODEX_CODE_SENTENCE, CODEX_TEMP_SENTENCE, CODEX_MAC_TEMP_BROWSER_SENTENCE, WINDOWS_NPM_SENTENCE, HELPERS, githubArchiveSentence, libraryUpdateSentence, CODEX_LEFTOVERS_WAIT_MSG } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 
 vi.setConfig({ testTimeout: 60000, hookTimeout: 30000 });
@@ -373,5 +373,70 @@ describe.skipIf(process.platform === "win32")("S-FREE-4a: a hand-off of a Codex 
     await parent.done;
     expect(parent.message()).not.toHaveProperty("agent");
     expect(parent.message()).not.toHaveProperty("filesChanged");
+  });
+
+  // Since 0.10.9 the sentences about downloads, npm.cmd, the temp folder and the test browser hold in Folder AND Full access. A hand-off works in the same sandbox, so it is told the same.
+  for (const platform of ["darwin", "linux", "win32"]) {
+    for (const access of ["folder", "computer"]) {
+      it(`14 (${platform}, ${access}): the hand-off gets the same download, npm.cmd, temp and test-browser sentences as its turn`, async () => {
+        await start({ codePlatform: platform, fullAccess: access === "computer", codexSelfTest: { settleMs: 100 } });
+        const parent = await parentAsking();
+        const h = await hop(parent, 0);
+        expect(h.error()).toBeUndefined();
+        const [turnText, hopText] = threads().map((t) => t.developerInstructions);
+        const expected = {
+          [githubArchiveSentence(platform)]: true,
+          [libraryUpdateSentence(platform)]: true,
+          [WINDOWS_NPM_SENTENCE]: platform === "win32",
+          [CODEX_TEMP_SENTENCE]: platform === "linux",
+          [CODEX_MAC_TEMP_BROWSER_SENTENCE]: platform === "darwin",
+        };
+        for (const [sentence, there] of Object.entries(expected)) {
+          expect([sentence, turnText.includes(sentence), hopText.includes(sentence)]).toEqual([sentence, there, there]);
+        }
+      });
+    }
+  }
+
+  // Windows: the ending of a turn's leftover processes is skipped while another Codex code turn or helper of the bridge runs, and the folder is put in the leftovers record. A stand-in does the
+  // ending here (the real one is a PowerShell list): "skipped" while others run, else `answer`.
+  const windows = async (answer) => {
+    const ends = [];
+    await start({
+      codePlatform: "win32", codexSelfTest: { settleMs: 100 },
+      codexLeftoverEnd: async (since, others) => { const a = others > 0 ? "skipped" : "ended"; ends.push([others, a]); return { answer: answer ?? a, alive: [] }; },
+    });
+    const parent = await openTurn({ engine: "codex", mode: "code", tools: [spec("run_named_role")], helpers: { coding: "gpt-fake-a" }, prompt: `HELPERFIRST:${HELPERS.coding.agent} CALLTOOL AGENTNAME:Agent.Tester` });
+    await until(() => parent.of("tool_request").length === 1, "the hand-off call");
+    parent.calls = parent.of("tool_request");
+    parent.answer = () => api("/v1/tool-result", { turnId: parent.turnId, id: parent.calls[0].id, result: "ROLE-ANSWER", isError: false });
+    return { parent, ends };
+  };
+
+  it("15 (win32): after a coder helper of the same turn, a hand-off (and a second one) runs; the turn's own end still makes the ending, and the next turn starts", async () => {
+    const { parent, ends } = await windows();
+    expect(ends).toEqual([[1, "skipped"]]); // the helper's ending was skipped: the turn was running
+    for (const word of ["one", "two"]) {
+      const h = await hop(parent, 0, { prompt: word });
+      expect(h.error()).toBeUndefined();
+      expect(h.message().content).toBe(word);
+    }
+    expect(ends).toHaveLength(1); // a hand-off makes no ending of its own
+    await parent.answer();
+    await parent.done;
+    expect(ends.at(-1)).toEqual([0, "ended"]);
+    const next = await openTurn({ engine: "codex", mode: "code", prompt: "next" });
+    await next.done;
+    expect(next.message().content).toContain("next");
+  });
+
+  it("16 (win32): an ending that FAILED after the coder helper still blocks the hand-off: no Codex is started for it", async () => {
+    const { parent } = await windows("failed");
+    const before = threads().length;
+    const h = await hop(parent, 0);
+    expect(h.message()).toBeUndefined();
+    expect(h.error().message).toContain(CODEX_LEFTOVERS_WAIT_MSG);
+    expect(threads()).toHaveLength(before);
+    await parent.answer();
   });
 });
