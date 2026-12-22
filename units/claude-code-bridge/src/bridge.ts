@@ -10105,6 +10105,8 @@ export const CODEX_CHAT_SENTENCE = "Use only the gilb tools. Do not start other 
 export const CODEX_CODE_SENTENCE = "You may read and change files and run commands ONLY inside the chosen folder, and the gilb tools are also available. Do not try to reach any other folder. Do not start other agents yourself: when the work needs another agent, use the hand-off tool this chat gives you. When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits.";
 /** S-FREE-2 (A3): macOS mktemp ignores TMPDIR for a bare `mktemp`, and /tmp is refused, so a code turn is told the form that works. Coding part of a code turn's text; not on Windows. */
 export const CODEX_TEMP_SENTENCE = "Put temporary files in $TMPDIR, made with mktemp \"$TMPDIR/x.XXXXXX\", never in /tmp.";
+/** S-FREE-6: the macOS form of {@link CODEX_TEMP_SENTENCE}, with the browser words folded in. Codex's Mac sandbox stops Chromium unless it runs as one process; Codex cannot look at a picture here (view_image is off). */
+export const CODEX_MAC_TEMP_BROWSER_SENTENCE = `${CODEX_TEMP_SENTENCE.slice(0, -1)}; only when a page needs checking in a browser, use Playwright's headless Chromium kept in the project (PLAYWRIGHT_BROWSERS_PATH="$PWD/node_modules/.cache/ms-playwright", \`npx playwright install --only-shell chromium\`) with launch args ["--single-process","--no-zygote"] to check page text, console errors and that it loads (you cannot view pictures), and never ask to run it outside the sandbox.`;
 /** E6: one more sentence for a Codex MAIN agent turn only (no parentTurnId; not a hand-off turn, the coder helper or the web hop): hand off at once, and give the answer back whole. */
 export const CODEX_MAIN_HANDOFF_SENTENCE = "Follow your own agent's steps in their order, and open each standard a step hands off to before you act on it. When the step you are on names another agent for its work, or the person asks for one piece of work that one agent owns, hand it off at once, without reading that agent's standards yourself. A request for a new website, app or other result is a new project, not a piece of work for the coder: your own steps for a new project come first. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
 /** E7: the last sentence of a Codex NESTED hand-off turn only (a turn with a parent, started by run_named_role or ask_agent_concept; not a main turn, the coder helper or the web hop): fill in every field, mark estimates, ask about them. */
@@ -10954,9 +10956,9 @@ function rpcMessage(error: unknown): string {
 }
 
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
-function codexDeveloperInstructions(system: string, helpers: HelperMap = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code: { preview: boolean; noProject: boolean; winNpm?: boolean; noTemp?: boolean; vendorPlatform?: string } = { preview: false, noProject: false }): string {
+function codexDeveloperInstructions(system: string, helpers: HelperMap = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code: { preview: boolean; noProject: boolean; winNpm?: boolean; noTemp?: boolean; macBrowser?: boolean; vendorPlatform?: string } = { preview: false, noProject: false }): string {
   // A code turn is told the same shared sentences as Claude's (the same constants, one copy of each text): git, the coding standards, the app folder when no project is chosen, and the Open app button when the page shows one.
-  const shared = codeTurn ? ` ${GIT_SENTENCE} ${mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${PREVIEW_SENTENCE}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}${code.noTemp ? "" : ` ${CODEX_TEMP_SENTENCE}`}${code.vendorPlatform !== undefined ? ` ${githubArchiveSentence(code.vendorPlatform)} ${libraryUpdateSentence(code.vendorPlatform)}` : ""}` : "";
+  const shared = codeTurn ? ` ${GIT_SENTENCE} ${mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${PREVIEW_SENTENCE}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}${code.noTemp ? "" : ` ${code.macBrowser ? CODEX_MAC_TEMP_BROWSER_SENTENCE : CODEX_TEMP_SENTENCE}`}${code.vendorPlatform !== undefined ? ` ${githubArchiveSentence(code.vendorPlatform)} ${libraryUpdateSentence(code.vendorPlatform)}` : ""}` : "";
   return `${system}\n\n${codeTurn ? CODEX_CODE_SENTENCE : CODEX_CHAT_SENTENCE}${shared}${mainTurn ? ` ${CODEX_MAIN_HANDOFF_SENTENCE}` : ""}${codexHelperSentences(helpers)}${handOffTurn ? ` ${CODEX_AGENT_DEPTH_SENTENCE}` : ""}`;
 }
 
@@ -10968,8 +10970,8 @@ function codexHelperSentences(helpers: HelperMap): string {
 }
 
 /** The instructions of a helper's own Codex thread: its job from the HELPERS table, and what this chat gives it. A coder on a code turn works in the chosen folder. */
-function codexHelperInstructions(kind: HelperKind, codeTurn = false, winNpm = false, noTemp = false, vendorPlatform?: string): string {
-  if (codeTurn && kind === "coding") return `${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${winNpm ? `\n\n${WINDOWS_NPM_SENTENCE}` : ""}${noTemp ? "" : `\n\n${CODEX_TEMP_SENTENCE}`}${vendorPlatform !== undefined ? `\n\n${githubArchiveSentence(vendorPlatform)} ${libraryUpdateSentence(vendorPlatform)}` : ""}`;
+function codexHelperInstructions(kind: HelperKind, codeTurn = false, winNpm = false, noTemp = false, vendorPlatform?: string, macBrowser = false): string {
+  if (codeTurn && kind === "coding") return `${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${winNpm ? `\n\n${WINDOWS_NPM_SENTENCE}` : ""}${noTemp ? "" : `\n\n${macBrowser ? CODEX_MAC_TEMP_BROWSER_SENTENCE : CODEX_TEMP_SENTENCE}`}${vendorPlatform !== undefined ? `\n\n${githubArchiveSentence(vendorPlatform)} ${libraryUpdateSentence(vendorPlatform)}` : ""}`;
   return `${HELPERS[kind].prompt}\n\nUse only the gilb tools you were given. You have no web, file or shell tools here, and you cannot start other agents: say plainly what you could not do.`;
 }
 
@@ -14427,7 +14429,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   const diagStart = (turn: Turn) => {
     if (!diagOn || turn.diag) return;
     const codex = turn.engine === "codex";
-    const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code && !turn.computer, noTemp: codePlatform === "win32", ...(turn.code && !turn.computer ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+    const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code && !turn.computer, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code && !turn.computer ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
     const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
     const asking = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
     let tools = "";
@@ -17218,7 +17220,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (failStopped()) return;
           // A code turn sends NO `sandbox`: with one, Codex silently drops the profile (SEC1P). The profile and the never-trusted folder go in the thread config, as on the command line.
           // VER1: the one body function the coder helper and the self-test use too.
-          const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && codeTurn && !turn.computer, noTemp: codePlatform === "win32", ...(codeTurn && !turn.computer ? { vendorPlatform: codePlatform } : {}) });
+          const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && codeTurn && !turn.computer, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(codeTurn && !turn.computer ? { vendorPlatform: codePlatform } : {}) });
           const base: Record<string, unknown> = codexThreadBody({
             cwd: turnCwd, profile: codeTurn && profile && !("refused" in profile) ? profile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`,
             instructions: codexBase ? { baseInstructions: instructions } : { developerInstructions: instructions }, model: turn.model,
@@ -17752,7 +17754,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       const helperEffort = codexEffortFor(model, turn.helperEfforts?.[kind] ?? turn.effort, `${kind} helper`);
       const helperBody = codexThreadBody({
         cwd: codeScope ? resolveThroughLinks(codeScope.path) : workDir, profile: codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? helperProfile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`,
-        instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper, codePlatform === "win32" && codeHelper && !turn.computer, codePlatform === "win32", codeHelper && !turn.computer ? codePlatform : undefined) }, model, commandTemp: helperCommandTemp, platform: codePlatform,
+        instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper, codePlatform === "win32" && codeHelper && !turn.computer, codePlatform === "win32", codeHelper && !turn.computer ? codePlatform : undefined, codePlatform === "darwin") }, model, commandTemp: helperCommandTemp, platform: codePlatform,
       });
       let threadResult: unknown;
       try {

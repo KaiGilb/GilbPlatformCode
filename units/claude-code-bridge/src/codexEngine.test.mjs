@@ -58,6 +58,7 @@ import {
   PREVIEW_SENTENCE,
   WINDOWS_NPM_SENTENCE,
   CODEX_TEMP_SENTENCE,
+  CODEX_MAC_TEMP_BROWSER_SENTENCE,
   githubArchiveSentence,
   libraryUpdateSentence,
   HELPER_TOOL_NAME,
@@ -70,7 +71,7 @@ import * as BridgeAll from "../bridge/bridge.mjs";
 /** What a Codex code turn with no project chosen carries after CODEX_CODE_SENTENCE: the sentences Claude's code turns carry, from the same constants (S-OPEN-1). */
 // S-CURLWIN-1, S-LIBUPDATE-1: every code turn ends the coding part with the archive and library-update sentences (these tests run with codePlatform "darwin").
 const VENDOR = `${githubArchiveSentence("darwin")} ${libraryUpdateSentence("darwin")}`;
-const NO_PROJECT_TAIL = ` ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${APP_FOLDER_SENTENCE} ${CODEX_TEMP_SENTENCE} ${VENDOR}`; // a MAIN code turn (S-FREE-2: the temp sentence ends the coding part, not on Windows)
+const NO_PROJECT_TAIL = ` ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${APP_FOLDER_SENTENCE} ${CODEX_MAC_TEMP_BROWSER_SENTENCE} ${VENDOR}`; // a MAIN code turn (S-FREE-2: the temp sentence ends the coding part, not on Windows)
 import { removeTestDir } from "./testTeardown.mjs";
 import harness from "../vitest.config.ts";
 
@@ -3054,7 +3055,7 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
     const [mainRow, helperRow] = startRows();
-    expect(helperRow.params.developerInstructions).toBe(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${process.platform === "win32" ? "" : `\n\n${CODEX_TEMP_SENTENCE}\n\n${VENDOR}`}`);
+    expect(helperRow.params.developerInstructions).toBe(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${process.platform === "win32" ? "" : `\n\n${CODEX_MAC_TEMP_BROWSER_SENTENCE}\n\n${VENDOR}`}`);
     expect("baseInstructions" in helperRow.params).toBe(false);
     expect("developerInstructions" in mainRow.params).toBe(false);
     expect(helperRow.params.config.sandbox_workspace_write).toEqual(CODEX_CODE_SANDBOX_CONFIG.sandbox_workspace_write);
@@ -3549,7 +3550,7 @@ describe("Codex code turns (step 3c)", () => {
     fs.mkdirSync(path.join(codeFolder, "proj"));
     await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", project: "proj", client: { preview: true }, prompt: "build me a website" });
     const text = startRows().at(-1).params.baseInstructions;
-    expect(text).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${PREVIEW_SENTENCE} ${CODEX_TEMP_SENTENCE} ${VENDOR} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+    expect(text).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${PREVIEW_SENTENCE} ${CODEX_MAC_TEMP_BROWSER_SENTENCE} ${VENDOR} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     // The old unconditional order is gone from a main code turn.
     expect(text).not.toContain("Before you write or change code");
     expect(text).not.toContain(CODER_STANDARDS_SENTENCE);
@@ -3657,6 +3658,26 @@ describe("Codex code turns (step 3c)", () => {
       await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
       const chat = rpcs("thread/start").at(-1).params.baseInstructions;
       expect(countOf(chat, githubArchiveSentence(platform)) + countOf(chat, libraryUpdateSentence(platform))).toBe(0);
+      await bridge.close();
+    }
+  }, 60000);
+  itNoWin("S-FREE-6: a Codex code turn and its coder helper hold the browser words on darwin only; linux keeps the temp sentence as it was, win32 has neither; a chat turn holds nothing", async () => {
+    expect(CODEX_MAC_TEMP_BROWSER_SENTENCE.startsWith(`${CODEX_TEMP_SENTENCE.slice(0, -1)}; only when a page needs checking in a browser,`)).toBe(true);
+    for (const words of ['PLAYWRIGHT_BROWSERS_PATH="$PWD/node_modules/.cache/ms-playwright"', "`npx playwright install --only-shell chromium`", '["--single-process","--no-zygote"]', "page text, console errors and that it loads", "you cannot view pictures", "never ask to run it outside the sandbox"]) expect(CODEX_MAC_TEMP_BROWSER_SENTENCE).toContain(words);
+    for (const [platform, mac, temp] of [["darwin", 1, 1], ["linux", 0, 1], ["win32", 0, 0]]) {
+      await startBridge({ code: { platform } });
+      const before = startRows().length;
+      const r = await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+      expect(r.error).toBeUndefined();
+      const [mainRow, helperRow] = startRows().slice(before);
+      for (const text of [mainRow.params.baseInstructions, helperRow.params.developerInstructions]) {
+        expect(countOf(text, CODEX_MAC_TEMP_BROWSER_SENTENCE), platform).toBe(mac);
+        expect(countOf(text, "--single-process"), platform).toBe(mac);
+        expect(countOf(text, "Put temporary files in $TMPDIR"), platform).toBe(temp);
+        expect(countOf(text, CODEX_TEMP_SENTENCE), platform).toBe(temp - mac);
+      }
+      await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+      expect(countOf(rpcs("thread/start").at(-1).params.baseInstructions, "--single-process"), platform).toBe(0);
       await bridge.close();
     }
   }, 60000);
