@@ -36,6 +36,16 @@ async function freePort() {
 }
 const listenOn = (host, port) => new Promise((resolve, reject) => { const s = net.createServer(); s.once("error", reject); s.listen({ host, port, exclusive: true }, () => resolve(s)); });
 
+/** For a previewAfterPick hook: hold the picked port. EADDRINUSE means something (on Linux any outgoing connection) holds it already, which is what the test wants; any other error is a real one. True when this call took it. */
+async function holdPort(port) {
+  try {
+    extra.push(await listenOn("127.0.0.1", port));
+    return true;
+  } catch (e) {
+    if (e.code !== "EADDRINUSE") throw e;
+    return false;
+  }
+}
 async function start({ allowed = [APP], bridgeOpts = {}, stateDir = true } = {}) {
   dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-prev-")));
   logFile = path.join(dir, "claude.log");
@@ -1106,7 +1116,7 @@ describe("preview: a project that pins no port gets a steady one (S-OPEN-3)", ()
   });
   it("a picked port taken between the pick and the listen: another port is served, and the map keeps the port that was served (S-OPEN-3 race)", async () => {
     const taken = [];
-    await start({ bridgeOpts: { previewAfterPick: async (n) => { if (taken.length < 2) { taken.push(n); extra.push(await listenOn("127.0.0.1", n)); } } } });
+    await start({ bridgeOpts: { previewAfterPick: async (n) => { if (taken.length < 2) { taken.push(n); await holdPort(n); } } } });
     mkApp("race", 0, { config: null });
     const first = previewAutoStart(path.join(ws, "race"));
     const r = await open("race");
@@ -1123,7 +1133,7 @@ describe("preview: a project that pins no port gets a steady one (S-OPEN-3)", ()
   });
   it("a picked port that stays taken is refused after a few tries, and no port is kept", async () => {
     let calls = 0;
-    await start({ bridgeOpts: { previewAfterPick: async (n) => { calls++; extra.push(await listenOn("127.0.0.1", n)); } } });
+    await start({ bridgeOpts: { previewAfterPick: async (n) => { calls++; await holdPort(n); } } });
     mkApp("alwaystaken", 0, { config: null });
     const r = await open("alwaystaken");
     expect(r.status).toBe(409);
@@ -1134,7 +1144,7 @@ describe("preview: a project that pins no port gets a steady one (S-OPEN-3)", ()
   });
   it("a PINNED port taken between the pick and the listen is still refused (the person chose it)", async () => {
     let calls = 0;
-    await start({ bridgeOpts: { previewAfterPick: async (n) => { calls++; extra.push(await listenOn("127.0.0.1", n)); } } });
+    await start({ bridgeOpts: { previewAfterPick: async (n) => { calls++; await holdPort(n); } } });
     const port = await freePort();
     mkApp("pinrace", port);
     const r = await open("pinrace");
@@ -1180,7 +1190,7 @@ describe("preview: a pinned port that cannot be used opens on a steady one (S-OP
   const keptPorts = () => { const f = path.join(dir, "state", "preview-ports.json"); return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : {}; };
   it("a refused pin whose first picked port is taken before the listen: the next one is served, returned and kept", async () => {
     const taken = [];
-    await start({ bridgeOpts: { previewAfterPick: async (n) => { if (taken.length < 1) { taken.push(n); extra.push(await listenOn("127.0.0.1", n)); } } } });
+    await start({ bridgeOpts: { previewAfterPick: async (n) => { if (taken.length < 1) { taken.push(n); await holdPort(n); } } } });
     mkApp("pinnedrace", 5251);
     const r = await open("pinnedrace");
     expect(r.status, JSON.stringify(r.json)).toBe(200);
@@ -1192,7 +1202,7 @@ describe("preview: a pinned port that cannot be used opens on a steady one (S-OP
   });
   it("a refused pin with all five picked ports taken: port-in-use, nothing left listening, nothing kept", async () => {
     const taken = [];
-    await start({ bridgeOpts: { previewAfterPick: async (n) => { taken.push(n); extra.push(await listenOn("127.0.0.1", n)); } } });
+    await start({ bridgeOpts: { previewAfterPick: async (n) => { taken.push(n); await holdPort(n); } } });
     mkApp("pinnedfull", 5251);
     const before = await listeners(5251);
     const r = await open("pinnedfull");
@@ -1209,7 +1219,7 @@ describe("preview: a pinned port that cannot be used opens on a steady one (S-OP
   });
   it("a usable pinned port that is taken: port-in-use after one try, nothing kept", async () => {
     let calls = 0;
-    await start({ bridgeOpts: { previewAfterPick: async (n) => { calls++; extra.push(await listenOn("127.0.0.1", n)); } } });
+    await start({ bridgeOpts: { previewAfterPick: async (n) => { calls++; await holdPort(n); } } });
     const pin = await freePort();
     mkApp("pinnedtaken", pin);
     const r = await open("pinnedtaken");
@@ -1217,6 +1227,30 @@ describe("preview: a pinned port that cannot be used opens on a steady one (S-OP
     expect(r.json).toEqual({ error: "port-in-use", port: pin });
     expect(calls).toBe(1);
     expect(keptPorts()).toEqual({});
+  });
+  it("a picked port already held when the hook tries it: the hook gets EADDRINUSE and the Open answers 200 on another port", async () => {
+    const held = [];
+    await start({ bridgeOpts: { previewAfterPick: async (n) => { if (held.length === 0) { extra.push(await listenOn("127.0.0.1", n)); held.push({ n, tookIt: await holdPort(n) }); } } } });
+    mkApp("alreadyheld", 5251);
+    const r = await open("alreadyheld");
+    expect(r.status, JSON.stringify(r.json)).toBe(200);
+    expect(held).toHaveLength(1);
+    expect(held[0].tookIt).toBe(false);
+    expect(portOf(r)).not.toBe(held[0].n);
+    expect((await get(portOf(r), "/")).body).toContain("APP-INDEX");
+  });
+  it("a running preview whose entry left preview-ports.json: the next Open gives the same url and keeps the port again", async () => {
+    await start();
+    mkApp("forgotten", 5251);
+    const a = await open("forgotten");
+    expect(a.status, JSON.stringify(a.json)).toBe(200);
+    const key = path.join(ws, "forgotten");
+    expect(keptPorts()[key]).toBe(portOf(a));
+    fs.writeFileSync(path.join(dir, "state", "preview-ports.json"), "{}");
+    const b = await open("forgotten");
+    expect(b.status, JSON.stringify(b.json)).toBe(200);
+    expect(b.json.url).toBe(a.json.url);
+    expect(keptPorts()).toEqual({ [key]: portOf(a) });
   });
   it("a refused pin with no safe state folder answers no-preview-place", async () => {
     await start({ stateDir: false });
