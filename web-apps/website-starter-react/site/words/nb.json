@@ -3,11 +3,26 @@
   "ogLocale": "nb_NO",
   "dateLocale": "nb-NO",
   "menu": [
-    { "label": "Hjem", "to": "/" },
-    { "label": "Tjenester", "to": "/services/" },
-    { "label": "Blogg", "to": "/blog/" },
-    { "label": "Om oss", "to": "/about/" },
-    { "label": "Kontakt", "to": "/contact/" }
+    {
+      "label": "Hjem",
+      "to": "/"
+    },
+    {
+      "label": "Tjenester",
+      "to": "/services/"
+    },
+    {
+      "label": "Blogg",
+      "to": "/blog/"
+    },
+    {
+      "label": "Om oss",
+      "to": "/about/"
+    },
+    {
+      "label": "Kontakt",
+      "to": "/contact/"
+    }
   ],
   "skip": "Hopp til innholdet",
   "menuButton": "Meny",
@@ -17,7 +32,12 @@
   "copyright": "© {year} {siteName}.",
   "notFoundTitle": "Siden finnes ikke",
   "notFoundDescription": "Det er ingen side på denne adressen.",
-  "otherWays": { "lead": "Du kan også nå oss", "email": "på e-post", "phone": "på telefon", "or": "eller" },
+  "otherWays": {
+    "lead": "Du kan også nå oss",
+    "email": "på e-post",
+    "phone": "på telefon",
+    "or": "eller"
+  },
   "blog": {
     "title": "Blogg",
     "description": "Nyheter og artikler fra {siteName}.",
@@ -33,7 +53,10 @@
     "older": "Eldre innlegg",
     "all": "Alle innlegg",
     "pages": "Sider",
-    "feed": "RSS-strøm"
+    "feed": "RSS-strøm",
+    "readingTime": "{n} min lesing",
+    "readNext": "Les videre",
+    "allTags": "Alle innlegg"
   },
   "contact": {
     "name": "Navn",
@@ -45,5 +68,37 @@
     "failed": "Noe gikk galt. Prøv igjen.",
     "company": "Firma",
     "optional": "(valgfritt)"
+  },
+  "lightbox": {
+    "open": "vis større",
+    "dialog": "Bilde",
+    "close": "Lukk",
+    "previous": "Forrige bilde",
+    "next": "Neste bilde",
+    "zoomIn": "Forstørr",
+    "zoomOut": "Forminsk",
+    "zoomReset": "Tilpass skjermen",
+    "count": "{n} av {total}",
+    "loading": "Laster bildet",
+    "loadFailed": "Bildet kunne ikke lastes"
+  },
+  "share": {
+    "heading": "Del",
+    "shareOn": "Del på",
+    "copyLabel": "Kopier lenken",
+    "copiedText": "Lenken er kopiert",
+    "copyFailedText": "Kunne ikke kopiere. Merk lenken under og kopier den.",
+    "copyFallbackLabel": "Lenke å kopiere",
+    "newTabText": "(åpnes i en ny fane)",
+    "shareSheetLabel": "Flere måter å dele på"
+  },
+  "newsletter": {
+    "heading": "Få nye innlegg på e-post",
+    "subtitle": "En kort melding når det er noe nytt.",
+    "button": "Meld meg på",
+    "email": "E-postadresse",
+    "placeholder": "du@eksempel.no",
+    "subscribed": "Takk. Du står på listen.",
+    "failed": "Noe gikk galt. Prøv igjen."
   }
 }

@@ -8,6 +8,7 @@ import { parse } from 'node-html-parser'
 import { PLACEHOLDER_URL, readSettings, readTokens } from './lib/env.mjs'
 import { feedXml, readHead } from './lib/feed.mjs'
 import { fontsToPreload } from './lib/fonts.mjs'
+import { blockSheets, classesOnPage, sheetsFor } from './lib/part-styles.mjs'
 
 const TURNSTILE = 'https://challenges.cloudflare.com/turnstile/v0/api.js'
 // Comments are kept: React marks the borders between texts with them, and an island needs them.
@@ -23,16 +24,24 @@ export function readParts(browserDir) {
   const manifestFile = join(browserDir, '.vite/manifest.json')
   if (!existsSync(manifestFile)) return parts
   const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'))
-  const filesOf = (key, seen = new Set()) => {
+  const stylesFile = join(browserDir, 'block-styles.json')
+  const styles = existsSync(stylesFile) ? JSON.parse(readFileSync(stylesFile, 'utf8')) : {}
+  const filesOf = (key, deep, seen = new Set()) => {
     const chunk = manifest[key]
     if (!chunk || seen.has(chunk.file)) return seen
     seen.add(chunk.file)
-    for (const next of [...(chunk.imports ?? []), ...(chunk.dynamicImports ?? [])]) filesOf(next, seen)
+    for (const next of [...(chunk.imports ?? []), ...(deep ? (chunk.dynamicImports ?? []) : [])]) filesOf(next, deep, seen)
     return seen
   }
+  const addresses = (set) => [...set].map((f) => `/${f}`)
   for (const [key, chunk] of Object.entries(manifest)) {
     const match = chunk.isEntry && /^(enhance|island)-(.+)$/.exec(chunk.name)
-    if (match) parts[match[1]][match[2]] = { src: `/${chunk.file}`, files: [...filesOf(key)].map((f) => `/${f}`) }
+    if (!match) continue
+    // An island always fetches React and its component. A plain part's later files are its own choice:
+    // they are fetched only when used, so they are counted apart.
+    const all = filesOf(key, true)
+    const first = match[1] === 'island' ? all : filesOf(key, false)
+    parts[match[1]][match[2]] = { src: `/${chunk.file}`, files: addresses(first), lazy: addresses([...all].filter((f) => !first.has(f))), styles: styles[chunk.name] ?? [] }
   }
   return parts
 }
@@ -67,8 +76,8 @@ export function fontPreloads(css, wanted) {
 
 const attribute = (value) => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')
 
-/** @param {string} html @param {{ readAsset: (href: string) => string, parts: any, fonts?: { family: string, weight: number }[], formLang?: string }} options */
-export function finishPage(html, { readAsset, parts, fonts = [], formLang }) {
+/** @param {string} html @param {{ readAsset: (href: string) => string, parts: any, sheets?: { id: string, name: string, css: string, classes: Set<string> }[], fonts?: { family: string, weight: number }[], formLang?: string }} options */
+export function finishPage(html, { readAsset, parts, sheets = [], fonts = [], formLang }) {
   const root = parse(html, PARSE)
   const head = root.querySelector('head')
   const body = root.querySelector('body')
@@ -89,6 +98,23 @@ export function finishPage(html, { readAsset, parts, fonts = [], formLang }) {
   for (const script of root.querySelectorAll('script')) {
     if (script.getAttribute('type') !== 'application/ld+json') script.remove()
   }
+
+  // A post opens its pictures only if it has one that opens: else it needs no script.
+  for (const post of root.querySelectorAll('article[data-post]')) {
+    if (post.querySelector('a[data-lightbox]')) post.setAttribute('data-enhance', 'image-lightbox')
+    else post.removeAttribute('data-words')
+  }
+
+  // The styles of the blocks that are on this page, whole.
+  const names = new Set()
+  const scriptSheets = new Set()
+  for (const [kind, attr] of [['enhance', 'data-enhance'], ['island', 'data-island']]) {
+    for (const element of root.querySelectorAll(`[${attr}]`)) {
+      names.add(element.getAttribute(attr))
+      for (const id of parts[kind][element.getAttribute(attr)]?.styles ?? []) scriptSheets.add(id)
+    }
+  }
+  for (const sheet of sheetsFor(sheets, { classes: classesOnPage(root), names, scriptSheets })) css += sheet.css
 
   let preload = ''
   const first = root.querySelector('img[fetchpriority=high]')
@@ -172,13 +198,14 @@ export function finish({ root = process.cwd() } = {}) {
   writeFileSync(join(root, 'build/parts.json'), JSON.stringify(parts, null, 2))
   const readAsset = (href) => readFileSync(join(from, href.split('?')[0]), 'utf8')
   const fonts = fontsToPreload(brand)
+  const sheets = blockSheets(root)
   const indexable = []
   const heads = new Map()
   for (const file of htmlFiles(out)) {
     const html = readFileSync(join(out, file), 'utf8')
     const lang = /<html[^>]*\slang="([^"]*)"/.exec(html)?.[1]
     // Pages of another language are under /<code>/.
-    const page = finishPage(html, { readAsset, parts, fonts, formLang: lang && file.startsWith(`${lang}/`) ? lang : undefined })
+    const page = finishPage(html, { readAsset, parts, sheets, fonts, formLang: lang && file.startsWith(`${lang}/`) ? lang : undefined })
     writeFileSync(join(out, file), page)
     heads.set(file, readHead(page))
     if (file !== '404.html' && !isNoindex(page)) indexable.push(addressOf(relative(out, join(out, file))))

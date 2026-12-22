@@ -70,7 +70,7 @@ describe('gates', () => {
     ['G2', 'on... attribute', () => edit('<h1>', '<h1 onclick="a()">')],
     ['G2', 'preloads a script', () => edit('<style>', '<link rel="modulepreload" href="/assets/x.js"><style>')],
     ['G2', 'React Router', () => edit('</main>', '<p>window.__reactRouterContext</p></main>')],
-    ['G2', 'plain scripts are', () => ({ ...good(), 'assets/x.js': randomBytes(9000) })],
+    ['G2', 'the script of the part "x" is', () => ({ ...good(), 'assets/x.js': randomBytes(3200) })],
     ['G2', 'belongs to no part', () => edit('</main>', '</main><script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>')],
     ['G2', 'its script is not', () => edit('</main>', '<div class="cf-turnstile" data-sitekey="k"></div></main>')],
     ['G3', 'no width and height', () => edit(' width="10"', '')],
@@ -160,6 +160,75 @@ describe('gates', () => {
   it('allows the Turnstile script where its widget is', () => {
     const files = edit('</main>', '<div class="cf-turnstile" data-sitekey="k"></div></main><script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>')
     expect(run(files)).toEqual([])
+  })
+
+  /** A page that holds these parts, each with a script of the given size and perhaps a later file. */
+  const withParts = (sizes: Record<string, number>, lazy: Record<string, string[]> = {}) => {
+    const files = good()
+    const p = parts()
+    p.enhance = {} as typeof p.enhance
+    let body = ''
+    let scripts = ''
+    for (const [name, bytes] of Object.entries(sizes)) {
+      body += `<p data-enhance="${name}">x</p>`
+      scripts += `<script type="module" src="/assets/${name}.js"></script>`
+      files[`assets/${name}.js`] = randomBytes(bytes)
+      ;(p.enhance as Record<string, object>)[name] = { src: `/assets/${name}.js`, files: [`/assets/${name}.js`], lazy: lazy[name] ?? [] }
+    }
+    files['index.html'] = String(files['index.html']).replace('<p data-enhance="x">x</p>', body).replace('<script type="module" src="/assets/x.js"></script>', scripts)
+    return { files, p }
+  }
+  const scriptProblems = ({ files, p }: ReturnType<typeof withParts>) => run(files, p).join('\n')
+
+  it.each([['contact-form', 2], ['newsletter-signup', 2], ['waitlist-form', 3], ['share-buttons', 2], ['image-lightbox', 1.5], ['shimmer-headline', 1], ['section-menu', 5], ['mine', 3]] as const)('G2 limits the script of %s to %s KB', (name, kb) => {
+    expect(scriptProblems(withParts({ [name]: kb * 1024 - 100 }))).toBe('')
+    expect(scriptProblems(withParts({ [name]: kb * 1024 + 100 }))).toContain(`the script of the part "${name}" is`)
+  })
+
+  it('G2 limits all plain scripts of a page together to 12 KB', () => {
+    const sizes = { a: 2900, b: 2900, c: 2900, d: 2900, e: 1000 }
+    expect(scriptProblems(withParts(sizes))).toContain('its plain scripts are')
+  })
+
+  it('G2 lets a part fetch more later, within a limit', () => {
+    const site = withParts({ 'image-lightbox': 1000 }, { 'image-lightbox': ['/assets/later.js'] })
+    expect(scriptProblems(site)).toContain('/assets/later.js, which a part fetches later, does not exist')
+    site.files['assets/later.js'] = randomBytes(8 * 1024)
+    expect(scriptProblems(site)).toBe('')
+    site.files['assets/later.js'] = randomBytes(9 * 1024)
+    expect(scriptProblems(site)).toContain('fetches later is')
+    site.files['assets/later.js'] = 'x'
+    site.files['index.html'] = String(site.files['index.html']).replace('<style>', '<link rel="prefetch" href="/assets/later.js"><style>')
+    expect(scriptProblems(site)).toContain('it asks for /assets/later.js at once')
+    const other = withParts({ mine: 100 }, { mine: ['/assets/later.js'] })
+    other.files['assets/later.js'] = randomBytes(21 * 1024)
+    expect(scriptProblems(other)).toContain('fetches later is')
+  })
+
+  it('G11 fails when a block is on a page without its style', () => {
+    const sheets = [{ id: 'f', name: 'faq', css: '.gw-faq{margin:0}', classes: new Set(['gw-faq']) }]
+    const check = (files: ReturnType<typeof good>) => {
+      const dir = scratch('gates')
+      folders.push(dir)
+      writeFiles(dir, files)
+      return checkDist(dir, { parts: parts(), sheets, siteUrl: URL_ }).problems.join('\n')
+    }
+    const used = edit('<h1>', '<div class="gw-faq">q</div><h1>')
+    expect(check(used)).toContain('breaks G11: it holds the block "faq" without its style')
+    used['index.html'] = String(used['index.html']).replace('p{margin:0}', 'p{margin:0}.gw-faq{margin:0}')
+    expect(check(used)).toBe('')
+  })
+
+  it('G3 gives the full-screen pictures a limit of their own', () => {
+    const files = edit('</section>', '<a data-lightbox="" href="/big-full.webp" data-full="/big-full.avif">Open</a></section>')
+    files['big-full.webp'] = randomBytes(900 * 1024)
+    files['big-full.avif'] = randomBytes(900 * 1024)
+    expect(run(files)).toEqual([])
+    files['big-full.avif'] = randomBytes(1300 * 1024)
+    expect(run(files).join('\n')).toContain('is over 1.2 MB')
+    files['big-full.avif'] = 'x'
+    files['index.html'] = String(files['index.html']).replace('src="/a.jpg"', 'src="/a.jpg" srcset="/big-full.webp 2880w"')
+    expect(run(files).join('\n')).toContain('which is only for full screen')
   })
 
   it('G2 limits island scripts', () => {

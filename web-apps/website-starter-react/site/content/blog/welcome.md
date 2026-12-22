@@ -4,8 +4,6 @@ description: A sample post that shows how a post is written. Replace it with you
 date: 2026-12-01
 author: Sample Studio
 tags: [news]
-image: sample-hills.jpg
-imageAlt: Soft green and blue hills under a warm sky
 ---
 
 This is a sample post. A post is a text file in the folder `content/blog`, and its name becomes the

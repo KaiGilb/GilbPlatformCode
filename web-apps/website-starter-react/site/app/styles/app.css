@@ -4,7 +4,6 @@
 
 @source '../../app';
 @source '../../content';
-@source '../../node_modules/@kaigilb';
 
 /* Your own styles. */
 @import './site.css';
@@ -135,7 +134,7 @@
     padding-bottom: 1rem;
   }
   /* The reading column: only for Markdown that stands directly on the page. */
-  .content > :is(.prose-h1, .prose-h2, .prose-h3, .prose-h4, .prose-p, .prose-ul, .prose-ol, .prose-blockquote, .prose-pre, .prose-table, .prose-hr, .page-list) {
+  .content > :is(.prose-h1, .prose-h2, .prose-h3, .prose-h4, .prose-p, .prose-ul, .prose-ol, .prose-blockquote, .prose-pre, .table-scroll, .prose-hr, .page-list) {
     width: min(44rem, 100% - 2rem);
     margin-inline: auto;
   }
@@ -176,6 +175,14 @@
     border-left: 4px solid var(--brand-accent);
     background: color-mix(in srgb, var(--brand-accent) 12%, transparent);
   }
+  /* A wide table scrolls inside its own box. */
+  .table-scroll {
+    overflow-x: auto;
+    margin-block: 1rem;
+  }
+  .table-scroll > .prose-table {
+    margin: 0;
+  }
   .page-list {
     display: grid;
     gap: 1rem;
@@ -189,83 +196,6 @@
   .page-list a {
     color: var(--brand-primary);
     font-weight: 600;
-  }
-
-  /* The blog. */
-  :is(.blog, .post-head, .post-nav) > :is(.prose-h1) {
-    margin-top: 2rem;
-  }
-  .blog,
-  .post-head,
-  .post-nav {
-    width: min(44rem, 100% - 2rem);
-    margin-inline: auto;
-    /* A very long word in a title breaks instead of widening the page. */
-    overflow-wrap: anywhere;
-  }
-  .blog img,
-  .post-head img {
-    width: 100%;
-    height: auto;
-    border-radius: var(--radius-lg);
-  }
-  .post-head picture {
-    display: block;
-    margin-block: 1.5rem;
-  }
-  .post-meta {
-    display: block;
-    font-size: var(--text-sm);
-    color: var(--brand-muted);
-  }
-  .post-list > li {
-    padding-block: 1.5rem;
-    border-bottom: 1px solid color-mix(in srgb, var(--brand-muted) 25%, transparent);
-  }
-  .post-list picture {
-    display: block;
-    margin-bottom: 0.75rem;
-  }
-  .post-list h2 {
-    font-size: var(--text-2xl);
-    line-height: 1.25;
-  }
-  .post-title,
-  .more {
-    display: inline-block;
-    min-height: 2.75rem;
-    padding-block: 0.5rem;
-    color: var(--brand-primary);
-    text-decoration: underline;
-  }
-  .tag-list {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
-    margin-top: 0.5rem;
-  }
-  .tag {
-    display: inline-flex;
-    align-items: center;
-    min-height: 2.75rem;
-    padding-inline: 1rem;
-    border: 1px solid color-mix(in srgb, var(--brand-muted) 45%, transparent);
-    border-radius: 999px;
-    color: var(--brand-primary);
-    text-decoration: none;
-  }
-  .pager {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-top: 1.5rem;
-  }
-  .post-nav {
-    margin-top: 3rem;
-    border-top: 1px solid color-mix(in srgb, var(--brand-muted) 25%, transparent);
-  }
-  .post-nav p {
-    margin-top: 1rem;
   }
 
   /* A picture cut to a shape (ratio, focus, phone props of <Picture>). */

@@ -8,6 +8,8 @@ import sharp from 'sharp'
 
 export const WIDTHS = [480, 800, 1200, 1600, 2000]
 const FALLBACK_WIDTH = 1200
+/** The full-screen viewer's own size, made when the source is larger than the largest page width. */
+const FULL_WIDTH = 2880
 const SETTINGS = { avif: { quality: 50, effort: 4 }, webp: { quality: 76 }, jpg: { quality: 76, mozjpeg: true } }
 
 /** The fixed widths the source can fill, plus its own width when it is below the largest. Never larger. */
@@ -49,8 +51,8 @@ export async function buildPictures(root = process.cwd()) {
     const height = turned ? meta.width : meta.height
     const sized = (w) => ({ width: w, height: Math.round((height * w) / width) })
 
-    const make = async (w, ext) => {
-      const fileName = `${slug(parse(name).name)}-${w}-${hash}.${ext}`
+    const make = async (w, ext, suffix = '') => {
+      const fileName = `${slug(parse(name).name)}-${w}-${hash}${suffix}.${ext}`
       wanted.add(fileName)
       const target = join(outDir, fileName)
       if (!existsSync(target)) {
@@ -64,7 +66,9 @@ export async function buildPictures(root = process.cwd()) {
     }
 
     const widths = widthsFor(width)
+    const full = width > WIDTHS.at(-1) ? Math.min(FULL_WIDTH, width) : 0
     manifest[name] = {
+      full: full ? { avif: await make(full, 'avif', '-full'), webp: await make(full, 'webp', '-full') } : null,
       width,
       height,
       color: `#${[...stats.subarray(0, 3)].map((v) => v.toString(16).padStart(2, '0')).join('')}`,

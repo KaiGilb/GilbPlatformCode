@@ -1,6 +1,8 @@
 import type { CSSProperties } from 'react'
 import tokens from '../../design-tokens.json'
 import { findPicture, type PictureEntry, type PictureVariant } from './pictures'
+import { useOpens, ZoomLink } from './zoom'
+import '../styles/blocks/pictures.css'
 
 export interface PictureProps {
   /** File name inside pictures/, such as "harbor.jpg". */
@@ -18,6 +20,12 @@ export interface PictureProps {
   focus?: string
   /** Another picture or shape on narrow screens. */
   phone?: { src?: string; ratio?: number | string; focus?: string }
+  /** Opens full screen. On by default in posts and galleries; `true` turns it on elsewhere, `false` off. */
+  zoom?: boolean | 'off'
+  /** The words under the picture. */
+  caption?: string
+  /** In a post: `wide` is wider than the text, `full` is the whole width. */
+  size?: 'wide' | 'full'
 }
 
 /** Narrower than the md breakpoint: the same edge as Tailwind's max-md. */
@@ -66,9 +74,11 @@ export function scaleSizes(sizes: string, factor: number): string {
 
 const factorFor = (p: PictureEntry, ratio: number | undefined) => (ratio ? Math.max(1, p.width / p.height / ratio) : 1)
 
-export function Picture({ src, alt, sizes = '100vw', priority = false, className, ratio, focus, phone }: PictureProps) {
+export function Picture({ src, alt, sizes: given, priority = false, className, ratio, focus, phone, zoom, caption, size, ...rest }: PictureProps) {
+  const sizes = given ?? (size === 'wide' ? '(min-width: 1100px) 64rem, 100vw' : '100vw')
   if (typeof alt !== 'string') throw new Error(`The picture "${src}" has no alt text.`)
   const p = findPicture(src)
+  const { opens, alone } = useOpens(alt, 'data-no-zoom' in rest ? false : zoom)
   const wide = ratioOf(ratio, src)
   const small = phone ? findPicture(phone.src ?? src) : undefined
   // On a phone: the phone shape, else the new picture's own shape, else the wide shape.
@@ -84,7 +94,7 @@ export function Picture({ src, alt, sizes = '100vw', priority = false, className
   const names = [crop ? 'pic-crop' : '', crop && phone ? 'pic-crop-phone' : '', className ?? ''].filter(Boolean).join(' ')
   const phoneSizes = small ? scaleSizes(sizes, factorFor(small, narrow)) : sizes
   const wideSizes = scaleSizes(sizes, factorFor(p, wide))
-  return (
+  const picture = (
     <picture>
       {small ? (
         <>
@@ -104,7 +114,19 @@ export function Picture({ src, alt, sizes = '100vw', priority = false, className
         loading={priority ? 'eager' : 'lazy'}
         decoding="async"
         fetchPriority={priority ? 'high' : undefined}
+        // A picture that is left out says so, or the viewer would take it anyway.
+        data-lightbox={!opens && alt ? 'off' : undefined}
       />
     </picture>
+  )
+  const linked = opens ? <ZoomLink entry={p} alt={alt} alone={alone}>{picture}</ZoomLink> : picture
+  // In a row beside others, each takes room by its shape, so all are as high.
+  const inRow = 'data-row' in rest
+  if (!caption && !size && !inRow && !('data-block' in rest)) return linked
+  return (
+    <figure className={size ? `fig fig-${size}` : 'fig'} style={inRow ? ({ '--fig-shape': Number(((wide ?? p.width / p.height)).toFixed(3)) } as CSSProperties) : undefined}>
+      {linked}
+      {caption ? <figcaption>{caption}</figcaption> : null}
+    </figure>
   )
 }

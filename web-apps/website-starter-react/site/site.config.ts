@@ -9,6 +9,20 @@ export const locales: string[] = ['en']
 // Empty: the build draws a card for each page from the brand.
 export const shareCard = { path: '', alt: '' }
 
+// Pictures in blog posts open full screen when clicked. false turns that off for the whole site.
+export const lightbox: boolean = true
+
+// What stands under a post, besides tags and "Read next".
+export const blog = {
+  /** Buttons that share the post. */
+  share: false,
+  /** A newsletter box. It posts the address to newsletterUrl, which your server or mail service answers. */
+  newsletter: false,
+  newsletterUrl: '/api/newsletter',
+  /** A box about the writer: fill in name to show it. picture is a file in pictures/. */
+  author: { name: '', picture: '', line: '' },
+}
+
 // The contact form. The page's form and the server (workers/form-handler.ts) both read this.
 export const contact = {
   /** Email is always required. */

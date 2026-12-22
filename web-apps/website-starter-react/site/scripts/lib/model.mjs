@@ -79,6 +79,8 @@ export function buildSite({ files, locales, words, siteName, drafts = false }) {
   const pages = []
   const posts = Object.fromEntries(locales.map((lang) => [lang, []]))
   const slugs = new Map()
+  // content/blog/index.md: the list's own title, description and opening words.
+  const intros = {}
   for (const entry of files) {
     const parts = entry.file.split('/')
     const other = parts.length > 1 && parts[0] !== main && (locales.includes(parts[0]) || Object.hasOwn(words, parts[0]))
@@ -92,7 +94,11 @@ export function buildSite({ files, locales, words, siteName, drafts = false }) {
     const base = prefixOf(lang, main)
     if (inner.startsWith('blog/')) {
       const match = /^blog\/([^/]+)\.mdx?$/.exec(inner)
-      if (!match || match[1] === 'index') throw new Error(`${file}: a post is a file content/blog/<name>.md, not index and not in a folder.`)
+      if (!match) throw new Error(`${file}: a post is a file content/blog/<name>.md, not in a folder.`)
+      if (match[1] === 'index') {
+        intros[lang] = { Content: entry.Content, meta }
+        continue
+      }
       if (!meta.title || !meta.description) throw new Error(`${file} needs a title and a description in its frontmatter.`)
       const date = checkDate(meta.date, file, 'date')
       const updated = meta.updated === undefined ? undefined : checkDate(meta.updated, file, 'updated')
@@ -135,7 +141,12 @@ export function buildSite({ files, locales, words, siteName, drafts = false }) {
       const more = n === 1 ? '' : `, ${fill(text.page, { n })}`
       pages.push({
         kind: 'list', lang, key, route: `${base}${key.slice(1)}`, pageNo: n, pageCount: count, posts: list.slice((n - 1) * PER_PAGE, n * PER_PAGE),
-        meta: { title: `${text.title}${more}`, description: `${fill(text.description, { siteName })}${more}` },
+        intro: n === 1 ? intros[lang]?.Content : undefined,
+        meta: {
+          ...intros[lang]?.meta,
+          title: `${intros[lang]?.meta.title ?? text.title}${more}`,
+          description: `${intros[lang]?.meta.description ?? fill(text.description, { siteName })}${more}`,
+        },
       })
     }
     for (const tag of tags.values()) {
@@ -158,4 +169,12 @@ export function buildSite({ files, locales, words, siteName, drafts = false }) {
     page.alternates = same.length > 1 ? same.map((p) => ({ lang: p.lang, route: p.route })) : []
   }
   return { pages, byRoute, posts, locales, main }
+}
+
+/** Up to three other posts: those sharing most tags first, then the newest. `all` is newest first. */
+export function readNext(post, all) {
+  const tags = new Set(post.tags.map((tag) => tag.slug))
+  const shared = (other) => other.tags.filter((tag) => tags.has(tag.slug)).length
+  // Sorting keeps the newest first among equals.
+  return all.filter((other) => other.route !== post.route).sort((a, b) => shared(b) - shared(a)).slice(0, 3)
 }

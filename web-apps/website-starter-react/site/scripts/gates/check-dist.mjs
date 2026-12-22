@@ -7,10 +7,21 @@ import { parse } from 'node-html-parser'
 import { readSettings } from '../lib/env.mjs'
 import { loadSite, readConfig } from '../lib/load.mjs'
 import { addressOf, htmlFiles } from '../finish.mjs'
+import { blockSheets, classesOnPage, sheetsFor } from '../lib/part-styles.mjs'
 import { checkDrafts, checkFeeds, checkLanguages, draftNeedles } from './check-site.mjs'
 import { madeYours } from './made-yours.mjs'
 
-export const LIMITS = { words: 40, wordsShort: 5, plainGzip: 5 * 1024, islandGzip: 130 * 1024, imageBytes: 400 * 1024, htmlGzip: 100 * 1024, cardBytes: 300 * 1024 }
+export const LIMITS = { words: 40, wordsShort: 5, plainGzip: 12 * 1024, partGzip: 3 * 1024, laterGzip: 20 * 1024, islandGzip: 130 * 1024, imageBytes: 400 * 1024, fullBytes: 1200 * 1024, htmlGzip: 100 * 1024, cardBytes: 300 * 1024 }
+/** Compressed bytes of a part's scripts on the page, and of those it fetches later. */
+export const PART_LIMITS = {
+  'contact-form': { page: 2 * 1024 },
+  'newsletter-signup': { page: 2 * 1024 },
+  'waitlist-form': { page: 3 * 1024 },
+  'share-buttons': { page: 2 * 1024 },
+  'image-lightbox': { page: 1.5 * 1024, later: 8.5 * 1024 },
+  'shimmer-headline': { page: 1024 },
+  'section-menu': { page: 5 * 1024 },
+}
 const SHORT_PAGES = /^(404\.html|([a-z]{2,3}(-[a-z]{2})?\/)?contact\/(sent|failed)\/index\.html)$/
 const TURNSTILE = 'https://challenges.cloudflare.com/turnstile/v0/api.js'
 const PARSE = { comment: false, blockTextElements: { script: true, style: true, noscript: true, pre: true } }
@@ -38,8 +49,8 @@ function cardProblem(buffer, drawn) {
   return undefined
 }
 
-/** @param {string} dist @param {{ parts?: any, siteUrl: string, published?: string[], drafts?: { file: string, route: string, needles: string[] }[] }} options */
-export function checkDist(dist, { parts = { enhance: {}, island: {} }, siteUrl, published, drafts = [] }) {
+/** @param {string} dist @param {{ parts?: any, sheets?: any[], siteUrl: string, published?: string[], drafts?: { file: string, route: string, needles: string[] }[] }} options */
+export function checkDist(dist, { parts = { enhance: {}, island: {} }, sheets = [], siteUrl, published, drafts = [] }) {
   const problems = []
   const sizes = []
   const files = htmlFiles(dist)
@@ -90,8 +101,11 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, siteUrl, 
     const need = SHORT_PAGES.test(file) || main?.querySelector('[data-list]') ? LIMITS.wordsShort : LIMITS.words
     if (words < need) fail('G1', `the main part holds ${words} words of text and needs at least ${need}.`)
 
+    const weigh = (set) => [...set].reduce((sum, f) => sum + (fileFor(f) ? gzipFile(f) : 0), 0)
+
     // G2: only the scripts the page's parts need.
     const needed = new Map()
+    const later = new Set()
     const partFiles = { enhance: new Set(), island: new Set() }
     for (const [kind, attr] of [['enhance', 'data-enhance'], ['island', 'data-island']]) {
       for (const element of doc.querySelectorAll(`[${attr}]`)) {
@@ -103,6 +117,13 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, siteUrl, 
         }
         needed.set(part.src, name)
         for (const f of part.files) partFiles[kind].add(f)
+        if (kind !== 'enhance') continue
+        const limits = PART_LIMITS[name] ?? {}
+        const onPage = weigh(part.files)
+        if (onPage > (limits.page ?? LIMITS.partGzip)) fail('G2', `the script of the part "${name}" is ${kb(onPage)} compressed and may be at most ${kb(limits.page ?? LIMITS.partGzip)}.`)
+        for (const f of part.lazy ?? []) later.add(f)
+        const onDemand = weigh(part.lazy ?? [])
+        if (onDemand > (limits.later ?? LIMITS.laterGzip)) fail('G2', `what the part "${name}" fetches later is ${kb(onDemand)} compressed and may be at most ${kb(limits.later ?? LIMITS.laterGzip)}.`)
       }
     }
     if (doc.querySelector('.cf-turnstile[data-sitekey]')) needed.set(TURNSTILE, 'turnstile')
@@ -120,11 +141,23 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, siteUrl, 
     }
     if (doc.querySelector('link[rel=modulepreload]')) fail('G2', 'it preloads a script.')
     if (/__reactRouter/.test(doc.toString())) fail('G2', "it holds React Router's runtime.")
-    const weigh = (set) => [...set].reduce((sum, f) => sum + (fileFor(f) ? gzipFile(f) : 0), 0)
+    for (const f of later) {
+      if (!fileFor(f)) fail('G2', `the file ${f}, which a part fetches later, does not exist.`)
+      for (const element of doc.querySelectorAll('script[src], link[href]')) {
+        if (element.getAttribute('src') === f || element.getAttribute('href') === f) fail('G2', `it asks for ${f} at once; a part fetches it later.`)
+      }
+    }
     const plain = weigh(partFiles.enhance)
     const island = weigh(partFiles.island)
     if (plain > LIMITS.plainGzip) fail('G2', `its plain scripts are ${kb(plain)} compressed and may be at most ${kb(LIMITS.plainGzip)}.`)
     if (island > LIMITS.islandGzip) fail('G2', `its island scripts are ${kb(island)} compressed and may be at most ${kb(LIMITS.islandGzip)}.`)
+
+    // G11: every block on the page has its style.
+    const style = doc.querySelectorAll('style').map((s) => s.text).join('')
+    const names = new Set(doc.querySelectorAll('[data-enhance], [data-island]').map((e) => e.getAttribute('data-enhance') ?? e.getAttribute('data-island')))
+    for (const sheet of sheetsFor(sheets, { classes: classesOnPage(doc), names })) {
+      if (!style.includes(sheet.css)) fail('G11', `it holds the block "${sheet.name}" without its style.`)
+    }
 
     // G3: pictures.
     const images = doc.querySelectorAll('img')
@@ -151,6 +184,23 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, siteUrl, 
     }
     const priority = doc.querySelectorAll('img[fetchpriority=high]').length
     if (priority > 1) fail('G3', `${priority} pictures are marked first; at most one may be.`)
+
+    // The viewer's own large files: a limit of their own, and never loaded by the page.
+    const loaded = new Set(doc.querySelectorAll('img, source').flatMap((e) => [e.getAttribute('src'), ...srcsetUrls(e.getAttribute('srcset'))]))
+    for (const link of doc.querySelectorAll('a[data-lightbox]')) {
+      for (const address of [link.getAttribute('href'), link.getAttribute('data-full')]) {
+        if (!address || isRemote(address)) continue
+        const target = fileFor(address)
+        if (!target) {
+          fail('G3', `the full-screen picture ${address} does not exist.`)
+          continue
+        }
+        if (/-full\.(avif|webp)$/.test(address)) {
+          if (statSync(join(dist, target)).size > LIMITS.fullBytes) fail('G3', `the full-screen picture ${address} is over 1.2 MB.`)
+          if (loaded.has(address)) fail('G3', `the page loads ${address}, which is only for full screen.`)
+        } else if (statSync(join(dist, target)).size > LIMITS.imageBytes) fail('G3', `the picture ${address} is over 400 KB.`)
+      }
+    }
 
     // G4: links.
     for (const element of doc.querySelectorAll('[href], [src], link[imagesrcset]')) {
@@ -199,7 +249,7 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, siteUrl, 
     if (doc.querySelector('meta[http-equiv=refresh]')) fail('G6', 'it redirects with a meta refresh.')
     const htmlSize = gzipSync(readFileSync(join(dist, file))).length
     if (htmlSize > LIMITS.htmlGzip) fail('G6', `its HTML is ${kb(htmlSize)} compressed and may be at most ${kb(LIMITS.htmlGzip)}.`)
-    sizes.push({ page, html: htmlSize, script: plain + island })
+    sizes.push({ page, html: htmlSize, script: plain + island, later: weigh(later), style: gzipSync(style).length })
   }
 
   // G5: sitemap and robots.
@@ -224,8 +274,8 @@ function kb(bytes) {
 
 export function table(sizes) {
   const width = Math.max(4, ...sizes.map((s) => s.page.length))
-  const row = (a, b, c) => `${a.padEnd(width)}  ${b.padStart(12)}  ${c.padStart(12)}`
-  return [row('Page', 'HTML (gzip)', 'Script (gzip)'), ...sizes.map((s) => row(s.page, kb(s.html), kb(s.script)))].join('\n')
+  const row = (page, ...cells) => `${page.padEnd(width)}${cells.map((c) => `  ${c.padStart(13)}`).join('')}`
+  return [row('Page', 'HTML (gzip)', 'CSS (gzip)', 'Script (gzip)', 'On demand'), ...sizes.map((s) => row(s.page, kb(s.html), kb(s.style), kb(s.script), kb(s.later)))].join('\n')
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -239,6 +289,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const publishedText = all.filter((p) => !isDraft(p)).map((p) => `${JSON.stringify(p.meta)}\n${p.body}`).join('\n')
   const { problems, sizes } = checkDist(join(root, 'dist'), {
     parts,
+    sheets: blockSheets(root),
     siteUrl,
     published: all.filter((p) => p.kind === 'post' && !isDraft(p)).map((p) => p.route),
     drafts: all.filter(isDraft).map((p) => ({ file: p.file, route: p.route, needles: draftNeedles(p, publishedText) })),
@@ -253,5 +304,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error(`\nThe gates failed (${problems.length}):\n${problems.join('\n')}`)
     process.exit(1)
   }
-  console.log(`\nGates G1 to G10 passed for ${sizes.length} pages.`)
+  console.log(`\nGates G1 to G11 passed for ${sizes.length} pages.`)
 }

@@ -29,7 +29,7 @@ script unless the page holds a part that needs one. Node 22.13 or newer.
 
 ### Removing the samples
 
-Delete `pictures/sample-hills.jpg`, `content/about.md`, `content/services/` and `content/blog/`. Write your own
+Delete `pictures/sample-*.jpg`, `content/about.md`, `content/services/` and `content/blog/`. Write your own
 `content/index.mdx` and `content/contact/index.mdx`. Take removed pages out of the menu in `words/`.
 Keep `content/404.md`, `content/contact/sent.md` and `failed.mdx` (change their words).
 
@@ -122,6 +122,10 @@ Ready to use in `.mdx`. Full options: `node_modules/@kaigilb/<package>/README.md
 | `OtherWays` | the email and phone of `site.config.ts`, nothing when both are empty |
 | `Island` | `name`, `props`, `eager` |
 
+More, each with its own README: `Faq`, `FeatureGrid`, `ImageGallery`, `Testimonial`, `Testimonials`,
+`CtaSection`, `SectionHeading`, `Reveal`, `BlogPostCard`, `SiteFooter`, `ShareButtons`,
+`NewsletterSignup` (needs a server or mail service at `actionUrl`). Picture props take a file in `pictures/`.
+
 A `cover` Hero fills the section with the picture behind the text. A phone crops a wide picture
 hard, so give the `Picture` `sizes="(max-width: 767px) 250vw, 100vw"`, or a tall `phone={{ src }}`.
 
@@ -146,6 +150,24 @@ draft: true                # optional: seen in `npm run dev` only
 The title is the page's heading, so write no `#` heading in the text. The build makes `/blog/`
 (newest first, 12 to a page), each post, `/blog/tag/<tag>/` and the feed `/blog/rss.xml`. With no
 posts there are none of these and no menu link to them. A missing or wrong date stops the build.
+`content/blog/index.md` is optional: the list's `title`, `description` and opening words.
+
+Pictures in a post (`boat.jpg` is a file in `pictures/`; the words in quotation marks are the caption):
+
+```
+![A blue boat](boat.jpg "Morning")       <!-- in the text; #wide or #full makes it larger -->
+![A red boat](red.jpg#wide)
+
+![Bow](bow.jpg)                          <!-- lines that follow each other stand side by side -->
+![Stern](stern.jpg)
+```
+
+In `.mdx` also `<Picture size="wide" caption="..." />`, `<Row>` around pictures, `<Pullquote by="Kim">`.
+
+Every picture in a post opens full screen, the cover and galleries too. Not a linked one or one
+with `alt=""`. Leave one out with `#no-zoom` or `zoom={false}`; on other pages turn one on with
+`#zoom` or `zoom`. `lightbox = false` in `site.config.ts` turns it off. There too, under `blog`:
+`author` box, `share` buttons and `newsletter` box (both off).
 
 ## Share cards
 
@@ -173,7 +195,9 @@ page in the other language, or to its home page when there is no translation. Al
 
 1. **No script.** A link, a `<details>` for open and close, CSS for hover, a plain form. Most parts.
 2. **A small plain script**, when a little behaviour is needed: give the element `data-enhance="name"`
-   and write `app/enhance/name.ts`. It runs after the page is loaded. At most 5 KB compressed per page.
+   and write `app/enhance/name.ts`. It runs after the page is loaded. At most 3 KB compressed for a
+   part of yours (the starter's have their own limits), 12 KB for a page. What it fetches later with
+   `import()` may be 20 KB.
 3. **React in the browser (island)**, only for real state (a calculator, a filter): default export
    in `app/islands/name.tsx`, then `<Island name="name" props={{ start: 3 }} />`. The page holds the
    finished HTML; React loads near the view (`eager`: at once). Props are plain data. At most 130 KB.
@@ -184,7 +208,7 @@ page in the other language, or to its home page when there is no translation. Al
 | --- | --- | --- |
 | G1 finished page | no or two `h1`, missing title, description or share tags, under 40 words (5 on 404, sent, failed, post lists), a share card of the wrong size or 16-bit | complete the frontmatter; one heading; write more |
 | G2 scripts | a script without its part, a part without its script, inline or `on...` scripts, too large | add `app/enhance/name.ts` or `app/islands/name.tsx`; no `<script>` in content; make it smaller |
-| G3 pictures | no width, height or alt; first picture lazy; two `priority`; over 400 KB; missing file | use `<Picture>`; set `priority` once |
+| G3 pictures | no width, height or alt; first picture lazy; two `priority`; over 400 KB (full screen 1.2 MB); missing file | use `<Picture>`; set `priority` once |
 | G4 links | a link or `#anchor` that leads nowhere, a page link without closing slash | correct the address or add the page |
 | G5 found | two pages with the same title or description | give each its own |
 | G6 instantly | a stylesheet or font from another site, meta refresh, HTML over 100 KB compressed | host fonts yourself; split the page |
@@ -192,6 +216,7 @@ page in the other language, or to its home page when there is no translation. Al
 | G8 languages | `hreflang` links that do not point both ways | give both pages the same file path |
 | G9 feed | a feed that is not valid or does not list the published posts | rebuild; do not edit `dist/` |
 | G10 drafts | text of a draft, or a link to it, in `dist/` | take the sentence or link out of published pages |
+| G11 styles | a block on a page without its style (pages get only the styles of their blocks) | keep a block's classes in its own markup; rebuild |
 
 The build also stops when a color pair cannot be read. Add your own pairs to `contrastPairs` in
 `site.config.ts` (`{ name: 'yellow band', fg: '#17240f', bg: 'accent' }`, `large: true` for big text).

@@ -21,9 +21,21 @@
     "lighthouse": "node scripts/lighthouse.mjs"
   },
   "dependencies": {
+    "@kaigilb/gilbwebsitecode-react-blog-post-card": "file:vendor/gilbwebsitecode-react-blog-post-card/kaigilb-gilbwebsitecode-react-blog-post-card-0.1.0.tgz",
     "@kaigilb/gilbwebsitecode-react-contact-form": "file:vendor/gilbwebsitecode-react-contact-form/kaigilb-gilbwebsitecode-react-contact-form-0.2.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-cta-section": "file:vendor/gilbwebsitecode-react-cta-section/kaigilb-gilbwebsitecode-react-cta-section-0.1.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-faq": "file:vendor/gilbwebsitecode-react-faq/kaigilb-gilbwebsitecode-react-faq-0.1.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-feature-grid": "file:vendor/gilbwebsitecode-react-feature-grid/kaigilb-gilbwebsitecode-react-feature-grid-0.1.0.tgz",
     "@kaigilb/gilbwebsitecode-react-hero": "file:vendor/gilbwebsitecode-react-hero/kaigilb-gilbwebsitecode-react-hero-0.2.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-image-gallery": "file:vendor/gilbwebsitecode-react-image-gallery/kaigilb-gilbwebsitecode-react-image-gallery-0.1.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-image-lightbox": "file:vendor/gilbwebsitecode-react-image-lightbox/kaigilb-gilbwebsitecode-react-image-lightbox-0.1.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-newsletter-signup": "file:vendor/gilbwebsitecode-react-newsletter-signup/kaigilb-gilbwebsitecode-react-newsletter-signup-0.1.0.tgz",
     "@kaigilb/gilbwebsitecode-react-pricing": "file:vendor/gilbwebsitecode-react-pricing/kaigilb-gilbwebsitecode-react-pricing-0.2.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-scroll-frame": "file:vendor/gilbwebsitecode-react-scroll-frame/kaigilb-gilbwebsitecode-react-scroll-frame-0.1.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-section-heading": "file:vendor/gilbwebsitecode-react-section-heading/kaigilb-gilbwebsitecode-react-section-heading-0.1.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-share-buttons": "file:vendor/gilbwebsitecode-react-share-buttons/kaigilb-gilbwebsitecode-react-share-buttons-0.1.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-site-footer": "file:vendor/gilbwebsitecode-react-site-footer/kaigilb-gilbwebsitecode-react-site-footer-0.1.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-testimonial": "file:vendor/gilbwebsitecode-react-testimonial/kaigilb-gilbwebsitecode-react-testimonial-0.1.0.tgz",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
     "react-router": "^7.18.1"

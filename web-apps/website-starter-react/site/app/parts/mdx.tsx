@@ -1,20 +1,21 @@
 // What a content file may use without an import.
 import { ContactForm, type ContactFormProps } from '@kaigilb/gilbwebsitecode-react-contact-form'
+import { Faq } from '@kaigilb/gilbwebsitecode-react-faq'
 import { Hero, type HeroProps } from '@kaigilb/gilbwebsitecode-react-hero'
 import { Pricing, type PricingProps } from '@kaigilb/gilbwebsitecode-react-pricing'
-import type { ComponentProps } from 'react'
+import { Reveal } from '@kaigilb/gilbwebsitecode-react-scroll-frame'
+import { SectionHeading } from '@kaigilb/gilbwebsitecode-react-section-heading'
 import { contact } from '../../site.config'
 import { inLanguage } from '../../scripts/lib/model.mjs'
 import { mainLang, useLang, useWords } from '../words'
 import { A } from './A'
+import { Gallery, PageBlogPostCard, PageCtaSection, PageFeatureGrid, PageNewsletterSignup, PageShare, PageSiteFooter, PageTestimonial, PageTestimonials, PartLink, Pullquote, Row } from './blocks'
 import { Island } from './Island'
 import { OtherWays } from './OtherWays'
+import { MarkdownPicture } from './markdown'
 import { PageList } from './PageList'
 import { Picture } from './Picture'
 import { proseElements } from './prose'
-
-/** The parts draw their links with this, so they get the closing slash too. */
-const PartLink = ({ to, ...rest }: { to: string } & Omit<ComponentProps<'a'>, 'href'>) => <A href={to} {...rest} />
 
 // Your own sections: every component exported from a file in app/sections/.
 const sections: Record<string, unknown> = {}
@@ -57,6 +58,21 @@ const builtIn = {
   Hero: PageHero,
   Pricing: (props: PricingProps) => <Pricing linkComponent={PartLink} {...props} />,
   ContactForm: PageContactForm,
+  img: MarkdownPicture,
+  Row,
+  Pullquote,
+  Faq,
+  Reveal,
+  SectionHeading,
+  BlogPostCard: PageBlogPostCard,
+  CtaSection: PageCtaSection,
+  FeatureGrid: PageFeatureGrid,
+  ImageGallery: Gallery,
+  NewsletterSignup: PageNewsletterSignup,
+  ShareButtons: PageShare,
+  SiteFooter: PageSiteFooter,
+  Testimonial: PageTestimonial,
+  Testimonials: PageTestimonials,
 }
 
 for (const name of Object.keys(sections)) {

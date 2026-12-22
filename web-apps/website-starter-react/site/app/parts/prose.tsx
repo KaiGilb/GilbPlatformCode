@@ -18,7 +18,12 @@ export const proseElements = {
   ol: withClass('ol', 'prose-ol'),
   blockquote: withClass('blockquote', 'prose-blockquote'),
   pre: withClass('pre', 'prose-pre'),
-  table: withClass('table', 'prose-table'),
+  // A wide table scrolls inside its own box; the keyboard can reach it.
+  table: ({ className, ...rest }: ComponentProps<'table'>) => (
+    <div className="table-scroll" tabIndex={0}>
+      <table className={className ? `prose-table ${className}` : 'prose-table'} {...rest} />
+    </div>
+  ),
   hr: withClass('hr', 'prose-hr'),
   a: withClass(A, 'prose-a') as (props: ComponentProps<'a'>) => ReturnType<typeof A>,
 }

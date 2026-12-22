@@ -3,6 +3,7 @@
 import { readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
+import { scriptStylesPlugin } from './scripts/lib/part-styles.mjs'
 import { buildValues } from './vite.shared.mjs'
 
 const list = (dir: string, pattern: RegExp) =>
@@ -36,8 +37,16 @@ const entries: Plugin = {
   },
 }
 
+// Vite wraps every import() in a helper that preloads the chunk's files. The parts have none to
+// preload, and the helper is a third of the smallest script.
+const noPreloadHelper: Plugin = {
+  name: 'no-preload-helper',
+  enforce: 'pre',
+  load: (id) => (id === '\0vite/preload-helper.js' ? 'export const __vitePreload = (load) => load()' : null),
+}
+
 export default defineConfig({
-  plugins: [entries],
+  plugins: [noPreloadHelper, entries, scriptStylesPlugin()],
   define: buildValues(),
   publicDir: false,
   build: {

@@ -12,3 +12,4 @@ export function buildSite(input: {
   siteName: string
   drafts?: boolean
 }): any
+export function readNext<T extends { route: string; tags: { slug: string }[] }>(post: T, all: T[]): T[]

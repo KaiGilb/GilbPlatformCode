@@ -14,6 +14,8 @@ export interface PictureEntry {
   avif: PictureVariant[]
   webp: PictureVariant[]
   fallback: PictureVariant
+  /** Only for the full-screen viewer, when the source is larger than the page ever loads. */
+  full?: { avif: PictureVariant; webp: PictureVariant } | null
 }
 
 export function findPicture(src: string): PictureEntry {

@@ -32,7 +32,7 @@ export function readWords(root) {
   return Object.fromEntries(readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => [f.slice(0, -5), JSON.parse(readFileSync(join(dir, f), 'utf8'))]))
 }
 
-export const readConfig = (root) => import(pathToFileURL(join(root, 'site.config.ts')).href)
+export const readConfig = (root) => import(/* @vite-ignore */ pathToFileURL(join(root, 'site.config.ts')).href)
 
 /** @param {string} root @param {{ locales: string[], drafts?: boolean }} options */
 export function loadSite(root, { locales, drafts = false }) {

@@ -53,6 +53,8 @@ export interface Post extends Base {
   Content: Content
   date: string
   updated?: string
+  /** Reading time. */
+  minutes: number
   tags: Tag[]
   newer?: Post
   older?: Post
@@ -63,6 +65,8 @@ export interface ListPage extends Base {
   pageNo: number
   pageCount: number
   posts: Post[]
+  /** The words of content/blog/index.md. */
+  intro?: Content
 }
 
 export interface TagPage extends Base {
@@ -73,12 +77,12 @@ export interface TagPage extends Base {
 
 export type Page = PlainPage | Post | ListPage | TagPage
 
-type Module = { default: Content; frontmatter?: Frontmatter }
+type Module = { default: Content; frontmatter?: Frontmatter; readingMinutes?: number }
 
 const modules = import.meta.glob<Module>(['../content/**/*.{md,mdx}', '!../content/**/_*', '!../content/**/_*/**'], { eager: true })
 
 export const site: { pages: Page[]; byRoute: Map<string, Page>; posts: Record<string, Post[]>; locales: string[]; main: string } = buildSite({
-  files: Object.entries(modules).map(([path, module]) => ({ file: path.replace('../content/', ''), meta: module.frontmatter ?? {}, Content: module.default })),
+  files: Object.entries(modules).map(([path, module]) => ({ file: path.replace('../content/', ''), meta: module.frontmatter ?? {}, Content: module.default, minutes: module.readingMinutes ?? 1 })),
   locales,
   words,
   siteName: tokens.brand.identity.siteName,
