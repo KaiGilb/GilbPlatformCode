@@ -21,6 +21,10 @@ export interface ContactFormProps {
   requireMessage?: boolean;
   /** Name and Email only, a full-width button and a compact Turnstile widget. */
   compact?: boolean;
+  /** `lg`: larger labels, and fields and button at least 44 px high. Default `md`. */
+  size?: "md" | "lg";
+  /** The form fills the width it is given instead of stopping at 32rem. */
+  fullWidth?: boolean;
 }
 
 export function ContactForm({
@@ -32,6 +36,8 @@ export function ContactForm({
   requireName = true,
   requireMessage = true,
   compact = false,
+  size = "md",
+  fullWidth = false,
 }: ContactFormProps) {
   const words = { ...DEFAULT_CONTACT_LABELS, ...labels };
   // useId gives the same ids on the server and in the browser, and different ones for each form on a page.
@@ -41,10 +47,17 @@ export function ContactForm({
 
   useEffect(() => (form.current ? enhanceContactForm(form.current, { send }) : undefined), [send]);
 
+  const classes = [
+    "gw-contact",
+    compact && "gw-contact-compact",
+    size === "lg" && "gw-contact-size-lg",
+    fullWidth && "gw-contact-full",
+  ].filter(Boolean).join(" ");
+
   return (
     <form
       ref={form}
-      className={compact ? "gw-contact gw-contact-compact" : "gw-contact"}
+      className={classes}
       method="post"
       action={actionUrl}
       data-enhance="contact-form"

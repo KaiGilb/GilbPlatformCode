@@ -78,7 +78,7 @@ describe("Pricing style sheet", () => {
       .flatMap((m) => m[1]!.split(/,(?![^(]*\))/))
       .map((s) => s.trim());
     expect(selectors.length).toBeGreaterThan(5);
-    expect(selectors.filter((s) => !/^\.gw-pricing(?![a-z])/.test(s))).toEqual([]);
+    expect(selectors.filter((s) => !/^(:where\()?\.gw-pricing(?![a-z])/.test(s))).toEqual([]);
   });
   test("reduced motion is respected wherever something moves", () => {
     if (/transition|animation/.test(CSS)) expect(CSS).toContain("prefers-reduced-motion: reduce");

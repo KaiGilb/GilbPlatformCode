@@ -3,12 +3,13 @@
    relying on a CSS reset. */
 /* Box sizes include padding and border whatever the page's own reset. */
 .gw-contact, .gw-contact * { box-sizing: border-box; }
-.gw-contact { position: relative; max-width: 32rem; }
+/* A word longer than the line breaks instead of running off the screen. */
+.gw-contact { position: relative; max-width: 32rem; overflow-wrap: anywhere; }
 .gw-contact > * + *:not(.gw-contact-status), .gw-contact-status > * { margin-top: 1rem; }
 .gw-contact-label { display: block; margin-bottom: 0.25rem; font-size: 0.875rem; line-height: 1.25rem; font-weight: 500; }
 .gw-contact-field {
   box-sizing: border-box; width: 100%; margin: 0; font: inherit; color: inherit; line-height: inherit;
-  border: 1px solid color-mix(in srgb, var(--site-block-muted, #4b5563) 30%, transparent);
+  border: 1px solid var(--site-block-field-border, color-mix(in srgb, var(--site-block-muted, #4b5563) 80%, transparent));
   border-radius: var(--site-block-radius, 0.375rem); padding: 0.5rem 0.75rem;
   background: var(--site-block-bg, #ffffff);
 }
@@ -30,3 +31,29 @@
 .gw-contact-note { margin-bottom: 0; font-size: 0.875rem; line-height: 1.25rem; }
 .gw-contact-ok { color: var(--site-block-success, #15803d); }
 .gw-contact-error { color: var(--site-block-danger, #b91c1c); }
+
+.gw-contact-full { max-width: none; }
+.gw-contact-size-lg .gw-contact-label { font-size: 1rem; line-height: 1.5rem; }
+.gw-contact-size-lg .gw-contact-field { min-height: 44px; padding: 0.75rem 1rem; }
+.gw-contact-size-lg .gw-contact-button { min-height: 44px; padding: 0.875rem 1.5rem; }
+
+/* ----- keyboard focus ----- */
+.gw-contact-field:focus-visible, .gw-contact-button:focus-visible {
+  outline: 2px solid var(--site-block-focus, var(--site-block-accent, #2563eb)); outline-offset: 2px;
+}
+
+/* ----- paper and forced colours ----- */
+@media print {
+  .gw-contact.gw-contact * { color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-contact .gw-contact-field { background: none; border-color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-contact .gw-contact-button { background: none; border: 1px solid; }
+}
+/* System colours by name, so the text is readable also where the browser does not repaint by itself. */
+@media (forced-colors: active) {
+  .gw-contact { background: Canvas; color: CanvasText; }
+  .gw-contact.gw-contact * { color: CanvasText; }
+  .gw-contact.gw-contact .gw-contact-field { background: Field; color: FieldText; border-color: FieldText; }
+  .gw-contact.gw-contact .gw-contact-button { background: ButtonFace; color: ButtonText; border: 1px solid ButtonText; }
+  .gw-contact.gw-contact .gw-contact-button:disabled { color: GrayText; border-color: GrayText; }
+  .gw-contact.gw-contact :focus-visible { outline-color: Highlight; }
+}

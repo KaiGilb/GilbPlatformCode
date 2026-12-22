@@ -21,17 +21,17 @@ describe("Pricing", () => {
     render(<Pricing plans={PLANS} />);
     const cols = columns();
     expect(cols).toHaveLength(3);
-    expect(cols[0]!.querySelector("h3")!.textContent).toBe("Starter");
+    expect(cols[0]!.querySelector("h2.gw-pricing-name")!.textContent).toBe("Starter");
     expect(cols[0]!.querySelector(".gw-pricing-price")!.textContent).toBe("$0");
     expect(cols[0]!.querySelector(".gw-pricing-period")!.textContent).toBe("/mo");
     expect(cols[2]!.querySelector(".gw-pricing-period")).toBeNull();
   });
   test("the heading is drawn only when given", () => {
     render(<Pricing plans={PLANS} />);
-    expect(document.querySelector("h2")).toBeNull();
+    expect(document.querySelector(".gw-pricing-heading")).toBeNull();
     cleanup();
     render(<Pricing heading="Pricing" plans={PLANS} />);
-    expect(document.querySelector("h2")!.textContent).toBe("Pricing");
+    expect(document.querySelector("h2.gw-pricing-heading")!.textContent).toBe("Pricing");
   });
   test("each included item is a list item with a check hidden from screen readers", () => {
     render(<Pricing plans={PLANS} />);

@@ -7,6 +7,8 @@ export interface Plan {
   name: string;
   price: string;
   period?: string;
+  /** A short line under the price, for example "billed yearly". */
+  note?: string;
   features: string[];
   ctaLabel?: string;
   ctaTo?: string;
