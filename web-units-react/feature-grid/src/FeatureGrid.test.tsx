@@ -37,6 +37,13 @@ describe("FeatureGrid", () => {
     expect([a!.getAttribute("src"), a!.getAttribute("alt"), a!.getAttribute("loading")]).toEqual(["/a.jpg", "", "lazy"]);
     expect(b!.parentElement!.className).toBe("gw-features-picture");
   });
+  test("priority loads the first row's pictures at once, the first of them first", () => {
+    const five = Array.from({ length: 5 }, (_, i) => ({ title: `t${i}`, description: "d", image: `/${i}.jpg` }));
+    const read = (el: Element) => [...el.querySelectorAll("img")].map((i) => `${i.getAttribute("loading")}:${i.getAttribute("fetchpriority") ?? ""}`);
+    expect(read(draw(<FeatureGrid features={five} priority />))).toEqual(["eager:high", "eager:", "eager:", "lazy:", "lazy:"]);
+    expect(read(draw(<FeatureGrid features={five} layout="rows" priority />))).toEqual(["eager:high", "lazy:", "lazy:", "lazy:", "lazy:"]);
+    expect(read(draw(<FeatureGrid features={five} />))).toEqual(Array(5).fill("lazy:"));
+  });
   test("layouts", () => {
     expect(draw(<FeatureGrid features={features} layout="plain" />).firstElementChild!.className).toContain("gw-features-plain");
     const rows = draw(<FeatureGrid features={features} layout="rows" columns="auto" />);

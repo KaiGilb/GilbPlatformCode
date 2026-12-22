@@ -34,6 +34,7 @@ Your build must handle a CSS import from a package (Vite does). The package hold
 | `align?` | `center` (default) or `start` |
 | `layout?` | `tiles` (default), `plain` (no boxes), `rows` (title left, text right) |
 | `columns?` | `auto`: no tile is left alone on a row. Not used by `rows` |
+| `priority?` | For the grid that opens a page: the first row's `image` pictures (three; one in `rows`) load at once, the first with high priority. With your own `picture` nodes, set the loading on them yourself |
 
 All text you pass is drawn as text.
 

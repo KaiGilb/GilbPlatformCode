@@ -6,7 +6,7 @@ export interface Feature {
   description: string;
   /** A short text such as an emoji, hidden from screen readers. */
   icon?: string;
-  /** A picture's address, drawn above the title, loaded lazily. */
+  /** A picture's address, drawn above the title, loaded lazily unless the grid has `priority`. */
   image?: string;
   /** The picture's text alternative. Default `""`: the title says what the tile is. */
   imageAlt?: string;

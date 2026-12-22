@@ -16,6 +16,8 @@ export interface FeatureGridProps {
   layout?: "tiles" | "plain" | "rows";
   /** `auto`: the columns follow the number of points, so none is left alone on a row. Not for `rows`. */
   columns?: "auto";
+  /** For the grid that opens a page: the first row's pictures (`image`) load at once, the first of them first. */
+  priority?: boolean;
 }
 
 /** The classes that lay out this many tiles with none alone on a row. */
@@ -25,7 +27,7 @@ function autoClass(count: number) {
   return ` gw-features-thirds${count % 2 ? "" : " gw-features-even"}${tail}`;
 }
 
-export function FeatureGrid({ heading, features, headingLevel = 2, align = "center", layout = "tiles", columns }: FeatureGridProps) {
+export function FeatureGrid({ heading, features, headingLevel = 2, align = "center", layout = "tiles", columns, priority }: FeatureGridProps) {
   const Heading = `h${headingLevel}` as "h2" | "h3";
   const Title = `h${heading ? headingLevel + 1 : headingLevel}` as "h2" | "h3" | "h4";
   const classes = [
@@ -34,6 +36,7 @@ export function FeatureGrid({ heading, features, headingLevel = 2, align = "cent
     align === "start" && "gw-features-align-start",
   ].filter(Boolean).join(" ");
   const grid = `gw-features-grid${columns === "auto" && layout !== "rows" ? ` gw-features-auto${autoClass(features.length)}` : ""}`;
+  const firstRow = priority ? (layout === "rows" ? 1 : 3) : 0;
   return (
     <section className={classes}>
       {heading ? <Heading className="gw-features-heading">{heading}</Heading> : null}
@@ -43,7 +46,7 @@ export function FeatureGrid({ heading, features, headingLevel = 2, align = "cent
             {f.picture ? (
               <div className="gw-features-picture">{f.picture}</div>
             ) : f.image ? (
-              <img className="gw-features-image" src={f.image} alt={f.imageAlt ?? ""} width={f.imageWidth} height={f.imageHeight} loading="lazy" />
+              <img className="gw-features-image" src={f.image} alt={f.imageAlt ?? ""} width={f.imageWidth} height={f.imageHeight} loading={i < firstRow ? "eager" : "lazy"} fetchPriority={priority && i === 0 ? "high" : undefined} />
             ) : null}
             <div className="gw-features-head">
               {f.icon ? <div className="gw-features-icon" aria-hidden="true">{f.icon}</div> : null}
