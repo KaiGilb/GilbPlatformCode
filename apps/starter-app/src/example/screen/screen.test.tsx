@@ -36,9 +36,15 @@ describe("PlantScreen", () => {
 
   it("lists plants in the order added; largest-plant names the first of the biggest pots", async () => {
     render(<PlantScreen />);
-    for (const [name, pot] of [["Cactus", "8"], ["Fern", "12"], ["Ivy", "12"]]) await add(name, pot);
-    expect(items()).toEqual([["Cactus", "8"], ["Fern", "12"], ["Ivy", "12"]]);
+    const plants = [["Cactus", "8"], ["Fern", "12"], ["Ivy", "12"]];
+    for (const [name, pot] of plants) await add(name, pot);
+    expect(items()).toEqual(plants);
+    screen.getAllByTestId("plant-item").forEach((item, i) => {
+      expect(plants.map(([name]) => name).filter((name) => item.textContent?.includes(name))).toEqual([plants[i][0]]);
+      expect(item.textContent).toContain(plants[i][1]);
+    });
     expect(screen.getByTestId("largest-plant").getAttribute("data-name")).toBe("Fern");
+    expect(screen.getByTestId("largest-plant").textContent).toContain("Fern");
   });
 
   it("shows one alert for each problem in problem order, and keeps the list and the fields", async () => {

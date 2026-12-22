@@ -16,8 +16,10 @@ const SENTENCE: Record<PlantProblem["code"], string> = {
  * An alert has role="alert", data-code (the problem's code), data-field (the problem's field) and a sentence for people inside.
  * data-testid="plant-list" holds one data-testid="plant-item" for each plant, in the order added. A plant-item has
  * data-name (the name) and data-pot-cm (the pot size as digits). With no plants, plant-empty is shown and plant-list is not rendered; with plants, the other way round.
+ * The shown text of each plant-item holds the name and the pot size, as digits, of that plant only.
  * data-testid="largest-plant" is shown only with at least one plant; its data-name is the name of largestPot of the plants module.
- * Every sentence, and the text inside alerts, plant-item, plant-empty and largest-plant, is for people and may be worded freely.
+ * The shown text of largest-plant holds that plant's name.
+ * Every sentence, the text inside alerts and plant-empty, and the words around those values are for people and may be worded freely.
  */
 export function PlantScreen(): ReactElement {
   const [plants, setPlants] = useState<readonly Plant[]>([]);
