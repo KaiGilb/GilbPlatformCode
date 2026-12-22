@@ -1,0 +1,164 @@
+/* Theme: --section-menu-* (the Vue unit's names), then the shared --site-block-* set, then neutral fallbacks.
+   Widths: one column under 600 px, two from 600 to 839 px, three from 840 px. */
+.gw-menu, .gw-menu * { box-sizing: border-box; }
+.gw-menu {
+  --gw-menu-surface: var(--section-menu-surface, var(--site-block-bg, #fff));
+  --gw-menu-fg: var(--section-menu-fg, var(--site-block-fg, #1a1a1a));
+  --gw-menu-muted: var(--section-menu-muted, var(--site-block-muted, #6b7280));
+  --gw-menu-accent: var(--section-menu-accent, var(--site-block-accent, #2563eb));
+  --gw-menu-on-accent: var(--section-menu-on-accent, var(--site-block-on-accent, #fff));
+  --gw-menu-accent-text: var(--section-menu-accent-text, color-mix(in srgb, var(--gw-menu-accent) 75%, var(--gw-menu-fg)));
+  --gw-menu-line: var(--section-menu-line, color-mix(in srgb, var(--gw-menu-fg) 12%, transparent));
+  --gw-menu-soft: var(--section-menu-soft, color-mix(in srgb, var(--gw-menu-fg) 5%, transparent));
+  --gw-menu-radius: var(--section-menu-radius, var(--site-block-radius, 10px));
+  display: inline-flex; align-items: center; overflow-wrap: anywhere;
+}
+.gw-menu-trigger {
+  display: inline-flex; align-items: center; gap: 0.4rem; min-height: 44px; min-width: 44px;
+  padding: 0 0.6rem 0 0.75rem;
+  /* A control's edge at 3 to 1. */
+  border: 1px solid var(--section-menu-edge, color-mix(in srgb, var(--gw-menu-fg) 50%, var(--gw-menu-surface)));
+  border-radius: var(--gw-menu-radius); background: var(--gw-menu-surface); color: var(--gw-menu-fg);
+  font: inherit; font-weight: 600; font-size: 0.9rem; text-decoration: none; cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.gw-menu-trigger:hover { border-color: var(--gw-menu-accent); }
+.gw-menu-trigger[aria-expanded="true"] {
+  border-color: var(--gw-menu-accent);
+  background: color-mix(in srgb, var(--gw-menu-accent) 12%, var(--gw-menu-surface));
+}
+.gw-menu-chevron { flex: none; color: var(--gw-menu-muted); transition: transform 0.15s ease; }
+.gw-menu:not([data-enhanced]) .gw-menu-details[open] .gw-menu-chevron,
+.gw-menu-trigger[aria-expanded="true"] .gw-menu-chevron { transform: rotate(180deg); }
+/* The <summary> is the button: no disclosure marker. */
+.gw-menu-details > summary { list-style: none; }
+.gw-menu-details > summary::-webkit-details-marker { display: none; }
+.gw-menu-trigger:focus-visible, .gw-menu-close:focus-visible, .gw-menu-cta:focus-visible {
+  outline: 2px solid var(--gw-menu-accent); outline-offset: 2px;
+}
+
+.gw-menu-scrim {
+  position: fixed; inset: var(--section-menu-top, 4rem) 0 0 0; z-index: var(--section-menu-z-scrim, 100);
+  background: color-mix(in srgb, var(--gw-menu-fg) 38%, transparent); opacity: 0; pointer-events: none;
+}
+.gw-menu-panel {
+  position: fixed; top: calc(var(--section-menu-top, 4rem) + 0.5rem); left: 1.5rem; right: 1.5rem; bottom: 1.5rem;
+  z-index: var(--section-menu-z-panel, 101); display: flex; flex-direction: column; text-align: left;
+  border-radius: calc(var(--gw-menu-radius) * 2); background: var(--gw-menu-surface); color: var(--gw-menu-fg);
+  box-shadow: var(--section-menu-shadow, 0 24px 70px rgb(0 0 0 / 0.18), 0 4px 14px rgb(0 0 0 / 0.1));
+  /* Closed: out of sight, out of the tab order and the accessibility tree, before the script as after it. The
+     fades are animations, because a transition does not run from an unrendered state. */
+  visibility: hidden; opacity: 0; transform: translateY(-6px); pointer-events: none;
+}
+/* Open: by the script, or before it by the native <details>. */
+.gw-menu-panel[data-open="true"],
+.gw-menu:not([data-enhanced]) .gw-menu-details[open] > .gw-menu-panel {
+  visibility: visible; opacity: 1; transform: none; pointer-events: auto; animation: gw-menu-in 90ms ease;
+}
+.gw-menu-panel[data-closing] { visibility: visible; animation: gw-menu-out 90ms ease forwards; }
+@keyframes gw-menu-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+@keyframes gw-menu-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(-6px); } }
+.gw-menu-panel[data-open="true"] ~ .gw-menu-scrim { opacity: 1; pointer-events: auto; }
+/* Close and the dimmed edge need the script; so does Esc. */
+.gw-menu:not([data-enhanced]) .gw-menu-close,
+.gw-menu:not([data-enhanced]) .gw-menu-scrim { display: none; }
+.gw-menu:not([data-enhanced]) .gw-menu-foot-hint { visibility: hidden; }
+
+.gw-menu-head { display: flex; align-items: center; padding: 1rem 1.5rem 0.4rem; }
+.gw-menu-kicker, .gw-menu-heading {
+  font-size: 0.75rem; line-height: 1.5; font-weight: var(--site-block-heading-weight, 600); letter-spacing: 0.15em;
+  text-transform: uppercase; color: var(--gw-menu-muted);
+}
+:where(.gw-menu-heading, .gw-menu-section-label) { font-family: var(--site-block-heading-font, inherit); }
+.gw-menu-close {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 0.4rem; min-height: 44px; padding: 0 1rem;
+  border: 0; border-radius: 999px; background: var(--gw-menu-soft); color: var(--gw-menu-fg); font: inherit; cursor: pointer;
+}
+.gw-menu-body {
+  flex: 1; min-height: 0; overflow: auto; display: grid; gap: 2.25rem; padding: 0 2rem 1rem;
+  grid-template-columns: minmax(280px, 1.15fr) minmax(0, 1fr) minmax(0, 1fr);
+}
+.gw-menu-single .gw-menu-body { grid-template-columns: minmax(280px, 1fr) minmax(0, 1fr); }
+.gw-menu-col { min-width: 0; }
+.gw-menu-col[hidden] { display: none; }
+.gw-menu-sections { border-right: 1px solid var(--gw-menu-line); padding-right: 1.75rem; }
+.gw-menu-heading { margin: 0.9rem 0 0.6rem; }
+.gw-menu-hint {
+  display: block; margin-top: 0.25rem; font-size: 0.75rem; font-weight: 500; letter-spacing: normal;
+  text-transform: none; color: var(--gw-menu-accent-text);
+}
+.gw-menu-list { display: grid; gap: 0.15rem; }
+.gw-menu-options { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.15rem; }
+
+/* Before the script every section's pages show, each under its name; after it, only the shown list. */
+.gw-menu[data-enhanced] .gw-menu-group:not([data-shown]),
+.gw-menu[data-enhanced] .gw-menu-places-group:not([data-shown]),
+.gw-menu[data-enhanced] .gw-menu-list-title,
+.gw-menu:not([data-enhanced]) .gw-menu-here-heading,
+.gw-menu:not([data-enhanced]) .gw-menu-places-group:not([data-current]),
+.gw-menu:not([data-enhanced]) .gw-menu-group:not([data-current]) .gw-menu-only-desc { display: none; }
+
+.gw-menu-item {
+  display: block; width: 100%; min-height: 44px; margin: 0; padding: 0.6rem 0.75rem; border: 1px solid transparent;
+  border-radius: calc(var(--gw-menu-radius) + 4px); background: transparent; color: inherit; text-align: left;
+  text-decoration: none; font: inherit; cursor: pointer;
+}
+.gw-menu-item:hover, .gw-menu-item:focus-visible { background: var(--gw-menu-soft); }
+.gw-menu-item:focus-visible { outline: 2px solid var(--gw-menu-accent); outline-offset: -2px; }
+.gw-menu-item[data-current] {
+  border-color: var(--gw-menu-accent); background: color-mix(in srgb, var(--gw-menu-accent) 12%, transparent);
+}
+.gw-menu-item[data-preview] { border-color: var(--gw-menu-line); background: var(--gw-menu-soft); }
+.gw-menu-coming-item { opacity: 0.55; cursor: default; }
+.gw-menu-coming-item:hover { background: transparent; }
+.gw-menu-section-label {
+  font-size: 1.5rem; font-weight: var(--site-block-heading-weight, 700); letter-spacing: -0.02em; line-height: 1.1;
+}
+.gw-menu-option-label { display: block; font-size: 0.95rem; font-weight: 600; }
+.gw-menu-here, .gw-menu-coming {
+  margin-left: 0.5rem; font-size: 0.7rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase;
+}
+/* Accent darkened toward the ink, so it clears 4.5 to 1 on the current section's tint. */
+.gw-menu-here { color: var(--gw-menu-accent-text); }
+.gw-menu-coming { color: var(--gw-menu-muted); }
+.gw-menu-desc { display: block; margin-top: 0.15rem; font-size: 0.875rem; color: var(--gw-menu-muted); }
+.gw-menu-only-desc { padding: 0 0.75rem; }
+
+.gw-menu-foot {
+  display: flex; align-items: center; gap: 0.75rem; padding: 0.85rem 1.5rem;
+  border-top: 1px solid var(--gw-menu-line); font-size: 0.875rem; color: var(--gw-menu-muted);
+}
+.gw-menu-cta {
+  margin-left: auto; display: inline-flex; align-items: center; min-height: 44px; padding: 0 1.4rem;
+  border-radius: var(--gw-menu-radius); background: var(--gw-menu-accent); color: var(--gw-menu-on-accent);
+  font-weight: 600; text-decoration: none;
+}
+
+/* Medium: two columns, the sections spanning both rows. */
+@media (max-width: 839.98px) {
+  .gw-menu-body, .gw-menu-single .gw-menu-body { grid-template-columns: 1fr 1fr; gap: 2rem; }
+  .gw-menu-sections { grid-row: span 2; }
+}
+/* Phone: one column, a sheet nearly the whole screen; the Esc hint is a desktop aid. */
+@media (max-width: 599.98px) {
+  .gw-menu-trigger-label { max-width: 9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .gw-menu-panel { left: 10px; right: 10px; bottom: 10px; border-radius: 18px; }
+  .gw-menu-head { padding: 0.75rem 0.9rem 0.25rem; }
+  .gw-menu-body, .gw-menu-single .gw-menu-body { grid-template-columns: 1fr; gap: 0.25rem; padding: 0 0.9rem 0.75rem; }
+  .gw-menu-sections { border-right: 0; padding-right: 0; grid-row: auto; }
+  .gw-menu-section-label { font-size: 1.125rem; }
+  .gw-menu-foot { padding: 0.5rem 0.9rem; }
+  .gw-menu-foot-hint { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .gw-menu-trigger, .gw-menu-chevron { transition: none; }
+  .gw-menu-panel[data-open="true"], .gw-menu-panel[data-closing],
+  .gw-menu:not([data-enhanced]) .gw-menu-details[open] > .gw-menu-panel { animation: none; }
+}
+@media (forced-colors: active) {
+  .gw-menu-panel { border: 1px solid CanvasText; }
+  .gw-menu-item[data-current] { border-color: Highlight; }
+}
+@media print {
+  .gw-menu-panel, .gw-menu-scrim { display: none; }
+}

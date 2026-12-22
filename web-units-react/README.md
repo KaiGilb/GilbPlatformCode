@@ -19,8 +19,11 @@ A part is drawn completely in the built HTML page, so a visitor gets no script u
 | `feature-grid` | One tile per point you make | none |
 | `grain-overlay` | A faint film grain over the page | none |
 | `hero` | The section that opens a page | none |
+| `hide-on-scroll-header` | A page header that steps aside on the way down and returns on the way up | optional: `enhance`, under 2 KB compressed, no React |
 | `image-gallery` | Pictures as a grid, one large with the rest, or in columns | none |
 | `image-lightbox` | Pictures that open full screen; each is a link with scripts off | `enhance`, under 1.5 KB compressed; the viewer, under 8.5 KB, is fetched only when a picture is touched; no React |
+| `language-switcher` | The languages of the site as links in a small list | optional: `enhance`, under 1 KB compressed, no React |
+| `mega-menu` | A wide panel of links in columns, opened from the header | optional: `enhance`, under 1 KB compressed, no React |
 | `newsletter-signup` | One email field and a button, a real form | optional: `enhance`, under 1 KB compressed, no React |
 | `parallax-layer` | A layer that drifts a little against the scroll | none |
 | `plan-picker` | Plans as cards a visitor picks, with optional price extras | none |
@@ -29,6 +32,7 @@ A part is drawn completely in the built HTML page, so a visitor gets no script u
 | `scroll-frame` | Content that fades and rises in as it is scrolled to | none |
 | `scrub-text` | Lines of large text that brighten as the page scrolls | none |
 | `section-heading` | A pill, a two-tone headline and a paragraph | none |
+| `section-menu` | The site's menu: a button that says where you are, and a panel with every section | optional: `enhance`, under 2.5 KB compressed, no React |
 | `share-buttons` | Share links, a copy-link button and the share sheet | optional: `enhance`, under 1.5 KB compressed, no React (the links work without it) |
 | `shimmer-headline` | A headline that a highlight sweeps across once | `enhance` for the sweep, under 1 KB compressed, no React |
 | `site-footer` | Brand, link columns, contact details and legal line | none |
@@ -37,8 +41,6 @@ A part is drawn completely in the built HTML page, so a visitor gets no script u
 | `testimonial` | A quote, or a list of quotes | none |
 | `titled-section` | A headed band around your own content | none |
 | `waitlist-form` | A waiting-list form that sends with scripts off | optional: `enhance`, under 2.5 KB compressed, no React; Turnstile only if you give it a site key |
-
-<!-- Rows for the other parts go in the table above, in name order. -->
 
 ## Using one
 
