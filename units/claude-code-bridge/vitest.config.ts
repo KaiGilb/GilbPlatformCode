@@ -14,5 +14,6 @@ const TEST_TIMEOUT_MS = WINDOWS_RUNNER ? 15_000 : 5_000;
 const SERIAL_FILES = WINDOWS_RUNNER && Boolean(process.env.CI);
 
 export default defineConfig({
-  test: { environment: "node", globals: false, testTimeout: TEST_TIMEOUT_MS, fileParallelism: !SERIAL_FILES },
+  // globalSetup: one FULL run at a time on this computer; filtered and watch runs take no lock. See the file.
+  test: { environment: "node", globals: false, testTimeout: TEST_TIMEOUT_MS, fileParallelism: !SERIAL_FILES, globalSetup: ["./tests/full-run-lock.mjs"] },
 });
