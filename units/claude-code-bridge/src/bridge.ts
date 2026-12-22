@@ -19135,6 +19135,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         have.snap = snap;
         have.folder = build.folder;
         await rmSnap(old);
+        if (autoBase !== null) keepAutoPort(autoBase, pinned); // the servers already listen there; a preview that began on an accepted pin in the range is not in the map yet
         return { url: urlOf, project: name, folder: build.folder };
       }
       if (have) { previews.delete(name); await closeRunning(have); }
