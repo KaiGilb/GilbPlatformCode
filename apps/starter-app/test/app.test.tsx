@@ -6,6 +6,7 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import type { Root } from "react-dom/client";
 import { settingsProblems } from "@kaigilb/gilbplatformcode-starter-app";
+import { indexedDbSessionStore, SESSION_DB_NAME } from "@kaigilb/gilbplatformcode-signin/session";
 import { validateStyleSheet } from "@kaigilb/gilbplatformcode-style-runtime";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { boot } from "../src/App";
@@ -101,6 +102,13 @@ describe("the whole app on the fake platform", () => {
     expect(SETTINGS.signInStore).toBeUndefined();
     const fake = startFake(SETTINGS);
     expect(fake.settings.signInStore).toBe("gilb-signin-session~fake~fake.test");
+  });
+
+  it("starting fake mode does not wipe a live sign-in", async () => {
+    const live = indexedDbSessionStore(SESSION_DB_NAME);
+    await live.save({ kind: "signed-out", at: 1 }); // any record in the live database stands for the sign-in kept there
+    startFake(SETTINGS);
+    expect(await indexedDbSessionStore(SESSION_DB_NAME).load()).toEqual({ kind: "signed-out", at: 1 });
   });
 
   it("Ann signs in and gets her vault, shares it with Ben, signs out; Ben signs in, gets his own, and opens hers", async () => {

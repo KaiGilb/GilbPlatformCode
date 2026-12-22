@@ -383,6 +383,8 @@ export class SessionCredential {
    * explicit sign-out returns null and does not write either.
    */
   private signedOut = false;
+  /** True while the held sign-in is the one `restore()` read from the store (renewals of it included). */
+  private restoredFromStore = false;
   /**
    * Bumped when a sign-in or `adopt` starts. `restore` captures it and compares after every
    * await, the same way `generation` is used for sign-out: a sign-in that started while the
@@ -546,6 +548,7 @@ export class SessionCredential {
     this.explicitClear = false;
     // A new token may create or replace the record. Later updates from this hold are not creates.
     this.canCreateRecord = true;
+    this.restoredFromStore = false;
     this.minted = {
       accessToken,
       expiresAt: expiresAt ?? tokenExpiresAt(accessToken, this.now()),
@@ -840,6 +843,25 @@ export class SessionCredential {
   }
 
   /**
+   * Drops a sign-in that `restore()` read from the store, after the platform refused it. Unlike `invalidate(true)` it
+   * writes no signed-out marker: it deletes the record only while that still holds this sign-in's key. A sign-in another
+   * tab stored since stays, and a later `restore()` on this credential adopts it.
+   *
+   * @returns "kept": the held sign-in was not read from the store, nothing is done; "replaced": the store holds another
+   *   sign-in; "removed": this one is gone and there is no other (or the store did not answer). Never rejects.
+   */
+  async discardRestored(): Promise<"removed" | "replaced" | "kept"> {
+    const store = this.store;
+    const publicKeyId = this.publicKeyId;
+    if (!this.restoredFromStore || !store || !publicKeyId) return "kept";
+    this.restoredFromStore = false;
+    this.endMemory();
+    await this.bounded(this.invokeStore(() => store.clearIfCurrent({ publicKeyId })));
+    const left = await this.bounded(this.invokeStore(() => store.load()));
+    return left.ok && isStoredSession(left.value) && left.value.publicKeyId !== publicKeyId ? "replaced" : "removed";
+  }
+
+  /**
    * Adopts a stored sign-in, or returns null when there is nothing to adopt.
    * Concurrent calls share one load.
    *
@@ -989,6 +1011,7 @@ export class SessionCredential {
     this.noteSignIn();
     this.signedOut = false;
     this.explicitClear = false;
+    this.restoredFromStore = false;
     this.minted = minted;
     return minted;
   }
@@ -1645,6 +1668,7 @@ export class SessionCredential {
     // A sign-out that began before this adopt does not swallow a later sign-out.
     this.noteSignIn();
     this.canCreateRecord = false;
+    this.restoredFromStore = true;
     this.publicCryptoKey = record.keyPair.publicKey;
     this.publicKeyId = publicKeyId;
     this.key = { publicJwk: jwk, privateKey: record.keyPair.privateKey };
