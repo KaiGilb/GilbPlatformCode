@@ -1,5 +1,5 @@
 // Real-browser check for the Windows tab (not part of npm test).
-// Bundles the component + its CSS with esbuild, clicks the Windows tab in Playwright Chromium, asserts the early notice is first,
+// Bundles the component + its CSS with esbuild, clicks the Windows tab in Playwright Chromium, asserts the help line is first,
 // the PowerShell commands are shown, no "Terminal" appears, and takes screenshots.
 // Usage: PLAYWRIGHT_BROWSERS_PATH=~/Library/Caches/ms-playwright node scripts/check-windows-tab-browser.mjs
 import { createRequire } from "node:module";
@@ -59,8 +59,8 @@ const r = await page.evaluate(() => {
   };
 });
 console.log(`--- chromium ${br.version()}`);
-check(r.firstIsEarly, "the early notice is the first thing in the Windows panel");
-check(r.early.startsWith("Windows is new.") && r.early.includes("support@example.com") && r.early.endsWith("and we will help."), "early notice text with the support address");
+check(r.firstIsEarly, "the help line is the first thing in the Windows panel");
+check(r.early === "If something does not work, write to support@example.com and we will help.", "help line text with the support address");
 check(r.install.startsWith("curl.exe ") && r.install.includes("; if ($?) { node ") && r.install.includes("--install"), "install command is the PowerShell one");
 check(r.start.startsWith("curl.exe ") && !r.start.includes("&&"), "start command is the PowerShell one");
 check(r.codeCmd === 'node "$HOME\\.gilb-claude-code-bridge.mjs" --code', "code command is the PowerShell one");

@@ -613,7 +613,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.10.7";
+export const BRIDGE_BUILD = "0.10.9";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -2043,11 +2043,39 @@ export const CODER_STANDARDS_SENTENCE = "Before you write or change code, load y
  * sent a new project straight to the coder and skipped its own start. Hand-off turns, the coder helper and Claude keep CODER_STANDARDS_SENTENCE unchanged.
  */
 export const CODER_STANDARDS_MAIN_SENTENCE = `When your own agent's steps have reached the writing or changing of code, and not before (a request to build does not by itself reach that step), load your platform's coding standards: ${CODER_STANDARDS_SENTENCE.slice(CODER_STANDARDS_SENTENCE.indexOf(": ") + 2)}`;
-/** What a files-only code turn (no command tool) is told instead of PREVIEW_SENTENCE when the page shows an Open app button. */
-export const PREVIEW_FILES_ONLY_SENTENCE = "The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app.";
+/**
+ * S-RUNFIX-5: a folder's path as the argument of a command the person pastes into a terminal, quotes included. Double quotes where the shell reads the text as it stands;
+ * single quotes where it would not (a double quote, `$`, `\`, `!` on macOS and Linux; `$` or a curly double quote in PowerShell). Null: no quoting keeps both the command
+ * and the sentence around it whole (a control character or line break could add text of its own to the prompt, a backtick ends the code span).
+ */
+export function previewPathArg(dir: string, platform: string): string | null {
+  if (dir === "" || /[\x00-\x1f\x7f-\x9f\u2028\u2029`]/.test(dir)) return null;
+  if (platform === "win32") {
+    // PowerShell takes the curly single quotes for quotes too. A trailing backslash would swallow the closing quote.
+    if (/[$"\u201c\u201d\u201e]/.test(dir)) return `'${dir.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&")}'`;
+    return `"${dir.endsWith("\\") ? `${dir}.` : dir}"`;
+  }
+  return /["$\\!]/.test(dir) ? `'${dir.replace(/'/g, "'\\''")}'` : `"${dir}"`;
+}
+/** The short name a command starts with: on Windows the .cmd name, so the preview sentences and WINDOWS_NPM_SENTENCE agree in folder mode and in full access. */
+const previewNpm = (platform: string) => (platform === "win32" ? "npm.cmd" : "npm");
+/** What the person is told to do when Open app did not open the app: one command (no `cd`, no `&&`: Windows PowerShell 5.1 has none), the address the terminal prints, and no `dev` script. */
+function previewCommand(platform: string, dir: string): string {
+  const arg = previewPathArg(dir, platform);
+  const command = arg !== null
+    ? `give them this command to paste in a terminal: \`${previewNpm(platform)} --prefix ${arg} run dev\` (if package.json is in \`app\` or another subfolder, add it to the path).`
+    : `give them one command to paste in a terminal: \`${previewNpm(platform)} --prefix "<full path of the folder with package.json>" run dev\` (ask the person for that path, never guess it).`;
+  return `${command} Tell them to keep that window open and to open the address the terminal prints. If package.json has no \`dev\` script, tell them and add one first; for a plain HTML app, `;
+}
+/** What a files-only code turn (no command tool) is told instead of previewSentence when the page shows an Open app button. `dir` is the turn's project folder (the code folder when no project is chosen). */
+export function previewFilesOnlySentence(platform: string, dir: string): string {
+  return `The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app. If they say Open app did not open the app, ${previewCommand(platform, dir)}give them the build command again and tell them to press Open app.`;
+}
 /** Added to a code turn's prompt only when the page says it shows an Open button (client.preview === true): the agent builds, the bridge serves the build. */
-export const PREVIEW_SENTENCE = "When you change the app, finish by running `npm run build` in the folder that holds the app's package.json (the project folder, or its `app` folder). Do not tell the person to run a terminal command or to start a server, and do not start one for them to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build.";
-/** Added once, on Windows only, to what a code turn is told (Codex code turn, its coder helper, a files-only Claude turn): PowerShell blocks the npm.ps1 and npx.ps1 scripts behind the short names under its default policy; the .cmd names are not blocked. */
+export function previewSentence(platform: string, dir: string): string {
+  return `When you change the app, finish by running \`${previewNpm(platform)} run build\` in the folder that holds the app's package.json (the project folder, or its \`app\` folder). Do not start a server for the person to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build. If they say Open app did not open the app, do not send them back to the button: ${previewCommand(platform, dir)}run the build again and tell them to press Open app.`;
+}
+/** Added once, on Windows only, to what a code turn is told (a Codex code turn and its coder helper in both access modes, which run in the same Codex sandbox; a files-only Claude turn): PowerShell blocks the npm.ps1 and npx.ps1 scripts behind the short names under its default policy; the .cmd names are not blocked. */
 export const WINDOWS_NPM_SENTENCE = "On Windows write npm.cmd and npx.cmd, never npm or npx (for example `npm.cmd run build`): PowerShell can block the scripts behind the short names.";
 
 /** 0.5.9: the job kinds a person can give a model to. */
@@ -2130,9 +2158,8 @@ export function helperSentences(h: HelperMap): string[] {
   return kinds.length ? [...kinds.map((k) => HELPERS[k].sentence), NO_MODEL_SENTENCE] : [];
 }
 /** The tail of every code turn's system prompt: the standards sentence, then the helper sentences. One place, so no branch (project or not, folder or computer) can miss either. */
-function codeTurnTail(helpers: HelperMap, sep: string, preview = false, filesOnly = false, winNpm = false): string {
-  // A files-only turn (Claude, folder mode on Windows) has no command tool: it cannot run the build, so it is not told to; it is told what the Open app button is for.
-  return `${sep}${GIT_SENTENCE}${sep}${CODER_STANDARDS_SENTENCE}${helperSentences(helpers).map((x) => `${sep}${x}`).join("")}${preview ? `${sep}${filesOnly ? PREVIEW_FILES_ONLY_SENTENCE : PREVIEW_SENTENCE}` : ""}${winNpm ? `${sep}${WINDOWS_NPM_SENTENCE}` : ""}`;
+function codeTurnTail(helpers: HelperMap, sep: string, preview = "" /* the Open app sentence of this turn, or none */, winNpm = false): string {
+  return `${sep}${GIT_SENTENCE}${sep}${CODER_STANDARDS_SENTENCE}${helperSentences(helpers).map((x) => `${sep}${x}`).join("")}${preview ? `${sep}${preview}` : ""}${winNpm ? `${sep}${WINDOWS_NPM_SENTENCE}` : ""}`;
 }
 /** `--agents` for a turn: one entry per chosen kind, with the model the person chose for it. */
 export function helperAgents(helpers: HelperMap, turn: HelperTurnKind, efforts: HelperEfforts = {}, mainEffort = ""): string {
@@ -10970,9 +10997,9 @@ function rpcMessage(error: unknown): string {
 }
 
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
-function codexDeveloperInstructions(system: string, helpers: HelperMap = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code: { preview: boolean; noProject: boolean; winNpm?: boolean; noTemp?: boolean; macBrowser?: boolean; vendorPlatform?: string } = { preview: false, noProject: false }): string {
+function codexDeveloperInstructions(system: string, helpers: HelperMap = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code: { preview: string /* the Open app sentence, or "" */; noProject: boolean; winNpm?: boolean; noTemp?: boolean; macBrowser?: boolean; vendorPlatform?: string } = { preview: "", noProject: false }): string {
   // A code turn is told the same shared sentences as Claude's (the same constants, one copy of each text): git, the coding standards, the app folder when no project is chosen, and the Open app button when the page shows one.
-  const shared = codeTurn ? ` ${GIT_SENTENCE} ${mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : handOffTurn ? CODEX_HOP_STANDARDS_SENTENCE : CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${PREVIEW_SENTENCE}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}${code.noTemp ? "" : ` ${code.macBrowser ? CODEX_MAC_TEMP_BROWSER_SENTENCE : CODEX_TEMP_SENTENCE}`}${code.vendorPlatform !== undefined ? ` ${githubArchiveSentence(code.vendorPlatform)} ${libraryUpdateSentence(code.vendorPlatform)}` : ""}` : "";
+  const shared = codeTurn ? ` ${GIT_SENTENCE} ${mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : handOffTurn ? CODEX_HOP_STANDARDS_SENTENCE : CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${code.preview}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}${code.noTemp ? "" : ` ${code.macBrowser ? CODEX_MAC_TEMP_BROWSER_SENTENCE : CODEX_TEMP_SENTENCE}`}${code.vendorPlatform !== undefined ? ` ${githubArchiveSentence(code.vendorPlatform)} ${libraryUpdateSentence(code.vendorPlatform)}` : ""}` : "";
   return `${system}\n\n${codeTurn ? (handOffTurn ? CODEX_HOP_CODE_SENTENCE : CODEX_CODE_SENTENCE) : CODEX_CHAT_SENTENCE}${shared}${mainTurn ? ` ${CODEX_MAIN_HANDOFF_SENTENCE}` : ""}${codexHelperSentences(helpers)}${handOffTurn ? ` ${CODEX_AGENT_DEPTH_SENTENCE}` : ""}`;
 }
 
@@ -13533,6 +13560,8 @@ export interface BridgeOptions {
   keepAwake?: { spawn?: ((cmd: string, args: string[]) => KeepAwakeChild) | undefined; platform?: string | undefined } | undefined;
   /** TEST-ONLY: lower the preview copy caps (files, bytes) so the too-large answers can be tested without a huge fixture. */
   previewLimits?: { maxFiles?: number; maxBytes?: number } | undefined;
+  /** TEST-ONLY: called with a port that was just picked for a project, before the server listens on it (lets a test take that port to force the race). */
+  previewAfterPick?: ((port: number) => void | Promise<void>) | undefined;
 }
 
 // ---- preview: serve a project's BUILT app to the person's browser (read-only, loopback only) --------------------------------------
@@ -13552,13 +13581,15 @@ const PREVIEW_BAD_PORTS = new Set([5432, 3306, 6379, 27017, 8787, 8789, 5173, 51
 /** Rule_Code_dev-ports blocks that belong to other services: the workers (8780-8799) and pages-dev (8800-8819). */
 const previewPortRefused = (n: number) => n < 1024 || n > 65535 || PREVIEW_BAD_PORTS.has(n) || (n >= 8780 && n <= 8819);
 /**
- * The steady range a project gets its preview port from when its config pins none (every Nuxt site and every plain HTML site).
+ * The steady range a project gets its preview port from when its config pins none (every Nuxt site and every plain HTML site), or pins one that cannot be used.
  * WHY 41000-41999: below every operating system's own dynamic range (macOS and Windows 49152+, Linux 32768+ is wider but a busy port is skipped anyway);
  * clear of the bridge's own port (47821) and of its neighbours, of previewPortRefused (databases, 5173/5197/5251, the Gilb servers 8787/8789, workers 8780-8819), and of the common dev ports
  * (3000, 4200, 5000-5999, 8000-8999, 9000). A thousand ports is far more than the PREVIEW_MAX previews that run at once.
  */
 export const PREVIEW_AUTO_FIRST = 41000;
 export const PREVIEW_AUTO_COUNT = 1000;
+/** How many ports one Open tries when the bridge-picked port is taken between the pick and the listen. */
+const PREVIEW_AUTO_RETRIES = 5;
 /** The file in the bridge's own state folder that keeps which project got which port, so a port stays the project's own across presses and restarts. */
 const PREVIEW_PORTS_FILE = "preview-ports.json";
 /** Where in the range a project's search starts: from a hash of its real folder path, so the same folder starts at the same port. */
@@ -14439,11 +14470,16 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** E3 switch: `base` sends a Codex agent turn's system text as baseInstructions, the default `developer` as developerInstructions (the way before E3). */
   const codexBase = opts.codexInstructions === "base";
   const diagOn = opts.diag === true;
+  /** S-RUNFIX-5: the Open app sentence of a turn, or "" when its page shows no button. It names the project folder (or the code folder) by its full path, so the AI never guesses it: never write it to a log. A files-only turn has no command tool, so it is not told to build. */
+  const previewFor = (turn: Turn, dir = (turn.proj ?? workspace)?.path ?? ""): string => (turn.preview ? (turn.filesOnly && turn.engine !== "codex" ? previewFilesOnlySentence : previewSentence)(codePlatform, dir) : "");
   /** `--diag`: the one start line of a turn. What the model is told and offered, in lengths, a head of 80 characters and tool names; never a prompt, an argument or a result. */
   const diagStart = (turn: Turn) => {
     if (!diagOn || turn.diag) return;
     const codex = turn.engine === "codex";
-    const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code && !turn.computer, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code && !turn.computer ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+    // The dump and the log get a placeholder where the text sent has the folder's full path; sysLen stays the length of what is sent.
+    const textWith = (preview: string) => codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+    const text = textWith(previewFor(turn, "<project folder>"));
+    const sentLen = textWith(previewFor(turn)).length;
     const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
     const asking = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
     let tools = "";
@@ -14455,7 +14491,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     const agentField = turn.parent ? ` agent=${agentName} taskLen=${taskLen}` : "";
     if (opts.diagDump && /^[0-9a-f]+$/.test(String(turn.id))) {
       try {
-        const head = [`engine: ${turn.engine}`, `parent: ${turn.parent ? turn.parent.id : "-"}`, `agent: ${turn.parent ? agentName : "-"}`, `taskLen: ${turn.parent ? taskLen : "-"}`, `sysLen: ${text.length}`, `model: ${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"}`, `effort: ${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"}`].join("\n");
+        const head = [`engine: ${turn.engine}`, `parent: ${turn.parent ? turn.parent.id : "-"}`, `agent: ${turn.parent ? agentName : "-"}`, `taskLen: ${turn.parent ? taskLen : "-"}`, `sysLen: ${sentLen}`, `model: ${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"}`, `effort: ${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"}`].join("\n");
         const body = `${head}\n${parentCall && parentCall.diagTaskText !== undefined ? `--- task ---\n${parentCall.diagTaskText}\n` : ""}--- system ---\n${text}\n`;
         const file = path.join(opts.diagDump, `${turn.id}.txt`);
         fs.writeFileSync(file, body, { mode: 0o600 });
@@ -14463,7 +14499,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         if (turn.diag) { turn.diag.dumpFile = file; turn.diag.reads = []; }
       } catch { /* a dump that cannot be written never stops the turn */ }
     }
-    log(`diag turn-start engine=${turn.engine} turn=${turn.id} parent=${turn.parent ? turn.parent.id : "-"}${agentField} mode=${turn.code ? "code" : "chat"} model=${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"} effort=${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"} instr=${instr} sysLen=${text.length} sysHead="${diagHead(text)}" tools=${tools}`);
+    log(`diag turn-start engine=${turn.engine} turn=${turn.id} parent=${turn.parent ? turn.parent.id : "-"}${agentField} mode=${turn.code ? "code" : "chat"} model=${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"} effort=${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"} instr=${instr} sysLen=${sentLen} sysHead="${diagHead(text)}" tools=${tools}`);
   };
   /** `--diag`: one tool call this turn's MCP server received (its name only). */
   const diagCall = (turn: Turn, name: unknown, callArgs?: unknown) => {
@@ -16125,7 +16161,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       "--permission-prompts", "host",
       "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
       "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...gitGlobs([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny, hasHelpers(turn.helpers)), "computer") : { permissions: { ...(hasHelpers(turn.helpers) ? { ask: [...HELPER_ASK_RULES] } : {}), deny: [...(hasHelpers(turn.helpers) ? HELPER_DENY_RULES : []), ...fileToolDenyRules(protectOpts(turn).places, process.platform)], disableBypassPermissionsMode: "disable" } }),
-      "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.helpers, "\n\n", turn.preview)}`,
+      "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.helpers, "\n\n", previewFor(turn))}`,
       "--system-prompt-snapshot", "off",
     ];
     if (mode.resume) args.push("--resume", mode.sessionId);
@@ -16162,8 +16198,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       "--system-prompt", turn.system,
       "--system-prompt-snapshot", "off",
       "--append-system-prompt", turn.proj
-        ? `You are working in the project folder "${turn.proj.name}" inside the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this project folder." : "Read, write and run commands only inside this project folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${PROJECT_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval, codePlatform)}`} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview, filesOnly, filesOnly)}`
-        : `You are working in the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this folder." : "Read, write and run commands only inside this folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${OWN_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval, codePlatform)}`} ${APP_FOLDER_SENTENCE} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview, filesOnly, filesOnly)}`,
+        ? `You are working in the project folder "${turn.proj.name}" inside the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this project folder." : "Read, write and run commands only inside this project folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${PROJECT_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval, codePlatform)}`} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", previewFor(turn), filesOnly)}`
+        : `You are working in the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this folder." : "Read, write and run commands only inside this folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${OWN_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval, codePlatform)}`} ${APP_FOLDER_SENTENCE} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", previewFor(turn), filesOnly)}`,
     ] : [
       "-p",
       "--output-format", "stream-json",
@@ -17278,7 +17314,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (failStopped()) return;
           // A code turn sends NO `sandbox`: with one, Codex silently drops the profile (SEC1P). The profile and the never-trusted folder go in the thread config, as on the command line.
           // VER1: the one body function the coder helper and the self-test use too.
-          const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && codeTurn && !turn.computer, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(codeTurn && !turn.computer ? { vendorPlatform: codePlatform } : {}) });
+          const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: previewFor(turn), noProject: !turn.proj, winNpm: codePlatform === "win32" && codeTurn, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(codeTurn ? { vendorPlatform: codePlatform } : {}) });
           const base: Record<string, unknown> = codexThreadBody({
             cwd: turnCwd, profile: codeTurn && profile && !("refused" in profile) ? profile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`,
             instructions: codexBase ? { baseInstructions: instructions } : { developerInstructions: instructions }, model: turn.model,
@@ -17812,7 +17848,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       const helperEffort = codexEffortFor(model, turn.helperEfforts?.[kind] ?? turn.effort, `${kind} helper`);
       const helperBody = codexThreadBody({
         cwd: codeScope ? resolveThroughLinks(codeScope.path) : workDir, profile: codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? helperProfile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`,
-        instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper, codePlatform === "win32" && codeHelper && !turn.computer, codePlatform === "win32", codeHelper && !turn.computer ? codePlatform : undefined, codePlatform === "darwin") }, model, commandTemp: helperCommandTemp, platform: codePlatform,
+        instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper, codePlatform === "win32" && codeHelper, codePlatform === "win32", codeHelper ? codePlatform : undefined, codePlatform === "darwin") }, model, commandTemp: helperCommandTemp, platform: codePlatform,
       });
       let threadResult: unknown;
       try {
@@ -19202,12 +19238,12 @@ export function createBridge(opts: BridgeOptions = {}) {
    * A new project starts at previewAutoStart(its folder) and takes the first port of the range that is not refused, not the bridge's own, not the origin of any paired or allowed app,
    * not already given to another project (two projects never share an origin: browser storage is per origin), and not in use by anything else. A kept port that has become unusable is replaced.
    */
-  async function pickAutoPort(projectReal: string, name: string): Promise<number> {
+  async function pickAutoPort(projectReal: string, name: string, skip: ReadonlySet<number> = new Set()): Promise<number> {
     const file = path.join(previewsDir!, "..", PREVIEW_PORTS_FILE);
     const map = readPreviewPorts(file);
     const paired = new Set(pairedOriginList());
     const usable = async (n: number): Promise<boolean> => {
-      if (previewPortRefused(n) || n === port) return false;
+      if (previewPortRefused(n) || n === port || skip.has(n)) return false; // skip: ports that failed to listen in this press
       if ([`http://localhost:${n}`, `http://127.0.0.1:${n}`, `http://[::1]:${n}`].some((o) => paired.has(o))) return false;
       if (Object.entries(map).some(([k, v]) => v === n && k !== projectReal)) return false;
       if (previews.get(name)?.port === n) return true; // our own running preview of this project holds it: that is the steady case
@@ -19219,16 +19255,22 @@ export function createBridge(opts: BridgeOptions = {}) {
     for (let i = 0; i < PREVIEW_AUTO_COUNT; i++) {
       const n = PREVIEW_AUTO_FIRST + ((start - PREVIEW_AUTO_FIRST + i) % PREVIEW_AUTO_COUNT);
       if (n === kept || !(await usable(n))) continue;
-      map[projectReal] = n;
-      try {
-        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-        writePreviewPorts(file, map);
-      } catch {
-        throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge could not keep a port for this project in its state folder." });
-      }
-      return n;
+      return n; // kept (keepAutoPort) only once the server listens on it
     }
-    throw new PreviewRefusal(409, { error: "no-port", message: "No free port is left in the range the bridge uses for apps that pin none. Close another preview, or pin this project's port in its config, then press Open again." });
+    throw new PreviewRefusal(409, { error: "no-port", message: "No free port is left in the range the bridge uses for apps whose config pins no port, or one the bridge cannot use. Close another preview, or pin a free port that the bridge accepts in this project's config, then press Open again." });
+  }
+  /** Keep `n` as the project's steady port, in the state folder. Called only after the server listens on it. */
+  function keepAutoPort(projectReal: string, n: number): void {
+    const file = path.join(previewsDir!, "..", PREVIEW_PORTS_FILE);
+    const map = readPreviewPorts(file);
+    if (map[projectReal] === n) return;
+    map[projectReal] = n;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      writePreviewPorts(file, map);
+    } catch {
+      throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge could not keep a port for this project in its state folder." });
+    }
   }
   async function startPreview(name: string, gen: number): Promise<{ url: string; project: string; folder: "dist" | "build" | ".output/public" }> {
     const cancelled = () => new PreviewRefusal(409, { error: "preview-cancelled", message: "The preview was stopped while it was starting." });
@@ -19238,19 +19280,22 @@ export function createBridge(opts: BridgeOptions = {}) {
     const build = findBuildFolder(proj.path);
     if (!build) throw new PreviewRefusal(404, { error: "no-build", message: `No build yet for ${name}. Run npm run build in the project folder, then press Open again.` });
     const pinnedOrNull = pinnedPort(build.base); // the port comes from the SAME folder the build came from
+    const originsAt = (n: number) => [`http://localhost:${n}`, `http://127.0.0.1:${n}`, `http://[::1]:${n}`];
+    const isPaired = (n: number) => { const mine = new Set(originsAt(n)); return pairedOriginList().some((o) => mine.has(o)); };
     const stateOk = () => !!previewsDir && stateDirProblem(opts.stateDir!, workspace!.path, home, platform) === "";
     let pinned: number;
-    if (pinnedOrNull !== null) {
+    let autoBase: string | null = null; // set when the bridge picked the port (no usable pin): a failed listen then picks the next one
+    // A refused pin is never served on: production gives cookie-carrying access to localhost:5197 and :5251, so agent-built code must not be there.
+    if (pinnedOrNull !== null && !previewPortRefused(pinnedOrNull) && pinnedOrNull !== port && !isPaired(pinnedOrNull)) {
       pinned = pinnedOrNull;
-      if (previewPortRefused(pinned) || pinned === port) throw new PreviewRefusal(409, { error: "bad-port", port: pinned });
     } else {
-      // No port is pinned: the bridge gives this project a steady one of its own (see PREVIEW_AUTO_FIRST). It is kept in the state folder, so it needs a safe one.
+      // No usable pinned port: the bridge gives this project a steady one of its own (see PREVIEW_AUTO_FIRST). It is kept in the state folder, so it needs a safe one.
       if (!stateOk()) throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge has no state folder that a code turn cannot change, so it cannot open a preview." });
       pinned = await pickAutoPort(build.base, name);
+      autoBase = build.base;
     }
     const urlOf = `http://localhost:${pinned}/`;
-    const mine = new Set([`http://localhost:${pinned}`, `http://127.0.0.1:${pinned}`, `http://[::1]:${pinned}`]);
-    if (pairedOriginList().some((o) => mine.has(o))) throw new PreviewRefusal(409, { error: "origin-paired", port: pinned });
+    if (isPaired(pinned)) throw new PreviewRefusal(409, { error: "origin-paired", port: pinned }); // last guard: an app may have paired while the port was being chosen
     // No state folder, or one a sandboxed turn could write: no place that is safe for the copy, so no preview (never another place).
     if (!previewsDir || !stateOk()) throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge has no state folder that a code turn cannot change, so it cannot open a preview." });
     // The snapshot: what is served is a copy the agent cannot touch. A new one at every Open replaces the one before it.
@@ -19272,6 +19317,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         have.snap = snap;
         have.folder = build.folder;
         await rmSnap(old);
+        if (autoBase !== null) keepAutoPort(autoBase, pinned); // the servers already listen there; a preview that began on an accepted pin in the range is not in the map yet
         return { url: urlOf, project: name, folder: build.folder };
       }
       if (have) { previews.delete(name); await closeRunning(have); }
@@ -19282,10 +19328,28 @@ export function createBridge(opts: BridgeOptions = {}) {
         await closeRunning(p);
       }
       const ref = { root: snapReal };
-      const servers = await startPreviewServers(ref, pinned);
+      // A picked port can be taken between the pick and the listen (on Linux any outgoing connection can hold a port of 41000-41999): then the next usable one is tried, a few times. A pinned port is the person's choice: refused as before.
+      const tried = new Set<number>();
+      let servers: http.Server[];
+      for (;;) {
+        await opts.previewAfterPick?.(pinned);
+        try {
+          servers = await startPreviewServers(ref, pinned);
+          break;
+        } catch (e) {
+          if (autoBase === null || !(e instanceof PreviewRefusal) || e.body.error !== "port-in-use" || tried.size >= PREVIEW_AUTO_RETRIES - 1) throw e;
+          tried.add(pinned);
+          if (gen !== previewGen) throw cancelled();
+          pinned = await pickAutoPort(autoBase, name, tried);
+          if (isPaired(pinned)) throw new PreviewRefusal(409, { error: "origin-paired", port: pinned });
+        }
+      }
       if (gen !== previewGen) { await closePreviewServers({ ref, port: pinned, servers, folder: build.folder }); throw cancelled(); }
+      if (autoBase !== null) {
+        try { keepAutoPort(autoBase, pinned); } catch (e) { await closePreviewServers({ ref, port: pinned, servers, folder: build.folder }); throw e; }
+      }
       previews.set(name, { ref, snap, port: pinned, servers, folder: build.folder });
-      return { url: urlOf, project: name, folder: build.folder };
+      return { url: `http://localhost:${pinned}/`, project: name, folder: build.folder };
     } catch (e) {
       if (made && previews.get(name)?.snap !== snap) await rmSnap(snap);
       throw e;

@@ -155,6 +155,12 @@ Nothing else. The open vault and section are in the address. A test pins the loc
 
 New code, written for this repository on 2026-11-21 so that a new project's first version starts from one ready app. Repository `KaiGilb/GilbPlatformCode`, base commit `df1cb9e80eb1bffedf813b1a4459f77135f5e8b0`. No product code was copied: every part is a call into the unit named in the table above. Copied from `vault-share-sheet`, as every unit carries its own: `scripts/check-host-agnostic.mjs` (with this unit's list of allowed imports) and `src/hostAgnostic.test.ts`.
 
+## Changes in 0.1.3
+
+- A sign-in kept by fake mode is never found by a live build. New optional setting `signInStore`: the name of the browser database that keeps the page's sign-in. Left out, the page uses the live one, which people signed in today already use. The app's `src/fake.tsx` sets it (`fakeSignInStore(FAKE_ORIGIN)` of `fake-platform` 0.1.4) and resets only that database. Before, fake mode and a live build on the same address shared one database, and the live build sent the fake's token to the live platform: "Your vault could not be opened. Untrusted token issuer: https://fake.test is not in the trusted-issuer allow-list".
+- A restored sign-in from a test issuer (a `.test` address) that the platform refuses with 401 is removed, and the sign-in screen shows with one line: "Your saved sign-in was from a test and was removed. Sign in again." (`signin` 0.2.15). It shows in the same place as the sign-out notice.
+- An app made earlier from the starter takes over: `src/fake.tsx` (the `signInStore` and `resetDatabases` lines) and the three units (`signin` 0.2.15, `fake-platform` 0.1.4, `starter-app` 0.1.3: `node scripts/peers.mjs starter-app`). With only the units, the refusal clears a left-over test sign-in once; with `fake.tsx` too, none is left.
+
 ## Changes in 0.1.1
 
 - The centre and the right region scroll themselves, take the focus with Tab, have a name and show a focus ring (see "Scrolling and the keyboard"). Before, on `main` in Chrome at 375 x 667 with the opening screen, Tab reached the frame's centre, and the arrow keys, Page Down and End scrolled it. But it had no name, and its focus ring was almost entirely cut off. axe-core flagged it (`scrollable-region-focusable`). At 1280 x 480 the last lines were cut off, and nothing scrolled. New word: `words.detail` ("Details"). No colour and no other word changed.

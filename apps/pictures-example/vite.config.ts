@@ -1,6 +1,6 @@
 import { defineConfig } from "vitest/config";
 
-// Port 5301 is dev:fake (no network at all). dev:live is 5251: the only other origin production admits for a local app.
+// Port 5301 is dev:fake (no network at all). dev:live is 5251: one of Gilb's own two rigs, which get cookies; production admits other localhost ports from 1024 without them.
 export default defineConfig(({ mode }) => {
   const port = mode === "live" ? 5251 : 5301;
   return {

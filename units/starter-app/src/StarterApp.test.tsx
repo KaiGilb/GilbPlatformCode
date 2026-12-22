@@ -580,3 +580,86 @@ describe("what a host may change", () => {
     expect(() => render(<StarterApp runtime={runtime} sections={[]} />)).toThrow("starter-app: pass at least one section");
   });
 });
+
+// Spec: S-RUNFIX-4 — a sign-in kept by fake mode is never found by a live build, and a saved sign-in the platform refuses
+// as from an untrusted issuer is removed with one plain line.
+describe("a test sign-in and a live build on the same browser storage", () => {
+  const FAKE_STORE = "gilb-signin-session~fake~fake.test";
+  const SAVED_LINE = "Your saved sign-in was from a test and was removed. Sign in again.";
+
+  it("a sign-in made in fake mode is not found by a live build: no token is sent, and the sign-in screen shows", async () => {
+    const ann = world.fake.seedPerson({ email: "ann@example.test", vaultName: "ann" });
+    const user = userEvent.setup();
+    const fakeMode = mount({ signInStore: FAKE_STORE });
+    await signIn(user, world.fake, ann.email);
+    await ready();
+    fakeMode.unmount();
+    world.fake.calls.clear();
+
+    const live = mount(); // the live build: no signInStore, the same IndexedDB
+    await screen.findByLabelText("Email");
+    expect(document.querySelector('[data-stage="signin"]')).not.toBeNull();
+    expect(await live.runtime.credential.restore()).toBeNull();
+    expect(world.fake.calls.all.filter((c) => JSON.stringify(c).toLowerCase().includes("dpop"))).toEqual([]);
+    expect(world.fake.calls.count("GET /lws/vaults")).toBe(0);
+  });
+
+  it("a sign-in made by a live build is still found by the next live build", async () => {
+    const ann = world.fake.seedPerson({ email: "ann@example.test", vaultName: "ann" });
+    const user = userEvent.setup();
+    const first = mount();
+    await signIn(user, world.fake, ann.email);
+    await ready();
+    first.unmount();
+    mount();
+    await ready();
+    expect(screen.getByTestId("home").textContent).toBe("Home of annthings");
+  });
+
+  it("a fake-mode build finds its own sign-in again, and a live build does not touch it", async () => {
+    const ann = world.fake.seedPerson({ email: "ann@example.test", vaultName: "ann" });
+    const user = userEvent.setup();
+    const a = mount({ signInStore: FAKE_STORE });
+    await signIn(user, world.fake, ann.email);
+    await ready();
+    a.unmount();
+    mount().unmount();
+    mount({ signInStore: FAKE_STORE });
+    await ready();
+  });
+
+  it("a saved sign-in the platform refuses as from an untrusted issuer is removed, the sign-in screen shows with one plain line, and the next start finds none", async () => {
+    const ann = world.fake.seedPerson({ email: "ann@example.test", vaultName: "ann" });
+    const user = userEvent.setup();
+    const first = mount();
+    await signIn(user, world.fake, ann.email);
+    await ready();
+    first.unmount();
+
+    world.fake.failNext("GET /lws/vaults", { status: 401, message: "Untrusted token issuer: https://fake.test is not in the trusted-issuer allow-list" });
+    const again = mount();
+    await screen.findByText(SAVED_LINE);
+    expect(document.querySelector('[data-stage="signin"]')).not.toBeNull();
+    expect(screen.getByLabelText("Email")).toBeTruthy();
+    expect(screen.queryByText(/issuer|allow-list|token/i)).toBeNull();
+    again.unmount();
+
+    mount();
+    await screen.findByLabelText("Email"); // nothing saved any more
+    expect(screen.queryByText(SAVED_LINE)).toBeNull();
+  });
+
+  it("any other refusal still shows the error screen and keeps the sign-in", async () => {
+    const ann = world.fake.seedPerson({ email: "ann@example.test", vaultName: "ann" });
+    const user = userEvent.setup();
+    const first = mount();
+    await signIn(user, world.fake, ann.email);
+    await ready();
+    first.unmount();
+
+    world.fake.failNext("GET /lws/vaults", { status: 503, message: "Busy." });
+    mount();
+    await screen.findByText("Your vault could not be opened.");
+    expect(screen.queryByText(SAVED_LINE)).toBeNull();
+  });
+});

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createLiveStart, sentenceOfStartError, SIGN_OUT_NOT_RECORDED, vaultShortName, type LiveStartCredential, type LiveStartState } from "./liveStart";
+import { createLiveStart, sentenceOfStartError, SAVED_SIGN_IN_FROM_TEST, SIGN_OUT_NOT_RECORDED, vaultShortName, type LiveStartCredential, type LiveStartState } from "./liveStart";
 import type { AppVaultConfig, AppVaultResult, AppVaultService } from "./appVault";
 import type { Transport } from "./transport";
 import type { ListedVault } from "./vaults";
@@ -418,5 +418,90 @@ describe("createLiveStart signing-out state and signal", () => {
     gate.resolve({ serverSignedOut: true });
     await Promise.all([a, b]);
     expect(signOut).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("an untrusted-issuer refusal", () => {
+  const refusal = (message: string) => Object.assign(new Error(`refused (HTTP 401): ${message}`), { platformMessage: message, status: 401 });
+
+  it("clears the saved sign-in and shows the card with the one plain line", async () => {
+    const cred = credential("https://ann.example.test/vault");
+    const svc = fakeService([Promise.reject(refusal("Untrusted token issuer: https://fake.test is not in the trusted-issuer allow-list"))]);
+    const ctl = createLiveStart({ credential: cred, idOrigin: "https://id.example.test", vaultConfig: CFG, service: svc });
+    ctl.start();
+    await tick();
+    expect(cred.invalidate).toHaveBeenCalledWith(true);
+    expect(ctl.getState()).toMatchObject({ stage: "signin", error: null, signOutNotice: SAVED_SIGN_IN_FROM_TEST });
+    expect(SAVED_SIGN_IN_FROM_TEST).toBe("Your saved sign-in was from a test and was removed. Sign in again.");
+    expect(svc.reset).toHaveBeenCalled();
+  });
+
+  it("after a fresh sign-in in this page the same refusal is the normal error screen, never \"from a test\"", async () => {
+    const message = "Untrusted token issuer: https://fake.test is not in the trusted-issuer allow-list";
+    for (const where of ["session", "open"] as const) {
+      const cred = credential(null, where === "session" ? { getSession: async () => Promise.reject(Object.assign(new Error("401"), { platformSentence: message, status: 401 })) } : {});
+      const ctl = createLiveStart({ credential: cred, idOrigin: "https://id.example.test", vaultConfig: CFG, service: fakeService([() => Promise.reject(refusal(message))]) });
+      ctl.start();
+      await tick();
+      ctl.signedIn();
+      await tick();
+      expect(cred.invalidate).not.toHaveBeenCalled();
+      expect(ctl.getState()).toMatchObject({ stage: "error", error: message, signOutNotice: null });
+      ctl.retry();
+      await tick();
+      expect(cred.invalidate).not.toHaveBeenCalled();
+      expect(ctl.getState()).toMatchObject({ stage: "error", signOutNotice: null });
+    }
+  });
+
+  it("any other refusal keeps the error screen and the saved sign-in", async () => {
+    const cred = credential("p");
+    const svc = fakeService([Promise.reject(refusal("Invalid access token: expired"))]);
+    const ctl = createLiveStart({ credential: cred, idOrigin: "https://id.example.test", vaultConfig: CFG, service: svc });
+    ctl.start();
+    await tick();
+    expect(cred.invalidate).not.toHaveBeenCalled();
+    expect(ctl.getState()).toMatchObject({ stage: "error", error: "Invalid access token: expired" });
+  });
+});
+
+// The real vault list path: the status and the sentence reach the start-up as `listVaults` reads them.
+describe("which refusals remove a restored sign-in", () => {
+  const sentence = (issuer: string) => `Untrusted token issuer: ${issuer} is not in the trusted-issuer allow-list`;
+
+  async function answer(status: number, message: string) {
+    const cred = credential("p");
+    const transport: Transport = async () => ({ status, json: async () => ({ message }) });
+    const ctl = createLiveStart({ credential: cred, idOrigin: "https://id.example.test", vaultConfig: CFG, transport, store: null });
+    ctl.start();
+    await tick();
+    await tick();
+    return { cred, state: ctl.getState() };
+  }
+
+  it.each(["https://fake.test", "https://test", "https://a.b.test:8443"])("401 naming %s: removed", async (issuer) => {
+    const { cred, state } = await answer(401, sentence(issuer));
+    expect(cred.invalidate).toHaveBeenCalledWith(true);
+    expect(state).toMatchObject({ stage: "signin", signOutNotice: SAVED_SIGN_IN_FROM_TEST });
+  });
+
+  it.each([
+    [503, sentence("https://fake.test")],
+    [403, sentence("https://fake.test")],
+    [500, sentence("https://fake.test")],
+    [401, sentence("https://gilb.com")],
+    [401, sentence("https://fake.test.gilb.com")],
+    [401, sentence("https://gilb.com/?x=.test")],
+    [401, sentence("https://gilb.com/fake.test")],
+    [401, sentence("https://fake.test@gilb.com")],
+    [401, sentence("https://nottest")],
+    [401, sentence("x")],
+    [401, "Untrusted token issuer list is unavailable, try later"],
+    [401, "Untrusted token issuers: https://fake.test"],
+    [401, `Invalid access token: ${sentence("https://fake.test")}`],
+  ])("%s \"%s\": the error screen, and the sign-in stays", async (status, message) => {
+    const { cred, state } = await answer(status, message);
+    expect(cred.invalidate).not.toHaveBeenCalled();
+    expect(state).toMatchObject({ stage: "error", error: message, signOutNotice: null });
   });
 });

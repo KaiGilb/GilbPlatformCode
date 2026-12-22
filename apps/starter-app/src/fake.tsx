@@ -1,7 +1,7 @@
 // `npm run dev:fake`: the platform is a fake that lives in this page. Nothing leaves the page, and nothing is kept:
 // every load starts with the same three people and no vault for the app. Never part of a build (see main.tsx).
 import type { ReactNode } from "react";
-import { createFakePlatform, installFakePlatform, type FakePlatform } from "@kaigilb/gilbplatformcode-fake-platform";
+import { createFakePlatform, fakeSignInStore, installFakePlatform, type FakePlatform } from "@kaigilb/gilbplatformcode-fake-platform";
 import type { StarterSettings } from "@kaigilb/gilbplatformcode-starter-app";
 
 export const FAKE_ORIGIN = "https://fake.test";
@@ -25,7 +25,10 @@ export interface FakeStart {
  */
 export function startFake(settings: StarterSettings): FakeStart {
   const fake = createFakePlatform({ origin: FAKE_ORIGIN, code: FAKE_CODE });
-  installFakePlatform(fake);
+  // A test sign-in is kept under its own name (mode and issuer), never in the live database: a live build of this app on the
+  // same address does not find it, and starting this mode does not wipe a live sign-in.
+  const signInStore = fakeSignInStore(FAKE_ORIGIN);
+  installFakePlatform(fake, { resetDatabases: [signInStore] });
   for (const email of FAKE_PEOPLE) fake.seedPerson({ email, vaultName: email.split("@")[0]! });
   (window as unknown as { __fake?: FakePlatform }).__fake = fake; // for the browser proof and the console
   return {
@@ -39,6 +42,7 @@ export function startFake(settings: StarterSettings): FakeStart {
       // never reaches a real platform: the fake accepts any address of this form.
       vaultType: settings.vaultType || `${FAKE_ORIGIN}/base/t/Thing`,
       styleSheetUrl: "",
+      signInStore,
     },
     note: (
       <p className="app-fake-note" data-testid="fake-note">
