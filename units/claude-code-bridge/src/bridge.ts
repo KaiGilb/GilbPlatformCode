@@ -2067,7 +2067,7 @@ export function previewFilesOnlySentence(platform: string, dir: string): string 
 export function previewSentence(platform: string, dir: string): string {
   return `When you change the app, finish by running \`${previewNpm(platform)} run build\` in the folder that holds the app's package.json (the project folder, or its \`app\` folder). Do not start a server for the person to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build. If they say Open app did not open the app, do not send them back to the button: ${previewCommand(platform, dir)}run the build again and tell them to press Open app.`;
 }
-/** Added once, on Windows only, to what a code turn is told (Codex code turn, its coder helper, a files-only Claude turn): PowerShell blocks the npm.ps1 and npx.ps1 scripts behind the short names under its default policy; the .cmd names are not blocked. */
+/** Added once, on Windows only, to what a code turn is told (a Codex code turn and its coder helper in both access modes, which run in the same Codex sandbox; a files-only Claude turn): PowerShell blocks the npm.ps1 and npx.ps1 scripts behind the short names under its default policy; the .cmd names are not blocked. */
 export const WINDOWS_NPM_SENTENCE = "On Windows write npm.cmd and npx.cmd, never npm or npx (for example `npm.cmd run build`): PowerShell can block the scripts behind the short names.";
 
 /** 0.5.9: the job kinds a person can give a model to. */
@@ -14463,7 +14463,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (!diagOn || turn.diag) return;
     const codex = turn.engine === "codex";
     // The dump and the log get a placeholder where the text sent has the folder's full path; sysLen stays the length of what is sent.
-    const textWith = (preview: string) => codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code && !turn.computer, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code && !turn.computer ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+    const textWith = (preview: string) => codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
     const text = textWith(previewFor(turn, "<project folder>"));
     const sentLen = textWith(previewFor(turn)).length;
     const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
@@ -17256,7 +17256,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (failStopped()) return;
           // A code turn sends NO `sandbox`: with one, Codex silently drops the profile (SEC1P). The profile and the never-trusted folder go in the thread config, as on the command line.
           // VER1: the one body function the coder helper and the self-test use too.
-          const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: previewFor(turn), noProject: !turn.proj, winNpm: codePlatform === "win32" && codeTurn && !turn.computer, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(codeTurn && !turn.computer ? { vendorPlatform: codePlatform } : {}) });
+          const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: previewFor(turn), noProject: !turn.proj, winNpm: codePlatform === "win32" && codeTurn, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(codeTurn ? { vendorPlatform: codePlatform } : {}) });
           const base: Record<string, unknown> = codexThreadBody({
             cwd: turnCwd, profile: codeTurn && profile && !("refused" in profile) ? profile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`,
             instructions: codexBase ? { baseInstructions: instructions } : { developerInstructions: instructions }, model: turn.model,
@@ -17790,7 +17790,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       const helperEffort = codexEffortFor(model, turn.helperEfforts?.[kind] ?? turn.effort, `${kind} helper`);
       const helperBody = codexThreadBody({
         cwd: codeScope ? resolveThroughLinks(codeScope.path) : workDir, profile: codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? helperProfile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`,
-        instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper, codePlatform === "win32" && codeHelper && !turn.computer, codePlatform === "win32", codeHelper && !turn.computer ? codePlatform : undefined, codePlatform === "darwin") }, model, commandTemp: helperCommandTemp, platform: codePlatform,
+        instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper, codePlatform === "win32" && codeHelper, codePlatform === "win32", codeHelper ? codePlatform : undefined, codePlatform === "darwin") }, model, commandTemp: helperCommandTemp, platform: codePlatform,
       });
       let threadResult: unknown;
       try {

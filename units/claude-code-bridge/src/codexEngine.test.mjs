@@ -3684,6 +3684,40 @@ describe("Codex code turns (step 3c)", () => {
       await bridge.close();
     }
   }, 60000);
+  itNoWin("S-RUNFIX-5 F1: a Codex code turn and its coder helper get that system's download, library and npm sentences in full access too (the same sandbox); the dump is the text sent; Claude's text is as it was in both modes", async () => {
+    for (const platform of ["darwin", "linux", "win32"])
+      for (const fullAccess of [false, true]) {
+        const label = `${platform} fullAccess=${fullAccess}`;
+        const dumpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
+        try {
+          await startBridge({ code: { platform }, opts: { diag: true, diagDump: dumpDir, ...(fullAccess ? { fullAccess: true } : {}) } });
+          const folder = path.join(codeFolder, "proj");
+          fs.mkdirSync(folder);
+          const r = await turn(secret, { ...CODER_BODY, project: "proj", client: { preview: true }, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+          expect(r.error, label).toBeUndefined();
+          const [mainRow, helperRow] = startRows().slice(-2);
+          const sent = mainRow.params.baseInstructions;
+          for (const text of [sent, helperRow.params.developerInstructions]) {
+            expect(countOf(text, githubArchiveSentence(platform)), label).toBe(1);
+            expect(countOf(text, libraryUpdateSentence(platform)), label).toBe(1);
+            expect(countOf(text, WIN_NPM), label).toBe(platform === "win32" ? 1 : 0);
+          }
+          const dump = fs.readFileSync(path.join(dumpDir, fs.readdirSync(dumpDir).find((f) => fs.readFileSync(path.join(dumpDir, f), "utf8").includes("parent: -"))), "utf8");
+          expect(dump, label).toContain(`--- system ---\n${sent.split(folder).join("<project folder>")}\n`);
+          expect(dump, label).toContain(`sysLen: ${sent.length}\n`);
+          // Claude: folder mode holds the sentences as before (Windows folder mode is files-only: the npm sentence, no download one); full access holds none of them.
+          await turn(secret, { mode: "code", project: "proj", client: { preview: true }, prompt: "hello" });
+          const claude = fs.readFileSync(claudeLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((x) => x.event === "run").at(-1).argv.join("\n");
+          expect(claude, label).toContain("--append-system-prompt");
+          expect(countOf(claude, githubArchiveSentence(platform)), label).toBe(!fullAccess && platform !== "win32" ? 1 : 0);
+          expect(countOf(claude, libraryUpdateSentence(platform)), label).toBe(!fullAccess && platform !== "win32" ? 1 : 0);
+          expect(countOf(claude, WIN_NPM), label).toBe(!fullAccess && platform === "win32" ? 1 : 0);
+          await bridge.close();
+        } finally {
+          fs.rmSync(dumpDir, { recursive: true, force: true });
+        }
+      }
+  }, 120000);
   itNoWin("S-FREE-6: a Codex code turn and its coder helper hold the browser words on darwin only; linux keeps the temp sentence as it was, win32 has neither; a chat turn holds nothing", async () => {
     expect(CODEX_MAC_TEMP_BROWSER_SENTENCE.startsWith(`${CODEX_TEMP_SENTENCE.slice(0, -1)}; only when a page needs checking in a browser,`)).toBe(true);
     for (const words of ['PLAYWRIGHT_BROWSERS_PATH="$PWD/node_modules/.cache/ms-playwright"', "`npx playwright install --only-shell chromium`", '["--single-process","--no-zygote"]', "page text, console errors and that it loads", "you cannot view pictures", "never ask to run it outside the sandbox"]) expect(CODEX_MAC_TEMP_BROWSER_SENTENCE).toContain(words);

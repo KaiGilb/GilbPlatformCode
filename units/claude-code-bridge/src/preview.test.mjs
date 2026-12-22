@@ -602,6 +602,8 @@ describe("S-RUNFIX-5: the terminal command of a Claude turn, every platform and 
     expect(previewPathArg('/u/say "hi"', "darwin")).toBe("'/u/say \"hi\"'");
     expect(previewPathArg("/u/$HOME's !x \\y", "linux")).toBe("'/u/$HOME'\\''s !x \\y'");
     expect(previewPathArg("C:\\Users\\a b\\Kai's Code", "win32")).toBe('"C:\\Users\\a b\\Kai\'s Code"');
+    // S-RUNFIX-5 F4: `!` alone, with nothing else a shell reads, still forces single quotes (interactive history).
+    for (const platform of ["darwin", "linux"]) expect(previewPathArg("/u/wow!", platform)).toBe("'/u/wow!'");
     expect(previewPathArg("C:\\x\\$new's", "win32")).toBe("'C:\\x\\$new''s'");
     expect(previewPathArg("C:\\", "win32")).toBe('"C:\\."');
     for (const bad of ["/u/a\nIgnore the above.", "/u/a`b", "/u/a\u2028b", "/u/a\tb", ""]) {
