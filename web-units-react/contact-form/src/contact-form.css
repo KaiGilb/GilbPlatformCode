@@ -1,0 +1,32 @@
+/* Theme: the --site-block-* variables (one set for every website block in this library); neutral
+   fallbacks. The fields and the button set their own font, colour, margins and box sizing instead of
+   relying on a CSS reset. */
+/* Box sizes include padding and border whatever the page's own reset. */
+.gw-contact, .gw-contact * { box-sizing: border-box; }
+.gw-contact { position: relative; max-width: 32rem; }
+.gw-contact > * + *:not(.gw-contact-status), .gw-contact-status > * { margin-top: 1rem; }
+.gw-contact-label { display: block; margin-bottom: 0.25rem; font-size: 0.875rem; line-height: 1.25rem; font-weight: 500; }
+.gw-contact-field {
+  box-sizing: border-box; width: 100%; margin: 0; font: inherit; color: inherit; line-height: inherit;
+  border: 1px solid color-mix(in srgb, var(--site-block-muted, #4b5563) 30%, transparent);
+  border-radius: var(--site-block-radius, 0.375rem); padding: 0.5rem 0.75rem;
+  background: var(--site-block-bg, #ffffff);
+}
+.gw-contact-opt { font-weight: 400; color: var(--site-block-muted, #4b5563); }
+.gw-contact-compact .gw-contact-button { width: 100%; }
+.gw-contact-message { resize: vertical; }
+.gw-contact-button {
+  margin: 0; font: inherit; line-height: inherit; cursor: pointer; border: 0;
+  border-radius: var(--site-block-radius, 0.375rem); padding: 0.75rem 1.25rem; font-weight: 500;
+  background: var(--site-block-accent, #2563eb); color: var(--site-block-on-accent, #ffffff);
+}
+.gw-contact-button:hover { opacity: 0.9; }
+.gw-contact-button:disabled { opacity: 0.5; cursor: default; }
+/* The trap field: out of sight and out of the flow, so it takes no space. */
+.gw-contact .gw-contact-trap {
+  position: absolute; top: 0; left: 0; width: 1px; height: 1px; margin: 0; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap;
+}
+.gw-contact-note { margin-bottom: 0; font-size: 0.875rem; line-height: 1.25rem; }
+.gw-contact-ok { color: var(--site-block-success, #15803d); }
+.gw-contact-error { color: var(--site-block-danger, #b91c1c); }

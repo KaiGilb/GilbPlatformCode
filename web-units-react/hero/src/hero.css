@@ -1,0 +1,42 @@
+/* Theme: the --site-block-* variables, which the site maps from its own tokens (the same set for every
+   website block in this library); the fallbacks are neutral. */
+/* Box sizes include padding and border whatever the page's own reset. */
+.gw-hero, .gw-hero * { box-sizing: border-box; }
+.gw-hero { background: color-mix(in srgb, var(--site-block-accent, #2563eb) 5%, transparent); }
+.gw-hero-inner {
+  margin: 0 auto; max-width: 72rem; padding: 5rem 1rem;
+  display: grid; gap: 2.5rem; align-items: center;
+}
+.gw-hero-text { text-align: center; }
+.gw-hero-has-image .gw-hero-text { text-align: inherit; }
+.gw-hero-title {
+  margin: 0; font-size: 2.25rem; line-height: 2.5rem; font-weight: 700; letter-spacing: -0.025em;
+  color: var(--site-block-fg, #1a1a1a);
+}
+.gw-hero-subtitle {
+  margin: 1.25rem auto 0; max-width: 42rem; font-size: 1.125rem; line-height: 1.75rem;
+  color: var(--site-block-muted, #4b5563);
+}
+.gw-hero-has-image .gw-hero-subtitle { margin-left: 0; margin-right: 0; max-width: none; }
+.gw-hero-cta {
+  margin-top: 2rem; display: inline-block; border-radius: var(--site-block-radius, 0.375rem);
+  background: var(--site-block-accent, #2563eb); padding: 0.75rem 1.5rem; font-weight: 500;
+  color: var(--site-block-on-accent, #ffffff); text-decoration: none;
+  transition-property: opacity; transition-duration: var(--site-block-motion, 150ms);
+  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+}
+.gw-hero-cta:hover { opacity: 0.9; }
+.gw-hero-image { display: block; max-width: 100%; width: 100%; height: auto; border-radius: var(--site-block-radius-lg, 0.5rem); }
+/* The site's own picture gets the same width and rounding as the plain image. */
+.gw-hero-picture { width: 100%; min-width: 0; }
+.gw-hero-picture picture { display: block; }
+.gw-hero-picture img { display: block; max-width: 100%; width: 100%; height: auto; border-radius: var(--site-block-radius-lg, 0.5rem); }
+@media (min-width: 640px) {
+  .gw-hero-title { font-size: 3rem; line-height: 1; }
+}
+@media (min-width: 1024px) {
+  .gw-hero-inner { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .gw-hero-text { grid-column: span 2 / span 2; }
+  .gw-hero-has-image .gw-hero-text { grid-column: auto; }
+}
+@media (prefers-reduced-motion: reduce) { .gw-hero-cta { transition: none; } }
