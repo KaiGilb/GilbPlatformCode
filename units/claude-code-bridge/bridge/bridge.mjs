@@ -25717,15 +25717,13 @@ export function createBridge(opts = {}) {
         const supported = s.lineTooLong || s.unknownFlag ? false : s.supported;
         const reason = codexHelloReason({ installed: s.installed, version: s.version, supported, account: s.account, unknownFlag: s.unknownFlag, handshook: s.handshook, lineTooLong: s.lineTooLong, ...(s.startError ? { startError: s.startError } : {}) });
         // S-PROBE-1: a probe that failed (a limit ran out, the child died) does not replace a good result younger than 2 minutes. The good one stays, with its own time, so the age rule still asks for a fresh probe.
-        if (s.failed === true && codexCache && !codexCache.reason && !codexCache.failed && now() - codexCache.at < CODEX_KEEP_GOOD_MS) {
+        if (s.failed === true && codexCache && !codexCache.reason && now() - codexCache.at < CODEX_KEEP_GOOD_MS) {
             log(`codex probe failed; the good result from ${Math.round((now() - codexCache.at) / 1000)} s ago is kept`);
             return;
         }
         const next = { installed: s.installed, version: s.version, supported, account: s.account, plan: s.plan, models: s.models, modelsHeld: s.modelsHeld, at: now() };
         if (reason)
             next.reason = reason;
-        if (s.failed === true)
-            next.failed = true;
         codexCache = next;
         // VER1: a Codex that hello first sees ready is tested in the background, so the person normally never waits for it. Hello never waits for it.
         // S-WIN2b: not on Windows. The self-test there needs the elevated sandbox to be set up (and may start it for its private folder), so it runs only inside the first code turn, after `windowsSandbox/readiness` said ready.
@@ -25826,30 +25824,12 @@ export function createBridge(opts = {}) {
     }
     /** S-PROBE-1: when the last probe ended, whatever it found. A kept good result keeps its own time, so the 30 s refresh rule looks at this too, or a failed probe would be followed at once by another. */
     let codexProbeEndedAt = Number.NEGATIVE_INFINITY;
-    /** The probe in flight, so a send can wait for it (S-PROBE-1). */
-    let probeRun = null;
     function startCodexProbe() {
         if (!codexWanted || codexChecking || bridgeClosing)
             return;
         codexChecking = true;
         const gen = ++probeGen;
-        const run = runCodexProbeBody(gen);
-        probeRun = run;
-        void run.finally(() => { if (probeRun === run)
-            probeRun = null; });
-    }
-    /**
-     * S-PROBE-1: a send that finds only a failed probe result does not refuse from it. It waits for the probe already running, or starts one (the normal limits), once; it refuses only if that fails too.
-     * Not installed, not supported, and an account that is not ChatGPT are answers of Codex's or of the computer, not failed probes: they are refused as before, with no second probe.
-     * @returns the sentence to refuse with, or null when the send may go on.
-     */
-    async function codexFreshCheckBeforeSend() {
-        if (!codexWanted || bridgeClosing || !codexCache?.failed)
-            return null;
-        if (!probeRun)
-            startCodexProbe();
-        await probeRun;
-        return codexCache?.failed ? (codexCache.reason ?? "Could not start Codex: timed out") : null;
+        void runCodexProbeBody(gen);
     }
     /** A paired hello refreshes a result older than 30 s. It does not wait. */
     function refreshCodexProbe() {
@@ -27306,20 +27286,6 @@ export function createBridge(opts = {}) {
                 return json(res, 400, { error: HOP_NO_DELEGATE });
             if (body.delegateCoding !== undefined && (typeof body.delegateCoding !== "boolean" || (body.mode !== "code" && body.delegateCoding)))
                 return json(res, 400, { error: typeof body.delegateCoding === "boolean" ? "delegateCoding is only for code turns." : BAD_REQUEST });
-        }
-        // S-PROBE-1: one slow background check must not refuse a send. Only a failed probe result leads to one fresh probe here; the send is refused only if that fails too.
-        // Only that case waits (up to the probe's 15 s), and what was checked before the wait is checked again: the bridge may be closing, the page gone, the pairing over.
-        // A Stop for this clientRef, an update, and every one-at-a-time rule are checked further down, after this wait.
-        if (engine === "codex" && codexCache?.failed) {
-            const notReady = await codexFreshCheckBeforeSend();
-            if (bridgeClosing)
-                return json(res, 503, { error: "The bridge is stopping." });
-            if (res.destroyed)
-                return; // the page left: a turn registered now would never hear the close and never end
-            if (!pairings.has(me))
-                return json(res, 401, { error: "Pair first." });
-            if (notReady !== null)
-                return json(res, 409, { error: notReady, code: "CodexNotReady" });
         }
         // A random reference the page makes before it posts, so it can Stop a turn it cannot name yet (it has not read `turn_started`).
         if (body.clientRef !== undefined && !(typeof body.clientRef === "string" && CLIENT_REF.test(body.clientRef)))
