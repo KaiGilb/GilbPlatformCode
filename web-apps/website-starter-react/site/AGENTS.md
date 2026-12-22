@@ -23,22 +23,20 @@ script unless the page holds a part that needs one. Node 22.13 or newer.
 
 1. `design-tokens.json`: brand name, `siteName`, tagline, `siteUrl`, colors (`color`, `colorDark`), fonts.
 2. `public/logo.svg` (or set `logo` to `""` for a text name and delete the file). It is also the tab icon.
-3. `public/og-card.png`: the picture shown when a page is shared, 1200 by 630. Another name or
-   type: change `shareCard` in `site.config.ts`.
-4. `site.config.ts`: `menu`, `locale`, `shareCard` (its `alt` too), `contact`.
-5. `content/`: your pages. `pictures/`: your photos.
-6. `.env.example`: what to set in the host's settings.
+3. `words/en.json`: the menu and the fixed words. `site.config.ts`: `locales`, `contact`.
+4. `content/`: your pages and posts. `pictures/`: your photos.
+5. `.env.example`: what to set in the host's settings.
 
 ### Removing the samples
 
-Delete `pictures/sample-hills.jpg`, `content/about.md` and `content/services/`. Write your own
-`content/index.mdx` and `content/contact/index.mdx`. Take removed pages out of `menu`.
+Delete `pictures/sample-hills.jpg`, `content/about.md`, `content/services/` and `content/blog/`. Write your own
+`content/index.mdx` and `content/contact/index.mdx`. Take removed pages out of the menu in `words/`.
 Keep `content/404.md`, `content/contact/sent.md` and `failed.mdx` (change their words).
 
 ## Pages
 
 A file in `content/` is a page: `content/news.md` is `/news/`, `content/shop/index.mdx` is `/shop/`.
-A file or folder starting with `_` is left out. Every page starts with:
+A file or folder starting with `_` is left out. `content/blog/` holds posts (below). Every page starts with:
 
 ```
 ---
@@ -78,7 +76,8 @@ sections get no styles from it except heading font and weight. Style them with T
 and brand colors (`bg-brand-bg`, `text-brand-fg`, `brand-primary`, `brand-muted`, `brand-accent`,
 `brand-primaryFg`), or in `app/styles/site.css`. No fixed colors: dark mode would break.
 Markdown written inside a section (with empty lines around it) gets the `prose-` classes; plain
-HTML tags do not. So a plain `<a>` you write has no link color or underline: give it a class (`underline text-brand-primary`), or write the link in Markdown.
+HTML tags do not. A plain `<a>` with no class anywhere in the page still shows as a link (brand
+color, underline); any class or section style of yours wins over that.
 
 ## Pictures
 
@@ -116,12 +115,59 @@ Ready to use in `.mdx`. Full options: `node_modules/@kaigilb/<package>/README.md
 
 | Part | Options |
 | --- | --- |
-| `Hero` | `title`, `subtitle`, `ctaLabel`, `ctaTo`, `picture={<Picture priority ... />}` |
-| `Pricing` | `heading`, `plans=[{ name, price, period, features, ctaLabel, ctaTo, featured }]` |
-| `ContactForm` | `labels` (every word), `turnstileSiteKey`; fields are set in `site.config.ts` |
+| `Hero` | `title`, `subtitle`, `eyebrow`, `ctaLabel`, `ctaTo`, `secondaryLabel`, `secondaryTo`, `picture={<Picture priority ... />}`, `layout` (`split`, `stacked`, `cover`), `size` (`md`, `lg`, `xl`), `align`, children |
+| `Pricing` | `heading`, `plans=[{ name, price, period, note, features, ctaLabel, ctaTo, featured }]`, `align`, `headingLevel`, `layout` (`grid`, `rows`), `columns="auto"`, `size`, `featuredLabel` |
+| `ContactForm` | `labels` (every word), `turnstileSiteKey`, `size`, `fullWidth`; fields are set in `site.config.ts` |
 | `PageList` | `under="/shop/"` |
 | `OtherWays` | the email and phone of `site.config.ts`, nothing when both are empty |
 | `Island` | `name`, `props`, `eager` |
+
+A `cover` Hero fills the section with the picture behind the text. A phone crops a wide picture
+hard, so give the `Picture` `sizes="(max-width: 767px) 250vw, 100vw"`, or a tall `phone={{ src }}`.
+
+## Blog
+
+A post is a file `content/blog/<name>.md` or `.mdx`:
+
+```
+---
+title: Our new workshop
+description: One or two sentences, shown in the list and the feed.
+date: 2026-12-01
+updated: 2026-12-09        # optional
+author: Kim                # optional
+tags: [news, workshop]     # optional
+image: workshop.jpg        # optional, a file in pictures/; shown on the post and when shared
+imageAlt: The new workshop
+draft: true                # optional: seen in `npm run dev` only
+---
+```
+
+The title is the page's heading, so write no `#` heading in the text. The build makes `/blog/`
+(newest first, 12 to a page), each post, `/blog/tag/<tag>/` and the feed `/blog/rss.xml`. With no
+posts there are none of these and no menu link to them. A missing or wrong date stops the build.
+
+## Share cards
+
+The build draws a 1200 by 630 card for the site and for each page and post that has no `image`,
+from your colors, heading font (if you host it), logo, name and the page's title. Nothing to do.
+To use your own: `image:` on a page, or `shareCard.path` in `site.config.ts` for the whole site
+(a file in `public/`, 1200 by 630, 8-bit).
+
+## Languages
+
+`locales` in `site.config.ts`: the first is the main one, at `/`. To add Norwegian:
+
+1. `export const locales = ['en', 'nb']`
+2. Put pages in `content/nb/`, same file paths as the main language: that pairs them as
+   translations (`content/about.md` and `content/nb/about.md`). `content/nb/index.mdx` is needed.
+   Posts are in `content/nb/blog/`.
+3. Menu and fixed words are in `words/nb.json` (menu addresses without `/nb`). For another
+   language, copy `words/en.json` to `words/<code>.json`.
+
+In your own text write the full address (`/nb/contact/`). The header then has a link to the same
+page in the other language, or to its home page when there is no translation. Also add
+`content/nb/contact/sent.md` and `failed.mdx` for the contact form.
 
 ## Alive parts: use the lowest level that works
 
@@ -136,28 +182,42 @@ Ready to use in `.mdx`. Full options: `node_modules/@kaigilb/<package>/README.md
 
 | Gate | Refuses | Fix |
 | --- | --- | --- |
-| G1 finished page | no or two `h1`, missing title, description or share tags, under 40 words (5 on 404, sent, failed) | complete the frontmatter; one heading; write more |
+| G1 finished page | no or two `h1`, missing title, description or share tags, under 40 words (5 on 404, sent, failed, post lists), a share card of the wrong size or 16-bit | complete the frontmatter; one heading; write more |
 | G2 scripts | a script without its part, a part without its script, inline or `on...` scripts, too large | add `app/enhance/name.ts` or `app/islands/name.tsx`; no `<script>` in content; make it smaller |
 | G3 pictures | no width, height or alt; first picture lazy; two `priority`; over 400 KB; missing file | use `<Picture>`; set `priority` once |
 | G4 links | a link or `#anchor` that leads nowhere, a page link without closing slash | correct the address or add the page |
 | G5 found | two pages with the same title or description | give each its own |
 | G6 instantly | a stylesheet or font from another site, meta refresh, HTML over 100 KB compressed | host fonts yourself; split the page |
-| G7 made yours | the starter's logo, share picture, sample picture or text, or brand name still there | replace or remove them (above). Only a warning while the address is `https://example.com` |
+| G7 made yours | the starter's logo, sample picture or text, or brand name still there | replace or remove them (above). Only a warning while the address is `https://example.com` |
+| G8 languages | `hreflang` links that do not point both ways | give both pages the same file path |
+| G9 feed | a feed that is not valid or does not list the published posts | rebuild; do not edit `dist/` |
+| G10 drafts | text of a draft, or a link to it, in `dist/` | take the sentence or link out of published pages |
 
 The build also stops when a color pair cannot be read. Add your own pairs to `contrastPairs` in
 `site.config.ts` (`{ name: 'yellow band', fg: '#17240f', bg: 'accent' }`, `large: true` for big text).
 
-## Publishing and the contact form
+## Publishing
 
-Set `SITE_URL` (or `identity.siteUrl`) to your address. Publish `dist/`, for example on Cloudflare
-Pages with `functions/` beside it.
+Follow [docs/PUBLISH.md](docs/PUBLISH.md) and [docs/OWN-DOMAIN.md](docs/OWN-DOMAIN.md). Set
+`SITE_URL` (or `identity.siteUrl`) to your address. A private preview needs `PREVIEW_LOCK_BUILD=1`
+in the build command and the secret `PREVIEW_PASSWORD` (12 characters or more); without the
+password the preview stays closed. Afterwards run `node scripts/check-preview-lock.mjs <address>`.
 
-The form's server part is `functions/api/contact.ts`. Set in the host's settings:
+The contact form's server part is `functions/api/contact.ts`. Set in the host's settings:
 `RESEND_API_KEY`, `CONTACT_TO_EMAIL`, `CONTACT_FROM_EMAIL`, `TURNSTILE_SECRET_KEY`, and at build
 time `TURNSTILE_SITE_KEY`. The bot check is closed by default: without `TURNSTILE_SECRET_KEY`
 nothing is sent, unless you set `CONTACT_BOT_CHECK=off` (then only a hidden field stops programs).
-With Turnstile on, a visitor with scripts off cannot send, because Turnstile is a script. So fill
-in `contact.email` or `contact.phone`: the contact page, the failed page and the footer show them.
+With Turnstile on, a visitor with scripts off cannot send, so fill in `contact.email` or
+`contact.phone`: the contact page, the failed page and the footer show them.
+
+## Generated pictures
+
+Only if the person wants them; their own photos come first. Run
+`node tools/pictures/make-pictures.mjs plan.json`, with `--dry-run` first (no network, no cost). It
+uses the person's own key in `PICTURES_API_KEY`, never a key found on the machine. The plan is
+`{ "business", "style", "pictures": [ { "id", "shows", "aspect", "alt" } ] }`, at most 12. It saves
+`pictures/<id>.webp`, lists them as AI-made in `pictures/pictures-made.json` and never overwrites the
+person's files. Tell the person which pictures are generated.
 
 ## Good to know about dev
 

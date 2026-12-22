@@ -98,6 +98,65 @@ describe('gates', () => {
     expect(problems.some((p) => p.includes(`breaks ${rule}:`) && p.includes(sentence)), problems.join('\n')).toBe(true)
   })
 
+  // Two pages in two languages that name each other, a feed with one post, and no draft.
+  const alternate = (a: string, b: string) =>
+    `<link rel="alternate" hreflang="en" href="${URL_}${a}"><link rel="alternate" hreflang="nb" href="${URL_}${b}"><link rel="alternate" hreflang="x-default" href="${URL_}${a}">`
+  const article = '<meta property="og:type" content="article"><meta property="article:published_time" content="2026-01-01">'
+  const feed = (link: string) =>
+    `<?xml version="1.0"?><rss version="2.0"><channel><title>T</title><link>${URL_}/blog/</link><description>D</description><item><title>A</title><link>${link}</link><pubDate>Thu, 01 Jan 2026 00:00:00 GMT</pubDate><description>D</description></item></channel></rss>`
+  function full(): Record<string, string | Buffer> {
+    const urls = ['/', '/about/', '/nb/', '/blog/one/']
+    return {
+      ...good(),
+      'index.html': String(good()['index.html']).replace('<style>', `${alternate('/', '/nb/')}<style>`),
+      'nb/index.html': page('/nb/', { head: alternate('/', '/nb/') }).replace('lang="en"', 'lang="nb"'),
+      'blog/one/index.html': page('/blog/one/', { head: article }),
+      'blog/rss.xml': feed(`${URL_}/blog/one/`),
+      'sitemap.xml': `<urlset>${urls.map((u) => `<url><loc>${URL_}${u}</loc></url>`).join('')}</urlset>`,
+    }
+  }
+  const change = (file: string, from: string | RegExp, to: string) => {
+    const files = full()
+    const before = String(files[file])
+    files[file] = before.replace(from, to)
+    expect(files[file]).not.toBe(before)
+    return files
+  }
+  const drafts = [{ file: 'content/blog/secret.md', route: '/blog/secret/', needles: ['A secret sentence nobody may read yet'] }]
+  const runFull = (files: Record<string, string | Buffer>) => {
+    const dir = scratch('gates')
+    folders.push(dir)
+    writeFiles(dir, files)
+    return checkDist(dir, { parts: parts(), siteUrl: URL_, published: ['/blog/one/'], drafts }).problems
+  }
+
+  it('passes two languages with a blog', () => expect(runFull(full())).toEqual([]))
+  const card = (width: number, depth: number) => {
+    const png = Buffer.alloc(40)
+    png.writeUInt32BE(0x89504e47, 0)
+    png.writeUInt32BE(width, 16)
+    png.writeUInt32BE(630, 20)
+    png[24] = depth
+    return png
+  }
+  const later: [string, string, () => Record<string, string | Buffer>][] = [
+    ['G1', 'instead of 8', () => ({ ...good(), 'card.png': card(1200, 16) })],
+    ['G1', 'instead of 1200 by 630', () => ({ ...change('index.html', '/card.png"', '/_og/a.png"'), '_og/a.png': card(800, 8) })],
+    ['G8', 'does not name it back', () => change('nb/index.html', `<link rel="alternate" hreflang="en" href="${URL_}/">`, '')],
+    ['G8', 'is not a page', () => change('index.html', `hreflang="nb" href="${URL_}/nb/"`, `hreflang="nb" href="${URL_}/nb/gone/"`)],
+    ['G8', 'no x-default', () => change('index.html', 'hreflang="x-default"', 'hreflang="de"')],
+    ['G9', 'not a valid feed', () => change('blog/rss.xml', '</channel>', '')],
+    ['G9', 'not a published post', () => change('blog/rss.xml', '/blog/one/</link><pubDate>', '/blog/secret/</link><pubDate>')],
+    ['G9', 'does not list the post', () => change('blog/rss.xml', /<item>.*<\/item>/, '')],
+    ['G9', 'it is missing', () => Object.fromEntries(Object.entries(full()).filter(([f]) => f !== 'blog/rss.xml'))],
+    ['G10', 'text of the draft', () => change('about/index.html', '</main>', '<p>A secret sentence\nnobody may read yet</p></main>')],
+    ['G10', 'links to the draft', () => change('blog/rss.xml', '</channel>', '<docs>/blog/secret/</docs></channel>')],
+  ]
+  it.each(later)('%s fails: %s', (rule, sentence, files) => {
+    const problems = runFull(files())
+    expect(problems.some((p) => p.includes(`breaks ${rule}:`) && p.includes(sentence)), problems.join('\n')).toBe(true)
+  })
+
   it('allows the Turnstile script where its widget is', () => {
     const files = edit('</main>', '<div class="cf-turnstile" data-sitekey="k"></div></main><script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>')
     expect(run(files)).toEqual([])

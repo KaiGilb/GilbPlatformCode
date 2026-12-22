@@ -1,9 +1,10 @@
 import { useEffect } from 'react'
-import { Links, Meta, Outlet, Scripts, ScrollRestoration } from 'react-router'
+import { Links, Meta, Outlet, Scripts, ScrollRestoration, useLocation } from 'react-router'
 import tokens from '../design-tokens.json'
-import { locale } from '../site.config'
+import { findPage, langOf } from './content'
 import { Layout as SiteLayout } from './parts/Layout'
 import './styles/app.css'
+import { LangContext } from './words'
 
 export default function Root() {
   // In the built site none of React is sent to the visitor. In dev the page runs React,
@@ -11,8 +12,10 @@ export default function Root() {
   useEffect(() => {
     if (import.meta.env.DEV) void import('./browser/dev').then((m) => m.start())
   }, [])
+  const { pathname } = useLocation()
+  const lang = findPage(pathname)?.lang ?? langOf(pathname)
   return (
-    <html lang={locale.lang}>
+    <html lang={lang}>
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -23,9 +26,11 @@ export default function Root() {
         <Links />
       </head>
       <body>
-        <SiteLayout>
-          <Outlet />
-        </SiteLayout>
+        <LangContext value={lang}>
+          <SiteLayout>
+            <Outlet />
+          </SiteLayout>
+        </LangContext>
         {import.meta.env.DEV ? (
           <>
             <ScrollRestoration />

@@ -1,9 +1,11 @@
 // What a content file may use without an import.
 import { ContactForm, type ContactFormProps } from '@kaigilb/gilbwebsitecode-react-contact-form'
 import { Hero, type HeroProps } from '@kaigilb/gilbwebsitecode-react-hero'
-import { Pricing, type Plan } from '@kaigilb/gilbwebsitecode-react-pricing'
+import { Pricing, type PricingProps } from '@kaigilb/gilbwebsitecode-react-pricing'
 import type { ComponentProps } from 'react'
 import { contact } from '../../site.config'
+import { inLanguage } from '../../scripts/lib/model.mjs'
+import { mainLang, useLang, useWords } from '../words'
 import { A } from './A'
 import { Island } from './Island'
 import { OtherWays } from './OtherWays'
@@ -24,6 +26,27 @@ for (const module of Object.values(import.meta.glob<Record<string, unknown>>('..
   }
 }
 
+// The parts speak the language of the page they are on.
+function PageHero({ ctaTo = '/contact/', secondaryTo, ...props }: HeroProps) {
+  const lang = useLang()
+  return <Hero linkComponent={PartLink} {...props} ctaTo={inLanguage(ctaTo, lang, mainLang)} secondaryTo={secondaryTo ? inLanguage(secondaryTo, lang, mainLang) : undefined} />
+}
+
+function PageContactForm({ labels, ...props }: ContactFormProps) {
+  const { contact: text } = useWords()
+  return (
+    <ContactForm
+      turnstileSiteKey={__TURNSTILE_SITE_KEY__ || undefined}
+      requireName={contact.requireName}
+      requireMessage={contact.requireMessage}
+      showCompany={contact.showCompany}
+      compact={contact.compact}
+      labels={{ ...text, ...labels }}
+      {...props}
+    />
+  )
+}
+
 const builtIn = {
   ...proseElements,
   A,
@@ -31,18 +54,9 @@ const builtIn = {
   Island,
   PageList,
   OtherWays,
-  Hero: (props: HeroProps) => <Hero linkComponent={PartLink} {...props} />,
-  Pricing: (props: { heading?: string; plans: Plan[] }) => <Pricing linkComponent={PartLink} {...props} />,
-  ContactForm: (props: ContactFormProps) => (
-    <ContactForm
-      turnstileSiteKey={__TURNSTILE_SITE_KEY__ || undefined}
-      requireName={contact.requireName}
-      requireMessage={contact.requireMessage}
-      showCompany={contact.showCompany}
-      compact={contact.compact}
-      {...props}
-    />
-  ),
+  Hero: PageHero,
+  Pricing: (props: PricingProps) => <Pricing linkComponent={PartLink} {...props} />,
+  ContactForm: PageContactForm,
 }
 
 for (const name of Object.keys(sections)) {

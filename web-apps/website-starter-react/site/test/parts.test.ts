@@ -1,7 +1,7 @@
 // The whole build on a copy of the site with its pages and pictures replaced by the ones of the tests
 // (test/fixtures/), so it does not depend on your content.
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, cpSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { cpSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import sharp from 'sharp'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -24,7 +24,8 @@ beforeAll(async () => {
   const picture = (width: number, height: number) => sharp({ create: { width, height, channels: 3, background: '#336699' } }).jpeg().toBuffer()
   writeFiles(copy, { 'pictures/fixture-wide.jpg': await picture(1600, 800), 'pictures/fixture-tall.jpg': await picture(600, 800) })
   // The menu of this site points at pages the tests do not have.
-  appendFileSync(join(copy, 'site.config.ts'), "\nmenu.length = 0\nmenu.push({ label: 'Home', to: '/' })\n")
+  const words = JSON.parse(readFileSync(join(copy, 'words/en.json'), 'utf8'))
+  writeFiles(copy, { 'words/en.json': JSON.stringify({ ...words, menu: [{ label: 'Home', to: '/' }] }) })
   // Vitest sets NODE_ENV=test; the build must be the production one.
   const env = { ...process.env, NODE_ENV: 'production', SITE_URL: 'https://example.com', TURNSTILE_SITE_KEY: '' }
   execFileSync('npm', ['run', 'build'], { cwd: copy, env, stdio: 'pipe' })

@@ -5,11 +5,13 @@ import { pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import { parse } from 'node-html-parser'
 import { readSettings } from '../lib/env.mjs'
+import { loadSite, readConfig } from '../lib/load.mjs'
 import { addressOf, htmlFiles } from '../finish.mjs'
+import { checkDrafts, checkFeeds, checkLanguages, draftNeedles } from './check-site.mjs'
 import { madeYours } from './made-yours.mjs'
 
-export const LIMITS = { words: 40, wordsShort: 5, plainGzip: 5 * 1024, islandGzip: 130 * 1024, imageBytes: 400 * 1024, htmlGzip: 100 * 1024 }
-const SHORT_PAGES = ['404.html', 'contact/sent/index.html', 'contact/failed/index.html']
+export const LIMITS = { words: 40, wordsShort: 5, plainGzip: 5 * 1024, islandGzip: 130 * 1024, imageBytes: 400 * 1024, htmlGzip: 100 * 1024, cardBytes: 300 * 1024 }
+const SHORT_PAGES = /^(404\.html|([a-z]{2,3}(-[a-z]{2})?\/)?contact\/(sent|failed)\/index\.html)$/
 const TURNSTILE = 'https://challenges.cloudflare.com/turnstile/v0/api.js'
 const PARSE = { comment: false, blockTextElements: { script: true, style: true, noscript: true, pre: true } }
 const isRemote = (address) => /^(https?:)?\/\//i.test(address)
@@ -24,7 +26,20 @@ function visibleText(element) {
   return element.childNodes.map(visibleText).join(' ')
 }
 
-export function checkDist(dist, { parts = { enhance: {}, island: {} }, siteUrl }) {
+/** What is wrong with a share picture of the site's own, or nothing. A 16-bit PNG shows blank when shared. */
+function cardProblem(buffer, drawn) {
+  const isPng = buffer.length > 25 && buffer.readUInt32BE(0) === 0x89504e47
+  if (!isPng) return drawn ? 'is not a PNG' : undefined
+  if (buffer[24] !== 8) return `has ${buffer[24]} bits for each colour instead of 8`
+  if (!drawn) return undefined
+  const [width, height] = [buffer.readUInt32BE(16), buffer.readUInt32BE(20)]
+  if (width !== 1200 || height !== 630) return `is ${width} by ${height} instead of 1200 by 630`
+  if (buffer.length > LIMITS.cardBytes) return 'is over 300 KB'
+  return undefined
+}
+
+/** @param {string} dist @param {{ parts?: any, siteUrl: string, published?: string[], drafts?: { file: string, route: string, needles: string[] }[] }} options */
+export function checkDist(dist, { parts = { enhance: {}, island: {} }, siteUrl, published, drafts = [] }) {
   const problems = []
   const sizes = []
   const files = htmlFiles(dist)
@@ -63,8 +78,16 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, siteUrl }
       if (!content(`meta[property="${property}"]`)) fail('G1', `it has no ${property} tag.`)
     }
     if (!doc.querySelector('html')?.getAttribute('lang')) fail('G1', 'the html element has no lang.')
+    const lang = doc.querySelector('html')?.getAttribute('lang') ?? ''
+    const card = content('meta[property="og:image"]')
+    const cardFile = card.startsWith(`${siteUrl}/`) && fileFor(card.slice(siteUrl.length))
+    if (cardFile) {
+      const wrong = cardProblem(readFileSync(join(dist, cardFile)), cardFile.startsWith('_og/'))
+      if (wrong) fail('G1', `its share picture ${card} ${wrong}.`)
+    }
     const words = visibleText(main).split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length
-    const need = SHORT_PAGES.includes(file) ? LIMITS.wordsShort : LIMITS.words
+    // A list of posts is as long as there are posts.
+    const need = SHORT_PAGES.test(file) || main?.querySelector('[data-list]') ? LIMITS.wordsShort : LIMITS.words
     if (words < need) fail('G1', `the main part holds ${words} words of text and needs at least ${need}.`)
 
     // G2: only the scripts the page's parts need.
@@ -155,8 +178,10 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, siteUrl }
     if (file !== '404.html' && !noindex) {
       indexable.push(new URL(page, siteUrl).href)
       for (const [seen, value, what] of [[titles, title, 'title'], [descriptions, description, 'description']]) {
-        if (value && seen.has(value)) fail('G5', `it has the same ${what} as ${seen.get(value)}.`)
-        seen.set(value, page)
+        // Two languages may share a title: they are told apart by hreflang.
+        const key = value && `${lang}\n${value}`
+        if (key && seen.has(key)) fail('G5', `it has the same ${what} as ${seen.get(key)}.`)
+        seen.set(key, page)
       }
     }
 
@@ -188,6 +213,8 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, siteUrl }
     problems.push('/robots.txt breaks G5: it does not point to the sitemap.')
   }
 
+  problems.push(...checkLanguages(dist, files, siteUrl), ...checkFeeds(dist, files, siteUrl, published), ...checkDrafts(dist, drafts))
+
   return { problems: [...new Set(problems)], sizes }
 }
 
@@ -206,7 +233,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const partsFile = join(root, 'build/parts.json')
   const parts = existsSync(partsFile) ? JSON.parse(readFileSync(partsFile, 'utf8')) : undefined
   const { siteUrl } = readSettings(root)
-  const { problems, sizes } = checkDist(join(root, 'dist'), { parts, siteUrl })
+  const { locales } = await readConfig(root)
+  const all = loadSite(root, { locales, drafts: true }).pages.filter((p) => p.file)
+  const isDraft = (p) => p.kind === 'post' && Boolean(p.meta.draft)
+  const publishedText = all.filter((p) => !isDraft(p)).map((p) => `${JSON.stringify(p.meta)}\n${p.body}`).join('\n')
+  const { problems, sizes } = checkDist(join(root, 'dist'), {
+    parts,
+    siteUrl,
+    published: all.filter((p) => p.kind === 'post' && !isDraft(p)).map((p) => p.route),
+    drafts: all.filter(isDraft).map((p) => ({ file: p.file, route: p.route, needles: draftNeedles(p, publishedText) })),
+  })
   const own = madeYours(root, { siteUrl })
   problems.push(...own.problems)
   console.log(table(sizes))
@@ -217,5 +253,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error(`\nThe gates failed (${problems.length}):\n${problems.join('\n')}`)
     process.exit(1)
   }
-  console.log(`\nGates G1 to G7 passed for ${sizes.length} pages.`)
+  console.log(`\nGates G1 to G10 passed for ${sizes.length} pages.`)
 }

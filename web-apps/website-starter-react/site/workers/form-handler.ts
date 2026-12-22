@@ -1,7 +1,9 @@
 // The contact form: check the fields, check the Turnstile token, send the mail with Resend.
 // JSON (the page's script) gets JSON answers. A plain form post (no script) is answered with a
-// redirect to one of two fixed pages; no address is ever taken from the request.
+// redirect to one of two fixed pages (or their copy in another language the site lists); no address
+// is ever built from anything else the request says.
 // Closed by default: without TURNSTILE_SECRET_KEY nothing is sent, unless CONTACT_BOT_CHECK=off.
+import * as siteConfig from '../site.config'
 import { requiredFields } from '../site.config'
 import { renderContactEmail } from './brand-email'
 
@@ -26,6 +28,20 @@ interface ContactPayload {
 
 export const SENT_PAGE = '/contact/sent/'
 export const FAILED_PAGE = '/contact/failed/'
+
+/**
+ * The two answer pages for the form's `lang` field. Only a code that site.config.ts lists after the
+ * first (the main language) changes the address, and the address is made from the list's own entry.
+ * A site without `locales` has one language.
+ */
+// A copy of the module: a site.config.ts without `locales` then gives no build warning.
+const listed = (): readonly (string | { code: string })[] | undefined => ({ ...siteConfig } as { locales?: readonly (string | { code: string })[] }).locales
+
+export function answerPages(lang: string, locales = listed()) {
+  const other = locales?.slice(1).map((locale) => (typeof locale === 'string' ? locale : locale.code)).find((code) => code === lang)
+  const prefix = other ? `/${other}` : ''
+  return { sent: `${prefix}${SENT_PAGE}`, failed: `${prefix}${FAILED_PAGE}` }
+}
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -92,12 +108,14 @@ async function deliver(payload: ContactPayload, request: Request, env: FormHandl
 }
 
 async function handleForm(request: Request, env: FormHandlerEnv): Promise<Response> {
+  let pages = answerPages('')
   try {
     const data = await request.formData()
     const field = (key: string) => {
       const value = data.get(key)
       return typeof value === 'string' ? value : ''
     }
+    pages = answerPages(field('lang'))
     const answer = await deliver(
       {
         name: field('name'),
@@ -110,9 +128,9 @@ async function handleForm(request: Request, env: FormHandlerEnv): Promise<Respon
       request,
       env,
     )
-    return seeOther(answer.ok ? SENT_PAGE : FAILED_PAGE)
+    return seeOther(answer.ok ? pages.sent : pages.failed)
   } catch {
-    return seeOther(FAILED_PAGE)
+    return seeOther(pages.failed)
   }
 }
 

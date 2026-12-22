@@ -10,23 +10,26 @@
   "scripts": {
     "tokens": "node scripts/tokens.mjs && node --experimental-strip-types scripts/contrast-check.mjs",
     "pictures": "node scripts/pictures/build.mjs",
-    "prepare:generated": "npm run tokens && npm run pictures",
+    "cards": "node --experimental-strip-types scripts/og/build.mjs",
+    "prepare:generated": "npm run tokens && npm run pictures && npm run cards",
     "dev": "npm run prepare:generated && node scripts/dev.mjs",
-    "build": "npm run prepare:generated && react-router build && vite build --config vite.browser.config.ts && node scripts/finish.mjs && node scripts/gates/check-dist.mjs",
+    "build": "npm run prepare:generated && react-router build && vite build --config vite.browser.config.ts && node scripts/finish.mjs && node --experimental-strip-types scripts/gates/check-dist.mjs",
     "preview": "node scripts/preview.mjs",
     "test": "npm run prepare:generated && vitest run",
+    "test:tools": "node --test tools/pictures/__tests__/*.test.mjs",
     "typecheck": "npm run prepare:generated && tsc -p tsconfig.json",
     "lighthouse": "node scripts/lighthouse.mjs"
   },
   "dependencies": {
-    "@kaigilb/gilbwebsitecode-react-contact-form": "file:vendor/gilbwebsitecode-react-contact-form/kaigilb-gilbwebsitecode-react-contact-form-0.1.0.tgz",
-    "@kaigilb/gilbwebsitecode-react-hero": "file:vendor/gilbwebsitecode-react-hero/kaigilb-gilbwebsitecode-react-hero-0.1.0.tgz",
-    "@kaigilb/gilbwebsitecode-react-pricing": "file:vendor/gilbwebsitecode-react-pricing/kaigilb-gilbwebsitecode-react-pricing-0.1.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-contact-form": "file:vendor/gilbwebsitecode-react-contact-form/kaigilb-gilbwebsitecode-react-contact-form-0.2.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-hero": "file:vendor/gilbwebsitecode-react-hero/kaigilb-gilbwebsitecode-react-hero-0.2.0.tgz",
+    "@kaigilb/gilbwebsitecode-react-pricing": "file:vendor/gilbwebsitecode-react-pricing/kaigilb-gilbwebsitecode-react-pricing-0.2.0.tgz",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
     "react-router": "^7.18.1"
   },
   "devDependencies": {
+    "@fontsource/inter": "^5.3.2",
     "@mdx-js/rollup": "^3.1.1",
     "@react-router/dev": "^7.18.1",
     "@react-router/node": "^7.18.1",
@@ -43,10 +46,12 @@
     "remark-frontmatter": "^5.0.0",
     "remark-gfm": "^4.0.1",
     "remark-mdx-frontmatter": "^6.0.0",
+    "saxes": "^6.0.0",
     "sharp": "^0.35.0",
     "tailwindcss": "^4.3.2",
     "typescript": "~6.0.2",
     "vite": "^8.1.1",
-    "vitest": "^4.1.9"
+    "vitest": "^4.1.9",
+    "yaml": "^2.9.1"
   }
 }

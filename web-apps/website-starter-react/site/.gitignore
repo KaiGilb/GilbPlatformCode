@@ -4,6 +4,7 @@ build/
 .react-router/
 app/generated/
 public/_img/
+public/_og/
 test/.tmp/
 .env
 .env.*

@@ -1,6 +1,9 @@
 // Every file in content/ is a page. Adding a file is the only step.
 import type { ComponentType } from 'react'
-import { routeOfFile } from '../scripts/lib/route-of-file.mjs'
+import tokens from '../design-tokens.json'
+import { locales } from '../site.config'
+import { buildSite } from '../scripts/lib/model.mjs'
+import { words } from './words'
 
 export interface Frontmatter {
   title?: string
@@ -9,25 +12,87 @@ export interface Frontmatter {
   imageAlt?: string
   noindex?: boolean
   order?: number
+  /** Posts (content/blog/) also have these. */
+  date?: string
+  updated?: string
+  author?: string
+  tags?: string[]
+  draft?: boolean
 }
 
-export interface Page {
+export type Content = ComponentType<{ components?: Record<string, unknown> }>
+
+export interface Alternate {
+  lang: string
   route: string
-  file: string
-  meta: Frontmatter
-  Content: ComponentType<{ components?: Record<string, unknown> }>
 }
 
-type Module = { default: Page['Content']; frontmatter?: Frontmatter }
+interface Base {
+  lang: string
+  route: string
+  /** The address without the language: the same in two languages means the same page. */
+  key: string
+  meta: Frontmatter & { title?: string }
+  alternates: Alternate[]
+}
 
-const modules = import.meta.glob<Module>(['../content/**/*.{md,mdx}', '!../content/**/_*'], { eager: true })
+export interface Tag {
+  slug: string
+  name: string
+}
 
-export const pages: Page[] = Object.entries(modules).map(([path, module]) => {
-  const file = path.replace('../content/', '')
-  return { route: routeOfFile(file), file: `content/${file}`, meta: module.frontmatter ?? {}, Content: module.default }
+export interface PlainPage extends Base {
+  kind: 'page'
+  file: string
+  Content: Content
+}
+
+export interface Post extends Base {
+  kind: 'post'
+  file: string
+  Content: Content
+  date: string
+  updated?: string
+  tags: Tag[]
+  newer?: Post
+  older?: Post
+}
+
+export interface ListPage extends Base {
+  kind: 'list'
+  pageNo: number
+  pageCount: number
+  posts: Post[]
+}
+
+export interface TagPage extends Base {
+  kind: 'tag'
+  tag: Tag
+  posts: Post[]
+}
+
+export type Page = PlainPage | Post | ListPage | TagPage
+
+type Module = { default: Content; frontmatter?: Frontmatter }
+
+const modules = import.meta.glob<Module>(['../content/**/*.{md,mdx}', '!../content/**/_*', '!../content/**/_*/**'], { eager: true })
+
+export const site: { pages: Page[]; byRoute: Map<string, Page>; posts: Record<string, Post[]>; locales: string[]; main: string } = buildSite({
+  files: Object.entries(modules).map(([path, module]) => ({ file: path.replace('../content/', ''), meta: module.frontmatter ?? {}, Content: module.default })),
+  locales,
+  words,
+  siteName: tokens.brand.identity.siteName,
+  drafts: import.meta.env.DEV,
 })
 
+export const pages = site.pages
+
 export function findPage(pathname: string): Page | undefined {
-  const route = pathname.replace(/\/*$/, '/')
-  return pages.find((p) => p.route === route)
+  return site.byRoute.get(decodeURI(pathname).replace(/\/*$/, '/'))
+}
+
+/** The language of an address, also for one with no page. */
+export function langOf(pathname: string): string {
+  const first = pathname.split('/')[1] ?? ''
+  return first !== site.main && site.locales.includes(first) ? first : site.main
 }

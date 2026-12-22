@@ -71,6 +71,9 @@ function buildPairs(color) {
     // gate the full-strength token to keep a defensible floor on outlined controls.
     { name: 'muted border on bg surface (UI boundary)', fg: color.muted, bg: color.bg, kind: 'large-or-ui', usage: 'outlines and dividers' },
     { name: 'primary outline on bg surface (UI boundary)', fg: color.primary, bg: color.bg, kind: 'large-or-ui', usage: 'featured cards and focus ring' },
+    // What the parts read as --site-block-focus and --site-block-field-border (scripts/tokens.mjs).
+    { name: 'focus ring on bg surface', fg: color.primary, bg: color.bg, kind: 'large-or-ui', usage: 'keyboard focus ring' },
+    { name: 'form field border on field background', fg: color.muted, bg: color.bg, kind: 'large-or-ui', usage: 'form fields' },
   ]
 }
 

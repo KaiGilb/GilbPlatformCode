@@ -6,6 +6,7 @@ import { dirname, join, posix, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parse } from 'node-html-parser'
 import { PLACEHOLDER_URL, readSettings, readTokens } from './lib/env.mjs'
+import { feedXml, readHead } from './lib/feed.mjs'
 import { fontsToPreload } from './lib/fonts.mjs'
 
 const TURNSTILE = 'https://challenges.cloudflare.com/turnstile/v0/api.js'
@@ -66,8 +67,8 @@ export function fontPreloads(css, wanted) {
 
 const attribute = (value) => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')
 
-/** @param {string} html @param {{ readAsset: (href: string) => string, parts: any, fonts?: { family: string, weight: number }[] }} options */
-export function finishPage(html, { readAsset, parts, fonts = [] }) {
+/** @param {string} html @param {{ readAsset: (href: string) => string, parts: any, fonts?: { family: string, weight: number }[], formLang?: string }} options */
+export function finishPage(html, { readAsset, parts, fonts = [], formLang }) {
   const root = parse(html, PARSE)
   const head = root.querySelector('head')
   const body = root.querySelector('body')
@@ -102,6 +103,14 @@ export function finishPage(html, { readAsset, parts, fonts = [] }) {
   if (preload) head.insertAdjacentHTML('beforeend', preload)
   if (css) head.insertAdjacentHTML('beforeend', `<style>${css.replace(/<\/style/gi, '<\\/style')}</style>`)
 
+  // A form in another language says so, and the server answers with that language's page.
+  if (formLang) {
+    for (const form of root.querySelectorAll('form[data-enhance=contact-form]')) {
+      // At the end: a first child would move the space above the form's first field.
+      form.insertAdjacentHTML('beforeend', `<input type="hidden" name="lang" value="${attribute(formLang)}">`)
+    }
+  }
+
   const scripts = []
   for (const [kind, attr] of [['enhance', 'data-enhance'], ['island', 'data-island']]) {
     const names = new Set(root.querySelectorAll(`[${attr}]`).map((el) => el.getAttribute(attr)))
@@ -120,6 +129,20 @@ export function isNoindex(html) {
 }
 
 export const addressOf = (file) => (file === 'index.html' ? '/' : `/${file.replace(/index\.html$/, '')}`)
+
+/** One feed beside each blog list page that has posts. */
+function writeFeeds(out, heads, siteUrl) {
+  for (const [file, channel] of heads) {
+    if (!/^([a-z-]+\/)?blog\/index\.html$/.test(file)) continue
+    const folder = file.slice(0, -'index.html'.length)
+    const items = [...heads]
+      .filter(([name, head]) => name.startsWith(folder) && head.type === 'article' && !head.noindex)
+      .map(([, head]) => ({ ...head, heading: head.title.replace(/ \| [^|]*$/, '') }))
+      .sort((a, b) => Date.parse(b.published) - Date.parse(a.published) || a.canonical.localeCompare(b.canonical))
+    if (!items.length) continue
+    writeFileSync(join(out, folder, 'rss.xml'), feedXml({ channel, address: new URL(`/${folder}rss.xml`, siteUrl).href, items }))
+  }
+}
 
 export function finish({ root = process.cwd() } = {}) {
   const settings = readSettings(root)
@@ -150,14 +173,25 @@ export function finish({ root = process.cwd() } = {}) {
   const readAsset = (href) => readFileSync(join(from, href.split('?')[0]), 'utf8')
   const fonts = fontsToPreload(brand)
   const indexable = []
+  const heads = new Map()
   for (const file of htmlFiles(out)) {
-    const page = finishPage(readFileSync(join(out, file), 'utf8'), { readAsset, parts, fonts })
+    const html = readFileSync(join(out, file), 'utf8')
+    const lang = /<html[^>]*\slang="([^"]*)"/.exec(html)?.[1]
+    // Pages of another language are under /<code>/.
+    const page = finishPage(html, { readAsset, parts, fonts, formLang: lang && file.startsWith(`${lang}/`) ? lang : undefined })
     writeFileSync(join(out, file), page)
+    heads.set(file, readHead(page))
     if (file !== '404.html' && !isNoindex(page)) indexable.push(addressOf(relative(out, join(out, file))))
   }
 
-  const urls = indexable.map((a) => `  <url><loc>${attribute(new URL(a, settings.siteUrl).href)}</loc></url>`).join('\n')
-  writeFileSync(join(out, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`)
+  const urls = indexable.map((a) => {
+    const head = heads.get(`${a.slice(1)}index.html`)
+    const changed = head?.modified ?? head?.published
+    const links = (head?.alternates ?? []).map((l) => `<xhtml:link rel="alternate" hreflang="${attribute(l.lang)}" href="${attribute(l.href)}"/>`).join('')
+    return `  <url><loc>${attribute(new URL(a, settings.siteUrl).href)}</loc>${changed ? `<lastmod>${attribute(changed)}</lastmod>` : ''}${links}</url>`
+  }).join('\n')
+  writeFileSync(join(out, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${urls}\n</urlset>\n`)
+  writeFeeds(out, heads, settings.siteUrl)
   writeFileSync(join(out, 'robots.txt'), `User-agent: *\nAllow: /\n\nSitemap: ${settings.siteUrl}/sitemap.xml\n`)
   // Cloudflare Pages: which requests run a function. On the public site, only the contact form.
   const routes = settings.previewLock ? { version: 1, include: ['/*'], exclude: [] } : { version: 1, include: ['/api/*'], exclude: [] }

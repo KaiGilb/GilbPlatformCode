@@ -1,13 +1,13 @@
 {
   "brandName": "Sample Studio",
   "files": {
-    "public/logo.svg": "5b2db9fe0ed661165a921852a99f2b2a28a87bcb23c410faa823d1c630a03705",
-    "public/og-card.png": "2365c5123cba04798154b8ca6b0db764c90c3f81adbc4ae4ad0023b026076648",
+    "public/logo.svg": "aaffa15b07c5f156a9037859bd2b170e9c7dafd47652d5fdfd1336580e3b2750",
     "pictures/sample-hills.jpg": "89f43d73c7b5412dd086c5a50f49e3641b4492c1c92c7c1e7ada9f6749add328",
-    "content/index.mdx": "5a923ac8f0f393c111e3070b515088cf267263182670ecdb2719492847674f9f",
+    "content/index.mdx": "ba80c026de470a5a84c36ca0d498ad75dc7a5dcc07c3b44f39e2323f84d6f46a",
     "content/about.md": "bb34496e26845cba5f623405556fbea6dd522bc86578f8fe635567d4f3729ec4",
     "content/services/index.mdx": "d4dbe5bec2a33d776758138edfac9a4164b179ecf19ee582409051b69b1f4356",
     "content/services/example-service.md": "65fdb603d836d8183acbe7d20785638e41c0a11b18250009c85ed94b3c8c7a80",
-    "content/contact/index.mdx": "1bce9a9992b4d81aae6d706f3c82bf30ff27afcc5d41322e374b1596c680ce18"
+    "content/contact/index.mdx": "1bce9a9992b4d81aae6d706f3c82bf30ff27afcc5d41322e374b1596c680ce18",
+    "content/blog/welcome.md": "13ec1b238dacdf88c5dc6d7707fd57a7454e176019758ca26c1569cb18e1f4de"
   }
 }

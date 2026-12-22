@@ -1,20 +1,28 @@
 import type { ReactNode } from 'react'
 import { useLocation } from 'react-router'
 import tokens from '../../design-tokens.json'
-import { contact, menu } from '../../site.config'
+import { contact } from '../../site.config'
+import { fill, inLanguage, prefixOf } from '../../scripts/lib/model.mjs'
+import { findPage, site } from '../content'
 import { withSlash } from '../lib'
+import { mainLang, useLang, useWords, words } from '../words'
 import { A } from './A'
 
 const brand = tokens.brand.identity
 
 function MenuLinks() {
   const { pathname } = useLocation()
+  const lang = useLang()
+  const { menu } = useWords()
   const here = pathname.replace(/\/*$/, '/')
+  const home = prefixOf(lang, mainLang)
+  // A blog with no posts has no page, so no link to it either.
+  const items = menu.filter((item) => withSlash(item.to) !== '/blog/' || site.posts[lang]!.length > 0)
   return (
     <ul>
-      {menu.map((item) => {
-        const to = withSlash(item.to)
-        const current = to === here ? 'page' : to !== '/' && here.startsWith(to) ? 'true' : undefined
+      {items.map((item) => {
+        const to = withSlash(inLanguage(item.to, lang, mainLang))
+        const current = to === here ? 'page' : to !== home && here.startsWith(to) ? 'true' : undefined
         return (
           <li key={item.to}>
             <A href={to} aria-current={current}>{item.label}</A>
@@ -25,25 +33,53 @@ function MenuLinks() {
   )
 }
 
+/** Plain links to this page in the other languages, else to their home page. */
+function Languages() {
+  const { pathname } = useLocation()
+  const lang = useLang()
+  const { languages } = useWords()
+  const page = findPage(pathname)
+  if (site.locales.length < 2) return null
+  return (
+    <nav aria-label={languages}>
+      <ul className="lang-switch">
+        {site.locales.filter((other) => other !== lang).map((other) => {
+          const to = page?.alternates.find((a) => a.lang === other)?.route ?? prefixOf(other, mainLang)
+          return (
+            <li key={other}>
+              <a href={to} hrefLang={other} lang={other}>{words[other]!.name}</a>
+            </li>
+          )
+        })}
+      </ul>
+    </nav>
+  )
+}
+
 export function Layout({ children }: { children: ReactNode }) {
+  const lang = useLang()
+  const text = useWords()
   return (
     <div className="flex min-h-screen flex-col">
-      <a className="skip-link" href="#main">Skip to content</a>
+      <a className="skip-link" href="#main">{text.skip}</a>
       <header className="border-b border-brand-muted/20">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-4">
-          <A href="/" className="flex min-h-11 items-center gap-2 font-semibold no-underline">
+          <A href={prefixOf(lang, mainLang)} className="flex min-h-11 items-center gap-2 font-semibold no-underline">
             {brand.logo ? <img src={brand.logo} alt="" width={32} height={32} /> : null}
             <span>{brand.siteName}</span>
           </A>
-          <nav className="menu-wide hidden md:block" aria-label="Main">
-            <MenuLinks />
-          </nav>
-          <details className="menu-narrow md:hidden">
-            <summary>Menu</summary>
-            <nav aria-label="Main">
+          <div className="flex items-center gap-4">
+            <nav className="menu-wide hidden md:block" aria-label={text.menuLabel}>
               <MenuLinks />
             </nav>
-          </details>
+            <Languages />
+            <details className="menu-narrow md:hidden">
+              <summary>{text.menuButton}</summary>
+              <nav aria-label={text.menuLabel}>
+                <MenuLinks />
+              </nav>
+            </details>
+          </div>
         </div>
       </header>
       <main id="main" tabIndex={-1} className="flex-1">{children}</main>
@@ -59,7 +95,10 @@ export function Layout({ children }: { children: ReactNode }) {
               ) : null}
             </ul>
           ) : null}
-          <p>&copy; {new Date().getFullYear()} {brand.siteName}.</p>
+          {site.posts[lang]!.length > 0 ? (
+            <p><a className="inline-flex min-h-11 items-center underline" href={`${prefixOf(lang, mainLang)}blog/rss.xml`}>{text.blog.feed}</a></p>
+          ) : null}
+          <p>{fill(text.copyright, { year: new Date().getFullYear(), siteName: brand.siteName })}</p>
         </div>
       </footer>
     </div>

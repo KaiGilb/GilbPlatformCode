@@ -1,0 +1,49 @@
+{
+  "name": "English",
+  "ogLocale": "en_US",
+  "dateLocale": "en-GB",
+  "menu": [
+    { "label": "Home", "to": "/" },
+    { "label": "Services", "to": "/services/" },
+    { "label": "Blog", "to": "/blog/" },
+    { "label": "About", "to": "/about/" },
+    { "label": "Contact", "to": "/contact/" }
+  ],
+  "skip": "Skip to content",
+  "menuButton": "Menu",
+  "menuLabel": "Main",
+  "languages": "Language",
+  "home": "Home",
+  "copyright": "© {year} {siteName}.",
+  "notFoundTitle": "Page not found",
+  "notFoundDescription": "There is no page at this address.",
+  "otherWays": { "lead": "You can also reach us", "email": "by email at", "phone": "by phone at", "or": "or" },
+  "blog": {
+    "title": "Blog",
+    "description": "News and articles from {siteName}.",
+    "page": "page {n}",
+    "tagTitle": "Posts tagged {tag}",
+    "tagDescription": "Every post tagged {tag}.",
+    "by": "By {author}",
+    "updated": "Updated {date}",
+    "tags": "Tags",
+    "previous": "Previous post",
+    "next": "Next post",
+    "newer": "Newer posts",
+    "older": "Older posts",
+    "all": "All posts",
+    "pages": "Pages",
+    "feed": "RSS feed"
+  },
+  "contact": {
+    "name": "Name",
+    "email": "Email",
+    "message": "Message",
+    "send": "Send message",
+    "sending": "Sending…",
+    "sent": "Thank you. Your message was sent.",
+    "failed": "Something went wrong. Please try again.",
+    "company": "Company",
+    "optional": "(optional)"
+  }
+}

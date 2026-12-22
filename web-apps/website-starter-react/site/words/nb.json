@@ -1,0 +1,49 @@
+{
+  "name": "Norsk",
+  "ogLocale": "nb_NO",
+  "dateLocale": "nb-NO",
+  "menu": [
+    { "label": "Hjem", "to": "/" },
+    { "label": "Tjenester", "to": "/services/" },
+    { "label": "Blogg", "to": "/blog/" },
+    { "label": "Om oss", "to": "/about/" },
+    { "label": "Kontakt", "to": "/contact/" }
+  ],
+  "skip": "Hopp til innholdet",
+  "menuButton": "Meny",
+  "menuLabel": "Hovedmeny",
+  "languages": "Språk",
+  "home": "Hjem",
+  "copyright": "© {year} {siteName}.",
+  "notFoundTitle": "Siden finnes ikke",
+  "notFoundDescription": "Det er ingen side på denne adressen.",
+  "otherWays": { "lead": "Du kan også nå oss", "email": "på e-post", "phone": "på telefon", "or": "eller" },
+  "blog": {
+    "title": "Blogg",
+    "description": "Nyheter og artikler fra {siteName}.",
+    "page": "side {n}",
+    "tagTitle": "Innlegg merket {tag}",
+    "tagDescription": "Alle innlegg merket {tag}.",
+    "by": "Av {author}",
+    "updated": "Oppdatert {date}",
+    "tags": "Stikkord",
+    "previous": "Forrige innlegg",
+    "next": "Neste innlegg",
+    "newer": "Nyere innlegg",
+    "older": "Eldre innlegg",
+    "all": "Alle innlegg",
+    "pages": "Sider",
+    "feed": "RSS-strøm"
+  },
+  "contact": {
+    "name": "Navn",
+    "email": "E-post",
+    "message": "Melding",
+    "send": "Send melding",
+    "sending": "Sender …",
+    "sent": "Takk. Meldingen din er sendt.",
+    "failed": "Noe gikk galt. Prøv igjen.",
+    "company": "Firma",
+    "optional": "(valgfritt)"
+  }
+}

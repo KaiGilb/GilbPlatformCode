@@ -69,6 +69,8 @@ ${palette(brand.color, 'color')}
   --site-block-bg: var(--brand-bg);
   --site-block-accent: var(--brand-primary);
   --site-block-on-accent: var(--brand-primaryFg);
+  --site-block-focus: var(--brand-primary);
+  --site-block-field-border: var(--brand-muted);
   --site-block-success: var(--brand-success);
   --site-block-danger: var(--brand-danger);
   --site-block-placeholder: color-mix(in srgb, var(--brand-muted) 70%, transparent);

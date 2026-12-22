@@ -95,3 +95,98 @@ jobs:
       - name: dist/index.html exists
         if: steps.changed.outputs.run == 'true'
         run: test -f "$RUNNER_TEMP/starter-project/dist/index.html" && echo "dist/index.html ok"
+
+  website-starter-react:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Did web-apps/website-starter-react/ or this workflow change?
+        id: changed
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="origin/$BASE_REF"
+          elif [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            base=""
+          else
+            base="$BEFORE"
+          fi
+          if [ -z "$base" ] || git diff --name-only "$base" HEAD -- web-apps/website-starter-react .github/workflows/units.yml | grep -q .; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "web-apps/website-starter-react/ and this workflow did not change: nothing to prove"
+          fi
+      - name: Take the starter into an empty folder
+        if: steps.changed.outputs.run == 'true'
+        run: |
+          set -eu
+          rm -rf "$RUNNER_TEMP/react-project"
+          mkdir "$RUNNER_TEMP/react-project"
+          node web-apps/website-starter-react/scripts/take.mjs "$RUNNER_TEMP/react-project" --name "Starter Proof" --no-update-check
+      - name: The take script's tests
+        if: steps.changed.outputs.run == 'true'
+        run: npm test
+        working-directory: web-apps/website-starter-react
+      - name: npm ci
+        if: steps.changed.outputs.run == 'true'
+        run: npm ci
+        working-directory: ${{ runner.temp }}/react-project
+      - name: npm test
+        if: steps.changed.outputs.run == 'true'
+        run: npm test
+        working-directory: ${{ runner.temp }}/react-project
+      - name: The pictures tool's tests
+        if: steps.changed.outputs.run == 'true'
+        run: node --test tools/pictures/__tests__/*.test.mjs
+        working-directory: ${{ runner.temp }}/react-project
+      - name: npm run typecheck
+        if: steps.changed.outputs.run == 'true'
+        run: npm run typecheck
+        working-directory: ${{ runner.temp }}/react-project
+      - name: npm run build
+        if: steps.changed.outputs.run == 'true'
+        run: npm run build
+        working-directory: ${{ runner.temp }}/react-project
+      - name: dist/index.html exists
+        if: steps.changed.outputs.run == 'true'
+        run: test -f "$RUNNER_TEMP/react-project/dist/index.html" && echo "dist/index.html ok"
+
+  web-units-react:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Proofs of the React parts that changed (all of them when this workflow changed)
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="origin/$BASE_REF"
+          elif [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            base=""
+          else
+            base="$BEFORE"
+          fi
+          for unit in web-units-react/*/; do
+            if [ -n "$base" ] && ! git diff --name-only "$base" HEAD -- "$unit" .github/workflows/units.yml | grep -q .; then
+              echo "$unit did not change: nothing to prove"
+              continue
+            fi
+            echo "== $unit"
+            (cd "$unit" && npm ci && npm run typecheck && npm test && npm run check:host-agnostic)
+          done

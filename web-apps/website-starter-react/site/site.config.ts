@@ -1,20 +1,13 @@
-// Menu and footer, as data. Brand values (name, logo, colors) are in design-tokens.json.
-export interface MenuLink {
-  label: string
-  to: string
-}
+// Languages, share picture and contact form. Brand values (name, logo, colors) are in
+// design-tokens.json; the menu and every fixed word are in words/<code>.json.
 
-export const menu: MenuLink[] = [
-  { label: 'Home', to: '/' },
-  { label: 'Services', to: '/services/' },
-  { label: 'About', to: '/about/' },
-  { label: 'Contact', to: '/contact/' },
-]
+// The first is the main language, at "/". Each other one is at "/<code>/", with its pages in
+// content/<code>/ and its words in words/<code>.json. English ('en') and Norwegian ('nb') are here.
+export const locales: string[] = ['en']
 
-export const locale = { lang: 'en', og: 'en_US' }
-
-// The default share picture, used by a page without its own image. A file in public/.
-export const shareCard = { path: '/og-card.png', width: 1200, height: 630, type: 'image/png', alt: 'Sample Studio' }
+// Your own share picture for the whole site: a file in public/ such as '/share.png' (1200 by 630).
+// Empty: the build draws a card for each page from the brand.
+export const shareCard = { path: '', alt: '' }
 
 // The contact form. The page's form and the server (workers/form-handler.ts) both read this.
 export const contact = {
