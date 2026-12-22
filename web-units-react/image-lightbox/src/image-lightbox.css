@@ -1,0 +1,12 @@
+/* What the page needs before the viewer: the pointer and the focus ring. The viewer's own styles come
+   with the viewer (src/styles.ts), so a page where nothing is opened never loads them. */
+.gw-box-link { display: inline-block; max-width: 100%; }
+.gw-box-link img { max-width: 100%; height: auto; vertical-align: bottom; }
+.gw-box-scope { display: contents; }
+[data-gw-ready] a[data-lightbox]:not([data-lightbox="off"]), a[data-lightbox][data-gw-ready], [data-gw-ready] img[data-gw-open] { cursor: zoom-in; }
+a[data-lightbox]:focus-visible, [data-gw-ready] img[data-gw-open]:focus-visible {
+  outline: 2px solid var(--site-block-focus, var(--site-block-accent, #2563eb)); outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  a[data-lightbox]:focus-visible, [data-gw-ready] img[data-gw-open]:focus-visible { outline-color: Highlight; }
+}
