@@ -9640,9 +9640,9 @@ export const CODER_STANDARDS_SENTENCE = "Before you write or change code, load y
  */
 export const CODER_STANDARDS_MAIN_SENTENCE = `When your own agent's steps have reached the writing or changing of code, and not before (a request to build does not by itself reach that step), load your platform's coding standards: ${CODER_STANDARDS_SENTENCE.slice(CODER_STANDARDS_SENTENCE.indexOf(": ") + 2)}`;
 /** What a files-only code turn (no command tool) is told instead of PREVIEW_SENTENCE when the page shows an Open app button. */
-export const PREVIEW_FILES_ONLY_SENTENCE = "The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app.";
+export const PREVIEW_FILES_ONLY_SENTENCE = "The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app. If they say Open app did not open the app, give them one command to paste in a terminal, which goes to the app's folder by its full path and runs `npm run dev`, tell them to keep that window open, and give the address to open in the browser.";
 /** Added to a code turn's prompt only when the page says it shows an Open button (client.preview === true): the agent builds, the bridge serves the build. */
-export const PREVIEW_SENTENCE = "When you change the app, finish by running `npm run build` in the folder that holds the app's package.json (the project folder, or its `app` folder). Do not tell the person to run a terminal command or to start a server, and do not start one for them to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build.";
+export const PREVIEW_SENTENCE = "When you change the app, finish by running `npm run build` in the folder that holds the app's package.json (the project folder, or its `app` folder). Do not start a server for the person to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build. If they say Open app did not open the app, do not send them back to the button: give them one command to paste in a terminal, which goes to that folder by its full path and runs `npm run dev`, tell them to keep that window open, and give the address to open in the browser.";
 /** Added once, on Windows only, to what a code turn is told (Codex code turn, its coder helper, a files-only Claude turn): PowerShell blocks the npm.ps1 and npx.ps1 scripts behind the short names under its default policy; the .cmd names are not blocked. */
 export const WINDOWS_NPM_SENTENCE = "On Windows write npm.cmd and npx.cmd, never npm or npx (for example `npm.cmd run build`): PowerShell can block the scripts behind the short names.";
 /** 0.5.9: the job kinds a person can give a model to. */
@@ -22027,7 +22027,7 @@ const PREVIEW_BAD_PORTS = new Set([5432, 3306, 6379, 27017, 8787, 8789, 5173, 51
 /** Rule_Code_dev-ports blocks that belong to other services: the workers (8780-8799) and pages-dev (8800-8819). */
 const previewPortRefused = (n) => n < 1024 || n > 65535 || PREVIEW_BAD_PORTS.has(n) || (n >= 8780 && n <= 8819);
 /**
- * The steady range a project gets its preview port from when its config pins none (every Nuxt site and every plain HTML site).
+ * The steady range a project gets its preview port from when its config pins none (every Nuxt site and every plain HTML site), or pins one that cannot be used.
  * WHY 41000-41999: below every operating system's own dynamic range (macOS and Windows 49152+, Linux 32768+ is wider but a busy port is skipped anyway);
  * clear of the bridge's own port (47821) and of its neighbours, of previewPortRefused (databases, 5173/5197/5251, the Gilb servers 8787/8789, workers 8780-8819), and of the common dev ports
  * (3000, 4200, 5000-5999, 8000-8999, 9000). A thousand ports is far more than the PREVIEW_MAX previews that run at once.
@@ -28772,23 +28772,23 @@ export function createBridge(opts = {}) {
         if (!build)
             throw new PreviewRefusal(404, { error: "no-build", message: `No build yet for ${name}. Run npm run build in the project folder, then press Open again.` });
         const pinnedOrNull = pinnedPort(build.base); // the port comes from the SAME folder the build came from
+        const originsAt = (n) => [`http://localhost:${n}`, `http://127.0.0.1:${n}`, `http://[::1]:${n}`];
+        const isPaired = (n) => { const mine = new Set(originsAt(n)); return pairedOriginList().some((o) => mine.has(o)); };
         const stateOk = () => !!previewsDir && stateDirProblem(opts.stateDir, workspace.path, home, platform) === "";
         let pinned;
-        if (pinnedOrNull !== null) {
+        // A refused pin is never served on: production gives cookie-carrying access to localhost:5197 and :5251, so agent-built code must not be there.
+        if (pinnedOrNull !== null && !previewPortRefused(pinnedOrNull) && pinnedOrNull !== port && !isPaired(pinnedOrNull)) {
             pinned = pinnedOrNull;
-            if (previewPortRefused(pinned) || pinned === port)
-                throw new PreviewRefusal(409, { error: "bad-port", port: pinned });
         }
         else {
-            // No port is pinned: the bridge gives this project a steady one of its own (see PREVIEW_AUTO_FIRST). It is kept in the state folder, so it needs a safe one.
+            // No usable pinned port: the bridge gives this project a steady one of its own (see PREVIEW_AUTO_FIRST). It is kept in the state folder, so it needs a safe one.
             if (!stateOk())
                 throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge has no state folder that a code turn cannot change, so it cannot open a preview." });
             pinned = await pickAutoPort(build.base, name);
         }
         const urlOf = `http://localhost:${pinned}/`;
-        const mine = new Set([`http://localhost:${pinned}`, `http://127.0.0.1:${pinned}`, `http://[::1]:${pinned}`]);
-        if (pairedOriginList().some((o) => mine.has(o)))
-            throw new PreviewRefusal(409, { error: "origin-paired", port: pinned });
+        if (isPaired(pinned))
+            throw new PreviewRefusal(409, { error: "origin-paired", port: pinned }); // last guard: an app may have paired while the port was being chosen
         // No state folder, or one a sandboxed turn could write: no place that is safe for the copy, so no preview (never another place).
         if (!previewsDir || !stateOk())
             throw new PreviewRefusal(409, { error: "no-preview-place", message: "This bridge has no state folder that a code turn cannot change, so it cannot open a preview." });

@@ -20,7 +20,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
 const APP = "http://localhost:5197";
 const MSG_NOBUILD = (n) => `No build yet for ${n}. Run npm run build in the project folder, then press Open again.`;
-const SENTENCE = "When you change the app, finish by running `npm run build` in the folder that holds the app's package.json (the project folder, or its `app` folder). Do not tell the person to run a terminal command or to start a server, and do not start one for them to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build.";
+const SENTENCE = "When you change the app, finish by running `npm run build` in the folder that holds the app's package.json (the project folder, or its `app` folder). Do not start a server for the person to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build. If they say Open app did not open the app, do not send them back to the button: give them one command to paste in a terminal, which goes to that folder by its full path and runs `npm run dev`, tell them to keep that window open, and give the address to open in the browser.";
 
 const HAS_DEVFD = process.platform !== "win32" && fs.existsSync("/dev/fd");
 let dir, bridge, base, ws, secret, logFile, extra = [];
@@ -78,6 +78,20 @@ const refusedAt = (host, port) => new Promise((resolve) => { const s = net.conne
 const refused = (port) => refusedAt("127.0.0.1", port);
 /** Nothing listens on either family (an IPv6-less machine counts as refused). */
 const nothingAt = async (port) => (await refusedAt("127.0.0.1", port)) && (await refusedAt("::1", port));
+/** Whether each loopback family refuses a connection to this port: compared before and after, to show a refused port gained no listener (another program may already hold it). */
+const listeners = async (port) => [await refusedAt("127.0.0.1", port), await refusedAt("::1", port)];
+const inAutoRange = (n) => n >= PREVIEW_AUTO_FIRST && n < PREVIEW_AUTO_FIRST + PREVIEW_AUTO_COUNT;
+/** Open a project whose pinned port is refused: it opens on a steady port, the page is there, and the refused port gained no listener. */
+async function opensElsewhere(name, pinned) {
+  const before = await listeners(pinned);
+  const r = await open(name);
+  expect(r.status, `${name} ${pinned}`).toBe(200);
+  const at = Number(new URL(r.json.url).port);
+  expect(inAutoRange(at), `${name} ${pinned} -> ${at}`).toBe(true);
+  expect((await get(at, "/")).body).toContain("APP-INDEX");
+  expect(await listeners(pinned), `${name} ${pinned}`).toEqual(before);
+  return r;
+}
 const snaps = () => { try { return fs.readdirSync(path.join(dir, "state", "previews")); } catch { return []; } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pair = async () => { const r = await fetch(`${base}/v1/pair`, { method: "POST", headers: { "content-type": "application/json", origin: APP }, body: JSON.stringify({ code: bridge.pairingCode }) }); secret = (await r.json()).secret; };
@@ -149,7 +163,7 @@ describe("preview route", () => {
     expect((await open("bare")).json.error).toBe("no-build");
   });
 
-  it("answers 409 bad-port / port-in-use; a project that pins no port gets a steady one (S-OPEN-3)", async () => {
+  it("answers 409 port-in-use; a project that pins a refused port, or none, gets a steady one (S-OPEN-3, S-OPEN-5)", async () => {
     // Spec: H1a.4 — a pinned port is the project's own, and only when it is free (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild)
     await start();
     mkApp("noport", 0, { config: null });
@@ -163,9 +177,7 @@ describe("preview route", () => {
     expect((await open("noport")).json.url).toBe(r.json.url); // not a literal port: still no pin, the same steady port
     for (const [n, port] of [["p5173", 5173], ["p5197", 5197], ["p80", 80], ["p5251", 5251], ["pown", bridge.port]]) {
       mkApp(n, port);
-      r = await open(n);
-      expect(r.status, n).toBe(409);
-      expect(r.json).toEqual({ error: "bad-port", port });
+      await opensElsewhere(n, port);
     }
     // Held on 127.0.0.1 by another listener.
     const p4 = await freePort();
@@ -241,22 +253,22 @@ describe("preview static server", () => {
     for (const h of [`localhost:${port}`, `127.0.0.1:${port}`]) expect((await get(port, "/", { host: h })).status, h).toBe(200);
   });
 
-  it("sets no CORS; an unpaired preview origin is refused by the bridge; a paired origin blocks the preview", async () => {
+  it("sets no CORS; an unpaired preview origin is refused by the bridge; a pinned paired origin is never served on", async () => {
     // Spec: H1a.8 — no Access-Control-* ever; the preview origin is never a bridge origin (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild)
     await up();
     for (const p of ["/", "/assets/a.js", "/missing.js", "/.env"]) expect((await get(port, p)).headers["access-control-allow-origin"], p).toBeUndefined();
     const r = await fetch(`${base}/v1/projects`, { method: "POST", headers: { origin: `http://localhost:${port}` } });
     expect(r.status).toBe(403);
     expect(r.headers.get("access-control-allow-origin")).toBeNull();
-    // An origin that is paired (or may pair) at the port the project pins: no preview.
+    // An origin that is paired (or may pair) at the port the project pins: the preview opens, but not there.
     await bridge.close();
     await removeTestDir(dir);
     const p2 = await freePort();
     await start({ allowed: [`http://localhost:${p2}`, APP] });
     mkApp("app", p2);
     const c = await open("app", secret, `http://localhost:${p2}`);
-    expect(c.status).toBe(409);
-    expect(c.json).toEqual({ error: "origin-paired", port: p2 });
+    expect(c.status).toBe(200);
+    expect(inAutoRange(Number(new URL(c.json.url).port))).toBe(true);
     expect(await refused(p2)).toBe(true);
   });
 
@@ -516,7 +528,7 @@ describe("preview sentence in the code-turn prompt", () => {
     bridge = undefined;
   });
   const reset = async () => { await bridge.close(); await removeTestDir(dir); bridge = undefined; };
-  const FILES_ONLY_NEW = "The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app.";
+  const FILES_ONLY_NEW = "The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app. If they say Open app did not open the app, give them one command to paste in a terminal, which goes to the app's folder by its full path and runs `npm run dev`, tell them to keep that window open, and give the address to open in the browser.";
   it("S-OPEN-1: a full-folder Claude turn holds PREVIEW_SENTENCE (the new text) and not the files-only sentence", async () => {
     expect(PREVIEW_SENTENCE).toBe(SENTENCE);
     const withPreview = await prompts({ preview: true });
@@ -888,17 +900,15 @@ describe("preview: file handles on aborted requests (F2)", () => {
 });
 
 describe("preview: ports from other services (F3)", () => {
-  it("refuses the databases, the rigs, the worker block 8780-8799, the pages-dev block 8800-8819 and ports under 1024", async () => {
+  it("never serves on the databases, the rigs, the worker block 8780-8799, the pages-dev block 8800-8819 or ports under 1024", async () => {
     // Spec: H1a.F3 — a preview never takes a port another service needs (Plan-2026-11-22-Friction-PlanReadQuestionBoxLocalServer-GilbAppBuild)
     await start();
     const ports = [5432, 3306, 6379, 27017, 8787, 8789, 5173, 5197, 5251, 8780, 8790, 8799, 8800, 8810, 8819, 1023, 80, 0, bridge.port];
     for (const n of ports) {
       mkApp(`p${n}`, n);
-      const r = await open(`p${n}`);
-      expect(r.status, String(n)).toBe(409);
-      expect(r.json, String(n)).toEqual({ error: "bad-port", port: n });
+      await opensElsewhere(`p${n}`, n);
     }
-    expect(snaps()).toEqual([]);
+    expect(snaps()).toHaveLength(4); // PREVIEW_MAX: the copies of the previews closed to make room are gone
   });
 });
 
@@ -1075,13 +1085,13 @@ describe("preview: a project that pins no port gets a steady one (S-OPEN-3)", ()
     expect(r.status).toBe(200);
     expect(portOf(r)).not.toBe(start0);
   });
-  it("a pinned port is unchanged: its url, its refusals", async () => {
+  it("an accepted pinned port is unchanged: its url, its port-in-use; a refused one gets a steady port", async () => {
     await start();
     const port = await freePort();
     mkApp("pinned", port);
     expect((await open("pinned")).json.url).toBe(`http://localhost:${port}/`);
     mkApp("badpin", 5173);
-    expect((await open("badpin")).json).toEqual({ error: "bad-port", port: 5173 });
+    await opensElsewhere("badpin", 5173);
     const p2 = await freePort();
     extra.push(await listenOn("127.0.0.1", p2));
     mkApp("heldpin", p2);
@@ -1091,6 +1101,48 @@ describe("preview: a project that pins no port gets a steady one (S-OPEN-3)", ()
     await start({ stateDir: false });
     mkApp("nostate", 0, { config: null });
     const r = await open("nostate");
+    expect(r.status).toBe(409);
+    expect(r.json.error).toBe("no-preview-place");
+  });
+});
+
+describe("preview: a pinned port that cannot be used opens on a steady one (S-OPEN-5)", () => {
+  const portOf = (r) => Number(new URL(r.json.url).port);
+  it("the customer's layout: <project>/app pinned to 5251 with strictPort opens, and a second press gives the same url", async () => {
+    await start();
+    const app = path.join(ws, "care", "app");
+    fs.mkdirSync(path.join(app, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(app, "dist", "index.html"), "<!doctype html><title>APP-INDEX</title>");
+    fs.writeFileSync(path.join(app, "vite.config.ts"), "export default { server: { port: 5251, strictPort: true }, preview: { port: 5251, strictPort: true } };\n");
+    const a = await opensElsewhere("care", 5251);
+    const b = await open("care");
+    expect(b.status).toBe(200);
+    expect(b.json).toEqual(a.json);
+    expect((await get(portOf(a), "/")).status).toBe(200);
+  });
+  it("a pin equal to a paired page's origin opens on a steady port that is no paired or allowed origin", async () => {
+    await start();
+    const paired = await freePort();
+    mkApp("pinpaired", paired);
+    const first = previewAutoStart(path.join(ws, "pinpaired")); // allowed too, so the steady search has an origin to skip
+    const origins = [`http://localhost:${paired}`, APP, `http://localhost:${first}`];
+    await bridge.close();
+    bridge = createBridge({ port: 0, claudeBin: FAKE, allowedOrigins: origins, workDir: path.join(dir, "work"), home: dir, workspace: ws, codeEnvExtraPrefixes: ["FAKE_"], codePlatform: "darwin", env: { ...process.env, FAKE_CLAUDE_LOG: logFile }, stateDir: path.join(dir, "state") });
+    await bridge.start();
+    base = `http://127.0.0.1:${bridge.port}`;
+    const p = await fetch(`${base}/v1/pair`, { method: "POST", headers: { "content-type": "application/json", origin: origins[0] }, body: JSON.stringify({ code: bridge.pairingCode }) });
+    secret = (await p.json()).secret;
+    const r = await open("pinpaired", secret, origins[0]);
+    expect(r.status).toBe(200);
+    expect(inAutoRange(portOf(r))).toBe(true);
+    expect(origins).not.toContain(`http://localhost:${portOf(r)}`);
+    expect((await get(portOf(r), "/")).body).toContain("APP-INDEX");
+    expect(await nothingAt(paired)).toBe(true);
+  });
+  it("a refused pin with no safe state folder answers no-preview-place", async () => {
+    await start({ stateDir: false });
+    mkApp("nostatepin", 5251);
+    const r = await open("nostatepin");
     expect(r.status).toBe(409);
     expect(r.json.error).toBe("no-preview-place");
   });
