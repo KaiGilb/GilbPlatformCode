@@ -8172,7 +8172,7 @@ export function codexReplyStats(usage) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.10.8";
+export const BRIDGE_BUILD = "0.10.9";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -9639,10 +9639,40 @@ export const CODER_STANDARDS_SENTENCE = "Before you write or change code, load y
  * sent a new project straight to the coder and skipped its own start. Hand-off turns, the coder helper and Claude keep CODER_STANDARDS_SENTENCE unchanged.
  */
 export const CODER_STANDARDS_MAIN_SENTENCE = `When your own agent's steps have reached the writing or changing of code, and not before (a request to build does not by itself reach that step), load your platform's coding standards: ${CODER_STANDARDS_SENTENCE.slice(CODER_STANDARDS_SENTENCE.indexOf(": ") + 2)}`;
-/** What a files-only code turn (no command tool) is told instead of PREVIEW_SENTENCE when the page shows an Open app button. */
-export const PREVIEW_FILES_ONLY_SENTENCE = "The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app. If they say Open app did not open the app, give them one command to paste in a terminal, which goes to the app's folder by its full path and runs `npm run dev`, tell them to keep that window open, and give the address to open in the browser.";
+/**
+ * S-RUNFIX-5: a folder's path as the argument of a command the person pastes into a terminal, quotes included. Double quotes where the shell reads the text as it stands;
+ * single quotes where it would not (a double quote, `$`, `\`, `!` on macOS and Linux; `$` or a curly double quote in PowerShell). Null: no quoting keeps both the command
+ * and the sentence around it whole (a control character or line break could add text of its own to the prompt, a backtick ends the code span).
+ */
+export function previewPathArg(dir, platform) {
+    if (dir === "" || /[\x00-\x1f\x7f-\x9f\u2028\u2029`]/.test(dir))
+        return null;
+    if (platform === "win32") {
+        // PowerShell takes the curly single quotes for quotes too. A trailing backslash would swallow the closing quote.
+        if (/[$"\u201c\u201d\u201e]/.test(dir))
+            return `'${dir.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&")}'`;
+        return `"${dir.endsWith("\\") ? `${dir}.` : dir}"`;
+    }
+    return /["$\\!]/.test(dir) ? `'${dir.replace(/'/g, "'\\''")}'` : `"${dir}"`;
+}
+/** The short name a command starts with: on Windows the .cmd name, so the preview sentences and WINDOWS_NPM_SENTENCE agree in folder mode and in full access. */
+const previewNpm = (platform) => (platform === "win32" ? "npm.cmd" : "npm");
+/** What the person is told to do when Open app did not open the app: one command (no `cd`, no `&&`: Windows PowerShell 5.1 has none), the address the terminal prints, and no `dev` script. */
+function previewCommand(platform, dir) {
+    const arg = previewPathArg(dir, platform);
+    const command = arg !== null
+        ? `give them this command to paste in a terminal: \`${previewNpm(platform)} --prefix ${arg} run dev\` (if package.json is in \`app\` or another subfolder, add it to the path).`
+        : `give them one command to paste in a terminal: \`${previewNpm(platform)} --prefix "<full path of the folder with package.json>" run dev\` (ask the person for that path, never guess it).`;
+    return `${command} Tell them to keep that window open and to open the address the terminal prints. If package.json has no \`dev\` script, tell them and add one first; for a plain HTML app, `;
+}
+/** What a files-only code turn (no command tool) is told instead of previewSentence when the page shows an Open app button. `dir` is the turn's project folder (the code folder when no project is chosen). */
+export function previewFilesOnlySentence(platform, dir) {
+    return `The chat shows an Open app button for the built app: after the person has run the build command you gave them, tell them to press Open app. If they say Open app did not open the app, ${previewCommand(platform, dir)}give them the build command again and tell them to press Open app.`;
+}
 /** Added to a code turn's prompt only when the page says it shows an Open button (client.preview === true): the agent builds, the bridge serves the build. */
-export const PREVIEW_SENTENCE = "When you change the app, finish by running `npm run build` in the folder that holds the app's package.json (the project folder, or its `app` folder). Do not start a server for the person to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build. If they say Open app did not open the app, do not send them back to the button: give them one command to paste in a terminal, which goes to that folder by its full path and runs `npm run dev`, tell them to keep that window open, and give the address to open in the browser.";
+export function previewSentence(platform, dir) {
+    return `When you change the app, finish by running \`${previewNpm(platform)} run build\` in the folder that holds the app's package.json (the project folder, or its \`app\` folder). Do not start a server for the person to open: a server you start ends with your turn. The chat shows an Open app button for the built app; after a rebuild, tell them to press Open app again to see the new build. If they say Open app did not open the app, do not send them back to the button: ${previewCommand(platform, dir)}run the build again and tell them to press Open app.`;
+}
 /** Added once, on Windows only, to what a code turn is told (Codex code turn, its coder helper, a files-only Claude turn): PowerShell blocks the npm.ps1 and npx.ps1 scripts behind the short names under its default policy; the .cmd names are not blocked. */
 export const WINDOWS_NPM_SENTENCE = "On Windows write npm.cmd and npx.cmd, never npm or npx (for example `npm.cmd run build`): PowerShell can block the scripts behind the short names.";
 /** 0.5.9: the job kinds a person can give a model to. */
@@ -9708,9 +9738,8 @@ export function helperSentences(h) {
     return kinds.length ? [...kinds.map((k) => HELPERS[k].sentence), NO_MODEL_SENTENCE] : [];
 }
 /** The tail of every code turn's system prompt: the standards sentence, then the helper sentences. One place, so no branch (project or not, folder or computer) can miss either. */
-function codeTurnTail(helpers, sep, preview = false, filesOnly = false, winNpm = false) {
-    // A files-only turn (Claude, folder mode on Windows) has no command tool: it cannot run the build, so it is not told to; it is told what the Open app button is for.
-    return `${sep}${GIT_SENTENCE}${sep}${CODER_STANDARDS_SENTENCE}${helperSentences(helpers).map((x) => `${sep}${x}`).join("")}${preview ? `${sep}${filesOnly ? PREVIEW_FILES_ONLY_SENTENCE : PREVIEW_SENTENCE}` : ""}${winNpm ? `${sep}${WINDOWS_NPM_SENTENCE}` : ""}`;
+function codeTurnTail(helpers, sep, preview = "" /* the Open app sentence of this turn, or none */, winNpm = false) {
+    return `${sep}${GIT_SENTENCE}${sep}${CODER_STANDARDS_SENTENCE}${helperSentences(helpers).map((x) => `${sep}${x}`).join("")}${preview ? `${sep}${preview}` : ""}${winNpm ? `${sep}${WINDOWS_NPM_SENTENCE}` : ""}`;
 }
 /** `--agents` for a turn: one entry per chosen kind, with the model the person chose for it. */
 export function helperAgents(helpers, turn, efforts = {}, mainEffort = "") {
@@ -19255,9 +19284,9 @@ function rpcMessage(error) {
     return typeof message === "string" && message.trim() ? codexNoPaths(message.slice(0, 300)) : "the request failed";
 }
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
-function codexDeveloperInstructions(system, helpers = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code = { preview: false, noProject: false }) {
+function codexDeveloperInstructions(system, helpers = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code = { preview: "", noProject: false }) {
     // A code turn is told the same shared sentences as Claude's (the same constants, one copy of each text): git, the coding standards, the app folder when no project is chosen, and the Open app button when the page shows one.
-    const shared = codeTurn ? ` ${GIT_SENTENCE} ${mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${PREVIEW_SENTENCE}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}${code.noTemp ? "" : ` ${code.macBrowser ? CODEX_MAC_TEMP_BROWSER_SENTENCE : CODEX_TEMP_SENTENCE}`}${code.vendorPlatform !== undefined ? ` ${githubArchiveSentence(code.vendorPlatform)} ${libraryUpdateSentence(code.vendorPlatform)}` : ""}` : "";
+    const shared = codeTurn ? ` ${GIT_SENTENCE} ${mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${code.preview}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}${code.noTemp ? "" : ` ${code.macBrowser ? CODEX_MAC_TEMP_BROWSER_SENTENCE : CODEX_TEMP_SENTENCE}`}${code.vendorPlatform !== undefined ? ` ${githubArchiveSentence(code.vendorPlatform)} ${libraryUpdateSentence(code.vendorPlatform)}` : ""}` : "";
     return `${system}\n\n${codeTurn ? CODEX_CODE_SENTENCE : CODEX_CHAT_SENTENCE}${shared}${mainTurn ? ` ${CODEX_MAIN_HANDOFF_SENTENCE}` : ""}${codexHelperSentences(helpers)}${handOffTurn ? ` ${CODEX_AGENT_DEPTH_SENTENCE}` : ""}`;
 }
 /** What the model of a Codex chat turn is told about its helpers: the tool, then one sentence per kind. Empty when the turn has none. */
@@ -23089,12 +23118,17 @@ export function createBridge(opts = {}) {
     /** E3 switch: `base` sends a Codex agent turn's system text as baseInstructions, the default `developer` as developerInstructions (the way before E3). */
     const codexBase = opts.codexInstructions === "base";
     const diagOn = opts.diag === true;
+    /** S-RUNFIX-5: the Open app sentence of a turn, or "" when its page shows no button. It names the project folder (or the code folder) by its full path, so the AI never guesses it: never write it to a log. A files-only turn has no command tool, so it is not told to build. */
+    const previewFor = (turn, dir = (turn.proj ?? workspace)?.path ?? "") => (turn.preview ? (turn.filesOnly && turn.engine !== "codex" ? previewFilesOnlySentence : previewSentence)(codePlatform, dir) : "");
     /** `--diag`: the one start line of a turn. What the model is told and offered, in lengths, a head of 80 characters and tool names; never a prompt, an argument or a result. */
     const diagStart = (turn) => {
         if (!diagOn || turn.diag)
             return;
         const codex = turn.engine === "codex";
-        const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code && !turn.computer, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code && !turn.computer ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+        // The dump and the log get a placeholder where the text sent has the folder's full path; sysLen stays the length of what is sent.
+        const textWith = (preview) => codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code && !turn.computer, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code && !turn.computer ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+        const text = textWith(previewFor(turn, "<project folder>"));
+        const sentLen = textWith(previewFor(turn)).length;
         const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
         const asking = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
         let tools = "";
@@ -23109,7 +23143,7 @@ export function createBridge(opts = {}) {
         const agentField = turn.parent ? ` agent=${agentName} taskLen=${taskLen}` : "";
         if (opts.diagDump && /^[0-9a-f]+$/.test(String(turn.id))) {
             try {
-                const head = [`engine: ${turn.engine}`, `parent: ${turn.parent ? turn.parent.id : "-"}`, `agent: ${turn.parent ? agentName : "-"}`, `taskLen: ${turn.parent ? taskLen : "-"}`, `sysLen: ${text.length}`, `model: ${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"}`, `effort: ${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"}`].join("\n");
+                const head = [`engine: ${turn.engine}`, `parent: ${turn.parent ? turn.parent.id : "-"}`, `agent: ${turn.parent ? agentName : "-"}`, `taskLen: ${turn.parent ? taskLen : "-"}`, `sysLen: ${sentLen}`, `model: ${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"}`, `effort: ${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"}`].join("\n");
                 const body = `${head}\n${parentCall && parentCall.diagTaskText !== undefined ? `--- task ---\n${parentCall.diagTaskText}\n` : ""}--- system ---\n${text}\n`;
                 const file = path.join(opts.diagDump, `${turn.id}.txt`);
                 fs.writeFileSync(file, body, { mode: 0o600 });
@@ -23124,7 +23158,7 @@ export function createBridge(opts = {}) {
             }
             catch { /* a dump that cannot be written never stops the turn */ }
         }
-        log(`diag turn-start engine=${turn.engine} turn=${turn.id} parent=${turn.parent ? turn.parent.id : "-"}${agentField} mode=${turn.code ? "code" : "chat"} model=${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"} effort=${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"} instr=${instr} sysLen=${text.length} sysHead="${diagHead(text)}" tools=${tools}`);
+        log(`diag turn-start engine=${turn.engine} turn=${turn.id} parent=${turn.parent ? turn.parent.id : "-"}${agentField} mode=${turn.code ? "code" : "chat"} model=${cleanForLog(turn.model || "-").replace(/\s+/g, "") || "-"} effort=${cleanForLog(turn.effort || "-").replace(/\s+/g, "") || "-"} instr=${instr} sysLen=${sentLen} sysHead="${diagHead(text)}" tools=${tools}`);
     };
     /** `--diag`: one tool call this turn's MCP server received (its name only). */
     const diagCall = (turn, name, callArgs) => {
@@ -25053,7 +25087,7 @@ export function createBridge(opts = {}) {
             "--permission-prompts", "host",
             "--permission-prompt-tool", `mcp__gilb__${APPROVE_TOOL}`,
             "--settings", JSON.stringify(sandboxedTurn(turn) ? withGrants(turn, computerSandboxSettings(home, workspace?.path ?? home, protectedPlaces(home, protectedExtra), sandboxTmpDirs(), [...claudeDirs([workspace?.path ?? home, path.join(home, "Developer")]), ...gitPlaces([workspace?.path ?? home, path.join(home, "Developer")]), ...gitGlobs([workspace?.path ?? home, path.join(home, "Developer")]), ...claudeGlobs(workspace?.path ?? home, home), ...grantStoreDeny], envGet(env, "CLAUDE_CONFIG_DIR") ?? "", process.platform, grantStoreDeny, hasHelpers(turn.helpers)), "computer") : { permissions: { ...(hasHelpers(turn.helpers) ? { ask: [...HELPER_ASK_RULES] } : {}), deny: [...(hasHelpers(turn.helpers) ? HELPER_DENY_RULES : []), ...fileToolDenyRules(protectOpts(turn).places, process.platform)], disableBypassPermissionsMode: "disable" } }),
-            "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.helpers, "\n\n", turn.preview)}`,
+            "--append-system-prompt", `${turn.system}\n\n${turn.proj ? computerProjectParagraph(turn.proj.name, turn.proj.path, workspace?.name ?? "") : computerParagraph(workspace?.name ?? "", workspace?.path ?? "")}${codeTurnTail(turn.helpers, "\n\n", previewFor(turn))}`,
             "--system-prompt-snapshot", "off",
         ];
         if (mode.resume)
@@ -25095,8 +25129,8 @@ export function createBridge(opts = {}) {
             "--system-prompt", turn.system,
             "--system-prompt-snapshot", "off",
             "--append-system-prompt", turn.proj
-                ? `You are working in the project folder "${turn.proj.name}" inside the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this project folder." : "Read, write and run commands only inside this project folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${PROJECT_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval, codePlatform)}`} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview, filesOnly, filesOnly)}`
-                : `You are working in the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this folder." : "Read, write and run commands only inside this folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${OWN_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval, codePlatform)}`} ${APP_FOLDER_SENTENCE} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview, filesOnly, filesOnly)}`,
+                ? `You are working in the project folder "${turn.proj.name}" inside the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this project folder." : "Read, write and run commands only inside this project folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${PROJECT_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval, codePlatform)}`} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", previewFor(turn), filesOnly)}`
+                : `You are working in the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this folder." : "Read, write and run commands only inside this folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${OWN_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval, codePlatform)}`} ${APP_FOLDER_SENTENCE} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", previewFor(turn), filesOnly)}`,
         ] : [
             "-p",
             "--output-format", "stream-json",
@@ -26395,7 +26429,7 @@ export function createBridge(opts = {}) {
                                 return;
                             // A code turn sends NO `sandbox`: with one, Codex silently drops the profile (SEC1P). The profile and the never-trusted folder go in the thread config, as on the command line.
                             // VER1: the one body function the coder helper and the self-test use too.
-                            const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && codeTurn && !turn.computer, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(codeTurn && !turn.computer ? { vendorPlatform: codePlatform } : {}) });
+                            const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: previewFor(turn), noProject: !turn.proj, winNpm: codePlatform === "win32" && codeTurn && !turn.computer, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(codeTurn && !turn.computer ? { vendorPlatform: codePlatform } : {}) });
                             const base = codexThreadBody({
                                 cwd: turnCwd, profile: codeTurn && profile && !("refused" in profile) ? profile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`,
                                 instructions: codexBase ? { baseInstructions: instructions } : { developerInstructions: instructions }, model: turn.model,
