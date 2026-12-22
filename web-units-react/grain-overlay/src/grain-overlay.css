@@ -1,0 +1,5 @@
+/* A fixed element never repaints with scroll. */
+.gw-grain { box-sizing: border-box; position: fixed; inset: 0; pointer-events: none; opacity: 0.03; background-repeat: repeat; }
+
+/* Grain is not for paper, and not for forced colours. */
+@media print, (forced-colors: active) { .gw-grain.gw-grain { display: none; } }

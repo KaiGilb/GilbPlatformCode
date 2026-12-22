@@ -1,0 +1,77 @@
+/* Theme: the --site-block-* variables (one set for every website block in this library); neutral fallbacks. */
+.gw-testimonial, .gw-testimonial *, .gw-testimonial-list, .gw-testimonial-list * { box-sizing: border-box; }
+.gw-testimonial { margin: 0 auto; max-width: 48rem; padding: 4rem 1rem; text-align: center; overflow-wrap: anywhere; }
+.gw-testimonial-quote {
+  margin: 0; font-size: 1.25rem; line-height: 1.625; font-weight: 500; color: var(--site-block-fg, #1a1a1a);
+}
+.gw-testimonial-by { margin-top: 1.5rem; display: flex; align-items: center; justify-content: center; gap: 0.75rem; }
+.gw-testimonial-avatar { display: block; max-width: 100%; height: 2.5rem; width: 2.5rem; border-radius: 9999px; object-fit: cover; flex: none; }
+.gw-testimonial-picture { flex: none; width: 2.5rem; height: 2.5rem; overflow: hidden; border-radius: 9999px; }
+.gw-testimonial-picture picture, .gw-testimonial-picture img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.gw-testimonial-who { text-align: left; min-width: 0; }
+.gw-testimonial-author { margin: 0; font-weight: 500; color: var(--site-block-fg, #1a1a1a); }
+.gw-testimonial-role { margin: 0; font-size: 0.875rem; line-height: 1.25rem; color: var(--site-block-muted, #4b5563); }
+@media (min-width: 640px) { .gw-testimonial-quote { font-size: 1.5rem; line-height: 2rem; } }
+
+/* ----- card ----- */
+.gw-testimonial.gw-testimonial-card {
+  display: flex; flex-direction: column; justify-content: space-between; text-align: start; padding: 1.5rem;
+  /* Alone on a page the box keeps off the screen edges; in the list the grid sets its own. */
+  margin: 2rem auto; width: calc(100% - 2rem);
+  border: 1px solid color-mix(in srgb, var(--site-block-muted, #4b5563) 20%, transparent);
+  border-radius: var(--site-block-radius-lg, 0.5rem);
+}
+.gw-testimonial-card .gw-testimonial-quote { font-size: 1.125rem; line-height: 1.75rem; }
+.gw-testimonial-card .gw-testimonial-by { justify-content: flex-start; }
+
+/* ----- side: a large picture beside a large quote ----- */
+.gw-testimonial.gw-testimonial-side { max-width: 64rem; }
+.gw-testimonial-side .gw-testimonial-picture, .gw-testimonial-side .gw-testimonial-avatar {
+  width: 100%; max-width: 18rem; height: auto; aspect-ratio: 1; margin: 0 auto 2rem; border-radius: var(--site-block-radius-lg, 0.5rem);
+}
+@media (min-width: 768px) {
+  .gw-testimonial.gw-testimonial-side {
+    display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); grid-template-rows: 1fr auto auto 1fr;
+    column-gap: 3rem; text-align: start;
+  }
+  .gw-testimonial-side .gw-testimonial-picture, .gw-testimonial-side .gw-testimonial-avatar { grid-area: 1 / 1 / span 4; margin: 0; align-self: center; }
+  .gw-testimonial-side .gw-testimonial-quote { grid-area: 2 / 2; font-size: 1.75rem; line-height: 1.4; }
+  .gw-testimonial-side .gw-testimonial-by { grid-area: 3 / 2; justify-content: flex-start; }
+}
+
+/* ----- the list: no quote alone on a row ----- */
+.gw-testimonial-list { margin: 0 auto; max-width: 72rem; padding: 4rem 1rem; overflow-wrap: anywhere; }
+.gw-testimonial-heading {
+  margin: 0 0 2.5rem; text-align: center; font-size: 1.5rem; line-height: 2rem;
+  font-weight: var(--site-block-heading-weight, 600); color: var(--site-block-fg, #1a1a1a);
+}
+:where(.gw-testimonial-heading) { font-family: var(--site-block-heading-font, inherit); }
+.gw-testimonial-align-start .gw-testimonial-heading { text-align: start; }
+.gw-testimonial-grid { display: grid; gap: 1.5rem; grid-template-columns: minmax(0, 1fr); max-width: 40rem; margin: 0 auto; }
+.gw-testimonial-align-start .gw-testimonial-grid { margin-left: 0; }
+.gw-testimonial-grid .gw-testimonial { width: 100%; max-width: none; margin: 0; }
+.gw-testimonial-grid .gw-testimonial:not(.gw-testimonial-card) { padding: 1rem 0; }
+@media (min-width: 768px) {
+  .gw-testimonial-grid.gw-testimonial-pairs, .gw-testimonial-grid.gw-testimonial-even {
+    grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: none;
+  }
+}
+@media (min-width: 1024px) {
+  /* Six tracks: three in a row; a last row of two, or two last rows of two, take halves. */
+  .gw-testimonial-grid.gw-testimonial-thirds { grid-template-columns: repeat(6, minmax(0, 1fr)); max-width: none; }
+  .gw-testimonial-thirds > .gw-testimonial { grid-column: span 2; }
+  .gw-testimonial-tail-2 > .gw-testimonial:nth-last-child(-n + 2),
+  .gw-testimonial-tail-4 > .gw-testimonial:nth-last-child(-n + 4) { grid-column: span 3; }
+}
+
+/* ----- paper and forced colours ----- */
+@media print {
+  .gw-testimonial.gw-testimonial *, .gw-testimonial-list.gw-testimonial-list * { color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-testimonial-card { break-inside: avoid; }
+  .gw-testimonial.gw-testimonial-card { border-color: var(--site-block-print-fg, #1a1a1a); }
+}
+@media (forced-colors: active) {
+  .gw-testimonial, .gw-testimonial-list { background: Canvas; }
+  .gw-testimonial.gw-testimonial *, .gw-testimonial-list.gw-testimonial-list * { color: CanvasText; }
+  .gw-testimonial.gw-testimonial-card { border-color: CanvasText; }
+}

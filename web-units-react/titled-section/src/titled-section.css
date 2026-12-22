@@ -1,0 +1,35 @@
+/* Theme: the --site-block-* variables (one set for every website block in this library); neutral fallbacks.
+   The heading is the same size at every width. Keep the accent at 3:1 or better against the band. */
+.gw-titled, .gw-titled * { box-sizing: border-box; }
+.gw-titled { padding-inline: 1rem; padding-block: 50px; background: var(--site-block-bg, transparent); font-family: inherit; overflow-wrap: anywhere; }
+@media (min-width: 768px) {
+  .gw-titled:not(.gw-titled-sm) { padding-block: 100px; }
+}
+.gw-titled-sm { padding-block: 70px; }
+.gw-titled-alt { background: var(--site-block-surface-alt, #e5e5e5); }
+.gw-titled-inner { max-width: var(--gw-titled-max, 1140px); margin: 0 auto; }
+.gw-titled-head { text-align: center; }
+.gw-titled-start .gw-titled-head { text-align: start; }
+.gw-titled-ornament { display: block; width: var(--gw-titled-ornament, 25px); height: auto; margin: 0 auto 6px; }
+.gw-titled-start .gw-titled-ornament { margin: 0 0 6px; }
+.gw-titled-title {
+  margin: 0; font-size: var(--site-block-section-title-size, 39px); line-height: 1.3;
+  font-family: var(--site-block-display-font, var(--site-block-heading-font, inherit));
+  font-weight: var(--site-block-section-title-weight, var(--site-block-heading-weight, 400));
+  color: var(--site-block-fg, #1a1a1a);
+}
+.gw-titled-rule { width: 100px; height: 3px; margin: 1.25rem auto 0; background: var(--site-block-accent, #2563eb); }
+.gw-titled-start .gw-titled-rule { margin: 1.25rem 0 0; }
+.gw-titled-body { margin-top: 3rem; font-family: inherit; }
+
+/* ----- paper and forced colours. The site's content inside keeps its own colours. ----- */
+@media print {
+  .gw-titled { background: none; }
+  .gw-titled .gw-titled-title { color: var(--site-block-print-fg, #1a1a1a); break-after: avoid; }
+  .gw-titled-rule { print-color-adjust: exact; }
+}
+@media (forced-colors: active) {
+  .gw-titled { background: Canvas; }
+  .gw-titled .gw-titled-title { color: CanvasText; }
+  .gw-titled .gw-titled-rule { background: CanvasText; }
+}

@@ -1,0 +1,20 @@
+/* Theme: --site-block-accent (the same set as every website block in this library); a blue fallback. */
+.gw-logo, .gw-logo *, .gw-logo-img, .gw-logo-picture { box-sizing: border-box; }
+.gw-logo {
+  display: inline-flex; align-items: center; gap: 0.5rem; min-height: 44px; min-width: 0; overflow-wrap: anywhere;
+  font-family: inherit; font-weight: 600; font-size: 1.125rem; line-height: 1.75rem;
+  color: var(--site-block-accent, #2563eb); text-decoration: none;
+}
+.gw-logo:visited, .gw-logo:hover { color: var(--site-block-accent, #2563eb); text-decoration: none; }
+.gw-logo:focus-visible { outline: 2px solid var(--site-block-focus, var(--site-block-accent, #2563eb)); outline-offset: 2px; }
+.gw-logo-img, .gw-logo-picture img { display: block; height: 2rem; width: auto; }
+.gw-logo-picture { display: inline-block; flex: none; }
+.gw-logo-picture picture { display: block; }
+
+@media print {
+  .gw-logo.gw-logo, .gw-logo.gw-logo:visited { color: var(--site-block-print-fg, #1a1a1a); }
+}
+@media (forced-colors: active) {
+  .gw-logo.gw-logo, .gw-logo.gw-logo:visited { color: LinkText; }
+  .gw-logo.gw-logo:focus-visible { outline-color: Highlight; }
+}

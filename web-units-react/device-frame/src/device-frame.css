@@ -1,0 +1,86 @@
+/* Theme: the --site-block-* variables (one set for every website block in this library); neutral fallbacks.
+   The phone's hardware colours are --site-block-device-* variables with their own fallbacks. */
+.gw-device, .gw-device * { box-sizing: border-box; }
+.gw-device { display: block; color: inherit; text-decoration: none; }
+.gw-device-link { transition: transform var(--site-block-motion, 150ms) ease, box-shadow var(--site-block-motion, 150ms) ease; }
+a.gw-device-link:hover { transform: translateY(-4px); }
+@media (prefers-reduced-motion: reduce) { a.gw-device-link:hover { transform: none; } }
+
+/* Browser window */
+.gw-device-browser {
+  overflow: hidden; border-radius: 1.5rem;
+  /* A solid base under the picture, derived from the page background, so a scene behind the frame does not tint it. */
+  background-color: color-mix(in srgb, var(--site-block-bg, #ffffff) 92%, var(--site-block-device-lift, #ffffff));
+}
+.gw-device-bar {
+  display: flex; align-items: center; gap: 0.45rem; padding: 0.65rem 1rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--site-block-fg, #1a1a1a) 8%, transparent);
+  background: color-mix(in srgb, var(--site-block-fg, #1a1a1a) 3%, transparent);
+}
+.gw-device-dot {
+  flex: none; width: 0.55rem; height: 0.55rem; border-radius: 999px;
+  background: color-mix(in srgb, var(--site-block-fg, #1a1a1a) 18%, transparent);
+}
+.gw-device-domain {
+  margin-left: 0.6rem; padding: 0.15rem 0.7rem; border-radius: 999px; overflow: hidden; white-space: nowrap;
+  text-overflow: ellipsis; font-size: 0.78rem; letter-spacing: 0.01em;
+  /* Part of the way to the text colour: the muted colour alone is under 4.5 to 1 on the dark bar. */
+  color: color-mix(in srgb, var(--site-block-muted, #4b5563) 70%, var(--site-block-fg, #1a1a1a));
+  background: color-mix(in srgb, var(--site-block-fg, #1a1a1a) 5%, transparent);
+}
+.gw-device-picture { display: block; }
+.gw-device-img { display: block; width: 100%; height: auto; }
+
+/* Phone */
+.gw-device-phone { width: min(17.5rem, 100%); margin-inline: auto; }
+.gw-device-body {
+  position: relative; display: block; padding: 0.62rem; border-radius: 2.55rem;
+  background: var(--site-block-device-body, #1c1c1e);
+  box-shadow: inset 0 0 0 1px var(--site-block-device-rim, rgb(255 255 255 / 0.14)), inset 0 0 0 3px var(--site-block-device-edge, #0b0b0c), 0 22px 48px var(--site-block-device-shadow, rgb(0 0 0 / 0.55));
+}
+.gw-device-body::before, .gw-device-body::after {
+  content: ""; position: absolute; right: -2px; width: 3px; border-radius: 2px; pointer-events: none;
+  background: var(--site-block-device-button, #2a2a2c);
+}
+.gw-device-body::before { top: 22%; height: 12%; }
+.gw-device-body::after { top: 38%; height: 7%; }
+.gw-device-screen {
+  position: relative; display: block; overflow: hidden; border-radius: 1.7rem; aspect-ratio: 390 / 844;
+  background: var(--site-block-device-screen, #f6f1e8);
+}
+.gw-device-phone-img { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: cover; object-position: top center; }
+.gw-device-phone-img.gw-device-has-island { inset: 2.15rem 0 0 0; }
+.gw-device-statusbar {
+  position: absolute; top: 0; right: 0; left: 0; z-index: 2; height: 2.15rem; pointer-events: none;
+  background: var(--site-block-device-statusbar, #e8e6e2);
+}
+.gw-device-island {
+  position: absolute; top: 0.42rem; left: 50%; width: 5.1rem; height: 1.18rem; transform: translateX(-50%);
+  border-radius: 999px; background: var(--site-block-device-island, #000);
+}
+
+/* The site's own picture fills the same places. */
+.gw-device-picture img { display: block; width: 100%; height: auto; }
+.gw-device-own { position: absolute; inset: 0; display: block; }
+.gw-device-own.gw-device-has-island { inset: 2.15rem 0 0 0; }
+.gw-device-own picture, .gw-device-own img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top center; }
+.gw-device { overflow-wrap: anywhere; }
+.gw-device-link:focus-visible { outline: 2px solid var(--site-block-focus, var(--site-block-accent, #2563eb)); outline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) { .gw-device-link { transition: none; } }
+
+/* ----- paper and forced colours: the frame is drawn with lines ----- */
+@media print {
+  .gw-device { break-inside: avoid; }
+  .gw-device.gw-device-browser { border: 1px solid var(--site-block-print-fg, #1a1a1a); }
+  .gw-device .gw-device-domain { color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-device-phone .gw-device-body { box-shadow: none; print-color-adjust: exact; }
+}
+@media (forced-colors: active) {
+  .gw-device.gw-device-browser { border: 1px solid CanvasText; }
+  .gw-device .gw-device-bar { border-bottom: 1px solid CanvasText; }
+  .gw-device .gw-device-dot { background: CanvasText; }
+  .gw-device .gw-device-domain { color: CanvasText; }
+  .gw-device .gw-device-body { border: 2px solid CanvasText; }
+  .gw-device .gw-device-island { background: CanvasText; }
+  .gw-device.gw-device-link:focus-visible { outline-color: Highlight; }
+}
