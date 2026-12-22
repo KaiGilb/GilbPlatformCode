@@ -1,0 +1,24 @@
+/* Theme: the --site-block-* variables (one set for every website block in this library); neutral fallbacks.
+   Sizes are the source site's former Tailwind and theme-function values written out. */
+/* Box sizes include padding and border whatever the page's own reset, as under Tailwind's preflight. */
+.gw-app, .gw-app * { box-sizing: border-box; }
+.gw-app {
+  display: inline-flex; align-items: center; gap: 0.5rem; min-height: 44px; padding: 0.5rem 1.1rem;
+  font-family: inherit; font-weight: 600; font-size: 1rem; line-height: 1.2; max-width: 100%; overflow-wrap: anywhere;
+  border-radius: var(--site-block-radius, 1rem); text-decoration: none;
+  background: var(--site-block-accent, #2563eb); color: var(--site-block-on-accent, #ffffff);
+  transition: filter var(--site-block-motion, 150ms) ease;
+}
+.gw-app:hover, .gw-app:focus { filter: brightness(0.92); text-decoration: none; }
+.gw-app:focus-visible { outline: 2px solid var(--site-block-accent, #2563eb); outline-offset: 2px; }
+.gw-app-glyph { flex-shrink: 0; }
+.gw-app-inline { padding: 0.7rem 1.4rem; font-size: 1.05rem; }
+@media (prefers-reduced-motion: reduce) { .gw-app { transition: none; } }
+
+@media print {
+  .gw-app.gw-app { background: none; color: var(--site-block-print-fg, #1a1a1a); border: 1px solid; }
+}
+@media (forced-colors: active) {
+  .gw-app.gw-app { background: Canvas; color: LinkText; border: 1px solid LinkText; }
+  .gw-app.gw-app:focus-visible { outline-color: Highlight; }
+}
