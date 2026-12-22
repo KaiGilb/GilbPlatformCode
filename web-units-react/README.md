@@ -8,6 +8,7 @@ A part is drawn completely in the built HTML page, so a visitor gets no script u
 
 | Part (folder) | What it is | Script it needs in the browser |
 |---|---|---|
+| `app-store-button` | A "Get the app" link to an app store | none |
 | `blog-post-card` | One post in a blog list, the whole card clickable | none |
 | `comparison-list` | What is typical against what you do, row by row | none |
 | `contact-form` | A contact form that sends with scripts off, and in place with them | optional: `enhance`, under 2 KB compressed, no React |
@@ -19,12 +20,23 @@ A part is drawn completely in the built HTML page, so a visitor gets no script u
 | `grain-overlay` | A faint film grain over the page | none |
 | `hero` | The section that opens a page | none |
 | `image-gallery` | Pictures as a grid, one large with the rest, or in columns | none |
+| `image-lightbox` | Pictures that open full screen; each is a link with scripts off | `enhance`, under 1.5 KB compressed; the viewer, under 8.5 KB, is fetched only when a picture is touched; no React |
+| `newsletter-signup` | One email field and a button, a real form | optional: `enhance`, under 1 KB compressed, no React |
+| `parallax-layer` | A layer that drifts a little against the scroll | none |
+| `plan-picker` | Plans as cards a visitor picks, with optional price extras | none |
 | `pricing` | Plans side by side or in rows | none |
 | `score-scale-card` | Figures with a scale: typical and yours | none |
+| `scroll-frame` | Content that fades and rises in as it is scrolled to | none |
+| `scrub-text` | Lines of large text that brighten as the page scrolls | none |
+| `section-heading` | A pill, a two-tone headline and a paragraph | none |
+| `share-buttons` | Share links, a copy-link button and the share sheet | optional: `enhance`, under 1.5 KB compressed, no React (the links work without it) |
+| `shimmer-headline` | A headline that a highlight sweeps across once | `enhance` for the sweep, under 1 KB compressed, no React |
 | `site-footer` | Brand, link columns, contact details and legal line | none |
 | `site-logo` | Logo and name as one link | none |
+| `sticky-card-deck` | Cards that pin and stack as the page scrolls | none |
 | `testimonial` | A quote, or a list of quotes | none |
 | `titled-section` | A headed band around your own content | none |
+| `waitlist-form` | A waiting-list form that sends with scripts off | optional: `enhance`, under 2.5 KB compressed, no React; Turnstile only if you give it a site key |
 
 <!-- Rows for the other parts go in the table above, in name order. -->
 
