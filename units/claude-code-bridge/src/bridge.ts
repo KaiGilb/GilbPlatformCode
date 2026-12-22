@@ -2236,6 +2236,24 @@ export const WEB_SENTENCE = "You may search the web; opening a web page asks the
 const NETWORK_SENTENCE = "The network reaches only package registries and GitHub's read-only download hosts (codeload.github.com, raw.githubusercontent.com).";
 export const APP_FOLDER_SENTENCE = "Make each new app in its own subfolder of the code folder, named after the app in lower case with dashes (for example hello-gilbapp). Never put app files at the top level of the code folder. When the person asks about an existing app, work in its subfolder; if it is unclear which app they mean, ask.";
 export const GITHUB_ARCHIVE_SENTENCE = "To use code from a public GitHub repository, download the archive of a pinned commit and unpack only the folder you need straight into this folder, in one command, for example: mkdir -p vendor && curl -sSfL https://codeload.github.com/<owner>/<repo>/tar.gz/<commit> | tar -xz -C vendor --strip-components=2 <repo>-<commit>/units/<name> (this gives vendor/<name> for a folder at units/<name>, as in the platform's code library; for a folder at another depth, set --strip-components to the number of path parts before its name). git clone, pull and push do not work in this folder.";
+/**
+ * S-CURLWIN-1 (2026-12-21): on a real Windows PC, in a Codex code turn, `curl.exe` failed at once (exit 35, schannel SEC_E_NO_CREDENTIALS) while Node's fetch downloaded the same file.
+ * So on win32 (only there) the sentence names Node for the download and Windows' own tar.exe (bsdtar, Windows 10 and later) for the unpacking. Mac and Linux keep GITHUB_ARCHIVE_SENTENCE as it was.
+ */
+export const GITHUB_ARCHIVE_SENTENCE_WINDOWS = "To use code from a public GitHub repository, download the archive of a pinned commit with Node and unpack only the folder you need into this folder: make the folder vendor first if it is not there (mkdir vendor), download with node -e \"fetch('https://codeload.github.com/<owner>/<repo>/tar.gz/<commit>').then(r=>{if(!r.ok)throw new Error(r.status);return r.arrayBuffer()}).then(b=>require('fs').writeFileSync('vendor.tgz',Buffer.from(b)))\", then unpack with Windows' own tar: tar.exe -xzf vendor.tgz -C vendor --strip-components=2 <repo>-<commit>/units/<name> (this gives vendor/<name> for a folder at units/<name>, as in the platform's code library; for a folder at another depth, set --strip-components to the number of path parts before its name), then delete vendor.tgz. curl and curl.exe do not work in this sandbox (they fail with a schannel credentials error), so do not use them. git clone, pull and push do not work in this folder.";
+/** The archive sentence for the computer this runs on: Node and tar.exe on Windows, curl and tar elsewhere. */
+export const githubArchiveSentence = (platform: string): string => platform === "win32" ? GITHUB_ARCHIVE_SENTENCE_WINDOWS : GITHUB_ARCHIVE_SENTENCE;
+/**
+ * S-LIBUPDATE-1 (2026-12-21): in a Folder turn an existing library clone in the code folder has a write-protected .git (by design), so `git pull` cannot work; Codex then asked to run a download outside the sandbox and was refused.
+ * This says the way that works: the pinned archive in a new folder, and the `file:` paths pointed there. It follows the archive sentence, which says how to download.
+ * The commit of main is read from the archive of main itself (git writes it in the archive's first header), so it needs only codeload.github.com. `git ls-remote` is not used: github.com is not
+ * among the hosts of a Claude code turn's sandbox ({@link NETWORK_SENTENCE}), and on Windows git commonly uses schannel, which failed there for curl.exe.
+ */
+const libraryUpdateText = (lookup: string): string => `An existing git clone in this folder (a copy of a library made earlier) cannot be pulled or changed in a code turn, and asking to run a download outside the sandbox is refused. To use newer code from a public repository, download the archive of the pinned commit (as described above) into a NEW folder next to the clone, named with the short commit (for example vendor/<name>-<short-commit>), and point the app's file: paths there. Read the commit of main with: ${lookup} (it prints the commit id and writes nothing).`;
+export const LIBRARY_UPDATE_SENTENCE = libraryUpdateText("curl -sfL https://codeload.github.com/<owner>/<repo>/tar.gz/refs/heads/main | gzip -dc | git get-tar-commit-id");
+export const LIBRARY_UPDATE_SENTENCE_WINDOWS = libraryUpdateText("node -e \"fetch('https://codeload.github.com/<owner>/<repo>/tar.gz/refs/heads/main').then(r=>{if(!r.ok)throw new Error(r.status);return r.arrayBuffer()}).then(b=>console.log(/comment=([0-9a-f]{40})/.exec(require('zlib').gunzipSync(Buffer.from(b)).toString('latin1',0,1024))[1]))\"");
+/** The library-update sentence for the computer this runs on, as {@link githubArchiveSentence}. */
+export const libraryUpdateSentence = (platform: string): string => platform === "win32" ? LIBRARY_UPDATE_SENTENCE_WINDOWS : LIBRARY_UPDATE_SENTENCE;
 /** A session-approval code turn cannot answer an approval prompt, so a command Claude Code cannot check is refused: say so before it happens (not used in each-write turns, where the person is asked). */
 export const PLAIN_COMMANDS_SENTENCE = "Keep every command inside this folder and plain: no temporary folder or other folder outside it, no $VARIABLE in a path, and no recursive delete (rm -r or rm -rf, in any spelling). Claude Code asks before it runs a command it cannot check; nobody can answer here, so the command is refused, and Claude Code then refuses every later command that needs approval in this turn.";
 /** Claude Code refuses to let a code turn write .npmrc; the bridge writes the project's install-links line itself, and the coder checks it is there. */
@@ -2243,7 +2261,7 @@ export const NPMRC_SENTENCE = "Never write or change a .npmrc or .yarnrc file he
 /** What the bridge writes into a project folder it creates, so code-library units install as copies (the agent may not write .npmrc). */
 export const PROJECT_NPMRC_TEXT = "install-links=true\n";
 /** The vendoring and .npmrc sentences of a folder-mode code turn; the plain-commands one only where nobody can answer an approval (session). */
-const vendorSentences = (approval: "session" | "each-write") => approval === "each-write" ? `${GITHUB_ARCHIVE_SENTENCE} ${NPMRC_SENTENCE}` : `${GITHUB_ARCHIVE_SENTENCE} ${PLAIN_COMMANDS_SENTENCE} ${NPMRC_SENTENCE}`;
+const vendorSentences = (approval: "session" | "each-write", platform = "linux") => approval === "each-write" ? `${githubArchiveSentence(platform)} ${libraryUpdateSentence(platform)} ${NPMRC_SENTENCE}` : `${githubArchiveSentence(platform)} ${libraryUpdateSentence(platform)} ${PLAIN_COMMANDS_SENTENCE} ${NPMRC_SENTENCE}`;
 /** Printed by a start and by --install when full access is on. 0.3.19: the way off is the access switch in GilbApp or `--access folder`; running the install line again without --full-access keeps the saved mode. */
 export const FULL_ACCESS_NOTICE = "Full access: commands run without asking inside a sandbox; they can write only in your code folder, ~/Developer and temp, and your keys and the bridge's files are locked. Turn it off: use the access switch in GilbApp, or run the bridge with --access folder. Running the install line again without --full-access keeps the mode saved on this computer.";
 /** Windows has no sandbox here: computer mode there asks about every call. */
@@ -10434,7 +10452,7 @@ export function codexAskText(params: Record<string, unknown> | undefined): strin
 export function codexDeclineNote(d: { count: number; first: string } | undefined): string[] {
   if (!d || d.count < 1) return [];
   const how = d.count === 1 ? "once" : `${d.count} times`;
-  return [`Codex asked ${how} to run a command outside the project folder, and the bridge said no ${d.count === 1 ? "to it" : "each time"}.${d.first === "" ? "" : ` The first was: ${d.first}`}`];
+  return [`Codex asked ${how} to run a command outside the bridge's safe limits, and the bridge said no ${d.count === 1 ? "to it" : "each time"}.${d.first === "" ? "" : ` The first was: ${d.first}`}`];
 }
 /** One plain sentence: the folder lies in a place a code turn may not read (it holds secrets or the bridge's own files). */
 export const CODEX_PROFILE_PATH_MSG = "A Codex code turn cannot work in a folder whose path has one of [ ] { } * ? \\ \" or an invisible character such as a tab in it, so it was not started. Rename the folder or use Claude Code.";
@@ -10930,9 +10948,9 @@ function rpcMessage(error: unknown): string {
 }
 
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
-function codexDeveloperInstructions(system: string, helpers: HelperMap = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code: { preview: boolean; noProject: boolean; winNpm?: boolean; noTemp?: boolean } = { preview: false, noProject: false }): string {
+function codexDeveloperInstructions(system: string, helpers: HelperMap = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code: { preview: boolean; noProject: boolean; winNpm?: boolean; noTemp?: boolean; vendorPlatform?: string } = { preview: false, noProject: false }): string {
   // A code turn is told the same shared sentences as Claude's (the same constants, one copy of each text): git, the coding standards, the app folder when no project is chosen, and the Open app button when the page shows one.
-  const shared = codeTurn ? ` ${GIT_SENTENCE} ${mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${PREVIEW_SENTENCE}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}${code.noTemp ? "" : ` ${CODEX_TEMP_SENTENCE}`}` : "";
+  const shared = codeTurn ? ` ${GIT_SENTENCE} ${mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${PREVIEW_SENTENCE}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}${code.noTemp ? "" : ` ${CODEX_TEMP_SENTENCE}`}${code.vendorPlatform !== undefined ? ` ${githubArchiveSentence(code.vendorPlatform)} ${libraryUpdateSentence(code.vendorPlatform)}` : ""}` : "";
   return `${system}\n\n${codeTurn ? CODEX_CODE_SENTENCE : CODEX_CHAT_SENTENCE}${shared}${mainTurn ? ` ${CODEX_MAIN_HANDOFF_SENTENCE}` : ""}${codexHelperSentences(helpers)}${handOffTurn ? ` ${CODEX_AGENT_DEPTH_SENTENCE}` : ""}`;
 }
 
@@ -10944,8 +10962,8 @@ function codexHelperSentences(helpers: HelperMap): string {
 }
 
 /** The instructions of a helper's own Codex thread: its job from the HELPERS table, and what this chat gives it. A coder on a code turn works in the chosen folder. */
-function codexHelperInstructions(kind: HelperKind, codeTurn = false, winNpm = false, noTemp = false): string {
-  if (codeTurn && kind === "coding") return `${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${winNpm ? `\n\n${WINDOWS_NPM_SENTENCE}` : ""}${noTemp ? "" : `\n\n${CODEX_TEMP_SENTENCE}`}`;
+function codexHelperInstructions(kind: HelperKind, codeTurn = false, winNpm = false, noTemp = false, vendorPlatform?: string): string {
+  if (codeTurn && kind === "coding") return `${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${winNpm ? `\n\n${WINDOWS_NPM_SENTENCE}` : ""}${noTemp ? "" : `\n\n${CODEX_TEMP_SENTENCE}`}${vendorPlatform !== undefined ? `\n\n${githubArchiveSentence(vendorPlatform)} ${libraryUpdateSentence(vendorPlatform)}` : ""}`;
   return `${HELPERS[kind].prompt}\n\nUse only the gilb tools you were given. You have no web, file or shell tools here, and you cannot start other agents: say plainly what you could not do.`;
 }
 
@@ -11908,10 +11926,16 @@ interface CodexProbeFacts {
   /** True when a line was longer than {@link CODEX_LINE_MAX}. */
   lineTooLong: boolean;
   startError?: string;
+  /** S-PROBE-1: true when the probe ended because a limit ran out or the child died, and not by an answer. An error reply, an unknown flag and an oversized line are answers, not failures. */
+  failed?: boolean;
+  /** S-PROBE-1: the limit that ran out, when one did ("initialize 12000 ms", "the whole probe 15000 ms"). No path or text of Codex's. */
+  ranOut?: string;
 }
 /** Time limits for one probe. Hello keeps the budget it already had. The start check uses 20 seconds. */
 interface CodexProbeLimits { overallMs: number; initializeMs: number; accountMs: number; modelsMs: number }
 const CODEX_PROBE_HELLO: CodexProbeLimits = { overallMs: 15_000, initializeMs: 12_000, accountMs: 8_000, modelsMs: 8_000 };
+/** S-PROBE-1: a failed probe does not replace a good result younger than this. */
+const CODEX_KEEP_GOOD_MS = 2 * 60 * 1000;
 const CODEX_PROBE_CHECK: CodexProbeLimits = { overallMs: 20_000, initializeMs: 12_000, accountMs: 8_000, modelsMs: 8_000 };
 
 interface CodexProbeHooks {
@@ -11954,6 +11978,9 @@ async function probeCodexAppServer(launch: ClaudeLaunch, cwd: string, env: NodeJ
   let modelsHeld = false;
   let handshook = false;
   let lineTooLong = false;
+  let step = "";
+  let stepMs = 0;
+  let capFired = false;
   try {
     const started = startCodexProcess(launch, cwd, env);
     if ("error" in started) {
@@ -11968,27 +11995,32 @@ async function probeCodexAppServer(launch: ClaudeLaunch, cwd: string, env: NodeJ
       lineTooLong = true;
       if (rpc) void stopCodexProcess(rpc.child, { graceMs });
     });
-    cap = setTimeout(() => { if (rpc) void stopCodexProcess(rpc.child, { graceMs }); }, limits.overallMs);
+    cap = setTimeout(() => { capFired = true; if (rpc) void stopCodexProcess(rpc.child, { graceMs }); }, limits.overallMs);
+    step = "initialize"; stepMs = limits.initializeMs;
     const init = await rpc.request("initialize", CODEX_CLIENT, limits.initializeMs);
     if (stale()) return null;
     handshook = true;
     rpc.notify("initialized", {});
     version = codexVersionOf(asRecord(init)?.userAgent);
     supported = !lineTooLong && version !== null && codexVersionAccepted(version);
+    step = "account/read"; stepMs = limits.accountMs;
     const accountRes = await rpc.request("account/read", { refreshToken: false }, limits.accountMs);
     if (stale()) return null;
     const classified = classifyCodexAccount(accountRes);
     account = classified.kind;
     plan = classified.plan;
     try {
+      step = "model/list"; stepMs = limits.modelsMs;
       const parsed = parseCodexModels(await rpc.request("model/list", {}, limits.modelsMs));
       if (parsed) { models = parsed; modelsHeld = true; }
     } catch { /* no list yet: a turn's model is checked by shape only */ }
     if (stale()) return null;
     return { installed: true, version, supported: lineTooLong ? false : supported, account, plan, models, modelsHeld, unknownFlag: false, handshook, lineTooLong };
-  } catch {
+  } catch (e) {
     if (stale() || !rpc) return null;
     const unknownFlag = !lineTooLong && rpc.stderr().includes("Unknown feature flag");
+    // S-PROBE-1: which limit ran out, when one did: a step's own limit (the call timed out) or the whole probe's (the cap stopped the child).
+    const ranOut = e instanceof CodexCallError && e.kind === "timeout" ? `${step} ${stepMs} ms` : capFired ? `the whole probe ${limits.overallMs} ms` : undefined;
     const tail = stderrTail(rpc.stderr());
     const shownVersion = handshook ? version : null;
     return {
@@ -12004,6 +12036,9 @@ async function probeCodexAppServer(launch: ClaudeLaunch, cwd: string, env: NodeJ
       lineTooLong,
       // No version and no unknown flag and no oversized line: the person sees the start failure, or "timed out" when stderr is empty.
       ...(!lineTooLong && !unknownFlag && shownVersion === null ? { startError: `Could not start Codex: ${tail || "timed out"}` } : {}),
+      // An error reply of Codex's (kind "rpc", for example a refused account/read) is an answer, so it replaces a good result at once.
+      ...(!lineTooLong && !unknownFlag && !(e instanceof CodexCallError && e.kind === "rpc") ? { failed: true } : {}),
+      ...(ranOut !== undefined ? { ranOut } : {}),
     };
   } finally {
     if (cap) clearTimeout(cap);
@@ -14386,7 +14421,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   const diagStart = (turn: Turn) => {
     if (!diagOn || turn.diag) return;
     const codex = turn.engine === "codex";
-    const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code && !turn.computer, noTemp: codePlatform === "win32" }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+    const text = codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code && !turn.computer, noTemp: codePlatform === "win32", ...(turn.code && !turn.computer ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
     const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
     const asking = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
     let tools = "";
@@ -16103,8 +16138,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       "--system-prompt", turn.system,
       "--system-prompt-snapshot", "off",
       "--append-system-prompt", turn.proj
-        ? `You are working in the project folder "${turn.proj.name}" inside the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this project folder." : "Read, write and run commands only inside this project folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${PROJECT_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval)}`} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview, filesOnly, filesOnly)}`
-        : `You are working in the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this folder." : "Read, write and run commands only inside this folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${OWN_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval)}`} ${APP_FOLDER_SENTENCE} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview, filesOnly, filesOnly)}`,
+        ? `You are working in the project folder "${turn.proj.name}" inside the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this project folder." : "Read, write and run commands only inside this project folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${PROJECT_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval, codePlatform)}`} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview, filesOnly, filesOnly)}`
+        : `You are working in the code folder "${workspace?.name ?? ""}" on the person's own computer. ${filesOnly ? "Read and write files only inside this folder." : "Read, write and run commands only inside this folder."} ${filesOnly ? FILES_ONLY_SENTENCE : `${NETWORK_SENTENCE} ${OWN_PACKAGE_JSON_SENTENCE} ${vendorSentences(turn.approval, codePlatform)}`} ${APP_FOLDER_SENTENCE} ${WEB_SENTENCE} When something is refused, say so in one line and do not try another way around it. When you finish, list the files you changed.${codeTurnTail(turn.helpers, " ", turn.preview, filesOnly, filesOnly)}`,
     ] : [
       "-p",
       "--output-format", "stream-json",
@@ -16622,6 +16657,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     /** True after a readable model/list. Until then a turn's model is checked by shape only. */
     modelsHeld: boolean;
     reason?: string;
+    /** S-PROBE-1: this result is a failed probe (a limit ran out, the child died), not an answer of Codex's. A send that finds only this runs one fresh probe before it refuses. */
+    failed?: boolean;
     at: number;
   }
   let codexCache: CodexProbeState | null = null;
@@ -16634,16 +16671,24 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** A successful lookup, kept so the next turn does not search again. A miss is not kept: Codex installed later is found on the next look. Absent `codexBin`: not installed, and nothing is spawned. */
   const getCodexLaunch = (): ClaudeLaunch => {
     if (!codexWanted) return { ok: false, reason: CODEX_NOT_INSTALLED };
-    if (codexLaunchMemo?.ok) return codexLaunchMemo;
+    // S-PROBE-1: a kept launch whose program is gone (Codex removed, or updated to another folder) is looked up again, so "not installed" is an answer and not a failed start.
+    if (codexLaunchMemo?.ok && [codexLaunchMemo.command, ...codexLaunchMemo.prefix].every((f) => !path.isAbsolute(f) || fs.existsSync(f))) return codexLaunchMemo;
+    codexLaunchMemo = undefined;
     const next = resolveCodexLaunch(opts.codexBin as string, env, { ...(opts.platformOpts ?? {}), home });
     if (next.ok) codexLaunchMemo = next;
     return next;
   };
-  const rememberProbe = (s: { installed: boolean; version: string | null; supported: boolean; account: CodexAccountKind; plan: string | null; models: CodexProbeState["models"]; modelsHeld: boolean; unknownFlag: boolean; handshook: boolean; lineTooLong: boolean; startError?: string }) => {
+  const rememberProbe = (s: { installed: boolean; version: string | null; supported: boolean; account: CodexAccountKind; plan: string | null; models: CodexProbeState["models"]; modelsHeld: boolean; unknownFlag: boolean; handshook: boolean; lineTooLong: boolean; startError?: string; failed?: boolean }) => {
     const supported = s.lineTooLong || s.unknownFlag ? false : s.supported;
     const reason = codexHelloReason({ installed: s.installed, version: s.version, supported, account: s.account, unknownFlag: s.unknownFlag, handshook: s.handshook, lineTooLong: s.lineTooLong, ...(s.startError ? { startError: s.startError } : {}) });
+    // S-PROBE-1: a probe that failed (a limit ran out, the child died) does not replace a good result younger than 2 minutes. The good one stays, with its own time, so the age rule still asks for a fresh probe.
+    if (s.failed === true && codexCache && !codexCache.reason && !codexCache.failed && now() - codexCache.at < CODEX_KEEP_GOOD_MS) {
+      log(`codex probe failed; the good result from ${Math.round((now() - codexCache.at) / 1000)} s ago is kept`);
+      return;
+    }
     const next: CodexProbeState = { installed: s.installed, version: s.version, supported, account: s.account, plan: s.plan, models: s.models, modelsHeld: s.modelsHeld, at: now() };
     if (reason) next.reason = reason;
+    if (s.failed === true) next.failed = true;
     codexCache = next;
     // VER1: a Codex that hello first sees ready is tested in the background, so the person normally never waits for it. Hello never waits for it.
     // S-WIN2b: not on Windows. The self-test there needs the elevated sandbox to be set up (and may start it for its private folder), so it runs only inside the first code turn, after `windowsSandbox/readiness` said ready.
@@ -16724,20 +16769,40 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (probeChild === child) probeChild = null;
         },
       });
+      // S-PROBE-1: a probe that hit a limit says which one (no path, no text of Codex's).
+      if (facts?.failed && facts.ranOut) log(`codex probe timed out: ${facts.ranOut} ran out`);
       if (facts) rememberProbe(facts);
     } finally {
       codexChecking = false;
+      codexProbeEndedAt = now();
     }
   }
+  /** S-PROBE-1: when the last probe ended, whatever it found. A kept good result keeps its own time, so the 30 s refresh rule looks at this too, or a failed probe would be followed at once by another. */
+  let codexProbeEndedAt = Number.NEGATIVE_INFINITY;
+  /** The probe in flight, so a send can wait for it (S-PROBE-1). */
+  let probeRun: Promise<void> | null = null;
   function startCodexProbe(): void {
     if (!codexWanted || codexChecking || bridgeClosing) return;
     codexChecking = true;
     const gen = ++probeGen;
-    void runCodexProbeBody(gen);
+    const run = runCodexProbeBody(gen);
+    probeRun = run;
+    void run.finally(() => { if (probeRun === run) probeRun = null; });
+  }
+  /**
+   * S-PROBE-1: a send that finds only a failed probe result does not refuse from it. It waits for the probe already running, or starts one (the normal limits), once; it refuses only if that fails too.
+   * Not installed, not supported, and an account that is not ChatGPT are answers of Codex's or of the computer, not failed probes: they are refused as before, with no second probe.
+   * @returns the sentence to refuse with, or null when the send may go on.
+   */
+  async function codexFreshCheckBeforeSend(): Promise<string | null> {
+    if (!codexWanted || bridgeClosing || !codexCache?.failed) return null;
+    if (!probeRun) startCodexProbe();
+    await probeRun;
+    return codexCache?.failed ? (codexCache.reason ?? "Could not start Codex: timed out") : null;
   }
   /** A paired hello refreshes a result older than 30 s. It does not wait. */
   function refreshCodexProbe(): void {
-    const age = codexCache ? now() - codexCache.at : Number.POSITIVE_INFINITY;
+    const age = codexCache ? now() - Math.max(codexCache.at, codexProbeEndedAt) : Number.POSITIVE_INFINITY;
     if (age > 30_000) startCodexProbe();
   }
   function stopCodexProbe(): Promise<void> {
@@ -17164,7 +17229,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (failStopped()) return;
           // A code turn sends NO `sandbox`: with one, Codex silently drops the profile (SEC1P). The profile and the never-trusted folder go in the thread config, as on the command line.
           // VER1: the one body function the coder helper and the self-test use too.
-          const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && codeTurn && !turn.computer, noTemp: codePlatform === "win32" });
+          const instructions = codexDeveloperInstructions(turn.system, turn.helpers, codeTurn, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview: turn.preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && codeTurn && !turn.computer, noTemp: codePlatform === "win32", ...(codeTurn && !turn.computer ? { vendorPlatform: codePlatform } : {}) });
           const base: Record<string, unknown> = codexThreadBody({
             cwd: turnCwd, profile: codeTurn && profile && !("refused" in profile) ? profile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}`,
             instructions: codexBase ? { baseInstructions: instructions } : { developerInstructions: instructions }, model: turn.model,
@@ -17698,7 +17763,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       const helperEffort = codexEffortFor(model, turn.helperEfforts?.[kind] ?? turn.effort, `${kind} helper`);
       const helperBody = codexThreadBody({
         cwd: codeScope ? resolveThroughLinks(codeScope.path) : workDir, profile: codeHelper && codeScope && helperProfile && !("refused" in helperProfile) ? helperProfile : null, names, gilbUrl: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.helperMcpToken}`,
-        instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper, codePlatform === "win32" && codeHelper && !turn.computer, codePlatform === "win32") }, model, commandTemp: helperCommandTemp, platform: codePlatform,
+        instructions: { developerInstructions: codexHelperInstructions(kind, codeHelper, codePlatform === "win32" && codeHelper && !turn.computer, codePlatform === "win32", codeHelper && !turn.computer ? codePlatform : undefined) }, model, commandTemp: helperCommandTemp, platform: codePlatform,
       });
       let threadResult: unknown;
       try {
@@ -17844,6 +17909,16 @@ export function createBridge(opts: BridgeOptions = {}) {
       if ("error" in parsedEfforts) return json(res, 400, { error: parsedEfforts.error });
       if (engineParent?.code && body.delegateCoding === true) return json(res, 400, { error: HOP_NO_DELEGATE });
       if (body.delegateCoding !== undefined && (typeof body.delegateCoding !== "boolean" || (body.mode !== "code" && body.delegateCoding))) return json(res, 400, { error: typeof body.delegateCoding === "boolean" ? "delegateCoding is only for code turns." : BAD_REQUEST });
+    }
+    // S-PROBE-1: one slow background check must not refuse a send. Only a failed probe result leads to one fresh probe here; the send is refused only if that fails too.
+    // Only that case waits (up to the probe's 15 s), and what was checked before the wait is checked again: the bridge may be closing, the page gone, the pairing over.
+    // A Stop for this clientRef, an update, and every one-at-a-time rule are checked further down, after this wait.
+    if (engine === "codex" && codexCache?.failed) {
+      const notReady = await codexFreshCheckBeforeSend();
+      if (bridgeClosing) return json(res, 503, { error: "The bridge is stopping." });
+      if (res.destroyed) return; // the page left: a turn registered now would never hear the close and never end
+      if (!pairings.has(me)) return json(res, 401, { error: "Pair first." });
+      if (notReady !== null) return json(res, 409, { error: notReady, code: "CodexNotReady" });
     }
     // A random reference the page makes before it posts, so it can Stop a turn it cannot name yet (it has not read `turn_started`).
     if (body.clientRef !== undefined && !(typeof body.clientRef === "string" && CLIENT_REF.test(body.clientRef))) return json(res, 400, { error: "clientRef is not valid." });

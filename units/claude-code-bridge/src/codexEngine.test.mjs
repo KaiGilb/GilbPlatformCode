@@ -58,6 +58,8 @@ import {
   PREVIEW_SENTENCE,
   WINDOWS_NPM_SENTENCE,
   CODEX_TEMP_SENTENCE,
+  githubArchiveSentence,
+  libraryUpdateSentence,
   HELPER_TOOL_NAME,
   MAX_HELPERS_AT_ONCE,
   helperAgents,
@@ -66,7 +68,9 @@ import {
 } from "../bridge/bridge.mjs";
 import * as BridgeAll from "../bridge/bridge.mjs";
 /** What a Codex code turn with no project chosen carries after CODEX_CODE_SENTENCE: the sentences Claude's code turns carry, from the same constants (S-OPEN-1). */
-const NO_PROJECT_TAIL = ` ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${APP_FOLDER_SENTENCE} ${CODEX_TEMP_SENTENCE}`; // a MAIN code turn (S-FREE-2: the temp sentence ends the coding part, not on Windows)
+// S-CURLWIN-1, S-LIBUPDATE-1: every code turn ends the coding part with the archive and library-update sentences (these tests run with codePlatform "darwin").
+const VENDOR = `${githubArchiveSentence("darwin")} ${libraryUpdateSentence("darwin")}`;
+const NO_PROJECT_TAIL = ` ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${APP_FOLDER_SENTENCE} ${CODEX_TEMP_SENTENCE} ${VENDOR}`; // a MAIN code turn (S-FREE-2: the temp sentence ends the coding part, not on Windows)
 import { removeTestDir } from "./testTeardown.mjs";
 import harness from "../vitest.config.ts";
 
@@ -2899,7 +2903,7 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVALFILE"), () => true);
     expect(askedOf(r)).toHaveLength(0);
-    expect(r.message.content).toBe("approval:decline\n\nCodex asked once to run a command outside the project folder, and the bridge said no to it."); // S-FREE-3 A5: a file ask names no command
+    expect(r.message.content).toBe("approval:decline\n\nCodex asked once to run a command outside the bridge's safe limits, and the bridge said no to it."); // S-FREE-3 A5: a file ask names no command
     expect(lines.filter((l) => l.includes("declined item/fileChange/requestApproval"))).toHaveLength(1);
   });
 
@@ -2908,7 +2912,7 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVAL2", "session"), () => true);
     expect(r.error).toBeUndefined();
-    expect(r.message.content.startsWith("approval:decline,decline\n\nCodex asked 2 times to run a command outside the project folder, and the bridge said no each time. The first was: /bin/bash -lc \"echo hi > notes0.txt\" (in ")).toBe(true);
+    expect(r.message.content.startsWith("approval:decline,decline\n\nCodex asked 2 times to run a command outside the bridge's safe limits, and the bridge said no each time. The first was: /bin/bash -lc \"echo hi > notes0.txt\" (in ")).toBe(true);
     expect(r.message.content).not.toContain("notes1.txt");
     expect(askedOf(r)).toHaveLength(0);
   });
@@ -2916,7 +2920,7 @@ describe("Codex code turns (step 3c)", () => {
   itNoWin("S-FREE-3 A5 b: one declined ask says once; no ask adds no line", async () => {
     await startBridge({ code: {} });
     const one = await approvingCodex(codeBody("ASKAPPROVAL", "session"), () => true);
-    expect(one.message.content).toMatch(/^approval:decline\n\nCodex asked once to run a command outside the project folder, and the bridge said no to it\. The first was: \/bin\/bash -lc /);
+    expect(one.message.content).toMatch(/^approval:decline\n\nCodex asked once to run a command outside the bridge's safe limits, and the bridge said no to it\. The first was: \/bin\/bash -lc /);
     const none = await approvingCodex(codeBody("hello", "session"), () => true);
     expect(none.message.content).not.toContain("Codex asked");
   });
@@ -2926,7 +2930,7 @@ describe("Codex code turns (step 3c)", () => {
     const t = BridgeAll.codexAskText({ command: `a\tb\n${long}`, cwd: "/w" });
     expect(t).toBe(`a\\tb\\n${"x".repeat(116)}... (in /w)`);
     expect(BridgeAll.codexAskText({ cwd: "/w" })).toBe("");
-    expect(BridgeAll.codexDeclineNote({ count: 3, first: "ls" })).toEqual(["Codex asked 3 times to run a command outside the project folder, and the bridge said no each time. The first was: ls"]);
+    expect(BridgeAll.codexDeclineNote({ count: 3, first: "ls" })).toEqual(["Codex asked 3 times to run a command outside the bridge's safe limits, and the bridge said no each time. The first was: ls"]);
     expect(BridgeAll.codexDeclineNote(undefined)).toEqual([]);
   });
 
@@ -3050,7 +3054,7 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
     const [mainRow, helperRow] = startRows();
-    expect(helperRow.params.developerInstructions).toBe(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${process.platform === "win32" ? "" : `\n\n${CODEX_TEMP_SENTENCE}`}`);
+    expect(helperRow.params.developerInstructions).toBe(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${process.platform === "win32" ? "" : `\n\n${CODEX_TEMP_SENTENCE}\n\n${VENDOR}`}`);
     expect("baseInstructions" in helperRow.params).toBe(false);
     expect("developerInstructions" in mainRow.params).toBe(false);
     expect(helperRow.params.config.sandbox_workspace_write).toEqual(CODEX_CODE_SANDBOX_CONFIG.sandbox_workspace_write);
@@ -3545,7 +3549,7 @@ describe("Codex code turns (step 3c)", () => {
     fs.mkdirSync(path.join(codeFolder, "proj"));
     await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", project: "proj", client: { preview: true }, prompt: "build me a website" });
     const text = startRows().at(-1).params.baseInstructions;
-    expect(text).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${PREVIEW_SENTENCE} ${CODEX_TEMP_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+    expect(text).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${PREVIEW_SENTENCE} ${CODEX_TEMP_SENTENCE} ${VENDOR} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     // The old unconditional order is gone from a main code turn.
     expect(text).not.toContain("Before you write or change code");
     expect(text).not.toContain(CODER_STANDARDS_SENTENCE);
@@ -3637,6 +3641,25 @@ describe("Codex code turns (step 3c)", () => {
       await bridge.close();
     }
   });
+  itNoWin("S-CURLWIN-1, S-LIBUPDATE-1: a Codex code turn and its coder helper on darwin, linux and win32 each hold that system's archive and library sentences once; a chat turn holds neither", async () => {
+    for (const platform of ["darwin", "linux", "win32"]) {
+      await startBridge({ code: { platform } });
+      const before = startRows().length;
+      const r = await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+      expect(r.error).toBeUndefined();
+      const [mainRow, helperRow] = startRows().slice(before);
+      for (const text of [mainRow.params.baseInstructions, helperRow.params.developerInstructions]) {
+        expect(countOf(text, githubArchiveSentence(platform)), platform).toBe(1);
+        expect(countOf(text, libraryUpdateSentence(platform)), platform).toBe(1);
+        expect(/curl\s+-/.test(text), platform).toBe(platform !== "win32"); // win32: no curl command anywhere
+        expect(text.includes('node -e "fetch('), platform).toBe(platform === "win32");
+      }
+      await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+      const chat = rpcs("thread/start").at(-1).params.baseInstructions;
+      expect(countOf(chat, githubArchiveSentence(platform)) + countOf(chat, libraryUpdateSentence(platform))).toBe(0);
+      await bridge.close();
+    }
+  }, 60000);
   itNoWin("S-WINNPM-1: the --diag-dump system text of a win32 Codex code turn equals what is sent (the sentence once)", async () => {
     const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
     try {
@@ -3818,7 +3841,7 @@ describe("Codex code turns (step 3c)", () => {
     const session = await approvingCodex({ ...CODER_BODY, prompt: coderCall("ASKAPPROVAL") }, () => true);
     expect(askedOf(session)).toHaveLength(0);
     expect(JSON.parse(session.message.content.split("\n\n")[0])).toEqual([{ text: "approval:decline", isError: false }]);
-    expect(session.message.content).toContain("Codex asked once to run a command outside the project folder"); // S-FREE-3 A5: the coder's ask counts on the turn
+    expect(session.message.content).toContain("Codex asked once to run a command outside the bridge's safe limits"); // S-FREE-3 A5: the coder's ask counts on the turn
     const [mainRow, helperRow] = startRows();
     for (const row of [mainRow, helperRow]) expect(row.params.config.sandbox_workspace_write).toEqual({ exclude_tmpdir_env_var: true, exclude_slash_tmp: true, network_access: true });
     expect(helperRow.params.config.mcp_servers.gilb.url).toContain("/mcp/");
