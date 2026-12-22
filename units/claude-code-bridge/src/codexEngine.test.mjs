@@ -55,9 +55,12 @@ import {
   CODER_STANDARDS_MAIN_SENTENCE,
   GIT_SENTENCE,
   APP_FOLDER_SENTENCE,
-  PREVIEW_SENTENCE,
+  previewSentence,
   WINDOWS_NPM_SENTENCE,
   CODEX_TEMP_SENTENCE,
+  CODEX_MAC_TEMP_BROWSER_SENTENCE,
+  githubArchiveSentence,
+  libraryUpdateSentence,
   HELPER_TOOL_NAME,
   MAX_HELPERS_AT_ONCE,
   helperAgents,
@@ -66,7 +69,9 @@ import {
 } from "../bridge/bridge.mjs";
 import * as BridgeAll from "../bridge/bridge.mjs";
 /** What a Codex code turn with no project chosen carries after CODEX_CODE_SENTENCE: the sentences Claude's code turns carry, from the same constants (S-OPEN-1). */
-const NO_PROJECT_TAIL = ` ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${APP_FOLDER_SENTENCE} ${CODEX_TEMP_SENTENCE}`; // a MAIN code turn (S-FREE-2: the temp sentence ends the coding part, not on Windows)
+// S-CURLWIN-1, S-LIBUPDATE-1: every code turn ends the coding part with the archive and library-update sentences (these tests run with codePlatform "darwin").
+const VENDOR = `${githubArchiveSentence("darwin")} ${libraryUpdateSentence("darwin")}`;
+const NO_PROJECT_TAIL = ` ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${APP_FOLDER_SENTENCE} ${CODEX_MAC_TEMP_BROWSER_SENTENCE} ${VENDOR}`; // a MAIN code turn (S-FREE-2: the temp sentence ends the coding part, not on Windows)
 import { removeTestDir } from "./testTeardown.mjs";
 import harness from "../vitest.config.ts";
 
@@ -925,7 +930,7 @@ describe("hello engines", () => {
     await startBridge();
     const unpaired = await (await fetch(`${base}/v1/hello`)).json();
     expect(unpaired).not.toHaveProperty("engines");
-    expect(unpaired.build).toBe("0.10.8");
+    expect(unpaired.build).toBe("0.10.9");
     const codex = await waitCodex();
     expect(codex).toMatchObject({
       id: "codex", name: "Codex", installed: true, version: "0.174.0", supported: true, account: "chatgpt", ready: true,
@@ -2899,7 +2904,7 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVALFILE"), () => true);
     expect(askedOf(r)).toHaveLength(0);
-    expect(r.message.content).toBe("approval:decline\n\nCodex asked once to run a command outside the project folder, and the bridge said no to it."); // S-FREE-3 A5: a file ask names no command
+    expect(r.message.content).toBe("approval:decline\n\nCodex asked once to run a command outside the bridge's safe limits, and the bridge said no to it."); // S-FREE-3 A5: a file ask names no command
     expect(lines.filter((l) => l.includes("declined item/fileChange/requestApproval"))).toHaveLength(1);
   });
 
@@ -2908,7 +2913,7 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     const r = await approvingCodex(codeBody("ASKAPPROVAL2", "session"), () => true);
     expect(r.error).toBeUndefined();
-    expect(r.message.content.startsWith("approval:decline,decline\n\nCodex asked 2 times to run a command outside the project folder, and the bridge said no each time. The first was: /bin/bash -lc \"echo hi > notes0.txt\" (in ")).toBe(true);
+    expect(r.message.content.startsWith("approval:decline,decline\n\nCodex asked 2 times to run a command outside the bridge's safe limits, and the bridge said no each time. The first was: /bin/bash -lc \"echo hi > notes0.txt\" (in ")).toBe(true);
     expect(r.message.content).not.toContain("notes1.txt");
     expect(askedOf(r)).toHaveLength(0);
   });
@@ -2916,7 +2921,7 @@ describe("Codex code turns (step 3c)", () => {
   itNoWin("S-FREE-3 A5 b: one declined ask says once; no ask adds no line", async () => {
     await startBridge({ code: {} });
     const one = await approvingCodex(codeBody("ASKAPPROVAL", "session"), () => true);
-    expect(one.message.content).toMatch(/^approval:decline\n\nCodex asked once to run a command outside the project folder, and the bridge said no to it\. The first was: \/bin\/bash -lc /);
+    expect(one.message.content).toMatch(/^approval:decline\n\nCodex asked once to run a command outside the bridge's safe limits, and the bridge said no to it\. The first was: \/bin\/bash -lc /);
     const none = await approvingCodex(codeBody("hello", "session"), () => true);
     expect(none.message.content).not.toContain("Codex asked");
   });
@@ -2926,7 +2931,7 @@ describe("Codex code turns (step 3c)", () => {
     const t = BridgeAll.codexAskText({ command: `a\tb\n${long}`, cwd: "/w" });
     expect(t).toBe(`a\\tb\\n${"x".repeat(116)}... (in /w)`);
     expect(BridgeAll.codexAskText({ cwd: "/w" })).toBe("");
-    expect(BridgeAll.codexDeclineNote({ count: 3, first: "ls" })).toEqual(["Codex asked 3 times to run a command outside the project folder, and the bridge said no each time. The first was: ls"]);
+    expect(BridgeAll.codexDeclineNote({ count: 3, first: "ls" })).toEqual(["Codex asked 3 times to run a command outside the bridge's safe limits, and the bridge said no each time. The first was: ls"]);
     expect(BridgeAll.codexDeclineNote(undefined)).toEqual([]);
   });
 
@@ -3050,7 +3055,7 @@ describe("Codex code turns (step 3c)", () => {
     await startBridge({ code: {} });
     await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
     const [mainRow, helperRow] = startRows();
-    expect(helperRow.params.developerInstructions).toBe(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${process.platform === "win32" ? "" : `\n\n${CODEX_TEMP_SENTENCE}`}`);
+    expect(helperRow.params.developerInstructions).toBe(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}\n\nYou may read and change files and run commands ONLY inside the chosen folder, and the gilb tools you were given are also available. Do not try to reach any other folder. You cannot start other agents: say plainly what you could not do.${process.platform === "win32" ? "" : `\n\n${CODEX_MAC_TEMP_BROWSER_SENTENCE}\n\n${VENDOR}`}`);
     expect("baseInstructions" in helperRow.params).toBe(false);
     expect("developerInstructions" in mainRow.params).toBe(false);
     expect(helperRow.params.config.sandbox_workspace_write).toEqual(CODEX_CODE_SANDBOX_CONFIG.sandbox_workspace_write);
@@ -3545,7 +3550,7 @@ describe("Codex code turns (step 3c)", () => {
     fs.mkdirSync(path.join(codeFolder, "proj"));
     await turn(secret, { engine: "codex", mode: "code", system: "You are the agent.", project: "proj", client: { preview: true }, prompt: "build me a website" });
     const text = startRows().at(-1).params.baseInstructions;
-    expect(text).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${PREVIEW_SENTENCE} ${CODEX_TEMP_SENTENCE} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
+    expect(text).toBe(`You are the agent.\n\n${CODEX_CODE_SENTENCE} ${GIT_SENTENCE} ${CODER_STANDARDS_MAIN_SENTENCE} ${previewOf("darwin", "proj")} ${CODEX_MAC_TEMP_BROWSER_SENTENCE} ${VENDOR} ${CODEX_MAIN_HANDOFF_SENTENCE}`);
     // The old unconditional order is gone from a main code turn.
     expect(text).not.toContain("Before you write or change code");
     expect(text).not.toContain(CODER_STANDARDS_SENTENCE);
@@ -3553,8 +3558,8 @@ describe("Codex code turns (step 3c)", () => {
     // Every mention of the coder sits behind a condition ("When your own agent's steps have reached...", "When the step you are on names another agent...").
     expect(text.split("hand the job to its coding agent").length - 1).toBe(1); // once, inside the conditional sentence
     expect(text).toContain("A request for a new website, app or other result is a new project, not a piece of work for the coder");
-    // PREVIEW_SENTENCE reads as a rule for after a change, not an order to build.
-    expect(PREVIEW_SENTENCE.startsWith("When you change the app")).toBe(true);
+    // The preview sentence reads as a rule for after a change, not an order to build.
+    expect(previewOf("darwin", "proj").startsWith("When you change the app")).toBe(true);
   });
   itNoWin("S-START-1: a Codex hand-off turn and the coder helper keep the coder sentence exactly as before; a Codex main chat turn holds no coder sentence", async () => {
     await startBridge({ code: {} });
@@ -3565,38 +3570,61 @@ describe("Codex code turns (step 3c)", () => {
     expect(`${HELPERS.coding.prompt}\n\n${CODER_STANDARDS_SENTENCE}`).toContain("Before you write or change code, load your platform's coding standards: hand the job to its coding agent (Agent.Coder)");
   });
   const countOf = (text, sentence) => text.split(sentence).length - 1;
+  /** The Open app sentence a Codex code turn gets for this platform and folder (the text itself is pinned in preview.test.mjs and below). */
+  const previewOf = (platform, project) => previewSentence(platform, project ? path.join(codeFolder, project) : codeFolder);
+  const PREVIEW_START = "When you change the app";
   const bootOf = (row) => rows().find((x) => x.event === "boot" && x.pid === row.pid);
   itNoWin("S-OPEN-1: a Codex code turn's thread body holds each shared sentence exactly once; PREVIEW_SENTENCE only with client.preview true", async () => {
     await startBridge({ code: {} });
     fs.mkdirSync(path.join(codeFolder, "proj"));
     await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
     let text = startRows().at(-1).params.baseInstructions;
-    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_MAIN_SENTENCE, PREVIEW_SENTENCE]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
+    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_MAIN_SENTENCE, previewOf("darwin", "proj")]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
     expect(countOf(text, APP_FOLDER_SENTENCE)).toBe(0); // a project is chosen
     expect(text).not.toContain("do not try another way around it"); // left out on purpose
     for (const client of [undefined, { preview: false }, { preview: "true" }, {}]) {
       await turn(secret, { engine: "codex", mode: "code", project: "proj", ...(client ? { client } : {}) });
       text = startRows().at(-1).params.baseInstructions;
-      expect(countOf(text, PREVIEW_SENTENCE)).toBe(0);
+      expect(countOf(text, PREVIEW_START)).toBe(0);
       expect(countOf(text, GIT_SENTENCE)).toBe(1);
     }
     await turn(secret, { engine: "codex", mode: "code", client: { preview: true } }); // no project
     text = startRows().at(-1).params.baseInstructions;
-    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_MAIN_SENTENCE, PREVIEW_SENTENCE, APP_FOLDER_SENTENCE]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
+    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_MAIN_SENTENCE, previewOf("darwin"), APP_FOLDER_SENTENCE]) expect(countOf(text, sentence), sentence.slice(0, 40)).toBe(1);
   });
   itNoWin("S-OPEN-1: a Codex chat turn holds none of the shared sentences, also with client.preview true", async () => {
     await startBridge({ code: {} });
     await turn(secret, { engine: "codex", client: { preview: true } });
     const text = startRows().at(-1).params.baseInstructions;
-    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_SENTENCE, CODER_STANDARDS_MAIN_SENTENCE, PREVIEW_SENTENCE, APP_FOLDER_SENTENCE]) expect(countOf(text, sentence)).toBe(0);
+    for (const sentence of [GIT_SENTENCE, CODER_STANDARDS_SENTENCE, CODER_STANDARDS_MAIN_SENTENCE, PREVIEW_START, "Open app button", APP_FOLDER_SENTENCE]) expect(countOf(text, sentence)).toBe(0);
   });
-  itNoWin("S-OPEN-1: a Codex code turn on win32 (where folder mode is files-only for Claude) still gets PREVIEW_SENTENCE: it can run commands", async () => {
+  itNoWin("S-OPEN-1: a Codex code turn on win32 (where folder mode is files-only for Claude) still gets the preview sentence, with npm.cmd: it can run commands", async () => {
     await startBridge({ code: { platform: "win32" } });
     fs.mkdirSync(path.join(codeFolder, "proj"));
     await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
     const text = startRows().at(-1).params.baseInstructions;
-    expect(countOf(text, PREVIEW_SENTENCE)).toBe(1);
+    expect(countOf(text, previewOf("win32", "proj"))).toBe(1);
+    expect(text).toContain(`\`npm.cmd --prefix "${path.join(codeFolder, "proj")}" run dev\``);
+    expect(text).not.toMatch(/`np[mx] /);
   });
+  itNoWin("S-RUNFIX-5: a Codex code turn's command names the folder by its full path, on each platform, in folder mode and full access, with and without a project", async () => {
+    for (const platform of ["darwin", "linux", "win32"])
+      for (const fullAccess of [false, true]) {
+        await startBridge({ code: { platform }, ...(fullAccess ? { opts: { fullAccess: true } } : {}) });
+        fs.mkdirSync(path.join(codeFolder, "my-proj"));
+        for (const project of ["my-proj", undefined]) {
+          await turn(secret, { engine: "codex", mode: "code", client: { preview: true }, ...(project ? { project } : {}) });
+          const text = startRows().at(-1).params.baseInstructions;
+          const folder = project ? path.join(codeFolder, project) : codeFolder;
+          const npm = platform === "win32" ? "npm.cmd" : "npm";
+          const label = `${platform} fullAccess=${fullAccess} ${project ?? "no project"}`;
+          expect(countOf(text, `give them this command to paste in a terminal: \`${npm} --prefix "${folder}" run dev\``), label).toBe(1);
+          expect(countOf(text, previewOf(platform, project)), label).toBe(1);
+          if (platform === "win32") expect(text, label).not.toMatch(/`np[mx] /);
+        }
+        await bridge.close();
+      }
+  }, 90000);
   const WIN_NPM = "On Windows write npm.cmd and npx.cmd, never npm or npx (for example `npm.cmd run build`): PowerShell can block the scripts behind the short names.";
   itNoWin("S-WINNPM-1: the Windows npm sentence is exactly as decided", () => {
     expect(WINDOWS_NPM_SENTENCE).toBe(WIN_NPM);
@@ -3607,11 +3635,11 @@ describe("Codex code turns (step 3c)", () => {
     await turn(secret, { engine: "codex", mode: "code", project: "proj", client: { preview: true } });
     let text = startRows().at(-1).params.baseInstructions;
     expect(countOf(text, WIN_NPM)).toBe(1);
-    expect(text.indexOf(WIN_NPM)).toBeGreaterThan(text.indexOf(PREVIEW_SENTENCE));
+    expect(text.indexOf(WIN_NPM)).toBeGreaterThan(text.indexOf(previewOf("win32", "proj")));
     await turn(secret, { engine: "codex", mode: "code", project: "proj" });
     text = startRows().at(-1).params.baseInstructions;
     expect(countOf(text, WIN_NPM)).toBe(1);
-    expect(countOf(text, PREVIEW_SENTENCE)).toBe(0);
+    expect(countOf(text, PREVIEW_START)).toBe(0);
   });
   itNoWin("S-WINNPM-1: a Codex code turn on darwin and linux, and a win32 Codex chat turn, do not hold it", async () => {
     for (const platform of ["darwin", "linux"]) {
@@ -3637,6 +3665,79 @@ describe("Codex code turns (step 3c)", () => {
       await bridge.close();
     }
   });
+  itNoWin("S-CURLWIN-1, S-LIBUPDATE-1: a Codex code turn and its coder helper on darwin, linux and win32 each hold that system's archive and library sentences once; a chat turn holds neither", async () => {
+    for (const platform of ["darwin", "linux", "win32"]) {
+      await startBridge({ code: { platform } });
+      const before = startRows().length;
+      const r = await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+      expect(r.error).toBeUndefined();
+      const [mainRow, helperRow] = startRows().slice(before);
+      for (const text of [mainRow.params.baseInstructions, helperRow.params.developerInstructions]) {
+        expect(countOf(text, githubArchiveSentence(platform)), platform).toBe(1);
+        expect(countOf(text, libraryUpdateSentence(platform)), platform).toBe(1);
+        expect(/curl\s+-/.test(text), platform).toBe(platform !== "win32"); // win32: no curl command anywhere
+        expect(text.includes('node -e "fetch('), platform).toBe(platform === "win32");
+      }
+      await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+      const chat = rpcs("thread/start").at(-1).params.baseInstructions;
+      expect(countOf(chat, githubArchiveSentence(platform)) + countOf(chat, libraryUpdateSentence(platform))).toBe(0);
+      await bridge.close();
+    }
+  }, 60000);
+  itNoWin("S-RUNFIX-5 F1: a Codex code turn and its coder helper get that system's download, library and npm sentences in full access too (the same sandbox); the dump is the text sent; Claude's text is as it was in both modes", async () => {
+    for (const platform of ["darwin", "linux", "win32"])
+      for (const fullAccess of [false, true]) {
+        const label = `${platform} fullAccess=${fullAccess}`;
+        const dumpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
+        try {
+          await startBridge({ code: { platform }, opts: { diag: true, diagDump: dumpDir, ...(fullAccess ? { fullAccess: true } : {}) } });
+          const folder = path.join(codeFolder, "proj");
+          fs.mkdirSync(folder);
+          const r = await turn(secret, { ...CODER_BODY, project: "proj", client: { preview: true }, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+          expect(r.error, label).toBeUndefined();
+          const [mainRow, helperRow] = startRows().slice(-2);
+          const sent = mainRow.params.baseInstructions;
+          for (const text of [sent, helperRow.params.developerInstructions]) {
+            expect(countOf(text, githubArchiveSentence(platform)), label).toBe(1);
+            expect(countOf(text, libraryUpdateSentence(platform)), label).toBe(1);
+            expect(countOf(text, WIN_NPM), label).toBe(platform === "win32" ? 1 : 0);
+          }
+          const dump = fs.readFileSync(path.join(dumpDir, fs.readdirSync(dumpDir).find((f) => fs.readFileSync(path.join(dumpDir, f), "utf8").includes("parent: -"))), "utf8");
+          expect(dump, label).toContain(`--- system ---\n${sent.split(folder).join("<project folder>")}\n`);
+          expect(dump, label).toContain(`sysLen: ${sent.length}\n`);
+          // Claude: folder mode holds the sentences as before (Windows folder mode is files-only: the npm sentence, no download one); full access holds none of them.
+          await turn(secret, { mode: "code", project: "proj", client: { preview: true }, prompt: "hello" });
+          const claude = fs.readFileSync(claudeLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((x) => x.event === "run").at(-1).argv.join("\n");
+          expect(claude, label).toContain("--append-system-prompt");
+          expect(countOf(claude, githubArchiveSentence(platform)), label).toBe(!fullAccess && platform !== "win32" ? 1 : 0);
+          expect(countOf(claude, libraryUpdateSentence(platform)), label).toBe(!fullAccess && platform !== "win32" ? 1 : 0);
+          expect(countOf(claude, WIN_NPM), label).toBe(!fullAccess && platform === "win32" ? 1 : 0);
+          await bridge.close();
+        } finally {
+          fs.rmSync(dumpDir, { recursive: true, force: true });
+        }
+      }
+  }, 120000);
+  itNoWin("S-FREE-6: a Codex code turn and its coder helper hold the browser words on darwin only; linux keeps the temp sentence as it was, win32 has neither; a chat turn holds nothing", async () => {
+    expect(CODEX_MAC_TEMP_BROWSER_SENTENCE.startsWith(`${CODEX_TEMP_SENTENCE.slice(0, -1)}; only when a page needs checking in a browser,`)).toBe(true);
+    for (const words of ['PLAYWRIGHT_BROWSERS_PATH="$PWD/node_modules/.cache/ms-playwright"', "`npx playwright install --only-shell chromium`", '["--single-process","--no-zygote"]', "page text, console errors and that it loads", "you cannot view pictures", "never ask to run it outside the sandbox"]) expect(CODEX_MAC_TEMP_BROWSER_SENTENCE).toContain(words);
+    for (const [platform, mac, temp] of [["darwin", 1, 1], ["linux", 0, 1], ["win32", 0, 0]]) {
+      await startBridge({ code: { platform } });
+      const before = startRows().length;
+      const r = await turn(secret, { ...CODER_BODY, prompt: coderCall("write-this"), tools: [spec("probe_a")] });
+      expect(r.error).toBeUndefined();
+      const [mainRow, helperRow] = startRows().slice(before);
+      for (const text of [mainRow.params.baseInstructions, helperRow.params.developerInstructions]) {
+        expect(countOf(text, CODEX_MAC_TEMP_BROWSER_SENTENCE), platform).toBe(mac);
+        expect(countOf(text, "--single-process"), platform).toBe(mac);
+        expect(countOf(text, "Put temporary files in $TMPDIR"), platform).toBe(temp);
+        expect(countOf(text, CODEX_TEMP_SENTENCE), platform).toBe(temp - mac);
+      }
+      await turn(secret, { engine: "codex", system: "You are the agent.", prompt: "hello" });
+      expect(countOf(rpcs("thread/start").at(-1).params.baseInstructions, "--single-process"), platform).toBe(0);
+      await bridge.close();
+    }
+  }, 60000);
   itNoWin("S-WINNPM-1: the --diag-dump system text of a win32 Codex code turn equals what is sent (the sentence once)", async () => {
     const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diagdump-"));
     try {
@@ -3646,7 +3747,13 @@ describe("Codex code turns (step 3c)", () => {
       const sent = startRows().at(-1).params.baseInstructions;
       const dump = fs.readFileSync(path.join(dir2, fs.readdirSync(dir2)[0]), "utf8");
       expect(countOf(dump, WIN_NPM)).toBe(1);
-      expect(dump).toContain(`--- system ---\n${sent}\n`);
+      // The dump is the text sent, except that the folder's full path is never written down.
+      const folder = path.join(codeFolder, "proj");
+      expect(sent).toContain(folder);
+      expect(dump).toContain(`--- system ---\n${sent.split(folder).join("<project folder>")}\n`);
+      expect(dump).not.toContain(codeFolder);
+      expect(dump).toContain(`sysLen: ${sent.length}\n`);
+      expect(lines.join("\n")).not.toContain(codeFolder);
     } finally {
       fs.rmSync(dir2, { recursive: true, force: true });
     }
@@ -3818,7 +3925,7 @@ describe("Codex code turns (step 3c)", () => {
     const session = await approvingCodex({ ...CODER_BODY, prompt: coderCall("ASKAPPROVAL") }, () => true);
     expect(askedOf(session)).toHaveLength(0);
     expect(JSON.parse(session.message.content.split("\n\n")[0])).toEqual([{ text: "approval:decline", isError: false }]);
-    expect(session.message.content).toContain("Codex asked once to run a command outside the project folder"); // S-FREE-3 A5: the coder's ask counts on the turn
+    expect(session.message.content).toContain("Codex asked once to run a command outside the bridge's safe limits"); // S-FREE-3 A5: the coder's ask counts on the turn
     const [mainRow, helperRow] = startRows();
     for (const row of [mainRow, helperRow]) expect(row.params.config.sandbox_workspace_write).toEqual({ exclude_tmpdir_env_var: true, exclude_slash_tmp: true, network_access: true });
     expect(helperRow.params.config.mcp_servers.gilb.url).toContain("/mcp/");

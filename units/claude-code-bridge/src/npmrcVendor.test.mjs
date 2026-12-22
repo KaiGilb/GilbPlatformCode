@@ -5,16 +5,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBridge, GITHUB_ARCHIVE_SENTENCE, PLAIN_COMMANDS_SENTENCE, NPMRC_SENTENCE, PROJECT_NPMRC_TEXT } from "../bridge/bridge.mjs";
+import { createBridge, GITHUB_ARCHIVE_SENTENCE, GITHUB_ARCHIVE_SENTENCE_WINDOWS, LIBRARY_UPDATE_SENTENCE, LIBRARY_UPDATE_SENTENCE_WINDOWS, githubArchiveSentence, libraryUpdateSentence, PLAIN_COMMANDS_SENTENCE, NPMRC_SENTENCE, PROJECT_NPMRC_TEXT } from "../bridge/bridge.mjs";
 import { removeTestDir } from "./testTeardown.mjs";
 import { readJsonLines } from "./testJsonLines.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "fake-claude.mjs");
 const APP = "http://localhost:5197";
-const TRIPLE = `${GITHUB_ARCHIVE_SENTENCE} ${PLAIN_COMMANDS_SENTENCE} ${NPMRC_SENTENCE}`;
-const PAIR = `${GITHUB_ARCHIVE_SENTENCE} ${NPMRC_SENTENCE}`;
-const SENTENCES = [GITHUB_ARCHIVE_SENTENCE, PLAIN_COMMANDS_SENTENCE, NPMRC_SENTENCE];
+const TRIPLE = `${GITHUB_ARCHIVE_SENTENCE} ${LIBRARY_UPDATE_SENTENCE} ${PLAIN_COMMANDS_SENTENCE} ${NPMRC_SENTENCE}`;
+const PAIR = `${GITHUB_ARCHIVE_SENTENCE} ${LIBRARY_UPDATE_SENTENCE} ${NPMRC_SENTENCE}`;
+const SENTENCES = [GITHUB_ARCHIVE_SENTENCE, LIBRARY_UPDATE_SENTENCE, PLAIN_COMMANDS_SENTENCE, NPMRC_SENTENCE];
 
 let dir, bridge, base, logFile, secret;
 async function start(access, extra = {}) {
@@ -210,5 +210,52 @@ describe("folder-mode vendor, plain commands and .npmrc sentences", () => {
     expect(NPMRC_SENTENCE).toContain("with the Read tool, never with cat or another shell command");
     expect(NPMRC_SENTENCE).toContain("or the Read tool refuses the file");
     expect(NPMRC_SENTENCE).toContain("tell the person to add the line");
+  });
+});
+
+// S-CURLWIN-1 and S-LIBUPDATE-1 (2026-12-21).
+// The exact text a Mac or Linux person has had since 0.3.x: it must not change.
+const ARCHIVE_UNIX_SNAPSHOT = "To use code from a public GitHub repository, download the archive of a pinned commit and unpack only the folder you need straight into this folder, in one command, for example: mkdir -p vendor && curl -sSfL https://codeload.github.com/<owner>/<repo>/tar.gz/<commit> | tar -xz -C vendor --strip-components=2 <repo>-<commit>/units/<name> (this gives vendor/<name> for a folder at units/<name>, as in the platform's code library; for a folder at another depth, set --strip-components to the number of path parts before its name). git clone, pull and push do not work in this folder.";
+describe("S-CURLWIN-1: downloads on Windows use Node and tar.exe, Mac and Linux keep curl", () => {
+  it("darwin and linux get the unchanged curl sentence; win32 gets the Node one", () => {
+    expect(GITHUB_ARCHIVE_SENTENCE).toBe(ARCHIVE_UNIX_SNAPSHOT);
+    expect(githubArchiveSentence("darwin")).toBe(ARCHIVE_UNIX_SNAPSHOT);
+    expect(githubArchiveSentence("linux")).toBe(ARCHIVE_UNIX_SNAPSHOT);
+    expect(githubArchiveSentence("win32")).toBe(GITHUB_ARCHIVE_SENTENCE_WINDOWS);
+  });
+  it("the win32 sentence has no curl command, the Node line, and Windows' own tar with real bsdtar flags", () => {
+    const w = GITHUB_ARCHIVE_SENTENCE_WINDOWS;
+    expect(w).not.toMatch(/curl\s+-/); // no curl command line
+    expect(w).not.toContain("| tar");
+    expect(w).toContain("curl.exe do not work in this sandbox");
+    expect(w).toContain("node -e \"fetch('https://codeload.github.com/<owner>/<repo>/tar.gz/<commit>')");
+    expect(w).toContain("writeFileSync('vendor.tgz',Buffer.from(b))");
+    expect(w).toContain("tar.exe -xzf vendor.tgz -C vendor --strip-components=2 <repo>-<commit>/units/<name>");
+  });
+  it("the vendor sentences of a folder-mode Claude turn follow the computer: no curl command on win32, the same text on darwin", async () => {
+    await start("folder");
+    expect((await post("/v1/turn", { system: "SYS", prompt: "hi", mode: "code" })).status).toBe(200);
+    const s = sys(runs()[0].argv);
+    expect(s).toContain(ARCHIVE_UNIX_SNAPSHOT);
+    expect(s).toContain("curl -sSfL");
+    expect(s).toContain(LIBRARY_UNIX_SNAPSHOT);
+  });
+});
+// S-LIBUPDATE-1: the whole sentences, as sent. Mac and Linux read main with curl; Windows with Node (curl.exe does not work in that sandbox).
+const LIBRARY_HEAD = "An existing git clone in this folder (a copy of a library made earlier) cannot be pulled or changed in a code turn, and asking to run a download outside the sandbox is refused. To use newer code from a public repository, download the archive of the pinned commit (as described above) into a NEW folder next to the clone, named with the short commit (for example vendor/<name>-<short-commit>), and point the app's file: paths there. Read the commit of main with: ";
+const LIBRARY_UNIX_SNAPSHOT = `${LIBRARY_HEAD}curl -sfL https://codeload.github.com/<owner>/<repo>/tar.gz/refs/heads/main | gzip -dc | git get-tar-commit-id (it prints the commit id and writes nothing).`;
+const LIBRARY_WINDOWS_SNAPSHOT = `${LIBRARY_HEAD}node -e "fetch('https://codeload.github.com/<owner>/<repo>/tar.gz/refs/heads/main').then(r=>{if(!r.ok)throw new Error(r.status);return r.arrayBuffer()}).then(b=>console.log(/comment=([0-9a-f]{40})/.exec(require('zlib').gunzipSync(Buffer.from(b)).toString('latin1',0,1024))[1]))" (it prints the commit id and writes nothing).`;
+describe("S-LIBUPDATE-1: an existing clone is not pulled, a newer library comes as a pinned archive in a new folder", () => {
+  it("darwin and linux read main with curl from codeload, win32 with Node; neither names github.com or ls-remote", () => {
+    expect(libraryUpdateSentence("darwin")).toBe(LIBRARY_UNIX_SNAPSHOT);
+    expect(libraryUpdateSentence("linux")).toBe(LIBRARY_UNIX_SNAPSHOT);
+    expect(libraryUpdateSentence("win32")).toBe(LIBRARY_WINDOWS_SNAPSHOT);
+    expect(LIBRARY_UPDATE_SENTENCE_WINDOWS).not.toMatch(/curl/);
+    for (const s of [LIBRARY_UNIX_SNAPSHOT, LIBRARY_WINDOWS_SNAPSHOT]) expect(s).not.toMatch(/ls-remote|\/\/github\.com/);
+  });
+  it("the sentence says an existing clone is left and a new folder is taken", () => {
+    expect(LIBRARY_UPDATE_SENTENCE).toContain("cannot be pulled or changed in a code turn");
+    expect(LIBRARY_UPDATE_SENTENCE).toContain("NEW folder next to the clone, named with the short commit");
+    expect(LIBRARY_UPDATE_SENTENCE).toContain("point the app's file: paths there");
   });
 });

@@ -708,6 +708,16 @@ async function onRequest(id, method, params) {
       writeBigLine();
       return;
     }
+    // S-PROBE-1: FAKE_CODEX_SLOW_INIT_COUNTER=<file> counts the initialize calls of the app-servers the test started (a bridge self-test child is not counted); from the FAKE_CODEX_SLOW_INIT_FROM-th one (default 2)
+    // initialize answers only after FAKE_CODEX_SLOW_INIT_MS (default 30000), so the bridge's probe runs out of its 12 s limit. A test switch.
+    if (process.env.FAKE_CODEX_SLOW_INIT_COUNTER && !SELFTEST) {
+      const file = process.env.FAKE_CODEX_SLOW_INIT_COUNTER;
+      let n = 0;
+      try { n = Number(fs.readFileSync(file, "utf8")) || 0; } catch { /* the first call */ }
+      n += 1;
+      fs.writeFileSync(file, String(n));
+      if (n >= Number(process.env.FAKE_CODEX_SLOW_INIT_FROM || 2)) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_CODEX_SLOW_INIT_MS || 30000)));
+    }
     // Guess: a userAgent with no x.y.z. The measured userAgent carried the CLI version.
     // FAKE_CODEX_USER_AGENT is the whole string, including an empty one, so a test can send a shape the wrapper would hide.
     const version = process.env.FAKE_CODEX_NO_VERSION === "1" ? "" : (process.env.FAKE_CODEX_VERSION || "0.174.0");
@@ -721,6 +731,10 @@ async function onRequest(id, method, params) {
     // FAKE_CODEX_HANG_ACCOUNT: never answers, so a probe child is still running when the bridge closes (a test switch).
     if (process.env.FAKE_CODEX_HANG_ACCOUNT === "1") return;
     await phoneHome();
+    // S-PROBE-1: FAKE_CODEX_ACCOUNT=error answers account/read with a JSON-RPC error (an answer of Codex's, not a slow one). A test switch.
+    // S-SIGNIN-1: FAKE_CODEX_ACCOUNT_DELAY_MS answers account/read that late. A test switch.
+    if (process.env.FAKE_CODEX_ACCOUNT_DELAY_MS) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_CODEX_ACCOUNT_DELAY_MS)));
+    if (process.env.FAKE_CODEX_ACCOUNT === "error") { respondError(id, -32000, "sign in again"); return; }
     respond(id, accountResult());
     return;
   }
