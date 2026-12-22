@@ -29,20 +29,31 @@
   box-shadow: none;
 }
 
-/* Dark section: hairlines and highlight for a dark ground. */
+/* Dark mount, for a dark band in a light page and for a dark page: it is dark in both, and its own text is light. */
 .gw-bezel-dark {
   background:
     linear-gradient(color-mix(in srgb, var(--gw-bezel-tint) 10%, transparent), color-mix(in srgb, var(--gw-bezel-tint) 10%, transparent)),
-    color-mix(in srgb, var(--site-block-fg, #1a1a1a) 86%, var(--site-block-device-lift, white));
-  border-color: color-mix(in srgb, var(--site-block-bg, #ffffff) 16%, transparent);
+    var(--site-block-bezel-shell-dark, #3a3a3a);
+  border-color: var(--site-block-bezel-line-dark, rgb(255 255 255 / 0.16));
 }
-
-/* Dark window: deeper face, quieter highlight. */
 .gw-bezel-dark .gw-bezel-core {
-  background-color: color-mix(in srgb, var(--site-block-fg, #1a1a1a) 92%, var(--site-block-device-lift, white));
+  background-color: var(--site-block-bezel-core-dark, #2c2c2c);
+  color: var(--site-block-bezel-text-dark, #ffffff);
   box-shadow:
     inset 0 1px 0 var(--site-block-bezel-highlight-dark, rgb(255 255 255 / 0.14)),
-    inset 0 0 0 1px color-mix(in srgb, var(--site-block-bg, #ffffff) 10%, transparent);
+    inset 0 0 0 1px var(--site-block-bezel-edge-dark, rgb(255 255 255 / 0.1));
+}
+/* Where the browser can, the two faces take the hue of the text colour, held dark: in a dark theme that
+   colour is light, and unheld it would give a light mount. */
+@supports (color: oklch(from red l c h)) {
+  .gw-bezel-dark {
+    background:
+      linear-gradient(color-mix(in srgb, var(--gw-bezel-tint) 10%, transparent), color-mix(in srgb, var(--gw-bezel-tint) 10%, transparent)),
+      oklch(from color-mix(in srgb, var(--site-block-fg, #1a1a1a) 86%, var(--site-block-device-lift, white)) min(l, 0.36) c h);
+  }
+  .gw-bezel-dark .gw-bezel-core {
+    background-color: oklch(from color-mix(in srgb, var(--site-block-fg, #1a1a1a) 92%, var(--site-block-device-lift, white)) min(l, 0.3) c h);
+  }
 }
 
 @media print {

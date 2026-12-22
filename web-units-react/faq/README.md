@@ -33,10 +33,12 @@ Your build must handle a CSS import from a package (Vite does). The package hold
 | `heading?, headingLevel?` | `2` (default) or `3`; group headings are one lower |
 | `openFirst?` | the first question is open |
 | `align?` | heading alignment, `start` (default) or `center` |
-| `icon?` | `plus-cross` (default) or `plus-minus` |
+| `icon?` | `plus-cross` (default) or `plus-minus`: what the plus turns into when open |
 | `scrollMarginTop?` | a CSS length, so a question reached by Tab stops clear of a fixed header |
 
 All text you pass is drawn as text.
+
+The sign is two bars, 20 px wide, in both looks. The Vue unit draws its default sign as a small text `+`; this one is larger on purpose.
 
 `faqPageData(itemsOrGroups)` returns the FAQPage structured data (schema.org) for your page's head. The part draws none. Write it with `JSON.stringify(data).replace(/</g, "\\u003c")` inside a `script type="application/ld+json"`, so a `<` in an answer cannot end the tag.
 

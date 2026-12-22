@@ -11,7 +11,7 @@ export interface FaqProps {
   items?: FaqItem[];
   /** Questions under headings of their own, drawn after `items`. */
   groups?: FaqGroup[];
-  /** "plus-minus" draws two bars that turn from + to minus when open, instead of the + that turns to a cross. */
+  /** The sign, two bars: "plus-cross" turns from a plus to a cross when open, "plus-minus" to a minus. */
   icon?: "plus-cross" | "plus-minus";
   /** A CSS length put on each summary, so a question reached by Tab stops clear of a fixed header. */
   scrollMarginTop?: string;
@@ -32,11 +32,7 @@ export function Faq({ heading, items = [], groups = [], icon = "plus-cross", scr
         <details key={i} className="gw-faq-item" open={(openFirst && first && i === 0) || undefined}>
           <summary className="gw-faq-q" style={scrollMarginTop ? { scrollMarginTop } : undefined}>
             {item.q}
-            {icon === "plus-minus" ? (
-              <span className="gw-faq-sign gw-faq-bars" aria-hidden="true" />
-            ) : (
-              <span className="gw-faq-sign" aria-hidden="true">+</span>
-            )}
+            <span className={icon === "plus-minus" ? "gw-faq-sign gw-faq-bars gw-faq-minus" : "gw-faq-sign gw-faq-bars"} aria-hidden="true" />
           </summary>
           <p className="gw-faq-a">{item.a}</p>
         </details>

@@ -25,6 +25,17 @@ describe("DoubleBezel", () => {
   test("onDark adds the dark class", () => {
     expect(draw(<DoubleBezel onDark />).className).toBe("gw-bezel gw-bezel-dark");
   });
+  test("the dark mount is dark whatever the theme's text colour, and its own text reads on it", () => {
+    const css = readFileSync("src/double-bezel.css", "utf8");
+    // A grey of lightness L has the relative luminance L cubed; white text on it.
+    const onWhite = (luminance: number) => 1.05 / (luminance + 0.05);
+    const held = [...css.matchAll(/min\(l, ([0-9.]+)\) c h\)/g)].map((m) => Number(m[1]));
+    expect(held).toHaveLength(2);
+    for (const l of held) expect(onWhite(l ** 3)).toBeGreaterThanOrEqual(4.5);
+    const fallback = /--site-block-bezel-core-dark, #([0-9a-f]{2})/.exec(css)![1]!;
+    expect(onWhite((parseInt(fallback, 16) / 255) ** 2.2)).toBeGreaterThanOrEqual(4.5);
+    expect(css).toContain("color: var(--site-block-bezel-text-dark, #ffffff);");
+  });
   test("a device-frame browser window inside drops its border, corner and shadow", () => {
     const css = readFileSync("src/double-bezel.css", "utf8").replace(/\s+/g, " ");
     expect(css).toContain(".gw-bezel-core .gw-device-browser { border: 0; border-radius: 0; box-shadow: none; }");

@@ -29,15 +29,15 @@
   transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
 }
 .gw-faq-item[open] .gw-faq-sign { transform: rotate(45deg); }
-/* The plus-minus option: two bars; the vertical one lies flat when open. It does not use the turn above. */
+/* The sign is two bars of one size. It turns to a cross, or with plus-minus the upright bar lies flat. */
 .gw-faq-bars { position: relative; flex: none; width: 1.25rem; height: 1.25rem; }
-.gw-faq-item[open] .gw-faq-bars { transform: none; }
+.gw-faq-item[open] .gw-faq-minus { transform: none; }
 .gw-faq-bars::before, .gw-faq-bars::after {
   content: ""; position: absolute; top: 50%; left: 0; width: 100%; height: 2px; margin-top: -1px;
   border-radius: 1px; background: currentColor;
 }
 .gw-faq-bars::after { transform: rotate(90deg); transition: transform var(--site-block-motion, 150ms) ease; }
-.gw-faq-item[open] .gw-faq-bars::after { transform: rotate(0deg); }
+.gw-faq-item[open] .gw-faq-minus::after { transform: rotate(0deg); }
 .gw-faq-a { margin: 0.75rem 0 0; color: var(--site-block-muted, #4b5563); }
 @media (prefers-reduced-motion: reduce) { .gw-faq-sign, .gw-faq-bars::after { transition: none; } }
 
@@ -46,6 +46,7 @@
   .gw-faq.gw-faq * { color: var(--site-block-print-fg, #1a1a1a); }
   .gw-faq-heading, .gw-faq-group-heading { break-after: avoid; }
   .gw-faq-item { break-inside: avoid; }
+  .gw-faq-bars::before, .gw-faq-bars::after { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
   /* A closed question prints its answer too, where the browser lets a style open it. */
   .gw-faq-item::details-content { content-visibility: visible; block-size: auto; }
 }

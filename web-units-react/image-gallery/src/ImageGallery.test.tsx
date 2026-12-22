@@ -39,3 +39,28 @@ describe("ImageGallery", () => {
 test("headingLevel", () => {
   expect(draw(<ImageGallery heading="Work" headingLevel={3} images={images} />).querySelector("h3")!.textContent).toBe("Work");
 });
+
+describe("masonry columns", () => {
+  const shapes = [[3, 2], [3, 4], [1, 1], [2, 3], [16, 9]] as const;
+  const mixed = (n: number) => Array.from({ length: n }, (_, i) => ({ src: "/a.jpg", alt: `${i}`, width: shapes[i % 5]![0], height: shapes[i % 5]![1] }));
+  test("every column gets at least one picture, in order, for 1 to 13 pictures of mixed shapes", () => {
+    for (let n = 1; n <= 13; n++) {
+      const items = [...draw(<ImageGallery images={mixed(n)} layout="masonry" />).querySelectorAll("figure")];
+      for (const k of [2, 3, 4]) {
+        const starts = items.flatMap((f, i) => (f.classList.contains(`gw-gallery-start-${k}`) ? [i] : []));
+        expect(starts, `${n} pictures, ${k} columns`).toHaveLength(Math.min(k, n) - 1);
+        expect(starts).not.toContain(0);
+      }
+      expect(items.map((f) => f.querySelector("img")!.alt)).toEqual(mixed(n).map((i) => i.alt));
+    }
+  });
+  test("never more columns than pictures", () => {
+    const only = (n: number) => draw(<ImageGallery images={mixed(n)} layout="masonry" />).querySelector("figure")!.parentElement!.className;
+    expect([1, 2, 3, 4].map(only)).toEqual(["gw-gallery-grid gw-gallery-only-1", "gw-gallery-grid gw-gallery-only-2", "gw-gallery-grid gw-gallery-only-3", "gw-gallery-grid"]);
+  });
+  test("the sizes decide the runs: a tall picture stands alone", () => {
+    const images = [{ src: "/a", alt: "tall", width: 1, height: 3 }, { src: "/b", alt: "b" }, { src: "/c", alt: "c" }, { src: "/d", alt: "d" }];
+    const items = draw(<ImageGallery images={images} layout="masonry" />).querySelectorAll("figure");
+    expect(items[1]!.classList.contains("gw-gallery-start-2")).toBe(true);
+  });
+});

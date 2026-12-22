@@ -34,7 +34,7 @@ Your build must handle a CSS import from a package (Vite does). The package hold
 
 All text you pass is drawn as text.
 
-`masonry` fills the first column from the top, then the next. Screen readers and the Tab key follow your order, which is down each column, not across. Give `width` and `height` so nothing jumps while pictures load. `featured` looks best with 5 pictures (or 5 plus a multiple of 4) on a wide screen; other numbers leave the last row part filled. With only a few pictures, `masonry` may leave its last column empty.
+`masonry` gives each column the next run of your pictures, from the top, so screen readers and the Tab key follow your order, down each column and not across. There are never more columns than pictures, and no column is left empty: 2 on a phone, 3 from 768 px, 4 from 1024 px. Give `width` and `height` so the runs are chosen by height and nothing jumps while pictures load. It relies on forced column breaks (`break-before: column`). `featured` looks best with 5 pictures (or 5 plus a multiple of 4) on a wide screen; other numbers leave the last row part filled.
 
 ## Theme
 

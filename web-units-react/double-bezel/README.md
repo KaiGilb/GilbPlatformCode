@@ -31,9 +31,11 @@ Your build must handle a CSS import from a package (Vite does). The package hold
 | `children?` | what is mounted |
 | `tint?` | a CSS colour over the outer shell |
 | `tintAlpha?` | 0 to 1, default 0.16 |
-| `onDark?` | for a dark section |
+| `onDark?` | a dark mount, for a dark band in a light page and for a dark page |
 
 All text you pass is drawn as text.
+
+With `onDark` the mount is dark in light and dark themes, and text you put straight in it is light. Content that sets its own colours keeps them. In a current browser the two faces take the hue of the text colour, held dark; an older one uses the fallback greys. The Vue unit gives a light mount in a dark theme.
 
 ## Theme
 
@@ -46,7 +48,12 @@ The part reads these variables; without them it uses the fallback.
 | `--site-block-fg` | `#1a1a1a` |
 | `--site-block-shadow-lg` | `0 16px 40px -8px rgb(0 0 0 / 0.12)` |
 | `--site-block-bezel-highlight` | `rgb(255 255 255 / 0.55)` |
+| `--site-block-bezel-shell-dark` | `#3a3a3a` |
+| `--site-block-bezel-line-dark` | `rgb(255 255 255 / 0.16)` |
+| `--site-block-bezel-core-dark` | `#2c2c2c` |
+| `--site-block-bezel-text-dark` | `#ffffff` |
 | `--site-block-bezel-highlight-dark` | `rgb(255 255 255 / 0.14)` |
+| `--site-block-bezel-edge-dark` | `rgb(255 255 255 / 0.1)` |
 | `--site-block-print-fg` | `#1a1a1a` |
 
 ## Source

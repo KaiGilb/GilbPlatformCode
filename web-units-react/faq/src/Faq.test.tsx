@@ -17,17 +17,15 @@ describe("Faq", () => {
     expect([...el.querySelectorAll("summary")].map((s) => s.firstChild!.textContent)).toEqual(["Cost?", "Time?"]);
     expect([...el.querySelectorAll("p")].map((p) => p.textContent)).toEqual(["Little.", "A week."]);
   });
-  test("the + sign is hidden from screen readers; no summary has a style", () => {
-    for (const s of draw(<Faq items={items} />).querySelectorAll("summary")) {
-      expect(s.querySelector("span")!.getAttribute("aria-hidden")).toBe("true");
-      expect(s.querySelector("span")!.textContent).toBe("+");
-      expect(s.hasAttribute("style")).toBe(false);
+  test("the sign is two bars with no text, hidden from screen readers; no summary has a style", () => {
+    for (const icon of [undefined, "plus-minus"] as const) {
+      for (const summary of draw(<Faq items={items} icon={icon} />).querySelectorAll("summary")) {
+        const sign = summary.querySelector("span")!;
+        expect([sign.getAttribute("aria-hidden"), sign.textContent, sign.classList.contains("gw-faq-bars")]).toEqual(["true", "", true]);
+        expect(sign.classList.contains("gw-faq-minus")).toBe(icon === "plus-minus");
+        expect(summary.hasAttribute("style")).toBe(false);
+      }
     }
-  });
-  test("icon=plus-minus draws two bars with no text", () => {
-    const s = draw(<Faq items={items} icon="plus-minus" />).querySelector("summary")!;
-    expect(s.querySelector(".gw-faq-bars")!.getAttribute("aria-hidden")).toBe("true");
-    expect(s.textContent).toBe("Cost?");
   });
   test("scrollMarginTop is put on every summary", () => {
     const all = [...draw(<Faq items={items} scrollMarginTop="80px" />).querySelectorAll("summary")];
@@ -55,9 +53,11 @@ describe("Faq", () => {
     expect(data.mainEntity.map((q) => [q.name, q.acceptedAnswer.text])).toEqual([["Cost?", "Little."], ["Time?", "A week."]]);
     expect(draw(<Faq items={items} />).querySelector("script")).toBeNull();
   });
-  test("the bars turn flat when open and stop under reduced motion", () => {
+  test("open: a cross by default, a minus with plus-minus; no motion when reduced", () => {
     const css = readFileSync("src/faq.css", "utf8");
-    expect(css).toContain(".gw-faq-item[open] .gw-faq-bars::after { transform: rotate(0deg); }");
+    expect(css).toContain(".gw-faq-item[open] .gw-faq-sign { transform: rotate(45deg); }");
+    expect(css).toContain(".gw-faq-item[open] .gw-faq-minus { transform: none; }");
+    expect(css).toContain(".gw-faq-item[open] .gw-faq-minus::after { transform: rotate(0deg); }");
     expect(css).toContain("@media (prefers-reduced-motion: reduce) { .gw-faq-sign, .gw-faq-bars::after { transition: none; } }");
   });
 });
