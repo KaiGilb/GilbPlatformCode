@@ -1134,7 +1134,7 @@ describe("preview: a project that pins no port gets a steady one (S-OPEN-3)", ()
     await start();
     mkApp("busy", 0, { config: null });
     const first = previewAutoStart(path.join(ws, "busy"));
-    extra.push(await listenOn("127.0.0.1", first));
+    await holdPort(first); // on Linux an outgoing connection may hold it already: busy either way
     const r = await open("busy");
     expect(r.status).toBe(200);
     expect(portOf(r)).not.toBe(first);
