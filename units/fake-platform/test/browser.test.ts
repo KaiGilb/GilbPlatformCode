@@ -1,7 +1,7 @@
 // installFakePlatform: the browser dev-mode installer (what an app's main.fake.tsx did by hand).
 import { SESSION_DB_NAME } from "@kaigilb/gilbplatformcode-signin/session";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SIGNIN_SESSION_DB, createFakePlatform, installFakePlatform } from "../src";
+import { SIGNIN_SESSION_DB, createFakePlatform, fakeSignInStore, installFakePlatform } from "../src";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -14,6 +14,17 @@ function target() {
 describe("installFakePlatform", () => {
   it("the default database is the signin unit's session database", () => {
     expect(SIGNIN_SESSION_DB).toBe(SESSION_DB_NAME);
+  });
+  it("fake mode keeps its sign-in under a name of its own: never the live database, and it names the mode and the fake's host", () => {
+    expect(fakeSignInStore("https://fake.test")).toBe("gilb-signin-session~fake~fake.test");
+    expect(fakeSignInStore("https://fake.test")).not.toBe(SESSION_DB_NAME);
+    expect(fakeSignInStore("http://localhost:5300")).toBe("gilb-signin-session~fake~localhost:5300");
+  });
+  it("resetDatabases names what is wiped, so fake mode can leave the live database alone", () => {
+    const fake = createFakePlatform({ origin: "https://fake.test" });
+    const { t, deleted } = target();
+    installFakePlatform(fake, { target: t, resetDatabases: [fakeSignInStore(fake.origin)] });
+    expect(deleted).toEqual(["gilb-signin-session~fake~fake.test"]);
   });
   it("sends the fake's host and its subdomains to the fake, everything else to the real fetch", async () => {
     const fake = createFakePlatform({ origin: "https://fake.test" });

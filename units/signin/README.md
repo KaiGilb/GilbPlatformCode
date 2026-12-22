@@ -358,6 +358,15 @@ The code step also renders `Change email` (`data-testid="sign-in-change-email"`,
 - Do not treat a native bridge that sends no `Origin` header as proof that the platform admits your app. Admission is measured from a browser origin.
 - Do not call a platform host through a proxy that rewrites the host. The server compares `htu` with the host it received.
 
+## Changes in 0.2.15
+
+Patch release, additive only. A sign-in restored from the store that a test left in the browser is now removed by `createLiveStart` / `useLiveStart`, which goes to the `"signin"` stage with `signOutNotice` set to the new `SAVED_SIGN_IN_FROM_TEST`: "Your saved sign-in was from a test and was removed. Sign in again." It used to stop on the error stage, and the person had to know to press Sign out.
+
+- All of these must hold: the answer's status is 401; the sentence is `Untrusted token issuer: <address> ...`; the address's host is `test` or ends in `.test` (reserved names); and the sign-in was restored from the store, not made in this page. Anything else shows the error screen and keeps the sign-in.
+- Two tabs: only the refused sign-in is removed. When another tab has stored a different one since, it stays and the start-up runs once more with it.
+- New: `isTestIssuerRefusal(err)`, `SAVED_SIGN_IN_FROM_TEST`, `SessionCredential.discardRestored()` and the optional `LiveStartCredential.discardRestored`. A credential of your own without it is cleared with `invalidate(true)`.
+- Where live sign-ins are kept did not change: people signed in today stay signed in.
+
 ## Changes in 0.2.14
 
 Patch release: the card's style sheet only. No call, export, prop or wire field changed.

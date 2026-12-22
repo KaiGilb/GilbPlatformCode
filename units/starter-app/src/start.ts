@@ -2,7 +2,7 @@
 // (`configureLiveApp`), and the style (`loadStyle`), both before the first render.
 import { configureLiveApp } from "@kaigilb/gilbplatformcode-lws-session-bridge";
 import type { AppVaultConfig, SignInApp } from "@kaigilb/gilbplatformcode-signin";
-import type { SessionCredential, SessionCredentialOptions } from "@kaigilb/gilbplatformcode-signin/session";
+import { indexedDbSessionStore, type SessionCredential, type SessionCredentialOptions } from "@kaigilb/gilbplatformcode-signin/session";
 import { loadStyle, makeVaultFetchRemote, type LoadStyleResult } from "@kaigilb/gilbplatformcode-style-runtime";
 import { settingsProblems, type StarterSettings } from "./settings";
 
@@ -54,7 +54,10 @@ export function startStarter(settings: StarterSettings, opts: StartStarterOption
     idOrigin,
     systemVaultHosts: [...(settings.systemVaultHosts ?? [])],
     ...(settings.localRigHosts ? { localRigHosts: [...settings.localRigHosts] } : {}),
-    ...(opts.credentialOptions ? { credentialOptions: opts.credentialOptions } : {}),
+    // Only a page that names its own store (fake mode) gets one; every other page keeps the credential's default (the live store).
+    ...(opts.credentialOptions || settings.signInStore
+      ? { credentialOptions: { ...(settings.signInStore ? { store: indexedDbSessionStore(settings.signInStore) } : {}), ...opts.credentialOptions } }
+      : {}),
   });
   const style = loadStyle({
     cacheKey: styleCacheKey(settings.appId),

@@ -22,6 +22,11 @@ export interface StarterSettings {
   styleSheetUrl?: string;
   /** The app's own style file, used when no saved style can be read. Default: `/style.tokens.json`. */
   styleFallbackUrl?: string;
+  /**
+   * The name of the browser database that keeps this page's sign-in. Leave out: the live one, which people signed in today
+   * already use. Fake mode (`vite --mode fake`) sets its own, so a test sign-in is never found by a live build.
+   */
+  signInStore?: string;
 }
 
 const APP_ID = /^[a-z][a-z0-9-]*$/;
@@ -67,5 +72,6 @@ export function settingsProblems(s: StarterSettings): string[] {
     if (sheet === null || !isHttp(sheet)) p.push("styleSheetUrl must be the http or https address of the saved style sheet, or be left out.");
   }
   if (s.styleFallbackUrl !== undefined && !s.styleFallbackUrl.trim()) p.push("styleFallbackUrl is empty; leave it out to use /style.tokens.json.");
+  if (s.signInStore !== undefined && !/^[A-Za-z0-9._~@:-]+$/.test(s.signInStore)) p.push("signInStore must be a database name of letters, digits and . _ ~ @ : - only; leave it out for the live one.");
   return p;
 }

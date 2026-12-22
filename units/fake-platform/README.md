@@ -95,6 +95,11 @@ Package: `@kaigilb/gilbplatformcode-fake-platform`. It has no dependencies of it
 
 New code, written for the next app-building AI in EESpeed Round 5 (R5-C3). Repository `KaiGilb/GilbPlatformCode`, commit `73cc3dcf821ed0e80ffaf6a75bbd04491c5ecea7` (the main that holds `lws-records`, `record-sync`, `signin` and `vault-access` as the tests import them). No source file was copied. The routes mirror GilbPlatform at commit `619aca557597b1bc50dd6e1340ebc274039be9c2`.
 
+## Changes in 0.1.4
+
+- New `fakeSignInStore(origin)`: the name of the browser database a page in fake mode keeps its sign-in in (`gilb-signin-session~fake~<host of the fake>`). An app passes it as the `signInStore` of its settings (starter-app 0.1.3) and as `resetDatabases`, so a test sign-in is never in the live database, a live build on the same address never finds it, and starting fake mode does not wipe a live sign-in. `installFakePlatform` itself is unchanged: with no `resetDatabases` it still deletes the live database name, as before.
+- Additive.
+
 ## Changes in 0.1.3
 
 - Row 30 `POST /base/auth/sign-out` and row 31 `POST /base/auth/email/renew` (read at GilbPlatform `c89b7d4b9f7e8abe7e851abf7b5de212806fe34e`, newer than `PLATFORM_SHA`). `verify-code` accepts `renew` and `renewWindowSec` (it used to refuse them as extra keys) and answers `renew` and `renewExpiresAt`. See "Sign out server, renew, and the renew window".
