@@ -128,7 +128,7 @@ describe("main", () => {
     expect(opts.stdio).toBe("inherit");
     expect(log).toHaveBeenCalledTimes(4);
     expect(log.mock.calls[0][0]).toContain(`http://localhost:${port}`);
-    expect(log.mock.calls[1][0]).toContain("5267 is refused");
+    expect(log.mock.calls[1][0]).toContain("5267 without them");
     expect(log.mock.calls[2][0]).toContain("TEST vault");
     expect(log.mock.calls[3][0]).toContain("reload ends the session");
     expect(process.listenerCount("SIGINT")).toBe(sigint);

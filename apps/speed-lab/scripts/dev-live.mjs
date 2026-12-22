@@ -82,7 +82,7 @@ export async function main({ argv = process.argv.slice(2), port = 5251, spawnFn 
     return 1;
   }
   log(`Open http://localhost:${port}   (reads ${v.vault}; signs in at ${o.id}, platform apex ${o.platform})`);
-  log("Production admits this origin; the app's own port 5261 is refused there (5251 is records-app's proven live origin).");
+  log("Production gives this origin (a Gilb rig, records-app's proven live origin) cookies; it admits the app's own port 5261 without them, where a full sign-in is not yet measured.");
   log("The code arrives by email. " + (args.allowWrite ? `WRITES ARE ON, only in ${v.vault}: rename (If-Match), add test entries, end the entries this app made.` : "Without --allow-write this only reads."));
   log("On this local check a reload signs you out; sign in again with a new code.");
   const vite = fileURLToPath(new URL("../node_modules/.bin/vite", import.meta.url));

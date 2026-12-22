@@ -19078,7 +19078,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       return n;
     }
-    throw new PreviewRefusal(409, { error: "no-port", message: "No free port is left in the range the bridge uses for apps that pin none. Close another preview, or pin this project's port in its config, then press Open again." });
+    throw new PreviewRefusal(409, { error: "no-port", message: "No free port is left in the range the bridge uses for apps whose config pins no port, or one the bridge cannot use. Close another preview, or pin a free port that the bridge accepts in this project's config, then press Open again." });
   }
   async function startPreview(name: string, gen: number): Promise<{ url: string; project: string; folder: "dist" | "build" | ".output/public" }> {
     const cancelled = () => new PreviewRefusal(409, { error: "preview-cancelled", message: "The preview was stopped while it was starting." });
