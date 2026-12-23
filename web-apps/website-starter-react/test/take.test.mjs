@@ -6,7 +6,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { FAILURE_LINE, STARTER_NAME, TakeError, checkLibraryCurrent, checkName, libraryKind, mergeGitignore, parseArgs, removeLibrary, slugOf, take } from "../scripts/take.mjs";
+import { FAILURE_LINE, STARTER_NAME, TakeError, archiveSource, checkLibraryCurrent, checkName, libraryKind, mergeGitignore, parseArgs, removeLibrary, slugOf, take } from "../scripts/take.mjs";
 
 import { madeYours } from "../site/scripts/gates/made-yours.mjs";
 
@@ -46,7 +46,7 @@ test("takes into a folder GilbApp prepared: dot-items stay, the site is renamed,
   writeFileSync(join(dest, ".npmrc"), "cache=.npm-cache\n");
   writeFileSync(join(dest, ".gitignore"), "node_modules\nmy-own-line\n");
   const before = snapshot(dest);
-  const done = take(dest, { name: "Hilltop Bakery" }, { libraryCommit: "a".repeat(40) });
+  const done = take(dest, { name: "Hilltop Bakery" }, { libraryCommit: "a".repeat(40), libraryDate: "2026-01-02T03:04:05+01:00" });
   assert.equal(done.slug, "hilltop-bakery");
   const after = snapshot(dest);
   for (const f of [".git/HEAD", ".npm-cache/x", ".claude/s.json", ".npmrc"]) assert.equal(after[f], before[f], `${f} untouched`);
@@ -64,7 +64,7 @@ test("takes into a folder GilbApp prepared: dot-items stay, the site is renamed,
   assert.match(read(dest, "public/logo.svg"), /aria-label="Hilltop Bakery logo"/);
   assert.equal(read(dest, "LICENSE-GilbPlatformCode.txt"), readFileSync(join(APP, "LICENSE"), "utf8"));
   assert.ok(!existsSync(join(dest, "LICENSE")));
-  assert.deepEqual(JSON.parse(read(dest, "STARTER-SOURCE.json")), { libraryCommit: "a".repeat(40) });
+  assert.deepEqual(JSON.parse(read(dest, "STARTER-SOURCE.json")), { commit: "a".repeat(40), date: "2026-01-02T03:04:05+01:00", starter: "website-starter-react" });
   for (const f of ["AGENTS.md", "package-lock.json", "vite.config.ts", "functions/_middleware.ts", "docs/PUBLISH.md", "docs/OWN-DOMAIN.md", "vendor/gilbwebsitecode-react-hero/SOURCE"]) assert.ok(existsSync(join(dest, f)), f);
   for (const f of ["node_modules", "dist", "build", "app/generated", "public/_img", "tools/kz-see/node_modules"]) assert.ok(!existsSync(join(dest, f)), f);
 });
@@ -289,7 +289,7 @@ test("--remove-library: read-only files and a failing removal never throw", () =
   assert.equal(r.removed, false); assert.match(r.message, /Could not remove/); assert.match(r.message, /site is in place/);
 });
 
-test("the CLI with --remove-library: archive layout is removed and exits 0; the commit stays in STARTER-SOURCE.json when a clone", () => {
+test("the CLI with --remove-library: archive layout is removed and exits 0; without a SOURCE-COMMIT the commit is unknown", () => {
   const project = fresh(); const top = join(project, ".gilb-library"); const lib = join(top, "GilbPlatformCode-main");
   const app = join(lib, "web-apps", "website-starter-react");
   mkdirSync(app, { recursive: true });
@@ -330,4 +330,76 @@ test("--remove-library is not run when the take refuses", () => {
   writeFileSync(join(lib, "README.md"), "# GilbPlatformCode\n"); writeFileSync(join(lib, "LICENSE"), "GilbPlatformCode Licence v2\n");
   const r = spawnSync(process.execPath, [join(app, "scripts", "take.mjs"), project, "--name", "No", "--remove-library"], { encoding: "utf8" });
   assert.equal(r.status, 1); assert.ok(existsSync(top));
+});
+
+// ---- STARTER-SOURCE.json: which commit the site came from ----
+/** A throwaway library repository holding the starter's files, committed. */
+function starterRepo() {
+  const lib = fresh(); const app = join(lib, "web-apps", "website-starter-react");
+  mkdirSync(app, { recursive: true });
+  cpSync(join(APP, "scripts"), join(app, "scripts"), { recursive: true });
+  cpSync(join(APP, "site"), join(app, "site"), { recursive: true, filter: (f) => !/node_modules|\/(dist|build)$/.test(f) });
+  for (const f of ["package.json", "LICENSE", "SOURCE-COMMIT", ".gitattributes"]) cpSync(join(APP, f), join(app, f));
+  writeFileSync(join(lib, "README.md"), "# GilbPlatformCode\n"); writeFileSync(join(lib, "LICENSE"), "GilbPlatformCode Licence v2\n");
+  git(lib, "init", "-q"); git(lib, "add", "-A"); git(lib, "commit", "-q", "-m", "x");
+  return { lib, app, commit: git(lib, "rev-parse", "HEAD"), date: git(lib, "show", "-s", "--format=%cI", "HEAD") };
+}
+/** `git archive` of the repository, unpacked into project/.gilb-library/ as the download is. */
+function archiveOf(repo) {
+  const project = fresh(); const top = join(project, ".gilb-library"); const tar = `${fresh()}.tar`;
+  mkdirSync(top, { recursive: true });
+  git(repo.lib, "archive", "--format=tar", "--prefix=GilbPlatformCode-main/", "-o", tar, "HEAD");
+  const r = spawnSync("tar", ["-xf", tar, "-C", top], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  return { project, app: join(top, "GilbPlatformCode-main", "web-apps", "website-starter-react") };
+}
+const takeFrom = (app, project, ...more) => spawnSync(process.execPath, [join(app, "scripts", "take.mjs"), project, "--name", "Source", ...more], { encoding: "utf8", env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+const note = (project) => JSON.parse(read(project, "STARTER-SOURCE.json"));
+
+test("STARTER-SOURCE.json from an archive holds the commit and date git wrote into it", () => {
+  const repo = starterRepo();
+  const a = archiveOf(repo);
+  const r = takeFrom(a.app, a.project, "--remove-library");
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.deepEqual(note(a.project), { commit: repo.commit, date: repo.date, starter: "website-starter-react" });
+  assert.ok(r.stderr.includes(repo.commit), r.stderr);
+  assert.match(r.stdout, /Removed the library copy .*STARTER-SOURCE\.json as commit/);
+  assert.doesNotMatch(r.stdout, /could not be told/);
+});
+
+test("an archive whose SOURCE-COMMIT is unreplaced gives commit null and says so, exit 0", () => {
+  const repo = starterRepo();
+  const a = archiveOf(repo);
+  cpSync(join(APP, "SOURCE-COMMIT"), join(a.app, "SOURCE-COMMIT"));
+  assert.match(read(a.app, "SOURCE-COMMIT"), /^\$Format:/);
+  const r = takeFrom(a.app, a.project);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(note(a.project), { commit: null, date: null, starter: "website-starter-react" });
+  assert.match(r.stdout, /could not be told/);
+});
+
+test("STARTER-SOURCE.json from a clone holds HEAD and its date", () => {
+  const repo = starterRepo();
+  const project = fresh();
+  const r = takeFrom(repo.app, project, "--no-update-check");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(note(project), { commit: repo.commit, date: repo.date, starter: "website-starter-react" });
+});
+
+test("anything else in SOURCE-COMMIT is never copied into STARTER-SOURCE.json", () => {
+  const c = "a".repeat(40); const d = "2026-01-02T03:04:05Z";
+  const app = fresh(); mkdirSync(app);
+  assert.deepEqual(archiveSource(app), {});
+  for (const bad of ["<script>alert(1)</script>", `${c} <script>`, `${c} ${d} extra`, `${c} ${d}\nmore`, `x${c} ${d}`, `${c.slice(1)} ${d}`, ""]) {
+    writeFileSync(join(app, "SOURCE-COMMIT"), bad);
+    assert.deepEqual(archiveSource(app), {}, JSON.stringify(bad));
+  }
+  writeFileSync(join(app, "SOURCE-COMMIT"), `${c} ${d}\n`);
+  assert.deepEqual(archiveSource(app), { commit: c, date: d });
+  const a = archiveOf(starterRepo());
+  writeFileSync(join(a.app, "SOURCE-COMMIT"), '"><script>alert(1)</script>\n');
+  const r = takeFrom(a.app, a.project);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(note(a.project), { commit: null, date: null, starter: "website-starter-react" });
+  assert.doesNotMatch(r.stdout + r.stderr, /<script>/);
 });

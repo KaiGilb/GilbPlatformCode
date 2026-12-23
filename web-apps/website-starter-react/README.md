@@ -25,6 +25,16 @@ The project folder may be one GilbApp has already prepared (`.git/`, `.gitignore
 `AGENTS.md`, `CLAUDE.md`, an `index.html` or any other file, `take.mjs` refuses, lists them and writes
 nothing. It never overwrites or deletes.
 
+**From a downloaded archive** (no `.git`, so it cannot be checked against GitHub and it says so):
+
+```
+mkdir -p .gilb-library && curl -sSfL https://codeload.github.com/KaiGilb/GilbPlatformCode/tar.gz/refs/heads/main | tar -xz -C .gilb-library
+node .gilb-library/GilbPlatformCode-main/web-apps/website-starter-react/scripts/take.mjs . --name "Hilltop Bakery" --remove-library
+```
+
+(On Windows use `Invoke-WebRequest` and `Expand-Archive`, or the browser, for the download; those take
+the zip, `https://github.com/KaiGilb/GilbPlatformCode/archive/refs/heads/main.zip`.)
+
 **From a clone** (it also asks GitHub, read only, that the clone is as new as `main`, and refuses an old one):
 
 ```
@@ -32,15 +42,6 @@ git clone --depth 1 https://github.com/KaiGilb/GilbPlatformCode.git .gilb-librar
 node .gilb-library/web-apps/website-starter-react/scripts/take.mjs . --name "Hilltop Bakery" --remove-library
 ```
 
-**From a downloaded archive** (no `.git`, so nothing is checked and it says so):
-
-```
-curl -L -o library.zip https://github.com/KaiGilb/GilbPlatformCode/archive/refs/heads/main.zip
-unzip -q library.zip -d .gilb-library
-node .gilb-library/GilbPlatformCode-main/web-apps/website-starter-react/scripts/take.mjs . --name "Hilltop Bakery" --remove-library
-```
-
-(On Windows use `Invoke-WebRequest` and `Expand-Archive`, or the browser, for the download.)
 `--no-update-check` skips the GitHub check, at your own risk.
 
 The library copy may lie inside the project (`.gilb-library/` above, for an agent that can only write
@@ -64,8 +65,9 @@ and read `AGENTS.md` first. To publish, follow `docs/PUBLISH.md`; for your own d
 
 The name in `design-tokens.json`, the logo's spoken name, and any sample text that shows the starter's
 name; a safe package name in `package.json` and `package-lock.json` and the project name in
-`wrangler.toml`. It drops the `license` field, writes the library commit to `STARTER-SOURCE.json` when
-it is known, and merges the starter's lines into the project's `.gitignore` after the person's own.
+`wrangler.toml`. It drops the `license` field, writes `STARTER-SOURCE.json` (`commit` and `date` of the
+library commit the site came from, both `null` when not known, and `starter`), and merges the starter's
+lines into the project's `.gitignore` after the person's own.
 The starter's logo, pictures and sample pages stay, and the build keeps asking for your own (gate G7).
 
 Exit code 0: taken. 1: refused or failed. 2: called wrong.
