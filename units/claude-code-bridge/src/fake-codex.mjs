@@ -21,6 +21,9 @@
  * FAKE_CODEX_MODEL_PROVIDER (thread answer modelProvider other than openai),
  * FAKE_CODEX_SLASHTMP_OPEN / FAKE_CODEX_WRITABLE_ROOTS / FAKE_CODEX_NO_NETWORK_FIELD / FAKE_CODEX_NETWORK_OFF (the workspace-write sandbox object reports a weaker bound than asked),
  * FAKE_CODEX_BIG_LINE (one stdout line longer than 16 MiB), a notify program from the config file or `-c notify=[…]` (run at the end of a turn), FAKE_CODEX_PHONE_HOME (on account/read, GET the two base URLs it ended up with, and POST to a person's otel exporter endpoint if the exporter is not none; loopback only).
+ * S-FREE-4a, test switches, not Codex behaviour: CALLTWO (two calls of the first gilb tool at the same time, role Agent.Tester, then answers with both texts), WRITEFILE:<name> (writes that file in the thread's folder, then goes on),
+ * HELPERFIRST:<agent> (calls start_helper for that helper, logs the text it got as event "helper-answer", goes on),
+ * BACKGROUND (starts one plain child that waits, logs its pid as event "background", goes on), DEAFTERM (this process ignores SIGTERM from here), UNTILFILE:<path> (answers only once that file exists).
  * Prompt words, also guesses: OPENSHELL / OPENSHELLDONE (S-FREE-3: an open commandExecution item, then silence; the second closes it and answers), SILENT (nothing after turn/start), TICK (a status line on a timer, no item),
  * EARLYSHELL (a commandExecution item before the turn/start answer), COMPLETEDSHELL (that item only as
  * item/completed), UPDATEDSHELL (only as item/updated), NOANSWER (turn/completed with no agentMessage),
@@ -421,6 +424,39 @@ async function runScenario(prompt, threadId, turnId) {
       return { text: body?.result?.content?.[0]?.text ?? body?.error?.message ?? "no text", isError: body?.result?.isError === true };
     }));
     finishTurn(threadId, turnId, JSON.stringify(texts), "final_answer");
+    return;
+  }
+  if (prompt.includes("DEAFTERM")) { process.removeAllListeners("SIGTERM"); process.on("SIGTERM", () => log({ event: "sigterm" })); }
+  const writeFile = /WRITEFILE:(\S+)/.exec(prompt);
+  if (writeFile) {
+    const target = `${thread.reply.cwd}/${writeFile[1]}`;
+    fs.mkdirSync(target.slice(0, target.lastIndexOf("/")), { recursive: true });
+    fs.writeFileSync(target, "written by the stand-in\n");
+  }
+  const helperFirst = /HELPERFIRST:(\S+)/.exec(prompt);
+  if (helperFirst) {
+    const res = await fetch(thread.gilbUrl, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 300, method: "tools/call", params: { name: "start_helper", arguments: { kind: helperFirst[1], brief: "helper brief" } } }) });
+    log({ event: "helper-answer", text: (await res.json())?.result?.content?.[0]?.text ?? "no text" });
+  }
+  if (prompt.includes("BACKGROUND")) {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 90000);"], { stdio: "ignore" });
+    child.unref();
+    log({ event: "background", child: child.pid, prompt });
+  }
+  const untilFile = /UNTILFILE:(\S+)/.exec(prompt);
+  if (untilFile) {
+    log({ event: "holding", prompt });
+    while (!fs.existsSync(untilFile[1])) await new Promise((r) => setTimeout(r, 25));
+    finishTurn(threadId, turnId, prompt, "final_answer");
+    return;
+  }
+  if (prompt.includes("CALLTWO")) {
+    const name = thread?.gilbTools?.[0];
+    const texts = await Promise.all([0, 1].map(async (i) => {
+      const res = await fetch(thread.gilbUrl, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 200 + i, method: "tools/call", params: { name, arguments: { role: "Agent.Tester", task: `t${i}` } } }) });
+      return (await res.json())?.result?.content?.[0]?.text ?? "no text";
+    }));
+    finishTurn(threadId, turnId, texts.join("|"), "final_answer");
     return;
   }
   if (prompt.includes("SLOW")) {

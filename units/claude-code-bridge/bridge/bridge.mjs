@@ -8172,7 +8172,7 @@ export function codexReplyStats(usage) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.10.9";
+export const BRIDGE_BUILD = "0.10.10";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -17432,6 +17432,8 @@ const HOP_OWN_MODE = "A hand-off takes its folder, access and approval from its 
 const HOP_NO_DELEGATE = "A hand-off has no helper agents, so it cannot delegate coding.";
 /** A second code hand-off of one turn while one runs: both would write in the same folder. */
 const HOP_CODE_GONE = "This hand-off can no longer run here: the turn that asked for it is not waiting for it.";
+/** S-FREE-4a: a Codex code hand-off that was stopped while it waited, or before its Codex started. */
+const HOP_CODE_STOPPED = "The hand-off was stopped before it started.";
 const HOP_CODE_BUSY = "Another agent is already working in this folder for this turn. Wait for it to answer.";
 // How long the Claude CLI is told to wait for one tool call (MCP_TOOL_TIMEOUT): the longest hand-off plus a minute.
 /** A pending tool call tells the CLI "still working" this often (MCP notifications/progress), so its idle cut never fires. */
@@ -18355,6 +18357,10 @@ export const CODEX_CODE_SENTENCE = "You may read and change files and run comman
 export const CODEX_TEMP_SENTENCE = "Put temporary files in $TMPDIR, made with mktemp \"$TMPDIR/x.XXXXXX\", never in /tmp.";
 /** S-FREE-6: the macOS form of {@link CODEX_TEMP_SENTENCE}, with the browser words folded in. Codex's Mac sandbox stops Chromium unless it runs as one process; Codex cannot look at a picture here (view_image is off). */
 export const CODEX_MAC_TEMP_BROWSER_SENTENCE = `${CODEX_TEMP_SENTENCE.slice(0, -1)}; only when a page needs checking in a browser, use Playwright's headless Chromium kept in the project (PLAYWRIGHT_BROWSERS_PATH="$PWD/node_modules/.cache/ms-playwright", \`npx playwright install --only-shell chromium\`) with launch args ["--single-process","--no-zygote"] to check page text, console errors and that it loads (you cannot view pictures), and never ask to run it outside the sandbox.`;
+/** S-FREE-4a: what a Codex code HAND-OFF is told in place of {@link CODEX_CODE_SENTENCE}: it works in the folder itself and starts nothing else. */
+export const CODEX_HOP_CODE_SENTENCE = "You work for the turn that asked for you. You may read and change files and run commands ONLY inside the chosen folder, and the gilb tools are also available. Do not try to reach any other folder. Do this work yourself: you cannot start other agents or helpers, and you cannot hand off. When your instructions say \"Hands off to\" a standard, read that standard with the gilb tools before you act on that step, and follow it over your own habits. At the end of your answer, list the files you changed, or say that you changed none.";
+/** S-FREE-4a: the coding standards sentence of a Codex code hand-off: the duties of {@link CODER_STANDARDS_SENTENCE} without handing the job on. */
+export const CODEX_HOP_STANDARDS_SENTENCE = `Before you write or change code, load your platform's coding standards: open them with the platform tools (find_standard or read_record). ${CODER_STANDARDS_SENTENCE.slice(CODER_STANDARDS_SENTENCE.indexOf("Before writing new code"))}`;
 /** E6: one more sentence for a Codex MAIN agent turn only (no parentTurnId; not a hand-off turn, the coder helper or the web hop): hand off at once, and give the answer back whole. */
 export const CODEX_MAIN_HANDOFF_SENTENCE = "Follow your own agent's steps in their order, and open each standard a step hands off to before you act on it. When the step you are on names another agent for its work, or the person asks for one piece of work that one agent owns, hand it off at once, without reading that agent's standards yourself. A request for a new website, app or other result is a new project, not a piece of work for the coder: your own steps for a new project come first. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
 /** E7: the last sentence of a Codex NESTED hand-off turn only (a turn with a parent, started by run_named_role or ask_agent_concept; not a main turn, the coder helper or the web hop): fill in every field, mark estimates, ask about them. */
@@ -19286,8 +19292,8 @@ function rpcMessage(error) {
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
 function codexDeveloperInstructions(system, helpers = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code = { preview: "", noProject: false }) {
     // A code turn is told the same shared sentences as Claude's (the same constants, one copy of each text): git, the coding standards, the app folder when no project is chosen, and the Open app button when the page shows one.
-    const shared = codeTurn ? ` ${GIT_SENTENCE} ${mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${code.preview}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}${code.noTemp ? "" : ` ${code.macBrowser ? CODEX_MAC_TEMP_BROWSER_SENTENCE : CODEX_TEMP_SENTENCE}`}${code.vendorPlatform !== undefined ? ` ${githubArchiveSentence(code.vendorPlatform)} ${libraryUpdateSentence(code.vendorPlatform)}` : ""}` : "";
-    return `${system}\n\n${codeTurn ? CODEX_CODE_SENTENCE : CODEX_CHAT_SENTENCE}${shared}${mainTurn ? ` ${CODEX_MAIN_HANDOFF_SENTENCE}` : ""}${codexHelperSentences(helpers)}${handOffTurn ? ` ${CODEX_AGENT_DEPTH_SENTENCE}` : ""}`;
+    const shared = codeTurn ? ` ${GIT_SENTENCE} ${mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : handOffTurn ? CODEX_HOP_STANDARDS_SENTENCE : CODER_STANDARDS_SENTENCE}${code.noProject ? ` ${APP_FOLDER_SENTENCE}` : ""}${code.preview ? ` ${code.preview}` : ""}${code.winNpm ? ` ${WINDOWS_NPM_SENTENCE}` : ""}${code.noTemp ? "" : ` ${code.macBrowser ? CODEX_MAC_TEMP_BROWSER_SENTENCE : CODEX_TEMP_SENTENCE}`}${code.vendorPlatform !== undefined ? ` ${githubArchiveSentence(code.vendorPlatform)} ${libraryUpdateSentence(code.vendorPlatform)}` : ""}` : "";
+    return `${system}\n\n${codeTurn ? (handOffTurn ? CODEX_HOP_CODE_SENTENCE : CODEX_CODE_SENTENCE) : CODEX_CHAT_SENTENCE}${shared}${mainTurn ? ` ${CODEX_MAIN_HANDOFF_SENTENCE}` : ""}${codexHelperSentences(helpers)}${handOffTurn ? ` ${CODEX_AGENT_DEPTH_SENTENCE}` : ""}`;
 }
 /** What the model of a Codex chat turn is told about its helpers: the tool, then one sentence per kind. Empty when the turn has none. */
 function codexHelperSentences(helpers) {
@@ -20726,7 +20732,7 @@ export function createCodexFolderGuard(d) {
     return {
         blocked: (folder) => blockedMap().has(folderKeyOf(folder)),
         block(folder, why) { blockedMap().set(folderKeyOf(folder), `${why} ${new Date().toISOString()}`); blockedSave(); },
-        async before(folder, base) {
+        async before(folder, base, o) {
             // S-WIN2d-1 B: a refused or broken base profile is refused here, never read as if it had a list.
             const refusedBase = base.refused;
             if (typeof refusedBase === "string")
@@ -20791,7 +20797,10 @@ export function createCodexFolderGuard(d) {
                 d.log(`codex: the scan of the folder before a code turn stopped (${r.kind})`);
                 return { ok: false, error: withNotes(r.kind === "entries" || r.kind === "time" ? codexTooManyMsg(r.largest) : CODEX_SCAN_TOO_MANY_MSG) };
             }
-            unionPending();
+            // S-FREE-4a: not inside a running turn. An ending that was skipped there only because that turn is still running (a coder helper's) is in the record, and would block the turn's next helper or
+            // hand-off until a turn that cannot end before them. The turn's own check read the record before it started, the turn's end still ends those processes, and an ending that FAILED has set the block itself (checked below).
+            if (!o?.inTurn)
+                unionPending();
             if (blockedMap().has(key)) {
                 // S-WIN2d-4: a block set because an ending failed stays until the ending is made again and works.
                 const reason = blockedMap().get(key) ?? "";
@@ -24868,6 +24877,10 @@ export function createBridge(opts = {}) {
             // `research` is passed only by the research brief gate (after the person's yes); it is what lets a web turn open for this call.
             const call = { resolve: fulfill, reject: fail, name, rpcId, space, ...(research ? { research: true } : {}) };
             turn.pending.set(id, call);
+            if (name === "run_named_role")
+                call.agent = diagRoleName(args);
+            else if (name === "ask_agent_concept")
+                call.agent = "Agent.Concept";
             if (diagOn && name === "run_named_role") {
                 call.diagAgent = diagRoleName(args);
                 const taskText = diagRoleTask(args);
@@ -25812,8 +25825,8 @@ export function createBridge(opts = {}) {
     /** Codex code turns of this bridge that are running now (a turn's leftovers are ended only when no other one runs). */
     let codexCodeRunning = 0;
     const codexLeftovers = createCodexLeftoverSettler({
-        platform: process.platform, running: () => codexCodeRunning, block: (f) => codexGuardBlock(f, "leftovers"),
-        end: (since, others) => endCodexTurnLeftovers({ platform: process.platform, startedAtMs: since, otherTurnsRunning: others, env: process.env, log }),
+        platform: opts.codexLeftoverEnd ? codePlatform : process.platform, running: () => codexCodeRunning, block: (f) => codexGuardBlock(f, "leftovers"),
+        end: opts.codexLeftoverEnd ?? ((since, others) => endCodexTurnLeftovers({ platform: process.platform, startedAtMs: since, otherTurnsRunning: others, env: process.env, log })),
         endAlive: (pids) => endCodexProcesses({ platform: process.platform, pids, env: process.env, log }),
         root: codexQuarantineRoot, log,
     });
@@ -26038,8 +26051,11 @@ export function createBridge(opts = {}) {
         if (isCode)
             codexCodeRunning++;
         let out;
+        // S-FREE-4a: a person's turn that ended takes its code hand-offs with it and waits for their walks, BEFORE its own leftover check, walk and git save (still counted as running meanwhile).
         try {
             out = await runCodexOnce(turn, mode, prompt, box);
+            if (isCode && !turn.parent)
+                await endCodeHandoffs(turn);
         }
         finally {
             if (isCode)
@@ -26060,7 +26076,8 @@ export function createBridge(opts = {}) {
             catch { /* already gone */ }
         }
         // S-WIN2c 4a: what the turn's commands left running is ended BEFORE the walk after the turn.
-        const leftNotes = await settleCodexLeftovers(g, startedAtMs);
+        // S-FREE-4a: not for a hand-off. Its turn is still running, and the ending cannot tell the hand-off's processes from the turn's own background commands; the turn's own ending reaches back to the turn's start, which covers both.
+        const leftNotes = turn.parent ? [] : await settleCodexLeftovers(g, startedAtMs);
         let notes = [...leftNotes];
         try {
             notes = [...leftNotes, ...(await codexGuardAfter(g, { leftovers: codexLeftoverRisk(g.folder, leftNotes) }))];
@@ -26071,6 +26088,32 @@ export function createBridge(opts = {}) {
             notes = [...leftNotes, CODEX_AFTER_FAILED_MSG];
         }
         return withCodexNotes(out, [...g.notes, ...notes, ...askNotes]);
+    }
+    /** S-FREE-4a: may this Codex code hand-off still start? No once it or its turn was stopped or ended, its page is unpaired, its turn no longer waits for the call, or the bridge closes. */
+    function codeHopGone(hop) {
+        const p = hop.parent;
+        const own = p.child;
+        return bridgeClosing || hop.closed || hop.cancelRequested || p.closed || p.cancelRequested || !pairings.has(p.owner) || !p.pending.has(hop.parentCallId) || !own || own.exitCode !== null || own.signalCode !== null;
+    }
+    /** S-FREE-4a: waits until this hand-off is the first of its turn's code hand-offs. False: it was stopped while it waited (Stop, the turn's end, the page, the hand-off time limit). */
+    async function waitForCodeHop(hop) {
+        while (!codeHopGone(hop)) {
+            if (hop.parent.hopQueue?.[0] === hop)
+                return true;
+            await new Promise((r) => setTimeout(r, 25));
+        }
+        return false;
+    }
+    /** S-FREE-4a: stops every code hand-off the turn still has and waits until each has finished, its walk after the run included. */
+    async function endCodeHandoffs(turn) {
+        for (const h of [...turn.handoffs]) {
+            if (!h.code)
+                continue;
+            h.closed = true;
+            void stopChild(h.child);
+            dropHandoff(turn, h);
+        }
+        await Promise.all([...(turn.hopRuns ?? [])]);
     }
     /** The turn itself. `box.guard` is set when the folder's checks passed (S-WIN2b): the wrapper then does the walk after the turn. Resolves the same shape as {@link runClaude}, plus `codexUsage` when the counts are usable. */
     function runCodexOnce(turn, mode, prompt, box) {
@@ -26107,7 +26150,7 @@ export function createBridge(opts = {}) {
                     let guarded = null;
                     if (codeTurn && firstProfile) {
                         try {
-                            guarded = await codexGuardBefore(turnCwd, firstProfile);
+                            guarded = await codexGuardBefore(turnCwd, firstProfile, { inTurn: !!turn.parent });
                         }
                         catch (e) {
                             log(`codex: the check before a code turn failed (${cleanForLog(e instanceof Error ? e.message : String(e)).slice(0, 120)})`);
@@ -26117,12 +26160,27 @@ export function createBridge(opts = {}) {
                             return resolve({ error: guarded.error, sessionId: mode.sessionId, model: "", bridgeRefused: true });
                         box.guard = guarded.guard;
                     }
-                    const profile = guarded && guarded.ok ? guarded.profile : firstProfile;
+                    let profile = guarded && guarded.ok ? guarded.profile : firstProfile;
+                    // S-FREE-4a: a code hand-off passed the same folder checks above, and then gets its TURN's own profile and folder, never one of its own (a hand-off is never wider than its turn).
+                    const turnSandbox = codeTurn && turn.parent ? turn.parent.codexSandbox : undefined;
+                    if (codeTurn && turn.parent) {
+                        if (!turnSandbox)
+                            return resolve({ error: HOP_CODE_GONE, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                        if (turnSandbox.cwd !== turnCwd)
+                            return resolve({ error: PROJECT_CHANGED, sessionId: mode.sessionId, model: "", bridgeRefused: true });
+                        profile = turnSandbox.profile;
+                    }
                     if (codeTurn)
                         opts.beforeSpawn?.();
                     // SEC3 M3: Codex starts in the bridge's own work folder, never in the chosen folder (a version-manager shim picks the program by files in the cwd); the folder is only in the thread body, and the sandbox's writable root is that folder (measured, 0.174.0 and 0.177.1, on start and resume).
                     // S-WINTEMP-1: the commands' own temp folder, made before Codex starts (null: a link or file is in its place, the turn runs as before).
-                    const commandTemp = codeTurn && profile && !("refused" in profile) ? prepareCodexCommandTemp(turnCwd, log) : null;
+                    // S-FREE-4a: a hand-off has a temp folder only when its turn had one, and it is looked at again (the turn's commands can put a link in its place).
+                    const commandTemp = codeTurn && profile && !("refused" in profile) && turnSandbox?.commandTemp !== null ? prepareCodexCommandTemp(turnCwd, log) : null;
+                    if (codeTurn && !turn.parent && profile && !("refused" in profile))
+                        turn.codexSandbox = { cwd: turnCwd, profile, commandTemp };
+                    // A hand-off that was stopped while its checks ran starts no Codex: a stop could not reach a child that did not exist yet.
+                    if (codeTurn && turn.parent && codeHopGone(turn))
+                        return resolve({ error: HOP_CODE_STOPPED, sessionId: mode.sessionId, model: "", bridgeRefused: true });
                     const started = startCodexProcess(launch, workDir, codeTurn ? codexCodeChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv, turnCwd) : codexChildEnv(env, opts.platformOpts?.platform, opts.platformOpts?.codexKeepEnv), codeTurn ? CODEX_CODE_FLAGS : CODEX_CHAT_FLAGS, profile && !("refused" in profile) ? profile.args : []);
                     if ("error" in started)
                         return resolve({ error: `Could not start Codex: ${codexNoPaths(started.error)}`, sessionId: mode.sessionId, model: "" });
@@ -26136,6 +26194,9 @@ export function createBridge(opts = {}) {
                         trackCodeChild(rpc.child, turn);
                         if (rpc.child.pid !== undefined)
                             turn.codePids.push(rpc.child.pid);
+                        // A hand-off's child writes in the person's turn's folder: the turn's git save waits for it too.
+                        if (rpc.child.pid !== undefined && turn.parent)
+                            personTurn(turn).codePids.push(rpc.child.pid);
                         if (rpc.child.pid !== undefined && codeScope)
                             liveFolder.set(rpc.child.pid, { path: guardPath(codeScope.path), id: codeScope.id });
                     }
@@ -26940,7 +27001,7 @@ export function createBridge(opts = {}) {
         let helperGuarded = null;
         if (helperFirst && codeScope) {
             try {
-                helperGuarded = await codexGuardBefore(resolveThroughLinks(codeScope.path), helperFirst);
+                helperGuarded = await codexGuardBefore(resolveThroughLinks(codeScope.path), helperFirst, { inTurn: true });
             }
             catch (e) {
                 log(`codex: the check before a coder helper failed (${cleanForLog(e instanceof Error ? e.message : String(e)).slice(0, 120)})`);
@@ -27302,7 +27363,7 @@ export function createBridge(opts = {}) {
             // PARITY-GAP-EACHWRITE. Missing on Codex: "ask before each change". P6 measured on Codex 0.174.0 that, under both on-request and untrusted, answering an ask with `accept`
             // runs the command OUTSIDE the sandbox, and no request field tells an escalation from an in-folder write; so one "yes" could write anywhere on the computer, which breaks Folder.Bounded.
             // Closing step: probe Codex's `granular` approval policy and each new Codex line for an accept that keeps the command sandboxed; lift this refusal only when a real run shows
-            // an accepted in-folder write and a refused outside write. (A hand-off of a Codex turn is never a code turn, so it is always Session: see hopCode below.) Runs after the generic approval-value check above.
+            // an accepted in-folder write and a refused outside write. (A code hand-off of a Codex turn takes its turn's approval, so it is Session too: see hopCode below.) Runs after the generic approval-value check above.
             if (body.mode === "code" && body.approval === "each-write")
                 return json(res, 400, { error: CODEX_NO_EACH_WRITE, code: "EngineNoEachWrite" });
             // Helpers on a Codex chat turn (writing, reading): the bridge's start_helper tool runs each as a nested Codex thread. A model is a Codex model.
@@ -27397,10 +27458,10 @@ export function createBridge(opts = {}) {
                 return json(res, 429, { error: `Too many hand-offs are running for this turn at once (${MAX_HANDOFFS_AT_ONCE}). Wait for one to answer.` });
             }
         }
-        // A hand-off of a Claude code turn runs with exactly its turn's local tools, folder, access and approval (copied from the turn below, never from this request, never wider),
-        // but only when the page says it relays the nested turn's questions (`approvals: 1`): without that the question would wait its whole time and be refused. A research or Codex hand-off, or a
+        // A hand-off of a code turn (Claude, and since S-FREE-4a Codex) runs with exactly its turn's local tools, folder, access and approval (copied from the turn, never from this request, never wider),
+        // but only when the page says it relays the nested turn's questions (`approvals: 1`): without that the question would wait its whole time and be refused. A research hand-off, or a
         // hand-off of any other turn, has no local tools.
-        const hopCode = parent !== null && !isWeb && parent.code && parent.engine === "claude" && engine === "claude" && body.approvals === 1;
+        const hopCode = parent !== null && !isWeb && parent.code && parent.engine === engine && body.approvals === 1;
         if (hopCode) {
             // It is admitted only while its turn's own claude waits for exactly this call: a call that is open (a hand-off tool, checked above), a claude that is still running, and a turn that
             // is not finishing or saving (its claude is gone then: the save reads the folder and runs git, and a hand-off must not write while it does). Never answered by a hand-off without tools.
@@ -27409,8 +27470,8 @@ export function createBridge(opts = {}) {
                 return json(res, 409, { error: HOP_CODE_GONE });
             if (!workspace)
                 return json(res, 409, codeOff ? offBody() : { error: NO_WORKSPACE });
-            // One code hand-off at a time for each turn: two of them would write in one folder at once.
-            if ([...parent.handoffs].some((h) => h.code))
+            // One code hand-off at a time for each turn: two of them would write in one folder at once. Claude's second is refused here; Codex's is admitted and waits (hopQueue).
+            if (engine === "claude" && [...parent.handoffs].some((h) => h.code))
                 return json(res, 429, { error: HOP_CODE_BUSY, code: "CodeTurnRunning", project: parent.proj ? parent.proj.name : null, ownTurn: false });
             proj = parent.proj;
         }
@@ -27577,6 +27638,25 @@ export function createBridge(opts = {}) {
             parent.handoffs.add(turn);
             parent.handoffCount += 1;
         }
+        // S-FREE-4a: a Codex code hand-off takes its place in its turn's line in the same step (no await above), and is waited for until released.
+        let releaseHop = null;
+        let hopAgent = "";
+        let hopChanged = null;
+        if (hopCode && engine === "codex") {
+            const p = parent;
+            (p.hopQueue ??= []).push(turn);
+            let done;
+            const run = new Promise((r) => { done = r; });
+            (p.hopRuns ??= new Set()).add(run);
+            releaseHop = () => {
+                const i = p.hopQueue.indexOf(turn);
+                if (i >= 0)
+                    p.hopQueue.splice(i, 1);
+                p.hopRuns.delete(run);
+                done();
+            };
+            hopAgent = p.pending.get(parentCallId)?.agent ?? "-";
+        }
         turns.set(turn.id, turn);
         // Taken in the same step as the table entry (no await between), so no turn can slip in between the two. Let go in `finally`, after the turn's save.
         if (ownsFolder && workspace)
@@ -27594,7 +27674,7 @@ export function createBridge(opts = {}) {
         }
         const L = turn.live;
         // A live turn writes each event into its numbered log, and from there to every response that reads it now (the one that started it and any re-attached).
-        const send = L
+        const rawSend = L
             ? (event, data) => {
                 const e = L.log.append(event, data);
                 for (const r of L.attached)
@@ -27605,6 +27685,10 @@ export function createBridge(opts = {}) {
                 if (!res.writableEnded)
                     res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
             };
+        // S-FREE-4a: every event of a Codex code hand-off also names its agent; its answer (or error) also says which files changed while it ran. Fields are only added.
+        const send = !releaseHop
+            ? rawSend
+            : (event, data) => rawSend(event, isRec(data) ? { ...data, agent: hopAgent, ...(hopChanged && (event === "message" || event === "error") ? { filesChanged: hopChanged } : {}) } : data);
         turn.send = send;
         L?.attached.add(res);
         if (L)
@@ -27930,7 +28014,23 @@ export function createBridge(opts = {}) {
             const webLimit = turn.web ? webTimeLimitParagraph(webMaxMs) : "";
             // The Codex result's session id is the thread Codex returned, not the id we made up.
             // Claude still retries any failed resume. Codex retries only when thread/resume itself was refused.
-            const run = (m, text, onRes) => (turn.engine === "codex" ? (turn.web ? runCodexWeb(turn, m, text) : runCodex(turn, m, text)) : runClaude(turn, m, text, onRes));
+            // S-FREE-4a: a Codex code hand-off first waits for its place; what changed in the folder is read around its run, after its walk.
+            const runCodeHop = async (m, text) => {
+                try {
+                    if (!(await waitForCodeHop(turn)))
+                        return { error: HOP_CODE_STOPPED, sessionId: m.sessionId, model: "", bridgeRefused: true };
+                    const folder = turn.proj?.path ?? workspace?.path;
+                    const start = folder ? snapshotFolder(folder) : null;
+                    const out = await runCodex(turn, m, text);
+                    if (folder && start)
+                        hopChanged = diffSnapshots(start, snapshotFolder(folder));
+                    return out;
+                }
+                finally {
+                    releaseHop?.();
+                }
+            };
+            const run = (m, text, onRes) => (turn.engine === "codex" ? (turn.web ? runCodexWeb(turn, m, text) : releaseHop ? runCodeHop(m, text) : runCodex(turn, m, text)) : runClaude(turn, m, text, onRes));
             let sessionId = resumeId || crypto.randomUUID();
             try {
                 await saveOutside();
@@ -27978,6 +28078,7 @@ export function createBridge(opts = {}) {
                 await saveOnce(); // a turn that is not live, or one that ended some other way: the save runs here (a no-op when it already ran)
             }
             finally {
+                releaseHop?.(); // a hand-off that never reached its run gives its place back too
                 saveHolds.delete(turn.id);
                 finish();
             }

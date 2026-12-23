@@ -1291,7 +1291,7 @@ describe("preview: a pinned port that cannot be used opens on a steady one (S-OP
   });
   it("a picked port already held when the hook tries it: the hook gets EADDRINUSE and the Open answers 200 on another port", async () => {
     const held = [];
-    await start({ bridgeOpts: { previewAfterPick: async (n) => { if (held.length === 0) { extra.push(await listenOn("127.0.0.1", n)); held.push({ n, tookIt: await holdPort(n) }); } } } });
+    await start({ bridgeOpts: { previewAfterPick: async (n) => { if (held.length === 0) { await holdPort(n); held.push({ n, tookIt: await holdPort(n) }); } } } });
     mkApp("alreadyheld", 5251);
     const r = await open("alreadyheld");
     expect(r.status, JSON.stringify(r.json)).toBe(200);
