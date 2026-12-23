@@ -584,15 +584,16 @@ export type ClaudeCodeStreamEvent =
   // Client 0.3.3 adds `callId` (pairs a `tool_start` with its `tool`), `args` (the tool input, parsed; the raw text if it is not JSON),
   // `answer` (what the page got back, parsed; the text if it is not JSON; `undefined` with `answerTruncated: true` when over 256 KB)
   // and, for a hand-off's nested turn, `role` (the hand-off agent's role). They go to `onEvent` only, never to the bridge.
-  | { event: "tool"; data: { name: string; ok: boolean; callId: string; args: unknown; answer?: unknown; answerTruncated?: true; role?: string }; hop?: true }
+  | { event: "tool"; data: { name: string; ok: boolean; callId: string; args: unknown; answer?: unknown; answerTruncated?: true; role?: string }; hop?: true; agent?: string }
   // A platform tool call has begun (it has not returned yet).
-  | { event: "tool_start"; data: { name: string; at: string; callId: string; args: unknown; role?: string }; hop?: true }
+  | { event: "tool_start"; data: { name: string; at: string; callId: string; args: unknown; role?: string }; hop?: true; agent?: string }
   | { event: "slipped"; data: { ids: string[] } }
   | { event: "standing"; data: unknown }
   // Code mode only (the bridge's code turn). A malformed one is dropped, never thrown.
-  | { event: "code_activity"; data: { tool: string; summary: string }; hop?: true }
-  | { event: "code_tool_error"; data: { tool: string; summary: string; text: string }; hop?: true }
-  | { event: "files_changed"; data: FilesChanged }
+  // `agent` (client 0.6.6, bridge 0.10.10): the agent a Codex code hand-off runs as ("-" = not known), cut to 200 characters; only with `hop`. A hand-off's `files_changed` is what changed in the folder while it ran.
+  | { event: "code_activity"; data: { tool: string; summary: string }; hop?: true; agent?: string }
+  | { event: "code_tool_error"; data: { tool: string; summary: string; text: string }; hop?: true; agent?: string }
+  | { event: "files_changed"; data: FilesChanged; hop?: true; agent?: string }
   // The agent's own estimate of the time until it needs the person, sent during a turn (client 0.4.0, bridge 0.4.0; any mode).
   // Only the top turn sends it; a malformed one is dropped, never thrown.
   | { event: "time_left"; data: { value: TimeValue } }
@@ -771,6 +772,14 @@ function pushStreamEvent(name: string, d: Record<string, unknown>): ClaudeCodeSt
   if (name === "git_pushed" && isStr(d.ref) && typeof d.fallback === "boolean") return { event: "git_pushed", data: { project: d.project, sha: d.sha, ref: d.ref, fallback: d.fallback, seq: d.seq, status } };
   if (name === "git_push_error" && typeof d.retry === "boolean") return { event: "git_push_error", data: { project: d.project, sha: d.sha, reason: pushCodeOf(d.reason), retry: d.retry, ...(isStr(d.nextAttemptAt) ? { nextAttemptAt: d.nextAttemptAt } : {}), seq: d.seq, status } };
   return null;
+}
+
+/** The most characters of a hand-off's agent name passed to the page (client 0.6.6). */
+const AGENT_NAME_MAX = 200;
+
+/** The `agent` key for a hand-off's event, from the frame's own `data.agent`; no key at all when the bridge sent none. */
+function hopAgentOf(d: Record<string, unknown>): { agent?: string } {
+  return isStr(d.agent) && d.agent !== "" ? { agent: d.agent.slice(0, AGENT_NAME_MAX) } : {};
 }
 
 /** Turns one bridge code event into a stream event, or null when its shape is wrong. */
@@ -2257,7 +2266,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     turnId: string;
     onEvent?: (ev: ClaudeCodeStreamEvent) => void;
     onApproval?: SendClaudeCodeOpts["onApproval"];
-    onTool: (name: string, args: string, bridgeTurnId: string, sig: AbortSignal, callId: string, claimed?: ClaimedCall) => Promise<{ result: string; isError: boolean }>;
+    onTool: (name: string, args: string, bridgeTurnId: string, sig: AbortSignal, callId: string, claimed?: ClaimedCall, agent?: string) => Promise<{ result: string; isError: boolean }>;
     /**
      * Live turn only: the page claims each tool call (POST /v1/tool-claim) before it runs it and answers with its pageId. `own`: this page posted the turn's tool context
      * itself (sendTurn), so the principal needs no check; an attaching page (own false) must see that the context is its own principal's, and claims nothing when it cannot.
@@ -2349,7 +2358,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     const pump = () => {
       while (running < MAX_CONCURRENT_TOOLS && waiting.length > 0) waiting.shift()!();
     };
-    const handle = (id: string, name: string, args: string, forTurn: string) => {
+    const handle = (id: string, name: string, args: string, forTurn: string, agent?: string) => {
       const ctl = new AbortController();
       open.set(id, ctl);
       const onLeave = () => ctl.abort();
@@ -2384,7 +2393,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
                 answer = await onTool(name, args, forTurn, ctl.signal, id, claimed);
               }
             } else {
-              answer = await onTool(name, args, forTurn, ctl.signal, id);
+              answer = await onTool(name, args, forTurn, ctl.signal, id, undefined, agent);
             }
             // Cancelled (the bridge's call was abandoned) or the turn is over: nothing to answer.
             if (ctl.signal.aborted) return;
@@ -2521,6 +2530,11 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     /** Handles ONE frame (already known to be new). */
     const handleFrame = (ev: SseEvent) => {
       const data = (ev.data ?? {}) as Record<string, unknown>;
+      // A hand-off's answer or error says which files changed while it ran (client 0.6.6): passed on as its own `files_changed`, before the answer or error is handled. A malformed one is dropped.
+      if (!announceStart && (ev.event === "message" || ev.event === "error") && isRec(data.filesChanged)) {
+        const ce = codeStreamEvent("files_changed", data.filesChanged);
+        if (ce && ce.event === "files_changed") opts.onEvent?.({ ...ce, hop: true, ...hopAgentOf(data) });
+      }
       if (ev.event === KEEPALIVE) {
         opts.onEvent?.({ event: "heartbeat", data: { at: new Date().toISOString() } });
       } else if (ev.event === "turn_started") {
@@ -2552,7 +2566,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         const callId = String(data.id ?? "");
         if (callsSeen.has(callId)) return;
         callsSeen.add(callId);
-        handle(callId, String(data.name ?? "tool"), typeof data.arguments === "string" ? data.arguments : "{}", turnId);
+        // A hand-off's call names its agent in its own frame (client 0.6.6); the person's own turn never does.
+        handle(callId, String(data.name ?? "tool"), typeof data.arguments === "string" ? data.arguments : "{}", turnId, announceStart ? undefined : hopAgentOf(data).agent);
       } else if (ev.event === "tool_cancelled") {
         // The bridge's call for this id was abandoned (its Claude Code gave up on it): stop working on it, answer nothing.
         open.get(String(data.id ?? ""))?.abort();
@@ -2629,7 +2644,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       } else if (!announceStart && (ev.event === "activity" || ev.event === "tool_error")) {
         // A hand-off's nested turn: its activity is passed on, marked as the hand-off's.
         const ce = codeStreamEvent(ev.event, data);
-        if (ce && (ce.event === "code_activity" || ce.event === "code_tool_error")) opts.onEvent?.({ ...ce, hop: true });
+        if (ce && (ce.event === "code_activity" || ce.event === "code_tool_error")) opts.onEvent?.({ ...ce, hop: true, ...hopAgentOf(data) });
       } else if (announceStart && CODE_BRIDGE_EVENTS.has(ev.event)) {
         const ce = codeStreamEvent(ev.event, data);
         if (ce) {
@@ -2880,7 +2895,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
      */
     async function streamBridgeTurn(
       body: Record<string, unknown>,
-      onTool: (name: string, args: string, bridgeTurnId: string, sig: AbortSignal, callId: string, claimed?: ClaimedCall) => Promise<{ result: string; isError: boolean }>,
+      onTool: (name: string, args: string, bridgeTurnId: string, sig: AbortSignal, callId: string, claimed?: ClaimedCall, agent?: string) => Promise<{ result: string; isError: boolean }>,
       announceStart: boolean,
       onStatus?: (data: { apiKeySource: string | null; model: string; engine?: "codex"; account?: string }) => void,
       turnSignal: AbortSignal = signal,
@@ -3035,6 +3050,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       callId: string,
       hopRole?: string,
       liveJob?: string,
+      agent?: string,
     ): Promise<{ result: string; isError: boolean }> => {
       let result: string;
       let isError = false;
@@ -3042,7 +3058,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
       let gotHeaders = false;
       const parsedArgs = parseMaybeJson(args);
       const roleField = hopId && typeof hopRole === "string" && hopRole !== "" ? { role: hopRole } : {};
-      opts.onEvent?.({ event: "tool_start", data: { name, at: new Date().toISOString(), callId, args: parsedArgs, ...roleField }, ...(hopId ? { hop: true as const } : {}) });
+      const hopField = hopId ? { hop: true as const, ...(agent ? { agent } : {}) } : {};
+      opts.onEvent?.({ event: "tool_start", data: { name, at: new Date().toISOString(), callId, args: parsedArgs, ...roleField }, ...hopField });
       try {
         // The research hand-off asks the platform for its hop with `webHop: 1`, only for that one tool, only on the person's own turn, and only when this turn listed it.
         const webHop = name === RESEARCH_TOOL_NAME && !hopId && researchListed;
@@ -3103,7 +3120,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
           opts.onEvent?.({ event: "slipped", data: { ids: slipped.map((s) => s.id) } });
         }
       }
-      opts.onEvent?.({ event: "tool", data: { name, ok: !isError, callId, args: parsedArgs, ...answerFields, ...roleField }, ...(hopId ? { hop: true as const } : {}) });
+      opts.onEvent?.({ event: "tool", data: { name, ok: !isError, callId, args: parsedArgs, ...answerFields, ...roleField }, ...hopField });
       return { result, isError };
     };
 
@@ -3170,7 +3187,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         }
         const done = await streamBridgeTurn(
           nestedBody,
-          (name, args, _turn, toolSig, nestedCallId) => callTool(fields, name, args, hop.id, "", toolSig, nestedCallId, hop.role, liveJob),
+          (name, args, _turn, toolSig, nestedCallId, _claimed, agent) => callTool(fields, name, args, hop.id, "", toolSig, nestedCallId, hop.role, liveJob, agent),
           false,
           (d) => opts.onBridgeStatus?.({ nested: true, ...d }),
           sig,
