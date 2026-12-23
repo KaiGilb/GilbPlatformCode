@@ -16,7 +16,7 @@
 // This script never overwrites or deletes anything. It installs nothing and writes nothing into the library.
 //
 // From a git clone it asks GitHub (read only, `git ls-remote`) which commit main is at and refuses a clone older than that.
-// From a downloaded archive (no .git) it cannot check and says so.
+// From a downloaded archive (no .git) it cannot check and says so; the commit comes from SOURCE-COMMIT, when git filled it in.
 // Exit 0 = taken, 1 = refused or failed (it says why), 2 = called wrong. Every refusal or failure ends with FAILURE_LINE.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -29,8 +29,12 @@ const SITE = join(APP, "site");
 export const FAILURE_LINE = "Engine A is not in place. Tell the person this in plain words before you build anything else.";
 /** The library licence goes into the site's project under this name: the site is its owner's, so it has no LICENSE of its own saying otherwise. */
 const LICENCE_COPY = "LICENSE-GilbPlatformCode.txt";
-/** Which commit of the library the site was taken from, when known. */
+/** Which commit of the library the site was taken from: its commit and date, or null when not known. */
 const SOURCE_NOTE = "STARTER-SOURCE.json";
+/** In an archive git has put the commit and its date here (export-subst in .gitattributes). */
+const SOURCE_FILE = "SOURCE-COMMIT";
+const STARTER_ID = "website-starter-react";
+const ISO_DATE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)$/;
 /** The starter shows its own name under this one phrase (design tokens, sample texts); take.mjs puts the site's name in its place. */
 export const STARTER_NAME = "Sample Studio";
 /** What a working copy of the starter may also hold (installed packages, build output, local settings): never taken. */
@@ -51,6 +55,19 @@ const isInside = (parent, child) => { const r = relative(parent, child); return 
 /** "clone" when the library folder has a .git (a clone), "archive" when it has none (a downloaded or `git archive` copy). */
 export function libraryKind(root) {
   return existsSync(join(root, ".git")) ? "clone" : "archive";
+}
+
+/** The commit and date an archive names in SOURCE-COMMIT; empty when the line is unreplaced, missing or anything else. */
+export function archiveSource(app = APP) {
+  const m = /^([0-9a-f]{40}) (\S+)\r?\n?$/.exec(text(join(app, SOURCE_FILE)));
+  return m && ISO_DATE.test(m[2]) ? { commit: m[1], date: m[2] } : {};
+}
+
+/** The committer date of `commit` in a clone, or undefined when git does not give one. */
+function commitDate(root, commit) {
+  const run = runGit(["-C", root, "show", "-s", "--format=%cI", commit]);
+  const date = String(run.stdout ?? "").trim();
+  return run.status === 0 && ISO_DATE.test(date) ? date : undefined;
 }
 
 /**
@@ -204,7 +221,7 @@ export function mergeGitignore(existing, starter, extra = []) {
  *
  * @param {string} project the project folder; it may exist with dot-items, a library copy and nothing else
  * @param {{ name?: string }} options
- * @param {{ starter?: string, libraryRoot?: string, libraryCommit?: string }} [from]
+ * @param {{ starter?: string, libraryRoot?: string, libraryCommit?: string, libraryDate?: string }} [from]
  * @returns {{ project: string, files: string[], name: string, slug: string, libraryInside: string | null }}
  * @throws {TakeError}
  */
@@ -281,10 +298,9 @@ export function take(project, options, from = {}) {
   written.push(".gitignore");
   writeFileSync(join(dest, LICENCE_COPY), readFileSync(licence), { flag: "wx" });
   written.push(LICENCE_COPY);
-  if (from.libraryCommit) {
-    writeFileSync(join(dest, SOURCE_NOTE), JSON.stringify({ libraryCommit: from.libraryCommit }, null, 2) + "\n", { flag: "wx" });
-    written.push(SOURCE_NOTE);
-  }
+  const source = { commit: from.libraryCommit ?? null, date: (from.libraryCommit && from.libraryDate) || null, starter: STARTER_ID };
+  writeFileSync(join(dest, SOURCE_NOTE), JSON.stringify(source, null, 2) + "\n", { flag: "wx" });
+  written.push(SOURCE_NOTE);
   return { project: dest, files: written, name, slug, libraryInside };
 }
 
@@ -365,7 +381,7 @@ export function removeLibrary({ project, libraryRoot, libraryCommit, git = runGi
     } catch (e) {
       return { removed: false, message: `Could not remove all of the library copy ${topName}/ (${e && e.message ? String(e.message).split("\n")[0] : e}). It does no harm if it stays or is half removed; the site is in place.` };
     }
-    return { removed: !existsSync(top), message: existsSync(top) ? `Could not remove all of the library copy ${topName}/. It does no harm if it stays.` : `Removed the library copy ${topName}/ (the site does not need it${libraryCommit ? "; the commit it came from is in STARTER-SOURCE.json as libraryCommit" : ""}).` };
+    return { removed: !existsSync(top), message: existsSync(top) ? `Could not remove all of the library copy ${topName}/. It does no harm if it stays.` : `Removed the library copy ${topName}/ (the site does not need it${libraryCommit ? "; the commit it came from is in STARTER-SOURCE.json as commit" : ""}).` };
   } catch (e) {
     return { removed: false, message: `Kept the library copy (--remove-library): the checks failed (${e && e.message ? e.message : e}). It does no harm if it stays.` };
   }
@@ -396,12 +412,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(pr
   if (!args) fail('usage: node take.mjs <project-folder> --name "<Site name>" [--no-update-check] [--remove-library]', 2);
   try {
     const library = resolve(APP, "..", "..");
-    let libraryCommit;
     const kind = libraryKind(library);
+    let { commit: libraryCommit, date: libraryDate } = kind === "archive" ? archiveSource() : {};
     if (args.noUpdateCheck) {
       console.error("Not checked against GitHub main (--no-update-check): the site may miss what was added since.");
     } else if (kind === "archive") {
-      console.error("This library is a downloaded archive with no .git, so it cannot be checked against GitHub main. It is taken as it is.");
+      console.error("This library is a downloaded archive with no .git, so it cannot be checked against GitHub main. It is taken as it is" + (libraryCommit ? `, at commit ${libraryCommit} of ${libraryDate}.` : "."));
     } else {
       libraryCommit = checkLibraryCurrent(library).head;
     }
@@ -409,8 +425,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(pr
       const head = runGit(["-C", library, "rev-parse", "HEAD"]);
       if (head.status === 0 && /^[0-9a-f]{40}$/.test(String(head.stdout).trim())) libraryCommit = String(head.stdout).trim();
     }
-    const done = take(args.target, { name: args.name }, { libraryCommit });
+    if (libraryCommit && kind === "clone") libraryDate = commitDate(library, libraryCommit);
+    const done = take(args.target, { name: args.name }, { libraryCommit, libraryDate });
     console.log(`Took the React website starter as "${done.name}" (${done.slug}) into ${done.project}: ${done.files.length} files.`);
+    if (!libraryCommit) console.log("Which library commit this is could not be told, so STARTER-SOURCE.json says null for it.");
     if (args.removeLibrary) {
       const r = removeLibrary({ project: done.project, libraryRoot: library, libraryCommit });
       console.log(r.message);
