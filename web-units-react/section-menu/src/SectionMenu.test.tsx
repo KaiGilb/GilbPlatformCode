@@ -308,6 +308,31 @@ describe("web SectionMenu", () => {
       expect(document.activeElement).toBe(section("services"));
     });
 
+    // jsdom draws nothing, so the two columns get the places a browser would give them.
+    test.each([
+      ["beside, on the right", 0, 300, "ArrowRight", "ArrowLeft"],
+      ["beside, on the left", 300, 0, "ArrowLeft", "ArrowRight"],
+      ["under, in one column", 0, 0, "ArrowRight", "ArrowLeft"],
+    ])("pages drawn %s: the arrow that points at them goes in", async (_, sectionsAt, pagesAt, into, back) => {
+      await mountMenu();
+      trigger().click();
+      await flush();
+      for (const column of panel().querySelectorAll<HTMLElement>(".gw-menu-col")) {
+        const left = column.classList.contains("gw-menu-sections") ? sectionsAt : pagesAt;
+        column.getBoundingClientRect = () => ({ left }) as DOMRect;
+      }
+      section("services").focus();
+      await flush();
+      await press(back);
+      expect(document.activeElement).toBe(section("services"));
+      await press(into);
+      expect(document.activeElement).toBe(option("services.web"));
+      await press(into);
+      expect(document.activeElement).toBe(option("services.web"));
+      await press(back);
+      expect(document.activeElement).toBe(section("services"));
+    });
+
     test("Tab stays inside: every section, the previewed section's pages and places after it, the CTA, then wraps", async () => {
       await mountMenu();
       trigger().click();

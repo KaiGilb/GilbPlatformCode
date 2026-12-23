@@ -203,7 +203,16 @@ export function enhanceSectionMenu(root: HTMLElement): SectionMenuHandle {
     if (s && !narrow?.matches) preview(s.dataset.section);
   };
 
-  // Up, Down, Home and End move between sections; Right goes into the pages; Left comes back.
+  // A site's own styles may draw the pages left of the sections. The columns are compared as they are
+  // drawn now; in one column they start at the same place.
+  const drawnLeft = (inside: Element) => {
+    const own = inside.closest(".gw-menu-col");
+    const main = q(".gw-menu-sections");
+    return !!own && !!main && own.getBoundingClientRect().left < main.getBoundingClientRect().left;
+  };
+
+  // Up, Down, Home and End move between sections; the arrow that points at the pages (Right, or Left when
+  // they are drawn on the left) goes into them, and the other comes back.
   const onKey = (e: KeyboardEvent) => {
     const t = (e.target as Element).closest<HTMLElement>("[data-section], [data-option]");
     if (!t) return;
@@ -218,11 +227,14 @@ export function enhanceSectionMenu(root: HTMLElement): SectionMenuHandle {
         : e.key === "End" ? list[list.length - 1]
         : undefined;
       if (to) preview(to.dataset.section);
-      else if (e.key === "ArrowRight") to = shownList()?.querySelector("[data-option]");
+      else {
+        const first = shownList()?.querySelector<HTMLElement>("[data-option]");
+        if (first && e.key === (drawnLeft(first) ? "ArrowLeft" : "ArrowRight")) to = first;
+      }
     } else {
       const items = all("[data-option]", t.closest("ul")!);
       const i = items.indexOf(t);
-      to = e.key === "ArrowLeft" ? section(shown()) : e.key === "ArrowDown" ? items[i + 1] : e.key === "ArrowUp" ? items[i - 1] : undefined;
+      to = e.key === (drawnLeft(t) ? "ArrowRight" : "ArrowLeft") ? section(shown()) : e.key === "ArrowDown" ? items[i + 1] : e.key === "ArrowUp" ? items[i - 1] : undefined;
     }
     if (to) {
       e.preventDefault();

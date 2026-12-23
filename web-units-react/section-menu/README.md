@@ -20,7 +20,7 @@ With the script:
   - A footer with "Press Esc to close" and the site's call to action.
 - **A dimmed edge** below the site's header.
 - **Four ways to close**: Close, Esc, the dimmed edge, or any link (and a change of page). Each gives focus back to the button.
-- **Keyboard**: focus lands on the section you are on. Tab stays inside the panel: Close, every section, each followed (when previewed) by its pages and places, then the call to action, and round again. Tab skips a coming page or place; the arrows land on it. Up, Down, Home and End move between sections; Right goes into the pages; Left comes back.
+- **Keyboard**: focus lands on the section you are on. Tab stays inside the panel: Close, every section, each followed (when previewed) by its pages and places, then the call to action, and round again. Tab skips a coming page or place; the arrows land on it. Up, Down, Home and End move between sections; the arrow that points at the pages goes into them and the other comes back (Right and Left as the part draws them, and in one column; turned round when your styles draw the pages left of the sections).
 - **Phone** (under 600 px): one column, no hover preview, and the pages shown are those of the section you are on. A section with pages but no page of its own is a button that shows its pages. From 600 to 839 px there are two columns.
 - Opening and closing fade over 90 ms; reduced motion turns this off.
 
