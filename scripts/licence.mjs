@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Every folder with a package.json under units/, web-units/, apps/ and web-apps/ carries the same LICENSE as the top of the repository,
+// Every folder with a package.json under units/, web-units/, web-units-react/, apps/ and web-apps/ carries the same LICENSE as the top of the repository,
 // and its package.json says `"license": "SEE LICENSE IN LICENSE"`. A unit is taken on its own (npm pack of one folder), so
 // the licence must travel inside each folder.
 // Usage: node scripts/licence.mjs check [--repo <path>]   report each folder whose LICENSE or license field is wrong
@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
 export const FIELD = "SEE LICENSE IN LICENSE";
-const FOLDERS = ["units", "web-units", "apps", "web-apps"];
+const FOLDERS = ["units", "web-units", "web-units-react", "apps", "web-apps"];
 const FIX = "node scripts/licence.mjs write";
 
 export class LicenceError extends Error {}
@@ -24,7 +24,7 @@ export function topLicence(repo) {
   return readFileSync(file);
 }
 
-/** Every folder directly under units/, web-units/, apps/ and web-apps/ that has a package.json, as "units/name", sorted. */
+/** Every folder directly under units/, web-units/, web-units-react/, apps/ and web-apps/ that has a package.json, as "units/name", sorted. */
 export function folders(repo) {
   const out = [];
   for (const top of FOLDERS) {
