@@ -1,7 +1,7 @@
 /* The blog's look. All colours, fonts and corners come from the site's own tokens. */
 @layer components {
   .blog, .post-end, .read-next { overflow-wrap: anywhere; }
-  .blog { max-width: 72rem; margin-inline: auto; padding: 0 1rem 2rem; }
+  .blog { max-width: 72rem; margin-inline: auto; padding: 0 1rem 4rem; }
   .blog-head { padding-block: clamp(2.5rem, 7vw, 5.5rem) 2rem; }
   .blog-title { margin: 0; font-size: clamp(2.75rem, 1.5rem + 5vw, 5rem); line-height: 1.02; letter-spacing: -0.02em; text-wrap: balance; }
   .blog-intro { margin-top: 1rem; max-width: 40rem; font-size: 1.25rem; line-height: 1.55; color: var(--brand-muted); }
@@ -84,36 +84,45 @@
   .author p { margin: 0; }
   .author span { display: block; color: var(--brand-muted); font-size: 0.9375rem; }
   .post-all { margin: 0; }
-  .read-next { max-width: 72rem; margin: 4rem auto 0; padding: 0 1rem; }
+  .read-next { max-width: 72rem; margin: 4rem auto 0; padding: 0 1rem 4rem; }
+  .post-end:last-child { margin-bottom: 4rem; }
   .read-next h2 { margin: 0 0 1.5rem; font-size: 1.75rem; }
 }
 
-/* Over the card part's own sizes, so these stand outside the layer. */
+/* Cards: the picture with its round corners and the words under it, no box. Over the card part's own
+   rules, so these stand outside the layer. One class in site.css changes them, for example
+   .gw-post { border: 1px solid ...; padding: 1rem; } */
 .blog-grid > li, .read-next-grid > li { display: flex; flex-direction: column; }
 .blog-grid .gw-post, .read-next-grid .gw-post { flex: 1; }
 .blog-grid .gw-post-picture img, .read-next-grid .gw-post-picture img { height: auto; aspect-ratio: 3 / 2; }
-.blog .gw-post-title, .read-next .gw-post-title { color: var(--brand-fg); font-size: 1.375rem; line-height: 1.25; text-wrap: balance; }
-.blog .gw-post:hover .gw-post-link, .read-next .gw-post:hover .gw-post-link { color: var(--brand-primary); }
-.blog .gw-post-excerpt, .read-next .gw-post-excerpt { font-size: 0.9375rem; line-height: 1.55; }
-.blog .gw-post-date, .read-next .gw-post-date { font-size: 0.8125rem; }
-.blog .gw-post:not(.gw-post-has-image), .read-next .gw-post:not(.gw-post-has-image) { border-color: transparent; background: color-mix(in srgb, var(--brand-primary) 9%, var(--brand-bg)); box-shadow: inset 0 4px 0 var(--brand-primary); }
-.blog .gw-post:not(.gw-post-has-image) .gw-post-body, .read-next .gw-post:not(.gw-post-has-image) .gw-post-body { display: flex; flex-direction: column; justify-content: center; height: 100%; min-height: 14rem; padding: 2rem; }
-.blog .gw-post:not(.gw-post-has-image) .gw-post-title, .read-next .gw-post:not(.gw-post-has-image) .gw-post-title { font-size: clamp(1.75rem, 1.2rem + 1.5vw, 2.25rem); line-height: 1.15; }
-.blog .gw-post:not(.gw-post-has-image) .gw-post-excerpt, .read-next .gw-post:not(.gw-post-has-image) .gw-post-excerpt { font-size: 1.0625rem; }
+:where(.blog, .read-next) .gw-post { border: 0; border-radius: 0; overflow: visible; }
+:where(.blog, .read-next) .gw-post-picture, :where(.blog, .read-next) .gw-post-image { overflow: hidden; border-radius: var(--radius-lg); }
+:where(.blog, .read-next) .gw-post-body { padding: 0.9rem 0 0; }
+:where(.blog, .read-next) .gw-post-title { color: var(--brand-fg); font-size: 1.375rem; line-height: 1.25; text-wrap: balance; }
+:where(.blog, .read-next) .gw-post:hover .gw-post-link { color: var(--brand-primary); }
+:where(.blog, .read-next) .gw-post-excerpt { font-size: 0.9375rem; line-height: 1.55; }
+:where(.blog, .read-next) .gw-post-date { font-size: 0.8125rem; }
+:where(.blog, .read-next) .gw-post:not(.gw-post-has-image) { border-radius: var(--radius-lg); background: color-mix(in srgb, var(--brand-primary) 9%, var(--brand-bg)); box-shadow: inset 0 4px 0 var(--brand-primary); }
+:where(.blog, .read-next) .gw-post:not(.gw-post-has-image) .gw-post-body { display: flex; flex-direction: column; justify-content: center; height: 100%; min-height: 14rem; padding: 2rem; }
+:where(.blog, .read-next) .gw-post:not(.gw-post-has-image) .gw-post-title { font-size: clamp(1.75rem, 1.2rem + 1.5vw, 2.25rem); line-height: 1.15; }
+:where(.blog, .read-next) .gw-post:not(.gw-post-has-image) .gw-post-excerpt { font-size: 1.0625rem; }
 .blog-grid > li.long .gw-post.gw-post .gw-post-title { font-size: 1.375rem; line-height: 1.3; }
 .blog-first .gw-post-picture img { height: auto; aspect-ratio: 4 / 3; }
-.blog .blog-first .gw-post-title { font-size: clamp(1.75rem, 1.2rem + 2vw, 2.5rem); line-height: 1.12; }
-.blog .blog-first .gw-post-excerpt { font-size: 1.125rem; }
-.blog .blog-first .gw-post:not(.gw-post-has-image) .gw-post-body { min-height: 20rem; padding: clamp(1.5rem, 5vw, 4rem); }
+:where(.blog) .blog-first .gw-post-title { font-size: clamp(1.75rem, 1.2rem + 2vw, 2.5rem); line-height: 1.12; }
+:where(.blog) .blog-first .gw-post-excerpt { font-size: 1.125rem; }
+:where(.blog) .blog-first .gw-post:not(.gw-post-has-image) .gw-post-body { min-height: 20rem; padding: clamp(1.5rem, 5vw, 4rem); }
 @media (min-width: 768px) {
   .blog-first .gw-post-picture img { height: 100%; aspect-ratio: auto; }
-  .blog .blog-first .gw-post:not(.gw-post-has-image) .gw-post-excerpt { max-width: 34rem; }
+  :where(.blog) .blog-first .gw-post-featured.gw-post-has-image .gw-post-body { padding: 0 0 0 2.5rem; }
+  :where(.blog) .blog-first .gw-post:not(.gw-post-has-image) .gw-post-excerpt { max-width: 34rem; }
 }
 @media (min-width: 640px) {
   .blog-grid > li.tablet-all .gw-post-has-image, .blog-grid > li.span-all .gw-post-has-image { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; }
   .blog-grid > li.tablet-all .gw-post-picture img, .blog-grid > li.span-all .gw-post-picture img { height: 100%; }
+  .blog-grid > li.tablet-all .gw-post-has-image .gw-post-body, .blog-grid > li.span-all .gw-post-has-image .gw-post-body { padding: 0 0 0 1.5rem; }
 }
 @media (min-width: 1024px) {
   .blog-grid > li.tablet-all:not(.span-all) .gw-post-has-image { display: block; }
   .blog-grid > li.tablet-all:not(.span-all) .gw-post-picture img { height: auto; }
+  .blog-grid > li.tablet-all:not(.span-all) .gw-post-has-image .gw-post-body { padding: 0.9rem 0 0; }
 }

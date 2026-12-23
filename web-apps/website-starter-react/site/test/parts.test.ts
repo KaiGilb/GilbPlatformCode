@@ -26,6 +26,8 @@ beforeAll(async () => {
   // The menu of this site points at pages the tests do not have.
   const words = JSON.parse(readFileSync(join(copy, 'words/en.json'), 'utf8'))
   writeFiles(copy, { 'words/en.json': JSON.stringify({ ...words, menu: [{ label: 'Home', to: '/' }], menuCta: undefined }) })
+  // An owner's rules with the same selectors as the starter's and a part's.
+  writeFiles(copy, { 'app/styles/site.css': '.site-header { min-height: 101px; }\n.gw-footer { min-height: 102px; }\n.prose-h1 { min-height: 103px; }\n.gw-footer-link { min-height: 104px; }\n' })
   // Vitest sets NODE_ENV=test; the build must be the production one.
   const env = { ...process.env, NODE_ENV: 'production', SITE_URL: 'https://example.com', TURNSTILE_SITE_KEY: '' }
   execFileSync('npm', ['run', 'build'], { cwd: copy, env, stdio: 'pipe' })
@@ -42,6 +44,16 @@ describe('parts in a built site', () => {
     expect(demo[0]).toMatch(/^\/assets\/parts\/enhance-toggle-[\w-]+\.js$/)
     expect(demo[1]).toMatch(/^\/assets\/parts\/island-counter-[\w-]+\.js$/)
     expect(read('sitemap.xml')).toContain('https://example.com/parts-demo/')
+  })
+  it('puts site.css after the starter\'s styles and the parts\', so the same selector wins', () => {
+    const css = /<style>([\s\S]*?)<\/style>/.exec(read('index.html'))![1]!
+    expect(css).not.toContain('site-css-starts')
+    for (const [selector, value] of [['.site-header', 101], ['.gw-footer', 102], ['.prose-h1', 103], ['.gw-footer-link', 104]] as const) {
+      const own = css.indexOf(`${selector}{min-height:${value}px}`)
+      expect(own, selector).toBeGreaterThan(-1)
+      // Nothing for that selector follows it.
+      expect(css.slice(own + 1).split('}').filter((rule) => rule.split('{')[0]!.split(',').includes(selector))).toEqual([])
+    }
   })
   it('has React in one shared file, apart from the small entry', () => {
     const files = readdirSync(join(copy, 'dist/assets/parts'))

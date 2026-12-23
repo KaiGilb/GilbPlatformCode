@@ -51,7 +51,11 @@
   },
   "languages": "Språk",
   "home": "Hjem",
-  "copyright": "© {year} {siteName}.",
+  "footer": {
+    "navLabel": "Bunnmeny",
+    "legalLabel": "Juridisk",
+    "contact": "Kontakt"
+  },
   "notFoundTitle": "Siden finnes ikke",
   "notFoundDescription": "Det er ingen side på denne adressen.",
   "otherWays": {

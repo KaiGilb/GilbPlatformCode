@@ -16,6 +16,7 @@
       "fg": "#0f172a",
       "muted": "#475569",
       "accent": "#f59e0b",
+      "accentFg": "#0f172a",
       "success": "#15803d",
       "danger": "#b91c1c"
     },
@@ -26,6 +27,7 @@
       "fg": "#e6eaf2",
       "muted": "#9aa7bd",
       "accent": "#fbbf24",
+      "accentFg": "#0b1220",
       "success": "#4ade80",
       "danger": "#fb7185"
     },

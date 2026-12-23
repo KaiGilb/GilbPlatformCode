@@ -11,12 +11,11 @@ script unless the page holds a part that needs one. Node 22.13 or newer.
 
 | Command | What it does |
 | --- | --- |
-| `npm ci` | install |
-| `npm run dev` | work on the site: port 5195, or the next free one (it prints the address) |
+| `npm ci`, `npm run dev` | install; work on the site: port 5195 or the next free one |
 | `npm run build` | build into `dist/` and check it |
 | `npm run preview` | serve `dist/` (port 5195 or `PORT`, else the next free one) |
 | `npm test`, `npm run typecheck` | the checks of the starter |
-| `npm run lighthouse` | every page as a phone, 3 runs (`-- --runs 1` for one). Needs Chrome and a build |
+| `npm run lighthouse` | every sitemap page as a phone (`-- --runs 1`, `-- /404.html` for others). Needs Chrome |
 | `node tools/kz-see/kz-see.mjs ./dist --route /` | screenshots and checks (`tools/kz-see/README.md`, `npm ci` there once) |
 
 ## Make it yours, in this order
@@ -28,7 +27,6 @@ script unless the page holds a part that needs one. Node 22.13 or newer.
 5. `.env.example`: what to set in the host's settings.
 
 ### Removing the samples
-
 Delete `pictures/sample-*.jpg`, `content/about.md`, `content/services/` and `content/blog/`. Write your own
 `content/index.mdx` and `content/contact/index.mdx`. Take removed pages out of the menu in `words/`.
 Keep `content/404.md`, `content/contact/sent.md` and `failed.mdx`; change their words and links.
@@ -62,15 +60,17 @@ export function Steps({ title, steps }: { title: string; steps: string[] }) {
 }
 ```
 
-Use it as `<Steps title="How it works" steps={['Call us', 'We visit', 'Done']} />`.
+Use it as `<Steps title="How it works" steps={['Call us', 'We visit', 'Done']} />`. A section may
+`import { Picture } from '../parts/Picture'` (add `zoom` to open it full screen) and
+`import { A } from '../parts/A'` for links.
 
 The starter styles only what Markdown itself makes (classes `prose-h2`, `prose-p`, ...). Your
 sections get no styles from it except heading font and weight. Style them with Tailwind utilities
-and brand colors (`bg-brand-bg`, `text-brand-fg`, `brand-primary`, `brand-muted`, `brand-accent`,
-`brand-primaryFg`), or in `app/styles/site.css`. No fixed colors: dark mode would break.
-Markdown written inside a section (with empty lines around it) gets the `prose-` classes; plain
-HTML tags do not. A plain `<a>` with no class anywhere in the page still shows as a link (brand
-color, underline); any class or section style of yours wins over that.
+and brand colors (`bg-brand-bg`, `text-brand-fg`, `brand-primary`, `brand-muted`; on an accent fill
+`bg-brand-accent text-brand-accentFg`), or in `app/styles/site.css`, which wins over the starter's and
+the parts' rules with the same selector. No fixed colors: dark mode would break.
+Markdown inside a section (with empty lines around it) gets the `prose-` classes; plain HTML tags do
+not. A plain `<a>` with no class still shows as a link.
 
 ## Pictures
 
@@ -80,16 +80,14 @@ Put jpg, png or webp files in `pictures/`; the build makes the smaller sizes.
 <Picture src="boat.jpg" alt="A blue boat" sizes="(min-width: 768px) 34rem, 100vw" />
 ```
 
-- `alt` is required. `alt=""` only for decoration.
-- `priority` on the one picture seen first (no other page picture may have it).
+- `alt` is required (`""` only for decoration). `priority` on the one picture seen first.
 - `sizes` says how wide it is shown; give it for anything narrower than the screen.
-- `ratio="16/9"` (or `2.4`) cuts it to a shape; `focus="50% 20%"` chooses what stays in view.
+- `ratio="16/9"` (or `2.4`) cuts it to a shape, `focus="50% 20%"` chooses what stays in view; with a
+  `ratio`, set no height in `className`.
 - `phone={{ src: 'boat-tall.jpg', ratio: '4/5', focus: 'center' }}` another picture or shape below
   the `md` width; each key is optional.
-- With a `ratio`, set no height in `className`.
 
 ## Fonts
-
 `font.sans` (body), `font.serif` and `font.heading` (optional) are CSS font lists. To host your own,
 put the files in `public/fonts/` with their license and list them:
 
@@ -100,7 +98,8 @@ put the files in `public/fonts/` with their license and list them:
 
 `style`, `unicodeRange` optional; a variable font has `"weight": "100 900"`. The build writes
 the `@font-face` rules, a stand-in of the same size so text does not jump, and preloads the body
-and heading files. `headingWeight` overrides the weight of headings (otherwise 700 or the file's).
+and heading files. Each file delays a page that opens with a photo by about 0.07 s on a phone: host
+two if you can. `headingWeight` overrides the weight of headings (otherwise 700 or the file's).
 
 ## Parts
 
@@ -137,7 +136,7 @@ rest work in `.mdx` by name. Script is what a page with the part adds, compresse
 | `NewsletterSignup` | email signup; needs a service at `actionUrl` | 0.8 KB |
 | `WaitlistForm` | waiting list; you supply `/api/waitlist` | 2.3 KB |
 | `ShareButtons` | share links and copy link | 1.3 KB |
-| `SiteFooter` | footer with links and contact details | none |
+| `SiteFooter` | (built in) the footer | none |
 | `SectionMenu` | code: the header menu (built in) | 2 KB, every page |
 | `LanguageSwitcher` | code: header choice when three or more languages (built in) | 0.6 KB |
 | `SiteLogo` | code: logo and name as a link | none |
@@ -158,7 +157,12 @@ Options most used: `Hero` takes `title`, `subtitle`, `eyebrow`, `ctaLabel`, `cta
 under a section (`/services/x/`) are listed under it by themselves, in `order`, and Blog shows the
 newest posts (and is left out with no posts). An item may also have `description`, `pages`
 (`[{ label, to, description }]`) and `also` (places elsewhere: `[{ label, href, description, newTab }]`).
-`menuCta` (`{ label, to }`) is the button in the menu.
+`menuCta` (`{ label, to }`) is the button in the menu, and on wide screens beside it in the header
+(`headerCta = false` in `site.config.ts` turns that one off).
+
+The footer is `SiteFooter`, filled with the menu's links, the feed and `contact` in `site.config.ts`;
+`footer` in the words file may set `tagline`, `links` and `legal`. For your own, export `Footer` from a
+file in `app/sections/`: it gets the same props. A full-width `<section>` ending a page sits on the footer.
 
 ## Blog
 
@@ -198,7 +202,6 @@ Leave one out with `#no-zoom` or `zoom={false}`; on other pages turn one on with
 In `site.config.ts`: `lightbox = false` turns it off; `blog` sets the author box, share and newsletter.
 
 ## Share cards
-
 The build draws one (1200 by 630) for the site and each page without an `image`, from your colors,
 hosted heading font, logo, name and title. Your own: `image:` on a page, or `shareCard.path` in
 `site.config.ts` for the site (a file in `public/`, 8-bit).
@@ -206,7 +209,6 @@ hosted heading font, logo, name and title. Your own: `image:` on a page, or `sha
 ## Languages
 
 `locales` in `site.config.ts`: the first is the main one, at `/`. To add Norwegian:
-
 1. `export const locales = ['en', 'nb']`
 2. Put pages in `content/nb/`, same file paths as the main language: that pairs them as
    translations (`content/about.md` and `content/nb/about.md`). `content/nb/index.mdx` is needed.
@@ -214,16 +216,14 @@ hosted heading font, logo, name and title. Your own: `image:` on a page, or `sha
 3. Menu and words: `words/nb.json` (menu addresses without `/nb`); another language: copy `en.json`.
 
 In your own text write the full address (`/nb/contact/`). The header links to the same page in the
-other language, or to its home page when there is no translation. Also add
-`content/nb/contact/sent.md` and `failed.mdx` for the contact form.
+other language, or its home page. Also add `content/nb/contact/sent.md` and `failed.mdx`.
 
 ## Alive parts: use the lowest level that works
 
 1. **No script.** A link, `<details>`, CSS for hover, a plain form. Most parts.
-2. **A small plain script**, when a little behaviour is needed: give the element `data-enhance="name"`
-   and write `app/enhance/name.ts`. It runs after the page is loaded. At most 3 KB compressed for a
-   part of yours (the starter's have their own limits), 12 KB for a page. What it fetches later with
-   `import()` may be 20 KB.
+2. **A small plain script**: give the element `data-enhance="name"` and write `app/enhance/name.ts`. It
+   runs after the page is loaded. At most 3 KB compressed for yours (the starter's have their own
+   limits), 12 KB for a page; what it fetches later with `import()` may be 20 KB.
 3. **React in the browser (island)**, only for real state (a calculator, a filter): default export in
    `app/islands/name.tsx`, `<Island name="name" props={{ start: 3 }} />`. The page holds the finished
    HTML; React loads near the view (`eager`: at once). Props are plain data. At most 130 KB.
@@ -249,8 +249,7 @@ The build also stops when a color pair cannot be read. Add your own pairs to `co
 
 ## Publishing
 
-Follow [docs/PUBLISH.md](docs/PUBLISH.md) and [docs/OWN-DOMAIN.md](docs/OWN-DOMAIN.md). Set
-`SITE_URL` (or `identity.siteUrl`) to your address. A private preview needs `PREVIEW_LOCK_BUILD=1`
+Follow [docs/PUBLISH.md](docs/PUBLISH.md) and [docs/OWN-DOMAIN.md](docs/OWN-DOMAIN.md). Set `SITE_URL` (or `identity.siteUrl`) to your address. A private preview needs `PREVIEW_LOCK_BUILD=1`
 in the build command and the secret `PREVIEW_PASSWORD` (12 characters or more); without the
 password the preview stays closed. Afterwards run `node scripts/check-preview-lock.mjs <address>`.
 
@@ -263,13 +262,12 @@ With Turnstile on, a visitor with scripts off cannot send, so fill in `contact.e
 
 ## Generated pictures
 
-Only if the person wants them; their own photos come first. Run `node tools/pictures/make-pictures.mjs
-plan.json`, with `--dry-run` first (no network, no cost). It uses the person's own key in
-`PICTURES_API_KEY`, never a key found on the machine. The plan is `{ "business", "style", "pictures":
-[ { "id", "shows", "aspect", "alt" } ] }`, at most 12. It saves `pictures/<id>.webp`, lists them as
-AI-made in `pictures/pictures-made.json` and never overwrites the person's files. Say which are generated.
+Only if the person wants them; their own photos come first. `node tools/pictures/make-pictures.mjs plan.json`
+(`--dry-run` first: no network, no cost) uses the person's own `PICTURES_API_KEY`, never a key found on
+the machine. Plan: `{ "business", "style", "pictures": [ { "id", "shows", "aspect", "alt" } ] }`, at most 12.
+It saves `pictures/<id>.webp`, lists them as AI-made in `pictures/pictures-made.json`, overwrites none of the
+person's files. Say which are generated.
 
 ## Good to know about dev
 
-A new file in `content/` is drawn in the browser until you restart `npm run dev`. Dev has no
-`/api/contact`: sending there shows the failed line.
+A new file in `content/` is drawn in the browser until you restart `npm run dev`. Dev has no `/api/contact`.

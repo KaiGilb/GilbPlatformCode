@@ -12,7 +12,16 @@ function palette(colors, label) {
   for (const key of KEYS) {
     if (!HEX.test(colors[key] ?? '')) throw new Error(`design-tokens.json: ${label}.${key} must be a hex color.`)
   }
-  return KEYS.map((key) => `  --brand-${key}: ${colors[key]};`).join('\n')
+  const accentFg = colors.accentFg ?? onColor(colors.accent)
+  if (!HEX.test(accentFg)) throw new Error(`design-tokens.json: ${label}.accentFg must be a hex color.`)
+  return [...KEYS.map((key) => `  --brand-${key}: ${colors[key]};`), `  --brand-accentFg: ${accentFg};`].join('\n')
+}
+
+/** Black or white, whichever reads better on the color: for a brand file that names no accentFg. */
+export function onColor(hex) {
+  const full = hex.length === 4 ? [...hex.slice(1)].map((c) => c + c).join('') : hex.slice(1)
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16) / 255).map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? '#000000' : '#ffffff'
 }
 
 /** @param {any} tokens @param {{ root?: string, open?: (path: string) => any }} [options] */
@@ -26,7 +35,7 @@ export function tokensCss({ brand }, { root = process.cwd(), open } = {}) {
   const sans = faces.stack(font.sans)
   const heading = faces.stack(font.heading ?? font.sans)
   // Sizes above the base grow by the ratio; line height tightens as text grows.
-  const scale = [['sm', -1], ['base', 0], ['lg', 1], ['xl', 2], ['2xl', 3], ['3xl', 4], ['4xl', 5], ['5xl', 6]]
+  const scale = [['sm', -1], ['base', 0], ['lg', 1], ['xl', 2], ['2xl', 3], ['3xl', 4], ['4xl', 5], ['5xl', 6], ['6xl', 7], ['7xl', 8], ['8xl', 9], ['9xl', 10]]
     .map(([name, step]) => {
       const size = step === 0 ? base : `calc(${base} * ${Number((type.scaleRatio ** step).toFixed(4))})`
       const line = step <= 1 ? type.lineHeight : Math.max(1.1, Number((type.lineHeight - step * 0.1).toFixed(2)))
@@ -34,7 +43,7 @@ export function tokensCss({ brand }, { root = process.cwd(), open } = {}) {
     })
     .join('\n')
   const theme = [
-    ...KEYS.map((key) => `  --color-brand-${key}: var(--brand-${key});`),
+    ...[...KEYS, 'accentFg'].map((key) => `  --color-brand-${key}: var(--brand-${key});`),
     `  --font-sans: ${sans};`,
     `  --font-serif: ${faces.stack(font.serif)};`,
     `  --font-heading: ${heading};`,

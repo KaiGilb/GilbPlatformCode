@@ -10,7 +10,7 @@ Work in this order. Write steps 1 to 5 in `DESIGN-PLAN.md` before any code.
 - Decide what the visitor must **see** before they trust or buy: the product, the work, the food, the place, the person. If there is such a subject, it leads the first screen, and the facts support it. If there is none, the facts lead.
 
 ## 2. Look at real work
-- Open 3 live sites with `node tools/kz-see/kz-see.mjs <url> --out <folder>` and look at the pictures: one from this trade, one from a neighbouring trade, and one from print-minded design (a museum, a publisher, a record label, a type foundry). If one blocks you, choose another.
+- Open 3 live sites with `node tools/kz-see/kz-see.mjs <url> --out <folder>` and look at the pictures: one from this trade, one from a neighbouring trade, and one from print-minded design (a museum, a publisher, a record label, a type foundry). If one blocks you, refuses or covers itself with a pop-up, skip it and choose another, once or twice. With no network or no browser, skip this step and work from this guide. Never get stuck here.
 - For each, write what it does with **structure**, not with colour: how the first screen is composed, how sections differ, what is very large and what is very small.
 - Never copy text, pictures or code.
 
@@ -30,6 +30,7 @@ Make a table with one row per section: its job, its composition, its width, its 
 - **Type.** One face with real character for display, one very readable face for text, self-hosted. List six candidates of clearly different kinds, set the real headline in each, look at them in one picture, and choose by eye. If your first thought won, write why. Generated sites fall back on Inter, Fraunces, Newsreader, Instrument Serif, Playfair, Space Grotesk and Young Serif.
 - **Scale.** Make a clear jump between display and text: display at least 4 times the text size on desktop. Text is 18 px or more on desktop and 17 px or more on the phone, at 45 to 75 characters a line. The smallest label is 14 px. Check the figures: a slashed zero or uneven numerals spoil a page built on numbers.
 - **Colour.** Take the palette from something you can point at in this business's world, and name it. Cream paper with dark green or terracotta is the current default look: do not use it unless the brief demands it. Body text has at least 7:1 contrast; do not use pale grey for reading text.
+- **Cut-out pictures in dark mode.** A pale studio shadow glows on a dark page: crop it away, or put the picture on a light mount.
 - **Dark palette.** Design it as the same place at night: its own ground, its own accent strength. Not an inversion.
 - **Shape.** Choose one corner and one line treatment and keep to them. No soft shadows on rounded boxes by default.
 

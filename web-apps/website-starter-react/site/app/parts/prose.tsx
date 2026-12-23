@@ -1,4 +1,4 @@
-// The plain elements Markdown makes. Each gets a class (prose-p, prose-h2, ...) and app.css styles
+// The plain elements Markdown makes. Each gets a class (prose-p, prose-h2, ...) and starter.css styles
 // only that class, so the markup of your own components is never touched.
 import { createElement, type ComponentProps, type ElementType } from 'react'
 import { A } from './A'

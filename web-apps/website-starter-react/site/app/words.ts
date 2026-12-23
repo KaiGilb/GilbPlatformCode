@@ -3,7 +3,9 @@ import { createContext, useContext } from 'react'
 import { locales } from '../site.config'
 import type en from '../words/en.json'
 
-export type Words = typeof en
+type FooterLink = { label: string; to?: string; href?: string }
+/** `footer` may also set `tagline`, `links` (instead of the menu) and `legal` (privacy, terms). */
+export type Words = Omit<typeof en, 'footer'> & { footer: (typeof en)['footer'] & { tagline?: string; links?: FooterLink[]; legal?: FooterLink[] } }
 
 export const words: Record<string, Words> = Object.fromEntries(
   Object.entries(import.meta.glob<Words>('../words/*.json', { eager: true, import: 'default' })).map(([path, value]) => [path.slice(9, -5), value]),

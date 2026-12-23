@@ -4,6 +4,7 @@ import { LanguageSwitcher } from '@kaigilb/gilbwebsitecode-react-language-switch
 import { SectionMenu } from '@kaigilb/gilbwebsitecode-react-section-menu'
 import { useLocation } from 'react-router'
 import tokens from '../../design-tokens.json'
+import { headerCta } from '../../site.config'
 import { buildMenu, fill, menuPath, prefixOf } from '../../scripts/lib/model.mjs'
 import { findPage, site } from '../content'
 import { withSlash } from '../lib'
@@ -44,12 +45,27 @@ function Languages() {
   )
 }
 
+/** The menu's data for the page's language. */
+export function useMenu() {
+  const lang = useLang()
+  const text = useWords()
+  return buildMenu({ items: text.menu, cta: text.menuCta, lang, main: mainLang, pages: site.pages, hasPosts: site.posts[lang]!.length > 0 })
+}
+
+function Action() {
+  const { pathname } = useLocation()
+  const { cta } = useMenu()
+  if (!headerCta || !cta || cta.to === withSlash(pathname)) return null
+  return cta.to
+    ? <A href={cta.to} className="button site-cta">{cta.label}</A>
+    : <a href={cta.href} className="button site-cta">{cta.label}</a>
+}
+
 function Menu() {
   const { pathname } = useLocation()
   const lang = useLang()
-  const text = useWords()
-  const { sectionMenu: labels } = text
-  const menu = buildMenu({ items: text.menu, cta: text.menuCta, lang, main: mainLang, pages: site.pages, hasPosts: site.posts[lang]!.length > 0 })
+  const { sectionMenu: labels } = useWords()
+  const menu = useMenu()
   return (
     <SectionMenu
       menu={menu}
@@ -75,6 +91,7 @@ export function Header() {
         </A>
         <div className="site-controls">
           <Languages />
+          <Action />
           <Menu />
         </div>
       </div>

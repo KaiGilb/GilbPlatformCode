@@ -51,7 +51,11 @@
   },
   "languages": "Language",
   "home": "Home",
-  "copyright": "© {year} {siteName}.",
+  "footer": {
+    "navLabel": "Footer",
+    "legalLabel": "Legal",
+    "contact": "Contact"
+  },
   "notFoundTitle": "Page not found",
   "notFoundDescription": "There is no page at this address.",
   "otherWays": {

@@ -11,6 +11,8 @@ import { fontsToPreload } from './lib/fonts.mjs'
 import { blockSheets, classesOnPage, sheetsFor } from './lib/part-styles.mjs'
 
 const TURNSTILE = 'https://challenges.cloudflare.com/turnstile/v0/api.js'
+// The rule in app/styles/site-mark.css, as the build writes it.
+const SITE_CSS = /\.site-css-starts\s*\{[^}]*\}/
 // Comments are kept: React marks the borders between texts with them, and an island needs them.
 const PARSE = { comment: true, blockTextElements: { script: true, style: true, noscript: false, pre: true } }
 
@@ -114,7 +116,10 @@ export function finishPage(html, { readAsset, parts, sheets = [], fonts = [], fo
       for (const id of parts[kind][element.getAttribute(attr)]?.styles ?? []) scriptSheets.add(id)
     }
   }
-  for (const sheet of sheetsFor(sheets, { classes: classesOnPage(root), names, scriptSheets })) css += sheet.css
+  // They go before the site's own rules (site.css), which so win over the parts'.
+  const blocks = sheetsFor(sheets, { classes: classesOnPage(root), names, scriptSheets }).map((sheet) => sheet.css).join('')
+  const mark = SITE_CSS.exec(css)
+  css = mark ? css.slice(0, mark.index) + blocks + css.slice(mark.index + mark[0].length) : css + blocks
 
   let preload = ''
   const first = root.querySelector('img[fetchpriority=high]')

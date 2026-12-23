@@ -12,11 +12,11 @@ import { checkPalette } from '../scripts/contrast-check.mjs'
 import { finishPage } from '../scripts/finish.mjs'
 import { fontFaces, fontsToPreload } from '../scripts/lib/fonts.mjs'
 import { madeYours, hashFile } from '../scripts/gates/made-yours.mjs'
-import { middleRun, summary } from '../scripts/lighthouse.mjs'
+import { isHidden, middleRun, readArgs, summary } from '../scripts/lighthouse.mjs'
 import { listPages } from '../scripts/lib/pages.mjs'
 import { freePort } from '../scripts/lib/port.mjs'
 import { buildPictures, widthsFor } from '../scripts/pictures/build.mjs'
-import { tokensCss } from '../scripts/tokens.mjs'
+import { onColor, tokensCss } from '../scripts/tokens.mjs'
 import { scratch, SITE, writeFiles } from './helpers'
 import { fixtureTokens as tokens } from './fixtures/tokens'
 
@@ -69,15 +69,15 @@ describe('tokens', () => {
 
 describe('pictures', () => {
   it('never enlarges', () => {
-    expect(widthsFor(2600)).toEqual([480, 800, 1200, 1600, 2000])
-    expect(widthsFor(1000)).toEqual([480, 800, 1000])
+    expect(widthsFor(2600)).toEqual([480, 640, 800, 1024, 1200, 1600, 2000])
+    expect(widthsFor(1000)).toEqual([480, 640, 800, 1000])
     expect(widthsFor(300)).toEqual([300])
   })
   it('makes the files once, with hashed names', async () => {
     const root = folder('pictures')
     const source = await sharp({ create: { width: 900, height: 600, channels: 3, background: '#336699' } }).png().toBuffer()
     writeFiles(root, { 'pictures/blue.png': source })
-    expect((await buildPictures(root)).made).toBe(7)
+    expect((await buildPictures(root)).made).toBe(9)
     expect((await buildPictures(root)).made).toBe(0)
     const names = readdirSync(join(root, 'public/_img'))
     expect(names.every((n) => /^blue-\d+-[0-9a-f]{8}\.(avif|webp|jpg)$/.test(n))).toBe(true)
@@ -242,14 +242,14 @@ describe('lighthouse table', () => {
 
 describe('the style of Markdown', () => {
   it('never matches a bare element under .content, so sections keep their own markup', () => {
-    const css = readFileSync(join(SITE, 'app/styles/app.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+    const css = readFileSync(join(SITE, 'app/styles/starter.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
     const selectors = [...css.matchAll(/([^{}]*\.content[^{}]*)\{/g)].map((m) => m[1]!.trim())
     expect(selectors.length).toBeGreaterThan(0)
     for (const selector of selectors) {
       for (const [, inside] of selector.matchAll(/:is\(([^)]*)\)/g)) {
         for (const part of inside!.split(',')) expect(part.trim()).toMatch(/^\./)
       }
-      const rest = selector.replace(/:is\([^)]*\)/g, '')
+      const rest = selector.replace(/:is\([^)]*\)|\[[^\]]*\]|:last-child/g, '')
       expect(rest.replace(/\.[\w-]+/g, '').replace(/[\s>+~,]/g, ''), selector).toBe('')
     }
   })
@@ -280,5 +280,26 @@ describe('ports', () => {
       expect(await freePort(taken)).toBeGreaterThan(taken)
       server.close()
     }
+  })
+})
+
+describe('the brand file and Lighthouse', () => {
+  it('has a text color for the accent, chosen when the file names none', () => {
+    expect(onColor('#f59e0b')).toBe('#000000')
+    expect(onColor('#1f4a22')).toBe('#ffffff')
+    const tokens = JSON.parse(readFileSync(join(SITE, 'design-tokens.json'), 'utf8'))
+    delete tokens.brand.color.accentFg
+    expect(tokensCss(tokens, { root: SITE })).toContain('--brand-accentFg: #000000;')
+  })
+  it('scales text up to 9xl', () => {
+    const css = tokensCss(JSON.parse(readFileSync(join(SITE, 'design-tokens.json'), 'utf8')), { root: SITE })
+    for (const size of ['6xl', '7xl', '8xl', '9xl']) expect(css).toContain(`--text-${size}:`)
+  })
+  it('takes addresses to measure and knows a page that hides from search', () => {
+    expect(readArgs(['--runs', '1', '/contact/sent/'])).toEqual({ runs: 1, pages: ['/contact/sent/'] })
+    expect(readArgs([])).toEqual({ runs: 3, pages: [] })
+    expect(() => readArgs(['--fast'])).toThrow('not an option')
+    expect(isHidden('<meta name="robots" content="noindex">')).toBe(true)
+    expect(isHidden('<meta name="description" content="x">')).toBe(false)
   })
 })

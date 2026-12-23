@@ -1,2 +1,3 @@
-/* Your own styles for this site. Loaded after the starter's (app/styles/app.css).
-   Use the brand variables (var(--brand-primary) ...) or Tailwind utilities, never fixed colors. */
+/* Your own styles for this site. They come after the starter's and the parts', so a rule with the same
+   selector as theirs wins: .site-header, .gw-footer, .prose-h2, .gw-post and so on, without !important.
+   Use the brand variables (var(--brand-primary) ...), never fixed colors. */

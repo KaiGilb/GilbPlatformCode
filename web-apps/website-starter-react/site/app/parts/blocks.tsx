@@ -6,7 +6,6 @@ import { FeatureGrid, type FeatureGridProps } from '@kaigilb/gilbwebsitecode-rea
 import { ImageGallery, type ImageGalleryProps } from '@kaigilb/gilbwebsitecode-react-image-gallery'
 import { NewsletterSignup, type NewsletterSignupProps } from '@kaigilb/gilbwebsitecode-react-newsletter-signup'
 import { ShareButtons, type ShareButtonsProps } from '@kaigilb/gilbwebsitecode-react-share-buttons'
-import { SiteFooter } from '@kaigilb/gilbwebsitecode-react-site-footer'
 import { Testimonial, Testimonials, type TestimonialItem, type TestimonialProps, type TestimonialsProps } from '@kaigilb/gilbwebsitecode-react-testimonial'
 import { Children, cloneElement, isValidElement, type ComponentProps, type ReactNode } from 'react'
 import { useLocation } from 'react-router'
@@ -106,8 +105,6 @@ export function PageShare({ url, title, ...props }: Partial<ShareButtonsProps>) 
   const { share } = useWords()
   return <ShareButtons {...share} {...props} url={url ?? new URL(pathname.replace(/\/*$/, '/'), __SITE_URL__).href} title={title ?? findPage(pathname)?.meta.title ?? ''} />
 }
-
-export const PageSiteFooter = (props: ComponentProps<typeof SiteFooter>) => <SiteFooter linkComponent={PartLink} {...props} />
 
 /** Two or three pictures side by side; on a phone, one under the other. */
 export function Row({ children }: { children: ReactNode }) {

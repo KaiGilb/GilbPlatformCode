@@ -2,13 +2,11 @@
 // CONTRAST_GATE_01: WCAG contrast check of the brand colors (runs in "npm run build").
 // Only pairs the starter really draws together are checked: normal text needs 4.5:1,
 // large text and control borders 3:1. A new pair in your design: add it in buildPairs.
-//
-// "accent" is used by no part of the starter and so has no pair. A changed accent
-// prints a reminder at the end.
 
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { onColor } from './tokens.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(__dirname, '..')
@@ -17,9 +15,6 @@ const TOKENS_PATH = resolve(REPO_ROOT, 'design-tokens.json')
 // WCAG thresholds.
 const BODY_MIN = 4.5
 const LARGE_OR_UI_MIN = 3.0
-
-// The shipped-default accent: used only by the latent-accent reminder below.
-const DEFAULT_ACCENT = '#f59e0b'
 
 /** sRGB channel -> linear, per WCAG 2.1 relative-luminance definition. */
 function channelToLinear(value8bit) {
@@ -62,6 +57,8 @@ function buildPairs(color) {
 
     // Button label (primaryFg / white) on the primary fill: UI component text.
     { name: 'primaryFg label on primary fill', fg: color.primaryFg, bg: color.primary, kind: 'body', usage: 'button labels' },
+
+    { name: 'accentFg text on accent fill', fg: color.accentFg ?? onColor(color.accent), bg: color.accent, kind: 'body', usage: 'text on an accent band or button (text-brand-accentFg)' },
 
     // Primary-tinted CTA surface: white button face with primary label (CTASection).
     { name: 'primary label on primaryFg CTA face', fg: color.primary, bg: color.primaryFg, kind: 'body', usage: 'reversed buttons' },
@@ -137,16 +134,6 @@ async function main() {
     console.log(`  [${scheme}]`)
     for (const row of r.rows) console.log('  ' + row)
     for (const f of r.failures) failures.push({ ...f, scheme })
-  }
-
-  // Latent-accent reminder: accent is unused today, so it forms no pair. If a fork
-  // changed accent, remind the author to register the pair(s) it now forms. This is
-  // advisory (does not fail the build) because the gate cannot know how it is paired.
-  if (color.accent && color.accent.toLowerCase() !== DEFAULT_ACCENT) {
-    console.log(
-      `  NOTE  accent changed to ${color.accent}: if this fork renders accent as text or as a ` +
-        `text-bearing surface, add its real pair(s) to scripts/contrast-check.mjs so the gate covers it.`,
-    )
   }
 
   if (failures.length > 0) {

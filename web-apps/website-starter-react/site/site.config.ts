@@ -23,6 +23,10 @@ export const blog = {
   author: { name: '', picture: '', line: '' },
 }
 
+// The site's main action (menuCta in words/<code>.json) also stands in the header on wide screens,
+// except on the page it leads to. false keeps it in the menu only.
+export const headerCta: boolean = true
+
 // The contact form. The page's form and the server (workers/form-handler.ts) both read this.
 export const contact = {
   /** Email is always required. */

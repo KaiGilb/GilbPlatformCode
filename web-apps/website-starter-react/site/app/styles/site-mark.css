@@ -1,0 +1,4 @@
+/* Marks where your styles start: scripts/finish.mjs and app/browser/dev.ts look for it. */
+.site-css-starts {
+  --site-css: 1;
+}

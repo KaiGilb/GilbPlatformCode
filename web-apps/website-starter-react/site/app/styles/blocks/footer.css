@@ -1,0 +1,9 @@
+/* The footer's shape, over the part's own: less air, and on a wide screen the contact details stand
+   under the name with the links beside them. Change it in site.css with the same selectors. */
+.gw-footer-name:where(.gw-footer *) { font-family: var(--brand-font-heading); font-size: 1.25rem; }
+.gw-footer-top:where(.gw-footer *) { gap: 1.5rem 2.5rem; padding-block: 2.5rem; }
+@media (min-width: 768px) {
+  .gw-footer-rich .gw-footer-brand { grid-column: 1; grid-row: 1; }
+  .gw-footer-rich .gw-footer-columns { grid-column: 1; grid-row: 2; }
+  .gw-footer-rich .gw-footer-nav { grid-column: 2; grid-row: 1 / span 2; }
+}

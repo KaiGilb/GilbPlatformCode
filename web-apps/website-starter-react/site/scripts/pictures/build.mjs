@@ -6,11 +6,14 @@ import { join, parse } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import sharp from 'sharp'
 
-export const WIDTHS = [480, 800, 1200, 1600, 2000]
+// 640 and 1024: the steps a phone picks, so it does not fetch far more than it shows.
+export const WIDTHS = [480, 640, 800, 1024, 1200, 1600, 2000]
 const FALLBACK_WIDTH = 1200
 /** The full-screen viewer's own size, made when the source is larger than the largest page width. */
 const FULL_WIDTH = 2880
-const SETTINGS = { avif: { quality: 50, effort: 4 }, webp: { quality: 76 }, jpg: { quality: 76, mozjpeg: true } }
+// From 800 wide a phone shows a picture at two or more pixels to the point, where the lower quality is
+// not seen and the file is a quarter smaller. Small files and the full-screen one keep the higher.
+const SETTINGS = { avif: { quality: 50, effort: 4 }, avifLarge: { from: 800, quality: 42, effort: 4 }, webp: { quality: 76 }, jpg: { quality: 76, mozjpeg: true } }
 
 /** The fixed widths the source can fill, plus its own width when it is below the largest. Never larger. */
 export function widthsFor(sourceWidth) {
@@ -58,7 +61,8 @@ export async function buildPictures(root = process.cwd()) {
       if (!existsSync(target)) {
         let image = sharp(source).rotate().resize({ width: w, withoutEnlargement: true })
         if (ext === 'jpg') image = image.flatten({ background: '#ffffff' }).jpeg(SETTINGS.jpg)
-        else image = ext === 'avif' ? image.avif(SETTINGS.avif) : image.webp(SETTINGS.webp)
+        else if (ext === 'webp') image = image.webp(SETTINGS.webp)
+        else image = image.avif(w >= SETTINGS.avifLarge.from && !suffix ? { quality: SETTINGS.avifLarge.quality, effort: SETTINGS.avifLarge.effort } : SETTINGS.avif)
         await image.toFile(target)
         made++
       }

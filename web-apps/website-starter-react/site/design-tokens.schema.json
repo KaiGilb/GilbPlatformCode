@@ -83,14 +83,14 @@
           ],
           "additionalProperties": false,
           "patternProperties": {
-            "^(primary|primaryFg|bg|fg|muted|accent|success|danger)$": {
+            "^(primary|primaryFg|bg|fg|muted|accent|accentFg|success|danger)$": {
               "$ref": "#/$defs/color"
             }
           }
         },
         "colorDark": {
           "type": "object",
-          "description": "OPTIONAL designed dark palette, same 8 keys as `color`. Applied under prefers-color-scheme: dark. Absent = the site stays light in both schemes.",
+          "description": "OPTIONAL designed dark palette, same keys as `color`. Applied under prefers-color-scheme: dark. Absent = the site stays light in both schemes.",
           "required": [
             "primary",
             "primaryFg",
@@ -103,7 +103,7 @@
           ],
           "additionalProperties": false,
           "patternProperties": {
-            "^(primary|primaryFg|bg|fg|muted|accent|success|danger)$": {
+            "^(primary|primaryFg|bg|fg|muted|accent|accentFg|success|danger)$": {
               "$ref": "#/$defs/color"
             }
           }

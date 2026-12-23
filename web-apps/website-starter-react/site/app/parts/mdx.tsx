@@ -9,7 +9,7 @@ import { contact } from '../../site.config'
 import { inLanguage } from '../../scripts/lib/model.mjs'
 import { mainLang, useLang, useWords } from '../words'
 import { A } from './A'
-import { Gallery, PageBlogPostCard, PageCtaSection, PageFeatureGrid, PageNewsletterSignup, PageShare, PageSiteFooter, PageTestimonial, PageTestimonials, PartLink, Pullquote, Row } from './blocks'
+import { Gallery, PageBlogPostCard, PageCtaSection, PageFeatureGrid, PageNewsletterSignup, PageShare, PageTestimonial, PageTestimonials, PartLink, Pullquote, Row } from './blocks'
 import { Island } from './Island'
 import { OtherWays } from './OtherWays'
 import { MarkdownPicture } from './markdown'
@@ -17,16 +17,7 @@ import { moreComponents } from './more'
 import { PageList } from './PageList'
 import { Picture } from './Picture'
 import { proseElements } from './prose'
-
-// Your own sections: every component exported from a file in app/sections/.
-const sections: Record<string, unknown> = {}
-for (const module of Object.values(import.meta.glob<Record<string, unknown>>('../sections/*.tsx', { eager: true }))) {
-  for (const [name, value] of Object.entries(module)) {
-    if (!/^[A-Z]/.test(name) || typeof value !== 'function') continue
-    if (sections[name] && sections[name] !== value) throw new Error(`Two sections in app/sections/ are both called ${name}.`)
-    sections[name] = value
-  }
-}
+import { sections } from './sections'
 
 // The parts speak the language of the page they are on.
 function PageHero({ ctaTo = '/contact/', secondaryTo, ...props }: HeroProps) {
@@ -72,7 +63,6 @@ const builtIn = {
   ImageGallery: Gallery,
   NewsletterSignup: PageNewsletterSignup,
   ShareButtons: PageShare,
-  SiteFooter: PageSiteFooter,
   Testimonial: PageTestimonial,
   Testimonials: PageTestimonials,
 }
