@@ -1,0 +1,21 @@
+# Cloudflare Pages headers. script-src has no 'unsafe-inline': the pages hold no inline script
+# (the structured data block is data, not a script). style-src needs it: the style is in the page.
+# Turnstile (the contact form's bot check) needs its script and its frame.
+
+/*
+  Strict-Transport-Security: max-age=63072000
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Cross-Origin-Opener-Policy: same-origin
+  X-DNS-Prefetch-Control: off
+  Content-Security-Policy: default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data: https:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' https://challenges.cloudflare.com; connect-src 'self'; frame-src https://challenges.cloudflare.com; form-action 'self'; upgrade-insecure-requests
+
+# Files whose names change when their content changes.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+/_img/*
+  Cache-Control: public, max-age=31536000, immutable
+/_og/*
+  Cache-Control: public, max-age=31536000, immutable

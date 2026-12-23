@@ -16,11 +16,11 @@ const FIELD = "SEE LICENSE IN LICENSE";
 const run = (cmd, repo) => spawnSync(process.execPath, [SCRIPT, cmd, ...(repo ? ["--repo", repo] : [])], { encoding: "utf8" });
 const file = (repo, rel) => join(repo, ...rel.split("/"));
 
-/** A throwaway repo: a top LICENSE and one folder each in units, web-units, apps and web-apps, all right unless a test breaks one. */
+/** A throwaway repo: a top LICENSE and one folder each in units, web-units, web-units-react, apps and web-apps, all right unless a test breaks one. */
 function repo() {
   const dir = mkdtempSync(join(tmpdir(), "licence-"));
   writeFileSync(join(dir, "LICENSE"), TEXT);
-  for (const d of ["units/a", "web-units/b", "apps/c", "web-apps/d"]) {
+  for (const d of ["units/a", "web-units/b", "web-units-react/e", "apps/c", "web-apps/d"]) {
     mkdirSync(file(dir, d), { recursive: true });
     writeFileSync(file(dir, `${d}/LICENSE`), TEXT);
     writeFileSync(file(dir, `${d}/package.json`), `{\n  "name": "${d.replace("/", "-")}",\n  "version": "0.1.0",\n  "license": "${FIELD}",\n  "type": "module"\n}\n`);
@@ -186,5 +186,15 @@ test("L-web-apps a web-apps folder is checked like the others", () => {
     const r = run("check", dir);
     assert.equal(r.status, 1);
     assert.match(r.stderr, /web-apps\/d: LICENSE differs/);
+  } finally { clean(dir); }
+});
+
+test("L-web-units-react a web-units-react folder with a wrong LICENSE is reported", () => {
+  const dir = repo();
+  try {
+    writeFileSync(file(dir, "web-units-react/e/LICENSE"), TEXT.replace("two", "tWo"));
+    const r = run("check", dir);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /web-units-react\/e: LICENSE differs/);
   } finally { clean(dir); }
 });

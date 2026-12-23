@@ -8,17 +8,19 @@ Clone and package-install are both valid take paths; neither is exclusive.
 
 Clone: `git clone https://github.com/KaiGilb/GilbPlatformCode.git`
 
-## Two folders, two libraries
+## The folders
 
 - **`units/`: app code.** React and TypeScript units for apps on GilbPlatform (the GilbApp and GilbPlatform tracks). Their reference documents are in the **GilbPlatformCode Library** group on appbuilder.
 - **`web-units/`: website code.** Vue 3 and Nuxt 3 units for websites (Agent.Website, the website starter `website-engine-a`). Their reference documents are in the **GilbWebsiteCode Library** group on appbuilder, not in the app library.
+- **`web-units-react/`: website code in React.** The same 33 website parts in React 19, for the React website starter below. A page is drawn when the site is built, so a visitor gets no script unless a part needs one. [`web-units-react/README.md`](web-units-react/README.md) lists them all with what each costs. The starter already holds every one of them.
 
-The two never share a folder. A unit that exists for both (the section menu: `units/section-menu` and `web-units/section-menu`) is two units with the same behaviour, one per folder, each with its own reference document (`t:SectionMenu.app`, `t:SectionMenu.web`). A website takes a web unit as a copy, the same way an app takes a unit: pack the unit from a clone at a commit (`npm pack`) and keep the packed file in the site's repository (see the unit's README, "How to take it"). ⛔ Not by a pnpm git URL with `&path:`: its lockfile loses the path, and an install into an empty store gets the whole repository. Under pnpm 11 the site's `pnpm-workspace.yaml` must also exclude the packed unit from `minimumReleaseAge`; prove a take with an install into an empty store (the unit's README says how).
+App code and website code never share a folder. A unit that exists for both (the section menu: `units/section-menu` and `web-units/section-menu`) is two units with the same behaviour, one per folder, each with its own reference document (`t:SectionMenu.app`, `t:SectionMenu.web`). A website takes a web unit as a copy, the same way an app takes a unit: pack the unit from a clone at a commit (`npm pack`) and keep the packed file in the site's repository (see the unit's README, "How to take it"). ⛔ Not by a pnpm git URL with `&path:`: its lockfile loses the path, and an install into an empty store gets the whole repository. Under pnpm 11 the site's `pnpm-workspace.yaml` must also exclude the packed unit from `minimumReleaseAge`; prove a take with an install into an empty store (the unit's README says how).
 
 The web units: `section-menu` (the header menu), and the website starter's ten building blocks, moved here from its `components/catalog/` and `components/ContactForm.vue`: `hero`, `feature-grid`, `testimonial`, `pricing`, `faq`, `cta-section`, `blog-post-card`, `image-gallery`, `newsletter-signup` and `contact-form`. Every one of the ten reads one set of theme variables, `--site-block-*`, so a site maps its tokens once (each unit's README, "Host must supply").
 
 ## `web-apps/`: a whole starter, taken as a project
 
+- **`web-apps/website-starter-react/`**: the website starter in React (React 19, Vite 8, React Router 7, Tailwind 4, the same tools as our web apps; builds with only Node and npm). Every page is a finished file before anybody asks for it. It has a blog with full-screen pictures, the section menu, more than one language, a contact form, a locked preview, and all the React website parts. Its README has the take commands.
 - **`web-apps/website-starter/`**: the Engine A website starter (Nuxt 3, builds with only Node and npm). It is not a unit: `site/` is the starter itself and `scripts/take.mjs` takes it into a project folder, from a clone or from a downloaded archive. Its README has both take commands.
 
 ```
@@ -89,4 +91,4 @@ It reads each source file at the unit's `source.commit` and at `--to` with `git 
 
 This repository is under the GilbPlatformCode Licence, version 2 (see [`LICENSE`](LICENSE)). You may copy, change and ship the units, example apps and scripts in apps and websites that run on GilbPlatform. You may not use them in software that does not run on GilbPlatform, offer them on their own, or train an AI model on them. Third-party parts keep their own licences.
 
-Every folder under `units/`, `web-units/` and `apps/` carries the same `LICENSE`, so a unit taken on its own still has its licence. `node scripts/licence.mjs check` tests this (it runs with the scripts' tests) and `node scripts/licence.mjs write` puts a new folder right.
+Every folder under `units/`, `web-units/`, `web-units-react/`, `apps/` and `web-apps/` carries the same `LICENSE`, so a unit taken on its own still has its licence. `node scripts/licence.mjs check` tests this (it runs with the scripts' tests) and `node scripts/licence.mjs write` puts a new folder right.

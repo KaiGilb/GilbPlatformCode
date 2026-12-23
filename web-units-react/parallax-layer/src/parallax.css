@@ -1,0 +1,20 @@
+/* The outer box keeps the content's size and place; only the inner one moves. */
+.gw-parallax { display: block; }
+.gw-parallax-inert { pointer-events: none; }
+
+@supports (animation-timeline: view()) {
+  @media screen and (prefers-reduced-motion: no-preference) {
+    .gw-parallax { view-timeline: --gw-parallax block; }
+    .gw-parallax > .gw-parallax-inner {
+      animation: gw-parallax-drift linear both;
+      animation-timeline: --gw-parallax;
+      animation-range: cover 0% cover 100%;
+    }
+  }
+}
+/* The offset is the distance of the layer's centre from the screen's centre, times the rate: from half of
+   (screen + layer) on one side as it comes in, to the same on the other side as it leaves. */
+@keyframes gw-parallax-drift {
+  from { translate: 0 calc(var(--gw-parallax-rate) * (-50vh - 50%)); }
+  to { translate: 0 calc(var(--gw-parallax-rate) * (50vh + 50%)); }
+}

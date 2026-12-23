@@ -1,0 +1,50 @@
+/* Theme: the --site-block-* variables, with neutral fallbacks. */
+.gw-heading, .gw-heading * { box-sizing: border-box; }
+.gw-heading { overflow-wrap: anywhere; }
+.gw-heading-pill {
+  display: inline-flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0.9rem; border-radius: 999px; max-width: 100%;
+  font-size: 0.8rem; font-weight: 500; letter-spacing: 0.01em; color: var(--site-block-muted, #4b5563);
+  border: 1px solid color-mix(in srgb, var(--site-block-fg, #1a1a1a) 8%, transparent);
+  background: color-mix(in srgb, var(--site-block-fg, #1a1a1a) 4%, transparent);
+}
+.gw-heading-dot { flex: none; width: 0.4rem; height: 0.4rem; border-radius: 999px; background: var(--site-block-accent, #2563eb); }
+.gw-heading-title {
+  margin: 1.5rem 0 0; font-size: clamp(2.1rem, 5.5vw, 3.9rem); font-weight: var(--site-block-heading-weight, 650);
+  letter-spacing: -0.035em; line-height: 1.02; text-wrap: balance; color: var(--site-block-fg, #1a1a1a);
+}
+/* No specificity, so a site's own heading rule still wins. */
+:where(.gw-heading-title) { font-family: var(--site-block-heading-font, inherit); }
+/* Without a label there is nothing to keep a distance from. */
+.gw-heading-title:first-child { margin-top: 0; }
+.gw-heading-line { display: block; }
+.gw-heading-second { color: var(--site-block-muted, #4b5563); }
+.gw-heading-body {
+  margin: 1.5rem 0 0; max-width: 36rem; font-size: 1.125rem; line-height: 1.6; color: var(--site-block-muted, #4b5563);
+}
+@media (min-width: 768px) { .gw-heading-body { margin-left: auto; } }
+.gw-heading-align-center { text-align: center; }
+.gw-heading-align-center .gw-heading-body { margin-left: auto; margin-right: auto; }
+.gw-heading-align-start { text-align: start; }
+.gw-heading-align-start .gw-heading-body { margin-left: 0; }
+
+@supports (animation-timeline: view()) {
+  @media screen and (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+    .gw-heading-second {
+      animation: gw-heading-light linear both;
+      animation-timeline: view();
+      /* From 78 % of the screen's height to 65 %: a short snap, not a crawl. */
+      animation-range: cover 22vh cover 35vh;
+    }
+  }
+}
+@keyframes gw-heading-light {
+  to { color: var(--site-block-fg, #1a1a1a); }
+}
+
+@media print {
+  .gw-heading.gw-heading * { color: var(--site-block-print-fg, #1a1a1a); }
+}
+@media (forced-colors: active) {
+  .gw-heading.gw-heading * { color: CanvasText; }
+  .gw-heading-dot { background: CanvasText; }
+}

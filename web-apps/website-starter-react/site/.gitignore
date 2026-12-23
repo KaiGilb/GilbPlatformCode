@@ -1,0 +1,23 @@
+node_modules/
+dist/
+build/
+.react-router/
+app/generated/
+public/_img/
+public/_og/
+test/.tmp/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+.wrangler/
+*.pem
+*.key
+.dev.vars
+.npmrc
+*credential*
+
+# screenshots and notes of the design work
+.kz-see*/
+tools/kz-see/node_modules/

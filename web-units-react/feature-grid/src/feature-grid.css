@@ -1,0 +1,69 @@
+/* Theme: the --site-block-* variables (one set for every website block in this library); neutral fallbacks. */
+.gw-features, .gw-features * { box-sizing: border-box; }
+.gw-features { margin: 0 auto; max-width: 72rem; padding: 4rem 1rem; overflow-wrap: anywhere; }
+.gw-features-heading {
+  margin: 0 0 2.5rem; text-align: center; font-size: 1.5rem; line-height: 2rem;
+  font-weight: var(--site-block-heading-weight, 600); color: var(--site-block-fg, #1a1a1a);
+}
+:where(.gw-features-heading), :where(.gw-features-title) { font-family: var(--site-block-heading-font, inherit); }
+.gw-features-align-start .gw-features-heading { text-align: start; }
+.gw-features-grid { display: grid; gap: 2rem; }
+.gw-features-tile {
+  min-width: 0; border: 1px solid color-mix(in srgb, var(--site-block-muted, #4b5563) 20%, transparent);
+  border-radius: var(--site-block-radius-lg, 0.5rem); padding: 1.5rem;
+}
+.gw-features-image, .gw-features-picture img {
+  display: block; width: 100%; max-width: 100%; height: auto; margin: 0 0 1rem; border-radius: var(--site-block-radius, 0.375rem);
+}
+.gw-features-picture picture { display: block; }
+.gw-features-icon { margin-bottom: 0.75rem; font-size: 1.5rem; line-height: 2rem; }
+.gw-features-title { margin: 0; font-size: inherit; font-weight: var(--site-block-heading-weight, 500); color: var(--site-block-fg, #1a1a1a); }
+.gw-features-text { margin: 0.5rem 0 0; font-size: 0.875rem; line-height: 1.25rem; color: var(--site-block-muted, #4b5563); }
+@media (min-width: 640px) { .gw-features-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 1024px) { .gw-features-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+
+/* ----- plain: no boxes ----- */
+.gw-features-plain .gw-features-tile { border: 0; border-radius: 0; padding: 0; }
+
+/* ----- columns: "auto" (no point alone on a row) ----- */
+.gw-features-grid.gw-features-auto { grid-template-columns: minmax(0, 1fr); }
+.gw-features-grid.gw-features-one { max-width: 28rem; margin: 0 auto; }
+@media (min-width: 640px) {
+  .gw-features-grid.gw-features-auto.gw-features-even { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 639.98px) { .gw-features-grid.gw-features-auto { max-width: 28rem; margin: 0 auto; } }
+@media (min-width: 640px) and (max-width: 1023.98px) {
+  .gw-features-grid.gw-features-thirds:not(.gw-features-even) { max-width: 36rem; margin: 0 auto; }
+}
+@media (min-width: 1024px) {
+  /* Six tracks: three in a row; a last row of two, or two last rows of two, take halves. */
+  .gw-features-grid.gw-features-auto.gw-features-thirds { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .gw-features-thirds > .gw-features-tile { grid-column: span 2; }
+  .gw-features-tail-2 > .gw-features-tile:nth-last-child(-n + 2),
+  .gw-features-tail-4 > .gw-features-tile:nth-last-child(-n + 4) { grid-column: span 3; }
+}
+.gw-features.gw-features-align-start > .gw-features-grid { margin-left: 0; }
+
+/* ----- rows: title left, text right ----- */
+.gw-features-rows .gw-features-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
+.gw-features-rows .gw-features-tile { border-width: 1px 0 0; border-radius: 0; padding: 1.5rem 0; }
+.gw-features-rows .gw-features-image, .gw-features-rows .gw-features-picture img { max-width: 16rem; }
+@media (min-width: 768px) {
+  .gw-features-rows .gw-features-tile { display: grid; grid-template-columns: minmax(0, 18rem) minmax(0, 1fr); column-gap: 2rem; align-content: start; }
+  .gw-features-rows .gw-features-head { grid-column: 1; }
+  .gw-features-rows .gw-features-picture, .gw-features-rows .gw-features-image { grid-column: 1; }
+  .gw-features-rows .gw-features-text { grid-column: 2; grid-row: 1 / span 2; margin: 0; max-width: 40rem; font-size: 1rem; line-height: 1.5rem; }
+}
+
+/* ----- paper and forced colours ----- */
+@media print {
+  .gw-features.gw-features * { color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-features-heading { break-after: avoid; }
+  .gw-features-tile { break-inside: avoid; }
+  .gw-features.gw-features .gw-features-tile { border-color: var(--site-block-print-fg, #1a1a1a); }
+}
+@media (forced-colors: active) {
+  .gw-features { background: Canvas; }
+  .gw-features.gw-features * { color: CanvasText; }
+  .gw-features.gw-features .gw-features-tile { border-color: CanvasText; }
+}

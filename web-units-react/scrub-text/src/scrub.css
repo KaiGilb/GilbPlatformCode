@@ -1,0 +1,35 @@
+/* Theme: the --site-block-* variables, with neutral fallbacks. */
+.gw-scrub, .gw-scrub * { box-sizing: border-box; }
+.gw-scrub-line {
+  margin: 0; font-size: clamp(1.6rem, 3.6vw, 2.75rem); font-weight: 650; letter-spacing: -0.035em; line-height: 1.02;
+  text-wrap: balance; overflow-wrap: anywhere; color: var(--site-block-fg, #1a1a1a);
+}
+.gw-scrub-line + .gw-scrub-line { margin-top: 1.25rem; }
+
+@supports (animation-timeline: view()) {
+  @media screen and (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+    .gw-scrub-line {
+      /* The first animation is the brightening (the curve is a smoothstep). The second lights whatever is still
+         dim at the very end of the page, where a line can no longer be scrolled higher. */
+      animation:
+        gw-scrub-light cubic-bezier(0.333333, 0, 0.666667, 1) both,
+        gw-scrub-end linear forwards;
+      animation-timeline: view(), scroll(nearest);
+      animation-range: cover var(--gw-scrub-from) cover var(--gw-scrub-to), calc(100% - 30vh) 100%;
+    }
+  }
+}
+@keyframes gw-scrub-light {
+  from { opacity: var(--gw-scrub-dim); }
+  to { opacity: var(--gw-scrub-lit); }
+}
+@keyframes gw-scrub-end {
+  to { opacity: var(--gw-scrub-lit); }
+}
+
+@media print {
+  .gw-scrub .gw-scrub-line { color: var(--site-block-print-fg, #1a1a1a); }
+}
+@media (forced-colors: active) {
+  .gw-scrub .gw-scrub-line { color: CanvasText; }
+}

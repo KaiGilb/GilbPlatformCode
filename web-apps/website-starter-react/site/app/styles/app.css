@@ -1,0 +1,12 @@
+/* source(none): class names are collected only from the folders named here. */
+@import 'tailwindcss' source(none);
+@import '../generated/tokens.css';
+
+@source '../../app';
+@source '../../content';
+
+/* The starter's styles, then yours: keep this order. The line between them is where the finishing step
+   puts the styles of the parts on a page, so your rules come after those too. */
+@import './starter.css';
+@import './site-mark.css';
+@import './site.css';

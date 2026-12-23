@@ -1,0 +1,82 @@
+import { readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterAll, describe, expect, it, vi } from 'vitest'
+import { absoluteUrls, finish, finishPage, fontPreloads } from '../scripts/finish.mjs'
+import { fixtureTokens } from './fixtures/tokens'
+import { scratch, writeFiles } from './helpers'
+
+const parts = { enhance: { x: { src: '/assets/parts/x.js', files: [] } }, island: {} }
+
+describe('finishing step', () => {
+  const html = `<!DOCTYPE html><html lang="en"><head><link rel="stylesheet" href="/assets/a.css"><link rel="modulepreload" href="/assets/r.js"><link rel="preload" as="image" href="/logo.svg"><script type="application/ld+json">{}</script></head>
+<body><picture><source type="image/avif" srcSet="/_img/a-480.avif 480w" sizes="50vw"><img src="/_img/a.jpg" fetchPriority="high"></picture><p data-enhance="x">x</p><script>window.__reactRouterContext={}</script><script type="module" src="/assets/entry.js"></script></body></html>`
+  const css = "@font-face{font-family:'Body';src:url(../fonts/b.woff2)}p{color:red}"
+  const out = finishPage(html, { readAsset: () => css, parts, fonts: [{ family: 'Body', weight: 400 }] })
+
+  it('puts the style in the page and resolves its addresses', () => {
+    expect(out).toContain('<style>')
+    expect(out).toContain('url(/fonts/b.woff2)')
+    expect(out).not.toContain('rel="stylesheet"')
+  })
+  it('keeps only the data block and the needed part script', () => {
+    expect(out.match(/<script/g)).toHaveLength(2)
+    expect(out).toContain('<script type="module" fetchpriority="low" src="/assets/parts/x.js"></script>')
+    expect(out).not.toMatch(/modulepreload|__reactRouter|logo\.svg/)
+  })
+  it('adds the Turnstile script only where its widget is', () => {
+    const page = '<html><head></head><body><div class="cf-turnstile" data-sitekey="k"></div></body></html>'
+    expect(finishPage(page, { readAsset: () => '', parts })).toContain('<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>')
+    expect(out).not.toContain('turnstile')
+  })
+  it('preloads the first picture and the font', () => {
+    expect(out).toContain('imagesrcset="/_img/a-480.avif 480w" imagesizes="50vw"')
+    expect(out).toContain('as="font" type="font/woff2" crossorigin href="/fonts/b.woff2"')
+  })
+  it('leaves absolute and data addresses alone', () => {
+    const css2 = 'a{b:url(/x.png) url(data:x) url("https://a.test/y")}'
+    expect(absoluteUrls(css2, '/assets/a.css')).toBe(css2)
+    expect(fontPreloads('@font-face{font-family:Other;src:url(/o.woff2)}', [{ family: 'Body', weight: 400 }])).toEqual([])
+  })
+  it('preloads one face for body and one for headings, at the nearest weight', () => {
+    const face = (family: string, weight: string, url: string, more = '') => `@font-face{font-family:'${family}';font-weight:${weight};src:url(${url})${more}}`
+    const css3 = face('Body', '700', '/b7.woff2') + face('Body', '400', '/b4.woff2') + face('Body', '400', '/bi.woff2', ';font-style:italic') + face('Head', '600 900', '/h.woff2') + face('Other', '400', '/o.woff2')
+    expect(fontPreloads(css3, [{ family: 'Body', weight: 400 }, { family: 'Head', weight: 800 }])).toEqual(['/b4.woff2', '/h.woff2'])
+  })
+
+  const folders: string[] = []
+  afterAll(() => folders.forEach((f) => rmSync(f, { recursive: true, force: true })))
+
+  function site() {
+    const root = scratch('finish')
+    folders.push(root)
+    const plain = '<!DOCTYPE html><html><head></head><body></body></html>'
+    writeFiles(root, {
+      'design-tokens.json': JSON.stringify(fixtureTokens),
+      'build/client/index.html': plain,
+      'build/client/404/index.html': plain,
+      'build/client/hidden/index.html': plain.replace('<head>', '<head><meta name="robots" content="noindex">'),
+      'build/client/__spa-fallback.html': plain,
+      'dist/old.txt': 'old',
+    })
+    return root
+  }
+
+  it.each([
+    ['', ['/api/*']],
+    ['1', ['/*']],
+  ])('writes the files around the pages (PREVIEW_LOCK_BUILD=%s)', (lock, include) => {
+    const root = site()
+    vi.stubEnv('PREVIEW_LOCK_BUILD', lock)
+    vi.stubEnv('SITE_URL', 'https://www.site.test')
+    finish({ root })
+    vi.unstubAllEnvs()
+    const read = (f: string) => readFileSync(join(root, 'dist', f), 'utf8')
+    expect(JSON.parse(read('_routes.json'))).toEqual({ version: 1, include, exclude: [] })
+    expect(read('sitemap.xml')).toContain('<loc>https://www.site.test/</loc>')
+    expect(read('sitemap.xml')).not.toMatch(/hidden|404/)
+    expect(read('robots.txt')).toContain('Sitemap: https://www.site.test/sitemap.xml')
+    expect(read('404.html')).toContain('<body>')
+    expect(() => read('__spa-fallback.html')).toThrow()
+    expect(() => read('old.txt')).toThrow()
+  })
+})

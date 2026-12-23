@@ -1,0 +1,74 @@
+/* Theme: the --site-block-* variables (one set for every website block in this library); neutral fallbacks.
+   The line under the heading is the full on-accent colour, so it stays readable on the default accent. */
+.gw-cta, .gw-cta * { box-sizing: border-box; }
+.gw-cta { background: var(--site-block-accent, #2563eb); overflow-wrap: anywhere; }
+.gw-cta-inner { margin: 0 auto; max-width: 56rem; padding: 4rem 1rem; text-align: center; }
+.gw-cta-title {
+  margin: 0; font-size: 1.875rem; line-height: 2.25rem; font-weight: var(--site-block-heading-weight, 700);
+  color: var(--site-block-on-accent, #ffffff);
+}
+:where(.gw-cta-title) { font-family: var(--site-block-heading-font, inherit); }
+.gw-cta-subtitle { margin: 1rem 0 0; color: var(--site-block-on-accent-soft, var(--site-block-on-accent, #ffffff)); }
+.gw-cta-link {
+  margin-top: 2rem; display: inline-block; border-radius: var(--site-block-radius, 0.375rem);
+  background: var(--site-block-on-accent, #ffffff); padding: 0.75rem 1.5rem; font-weight: 500;
+  color: var(--site-block-accent, #2563eb); text-decoration: none;
+  transition-property: opacity; transition-duration: var(--site-block-motion, 150ms);
+  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+}
+.gw-cta-link:hover { opacity: 0.9; }
+.gw-cta-actions { margin-top: 2rem; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.75rem 1.5rem; }
+.gw-cta-actions .gw-cta-link { margin-top: 0; }
+.gw-cta-secondary {
+  display: inline-block; padding: 0.625rem 0; font-weight: 500; text-decoration: underline; text-underline-offset: 0.25em;
+  color: var(--site-block-on-accent, #ffffff);
+}
+.gw-cta-secondary:hover { text-decoration-thickness: 2px; }
+.gw-cta-align-start .gw-cta-inner { text-align: start; }
+.gw-cta-align-start .gw-cta-actions { justify-content: flex-start; }
+
+/* ----- quiet ----- */
+.gw-cta.gw-cta-quiet { background: color-mix(in srgb, var(--site-block-accent, #2563eb) 6%, transparent); }
+.gw-cta-quiet .gw-cta-title, .gw-cta-quiet .gw-cta-secondary { color: var(--site-block-fg, #1a1a1a); }
+.gw-cta-quiet .gw-cta-subtitle { color: var(--site-block-muted, #4b5563); }
+.gw-cta-quiet .gw-cta-link { background: var(--site-block-accent, #2563eb); color: var(--site-block-on-accent, #ffffff); }
+
+/* ----- picture: under an even shade, with the hero cover's variables ----- */
+.gw-cta.gw-cta-picture { position: relative; isolation: isolate; background: none; }
+.gw-cta-media { position: absolute; inset: 0; z-index: -1; overflow: hidden; }
+.gw-cta-media::after {
+  content: ""; position: absolute; inset: 0;
+  background: var(--site-block-cover-shade-color, #000000); opacity: var(--site-block-cover-shade, 0.6);
+}
+.gw-cta-media picture, .gw-cta-media img {
+  display: block; width: 100%; height: 100%; max-width: none; object-fit: cover; object-position: var(--gw-cta-focus, center);
+}
+.gw-cta-picture .gw-cta-inner { padding-top: 6rem; padding-bottom: 6rem; }
+.gw-cta-picture .gw-cta-title, .gw-cta-picture .gw-cta-secondary { color: var(--site-block-cover-fg, #ffffff); }
+.gw-cta-picture .gw-cta-subtitle { color: var(--site-block-cover-muted, #f3f4f6); }
+
+/* ----- keyboard focus: the ring is the text colour of the band, so it shows on it ----- */
+.gw-cta-link:focus-visible, .gw-cta-secondary:focus-visible { outline: 2px solid var(--site-block-on-accent, #ffffff); outline-offset: 3px; }
+.gw-cta-quiet .gw-cta-link:focus-visible, .gw-cta-quiet .gw-cta-secondary:focus-visible { outline-color: var(--site-block-focus, var(--site-block-accent, #2563eb)); }
+.gw-cta-picture .gw-cta-link:focus-visible, .gw-cta-picture .gw-cta-secondary:focus-visible { outline-color: var(--site-block-cover-fg, #ffffff); }
+@media (prefers-reduced-motion: reduce) { .gw-cta-link { transition: none; } }
+
+/* ----- paper and forced colours ----- */
+@media print, (forced-colors: active) {
+  .gw-cta.gw-cta-picture { display: flex; flex-direction: column; }
+  .gw-cta-media { position: static; order: 1; z-index: auto; }
+  .gw-cta-media::after { display: none; }
+  .gw-cta-media picture, .gw-cta-media img { height: auto; }
+}
+@media print {
+  .gw-cta.gw-cta { background: none; }
+  .gw-cta.gw-cta * { color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-cta.gw-cta .gw-cta-link { background: none; border: 1px solid; }
+}
+@media (forced-colors: active) {
+  .gw-cta.gw-cta { background: Canvas; }
+  .gw-cta.gw-cta * { color: CanvasText; }
+  .gw-cta.gw-cta a { color: LinkText; }
+  .gw-cta.gw-cta .gw-cta-link { background: ButtonFace; color: ButtonText; border: 2px solid ButtonText; }
+  .gw-cta.gw-cta a:focus-visible { outline-color: Highlight; }
+}

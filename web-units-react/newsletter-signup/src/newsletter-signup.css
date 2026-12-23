@@ -1,0 +1,65 @@
+/* Theme: the --site-block-* variables (one set for every website block in this library); neutral
+   fallbacks. The field and the button set their own font, colour, margins and box sizing instead of
+   relying on a CSS reset. */
+.gw-news, .gw-news * { box-sizing: border-box; }
+.gw-news { background: color-mix(in srgb, var(--site-block-accent, #2563eb) 5%, transparent); overflow-wrap: anywhere; }
+.gw-news-inner { margin: 0 auto; max-width: 42rem; padding: 4rem 1rem; text-align: center; }
+.gw-news-heading {
+  margin: 0; font-size: 1.5rem; line-height: 2rem; font-weight: var(--site-block-heading-weight, 600);
+  color: var(--site-block-fg, #1a1a1a);
+}
+:where(.gw-news-heading) { font-family: var(--site-block-heading-font, inherit); }
+.gw-news-subtitle { margin: 0.75rem 0 0; color: var(--site-block-muted, #4b5563); }
+.gw-news-form { position: relative; margin: 1.5rem auto 0; max-width: 28rem; }
+.gw-news-row { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.gw-news-sr {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0, 0, 0, 0); white-space: nowrap; border-width: 0;
+}
+/* 12rem: under that the button goes to its own line, so a narrow screen never squeezes the field away. */
+.gw-news-input {
+  flex: 1 1 12rem; min-width: 0; min-height: 44px; margin: 0; font: inherit; color: inherit; line-height: inherit;
+  border: 1px solid var(--site-block-field-border, color-mix(in srgb, var(--site-block-muted, #4b5563) 80%, transparent));
+  border-radius: var(--site-block-radius, 0.375rem); padding: 0.5rem 0.75rem;
+  background: var(--site-block-bg, #ffffff);
+}
+.gw-news-input::placeholder { opacity: 1; color: var(--site-block-placeholder, var(--site-block-muted, #4b5563)); }
+.gw-news-button {
+  flex: 0 0 auto; max-width: 100%; min-height: 44px; margin: 0; font: inherit; line-height: inherit; cursor: pointer; border: 0;
+  border-radius: var(--site-block-radius, 0.375rem); padding: 0.5rem 1.25rem; font-weight: 500;
+  background: var(--site-block-accent, #2563eb); color: var(--site-block-on-accent, #ffffff);
+}
+.gw-news-button:hover:not(:disabled) { filter: brightness(0.92); }
+.gw-news-button:disabled { opacity: 0.5; cursor: default; }
+/* The trap field: out of sight and out of the flow, so it takes no space. */
+.gw-news .gw-news-trap {
+  position: absolute; top: 0; left: 0; width: 1px; height: 1px; margin: 0; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap;
+}
+.gw-news-note { margin: 0.75rem 0 0; font-size: 0.875rem; line-height: 1.25rem; }
+.gw-news-ok { color: var(--site-block-success, #15803d); }
+.gw-news-error { color: var(--site-block-danger, #b91c1c); }
+
+.gw-news-start .gw-news-inner { text-align: start; }
+.gw-news-start .gw-news-form { margin-inline-start: 0; }
+
+/* ----- keyboard focus ----- */
+.gw-news-input:focus-visible, .gw-news-button:focus-visible {
+  outline: 2px solid var(--site-block-focus, var(--site-block-accent, #2563eb)); outline-offset: 2px;
+}
+
+/* ----- paper and forced colours ----- */
+@media print {
+  .gw-news.gw-news { background: none; }
+  .gw-news.gw-news * { color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-news .gw-news-input { background: none; border-color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-news .gw-news-button { background: none; border: 1px solid; }
+}
+@media (forced-colors: active) {
+  .gw-news { background: Canvas; color: CanvasText; }
+  .gw-news.gw-news * { color: CanvasText; }
+  .gw-news.gw-news .gw-news-input { background: Field; color: FieldText; border-color: FieldText; }
+  .gw-news.gw-news .gw-news-button { background: ButtonFace; color: ButtonText; border: 1px solid ButtonText; }
+  .gw-news.gw-news .gw-news-button:disabled { color: GrayText; border-color: GrayText; }
+  .gw-news.gw-news :focus-visible { outline-color: Highlight; }
+}

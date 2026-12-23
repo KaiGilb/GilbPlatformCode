@@ -1,0 +1,7 @@
+# Cloudflare Pages reads this file. See docs/PUBLISH.md.
+# With this file present the dashboard takes only encrypted secrets for the site's settings, so add
+# every setting of the contact form and the lock there as a Secret (Encrypt).
+# Never write a secret or a password in this file.
+name = "website-starter-react"
+pages_build_output_dir = "dist"
+compatibility_date = "2026-12-01"

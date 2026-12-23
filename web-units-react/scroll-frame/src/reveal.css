@@ -1,0 +1,27 @@
+/* Without support for scroll-driven animation, on paper, with reduced motion or in forced colours, nothing
+   here applies and the content stands still and complete. */
+.gw-reveal { --gw-reveal-delay: 0; --gw-reveal-distance: 24px; }
+.gw-reveal-stagger > * { --gw-reveal-index: 0; }
+.gw-reveal-stagger > :nth-child(2) { --gw-reveal-index: 1; }
+.gw-reveal-stagger > :nth-child(3) { --gw-reveal-index: 2; }
+.gw-reveal-stagger > :nth-child(4) { --gw-reveal-index: 3; }
+.gw-reveal-stagger > :nth-child(5) { --gw-reveal-index: 4; }
+.gw-reveal-stagger > :nth-child(n + 6) { --gw-reveal-index: 5; }
+
+@supports (animation-timeline: view()) {
+  @media screen and (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+    .gw-reveal:not(.gw-reveal-stagger), .gw-reveal-stagger > * {
+      --gw-reveal-step: min(5, var(--gw-reveal-delay) + var(--gw-reveal-index, 0));
+      animation: gw-reveal-in cubic-bezier(0.25, 0.05, 0.3, 0.7) both;
+      animation-timeline: view();
+      /* The end is never later than "the whole element is on screen", so anything fully in view is at full
+         strength, also at the very end of a page. */
+      animation-range: entry calc(var(--gw-reveal-step) * min(12%, 1.2rem)) entry min(100%, 10rem);
+    }
+    /* Whatever has the keyboard's focus is shown at once. */
+    .gw-reveal:focus-within, .gw-reveal-stagger > :focus-within { animation: none; }
+  }
+}
+@keyframes gw-reveal-in {
+  from { opacity: 0; translate: 0 var(--gw-reveal-distance); }
+}
