@@ -1,15 +1,14 @@
 // A real site changes what the documents say it may. Its own `npm test`, typecheck and build must
-// still pass. Needs site/node_modules (npm ci in site/). And checks of the starter's own samples,
-// which a site is free to change.
+// still pass: that test needs site/node_modules (npm ci in site/). The others are checks of the
+// starter's own samples, which a site is free to change; they need no packages.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-
-import { checkPalette, darkPalette } from "../site/scripts/contrast-check.mjs";
 
 const SITE = resolve(dirname(fileURLToPath(import.meta.url)), "..", "site");
 const read = (file) => readFileSync(join(SITE, file), "utf8");
@@ -56,7 +55,13 @@ test("a site with its own menu, name, colors and footer line, no main button and
   }
 });
 
-test("the starter's success color reads as text on the page and on its tinted grounds, light and dark", () => {
+test("the starter's success color reads as text on the page and on its tinted grounds, light and dark", async () => {
+  // The contrast check loads the font reader, which no color needs. Without packages, stand in for it.
+  if (!installed) {
+    const hook = `export const resolve = (name, context, next) => name === "fontkit" ? { url: "data:text/javascript,export const openSync = null", shortCircuit: true } : next(name, context)`;
+    register(`data:text/javascript,${encodeURIComponent(hook)}`);
+  }
+  const { checkPalette, darkPalette } = await import("../site/scripts/contrast-check.mjs");
   const { brand } = json("design-tokens.json");
   const mix = (a, b, part) => `#${[1, 3, 5].map((i) => Math.round(parseInt(a.slice(i, i + 2), 16) * part + parseInt(b.slice(i, i + 2), 16) * (1 - part)).toString(16).padStart(2, "0")).join("")}`;
   for (const c of [brand.color, darkPalette(brand.color, brand.colorDark)]) {
