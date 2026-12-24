@@ -1,0 +1,118 @@
+/* Theme: the --site-block-* variables with neutral fallbacks, --gw-edge and --gw-corner, and the display
+   variables --gw-display-em, -weight, -tracking, -leading, -case. Its own: --gw-words-ground-ink (the dark ground),
+   --gw-words-dim (how strong a word is before it lights up). The phone first. */
+.gw-words, .gw-words * { box-sizing: border-box; }
+.gw-words {
+  --gw-words-edge: var(--gw-edge, clamp(16px, 2.2vw, 40px));
+  --gw-words-room: calc(100vw - 2 * var(--gw-words-edge) - 8px);
+  overflow-wrap: break-word; padding: clamp(96px, 20svh, 240px) var(--gw-words-edge);
+  background: var(--gw-words-bg, var(--site-block-bg, #ffffff)); color: var(--gw-words-fg, var(--site-block-fg, #1a1a1a));
+}
+.gw-words-on-page { --gw-words-strength: 0.66; }
+.gw-words-on-ink { --gw-words-bg: var(--gw-words-ground-ink, #15130f); --gw-words-fg: #f6f3ec; --gw-words-muted: #c2bdb4; --gw-words-strength: 0.55; }
+.gw-words-on-accent {
+  --gw-words-bg: var(--site-block-accent, #1d4ed8); --gw-words-fg: var(--site-block-on-accent, #ffffff);
+  --gw-words-muted: var(--site-block-on-accent, #ffffff);
+}
+:where(.gw-words-text, .gw-words-value, .gw-words-sentence, .gw-words-quote) {
+  font-family: var(--site-block-heading-font, inherit);
+  font-weight: var(--gw-display-weight, var(--site-block-heading-weight, 400));
+  letter-spacing: var(--gw-display-tracking, -0.02em);
+}
+.gw-words-label { margin: 0 0 24px; font: inherit; font-size: 0.875rem; line-height: 1.4; letter-spacing: 0; color: var(--gw-words-muted, var(--site-block-muted, #555f6d)); }
+
+/* ----- paragraph ----- */
+.gw-words-block { position: relative; }
+.gw-words-text {
+  --gw-words-indent: 14vw;
+  margin: 0; text-indent: var(--gw-words-indent); line-height: 1.16; text-transform: none;
+  /* a very long word makes the text smaller, down to 22px; after that the word breaks */
+  font-size: min(clamp(24px, 7.4vw, 44px), max(22px, calc(var(--gw-words-room) / (var(--gw-letters, 8) * var(--gw-display-em, 0.52)))));
+}
+.gw-words-pictured .gw-words-text { text-indent: 0; }
+.gw-words-picture {
+  float: left; position: relative; overflow: hidden; border-radius: var(--gw-corner, 0);
+  width: 24vw; height: 2.05em; margin: 0.1em 0.45em 0 0;
+}
+.gw-words-picture > img, .gw-words-picture > picture, .gw-words-picture > picture > img, .gw-words-picture > video {
+  position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: cover;
+}
+@media screen and (min-width: 40rem), print {
+  .gw-words-text {
+    --gw-words-indent: 12vw;
+    font-size: min(clamp(30px, 3.9vw, 112px), max(28px, calc(var(--gw-words-room) / (var(--gw-letters, 8) * var(--gw-display-em, 0.52)))));
+  }
+  .gw-words-labelled:not(.gw-words-pictured) .gw-words-label {
+    position: absolute; left: 0; top: 0.9vw; margin: 0; max-width: calc(12vw - 16px);
+  }
+  .gw-words-picture { width: 12vw; }
+}
+
+/* ----- number ----- */
+.gw-words-value {
+  margin: 0; line-height: var(--gw-display-leading, 0.86); white-space: nowrap; font-variant-numeric: lining-nums; word-spacing: -0.08em;
+  letter-spacing: var(--gw-display-tracking, -0.04em);
+  font-size: min(36vw, calc(var(--gw-words-room) / (var(--gw-letters, 4) * var(--gw-display-em, 0.52))));
+}
+.gw-words-about { margin-top: clamp(32px, 6vh, 72px); border-top: 1px solid color-mix(in srgb, currentColor 30%, transparent); padding-top: 20px; }
+.gw-words-sentence { margin: 0; max-width: 20em; font-size: clamp(1.5rem, 1rem + 2vw, 3rem); line-height: 1.18; text-wrap: balance; }
+.gw-words-source { margin: 24px 0 0; font-size: 0.875rem; line-height: 1.5; color: var(--gw-words-muted, var(--site-block-muted, #555f6d)); }
+.gw-words-link { color: inherit; display: inline-block; padding-block: 11px; margin-block: -11px; text-underline-offset: 0.2em; }
+.gw-words-link:focus-visible { outline: 3px solid var(--site-block-focus, currentColor); outline-offset: 2px; }
+@media screen and (min-width: 40rem), print {
+  .gw-words-value { font-size: min(25vw, calc(var(--gw-words-room) / (var(--gw-letters, 4) * var(--gw-display-em, 0.52)))); }
+  .gw-words-about { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 4vw; align-items: start; }
+  .gw-words-sentence { grid-column: 2; grid-row: 1; }
+  .gw-words-source { grid-column: 1; grid-row: 1; margin: 0; max-width: 34ch; }
+}
+
+/* ----- quote ----- */
+.gw-words-figure { margin: 0; --gw-words-most: 11vw; }
+.gw-words-middle { --gw-words-most: 9.4vw; }
+.gw-words-long { --gw-words-most: 7.6vw; }
+.gw-words-quote {
+  margin: 0; line-height: var(--gw-display-leading, 1.02); text-transform: var(--gw-display-case, none);
+  font-size: min(var(--gw-words-most), max(24px, calc(var(--gw-words-room) / (var(--gw-phone-letters, 8) * var(--gw-display-em, 0.52)))));
+}
+.gw-words-quote > p { margin: 0; }
+.gw-words-free { text-wrap: balance; }
+.gw-words-free::before, .gw-words-first::before { content: open-quote; }
+.gw-words-free::after, .gw-words-last::after { content: close-quote; }
+.gw-words-line { display: block; white-space: nowrap; }
+.gw-words-wide { display: none; }
+.gw-words-who { margin-top: clamp(24px, 4vh, 48px); font-size: clamp(1rem, 0.85rem + 0.5vw, 1.375rem); line-height: 1.45; }
+.gw-words-role { color: var(--gw-words-muted, var(--site-block-muted, #555f6d)); }
+@media screen and (min-width: 40rem), print {
+  .gw-words-figure { --gw-words-most: 9vw; }
+  .gw-words-middle { --gw-words-most: 7vw; }
+  .gw-words-long { --gw-words-most: 5.2vw; }
+  .gw-words-quote { font-size: min(var(--gw-words-most), max(28px, calc(var(--gw-words-room) / (var(--gw-letters, 8) * var(--gw-display-em, 0.52))))); }
+  .gw-words-wide { display: inline; }
+  .gw-words-line.gw-words-wide { display: block; }
+  .gw-words-narrow { display: none; }
+  .gw-words-who { padding-left: 42%; }
+}
+
+/* ----- the words light up while the paragraph crosses the screen; still and full without support. Only on the
+   page and ink grounds: on your accent or your own color they stay full unless you set --gw-words-dim. ----- */
+@supports (animation-timeline: view()) {
+  @media screen and (prefers-reduced-motion: no-preference) {
+    .gw-words-text { view-timeline: --gw-words-read block; }
+    .gw-words-word {
+      animation: gw-words-light linear both; animation-timeline: --gw-words-read;
+      animation-range: cover calc(18% + var(--gw-at) / var(--gw-count) * 32%) cover calc(24% + var(--gw-at) / var(--gw-count) * 32%);
+    }
+  }
+}
+@keyframes gw-words-light { from { opacity: var(--gw-words-dim, var(--gw-words-strength, 1)); } to { opacity: 1; } }
+
+@media print {
+  .gw-words { background: none; color: var(--site-block-print-fg, #1a1a1a); padding-block: 24px; break-inside: avoid; }
+  .gw-words .gw-words-label, .gw-words .gw-words-source, .gw-words .gw-words-role { color: var(--site-block-print-fg, #1a1a1a); }
+}
+@media (forced-colors: active) {
+  .gw-words { background: Canvas; color: CanvasText; }
+  .gw-words .gw-words-label, .gw-words .gw-words-source, .gw-words .gw-words-role { color: CanvasText; }
+  .gw-words .gw-words-link { color: LinkText; }
+  .gw-words .gw-words-word { animation: none; }
+}
