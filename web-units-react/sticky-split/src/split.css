@@ -1,0 +1,129 @@
+/* Theme: the --site-block-* variables with neutral fallbacks. The part's own: --gw-split-stage (the ground
+   behind each picture), --gw-split-ink (the dark band), --gw-split-top (where the still column stands).
+   First the page without the script: each point beside its picture, and on a phone the picture, then its point. */
+.gw-split, .gw-split * { box-sizing: border-box; }
+.gw-split {
+  --gw-split-fg: var(--site-block-fg, #1a1a1a);
+  --gw-split-muted: var(--site-block-muted, #4b5563);
+  --gw-split-bg: var(--site-block-bg, #ffffff);
+  --gw-split-mark: var(--site-block-accent, #2563eb);
+  color: var(--gw-split-fg); overflow-wrap: anywhere;
+}
+.gw-split-ink {
+  --gw-split-bg: var(--gw-split-ink, color-mix(in srgb, var(--site-block-accent, #2563eb) 7%, #121111));
+  --gw-split-fg: #f7f5f0;
+  --gw-split-muted: #bdb9b2;
+  --gw-split-mark: color-mix(in srgb, var(--site-block-accent, #2563eb) 55%, #ffffff);
+  background: var(--gw-split-bg);
+}
+.gw-split-inner { max-width: 80rem; margin: 0 auto; padding: clamp(4rem, 10vw, 8rem) 1.25rem; }
+.gw-split-head { max-width: 40rem; margin-bottom: clamp(2.5rem, 6vw, 4.5rem); }
+.gw-split-eyebrow {
+  margin: 0 0 1rem; font-size: 0.8125rem; font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--gw-split-muted);
+}
+.gw-split-heading {
+  margin: 0; font-size: clamp(2.125rem, 1.1rem + 3.4vw, 3.75rem); line-height: 1.04; letter-spacing: -0.035em;
+  font-weight: var(--site-block-heading-weight, 700); text-wrap: balance; hyphens: auto;
+}
+:where(.gw-split-heading, .gw-split-title, .gw-split-name) { font-family: var(--site-block-heading-font, inherit); }
+.gw-split-intro { margin: 1.25rem 0 0; font-size: 1.125rem; line-height: 1.6; color: var(--gw-split-muted); }
+.gw-split-index { display: none; }
+.gw-split-action { margin-top: 2rem; }
+.gw-split-items { list-style: none; margin: 0; padding: 0; display: grid; gap: 4rem; }
+.gw-split-item { display: flex; flex-direction: column-reverse; gap: 1.5rem; min-width: 0; scroll-margin-top: 8vh; }
+.gw-split-title {
+  margin: 0; font-size: clamp(1.5rem, 1.1rem + 1.4vw, 2.125rem); line-height: 1.15; letter-spacing: -0.025em;
+  font-weight: var(--site-block-heading-weight, 650); text-wrap: balance; hyphens: auto;
+}
+.gw-split-body { margin: 0.75rem 0 0; max-width: 34rem; font-size: 1.0625rem; line-height: 1.6; color: var(--gw-split-muted); }
+
+/* ----- the stage a picture stands on, and its frame ----- */
+.gw-split-stage {
+  margin: 0; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); align-content: center; justify-items: center;
+  padding: clamp(1.25rem, 3.2vw, 2.5rem); border-radius: var(--site-block-radius-lg, 1.5rem);
+  background: var(--gw-split-stage, color-mix(in srgb, var(--site-block-accent, #2563eb) 9%, var(--gw-split-bg)));
+}
+.gw-split-frame { width: 100%; min-width: 0; overflow: hidden; }
+.gw-split-frame img, .gw-split-frame picture { display: block; width: 100%; max-width: 100%; height: auto; }
+.gw-split-screen .gw-split-frame {
+  border-radius: var(--site-block-radius-lg, 0.875rem); background: var(--site-block-bg, #ffffff);
+  border: 1px solid color-mix(in srgb, var(--site-block-fg, #1a1a1a) 14%, transparent);
+  box-shadow: 0 32px 64px -32px rgb(0 0 0 / 0.45), 0 4px 14px -8px rgb(0 0 0 / 0.25);
+}
+.gw-split-chrome {
+  display: flex; gap: 0.375rem; padding: 0.75rem 0.875rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--site-block-fg, #1a1a1a) 10%, transparent);
+}
+.gw-split-chrome i { width: 0.625rem; height: 0.625rem; border-radius: 50%; background: color-mix(in srgb, var(--site-block-fg, #1a1a1a) 18%, transparent); }
+.gw-split-phone .gw-split-frame {
+  max-width: min(18rem, 76%); border: 0.625rem solid #151515; border-radius: 2.75rem; background: #151515;
+  box-shadow: 0 32px 64px -28px rgb(0 0 0 / 0.55), 0 0 0 1px rgb(255 255 255 / 0.16);
+}
+.gw-split-phone .gw-split-frame img { border-radius: 2.125rem; aspect-ratio: 9 / 19; object-fit: cover; }
+.gw-split-none { padding: 0; overflow: hidden; }
+.gw-split-none .gw-split-frame { height: 100%; }
+.gw-split-none .gw-split-frame img { height: 100%; min-height: 20rem; aspect-ratio: 4 / 5; object-fit: cover; }
+
+/* ----- wide, without the script: the words stay while their own picture passes ----- */
+@media screen and (min-width: 64rem) {
+  .gw-split-item { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 4rem; align-items: start; }
+  .gw-split-text { position: sticky; top: var(--gw-split-top, 9rem); padding-top: 1.5rem; }
+  .gw-split-end .gw-split-text { order: 2; }
+  .gw-split-end .gw-split-item { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
+  .gw-split-stage { min-height: min(34rem, 76vh); }
+}
+
+/* ----- wide, with the script: one still column of points, the pictures scroll past ----- */
+@media screen and (min-width: 64rem) and (min-height: 38rem) {
+  .gw-split[data-live] .gw-split-inner { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); column-gap: 4.5rem; }
+  .gw-split-end[data-live] .gw-split-inner { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
+  .gw-split-end[data-live] .gw-split-side { order: 2; }
+  .gw-split[data-live] .gw-split-side { position: sticky; top: var(--gw-split-top, clamp(3rem, 12vh, 8rem)); align-self: start; }
+  .gw-split[data-live] .gw-split-head { margin-bottom: clamp(1.5rem, 4vh, 2.75rem); }
+  .gw-split[data-live] .gw-split-index { display: block; list-style: none; margin: 0; padding: 0; }
+  .gw-split[data-live] .gw-split-items { gap: 2rem; }
+  .gw-split[data-live] .gw-split-item { display: block; }
+  .gw-split[data-live] .gw-split-text { display: none; }
+  .gw-split[data-live] .gw-split-stage { min-height: min(42rem, 80vh); }
+  .gw-split-point { position: relative; border-top: 1px solid color-mix(in srgb, var(--gw-split-fg) 16%, transparent); }
+  .gw-split-name { margin: 0; font-size: 1.3125rem; line-height: 1.3; letter-spacing: -0.015em; font-weight: var(--site-block-heading-weight, 650); }
+  .gw-split-link { display: block; min-height: 2.75rem; padding: 0.875rem 0; text-decoration: none; color: var(--gw-split-muted); }
+  .gw-split-link:hover, .gw-split-point[data-on] .gw-split-link { color: var(--gw-split-fg); }
+  .gw-split-link:focus-visible { outline: 2px solid var(--site-block-focus, var(--gw-split-mark)); outline-offset: 2px; }
+  .gw-split-bar {
+    position: absolute; left: 0; top: -2px; width: 100%; height: 3px; background: var(--gw-split-mark);
+    transform: scaleX(0); transform-origin: left center;
+  }
+  .gw-split-point[data-on] .gw-split-bar { transform: scaleX(1); }
+  .gw-split-more { display: grid; grid-template-rows: 0fr; }
+  .gw-split-more > div { min-height: 0; overflow: hidden; }
+  .gw-split-more p { margin: 0; padding-bottom: 1.25rem; font-size: 1.0625rem; line-height: 1.6; color: var(--gw-split-muted); opacity: 0; }
+  .gw-split-point[data-on] .gw-split-more { grid-template-rows: 1fr; }
+  .gw-split-point[data-on] .gw-split-more p { opacity: 1; }
+}
+@media screen and (min-width: 64rem) and (min-height: 38rem) and (prefers-reduced-motion: no-preference) {
+  .gw-split-link { transition: color 0.25s ease; }
+  .gw-split-bar { transition: transform 0.45s cubic-bezier(0.22, 0.7, 0.25, 1); }
+  .gw-split-more { transition: grid-template-rows 0.35s cubic-bezier(0.22, 0.7, 0.25, 1); }
+  .gw-split-more p { transition: opacity 0.35s ease; }
+  .gw-split[data-live] .gw-split-frame { transition: transform 0.5s cubic-bezier(0.22, 0.7, 0.25, 1); transform: scale(0.94); }
+  .gw-split[data-live] .gw-split-item[data-on] .gw-split-frame { transform: none; }
+  .gw-split[data-live] .gw-split-none .gw-split-frame { transform: none; }
+}
+/* A visitor who asks for stillness sees every point's text at once. */
+@media screen and (prefers-reduced-motion: reduce) {
+  .gw-split[data-live] .gw-split-more { grid-template-rows: 1fr; }
+  .gw-split[data-live] .gw-split-more p { opacity: 1; }
+}
+@media print {
+  .gw-split-item { break-inside: avoid; }
+  .gw-split, .gw-split-ink { background: none; }
+  .gw-split.gw-split * { color: var(--site-block-print-fg, #1a1a1a); }
+}
+@media (forced-colors: active) {
+  .gw-split, .gw-split-stage { background: Canvas; }
+  .gw-split.gw-split * { color: CanvasText; }
+  .gw-split.gw-split a { color: LinkText; }
+  .gw-split-stage { border: 1px solid CanvasText; }
+  .gw-split-bar { background: Highlight; }
+}
