@@ -1,0 +1,129 @@
+/* Theme: --site-block-bg, -fg, -accent, -on-accent, -heading-font, -heading-weight. The part's own:
+   --gw-edge, --gw-display-*, --gw-held-title-size, --gw-held-length (the height of the held section). */
+.gw-held, .gw-held * { box-sizing: border-box; }
+.gw-held {
+  --gw-ground: var(--site-block-bg, #ffffff);
+  --gw-ink: var(--site-block-fg, #1a1a1a);
+  --gw-held-e: var(--gw-edge, clamp(16px, 2.2vw, 40px));
+  background: var(--gw-ground); color: var(--gw-ink); min-width: 0;
+}
+.gw-held-on-ink { --gw-ground: var(--site-block-fg, #1a1a1a); --gw-ink: var(--site-block-bg, #ffffff); }
+.gw-held-on-accent { --gw-ground: var(--site-block-accent, #2563eb); --gw-ink: var(--site-block-on-accent, #ffffff); }
+
+/* ----- still: the steps under each other ----- */
+.gw-held-screen { margin: 0; padding: 0; list-style: none; }
+.gw-held-step {
+  display: grid; grid-template-columns: minmax(0, 44fr) minmax(0, 56fr); align-items: center; column-gap: var(--gw-held-e);
+  padding: 2.5rem var(--gw-held-e); break-inside: avoid;
+}
+.gw-held-media { grid-column: 2; grid-row: 1; min-width: 0; height: min(75vh, 56vw); position: relative; }
+.gw-held-media > picture { display: contents; }
+.gw-held-media img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.gw-held-cover .gw-held-media img { object-fit: cover; }
+.gw-held-words { grid-column: 1; grid-row: 1; min-width: 0; overflow-wrap: anywhere; }
+.gw-held-object-start .gw-held-step { grid-template-columns: minmax(0, 56fr) minmax(0, 44fr); }
+.gw-held-object-start .gw-held-media { grid-column: 1; }
+.gw-held-object-start .gw-held-words { grid-column: 2; }
+.gw-held-title {
+  margin: 0; font-size: 1rem; font-weight: var(--gw-display-weight, var(--site-block-heading-weight, 400));
+  line-height: var(--gw-display-leading, 0.92); letter-spacing: var(--gw-display-tracking, -0.03em);
+  text-transform: var(--gw-display-case, none);
+}
+:where(.gw-held-title) { font-family: var(--site-block-heading-font, inherit); }
+.gw-held-set {
+  display: block;
+  font-size: min(var(--gw-held-title-size, 9vw), calc(38vw / (var(--gw-letters) * var(--gw-display-em, 0.52))));
+}
+.gw-held-line { display: block; white-space: nowrap; }
+.gw-held-phone { display: none; }
+.gw-held-text { margin: clamp(1rem, 2.5vw, 2rem) 0 0; max-width: 30ch; font-size: clamp(1.0625rem, 0.5rem + 1.05vw, 1.75rem); line-height: 1.4; }
+.gw-held-count {
+  display: flex; align-items: center; gap: 0.75rem; margin: 1.5rem 0 0; font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums; letter-spacing: 0.08em;
+}
+.gw-held-track { display: flex; gap: 4px; }
+.gw-held-tick { width: clamp(1rem, 2.5vw, 2.25rem); height: 2px; background: currentColor; opacity: 0.28; }
+.gw-held-on { opacity: 1; }
+
+@media (max-width: 899px) {
+  .gw-held-step, .gw-held-object-start .gw-held-step { grid-template-columns: minmax(0, 1fr); row-gap: 1.5rem; }
+  .gw-held-media, .gw-held-object-start .gw-held-media { grid-column: 1; grid-row: 1; height: 100vw; }
+  .gw-held-words, .gw-held-object-start .gw-held-words { grid-column: 1; grid-row: 2; }
+  .gw-held-set { font-size: min(var(--gw-held-title-size, 13vw), calc(89vw / (var(--gw-letters) * var(--gw-display-em, 0.52)))); }
+  .gw-held-wide { display: none; }
+  .gw-held-phone { display: block; }
+}
+
+/* ----- held: only where the browser can drive it from the scroll, the visitor allows movement and the
+   screen is tall enough for a picture and words ----- */
+@supports (animation-timeline: view()) and (animation-range: contain) {
+  @media screen and (prefers-reduced-motion: no-preference) and (min-height: 32rem) {
+    .gw-held { height: var(--gw-held-length, calc((var(--gw-held-n) * 50 + 150) * 1vh)); view-timeline: --gw-held block; }
+    .gw-held-screen { position: sticky; top: 0; height: 100vh; overflow: hidden; isolation: isolate; }
+    .gw-held .gw-held-step { position: absolute; inset: 0; display: block; padding: 0; }
+    .gw-held .gw-held-media {
+      position: absolute; top: 6%; bottom: 6%; height: auto; left: 46%; right: var(--gw-held-e);
+      /* In a group of their own the two pictures of a cross-fade add up to one whole. */
+      mix-blend-mode: plus-lighter;
+    }
+    .gw-held.gw-held-cover .gw-held-media { top: 0; bottom: 0; left: 46%; right: 0; }
+    .gw-held.gw-held-object-start .gw-held-media { left: var(--gw-held-e); right: 46%; }
+    .gw-held.gw-held-cover.gw-held-object-start .gw-held-media { left: 0; right: 46%; }
+    .gw-held .gw-held-words {
+      position: absolute; z-index: 1; top: 0; bottom: 0; left: var(--gw-held-e); width: 42%;
+      display: flex; flex-direction: column; justify-content: center;
+    }
+    .gw-held.gw-held-object-start .gw-held-words { left: 55%; }
+    .gw-held .gw-held-count { position: absolute; left: 0; bottom: max(4%, 1.25rem); margin: 0; }
+    .gw-held-step:not(.gw-held-first) .gw-held-media {
+      animation: gw-held-in linear both; animation-timeline: --gw-held;
+      animation-range: contain var(--gw-held-in-a) contain var(--gw-held-in-b);
+    }
+    .gw-held-step:not(.gw-held-last) .gw-held-media {
+      animation: gw-held-out linear forwards; animation-timeline: --gw-held;
+      animation-range: contain var(--gw-held-out-a) contain var(--gw-held-out-b);
+    }
+    .gw-held-step:not(.gw-held-first, .gw-held-last) .gw-held-media {
+      animation: gw-held-in linear both, gw-held-out linear forwards; animation-timeline: --gw-held, --gw-held;
+      animation-range: contain var(--gw-held-in-a) contain var(--gw-held-in-b), contain var(--gw-held-out-a) contain var(--gw-held-out-b);
+    }
+    .gw-held-step:not(.gw-held-first) .gw-held-words {
+      animation: gw-held-say linear both; animation-timeline: --gw-held;
+      animation-range: contain var(--gw-held-say-a) contain var(--gw-held-say-b);
+    }
+    .gw-held-step:not(.gw-held-final-words) .gw-held-words {
+      animation: gw-held-hush linear forwards; animation-timeline: --gw-held;
+      animation-range: contain var(--gw-held-hush-a) contain var(--gw-held-hush-b);
+    }
+    .gw-held-step:not(.gw-held-first, .gw-held-final-words) .gw-held-words {
+      animation: gw-held-say linear both, gw-held-hush linear forwards; animation-timeline: --gw-held, --gw-held;
+      animation-range: contain var(--gw-held-say-a) contain var(--gw-held-say-b), contain var(--gw-held-hush-a) contain var(--gw-held-hush-b);
+    }
+  }
+  @media screen and (prefers-reduced-motion: no-preference) and (min-height: 32rem) and (max-width: 899px) {
+    .gw-held .gw-held-media, .gw-held.gw-held-object-start .gw-held-media { top: 2%; bottom: 40%; left: 0; right: 0; }
+    .gw-held.gw-held-cover .gw-held-media { top: 0; bottom: 38%; left: 0; right: 0; }
+    .gw-held .gw-held-words, .gw-held.gw-held-object-start .gw-held-words {
+      top: 62%; bottom: 0; left: var(--gw-held-e); right: var(--gw-held-e); width: auto; justify-content: flex-start;
+    }
+  }
+}
+@supports (height: 100svh) and (animation-timeline: view()) and (animation-range: contain) {
+  @media screen and (prefers-reduced-motion: no-preference) and (min-height: 32rem) {
+    .gw-held { height: var(--gw-held-length, calc((var(--gw-held-n) * 50 + 150) * 1svh)); }
+    .gw-held-screen { height: 100svh; }
+  }
+}
+@keyframes gw-held-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes gw-held-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes gw-held-say { from { opacity: 0; translate: 0 1.5rem; } to { opacity: 1; translate: 0 0; } }
+@keyframes gw-held-hush { from { opacity: 1; translate: 0 0; } to { opacity: 0; translate: 0 -1.5rem; } }
+
+@media print {
+  .gw-held { background: none; color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-held-media { height: 16rem; }
+}
+@media (forced-colors: active) {
+  .gw-held { background: Canvas; color: CanvasText; }
+  .gw-held-tick { background: CanvasText; }
+}
