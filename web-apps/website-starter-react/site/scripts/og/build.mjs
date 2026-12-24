@@ -152,13 +152,23 @@ async function readLogo(root, brand) {
 export async function buildCards(root = process.cwd()) {
   const { brand } = readTokens(root)
   const { locales, shareCard } = await readConfig(root)
+  const folder = join(root, 'public/_og')
+  const save = (site, routes) => {
+    mkdirSync(join(root, 'app/generated'), { recursive: true })
+    writeFileSync(join(root, 'app/generated/cards.json'), `${JSON.stringify({ site, routes }, null, 2)}\n`)
+  }
+  // Share pictures are off: nothing is drawn, and cards drawn earlier are not published.
+  if (shareCard.off) {
+    rmSync(folder, { recursive: true, force: true })
+    save(null, {})
+    return { drawn: 0, cards: 0 }
+  }
   const { siteUrl } = readSettings(root)
   const { pages } = loadSite(root, { locales })
   const fonts = cardFonts(root, brand.font)
   const logo = await readLogo(root, brand)
   const host = new URL(siteUrl).host
   const name = brand.identity.siteName
-  const folder = join(root, 'public/_og')
   mkdirSync(folder, { recursive: true })
   const base = createHash('sha256')
     .update(JSON.stringify([DRAWING, name, host, brand.color, fonts.weight]))
@@ -194,8 +204,7 @@ export async function buildCards(root = process.cwd()) {
     routes[page.route] = await card(label, page.meta.title)
   }
   for (const file of readdirSync(folder)) if (!used.has(file)) rmSync(join(folder, file))
-  mkdirSync(join(root, 'app/generated'), { recursive: true })
-  writeFileSync(join(root, 'app/generated/cards.json'), `${JSON.stringify({ site: siteCard, routes }, null, 2)}\n`)
+  save(siteCard, routes)
   return { drawn, cards: used.size }
 }
 

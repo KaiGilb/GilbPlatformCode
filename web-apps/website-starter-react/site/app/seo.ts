@@ -1,6 +1,7 @@
 // The head of every page comes from here.
 import type { MetaDescriptor } from 'react-router'
 import tokens from '../design-tokens.json'
+import { shareCard } from '../site.config'
 import { prefixOf } from '../scripts/lib/model.mjs'
 import { type Alternate, site } from './content'
 import cards from './generated/cards.json'
@@ -44,12 +45,15 @@ interface Card {
 
 const brand = tokens.brand.identity
 const absolute = (path: string) => new URL(path, __SITE_URL__).href
-const drawn = cards as unknown as { site: Card; routes: Record<string, Card> }
+// site is null when share pictures are off (shareCard.off).
+const drawn = cards as unknown as { site: Card | null; routes: Record<string, Card> }
 
-function shareImage(input: SeoInput): { url: string; width?: number; height?: number; type: string; alt: string } {
+/** The page's share picture: none when the site has turned them off. */
+function shareImage(input: SeoInput): { url: string; width?: number; height?: number; type: string; alt: string } | undefined {
+  if (shareCard.off) return undefined
   const { image, imageAlt: alt } = input
   if (!image) {
-    const card = drawn.routes[input.route ?? input.path] ?? drawn.site
+    const card = drawn.routes[input.route ?? input.path] ?? drawn.site!
     return { ...card, url: absolute(card.url), alt: card.alt }
   }
   if (image.startsWith('/')) {
@@ -66,12 +70,12 @@ function shareImage(input: SeoInput): { url: string; width?: number; height?: nu
   }
 }
 
-function structuredData(input: SeoInput, url: string, lang: string, image: string): object[] {
+function structuredData(input: SeoInput, url: string, lang: string, image?: string): object[] {
   const home = absolute(prefixOf(lang, mainLang))
   const inLanguage = lang
   if (input.path === prefixOf(lang, mainLang)) {
     return [
-      { '@context': 'https://schema.org', '@type': 'Organization', name: brand.siteName, url: absolute('/'), logo: absolute(brand.logo || drawn.site.url) },
+      { '@context': 'https://schema.org', '@type': 'Organization', name: brand.siteName, url: absolute('/'), logo: brand.logo || drawn.site ? absolute(brand.logo || drawn.site!.url) : undefined },
       { '@context': 'https://schema.org', '@type': 'WebSite', name: brand.siteName, url: home, inLanguage },
     ]
   }
@@ -113,7 +117,7 @@ export function seo(input: SeoInput): MetaDescriptor[] {
   const url = absolute(withSlash(input.path))
   const title = input.path === prefixOf(lang, mainLang) ? input.title : `${input.title} | ${brand.siteName}`
   const image = shareImage(input)
-  const data = input.jsonLd ? [input.jsonLd].flat() : structuredData(input, url, lang, image.url)
+  const data = input.jsonLd ? [input.jsonLd].flat() : structuredData(input, url, lang, image?.url)
   const alternates = input.noindex ? [] : (input.alternates ?? [])
   const unmarked = alternates.find((a) => a.lang === mainLang) ?? alternates[0]
   return [
@@ -135,11 +139,15 @@ export function seo(input: SeoInput): MetaDescriptor[] {
     { property: 'og:site_name', content: brand.siteName },
     { property: 'og:locale', content: words[lang]!.ogLocale },
     ...alternates.filter((a) => a.lang !== lang).map((a) => ({ property: 'og:locale:alternate', content: words[a.lang]!.ogLocale })),
-    { property: 'og:image', content: image.url },
-    ...(image.width ? [{ property: 'og:image:width', content: String(image.width) }] : []),
-    ...(image.height ? [{ property: 'og:image:height', content: String(image.height) }] : []),
-    { property: 'og:image:type', content: image.type },
-    { property: 'og:image:alt', content: image.alt },
+    ...(image
+      ? [
+          { property: 'og:image', content: image.url },
+          ...(image.width ? [{ property: 'og:image:width', content: String(image.width) }] : []),
+          ...(image.height ? [{ property: 'og:image:height', content: String(image.height) }] : []),
+          { property: 'og:image:type', content: image.type },
+          { property: 'og:image:alt', content: image.alt },
+        ]
+      : []),
     ...(input.article
       ? [
           { property: 'article:published_time', content: input.article.published },
@@ -148,8 +156,8 @@ export function seo(input: SeoInput): MetaDescriptor[] {
           ...input.article.tags.map((tag) => ({ property: 'article:tag', content: tag })),
         ]
       : []),
-    { name: 'twitter:card', content: 'summary_large_image' },
-    { name: 'twitter:image', content: image.url },
+    { name: 'twitter:card', content: image ? 'summary_large_image' : 'summary' },
+    ...(image ? [{ name: 'twitter:image', content: image.url }] : []),
     ...data.map((d) => ({ 'script:ld+json': d as Record<string, never> })),
   ]
 }
