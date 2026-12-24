@@ -89,7 +89,8 @@ export function Picture({ src, alt, sizes: given, priority = false, eager = fals
   const narrow = ratioOf(phone?.ratio, phone?.src ?? src) ?? (phone?.src ? undefined : wide)
   const crop = wide !== undefined || focus !== undefined || phone?.ratio !== undefined || phone?.focus !== undefined
   const style: CSSProperties & Record<string, string | number | undefined> = {
-    backgroundColor: p.alpha || plain ? undefined : p.color,
+    // Read by starter.css, so that a rule of the site's own can change the background.
+    '--picture-ground': p.alpha || plain ? undefined : p.color,
     '--pic-ratio': wide,
     '--pic-focus': focus,
     '--pic-ratio-phone': phone ? (narrow ?? 'auto') : undefined,

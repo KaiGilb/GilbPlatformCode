@@ -10,6 +10,7 @@ import { addressOf, htmlFiles } from '../finish.mjs'
 import { blockSheets, classesOnPage, sheetsFor } from '../lib/part-styles.mjs'
 import { checkDrafts, checkFeeds, checkLanguages, draftNeedles } from './check-site.mjs'
 import { madeYours } from './made-yours.mjs'
+import { typeWarnings } from './check-type.mjs'
 
 export const LIMITS = { words: 40, wordsShort: 5, plainGzip: 12 * 1024, partGzip: 3 * 1024, laterGzip: 20 * 1024, islandGzip: 130 * 1024, imageBytes: 400 * 1024, fullBytes: 1200 * 1024, htmlGzip: 100 * 1024, cardBytes: 300 * 1024 }
 /** Compressed bytes of a part's scripts on the page, and of those it fetches later. */
@@ -253,7 +254,8 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, sheets = 
         if (!target && !(isPageLink && !path.endsWith('/') && fileFor(`${path}/`))) fail('G4', `the link ${address} leads nowhere.`)
         if (hash && target && docs.has(target)) {
           const id = decodeURIComponent(hash)
-          if (!docs.get(target).querySelector(`[id="${id}"]`)) fail('G4', `the link ${address} points at #${id}, which is not on that page.`)
+          const where = element.closest('.gw-menu') ? ` It is a menu link: see "menu" in words/${lang}.json.` : ''
+          if (!docs.get(target).querySelector(`[id="${id}"]`)) fail('G4', `the link ${address} points at #${id}, which is not on that page.${where}`)
         }
       }
     }
@@ -349,6 +351,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (own.warnings.length) {
     console.warn(`\nStill the starter's own (an error once SITE_URL is your address):\n${own.warnings.join('\n')}`)
   }
+  const type = typeWarnings(root)
+  if (type.length) console.warn(`\nWarnings about the type (the build goes on):\n${type.join('\n')}`)
   if (problems.length) {
     console.error(`\nThe gates failed (${problems.length}):\n${problems.join('\n')}`)
     process.exit(1)

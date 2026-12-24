@@ -182,7 +182,11 @@ export function readNext(post, all) {
 /** How many posts the menu lists under the blog. */
 const NEWEST = 4
 
-const slashed = (to) => (to.endsWith('/') || /[?#.]/.test(to) ? to : `${to}/`)
+/** The closing slash goes before a ?query or #place: "/about#team" is "/about/#team". */
+const slashed = (to) => {
+  const [, path, rest] = /^([^?#]*)(.*)$/s.exec(to)
+  return path.endsWith('/') || path.slice(path.lastIndexOf('/') + 1).includes('.') || (!path && rest) ? to : `${path}/${rest}`
+}
 
 /**
  * The header menu's data, from the list in words/<code>.json and the pages in content/.

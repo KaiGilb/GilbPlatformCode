@@ -34,7 +34,7 @@ Make a table with one row per section: its job, its composition, its width, its 
 
 ## 5. Choose the materials
 - **Type.** One face with real character for display, one very readable face for text, self-hosted. Start from the direction's pair. If you change it, set the real headline in four faces of clearly different kinds, look at them in one picture, and choose by eye. Generated sites fall back on Inter, Fraunces, Newsreader, Instrument Serif, Playfair, Space Grotesk and Young Serif: use one of these only where a direction names it, at the size and weight it gives.
-- **Scale.** Make a clear jump between display and text: the largest type at least 7 times the text size on desktop, in weight 300 to 500 or 800 and up. Half-bold (600 or 700) at every size is the mark of a generated site. Text is 18 px or more on desktop and 17 px or more on the phone, at 45 to 75 characters a line. The smallest label is 14 px. Check the figures: a slashed zero or uneven numerals spoil a page built on numbers.
+- **Scale.** Make a clear jump between display and text: the largest type at least 7 times the text size on desktop, in weight 300 to 500 or 800 and up. Half-bold (600 or 700) at every size is the mark of a generated site. Text is 20 px or more on desktop and 17 px or more on the phone, at 45 to 75 characters a line. Labels and captions are 16 px or more on desktop, 14 px on the phone: beside huge type anything smaller looks forgotten. Check the figures: a slashed zero or uneven numerals spoil a page built on numbers.
 - **Colour.** Take the palette from something you can point at in this business's world, and name it. Cream paper with dark green or terracotta is the current default look: do not use it unless the brief or the direction demands it. Body text has at least 7:1 contrast; do not use pale grey for reading text.
 - **Cut-out pictures in dark mode.** A pale studio shadow glows on a dark page: crop it away, or put the picture on a light mount.
 - **Dark palette.** Design it as the same place at night: its own ground, its own accent strength. Not an inversion.
@@ -44,6 +44,7 @@ Make a table with one row per section: its job, its composition, its width, its 
 - The person's own photos come first. Look at every one before you design. Choose the strongest for the first screen and give it the size of the screen. Crop with intent, give all photos one treatment, and leave out weak ones.
 - Without photos, ask: does the person have some, or want them made? Made pictures follow the direction's recipe, all in one light, and the person is told which are made.
 - If there are none, let type, color and true numbers lead at full size. A drawing only if it is exact: true measurements, few lines, read as an illustration and never as a photo.
+- A made picture draws the same product differently every time. A product the owner sells needs the owner's own photos; ask for three on a phone by a window rather than making them.
 - Never pass a made picture off as the owner's own room, product, work or people, and never make a real person's face.
 - No clipped glows, no crude line drawings, no initials in circles, no "photo to come" notes. If a drawing does not look finished, simplify it until it does.
 - Check that no mark you draw resembles a known logo.
@@ -64,7 +65,8 @@ Run `npm run build`, capture at 1280 and 375 in light and dark, and open every p
 2. Can the visitor see what they came for on the first screen?
 3. Which section looks most like a template? Recompose it; do not restyle it.
 4. Look only at the lower half. Is it as good as the top?
-5. Is anything empty, cut off by mistake, touching, too small, too pale, or repeated?
+5. Is anything empty, cut off by mistake, touching, too small, too pale, or repeated? Do letters collide? Does a photo's edge show on its field?
+   Do the left edges of header, headings and text stand on one line?
 6. What can be taken away?
 7. Look at the first screen as a small picture, 300 px wide. Is there one thing you would remember tomorrow? If not, make the largest thing larger and remove another.
 Fix the worst two things each round. Stop only when a round finds nothing you would be embarrassed to show the person.

@@ -192,7 +192,7 @@ describe('the scene parts in a built site', () => {
   it('give the header their edges and corner when one that is as wide as the screen opens the page', () => {
     const css = readFileSync(join(SITE, 'app/styles/blocks/scene-header.css'), 'utf8')
     const scenes = /:first-child:is\(([^)]*)\)\) \.site-header/.exec(css)![1]!.split(', ')
-    // Bento panels, slides, the mosaic, labelled pictures and the sticky split keep to the text column.
+    // Bento panels, slides, the mosaic, labelled pictures and the sticky split have rules of their own.
     for (const full of ['poster', 'horizon', 'pairs', 'list', 'words', 'shelf', 'held', 'window', 'strip', 'bands', 'ending'])
       expect(scenes).toContain(`.gw-${full}`)
     expect(css).toContain('.site-header-row { max-width: none; padding-inline: var(--gw-edge, clamp(16px, 2.2vw, 40px)); }')

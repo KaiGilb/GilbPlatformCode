@@ -146,6 +146,11 @@
     font-weight: 600;
   }
 
+  /* The picture's own colour while it loads. No weight: a plain `background` rule of yours wins. */
+  :where(img[style*='--picture-ground']) {
+    background-color: var(--picture-ground);
+  }
+
   /* A picture cut to a shape (ratio, focus, phone props of <Picture>). */
   .pic-crop {
     width: 100%;

@@ -1,9 +1,21 @@
 /* A page that opens with a scene as wide as the screen: the header takes the scenes' edges and corner, and its
    open menu ends under its button. Bento panels, slides, the mosaic, labelled pictures and the sticky split
-   keep to the text column, and so does the header above them. */
+   have edges of their own: the header takes those, further down. */
 body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-poster, .gw-horizon, .gw-pairs, .gw-list, .gw-words, .gw-shelf, .gw-held, .gw-window, .gw-strip, .gw-bands, .gw-ending)) .site-header .site-header-row { max-width: none; padding-inline: var(--gw-edge, clamp(16px, 2.2vw, 40px)); }
 body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-poster, .gw-horizon, .gw-pairs, .gw-list, .gw-words, .gw-shelf, .gw-held, .gw-window, .gw-strip, .gw-bands, .gw-ending)) .site-header :is(.site-cta, .gw-menu-trigger) { border-radius: var(--gw-corner, 0); }
 body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-poster, .gw-horizon, .gw-pairs, .gw-list, .gw-words, .gw-shelf, .gw-held, .gw-window, .gw-strip, .gw-bands, .gw-ending)) .site-header .gw-menu-panel { left: var(--gw-edge, clamp(16px, 2.2vw, 40px)); right: var(--gw-edge, clamp(16px, 2.2vw, 40px)); }
 @media (min-width: 600px) {
   body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-poster, .gw-horizon, .gw-pairs, .gw-list, .gw-words, .gw-shelf, .gw-held, .gw-window, .gw-strip, .gw-bands, .gw-ending)) .site-header .gw-menu-panel { left: auto; }
+}
+/* The header's row is as wide as the first scene's content, with the same side room. The numbers are
+   the scene parts' own. */
+body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-bento)) .site-header .site-header-row { max-width: 76rem; padding-inline: 1.25rem; }
+body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-split)) .site-header .site-header-row { max-width: 80rem; padding-inline: 1.25rem; }
+body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-mosaic, .gw-points)) .site-header .site-header-row { max-width: calc(80rem + 2 * clamp(1rem, 4vw, 3rem)); padding-inline: clamp(1rem, 4vw, 3rem); }
+body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-slides)) .site-header .site-header-row { max-width: none; padding-inline: clamp(0.625rem, 1.6vw, 1.25rem); }
+@media (min-width: 600px) {
+  body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-bento)) .site-header .gw-menu-panel { right: max(1.25rem, 50vw - 38rem + 1.25rem); }
+  body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-split)) .site-header .gw-menu-panel { right: max(1.25rem, 50vw - 40rem + 1.25rem); }
+  body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-mosaic, .gw-points)) .site-header .gw-menu-panel { right: max(clamp(1rem, 4vw, 3rem), 50vw - 40rem); }
+  body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-slides)) .site-header .gw-menu-panel { right: clamp(0.625rem, 1.6vw, 1.25rem); }
 }

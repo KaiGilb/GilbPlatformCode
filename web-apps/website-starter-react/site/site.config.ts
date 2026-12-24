@@ -28,6 +28,10 @@ export const blog = {
 // except on the page it leads to. false keeps it in the menu only.
 export const headerCta: boolean = true
 
+// What the header's menu button says. 'section': the section you are in. 'menu': the word for "Menu"
+// (sectionMenu.menu in words/<code>.json) on every page.
+export const menuButton: 'section' | 'menu' = 'section'
+
 // The contact form. The page's form and the server (workers/form-handler.ts) both read this.
 export const contact = {
   /** Email is always required. */

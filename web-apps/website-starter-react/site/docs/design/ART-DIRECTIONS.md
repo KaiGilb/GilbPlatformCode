@@ -24,6 +24,11 @@ order of the scenes, and one idea only its facts could give (the guide, step 3).
 - Page edges are 16 to 40 px. At least two pictures stand 80 % of the screen height or more, and one touches the screen's edge.
 - The whole page color changes 2 to 4 times. The last scene is made on purpose (`NameEnding`, `ClosingWindow`).
 - Forms, prices, questions and maps come between the scenes, in the direction's own type and color. The header menu stays.
+- **One loud, then one quiet.** After a scene with huge type or a strong field comes a calm one: a paragraph, a picture with air, small type. Two loud ones in a row only once on a page.
+- **The brief's mood wins.** Read its tone words again when the page stands. Warm or unhurried: fewer capitals, more air, softer fields. If the direction shouts and the brief does not, turn the direction down.
+- Letters never touch: letter spacing is -0.04em at the tightest, also for the largest type. Look at pairs such as rn, ff, tt and 11 at full size.
+- An outlined letter is filled with the color of its ground and has `paint-order: stroke fill`; otherwise lines show inside it.
+- Each picture is used once on a page. White words go on a dark or middle-toned picture, dark words on a pale one.
 - Large type may have 4.5:1 contrast. Reading text needs 7:1, so set it in the ink color.
 
 **Will the headline fit?** Largest size = 0.94 x screen width / (letters in the longest word or line x em per letter). One word
@@ -48,9 +53,9 @@ Give the owner's mixed photos one look: the same crop, the same ground color, or
 
 ## A. Full Counter
 - **Scenes:** `PosterCover look="behind"` · `SlowStrip` · `PicturePairs look="pair"` or `HeldThing` · `CutShelf` (the menu) · `ColorBands` (opening hours) · `NameEnding`.
-- **Type:** Anybody 850, capitals, line 0.85, with `font-variation-settings: "wdth" 135` (`anybody-latin-wdth-normal.woff2`). Text: Hanken Grotesk 400 and 600, 18 to 20 px (`hanken-grotesk-latin-wght-normal.woff2`).
+- **Type:** Anybody 850, capitals, line 0.85, with `font-variation-settings: "wdth" 135` (`anybody-latin-wdth-normal.woff2`). For a warm, slow place: capitals only on the first screen and the name, small letters at width 110 elsewhere. Text: Hanken Grotesk 400 and 600, 20 to 22 px on a computer, 18 on the phone (`hanken-grotesk-latin-wght-normal.woff2`).
 - **Color:** cream #FBF3E4, ink #2A1510, tomato #C7321B, saffron #F5B21A, pine #0F5C4D, flour pink #F2C9B8. Cream on tomato is for large type only.
-- **Picture recipe:** "Single food or drink item filling 70 percent of the frame, seen slightly from above at 30 degrees, lens feel of 85 mm, sharp from front to back. One hard sun-like light from the upper left, short crisp shadow to the lower right. Saturated natural food colour, warm whites. Plain flat seamless background in exactly the one even colour named in the picture, edge to edge, no surface texture, no table edge, no props, no hands. No steam, no wooden board, no linen, no scattered herbs." Name the field color of its scene in each picture, and set the field to the color the picture really got (sample a corner), so no edge shows.
+- **Picture recipe:** "Single food or drink item filling 70 percent of the frame, seen slightly from above at 30 degrees, lens feel of 85 mm, sharp from front to back. One hard sun-like light from the upper left, short crisp shadow to the lower right. Saturated natural food colour, warm whites. Plain flat seamless background in exactly the one even colour named in the picture, edge to edge, no surface texture, no table edge, no props, no hands. No steam, no wooden board, no linen, no scattered herbs." Name the field color of its scene in each picture, and set the field to the color the picture really got: `node tools/pictures/ground-color.mjs <picture>` names it and warns where an edge will show; put it in `color.fields`. A side with a shadow running out of the frame goes to the screen's edge.
 - **Movement:** quick and short; cards tilted 1 to 4 degrees, straight on hover.
 - **Not here:** gradients, grey, thin type, a dark veil over photos, more than three field colors on one screen.
 
@@ -80,7 +85,7 @@ Give the owner's mixed photos one look: the same crop, the same ground color, or
 
 ## E. Plain Words
 - **Scenes:** `PosterCover look="claim"` · `BigWords look="paragraph"` · `ShowList` (the services) · `ColorBands` in two tones (how the work runs) · `BigWords look="number"` (one true number and its source) · `BigWords look="quote"` if there is a real one · `NameEnding` on the main color.
-- **Type:** Host Grotesk 500, spacing -0.05em, line 0.92 (`host-grotesk-latin-wght-normal.woff2`). Reading: Source Serif 4, 400, 20 to 24 px (`source-serif-4-latin-wght-normal.woff2`).
+- **Type:** Host Grotesk 500, spacing -0.035em, line 0.94 (`host-grotesk-latin-wght-normal.woff2`). Reading: Source Serif 4, 400, 20 to 24 px (`source-serif-4-latin-wght-normal.woff2`).
 - **Color:** cool paper #EEF0EE, ink #10201C, cobalt #1B3FD6, pale blue #D8E0FF, slate #46524E.
 - **Picture recipe:** "Very near, lens feel of 85 mm. One large window from the left, soft, neutral white at about 5000 K, gentle shadow to the right. Plain pale grey-green wall one metre behind. Colours only navy, white, pale grey-green and natural skin or pencil wood. Skin with visible natural texture. Calm, exact, nothing decorative. No laptops, no screens, no sticky notes, no glass, no faces." A portrait must be the owner's real one; without it, use hands, paper and the tools of the trade.
 - **Movement:** lines rise once, 0.75 s. Lists change in 0.3 s.

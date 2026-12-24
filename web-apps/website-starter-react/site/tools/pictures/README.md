@@ -1,6 +1,21 @@
 # Picture tools
 
 `make-pictures.mjs` orders generated pictures. `cut-out.mjs` cuts one object off its ground, on this machine.
+`ground-color.mjs` says which colour a photo's ground has.
+
+## ground-color
+
+    node tools/pictures/ground-color.mjs <picture...>
+
+For a photo that stands on a field of its own colour, so that no rectangle shows. For each picture it prints the
+median colour of the four edges, how far each side differs from it, and a verdict:
+
+- `even: safe on a field of this colour`
+- `uneven on the <side>: an edge will show` (a shadow, a light that falls off, or the object reaching that side)
+
+The difference is the largest Delta E (CIE76) on that side; up to 5 passes. About 2 is the smallest an eye sees, so
+look at the result. Put the colour under `color.fields` in `design-tokens.json`, then use
+`background: var(--brand-field-<name>)`.
 
 ## cut-out
 

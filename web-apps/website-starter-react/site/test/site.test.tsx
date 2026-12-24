@@ -89,7 +89,8 @@ describe('pictures', () => {
     const late = renderToStaticMarkup(<Picture src="wide.jpg" alt="Hills" />)
     expect(late).toMatch(/type="image\/avif".*type="image\/webp"/)
     expect(late).toContain('width="2000" height="1000"')
-    expect(late).toContain('background-color:#')
+    expect(late).toContain('--picture-ground:#')
+    expect(late).not.toContain('background')
     expect(late).toContain('loading="lazy"')
     const first = renderToStaticMarkup(<Picture src="wide.jpg" alt="" priority />)
     expect(first).toContain('loading="eager"')
@@ -333,10 +334,10 @@ describe('the display face\'s settings', () => {
   const faces = (text: string, family: string) => [...text.matchAll(/@font-face {[^}]*}/g)].map((m) => m[0]).filter((f) => f.includes(`'${family}'`))
   const adjust = (text: string, family: string) => Number(/size-adjust: ([0-9.]+)%/.exec(faces(text, `${family} fallback`)[0]!)![1])
 
-  it('reaches the parts as their variables, and h1 and h2', () => {
+  it('reaches the parts as their variables, and h1 to h3', () => {
     const out = css({ display })
     for (const line of ['--gw-display-weight: 850;', '--gw-display-tracking: -0.02em;', '--gw-display-leading: 0.85;', '--gw-display-case: uppercase;', '--gw-display-em: 0.88;', '--site-block-heading-weight: 850;']) expect(out).toContain(line)
-    expect(out).toContain('h1,\nh2 {\n  letter-spacing: -0.02em;\n  text-transform: uppercase;')
+    expect(out).toContain('h1,\nh2,\nh3:not(.post h3) {\n  letter-spacing: -0.02em;\n  text-transform: uppercase;')
     expect(fontsToPreload({ font: { ...font, display } })[1]).toEqual({ family: 'Head', weight: 850 })
   })
   it('sets the variation on the display face only', () => {

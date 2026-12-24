@@ -49,8 +49,8 @@ Links end with a slash: `[About](/about/)`.
 
 ## Composing a page from sections
 
-`.md` is for text; `.mdx` can also use components. Your own go in `app/sections/*.tsx`, exported by name, usable in
-every `.mdx` without an import. Markup lives in the section, words in `content/`:
+`.md` is for text; `.mdx` can also use components. Your own go in `app/sections/*.tsx`, exported by name, usable in every
+`.mdx` without an import. Markup lives in the section, words in `content/`:
 
 ```tsx
 // app/sections/Steps.tsx
@@ -63,12 +63,13 @@ export function Steps({ title, steps }: { title: string; steps: string[] }) {
 Use it as `<Steps title="How it works" steps={['Call us', 'We visit', 'Done']} />`. A section may `import { Picture }
 from '../parts/Picture'` (add `zoom` to open it full screen) and `import { A } from '../parts/A'` for links.
 
-The starter styles only what Markdown itself makes (classes `prose-h2`, `prose-p`, ...). Your sections get no styles
-from it except heading font and weight. Style them with Tailwind utilities and brand colors (`bg-brand-bg`,
-`text-brand-fg`, `brand-primary`, `brand-muted`; on an accent fill `bg-brand-accent text-brand-accentFg`), or in
-`app/styles/site.css`, which wins over the starter's and the parts' rules with the same selector. No fixed colors: dark
-mode would break. Markdown inside a section (with empty lines around it) gets the `prose-` classes; plain HTML tags do
-not. A plain `<a>` with no class still shows as a link.
+The starter styles only what Markdown itself makes (classes `prose-h2`, `prose-p`, ...). Your sections get no styles from it except heading
+font and weight. Style them with Tailwind utilities and brand colors (`bg-brand-bg`, `text-brand-fg`, `brand-primary`, `brand-muted`; on an
+accent fill `bg-brand-accent text-brand-accentFg`), or in `app/styles/site.css`, which wins over the starter's and the parts' rules with the
+same selector. No fixed colors: dark mode would break. A color of your own, such as a photo's ground (`tools/pictures/ground-color.mjs`),
+goes in `color.fields` of `design-tokens.json`: `"night": { "color": "#102030", "text": "#fff" }` is `var(--brand-field-night)` and
+`-night-text` (contrast checked; `"oak": "#d8c3a5"` for a color alone; `colorDark.fields` for night values). Markdown inside a section (with
+empty lines around it) gets the `prose-` classes; plain HTML tags do not. A plain `<a>` with no class still shows as a link.
 
 ## Pictures
 
@@ -94,18 +95,16 @@ Put jpg, png or webp files in `pictures/`; the build makes the smaller sizes.
 "files": [{ "family": "My Display", "src": "/fonts/my-display.woff2", "weight": 800 }]
 ```
 
-`style`, `unicodeRange` optional; a variable font has `"weight": "100 900"`. The build writes the `@font-face` rules, a
-stand-in of the same size so text does not jump, and preloads the body and heading files. Each file delays a page that
-opens with a photo by about 0.07 s on a phone: host two if you can. `headingWeight` overrides the weight of headings
-(otherwise 700 or the file's). For the display face, `font.display` may set `weight`, `letterSpacing`, `lineHeight`,
-`capitals`, `variation` (such as `'"wdth" 135'`) and `widthPerLetter` (0.2 to 1.5 em, which the scenes fit headlines
-with).
+`style`, `unicodeRange` optional; a variable font has `"weight": "100 900"`. The build writes the `@font-face` rules, a stand-in of the same
+size so text does not jump, and preloads the body and heading files. Each file delays a page that opens with a photo by about 0.07 s on a
+phone: host two if you can. `headingWeight` overrides the weight of headings (otherwise 700 or the file's). For the display face,
+`font.display` may set `weight`, `letterSpacing`, `lineHeight`, `capitals`, `variation` (such as `'"wdth" 135'`) and `widthPerLetter` (0.2
+to 1.5 em, which the scenes fit headlines with). Spacing and capitals reach `h1` to `h3`, not `h3` in a blog post.
 
 ## Parts
 
-All are installed. Full options: `node_modules/@kaigilb/gilbwebsitecode-react-<name>/README.md` (the name in small
-letters with hyphens). Those marked "code" are imported in your own `.tsx`; the rest work in `.mdx` by name. Script is
-what a page with the part adds, compressed.
+All are installed. Full options: `node_modules/@kaigilb/gilbwebsitecode-react-<name>/README.md` (the name in small letters with hyphens).
+Those marked "code" are imported in your own `.tsx`; the rest work in `.mdx` by name. Script is what a page with the part adds, compressed.
 
 | Part | For | Script |
 | --- | --- | --- |
@@ -144,32 +143,31 @@ Large scenes, full width; in your own `.tsx` import them from `../parts/scenes`.
 | `SlowStrip` | pictures or words drifting by | 0.6 KB |
 | `NameEnding` | contact facts and the name across the foot | none |
 
-`PosterCover`: `look` (`split`, `behind`, `low`, `claim`), `lines`, `image`, `text`, `ctaLabel`, `ground`, `ink`, `shade` (`"light"` or `false` on dark pictures);
-`behind` wants a cut-out object; a second one on a page takes `headingLevel={2} priority={false}`. `PicturePairs`
-`look`: `pair`, `rooms`, `plate`. `BigWords` `look`: `paragraph` (`text`), `number` (`value`, `source`), `quote`
-(`text`, `who`). `ColorBands`: `bands=[{ mark, second, ground, rows, columns }]`. `HeldThing`: `steps=[{ image, title,
-text }]`. To end every page with the name instead of the footer, in `app/sections/Footer.tsx`: `export {
-NameEndingFooter as Footer } from '../parts/scenes'`, or a `Footer(props)` that draws `<NameEndingFooter {...props}
-title="..." ctaLabel="..." facts={[{ label, lines }]} />`.
+`PosterCover`: `look` (`split`, `behind`, `low`, `claim`), `lines`, `image`, `text`, `ctaLabel`, `ground`, `ink`, `shade` (`"light"` or
+`false` on dark pictures); `behind` wants a cut-out object; a second one on a page takes `headingLevel={2} priority={false}`. `PicturePairs`
+`look`: `pair`, `rooms`, `plate`. `BigWords` `look`: `paragraph` (`text`), `number` (`value`, `source`), `quote` (`text`, `who`).
+`ColorBands`: `bands=[{ mark, second, ground, rows, columns }]`. `HeldThing`: `steps=[{ image, title, text }]`. To end every page with the
+name instead of the footer, in `app/sections/Footer.tsx`: `export { NameEndingFooter as Footer } from '../parts/scenes'`, or a
+`Footer(props)` that draws `<NameEndingFooter {...props} title="..." ctaLabel="..." facts={[{ label, lines }]} />`.
 
-Options most used: `Hero` takes `title`, `subtitle`, `eyebrow`, `ctaLabel`, `ctaTo`, `secondaryLabel`, `secondaryTo`,
-`picture={<Picture priority ... />}`, `layout` (`split`, `stacked`, `cover`), `size`. `Pricing` takes `plans=[{ name,
-price, period, note, features, ctaLabel, ctaTo, featured }]`. `ContactForm` fields are set in `site.config.ts`. The
-starter adds `PageList under="/shop/"`, `OtherWays` (the email and phone of `site.config.ts`) and `Island`. Picture
-props take a file in `pictures/`. A `cover` Hero is cropped hard on a phone: give its `Picture` `sizes="(max-width:
-767px) 250vw, 100vw"`, or a tall `phone={{ src }}`.
+Options most used: `Hero` takes `title`, `subtitle`, `eyebrow`, `ctaLabel`, `ctaTo`, `secondaryLabel`, `secondaryTo`, `picture={<Picture
+priority ... />}`, `layout` (`split`, `stacked`, `cover`), `size`. `Pricing` takes `plans=[{ name, price, period, note, features, ctaLabel,
+ctaTo, featured }]`. `ContactForm` fields are set in `site.config.ts`. The starter adds `PageList under="/shop/"`, `OtherWays` (the email
+and phone of `site.config.ts`) and `Island`. Picture props take a file in `pictures/`. A `cover` Hero is cropped hard on a phone: give its
+`Picture` `sizes="(max-width: 767px) 250vw, 100vw"`, or a tall `phone={{ src }}`.
 
 ## Header menu
 
-`menu` in `words/<code>.json` is a list of `{ "label", "to" }`. That is enough: pages in `content/` under a section
-(`/services/x/`) are listed under it by themselves, in `order`, and Blog shows the newest posts (and is left out with
-no posts). An item may also have `description`, `pages` (`[{ label, to, description }]`) and `also` (places elsewhere:
-`[{ label, href, description, newTab }]`). `menuCta` (`{ label, to }`) is the button in the menu, and on wide screens
-beside it in the header (`headerCta = false` in `site.config.ts` turns that one off).
+`menu` in `words/<code>.json` is a list of `{ "label", "to" }`. That is enough: pages in `content/` under a section (`/services/x/`) are
+listed under it by themselves, in `order`, and Blog shows the newest posts (and is left out with no posts). An item may also have
+`description`, `pages` (`[{ label, to, description }]`) and `also` (places elsewhere: `[{ label, href, description, newTab }]`). `menuCta`
+(`{ label, to }`) is the button in the menu, and on wide screens beside it in the header (`headerCta = false` in `site.config.ts` turns that
+one off). A `to` such as `/#menu` leads to `id="menu"` on that page (per language; a missing id stops the build) and is never the current
+page. The menu button shows your section; `menuButton = 'menu'` in `site.config.ts` shows the word `sectionMenu.menu`.
 
 The footer is `SiteFooter`, filled with the menu's links, the feed and `contact` in `site.config.ts`; `footer` in the
-words file may set `tagline`, `links` and `legal`. For your own, export `Footer` from a file in `app/sections/`: it
-gets the same props. A full-width `<section>` ending a page sits on the footer.
+words file may set `tagline`, `links` and `legal`. For your own, export `Footer` from a file in `app/sections/`: it gets
+the same props. A full-width `<section>` ending a page sits on the footer.
 
 ## Blog
 
@@ -207,10 +205,9 @@ in a post opens full screen, the cover and galleries too, unless linked or `alt=
 off; `blog` sets the author box, share and newsletter.
 
 ## Share cards
-The build draws one (1200 by 630) for the site and each page without an `image`, from your colors, hosted heading font,
-logo, name and title. Your own: `image:` on a page, or `shareCard.path` in `site.config.ts` for the site (a file in
-`public/`, 8-bit). No share pictures at all: `off: true` there (a page's `image:` is then not shared either; the tab
-icon stays).
+The build draws one (1200 by 630) for the site and each page without an `image`, from your colors, hosted heading font, logo, name and
+title. Your own: `image:` on a page, or `shareCard.path` in `site.config.ts` for the site (a file in `public/`, 8-bit). No share pictures at
+all: `off: true` there (a page's `image:` is then not shared either; the tab icon stays).
 
 ## Languages
 
@@ -249,14 +246,14 @@ its home page. Also add `content/nb/contact/sent.md` and `failed.mdx`.
 | G11 styles | a block on a page without its style (pages get only the styles of their blocks) | keep a block's classes in its own markup; rebuild |
 
 The build also stops when a color pair cannot be read. Add your own pairs to `contrastPairs` in `site.config.ts` (`{
-name: 'yellow band', fg: '#17240f', bg: 'accent' }`, `large: true` for big text).
+name: 'yellow band', fg: '#17240f', bg: 'accent' }`, `large: true` for big text). It warns about CSS in `app/` with
+letter spacing under -0.04em, or a text stroke without `paint-order: stroke fill`.
 
 ## Publishing
 
-Follow [docs/PUBLISH.md](docs/PUBLISH.md) and [docs/OWN-DOMAIN.md](docs/OWN-DOMAIN.md). Set `SITE_URL` (or
-`identity.siteUrl`) to your address. A private preview needs `PREVIEW_LOCK_BUILD=1` in the build command and the secret
-`PREVIEW_PASSWORD` (12 characters or more); without the password the preview stays closed. Afterwards run `node
-scripts/check-preview-lock.mjs <address>`.
+Follow [docs/PUBLISH.md](docs/PUBLISH.md) and [docs/OWN-DOMAIN.md](docs/OWN-DOMAIN.md). Set `SITE_URL` (or `identity.siteUrl`) to your
+address. A private preview needs `PREVIEW_LOCK_BUILD=1` in the build command and the secret `PREVIEW_PASSWORD` (12 characters or more);
+without the password the preview stays closed. Afterwards run `node scripts/check-preview-lock.mjs <address>`.
 
 The contact form's server part is `functions/api/contact.ts`. Set in the host's settings: `RESEND_API_KEY`,
 `CONTACT_TO_EMAIL`, `CONTACT_FROM_EMAIL`, `TURNSTILE_SECRET_KEY`, and at build time `TURNSTILE_SITE_KEY`. The bot check
