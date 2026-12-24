@@ -1,0 +1,291 @@
+/* Theme: the --site-block-* variables with neutral fallbacks, and the display variables --gw-display-em (em per
+   letter of the site's headline face), -weight, -tracking, -leading, -case. The part's own: --gw-edge, --gw-corner,
+   --gw-header-space, --gw-display-max, --gw-poster-height, --gw-shade-color, --gw-shade, --gw-shade-small,
+   --gw-header-shade (the three strengths of the one shade). */
+.gw-poster, .gw-poster * { box-sizing: border-box; }
+.gw-poster {
+  --gw-ink: var(--gw-poster-ink, #ffffff);
+  --gw-ground: var(--gw-poster-ground, #15120f);
+  position: relative; isolation: isolate; overflow: hidden; overflow: clip;
+  container-type: inline-size; display: flex; flex-direction: column;
+  width: 100%; min-height: var(--gw-poster-height, 100vh);
+  background: var(--gw-ground); color: var(--gw-ink);
+}
+@supports (height: 100svh) { .gw-poster { min-height: var(--gw-poster-height, 100svh); } }
+.gw-poster-ground-page, .gw-poster-claim.gw-poster-bare:not([class*="gw-poster-ground"]) { --gw-ground: var(--site-block-bg, #ffffff); --gw-ink: var(--gw-poster-ink, var(--site-block-fg, #1a1a1a)); }
+.gw-poster-ground-ink { --gw-ground: var(--site-block-fg, #1a1a1a); --gw-ink: var(--gw-poster-ink, var(--site-block-bg, #ffffff)); }
+.gw-poster-ground-accent { --gw-ground: var(--site-block-accent, #c7321b); --gw-ink: var(--gw-poster-ink, var(--site-block-on-accent, #ffffff)); }
+/* On a picture the words keep their own light colour, whatever lies under the picture. */
+.gw-poster-on-picture { --gw-ink: var(--gw-poster-ink, #ffffff); }
+.gw-poster:not(.gw-poster-on-picture):not([class*="gw-poster-ground"]) { --gw-ink: var(--gw-poster-ink, var(--site-block-fg, #1a1a1a)); --gw-ground: var(--gw-poster-ground, var(--site-block-bg, #ffffff)); }
+
+/* ----- the picture ----- */
+.gw-poster-media { position: absolute; inset: 0; z-index: 0; }
+.gw-poster-media picture { display: block; width: 100%; height: 100%; }
+.gw-poster-media img { display: block; width: 100%; height: 100%; max-width: none; object-fit: cover; object-position: var(--gw-focus, 50% 50%); }
+/* One shade over the whole picture, as wide as the cover and without an edge anywhere: it keeps the site's header
+   readable at the top and the words readable below. Over a pure white picture large white words keep 3 to 1 or
+   more and small ones 4.5 to 1 or more. */
+.gw-poster-shade {
+  position: absolute; inset: 0; z-index: 1; pointer-events: none;
+  --gw-top: var(--gw-header-shade, 64%); --gw-veil: var(--gw-shade, 46%); --gw-deep: var(--gw-shade-small, 62%);
+  --gw-c: var(--gw-shade-color, #000000);
+  --gw-floor: calc(var(--gw-veil) * 0.62);
+}
+/* The words of `split` stand from the upper part to the foot: an even veil, deeper at the top and the foot. */
+.gw-poster-split .gw-poster-shade {
+  background: linear-gradient(180deg,
+    color-mix(in srgb, var(--gw-c) var(--gw-top), transparent), color-mix(in srgb, var(--gw-c) calc(var(--gw-top) * 0.95), transparent) 6%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-top) * 0.4 + var(--gw-veil) * 0.6), transparent) 14%,
+    color-mix(in srgb, var(--gw-c) var(--gw-veil), transparent) 24%, color-mix(in srgb, var(--gw-c) var(--gw-veil), transparent) 42%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-veil) * 0.6 + var(--gw-deep) * 0.4), transparent) 50%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-veil) * 0.15 + var(--gw-deep) * 0.85), transparent) 58%,
+    color-mix(in srgb, var(--gw-c) var(--gw-deep), transparent) 66%, color-mix(in srgb, var(--gw-c) var(--gw-deep), transparent));
+}
+/* In `low` the words are at the foot: above them an even light veil stays, which the header's shade runs into and
+   the words' shade rises out of, both gently. */
+.gw-poster-low .gw-poster-shade {
+  background: linear-gradient(180deg,
+    color-mix(in srgb, var(--gw-c) var(--gw-top), transparent) 0%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.9), transparent) 5%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.62), transparent) 11%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.28), transparent) 18%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.07), transparent) 25%,
+    color-mix(in srgb, var(--gw-c) var(--gw-floor), transparent) 31%,
+    color-mix(in srgb, var(--gw-c) var(--gw-floor), transparent) 44%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.08), transparent) 50%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.28), transparent) 57%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.54), transparent) 64%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.78), transparent) 71%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.94), transparent) 78%,
+    color-mix(in srgb, var(--gw-c) var(--gw-deep), transparent) 84%,
+    color-mix(in srgb, var(--gw-c) var(--gw-deep), transparent) 100%);
+}
+.gw-poster-shade-light .gw-poster-shade { opacity: 0.55; }
+
+/* ----- the stage and the headline ----- */
+.gw-poster-stage {
+  --gw-e: var(--gw-edge, clamp(16px, 2.2cqw, 40px));
+  --gw-em: var(--gw-display-em, 0.52);
+  --gw-lead: var(--gw-display-leading, 0.92);
+  --gw-n: var(--gw-letters, 8);
+  --gw-rows: var(--gw-count, 1);
+  --gw-room: calc(100cqw - 2 * var(--gw-e));
+  --gw-max: var(--gw-display-max, 13cqw);
+  --gw-tall: 58vh;
+  --gw-size: min(var(--gw-max), calc(var(--gw-room) * 0.98 / (var(--gw-n) * var(--gw-em))), calc(var(--gw-tall) / (var(--gw-rows) * var(--gw-lead))));
+  position: relative; z-index: 2; flex: 1 0 auto; display: flex; flex-direction: column;
+  width: 100%; min-width: 0; padding: var(--gw-header-space, 4.5rem) var(--gw-e) var(--gw-e);
+}
+@supports (height: 100svh) { .gw-poster-stage { --gw-tall: 58svh; } }
+.gw-poster-title {
+  margin: 0; font-size: var(--gw-size); line-height: var(--gw-lead);
+  font-weight: var(--gw-display-weight, var(--site-block-heading-weight, 400));
+  letter-spacing: var(--gw-display-tracking, -0.03em); text-transform: var(--gw-display-case, none);
+  hyphens: manual; overflow-wrap: normal; font-kerning: normal;
+}
+:where(.gw-poster-title) { font-family: var(--site-block-heading-font, inherit); font-style: var(--gw-display-style, normal); }
+.gw-poster-title { font-style: var(--gw-display-style, normal); }
+.gw-poster-wide, .gw-poster-line { display: block; }
+.gw-poster-words { display: block; width: fit-content; max-width: 100%; position: relative; }
+.gw-poster-words[data-words]::before { content: attr(data-words); }
+.gw-poster-phone { display: none; }
+
+/* ----- small text and the action ----- */
+.gw-poster-aside {
+  position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 1.25rem;
+  width: fit-content; max-width: min(100%, 22rem); overflow-wrap: break-word;
+}
+.gw-poster-text { margin: 0; font-size: clamp(1.0625rem, 0.9rem + 0.45cqw, 1.3125rem); line-height: 1.4; text-wrap: pretty; }
+.gw-poster-cta {
+  display: inline-flex; align-items: center; gap: 1.5rem; min-height: 3.25rem; padding: 0.75rem 1.5rem;
+  border-radius: var(--gw-corner, 0); background: var(--gw-ink); color: var(--gw-on-ink, var(--gw-ground));
+  font-size: 1rem; font-weight: 500; line-height: 1.3; text-decoration: none;
+}
+.gw-poster-cta::after { content: "\2192" / ""; }
+.gw-poster-cta:hover { text-decoration: underline; text-underline-offset: 0.25em; }
+.gw-poster a:focus-visible { outline: 3px solid var(--gw-ink); outline-offset: 3px; }
+
+/* ----- split ----- */
+/* Every second line starts further right; the size leaves room for a clear step. */
+.gw-poster-step .gw-poster-stage { --gw-room: calc((100cqw - 2 * var(--gw-e)) * 0.8); --gw-tall: 56vh; }
+@supports (height: 100svh) { .gw-poster-step .gw-poster-stage { --gw-tall: 56svh; } }
+.gw-poster-step .gw-poster-title { margin-block: auto; padding-block: 1rem; }
+.gw-poster-step .gw-poster-even > .gw-poster-words { margin-inline-start: auto; }
+.gw-poster-step .gw-poster-aside { margin-top: 1rem; margin-bottom: clamp(0px, 2cqw, 2rem); }
+.gw-poster-split.gw-poster-free-right .gw-poster-aside { align-self: flex-end; }
+/* Opposite corners: the first lines under the header at the left, the rest at the foot at the right. */
+.gw-poster-corners .gw-poster-stage { --gw-room: calc(100cqw - 2 * var(--gw-e) - max(20rem, 27cqw)); --gw-max: var(--gw-display-max, 16cqw); --gw-tall: 62vh; }
+@supports (height: 100svh) { .gw-poster-corners .gw-poster-stage { --gw-tall: 62svh; } }
+.gw-poster-corners .gw-poster-title, .gw-poster-corners .gw-poster-wide { flex: 1 0 auto; display: flex; flex-direction: column; }
+.gw-poster-corners .gw-poster-turn { margin-top: auto; }
+.gw-poster-corners .gw-poster-low-half > .gw-poster-words { margin-inline-start: auto; }
+.gw-poster-corners .gw-poster-aside { position: absolute; left: var(--gw-e); bottom: var(--gw-e); max-width: min(22rem, max(17rem, 24cqw)); }
+
+/* ----- low: the picture does the work ----- */
+.gw-poster-low .gw-poster-stage { justify-content: flex-end; flex-direction: row; align-items: flex-end; flex-wrap: wrap; gap: 1.5rem 3rem; align-content: flex-end; }
+.gw-poster-low .gw-poster-stage {
+  --gw-size: min(var(--gw-display-max, clamp(2.25rem, 4.2cqw, 6rem)), calc(var(--gw-room) * 0.98 / (var(--gw-n) * var(--gw-em))));
+}
+.gw-poster-low .gw-poster-title { margin-inline-end: auto; }
+.gw-poster-low .gw-poster-aside { flex-direction: row; flex-wrap: wrap; align-items: center; max-width: min(100%, 34rem); gap: 1rem 1.5rem; }
+.gw-poster-low .gw-poster-text { max-width: 16rem; font-size: 1rem; }
+.gw-poster-low.gw-poster-corner-right .gw-poster-stage { flex-direction: row-reverse; }
+.gw-poster-low.gw-poster-corner-right .gw-poster-title { margin-inline: auto 0; }
+.gw-poster-low.gw-poster-corner-right .gw-poster-words { margin-inline-start: auto; }
+.gw-poster-low.gw-poster-corner-right .gw-poster-aside { margin-inline-end: auto; }
+
+/* ----- behind: the word, and the thing in front of it ----- */
+.gw-poster-behind .gw-poster-stage {
+  --gw-max: var(--gw-display-max, 22cqw); --gw-tall: 48vh; --gw-screen: 100vh; --gw-oh: calc(var(--gw-object-h, 56) * 1vh);
+  --gw-lead: var(--gw-display-leading, 0.86);
+  padding-bottom: min(3vh, var(--gw-e));
+}
+@supports (height: 100svh) { .gw-poster-behind .gw-poster-stage { --gw-screen: 100svh; --gw-tall: 48svh; --gw-oh: calc(var(--gw-object-h, 56) * 1svh); } }
+.gw-poster-behind .gw-poster-title { margin-top: auto; padding-top: 0.5rem; }
+.gw-poster-align-center .gw-poster-words { margin-inline: auto; text-align: center; }
+/* The object is as high as asked, but never so high that the screen overflows or so wide that it leaves it. */
+.gw-poster-object {
+  --gw-h: max(8rem, min(var(--gw-oh),
+    calc(var(--gw-screen) - var(--gw-header-space, 4.5rem) - 0.5rem - var(--gw-e) - 0.5rem - (var(--gw-rows) - var(--gw-over)) * var(--gw-size) * var(--gw-lead)),
+    calc(var(--gw-wide, 92cqw) / var(--gw-aspect, 0.5))));
+  --gw-over: var(--gw-overlap, 0.25);
+  --gw-half: calc(var(--gw-h) * var(--gw-aspect, 0.5) / 2);
+  position: relative; z-index: 1; height: var(--gw-h); pointer-events: none;
+  margin: calc(-1 * var(--gw-over) * var(--gw-size) * var(--gw-lead)) calc(-1 * var(--gw-e)) auto;
+}
+.gw-poster-object picture { display: contents; }
+.gw-poster-object > img, .gw-poster-object > picture > img, .gw-poster-object > :not(picture):not(img) {
+  position: absolute; left: clamp(var(--gw-half) + 4px, var(--gw-x, 62%), 100% - var(--gw-half) - 4px); bottom: 0; translate: -50% 0;
+  display: block; height: 100%; width: auto; max-width: 92%; object-fit: contain; object-position: 50% 100%;
+}
+.gw-poster-behind.gw-poster-bare .gw-poster-title { margin-block: auto; }
+.gw-poster-behind .gw-poster-aside { position: absolute; z-index: 2; bottom: var(--gw-e); left: var(--gw-e); max-width: min(20rem, 26cqw); }
+.gw-poster-behind.gw-poster-free-right .gw-poster-aside { left: auto; right: var(--gw-e); }
+
+/* On an upright screen the thing is wide against the word: it reaches less far up, so the word stays readable. */
+@media (orientation: portrait) {
+  .gw-poster-behind .gw-poster-object { --gw-wide: 76cqw; --gw-over: calc(var(--gw-overlap, 0.25) * 0.75); }
+}
+
+/* ----- claim: large plain words, and one near picture at the screen's right edge ----- */
+.gw-poster-claim .gw-poster-stage {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: 1fr auto auto;
+  column-gap: var(--gw-e); padding-right: 0; padding-bottom: 0;
+  --gw-max: var(--gw-display-max, 12.5cqw); --gw-room: calc(70cqw - 3 * var(--gw-e)); --gw-tall: 56vh;
+}
+@supports (height: 100svh) { .gw-poster-claim .gw-poster-stage { --gw-tall: 56svh; } }
+.gw-poster-claim .gw-poster-title { grid-column: 1; grid-row: 2; align-self: end; position: relative; z-index: 1; padding-bottom: 0.14em; }
+.gw-poster-claim .gw-poster-aside {
+  grid-column: 1; grid-row: 3; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 1.25rem 2.5rem;
+  max-width: 100%; margin: clamp(1rem, 2.5cqw, 2.5rem) 0 clamp(var(--gw-e), 3cqw, 3rem);
+}
+.gw-poster-claim .gw-poster-text { max-width: 22rem; }
+.gw-poster-claim .gw-poster-media {
+  position: relative; inset: auto; grid-column: 2; grid-row: 1 / -1; align-self: start;
+  width: 30cqw; height: 74vh; border-radius: var(--gw-corner, 0) 0 0 var(--gw-corner, 0); overflow: hidden;
+}
+@supports (height: 100svh) { .gw-poster-claim .gw-poster-media { height: 74svh; } }
+.gw-poster-claim.gw-poster-bare .gw-poster-stage { padding-right: var(--gw-e); --gw-room: calc(100cqw - 2 * var(--gw-e)); --gw-max: var(--gw-display-max, 15cqw); --gw-tall: 64vh; grid-template-columns: minmax(0, 1fr); }
+@supports (height: 100svh) { .gw-poster-claim.gw-poster-bare .gw-poster-stage { --gw-tall: 64svh; } }
+
+/* ----- the phone, composed on its own ----- */
+@container (max-width: 37.5rem) {
+  .gw-poster-stage { --gw-n: var(--gw-letters-phone, 8); --gw-rows: var(--gw-count-phone, 1); --gw-max: var(--gw-display-max, 16cqw); }
+  .gw-poster-two .gw-poster-wide {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+  }
+  .gw-poster-two .gw-poster-phone { display: block; }
+  .gw-poster-media img { object-position: var(--gw-focus-phone, 50% 50%); }
+  .gw-poster-low .gw-poster-shade {
+    background: linear-gradient(180deg,
+      color-mix(in srgb, var(--gw-c) var(--gw-top), transparent) 0%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.88), transparent) 5%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.6), transparent) 10%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.26), transparent) 16%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.05), transparent) 22%,
+      color-mix(in srgb, var(--gw-c) var(--gw-floor), transparent) 25%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.08), transparent) 31%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.3), transparent) 38%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.6), transparent) 45%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.85), transparent) 52%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.96), transparent) 57%,
+      color-mix(in srgb, var(--gw-c) var(--gw-deep), transparent) 62%,
+      color-mix(in srgb, var(--gw-c) var(--gw-deep), transparent) 100%);
+  }
+
+  .gw-poster-step .gw-poster-stage { --gw-room: calc((100cqw - 2 * var(--gw-e)) * 0.9); }
+  .gw-poster-corners .gw-poster-stage { --gw-room: calc((100cqw - 2 * var(--gw-e)) * 0.94); --gw-max: var(--gw-display-max, 21cqw); }
+  .gw-poster-corners .gw-poster-two .gw-poster-phone, .gw-poster-corners.gw-poster-two .gw-poster-phone { flex: 1 0 auto; display: flex; flex-direction: column; }
+  .gw-poster-corners .gw-poster-aside { position: relative; left: auto; bottom: auto; max-width: min(100%, 19rem); margin-top: 1.5rem; }
+  .gw-poster-split.gw-poster-free-right .gw-poster-aside { align-self: flex-start; }
+
+  /* The one line may take two or three here: only its longest word has to fit. */
+  .gw-poster-low .gw-poster-stage { flex-direction: column; flex-wrap: nowrap; align-items: flex-start; --gw-size: min(var(--gw-display-max, 9cqw), calc(var(--gw-room) / (var(--gw-letters-word, 8) * var(--gw-em)))); }
+  .gw-poster-low .gw-poster-title { text-wrap: balance; }
+  .gw-poster-low.gw-poster-corner-right .gw-poster-stage { flex-direction: column; align-items: flex-end; }
+  .gw-poster-low .gw-poster-title { margin-inline: 0; }
+  .gw-poster-low.gw-poster-corner-right .gw-poster-aside { margin-inline: 0; }
+
+  .gw-poster-behind .gw-poster-stage { --gw-max: var(--gw-display-max, 37cqw); --gw-tall: 40vh; --gw-oh: calc(var(--gw-object-h, 56) * 0.82vh); }
+  @supports (height: 100svh) { .gw-poster-behind .gw-poster-stage { --gw-tall: 40svh; --gw-oh: calc(var(--gw-object-h, 56) * 0.82svh); } }
+  .gw-poster-behind .gw-poster-object { margin-bottom: 0; }
+  .gw-poster-behind .gw-poster-aside {
+    position: relative; left: auto; right: auto; bottom: auto; max-width: 100%; margin: auto 0 0; padding: 1.25rem 0 var(--gw-e);
+    flex-direction: row; flex-wrap: wrap; justify-content: space-between; align-items: center; width: 100%; gap: 1rem;
+  }
+  .gw-poster-behind .gw-poster-text { max-width: 100%; }
+
+  .gw-poster-claim .gw-poster-stage, .gw-poster-claim.gw-poster-bare .gw-poster-stage {
+    display: flex; --gw-room: calc(100cqw - 2 * var(--gw-e)); --gw-max: var(--gw-display-max, 17cqw); padding-right: var(--gw-e);
+  }
+  .gw-poster-claim .gw-poster-title { align-self: stretch; margin-top: clamp(1rem, 6vh, 4rem); }
+  .gw-poster-claim .gw-poster-aside { align-self: flex-start; margin: 1.25rem 0 1.75rem; }
+  .gw-poster-claim .gw-poster-media { align-self: flex-end; margin: auto calc(-1 * var(--gw-e)) 0 0; width: 78cqw; height: auto; flex: 1 0 38vh; }
+  .gw-poster-claim .gw-poster-media picture, .gw-poster-claim .gw-poster-media > img { position: absolute; inset: 0; }
+  .gw-poster-claim.gw-poster-bare .gw-poster-title { margin-block: auto 0; }
+  .gw-poster-claim.gw-poster-bare .gw-poster-aside { margin-bottom: var(--gw-e); }
+}
+
+/* ----- movement: driven by the scroll where the browser can; the words are there from the first paint ----- */
+@supports (animation-timeline: view()) {
+  @media screen and (prefers-reduced-motion: no-preference) {
+    .gw-poster { view-timeline: --gw-poster block; }
+    .gw-poster-split .gw-poster-media { animation: gw-poster-sink linear both; animation-timeline: --gw-poster; animation-range: exit 0% exit 100%; }
+    .gw-poster-low .gw-poster-media { animation: gw-poster-slide linear both; animation-timeline: --gw-poster; animation-range: exit 0% exit 100%; }
+    .gw-poster-claim .gw-poster-media img { animation: gw-poster-near linear both; animation-timeline: --gw-poster; animation-range: exit 0% exit 100%; }
+    .gw-poster-object { animation: gw-poster-lift linear both; animation-timeline: --gw-poster; animation-range: exit 0% exit 100%; }
+    .gw-poster-behind .gw-poster-title { animation: gw-poster-word linear both; animation-timeline: --gw-poster; animation-range: exit 0% exit 100%; }
+  }
+}
+@media screen and (prefers-reduced-motion: no-preference) {
+  .gw-poster-object img { animation: gw-poster-arrive 1.2s cubic-bezier(0.22, 1, 0.36, 1) both; }
+}
+@keyframes gw-poster-sink { to { transform: translateY(26%); opacity: 0.3; } }
+@keyframes gw-poster-slide { to { transform: translateY(8%); } }
+@keyframes gw-poster-near { from { transform: scale(1.06); } to { transform: scale(1.06) translateY(2.8%); } }
+@keyframes gw-poster-lift { to { transform: translateY(-12%); } }
+@keyframes gw-poster-word { to { transform: translateY(-5%); } }
+@keyframes gw-poster-arrive { from { transform: translateY(40px) rotate(-6deg); } }
+
+@media print {
+  .gw-poster { min-height: 0; background: none; color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-poster-shade { display: none; }
+  .gw-poster.gw-poster * { color: var(--site-block-print-fg, #1a1a1a); animation: none; }
+  .gw-poster .gw-poster-media { position: relative; height: 9cm; }
+  .gw-poster .gw-poster-object { height: 9cm; margin-top: 0; }
+  .gw-poster .gw-poster-cta { background: none; border: 1px solid; }
+  .gw-poster .gw-poster-stage { padding-top: 1rem; --gw-size: min(4.5rem, calc(var(--gw-room) * 0.98 / (var(--gw-n) * var(--gw-em)))); }
+  .gw-poster .gw-poster-aside { position: static; }
+}
+@media (forced-colors: active) {
+  .gw-poster { background: Canvas; }
+  .gw-poster.gw-poster * { color: CanvasText; }
+  .gw-poster-shade { display: none; }
+  /* The browser puts a plate of its own behind each line: tight lines would cover one another. */
+  .gw-poster .gw-poster-title { line-height: 1.25; }
+  /* The words keep a solid ground of their own over the picture. */
+  .gw-poster-on-picture .gw-poster-words, .gw-poster-on-picture .gw-poster-aside { background: Canvas; }
+  .gw-poster.gw-poster a { color: LinkText; }
+  .gw-poster.gw-poster .gw-poster-cta { background: ButtonFace; color: ButtonText; border: 2px solid ButtonText; }
+}

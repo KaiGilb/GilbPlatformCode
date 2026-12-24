@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { afterAll, describe, expect, it } from 'vitest'
+import { locales } from '../site.config'
 import { buildSite, checkDate, inLanguage, slugify, tagSlugs } from '../scripts/lib/model.mjs'
 import { frontmatter, readWords } from '../scripts/lib/load.mjs'
 import { feedXml } from '../scripts/lib/feed.mjs'
@@ -69,11 +70,14 @@ describe('languages', () => {
     for (const same of ['/nb/contact/', '/file.pdf', 'https://a.test/', '#x']) expect(inLanguage(same, 'nb', 'en')).toBe(same)
     expect(inLanguage('/contact/', 'en', 'en')).toBe('/contact/')
   })
-  // This one reads your own words/ folder.
+  // This one reads your own words/ folder: the languages site.config.ts lists.
   it('your words files all have the same keys: add each missing key to the file that lacks it', () => {
     const keys = (value: any, path = ''): string[] => (value && typeof value === 'object' && !Array.isArray(value) ? Object.entries(value).flatMap(([k, v]) => keys(v, `${path}.${k}`)) : [path])
     const own = readWords(SITE)
-    for (const [lang, file] of Object.entries(own)) expect(keys(file).sort(), `words/${lang}.json`).toEqual(keys(own.en).sort())
+    // What a site may set or leave out in any language.
+    const optional = ['.menuCta.label', '.menuCta.to', '.menuCta.href', '.footer.tagline', '.footer.links', '.footer.legal']
+    const needed = (lang: string) => keys(own[lang]).filter((key) => !optional.includes(key)).sort()
+    for (const lang of locales) expect(needed(lang), `words/${lang}.json`).toEqual(needed(locales[0]!))
   })
 })
 

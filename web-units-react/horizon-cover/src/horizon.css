@@ -1,0 +1,208 @@
+/* Theme: the --site-block-* variables with neutral fallbacks. The part's own: --gw-horizon-sky-top, -sky-mid,
+   -sky-low, -glow (the colour on the horizon), -ink (text on the sky), -land-1 to -land-4 (back to front),
+   -height (the scene's least height). */
+.gw-horizon, .gw-horizon * { box-sizing: border-box; }
+.gw-horizon {
+  --gw-horizon-a: var(--site-block-accent, #2563eb);
+  --gw-horizon-screen: min(100vh, 62rem);
+  position: relative; isolation: isolate; overflow: hidden; overflow: clip;
+  display: flex; flex-direction: column;
+  min-height: var(--gw-horizon-height, 100vh);
+  color: var(--gw-horizon-ink, var(--gw-horizon-i));
+}
+@supports (height: 100svh) {
+  .gw-horizon { --gw-horizon-screen: min(100svh, 62rem); min-height: var(--gw-horizon-height, 100svh); }
+}
+
+/* ----- the skies: the site's accent mixed into fixed skies, so the words stay readable with any accent ----- */
+.gw-horizon-dusk {
+  --gw-horizon-i: #ffffff;
+  --gw-horizon-t: var(--gw-horizon-sky-top, color-mix(in srgb, var(--gw-horizon-a) 6%, #090d20));
+  --gw-horizon-m: var(--gw-horizon-sky-mid, color-mix(in srgb, var(--gw-horizon-a) 12%, #222a57));
+  --gw-horizon-l: var(--gw-horizon-sky-low, color-mix(in srgb, var(--gw-horizon-a) 16%, #7d5276));
+  --gw-horizon-g: var(--gw-horizon-glow, #f6ab62);
+  --gw-horizon-1: var(--gw-horizon-land-1, color-mix(in srgb, var(--gw-horizon-a) 18%, #644871));
+  --gw-horizon-2: var(--gw-horizon-land-2, color-mix(in srgb, var(--gw-horizon-a) 12%, #372f59));
+  --gw-horizon-3: var(--gw-horizon-land-3, color-mix(in srgb, var(--gw-horizon-a) 9%, #171a36));
+}
+.gw-horizon-dawn {
+  --gw-horizon-i: #171a26;
+  --gw-horizon-t: var(--gw-horizon-sky-top, color-mix(in srgb, var(--gw-horizon-a) 14%, #d3e0f6));
+  --gw-horizon-m: var(--gw-horizon-sky-mid, color-mix(in srgb, var(--gw-horizon-a) 6%, #f0e4ee));
+  --gw-horizon-l: var(--gw-horizon-sky-low, #fbd5c4);
+  --gw-horizon-g: var(--gw-horizon-glow, #ffc182);
+  --gw-horizon-1: var(--gw-horizon-land-1, color-mix(in srgb, var(--gw-horizon-a) 16%, #d3a9b6));
+  --gw-horizon-2: var(--gw-horizon-land-2, color-mix(in srgb, var(--gw-horizon-a) 30%, #9d86a6));
+  --gw-horizon-3: var(--gw-horizon-land-3, color-mix(in srgb, var(--gw-horizon-a) 38%, #554f72));
+}
+.gw-horizon-day {
+  --gw-horizon-i: #0f1724;
+  --gw-horizon-t: var(--gw-horizon-sky-top, color-mix(in srgb, var(--gw-horizon-a) 6%, #9fd0f6));
+  --gw-horizon-m: var(--gw-horizon-sky-mid, color-mix(in srgb, var(--gw-horizon-a) 3%, #cfeafc));
+  --gw-horizon-l: var(--gw-horizon-sky-low, #f3f9f8);
+  --gw-horizon-g: var(--gw-horizon-glow, #fff6d8);
+  --gw-horizon-1: var(--gw-horizon-land-1, color-mix(in srgb, var(--gw-horizon-a) 8%, #a9cdda));
+  --gw-horizon-2: var(--gw-horizon-land-2, color-mix(in srgb, var(--gw-horizon-a) 12%, #74b09c));
+  --gw-horizon-3: var(--gw-horizon-land-3, color-mix(in srgb, var(--gw-horizon-a) 12%, #3a7a62));
+}
+.gw-horizon-night {
+  --gw-horizon-i: #f3f5fc;
+  --gw-horizon-t: var(--gw-horizon-sky-top, color-mix(in srgb, var(--gw-horizon-a) 3%, #040714));
+  --gw-horizon-m: var(--gw-horizon-sky-mid, color-mix(in srgb, var(--gw-horizon-a) 6%, #0c1536));
+  --gw-horizon-l: var(--gw-horizon-sky-low, color-mix(in srgb, var(--gw-horizon-a) 10%, #22336c));
+  --gw-horizon-g: var(--gw-horizon-glow, #5a6fb4);
+  --gw-horizon-1: var(--gw-horizon-land-1, color-mix(in srgb, var(--gw-horizon-a) 8%, #2a3970));
+  --gw-horizon-2: var(--gw-horizon-land-2, color-mix(in srgb, var(--gw-horizon-a) 6%, #18224a));
+  --gw-horizon-3: var(--gw-horizon-land-3, color-mix(in srgb, var(--gw-horizon-a) 5%, #0c1128));
+}
+
+.gw-horizon-sky {
+  position: absolute; inset: 0; z-index: -3;
+  background: linear-gradient(180deg, var(--gw-horizon-t) 0%, var(--gw-horizon-m) 38%, var(--gw-horizon-l) 62%,
+    color-mix(in srgb, var(--gw-horizon-g) 72%, var(--gw-horizon-l)) 76%, var(--gw-horizon-l) 100%);
+}
+.gw-horizon-night .gw-horizon-sky {
+  background: linear-gradient(180deg, var(--gw-horizon-t) 0%, var(--gw-horizon-m) 46%, var(--gw-horizon-l) 82%, var(--gw-horizon-l) 100%);
+}
+.gw-horizon-glow {
+  position: absolute; inset: 0;
+  background: radial-gradient(58% 24% at 50% 70%, color-mix(in srgb, var(--gw-horizon-g) 75%, transparent), transparent 100%);
+}
+.gw-horizon-night .gw-horizon-glow { opacity: 0.45; }
+.gw-horizon-stars { position: absolute; inset: 0; width: 100%; height: 76%; fill: var(--gw-horizon-ink, var(--gw-horizon-i)); }
+/* No star behind a word: they show above the headline and, on a wide screen, beside the words. */
+.gw-horizon-stars {
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(50% - 32rem), transparent calc(50% - 28rem), transparent calc(50% + 28rem), #000 calc(50% + 32rem)),
+    linear-gradient(180deg, #000 3.25rem, transparent 4.25rem);
+  mask-image: linear-gradient(90deg, #000 calc(50% - 32rem), transparent calc(50% - 28rem), transparent calc(50% + 28rem), #000 calc(50% + 32rem)),
+    linear-gradient(180deg, #000 3.25rem, transparent 4.25rem);
+}
+.gw-horizon-align-start .gw-horizon-stars {
+  -webkit-mask-image: linear-gradient(90deg, transparent 68rem, #000 74rem), linear-gradient(180deg, #000 3.25rem, transparent 4.25rem);
+  mask-image: linear-gradient(90deg, transparent 68rem, #000 74rem), linear-gradient(180deg, #000 3.25rem, transparent 4.25rem);
+}
+
+/* ----- the land ----- */
+.gw-horizon-land { position: absolute; inset: 0; z-index: -2; pointer-events: none; }
+.gw-horizon-layer { position: absolute; left: 0; bottom: 0; width: 100%; }
+.gw-horizon-hill { height: calc(var(--gw-horizon-h) * var(--gw-horizon-screen)); }
+.gw-horizon-hill > svg { display: block; width: 100%; height: 100%; }
+/* A tall, narrow screen has more sky to fill: the back ranges rise higher. */
+@media (max-aspect-ratio: 4 / 5) {
+  .gw-horizon-hill-1, .gw-horizon-hill-2 { height: calc(var(--gw-horizon-h) * var(--gw-horizon-screen) * 1.1); }
+}
+/* A picture is as wide as the scene and keeps its own shape, so its outline is never cut at the top. Where that
+   would be lower than its share of the screen (a phone), it grows to the share and is cut at both sides. */
+.gw-horizon-layer > picture { display: block; }
+.gw-horizon-layer img {
+  display: block; width: 100%; height: auto; max-width: none;
+  min-height: calc(var(--gw-horizon-h) * var(--gw-horizon-screen)); object-fit: cover; object-position: center bottom;
+}
+/* On a narrow screen the hills keep their shape: a wider drawing, cut at both sides. */
+.gw-horizon-hill { width: max(100%, 58rem); left: min(0px, (100% - 58rem) * 0.2); }
+.gw-horizon-hill-1 { --gw-horizon-c: var(--gw-horizon-1); }
+.gw-horizon-hill-2 { --gw-horizon-c: var(--gw-horizon-2); }
+.gw-horizon-hill-3 { --gw-horizon-c: var(--gw-horizon-3); }
+/* The front hill is the page's own ground, so the next section grows out of the scene. */
+.gw-horizon-hill-4 { --gw-horizon-c: var(--gw-horizon-land-4, var(--site-block-bg, #ffffff)); }
+.gw-horizon-stop-top { stop-color: var(--gw-horizon-c); }
+.gw-horizon-stop-foot { stop-color: color-mix(in srgb, var(--gw-horizon-c) 74%, var(--gw-horizon-3)); }
+.gw-horizon-hill-3 .gw-horizon-stop-foot { stop-color: color-mix(in srgb, var(--gw-horizon-c) 82%, #000000); }
+.gw-horizon-hill-4 .gw-horizon-stop-foot { stop-color: var(--gw-horizon-c); }
+/* A thin line of the horizon's light along each crest. */
+.gw-horizon-rim { fill: none; stroke: color-mix(in srgb, var(--gw-horizon-g) 55%, var(--gw-horizon-c)); stroke-width: 1.25; opacity: 0.75; }
+.gw-horizon-hill-4 .gw-horizon-rim { opacity: 0.45; }
+/* Behind the words, when the land is the owner's pictures, the sky keeps its own colour. */
+.gw-horizon-shade {
+  position: absolute; inset: 0 0 auto; height: 70%; z-index: -1; pointer-events: none;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--gw-horizon-t) 72%, transparent) 30%,
+    color-mix(in srgb, var(--gw-horizon-m) 55%, transparent) 70%, transparent);
+}
+
+/* ----- the words and the action ----- */
+.gw-horizon-inner {
+  flex: 1 0 auto; display: flex; flex-direction: column; align-items: center;
+  width: 100%; max-width: calc(76rem + (var(--gw-edge, -1px) + 1px) * 100000); margin: 0 auto;
+  padding: clamp(4.5rem, 13vh, 9rem) var(--gw-edge, 1.25rem) clamp(2rem, 7vh, 5rem);
+  text-align: center;
+}
+.gw-horizon-copy { display: flex; flex-direction: column; align-items: center; width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.gw-horizon-eyebrow {
+  margin: 0 0 1.25rem; font-size: clamp(0.875rem, 0.8rem + 0.25vw, 1.125rem); line-height: 1.4; font-weight: 600; letter-spacing: 0.16em; text-transform: uppercase;
+}
+.gw-horizon-title {
+  margin: 0; max-width: 100%; font-size: clamp(2.5rem, 1rem + 6.2vw, 5.75rem); line-height: 1.02; letter-spacing: -0.035em;
+  font-weight: var(--site-block-heading-weight, 700); text-wrap: balance; hyphens: auto;
+}
+:where(.gw-horizon-title) { font-family: var(--site-block-heading-font, inherit); }
+.gw-horizon-first, .gw-horizon-second { display: block; }
+.gw-horizon-second { color: color-mix(in srgb, var(--gw-horizon-ink, var(--gw-horizon-i)) 66%, transparent); }
+.gw-horizon-subtitle {
+  margin: 1.5rem 0 0; max-width: 35rem; font-size: clamp(1.0625rem, 1rem + 0.4vw, 1.3125rem); line-height: 1.55; text-wrap: pretty;
+}
+/* The action sits down on the horizon. */
+.gw-horizon-action { margin-top: auto; max-width: 100%; }
+.gw-horizon-copy + .gw-horizon-action { padding-top: 2.5rem; }
+.gw-horizon-panel {
+  width: 100%; max-width: 34rem; position: relative; text-align: start;
+  color: var(--site-block-fg, #1a1a1a);
+}
+.gw-horizon-panel::before {
+  content: ""; position: absolute; z-index: -1; inset: 2.5rem 0 0; border-radius: var(--site-block-radius-lg, 1.25rem);
+  background: color-mix(in srgb, var(--site-block-bg, #ffffff) 92%, transparent);
+  border: 1px solid color-mix(in srgb, var(--site-block-fg, #1a1a1a) 12%, transparent);
+  box-shadow: 0 30px 60px -24px rgb(0 0 0 / 0.5);
+  -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px);
+}
+.gw-horizon-copy + .gw-horizon-panel::before { inset-block-start: 2.5rem; }
+.gw-horizon-panel:first-child::before { inset-block-start: 0; }
+.gw-horizon-copy + .gw-horizon-panel { padding: calc(2.5rem + 1.5rem) 1.5rem 1.5rem; }
+.gw-horizon-cta {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 3.25rem; padding: 0.875rem 2rem;
+  border-radius: var(--site-block-radius, 999px); background: var(--site-block-accent, #2563eb);
+  color: var(--site-block-on-accent, #ffffff); font-size: 1.0625rem; font-weight: 600; text-decoration: none;
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.28), 0 18px 40px -14px rgb(0 0 0 / 0.65);
+}
+.gw-horizon-cta:hover { text-decoration: underline; text-underline-offset: 0.25em; }
+.gw-horizon-cta:focus-visible {
+  outline: 3px solid var(--site-block-focus, var(--site-block-fg, #1a1a1a)); outline-offset: 3px;
+}
+
+.gw-horizon-align-start .gw-horizon-inner { align-items: flex-start; text-align: start; }
+.gw-horizon-align-start .gw-horizon-copy { align-items: flex-start; }
+.gw-horizon-align-start .gw-horizon-title { max-width: 62rem; }
+
+/* ----- the closing scene: words and action together, the hills under them ----- */
+.gw-horizon-closing .gw-horizon-inner { justify-content: flex-start; padding-bottom: calc(0.3 * var(--gw-horizon-screen)); }
+.gw-horizon-closing .gw-horizon-action { margin-top: 0; }
+.gw-horizon-closing { min-height: var(--gw-horizon-height, 80vh); }
+@supports (height: 100svh) { .gw-horizon-closing { min-height: var(--gw-horizon-height, 88svh); } }
+.gw-horizon-closing .gw-horizon-title { font-size: clamp(2.5rem, 1rem + 5.6vw, 5rem); }
+
+/* ----- movement: only where the browser can drive it from the scroll, and the visitor allows it ----- */
+@supports (animation-timeline: view()) {
+  @media screen and (prefers-reduced-motion: no-preference) {
+    .gw-horizon { view-timeline: --gw-horizon block; }
+    .gw-horizon-layer {
+      animation: gw-horizon-sink linear both; animation-timeline: --gw-horizon; animation-range: exit 0% exit 100%;
+    }
+    .gw-horizon-closing .gw-horizon-layer { animation-name: gw-horizon-rise; animation-range: entry 0% entry 100%; }
+  }
+}
+@keyframes gw-horizon-sink { to { translate: 0 calc(var(--gw-horizon-rate) * var(--gw-horizon-screen)); } }
+@keyframes gw-horizon-rise { from { translate: 0 calc(var(--gw-horizon-rate) * var(--gw-horizon-screen) * 0.6); } }
+
+@media print {
+  .gw-horizon { display: block; min-height: 0; color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-horizon-sky, .gw-horizon-land, .gw-horizon-shade, .gw-horizon-panel::before { display: none; }
+  .gw-horizon.gw-horizon * { color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-horizon .gw-horizon-cta { background: none; border: 1px solid; box-shadow: none; }
+  .gw-horizon .gw-horizon-inner { padding-block: 2rem; }
+}
+@media (forced-colors: active) {
+  .gw-horizon-sky, .gw-horizon-land, .gw-horizon-shade, .gw-horizon-panel::before { display: none; }
+  .gw-horizon { background: Canvas; }
+  .gw-horizon.gw-horizon * { color: CanvasText; }
+  .gw-horizon.gw-horizon a { color: LinkText; }
+  .gw-horizon.gw-horizon .gw-horizon-cta { background: ButtonFace; color: ButtonText; border: 2px solid ButtonText; }
+}

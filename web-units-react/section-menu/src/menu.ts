@@ -70,7 +70,8 @@ export function currentSectionId(menu: WebMenu, path: string): string | undefine
   let best: { id: string; length: number } | undefined;
   for (const s of menu.sections) {
     for (const to of [s.to, ...(s.links ?? []).map((l) => l.to)]) {
-      if (!to) continue;
+      // A link to a place on a page (`/#menu`) is never "where you are".
+      if (!to || to.includes("#")) continue;
       const t = normalisePath(to);
       const hit = here === t || (t !== "/" && here.startsWith(t + "/"));
       if (hit && (!best || t.length > best.length)) best = { id: s.id, length: t.length };

@@ -6,7 +6,7 @@
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { onColor } from './tokens.mjs'
+import { colorFields, onColor } from './tokens.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(__dirname, '..')
@@ -74,11 +74,19 @@ function buildPairs(color) {
   ]
 }
 
+/** The pairs of the colour fields that name a text colour. */
+function fieldPairs(color) {
+  return colorFields(color, 'color')
+    .filter((field) => field.text)
+    .map(({ name, color: bg, text }) => ({ name: `field ${name}`, fg: text.startsWith('#') ? text : color[text] ?? onColor(color.accent), bg, kind: 'body', usage: `text on the colour field "${name}"` }))
+}
+
 /** The pairs from site.config.ts, with token names turned into this palette's colors. */
 export function extraPairs(color, extra = []) {
   return extra.map(({ name, fg, bg, large }) => {
     const hex = (value) => {
-      const found = String(value).startsWith('#') ? value : color[String(value).replace(/^brand-/, '')]
+      const token = String(value).replace(/^brand-/, '')
+      const found = String(value).startsWith('#') ? value : color[token] ?? colorFields(color, 'color').find((f) => `field-${f.name}` === token)?.color
       if (!/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(found ?? '')) {
         throw new Error(`contrastPairs "${name}": "${value}" is not a hex color or a token name.`)
       }
@@ -88,9 +96,11 @@ export function extraPairs(color, extra = []) {
   })
 }
 
+export const darkPalette = (light, dark) => ({ ...dark, fields: { ...light.fields, ...dark.fields } })
+
 /** Check one palette; returns { rows, failures }. Exported for tests. */
 export function checkPalette(color, extra = []) {
-  const pairs = [...buildPairs(color), ...extraPairs(color, extra)]
+  const pairs = [...buildPairs(color), ...fieldPairs(color), ...extraPairs(color, extra)]
   const failures = []
   const rows = []
   for (const pair of pairs) {
@@ -123,7 +133,7 @@ async function main() {
   }
 
   const schemes = [['light', color]]
-  if (tokensRaw.brand.colorDark) schemes.push(['dark', tokensRaw.brand.colorDark])
+  if (tokensRaw.brand.colorDark) schemes.push(['dark', darkPalette(color, tokensRaw.brand.colorDark)])
   const failures = []
   let total = 0
 

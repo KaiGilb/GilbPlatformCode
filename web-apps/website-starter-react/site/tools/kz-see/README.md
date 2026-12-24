@@ -38,7 +38,7 @@ For a preview that asks for HTTP Basic auth (the locked preview, any username). 
 
     node tools/kz-see/kz-see.mjs ./dist --out ./.kz-see --route / --route /about/ --lighthouse --click '#menu-toggle' --scroll 600
 
-Before the full-page shot kz-see scrolls the page top to bottom (max 60 viewport steps), waits up to 5 s for every rendered `<img>` to load (so `loading="lazy"` photos show), and restores the scroll. The fold shot is taken before that.
+The full-page shot is taken with movement reduced (`prefers-reduced-motion`), so a part that moves while it scrolls into view, or holds the screen, comes out whole; the fold shot keeps the movement. Before the full-page shot kz-see scrolls the page top to bottom (max 60 viewport steps), waits up to 5 s for every rendered `<img>` to load (so `loading="lazy"` photos show), and restores the scroll. The fold shot is taken before that.
 Rendered images still at naturalWidth 0 are counted as `brokenImages` per combo (report.json, last column of report.md); this never changes the exit code.
 
 Exit 0 = run completed (findings are reported, not thrown); exit 2 = tool error.

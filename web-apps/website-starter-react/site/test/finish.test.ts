@@ -42,6 +42,12 @@ describe('finishing step', () => {
     const css3 = face('Body', '700', '/b7.woff2') + face('Body', '400', '/b4.woff2') + face('Body', '400', '/bi.woff2', ';font-style:italic') + face('Head', '600 900', '/h.woff2') + face('Other', '400', '/o.woff2')
     expect(fontPreloads(css3, [{ family: 'Body', weight: 400 }, { family: 'Head', weight: 800 }])).toEqual(['/b4.woff2', '/h.woff2'])
   })
+  it('preloads an italic face only for a family with no upright one', () => {
+    const face = (style: string, url: string) => `@font-face{font-family:Head;font-style:${style};src:url(${url})}`
+    const want = [{ family: 'Head', weight: 400 }]
+    expect(fontPreloads(face('italic', '/i.woff2'), want)).toEqual(['/i.woff2'])
+    expect(fontPreloads(face('italic', '/i.woff2') + face('normal', '/u.woff2'), want)).toEqual(['/u.woff2'])
+  })
 
   const folders: string[] = []
   afterAll(() => folders.forEach((f) => rmSync(f, { recursive: true, force: true })))

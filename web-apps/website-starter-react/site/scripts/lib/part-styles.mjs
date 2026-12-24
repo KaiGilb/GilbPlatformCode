@@ -10,6 +10,10 @@ const PART = /[\\/]node_modules[\\/]@kaigilb[\\/][^?]*\.css$/
 const OWN = /[\\/]app[\\/]styles[\\/]blocks[\\/][^?]*\.css$/
 export const isBlockSheet = (id) => PART.test(id) || OWN.test(id)
 
+// The browsers the minifier writes for. Without them it folds animation-timeline into the animation
+// shorthand, which no browser reads there, and the movement on scroll is lost.
+const TARGETS = { chrome: 111 << 16, safari: (16 << 16) | (4 << 8), firefox: 128 << 16 }
+
 /** For the page build: the sheets are left out of it (they are added page by page). Dev keeps them. */
 export function blockStylesPlugin() {
   return {
@@ -58,7 +62,7 @@ function sheetsIn(dir, part) {
     .map((file) => {
       const path = join(dir, file)
       const source = readFileSync(path)
-      const css = transform({ filename: file, code: source, minify: true }).code.toString()
+      const css = transform({ filename: file, code: source, minify: true, targets: TARGETS }).code.toString()
       return { id: path, name: part ?? file.slice(0, -4), css, classes: classesOf(source.toString()) }
     })
 }

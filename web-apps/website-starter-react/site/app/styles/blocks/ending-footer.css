@@ -1,0 +1,4 @@
+/* The links under the name, in NameEndingFooter. */
+.ending-links { display: flex; flex-wrap: wrap; align-items: center; gap: 0 2rem; }
+.ending-links ul { display: flex; flex-wrap: wrap; gap: 0 1.25rem; margin: 0; padding: 0; list-style: none; }
+.ending-links a { display: inline-flex; align-items: center; min-height: 2.75rem; min-width: 2.75rem; }

@@ -39,6 +39,9 @@
   .skip-link {
     position: absolute;
     left: -100vw;
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
   }
   .skip-link:focus {
     left: 1rem;
@@ -146,6 +149,11 @@
     font-weight: 600;
   }
 
+  /* The picture's own colour while it loads. No weight: a plain `background` rule of yours wins. */
+  :where(img[style*='--picture-ground']) {
+    background-color: var(--picture-ground);
+  }
+
   /* A picture cut to a shape (ratio, focus, phone props of <Picture>). */
   .pic-crop {
     width: 100%;
@@ -164,8 +172,10 @@
 
 /* The header: it stays at the top, at one height, which the menu's panel opens below. The menu part's
    own rules stand outside any layer, so these do too. Its controls keep their size whatever the text's. */
-.site-header { position: sticky; top: 0; z-index: 40; background: var(--brand-bg); border-bottom: 1px solid color-mix(in srgb, var(--brand-muted) 20%, transparent); font-size: 1rem; --section-menu-top: 4.25rem; }
+.site-header { position: sticky; top: 0; z-index: 40; background: var(--header-ground, var(--brand-bg)); color: var(--header-ink, var(--brand-fg)); border-bottom: 1px solid color-mix(in srgb, var(--brand-muted) 20%, transparent); font-size: 1rem; --section-menu-top: 4.25rem; }
 .site-header-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; height: calc(4.25rem - 1px); }
+/* The page's edge, --gw-edge, is the header's too. Setting it also lifts the column's width. Not set: as ever. */
+.site-header-row { max-width: calc(72rem + (var(--gw-edge, -1px) + 1px) * 100000); padding-inline: var(--gw-edge, 1rem); }
 .site-name { display: flex; min-width: 0; min-height: 2.75rem; align-items: center; gap: 0.5rem; font-weight: 600; line-height: 1.2; }
 .site-name img { flex: none; }
 .site-name span { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
@@ -173,6 +183,8 @@
 /* The site's main action (menuCta), beside the menu button where there is room. */
 .site-cta { display: none; }
 @media (min-width: 840px) { .site-cta { display: inline-flex; min-height: 2.75rem; align-items: center; padding-block: 0; white-space: nowrap; } }
+/* Sticking lines inside the page stop below the header. */
+.content .gw-bands { --gw-bands-top: 4.25rem; }
 /* The button names the section you are in: two lines before it is cut. */
 .site-header .gw-menu-trigger-label { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-width: 11rem; white-space: normal; text-align: left; line-height: 1.2; }
 @media (max-width: 420px) {
@@ -181,7 +193,7 @@
   .site-header .gw-menu-trigger-label { max-width: 9.5rem; }
   .site-name { font-size: 0.875rem; }
   .site-name span { -webkit-line-clamp: 3; }
-  .site-header-row { gap: 0.5rem; padding-inline: 0.75rem; }
+  .site-header-row { gap: 0.5rem; padding-inline: var(--gw-edge, 0.75rem); }
 }
 /* The panel is as large as what it holds. The sections stand under the button; the pages of the section
    under the pointer open beside them, and a section with no pages opens nothing. */
@@ -191,7 +203,7 @@
 .site-header .gw-menu:not([data-enhanced]) .gw-menu-col:not(.gw-menu-sections, .gw-menu-places):not(:has(.gw-menu-options)) { display: none; }
 .site-header .gw-menu-single .gw-menu-foot-hint { display: none; }
 @media (min-width: 600px) {
-  .site-header .gw-menu-panel { left: auto; right: max(1.5rem, 50vw - 35rem); width: max-content; max-width: calc(100vw - 3rem); }
+  .site-header .gw-menu-panel { left: auto; right: var(--gw-edge, max(1.5rem, 50vw - 35rem)); width: max-content; max-width: calc(100vw - 3rem); }
   .site-header .gw-menu-body { display: flex; align-items: stretch; gap: 1.5rem; padding-inline: 1.5rem; }
   .site-header .gw-menu-sections { order: 3; flex: 0 0 19rem; border: 0; padding: 0; }
   .site-header .gw-menu-col:not(.gw-menu-sections) { flex: 0 1 19rem; }

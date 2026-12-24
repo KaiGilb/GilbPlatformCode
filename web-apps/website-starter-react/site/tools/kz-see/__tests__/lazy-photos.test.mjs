@@ -100,3 +100,14 @@ test('fold shot of a page scrolled with --scroll is the scrolled view, and the s
   const full = readPng(await readFile(join(r.out, 'root', '400x600-light-full.png')))
   assert.ok(near(full.px(10, 5), [0, 0, 255]), 'full page starts at the top')
 })
+
+test('the full-page shot is taken with movement reduced; the fold shot keeps the movement', async () => {
+  // A block that stands aside while movement is allowed, as a name that rises into view does.
+  const page = '<!doctype html><style>body{margin:0}div{width:100px;height:100px;background:#f00}@media (prefers-reduced-motion:no-preference){div{margin-left:200px}}</style><div></div>'
+  const r = run(await site(page))
+  assert.equal(r.status, 0, r.stderr)
+  const fold = readPng(await readFile(join(r.out, 'root', '400x600-light-fold.png')))
+  const full = readPng(await readFile(join(r.out, 'root', '400x600-light-full.png')))
+  assert.ok(near(fold.px(250, 50), [255, 0, 0]), 'fold keeps the movement, got ' + fold.px(250, 50))
+  assert.ok(near(full.px(50, 50), [255, 0, 0]), 'full page is at rest, got ' + full.px(50, 50))
+})

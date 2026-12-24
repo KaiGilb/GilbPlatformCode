@@ -14,14 +14,60 @@ function palette(colors, label) {
   }
   const accentFg = colors.accentFg ?? onColor(colors.accent)
   if (!HEX.test(accentFg)) throw new Error(`design-tokens.json: ${label}.accentFg must be a hex color.`)
-  return [...KEYS.map((key) => `  --brand-${key}: ${colors[key]};`), `  --brand-accentFg: ${accentFg};`].join('\n')
+  return [...KEYS.map((key) => `  --brand-${key}: ${colors[key]};`), `  --brand-accentFg: ${accentFg};`, ...fields(colors, label)].join('\n')
 }
+
+/**
+ * The colour fields of one palette, such as the ground of a photo: name -> "#hex", or { color, text }.
+ * text is a hex value or a colour's token name. Each is checked here.
+ */
+export function colorFields(colors, label) {
+  return Object.entries(colors.fields ?? {}).map(([name, value]) => {
+    const at = `design-tokens.json: ${label}.fields.${name}`
+    if (!/^[a-z][a-z0-9-]*$/.test(name) || name.endsWith('-text')) throw new Error(`${at}: a name is small letters, digits and hyphens, and does not end in -text.`)
+    const { color, text, ...rest } = typeof value === 'string' ? { color: value } : value ?? {}
+    if (!HEX.test(color ?? '') || Object.keys(rest).length) throw new Error(`${at} must be a hex color, or { "color": "#...", "text": "#..." }.`)
+    if (text !== undefined && !HEX.test(text) && ![...KEYS, 'accentFg'].includes(text)) throw new Error(`${at}.text must be a hex color or a color's name such as fg.`)
+    return { name, color, text }
+  })
+}
+
+const fields = (colors, label) =>
+  colorFields(colors, label).flatMap(({ name, color, text }) => [
+    `  --brand-field-${name}: ${color};`,
+    ...(text ? [`  --brand-field-${name}-text: ${text.startsWith('#') ? text : `var(--brand-${text})`};`] : []),
+  ])
 
 /** Black or white, whichever reads better on the color: for a brand file that names no accentFg. */
 export function onColor(hex) {
   const full = hex.length === 4 ? [...hex.slice(1)].map((c) => c + c).join('') : hex.slice(1)
   const [r, g, b] = [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16) / 255).map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
   return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? '#000000' : '#ffffff'
+}
+
+const corner = (value) => (/^0+$/.test(value) ? '0px' : value)
+
+/** The display face's own settings, as the parts and the large headings read them. All optional. */
+function display({ display: set }) {
+  if (set === undefined) return { root: '', base: '' }
+  const number = (key, low, high) => {
+    const value = set[key]
+    if (value !== undefined && !(typeof value === 'number' && value >= low && value <= high)) throw new Error(`design-tokens.json: brand.font.display.${key} must be a number from ${low} to ${high}.`)
+    return value
+  }
+  const unknown = Object.keys(set).find((key) => !['weight', 'letterSpacing', 'lineHeight', 'capitals', 'variation', 'widthPerLetter'].includes(key))
+  if (unknown) throw new Error(`design-tokens.json: brand.font.display has no "${unknown}".`)
+  const spacing = set.letterSpacing
+  if (spacing !== undefined && !/^(-?[0-9]*\.?[0-9]+(em|px|rem)|0|normal)$/.test(spacing)) throw new Error('design-tokens.json: brand.font.display.letterSpacing must be like "-0.03em".')
+  if (set.capitals !== undefined && typeof set.capitals !== 'boolean') throw new Error('design-tokens.json: brand.font.display.capitals must be true or false.')
+  const weight = number('weight', 100, 900)
+  const leading = number('lineHeight', 0.7, 2)
+  const width = number('widthPerLetter', 0.2, 1.5)
+  const uppercase = set.capitals === undefined ? undefined : set.capitals ? 'uppercase' : 'none'
+  const lines = (pairs) => pairs.filter(([, value]) => value !== undefined).map(([name, value]) => `  ${name}: ${value};`).join('\n')
+  const root = lines([['--gw-display-weight', weight], ['--gw-display-tracking', spacing], ['--gw-display-leading', leading], ['--gw-display-case', uppercase], ['--gw-display-em', width]])
+  const headings = lines([['letter-spacing', spacing], ['text-transform', uppercase]])
+  return { root: root && `\n${root}`, base: headings && `\n@layer base {\nh1,\nh2,\nh3:not(.post h3) {\n${headings}\n}\n}\n` }
 }
 
 /** @param {any} tokens @param {{ root?: string, open?: (path: string) => any }} [options] */
@@ -31,6 +77,7 @@ export function tokensCss({ brand }, { root = process.cwd(), open } = {}) {
   }
   const { font, type, radius, shadow, motion, breakpoints } = brand
   const base = type.baseSize
+  const shown = display(font)
   const faces = fontFaces(font, { root, open })
   const sans = faces.stack(font.sans)
   const heading = faces.stack(font.heading ?? font.sans)
@@ -83,13 +130,13 @@ ${palette(brand.color, 'color')}
   --site-block-success: var(--brand-success);
   --site-block-danger: var(--brand-danger);
   --site-block-placeholder: color-mix(in srgb, var(--brand-muted) 70%, transparent);
-  --site-block-radius: ${radius.md};
-  --site-block-radius-lg: ${radius.lg};
+  --site-block-radius: ${corner(radius.md)};
+  --site-block-radius-lg: ${corner(radius.lg)};
   --site-block-motion: ${motion.base};
   --site-block-heading-font: ${heading};
-  --site-block-heading-weight: ${headingWeight(font)};
+  --site-block-heading-weight: ${headingWeight(font)};${shown.root}
 }
-${dark}`
+${dark}${shown.base}`
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

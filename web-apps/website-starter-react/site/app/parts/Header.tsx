@@ -4,10 +4,11 @@ import { LanguageSwitcher } from '@kaigilb/gilbwebsitecode-react-language-switch
 import { SectionMenu } from '@kaigilb/gilbwebsitecode-react-section-menu'
 import { useLocation } from 'react-router'
 import tokens from '../../design-tokens.json'
-import { headerCta } from '../../site.config'
+import { headerCta, menuButton } from '../../site.config'
 import { buildMenu, fill, menuPath, prefixOf } from '../../scripts/lib/model.mjs'
 import { findPage, site } from '../content'
 import { withSlash } from '../lib'
+import '../styles/blocks/header.css'
 import { mainLang, useLang, useWords, words } from '../words'
 import { A } from './A'
 
@@ -69,6 +70,7 @@ function Menu() {
   return (
     <SectionMenu
       menu={menu}
+      triggerText={menuButton}
       currentPath={menuPath(menu, withSlash(pathname), prefixOf(lang, mainLang))}
       labels={{
         ...labels,

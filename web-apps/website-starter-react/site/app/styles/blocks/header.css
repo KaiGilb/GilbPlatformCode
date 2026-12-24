@@ -1,0 +1,12 @@
+/* The header's menu button takes the header's own text and ground, so that --header-ink and --header-ground are
+   all a site sets. The open menu keeps the page's colors. A sheet of its own: after the parts', before site.css. */
+.site-header .gw-menu-trigger { color: inherit; background: var(--header-button-ground, transparent); border-color: color-mix(in srgb, currentColor 50%, var(--header-button-ground, transparent)); }
+.site-header .gw-menu-trigger:where(:hover, [aria-expanded='true']) { border-color: var(--header-ink, var(--gw-menu-accent)); }
+.site-header .gw-menu-trigger:where([aria-expanded='true']) { background: color-mix(in srgb, var(--header-ink, var(--gw-menu-accent)) 12%, var(--header-button-ground, transparent)); }
+.site-header .gw-menu-trigger:where(:focus-visible) { outline-color: var(--header-ink, var(--gw-menu-accent)); }
+.site-header .gw-menu-chevron { color: var(--header-ink, var(--gw-menu-muted)); }
+.site-header .gw-lang-button { color: var(--header-ink, var(--site-block-muted, #4b5563)); }
+:where(.site-header) .lang-switch a { color: var(--header-ink, var(--brand-primary)); }
+/* Not in the open menu or list: those have a ground of their own. */
+:where(.site-header) :focus-visible:where(:not(.gw-menu-panel *, .gw-lang-list *)) { outline-color: var(--header-ink, var(--brand-primary)); }
+.site-header .gw-lang-button:where(:focus-visible) { outline-color: var(--header-ink, var(--site-block-accent, #2563eb)); }

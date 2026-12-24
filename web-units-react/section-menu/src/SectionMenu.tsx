@@ -24,6 +24,8 @@ export interface SectionMenuProps {
   linkComponent?: ElementType;
   /** Every word the menu draws. English by default. */
   labels?: Partial<WebMenuLabels>;
+  /** What the button shows: the section you are in (default), or the word `menu` of `labels`. */
+  triggerText?: "section" | "menu";
   /** The level of the panel's headings. Default 2. */
   headingLevel?: 2 | 3 | 4 | 5;
   /** The visitor chose a link (the menu has closed). Only where React runs. */
@@ -41,6 +43,7 @@ export function SectionMenu({
   currentPath,
   linkComponent = "a",
   labels,
+  triggerText = "section",
   headingLevel = 2,
   onNavigate,
   onOpenChange,
@@ -61,6 +64,10 @@ export function SectionMenu({
   const hasSubPages = sections.some((s) => s.links?.length);
   const placed = sections.map((s) => [s, placesFor(s, menu.places)] as const).filter(([, p]) => p.length);
   const panelId = `section-menu-${useId()}`;
+  // With the word "Menu" on the button, its accessible name begins with that word.
+  const worded = triggerText === "menu";
+  const shownText = worded ? L.menu : (current?.label ?? L.menu);
+  const name = !worded ? L.trigger(shownText) : current ? `${L.menu}: ${L.trigger(current.label)}` : L.menu;
   const H = `h${headingLevel}` as "h2";
   const H2 = `h${headingLevel + 1}` as "h3";
 
@@ -132,8 +139,8 @@ export function SectionMenu({
   return (
     <nav ref={root} className="gw-menu" data-enhance="section-menu" aria-label={L.navLabel} data-testid="section-menu">
       <details className="gw-menu-details" data-testid="section-menu-details">
-        <summary className="gw-menu-trigger" aria-controls={panelId} aria-label={L.trigger(current?.label ?? L.menu)} data-testid="section-menu-trigger">
-          <span className="gw-menu-trigger-label" data-testid="section-menu-trigger-label">{current?.label ?? L.menu}</span>
+        <summary className="gw-menu-trigger" aria-controls={panelId} aria-label={name} data-testid="section-menu-trigger">
+          <span className="gw-menu-trigger-label" data-testid="section-menu-trigger-label">{shownText}</span>
           <svg className="gw-menu-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden="true">
             <path d="m6 9 6 6 6-6" />
           </svg>

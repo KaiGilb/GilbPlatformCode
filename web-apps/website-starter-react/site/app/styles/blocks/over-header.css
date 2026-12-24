@@ -1,0 +1,14 @@
+/* A PosterCover that opens a page lies under the header: together they are one screen high, and the
+   header takes the cover's text colour. An ink of its own
+   (the `ink` prop) reaches the header too. */
+body:has(.gw-poster:first-child:is(.content > *, .content > :first-child > *)) { position: relative; }
+body:has(.gw-poster:first-child:is(.content > *, .content > :first-child > *)) .site-header { position: absolute; inset: 0 0 auto; background: var(--header-ground, none); border-bottom-color: transparent; color: var(--header-ink, var(--cover-ink, var(--brand-fg))); }
+body:has(.gw-poster-on-picture:first-child:is(.content > *, .content > :first-child > *)) .site-header { color: var(--header-ink, var(--cover-ink, #ffffff)); }
+body:has(.gw-poster-ground-accent:first-child:is(.content > *, .content > :first-child > *)) .site-header { color: var(--header-ink, var(--cover-ink, var(--site-block-on-accent, #ffffff))); }
+body:has(.gw-poster-ground-ink:first-child:is(.content > *, .content > :first-child > *)) .site-header { color: var(--header-ink, var(--cover-ink, var(--brand-bg))); }
+/* The menu button stays a box of the page's colors over a cover, unless the header's two are set. */
+:where(body:has(.gw-poster:first-child:is(.content > *, .content > :first-child > *))) .site-header .gw-menu { color: var(--header-ink, var(--gw-menu-fg)); --header-button-ground: var(--header-ground, var(--gw-menu-surface)); }
+body:has(.gw-poster:first-child:is(.content > *, .content > :first-child > *)) .site-header :is(.lang-switch a, .site-name, .site-cta) { color: inherit; }
+body:has(.gw-poster:first-child:is(.content > *, .content > :first-child > *)) .site-header .site-cta { background: none; border: 1px solid currentColor; }
+body:has(.gw-poster:first-child:is(.content > *, .content > :first-child > *)) .site-header :focus-visible { outline-color: currentColor; }
+body:has(.gw-poster:first-child:is(.content > *, .content > :first-child > *)) .gw-bands { --gw-bands-top: 0px; }

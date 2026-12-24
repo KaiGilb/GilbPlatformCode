@@ -31,9 +31,9 @@ function TagRow({ lang, here }: { lang: string; here?: string }) {
   return (
     <nav aria-label={blog.tags}>
       <ul className="tag-list">
-        <li><A className="tag" href={blogHome(lang)} aria-current={here ? undefined : 'page'}>{blog.allTags}</A></li>
+        <li><A className="post-tag" href={blogHome(lang)} aria-current={here ? undefined : 'page'}>{blog.allTags}</A></li>
         {[...tags].sort((a, b) => a[1].localeCompare(b[1], lang)).map(([slug, name]) => (
-          <li key={slug}><A className="tag" href={`${blogHome(lang)}tag/${slug}/`} aria-current={slug === here ? 'page' : undefined}>{name}</A></li>
+          <li key={slug}><A className="post-tag" href={`${blogHome(lang)}tag/${slug}/`} aria-current={slug === here ? 'page' : undefined}>{name}</A></li>
         ))}
       </ul>
     </nav>
@@ -110,7 +110,7 @@ export function PostList({ page }: { page: ListPage | TagPage }) {
         </ul>
       ) : null}
       {page.kind === 'list' && page.pageCount > 1 ? (
-        <nav className="pager" aria-label={blog.pages}>
+        <nav className="blog-pager" aria-label={blog.pages}>
           {page.pageNo > 1 ? <A className="more" rel="prev" href={address(page.pageNo - 1)}>{blog.newer}</A> : <span />}
           <span className="post-meta">{page.pageNo} / {page.pageCount}</span>
           {page.pageNo < page.pageCount ? <A className="more" rel="next" href={address(page.pageNo + 1)}>{blog.older}</A> : <span />}
@@ -124,7 +124,7 @@ function Author() {
   const { name, picture, line } = settings.author
   if (!name) return null
   return (
-    <div className="author">
+    <div className="post-author">
       {picture ? <NoZoom><Picture src={picture} alt="" ratio="1/1" sizes="4rem" /></NoZoom> : null}
       <p><strong>{name}</strong>{line ? <span>{line}</span> : null}</p>
     </div>
@@ -161,7 +161,7 @@ export function PostView({ post }: { post: Post }) {
       <div className="post-end">
         {post.tags.length ? (
           <ul className="tag-list" aria-label={blog.tags}>
-            {post.tags.map((tag) => <li key={tag.slug}><A className="tag" href={`${blogHome(post.lang)}tag/${tag.slug}/`}>{tag.name}</A></li>)}
+            {post.tags.map((tag) => <li key={tag.slug}><A className="post-tag" href={`${blogHome(post.lang)}tag/${tag.slug}/`}>{tag.name}</A></li>)}
           </ul>
         ) : null}
         {settings.share ? <PageShare /> : null}

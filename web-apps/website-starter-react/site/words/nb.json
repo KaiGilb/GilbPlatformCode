@@ -128,7 +128,16 @@
   "blocks": {
     "choosePlan": "Velg et abonnement",
     "range": "fra {min} til {max}",
-    "steps": "Steg"
+    "steps": "Steg",
+    "highlights": "Høydepunkter",
+    "previous": "Forrige",
+    "next": "Neste",
+    "previousPoint": "Forrige punkt",
+    "nextPoint": "Neste punkt",
+    "inSteps": "Steg for steg",
+    "details": "Detaljer",
+    "pauseStrip": "Stopp båndet",
+    "moveStrip": "Start båndet"
   },
   "waitlist": {
     "labels": {

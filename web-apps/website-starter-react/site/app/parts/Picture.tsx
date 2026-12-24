@@ -22,6 +22,8 @@ export interface PictureProps {
   focus?: string
   /** Another picture or shape on narrow screens. */
   phone?: { src?: string; ratio?: number | string; focus?: string }
+  /** No colour behind it while it loads: for a picture shown whole, not filling its box. */
+  plain?: boolean
   /** Opens full screen. On by default in posts and galleries; `true` turns it on elsewhere, `false` off. */
   zoom?: boolean | 'off'
   /** The words under the picture. */
@@ -76,7 +78,7 @@ export function scaleSizes(sizes: string, factor: number): string {
 
 const factorFor = (p: PictureEntry, ratio: number | undefined) => (ratio ? Math.max(1, p.width / p.height / ratio) : 1)
 
-export function Picture({ src, alt, sizes: given, priority = false, eager = false, className, ratio, focus, phone, zoom, caption, size, ...rest }: PictureProps) {
+export function Picture({ src, alt, sizes: given, priority = false, eager = false, plain = false, className, ratio, focus, phone, zoom, caption, size, ...rest }: PictureProps) {
   const sizes = given ?? (size === 'wide' ? '(min-width: 1100px) 64rem, 100vw' : '100vw')
   if (typeof alt !== 'string') throw new Error(`The picture "${src}" has no alt text.`)
   const p = findPicture(src)
@@ -87,7 +89,8 @@ export function Picture({ src, alt, sizes: given, priority = false, eager = fals
   const narrow = ratioOf(phone?.ratio, phone?.src ?? src) ?? (phone?.src ? undefined : wide)
   const crop = wide !== undefined || focus !== undefined || phone?.ratio !== undefined || phone?.focus !== undefined
   const style: CSSProperties & Record<string, string | number | undefined> = {
-    backgroundColor: p.alpha ? undefined : p.color,
+    // Read by starter.css, so that a rule of the site's own can change the background.
+    '--picture-ground': p.alpha || plain ? undefined : p.color,
     '--pic-ratio': wide,
     '--pic-focus': focus,
     '--pic-ratio-phone': phone ? (narrow ?? 'auto') : undefined,

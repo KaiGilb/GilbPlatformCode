@@ -1,0 +1,101 @@
+/* Theme: the --site-block-* variables with neutral fallbacks, and --gw-display-em (em per letter of the headline
+   face), -weight, -tracking, -case, -style. The part's own: --gw-edge, --gw-band-height (the least height of a
+   band), --gw-display-max, --gw-bands-top (where the top line stops, for a site header that stays). */
+.gw-bands, .gw-bands * { box-sizing: border-box; }
+.gw-bands { display: block; width: 100%; container-type: inline-size; }
+.gw-bands-band {
+  --gw-ground: var(--gw-band-ground, var(--site-block-bg, #ffffff));
+  --gw-ink: var(--gw-band-ink, var(--site-block-fg, #1a1a1a));
+  --gw-e: var(--gw-edge, clamp(16px, 2.2cqw, 40px));
+  --gw-size: min(var(--gw-display-max, 8.5cqw), calc((100cqw - 3 * var(--gw-e)) / (var(--gw-letters, 10) * var(--gw-display-em, 0.52))));
+  --gw-head: calc(var(--gw-size) + clamp(1.5rem, 3cqw, 3rem));
+  position: relative; isolation: isolate; display: flex; flex-direction: column;
+  min-height: var(--gw-band-height, 64vh); background: var(--gw-ground); color: var(--gw-ink);
+}
+@supports (height: 100svh) { .gw-bands-band { min-height: var(--gw-band-height, 64svh); } }
+.gw-bands-ground-page { --gw-ground: var(--site-block-bg, #ffffff); --gw-ink: var(--gw-band-ink, var(--site-block-fg, #1a1a1a)); }
+.gw-bands-ground-ink { --gw-ground: var(--site-block-fg, #1a1a1a); --gw-ink: var(--gw-band-ink, var(--site-block-bg, #ffffff)); }
+.gw-bands-ground-accent { --gw-ground: var(--site-block-accent, #c7321b); --gw-ink: var(--gw-band-ink, var(--site-block-on-accent, #ffffff)); }
+.gw-bands-ground-tint { --gw-ground: color-mix(in srgb, var(--site-block-accent, #c7321b) 16%, var(--site-block-bg, #ffffff)); --gw-ink: var(--gw-band-ink, var(--site-block-fg, #1a1a1a)); }
+
+/* ----- the top line ----- */
+.gw-bands-head {
+  flex: none; display: flex; align-items: center; justify-content: space-between; gap: var(--gw-e);
+  height: var(--gw-head); margin: 0; padding: 0 var(--gw-e); background: var(--gw-ground); color: inherit;
+  font-size: var(--gw-size); line-height: 1; white-space: nowrap;
+  font-weight: var(--gw-display-weight, var(--site-block-heading-weight, 400));
+  letter-spacing: var(--gw-display-tracking, -0.03em); text-transform: var(--gw-display-case, none);
+  font-style: var(--gw-display-style, normal); font-variant-numeric: lining-nums;
+}
+:where(.gw-bands-head, .gw-bands-sub, .gw-bands-time) { font-family: var(--site-block-heading-font, inherit); }
+/* As h1 and h2: the capitals and style of the site's display face. */
+:where(.gw-bands-sub) { text-transform: var(--gw-display-case, none); font-style: var(--gw-display-style, normal); }
+.gw-bands-second { margin-inline-start: auto; }
+
+/* ----- the grid with thin lines ----- */
+.gw-bands-body { padding: 0 var(--gw-e) clamp(2rem, 5cqw, 5rem); overflow-wrap: break-word; hyphens: manual; }
+.gw-bands-body a { color: inherit; scroll-margin-top: var(--gw-head); text-underline-offset: 0.2em; }
+.gw-bands-body a:focus-visible { outline: 3px solid currentColor; outline-offset: 3px; }
+.gw-bands-rows { margin: 0; padding: 0; list-style: none; }
+.gw-bands-row {
+  display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 5fr) minmax(0, 4fr); gap: 0.25rem var(--gw-e); align-items: baseline;
+  padding: clamp(0.875rem, 1.8cqw, 1.75rem) 0; border-top: 1px solid color-mix(in srgb, currentColor 40%, transparent);
+}
+.gw-bands-untimed .gw-bands-row { grid-template-columns: minmax(0, 8fr) minmax(0, 4fr); }
+/* Without times the note is the figure to read, for example a price: large, at the right edge. */
+.gw-bands-untimed .gw-bands-note { justify-self: end; text-align: end; font-size: clamp(1.25rem, 0.75rem + 1.4cqw, 2.25rem); line-height: 1.2; font-variant-numeric: lining-nums tabular-nums; }
+.gw-bands-time {
+  font-size: clamp(1.25rem, 0.5rem + 2.2cqw, 3rem); line-height: 1.1; font-variant-numeric: lining-nums tabular-nums;
+  font-weight: var(--gw-display-weight, var(--site-block-heading-weight, 400)); font-style: var(--gw-display-style, normal);
+}
+.gw-bands-title { font-size: clamp(1.25rem, 0.75rem + 1.4cqw, 2.25rem); line-height: 1.2; text-wrap: balance; }
+.gw-bands-note { font-size: clamp(1rem, 0.75rem + 0.6cqw, 1.375rem); line-height: 1.45; text-wrap: pretty; }
+.gw-bands-columns {
+  display: grid; grid-template-columns: repeat(var(--gw-cols, 3), minmax(0, 1fr));
+  border-top: 1px solid color-mix(in srgb, currentColor 40%, transparent);
+}
+.gw-bands-column { padding: clamp(1.25rem, 2.5cqw, 2.5rem) var(--gw-e) clamp(1rem, 2cqw, 2rem); border-inline-start: 1px solid color-mix(in srgb, currentColor 40%, transparent); }
+.gw-bands-column:first-child { padding-inline-start: 0; border-inline-start: 0; }
+.gw-bands-sub {
+  margin: 0 0 clamp(2rem, 6cqw, 6rem); font-size: clamp(1.5rem, 0.75rem + 2.2cqw, 3.25rem); line-height: 1.05; text-wrap: balance;
+  font-weight: var(--gw-display-weight, var(--site-block-heading-weight, 400));
+  letter-spacing: var(--gw-display-tracking, -0.02em);
+}
+.gw-bands-column p { margin: 0; max-width: 34rem; font-size: clamp(1.0625rem, 0.875rem + 0.45cqw, 1.3125rem); line-height: 1.45; text-wrap: pretty; }
+
+/* ----- the line stays while the next band slides over it -----
+   Each band but the last ends in an empty space as high as its top line, and the next band starts that much higher:
+   it travels over the line, which is still held, before the line leaves. */
+@media screen and (min-height: 30rem) {
+  .gw-bands-stick .gw-bands-head { position: sticky; top: var(--gw-bands-top, 0px); z-index: 1; }
+  .gw-bands-stick .gw-bands-band:not(:last-child)::after { content: ""; flex: none; height: var(--gw-head); margin-top: auto; }
+  .gw-bands-stick .gw-bands-band:not(:last-child) { margin-bottom: calc(-1 * var(--gw-head)); }
+}
+
+/* ----- the phone ----- */
+@container (max-width: 37.5rem) {
+  .gw-bands-band { --gw-size: min(var(--gw-display-max, 13cqw), calc((100cqw - 3 * var(--gw-e)) / (var(--gw-letters, 10) * var(--gw-display-em, 0.52)))); }
+  .gw-bands-long {
+    --gw-size: min(var(--gw-display-max, 13cqw), calc((100cqw - 2 * var(--gw-e)) / (var(--gw-word, 10) * var(--gw-display-em, 0.52))));
+    --gw-head: calc(var(--gw-size) * 2.1 + clamp(1.5rem, 3cqw, 3rem));
+  }
+  .gw-bands-long .gw-bands-head { flex-direction: column; justify-content: center; align-items: stretch; gap: 0.1em; }
+  .gw-bands-long .gw-bands-second { margin-inline-start: 0; text-align: end; }
+  .gw-bands-row { grid-template-columns: minmax(0, 1fr); }
+  .gw-bands-untimed .gw-bands-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .gw-bands-columns { grid-template-columns: minmax(0, 1fr); border-top: 0; }
+  .gw-bands-column { padding-inline: 0; border-inline-start: 0; border-top: 1px solid color-mix(in srgb, currentColor 40%, transparent); }
+  .gw-bands-sub { margin-bottom: 0.75rem; }
+}
+
+@media print {
+  .gw-bands-band { min-height: 0; background: none; color: var(--site-block-print-fg, #1a1a1a); border-top: 2px solid; }
+  .gw-bands.gw-bands * { color: var(--site-block-print-fg, #1a1a1a); background: none; }
+  .gw-bands-head { break-after: avoid; }
+  .gw-bands-row, .gw-bands-column { break-inside: avoid; }
+}
+@media (forced-colors: active) {
+  .gw-bands-band, .gw-bands-head { background: Canvas; color: CanvasText; }
+  .gw-bands-band { border-top: 2px solid CanvasText; }
+  .gw-bands.gw-bands a { color: LinkText; }
+}

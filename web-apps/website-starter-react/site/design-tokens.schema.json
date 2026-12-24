@@ -86,6 +86,42 @@
             "^(primary|primaryFg|bg|fg|muted|accent|accentFg|success|danger)$": {
               "$ref": "#/$defs/color"
             }
+          },
+          "properties": {
+            "fields": {
+              "type": "object",
+              "description": "OPTIONAL named colour fields, such as the ground a photo really has (node tools/pictures/ground-color.mjs). Each is the CSS variable --brand-field-<name>; with \"text\" also --brand-field-<name>-text, and the two must have 4.5:1. Example: { \"oak\": \"#d8c3a5\", \"night\": { \"color\": \"#102030\", \"text\": \"#ffffff\" } }",
+              "propertyNames": {
+                "pattern": "^[a-z][a-z0-9-]*$",
+                "not": {
+                  "pattern": "-text$"
+                }
+              },
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/color"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "color"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "color": {
+                        "$ref": "#/$defs/color"
+                      },
+                      "text": {
+                        "type": "string",
+                        "description": "A hex value, or a colour name such as fg.",
+                        "pattern": "^(#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})|primary|primaryFg|bg|fg|muted|accent|accentFg|success|danger)$"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
           }
         },
         "colorDark": {
@@ -105,6 +141,42 @@
           "patternProperties": {
             "^(primary|primaryFg|bg|fg|muted|accent|accentFg|success|danger)$": {
               "$ref": "#/$defs/color"
+            }
+          },
+          "properties": {
+            "fields": {
+              "type": "object",
+              "description": "OPTIONAL named colour fields, such as the ground a photo really has (node tools/pictures/ground-color.mjs). Each is the CSS variable --brand-field-<name>; with \"text\" also --brand-field-<name>-text, and the two must have 4.5:1. Example: { \"oak\": \"#d8c3a5\", \"night\": { \"color\": \"#102030\", \"text\": \"#ffffff\" } }",
+              "propertyNames": {
+                "pattern": "^[a-z][a-z0-9-]*$",
+                "not": {
+                  "pattern": "-text$"
+                }
+              },
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/color"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "color"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "color": {
+                        "$ref": "#/$defs/color"
+                      },
+                      "text": {
+                        "type": "string",
+                        "description": "A hex value, or a colour name such as fg.",
+                        "pattern": "^(#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})|primary|primaryFg|bg|fg|muted|accent|accentFg|success|danger)$"
+                      }
+                    }
+                  }
+                ]
+              }
             }
           }
         },
@@ -131,6 +203,40 @@
               "minimum": 100,
               "maximum": 900,
               "description": "OPTIONAL. Missing: from the heading font file, else 700."
+            },
+            "display": {
+              "type": "object",
+              "description": "OPTIONAL. How the display face (font.heading) is set, once for the whole site: the large parts, and spacing and capitals of h1, h2 and h3 (not h3 inside a blog post). A missing key changes nothing.",
+              "additionalProperties": false,
+              "properties": {
+                "weight": {
+                  "type": "integer",
+                  "minimum": 100,
+                  "maximum": 900
+                },
+                "letterSpacing": {
+                  "type": "string",
+                  "pattern": "^(-?[0-9]*\\.?[0-9]+(em|px|rem)|0|normal)$"
+                },
+                "lineHeight": {
+                  "type": "number",
+                  "minimum": 0.7,
+                  "maximum": 2
+                },
+                "capitals": {
+                  "type": "boolean"
+                },
+                "variation": {
+                  "type": "string",
+                  "description": "font-variation-settings of the face, such as \"wdth\" 135. Set on its @font-face, so it holds wherever that family is used."
+                },
+                "widthPerLetter": {
+                  "type": "number",
+                  "minimum": 0.2,
+                  "maximum": 1.5,
+                  "description": "Average width of one letter in em, by which the parts size headlines to fit. Missing: 0.52."
+                }
+              }
             },
             "files": {
               "type": "array",

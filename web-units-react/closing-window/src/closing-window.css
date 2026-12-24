@@ -1,0 +1,153 @@
+/* Theme: --site-block-bg, -fg, -accent, -on-accent, -focus, -heading-font, -heading-weight. The part's own:
+   --gw-edge, --gw-corner, --gw-display-*, --gw-window-words (the words on the picture), --gw-window-shade (the
+   colour of the shade behind them, at its deepest), --gw-window-title-size. */
+.gw-window, .gw-window * { box-sizing: border-box; }
+.gw-window {
+  --gw-ground: var(--site-block-bg, #ffffff);
+  --gw-ink: var(--site-block-fg, #1a1a1a);
+  --gw-window-e: var(--gw-edge, clamp(16px, 2.2vw, 40px));
+  /* The small frame: how much of the screen is cut away above and below, and at each side. */
+  --gw-window-y: 19%; --gw-window-x: 32%;
+  background: var(--gw-ground); color: var(--gw-ink); min-width: 0; overflow-wrap: anywhere;
+}
+.gw-window-on-ink { --gw-ground: var(--site-block-fg, #1a1a1a); --gw-ink: var(--site-block-bg, #ffffff); }
+.gw-window-on-accent { --gw-ground: var(--site-block-accent, #2563eb); --gw-ink: var(--site-block-on-accent, #ffffff); }
+
+/* ----- still: the words, the small picture, the caption beside it ----- */
+.gw-window-screen { display: flex; flex-direction: column; align-items: center; gap: 1.75rem; padding: clamp(3rem, 9vh, 6rem) var(--gw-window-e); }
+.gw-window-title {
+  margin: 0; max-width: 100%; text-align: center; font-size: 1rem;
+  font-weight: var(--gw-display-weight, var(--site-block-heading-weight, 400));
+  line-height: var(--gw-display-leading, 0.94); letter-spacing: var(--gw-display-tracking, -0.03em);
+  text-transform: var(--gw-display-case, none);
+}
+:where(.gw-window-title, .gw-window-caption) { font-family: var(--site-block-heading-font, inherit); }
+/* As h1 and h2: the capitals and style of the site's display face. */
+:where(.gw-window-caption) { text-transform: var(--gw-display-case, none); font-style: var(--gw-display-style, normal); }
+.gw-window-set { display: block; }
+.gw-window-title .gw-window-set {
+  font-size: min(var(--gw-window-title-size, 9.5vw), calc(89vw / (var(--gw-letters) * var(--gw-display-em, 0.52))));
+}
+.gw-window-line { display: block; white-space: nowrap; }
+.gw-window-phone { display: none; }
+.gw-window-picture {
+  position: relative; width: 36vw; height: 62vh; overflow: hidden; border-radius: var(--gw-corner, 0);
+  background: color-mix(in srgb, var(--gw-ink) 8%, var(--gw-ground));
+}
+.gw-window-picture > picture { display: contents; }
+.gw-window-picture img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: var(--gw-window-focus, 50% 50%); }
+.gw-window-notes { display: flex; flex-wrap: wrap; justify-content: center; align-items: flex-start; gap: 1.5rem 3rem; width: 100%; }
+.gw-window-caption {
+  margin: 0; font-size: 1rem; font-weight: var(--gw-display-weight, var(--site-block-heading-weight, 400));
+  line-height: var(--gw-display-leading, 0.96); letter-spacing: var(--gw-display-tracking, -0.02em);
+}
+.gw-window-caption .gw-window-set { font-size: min(6vw, calc(28vw / (var(--gw-letters) * var(--gw-display-em, 0.52)))); }
+.gw-window-aside { max-width: 30ch; }
+.gw-window-text { margin: 0; font-size: clamp(1.0625rem, 0.5rem + 0.95vw, 1.75rem); line-height: 1.4; }
+.gw-window-link {
+  display: inline-flex; align-items: center; min-height: 44px; margin-top: 0.75rem; color: inherit;
+  font-size: clamp(1rem, 0.7rem + 0.5vw, 1.25rem); text-underline-offset: 0.3em; text-decoration-thickness: 1px;
+}
+.gw-window-link:hover { text-decoration-thickness: 2px; }
+.gw-window-link:focus-visible { outline: 3px solid var(--site-block-focus, var(--gw-ink)); outline-offset: 3px; }
+
+@media (max-width: 899px) {
+  .gw-window { --gw-window-y: 8%; --gw-window-x: 14%; }
+  .gw-window-picture { width: 72vw; height: 60vh; }
+  .gw-window-title .gw-window-set { font-size: min(var(--gw-window-title-size, 12vw), calc(89vw / (var(--gw-letters) * var(--gw-display-em, 0.52)))); }
+  .gw-window-caption .gw-window-set { font-size: min(9vw, calc(72vw / (var(--gw-letters) * var(--gw-display-em, 0.52)))); }
+  .gw-window-wide { display: none; }
+  .gw-window-phone { display: block; }
+  .gw-window-notes { flex-direction: column; align-items: flex-start; gap: 0.75rem; width: 72vw; }
+}
+
+/* ----- closing: only where the browser can drive it from the scroll, the visitor allows movement and the
+   screen is tall enough ----- */
+@supports (animation-timeline: view()) and (animation-range: contain) {
+  @media screen and (prefers-reduced-motion: no-preference) and (forced-colors: none) and (min-height: 32rem) {
+    /* No inset: a page's scroll-padding would otherwise start the closing before the section fills the screen. */
+    .gw-window { height: 220vh; view-timeline: --gw-window block; view-timeline-inset: 0; }
+    .gw-window-screen { position: sticky; top: 0; display: block; height: 100vh; padding: 0; overflow: hidden; }
+    .gw-window .gw-window-picture {
+      position: absolute; inset: 0; width: auto; height: auto; z-index: 1; border-radius: 0;
+      clip-path: inset(0 0 round 0);
+      animation: gw-window-close linear both; animation-timeline: --gw-window; animation-range: contain 0% contain 70%;
+    }
+    .gw-window-title {
+      position: absolute; z-index: 2; left: var(--gw-window-e); right: var(--gw-window-e); top: 50%; translate: 0 -50%;
+      width: fit-content; max-width: calc(100% - 2 * var(--gw-window-e)); margin-inline: auto; pointer-events: none;
+      color: var(--gw-window-words, #ffffff);
+      animation: gw-window-leave linear forwards; animation-timeline: --gw-window; animation-range: contain 4% contain 30%;
+    }
+    /* One shade over the whole picture, deepest at the height of the words and running out to the top and bottom,
+       so that it has no edge. Half black keeps large white words at 3 to 1 or more even on a white picture. It leaves
+       with the words. */
+    .gw-window-picture::after {
+      content: ""; position: absolute; inset: 0; z-index: 1; pointer-events: none;
+      --gw-s: var(--gw-window-shade, rgb(0 0 0 / 0.52));
+      background: linear-gradient(180deg,
+        color-mix(in srgb, var(--gw-s) 34%, transparent) 0%,
+        color-mix(in srgb, var(--gw-s) 44%, transparent) 4%,
+        color-mix(in srgb, var(--gw-s) 58%, transparent) 8%,
+        color-mix(in srgb, var(--gw-s) 70%, transparent) 12%,
+        color-mix(in srgb, var(--gw-s) 81%, transparent) 16%,
+        color-mix(in srgb, var(--gw-s) 89%, transparent) 20%,
+        color-mix(in srgb, var(--gw-s) 95%, transparent) 25%,
+        color-mix(in srgb, var(--gw-s) 99%, transparent) 30%,
+        var(--gw-s) 36%,
+        var(--gw-s) 64%,
+        color-mix(in srgb, var(--gw-s) 99%, transparent) 70%,
+        color-mix(in srgb, var(--gw-s) 95%, transparent) 75%,
+        color-mix(in srgb, var(--gw-s) 89%, transparent) 80%,
+        color-mix(in srgb, var(--gw-s) 81%, transparent) 84%,
+        color-mix(in srgb, var(--gw-s) 70%, transparent) 88%,
+        color-mix(in srgb, var(--gw-s) 58%, transparent) 92%,
+        color-mix(in srgb, var(--gw-s) 44%, transparent) 96%,
+        color-mix(in srgb, var(--gw-s) 34%, transparent) 100%);
+      animation: gw-window-leave linear forwards; animation-timeline: --gw-window; animation-range: contain 4% contain 30%;
+    }
+    .gw-window .gw-window-notes { display: contents; }
+    .gw-window-caption, .gw-window-aside {
+      position: absolute; z-index: 0; width: calc(var(--gw-window-x) - 2 * var(--gw-window-e)); margin: 0; max-width: none;
+      animation: gw-window-arrive linear both; animation-timeline: --gw-window; animation-range: contain 66% contain 88%;
+    }
+    .gw-window-caption { left: var(--gw-window-e); top: var(--gw-window-y); }
+    .gw-window-aside { right: var(--gw-window-e); bottom: var(--gw-window-y); }
+    /* Whatever has the keyboard's focus is shown at once, above the picture. */
+    .gw-window-aside:focus-within { animation: none; z-index: 3; background: var(--gw-ground); }
+  }
+  @media screen and (prefers-reduced-motion: no-preference) and (forced-colors: none) and (min-height: 32rem) and (max-width: 899px) {
+    .gw-window .gw-window-picture { animation-name: gw-window-close-phone; }
+    .gw-window .gw-window-notes {
+      display: flex; position: absolute; z-index: 0; left: var(--gw-window-x); right: var(--gw-window-x); top: 70%; width: auto;
+    }
+    .gw-window-caption, .gw-window-aside { position: static; width: auto; }
+    .gw-window .gw-window-notes:focus-within { z-index: 3; }
+  }
+}
+@supports (height: 100svh) {
+  .gw-window-picture { height: 62svh; }
+  @media (max-width: 899px) { .gw-window-picture { height: 60svh; } }
+}
+@supports (height: 100svh) and (animation-timeline: view()) and (animation-range: contain) {
+  @media screen and (prefers-reduced-motion: no-preference) and (forced-colors: none) and (min-height: 32rem) {
+    .gw-window { height: 220svh; }
+    .gw-window-screen { height: 100svh; }
+    .gw-window .gw-window-picture { height: auto; }
+  }
+}
+@keyframes gw-window-close { to { clip-path: inset(var(--gw-window-y) var(--gw-window-x) round var(--gw-corner, 0px)); } }
+/* A phone's frame sits higher, with the caption under it. */
+@keyframes gw-window-close-phone { to { clip-path: inset(8% 14% 32% round var(--gw-corner, 0px)); } }
+@keyframes gw-window-leave { to { opacity: 0; visibility: hidden; } }
+@keyframes gw-window-arrive { from { opacity: 0; translate: 0 2rem; } }
+
+@media print {
+  .gw-window { background: none; color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-window-screen { padding-block: 1rem; }
+  .gw-window-picture { height: 18rem; width: 60%; }
+}
+@media (forced-colors: active) {
+  .gw-window { background: Canvas; color: CanvasText; }
+  .gw-window-link { color: LinkText; }
+}

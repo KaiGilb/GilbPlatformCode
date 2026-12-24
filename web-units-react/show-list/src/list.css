@@ -1,0 +1,135 @@
+/* Theme: the --site-block-* variables with neutral fallbacks, --gw-edge and --gw-corner, and the display
+   variables --gw-display-em, -weight, -tracking, -leading, -case. Its own: --gw-list-ground-ink (the dark ground),
+   --gw-list-stage (the held picture's width on a wide screen), --gw-list-dim (how strong a resting name is).
+   First the page without the script: every name with its text and picture. */
+.gw-list, .gw-list * { box-sizing: border-box; }
+.gw-list {
+  --gw-list-edge: var(--gw-edge, clamp(16px, 2.2vw, 40px));
+  --gw-list-ground: var(--gw-list-bg, var(--site-block-bg, #ffffff));
+  --gw-list-text-color: var(--gw-list-fg, var(--site-block-fg, #1a1a1a));
+  overflow-wrap: break-word; padding: clamp(56px, 12vh, 160px) var(--gw-list-edge);
+  background: var(--gw-list-ground); color: var(--gw-list-text-color);
+}
+.gw-list-on-page, .gw-list-on-ink { --gw-list-strength: 66%; }
+.gw-list-on-ink { --gw-list-bg: var(--gw-list-ground-ink, #15130f); --gw-list-fg: #f6f3ec; --gw-list-muted: #c2bdb4; }
+.gw-list-on-accent {
+  --gw-list-bg: var(--site-block-accent, #1d4ed8); --gw-list-fg: var(--site-block-on-accent, #ffffff);
+  --gw-list-muted: var(--site-block-on-accent, #ffffff);
+}
+:where(.gw-list-heading, .gw-list-name) {
+  font-family: var(--site-block-heading-font, inherit);
+  font-weight: var(--gw-display-weight, var(--site-block-heading-weight, 400));
+  letter-spacing: var(--gw-display-tracking, -0.03em); text-transform: var(--gw-display-case, none);
+  font-style: var(--gw-display-style, normal);
+}
+.gw-list-heading {
+  margin: 0 0 clamp(32px, 7vh, 96px);
+  font-size: min(clamp(32px, 4.2vw, 88px), calc((100vw - 2 * var(--gw-list-edge) - 8px) / (var(--gw-head, 8) * var(--gw-display-em, 0.52))));
+  line-height: var(--gw-display-leading, 1); text-wrap: balance;
+}
+.gw-list-items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 56px; }
+.gw-list-item { min-width: 0; }
+.gw-list-words { min-width: 0; }
+.gw-list-name {
+  --gw-list-room: calc(100vw - 2 * var(--gw-list-edge) - 8px);
+  --gw-list-most: 12vw;
+  margin: 0; line-height: var(--gw-display-leading, 1.04); text-wrap: balance;
+  --gw-list-least: 8vw;
+  /* One size for all: as large as the longest name allows, but not under the least; a long name turns between
+     words first. Only a name whose own longest word still does not fit gets smaller, and no word is split. */
+  font-size: min(
+    var(--gw-list-most),
+    calc(var(--gw-list-room) / (var(--gw-own, 8) * var(--gw-display-em, 0.52))),
+    max(var(--gw-list-least), calc(var(--gw-list-room) / (var(--gw-letters, 8) * var(--gw-display-em, 0.52))))
+  );
+}
+.gw-list-link { color: inherit; text-decoration: none; display: inline-block; min-height: 44px; }
+.gw-list-link:hover { text-decoration: underline; text-decoration-thickness: 0.05em; text-underline-offset: 0.1em; }
+.gw-list-link:focus-visible { outline: 3px solid var(--site-block-focus, currentColor); outline-offset: 4px; }
+.gw-list-text {
+  margin: 12px 0 0; max-width: 34ch; font-size: clamp(1rem, 0.8rem + 0.6vw, 1.375rem); line-height: 1.45;
+  color: var(--gw-list-muted, var(--site-block-muted, #555f6d));
+}
+.gw-list-figure { margin: 20px 0 0; height: 34svh; min-height: 220px; overflow: hidden; border-radius: var(--gw-corner, 0); position: relative; }
+.gw-list-figure > img, .gw-list-figure > picture, .gw-list-figure > picture > img, .gw-list-figure > video {
+  position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: cover;
+}
+
+/* ----- wide, without the script: name and text on one side, its picture on the other ----- */
+@media screen and (min-width: 48rem) {
+  .gw-list-pictured {
+    --gw-list-wide: var(--gw-list-stage, 40vw);
+    --gw-list-high: min(72svh, calc(var(--gw-list-wide) * 1.4));
+  }
+  .gw-list-pictured .gw-list-item {
+    display: grid; grid-template-columns: minmax(0, 1fr) var(--gw-list-wide); column-gap: 4vw; align-items: center;
+  }
+  .gw-list-pictured .gw-list-name {
+    --gw-list-room: calc(96vw - var(--gw-list-wide) - 2 * var(--gw-list-edge) - 16px);
+    --gw-list-most: 7vw;
+    --gw-list-least: 4vw;
+  }
+  .gw-list-pictured .gw-list-figure { margin: 0; height: var(--gw-list-high); grid-column: 2; grid-row: 1; }
+  .gw-list-pictured.gw-list-end .gw-list-item { grid-template-columns: var(--gw-list-wide) minmax(0, 1fr); }
+  .gw-list-pictured.gw-list-end .gw-list-words { grid-column: 2; grid-row: 1; }
+  .gw-list-pictured.gw-list-end .gw-list-figure { grid-column: 1; }
+  /* no pictures: the text stands beside its name, between thin lines */
+  .gw-list:not(.gw-list-pictured) .gw-list-items { gap: 0; }
+  .gw-list:not(.gw-list-pictured) .gw-list-item {
+    border-top: 1px solid color-mix(in srgb, currentColor 24%, transparent); padding-block: clamp(16px, 3.5vh, 40px);
+  }
+  .gw-list:not(.gw-list-pictured) .gw-list-words { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 4vw; align-items: baseline; }
+  .gw-list:not(.gw-list-pictured) .gw-list-name {
+    --gw-list-room: calc(60vw - 2 * var(--gw-list-edge));
+    --gw-list-most: 7vw;
+    --gw-list-least: 4vw;
+  }
+  .gw-list:not(.gw-list-pictured).gw-list-end .gw-list-words { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+  .gw-list:not(.gw-list-pictured).gw-list-end .gw-list-name { grid-column: 2; grid-row: 1; }
+  .gw-list:not(.gw-list-pictured).gw-list-end .gw-list-text { grid-column: 1; grid-row: 1; }
+}
+
+/* ----- wide, with the script: the names pass, one picture is held beside them ----- */
+@media screen and (min-width: 48rem) and (min-height: 30rem) {
+  .gw-list-pictured[data-live] .gw-list-items {
+    display: grid; grid-template-columns: minmax(0, 1fr) var(--gw-list-wide); column-gap: 4vw; row-gap: 0;
+  }
+  .gw-list-pictured[data-live] .gw-list-item { display: contents; }
+  .gw-list-pictured[data-live] .gw-list-words {
+    grid-column: 1; grid-row: var(--gw-row); min-height: 30svh; padding-block: 24px;
+    display: flex; flex-direction: column; justify-content: center; align-items: flex-start;
+  }
+  .gw-list-pictured[data-live] .gw-list-figure {
+    grid-column: 2; grid-row: 1 / span var(--gw-count); align-self: start;
+    position: sticky; top: calc((100svh - var(--gw-list-high)) / 2); opacity: 0; pointer-events: none;
+  }
+  .gw-list-pictured[data-live] [data-shown] > .gw-list-figure { opacity: 1; }
+  .gw-list-pictured.gw-list-end[data-live] .gw-list-items { grid-template-columns: var(--gw-list-wide) minmax(0, 1fr); }
+  .gw-list-pictured.gw-list-end[data-live] .gw-list-words { grid-column: 2; }
+  .gw-list-pictured.gw-list-end[data-live] .gw-list-figure { grid-column: 1; }
+  /* Dimmed by color, not by opacity, and still 4.5 to 1. Only on the page and ink grounds: on your accent or
+     your own color nothing is dimmed (set --gw-list-dim to try), and the name you are at is underlined. */
+  .gw-list-pictured[data-live] .gw-list-item:not([data-on]) .gw-list-name {
+    color: color-mix(in srgb, var(--gw-list-text-color) var(--gw-list-dim, var(--gw-list-strength, 100%)), var(--gw-list-ground));
+  }
+  .gw-list-pictured[data-live]:not(.gw-list-on-page, .gw-list-on-ink) [data-on] .gw-list-name, .gw-list-pictured[data-live]:not(.gw-list-on-page, .gw-list-on-ink) [data-on] .gw-list-link {
+    text-decoration: underline; text-decoration-thickness: 0.06em; text-underline-offset: 0.14em;
+  }
+  .gw-list-pictured[data-live] .gw-list-item:not([data-on]) .gw-list-text { opacity: 0; }
+}
+@media screen and (prefers-reduced-motion: no-preference) {
+  .gw-list-figure { transition: opacity 0.3s ease; }
+  .gw-list-name { transition: color 0.2s ease; }
+  .gw-list-text { transition: opacity 0.3s ease; }
+}
+
+@media print {
+  .gw-list { background: none; color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-list .gw-list-text { color: var(--site-block-print-fg, #1a1a1a); }
+  .gw-list-item { break-inside: avoid; }
+}
+@media (forced-colors: active) {
+  .gw-list { background: Canvas; color: CanvasText; }
+  .gw-list .gw-list-items .gw-list-item .gw-list-name, .gw-list .gw-list-text { color: CanvasText; }
+  .gw-list .gw-list-items .gw-list-item .gw-list-link { color: LinkText; }
+}
