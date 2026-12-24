@@ -28,6 +28,8 @@ order of the scenes, and one idea only its facts could give (the guide, step 3).
 - **The brief's mood wins.** Read its tone words again when the page stands. Warm or unhurried: fewer capitals, more air, softer fields. If the direction shouts and the brief does not, turn the direction down.
 - Letters never touch: letter spacing is -0.04em at the tightest, also for the largest type. Look at pairs such as rn, ff, tt and 11 at full size.
 - An outlined letter is filled with the color of its ground and has `paint-order: stroke fill`; otherwise lines show inside it.
+- One edge: header, headings, captions and the ending start on the same line, unless a scene breaks it on purpose. Set `--gw-edge` once on `:root` in `site.css`; give no section an edge of its own. For a header in other colors set `--header-ink` and `--header-ground`. Words beside a picture keep at least the page's edge distance from it, and a title never touches the picture above it.
+- People come for people and places. If the owner has a picture of the room, the maker or the speakers, one of them is on the first page.
 - Each picture is used once on a page. White words go on a dark or middle-toned picture, dark words on a pale one.
 - Large type may have 4.5:1 contrast. Reading text needs 7:1, so set it in the ink color.
 

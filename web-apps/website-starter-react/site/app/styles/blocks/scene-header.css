@@ -8,14 +8,14 @@ body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-poste
   body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-poster, .gw-horizon, .gw-pairs, .gw-list, .gw-words, .gw-shelf, .gw-held, .gw-window, .gw-strip, .gw-bands, .gw-ending)) .site-header .gw-menu-panel { left: auto; }
 }
 /* The header's row is as wide as the first scene's content, with the same side room. The numbers are
-   the scene parts' own. */
-body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-bento)) .site-header .site-header-row { max-width: 76rem; padding-inline: 1.25rem; }
-body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-split)) .site-header .site-header-row { max-width: 80rem; padding-inline: 1.25rem; }
-body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-mosaic, .gw-points)) .site-header .site-header-row { max-width: calc(80rem + 2 * clamp(1rem, 4vw, 3rem)); padding-inline: clamp(1rem, 4vw, 3rem); }
-body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-slides)) .site-header .site-header-row { max-width: none; padding-inline: clamp(0.625rem, 1.6vw, 1.25rem); }
+   the scene parts' own; --gw-edge, when set, replaces them there and here. */
+body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-bento)) .site-header .site-header-row { max-width: calc(76rem + (var(--gw-edge, -1px) + 1px) * 100000); padding-inline: var(--gw-edge, 1.25rem); }
+body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-split)) .site-header .site-header-row { max-width: calc(80rem + (var(--gw-edge, -1px) + 1px) * 100000); padding-inline: var(--gw-edge, 1.25rem); }
+body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-mosaic, .gw-points)) .site-header .site-header-row { max-width: calc(80rem + 2 * clamp(1rem, 4vw, 3rem) + (var(--gw-edge, -1px) + 1px) * 100000); padding-inline: var(--gw-edge, clamp(1rem, 4vw, 3rem)); }
+body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-slides)) .site-header .site-header-row { max-width: none; padding-inline: var(--gw-edge, clamp(0.625rem, 1.6vw, 1.25rem)); }
 @media (min-width: 600px) {
-  body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-bento)) .site-header .gw-menu-panel { right: max(1.25rem, 50vw - 38rem + 1.25rem); }
-  body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-split)) .site-header .gw-menu-panel { right: max(1.25rem, 50vw - 40rem + 1.25rem); }
-  body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-mosaic, .gw-points)) .site-header .gw-menu-panel { right: max(clamp(1rem, 4vw, 3rem), 50vw - 40rem); }
-  body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-slides)) .site-header .gw-menu-panel { right: clamp(0.625rem, 1.6vw, 1.25rem); }
+  body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-bento)) .site-header .gw-menu-panel { right: var(--gw-edge, max(1.25rem, 50vw - 38rem + 1.25rem)); }
+  body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-split)) .site-header .gw-menu-panel { right: var(--gw-edge, max(1.25rem, 50vw - 40rem + 1.25rem)); }
+  body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-mosaic, .gw-points)) .site-header .gw-menu-panel { right: var(--gw-edge, max(clamp(1rem, 4vw, 3rem), 50vw - 40rem)); }
+  body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-slides)) .site-header .gw-menu-panel { right: var(--gw-edge, clamp(0.625rem, 1.6vw, 1.25rem)); }
 }

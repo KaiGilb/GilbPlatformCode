@@ -284,6 +284,47 @@ describe('ports', () => {
   })
 })
 
+describe('the header\'s two colours', () => {
+  const read = (file: string) => readFileSync(join(SITE, 'app/styles', file), 'utf8')
+  it('are read by the header, and as ever when not set', () => {
+    expect(read('starter.css')).toContain('background: var(--header-ground, var(--brand-bg)); color: var(--header-ink, var(--brand-fg));')
+    expect(read('blocks/over-header.css')).toContain('background: var(--header-ground, none); border-bottom-color: transparent; color: var(--header-ink, var(--cover-ink, var(--brand-fg)));')
+  })
+  it('are followed by the menu button, its edge and the focus ring', () => {
+    const css = read('blocks/header.css')
+    expect(css).toContain('.site-header .gw-menu-trigger { color: inherit; background: var(--header-button-ground, transparent); border-color: color-mix(in srgb, currentColor 50%,')
+    expect(css).toContain(':where(:focus-visible) { outline-color: var(--header-ink, var(--gw-menu-accent)); }')
+    expect(css).toContain(':not(.gw-menu-panel *, .gw-lang-list *)')
+    expect(read('blocks/over-header.css')).toContain('--header-button-ground: var(--header-ground, var(--gw-menu-surface));')
+  })
+})
+
+describe('the page\'s edge', () => {
+  const read = (file: string) => readFileSync(join(SITE, 'app/styles', file), 'utf8')
+  it('is read by the header on every kind of page, on a phone too', () => {
+    const css = read('starter.css')
+    expect(css).toContain('.site-header-row { max-width: calc(72rem + (var(--gw-edge, -1px) + 1px) * 100000); padding-inline: var(--gw-edge, 1rem); }')
+    expect(css).toContain('padding-inline: var(--gw-edge, 0.75rem);')
+    const scenes = read('blocks/scene-header.css')
+    for (const own of scenes.match(/\.site-header-row \{[^}]*\}/g)!) expect(own).toContain('padding-inline: var(--gw-edge,')
+  })
+  it('is read by every scene part that has a side room of its own', () => {
+    for (const part of ['bento-panels', 'big-words', 'closing-window', 'color-bands', 'cut-shelf', 'held-thing', 'horizon-cover', 'labelled-picture', 'name-ending', 'picture-mosaic', 'picture-pairs', 'poster-cover', 'scene-slides', 'show-list', 'slow-strip', 'sticky-split']) {
+      const dir = join(SITE, `node_modules/@kaigilb/gilbwebsitecode-react-${part}/src`)
+      const sheets = readdirSync(dir).filter((f) => f.endsWith('.css')).map((f) => readFileSync(join(dir, f), 'utf8'))
+      expect(sheets.join(''), part).toContain('var(--gw-edge,')
+    }
+  })
+})
+
+describe('the skip link', () => {
+  it('is at least 44 px high, out of the flow', () => {
+    const rule = /\.skip-link \{[^}]*\}/.exec(readFileSync(join(SITE, 'app/styles/starter.css'), 'utf8'))![0]
+    expect(rule).toContain('position: absolute')
+    expect(rule).toContain('min-height: 2.75rem')
+  })
+})
+
 describe('the brand file and Lighthouse', () => {
   it('has a text color for the accent, chosen when the file names none', () => {
     expect(onColor('#f59e0b')).toBe('#000000')

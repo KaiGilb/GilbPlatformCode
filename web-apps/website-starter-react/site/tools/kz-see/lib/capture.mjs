@@ -131,17 +131,20 @@ export async function captureCombo(browser, o) {
     const base = path.join(dir, `${w}x${h}-${scheme}`)
     await page.screenshot({ path: base + '-fold.png', fullPage: false })
     res.fold = base + '-fold.png'
+    // With movement reduced: nothing is half way in (a name that rises as it scrolls into view) and a
+    // scene that holds the screen while scrolling is laid out whole. The fold shot keeps the movement.
+    await page.emulateMedia({ reducedMotion: 'reduce' })
     // lazy photos only load when scrolled to; the fold shot above is already taken
     const lazy = await loadLazyImages(page)
     res.brokenImages = lazy.brokenImages
-    const fullHeight = Math.max(m.sh, lazy.scrollHeight)
+    const fullHeight = lazy.scrollHeight
     // full-page: Chrome fails above ~16384 device px
     const opts = { path: base + '-full.png', fullPage: true }
     res.fullScale = dsf
     if (fullHeight * dsf > MAX_PX) {
       const reduced = Math.floor((MAX_PX / fullHeight) * 100) / 100
       res.fullScale = Math.min(dsf, reduced)
-      const c2 = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: res.fullScale, colorScheme: scheme, ...credsOption(auth) })
+      const c2 = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: res.fullScale, colorScheme: scheme, reducedMotion: 'reduce', ...credsOption(auth) })
       try {
         const p2 = await c2.newPage()
         await p2.goto(url, { waitUntil: 'load', timeout })

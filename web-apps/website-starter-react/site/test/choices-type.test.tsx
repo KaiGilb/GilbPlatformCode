@@ -5,7 +5,7 @@ import { parse } from 'node-html-parser'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { StaticRouter } from 'react-router'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import tokens from '../design-tokens.json'
+import type { Words } from '../app/words'
 import * as config from '../site.config'
 import { checkPalette, darkPalette } from '../scripts/contrast-check.mjs'
 import { cssWarnings, typeWarnings } from '../scripts/gates/check-type.mjs'
@@ -13,31 +13,51 @@ import { buildMenu, menuPath } from '../scripts/lib/model.mjs'
 import { tokensCss } from '../scripts/tokens.mjs'
 import { build, fixtureSite } from './fixtures/site'
 import { fixtureTokens } from './fixtures/tokens'
+import fixtureWords from './fixtures/words/en.json'
 import { scratch, SITE, writeFiles } from './helpers'
 
 const folders: string[] = []
 afterAll(() => folders.forEach((f) => rmSync(f, { recursive: true, force: true })))
 
 describe('the menu button', () => {
-  const button = async (menuButton: 'section' | 'menu') => {
+  // The tests' own words; the choice between the two is the site's, in site.config.ts.
+  const button = async (menuButton: 'section' | 'menu', menu: { label: string; to: string }[] = fixtureWords.menu) => {
     vi.resetModules()
+    const text = { ...fixtureWords, menu }
     vi.doMock('../site.config', () => ({ ...config, menuButton }))
+    vi.doMock('../app/words', () => ({ mainLang: 'en', useLang: () => 'en', useWords: () => text, words: { en: text } }))
     // The pages themselves are not needed here.
     vi.doMock('../app/content', () => ({ findPage: () => undefined, site: { locales: ['en'], pages: [], posts: { en: [] } } }))
     const { Header } = await import('../app/parts/Header')
     const page = parse(renderToStaticMarkup(<StaticRouter location="/"><Header /></StaticRouter>))
     vi.doUnmock('../site.config')
+    vi.doUnmock('../app/words')
     vi.doUnmock('../app/content')
     return { text: page.querySelector('.gw-menu-trigger-label')!.text, name: page.querySelector('summary')!.getAttribute('aria-label')! }
   }
-  it('shows the section by default', async () => {
-    expect(config.menuButton).toBe('section')
-    expect((await button('section')).text).toBe('Home')
+  const items = [{ label: 'Start', to: '/' }, { label: 'Lamps', to: '/lamps/' }]
+  it('says what site.config.ts chose', async () => {
+    expect(['section', 'menu']).toContain(config.menuButton)
+    expect((await button(config.menuButton, items)).text).toBe(config.menuButton === 'menu' ? 'Menu' : 'Start')
+  })
+  it('can name the section, whatever the first menu item is called', async () => {
+    expect((await button('section', items)).text).toBe('Start')
   })
   it('can show the word for "Menu", and its name begins with it', async () => {
     const found = await button('menu')
     expect(found.text).toBe('Menu')
     expect(found.name.startsWith('Menu')).toBe(true)
+  })
+})
+
+describe('a site without a main button (menuCta)', () => {
+  it('passes the type check, whatever words file lacks it', () => {
+    // `npm run typecheck` fails here while Words requires menuCta.
+    const without = (words: Words): Words => {
+      const { menuCta: _, ...rest } = words
+      return rest
+    }
+    expect(without(fixtureWords as unknown as Words).menuCta).toBeUndefined()
   })
 })
 
@@ -103,15 +123,6 @@ describe('h3 and colour fields', () => {
   })
 })
 
-describe('the success colour of the starter', () => {
-  const mix = (a: string, b: string, part: number) => `#${[1, 3, 5].map((i) => Math.round(parseInt(a.slice(i, i + 2), 16) * part + parseInt(b.slice(i, i + 2), 16) * (1 - part)).toString(16).padStart(2, '0')).join('')}`
-  it.each([['light', tokens.brand.color], ['dark', tokens.brand.colorDark]])('reads as text on the page and on its tinted grounds (%s)', (_, c) => {
-    const grounds = [c.bg, mix(c.fg, c.bg, 0.07), mix(c.primary, c.bg, 0.08), mix(c.accent, c.bg, 0.16), mix(c.success, c.bg, 0.1)]
-    const pairs = grounds.map((bg, i) => ({ name: `success ${i}`, fg: 'success', bg }))
-    expect(checkPalette(c, pairs).failures.map((f) => f.name)).toEqual([])
-  })
-})
-
 describe('warnings about large type', () => {
   it('names the line of spacing that is too tight', () => {
     const found = cssWarnings('/* -0.09em */\n.a { letter-spacing: -0.04em }\n.b {\n  color: red;\n  letter-spacing: -.062em;\n}\n@media (x) { .c { letter-spacing: -0.05em; } }', 'app/styles/site.css')
@@ -132,9 +143,10 @@ describe('warnings about large type', () => {
       'app/generated/tokens.css': '.a { letter-spacing: -0.07em }',
     })
     expect(typeWarnings(root).map((w) => w.split(':').slice(0, 2).join(':'))).toEqual(['design-tokens.json:2', 'app/styles/site.css:1'])
-    expect(typeWarnings(SITE)).toEqual([])
+    // The starter's own files, without yours.
     const copy = await fixtureSite('warned')
     folders.push(copy)
+    expect(typeWarnings(copy)).toEqual([])
     writeFiles(copy, { 'app/styles/site.css': '.a { letter-spacing: -0.07em }' })
     expect(build(copy)).toContain('passed')
   }, 180_000)

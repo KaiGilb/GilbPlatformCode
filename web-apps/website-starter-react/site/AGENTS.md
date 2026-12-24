@@ -164,6 +164,8 @@ listed under it by themselves, in `order`, and Blog shows the newest posts (and 
 (`{ label, to }`) is the button in the menu, and on wide screens beside it in the header (`headerCta = false` in `site.config.ts` turns that
 one off). A `to` such as `/#menu` leads to `id="menu"` on that page (per language; a missing id stops the build) and is never the current
 page. The menu button shows your section; `menuButton = 'menu'` in `site.config.ts` shows the word `sectionMenu.menu`.
+The section menu stays on every page and width; you may change its words, colors, corner and place in the header. Set `--header-ink` and
+`--header-ground` for a header of other colors. The page's edge, for header, scenes and ending, is `--gw-edge`: set it in `site.css` on `:root`.
 
 The footer is `SiteFooter`, filled with the menu's links, the feed and `contact` in `site.config.ts`; `footer` in the
 words file may set `tagline`, `links` and `legal`. For your own, export `Footer` from a file in `app/sections/`: it gets
@@ -235,7 +237,7 @@ its home page. Also add `content/nb/contact/sent.md` and `failed.mdx`.
 
 | Gate | Refuses | Fix |
 | --- | --- | --- |
-| G1 finished page | no or two `h1`, missing title, description or share tags, under 40 words (5 on 404, sent, failed, post lists), a share card of the wrong size or 16-bit | complete the frontmatter; one heading; write more |
+| G1 finished page | no or two `h1`, missing title, description or share tags, under 40 words (10 with 3 pictures that have an `alt` text; 5 on 404, sent, failed, post lists), a share card of the wrong size or 16-bit | complete the frontmatter; one heading; write more |
 | G2 scripts | a script without its part, a part without its script, inline or `on...` scripts, too large | add `app/enhance/name.ts` or `app/islands/name.tsx`; no `<script>` in content; make it smaller |
 | G3 pictures | no width, height or alt; first picture lazy; two `priority`; over 400 KB (full screen 1.2 MB); missing file | use `<Picture>`; set `priority` once |
 | G4 links | a link or `#anchor` that leads nowhere, a page link without closing slash, a link inside a link or with no words or name | correct the address, add the page or words |

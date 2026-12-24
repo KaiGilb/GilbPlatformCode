@@ -4,11 +4,14 @@ import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { parse } from 'node-html-parser'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { BentoPanels, cover, HorizonCover, NameEndingFooter, sceneComponents } from '../app/parts/scenes'
 import { LangContext } from '../app/words'
 import { build, fixtureSite } from './fixtures/site'
 import { SITE, writeFiles } from './helpers'
+
+// One main language for the links below, whatever yours is.
+vi.mock('../site.config', async () => await import('./fixtures/site.config'))
 
 const names = Object.keys(sceneComponents)
 const slug = (name: string) => name.replace(/\B[A-Z]/g, '-$&').toLowerCase()

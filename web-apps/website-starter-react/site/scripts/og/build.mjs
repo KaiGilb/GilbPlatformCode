@@ -18,32 +18,87 @@ const MARGIN = 80
 const TEXT_WIDTH = WIDTH - 2 * MARGIN
 const LINES = 3
 /** Raise it when the drawing changes, so cards are drawn again. */
-const DRAWING = 1
+const DRAWING = 2
 
 const require = createRequire(import.meta.url)
 const bundled = (weight) => ['latin', 'latin-ext'].map((set) => require.resolve(`@fontsource/inter/files/inter-${set}-${weight}-normal.woff`))
 
+const point = (onCurve, endContour, x, y) => ({ onCurve, endContour, x, y, copy() { return point(this.onCurve, this.endContour, this.x, this.y) } })
+
+/**
+ * A variable .woff2 at one weight. fontkit's getVariation() cannot read such a file again once it has
+ * unpacked it, so the same is done here on the unpacked font: each letter's points are moved by the
+ * font's own variation data.
+ */
+function woff2Instance(font, settings) {
+  font._decompress()
+  const { glyf, gvar } = font.directory.tables
+  if (!glyf || !gvar) return undefined
+  // Unpack the letters before there are any weights: fontkit cannot do both at once.
+  if (glyf.transformed && !font._transformedGlyphs) font._transformGlyfTable()
+  const coords = font.fvar.axis.map((a) => Math.max(a.minValue, Math.min(a.maxValue, settings[a.axisTag.trim()] ?? a.defaultValue)))
+  const at = Object.create(font, { variationCoords: { value: coords }, _glyphs: { value: {} } })
+  // fontkit has remembered "no variation" on the font itself: ask its own getter again.
+  let proto = Object.getPrototypeOf(font)
+  while (!Object.getOwnPropertyDescriptor(proto, '_variationProcessor')) proto = Object.getPrototypeOf(proto)
+  Object.defineProperty(at, '_variationProcessor', Object.getOwnPropertyDescriptor(proto, '_variationProcessor'))
+  if (!glyf.transformed) return at
+  const moved = (id) => {
+    const letter = font._transformedGlyphs[id]
+    const parts = letter.components
+    if (!parts && !letter.points) return letter
+    const points = parts ? parts.map((c) => point(true, true, c.dx, c.dy)) : letter.points.map((p) => point(p.onCurve, p.endContour, p.x, p.y))
+    // Four more stand for the letter's room; the width comes from the font's width table.
+    for (let i = 0; i < 4; i++) points.push(point(false, true, 0, 0))
+    at._variationProcessor.transformPoints(id, points)
+    return parts ? { ...letter, components: parts.map((c, i) => ({ ...c, dx: points[i].x, dy: points[i].y })) } : { ...letter, points: points.slice(0, -4) }
+  }
+  at._getBaseGlyph = function (id, characters) {
+    if (!this._glyphs[id]) {
+      font._getBaseGlyph.call(this, id, characters)
+      this._glyphs[id]._decode = () => moved(id)
+    }
+    return this._glyphs[id]
+  }
+  return at
+}
+
+/** How far a file's weight ("400" or "100 900") is from the one asked for. */
+const off = (file, weight) => {
+  const [low, high = low] = String(file.weight ?? 400).split(/\s+/).map(Number)
+  return Math.max(0, low - weight, weight - high)
+}
+
 /** The fonts to try for each letter, first that has it wins: your own heading font, then Inter. */
 export function cardFonts(root, font) {
-  const family = firstFamily(font.heading ?? font.sans).toLowerCase()
-  const own = (font.files ?? []).filter((f) => f.family.toLowerCase() === family && (f.style ?? 'normal') === 'normal').map((f) => join(root, 'public', f.src))
+  const family = firstFamily(font.heading ?? font.sans)
   const weight = headingWeight(font)
+  const hosted = (font.files ?? []).filter((f) => f.family.toLowerCase() === family.toLowerCase())
+  // Upright files if there are any, else the slanted ones; the nearest weight first.
+  const upright = hosted.filter((f) => (f.style ?? 'normal') === 'normal')
+  const own = (upright.length ? upright : hosted).sort((a, b) => off(a, weight) - off(b, weight)).map((f) => join(root, 'public', f.src))
+  // A face that cannot be drawn is left out.
   const open = (file) => {
-    const opened = openSync(file)
-    if (!opened.variationAxes?.wght) return opened
-    // fontkit cannot make a weight of a variable .woff2 (what it returns breaks when read): such a
-    // face is left out, and the card is drawn with Inter.
     try {
-      const instance = opened.getVariation({ wght: weight, ...variationAxes(font.display?.variation) })
+      const opened = openSync(file)
+      if (!opened.variationAxes?.wght) return opened
+      const settings = { wght: weight, ...variationAxes(font.display?.variation) }
+      const instance = opened.type === 'WOFF2' ? woff2Instance(opened, settings) : opened.getVariation(settings)
       instance.hasGlyphForCodePoint(97)
+      if (opened.type === 'WOFF2') instance.layout('a').glyphs[0].path.toSVG()
       return instance
     } catch {
       return undefined
     }
   }
-  const title = [...own, ...bundled(700)]
+  const drawn = own.map(open).filter(Boolean)
+  const bold = bundled(700)
   const text = bundled(400)
-  return { title: title.map(open).filter(Boolean), text: text.map(open), files: [...title, ...text], weight }
+  // Computers' own fonts ('system-ui' and the like) have no file to draw from, and none to ask for.
+  const note = drawn.length || /^(system-ui|-apple-system|ui-[a-z-]+|sans-serif|serif|monospace)$/i.test(family)
+    ? undefined
+    : `Share cards: drawn in Inter, not ${family}: list an upright .woff2 or .ttf file of ${family} in brand.font.files (design-tokens.json).`
+  return { title: [...drawn, ...bold.map(open)], text: text.map(open), files: [...own, ...bold, ...text], weight, note }
 }
 
 const fontFor = (fonts, code) => fonts.find((f) => f.hasGlyphForCodePoint(code))
@@ -210,10 +265,12 @@ export async function buildCards(root = process.cwd()) {
   }
   for (const file of readdirSync(folder)) if (!used.has(file)) rmSync(join(folder, file))
   save(siteCard, routes)
-  return { drawn, cards: used.size }
+  // Nothing drawn (a card of your own): nothing to say about its font.
+  return { drawn, cards: used.size, note: used.size ? fonts.note : undefined }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { drawn, cards } = await buildCards()
+  const { drawn, cards, note } = await buildCards()
   console.log(`Share cards: ${cards}, ${drawn} drawn now.`)
+  if (note) console.log(note)
 }

@@ -12,7 +12,7 @@ import { checkDrafts, checkFeeds, checkLanguages, draftNeedles } from './check-s
 import { madeYours } from './made-yours.mjs'
 import { typeWarnings } from './check-type.mjs'
 
-export const LIMITS = { words: 40, wordsShort: 5, plainGzip: 12 * 1024, partGzip: 3 * 1024, laterGzip: 20 * 1024, islandGzip: 130 * 1024, imageBytes: 400 * 1024, fullBytes: 1200 * 1024, htmlGzip: 100 * 1024, cardBytes: 300 * 1024 }
+export const LIMITS = { words: 40, wordsPictures: 10, pictures: 3, wordsShort: 5, plainGzip: 12 * 1024, partGzip: 3 * 1024, laterGzip: 20 * 1024, islandGzip: 130 * 1024, imageBytes: 400 * 1024, fullBytes: 1200 * 1024, htmlGzip: 100 * 1024, cardBytes: 300 * 1024 }
 /** Compressed bytes of a part's scripts on the page, and of those it fetches later. */
 export const PART_LIMITS = {
   'contact-form': { page: 2 * 1024 },
@@ -127,8 +127,10 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, sheets = 
       if (wrong) fail('G1', `its share picture ${card} ${wrong}.`)
     }
     const words = visibleText(main).split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length
-    // A list of posts is as long as there are posts.
-    const need = SHORT_PAGES.test(file) || main?.querySelector('[data-list]') ? LIMITS.wordsShort : LIMITS.words
+    // A list of posts is as long as there are posts. A page of pictures says much with them: those
+    // with an alt text count (alt="" is decoration).
+    const shown = new Set((main?.querySelectorAll('img') ?? []).filter((img) => img.getAttribute('alt')?.trim()).map((img) => img.getAttribute('src')))
+    const need = SHORT_PAGES.test(file) || main?.querySelector('[data-list]') ? LIMITS.wordsShort : shown.size >= LIMITS.pictures ? LIMITS.wordsPictures : LIMITS.words
     if (words < need) fail('G1', `the main part holds ${words} words of text and needs at least ${need}.`)
 
     const weigh = (set) => [...set].reduce((sum, f) => sum + (fileFor(f) ? gzipFile(f) : 0), 0)
