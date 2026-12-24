@@ -32,7 +32,7 @@ import { CutShelf } from "@kaigilb/gilbwebsitecode-react-cut-shelf";
 
 `--site-block-bg`, `-fg`, `-accent`, `-on-accent`, `-focus`, `-heading-font`, `-heading-weight`.
 Display type: `--gw-display-weight` (400), `-tracking`, `-leading`, `-case`, `-em`.
-`--gw-display-em` is the typeface's width per letter; set it a little high. Measured on lines of sample text: a wide heavy face in capitals (Anybody at width 135) about 0.92, a plain grotesque (Host Grotesk 500) about 0.5, a light italic serif (Playfair 300) under 0.44. The default is 0.52.
+`--gw-display-em` is the typeface's width per letter; set it a little high. Measured on lines of sample text: a wide heavy face in capitals (Anybody at width 135) about 0.97, a plain grotesque (Host Grotesk 500) about 0.5, a light italic serif (Playfair 300) under 0.44. The default is 0.52.
 `ground` is `page` (default), `ink` (the site's two colours swapped), `accent` or any CSS colour; give `ink` with a colour of your own. `--gw-edge` is the side margin.
 Its own: `--gw-corner`, `--gw-shelf-card` (card width, 27vw; 38vw up to 1023 px, 79vw up to 599 px), `--gw-shelf-height` (58svh), `--gw-shelf-gap`, `--gw-shelf-title-size`.
 Colour cards take four fields in turn, mixed from the site's accent and text colours. Check that your own two colours give 4.5 to 1 in the mixes, and give `color` and `ink` together when you set your own.

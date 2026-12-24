@@ -32,7 +32,7 @@ import { SlowStrip } from "@kaigilb/gilbwebsitecode-react-slow-strip";
 
 `--site-block-bg`, `-fg`, `-accent`, `-on-accent`, `-focus`, `-heading-font`, `-heading-weight`.
 Display type: `--gw-display-weight` (400), `-tracking`, `-leading`, `-case`, `-em`.
-`--gw-display-em` is the typeface's width per letter; set it a little high. Measured on lines of sample text: a wide heavy face in capitals (Anybody at width 135) about 0.92, a plain grotesque (Host Grotesk 500) about 0.5, a light italic serif (Playfair 300) under 0.44. The default is 0.52.
+`--gw-display-em` is the typeface's width per letter; set it a little high. Measured on lines of sample text: a wide heavy face in capitals (Anybody at width 135) about 0.97, a plain grotesque (Host Grotesk 500) about 0.5, a light italic serif (Playfair 300) under 0.44. The default is 0.52.
 `ground` is `page` (default), `ink` (the site's two colours swapped), `accent` or any CSS colour; give `ink` with a colour of your own. `--gw-edge` is the side margin.
 Its own: `--gw-corner`, `--gw-strip-height` (36svh), `--gw-strip-gap` (6px), `--gw-strip-word-size`, `--gw-strip-mark` (the dot between words).
 

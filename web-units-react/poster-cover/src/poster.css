@@ -1,7 +1,7 @@
 /* Theme: the --site-block-* variables with neutral fallbacks, and the display variables --gw-display-em (em per
    letter of the site's headline face), -weight, -tracking, -leading, -case. The part's own: --gw-edge, --gw-corner,
    --gw-header-space, --gw-display-max, --gw-poster-height, --gw-shade-color, --gw-shade, --gw-shade-small,
-   --gw-header-shade. */
+   --gw-header-shade (the three strengths of the one shade). */
 .gw-poster, .gw-poster * { box-sizing: border-box; }
 .gw-poster {
   --gw-ink: var(--gw-poster-ink, #ffffff);
@@ -23,14 +23,45 @@
 .gw-poster-media { position: absolute; inset: 0; z-index: 0; }
 .gw-poster-media picture { display: block; width: 100%; height: 100%; }
 .gw-poster-media img { display: block; width: 100%; height: 100%; max-width: none; object-fit: cover; object-position: var(--gw-focus, 50% 50%); }
-/* The site's header lies over the top edge: a short fade behind it, nothing over the rest. */
-.gw-poster-headshade {
-  position: absolute; inset: 0 0 auto; z-index: 1; pointer-events: none;
-  height: calc(var(--gw-header-space, 4.5rem) * 2.4);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--gw-shade-color, #000000) var(--gw-header-shade, 64%), transparent),
-    color-mix(in srgb, var(--gw-shade-color, #000000) calc(var(--gw-header-shade, 64%) * 0.93), transparent) 30%,
-    color-mix(in srgb, var(--gw-shade-color, #000000) calc(var(--gw-header-shade, 64%) * 0.45), transparent) 62%, transparent);
+/* One shade over the whole picture, as wide as the cover and without an edge anywhere: it keeps the site's header
+   readable at the top and the words readable below. Over a pure white picture large white words keep 3 to 1 or
+   more and small ones 4.5 to 1 or more. */
+.gw-poster-shade {
+  position: absolute; inset: 0; z-index: 1; pointer-events: none;
+  --gw-top: var(--gw-header-shade, 64%); --gw-veil: var(--gw-shade, 46%); --gw-deep: var(--gw-shade-small, 62%);
+  --gw-c: var(--gw-shade-color, #000000);
+  --gw-floor: calc(var(--gw-veil) * 0.62);
 }
+/* The words of `split` stand from the upper part to the foot: an even veil, deeper at the top and the foot. */
+.gw-poster-split .gw-poster-shade {
+  background: linear-gradient(180deg,
+    color-mix(in srgb, var(--gw-c) var(--gw-top), transparent), color-mix(in srgb, var(--gw-c) calc(var(--gw-top) * 0.95), transparent) 6%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-top) * 0.4 + var(--gw-veil) * 0.6), transparent) 14%,
+    color-mix(in srgb, var(--gw-c) var(--gw-veil), transparent) 24%, color-mix(in srgb, var(--gw-c) var(--gw-veil), transparent) 42%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-veil) * 0.6 + var(--gw-deep) * 0.4), transparent) 50%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-veil) * 0.15 + var(--gw-deep) * 0.85), transparent) 58%,
+    color-mix(in srgb, var(--gw-c) var(--gw-deep), transparent) 66%, color-mix(in srgb, var(--gw-c) var(--gw-deep), transparent));
+}
+/* In `low` the words are at the foot: above them an even light veil stays, which the header's shade runs into and
+   the words' shade rises out of, both gently. */
+.gw-poster-low .gw-poster-shade {
+  background: linear-gradient(180deg,
+    color-mix(in srgb, var(--gw-c) var(--gw-top), transparent) 0%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.9), transparent) 5%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.62), transparent) 11%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.28), transparent) 18%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.07), transparent) 25%,
+    color-mix(in srgb, var(--gw-c) var(--gw-floor), transparent) 31%,
+    color-mix(in srgb, var(--gw-c) var(--gw-floor), transparent) 44%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.08), transparent) 50%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.28), transparent) 57%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.54), transparent) 64%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.78), transparent) 71%,
+    color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.94), transparent) 78%,
+    color-mix(in srgb, var(--gw-c) var(--gw-deep), transparent) 84%,
+    color-mix(in srgb, var(--gw-c) var(--gw-deep), transparent) 100%);
+}
+.gw-poster-shade-light .gw-poster-shade { opacity: 0.55; }
 
 /* ----- the stage and the headline ----- */
 .gw-poster-stage {
@@ -74,25 +105,6 @@
 .gw-poster-cta::after { content: "\2192" / ""; }
 .gw-poster-cta:hover { text-decoration: underline; text-underline-offset: 0.25em; }
 .gw-poster a:focus-visible { outline: 3px solid var(--gw-ink); outline-offset: 3px; }
-
-/* The soft shade, only behind words that lie on a picture: at full strength under the whole of the text's box,
-   then fading to nothing outside it, so that no edge shows. */
-.gw-poster-shaded .gw-poster-words::after, .gw-poster-shaded .gw-poster-aside::after {
-  content: ""; position: absolute; z-index: -1; pointer-events: none;
-  --gw-fx: 0.9em; --gw-fy: 0.42em; --gw-over-y: 0.16em;
-  inset: calc(-1 * var(--gw-fy) - var(--gw-over-y)) calc(-1 * var(--gw-fx) - var(--gw-over-y));
-  background: color-mix(in srgb, var(--gw-shade-color, #000000) var(--gw-shade, 44%), transparent);
-  --gw-fade-x: linear-gradient(90deg, transparent, rgb(0 0 0 / 0.1) calc(var(--gw-fx) * 0.25), rgb(0 0 0 / 0.5) calc(var(--gw-fx) * 0.55), rgb(0 0 0 / 0.9) calc(var(--gw-fx) * 0.85), #000000 var(--gw-fx),
-    #000000 calc(100% - var(--gw-fx)), rgb(0 0 0 / 0.9) calc(100% - var(--gw-fx) * 0.85), rgb(0 0 0 / 0.5) calc(100% - var(--gw-fx) * 0.55), rgb(0 0 0 / 0.1) calc(100% - var(--gw-fx) * 0.25), transparent);
-  --gw-fade-y: linear-gradient(180deg, transparent, rgb(0 0 0 / 0.1) calc(var(--gw-fy) * 0.25), rgb(0 0 0 / 0.5) calc(var(--gw-fy) * 0.55), rgb(0 0 0 / 0.9) calc(var(--gw-fy) * 0.85), #000000 var(--gw-fy),
-    #000000 calc(100% - var(--gw-fy)), rgb(0 0 0 / 0.9) calc(100% - var(--gw-fy) * 0.85), rgb(0 0 0 / 0.5) calc(100% - var(--gw-fy) * 0.55), rgb(0 0 0 / 0.1) calc(100% - var(--gw-fy) * 0.25), transparent);
-  -webkit-mask-image: var(--gw-fade-x), var(--gw-fade-y); -webkit-mask-composite: source-in;
-  mask-image: var(--gw-fade-x), var(--gw-fade-y); mask-composite: intersect;
-}
-.gw-poster-shaded .gw-poster-aside::after {
-  --gw-fx: 6rem; --gw-fy: 4rem; --gw-over-y: 0px;
-  background: color-mix(in srgb, var(--gw-shade-color, #000000) var(--gw-shade-small, 58%), transparent);
-}
 
 /* ----- split ----- */
 /* Every second line starts further right; the size leaves room for a clear step. */
@@ -183,9 +195,24 @@
   .gw-poster-two .gw-poster-wide {
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
   }
-  .gw-poster-two .gw-poster-wide .gw-poster-words::after { display: none; }
   .gw-poster-two .gw-poster-phone { display: block; }
   .gw-poster-media img { object-position: var(--gw-focus-phone, 50% 50%); }
+  .gw-poster-low .gw-poster-shade {
+    background: linear-gradient(180deg,
+      color-mix(in srgb, var(--gw-c) var(--gw-top), transparent) 0%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.88), transparent) 5%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.6), transparent) 10%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.26), transparent) 16%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-top) - var(--gw-floor)) * 0.05), transparent) 22%,
+      color-mix(in srgb, var(--gw-c) var(--gw-floor), transparent) 25%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.08), transparent) 31%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.3), transparent) 38%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.6), transparent) 45%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.85), transparent) 52%,
+      color-mix(in srgb, var(--gw-c) calc(var(--gw-floor) + (var(--gw-deep) - var(--gw-floor)) * 0.96), transparent) 57%,
+      color-mix(in srgb, var(--gw-c) var(--gw-deep), transparent) 62%,
+      color-mix(in srgb, var(--gw-c) var(--gw-deep), transparent) 100%);
+  }
 
   .gw-poster-step .gw-poster-stage { --gw-room: calc((100cqw - 2 * var(--gw-e)) * 0.9); }
   .gw-poster-corners .gw-poster-stage { --gw-room: calc((100cqw - 2 * var(--gw-e)) * 0.94); --gw-max: var(--gw-display-max, 21cqw); }
@@ -243,7 +270,7 @@
 
 @media print {
   .gw-poster { min-height: 0; background: none; color: var(--site-block-print-fg, #1a1a1a); }
-  .gw-poster-headshade, .gw-poster .gw-poster-words::after, .gw-poster .gw-poster-aside::after { display: none; }
+  .gw-poster-shade { display: none; }
   .gw-poster.gw-poster * { color: var(--site-block-print-fg, #1a1a1a); animation: none; }
   .gw-poster .gw-poster-media { position: relative; height: 9cm; }
   .gw-poster .gw-poster-object { height: 9cm; margin-top: 0; }
@@ -254,7 +281,7 @@
 @media (forced-colors: active) {
   .gw-poster { background: Canvas; }
   .gw-poster.gw-poster * { color: CanvasText; }
-  .gw-poster-headshade, .gw-poster-shaded .gw-poster-words::after, .gw-poster-shaded .gw-poster-aside::after { display: none; }
+  .gw-poster-shade { display: none; }
   /* The browser puts a plate of its own behind each line: tight lines would cover one another. */
   .gw-poster .gw-poster-title { line-height: 1.25; }
   /* The words keep a solid ground of their own over the picture. */

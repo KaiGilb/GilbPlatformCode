@@ -65,8 +65,8 @@ export interface PosterCoverProps {
   ink?: string;
   /** Room kept free at the top for the site's header, which lies over the cover. A CSS length. Default `4.5rem`. */
   headerSpace?: string;
-  /** The soft shade behind words that lie on a picture. Default true. */
-  shade?: boolean;
+  /** The shade over a picture that carries words. Default true; `"light"` or false for a dark picture. */
+  shade?: boolean | "light";
   headingLevel?: 1 | 2 | 3;
 }
 
@@ -148,6 +148,7 @@ export function PosterCover({
     named && `gw-poster-ground-${named}`,
     onPicture && "gw-poster-on-picture",
     onPicture && shade && "gw-poster-shaded",
+    onPicture && shade === "light" && "gw-poster-shade-light",
     !hasPicture && "gw-poster-bare",
     phone && "gw-poster-two",
   ].filter(Boolean).join(" ");
@@ -220,7 +221,7 @@ export function PosterCover({
   return (
     <section className={classes} style={style}>
       {look === "split" || look === "low" ? media : null}
-      {onPicture && shade ? <div className="gw-poster-headshade" aria-hidden="true" /> : null}
+      {onPicture && shade ? <div className="gw-poster-shade" aria-hidden="true" /> : null}
       <div className="gw-poster-stage">
         {title}
         {look === "behind" ? media : null}

@@ -6,7 +6,7 @@ A full-screen picture with a few words that closes to a smaller frame while scro
 
 - For: the turn from a mood into a place or a fact.
 - Which businesses: architects, hotels, venues, farms, restaurants.
-- Pictures: one, landscape, at least 2400 px wide, the subject in the middle third (the frame and the phone cut the sides away). A half-black shade is laid behind the words only.
+- Pictures: one, landscape, at least 2400 px wide, the subject in the middle third (the frame and the phone cut the sides away). A shade, half black at the height of the words and lighter above and below, lies over the whole picture until the words leave.
 - Words: 5 to 10 over the picture on two or three lines; a caption of 1 to 3 words; a text of at most 30 words and one link.
 - Do not use it: twice on a page, with a picture whose subject is at an edge, or as the carrier of something the visitor must read at once.
 
@@ -32,10 +32,10 @@ import { ClosingWindow } from "@kaigilb/gilbwebsitecode-react-closing-window";
 
 `--site-block-bg`, `-fg`, `-accent`, `-on-accent`, `-focus`, `-heading-font`, `-heading-weight`.
 Display type: `--gw-display-weight` (400), `-tracking`, `-leading`, `-case`, `-em`.
-`--gw-display-em` is the typeface's width per letter; set it a little high. Measured on lines of sample text: a wide heavy face in capitals (Anybody at width 135) about 0.92, a plain grotesque (Host Grotesk 500) about 0.5, a light italic serif (Playfair 300) under 0.44. The default is 0.52.
+`--gw-display-em` is the typeface's width per letter; set it a little high. Measured on lines of sample text: a wide heavy face in capitals (Anybody at width 135) about 0.97, a plain grotesque (Host Grotesk 500) about 0.5, a light italic serif (Playfair 300) under 0.44. The default is 0.52.
 `ground` is `page` (default), `ink` (the site's two colours swapped), `accent` or any CSS colour; give `ink` with a colour of your own. `--gw-edge` is the side margin.
-Its own: `--gw-corner`, `--gw-window-words` (white), `--gw-window-shade` (half black), `--gw-window-title-size`.
-The words stay over the picture whatever the ground is. White on the default shade over a pure white picture measured 3.8 to 1 or more.
+Its own: `--gw-corner`, `--gw-window-words` (white), `--gw-window-shade` (the shade at its deepest, half black), `--gw-window-title-size`.
+The words stay over the picture whatever the ground is. White on the default shade over a pure white picture keeps 3 to 1 or more.
 
 ## Movement and scripts
 

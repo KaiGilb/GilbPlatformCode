@@ -1,6 +1,6 @@
 /* Theme: --site-block-bg, -fg, -accent, -on-accent, -focus, -heading-font, -heading-weight. The part's own:
    --gw-edge, --gw-corner, --gw-display-*, --gw-window-words (the words on the picture), --gw-window-shade (the
-   soft shade behind them), --gw-window-title-size. */
+   colour of the shade behind them, at its deepest), --gw-window-title-size. */
 .gw-window, .gw-window * { box-sizing: border-box; }
 .gw-window {
   --gw-ground: var(--site-block-bg, #ffffff);
@@ -64,7 +64,8 @@
    screen is tall enough ----- */
 @supports (animation-timeline: view()) and (animation-range: contain) {
   @media screen and (prefers-reduced-motion: no-preference) and (forced-colors: none) and (min-height: 32rem) {
-    .gw-window { height: 220vh; view-timeline: --gw-window block; }
+    /* No inset: a page's scroll-padding would otherwise start the closing before the section fills the screen. */
+    .gw-window { height: 220vh; view-timeline: --gw-window block; view-timeline-inset: 0; }
     .gw-window-screen { position: sticky; top: 0; display: block; height: 100vh; padding: 0; overflow: hidden; }
     .gw-window .gw-window-picture {
       position: absolute; inset: 0; width: auto; height: auto; z-index: 1; border-radius: 0;
@@ -73,16 +74,36 @@
     }
     .gw-window-title {
       position: absolute; z-index: 2; left: var(--gw-window-e); right: var(--gw-window-e); top: 50%; translate: 0 -50%;
-      width: fit-content; max-width: calc(100% - 2 * var(--gw-window-e)); margin-inline: auto; isolation: isolate; pointer-events: none;
+      width: fit-content; max-width: calc(100% - 2 * var(--gw-window-e)); margin-inline: auto; pointer-events: none;
       color: var(--gw-window-words, #ffffff);
       animation: gw-window-leave linear forwards; animation-timeline: --gw-window; animation-range: contain 4% contain 30%;
     }
-    /* A soft shade behind the words only: even under every letter, feathered away outside them. Half black keeps
-       white words at 3 to 1 or more even on a white picture. */
-    .gw-window-title::before {
-      content: ""; position: absolute; z-index: -1; inset: -5vw;
-      background: var(--gw-window-shade, rgb(0 0 0 / 0.5));
-      filter: blur(2.5vw);
+    /* One shade over the whole picture, deepest at the height of the words and running out to the top and bottom,
+       so that it has no edge. Half black keeps large white words at 3 to 1 or more even on a white picture. It leaves
+       with the words. */
+    .gw-window-picture::after {
+      content: ""; position: absolute; inset: 0; z-index: 1; pointer-events: none;
+      --gw-s: var(--gw-window-shade, rgb(0 0 0 / 0.52));
+      background: linear-gradient(180deg,
+        color-mix(in srgb, var(--gw-s) 34%, transparent) 0%,
+        color-mix(in srgb, var(--gw-s) 44%, transparent) 4%,
+        color-mix(in srgb, var(--gw-s) 58%, transparent) 8%,
+        color-mix(in srgb, var(--gw-s) 70%, transparent) 12%,
+        color-mix(in srgb, var(--gw-s) 81%, transparent) 16%,
+        color-mix(in srgb, var(--gw-s) 89%, transparent) 20%,
+        color-mix(in srgb, var(--gw-s) 95%, transparent) 25%,
+        color-mix(in srgb, var(--gw-s) 99%, transparent) 30%,
+        var(--gw-s) 36%,
+        var(--gw-s) 64%,
+        color-mix(in srgb, var(--gw-s) 99%, transparent) 70%,
+        color-mix(in srgb, var(--gw-s) 95%, transparent) 75%,
+        color-mix(in srgb, var(--gw-s) 89%, transparent) 80%,
+        color-mix(in srgb, var(--gw-s) 81%, transparent) 84%,
+        color-mix(in srgb, var(--gw-s) 70%, transparent) 88%,
+        color-mix(in srgb, var(--gw-s) 58%, transparent) 92%,
+        color-mix(in srgb, var(--gw-s) 44%, transparent) 96%,
+        color-mix(in srgb, var(--gw-s) 34%, transparent) 100%);
+      animation: gw-window-leave linear forwards; animation-timeline: --gw-window; animation-range: contain 4% contain 30%;
     }
     .gw-window .gw-window-notes { display: contents; }
     .gw-window-caption, .gw-window-aside {

@@ -37,7 +37,7 @@ import { PosterCover } from "@kaigilb/gilbwebsitecode-react-poster-cover";
 | `align?` | `behind`: `center` (default) or `start` |
 | `ground?`, `ink?` | `page`, `ink`, `accent` or any colour; the text colour |
 | `headerSpace?` | room kept for your header, default `4.5rem` |
-| `shade?` | the soft shade behind words on a picture, default `true` |
+| `shade?` | the shade over a picture that carries words: `true` (default), `"light"` or `false` for a dark picture |
 | `headingLevel?` | 1 (default), 2, 3 |
 
 ## Your header on top
@@ -67,13 +67,13 @@ Faces come from `--site-block-heading-font` and `-heading-weight`. Set `--gw-dis
 | a light italic serif | 0.43 |
 | a wide heavy face in capitals | 0.97 |
 
-Also: `--gw-display-weight`, `-tracking` (-0.03em), `-leading` (0.92), `-case` (none), `-style`, `-max` (the largest size), `--gw-edge`, `--gw-corner` (0), `--gw-poster-height` (the whole screen), `--gw-shade-color`, `--gw-shade` (44%), `--gw-shade-small` (58%), `--gw-header-shade` (64%).
+Also: `--gw-display-weight`, `-tracking` (-0.03em), `-leading` (0.92), `-case` (none), `-style`, `-max` (the largest size), `--gw-edge`, `--gw-corner` (0), `--gw-poster-height` (the whole screen), `--gw-shade-color`, `--gw-shade` (46%), `--gw-shade-small` (62%), `--gw-header-shade` (64%).
 
 With an italic face whose letters hang far to the left, raise `--gw-edge`.
 
 ## The shade and contrast
 
-The shade is at full strength under the box of each line and of the small text, and fades to nothing around it. At the default strengths white headline text stays at 3 to 1 or better, and small white text at 4.5 to 1 or better, even over plain white. A lower value or a light `ink` needs your own check.
+One shade lies over the whole picture, as wide as the cover, so it has no edge: at the top for the site's header (`--gw-header-shade`), an even veil where the large words stand (`--gw-shade`) and deeper where the small text stands (`--gw-shade-small`). In `low` the upper part of the picture gets only a light veil. At the default strengths white headline text stays at 3 to 1 or better, and small white text at 4.5 to 1 or better, even over plain white. `"light"`, a lower value or a light `ink` needs your own check.
 
 ## Movement and scripts
 

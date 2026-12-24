@@ -46,7 +46,7 @@
 .gw-held-on { opacity: 1; }
 
 @media (max-width: 899px) {
-  .gw-held-step, .gw-held-object-start .gw-held-step { grid-template-columns: minmax(0, 1fr); row-gap: 1.5rem; }
+  .gw-held-step, .gw-held-object-start .gw-held-step { grid-template-columns: minmax(0, 1fr); row-gap: 2rem; }
   .gw-held-media, .gw-held-object-start .gw-held-media { grid-column: 1; grid-row: 1; height: 100vw; }
   .gw-held-words, .gw-held-object-start .gw-held-words { grid-column: 1; grid-row: 2; }
   .gw-held-set { font-size: min(var(--gw-held-title-size, 13vw), calc(89vw / (var(--gw-letters) * var(--gw-display-em, 0.52)))); }
@@ -104,7 +104,8 @@
     .gw-held .gw-held-media, .gw-held.gw-held-object-start .gw-held-media { top: 2%; bottom: 40%; left: 0; right: 0; }
     .gw-held.gw-held-cover .gw-held-media { top: 0; bottom: 38%; left: 0; right: 0; }
     .gw-held .gw-held-words, .gw-held.gw-held-object-start .gw-held-words {
-      top: 62%; bottom: 0; left: var(--gw-held-e); right: var(--gw-held-e); width: auto; justify-content: flex-start;
+      /* 2rem of air under the picture, which ends at 62% or above. */
+      top: calc(62% + 2rem); bottom: 0; left: var(--gw-held-e); right: var(--gw-held-e); width: auto; justify-content: flex-start;
     }
   }
 }

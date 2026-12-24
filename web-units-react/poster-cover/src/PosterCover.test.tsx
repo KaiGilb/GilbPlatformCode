@@ -84,13 +84,16 @@ describe("PosterCover", () => {
   test("the shade and the header fade are there only where words lie on a picture, and can be taken off", () => {
     render(<PosterCover lines={["x"]} image="/a.jpg" />);
     expect(section().className).toContain("gw-poster-shaded");
-    expect(one(".gw-poster-headshade")).not.toBeNull();
+    expect(one(".gw-poster-shade")).not.toBeNull();
     for (const p of [{ image: "/a.jpg", shade: false }, {}, { image: "/a.jpg", look: "behind" as const }, { image: "/a.jpg", look: "claim" as const }]) {
       cleanup();
       render(<PosterCover lines={["x"]} {...p} />);
       expect(section().className).not.toContain("gw-poster-shaded");
-      expect(one(".gw-poster-headshade")).toBeNull();
+      expect(one(".gw-poster-shade")).toBeNull();
     }
+    cleanup();
+    render(<PosterCover lines={["x"]} image="/a.jpg" shade="light" />);
+    expect(section().className).toContain("gw-poster-shaded gw-poster-shade-light");
   });
   test("split: step by default with the small text on the free side; corners put the last half at the foot", () => {
     render(<PosterCover lines={["a", "b"]} />);
