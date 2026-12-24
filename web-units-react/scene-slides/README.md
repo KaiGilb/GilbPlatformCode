@@ -37,6 +37,7 @@ It shows the arrows, marks the dot, moves only the row (not the page) and adds L
 ## Theme
 
 `--site-block-bg`, `-fg`, `-accent`, `-focus`, `-radius-lg`, `-heading-font`, `-heading-weight`. Own: `--gw-slides-height` (default 80 % of the screen), `--gw-slides-peek`, `--gw-slides-gap`, `--gw-slides-radius`, `--gw-slides-dark-ground`, `--gw-slides-dark-ink`, `--gw-slides-light-ground`.
+`--gw-edge`, when a site sets it, is the side room of the section, the same as on every other scene.
 
 ## Text on pictures
 

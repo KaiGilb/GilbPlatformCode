@@ -33,6 +33,7 @@ No script. Wide: twelve columns with one plan for each count from 3 to 7, no hol
 ## Theme
 
 `--site-block-bg`, `-fg`, `-muted`, `-accent`, `-on-accent`, `-focus`, `-radius-lg`, `-heading-font`, `-heading-weight`. Own: `--gw-mosaic-row`, `--gw-mosaic-gap`, `--gw-mosaic-radius`, `--gw-mosaic-soft`, `--gw-mosaic-accent-ground`, `--gw-mosaic-ink-ground`, `--gw-mosaic-shade`, `--gw-mosaic-shade-mid`, `--gw-mosaic-on-picture`.
+`--gw-edge`, when a site sets it, is the side room of the section, the same as on every other scene.
 
 The default shade keeps white words at 4.5 to 1 even over a white picture. Check your own values if you change the shade.
 The link tile and its hover use `:has`; in a browser without it the link covers only less of the tile.

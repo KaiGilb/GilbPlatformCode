@@ -12,3 +12,10 @@ describe("the style sheet", () => {
     }
   });
 });
+
+describe("the page's edge", () => {
+  test("is --gw-edge when the site sets it, and today's room when not", () => {
+    expect(css).toContain("max-width: calc(76rem + (var(--gw-edge, -1px) + 1px) * 100000)");
+    expect(css).toContain("var(--gw-edge, 1.25rem)");
+  });
+});

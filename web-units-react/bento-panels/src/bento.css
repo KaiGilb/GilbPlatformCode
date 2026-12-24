@@ -1,8 +1,8 @@
 /* Theme: the --site-block-* variables with neutral fallbacks. The part's own: --gw-bento-ink (the near black
-   ground), --gw-bento-gap. */
+   ground), --gw-bento-gap, and the page's --gw-edge. */
 .gw-bento, .gw-bento * { box-sizing: border-box; }
 .gw-bento {
-  max-width: 76rem; margin: 0 auto; padding: clamp(4rem, 9vw, 7rem) 1.25rem;
+  max-width: calc(76rem + (var(--gw-edge, -1px) + 1px) * 100000); margin: 0 auto; padding: clamp(4rem, 9vw, 7rem) var(--gw-edge, 1.25rem);
   color: var(--site-block-fg, #1a1a1a); overflow-wrap: anywhere;
 }
 .gw-bento-head { max-width: 40rem; margin-bottom: clamp(2rem, 4vw, 3rem); }

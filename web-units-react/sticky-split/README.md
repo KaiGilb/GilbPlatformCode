@@ -41,6 +41,7 @@ document.querySelectorAll<HTMLElement>('[data-enhance="sticky-split"]').forEach(
 ## Theme
 
 `--site-block-accent`, `-bg`, `-fg`, `-muted`, `-radius-lg`, `-heading-font`, `-heading-weight`, `-focus`, `-print-fg`. Its own: `--gw-split-stage`, `--gw-split-ink`, `--gw-split-top`.
+`--gw-edge`, when a site sets it, is the side room of the section, the same as on every other scene.
 
 ## Without the script, on a phone, and with reduced motion
 

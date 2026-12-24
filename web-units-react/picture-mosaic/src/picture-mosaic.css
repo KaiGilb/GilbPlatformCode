@@ -1,10 +1,10 @@
 /* Theme: the --site-block-* variables; this part's own are --gw-mosaic-*. Colors have neutral fallbacks. */
 .gw-mosaic, .gw-mosaic * { box-sizing: border-box; }
 .gw-mosaic {
-  padding: clamp(3rem, 8vw, 7rem) clamp(1rem, 4vw, 3rem);
+  padding: clamp(3rem, 8vw, 7rem) var(--gw-edge, clamp(1rem, 4vw, 3rem));
   background: var(--site-block-bg, #ffffff); color: var(--site-block-fg, #1a1a1a);
 }
-.gw-mosaic-head { max-width: 80rem; margin: 0 auto clamp(1.75rem, 4vw, 3rem); overflow-wrap: anywhere; }
+.gw-mosaic-head { max-width: calc(80rem + (var(--gw-edge, -1px) + 1px) * 100000); margin: 0 auto clamp(1.75rem, 4vw, 3rem); overflow-wrap: anywhere; }
 .gw-mosaic-heading {
   margin: 0; max-width: 18ch; font-size: clamp(2.125rem, 1.2rem + 4vw, 4.25rem); line-height: 1.04; letter-spacing: -0.03em;
   font-weight: var(--site-block-heading-weight, 700); text-wrap: balance; hyphens: auto;
@@ -16,7 +16,7 @@
 .gw-mosaic-center .gw-mosaic-head { text-align: center; }
 .gw-mosaic-center .gw-mosaic-heading, .gw-mosaic-center .gw-mosaic-intro { margin-inline: auto; }
 
-.gw-mosaic-frame { max-width: 80rem; margin-inline: auto; container-type: inline-size; }
+.gw-mosaic-frame { max-width: calc(80rem + (var(--gw-edge, -1px) + 1px) * 100000); margin-inline: auto; container-type: inline-size; }
 /* Narrow: the lead across, then two across; a last tile with no partner takes the row. */
 .gw-mosaic-grid {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gw-mosaic-gap, 0.25rem);

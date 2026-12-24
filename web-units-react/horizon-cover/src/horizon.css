@@ -122,8 +122,8 @@
 /* ----- the words and the action ----- */
 .gw-horizon-inner {
   flex: 1 0 auto; display: flex; flex-direction: column; align-items: center;
-  width: 100%; max-width: 76rem; margin: 0 auto;
-  padding: clamp(4.5rem, 13vh, 9rem) 1.25rem clamp(2rem, 7vh, 5rem);
+  width: 100%; max-width: calc(76rem + (var(--gw-edge, -1px) + 1px) * 100000); margin: 0 auto;
+  padding: clamp(4.5rem, 13vh, 9rem) var(--gw-edge, 1.25rem) clamp(2rem, 7vh, 5rem);
   text-align: center;
 }
 .gw-horizon-copy { display: flex; flex-direction: column; align-items: center; width: 100%; min-width: 0; overflow-wrap: anywhere; }

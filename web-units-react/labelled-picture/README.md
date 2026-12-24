@@ -39,6 +39,7 @@ A picture you pass as `picture` must fill the width at its own height, or the pe
 ## Theme
 
 `--site-block-bg`, `-fg`, `-muted`, `-accent`, `-on-accent`, `-focus`, `-radius-lg`, `-heading-font`, `-heading-weight`. Own: `--gw-points-mark`, `--gw-points-mark-ink`, `--gw-points-panel`, `--gw-points-radius`, `--gw-points-shadow`.
+`--gw-edge`, when a site sets it, is the side room of the section, the same as on every other scene.
 
 ## How to take it
 

@@ -16,7 +16,7 @@
   --gw-split-mark: color-mix(in srgb, var(--site-block-accent, #2563eb) 55%, #ffffff);
   background: var(--gw-split-bg);
 }
-.gw-split-inner { max-width: 80rem; margin: 0 auto; padding: clamp(4rem, 10vw, 8rem) 1.25rem; }
+.gw-split-inner { max-width: calc(80rem + (var(--gw-edge, -1px) + 1px) * 100000); margin: 0 auto; padding: clamp(4rem, 10vw, 8rem) var(--gw-edge, 1.25rem); }
 .gw-split-head { max-width: 40rem; margin-bottom: clamp(2.5rem, 6vw, 4.5rem); }
 .gw-split-eyebrow {
   margin: 0 0 1rem; font-size: 0.8125rem; font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--gw-split-muted);

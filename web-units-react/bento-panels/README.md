@@ -43,6 +43,7 @@ Other counts than 4 to 7 are drawn as even rows that fill themselves.
 
 `--site-block-accent`, `-on-accent`, `-bg`, `-fg`, `-muted`, `-radius-lg`, `-heading-font`, `-heading-weight`, `-print-fg`. Its own: `--gw-bento-ink`, `--gw-bento-gap`.
 The brand panel's words are `--site-block-on-accent` on `--site-block-accent`: the site must give a pair that can be read.
+`--gw-edge`, when a site sets it, is the side room of the section, the same as on every other scene.
 
 No script.
 

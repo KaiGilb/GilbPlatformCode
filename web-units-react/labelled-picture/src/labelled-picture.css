@@ -1,7 +1,7 @@
 /* Theme: the --site-block-* variables; this part's own are --gw-points-*. Colors have neutral fallbacks. */
 .gw-points, .gw-points * { box-sizing: border-box; }
 .gw-points {
-  padding: clamp(3rem, 8vw, 7rem) clamp(1rem, 4vw, 3rem);
+  padding: clamp(3rem, 8vw, 7rem) var(--gw-edge, clamp(1rem, 4vw, 3rem));
   background: var(--site-block-bg, #ffffff); color: var(--site-block-fg, #1a1a1a);
 }
 .gw-points-head { min-width: 0; margin-bottom: 0.75rem; overflow-wrap: anywhere; }
@@ -17,7 +17,7 @@
 .gw-points-center .gw-points-layout > .gw-points-head { justify-self: stretch; }
 .gw-points-center .gw-points-heading, .gw-points-center .gw-points-intro { margin-inline: auto; }
 
-.gw-points-frame { max-width: 80rem; margin-inline: auto; container-type: inline-size; }
+.gw-points-frame { max-width: calc(80rem + (var(--gw-edge, -1px) + 1px) * 100000); margin-inline: auto; container-type: inline-size; }
 .gw-points-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; align-items: center; }
 .gw-points-stage { position: relative; min-width: 0; isolation: isolate; }
 .gw-points-stage > picture, .gw-points-stage > picture > img, .gw-points-image { display: block; width: 100%; height: auto; }

@@ -37,6 +37,7 @@ import { HorizonCover } from "@kaigilb/gilbwebsitecode-react-horizon-cover";
 `--site-block-accent`, `-on-accent`, `-bg`, `-fg`, `-radius`, `-radius-lg`, `-heading-font`, `-heading-weight`, `-focus`.
 Its own: `--gw-horizon-sky-top`, `-sky-mid`, `-sky-low`, `-glow`, `-ink`, `-land-1` to `-land-4`, `-height`.
 The front drawn hill is `--site-block-bg`, so the next section grows out of the scene; on a site with another ground there, set `--gw-horizon-land-4`.
+`--gw-edge`, when a site sets it, is the side room of the section, the same as on every other scene.
 
 The skies are fixed colours with a little of the accent mixed in. They do not follow the site's light or dark setting.
 
