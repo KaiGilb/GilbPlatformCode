@@ -35,6 +35,24 @@ export function rehypePictures() {
 }
 
 /**
+ * No link inside a link. Markdown makes a bare address (name@example.com, www.example.com) a link also
+ * where it already is the words of an <a> or <A>: the inner link is taken away and its words are kept.
+ */
+export function rehypeNoLinkInLink() {
+  const isLink = (node) => (node.type === 'element' && node.tagName === 'a') || node.name === 'a' || node.name === 'A'
+  const walk = (node, linked) => {
+    if (!node.children) return
+    node.children = node.children.flatMap((child) => {
+      walk(child, linked || isLink(child))
+      return linked && child.type === 'element' && child.tagName === 'a' ? child.children : [child]
+    })
+  }
+  return (tree) => {
+    walk(tree, false)
+  }
+}
+
+/**
  * A FeatureGrid that opens a page gets `priority`, so its first pictures are not loaded late. Only a
  * heading of the SectionHeading kind, Reveal around it, and plain text may stand before it.
  */

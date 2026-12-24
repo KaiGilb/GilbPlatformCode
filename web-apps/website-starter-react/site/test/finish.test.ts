@@ -1,4 +1,4 @@
-import { readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { absoluteUrls, finish, finishPage, fontPreloads } from '../scripts/finish.mjs'
@@ -60,6 +60,28 @@ describe('finishing step', () => {
     })
     return root
   }
+
+  const noLogo = JSON.stringify({ brand: { ...fixtureTokens.brand, identity: { ...fixtureTokens.brand.identity, logo: '' } } })
+
+  it('writes /icon.svg for a site with no logo, and none for one with a logo', () => {
+    const logo = site()
+    finish({ root: logo })
+    expect(existsSync(join(logo, 'dist/icon.svg'))).toBe(false)
+    const root = site()
+    writeFiles(root, { 'design-tokens.json': noLogo })
+    finish({ root })
+    expect(readFileSync(join(root, 'dist/icon.svg'), 'utf8')).toContain('>T</text>')
+    expect(existsSync(join(root, 'public/icon.svg'))).toBe(false)
+  })
+
+  it('keeps the owner\'s public/icon.svg', () => {
+    const root = site()
+    // The React Router build copies public/ to build/client.
+    writeFiles(root, { 'design-tokens.json': noLogo, 'public/icon.svg': '<svg>mine</svg>', 'build/client/icon.svg': '<svg>mine</svg>' })
+    finish({ root })
+    expect(readFileSync(join(root, 'dist/icon.svg'), 'utf8')).toBe('<svg>mine</svg>')
+    expect(readFileSync(join(root, 'public/icon.svg'), 'utf8')).toBe('<svg>mine</svg>')
+  })
 
   it.each([
     ['', ['/api/*']],

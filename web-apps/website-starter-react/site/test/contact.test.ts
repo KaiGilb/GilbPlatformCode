@@ -3,6 +3,9 @@ import { onRequestPost } from '../functions/api/contact'
 import { requiredFields } from '../site.config'
 import { type FormHandlerEnv, handleContact } from '../workers/form-handler'
 
+// The mail is drawn from the brand file: the tests bring their own, so your site's name does not matter.
+vi.mock('../design-tokens.json', async () => ({ default: (await import('./fixtures/tokens')).fixtureTokens }))
+
 const env: FormHandlerEnv = { TURNSTILE_SECRET_KEY: 's', RESEND_API_KEY: 'k', CONTACT_TO_EMAIL: 'to@site.test', CONTACT_FROM_EMAIL: 'from@site.test' }
 let human = true
 let mailOk = true

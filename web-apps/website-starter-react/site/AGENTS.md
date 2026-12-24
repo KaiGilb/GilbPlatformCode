@@ -21,7 +21,7 @@ script unless the page holds a part that needs one. Node 22.13 or newer.
 ## Make it yours, in this order
 
 1. `design-tokens.json`: brand name, `siteName`, tagline, `siteUrl`, colors (`color`, `colorDark`), fonts.
-2. `public/logo.svg` (or set `logo` to `""` for a text name and delete the file). It is also the tab icon.
+2. `public/logo.svg`, also the tab icon (or set `logo` to `""`, delete it: text name, a letter icon or your `public/icon.svg`).
 3. `words/en.json`: the menu (below) and the fixed words. `site.config.ts`: `locales`, `contact`.
 4. `content/`: your pages and posts. `pictures/`: your photos.
 5. `.env.example`: what to set in the host's settings.
@@ -44,7 +44,8 @@ description: One or two sentences about this page.
 ```
 
 Optional: `image` (a file name in `pictures/`, used when shared), `imageAlt`, `noindex: true`,
-`order` (place in a `<PageList under="/shop/" />`). Exactly one `# Heading` per page; a page with
+`order` (place in a `<PageList under="/shop/" />`). Never use `noindex` to hide a preview: that is the
+preview lock (Publishing), and the build refuses it on a front page. Exactly one `# Heading` per page; a page with
 `<Hero>` has none, the Hero draws it. Links end with a slash: `[About](/about/)`.
 
 ## Composing a page from sections
@@ -204,7 +205,8 @@ In `site.config.ts`: `lightbox = false` turns it off; `blog` sets the author box
 ## Share cards
 The build draws one (1200 by 630) for the site and each page without an `image`, from your colors,
 hosted heading font, logo, name and title. Your own: `image:` on a page, or `shareCard.path` in
-`site.config.ts` for the site (a file in `public/`, 8-bit).
+`site.config.ts` for the site (a file in `public/`, 8-bit). No share pictures at all: `off: true` there
+(a page's `image:` is then not shared either; the tab icon stays).
 
 ## Languages
 
@@ -235,8 +237,8 @@ other language, or its home page. Also add `content/nb/contact/sent.md` and `fai
 | G1 finished page | no or two `h1`, missing title, description or share tags, under 40 words (5 on 404, sent, failed, post lists), a share card of the wrong size or 16-bit | complete the frontmatter; one heading; write more |
 | G2 scripts | a script without its part, a part without its script, inline or `on...` scripts, too large | add `app/enhance/name.ts` or `app/islands/name.tsx`; no `<script>` in content; make it smaller |
 | G3 pictures | no width, height or alt; first picture lazy; two `priority`; over 400 KB (full screen 1.2 MB); missing file | use `<Picture>`; set `priority` once |
-| G4 links | a link or `#anchor` that leads nowhere, a page link without closing slash | correct the address or add the page |
-| G5 found | two pages with the same title or description | give each its own |
+| G4 links | a link or `#anchor` that leads nowhere, a page link without closing slash, a link inside a link or with no words or name | correct the address, add the page or words |
+| G5 found | two pages with the same title or description, `noindex` on a front page | give each its own; remove `noindex` |
 | G6 instantly | a stylesheet or font from another site, meta refresh, HTML over 100 KB compressed | host fonts yourself; split the page |
 | G7 made yours | the starter's logo, sample picture or text, or brand name still there | replace or remove them (above). Only a warning while the address is `https://example.com` |
 | G8 languages | `hreflang` links that do not point both ways | give both pages the same file path |

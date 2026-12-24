@@ -1,0 +1,163 @@
+{
+  "name": "English",
+  "ogLocale": "en_US",
+  "dateLocale": "en-GB",
+  "menu": [
+    {
+      "label": "Home",
+      "to": "/",
+      "description": "Start here."
+    },
+    {
+      "label": "Services",
+      "to": "/services/",
+      "description": "What we can do for you."
+    },
+    {
+      "label": "Blog",
+      "to": "/blog/",
+      "description": "Notes and news."
+    },
+    {
+      "label": "About",
+      "to": "/about/",
+      "description": "Who we are."
+    },
+    {
+      "label": "Contact",
+      "to": "/contact/",
+      "description": "Write or call us."
+    }
+  ],
+  "skip": "Skip to content",
+  "menuCta": {
+    "label": "Contact us",
+    "to": "/contact/"
+  },
+  "sectionMenu": {
+    "navLabel": "Site",
+    "goTo": "Go to",
+    "menu": "Menu",
+    "trigger": "{label}, open the menu",
+    "sections": "Sections",
+    "sectionsGroup": "Sections: Tab or the arrow keys move between them",
+    "inSection": "In {label}",
+    "previewHint": "Click a page to go to {label}",
+    "alsoUseful": "Also useful here",
+    "close": "Close",
+    "here": "You are here",
+    "coming": "Coming",
+    "hint": "Press Esc to close"
+  },
+  "languages": "Language",
+  "home": "Home",
+  "footer": {
+    "navLabel": "Footer",
+    "legalLabel": "Legal",
+    "contact": "Contact"
+  },
+  "notFoundTitle": "Page not found",
+  "notFoundDescription": "There is no page at this address.",
+  "otherWays": {
+    "lead": "You can also reach us",
+    "email": "by email at",
+    "phone": "by phone at",
+    "or": "or"
+  },
+  "blog": {
+    "title": "Blog",
+    "description": "News and articles from {siteName}.",
+    "page": "page {n}",
+    "tagTitle": "Posts tagged {tag}",
+    "tagDescription": "Every post tagged {tag}.",
+    "by": "By {author}",
+    "updated": "Updated {date}",
+    "tags": "Tags",
+    "newer": "Newer posts",
+    "older": "Older posts",
+    "all": "All posts",
+    "pages": "Pages",
+    "feed": "RSS feed",
+    "readingTime": "{n} min read",
+    "readNext": "Read next",
+    "allTags": "All posts"
+  },
+  "contact": {
+    "name": "Name",
+    "email": "Email",
+    "message": "Message",
+    "send": "Send message",
+    "sending": "Sending…",
+    "sent": "Thank you. Your message was sent.",
+    "failed": "Something went wrong. Please try again.",
+    "company": "Company",
+    "optional": "(optional)"
+  },
+  "lightbox": {
+    "open": "open larger",
+    "dialog": "Picture",
+    "close": "Close",
+    "previous": "Previous picture",
+    "next": "Next picture",
+    "zoomIn": "Zoom in",
+    "zoomOut": "Zoom out",
+    "zoomReset": "Fit to screen",
+    "count": "{n} of {total}",
+    "loading": "Loading picture",
+    "loadFailed": "Picture could not be loaded"
+  },
+  "share": {
+    "heading": "Share",
+    "shareOn": "Share on",
+    "copyLabel": "Copy link",
+    "copiedText": "Link copied",
+    "copyFailedText": "Could not copy. Select the link below and copy it.",
+    "copyFallbackLabel": "Link to copy",
+    "newTabText": "(opens in a new tab)",
+    "shareSheetLabel": "More ways to share"
+  },
+  "newsletter": {
+    "heading": "Get new posts by email",
+    "subtitle": "A short note when there is something new.",
+    "button": "Subscribe",
+    "email": "Email address",
+    "placeholder": "you@example.com",
+    "subscribed": "Thank you. You are on the list.",
+    "failed": "Something went wrong. Please try again."
+  },
+  "blocks": {
+    "choosePlan": "Choose a plan",
+    "range": "from {min} to {max}",
+    "steps": "Steps"
+  },
+  "waitlist": {
+    "labels": {
+      "submit": "Join the waiting list",
+      "sending": "Sending…",
+      "optional": "(optional)",
+      "sentHeading": "You're on the list.",
+      "sentBody": "We will write when there is room.",
+      "failed": "That did not go through. Your answers are kept; please try again.",
+      "invalidEmail": "Enter an email address like name@example.com.",
+      "required": "This one is needed.",
+      "tooLong": "This is longer than {max} characters."
+    },
+    "fields": [
+      {
+        "name": "name",
+        "kind": "text",
+        "label": "Name",
+        "maxLength": 80,
+        "autocomplete": "name"
+      },
+      {
+        "name": "email",
+        "kind": "email",
+        "label": "Email",
+        "required": true,
+        "maxLength": 254,
+        "autocomplete": "email"
+      }
+    ]
+  }
+}

@@ -21,7 +21,10 @@ export default function Root() {
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         {tokens.brand.identity.logo ? (
           <link rel="icon" href={tokens.brand.identity.logo} type={tokens.brand.identity.logo.endsWith('.svg') ? 'image/svg+xml' : undefined} />
-        ) : null}
+        ) : (
+          // Without one a browser asks for /favicon.ico, which is not there. See scripts/lib/icon.mjs.
+          <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+        )}
         <Meta />
         <Links />
       </head>

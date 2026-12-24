@@ -7,7 +7,8 @@ export const locales: string[] = ['en']
 
 // Your own share picture for the whole site: a file in public/ such as '/share.png' (1200 by 630).
 // Empty: the build draws a card for each page from the brand.
-export const shareCard = { path: '', alt: '' }
+// off: true = no share pictures on the whole site: none is drawn or named, also not a page's `image:`.
+export const shareCard = { off: false, path: '', alt: '' }
 
 // Pictures in blog posts open full screen when clicked. false turns that off for the whole site.
 export const lightbox: boolean = true

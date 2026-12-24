@@ -1,0 +1,163 @@
+{
+  "name": "Norsk",
+  "ogLocale": "nb_NO",
+  "dateLocale": "nb-NO",
+  "menu": [
+    {
+      "label": "Hjem",
+      "to": "/",
+      "description": "Begynn her."
+    },
+    {
+      "label": "Tjenester",
+      "to": "/services/",
+      "description": "Det vi kan gjøre for deg."
+    },
+    {
+      "label": "Blogg",
+      "to": "/blog/",
+      "description": "Notater og nytt."
+    },
+    {
+      "label": "Om oss",
+      "to": "/about/",
+      "description": "Hvem vi er."
+    },
+    {
+      "label": "Kontakt",
+      "to": "/contact/",
+      "description": "Skriv eller ring."
+    }
+  ],
+  "skip": "Hopp til innholdet",
+  "menuCta": {
+    "label": "Kontakt oss",
+    "to": "/contact/"
+  },
+  "sectionMenu": {
+    "navLabel": "Nettsted",
+    "goTo": "Gå til",
+    "menu": "Meny",
+    "trigger": "{label}, åpne menyen",
+    "sections": "Deler",
+    "sectionsGroup": "Deler: bruk Tab eller piltastene",
+    "inSection": "I {label}",
+    "previewHint": "Klikk en side for å gå til {label}",
+    "alsoUseful": "Også nyttig her",
+    "close": "Lukk",
+    "here": "Du er her",
+    "coming": "Kommer",
+    "hint": "Trykk Esc for å lukke"
+  },
+  "languages": "Språk",
+  "home": "Hjem",
+  "footer": {
+    "navLabel": "Bunnmeny",
+    "legalLabel": "Juridisk",
+    "contact": "Kontakt"
+  },
+  "notFoundTitle": "Siden finnes ikke",
+  "notFoundDescription": "Det er ingen side på denne adressen.",
+  "otherWays": {
+    "lead": "Du kan også nå oss",
+    "email": "på e-post",
+    "phone": "på telefon",
+    "or": "eller"
+  },
+  "blog": {
+    "title": "Blogg",
+    "description": "Nyheter og artikler fra {siteName}.",
+    "page": "side {n}",
+    "tagTitle": "Innlegg merket {tag}",
+    "tagDescription": "Alle innlegg merket {tag}.",
+    "by": "Av {author}",
+    "updated": "Oppdatert {date}",
+    "tags": "Stikkord",
+    "newer": "Nyere innlegg",
+    "older": "Eldre innlegg",
+    "all": "Alle innlegg",
+    "pages": "Sider",
+    "feed": "RSS-strøm",
+    "readingTime": "{n} min lesing",
+    "readNext": "Les videre",
+    "allTags": "Alle innlegg"
+  },
+  "contact": {
+    "name": "Navn",
+    "email": "E-post",
+    "message": "Melding",
+    "send": "Send melding",
+    "sending": "Sender …",
+    "sent": "Takk. Meldingen din er sendt.",
+    "failed": "Noe gikk galt. Prøv igjen.",
+    "company": "Firma",
+    "optional": "(valgfritt)"
+  },
+  "lightbox": {
+    "open": "vis større",
+    "dialog": "Bilde",
+    "close": "Lukk",
+    "previous": "Forrige bilde",
+    "next": "Neste bilde",
+    "zoomIn": "Forstørr",
+    "zoomOut": "Forminsk",
+    "zoomReset": "Tilpass skjermen",
+    "count": "{n} av {total}",
+    "loading": "Laster bildet",
+    "loadFailed": "Bildet kunne ikke lastes"
+  },
+  "share": {
+    "heading": "Del",
+    "shareOn": "Del på",
+    "copyLabel": "Kopier lenken",
+    "copiedText": "Lenken er kopiert",
+    "copyFailedText": "Kunne ikke kopiere. Merk lenken under og kopier den.",
+    "copyFallbackLabel": "Lenke å kopiere",
+    "newTabText": "(åpnes i en ny fane)",
+    "shareSheetLabel": "Flere måter å dele på"
+  },
+  "newsletter": {
+    "heading": "Få nye innlegg på e-post",
+    "subtitle": "En kort melding når det er noe nytt.",
+    "button": "Meld meg på",
+    "email": "E-postadresse",
+    "placeholder": "du@eksempel.no",
+    "subscribed": "Takk. Du står på listen.",
+    "failed": "Noe gikk galt. Prøv igjen."
+  },
+  "blocks": {
+    "choosePlan": "Velg et abonnement",
+    "range": "fra {min} til {max}",
+    "steps": "Steg"
+  },
+  "waitlist": {
+    "labels": {
+      "submit": "Sett meg på ventelisten",
+      "sending": "Sender…",
+      "optional": "(valgfritt)",
+      "sentHeading": "Du står på listen.",
+      "sentBody": "Vi skriver når det er plass.",
+      "failed": "Det gikk ikke. Svarene dine er beholdt, prøv igjen.",
+      "invalidEmail": "Skriv en e-postadresse som navn@example.com.",
+      "required": "Denne trengs.",
+      "tooLong": "Dette er lengre enn {max} tegn."
+    },
+    "fields": [
+      {
+        "name": "name",
+        "kind": "text",
+        "label": "Navn",
+        "maxLength": 80,
+        "autocomplete": "name"
+      },
+      {
+        "name": "email",
+        "kind": "email",
+        "label": "E-post",
+        "required": true,
+        "maxLength": 254,
+        "autocomplete": "email"
+      }
+    ]
+  }
+}

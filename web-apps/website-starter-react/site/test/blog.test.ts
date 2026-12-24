@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import { rmSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { afterAll, describe, expect, it } from 'vitest'
 import { buildSite, checkDate, inLanguage, slugify, tagSlugs } from '../scripts/lib/model.mjs'
 import { frontmatter, readWords } from '../scripts/lib/load.mjs'
@@ -9,7 +9,8 @@ import { buildCards, cardFonts, fitTitle, widthOf } from '../scripts/og/build.mj
 import { fixtureTokens } from './fixtures/tokens'
 import { scratch, SITE, writeFiles } from './helpers'
 
-const words = readWords(SITE)
+// The tests' own words, so they do not depend on yours.
+const words = readWords(join(SITE, 'test/fixtures'))
 const post = (n: number, more: object = {}) => ({ file: `blog/post-${n}.md`, meta: { title: `T${n}`, description: 'D', date: `2026-01-${String(n).padStart(2, '0')}`, ...more } })
 const home = { file: 'index.md', meta: { title: 'Home', description: 'H' } }
 const build = (files: any[], locales = ['en'], drafts = false) => buildSite({ files, locales, words, siteName: 'S', drafts })
@@ -68,9 +69,11 @@ describe('languages', () => {
     for (const same of ['/nb/contact/', '/file.pdf', 'https://a.test/', '#x']) expect(inLanguage(same, 'nb', 'en')).toBe(same)
     expect(inLanguage('/contact/', 'en', 'en')).toBe('/contact/')
   })
-  it('has the same words in every words file', () => {
+  // This one reads your own words/ folder.
+  it('your words files all have the same keys: add each missing key to the file that lacks it', () => {
     const keys = (value: any, path = ''): string[] => (value && typeof value === 'object' && !Array.isArray(value) ? Object.entries(value).flatMap(([k, v]) => keys(v, `${path}.${k}`)) : [path])
-    expect(keys(words.nb)).toEqual(keys(words.en))
+    const own = readWords(SITE)
+    for (const [lang, file] of Object.entries(own)) expect(keys(file).sort(), `words/${lang}.json`).toEqual(keys(own.en).sort())
   })
 })
 
@@ -102,6 +105,18 @@ describe('share cards', () => {
     }
     expect(fitTitle(fonts.title, 'a'.repeat(200)).lines.length).toBeLessThanOrEqual(3)
   })
+  it('draws nothing and removes old cards when share pictures are off', async () => {
+    const root = scratch('cards')
+    folders.push(root)
+    writeFiles(root, {
+      'design-tokens.json': JSON.stringify(fixtureTokens),
+      'site.config.ts': "export const locales = ['en']\nexport const shareCard = { off: true, path: '/none.png', alt: '' }\n",
+      'public/_og/old.png': 'x',
+    })
+    expect(await buildCards(root)).toEqual({ drawn: 0, cards: 0 })
+    expect(existsSync(join(root, 'public/_og'))).toBe(false)
+    expect(JSON.parse(readFileSync(join(root, 'app/generated/cards.json'), 'utf8'))).toEqual({ site: null, routes: {} })
+  })
   it('draws each once, 1200 by 630 in 8 bits, and clears old ones', async () => {
     const root = scratch('cards')
     folders.push(root)
@@ -114,7 +129,6 @@ describe('share cards', () => {
     })
     expect((await buildCards(root)).drawn).toBe(2)
     expect((await buildCards(root)).drawn).toBe(0)
-    const { readdirSync, readFileSync } = await import('node:fs')
     const names = readdirSync(join(root, 'public/_og'))
     expect(names).toHaveLength(2)
     for (const name of names) {

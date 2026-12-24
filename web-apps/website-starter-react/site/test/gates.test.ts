@@ -157,6 +157,71 @@ describe('gates', () => {
     expect(problems.some((p) => p.includes(`breaks ${rule}:`) && p.includes(sentence)), problems.join('\n')).toBe(true)
   })
 
+  const gates = (files: Record<string, string | Buffer>, options: { shareCards?: boolean } = {}) => {
+    const dir = scratch('gates')
+    folders.push(dir)
+    writeFiles(dir, files)
+    return checkDist(dir, { parts: parts(), siteUrl: URL_, ...options })
+  }
+
+  it('G1 asks for no share picture when the site has turned them off', () => {
+    const files = good()
+    for (const file of ['index.html', 'about/index.html']) files[file] = String(files[file]).replace(/<meta property="og:image"[^>]*>/, '')
+    expect(gates(files, { shareCards: false }).problems).toEqual([])
+    expect(gates(files).problems.join('\n')).toContain('/about/ breaks G1: it has no og:image tag.')
+  })
+
+  const hide = '<meta name="robots" content="noindex">'
+  const unlist = (files: Record<string, string | Buffer>, ...paths: string[]) => {
+    for (const path of paths) files['sitemap.xml'] = String(files['sitemap.xml']).replace(`<url><loc>${URL_}${path}</loc></url>`, '')
+    return files
+  }
+
+  it('G5 stops on a hidden front page, of the main language or another', () => {
+    const main = unlist({ ...good(), 'index.html': String(good()['index.html']).replace('<style>', `${hide}<style>`) }, '/')
+    expect(gates(main).problems).toEqual([expect.stringMatching(/^\/ breaks G5: .*cannot be found by search.*preview lock/)])
+    const other = { ...good(), 'nb/index.html': page('/nb/', { head: hide }).replace('lang="en"', 'lang="nb"') }
+    expect(gates(other).problems).toEqual([expect.stringContaining('/nb/ breaks G5: the front page has noindex')])
+  })
+
+  it('names the other hidden pages, without 404 and the form\'s answer pages', () => {
+    const files = unlist({
+      ...good(),
+      'about/index.html': page('/about/', { head: hide }),
+      '404.html': page('/404.html', { head: hide }),
+      'contact/sent/index.html': page('/contact/sent/', { head: hide }),
+      'nb/contact/failed/index.html': page('/nb/contact/failed/', { head: hide }),
+    }, '/about/')
+    const result = gates(files)
+    expect(result.problems).toEqual([])
+    expect(result.hidden).toEqual(['/about/'])
+  })
+
+  it.each(['/icon.svg', '/logo.svg', `${URL_}/icon.svg`])('G4 stops on the icon %s when it is not in dist', (href) => {
+    const files = edit('<style>', `<link rel="icon" href="${href}" type="image/svg+xml"><style>`)
+    expect(run(files)).toEqual([expect.stringContaining(`/ breaks G4: the icon ${href} is not in dist/`)])
+    expect(run({ ...files, [href.replace(URL_, '').slice(1)]: '<svg/>' })).toEqual([])
+  })
+
+  const inMain = (html: string) => edit('</main>', `${html}</main>`)
+  it.each([
+    ['a link inside a link', '<a href="/about/">to <a href="mailto:a@site.test">a@site.test</a></a>', 'stands inside another link'],
+    ['a link further down inside a link', '<a href="/about/"><p><a href="mailto:a@site.test">a@site.test</a></p></a>', 'stands inside another link'],
+    ['an empty link', '<a href="mailto:a@site.test"></a>', 'has no text and no name'],
+    ['a link holding only a picture without alt text', '<a href="/about/"><img src="/a.jpg" width="1" height="1" alt=""></a>', 'has no text and no name'],
+    ['a link holding only hidden text', '<a href="/about/"><span aria-hidden="true">→</span></a>', 'has no text and no name'],
+  ])('G4 fails: %s', (_, html, sentence) => {
+    expect(run(inMain(html)).join('\n')).toContain(sentence)
+  })
+  it.each([
+    ['a picture with alt text', '<a href="/about/"><img src="/a.jpg" width="1" height="1" alt="About"></a>'],
+    ['aria-label', '<a href="/about/" aria-label="About"><svg></svg></a>'],
+    ['a drawing with a title', '<a href="/about/"><svg><title>About</title></svg></a>'],
+    ['words inside other elements', '<a href="/about/"><span><b>About</b></span></a>'],
+  ])('G4 takes a link named by %s', (_, html) => {
+    expect(run(inMain(html))).toEqual([])
+  })
+
   it('allows the Turnstile script where its widget is', () => {
     const files = edit('</main>', '<div class="cf-turnstile" data-sitekey="k"></div></main><script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>')
     expect(run(files)).toEqual([])

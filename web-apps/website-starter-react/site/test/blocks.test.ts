@@ -2,7 +2,8 @@
 import { describe, expect, it } from 'vitest'
 import { readPictureAddress } from '../app/parts/markdown'
 import { finishPage } from '../scripts/finish.mjs'
-import { rehypePictures } from '../scripts/lib/markdown.mjs'
+import { letterIcon } from '../scripts/lib/icon.mjs'
+import { rehypeNoLinkInLink, rehypePictures } from '../scripts/lib/markdown.mjs'
 import { buildMenu, menuPath, readNext } from '../scripts/lib/model.mjs'
 import { blockSheets, classesOf, sheetsFor } from '../scripts/lib/part-styles.mjs'
 
@@ -54,6 +55,41 @@ describe('the post and its pictures', () => {
     expect(row.properties.className).toEqual(['pictures'])
     expect(row.children.map((c: any) => c.properties)).toEqual([{ 'data-row': '' }, { 'data-row': '' }])
     expect(linked.children[0].children[0].properties).toEqual({ 'data-no-zoom': '' })
+  })
+})
+
+describe('a link inside a link', () => {
+  const el = (tagName: string, children: any[] = []) => ({ type: 'element', tagName, properties: {}, children })
+  const jsx = (name: string, children: any[]) => ({ type: 'mdxJsxFlowElement', name, attributes: [], children })
+  const text = { type: 'text', value: 'x@site.test' }
+
+  it('takes the inner Markdown link away and keeps its words, in <a> and <A>, however deep', () => {
+    for (const outer of ['a', 'A']) {
+      const tree = { type: 'root', children: [jsx(outer, [el('p', [el('a', [text])])])] }
+      rehypeNoLinkInLink()(tree)
+      expect((tree.children[0] as any).children[0].children).toEqual([text])
+    }
+  })
+  it('leaves a link that stands alone', () => {
+    const tree = { type: 'root', children: [el('p', [el('a', [text])])] }
+    rehypeNoLinkInLink()(tree)
+    expect(tree.children[0]!.children).toEqual([el('a', [text])])
+  })
+})
+
+describe('the icon of a site without a logo', () => {
+  const svg = (name: string) => letterIcon(name, { primary: '#14532d', primaryFg: '#f0fdf4' })
+
+  it('is the first letter of the name on the brand color', () => {
+    expect(svg('  north Studio')).toContain('>N</text>')
+    expect(svg('north')).toContain('fill="#14532d"')
+    expect(svg('north')).toContain('fill="#f0fdf4">N<')
+    expect(svg('"Øya" bakeri')).toContain('>Ø</text>')
+    expect(svg('7 Seas')).toContain('>7</text>')
+  })
+  it('is well formed with any name', () => {
+    expect(svg('<&>')).toContain('>&lt;</text>')
+    expect(svg('&')).toContain('>&amp;</text>')
   })
 })
 
