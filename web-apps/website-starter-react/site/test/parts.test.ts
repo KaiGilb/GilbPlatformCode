@@ -1,36 +1,21 @@
-// The whole build on a copy of the site with its pages and pictures replaced by the ones of the tests
-// (test/fixtures/), so it does not depend on your content.
+// The whole build on a copy of the site with everything of yours replaced by the tests' own
+// (test/fixtures/site.ts), so it does not depend on your content.
 import { execFileSync } from 'node:child_process'
-import { cpSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import sharp from 'sharp'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { scratch, SITE, writeFiles } from './helpers'
+import { build, fixtureSite } from './fixtures/site'
+import { SITE, writeFiles } from './helpers'
 
 let copy: string
 const read = (file: string) => readFileSync(join(copy, 'dist', file), 'utf8')
 const scripts = (html: string) => [...html.matchAll(/<script(?![^>]*ld\+json)[^>]*>/g)].map((m) => /src="([^"]*)"/.exec(m[0])?.[1] ?? 'inline')
 
 beforeAll(async () => {
-  copy = scratch('e2e')
-  for (const entry of readdirSync(SITE)) {
-    if (!['node_modules', 'dist', 'build', 'test', 'tools', 'content', 'pictures', '.react-router', '.kz-see', '.env'].includes(entry)) cpSync(join(SITE, entry), join(copy, entry), { recursive: true })
-  }
-  cpSync(join(SITE, 'test/fixtures/enhance'), join(copy, 'app/enhance'), { recursive: true })
-  cpSync(join(SITE, 'test/fixtures/islands'), join(copy, 'app/islands'), { recursive: true })
-  cpSync(join(SITE, 'test/fixtures/sections'), join(copy, 'app/sections'), { recursive: true })
-  // Adding these files is all it takes to make the pages.
-  cpSync(join(SITE, 'test/fixtures/content'), join(copy, 'content'), { recursive: true })
-  const picture = (width: number, height: number) => sharp({ create: { width, height, channels: 3, background: '#336699' } }).jpeg().toBuffer()
-  writeFiles(copy, { 'pictures/fixture-wide.jpg': await picture(1600, 800), 'pictures/fixture-tall.jpg': await picture(600, 800) })
-  // The menu of this site points at pages the tests do not have.
-  const words = JSON.parse(readFileSync(join(copy, 'words/en.json'), 'utf8'))
-  writeFiles(copy, { 'words/en.json': JSON.stringify({ ...words, menu: [{ label: 'Home', to: '/' }], menuCta: undefined }) })
+  copy = await fixtureSite('e2e')
   // An owner's rules with the same selectors as the starter's and a part's.
   writeFiles(copy, { 'app/styles/site.css': '.site-header { min-height: 101px; }\n.gw-footer { min-height: 102px; }\n.prose-h1 { min-height: 103px; }\n.gw-footer-link { min-height: 104px; }\n' })
-  // Vitest sets NODE_ENV=test; the build must be the production one.
-  const env = { ...process.env, NODE_ENV: 'production', SITE_URL: 'https://example.com', TURNSTILE_SITE_KEY: '' }
-  execFileSync('npm', ['run', 'build'], { cwd: copy, env, stdio: 'pipe' })
+  build(copy)
 }, 180_000)
 
 afterAll(() => rmSync(copy, { recursive: true, force: true }))

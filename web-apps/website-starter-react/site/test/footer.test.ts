@@ -1,22 +1,20 @@
-// An owner's Footer in app/sections/ replaces the starter's, on a copy of the site with its samples.
-import { execFileSync } from 'node:child_process'
-import { cpSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+// An owner's Footer in app/sections/ replaces the starter's, on a site of the tests' own
+// (test/fixtures/), so it does not depend on your pages or menu.
+import { cpSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { scratch, SITE } from './helpers'
+import { build, fixtureSite } from './fixtures/site'
+import { SITE } from './helpers'
 
 let copy: string
 const footers = (file: string) => readFileSync(join(copy, 'dist', file), 'utf8').match(/<footer[\s\S]*?<\/footer>/g) ?? []
 
-beforeAll(() => {
-  copy = scratch('footer')
-  for (const entry of readdirSync(SITE)) {
-    if (!['node_modules', 'dist', 'build', 'test', 'tools', '.react-router', '.kz-see', '.env'].includes(entry)) cpSync(join(SITE, entry), join(copy, entry), { recursive: true })
-  }
+beforeAll(async () => {
+  copy = await fixtureSite('footer', { menu: [{ label: 'Home', to: '/' }, { label: 'About', to: '/about/' }, { label: 'Blog', to: '/blog/' }] })
+  cpSync(join(SITE, 'test/fixtures/footer/content'), join(copy, 'content'), { recursive: true })
   // The one file an owner adds.
   cpSync(join(SITE, 'test/fixtures/footer/Footer.tsx'), join(copy, 'app/sections/Footer.tsx'))
-  const env = { ...process.env, NODE_ENV: 'production', SITE_URL: 'https://example.com', TURNSTILE_SITE_KEY: '' }
-  execFileSync('npm', ['run', 'build'], { cwd: copy, env, stdio: 'pipe' })
+  build(copy)
 }, 180_000)
 
 afterAll(() => rmSync(copy, { recursive: true, force: true }))

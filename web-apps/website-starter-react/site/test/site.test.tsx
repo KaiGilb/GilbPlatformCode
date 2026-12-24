@@ -287,12 +287,12 @@ describe('the brand file and Lighthouse', () => {
   it('has a text color for the accent, chosen when the file names none', () => {
     expect(onColor('#f59e0b')).toBe('#000000')
     expect(onColor('#1f4a22')).toBe('#ffffff')
-    const tokens = JSON.parse(readFileSync(join(SITE, 'design-tokens.json'), 'utf8'))
-    delete tokens.brand.color.accentFg
-    expect(tokensCss(tokens, { root: SITE })).toContain('--brand-accentFg: #000000;')
+    // The tests' brand file names no accentFg.
+    expect(tokens.brand.color).not.toHaveProperty('accentFg')
+    expect(tokensCss(tokens)).toContain('--brand-accentFg: #000000;')
   })
   it('scales text up to 9xl', () => {
-    const css = tokensCss(JSON.parse(readFileSync(join(SITE, 'design-tokens.json'), 'utf8')), { root: SITE })
+    const css = tokensCss(tokens)
     for (const size of ['6xl', '7xl', '8xl', '9xl']) expect(css).toContain(`--text-${size}:`)
   })
   it('takes addresses to measure and knows a page that hides from search', () => {

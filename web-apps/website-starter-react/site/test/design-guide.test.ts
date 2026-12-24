@@ -16,5 +16,5 @@ describe('design guide', () => {
     expect(paths.length).toBeGreaterThan(0)
     for (const path of paths) expect(existsSync(join(SITE, path)), path).toBe(true)
   })
-  it('keeps AGENTS.md short enough to be read', () => expect(read('AGENTS.md').trimEnd().split('\n').length).toBeLessThanOrEqual(275))
+  it('AGENTS.md is short enough to be read: move your own notes to another file', () => expect(read('AGENTS.md').trimEnd().split('\n').length).toBeLessThanOrEqual(275))
 })
