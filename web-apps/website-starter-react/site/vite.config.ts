@@ -7,6 +7,7 @@ import remarkFrontmatter from 'remark-frontmatter'
 import remarkGfm from 'remark-gfm'
 import remarkMdxFrontmatter from 'remark-mdx-frontmatter'
 import { defineConfig } from 'vite'
+import { iconPlugin } from './scripts/lib/icon.mjs'
 import { rehypeFirstGrid, rehypeNoLinkInLink, rehypePictures, remarkReadingTime } from './scripts/lib/markdown.mjs'
 import { blockStylesPlugin } from './scripts/lib/part-styles.mjs'
 import { buildValues } from './vite.shared.mjs'
@@ -15,6 +16,7 @@ export default defineConfig({
   plugins: [
     { enforce: 'pre', ...mdx({ remarkPlugins: [remarkFrontmatter, remarkMdxFrontmatter, remarkGfm, remarkReadingTime], rehypePlugins: [rehypeNoLinkInLink, rehypeFirstGrid, rehypePictures] }) },
     blockStylesPlugin(),
+    iconPlugin(),
     tailwindcss(),
     reactRouter(),
   ],

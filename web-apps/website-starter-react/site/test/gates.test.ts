@@ -197,6 +197,12 @@ describe('gates', () => {
     expect(result.hidden).toEqual(['/about/'])
   })
 
+  it.each(['/icon.svg', '/logo.svg', `${URL_}/icon.svg`])('G4 stops on the icon %s when it is not in dist', (href) => {
+    const files = edit('<style>', `<link rel="icon" href="${href}" type="image/svg+xml"><style>`)
+    expect(run(files)).toEqual([expect.stringContaining(`/ breaks G4: the icon ${href} is not in dist/`)])
+    expect(run({ ...files, [href.replace(URL_, '').slice(1)]: '<svg/>' })).toEqual([])
+  })
+
   const inMain = (html: string) => edit('</main>', `${html}</main>`)
   it.each([
     ['a link inside a link', '<a href="/about/">to <a href="mailto:a@site.test">a@site.test</a></a>', 'stands inside another link'],

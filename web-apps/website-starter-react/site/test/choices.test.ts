@@ -73,8 +73,13 @@ describe('share pictures turned off', () => {
 })
 
 describe('a site without a logo', () => {
-  it('links an icon of its own on every page', () => {
-    for (const page of PAGES) expect(read(page), page).toMatch(/<link rel="icon" href="data:image\/svg\+xml,%3Csvg[^"]*" type="image\/svg\+xml">/)
+  it('links an icon file of its own on every page, and writes it only to dist/', () => {
+    for (const page of PAGES) {
+      expect(read(page), page).toContain('<link rel="icon" href="/icon.svg" type="image/svg+xml">')
+      expect(read(page), page).not.toContain('data:image/svg')
+    }
+    expect(read('icon.svg')).toContain('>T</text>')
+    expect(existsSync(join(copy, 'public/icon.svg'))).toBe(false)
   })
 })
 

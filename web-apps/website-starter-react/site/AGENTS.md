@@ -21,7 +21,7 @@ script unless the page holds a part that needs one. Node 22.13 or newer.
 ## Make it yours, in this order
 
 1. `design-tokens.json`: brand name, `siteName`, tagline, `siteUrl`, colors (`color`, `colorDark`), fonts.
-2. `public/logo.svg`, also the tab icon (or set `logo` to `""` and delete the file: text name, letter icon).
+2. `public/logo.svg`, also the tab icon (or set `logo` to `""`, delete it: text name, a letter icon or your `public/icon.svg`).
 3. `words/en.json`: the menu (below) and the fixed words. `site.config.ts`: `locales`, `contact`.
 4. `content/`: your pages and posts. `pictures/`: your photos.
 5. `.env.example`: what to set in the host's settings.

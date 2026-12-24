@@ -60,6 +60,8 @@ function hasName(element) {
   })
 }
 
+const isIconLink = (element) => element.tagName === 'LINK' && /(^|\s)(apple-touch-)?icon(\s|$)/i.test(element.getAttribute('rel') ?? '')
+
 function isInLink(element) {
   for (let up = element.parentNode; up; up = up.parentNode) if (up.tagName === 'A') return true
   return false
@@ -224,7 +226,15 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, sheets = 
     }
 
     // G4: links.
+    // The site's own icon, also when written with the site's full address.
+    for (const link of doc.querySelectorAll('link').filter(isIconLink)) {
+      const href = link.getAttribute('href') ?? ''
+      const own = href.startsWith(`${siteUrl}/`) ? href.slice(siteUrl.length) : href
+      if (isRemote(own) || /^[a-z][a-z0-9+.-]*:/i.test(own)) continue
+      if (!own || !fileFor(posix.resolve(page, own.split(/[?#]/)[0]))) fail('G4', `the icon ${href} is not in dist/. Put the file in public/, or correct logo in design-tokens.json.`)
+    }
     for (const element of doc.querySelectorAll('[href], [src], link[imagesrcset]')) {
+      if (isIconLink(element)) continue
       const addresses = [element.getAttribute('href'), element.getAttribute('src'), ...srcsetUrls(element.getAttribute('imagesrcset'))]
       for (const address of addresses) {
         if (!address || isRemote(address) || /^[a-z][a-z0-9+.-]*:/i.test(address)) continue

@@ -8,6 +8,7 @@ import { parse } from 'node-html-parser'
 import { PLACEHOLDER_URL, readSettings, readTokens } from './lib/env.mjs'
 import { feedXml, readHead } from './lib/feed.mjs'
 import { fontsToPreload } from './lib/fonts.mjs'
+import { generatedIcon, ICON } from './lib/icon.mjs'
 import { blockSheets, classesOnPage, sheetsFor } from './lib/part-styles.mjs'
 
 const TURNSTILE = 'https://challenges.cloudflare.com/turnstile/v0/api.js'
@@ -199,6 +200,9 @@ export function finish({ root = process.cwd() } = {}) {
   mkdirSync(out, { recursive: true })
   cpSync(from, out, { recursive: true })
   for (const extra of ['__spa-fallback.html', '.vite']) rmSync(join(out, extra), { recursive: true, force: true })
+  // For a site with no logo. A public/icon.svg of the owner's is already here, copied by the build.
+  const icon = generatedIcon(root)
+  if (icon) writeFileSync(join(out, ICON), icon)
   if (existsSync(join(browser, 'assets/parts'))) cpSync(join(browser, 'assets/parts'), join(out, 'assets/parts'), { recursive: true, filter: (f) => !f.endsWith('.css') })
   // React Router's own scripts: no page uses them.
   if (existsSync(join(out, 'assets'))) {

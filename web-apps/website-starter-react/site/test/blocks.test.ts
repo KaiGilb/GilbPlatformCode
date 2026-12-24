@@ -1,8 +1,8 @@
 // Styles per page, pictures in Markdown, the post's script and "Read next".
 import { describe, expect, it } from 'vitest'
-import { letterIcon } from '../app/lib'
 import { readPictureAddress } from '../app/parts/markdown'
 import { finishPage } from '../scripts/finish.mjs'
+import { letterIcon } from '../scripts/lib/icon.mjs'
 import { rehypeNoLinkInLink, rehypePictures } from '../scripts/lib/markdown.mjs'
 import { buildMenu, menuPath, readNext } from '../scripts/lib/model.mjs'
 import { blockSheets, classesOf, sheetsFor } from '../scripts/lib/part-styles.mjs'
@@ -78,7 +78,7 @@ describe('a link inside a link', () => {
 })
 
 describe('the icon of a site without a logo', () => {
-  const svg = (name: string) => decodeURIComponent(letterIcon(name, { primary: '#14532d', primaryFg: '#f0fdf4' }).replace('data:image/svg+xml,', ''))
+  const svg = (name: string) => letterIcon(name, { primary: '#14532d', primaryFg: '#f0fdf4' })
 
   it('is the first letter of the name on the brand color', () => {
     expect(svg('  north Studio')).toContain('>N</text>')

@@ -2,7 +2,6 @@ import { useEffect } from 'react'
 import { Links, Meta, Outlet, Scripts, ScrollRestoration, useLocation } from 'react-router'
 import tokens from '../design-tokens.json'
 import { findPage, langOf } from './content'
-import { letterIcon } from './lib'
 import { Layout as SiteLayout } from './parts/Layout'
 import './styles/app.css'
 import { LangContext } from './words'
@@ -23,8 +22,8 @@ export default function Root() {
         {tokens.brand.identity.logo ? (
           <link rel="icon" href={tokens.brand.identity.logo} type={tokens.brand.identity.logo.endsWith('.svg') ? 'image/svg+xml' : undefined} />
         ) : (
-          // Without one a browser asks for /favicon.ico, which is not there.
-          <link rel="icon" href={letterIcon(tokens.brand.identity.siteName, tokens.brand.color)} type="image/svg+xml" />
+          // Without one a browser asks for /favicon.ico, which is not there. See scripts/lib/icon.mjs.
+          <link rel="icon" href="/icon.svg" type="image/svg+xml" />
         )}
         <Meta />
         <Links />
