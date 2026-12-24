@@ -128,7 +128,16 @@
   "blocks": {
     "choosePlan": "Choose a plan",
     "range": "from {min} to {max}",
-    "steps": "Steps"
+    "steps": "Steps",
+    "highlights": "Highlights",
+    "previous": "Previous",
+    "next": "Next",
+    "previousPoint": "Previous point",
+    "nextPoint": "Next point",
+    "inSteps": "In steps",
+    "details": "Details",
+    "pauseStrip": "Pause the moving strip",
+    "moveStrip": "Move the strip"
   },
   "waitlist": {
     "labels": {

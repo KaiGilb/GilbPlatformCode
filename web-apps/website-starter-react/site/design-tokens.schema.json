@@ -132,6 +132,40 @@
               "maximum": 900,
               "description": "OPTIONAL. Missing: from the heading font file, else 700."
             },
+            "display": {
+              "type": "object",
+              "description": "OPTIONAL. How the display face (font.heading) is set, once for the whole site: the large parts, and spacing and capitals of h1 and h2. A missing key changes nothing.",
+              "additionalProperties": false,
+              "properties": {
+                "weight": {
+                  "type": "integer",
+                  "minimum": 100,
+                  "maximum": 900
+                },
+                "letterSpacing": {
+                  "type": "string",
+                  "pattern": "^(-?[0-9]*\\.?[0-9]+(em|px|rem)|0|normal)$"
+                },
+                "lineHeight": {
+                  "type": "number",
+                  "minimum": 0.7,
+                  "maximum": 2
+                },
+                "capitals": {
+                  "type": "boolean"
+                },
+                "variation": {
+                  "type": "string",
+                  "description": "font-variation-settings of the face, such as \"wdth\" 135. Set on its @font-face, so it holds wherever that family is used."
+                },
+                "widthPerLetter": {
+                  "type": "number",
+                  "minimum": 0.2,
+                  "maximum": 1.5,
+                  "description": "Average width of one letter in em, by which the parts size headlines to fit. Missing: 0.52."
+                }
+              }
+            },
             "files": {
               "type": "array",
               "description": "OPTIONAL self-hosted font files. The build writes their @font-face rules.",

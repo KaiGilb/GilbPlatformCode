@@ -56,7 +56,8 @@ export function absoluteUrls(css, cssAddress) {
 
 /**
  * The self-hosted font files to preload: one for body text and one for headings, at most.
- * `wanted` is a list of { family, weight }; only upright faces with the Latin letters count.
+ * `wanted` is a list of { family, weight }; only faces with the Latin letters count, and an italic one
+ * only for a family that has no upright face.
  */
 export function fontPreloads(css, wanted) {
   const faces = []
@@ -64,14 +65,15 @@ export function fontPreloads(css, wanted) {
     const value = (name) => new RegExp(`(?:^|;|\\s)${name}\\s*:\\s*([^;]+)`).exec(block)?.[1].trim()
     const url = /url\(\s*["']?(\/[^"')]+\.woff2)["']?\s*\)/.exec(block)?.[1]
     const range = value('unicode-range')
-    if (!url || /italic|oblique/.test(value('font-style') ?? '') || (range && !/U\+0{1,4}(?![0-9a-f])/i.test(range))) continue
+    if (!url || (range && !/U\+0{1,4}(?![0-9a-f])/i.test(range))) continue
+    const italic = /italic|oblique/.test(value('font-style') ?? '')
     const weights = (value('font-weight') ?? '400').replace('normal', '400').replace('bold', '700').split(/\s+/).map(Number)
-    faces.push({ family: (value('font-family') ?? '').replace(/["']/g, '').toLowerCase(), url, low: weights[0], high: weights.at(-1) })
+    faces.push({ family: (value('font-family') ?? '').replace(/["']/g, '').toLowerCase(), url, italic, low: weights[0], high: weights.at(-1) })
   }
   const found = []
   for (const { family, weight } of wanted) {
     const distance = (face) => Math.max(face.low - weight, weight - face.high, 0)
-    const best = faces.filter((face) => face.family === family.toLowerCase()).sort((a, b) => distance(a) - distance(b))[0]
+    const best = faces.filter((face) => face.family === family.toLowerCase()).sort((a, b) => a.italic - b.italic || distance(a) - distance(b))[0]
     if (best && !found.includes(best.url)) found.push(best.url)
   }
   return found.slice(0, 2)

@@ -1,0 +1,9 @@
+/* A page that opens with a scene as wide as the screen: the header takes the scenes' edges and corner, and its
+   open menu ends under its button. Bento panels, slides, the mosaic, labelled pictures and the sticky split
+   keep to the text column, and so does the header above them. */
+body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-poster, .gw-horizon, .gw-pairs, .gw-list, .gw-words, .gw-shelf, .gw-held, .gw-window, .gw-strip, .gw-bands, .gw-ending)) .site-header .site-header-row { max-width: none; padding-inline: var(--gw-edge, clamp(16px, 2.2vw, 40px)); }
+body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-poster, .gw-horizon, .gw-pairs, .gw-list, .gw-words, .gw-shelf, .gw-held, .gw-window, .gw-strip, .gw-bands, .gw-ending)) .site-header :is(.site-cta, .gw-menu-trigger) { border-radius: var(--gw-corner, 0); }
+body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-poster, .gw-horizon, .gw-pairs, .gw-list, .gw-words, .gw-shelf, .gw-held, .gw-window, .gw-strip, .gw-bands, .gw-ending)) .site-header .gw-menu-panel { left: var(--gw-edge, clamp(16px, 2.2vw, 40px)); right: var(--gw-edge, clamp(16px, 2.2vw, 40px)); }
+@media (min-width: 600px) {
+  body:has(:is(.content > *, .content > :first-child > *):first-child:is(.gw-poster, .gw-horizon, .gw-pairs, .gw-list, .gw-words, .gw-shelf, .gw-held, .gw-window, .gw-strip, .gw-bands, .gw-ending)) .site-header .gw-menu-panel { left: auto; }
+}

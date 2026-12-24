@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import { openSync } from 'fontkit'
 import sharp from 'sharp'
 import { readSettings, readTokens } from '../lib/env.mjs'
-import { firstFamily, headingWeight } from '../lib/fonts.mjs'
+import { firstFamily, headingWeight, variationAxes } from '../lib/fonts.mjs'
 import { loadSite, readConfig } from '../lib/load.mjs'
 
 export const WIDTH = 1200
@@ -30,15 +30,20 @@ export function cardFonts(root, font) {
   const weight = headingWeight(font)
   const open = (file) => {
     const opened = openSync(file)
+    if (!opened.variationAxes?.wght) return opened
+    // fontkit cannot make a weight of a variable .woff2 (what it returns breaks when read): such a
+    // face is left out, and the card is drawn with Inter.
     try {
-      return opened.variationAxes?.wght ? opened.getVariation({ wght: weight }) : opened
+      const instance = opened.getVariation({ wght: weight, ...variationAxes(font.display?.variation) })
+      instance.hasGlyphForCodePoint(97)
+      return instance
     } catch {
-      return opened
+      return undefined
     }
   }
   const title = [...own, ...bundled(700)]
   const text = bundled(400)
-  return { title: title.map(open), text: text.map(open), files: [...title, ...text], weight }
+  return { title: title.map(open).filter(Boolean), text: text.map(open), files: [...title, ...text], weight }
 }
 
 const fontFor = (fonts, code) => fonts.find((f) => f.hasGlyphForCodePoint(code))
@@ -171,7 +176,7 @@ export async function buildCards(root = process.cwd()) {
   const name = brand.identity.siteName
   mkdirSync(folder, { recursive: true })
   const base = createHash('sha256')
-    .update(JSON.stringify([DRAWING, name, host, brand.color, fonts.weight]))
+    .update(JSON.stringify([DRAWING, name, host, brand.color, fonts.weight, brand.font.display?.variation]))
     .update(logo?.data ?? '')
   for (const file of fonts.files) base.update(readFileSync(file))
   const seed = base.digest('hex')

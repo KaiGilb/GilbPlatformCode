@@ -21,6 +21,12 @@ export const PART_LIMITS = {
   'image-lightbox': { page: 1.5 * 1024, later: 8.5 * 1024 },
   'shimmer-headline': { page: 1024 },
   'section-menu': { page: 5 * 1024 },
+  'scene-slides': { page: 1.5 * 1024 },
+  'labelled-picture': { page: 1.25 * 1024 },
+  'sticky-split': { page: 1024 },
+  'show-list': { page: 1.25 * 1024 },
+  'cut-shelf': { page: 1.25 * 1024 },
+  'slow-strip': { page: 1024 },
 }
 const SHORT_PAGES = /^(404\.html|([a-z]{2,3}(-[a-z]{2})?\/)?contact\/(sent|failed)\/index\.html)$/
 const TURNSTILE = 'https://challenges.cloudflare.com/turnstile/v0/api.js'

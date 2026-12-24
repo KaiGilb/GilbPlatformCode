@@ -1,13 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, readFile, readdir } from 'node:fs/promises'
-import { rmSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import sharp from 'sharp'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
-import { buildPrompt, validatePlan, run, getKey, GUARD, LIST_FILE, PICTURES_DIR, PlanError, ServiceError, NO_KEY_MESSAGE } from '../make-pictures.mjs'
+import { buildPrompt, validatePlan, run, getKey, GUARD, LIST_FILE, PENDING_FILE, AT_ONCE, TIMEOUT_MS, PICTURES_DIR, PlanError, ServiceError, NO_KEY_MESSAGE } from '../make-pictures.mjs'
 
 const KEY = 'sk-test-SECRETKEY123456'
 const made = []
@@ -113,4 +113,101 @@ test('the command exits 4 without a key and for a service it does not know', asy
   assert.ok(r.stderr.includes(NO_KEY_MESSAGE))
   const bad = await setup({ ...plan(), service: 'other' })
   assert.equal(spawnSync(process.execPath, [TOOL, bad.planPath, '--dry-run'], { encoding: 'utf8' }).status, 4)
+})
+
+// A fake service: every order gets the next id; \`state(id, polls)\` says how that order stands.
+function service(png, state = () => 'completed') {
+  const s = { orders: [], polls: {}, waiting: 0, most: 0 }
+  const json = (status, data) => ({ ok: status < 300, status, text: async () => JSON.stringify(data) })
+  s.fetch = async (url, init) => {
+    if (url.endsWith('/text-to-image')) {
+      const id = `r${s.orders.length + 1}`
+      s.orders.push(JSON.parse(init.body).prompt)
+      s.most = Math.max(s.most, ++s.waiting)
+      return json(200, { data: { id } })
+    }
+    const id = /predictions\/(r\d+)\//.exec(url)?.[1]
+    if (id) {
+      const status = state(id, (s.polls[id] = (s.polls[id] ?? 0) + 1))
+      if (status === 'gone') return json(404, {})
+      if (status !== 'processing') s.waiting--
+      return json(200, { data: { status, outputs: [`https://cdn.example/${id}.png`] } })
+    }
+    return { ok: true, status: 200, arrayBuffer: async () => png }
+  }
+  return s
+}
+const five = () => ({ business: 'A small bakery', pictures: [1, 2, 3, 4, 5].map((n) => ({ id: `p${n}`, shows: `loaf ${n}`, aspect: '1:1', alt: 'A loaf' })) })
+const list = async (out, file) => JSON.parse(await readFile(join(out, file), 'utf8')).pictures
+const go = (planPath, out, s, more = {}) => run({ planPath, outDir: out, fetchFn: s.fetch, keyFn: () => KEY, ...quiet, ...more })
+
+test('a picture is waited for ten minutes: one ready after nine is saved', async () => {
+  assert.equal(TIMEOUT_MS, 600000)
+  const { planPath, out } = await setup(plan())
+  const s = service(await picture(), (id, polls) => (polls > 108 ? 'completed' : 'processing'))
+  assert.equal((await go(planPath, out, s)).count, 1)
+})
+
+test('three are made at once, not more', async () => {
+  const { planPath, out } = await setup(five())
+  const s = service(await picture(), (id, polls) => (polls > 2 ? 'completed' : 'processing'))
+  const r = await go(planPath, out, s)
+  assert.equal(r.count, 5)
+  assert.equal(s.most, AT_ONCE)
+  assert.equal(AT_ONCE, 3)
+})
+
+test('the id of an accepted order is on disk at once, and each picture is listed as soon as it is saved', async () => {
+  const { planPath, out } = await setup(five())
+  const seen = []
+  const s = service(await picture(), (id, polls) => {
+    // p4 is the first order after one of the first three is done.
+    if (polls === 1) seen.push({ id, pending: JSON.parse(readFileSync(join(out, PENDING_FILE), 'utf8')).pictures, listed: existsSync(join(out, LIST_FILE)) ? Object.keys(JSON.parse(readFileSync(join(out, LIST_FILE), 'utf8')).pictures) : [] })
+    return 'completed'
+  })
+  await go(planPath, out, s)
+  for (const { id, pending } of seen) assert.ok(Object.values(pending).some((p) => p.request === id), id)
+  assert.ok(seen.find((x) => x.id === 'r4').listed.length >= 1)
+  assert.equal(existsSync(join(out, PENDING_FILE)), false)
+})
+
+test('a picture that was not ready is fetched by its id on the next run, not ordered again', async () => {
+  const { planPath, out } = await setup(plan())
+  const png = await picture()
+  let ready = false
+  const s = service(png, () => (ready ? 'completed' : 'processing'))
+  const first = await go(planPath, out, s, { pollMs: 1000, timeoutMs: 3000 })
+  assert.equal(first.skipped.length, 1)
+  assert.equal((await list(out, PENDING_FILE)).hero.request, 'r1')
+  ready = true
+  const lines = []
+  const second = await go(planPath, out, s, { log: (l) => lines.push(l) })
+  assert.deepEqual([second.count, second.ordered, second.fetched], [1, 0, 1])
+  assert.equal(s.orders.length, 1)
+  assert.match(lines.at(-1), /0 ordered, 1 fetched from an earlier order, 0 skipped/)
+  assert.ok((await list(out, LIST_FILE)).hero)
+  // A third run finds it made and asks for nothing.
+  const third = await go(planPath, out, s)
+  assert.deepEqual([third.ordered, third.fetched, third.kept, third.calls], [0, 0, 1, 0])
+})
+
+test('an order the service says failed or no longer knows is ordered again', async () => {
+  for (const state of ['failed', 'gone']) {
+    const { planPath, out } = await setup(plan())
+    await mkdir(out, { recursive: true })
+    await writeFile(join(out, PENDING_FILE), JSON.stringify({ pictures: { hero: { request: 'r0', prompt: buildPrompt(plan().pictures[0], plan().style), aspect: '16:9' } } }))
+    const s = service(await picture(), (id) => (id === 'r0' ? state : 'completed'))
+    const r = await go(planPath, out, s)
+    assert.deepEqual([r.count, r.ordered, r.fetched], [1, 1, 0], state)
+  }
+})
+
+test('the key is in neither list, and a list that cannot be read stops the run before anything is ordered', async () => {
+  const { planPath, out } = await setup(plan())
+  const s = service(await picture(), () => 'processing')
+  await go(planPath, out, s, { pollMs: 1000, timeoutMs: 1000 })
+  assert.ok(!(await readFile(join(out, PENDING_FILE), 'utf8')).includes(KEY))
+  await writeFile(join(out, PENDING_FILE), '{ half')
+  await assert.rejects(go(planPath, out, s), (e) => e instanceof PlanError && /pictures-pending/.test(e.message))
+  assert.equal(s.orders.length, 1)
 })

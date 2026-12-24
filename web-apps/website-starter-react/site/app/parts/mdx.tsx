@@ -17,6 +17,7 @@ import { moreComponents } from './more'
 import { PageList } from './PageList'
 import { Picture } from './Picture'
 import { proseElements } from './prose'
+import { sceneComponents } from './scenes'
 import { sections } from './sections'
 
 // The parts speak the language of the page they are on.
@@ -43,6 +44,7 @@ function PageContactForm({ labels, ...props }: ContactFormProps) {
 const builtIn = {
   ...proseElements,
   ...moreComponents,
+  ...sceneComponents,
   A,
   Picture,
   Island,

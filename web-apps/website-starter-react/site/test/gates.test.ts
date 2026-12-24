@@ -245,7 +245,7 @@ describe('gates', () => {
   }
   const scriptProblems = ({ files, p }: ReturnType<typeof withParts>) => run(files, p).join('\n')
 
-  it.each([['contact-form', 2], ['newsletter-signup', 2], ['waitlist-form', 3], ['share-buttons', 2], ['image-lightbox', 1.5], ['shimmer-headline', 1], ['section-menu', 5], ['mine', 3]] as const)('G2 limits the script of %s to %s KB', (name, kb) => {
+  it.each([['contact-form', 2], ['newsletter-signup', 2], ['waitlist-form', 3], ['share-buttons', 2], ['image-lightbox', 1.5], ['shimmer-headline', 1], ['section-menu', 5], ['scene-slides', 1.5], ['labelled-picture', 1.25], ['sticky-split', 1], ['show-list', 1.25], ['cut-shelf', 1.25], ['slow-strip', 1], ['mine', 3]] as const)('G2 limits the script of %s to %s KB', (name, kb) => {
     expect(scriptProblems(withParts({ [name]: kb * 1024 - 100 }))).toBe('')
     expect(scriptProblems(withParts({ [name]: kb * 1024 + 100 }))).toContain(`the script of the part "${name}" is`)
   })

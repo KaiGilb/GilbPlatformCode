@@ -173,6 +173,8 @@
 /* The site's main action (menuCta), beside the menu button where there is room. */
 .site-cta { display: none; }
 @media (min-width: 840px) { .site-cta { display: inline-flex; min-height: 2.75rem; align-items: center; padding-block: 0; white-space: nowrap; } }
+/* Sticking lines inside the page stop below the header. */
+.content .gw-bands { --gw-bands-top: 4.25rem; }
 /* The button names the section you are in: two lines before it is cut. */
 .site-header .gw-menu-trigger-label { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-width: 11rem; white-space: normal; text-align: left; line-height: 1.2; }
 @media (max-width: 420px) {

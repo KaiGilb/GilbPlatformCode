@@ -303,3 +303,73 @@ describe('the brand file and Lighthouse', () => {
     expect(isHidden('<meta name="description" content="x">')).toBe(false)
   })
 })
+
+describe('the display face\'s settings', () => {
+  // A variable font as fontkit reads it: letters 500 wide, and at each step of the width axis 2 more.
+  const open = () => ({
+    unitsPerEm: 1000, ascent: 900, descent: -200, lineGap: 0, variationCoords: null as number[] | null,
+    fvar: { axis: [{ axisTag: 'wdth', minValue: 50, maxValue: 150, defaultValue: 100 }, { axisTag: 'wght', minValue: 100, maxValue: 900, defaultValue: 100 }] },
+    HVAR: {},
+    hmtx: { metrics: { length: 1, get: () => ({ advance: 500 }) } },
+    _cmapProcessor: { lookup: () => 7 },
+    get _variationProcessor() {
+      const [width = 100, weight = 100] = this.variationCoords ?? []
+      return { getAdvanceAdjustment: () => (width - 100) * 2 + (weight - 100) / 10 }
+    },
+    glyphForCodePoint: () => ({ advanceWidth: 500 }),
+  })
+  const font = {
+    sans: "'Body', sans-serif",
+    serif: 'Georgia, serif',
+    heading: "'Head', sans-serif",
+    files: [{ family: 'Body', src: '/fonts/a.woff2', weight: 400 }, { family: 'Head', src: '/fonts/h.woff2', weight: '100 900' }],
+  }
+  const display = { weight: 850, letterSpacing: '-0.02em', lineHeight: 0.85, capitals: true, variation: '"wdth" 135', widthPerLetter: 0.88 }
+  const css = (more: object) => {
+    const root = folder('display')
+    writeFiles(root, { 'public/fonts/a.woff2': 'x', 'public/fonts/h.woff2': 'x' })
+    return tokensCss({ brand: { ...tokens.brand, font: { ...font, ...more } } }, { root, open })
+  }
+  const faces = (text: string, family: string) => [...text.matchAll(/@font-face {[^}]*}/g)].map((m) => m[0]).filter((f) => f.includes(`'${family}'`))
+  const adjust = (text: string, family: string) => Number(/size-adjust: ([0-9.]+)%/.exec(faces(text, `${family} fallback`)[0]!)![1])
+
+  it('reaches the parts as their variables, and h1 and h2', () => {
+    const out = css({ display })
+    for (const line of ['--gw-display-weight: 850;', '--gw-display-tracking: -0.02em;', '--gw-display-leading: 0.85;', '--gw-display-case: uppercase;', '--gw-display-em: 0.88;', '--site-block-heading-weight: 850;']) expect(out).toContain(line)
+    expect(out).toContain('h1,\nh2 {\n  letter-spacing: -0.02em;\n  text-transform: uppercase;')
+    expect(fontsToPreload({ font: { ...font, display } })[1]).toEqual({ family: 'Head', weight: 850 })
+  })
+  it('sets the variation on the display face only', () => {
+    const out = css({ display })
+    expect(faces(out, 'Head')[0]).toContain('font-variation-settings: "wdth" 135;')
+    expect(faces(out, 'Head')[0]).toContain('font-stretch: 135%;')
+    expect(faces(out, 'Body')[0]).not.toMatch(/variation|stretch/)
+    expect(faces(out, 'Head fallback')[0]).not.toMatch(/variation|stretch/)
+  })
+  it('measures the stand-in as the headlines are set: that width and weight, bold, in capitals', () => {
+    const normal = adjust(css({ display: { weight: 850 } }), 'Head')
+    const wide = adjust(css({ display: { weight: 850, variation: '"wdth" 135' } }), 'Head')
+    // 575 wide at weight 850, 645 with the width.
+    expect(wide / normal).toBeCloseTo(645 / 575, 3)
+    expect(adjust(css({ display: { weight: 850, capitals: true } }), 'Head')).toBeLessThan(normal)
+    expect(faces(css({ display }), 'Head fallback')[0]).toContain("local('Arial Bold')")
+    expect(adjust(css({ display }), 'Body')).toBe(adjust(css({}), 'Body'))
+  })
+  it('changes nothing for a site without them', () => {
+    const out = css({})
+    expect(out).not.toMatch(/--gw-display|font-variation-settings|font-stretch|\nh1,/)
+    expect(out).toContain('--site-block-heading-weight: 700;')
+  })
+  it('names what is wrong', () => {
+    expect(() => css({ display: { variation: 'wdth 135; }' } })).toThrow('variation')
+    expect(() => css({ display: { weight: '850' } })).toThrow('display.weight')
+    expect(() => css({ display: { letterSpacing: '1em; }' } })).toThrow('letterSpacing')
+    expect(() => css({ display: { tracking: '0' } })).toThrow('no "tracking"')
+  })
+  it('is in the schema, key for key', () => {
+    const schema = JSON.parse(readFileSync(join(SITE, 'design-tokens.schema.json'), 'utf8'))
+    const found = schema.properties.brand.properties.font.properties.display
+    expect(Object.keys(found.properties).sort()).toEqual(Object.keys(display).sort())
+    expect(found.additionalProperties).toBe(false)
+  })
+})
